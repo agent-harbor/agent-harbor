@@ -18,9 +18,14 @@
 //!    (`specs/REST-Service/API.md` § Health and Version).
 //! 3. **Agentic software**: the agent CLI's version the session recorded at
 //!    launch (the launcher's `--version` probe, `RecordArgs::agent_version`),
-//!    and the model of the session's last main-conversation request.
+//!    and the model of the session's last main-conversation request. The
+//!    live recorder reads the value its launch was given; the `.ahr` replay
+//!    viewer reads the recording's `session_metadata` event
+//!    (`crate::replay::recorded_agent`); the attach viewer reads the session
+//!    record its server answers (`ah session attach`).
 //!
-//! A value no source gives reads [`UNKNOWN`], never a guess.
+//! A value no source gives reads [`UNKNOWN`], never a guess. In a replay the
+//! popup opens with [`REPLAY_NOTE`].
 //!
 //! ## Requests
 //!
@@ -80,6 +85,10 @@ pub const THIS_MACHINE_LABEL: &str = "This machine";
 pub const NO_DAEMON_NOTE: &str = "no daemon is running, so no hub is connected";
 pub const NO_HUB_NOTE: &str = "no hub is connected";
 pub const DAEMON_DID_NOT_ANSWER_NOTE: &str = "the daemon did not answer";
+
+/// The note a replay's popup opens with, above the `Agent Harbor` heading
+/// (§ Version popup, "In a replay").
+pub const REPLAY_NOTE: &str = "Agent and model: as recorded. Agent Harbor and hubs: now.";
 
 /// What joins the parts of a hub's note: its URL, its connection state and
 /// the reason its version is unknown.
@@ -234,6 +243,15 @@ pub struct VersionSources {
     /// The agent CLI's version the launch recorded (the launcher's
     /// `--version` probe); a stand-in or `None` reads [`UNKNOWN`].
     pub agent_version: Option<String>,
+    /// The agent's record is still awaited (the attach viewer asks its
+    /// server for the session record in the background): the agent row's
+    /// value reads [`CHECKING`] whatever `agent_version` says.
+    pub agent_pending: bool,
+    /// The viewer shows a recording (the `.ahr` replay viewer): the popup's
+    /// first row is [`REPLAY_NOTE`], since its agent and model rows are the
+    /// recording's while its Agent Harbor and hub rows are the versions in
+    /// use now (§ Version popup, "In a replay").
+    pub replay: bool,
 }
 
 /// The version popup's state in a viewer: its sources and its requests. See
@@ -336,7 +354,11 @@ impl VersionPopupModel {
     /// The popup's rows, in the order of § Version popup, with `usage` the
     /// view's usage source (the model of its last main request).
     pub fn rows(&self, usage: &SessionUsage) -> Vec<VersionRow> {
-        let mut rows = vec![VersionRow::Heading(AGENT_HARBOR_HEADING.to_string())];
+        let mut rows = Vec::new();
+        if self.sources.replay {
+            rows.push(VersionRow::Note(REPLAY_NOTE.to_string()));
+        }
+        rows.push(VersionRow::Heading(AGENT_HARBOR_HEADING.to_string()));
         match self.local() {
             Some(local) => {
                 rows.push(VersionRow::figure(THIS_MACHINE_LABEL, &local.version));
@@ -376,12 +398,15 @@ impl VersionPopupModel {
 
         rows.push(VersionRow::Heading(AGENTIC_SOFTWARE_HEADING.to_string()));
         let agent_label = self.sources.agent_software.map_or("Agent", |agent| agent.display_name());
-        let agent_version = self
-            .sources
-            .agent_version
-            .as_deref()
-            .and_then(ah_rest_api_contract::reported_agent_detail)
-            .unwrap_or(UNKNOWN);
+        let agent_version = if self.sources.agent_pending {
+            CHECKING
+        } else {
+            self.sources
+                .agent_version
+                .as_deref()
+                .and_then(ah_rest_api_contract::reported_agent_detail)
+                .unwrap_or(UNKNOWN)
+        };
         rows.push(VersionRow::figure(agent_label, agent_version));
         rows.push(VersionRow::figure("Model", &last_main_model(usage)));
         rows

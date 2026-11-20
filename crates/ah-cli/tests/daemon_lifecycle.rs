@@ -467,14 +467,7 @@ async fn live_pid_file_is_rejected() {
         version: "0.0.0-test".into(),
         started_at: chrono::Utc::now().to_rfc3339(),
         control_sock: env.control_sock.clone(),
-        rest: None,
-        fleet: None,
-        acp_sock: None,
-        task_manager_sock: None,
-        database: None,
-        build: None,
-        commit: None,
-        log_file: None,
+        ..Default::default()
     };
     write_pid_file_atomic(&env.pid_file, &bogus).expect("seed PID file");
 
@@ -513,14 +506,7 @@ async fn stale_pid_file_is_replaced() {
         version: "0.0.0-test".into(),
         started_at: chrono::Utc::now().to_rfc3339(),
         control_sock: env.control_sock.clone(),
-        rest: None,
-        fleet: None,
-        acp_sock: None,
-        task_manager_sock: None,
-        database: None,
-        build: None,
-        commit: None,
-        log_file: None,
+        ..Default::default()
     };
     write_pid_file_atomic(&env.pid_file, &stale).expect("seed stale PID file");
 

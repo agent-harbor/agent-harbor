@@ -5041,6 +5041,189 @@ async fn hosted_server_refuses_drifted_share_grant_resolver() {
     );
 }
 
+/// The webhook install resolvers (operator decisions of 2026-11-17 and
+/// 2026-11-18; `specs/Hosted-Tenant-Isolation.md`, "SECURITY DEFINER
+/// resolvers") and their owner-only policy on `chat_org_installs` are
+/// converged by ah-migrate only, so the boot posture check is the only thing
+/// that notices drift. Independent drifts, one at a time, each reverted
+/// exactly: the GitHub resolver made SECURITY INVOKER, its body changed to
+/// return revoked installs too, an
+/// installation-id-only overload of the GitLab resolver added (no secret),
+/// EXECUTE on the GitLab resolver granted to PUBLIC, its body changed to
+/// ignore the routing secret; and on the table the owner-only resolver policy
+/// dropped. Each must refuse the real hosted boot naming the resolver or the
+/// relation; the reverted catalog must boot again.
+#[tokio::test]
+async fn hosted_server_refuses_drifted_chat_install_resolvers() {
+    let mut log = FailureLog::new("chat-install-resolver-drift-refusal");
+    let admin_url = admin_postgres_url().expect(
+        "DATABASE_URL must name the real ephemeral PostgreSQL from `just \
+         test-hosted-serving-split-pg`; refusing a vacuous pass",
+    );
+    let dbname = format!("rlsboot_chat_install_drift_{}", uniq());
+    let db_url = create_test_database(&admin_url, &dbname).await;
+    let names = PgNames::with_suffix(&uniq());
+    // RAII from here on: an abort below must not leave this fixture's owner
+    // in the cluster-global crypto executor. See `guard_hosted_fixture`.
+    let mut fixture = guard_hosted_fixture(&admin_url, &dbname, &names);
+    let (serving_url, worker_url, maintenance_url) = prepare_hosted_database(&db_url, &names).await;
+
+    let github = format!(
+        "public.{}({})",
+        ah_local_db::HOSTED_GITHUB_INSTALL_RESOLVER_FUNCTION,
+        ah_local_db::HOSTED_GITHUB_INSTALL_RESOLVER_ARGUMENT_TYPES
+    );
+    let gitlab = format!(
+        "public.{}({})",
+        ah_local_db::HOSTED_GITLAB_INSTALL_RESOLVER_FUNCTION,
+        ah_local_db::HOSTED_GITLAB_INSTALL_RESOLVER_ARGUMENT_TYPES
+    );
+    let definition = |function: &str, arguments: &str, body: &str| {
+        format!(
+            "CREATE OR REPLACE FUNCTION public.{function}({arguments}) \
+             RETURNS {} LANGUAGE sql STABLE SECURITY DEFINER SET search_path = {} \
+             AS $resolver${body}$resolver$",
+            ah_local_db::HOSTED_CHAT_INSTALL_RESOLVER_RESULT,
+            ah_local_db::HOSTED_CHAT_INSTALL_RESOLVER_SEARCH_PATH,
+        )
+    };
+    let github_definition = |body: &str| {
+        definition(
+            ah_local_db::HOSTED_GITHUB_INSTALL_RESOLVER_FUNCTION,
+            ah_local_db::HOSTED_GITHUB_INSTALL_RESOLVER_ARGUMENTS,
+            body,
+        )
+    };
+    let gitlab_definition = |body: &str| {
+        definition(
+            ah_local_db::HOSTED_GITLAB_INSTALL_RESOLVER_FUNCTION,
+            ah_local_db::HOSTED_GITLAB_INSTALL_RESOLVER_ARGUMENTS,
+            body,
+        )
+    };
+    let github_body = ah_local_db::HOSTED_GITHUB_INSTALL_RESOLVER_BODY;
+    let gitlab_body = ah_local_db::HOSTED_GITLAB_INSTALL_RESOLVER_BODY;
+    let ignores_revocation = github_body.replace("AND install_row.revoked_at IS NULL", "");
+    assert_ne!(
+        ignores_revocation, github_body,
+        "the GitHub body drift must actually drop the revocation predicate"
+    );
+    let ignores_secret = gitlab_body.replace(
+        "AND (install_row.install_metadata::jsonb ->> 'webhook_secret') = p_secret",
+        "",
+    );
+    assert_ne!(
+        ignores_secret, gitlab_body,
+        "the GitLab body drift must actually drop the secret predicate"
+    );
+    let github_refusal = format!(
+        "GitHub webhook install resolver `{}`",
+        ah_local_db::HOSTED_GITHUB_INSTALL_RESOLVER_FUNCTION
+    );
+    let gitlab_refusal = format!(
+        "GitLab webhook install resolver `{}`",
+        ah_local_db::HOSTED_GITLAB_INSTALL_RESOLVER_FUNCTION
+    );
+    let table_refusal = "signed-request tenant relation `chat_org_installs`".to_string();
+    // (expected refusal, drift, exact revert)
+    let drifts = [
+        (
+            &github_refusal,
+            format!("ALTER FUNCTION {github} SECURITY INVOKER"),
+            format!("ALTER FUNCTION {github} SECURITY DEFINER"),
+        ),
+        (
+            &github_refusal,
+            github_definition(&ignores_revocation),
+            github_definition(github_body),
+        ),
+        (
+            &gitlab_refusal,
+            format!(
+                "CREATE FUNCTION public.{}(p_install_id bigint) RETURNS {} \
+                 LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, public \
+                 AS $$ SELECT id, org_id FROM public.chat_org_installs WHERE id = p_install_id $$",
+                ah_local_db::HOSTED_GITLAB_INSTALL_RESOLVER_FUNCTION,
+                ah_local_db::HOSTED_CHAT_INSTALL_RESOLVER_RESULT,
+            ),
+            format!(
+                "DROP FUNCTION public.{}(bigint)",
+                ah_local_db::HOSTED_GITLAB_INSTALL_RESOLVER_FUNCTION
+            ),
+        ),
+        (
+            &gitlab_refusal,
+            format!("GRANT EXECUTE ON FUNCTION {gitlab} TO PUBLIC"),
+            format!("REVOKE EXECUTE ON FUNCTION {gitlab} FROM PUBLIC"),
+        ),
+        (
+            &gitlab_refusal,
+            gitlab_definition(&ignores_secret),
+            gitlab_definition(gitlab_body),
+        ),
+        (
+            &table_refusal,
+            format!(
+                "DROP POLICY {} ON public.chat_org_installs",
+                ah_local_db::HOSTED_CHAT_INSTALL_RESOLVER_POLICY
+            ),
+            format!(
+                "CREATE POLICY {} ON public.chat_org_installs FOR SELECT TO {} USING (true)",
+                ah_local_db::HOSTED_CHAT_INSTALL_RESOLVER_POLICY,
+                names.owner
+            ),
+        ),
+    ];
+    let mut refusals = Vec::new();
+    for (expected, drift, revert) in &drifts {
+        let admin = admin_pool(&db_url).await;
+        sqlx::raw_sql(drift)
+            .execute(&admin)
+            .await
+            .unwrap_or_else(|error| panic!("seed drift `{drift}`: {error}"));
+        let result = Server::new(hosted_config(
+            &serving_url,
+            &worker_url,
+            &maintenance_url,
+            &names,
+        ))
+        .await;
+        let error = result.as_ref().err().map(ToString::to_string);
+        drop(result);
+        log.record(format!("drift={drift} boot_result={error:?}"));
+        sqlx::raw_sql(revert)
+            .execute(&admin)
+            .await
+            .unwrap_or_else(|error| panic!("revert drift `{drift}`: {error}"));
+        admin.close().await;
+        refusals.push(((*expected).clone(), drift.clone(), error));
+    }
+
+    let restored = Server::new(hosted_config(
+        &serving_url,
+        &worker_url,
+        &maintenance_url,
+        &names,
+    ))
+    .await;
+    let restored_error = restored.as_ref().err().map(ToString::to_string);
+    drop(restored);
+    log.record(format!("restored_boot_result={restored_error:?}"));
+    fixture.release().await;
+
+    for (expected, drift, error) in refusals {
+        let error = error.unwrap_or_else(|| panic!("drift `{drift}` must refuse hosted startup"));
+        assert!(
+            error.contains(&expected) && error.contains("refusing production startup"),
+            "refusal for `{drift}` must name `{expected}`: {error}"
+        );
+    }
+    assert_eq!(
+        restored_error, None,
+        "the undrifted (reverted) chat_org_installs/resolver catalog must boot"
+    );
+}
+
 /// Department SaaS connector proposals (operator decision A of 2026-11-08;
 /// `specs/Hosted-Tenant-Isolation.md`, class U): `connector_proposals` and its
 /// effect log `connector_proposal_effects` are single-operator tables that no

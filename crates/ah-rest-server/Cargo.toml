@@ -115,6 +115,9 @@ ah-executor-control-proto = { workspace = true }
 # EX5 Extensions management REST surface — the shared list/info/add/remove/install
 # service + the layered-defaults policy floor (one definition with the CLI).
 ah-extensions = { workspace = true }
+# SDS3: the daemon process never parses a foreign database; it declares
+# that and installs the helper that does (`ah_foreign_helper`).
+ah-foreign-helper = { workspace = true }
 ah-fs-snapshots = { workspace = true }
 # The privileged daemon's client: a dormant resume re-adopts a surviving but
 # unmounted ZFS clone through `clone_zfs_owned` so the daemon re-mounts it
@@ -142,6 +145,9 @@ ah-logging = { workspace = true }
 # decision (from `ah-manager-agent::decision`) through the unified
 # `Session::deliver` seam with `deliverer = Manager`.
 ah-manager-agent = { workspace = true }
+# Named starting points: the catalog the `/workspaces/{id}/starting-points`
+# routes read and resolve (`specs/Named-Starting-Points.md`).
+ah-named-starting-points = { workspace = true }
 # Notification routing (Milestone A.1: schema + CRUD REST for
 # notification_routes; wired into the API router and migrated on boot).
 ah-notification-routing = { workspace = true }
@@ -173,6 +179,10 @@ ah-recorder = { workspace = true }
 ah-recovery-capability = { workspace = true }
 ah-repo = { workspace = true }
 ah-rest-api-contract = { workspace = true }
+# NSP3: named starting-point maintenance publishes WA3 baselines through the
+# session-view store and the snapshots daemon's ZFS provider
+# (`named_starting_point_maintenance`).
+ah-session-view = { workspace = true }
 
 # HTTP client for internal calls
 ah-rest-client = { workspace = true }
@@ -433,6 +443,9 @@ ah-ampa-manifest = { workspace = true }
 ah-approval-surface = { workspace = true, features = ["test-support"] }
 # Step 2b tests: the repo's software ES256 authenticator (a real signer, no mock).
 ah-authenticator = { path = "../ah-authenticator" }
+# NSP3: the maintenance worker's unit tests build publications, whose backend
+# record is the cache algebra's.
+ah-cache-algebra = { workspace = true }
 ah-cli = { workspace = true }
 # The agent-process cancellation barrier regression test needs a real
 # contained process owner (`AgentProcessHandle::spawn_contained_command_for_test`)
@@ -501,6 +514,10 @@ lettre = { workspace = true }
 # Account Limits AL17: the executor-report test records its observations
 # with the proxy's real limit recorder (already linked through ah-cli).
 llm-api-proxy = { workspace = true }
+# M2c (status-row campaign): `tests/usage_post_statements.rs` turns on the
+# hub pool's statement log (`ConnectOptions::log_statements` takes a
+# `log::LevelFilter`) to count the statements a usage post runs.
+log = { workspace = true }
 # Email-Channel M1: low-level mail parser used by the cfdkim signer
 # API surface in tests.
 mailparse = "0.14"
@@ -540,6 +557,11 @@ wiremock = "0.6"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 fuser = { workspace = true, features = ["abi-7-40"] }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+# NSP3: the maintenance e2e test starts a session from the published baseline
+# and runs its first command in the Linux session sandbox.
+sandbox-core = { workspace = true }
 
 # macOS: opt-in only (see the `agentharborfs-import-fuse` feature). The fuser fork's
 # build script links macFUSE unconditionally on macOS, so leaving this

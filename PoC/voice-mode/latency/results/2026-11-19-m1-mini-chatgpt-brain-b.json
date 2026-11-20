@@ -1,0 +1,4295 @@
+{
+ "schema": "voice-poc.latency.brain.v1",
+ "stamp": "20261119-m1-chatgpt-brain-b",
+ "host": "m1-mini",
+ "workspace": "/Users/zahary/ah/dev",
+ "utterances": {
+  "branch": "Which branch is the platform repo on?",
+  "repos": "Which repositories are in this workspace?"
+ },
+ "variants": {
+  "late": {
+   "brain_early": false,
+   "prefetch_facts": false
+  },
+  "early": {
+   "brain_early": true,
+   "prefetch_facts": false
+  },
+  "early-facts": {
+   "brain_early": true,
+   "prefetch_facts": true
+  }
+ },
+ "partials_secs": 0.5,
+ "repeat": 3,
+ "threshold": {
+  "load_fraction": null,
+  "memory_pressure": null,
+  "feed_lag_max": null,
+  "server_load_fraction": null,
+  "gpu_util_max": 10,
+  "max_talker_clients": 1,
+  "mode": "m1-mini-everyday",
+  "host": "m1-mini",
+  "stop_memory_pressure": "critical"
+ },
+ "host_mode": "m1-mini",
+ "load_control": null,
+ "cloud": null,
+ "browser": "chatgpt",
+ "max_load": 16.0,
+ "pace": [
+  60.0,
+  180.0
+ ],
+ "cases": [
+  [
+   "early-facts",
+   "branch"
+  ],
+  [
+   "early-facts",
+   "repos"
+  ]
+ ],
+ "brain_route": "ah-acp-server",
+ "brain_agent_argv": [
+  "--ah-acp-server"
+ ],
+ "ah_build": {
+  "bin": "/Users/zahary/vmp-m11c.noindex/gcroots/ah/bin/ah",
+  "version": "ah 0.6.17-dev (channel dev, checkout 449337be5a0f)",
+  "commit": "f54f288fe2",
+  "adapter": "claude-code-acp"
+ },
+ "runs": [
+  {
+   "name": "20261119-m1-chatgpt-brain-b-brain-early-facts-branch-r1",
+   "variant": "early-facts",
+   "utt": "branch",
+   "repeat": 1,
+   "accepted": true,
+   "rejected": [],
+   "threshold": {
+    "load_fraction": null,
+    "memory_pressure": null,
+    "feed_lag_max": null,
+    "server_load_fraction": null,
+    "gpu_util_max": 10,
+    "max_talker_clients": 1,
+    "mode": "m1-mini-everyday",
+    "host": "m1-mini",
+    "stop_memory_pressure": "critical"
+   },
+   "load_before": {
+    "host": "m1-mini",
+    "at": 1795091980.772,
+    "loadavg": [
+     6.2,
+     5.36,
+     4.91
+    ],
+    "ncpu": 10,
+    "memory_pressure": "warning",
+    "memory_free_pct": 44,
+    "swap_used_mb": 9925.4
+   },
+   "load_after": {
+    "host": "m1-mini",
+    "at": 1795092046.073,
+    "loadavg": [
+     6.74,
+     5.78,
+     5.11
+    ],
+    "ncpu": 10,
+    "memory_pressure": "warning",
+    "memory_free_pct": 38,
+    "swap_used_mb": 10120.1
+   },
+   "server_before": {
+    "cloud": "browser-chatgpt",
+    "host": "chatgpt.com",
+    "at": 1795091980.787
+   },
+   "server_after": {
+    "cloud": "browser-chatgpt",
+    "host": "chatgpt.com",
+    "at": 1795092046.095
+   },
+   "talker_health_before": {
+    "cloud": "browser-chatgpt",
+    "host": "chatgpt.com",
+    "at": 1795091980.787
+   },
+   "talker_recovery": {
+    "oom_recoveries": 0,
+    "replays": 0,
+    "oom_failures": 0
+   },
+   "paused_s": 0.0,
+   "talker_clients_max": null,
+   "feed_lag_max": null,
+   "rc": 0,
+   "brain_start_secs": 6.340459108352661,
+   "expected": {
+    "all_of": [
+     "agents"
+    ],
+    "what": "the platform checkout's branch (agents)"
+   },
+   "brain_trace": [
+    {
+     "id": "browser-48891-1",
+     "state": "completed",
+     "amends": null,
+     "change": null,
+     "carried_events": 0,
+     "stopped": null,
+     "received": 1795092001.683926,
+     "events": [
+      {
+       "event": "accepted",
+       "id": "browser-48891-1",
+       "t": 1795092001.684
+      },
+      {
+       "event": "note",
+       "id": "browser-48891-1",
+       "t": 1795092005.3438,
+       "note": "The platform repo is on the agents branch."
+      },
+      {
+       "event": "done",
+       "id": "browser-48891-1",
+       "t": 1795092005.3438,
+       "status": "completed",
+       "note": "The platform repo is on the agents branch.",
+       "raw": "NOTE: The platform repo is on the agents branch.",
+       "elapsed": 3.66,
+       "stop_reason": "end_turn",
+       "superseded_by": null,
+       "error": null
+      }
+     ],
+     "note": "The platform repo is on the agents branch.",
+     "raw": "NOTE: The platform repo is on the agents branch.",
+     "turn": {
+      "trace": [
+       {
+        "t": 1795092001.696814,
+        "what": "prompt_sent",
+        "chars": 2329
+       },
+       {
+        "t": 1795092002.760548,
+        "what": "usage_update"
+       },
+       {
+        "t": 1795092005.0171661,
+        "what": "text",
+        "chars": 4
+       },
+       {
+        "t": 1795092005.246248,
+        "what": "text",
+        "chars": 25
+       },
+       {
+        "t": 1795092005.246311,
+        "what": "text",
+        "chars": 19
+       },
+       {
+        "t": 1795092005.250889,
+        "what": "usage_update"
+       },
+       {
+        "t": 1795092005.343649,
+        "what": "usage_update"
+       },
+       {
+        "t": 1795092005.34372,
+        "what": "prompt_result",
+        "stop_reason": "end_turn",
+        "usage": {
+         "inputTokens": 2,
+         "outputTokens": 138,
+         "cachedReadTokens": 20758,
+         "cachedWriteTokens": 823,
+         "totalTokens": 21721
+        },
+        "error": null,
+        "error_kind": null
+       }
+      ],
+      "stop_reason": "end_turn"
+     },
+     "telemetry": [
+      {
+       "t": 1795092001.71,
+       "name": "user_prompt",
+       "attrs": {
+        "event.name": "user_prompt",
+        "event.timestamp": "2026-11-19T12:40:01.710Z",
+        "prompt_length": "2329"
+       }
+      },
+      {
+       "t": 1795092001.711,
+       "name": "hook_execution_start",
+       "attrs": {
+        "event.name": "hook_execution_start",
+        "event.timestamp": "2026-11-19T12:40:01.711Z",
+        "hook_event": "UserPromptSubmit",
+        "hook_name": "UserPromptSubmit",
+        "num_hooks": "1"
+       }
+      },
+      {
+       "t": 1795092001.7740002,
+       "name": "hook_execution_complete",
+       "attrs": {
+        "event.name": "hook_execution_complete",
+        "event.timestamp": "2026-11-19T12:40:01.774Z",
+        "hook_event": "UserPromptSubmit",
+        "hook_name": "UserPromptSubmit",
+        "num_hooks": "1",
+        "num_success": "1",
+        "total_duration_ms": "63"
+       }
+      },
+      {
+       "t": 1795092005.2510002,
+       "name": "api_request",
+       "attrs": {
+        "event.name": "api_request",
+        "event.timestamp": "2026-11-19T12:40:05.251Z",
+        "model": "claude-opus-5",
+        "input_tokens": 2,
+        "output_tokens": 138,
+        "cache_read_tokens": 20758,
+        "cache_creation_tokens": 823,
+        "duration_ms": 3462,
+        "ttft_ms": 970,
+        "speed": "normal",
+        "query_source": "sdk",
+        "effort": "high"
+       }
+      },
+      {
+       "t": 1795092005.252,
+       "name": "assistant_response",
+       "attrs": {
+        "event.name": "assistant_response",
+        "event.timestamp": "2026-11-19T12:40:05.252Z",
+        "response_length": 48,
+        "model": "claude-opus-5",
+        "query_source": "sdk"
+       }
+      },
+      {
+       "t": 1795092005.256,
+       "name": "hook_execution_start",
+       "attrs": {
+        "event.name": "hook_execution_start",
+        "event.timestamp": "2026-11-19T12:40:05.256Z",
+        "hook_event": "Stop",
+        "hook_name": "Stop",
+        "num_hooks": "1"
+       }
+      },
+      {
+       "t": 1795092005.34,
+       "name": "hook_execution_complete",
+       "attrs": {
+        "event.name": "hook_execution_complete",
+        "event.timestamp": "2026-11-19T12:40:05.340Z",
+        "hook_event": "Stop",
+        "hook_name": "Stop",
+        "num_hooks": "1",
+        "num_success": "1",
+        "total_duration_ms": "84"
+       }
+      }
+     ],
+     "breakdown": {
+      "wall": 3.647,
+      "first_update": 1.064,
+      "first_text": 3.32,
+      "last_update_to_result": 0.0,
+      "acp_updates": 6,
+      "permission_requests": 0,
+      "permission_answer_max": 0.0,
+      "tools": [],
+      "tool_secs": 0,
+      "otel_tools": [],
+      "model_calls": [
+       {
+        "secs": 3.462,
+        "ttft": 0.97,
+        "model": "claude-opus-5",
+        "source": "sdk",
+        "input_tokens": 2,
+        "cache_read_tokens": 20758,
+        "cache_creation_tokens": 823,
+        "output_tokens": 138
+       }
+      ],
+      "hooks": [
+       {
+        "event": "UserPromptSubmit",
+        "hooks": "1",
+        "secs": 0.063
+       },
+       {
+        "event": "Stop",
+        "hooks": "1",
+        "secs": 0.084
+       }
+      ],
+      "hook_secs": 0.147,
+      "model_secs": 3.462,
+      "model_ttft_secs": 0.97,
+      "tool_secs_outside_model": 0,
+      "other_secs": 0.038,
+      "before_first_model_call": 0.092
+     },
+     "prefetched_facts": true
+    }
+   ],
+   "brain_requests": [
+    {
+     "id": "browser-48891-1",
+     "sent": 1795091999.8554199,
+     "turns": [
+      1
+     ],
+     "early": true,
+     "amends": null,
+     "change": null,
+     "events": [
+      {
+       "type": "conversation_start"
+      },
+      {
+       "type": "user",
+       "text": "Which branch is the platform repo on?"
+      }
+     ],
+     "stream": [
+      {
+       "event": "accepted",
+       "t": 1795092001.684596,
+       "server_t": 1795092001.684
+      },
+      {
+       "event": "note",
+       "t": 1795092005.344764,
+       "server_t": 1795092005.3438,
+       "note": "The platform repo is on the agents branch."
+      },
+      {
+       "event": "done",
+       "t": 1795092005.344815,
+       "server_t": 1795092005.3438,
+       "status": "completed",
+       "note": "The platform repo is on the agents branch."
+      }
+     ],
+     "first": 1795092001.684555,
+     "first_note": 1795092005.344764,
+     "done": 1795092005.3461351,
+     "status": "completed",
+     "note": "The platform repo is on the agents branch.",
+     "server_elapsed": 3.66
+    }
+   ],
+   "utterance": {
+    "utt": 1,
+    "true_speech_end": 1795091999.77,
+    "transcript": "Which branch is the platform repo on?",
+    "early": null,
+    "from_true_end": {
+     "input_last_audible": 0.04,
+     "audible_playback": 2.34,
+     "reply_first_audible": 2.34,
+     "reply_last_audible": 10.44,
+     "brain_sent": 0.0854,
+     "brain_first_event": 1.9146,
+     "brain_first_note": 5.5748,
+     "brain_done": 5.5761,
+     "note_injected": 11.063,
+     "note_sent": 13.671,
+     "note_audible": 14.76,
+     "note_last_audible": 19.12
+    }
+   },
+   "brain_agent_argv": [
+    "--ah-acp-server"
+   ],
+   "config": {
+    "path": "browser-chatgpt"
+   },
+   "browser": {
+    "service": "chatgpt",
+    "rc": 0,
+    "live_true_end": 1795091999.7740998,
+    "typed": "[from the agent] The platform repo is on the agents branch. (Tell the user this now, briefly and in your own words.)",
+    "brain_error": null,
+    "turn": {
+     "ok": true,
+     "problems": [],
+     "login": "authenticated",
+     "profile_source": {
+      "kind": "managed",
+      "store": "root"
+     },
+     "speech_s": 2.22,
+     "stages": {
+      "mic_opened": 1795091996.08,
+      "input_onset": 1795091997.55,
+      "true_speech_end": 1795091999.77,
+      "input_last_audible": 1795091999.81,
+      "reply_first_audible": 1795092002.11,
+      "reply_last_audible": 1795092010.21
+     },
+     "from_true_end": {
+      "input_last_audible": 0.04,
+      "reply_first_audible": 2.34,
+      "reply_last_audible": 10.44,
+      "note_injected": 11.063,
+      "note_sent": 13.671,
+      "note_first_audible": 14.76,
+      "note_last_audible": 19.12
+     },
+     "reply_audible_s": 8.1,
+     "reply_match": null,
+     "reply_sources": [
+      "media-element-stream",
+      "webaudio",
+      "webaudio",
+      "media-element"
+     ],
+     "transcript": {
+      "user": null,
+      "assistant": null
+     },
+     "controls_verification": {
+      "status": "unverified",
+      "source": "adapters/chatgpt/selectors.ts chatGptVoiceModeSelectors (public help documentation; not observed: the managed profile was not signed in, 2026-11-03; on 2026-11-15 (m1-mini, headless) chatgpt.com showed the voice browser a bot challenge). On 2026-11-17 (m1-mini, installed Chrome, end-user posture) the start and stop controls were observed and drove 9 voice turns, and the side channel was verified: a question typed into the voice-mode \"Type\" box during voice mode was answered aloud with voice mode still on. Still unverified as a whole: the page shows no transcript during voice mode, so neither side of the conversation can be read from it",
+      "observedAt": "2026-11-17"
+     },
+     "evidence": {
+      "microphone_labels": [
+       "Fake Default Audio Input"
+      ],
+      "no_real_audio_device": true,
+      "audio_processes_available": true,
+      "audio_process_samples": 254,
+      "host_audio_processes": [],
+      "args": [
+       "--password-store=basic",
+       "--no-first-run",
+       "--no-default-browser-check",
+       "--use-mock-keychain",
+       "--disable-blink-features=AutomationControlled",
+       "--window-position=-32000,-32000",
+       "--window-size=1280,800",
+       "--use-fake-ui-for-media-stream",
+       "--use-fake-device-for-media-stream",
+       "--use-file-for-fake-audio-capture=/Users/zahary/vmp-m11c.noindex/ah/cache.noindex/latency/results/runs/20261119-m1-chatgpt-brain-b-brain-early-facts-branch-r1.browser/fed.wav%noloop",
+       "--mute-audio",
+       "--disable-audio-output",
+       "--autoplay-policy=no-user-gesture-required"
+      ],
+      "recorder": "script-processor",
+      "headless": false,
+      "browser": "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+      "posture": "end-user",
+      "window": "offscreen"
+     },
+     "brain_note": {
+      "text": "[from the agent] The platform repo is on the agents branch. (Tell the user this now, briefly and in your own words.)",
+      "grace_ms": 600,
+      "ready_at": 1795092005.346,
+      "reply_started_at": 1795092002.1140997,
+      "quiet_since": 1795092010.214,
+      "injected_at": 1795092010.833,
+      "sent_at": 1795092013.441,
+      "first_audible": 1795092014.53,
+      "last_audible": 1795092018.89,
+      "audible_while_typing": false,
+      "not_typed": null,
+      "side_channel": {
+       "text": "[from the agent] The platform repo is on the agents branch. (Tell the user this now, briefly and in your own words.)",
+       "composer": "[role=\"textbox\"][aria-label=\"Type\"]",
+       "typing_started_at": 1795092010.882,
+       "sent_at": 1795092013.441,
+       "voice_active_before": true,
+       "voice_active_after": true,
+       "in_conversation": null,
+       "answered_audibly": true,
+       "answered_in_text": null,
+       "transcript_shown": false,
+       "transcript_unknown_reason": "the page showed no transcript message ([data-message-author-role=\"user\"], [data-message-author-role=\"assistant\"]) before the send or during the wait, so whether the message joined the conversation and whether it was answered in text cannot be read from it",
+       "assistant_after": null,
+       "waited_s": 30.477,
+       "text_boxes": [
+        {
+         "tag": "div",
+         "role": "textbox",
+         "ariaLabel": "Type",
+         "placeholder": null,
+         "testId": null,
+         "contentEditable": true,
+         "visible": false,
+         "rect": {
+          "x": 0,
+          "y": 0,
+          "width": 0,
+          "height": 0
+         }
+        },
+        {
+         "tag": "div",
+         "role": "textbox",
+         "ariaLabel": "Type",
+         "placeholder": null,
+         "testId": null,
+         "contentEditable": true,
+         "visible": true,
+         "rect": {
+          "x": 478,
+          "y": 652,
+          "width": 504,
+          "height": 36
+         }
+        }
+       ],
+       "text_boxes_during_reply": null,
+       "problems": []
+      }
+     }
+    }
+   },
+   "measured": {
+    "first_useful": 5.575,
+    "first_note": 5.5748,
+    "answered": true,
+    "sent": 0.085,
+    "accepted": 1.915,
+    "brain_done": 5.576,
+    "stt_final": null,
+    "sent_early": true,
+    "early_sent": 0.085,
+    "early_change": null,
+    "requests": [
+     {
+      "id": "browser-48891-1",
+      "early": true,
+      "amends": null,
+      "status": "completed",
+      "superseded": false,
+      "note": "The platform repo is on the agents branch.",
+      "sent": 0.085,
+      "done": 5.576,
+      "first_note": 5.575
+     }
+    ],
+    "note": "The platform repo is on the agents branch.",
+    "transcript": "Which branch is the platform repo on?",
+    "early_text": null,
+    "breakdown": {
+     "wall": 3.647,
+     "first_update": 1.064,
+     "first_text": 3.32,
+     "last_update_to_result": 0.0,
+     "acp_updates": 6,
+     "permission_requests": 0,
+     "permission_answer_max": 0.0,
+     "tools": [],
+     "tool_secs": 0,
+     "otel_tools": [],
+     "model_calls": [
+      {
+       "secs": 3.462,
+       "ttft": 0.97,
+       "model": "claude-opus-5",
+       "source": "sdk",
+       "input_tokens": 2,
+       "cache_read_tokens": 20758,
+       "cache_creation_tokens": 823,
+       "output_tokens": 138
+      }
+     ],
+     "hooks": [
+      {
+       "event": "UserPromptSubmit",
+       "hooks": "1",
+       "secs": 0.063
+      },
+      {
+       "event": "Stop",
+       "hooks": "1",
+       "secs": 0.084
+      }
+     ],
+     "hook_secs": 0.147,
+     "model_secs": 3.462,
+     "model_ttft_secs": 0.97,
+     "tool_secs_outside_model": 0,
+     "other_secs": 0.038,
+     "before_first_model_call": 0.092
+    }
+   }
+  },
+  {
+   "name": "20261119-m1-chatgpt-brain-b-brain-early-facts-branch-r2",
+   "variant": "early-facts",
+   "utt": "branch",
+   "repeat": 2,
+   "accepted": true,
+   "rejected": [],
+   "threshold": {
+    "load_fraction": null,
+    "memory_pressure": null,
+    "feed_lag_max": null,
+    "server_load_fraction": null,
+    "gpu_util_max": 10,
+    "max_talker_clients": 1,
+    "mode": "m1-mini-everyday",
+    "host": "m1-mini",
+    "stop_memory_pressure": "critical"
+   },
+   "load_before": {
+    "host": "m1-mini",
+    "at": 1795092329.781,
+    "loadavg": [
+     3.93,
+     4.83,
+     4.87
+    ],
+    "ncpu": 10,
+    "memory_pressure": "normal",
+    "memory_free_pct": 50,
+    "swap_used_mb": 10116.9
+   },
+   "load_after": {
+    "host": "m1-mini",
+    "at": 1795092385.298,
+    "loadavg": [
+     8.29,
+     6.05,
+     5.33
+    ],
+    "ncpu": 10,
+    "memory_pressure": "warning",
+    "memory_free_pct": 41,
+    "swap_used_mb": 10076.9
+   },
+   "server_before": {
+    "cloud": "browser-chatgpt",
+    "host": "chatgpt.com",
+    "at": 1795092329.817
+   },
+   "server_after": {
+    "cloud": "browser-chatgpt",
+    "host": "chatgpt.com",
+    "at": 1795092385.315
+   },
+   "talker_health_before": {
+    "cloud": "browser-chatgpt",
+    "host": "chatgpt.com",
+    "at": 1795092329.817
+   },
+   "talker_recovery": {
+    "oom_recoveries": 0,
+    "replays": 0,
+    "oom_failures": 0
+   },
+   "paused_s": 86.7,
+   "talker_clients_max": null,
+   "feed_lag_max": null,
+   "rc": 0,
+   "brain_start_secs": 4.696244955062866,
+   "expected": {
+    "all_of": [
+     "agents"
+    ],
+    "what": "the platform checkout's branch (agents)"
+   },
+   "brain_trace": [
+    {
+     "id": "browser-48891-1",
+     "state": "completed",
+     "amends": null,
+     "change": null,
+     "carried_events": 0,
+     "stopped": null,
+     "received": 1795092346.9377432,
+     "events": [
+      {
+       "event": "accepted",
+       "id": "browser-48891-1",
+       "t": 1795092346.9378
+      },
+      {
+       "event": "note",
+       "id": "browser-48891-1",
+       "t": 1795092349.3622,
+       "note": "The platform repo is on the agents branch."
+      },
+      {
+       "event": "done",
+       "id": "browser-48891-1",
+       "t": 1795092349.3622,
+       "status": "completed",
+       "note": "The platform repo is on the agents branch.",
+       "raw": "NOTE: The platform repo is on the agents branch.",
+       "elapsed": 2.424,
+       "stop_reason": "end_turn",
+       "superseded_by": null,
+       "error": null
+      }
+     ],
+     "note": "The platform repo is on the agents branch.",
+     "raw": "NOTE: The platform repo is on the agents branch.",
+     "turn": {
+      "trace": [
+       {
+        "t": 1795092346.958745,
+        "what": "prompt_sent",
+        "chars": 2329
+       },
+       {
+        "t": 1795092348.107327,
+        "what": "usage_update"
+       },
+       {
+        "t": 1795092348.6064079,
+        "what": "text",
+        "chars": 9
+       },
+       {
+        "t": 1795092349.2709591,
+        "what": "text",
+        "chars": 24
+       },
+       {
+        "t": 1795092349.270993,
+        "what": "text",
+        "chars": 3
+       },
+       {
+        "t": 1795092349.2710028,
+        "what": "text",
+        "chars": 12
+       },
+       {
+        "t": 1795092349.2769122,
+        "what": "usage_update"
+       },
+       {
+        "t": 1795092349.3620539,
+        "what": "usage_update"
+       },
+       {
+        "t": 1795092349.362134,
+        "what": "prompt_result",
+        "stop_reason": "end_turn",
+        "usage": {
+         "inputTokens": 2,
+         "outputTokens": 54,
+         "cachedReadTokens": 20764,
+         "cachedWriteTokens": 817,
+         "totalTokens": 21637
+        },
+        "error": null,
+        "error_kind": null
+       }
+      ],
+      "stop_reason": "end_turn"
+     },
+     "telemetry": [
+      {
+       "t": 1795092346.982,
+       "name": "user_prompt",
+       "attrs": {
+        "event.name": "user_prompt",
+        "event.timestamp": "2026-11-19T12:45:46.982Z",
+        "prompt_length": "2329"
+       }
+      },
+      {
+       "t": 1795092346.983,
+       "name": "hook_execution_start",
+       "attrs": {
+        "event.name": "hook_execution_start",
+        "event.timestamp": "2026-11-19T12:45:46.983Z",
+        "hook_event": "UserPromptSubmit",
+        "hook_name": "UserPromptSubmit",
+        "num_hooks": "1"
+       }
+      },
+      {
+       "t": 1795092347.064,
+       "name": "hook_execution_complete",
+       "attrs": {
+        "event.name": "hook_execution_complete",
+        "event.timestamp": "2026-11-19T12:45:47.064Z",
+        "hook_event": "UserPromptSubmit",
+        "hook_name": "UserPromptSubmit",
+        "num_hooks": "1",
+        "num_success": "1",
+        "total_duration_ms": "81"
+       }
+      },
+      {
+       "t": 1795092349.277,
+       "name": "api_request",
+       "attrs": {
+        "event.name": "api_request",
+        "event.timestamp": "2026-11-19T12:45:49.277Z",
+        "model": "claude-opus-5",
+        "input_tokens": 2,
+        "output_tokens": 54,
+        "cache_read_tokens": 20764,
+        "cache_creation_tokens": 817,
+        "duration_ms": 2203,
+        "ttft_ms": 1032,
+        "speed": "normal",
+        "query_source": "sdk",
+        "effort": "high"
+       }
+      },
+      {
+       "t": 1795092349.277,
+       "name": "assistant_response",
+       "attrs": {
+        "event.name": "assistant_response",
+        "event.timestamp": "2026-11-19T12:45:49.277Z",
+        "response_length": 48,
+        "model": "claude-opus-5",
+        "query_source": "sdk"
+       }
+      },
+      {
+       "t": 1795092349.279,
+       "name": "hook_execution_start",
+       "attrs": {
+        "event.name": "hook_execution_start",
+        "event.timestamp": "2026-11-19T12:45:49.279Z",
+        "hook_event": "Stop",
+        "hook_name": "Stop",
+        "num_hooks": "1"
+       }
+      },
+      {
+       "t": 1795092349.358,
+       "name": "hook_execution_complete",
+       "attrs": {
+        "event.name": "hook_execution_complete",
+        "event.timestamp": "2026-11-19T12:45:49.358Z",
+        "hook_event": "Stop",
+        "hook_name": "Stop",
+        "num_hooks": "1",
+        "num_success": "1",
+        "total_duration_ms": "79"
+       }
+      }
+     ],
+     "breakdown": {
+      "wall": 2.403,
+      "first_update": 1.149,
+      "first_text": 1.648,
+      "last_update_to_result": 0.0,
+      "acp_updates": 7,
+      "permission_requests": 0,
+      "permission_answer_max": 0.0,
+      "tools": [],
+      "tool_secs": 0,
+      "otel_tools": [],
+      "model_calls": [
+       {
+        "secs": 2.203,
+        "ttft": 1.032,
+        "model": "claude-opus-5",
+        "source": "sdk",
+        "input_tokens": 2,
+        "cache_read_tokens": 20764,
+        "cache_creation_tokens": 817,
+        "output_tokens": 54
+       }
+      ],
+      "hooks": [
+       {
+        "event": "UserPromptSubmit",
+        "hooks": "1",
+        "secs": 0.081
+       },
+       {
+        "event": "Stop",
+        "hooks": "1",
+        "secs": 0.079
+       }
+      ],
+      "hook_secs": 0.16,
+      "model_secs": 2.203,
+      "model_ttft_secs": 1.032,
+      "tool_secs_outside_model": 0,
+      "other_secs": 0.04,
+      "before_first_model_call": 0.115
+     },
+     "prefetched_facts": true
+    }
+   ],
+   "brain_requests": [
+    {
+     "id": "browser-48891-1",
+     "sent": 1795092346.9242198,
+     "turns": [
+      1
+     ],
+     "early": true,
+     "amends": null,
+     "change": null,
+     "events": [
+      {
+       "type": "conversation_start"
+      },
+      {
+       "type": "user",
+       "text": "Which branch is the platform repo on?"
+      }
+     ],
+     "stream": [
+      {
+       "event": "accepted",
+       "t": 1795092346.938899,
+       "server_t": 1795092346.9378
+      },
+      {
+       "event": "note",
+       "t": 1795092349.362628,
+       "server_t": 1795092349.3622,
+       "note": "The platform repo is on the agents branch."
+      },
+      {
+       "event": "done",
+       "t": 1795092349.3626418,
+       "server_t": 1795092349.3622,
+       "status": "completed",
+       "note": "The platform repo is on the agents branch."
+      }
+     ],
+     "first": 1795092346.938838,
+     "first_note": 1795092349.362628,
+     "done": 1795092349.363157,
+     "status": "completed",
+     "note": "The platform repo is on the agents branch.",
+     "server_elapsed": 2.424
+    }
+   ],
+   "utterance": {
+    "utt": 1,
+    "true_speech_end": 1795092346.922,
+    "transcript": "Which branch is the platform repo on?",
+    "early": null,
+    "from_true_end": {
+     "input_last_audible": 0,
+     "audible_playback": 1.485,
+     "reply_first_audible": 1.485,
+     "reply_last_audible": 2.405,
+     "brain_sent": 0.0022,
+     "brain_first_event": 0.0168,
+     "brain_first_note": 2.4406,
+     "brain_done": 2.4412,
+     "note_injected": 3.024,
+     "note_sent": 5.728,
+     "note_audible": 6.966,
+     "note_last_audible": 11.866
+    }
+   },
+   "brain_agent_argv": [
+    "--ah-acp-server"
+   ],
+   "config": {
+    "path": "browser-chatgpt"
+   },
+   "browser": {
+    "service": "chatgpt",
+    "rc": 0,
+    "live_true_end": 1795092346.9223332,
+    "typed": "[from the agent] The platform repo is on the agents branch. (Tell the user this now, briefly and in your own words.)",
+    "brain_error": null,
+    "turn": {
+     "ok": true,
+     "problems": [],
+     "login": "authenticated",
+     "profile_source": {
+      "kind": "managed",
+      "store": "root"
+     },
+     "speech_s": 2.22,
+     "stages": {
+      "mic_opened": 1795092343.243,
+      "input_onset": 1795092344.702,
+      "true_speech_end": 1795092346.922,
+      "input_last_audible": 1795092346.922,
+      "reply_first_audible": 1795092348.408,
+      "reply_last_audible": 1795092349.328
+     },
+     "from_true_end": {
+      "input_last_audible": 0,
+      "reply_first_audible": 1.485,
+      "reply_last_audible": 2.405,
+      "note_injected": 3.024,
+      "note_sent": 5.728,
+      "note_first_audible": 6.966,
+      "note_last_audible": 11.866
+     },
+     "reply_audible_s": 0.92,
+     "reply_match": null,
+     "reply_sources": [
+      "media-element-stream",
+      "webaudio",
+      "webaudio",
+      "media-element"
+     ],
+     "transcript": {
+      "user": null,
+      "assistant": null
+     },
+     "controls_verification": {
+      "status": "unverified",
+      "source": "adapters/chatgpt/selectors.ts chatGptVoiceModeSelectors (public help documentation; not observed: the managed profile was not signed in, 2026-11-03; on 2026-11-15 (m1-mini, headless) chatgpt.com showed the voice browser a bot challenge). On 2026-11-17 (m1-mini, installed Chrome, end-user posture) the start and stop controls were observed and drove 9 voice turns, and the side channel was verified: a question typed into the voice-mode \"Type\" box during voice mode was answered aloud with voice mode still on. Still unverified as a whole: the page shows no transcript during voice mode, so neither side of the conversation can be read from it",
+      "observedAt": "2026-11-17"
+     },
+     "evidence": {
+      "microphone_labels": [
+       "Fake Default Audio Input"
+      ],
+      "no_real_audio_device": true,
+      "audio_processes_available": true,
+      "audio_process_samples": 214,
+      "host_audio_processes": [
+       "/System/Library/PrivateFrameworks/CoreSpeech.framework/corespeechd",
+       "/Applications/Maccy.app/Contents/MacOS/Maccy"
+      ],
+      "args": [
+       "--password-store=basic",
+       "--no-first-run",
+       "--no-default-browser-check",
+       "--use-mock-keychain",
+       "--disable-blink-features=AutomationControlled",
+       "--window-position=-32000,-32000",
+       "--window-size=1280,800",
+       "--use-fake-ui-for-media-stream",
+       "--use-fake-device-for-media-stream",
+       "--use-file-for-fake-audio-capture=/Users/zahary/vmp-m11c.noindex/ah/cache.noindex/latency/results/runs/20261119-m1-chatgpt-brain-b-brain-early-facts-branch-r2.browser/fed.wav%noloop",
+       "--mute-audio",
+       "--disable-audio-output",
+       "--autoplay-policy=no-user-gesture-required"
+      ],
+      "recorder": "script-processor",
+      "headless": false,
+      "browser": "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+      "posture": "end-user",
+      "window": "offscreen"
+     },
+     "brain_note": {
+      "text": "[from the agent] The platform repo is on the agents branch. (Tell the user this now, briefly and in your own words.)",
+      "grace_ms": 600,
+      "ready_at": 1795092349.364,
+      "reply_started_at": 1795092348.4076667,
+      "quiet_since": 1795092349.3276668,
+      "injected_at": 1795092349.946,
+      "sent_at": 1795092352.65,
+      "first_audible": 1795092353.888,
+      "last_audible": 1795092358.788,
+      "audible_while_typing": false,
+      "not_typed": null,
+      "side_channel": {
+       "text": "[from the agent] The platform repo is on the agents branch. (Tell the user this now, briefly and in your own words.)",
+       "composer": "[role=\"textbox\"][aria-label=\"Type\"]",
+       "typing_started_at": 1795092349.988,
+       "sent_at": 1795092352.65,
+       "voice_active_before": true,
+       "voice_active_after": true,
+       "in_conversation": null,
+       "answered_audibly": true,
+       "answered_in_text": null,
+       "transcript_shown": false,
+       "transcript_unknown_reason": "the page showed no transcript message ([data-message-author-role=\"user\"], [data-message-author-role=\"assistant\"]) before the send or during the wait, so whether the message joined the conversation and whether it was answered in text cannot be read from it",
+       "assistant_after": null,
+       "waited_s": 30.352,
+       "text_boxes": [
+        {
+         "tag": "div",
+         "role": "textbox",
+         "ariaLabel": "Type",
+         "placeholder": null,
+         "testId": null,
+         "contentEditable": true,
+         "visible": false,
+         "rect": {
+          "x": 0,
+          "y": 0,
+          "width": 0,
+          "height": 0
+         }
+        },
+        {
+         "tag": "div",
+         "role": "textbox",
+         "ariaLabel": "Type",
+         "placeholder": null,
+         "testId": null,
+         "contentEditable": true,
+         "visible": true,
+         "rect": {
+          "x": 478,
+          "y": 652,
+          "width": 504,
+          "height": 36
+         }
+        }
+       ],
+       "text_boxes_during_reply": null,
+       "problems": []
+      }
+     }
+    }
+   },
+   "measured": {
+    "first_useful": 2.441,
+    "first_note": 2.4406,
+    "answered": true,
+    "sent": 0.002,
+    "accepted": 0.017,
+    "brain_done": 2.441,
+    "stt_final": null,
+    "sent_early": true,
+    "early_sent": 0.002,
+    "early_change": null,
+    "requests": [
+     {
+      "id": "browser-48891-1",
+      "early": true,
+      "amends": null,
+      "status": "completed",
+      "superseded": false,
+      "note": "The platform repo is on the agents branch.",
+      "sent": 0.002,
+      "done": 2.441,
+      "first_note": 2.441
+     }
+    ],
+    "note": "The platform repo is on the agents branch.",
+    "transcript": "Which branch is the platform repo on?",
+    "early_text": null,
+    "breakdown": {
+     "wall": 2.403,
+     "first_update": 1.149,
+     "first_text": 1.648,
+     "last_update_to_result": 0.0,
+     "acp_updates": 7,
+     "permission_requests": 0,
+     "permission_answer_max": 0.0,
+     "tools": [],
+     "tool_secs": 0,
+     "otel_tools": [],
+     "model_calls": [
+      {
+       "secs": 2.203,
+       "ttft": 1.032,
+       "model": "claude-opus-5",
+       "source": "sdk",
+       "input_tokens": 2,
+       "cache_read_tokens": 20764,
+       "cache_creation_tokens": 817,
+       "output_tokens": 54
+      }
+     ],
+     "hooks": [
+      {
+       "event": "UserPromptSubmit",
+       "hooks": "1",
+       "secs": 0.081
+      },
+      {
+       "event": "Stop",
+       "hooks": "1",
+       "secs": 0.079
+      }
+     ],
+     "hook_secs": 0.16,
+     "model_secs": 2.203,
+     "model_ttft_secs": 1.032,
+     "tool_secs_outside_model": 0,
+     "other_secs": 0.04,
+     "before_first_model_call": 0.115
+    }
+   }
+  },
+  {
+   "name": "20261119-m1-chatgpt-brain-b-brain-early-facts-branch-r3",
+   "variant": "early-facts",
+   "utt": "branch",
+   "repeat": 3,
+   "accepted": true,
+   "rejected": [],
+   "threshold": {
+    "load_fraction": null,
+    "memory_pressure": null,
+    "feed_lag_max": null,
+    "server_load_fraction": null,
+    "gpu_util_max": 10,
+    "max_talker_clients": 1,
+    "mode": "m1-mini-everyday",
+    "host": "m1-mini",
+    "stop_memory_pressure": "critical"
+   },
+   "load_before": {
+    "host": "m1-mini",
+    "at": 1795092769.05,
+    "loadavg": [
+     5.0,
+     6.73,
+     5.92
+    ],
+    "ncpu": 10,
+    "memory_pressure": "normal",
+    "memory_free_pct": 47,
+    "swap_used_mb": 10110.2
+   },
+   "load_after": {
+    "host": "m1-mini",
+    "at": 1795092828.693,
+    "loadavg": [
+     8.52,
+     7.23,
+     6.15
+    ],
+    "ncpu": 10,
+    "memory_pressure": "warning",
+    "memory_free_pct": 41,
+    "swap_used_mb": 10086.2
+   },
+   "server_before": {
+    "cloud": "browser-chatgpt",
+    "host": "chatgpt.com",
+    "at": 1795092769.07
+   },
+   "server_after": {
+    "cloud": "browser-chatgpt",
+    "host": "chatgpt.com",
+    "at": 1795092828.715
+   },
+   "talker_health_before": {
+    "cloud": "browser-chatgpt",
+    "host": "chatgpt.com",
+    "at": 1795092769.07
+   },
+   "talker_recovery": {
+    "oom_recoveries": 0,
+    "replays": 0,
+    "oom_failures": 0
+   },
+   "paused_s": 164.8,
+   "talker_clients_max": null,
+   "feed_lag_max": null,
+   "rc": 0,
+   "brain_start_secs": 5.086668014526367,
+   "expected": {
+    "all_of": [
+     "agents"
+    ],
+    "what": "the platform checkout's branch (agents)"
+   },
+   "brain_trace": [
+    {
+     "id": "browser-48891-1",
+     "state": "completed",
+     "amends": null,
+     "change": null,
+     "carried_events": 0,
+     "stopped": null,
+     "received": 1795092787.119385,
+     "events": [
+      {
+       "event": "accepted",
+       "id": "browser-48891-1",
+       "t": 1795092787.1195
+      },
+      {
+       "event": "working",
+       "id": "browser-48891-1",
+       "t": 1795092789.5256,
+       "tool": "Terminal",
+       "kind": "execute",
+       "status": "started"
+      },
+      {
+       "event": "working",
+       "id": "browser-48891-1",
+       "t": 1795092790.3417,
+       "tool": null,
+       "status": "failed"
+      },
+      {
+       "event": "working",
+       "id": "browser-48891-1",
+       "t": 1795092791.4916,
+       "tool": "Read File",
+       "kind": "read",
+       "status": "started"
+      },
+      {
+       "event": "working",
+       "id": "browser-48891-1",
+       "t": 1795092792.0641,
+       "tool": null,
+       "status": "completed"
+      },
+      {
+       "event": "note",
+       "id": "browser-48891-1",
+       "t": 1795092793.5361,
+       "note": "The platform repo is on the agents branch."
+      },
+      {
+       "event": "done",
+       "id": "browser-48891-1",
+       "t": 1795092793.5361,
+       "status": "completed",
+       "note": "The platform repo is on the agents branch.",
+       "raw": "NOTE: The platform repo is on the agents branch.",
+       "elapsed": 6.417,
+       "stop_reason": "end_turn",
+       "superseded_by": null,
+       "error": null
+      }
+     ],
+     "note": "The platform repo is on the agents branch.",
+     "raw": "NOTE: The platform repo is on the agents branch.",
+     "turn": {
+      "trace": [
+       {
+        "t": 1795092787.1362162,
+        "what": "prompt_sent",
+        "chars": 2329
+       },
+       {
+        "t": 1795092788.4742458,
+        "what": "usage_update"
+       },
+       {
+        "t": 1795092789.525585,
+        "what": "tool_call",
+        "id": "toolu_01CwsxFxFShvs8B3jmLnAqvN",
+        "title": "Terminal",
+        "kind": "execute",
+        "status": "pending"
+       },
+       {
+        "t": 1795092790.341104,
+        "what": "tool_update",
+        "id": "toolu_01CwsxFxFShvs8B3jmLnAqvN",
+        "status": null,
+        "title": "cd /Users/zahary/ah/dev/platform && git branch --show-current"
+       },
+       {
+        "t": 1795092790.341655,
+        "what": "tool_update",
+        "id": "toolu_01CwsxFxFShvs8B3jmLnAqvN",
+        "status": "failed",
+        "title": null
+       },
+       {
+        "t": 1795092790.342179,
+        "what": "usage_update"
+       },
+       {
+        "t": 1795092791.491489,
+        "what": "usage_update"
+       },
+       {
+        "t": 1795092791.4915688,
+        "what": "tool_call",
+        "id": "toolu_01UGbf1jr2Bo9rNqQukVMQmY",
+        "title": "Read File",
+        "kind": "read",
+        "status": "pending"
+       },
+       {
+        "t": 1795092791.946273,
+        "what": "tool_update",
+        "id": "toolu_01UGbf1jr2Bo9rNqQukVMQmY",
+        "status": null,
+        "title": "Read platform/.git/HEAD"
+       },
+       {
+        "t": 1795092791.996317,
+        "what": "usage_update"
+       },
+       {
+        "t": 1795092792.0051808,
+        "what": "tool_update",
+        "id": "toolu_01UGbf1jr2Bo9rNqQukVMQmY",
+        "status": null,
+        "title": null
+       },
+       {
+        "t": 1795092792.064092,
+        "what": "tool_update",
+        "id": "toolu_01UGbf1jr2Bo9rNqQukVMQmY",
+        "status": "completed",
+        "title": null
+       },
+       {
+        "t": 1795092793.176713,
+        "what": "usage_update"
+       },
+       {
+        "t": 1795092793.176878,
+        "what": "text",
+        "chars": 1
+       },
+       {
+        "t": 1795092793.3328881,
+        "what": "text",
+        "chars": 8
+       },
+       {
+        "t": 1795092793.339835,
+        "what": "text",
+        "chars": 24
+       },
+       {
+        "t": 1795092793.4058151,
+        "what": "text",
+        "chars": 3
+       },
+       {
+        "t": 1795092793.454548,
+        "what": "text",
+        "chars": 12
+       },
+       {
+        "t": 1795092793.4555168,
+        "what": "usage_update"
+       },
+       {
+        "t": 1795092793.535957,
+        "what": "usage_update"
+       },
+       {
+        "t": 1795092793.536015,
+        "what": "prompt_result",
+        "stop_reason": "end_turn",
+        "usage": {
+         "inputTokens": 6,
+         "outputTokens": 236,
+         "cachedReadTokens": 64870,
+         "cachedWriteTokens": 1166,
+         "totalTokens": 66278
+        },
+        "error": null,
+        "error_kind": null
+       }
+      ],
+      "stop_reason": "end_turn"
+     },
+     "telemetry": [
+      {
+       "t": 1795092787.1699998,
+       "name": "user_prompt",
+       "attrs": {
+        "event.name": "user_prompt",
+        "event.timestamp": "2026-11-19T12:53:07.170Z",
+        "prompt_length": "2329"
+       }
+      },
+      {
+       "t": 1795092787.171,
+       "name": "hook_execution_start",
+       "attrs": {
+        "event.name": "hook_execution_start",
+        "event.timestamp": "2026-11-19T12:53:07.171Z",
+        "hook_event": "UserPromptSubmit",
+        "hook_name": "UserPromptSubmit",
+        "num_hooks": "1"
+       }
+      },
+      {
+       "t": 1795092787.2649999,
+       "name": "hook_execution_complete",
+       "attrs": {
+        "event.name": "hook_execution_complete",
+        "event.timestamp": "2026-11-19T12:53:07.265Z",
+        "hook_event": "UserPromptSubmit",
+        "hook_name": "UserPromptSubmit",
+        "num_hooks": "1",
+        "num_success": "1",
+        "total_duration_ms": "94"
+       }
+      },
+      {
+       "t": 1795092790.3420002,
+       "name": "api_request",
+       "attrs": {
+        "event.name": "api_request",
+        "event.timestamp": "2026-11-19T12:53:10.342Z",
+        "model": "claude-opus-5",
+        "input_tokens": 2,
+        "output_tokens": 145,
+        "cache_read_tokens": 20999,
+        "cache_creation_tokens": 823,
+        "duration_ms": 3066,
+        "ttft_ms": 1196,
+        "speed": "normal",
+        "query_source": "sdk",
+        "effort": "high"
+       }
+      },
+      {
+       "t": 1795092791.956,
+       "name": "tool_decision",
+       "attrs": {
+        "event.name": "tool_decision",
+        "event.timestamp": "2026-11-19T12:53:11.956Z",
+        "decision": "accept",
+        "source": "config",
+        "tool_name": "Read"
+       }
+      },
+      {
+       "t": 1795092791.996,
+       "name": "api_request",
+       "attrs": {
+        "event.name": "api_request",
+        "event.timestamp": "2026-11-19T12:53:11.996Z",
+        "model": "claude-opus-5",
+        "input_tokens": 2,
+        "output_tokens": 71,
+        "cache_read_tokens": 21822,
+        "cache_creation_tokens": 227,
+        "duration_ms": 1646,
+        "ttft_ms": 1140,
+        "speed": "normal",
+        "query_source": "sdk",
+        "effort": "high"
+       }
+      },
+      {
+       "t": 1795092792.001,
+       "name": "tool_result",
+       "attrs": {
+        "event.name": "tool_result",
+        "event.timestamp": "2026-11-19T12:53:12.001Z",
+        "tool_name": "Read",
+        "success": "true",
+        "duration_ms": "45"
+       }
+      },
+      {
+       "t": 1795092792.0019999,
+       "name": "hook_execution_start",
+       "attrs": {
+        "event.name": "hook_execution_start",
+        "event.timestamp": "2026-11-19T12:53:12.002Z",
+        "hook_event": "PostToolUse",
+        "hook_name": "PostToolUse:Read",
+        "num_hooks": "3"
+       }
+      },
+      {
+       "t": 1795092792.0609999,
+       "name": "hook_execution_complete",
+       "attrs": {
+        "event.name": "hook_execution_complete",
+        "event.timestamp": "2026-11-19T12:53:12.061Z",
+        "hook_event": "PostToolUse",
+        "hook_name": "PostToolUse:Read",
+        "num_hooks": "3",
+        "num_success": "3",
+        "total_duration_ms": "59"
+       }
+      },
+      {
+       "t": 1795092793.456,
+       "name": "api_request",
+       "attrs": {
+        "event.name": "api_request",
+        "event.timestamp": "2026-11-19T12:53:13.456Z",
+        "model": "claude-opus-5",
+        "input_tokens": 2,
+        "output_tokens": 20,
+        "cache_read_tokens": 22049,
+        "cache_creation_tokens": 116,
+        "duration_ms": 1384,
+        "ttft_ms": 1104,
+        "speed": "normal",
+        "query_source": "sdk",
+        "effort": "high"
+       }
+      },
+      {
+       "t": 1795092793.456,
+       "name": "assistant_response",
+       "attrs": {
+        "event.name": "assistant_response",
+        "event.timestamp": "2026-11-19T12:53:13.456Z",
+        "response_length": 48,
+        "model": "claude-opus-5",
+        "query_source": "sdk"
+       }
+      },
+      {
+       "t": 1795092793.457,
+       "name": "hook_execution_start",
+       "attrs": {
+        "event.name": "hook_execution_start",
+        "event.timestamp": "2026-11-19T12:53:13.457Z",
+        "hook_event": "Stop",
+        "hook_name": "Stop",
+        "num_hooks": "1"
+       }
+      },
+      {
+       "t": 1795092793.532,
+       "name": "hook_execution_complete",
+       "attrs": {
+        "event.name": "hook_execution_complete",
+        "event.timestamp": "2026-11-19T12:53:13.532Z",
+        "hook_event": "Stop",
+        "hook_name": "Stop",
+        "num_hooks": "1",
+        "num_success": "1",
+        "total_duration_ms": "75"
+       }
+      }
+     ],
+     "breakdown": {
+      "wall": 6.4,
+      "first_update": 1.338,
+      "first_text": 6.041,
+      "last_update_to_result": 0.0,
+      "acp_updates": 19,
+      "permission_requests": 0,
+      "permission_answer_max": 0.0,
+      "tools": [
+       {
+        "title": "cd /Users/zahary/ah/dev/platform && git branch --show-current",
+        "kind": "execute",
+        "status": "failed",
+        "secs": 0.816
+       },
+       {
+        "title": "Read platform/.git/HEAD",
+        "kind": "read",
+        "status": "completed",
+        "secs": 0.573
+       }
+      ],
+      "tool_secs": 1.389,
+      "otel_tools": [
+       {
+        "name": "Read",
+        "secs": 0.045,
+        "success": "true"
+       }
+      ],
+      "model_calls": [
+       {
+        "secs": 3.066,
+        "ttft": 1.196,
+        "model": "claude-opus-5",
+        "source": "sdk",
+        "input_tokens": 2,
+        "cache_read_tokens": 20999,
+        "cache_creation_tokens": 823,
+        "output_tokens": 145
+       },
+       {
+        "secs": 1.646,
+        "ttft": 1.14,
+        "model": "claude-opus-5",
+        "source": "sdk",
+        "input_tokens": 2,
+        "cache_read_tokens": 21822,
+        "cache_creation_tokens": 227,
+        "output_tokens": 71
+       },
+       {
+        "secs": 1.384,
+        "ttft": 1.104,
+        "model": "claude-opus-5",
+        "source": "sdk",
+        "input_tokens": 2,
+        "cache_read_tokens": 22049,
+        "cache_creation_tokens": 116,
+        "output_tokens": 20
+       }
+      ],
+      "hooks": [
+       {
+        "event": "UserPromptSubmit",
+        "hooks": "1",
+        "secs": 0.094
+       },
+       {
+        "event": "PostToolUse",
+        "hooks": "3",
+        "secs": 0.059
+       },
+       {
+        "event": "Stop",
+        "hooks": "1",
+        "secs": 0.075
+       }
+      ],
+      "hook_secs": 0.169,
+      "model_secs": 6.096,
+      "model_ttft_secs": 3.44,
+      "tool_secs_outside_model": 0.068,
+      "other_secs": 0.067,
+      "before_first_model_call": 0.14
+     },
+     "prefetched_facts": true
+    }
+   ],
+   "brain_requests": [
+    {
+     "id": "browser-48891-1",
+     "sent": 1795092787.0993128,
+     "turns": [
+      1
+     ],
+     "early": true,
+     "amends": null,
+     "change": null,
+     "events": [
+      {
+       "type": "conversation_start"
+      },
+      {
+       "type": "user",
+       "text": "Which branch is the platform repo on?"
+      }
+     ],
+     "stream": [
+      {
+       "event": "accepted",
+       "t": 1795092787.121697,
+       "server_t": 1795092787.1195
+      },
+      {
+       "event": "working",
+       "t": 1795092789.525898,
+       "server_t": 1795092789.5256,
+       "tool": "Terminal",
+       "kind": "execute",
+       "status": "started"
+      },
+      {
+       "event": "working",
+       "t": 1795092790.342009,
+       "server_t": 1795092790.3417,
+       "tool": null,
+       "status": "failed"
+      },
+      {
+       "event": "working",
+       "t": 1795092791.491814,
+       "server_t": 1795092791.4916,
+       "tool": "Read File",
+       "kind": "read",
+       "status": "started"
+      },
+      {
+       "event": "working",
+       "t": 1795092792.064534,
+       "server_t": 1795092792.0641,
+       "tool": null,
+       "status": "completed"
+      },
+      {
+       "event": "note",
+       "t": 1795092793.536451,
+       "server_t": 1795092793.5361,
+       "note": "The platform repo is on the agents branch."
+      },
+      {
+       "event": "done",
+       "t": 1795092793.5364711,
+       "server_t": 1795092793.5361,
+       "status": "completed",
+       "note": "The platform repo is on the agents branch."
+      }
+     ],
+     "first": 1795092787.121502,
+     "first_note": 1795092793.536451,
+     "done": 1795092793.5370848,
+     "status": "completed",
+     "note": "The platform repo is on the agents branch.",
+     "server_elapsed": 6.417
+    }
+   ],
+   "utterance": {
+    "utt": 1,
+    "true_speech_end": 1795092787.096,
+    "transcript": "Which branch is the platform repo on?",
+    "early": null,
+    "from_true_end": {
+     "input_last_audible": 0.06,
+     "audible_playback": 1.505,
+     "reply_first_audible": 1.505,
+     "reply_last_audible": 4.445,
+     "brain_sent": 0.0033,
+     "brain_first_event": 0.0255,
+     "brain_first_note": 6.4405,
+     "brain_done": 6.4411,
+     "note_injected": 6.453,
+     "note_sent": 9.017,
+     "note_audible": 10.226,
+     "note_last_audible": 14.186
+    }
+   },
+   "brain_agent_argv": [
+    "--ah-acp-server"
+   ],
+   "config": {
+    "path": "browser-chatgpt"
+   },
+   "browser": {
+    "service": "chatgpt",
+    "rc": 0,
+    "live_true_end": 1795092787.0963666,
+    "typed": "[from the agent] The platform repo is on the agents branch. (Tell the user this now, briefly and in your own words.)",
+    "brain_error": null,
+    "turn": {
+     "ok": true,
+     "problems": [],
+     "login": "authenticated",
+     "profile_source": {
+      "kind": "managed",
+      "store": "root"
+     },
+     "speech_s": 2.22,
+     "stages": {
+      "mic_opened": 1795092783.378,
+      "input_onset": 1795092784.876,
+      "true_speech_end": 1795092787.096,
+      "input_last_audible": 1795092787.156,
+      "reply_first_audible": 1795092788.602,
+      "reply_last_audible": 1795092791.542
+     },
+     "from_true_end": {
+      "input_last_audible": 0.06,
+      "reply_first_audible": 1.505,
+      "reply_last_audible": 4.445,
+      "note_injected": 6.453,
+      "note_sent": 9.017,
+      "note_first_audible": 10.226,
+      "note_last_audible": 14.186
+     },
+     "reply_audible_s": 2.94,
+     "reply_match": null,
+     "reply_sources": [
+      "media-element-stream",
+      "webaudio",
+      "webaudio",
+      "media-element"
+     ],
+     "transcript": {
+      "user": null,
+      "assistant": null
+     },
+     "controls_verification": {
+      "status": "unverified",
+      "source": "adapters/chatgpt/selectors.ts chatGptVoiceModeSelectors (public help documentation; not observed: the managed profile was not signed in, 2026-11-03; on 2026-11-15 (m1-mini, headless) chatgpt.com showed the voice browser a bot challenge). On 2026-11-17 (m1-mini, installed Chrome, end-user posture) the start and stop controls were observed and drove 9 voice turns, and the side channel was verified: a question typed into the voice-mode \"Type\" box during voice mode was answered aloud with voice mode still on. Still unverified as a whole: the page shows no transcript during voice mode, so neither side of the conversation can be read from it",
+      "observedAt": "2026-11-17"
+     },
+     "evidence": {
+      "microphone_labels": [
+       "Fake Default Audio Input"
+      ],
+      "no_real_audio_device": true,
+      "audio_processes_available": true,
+      "audio_process_samples": 234,
+      "host_audio_processes": [],
+      "args": [
+       "--password-store=basic",
+       "--no-first-run",
+       "--no-default-browser-check",
+       "--use-mock-keychain",
+       "--disable-blink-features=AutomationControlled",
+       "--window-position=-32000,-32000",
+       "--window-size=1280,800",
+       "--use-fake-ui-for-media-stream",
+       "--use-fake-device-for-media-stream",
+       "--use-file-for-fake-audio-capture=/Users/zahary/vmp-m11c.noindex/ah/cache.noindex/latency/results/runs/20261119-m1-chatgpt-brain-b-brain-early-facts-branch-r3.browser/fed.wav%noloop",
+       "--mute-audio",
+       "--disable-audio-output",
+       "--autoplay-policy=no-user-gesture-required"
+      ],
+      "recorder": "script-processor",
+      "headless": false,
+      "browser": "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+      "posture": "end-user",
+      "window": "offscreen"
+     },
+     "brain_note": {
+      "text": "[from the agent] The platform repo is on the agents branch. (Tell the user this now, briefly and in your own words.)",
+      "grace_ms": 600,
+      "ready_at": 1795092793.537,
+      "reply_started_at": 1795092788.6018999,
+      "quiet_since": 1795092791.5417,
+      "injected_at": 1795092793.549,
+      "sent_at": 1795092796.113,
+      "first_audible": 1795092797.322,
+      "last_audible": 1795092801.282,
+      "audible_while_typing": false,
+      "not_typed": null,
+      "side_channel": {
+       "text": "[from the agent] The platform repo is on the agents branch. (Tell the user this now, briefly and in your own words.)",
+       "composer": "[role=\"textbox\"][aria-label=\"Type\"]",
+       "typing_started_at": 1795092793.587,
+       "sent_at": 1795092796.113,
+       "voice_active_before": true,
+       "voice_active_after": true,
+       "in_conversation": null,
+       "answered_audibly": true,
+       "answered_in_text": null,
+       "transcript_shown": false,
+       "transcript_unknown_reason": "the page showed no transcript message ([data-message-author-role=\"user\"], [data-message-author-role=\"assistant\"]) before the send or during the wait, so whether the message joined the conversation and whether it was answered in text cannot be read from it",
+       "assistant_after": null,
+       "waited_s": 30.348,
+       "text_boxes": [
+        {
+         "tag": "div",
+         "role": "textbox",
+         "ariaLabel": "Type",
+         "placeholder": null,
+         "testId": null,
+         "contentEditable": true,
+         "visible": false,
+         "rect": {
+          "x": 0,
+          "y": 0,
+          "width": 0,
+          "height": 0
+         }
+        },
+        {
+         "tag": "div",
+         "role": "textbox",
+         "ariaLabel": "Type",
+         "placeholder": null,
+         "testId": null,
+         "contentEditable": true,
+         "visible": true,
+         "rect": {
+          "x": 478,
+          "y": 652,
+          "width": 504,
+          "height": 36
+         }
+        }
+       ],
+       "text_boxes_during_reply": null,
+       "problems": []
+      }
+     }
+    }
+   },
+   "measured": {
+    "first_useful": 6.44,
+    "first_note": 6.4405,
+    "answered": true,
+    "sent": 0.003,
+    "accepted": 0.026,
+    "brain_done": 6.441,
+    "stt_final": null,
+    "sent_early": true,
+    "early_sent": 0.003,
+    "early_change": null,
+    "requests": [
+     {
+      "id": "browser-48891-1",
+      "early": true,
+      "amends": null,
+      "status": "completed",
+      "superseded": false,
+      "note": "The platform repo is on the agents branch.",
+      "sent": 0.003,
+      "done": 6.441,
+      "first_note": 6.44
+     }
+    ],
+    "note": "The platform repo is on the agents branch.",
+    "transcript": "Which branch is the platform repo on?",
+    "early_text": null,
+    "breakdown": {
+     "wall": 6.4,
+     "first_update": 1.338,
+     "first_text": 6.041,
+     "last_update_to_result": 0.0,
+     "acp_updates": 19,
+     "permission_requests": 0,
+     "permission_answer_max": 0.0,
+     "tools": [
+      {
+       "title": "cd /Users/zahary/ah/dev/platform && git branch --show-current",
+       "kind": "execute",
+       "status": "failed",
+       "secs": 0.816
+      },
+      {
+       "title": "Read platform/.git/HEAD",
+       "kind": "read",
+       "status": "completed",
+       "secs": 0.573
+      }
+     ],
+     "tool_secs": 1.389,
+     "otel_tools": [
+      {
+       "name": "Read",
+       "secs": 0.045,
+       "success": "true"
+      }
+     ],
+     "model_calls": [
+      {
+       "secs": 3.066,
+       "ttft": 1.196,
+       "model": "claude-opus-5",
+       "source": "sdk",
+       "input_tokens": 2,
+       "cache_read_tokens": 20999,
+       "cache_creation_tokens": 823,
+       "output_tokens": 145
+      },
+      {
+       "secs": 1.646,
+       "ttft": 1.14,
+       "model": "claude-opus-5",
+       "source": "sdk",
+       "input_tokens": 2,
+       "cache_read_tokens": 21822,
+       "cache_creation_tokens": 227,
+       "output_tokens": 71
+      },
+      {
+       "secs": 1.384,
+       "ttft": 1.104,
+       "model": "claude-opus-5",
+       "source": "sdk",
+       "input_tokens": 2,
+       "cache_read_tokens": 22049,
+       "cache_creation_tokens": 116,
+       "output_tokens": 20
+      }
+     ],
+     "hooks": [
+      {
+       "event": "UserPromptSubmit",
+       "hooks": "1",
+       "secs": 0.094
+      },
+      {
+       "event": "PostToolUse",
+       "hooks": "3",
+       "secs": 0.059
+      },
+      {
+       "event": "Stop",
+       "hooks": "1",
+       "secs": 0.075
+      }
+     ],
+     "hook_secs": 0.169,
+     "model_secs": 6.096,
+     "model_ttft_secs": 3.44,
+     "tool_secs_outside_model": 0.068,
+     "other_secs": 0.067,
+     "before_first_model_call": 0.14
+    }
+   }
+  },
+  {
+   "name": "20261119-m1-chatgpt-brain-b-brain-early-facts-repos-r1",
+   "variant": "early-facts",
+   "utt": "repos",
+   "repeat": 1,
+   "accepted": true,
+   "rejected": [],
+   "threshold": {
+    "load_fraction": null,
+    "memory_pressure": null,
+    "feed_lag_max": null,
+    "server_load_fraction": null,
+    "gpu_util_max": 10,
+    "max_talker_clients": 1,
+    "mode": "m1-mini-everyday",
+    "host": "m1-mini",
+    "stop_memory_pressure": "critical"
+   },
+   "load_before": {
+    "host": "m1-mini",
+    "at": 1795092178.499,
+    "loadavg": [
+     4.41,
+     5.26,
+     5.0
+    ],
+    "ncpu": 10,
+    "memory_pressure": "normal",
+    "memory_free_pct": 47,
+    "swap_used_mb": 10072.1
+   },
+   "load_after": {
+    "host": "m1-mini",
+    "at": 1795092243.05,
+    "loadavg": [
+     4.01,
+     5.02,
+     4.93
+    ],
+    "ncpu": 10,
+    "memory_pressure": "warning",
+    "memory_free_pct": 39,
+    "swap_used_mb": 10116.9
+   },
+   "server_before": {
+    "cloud": "browser-chatgpt",
+    "host": "chatgpt.com",
+    "at": 1795092178.528
+   },
+   "server_after": {
+    "cloud": "browser-chatgpt",
+    "host": "chatgpt.com",
+    "at": 1795092243.071
+   },
+   "talker_health_before": {
+    "cloud": "browser-chatgpt",
+    "host": "chatgpt.com",
+    "at": 1795092178.528
+   },
+   "talker_recovery": {
+    "oom_recoveries": 0,
+    "replays": 0,
+    "oom_failures": 0
+   },
+   "paused_s": 132.4,
+   "talker_clients_max": null,
+   "feed_lag_max": null,
+   "rc": 0,
+   "brain_start_secs": 5.092358827590942,
+   "expected": {
+    "at_least": 3,
+    "of": [
+     "agent-harbor",
+     "ah-vm-image-templates",
+     "infra",
+     "metacraft-dev-guidelines",
+     "metacraft-manifests",
+     "nix-darwin",
+     "nixpkgs",
+     "platform",
+     "repo-workspaces",
+     "reprobuild",
+     "reprobuild-llm-agent-packages",
+     "reprobuild-packages",
+     "reprobuild-pm",
+     "reproos"
+    ],
+    "what": "at least three of the workspace's repositories"
+   },
+   "brain_trace": [
+    {
+     "id": "browser-48891-1",
+     "state": "completed",
+     "amends": null,
+     "change": null,
+     "carried_events": 0,
+     "stopped": null,
+     "received": 1795092195.84708,
+     "events": [
+      {
+       "event": "accepted",
+       "id": "browser-48891-1",
+       "t": 1795092195.8471
+      },
+      {
+       "event": "note",
+       "id": "browser-48891-1",
+       "t": 1795092198.8839,
+       "note": "There are twenty-one repositories here, including agent-harbor, platform, infra, reprobuild and its related repos, reproos, the Metacraft manifests and guidelines, nixpkgs and nix-darwin, plus seven third-party agent tools like Aider, Codex and Goose."
+      },
+      {
+       "event": "done",
+       "id": "browser-48891-1",
+       "t": 1795092198.8839,
+       "status": "completed",
+       "note": "There are twenty-one repositories here, including agent-harbor, platform, infra, reprobuild and its related repos, reproos, the Metacraft manifests and guidelines, nixpkgs and nix-darwin, plus seven third-party agent tools like Aider, Codex and Goose.",
+       "raw": "NOTE: There are twenty-one repositories here, including agent-harbor, platform, infra, reprobuild and its related repos, reproos, the Metacraft manifests and guidelines, nixpkgs and nix-darwin, plus seven third-party agent tools like Aider, Codex and Goose.",
+       "elapsed": 3.037,
+       "stop_reason": "end_turn",
+       "superseded_by": null,
+       "error": null
+      }
+     ],
+     "note": "There are twenty-one repositories here, including agent-harbor, platform, infra, reprobuild and its related repos, reproos, the Metacraft manifests and guidelines, nixpkgs and nix-darwin, plus seven third-party agent tools like Aider, Codex and Goose.",
+     "raw": "NOTE: There are twenty-one repositories here, including agent-harbor, platform, infra, reprobuild and its related repos, reproos, the Metacraft manifests and guidelines, nixpkgs and nix-darwin, plus seven third-party agent tools like Aider, Codex and Goose.",
+     "turn": {
+      "trace": [
+       {
+        "t": 1795092195.855865,
+        "what": "prompt_sent",
+        "chars": 2333
+       },
+       {
+        "t": 1795092196.990674,
+        "what": "usage_update"
+       },
+       {
+        "t": 1795092197.313962,
+        "what": "text",
+        "chars": 4
+       },
+       {
+        "t": 1795092197.785573,
+        "what": "text",
+        "chars": 7
+       },
+       {
+        "t": 1795092197.785648,
+        "what": "text",
+        "chars": 23
+       },
+       {
+        "t": 1795092197.7856588,
+        "what": "text",
+        "chars": 10
+       },
+       {
+        "t": 1795092197.785729,
+        "what": "text",
+        "chars": 24
+       },
+       {
+        "t": 1795092197.7857542,
+        "what": "text",
+        "chars": 15
+       },
+       {
+        "t": 1795092197.78576,
+        "what": "text",
+        "chars": 18
+       },
+       {
+        "t": 1795092197.7857652,
+        "what": "text",
+        "chars": 12
+       },
+       {
+        "t": 1795092197.785822,
+        "what": "text",
+        "chars": 4
+       },
+       {
+        "t": 1795092197.843937,
+        "what": "text",
+        "chars": 16
+       },
+       {
+        "t": 1795092197.9615848,
+        "what": "text",
+        "chars": 24
+       },
+       {
+        "t": 1795092198.0224261,
+        "what": "text",
+        "chars": 14
+       },
+       {
+        "t": 1795092198.080141,
+        "what": "text",
+        "chars": 10
+       },
+       {
+        "t": 1795092198.789654,
+        "what": "text",
+        "chars": 15
+       },
+       {
+        "t": 1795092198.78969,
+        "what": "text",
+        "chars": 23
+       },
+       {
+        "t": 1795092198.789697,
+        "what": "text",
+        "chars": 5
+       },
+       {
+        "t": 1795092198.7897532,
+        "what": "text",
+        "chars": 9
+       },
+       {
+        "t": 1795092198.789815,
+        "what": "text",
+        "chars": 17
+       },
+       {
+        "t": 1795092198.789835,
+        "what": "text",
+        "chars": 7
+       },
+       {
+        "t": 1795092198.798985,
+        "what": "usage_update"
+       },
+       {
+        "t": 1795092198.883714,
+        "what": "usage_update"
+       },
+       {
+        "t": 1795092198.8837812,
+        "what": "prompt_result",
+        "stop_reason": "end_turn",
+        "usage": {
+         "inputTokens": 2,
+         "outputTokens": 121,
+         "cachedReadTokens": 20839,
+         "cachedWriteTokens": 823,
+         "totalTokens": 21785
+        },
+        "error": null,
+        "error_kind": null
+       }
+      ],
+      "stop_reason": "end_turn"
+     },
+     "telemetry": [
+      {
+       "t": 1795092195.871,
+       "name": "user_prompt",
+       "attrs": {
+        "event.name": "user_prompt",
+        "event.timestamp": "2026-11-19T12:43:15.870Z",
+        "prompt_length": "2333"
+       }
+      },
+      {
+       "t": 1795092195.872,
+       "name": "hook_execution_start",
+       "attrs": {
+        "event.name": "hook_execution_start",
+        "event.timestamp": "2026-11-19T12:43:15.872Z",
+        "hook_event": "UserPromptSubmit",
+        "hook_name": "UserPromptSubmit",
+        "num_hooks": "1"
+       }
+      },
+      {
+       "t": 1795092195.927,
+       "name": "hook_execution_complete",
+       "attrs": {
+        "event.name": "hook_execution_complete",
+        "event.timestamp": "2026-11-19T12:43:15.927Z",
+        "hook_event": "UserPromptSubmit",
+        "hook_name": "UserPromptSubmit",
+        "num_hooks": "1",
+        "num_success": "1",
+        "total_duration_ms": "54"
+       }
+      },
+      {
+       "t": 1795092198.799,
+       "name": "api_request",
+       "attrs": {
+        "event.name": "api_request",
+        "event.timestamp": "2026-11-19T12:43:18.799Z",
+        "model": "claude-opus-5",
+        "input_tokens": 2,
+        "output_tokens": 121,
+        "cache_read_tokens": 20839,
+        "cache_creation_tokens": 823,
+        "duration_ms": 2863,
+        "ttft_ms": 1053,
+        "speed": "normal",
+        "query_source": "sdk",
+        "effort": "high"
+       }
+      },
+      {
+       "t": 1795092198.799,
+       "name": "assistant_response",
+       "attrs": {
+        "event.name": "assistant_response",
+        "event.timestamp": "2026-11-19T12:43:18.799Z",
+        "response_length": 257,
+        "model": "claude-opus-5",
+        "query_source": "sdk"
+       }
+      },
+      {
+       "t": 1795092198.8009999,
+       "name": "hook_execution_start",
+       "attrs": {
+        "event.name": "hook_execution_start",
+        "event.timestamp": "2026-11-19T12:43:18.801Z",
+        "hook_event": "Stop",
+        "hook_name": "Stop",
+        "num_hooks": "1"
+       }
+      },
+      {
+       "t": 1795092198.881,
+       "name": "hook_execution_complete",
+       "attrs": {
+        "event.name": "hook_execution_complete",
+        "event.timestamp": "2026-11-19T12:43:18.881Z",
+        "hook_event": "Stop",
+        "hook_name": "Stop",
+        "num_hooks": "1",
+        "num_success": "1",
+        "total_duration_ms": "79"
+       }
+      }
+     ],
+     "breakdown": {
+      "wall": 3.028,
+      "first_update": 1.135,
+      "first_text": 1.458,
+      "last_update_to_result": 0.0,
+      "acp_updates": 22,
+      "permission_requests": 0,
+      "permission_answer_max": 0.0,
+      "tools": [],
+      "tool_secs": 0,
+      "otel_tools": [],
+      "model_calls": [
+       {
+        "secs": 2.863,
+        "ttft": 1.053,
+        "model": "claude-opus-5",
+        "source": "sdk",
+        "input_tokens": 2,
+        "cache_read_tokens": 20839,
+        "cache_creation_tokens": 823,
+        "output_tokens": 121
+       }
+      ],
+      "hooks": [
+       {
+        "event": "UserPromptSubmit",
+        "hooks": "1",
+        "secs": 0.054
+       },
+       {
+        "event": "Stop",
+        "hooks": "1",
+        "secs": 0.079
+       }
+      ],
+      "hook_secs": 0.133,
+      "model_secs": 2.863,
+      "model_ttft_secs": 1.053,
+      "tool_secs_outside_model": 0,
+      "other_secs": 0.032,
+      "before_first_model_call": 0.08
+     },
+     "prefetched_facts": true
+    }
+   ],
+   "brain_requests": [
+    {
+     "id": "browser-48891-1",
+     "sent": 1795092195.839019,
+     "turns": [
+      1
+     ],
+     "early": true,
+     "amends": null,
+     "change": null,
+     "events": [
+      {
+       "type": "conversation_start"
+      },
+      {
+       "type": "user",
+       "text": "Which repositories are in this workspace?"
+      }
+     ],
+     "stream": [
+      {
+       "event": "accepted",
+       "t": 1795092195.848398,
+       "server_t": 1795092195.8471
+      },
+      {
+       "event": "note",
+       "t": 1795092198.884305,
+       "server_t": 1795092198.8839,
+       "note": "There are twenty-one repositories here, including agent-harbor, platform, infra, reprobuild and its related repos, reproos, the Metacraft manifests and guidelines, nixpkgs and nix-darwin, plus seven third-party agent tools like Aider, Codex and Goose."
+      },
+      {
+       "event": "done",
+       "t": 1795092198.8843231,
+       "server_t": 1795092198.8839,
+       "status": "completed",
+       "note": "There are twenty-one repositories here, including agent-harbor, platform, infra, reprobuild and its related repos, reproos, the Metacraft manifests and guidelines, nixpkgs and nix-darwin, plus seven third-party agent tools like Aider, Codex and Goose."
+      }
+     ],
+     "first": 1795092195.8483279,
+     "first_note": 1795092198.884305,
+     "done": 1795092198.884956,
+     "status": "completed",
+     "note": "There are twenty-one repositories here, including agent-harbor, platform, infra, reprobuild and its related repos, reproos, the Metacraft manifests and guidelines, nixpkgs and nix-darwin, plus seven third-party agent tools like Aider, Codex and Goose.",
+     "server_elapsed": 3.037
+    }
+   ],
+   "utterance": {
+    "utt": 1,
+    "true_speech_end": 1795092195.834,
+    "transcript": "Which repositories are in this workspace?",
+    "early": null,
+    "from_true_end": {
+     "input_last_audible": 0.02,
+     "audible_playback": 6.722,
+     "reply_first_audible": 6.722,
+     "reply_last_audible": 7.342,
+     "brain_sent": 0.005,
+     "brain_first_event": 0.0143,
+     "brain_first_note": 3.0503,
+     "brain_done": 3.051,
+     "note_injected": 7.95,
+     "note_sent": 14.765,
+     "note_audible": 17.322,
+     "note_last_audible": 33.082
+    }
+   },
+   "brain_agent_argv": [
+    "--ah-acp-server"
+   ],
+   "config": {
+    "path": "browser-chatgpt"
+   },
+   "browser": {
+    "service": "chatgpt",
+    "rc": 0,
+    "live_true_end": 1795092195.835,
+    "typed": "[from the agent] There are twenty-one repositories here, including agent-harbor, platform, infra, reprobuild and its related repos, reproos, the Metacraft manifests and guidelines, nixpkgs and nix-darwin, plus seven third-party agent tools like Aider, Codex and Goose. (Tell the user this now, briefly and in your own words.)",
+    "brain_error": null,
+    "turn": {
+     "ok": true,
+     "problems": [],
+     "login": "authenticated",
+     "profile_source": {
+      "kind": "managed",
+      "store": "root"
+     },
+     "speech_s": 2.3,
+     "stages": {
+      "mic_opened": 1795092192.053,
+      "input_onset": 1795092193.534,
+      "true_speech_end": 1795092195.834,
+      "input_last_audible": 1795092195.854,
+      "reply_first_audible": 1795092202.556,
+      "reply_last_audible": 1795092203.176
+     },
+     "from_true_end": {
+      "input_last_audible": 0.02,
+      "reply_first_audible": 6.722,
+      "reply_last_audible": 7.342,
+      "note_injected": 7.95,
+      "note_sent": 14.765,
+      "note_first_audible": 17.322,
+      "note_last_audible": 33.082
+     },
+     "reply_audible_s": 0.62,
+     "reply_match": null,
+     "reply_sources": [
+      "media-element-stream",
+      "webaudio",
+      "webaudio",
+      "media-element"
+     ],
+     "transcript": {
+      "user": null,
+      "assistant": null
+     },
+     "controls_verification": {
+      "status": "unverified",
+      "source": "adapters/chatgpt/selectors.ts chatGptVoiceModeSelectors (public help documentation; not observed: the managed profile was not signed in, 2026-11-03; on 2026-11-15 (m1-mini, headless) chatgpt.com showed the voice browser a bot challenge). On 2026-11-17 (m1-mini, installed Chrome, end-user posture) the start and stop controls were observed and drove 9 voice turns, and the side channel was verified: a question typed into the voice-mode \"Type\" box during voice mode was answered aloud with voice mode still on. Still unverified as a whole: the page shows no transcript during voice mode, so neither side of the conversation can be read from it",
+      "observedAt": "2026-11-17"
+     },
+     "evidence": {
+      "microphone_labels": [
+       "Fake Default Audio Input"
+      ],
+      "no_real_audio_device": true,
+      "audio_processes_available": true,
+      "audio_process_samples": 257,
+      "host_audio_processes": [
+       "/System/Library/PrivateFrameworks/CoreSpeech.framework/corespeechd",
+       "/usr/sbin/systemsoundserverd"
+      ],
+      "args": [
+       "--password-store=basic",
+       "--no-first-run",
+       "--no-default-browser-check",
+       "--use-mock-keychain",
+       "--disable-blink-features=AutomationControlled",
+       "--window-position=-32000,-32000",
+       "--window-size=1280,800",
+       "--use-fake-ui-for-media-stream",
+       "--use-fake-device-for-media-stream",
+       "--use-file-for-fake-audio-capture=/Users/zahary/vmp-m11c.noindex/ah/cache.noindex/latency/results/runs/20261119-m1-chatgpt-brain-b-brain-early-facts-repos-r1.browser/fed.wav%noloop",
+       "--mute-audio",
+       "--disable-audio-output",
+       "--autoplay-policy=no-user-gesture-required"
+      ],
+      "recorder": "script-processor",
+      "headless": false,
+      "browser": "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+      "posture": "end-user",
+      "window": "offscreen"
+     },
+     "brain_note": {
+      "text": "[from the agent] There are twenty-one repositories here, including agent-harbor, platform, infra, reprobuild and its related repos, reproos, the Metacraft manifests and guidelines, nixpkgs and nix-darwin, plus seven third-party agent tools like Aider, Codex and Goose. (Tell the user this now, briefly and in your own words.)",
+      "grace_ms": 600,
+      "ready_at": 1795092198.885,
+      "reply_started_at": 1795092202.5558333,
+      "quiet_since": 1795092203.1758332,
+      "injected_at": 1795092203.784,
+      "sent_at": 1795092210.599,
+      "first_audible": 1795092213.156,
+      "last_audible": 1795092228.916,
+      "audible_while_typing": false,
+      "not_typed": null,
+      "side_channel": {
+       "text": "[from the agent] There are twenty-one repositories here, including agent-harbor, platform, infra, reprobuild and its related repos, reproos, the Metacraft manifests and guidelines, nixpkgs and nix-darwin, plus seven third-party agent tools like Aider, Codex and Goose. (Tell the user this now, briefly and in your own words.)",
+       "composer": "[role=\"textbox\"][aria-label=\"Type\"]",
+       "typing_started_at": 1795092203.819,
+       "sent_at": 1795092210.599,
+       "voice_active_before": true,
+       "voice_active_after": true,
+       "in_conversation": null,
+       "answered_audibly": true,
+       "answered_in_text": null,
+       "transcript_shown": false,
+       "transcript_unknown_reason": "the page showed no transcript message ([data-message-author-role=\"user\"], [data-message-author-role=\"assistant\"]) before the send or during the wait, so whether the message joined the conversation and whether it was answered in text cannot be read from it",
+       "assistant_after": null,
+       "waited_s": 30.098,
+       "text_boxes": [
+        {
+         "tag": "div",
+         "role": "textbox",
+         "ariaLabel": "Type",
+         "placeholder": null,
+         "testId": null,
+         "contentEditable": true,
+         "visible": false,
+         "rect": {
+          "x": 0,
+          "y": 0,
+          "width": 0,
+          "height": 0
+         }
+        },
+        {
+         "tag": "div",
+         "role": "textbox",
+         "ariaLabel": "Type",
+         "placeholder": null,
+         "testId": null,
+         "contentEditable": true,
+         "visible": true,
+         "rect": {
+          "x": 478,
+          "y": 652,
+          "width": 504,
+          "height": 36
+         }
+        }
+       ],
+       "text_boxes_during_reply": null,
+       "problems": []
+      }
+     }
+    }
+   },
+   "measured": {
+    "first_useful": 3.05,
+    "first_note": 3.0503,
+    "answered": true,
+    "sent": 0.005,
+    "accepted": 0.014,
+    "brain_done": 3.051,
+    "stt_final": null,
+    "sent_early": true,
+    "early_sent": 0.005,
+    "early_change": null,
+    "requests": [
+     {
+      "id": "browser-48891-1",
+      "early": true,
+      "amends": null,
+      "status": "completed",
+      "superseded": false,
+      "note": "There are twenty-one repositories here, including agent-harbor, platform, infra, reprobuild and its related repos, reproos, the Metacraft manifests and guidelines, nixpkgs and nix-darwin, plus seven third-party agent tools like Aider, Codex and Goose.",
+      "sent": 0.005,
+      "done": 3.051,
+      "first_note": 3.05
+     }
+    ],
+    "note": "There are twenty-one repositories here, including agent-harbor, platform, infra, reprobuild and its related repos, reproos, the Metacraft manifests and guidelines, nixpkgs and nix-darwin, plus seven third-party agent tools like Aider, Codex and Goose.",
+    "transcript": "Which repositories are in this workspace?",
+    "early_text": null,
+    "breakdown": {
+     "wall": 3.028,
+     "first_update": 1.135,
+     "first_text": 1.458,
+     "last_update_to_result": 0.0,
+     "acp_updates": 22,
+     "permission_requests": 0,
+     "permission_answer_max": 0.0,
+     "tools": [],
+     "tool_secs": 0,
+     "otel_tools": [],
+     "model_calls": [
+      {
+       "secs": 2.863,
+       "ttft": 1.053,
+       "model": "claude-opus-5",
+       "source": "sdk",
+       "input_tokens": 2,
+       "cache_read_tokens": 20839,
+       "cache_creation_tokens": 823,
+       "output_tokens": 121
+      }
+     ],
+     "hooks": [
+      {
+       "event": "UserPromptSubmit",
+       "hooks": "1",
+       "secs": 0.054
+      },
+      {
+       "event": "Stop",
+       "hooks": "1",
+       "secs": 0.079
+      }
+     ],
+     "hook_secs": 0.133,
+     "model_secs": 2.863,
+     "model_ttft_secs": 1.053,
+     "tool_secs_outside_model": 0,
+     "other_secs": 0.032,
+     "before_first_model_call": 0.08
+    }
+   }
+  },
+  {
+   "name": "20261119-m1-chatgpt-brain-b-brain-early-facts-repos-r2",
+   "variant": "early-facts",
+   "utt": "repos",
+   "repeat": 2,
+   "accepted": true,
+   "rejected": [],
+   "threshold": {
+    "load_fraction": null,
+    "memory_pressure": null,
+    "feed_lag_max": null,
+    "server_load_fraction": null,
+    "gpu_util_max": 10,
+    "max_talker_clients": 1,
+    "mode": "m1-mini-everyday",
+    "host": "m1-mini",
+    "stop_memory_pressure": "critical"
+   },
+   "load_before": {
+    "host": "m1-mini",
+    "at": 1795092527.723,
+    "loadavg": [
+     3.99,
+     5.18,
+     5.09
+    ],
+    "ncpu": 10,
+    "memory_pressure": "normal",
+    "memory_free_pct": 48,
+    "swap_used_mb": 10068.9
+   },
+   "load_after": {
+    "host": "m1-mini",
+    "at": 1795092604.261,
+    "loadavg": [
+     8.23,
+     6.11,
+     5.44
+    ],
+    "ncpu": 10,
+    "memory_pressure": "warning",
+    "memory_free_pct": 44,
+    "swap_used_mb": 10358.2
+   },
+   "server_before": {
+    "cloud": "browser-chatgpt",
+    "host": "chatgpt.com",
+    "at": 1795092527.746
+   },
+   "server_after": {
+    "cloud": "browser-chatgpt",
+    "host": "chatgpt.com",
+    "at": 1795092604.283
+   },
+   "talker_health_before": {
+    "cloud": "browser-chatgpt",
+    "host": "chatgpt.com",
+    "at": 1795092527.746
+   },
+   "talker_recovery": {
+    "oom_recoveries": 0,
+    "replays": 0,
+    "oom_failures": 0
+   },
+   "paused_s": 142.4,
+   "talker_clients_max": null,
+   "feed_lag_max": null,
+   "rc": 0,
+   "brain_start_secs": 4.691033124923706,
+   "expected": {
+    "at_least": 3,
+    "of": [
+     "agent-harbor",
+     "ah-vm-image-templates",
+     "infra",
+     "metacraft-dev-guidelines",
+     "metacraft-manifests",
+     "nix-darwin",
+     "nixpkgs",
+     "platform",
+     "repo-workspaces",
+     "reprobuild",
+     "reprobuild-llm-agent-packages",
+     "reprobuild-packages",
+     "reprobuild-pm",
+     "reproos"
+    ],
+    "what": "at least three of the workspace's repositories"
+   },
+   "brain_trace": [
+    {
+     "id": "browser-48891-1",
+     "state": "completed",
+     "amends": null,
+     "change": null,
+     "carried_events": 0,
+     "stopped": null,
+     "received": 1795092545.615704,
+     "events": [
+      {
+       "event": "accepted",
+       "id": "browser-48891-1",
+       "t": 1795092545.6158
+      },
+      {
+       "event": "note",
+       "id": "browser-48891-1",
+       "t": 1795092549.216,
+       "note": "There are twenty-one repositories here. The main ones are agent-harbor, platform, infra, reprobuild and its four sibling repos, the metacraft manifests and guidelines, plus nixpkgs, nix-darwin, reproos and a few others \u2014 and seven third-party agent tools like aider, codex and opencode."
+      },
+      {
+       "event": "done",
+       "id": "browser-48891-1",
+       "t": 1795092549.216,
+       "status": "completed",
+       "note": "There are twenty-one repositories here. The main ones are agent-harbor, platform, infra, reprobuild and its four sibling repos, the metacraft manifests and guidelines, plus nixpkgs, nix-darwin, reproos and a few others \u2014 and seven third-party agent tools like aider, codex and opencode.",
+       "raw": "NOTE: There are twenty-one repositories here. The main ones are agent-harbor, platform, infra, reprobuild and its four sibling repos, the metacraft manifests and guidelines, plus nixpkgs, nix-darwin, reproos and a few others \u2014 and seven third-party agent tools like aider, codex and opencode.",
+       "elapsed": 3.6,
+       "stop_reason": "end_turn",
+       "superseded_by": null,
+       "error": null
+      }
+     ],
+     "note": "There are twenty-one repositories here. The main ones are agent-harbor, platform, infra, reprobuild and its four sibling repos, the metacraft manifests and guidelines, plus nixpkgs, nix-darwin, reproos and a few others \u2014 and seven third-party agent tools like aider, codex and opencode.",
+     "raw": "NOTE: There are twenty-one repositories here. The main ones are agent-harbor, platform, infra, reprobuild and its four sibling repos, the metacraft manifests and guidelines, plus nixpkgs, nix-darwin, reproos and a few others \u2014 and seven third-party agent tools like aider, codex and opencode.",
+     "turn": {
+      "trace": [
+       {
+        "t": 1795092545.631296,
+        "what": "prompt_sent",
+        "chars": 2333
+       },
+       {
+        "t": 1795092547.014991,
+        "what": "usage_update"
+       },
+       {
+        "t": 1795092547.34464,
+        "what": "text",
+        "chars": 4
+       },
+       {
+        "t": 1795092547.7519019,
+        "what": "text",
+        "chars": 7
+       },
+       {
+        "t": 1795092547.752033,
+        "what": "text",
+        "chars": 7
+       },
+       {
+        "t": 1795092547.752168,
+        "what": "text",
+        "chars": 26
+       },
+       {
+        "t": 1795092547.752233,
+        "what": "text",
+        "chars": 25
+       },
+       {
+        "t": 1795092547.7522502,
+        "what": "text",
+        "chars": 13
+       },
+       {
+        "t": 1795092547.752255,
+        "what": "text",
+        "chars": 15
+       },
+       {
+        "t": 1795092547.752265,
+        "what": "text",
+        "chars": 2
+       },
+       {
+        "t": 1795092547.8163211,
+        "what": "text",
+        "chars": 10
+       },
+       {
+        "t": 1795092547.8666759,
+        "what": "text",
+        "chars": 9
+       },
+       {
+        "t": 1795092547.932529,
+        "what": "text",
+        "chars": 2
+       },
+       {
+        "t": 1795092547.992,
+        "what": "text",
+        "chars": 10
+       },
+       {
+        "t": 1795092548.0540428,
+        "what": "text",
+        "chars": 21
+       },
+       {
+        "t": 1795092549.068226,
+        "what": "text",
+        "chars": 13
+       },
+       {
+        "t": 1795092549.068258,
+        "what": "text",
+        "chars": 12
+       },
+       {
+        "t": 1795092549.068264,
+        "what": "text",
+        "chars": 11
+       },
+       {
+        "t": 1795092549.068268,
+        "what": "text",
+        "chars": 15
+       },
+       {
+        "t": 1795092549.068276,
+        "what": "text",
+        "chars": 15
+       },
+       {
+        "t": 1795092549.068379,
+        "what": "text",
+        "chars": 7
+       },
+       {
+        "t": 1795092549.068415,
+        "what": "text",
+        "chars": 27
+       },
+       {
+        "t": 1795092549.068463,
+        "what": "text",
+        "chars": 5
+       },
+       {
+        "t": 1795092549.068476,
+        "what": "text",
+        "chars": 9
+       },
+       {
+        "t": 1795092549.068514,
+        "what": "text",
+        "chars": 11
+       },
+       {
+        "t": 1795092549.068591,
+        "what": "text",
+        "chars": 9
+       },
+       {
+        "t": 1795092549.068644,
+        "what": "text",
+        "chars": 7
+       },
+       {
+        "t": 1795092549.1238139,
+        "what": "usage_update"
+       },
+       {
+        "t": 1795092549.2158568,
+        "what": "usage_update"
+       },
+       {
+        "t": 1795092549.215915,
+        "what": "prompt_result",
+        "stop_reason": "end_turn",
+        "usage": {
+         "inputTokens": 2,
+         "outputTokens": 135,
+         "cachedReadTokens": 20845,
+         "cachedWriteTokens": 817,
+         "totalTokens": 21799
+        },
+        "error": null,
+        "error_kind": null
+       }
+      ],
+      "stop_reason": "end_turn"
+     },
+     "telemetry": [
+      {
+       "t": 1795092545.683,
+       "name": "user_prompt",
+       "attrs": {
+        "event.name": "user_prompt",
+        "event.timestamp": "2026-11-19T12:49:05.683Z",
+        "prompt_length": "2333"
+       }
+      },
+      {
+       "t": 1795092545.684,
+       "name": "hook_execution_start",
+       "attrs": {
+        "event.name": "hook_execution_start",
+        "event.timestamp": "2026-11-19T12:49:05.684Z",
+        "hook_event": "UserPromptSubmit",
+        "hook_name": "UserPromptSubmit",
+        "num_hooks": "1"
+       }
+      },
+      {
+       "t": 1795092545.783,
+       "name": "hook_execution_complete",
+       "attrs": {
+        "event.name": "hook_execution_complete",
+        "event.timestamp": "2026-11-19T12:49:05.783Z",
+        "hook_event": "UserPromptSubmit",
+        "hook_name": "UserPromptSubmit",
+        "num_hooks": "1",
+        "num_success": "1",
+        "total_duration_ms": "99"
+       }
+      },
+      {
+       "t": 1795092549.125,
+       "name": "api_request",
+       "attrs": {
+        "event.name": "api_request",
+        "event.timestamp": "2026-11-19T12:49:09.125Z",
+        "model": "claude-opus-5",
+        "input_tokens": 2,
+        "output_tokens": 135,
+        "cache_read_tokens": 20845,
+        "cache_creation_tokens": 817,
+        "duration_ms": 3332,
+        "ttft_ms": 1221,
+        "speed": "normal",
+        "query_source": "sdk",
+        "effort": "high"
+       }
+      },
+      {
+       "t": 1795092549.125,
+       "name": "assistant_response",
+       "attrs": {
+        "event.name": "assistant_response",
+        "event.timestamp": "2026-11-19T12:49:09.125Z",
+        "response_length": 292,
+        "model": "claude-opus-5",
+        "query_source": "sdk"
+       }
+      },
+      {
+       "t": 1795092549.1299999,
+       "name": "hook_execution_start",
+       "attrs": {
+        "event.name": "hook_execution_start",
+        "event.timestamp": "2026-11-19T12:49:09.130Z",
+        "hook_event": "Stop",
+        "hook_name": "Stop",
+        "num_hooks": "1"
+       }
+      },
+      {
+       "t": 1795092549.212,
+       "name": "hook_execution_complete",
+       "attrs": {
+        "event.name": "hook_execution_complete",
+        "event.timestamp": "2026-11-19T12:49:09.212Z",
+        "hook_event": "Stop",
+        "hook_name": "Stop",
+        "num_hooks": "1",
+        "num_success": "1",
+        "total_duration_ms": "81"
+       }
+      }
+     ],
+     "breakdown": {
+      "wall": 3.585,
+      "first_update": 1.384,
+      "first_text": 1.713,
+      "last_update_to_result": 0.0,
+      "acp_updates": 28,
+      "permission_requests": 0,
+      "permission_answer_max": 0.0,
+      "tools": [],
+      "tool_secs": 0,
+      "otel_tools": [],
+      "model_calls": [
+       {
+        "secs": 3.332,
+        "ttft": 1.221,
+        "model": "claude-opus-5",
+        "source": "sdk",
+        "input_tokens": 2,
+        "cache_read_tokens": 20845,
+        "cache_creation_tokens": 817,
+        "output_tokens": 135
+       }
+      ],
+      "hooks": [
+       {
+        "event": "UserPromptSubmit",
+        "hooks": "1",
+        "secs": 0.099
+       },
+       {
+        "event": "Stop",
+        "hooks": "1",
+        "secs": 0.081
+       }
+      ],
+      "hook_secs": 0.18,
+      "model_secs": 3.332,
+      "model_ttft_secs": 1.221,
+      "tool_secs_outside_model": 0,
+      "other_secs": 0.073,
+      "before_first_model_call": 0.162
+     },
+     "prefetched_facts": true
+    }
+   ],
+   "brain_requests": [
+    {
+     "id": "browser-48891-1",
+     "sent": 1795092545.599242,
+     "turns": [
+      1
+     ],
+     "early": true,
+     "amends": null,
+     "change": null,
+     "events": [
+      {
+       "type": "conversation_start"
+      },
+      {
+       "type": "user",
+       "text": "Which repositories are in this workspace?"
+      }
+     ],
+     "stream": [
+      {
+       "event": "accepted",
+       "t": 1795092545.6176598,
+       "server_t": 1795092545.6158
+      },
+      {
+       "event": "note",
+       "t": 1795092549.216405,
+       "server_t": 1795092549.216,
+       "note": "There are twenty-one repositories here. The main ones are agent-harbor, platform, infra, reprobuild and its four sibling repos, the metacraft manifests and guidelines, plus nixpkgs, nix-darwin, reproos and a few others \u2014 and seven third-party agent tools like aider, codex and opencode."
+      },
+      {
+       "event": "done",
+       "t": 1795092549.216432,
+       "server_t": 1795092549.216,
+       "status": "completed",
+       "note": "There are twenty-one repositories here. The main ones are agent-harbor, platform, infra, reprobuild and its four sibling repos, the metacraft manifests and guidelines, plus nixpkgs, nix-darwin, reproos and a few others \u2014 and seven third-party agent tools like aider, codex and opencode."
+      }
+     ],
+     "first": 1795092545.6174989,
+     "first_note": 1795092549.216405,
+     "done": 1795092549.2170959,
+     "status": "completed",
+     "note": "There are twenty-one repositories here. The main ones are agent-harbor, platform, infra, reprobuild and its four sibling repos, the metacraft manifests and guidelines, plus nixpkgs, nix-darwin, reproos and a few others \u2014 and seven third-party agent tools like aider, codex and opencode.",
+     "server_elapsed": 3.6
+    }
+   ],
+   "utterance": {
+    "utt": 1,
+    "true_speech_end": 1795092545.592,
+    "transcript": "Which repositories are in this workspace?",
+    "early": null,
+    "from_true_end": {
+     "input_last_audible": 0.06,
+     "audible_playback": 1.479,
+     "reply_first_audible": 1.479,
+     "reply_last_audible": 18.099,
+     "brain_sent": 0.0072,
+     "brain_first_event": 0.0255,
+     "brain_first_note": 3.6244,
+     "brain_done": 3.6251,
+     "note_injected": 18.723,
+     "note_sent": 26.12,
+     "note_audible": 27.899,
+     "note_last_audible": 46.679
+    }
+   },
+   "brain_agent_argv": [
+    "--ah-acp-server"
+   ],
+   "config": {
+    "path": "browser-chatgpt"
+   },
+   "browser": {
+    "service": "chatgpt",
+    "rc": 0,
+    "live_true_end": 1795092545.5920334,
+    "typed": "[from the agent] There are twenty-one repositories here. The main ones are agent-harbor, platform, infra, reprobuild and its four sibling repos, the metacraft manifests and guidelines, plus nixpkgs, nix-darwin, reproos and a few others \u2014 and seven third-party agent tools like aider, codex and opencode. (Tell the user this now, briefly and in your own words.)",
+    "brain_error": null,
+    "turn": {
+     "ok": true,
+     "problems": [],
+     "login": "authenticated",
+     "profile_source": {
+      "kind": "managed",
+      "store": "root"
+     },
+     "speech_s": 2.3,
+     "stages": {
+      "mic_opened": 1795092541.809,
+      "input_onset": 1795092543.292,
+      "true_speech_end": 1795092545.592,
+      "input_last_audible": 1795092545.652,
+      "reply_first_audible": 1795092547.071,
+      "reply_last_audible": 1795092563.691
+     },
+     "from_true_end": {
+      "input_last_audible": 0.06,
+      "reply_first_audible": 1.479,
+      "reply_last_audible": 18.099,
+      "note_injected": 18.723,
+      "note_sent": 26.12,
+      "note_first_audible": 27.899,
+      "note_last_audible": 46.679
+     },
+     "reply_audible_s": 16.62,
+     "reply_match": null,
+     "reply_sources": [
+      "media-element-stream",
+      "webaudio",
+      "webaudio",
+      "media-element"
+     ],
+     "transcript": {
+      "user": null,
+      "assistant": null
+     },
+     "controls_verification": {
+      "status": "unverified",
+      "source": "adapters/chatgpt/selectors.ts chatGptVoiceModeSelectors (public help documentation; not observed: the managed profile was not signed in, 2026-11-03; on 2026-11-15 (m1-mini, headless) chatgpt.com showed the voice browser a bot challenge). On 2026-11-17 (m1-mini, installed Chrome, end-user posture) the start and stop controls were observed and drove 9 voice turns, and the side channel was verified: a question typed into the voice-mode \"Type\" box during voice mode was answered aloud with voice mode still on. Still unverified as a whole: the page shows no transcript during voice mode, so neither side of the conversation can be read from it",
+      "observedAt": "2026-11-17"
+     },
+     "evidence": {
+      "microphone_labels": [
+       "Fake Default Audio Input"
+      ],
+      "no_real_audio_device": true,
+      "audio_processes_available": true,
+      "audio_process_samples": 315,
+      "host_audio_processes": [],
+      "args": [
+       "--password-store=basic",
+       "--no-first-run",
+       "--no-default-browser-check",
+       "--use-mock-keychain",
+       "--disable-blink-features=AutomationControlled",
+       "--window-position=-32000,-32000",
+       "--window-size=1280,800",
+       "--use-fake-ui-for-media-stream",
+       "--use-fake-device-for-media-stream",
+       "--use-file-for-fake-audio-capture=/Users/zahary/vmp-m11c.noindex/ah/cache.noindex/latency/results/runs/20261119-m1-chatgpt-brain-b-brain-early-facts-repos-r2.browser/fed.wav%noloop",
+       "--mute-audio",
+       "--disable-audio-output",
+       "--autoplay-policy=no-user-gesture-required"
+      ],
+      "recorder": "script-processor",
+      "headless": false,
+      "browser": "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+      "posture": "end-user",
+      "window": "offscreen"
+     },
+     "brain_note": {
+      "text": "[from the agent] There are twenty-one repositories here. The main ones are agent-harbor, platform, infra, reprobuild and its four sibling repos, the metacraft manifests and guidelines, plus nixpkgs, nix-darwin, reproos and a few others \u2014 and seven third-party agent tools like aider, codex and opencode. (Tell the user this now, briefly and in your own words.)",
+      "grace_ms": 600,
+      "ready_at": 1795092549.217,
+      "reply_started_at": 1795092547.0714333,
+      "quiet_since": 1795092563.6914334,
+      "injected_at": 1795092564.315,
+      "sent_at": 1795092571.712,
+      "first_audible": 1795092573.491,
+      "last_audible": 1795092592.271,
+      "audible_while_typing": false,
+      "not_typed": null,
+      "side_channel": {
+       "text": "[from the agent] There are twenty-one repositories here. The main ones are agent-harbor, platform, infra, reprobuild and its four sibling repos, the metacraft manifests and guidelines, plus nixpkgs, nix-darwin, reproos and a few others \u2014 and seven third-party agent tools like aider, codex and opencode. (Tell the user this now, briefly and in your own words.)",
+       "composer": "[role=\"textbox\"][aria-label=\"Type\"]",
+       "typing_started_at": 1795092564.355,
+       "sent_at": 1795092571.712,
+       "voice_active_before": true,
+       "voice_active_after": true,
+       "in_conversation": null,
+       "answered_audibly": true,
+       "answered_in_text": null,
+       "transcript_shown": false,
+       "transcript_unknown_reason": "the page showed no transcript message ([data-message-author-role=\"user\"], [data-message-author-role=\"assistant\"]) before the send or during the wait, so whether the message joined the conversation and whether it was answered in text cannot be read from it",
+       "assistant_after": null,
+       "waited_s": 30.178,
+       "text_boxes": [
+        {
+         "tag": "div",
+         "role": "textbox",
+         "ariaLabel": "Type",
+         "placeholder": null,
+         "testId": null,
+         "contentEditable": true,
+         "visible": false,
+         "rect": {
+          "x": 0,
+          "y": 0,
+          "width": 0,
+          "height": 0
+         }
+        },
+        {
+         "tag": "div",
+         "role": "textbox",
+         "ariaLabel": "Type",
+         "placeholder": null,
+         "testId": null,
+         "contentEditable": true,
+         "visible": true,
+         "rect": {
+          "x": 478,
+          "y": 652,
+          "width": 504,
+          "height": 36
+         }
+        }
+       ],
+       "text_boxes_during_reply": null,
+       "problems": []
+      }
+     }
+    }
+   },
+   "measured": {
+    "first_useful": 3.624,
+    "first_note": 3.6244,
+    "answered": true,
+    "sent": 0.007,
+    "accepted": 0.026,
+    "brain_done": 3.625,
+    "stt_final": null,
+    "sent_early": true,
+    "early_sent": 0.007,
+    "early_change": null,
+    "requests": [
+     {
+      "id": "browser-48891-1",
+      "early": true,
+      "amends": null,
+      "status": "completed",
+      "superseded": false,
+      "note": "There are twenty-one repositories here. The main ones are agent-harbor, platform, infra, reprobuild and its four sibling repos, the metacraft manifests and guidelines, plus nixpkgs, nix-darwin, reproos and a few others \u2014 and seven third-party agent tools like aider, codex and opencode.",
+      "sent": 0.007,
+      "done": 3.625,
+      "first_note": 3.624
+     }
+    ],
+    "note": "There are twenty-one repositories here. The main ones are agent-harbor, platform, infra, reprobuild and its four sibling repos, the metacraft manifests and guidelines, plus nixpkgs, nix-darwin, reproos and a few others \u2014 and seven third-party agent tools like aider, codex and opencode.",
+    "transcript": "Which repositories are in this workspace?",
+    "early_text": null,
+    "breakdown": {
+     "wall": 3.585,
+     "first_update": 1.384,
+     "first_text": 1.713,
+     "last_update_to_result": 0.0,
+     "acp_updates": 28,
+     "permission_requests": 0,
+     "permission_answer_max": 0.0,
+     "tools": [],
+     "tool_secs": 0,
+     "otel_tools": [],
+     "model_calls": [
+      {
+       "secs": 3.332,
+       "ttft": 1.221,
+       "model": "claude-opus-5",
+       "source": "sdk",
+       "input_tokens": 2,
+       "cache_read_tokens": 20845,
+       "cache_creation_tokens": 817,
+       "output_tokens": 135
+      }
+     ],
+     "hooks": [
+      {
+       "event": "UserPromptSubmit",
+       "hooks": "1",
+       "secs": 0.099
+      },
+      {
+       "event": "Stop",
+       "hooks": "1",
+       "secs": 0.081
+      }
+     ],
+     "hook_secs": 0.18,
+     "model_secs": 3.332,
+     "model_ttft_secs": 1.221,
+     "tool_secs_outside_model": 0,
+     "other_secs": 0.073,
+     "before_first_model_call": 0.162
+    }
+   }
+  },
+  {
+   "name": "20261119-m1-chatgpt-brain-b-brain-early-facts-repos-r3",
+   "variant": "early-facts",
+   "utt": "repos",
+   "repeat": 3,
+   "accepted": true,
+   "rejected": [],
+   "threshold": {
+    "load_fraction": null,
+    "memory_pressure": null,
+    "feed_lag_max": null,
+    "server_load_fraction": null,
+    "gpu_util_max": 10,
+    "max_talker_clients": 1,
+    "mode": "m1-mini-everyday",
+    "host": "m1-mini",
+    "stop_memory_pressure": "critical"
+   },
+   "load_before": {
+    "host": "m1-mini",
+    "at": 1795092956.621,
+    "loadavg": [
+     6.73,
+     7.67,
+     6.53
+    ],
+    "ncpu": 10,
+    "memory_pressure": "normal",
+    "memory_free_pct": 47,
+    "swap_used_mb": 10046.2
+   },
+   "load_after": {
+    "host": "m1-mini",
+    "at": 1795093035.688,
+    "loadavg": [
+     6.78,
+     7.58,
+     6.6
+    ],
+    "ncpu": 10,
+    "memory_pressure": "warning",
+    "memory_free_pct": 40,
+    "swap_used_mb": 10071.6
+   },
+   "server_before": {
+    "cloud": "browser-chatgpt",
+    "host": "chatgpt.com",
+    "at": 1795092956.654
+   },
+   "server_after": {
+    "cloud": "browser-chatgpt",
+    "host": "chatgpt.com",
+    "at": 1795093035.706
+   },
+   "talker_health_before": {
+    "cloud": "browser-chatgpt",
+    "host": "chatgpt.com",
+    "at": 1795092956.654
+   },
+   "talker_recovery": {
+    "oom_recoveries": 0,
+    "replays": 0,
+    "oom_failures": 0
+   },
+   "paused_s": 127.9,
+   "talker_clients_max": null,
+   "feed_lag_max": null,
+   "rc": 0,
+   "brain_start_secs": 5.506405830383301,
+   "expected": {
+    "at_least": 3,
+    "of": [
+     "agent-harbor",
+     "ah-vm-image-templates",
+     "infra",
+     "metacraft-dev-guidelines",
+     "metacraft-manifests",
+     "nix-darwin",
+     "nixpkgs",
+     "platform",
+     "repo-workspaces",
+     "reprobuild",
+     "reprobuild-llm-agent-packages",
+     "reprobuild-packages",
+     "reprobuild-pm",
+     "reproos"
+    ],
+    "what": "at least three of the workspace's repositories"
+   },
+   "brain_trace": [
+    {
+     "id": "browser-48891-1",
+     "state": "completed",
+     "amends": null,
+     "change": null,
+     "carried_events": 0,
+     "stopped": null,
+     "received": 1795092974.643808,
+     "events": [
+      {
+       "event": "accepted",
+       "id": "browser-48891-1",
+       "t": 1795092974.6439
+      },
+      {
+       "event": "note",
+       "id": "browser-48891-1",
+       "t": 1795092979.1935,
+       "note": "There are twenty-one repositories here. The main ones are agent-harbor, platform, infra, and the repro family \u2014 reprobuild, reproos, reprobuild-packages, reprobuild-pm and the LLM agent packages \u2014 plus metacraft manifests and guidelines, some Nix repos, and seven third-party coding agents like aider, codex and opencode."
+      },
+      {
+       "event": "done",
+       "id": "browser-48891-1",
+       "t": 1795092979.1935,
+       "status": "completed",
+       "note": "There are twenty-one repositories here. The main ones are agent-harbor, platform, infra, and the repro family \u2014 reprobuild, reproos, reprobuild-packages, reprobuild-pm and the LLM agent packages \u2014 plus metacraft manifests and guidelines, some Nix repos, and seven third-party coding agents like aider, codex and opencode.",
+       "raw": "NOTE: There are twenty-one repositories here. The main ones are agent-harbor, platform, infra, and the repro family \u2014 reprobuild, reproos, reprobuild-packages, reprobuild-pm and the LLM agent packages \u2014 plus metacraft manifests and guidelines, some Nix repos, and seven third-party coding agents like aider, codex and opencode.",
+       "elapsed": 4.55,
+       "stop_reason": "end_turn",
+       "superseded_by": null,
+       "error": null
+      }
+     ],
+     "note": "There are twenty-one repositories here. The main ones are agent-harbor, platform, infra, and the repro family \u2014 reprobuild, reproos, reprobuild-packages, reprobuild-pm and the LLM agent packages \u2014 plus metacraft manifests and guidelines, some Nix repos, and seven third-party coding agents like aider, codex and opencode.",
+     "raw": "NOTE: There are twenty-one repositories here. The main ones are agent-harbor, platform, infra, and the repro family \u2014 reprobuild, reproos, reprobuild-packages, reprobuild-pm and the LLM agent packages \u2014 plus metacraft manifests and guidelines, some Nix repos, and seven third-party coding agents like aider, codex and opencode.",
+     "turn": {
+      "trace": [
+       {
+        "t": 1795092974.732437,
+        "what": "prompt_sent",
+        "chars": 2333
+       },
+       {
+        "t": 1795092976.786677,
+        "what": "usage_update"
+       },
+       {
+        "t": 1795092977.423716,
+        "what": "text",
+        "chars": 4
+       },
+       {
+        "t": 1795092977.8359098,
+        "what": "text",
+        "chars": 14
+       },
+       {
+        "t": 1795092977.835941,
+        "what": "text",
+        "chars": 26
+       },
+       {
+        "t": 1795092977.835946,
+        "what": "text",
+        "chars": 25
+       },
+       {
+        "t": 1795092977.836022,
+        "what": "text",
+        "chars": 13
+       },
+       {
+        "t": 1795092977.836044,
+        "what": "text",
+        "chars": 24
+       },
+       {
+        "t": 1795092977.836133,
+        "what": "text",
+        "chars": 11
+       },
+       {
+        "t": 1795092977.843401,
+        "what": "text",
+        "chars": 18
+       },
+       {
+        "t": 1795092977.9024441,
+        "what": "text",
+        "chars": 6
+       },
+       {
+        "t": 1795092977.960588,
+        "what": "text",
+        "chars": 13
+       },
+       {
+        "t": 1795092978.018687,
+        "what": "text",
+        "chars": 10
+       },
+       {
+        "t": 1795092978.082261,
+        "what": "text",
+        "chars": 17
+       },
+       {
+        "t": 1795092978.135831,
+        "what": "text",
+        "chars": 2
+       },
+       {
+        "t": 1795092979.0458329,
+        "what": "text",
+        "chars": 5
+       },
+       {
+        "t": 1795092979.0458791,
+        "what": "text",
+        "chars": 25
+       },
+       {
+        "t": 1795092979.0458932,
+        "what": "text",
+        "chars": 8
+       },
+       {
+        "t": 1795092979.045897,
+        "what": "text",
+        "chars": 10
+       },
+       {
+        "t": 1795092979.0459478,
+        "what": "text",
+        "chars": 17
+       },
+       {
+        "t": 1795092979.046037,
+        "what": "text",
+        "chars": 8
+       },
+       {
+        "t": 1795092979.046078,
+        "what": "text",
+        "chars": 25
+       },
+       {
+        "t": 1795092979.046151,
+        "what": "text",
+        "chars": 19
+       },
+       {
+        "t": 1795092979.04623,
+        "what": "text",
+        "chars": 11
+       },
+       {
+        "t": 1795092979.04646,
+        "what": "text",
+        "chars": 9
+       },
+       {
+        "t": 1795092979.046664,
+        "what": "text",
+        "chars": 7
+       },
+       {
+        "t": 1795092979.100608,
+        "what": "usage_update"
+       },
+       {
+        "t": 1795092979.193266,
+        "what": "usage_update"
+       },
+       {
+        "t": 1795092979.1933599,
+        "what": "prompt_result",
+        "stop_reason": "end_turn",
+        "usage": {
+         "inputTokens": 2,
+         "outputTokens": 171,
+         "cachedReadTokens": 20918,
+         "cachedWriteTokens": 823,
+         "totalTokens": 21914
+        },
+        "error": null,
+        "error_kind": null
+       }
+      ],
+      "stop_reason": "end_turn"
+     },
+     "telemetry": [
+      {
+       "t": 1795092975.066,
+       "name": "user_prompt",
+       "attrs": {
+        "event.name": "user_prompt",
+        "event.timestamp": "2026-11-19T12:56:15.066Z",
+        "prompt_length": "2333"
+       }
+      },
+      {
+       "t": 1795092975.0670002,
+       "name": "hook_execution_start",
+       "attrs": {
+        "event.name": "hook_execution_start",
+        "event.timestamp": "2026-11-19T12:56:15.067Z",
+        "hook_event": "UserPromptSubmit",
+        "hook_name": "UserPromptSubmit",
+        "num_hooks": "1"
+       }
+      },
+      {
+       "t": 1795092975.737,
+       "name": "hook_execution_complete",
+       "attrs": {
+        "event.name": "hook_execution_complete",
+        "event.timestamp": "2026-11-19T12:56:15.737Z",
+        "hook_event": "UserPromptSubmit",
+        "hook_name": "UserPromptSubmit",
+        "num_hooks": "1",
+        "num_success": "1",
+        "total_duration_ms": "669"
+       }
+      },
+      {
+       "t": 1795092979.1009998,
+       "name": "api_request",
+       "attrs": {
+        "event.name": "api_request",
+        "event.timestamp": "2026-11-19T12:56:19.101Z",
+        "model": "claude-opus-5",
+        "input_tokens": 2,
+        "output_tokens": 171,
+        "cache_read_tokens": 20918,
+        "cache_creation_tokens": 823,
+        "duration_ms": 3347,
+        "ttft_ms": 1031,
+        "speed": "normal",
+        "query_source": "sdk",
+        "effort": "high"
+       }
+      },
+      {
+       "t": 1795092979.1020002,
+       "name": "assistant_response",
+       "attrs": {
+        "event.name": "assistant_response",
+        "event.timestamp": "2026-11-19T12:56:19.102Z",
+        "response_length": 327,
+        "model": "claude-opus-5",
+        "query_source": "sdk"
+       }
+      },
+      {
+       "t": 1795092979.106,
+       "name": "hook_execution_start",
+       "attrs": {
+        "event.name": "hook_execution_start",
+        "event.timestamp": "2026-11-19T12:56:19.106Z",
+        "hook_event": "Stop",
+        "hook_name": "Stop",
+        "num_hooks": "1"
+       }
+      },
+      {
+       "t": 1795092979.19,
+       "name": "hook_execution_complete",
+       "attrs": {
+        "event.name": "hook_execution_complete",
+        "event.timestamp": "2026-11-19T12:56:19.190Z",
+        "hook_event": "Stop",
+        "hook_name": "Stop",
+        "num_hooks": "1",
+        "num_success": "1",
+        "total_duration_ms": "83"
+       }
+      }
+     ],
+     "breakdown": {
+      "wall": 4.461,
+      "first_update": 2.054,
+      "first_text": 2.691,
+      "last_update_to_result": 0.0,
+      "acp_updates": 27,
+      "permission_requests": 0,
+      "permission_answer_max": 0.0,
+      "tools": [],
+      "tool_secs": 0,
+      "otel_tools": [],
+      "model_calls": [
+       {
+        "secs": 3.347,
+        "ttft": 1.031,
+        "model": "claude-opus-5",
+        "source": "sdk",
+        "input_tokens": 2,
+        "cache_read_tokens": 20918,
+        "cache_creation_tokens": 823,
+        "output_tokens": 171
+       }
+      ],
+      "hooks": [
+       {
+        "event": "UserPromptSubmit",
+        "hooks": "1",
+        "secs": 0.669
+       },
+       {
+        "event": "Stop",
+        "hooks": "1",
+        "secs": 0.083
+       }
+      ],
+      "hook_secs": 0.752,
+      "model_secs": 3.347,
+      "model_ttft_secs": 1.031,
+      "tool_secs_outside_model": 0,
+      "other_secs": 0.362,
+      "before_first_model_call": 1.022
+     },
+     "prefetched_facts": true
+    }
+   ],
+   "brain_requests": [
+    {
+     "id": "browser-48891-1",
+     "sent": 1795092974.612906,
+     "turns": [
+      1
+     ],
+     "early": true,
+     "amends": null,
+     "change": null,
+     "events": [
+      {
+       "type": "conversation_start"
+      },
+      {
+       "type": "user",
+       "text": "Which repositories are in this workspace?"
+      }
+     ],
+     "stream": [
+      {
+       "event": "accepted",
+       "t": 1795092974.651711,
+       "server_t": 1795092974.6439
+      },
+      {
+       "event": "note",
+       "t": 1795092979.1957078,
+       "server_t": 1795092979.1935,
+       "note": "There are twenty-one repositories here. The main ones are agent-harbor, platform, infra, and the repro family \u2014 reprobuild, reproos, reprobuild-packages, reprobuild-pm and the LLM agent packages \u2014 plus metacraft manifests and guidelines, some Nix repos, and seven third-party coding agents like aider, codex and opencode."
+      },
+      {
+       "event": "done",
+       "t": 1795092979.1958,
+       "server_t": 1795092979.1935,
+       "status": "completed",
+       "note": "There are twenty-one repositories here. The main ones are agent-harbor, platform, infra, and the repro family \u2014 reprobuild, reproos, reprobuild-packages, reprobuild-pm and the LLM agent packages \u2014 plus metacraft manifests and guidelines, some Nix repos, and seven third-party coding agents like aider, codex and opencode."
+      }
+     ],
+     "first": 1795092974.65104,
+     "first_note": 1795092979.1957078,
+     "done": 1795092979.197161,
+     "status": "completed",
+     "note": "There are twenty-one repositories here. The main ones are agent-harbor, platform, infra, and the repro family \u2014 reprobuild, reproos, reprobuild-packages, reprobuild-pm and the LLM agent packages \u2014 plus metacraft manifests and guidelines, some Nix repos, and seven third-party coding agents like aider, codex and opencode.",
+     "server_elapsed": 4.55
+    }
+   ],
+   "utterance": {
+    "utt": 1,
+    "true_speech_end": 1795092974.604,
+    "transcript": "Which repositories are in this workspace?",
+    "early": null,
+    "from_true_end": {
+     "input_last_audible": 0,
+     "audible_playback": 0.865,
+     "reply_first_audible": 0.865,
+     "reply_last_audible": 19.645,
+     "brain_sent": 0.0089,
+     "brain_first_event": 0.047,
+     "brain_first_note": 4.5917,
+     "brain_done": 4.5932,
+     "note_injected": 20.27,
+     "note_sent": 28.334,
+     "note_audible": 29.725,
+     "note_last_audible": 47.825
+    }
+   },
+   "brain_agent_argv": [
+    "--ah-acp-server"
+   ],
+   "config": {
+    "path": "browser-chatgpt"
+   },
+   "browser": {
+    "service": "chatgpt",
+    "rc": 0,
+    "live_true_end": 1795092974.604267,
+    "typed": "[from the agent] There are twenty-one repositories here. The main ones are agent-harbor, platform, infra, and the repro family \u2014 reprobuild, reproos, reprobuild-packages, reprobuild-pm and the LLM agent packages \u2014 plus metacraft manifests and guidelines, some Nix repos, and seven third-party coding agents like aider, codex and opencode. (Tell the user this now, briefly and in your own words.)",
+    "brain_error": null,
+    "turn": {
+     "ok": true,
+     "problems": [],
+     "login": "authenticated",
+     "profile_source": {
+      "kind": "managed",
+      "store": "root"
+     },
+     "speech_s": 2.3,
+     "stages": {
+      "mic_opened": 1795092970.808,
+      "input_onset": 1795092972.304,
+      "true_speech_end": 1795092974.604,
+      "input_last_audible": 1795092974.604,
+      "reply_first_audible": 1795092975.469,
+      "reply_last_audible": 1795092994.249
+     },
+     "from_true_end": {
+      "input_last_audible": 0,
+      "reply_first_audible": 0.865,
+      "reply_last_audible": 19.645,
+      "note_injected": 20.27,
+      "note_sent": 28.334,
+      "note_first_audible": 29.725,
+      "note_last_audible": 47.825
+     },
+     "reply_audible_s": 18.78,
+     "reply_match": null,
+     "reply_sources": [
+      "media-element-stream",
+      "webaudio",
+      "webaudio",
+      "media-element"
+     ],
+     "transcript": {
+      "user": null,
+      "assistant": null
+     },
+     "controls_verification": {
+      "status": "unverified",
+      "source": "adapters/chatgpt/selectors.ts chatGptVoiceModeSelectors (public help documentation; not observed: the managed profile was not signed in, 2026-11-03; on 2026-11-15 (m1-mini, headless) chatgpt.com showed the voice browser a bot challenge). On 2026-11-17 (m1-mini, installed Chrome, end-user posture) the start and stop controls were observed and drove 9 voice turns, and the side channel was verified: a question typed into the voice-mode \"Type\" box during voice mode was answered aloud with voice mode still on. Still unverified as a whole: the page shows no transcript during voice mode, so neither side of the conversation can be read from it",
+      "observedAt": "2026-11-17"
+     },
+     "evidence": {
+      "microphone_labels": [
+       "Fake Default Audio Input"
+      ],
+      "no_real_audio_device": true,
+      "audio_processes_available": true,
+      "audio_process_samples": 321,
+      "host_audio_processes": [],
+      "args": [
+       "--password-store=basic",
+       "--no-first-run",
+       "--no-default-browser-check",
+       "--use-mock-keychain",
+       "--disable-blink-features=AutomationControlled",
+       "--window-position=-32000,-32000",
+       "--window-size=1280,800",
+       "--use-fake-ui-for-media-stream",
+       "--use-fake-device-for-media-stream",
+       "--use-file-for-fake-audio-capture=/Users/zahary/vmp-m11c.noindex/ah/cache.noindex/latency/results/runs/20261119-m1-chatgpt-brain-b-brain-early-facts-repos-r3.browser/fed.wav%noloop",
+       "--mute-audio",
+       "--disable-audio-output",
+       "--autoplay-policy=no-user-gesture-required"
+      ],
+      "recorder": "script-processor",
+      "headless": false,
+      "browser": "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+      "posture": "end-user",
+      "window": "offscreen"
+     },
+     "brain_note": {
+      "text": "[from the agent] There are twenty-one repositories here. The main ones are agent-harbor, platform, infra, and the repro family \u2014 reprobuild, reproos, reprobuild-packages, reprobuild-pm and the LLM agent packages \u2014 plus metacraft manifests and guidelines, some Nix repos, and seven third-party coding agents like aider, codex and opencode. (Tell the user this now, briefly and in your own words.)",
+      "grace_ms": 600,
+      "ready_at": 1795092979.197,
+      "reply_started_at": 1795092975.4696002,
+      "quiet_since": 1795092994.2495,
+      "injected_at": 1795092994.874,
+      "sent_at": 1795093002.938,
+      "first_audible": 1795093004.329,
+      "last_audible": 1795093022.429,
+      "audible_while_typing": false,
+      "not_typed": null,
+      "side_channel": {
+       "text": "[from the agent] There are twenty-one repositories here. The main ones are agent-harbor, platform, infra, and the repro family \u2014 reprobuild, reproos, reprobuild-packages, reprobuild-pm and the LLM agent packages \u2014 plus metacraft manifests and guidelines, some Nix repos, and seven third-party coding agents like aider, codex and opencode. (Tell the user this now, briefly and in your own words.)",
+       "composer": "[role=\"textbox\"][aria-label=\"Type\"]",
+       "typing_started_at": 1795092994.915,
+       "sent_at": 1795093002.938,
+       "voice_active_before": true,
+       "voice_active_after": true,
+       "in_conversation": null,
+       "answered_audibly": true,
+       "answered_in_text": null,
+       "transcript_shown": false,
+       "transcript_unknown_reason": "the page showed no transcript message ([data-message-author-role=\"user\"], [data-message-author-role=\"assistant\"]) before the send or during the wait, so whether the message joined the conversation and whether it was answered in text cannot be read from it",
+       "assistant_after": null,
+       "waited_s": 30.425,
+       "text_boxes": [
+        {
+         "tag": "div",
+         "role": "textbox",
+         "ariaLabel": "Type",
+         "placeholder": null,
+         "testId": null,
+         "contentEditable": true,
+         "visible": false,
+         "rect": {
+          "x": 0,
+          "y": 0,
+          "width": 0,
+          "height": 0
+         }
+        },
+        {
+         "tag": "div",
+         "role": "textbox",
+         "ariaLabel": "Type",
+         "placeholder": null,
+         "testId": null,
+         "contentEditable": true,
+         "visible": true,
+         "rect": {
+          "x": 478,
+          "y": 652,
+          "width": 504,
+          "height": 36
+         }
+        }
+       ],
+       "text_boxes_during_reply": null,
+       "problems": []
+      }
+     }
+    }
+   },
+   "measured": {
+    "first_useful": 4.592,
+    "first_note": 4.5917,
+    "answered": true,
+    "sent": 0.009,
+    "accepted": 0.048,
+    "brain_done": 4.593,
+    "stt_final": null,
+    "sent_early": true,
+    "early_sent": 0.009,
+    "early_change": null,
+    "requests": [
+     {
+      "id": "browser-48891-1",
+      "early": true,
+      "amends": null,
+      "status": "completed",
+      "superseded": false,
+      "note": "There are twenty-one repositories here. The main ones are agent-harbor, platform, infra, and the repro family \u2014 reprobuild, reproos, reprobuild-packages, reprobuild-pm and the LLM agent packages \u2014 plus metacraft manifests and guidelines, some Nix repos, and seven third-party coding agents like aider, codex and opencode.",
+      "sent": 0.009,
+      "done": 4.593,
+      "first_note": 4.592
+     }
+    ],
+    "note": "There are twenty-one repositories here. The main ones are agent-harbor, platform, infra, and the repro family \u2014 reprobuild, reproos, reprobuild-packages, reprobuild-pm and the LLM agent packages \u2014 plus metacraft manifests and guidelines, some Nix repos, and seven third-party coding agents like aider, codex and opencode.",
+    "transcript": "Which repositories are in this workspace?",
+    "early_text": null,
+    "breakdown": {
+     "wall": 4.461,
+     "first_update": 2.054,
+     "first_text": 2.691,
+     "last_update_to_result": 0.0,
+     "acp_updates": 27,
+     "permission_requests": 0,
+     "permission_answer_max": 0.0,
+     "tools": [],
+     "tool_secs": 0,
+     "otel_tools": [],
+     "model_calls": [
+      {
+       "secs": 3.347,
+       "ttft": 1.031,
+       "model": "claude-opus-5",
+       "source": "sdk",
+       "input_tokens": 2,
+       "cache_read_tokens": 20918,
+       "cache_creation_tokens": 823,
+       "output_tokens": 171
+      }
+     ],
+     "hooks": [
+      {
+       "event": "UserPromptSubmit",
+       "hooks": "1",
+       "secs": 0.669
+      },
+      {
+       "event": "Stop",
+       "hooks": "1",
+       "secs": 0.083
+      }
+     ],
+     "hook_secs": 0.752,
+     "model_secs": 3.347,
+     "model_ttft_secs": 1.031,
+     "tool_secs_outside_model": 0,
+     "other_secs": 0.362,
+     "before_first_model_call": 1.022
+    }
+   }
+  }
+ ],
+ "rejected": [],
+ "summary": [
+  {
+   "variant": "early-facts",
+   "utt": "branch",
+   "runs": 3,
+   "answered": 3,
+   "first_useful_median": 5.575,
+   "first_useful_iqr": [
+    4.008,
+    6.008
+   ],
+   "first_note_median": 5.575,
+   "sent_median": 0.003,
+   "accepted_median": 0.026,
+   "wall_median": 3.647,
+   "model_median": 3.462,
+   "model_ttft_median": 1.032,
+   "tools_median": 0,
+   "other_median": 0.04,
+   "hooks_median": 0.16,
+   "before_first_model_call_median": 0.115,
+   "model_calls_median": 1,
+   "tool_calls_median": 0
+  },
+  {
+   "variant": "early-facts",
+   "utt": "repos",
+   "runs": 3,
+   "answered": 3,
+   "first_useful_median": 3.624,
+   "first_useful_iqr": [
+    3.337,
+    4.108
+   ],
+   "first_note_median": 3.624,
+   "sent_median": 0.007,
+   "accepted_median": 0.026,
+   "wall_median": 3.585,
+   "model_median": 3.332,
+   "model_ttft_median": 1.053,
+   "tools_median": 0,
+   "other_median": 0.073,
+   "hooks_median": 0.18,
+   "before_first_model_call_median": 0.162,
+   "model_calls_median": 1,
+   "tool_calls_median": 0
+  }
+ ],
+ "spoken": [
+  {
+   "variant": "early-facts",
+   "utt": "branch",
+   "runs": 3,
+   "first_audible_median": 1.505,
+   "note_injected_median": 6.453,
+   "note_audible_median": 10.226,
+   "note_audible_iqr": [
+    8.596,
+    12.493
+   ],
+   "spoken": 3
+  },
+  {
+   "variant": "early-facts",
+   "utt": "repos",
+   "runs": 3,
+   "first_audible_median": 1.479,
+   "note_injected_median": 18.723,
+   "note_audible_median": 27.899,
+   "note_audible_iqr": [
+    22.611,
+    28.812
+   ],
+   "spoken": 3
+  }
+ ],
+ "browser_path": {
+  "service": "chatgpt",
+  "talker": "browser-chatgpt",
+  "kind": "measurement",
+  "question": "the question's words (UTTERANCES), sent to the brain at the true end of speech",
+  "note_template": "[from the agent] {note}\n(Tell the user this now, briefly and in your own words.)",
+  "note_grace_secs": 0.6,
+  "ask_tolerance_secs": 0.1
+ }
+}

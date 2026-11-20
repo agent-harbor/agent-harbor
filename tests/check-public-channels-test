@@ -20,7 +20,9 @@
 # against the real channels (check_public_channels_live_0_6_17 in the
 # milestones), not here. The scenarios below are made by copying the recorded
 # directory and editing the copy:
-#   recorded   the real state of 2026-11-13: seven channels not current
+#   recorded   the real state of 2026-11-13: eight channels not current (the
+#              Arch row's agent-harbor.db 404 was recorded on 2026-11-19, when the
+#              probe began to read that file; it was never uploaded)
 #   current    the recorded bytes with each defect repaired: all 14 OK
 #   lagging    one channel at a time moved back to 0.6.16
 #   unreadable one channel at a time made unreadable: fixture missing, HTTP
@@ -170,7 +172,7 @@ expect downloads-macos-dmg OK 0.6.17
 expect downloads-linux-portable OK 0.6.17
 expect apt LAGS 0.6.17 "agent-harbor=1.0, agent-harbor-fs=1.0"
 expect yum LAGS 0.6.17 "agent-harbor=1.0, agent-harbor-fs=1.0"
-expect arch OK 0.6.17
+expect arch UNREADABLE "not found" "HTTP 404"
 expect apk OK 0.6.17
 expect homebrew-tap-release OK 0.6.17
 expect homebrew-formula OK 0.6.17
@@ -180,16 +182,16 @@ expect nixpkgs-fork LAGS 0.6.16 "serves 0.6.16"
 if grep -q 'github-release-repo' <<<"$err"; then
   fail "[$CASE] the internal release repository must not appear in the failure summary: $err"
 else pass; fi
-if ! grep -q 'not current: website(UNREADABLE) apt(LAGS) yum(LAGS) homebrew-cask(UNREADABLE) install-script(MACOS) nixpkgs-fork(LAGS)' <<<"$err"; then
+if ! grep -q 'not current: website(UNREADABLE) apt(LAGS) yum(LAGS) arch(UNREADABLE) homebrew-cask(UNREADABLE) install-script(MACOS) nixpkgs-fork(LAGS)' <<<"$err"; then
   fail "[$CASE] the summary on stderr must name every channel that is not current: $err"
 else pass; fi
 # the same bytes against the next version: every readable channel lags
 CASE="recorded-next-version"
 run_probe v0.6.18
-for c in apt yum arch apk homebrew-tap-release homebrew-formula nixpkgs-fork; do
+for c in apt yum apk homebrew-tap-release homebrew-formula nixpkgs-fork; do
   expect "$c" LAGS "" ""
 done
-expect arch LAGS 0.6.17 "highest version differs from 0.6.18"
+expect arch UNREADABLE "" "HTTP 404"
 CASE=recorded
 
 # --- 2. every defect repaired: all channels current -------------------------
@@ -347,10 +349,31 @@ scenario lag-install-alias
 sub "$HEAD_ALIAS_DMG" 's/^etag: "/etag: "stale-/I'
 lag_case install-script "latest alias is not v0.6.17" downloads-macos-dmg
 
-scenario lag-install-store-path
+# The install script bakes in no Nix store path since IS-M2, and the probe no
+# longer reads one: an older script's stale store path does not make the
+# channel lag (the DMG alias decides).
+scenario install-store-path-ignored
+CASE="install store path ignored"
 sub "$INSTALL_BODY" 's/agent-harbor-cli-0\.6\.17}/agent-harbor-cli-0.6.12}/'
-lag_case install-script "baked-in aarch64-darwin Nix store path is version 0.6.12"
-if [ "$(field install-script 2)" != "0.6.12" ]; then fail "[lagging install] version found must be the store path's"; else pass; fi
+run_probe 0.6.17
+if [ "$rc" -ne 0 ]; then fail "[$CASE] want exit 0, got $rc: $out"; else pass; fi
+expect install-script OK 0.6.17
+
+# This branch's bundle, the script a release now serves: no STORE_PATH_ line,
+# current exactly when its DMG alias is.
+CASE="install branch bundle"
+if "${root}/scripts/bundle-install-script.sh" "${work}/branch-bundle" >>"$log" 2>&1; then pass; else fail "[$CASE] bundle-install-script.sh failed"; fi
+if grep -q 'STORE_PATH_' "${work}/branch-bundle/install.sh"; then fail "[$CASE] the bundle still carries STORE_PATH_ lines"; else pass; fi
+scenario install-branch-bundle
+cp "${work}/branch-bundle/install.sh" "${W}/${INSTALL_BODY}"
+run_probe 0.6.17
+if [ "$rc" -ne 0 ]; then fail "[$CASE] want exit 0, got $rc: $out"; else pass; fi
+for c in $CHANNELS; do expect "$c" OK; done
+expect install-script OK 0.6.17
+scenario install-branch-bundle-lag
+cp "${work}/branch-bundle/install.sh" "${W}/${INSTALL_BODY}"
+sub "$HEAD_ALIAS_DMG" 's/^etag: "/etag: "stale-/I'
+lag_case install-script "latest alias is not v0.6.17" downloads-macos-dmg
 
 scenario lag-nixpkgs
 sub "$NIX_BODY" 's/^\([[:space:]]*version = "\)0\.6\.17";/\10.6.16";/'
@@ -471,9 +494,19 @@ scenario un-yum-corrupt
 printf 'this is not zstd' >"${W}/${YUM_PRIMARY}"
 unreadable_case yum "does not decompress"
 
+# agent-harbor.db missing while agent-harbor.db.tar.gz is there (the live state
+# of 2026-11-19): pacman fetches the .db, so it cannot sync, and the probe,
+# which reads the same file, must say so.
 scenario un-arch-404
-sub "$(key "$PC_ARCH_URL/x86_64/agent-harbor.db.tar.gz").head" 's|^HTTP/2 200|HTTP/2 404|'
+sub "$ARCH_HEAD" 's|^HTTP/2 200|HTTP/2 404|'
 unreadable_case arch "HTTP 404"
+if [[ "$(field arch 3)" == "${PC_ARCH_URL}/x86_64/agent-harbor.db" ]]; then pass; else fail "[$CASE] the probe must read x86_64/agent-harbor.db, read: $(field arch 3)"; fi
+# The .tar.gz alone missing changes nothing: pacman never fetches it.
+scenario arch-tgz-404
+sub "$ARCH_TGZ_HEAD" 's|^HTTP/2 200|HTTP/2 404|'
+CASE=arch-tgz-404
+run_probe 0.6.17
+expect arch OK 0.6.17
 
 scenario un-arch-corrupt
 printf 'not a tar' >"${W}/${ARCH_BODY}"
@@ -571,9 +604,9 @@ macos_case nixpkgs-fork "x86_64-darwin"
 CASE=severity
 scenario severity
 cp "${recorded}/${INSTALL_BODY}" "${W}/${INSTALL_BODY}"
-sub "$INSTALL_BODY" 's/agent-harbor-cli-0\.6\.17}/agent-harbor-cli-0.6.12}/'
+sub "$HEAD_ALIAS_DMG" 's/^etag: "/etag: "stale-/I'
 run_probe 0.6.17
-expect install-script LAGS 0.6.12 "PKG-AREQ4"
+expect install-script LAGS "" "PKG-AREQ4"
 
 # --- 6. CLI contract: usage errors and the default version -------------------
 
@@ -646,7 +679,7 @@ check "pc_parse_repomd_primary on the recorded repomd.xml" bash -c '
 check "pc_parse_arch_desc on the recorded database" bash -c '
   source "$1"
   got="$(tar -xzOf "$2" --wildcards "*/desc" | pc_parse_arch_desc | sort | tr "\n\t" " ,")"
-  [ "$got" = "agent-harbor,0.6.17 agent-harbor-ai-tools,0.6.17 agent-harbor-cli,0.6.17 agent-harbor-fs,0.6.17 " ]' _ "${root}/scripts/lib/public-channels.sh" "${recorded}/${ARCH_BODY}"
+  [ "$got" = "agent-harbor,0.6.17 agent-harbor-ai-tools,0.6.17 agent-harbor-cli,0.6.17 agent-harbor-fs,0.6.17 " ]' _ "${root}/scripts/lib/public-channels.sh" "${recorded}/${ARCH_TGZ_BODY}"
 check "pc_parse_apkindex on the recorded index" bash -c '
   source "$1"
   got="$(tar -xzOf "$2" APKINDEX | pc_parse_apkindex | sort | tr "\n\t" " ,")"

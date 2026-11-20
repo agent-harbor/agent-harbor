@@ -256,9 +256,18 @@ pub enum SessionViewerMouseAction {
     /// follower list is discoverable by mouse (`specs/ah-agent-record.md`
     /// §6.0.5 LRK-AREQ8).
     EnterLeader,
-    /// Click on the inbox segment's `‹` / `›` (LRK-AREQ7).
+    /// The previous inbox item (LRK-AREQ7); no widget of the row runs it
+    /// (Prev stays a key, SVSB-AREQ14).
     InboxPrev,
+    /// Click on the bell or on `Alt+] Next in inbox` (SVSB-AREQ14): the next
+    /// inbox item.
     InboxNext,
+    /// Click on `<key> New conversation` (SVSB-AREQ14): what
+    /// `keys:draft-new-task` does, without the leader.
+    NewConversation,
+    /// Click on `<key> All shortcuts` (SVSB-AREQ14): the list of every
+    /// shortcut, without the leader.
+    ShowAllShortcuts,
     /// Click on `N% ctx`: open the context breakdown popup
     /// (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ3).
     OpenContextBreakdown,
@@ -268,30 +277,22 @@ pub enum SessionViewerMouseAction {
     /// Click on the leader-mode row's version item: end leader mode and open
     /// the version popup (SVSB-AREQ12, § The version item).
     OpenVersionPopup,
+    /// Click on the runway segment: open the account popup (SVSB-AREQ7).
+    OpenAccountPopup,
     /// Click on a contributed status row widget with an action (SVSB-AREQ9):
     /// the index of its name among the template's contributed widgets
     /// ([`crate::view::status_bar::StatusTemplate::contributed_names`]).
     ContributedWidget(usize),
 }
 
-/// What the live recorder's native status row shows besides the session
-/// health (`specs/Session-Viewer-Status-Bar.md` § Layout; the leader caption
-/// and inbox segment of `specs/ah-agent-record.md` §6.0.5 LRK-AREQ5 and
-/// LRK-AREQ7). Set by the switchable session before every render; `None`
-/// outside the live recorder. The live row has no switch affordance
-/// (SVSB-AREQ4): the leader and the palette reach the switch.
+/// What the live recorder's leader shows in place of the native status row
+/// (`specs/Session-Viewer-Status-Bar.md` § Leader mode,
+/// `specs/ah-agent-record.md` §6.0.5 LRK-AREQ5). Set by the switchable
+/// session before every render; `None` outside the live recorder. The
+/// ordinary row's leader caption and inbox widgets are shortcut widgets
+/// ([`SessionViewerViewModel::status_shortcuts`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LiveStatusRow {
-    /// `<leader> to execute AH commands`, drawn at the right edge; a click
-    /// on it enters leader mode. `None` when the leader has no binding.
-    pub leader_caption: Option<String>,
-    /// The caption's short form, `<leader> AH commands`, drawn when the row
-    /// is too narrow for the full one.
-    pub leader_caption_short: Option<String>,
-    /// The caption's shortest form, the leader alone (`<leader>`), drawn when
-    /// the row is too narrow for the halts and changes' compact forms beside
-    /// the short caption.
-    pub leader_key: Option<String>,
     /// While leader mode is active: the followers that replace the whole row,
     /// in order, truncated from the right to fit.
     pub leader_followers: Option<Vec<String>>,
@@ -300,9 +301,22 @@ pub struct LiveStatusRow {
     /// without its build metadata (`specs/Session-Viewer-Status-Bar.md`
     /// § The version item).
     pub version_item: Option<String>,
-    /// The inbox item count while an inbox source is attached: the `N` of the
-    /// clickable `‹ N ›` segment.
-    pub inbox_count: Option<usize>,
+}
+
+/// What the `.ahr` replay viewer's leader shows in place of its status row
+/// (`specs/ah-agent-record.md` §6.0.5 LRK-AREQ9,
+/// `specs/Session-Viewer-Status-Bar.md` § Leader mode). Set by the replay
+/// viewer before every render. Its leader caption is a shortcut widget of
+/// the ordinary row, on the post-record template
+/// ([`SessionViewerViewModel::status_shortcuts`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReplayLeaderRow {
+    /// While leader mode is active: the replay viewer's followers
+    /// (`c Context`, `$ Cost`, `Esc Cancel`), which replace the whole row.
+    pub leader_followers: Option<Vec<String>>,
+    /// While leader mode is active: the version item's version, as for the
+    /// live recorder's row.
+    pub version_item: Option<String>,
 }
 
 /// UI messages for the SessionViewer interface
@@ -580,6 +594,11 @@ pub struct SessionViewerViewModel {
     /// followers, inbox segment); `None` elsewhere.
     pub live_status: Option<LiveStatusRow>,
 
+    /// The `.ahr` replay viewer's leader caption and leader-mode row
+    /// (`specs/ah-agent-record.md` §6.0.5 LRK-AREQ9); `None` in every other
+    /// view. The row stays laid out from the post-record template.
+    pub replay_leader: Option<ReplayLeaderRow>,
+
     /// The live recorder's relay notice (`specs/ah-agent-record.md` § "Relay
     /// guarantees"), e.g. `agent not reading input (12.0 KiB held)`, shown at
     /// the left of the status row while the relay is degraded. `None` otherwise.
@@ -656,6 +675,32 @@ pub struct SessionViewerViewModel {
     /// model's usage source, each frame (the rate moves with the clock).
     /// `None` hides both.
     pub footer_cost: Option<crate::view_model::context_breakdown::CostSegment>,
+
+    /// What the status row says about the last inbox step whose focus
+    /// command failed (`specs/Terminal-Multiplexers/TUI-Multiplexers-Overview.md`
+    /// § External focus commands), in the relay notice's place; `None` once
+    /// a step focuses a pane.
+    pub navigation_notice: Option<String>,
+
+    /// Whether the switch affordance's key is typed after the leader: in the
+    /// live recorder's native view, where every bare key is the agent's
+    /// (SVSB-AREQ1, SVSB-AREQ14).
+    pub switch_after_leader: bool,
+
+    /// The session's current model for the `model` widget (SVSB-AREQ14),
+    /// set like [`Self::footer_cost`]; `None` hides it.
+    pub footer_model: Option<String>,
+
+    /// The shortcut widgets the row offers and the keys they show
+    /// (SVSB-AREQ14). The switchable session sets them from the user's
+    /// keymap; a standalone viewer offers `? All shortcuts` and its own
+    /// New conversation key.
+    pub status_shortcuts: crate::view::status_bar::StatusShortcuts,
+
+    /// The runway segment (SVSB-AREQ7), set like [`Self::footer_cost`] from
+    /// the usage source's account data each frame (the countdown moves with
+    /// the clock). `None` hides it.
+    pub footer_runway: Option<crate::view_model::account_popup::RunwaySegment>,
 
     /// Whether the `?` keyboard-shortcut help modal is open. Mirrors the Agent
     /// Activity view so both views expose the same `?` help affordance.
@@ -781,6 +826,7 @@ impl SessionViewerViewModel {
             status_template: Default::default(),
             contributed_widgets: Default::default(),
             live_status: None,
+            replay_leader: None,
             relay_notice: None,
             moment_notice: None,
             link_spans: Vec::new(),
@@ -794,6 +840,16 @@ impl SessionViewerViewModel {
             scrub_grid: None,
             footer_context_percent: None,
             footer_cost: None,
+            footer_model: None,
+            switch_after_leader: false,
+            navigation_notice: None,
+            status_shortcuts: crate::view::status_bar::StatusShortcuts::without_leader(
+                crate::live_keys::primary_key_label(
+                    &crate::Settings::default().keymap(),
+                    KeyboardOperation::DraftNewTask,
+                ),
+            ),
+            footer_runway: None,
             show_shortcut_help: false,
             moment_fs_correlation: Vec::new(),
         }
@@ -1839,6 +1895,19 @@ impl SessionViewerViewModel {
         cost: Option<crate::view_model::context_breakdown::CostSegment>,
     ) {
         self.footer_cost = cost;
+    }
+
+    /// The runway segment, or `None` to hide it.
+    pub fn footer_runway(&self) -> Option<&crate::view_model::account_popup::RunwaySegment> {
+        self.footer_runway.as_ref()
+    }
+
+    /// Set (or clear) the runway segment.
+    pub fn set_footer_runway(
+        &mut self,
+        runway: Option<crate::view_model::account_popup::RunwaySegment>,
+    ) {
+        self.footer_runway = runway;
     }
 
     /// Whether the `?` shortcut-help modal is open.

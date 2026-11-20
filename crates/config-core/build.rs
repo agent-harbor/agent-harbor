@@ -24,6 +24,12 @@ mod schema_gate;
 #[path = "../ah-config-types/src/plugin_host.rs"]
 mod plugin_host;
 
+// `[multiplexer.navigation]` is included from its one declaration too, so its
+// bounds cannot drift from the runtime type's.
+#[allow(dead_code)]
+#[path = "../ah-config-types/src/multiplexer_navigation.rs"]
+mod multiplexer_navigation;
+
 // `tui.status-bar.gutter` is included from its one declaration too, so its
 // bounds cannot drift from the runtime type's (see the file's header).
 #[allow(dead_code)]
@@ -40,6 +46,12 @@ mod manager;
 #[allow(dead_code)]
 #[path = "../ah-config-types/src/milestones.rs"]
 mod milestones;
+
+// `[starting-points.<name>]` (Named Starting Points NSP1) is included from its
+// one declaration: the file needs only `std`, `serde` and `schemars`.
+#[allow(dead_code)]
+#[path = "../ah-config-types/src/starting_point_definitions.rs"]
+mod starting_point_definitions;
 
 // Include minimal schema types directly in the build script
 // (We can't depend on other crates in build scripts, so we duplicate the essentials)
@@ -421,9 +433,9 @@ mod schema {
         /// 0 to 4.
         pub gutter: Option<super::status_bar_gutter::StatusBarGutter>,
         /// The widgets the status row shows, in order, in every view: widget
-        /// names in braces separated by spaces, `{spacer}` where the
-        /// right-aligned group starts (SVSB-AREQ8). Unset: each view's default
-        /// template.
+        /// names in braces separated by spaces; up to two `{spacer}`s split
+        /// it into the left, centre and right groups (SVSB-AREQ8, SVSB-AREQ14).
+        /// Unset: each view's default template.
         pub template: Option<String>,
         /// The native live recorder's template; wins over `template`.
         pub template_native_live: Option<String>,
@@ -432,10 +444,20 @@ mod schema {
         /// The Agent Activity view's template; wins over `template`.
         pub template_activity: Option<String>,
         /// The order in which widgets give up their space on a narrow row,
-        /// replacing steps 6 to 12 of "When the row is too narrow"; a widget it
+        /// replacing steps 7 to 12 of "When the row is too narrow"; a widget it
         /// does not list drops before every listed one.
         pub drop_order: Option<Vec<String>>,
+        /// A shortcut widget's tier, overriding its default (SVSB-AREQ14):
+        /// `{ tools = 2 }`. Tier 3 widgets drop first, tier 1 last; a
+        /// contributed widget given a tier is a shortcut. `drop-order` wins for
+        /// the widgets it lists.
+        pub tiers: Option<std::collections::BTreeMap<String, ShortcutTier>>,
     }
+
+    /// A shortcut widget's tier in `tui.status-bar.tiers`: 1 (dropped last) to
+    /// 3 (dropped first).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+    pub struct ShortcutTier(#[schemars(range(min = 1, max = 3))] pub u8);
 
     /// `tui.status-bar.cost`.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -929,6 +951,15 @@ mod schema {
         pub sandbox_profiles: Option<std::collections::BTreeMap<String, SandboxProfileBody>>,
         #[serde(rename = "execution-profiles")]
         pub execution_profiles: Option<std::collections::BTreeMap<String, ExecutionProfileBody>>,
+        // Mirrors `SchemaRoot::starting_points`: the definition tables'
+        // shape; their field-by-field refusals are `ah-named-starting-points`'s.
+        #[serde(default, rename = "starting-points")]
+        pub starting_points: Option<
+            std::collections::BTreeMap<
+                String,
+                super::starting_point_definitions::StartingPointDefinitionBody,
+            >,
+        >,
         pub rendezvous: Option<Rendezvous>,
         pub sharing: Option<Sharing>,
         pub tui: Option<TuiSection>,
@@ -956,6 +987,14 @@ mod schema {
         // generated snapshot's table with the runtime `SchemaRoot`'s.
         #[serde(default, rename = "plugin-host")]
         pub plugin_host: Option<super::plugin_host::PluginHostPolicyConfig>,
+        /// `[multiplexer.navigation]`, read into this key when its layer loads
+        /// (`ah_config_types::multiplexer_navigation::normalize_layer`): the
+        /// user's commands that focus a session's pane the multiplexer backend
+        /// cannot reach. See
+        /// `specs/Terminal-Multiplexers/TUI-Multiplexers-Overview.md` § External
+        /// focus commands.
+        #[serde(default, rename = "multiplexer-navigation")]
+        pub multiplexer_navigation: Option<super::multiplexer_navigation::MultiplexerNavigation>,
         #[serde(default)]
         pub enforced: Vec<String>,
     }
@@ -1013,6 +1052,7 @@ fn main() {
     println!("cargo:rerun-if-changed=../ah-config-types/src/plugin_host.rs");
     println!("cargo:rerun-if-changed=../ah-config-types/src/manager.rs");
     println!("cargo:rerun-if-changed=../ah-config-types/src/status_bar_gutter.rs");
+    println!("cargo:rerun-if-changed=../ah-config-types/src/multiplexer_navigation.rs");
     println!("cargo:rerun-if-changed={}", expected_path.display());
     // Without this, toggling the variable would not re-run the build script and
     // `just regen-config-schema` would be a silent no-op on an up-to-date build.

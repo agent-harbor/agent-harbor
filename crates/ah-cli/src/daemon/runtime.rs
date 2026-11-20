@@ -1079,25 +1079,102 @@ fn opened_daemon_database() -> std::path::PathBuf {
     std::path::absolute(&database).unwrap_or(database)
 }
 
-/// Install the session writer helper of this build's `ah` (`AH_BIN`, else
-/// this executable) for this process
-/// (`ah_agents::session_writer_helper::install_for_process`). A daemon whose
-/// executable cannot be located keeps the writers in-process and says so.
-fn install_session_writer_helper() {
+/// SDS3 step 4 (`specs/Encrypted-Chat-History-Database.md` § "Encrypting
+/// `daemon.sqlite` (SDS3)"): load the daemon key, open `daemon.sqlite` under
+/// it, and install it for every later open of the file in this process
+/// (`ah_local_db::daemon_db_key`). Nothing happens unless
+/// [`ah_local_db::daemon_db_key::keying_enabled`], which is false in every
+/// release build until the openers outside the daemon are migrated.
+///
+/// A still-plaintext file is converted only when no other process has it
+/// open (decision 3b); otherwise the daemon runs on it as before, logs why,
+/// and tries again at its next start. A key that cannot be loaded is fatal
+/// only when the file is already encrypted, since the daemon cannot run
+/// without its database; a plaintext or missing file stays as it is.
+async fn key_daemon_database() -> Result<()> {
+    if !ah_local_db::daemon_db_key::keying_enabled() {
+        return Ok(());
+    }
+    let path = opened_daemon_database();
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("creating the directory of {}", path.display()))?;
+    }
+    let storage = crate::chat_history_cmd::configured_history_key_storage();
+    let loader = ah_local_db::history::migration::daemon_database_key_loader(storage, &path);
+    let loaded = tokio::task::spawn_blocking(move || loader.load_or_provision())
+        .await
+        .context("the daemon key loader stopped unexpectedly")?;
+    let key = match loaded {
+        Ok(key) => key,
+        Err(error) => {
+            let encrypted = path.is_file()
+                && std::fs::metadata(&path).is_ok_and(|metadata| metadata.len() > 0)
+                && !ah_local_db::sqlite_file_is_plaintext(&path).unwrap_or(false);
+            if encrypted {
+                return Err(anyhow::anyhow!(
+                    "{} is encrypted and the daemon key cannot be loaded: {error}",
+                    path.display()
+                ));
+            }
+            warn!(path = %path.display(), %error, "the daemon key cannot be loaded; daemon.sqlite stays plaintext (SDS3)");
+            return Ok(());
+        }
+    };
+    let (database, keying) = ah_local_db::Database::open_daemon_database(
+        &path,
+        &ah_local_db::PoolConfig::default(),
+        key.clone(),
+    )
+    .await
+    .with_context(|| format!("opening {} under the daemon key", path.display()))?;
+    database.close().await;
+    match keying {
+        ah_local_db::DaemonDatabaseKeying::Keyed => {
+            ah_local_db::daemon_db_key::install_daemon_database_key(&path, key);
+            info!(path = %path.display(), "daemon.sqlite is encrypted under the daemon key (SDS3)");
+        }
+        // Logged here as well as by `open_daemon_database`: the daemon's log
+        // filter need not include `ah_local_db`'s target.
+        ah_local_db::DaemonDatabaseKeying::LeftPlaintext(reason) => warn!(
+            path = %path.display(),
+            %reason,
+            "daemon.sqlite is open in another process and stays plaintext until a later daemon \
+             start finds it unused (SDS3)"
+        ),
+    }
+    Ok(())
+}
+
+/// Make this process one that never parses a foreign database itself, and
+/// install the helpers that do it instead: the session writer helper
+/// (`ah_agents::session_writer_helper`) and the generic foreign-database
+/// helper (`ah_foreign_helper`), both this build's `ah` (`AH_BIN`, else
+/// this executable).
+///
+/// Isolation is declared first and unconditionally, so a daemon whose
+/// executable cannot be located fails every foreign-database operation
+/// instead of running it next to the history key (SDS3, "Foreign opens leave
+/// the daemon").
+pub(crate) fn install_foreign_database_helpers() {
+    ah_foreign_helper::require_isolation();
     let program = match std::env::var_os("AH_BIN").filter(|value| !value.is_empty()) {
         Some(launcher) => Ok(std::path::PathBuf::from(launcher)),
         None => std::env::current_exe(),
     };
     match program {
         Ok(program) => {
+            ah_foreign_helper::install_for_process(ah_foreign_helper::ForeignHelper::with_program(
+                program.clone(),
+            ));
             ah_agents::session_writer_helper::install_for_process(
                 ah_agents::session_writer_helper::SessionWriterHelper::with_program(program),
             );
         }
-        Err(error) => warn!(
+        Err(error) => tracing::error!(
             error = %error,
-            "could not locate this ah executable; the goose and opencode session writers run \
-             in the daemon process"
+            "could not locate this ah executable; operations on foreign databases (the goose \
+             and opencode session writers, cookie stores, Cursor's state) will fail"
         ),
     }
 }
@@ -1118,7 +1195,10 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     // must never share a process with such a parse (the SDS2 isolation rule),
     // so every writer set built in this process runs that work in a helper
     // process of this build's `ah` (`ah session-file writer-helper`).
-    install_session_writer_helper();
+    install_foreign_database_helpers();
+    // SDS3 step 4: key `daemon.sqlite` before anything in this process opens
+    // it, so the conversion's exclusivity check sees only other processes.
+    key_daemon_database().await?;
     // OpenTelemetry M4: the daemon's own exporter, from its effective
     // `[telemetry.otel]` table (exported into this process's environment by
     // `ah`'s startup, so the sessions it launches inherit the same table);
@@ -1149,11 +1229,14 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     // on surface provisioning (`AH_LOGIN_AUTO_PROVISION=1`, the only path that
     // creates daemon-held surface ends) rather than done for every daemon: no
     // core dump when it crashes, no debugger or profiler attach without root,
-    // and the same-user `/proc` introspection of the daemon falls to its
-    // "cannot be read" branches while it runs (`ah daemon footprint`'s fd
-    // count, `ah_server::current_build::runs_this_package`,
-    // `daemon::upgrade::predecessor_path_env`,
-    // `daemon::activate::process_environment`). `debugging_pipe` makes any
+    // and the same-user `/proc` introspection of the daemon is refused while
+    // it runs. The PID file publishes the executable identity, runtime root,
+    // activation store and `PATH` that
+    // `ah_server::current_build::runs_this_package`,
+    // `daemon::activate::daemon_runs_installed_version` and
+    // `daemon::upgrade::predecessor_path_env` read instead; `ah daemon
+    // footprint` measures a daemon it starts itself and reports an fd count
+    // it is refused as an error. `debugging_pipe` makes any
     // process that creates the ends non-dumpable regardless, so a daemon
     // started without the setting still never holds one dumpable.
     #[cfg(target_os = "linux")]
@@ -1861,14 +1944,14 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             areq_ledger: ah_rest_server::areq_ledger::AreqLedgerService::new(
                 ah_rest_server::areq_ledger::AreqLedgerSettings {
                     clock_path: Some(areq_stage_clock_path),
-                    ..ah_rest_server::areq_ledger::AreqLedgerSettings::from_env()
+                    ..crate::areq_ledger_settings::configured_areq_ledger()
                 },
             ),
             manager_conversations: std::sync::Arc::new(
                 ah_rest_server::manager_conversations::ConversationStore::open(
-                    ah_rest_server::manager_conversations::ConversationSettings::from_env(Some(
+                    crate::areq_ledger_settings::configured_conversations(
                         manager_conversations_dir,
-                    )),
+                    ),
                 ),
             ),
             // Self-Hosted-Fleet §3.9: the WebUI password hash, beside the same
@@ -1938,11 +2021,17 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         // selected PostgreSQL database, the owner principal replaces JWT
         // tenancy (`DeploymentMode::SingleUser`), and the database is opened
         // by `Database::open_single_owner_postgres`.
+        let mut per_host_database_path: Option<String> = None;
         if let super::hub_database::HubDatabase::SingleOwnerPostgres { url } = &hub_database {
             server_config = server_config
                 .with_single_owner_postgres(url)
                 .map_err(anyhow::Error::msg)
                 .context("selecting single-owner PostgreSQL mode")?;
+            // The machine's own SQLite file keeps the per-host state: the
+            // notification inbox and the agent-notification queue
+            // (`specs/One-Click-Cloud-Launchers.md`, "Single-owner PostgreSQL
+            // mode"). The routing store is in PostgreSQL.
+            per_host_database_path = Some(lease_db_path.clone());
         }
         // Executor enrollment (including Fleet Connect M1's self-enroll mint)
         // is configured through the same `AH_EXECUTOR_*` environment the
@@ -1956,11 +2045,23 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         // just before the REST server is built).
         let cloud_vm_image_backend =
             ah_rest_server::cloud_vm_image_launcher::CloudVmImageBackendSlot::new();
-        let deps = ah_rest_server::dependencies::DefaultServerDependencies::new_with_cloud_vm_image_backend(
-            server_config.clone(),
-            cloud_vm_image_backend.clone(),
-        )
-        .await
+        let deps = match per_host_database_path {
+            Some(per_host_database_path) => {
+                ah_rest_server::dependencies::DefaultServerDependencies::new_single_owner_postgres(
+                    server_config.clone(),
+                    cloud_vm_image_backend.clone(),
+                    per_host_database_path,
+                )
+                .await
+            }
+            None => {
+                ah_rest_server::dependencies::DefaultServerDependencies::new_with_cloud_vm_image_backend(
+                    server_config.clone(),
+                    cloud_vm_image_backend.clone(),
+                )
+                .await
+            }
+        }
         .context("constructing REST server dependencies")?;
         let mut state = deps.into_state();
         // ServerConfig already carries the concrete address assigned to the
@@ -3591,6 +3692,19 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         // § 4.2): the build's commit when it embeds one, and the log file.
         commit: crate::daemon::own_build_commit(),
         log_file: crate::daemon::own_log_file(),
+        // The executable and runtime root a client compares to tell whether
+        // this daemon runs its own package. It reads them from
+        // `/proc/<pid>/{exe,environ}`, which the kernel refuses for a
+        // non-dumpable daemon (APR-AREQ6), and reads these instead
+        // (`ah_server::current_build::runs_this_package`).
+        executable: ah_server::pidfile::ExecutableIdentity::of_current_process(),
+        runtime_root: ah_server::current_build::own_runtime_root(),
+        // The activation store and `PATH`, read from the same refused
+        // `/proc/<pid>/environ` by the activation keep rule
+        // (`daemon::activate`) and a hand-over successor
+        // (`daemon::upgrade::predecessor_path_env`).
+        activation_store: ah_server::current_build::own_activation_store(),
+        path_env: std::env::var("PATH").ok(),
     };
     write_pid_file_atomic(&pid_file_path, &contents)
         .with_context(|| format!("writing PID file {}", pid_file_path.display()))?;
@@ -4898,13 +5012,7 @@ mod tests {
                 host: "127.0.0.1".to_string(),
                 port: 3001,
             }),
-            fleet: None,
-            acp_sock: None,
-            task_manager_sock: None,
-            database: None,
-            build: None,
-            commit: None,
-            log_file: None,
+            ..Default::default()
         }
     }
 

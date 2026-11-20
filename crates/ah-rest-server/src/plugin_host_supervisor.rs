@@ -18,7 +18,9 @@
 //!     existing SSE routes now auto-emit from a LIVE host; and tell the hub when
 //!     the child is down, so the status row widgets of its plugins take no space;
 //!   - **route back** browser `contribution/event` POSTs (buffered on the hub) to
-//!     the child's stdin, closing the LiveView round-trip;
+//!     the child's stdin, closing the LiveView round-trip, and write the core's
+//!     own notifications there too (`plugin/options` when a configuration reload
+//!     changes a plugin's option values, protocol 1.2);
 //!   - **supervise**: a crash restarts the child with exponential backoff (frames
 //!     resume); a clean server shutdown terminates the child (no orphan).
 //!
@@ -37,14 +39,16 @@ use ah_plugin_protocol::extensions::DeploymentTier;
 use ah_plugin_protocol::inbox::InboxModel;
 use ah_plugin_protocol::messages::{
     ActivityItem, ActivityItemParams, HelloParams, InboxRetractParams, InboxUpsertParams,
-    PanelTuiFrameParams, PanelWebFrameParams, SlotFrameParams, SlotUpsertParams,
+    PanelTuiFrameParams, PanelWebFrameParams, PluginOptionsParams, SlotFrameParams,
+    SlotUpsertParams,
 };
+use ah_plugin_protocol::plugin_options::PLUGIN_OPTIONS_METHOD;
 use ah_plugin_protocol::relay::HostPlugin;
 use ah_plugin_protocol::slot::{declared_panel_titles, declared_status_bar_widgets};
 use serde::Deserialize;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
@@ -126,6 +130,10 @@ pub struct PluginHostSupervisor {
     pid_slot: Arc<Mutex<Option<u32>>>,
     /// How many times the child has been restarted after a crash.
     restarts: Arc<AtomicUsize>,
+    /// Core -> Host notifications (one NDJSON line each) the supervision loop
+    /// writes to the running child's stdin, in order. A line sent while no
+    /// child is up waits for the next one.
+    outbound_tx: mpsc::UnboundedSender<String>,
 }
 
 impl PluginHostSupervisor {
@@ -143,6 +151,7 @@ impl PluginHostSupervisor {
     pub fn spawn(config: PluginHostConfig) -> Self {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let (reload_tx, reload_rx) = watch::channel(0u64);
+        let (outbound_tx, outbound_rx) = mpsc::unbounded_channel();
         let pid_slot = Arc::new(Mutex::new(None));
         let restarts = Arc::new(AtomicUsize::new(0));
         info!(
@@ -153,6 +162,7 @@ impl PluginHostSupervisor {
             config,
             shutdown_rx,
             reload_rx,
+            outbound_rx,
             pid_slot.clone(),
             restarts.clone(),
         ));
@@ -162,7 +172,23 @@ impl PluginHostSupervisor {
             task: Mutex::new(Some(task)),
             pid_slot,
             restarts,
+            outbound_tx,
         }
+    }
+
+    /// Tell the running host that a plugin's option values changed for one
+    /// tenant (protocol 1.2 `plugin/options`): one line on its stdin, tagged
+    /// with the tenant like every routed line. The host hands the values to
+    /// that tenant's running workers of the plugin without restarting anything.
+    pub fn send_plugin_options(&self, params: &PluginOptionsParams) {
+        let line = serde_json::json!({
+            "method": PLUGIN_OPTIONS_METHOD,
+            "tenant": params.tenant,
+            "params": params,
+        });
+        // The receiver lives as long as the supervision task; a send after
+        // shutdown has nobody to tell.
+        let _ = self.outbound_tx.send(line.to_string());
     }
 
     /// Reload the host (X8c): gracefully stop the current child and re-spawn it so
@@ -360,6 +386,7 @@ async fn supervise(
     config: PluginHostConfig,
     mut shutdown_rx: watch::Receiver<bool>,
     mut reload_rx: watch::Receiver<u64>,
+    mut outbound_rx: mpsc::UnboundedReceiver<String>,
     pid_slot: Arc<Mutex<Option<u32>>>,
     restarts: Arc<AtomicUsize>,
 ) {
@@ -422,6 +449,15 @@ async fn supervise(
                     if changed.is_err() || *shutdown_rx.borrow() {
                         break Outcome::Shutdown;
                     }
+                }
+                Some(line) = outbound_rx.recv() => {
+                    // A core notification (`plugin/options`): one NDJSON line.
+                    let mut bytes = line;
+                    bytes.push('\n');
+                    if stdin.write_all(bytes.as_bytes()).await.is_ok() {
+                        let _ = stdin.flush().await;
+                    }
+                    // On a write error the child is gone; `wait()` fires next.
                 }
                 changed = reload_rx.changed() => {
                     // X8c: an install/disable bumped the reload generation. Cleanly

@@ -629,12 +629,7 @@ fn daemon_endpoints_from_pid_file_uses_rest_and_fleet() {
             host: "127.0.0.1".to_string(),
             port: 33749,
         }),
-        acp_sock: None,
-        task_manager_sock: None,
-        database: None,
-        build: None,
-        commit: None,
-        log_file: None,
+        ..Default::default()
     };
 
     let endpoints = daemon_endpoints_from_pid_file(Some(&pid), 3999);
@@ -655,17 +650,11 @@ fn daemon_endpoints_from_pid_file_falls_back_to_rest_port_and_brackets_ipv6() {
         version: "test".to_string(),
         started_at: "2026-06-22T00:00:00Z".to_string(),
         control_sock: PathBuf::from("/tmp/ah.sock"),
-        rest: None,
         fleet: Some(crate::daemon::RestEndpoint {
             host: "::1".to_string(),
             port: 4433,
         }),
-        acp_sock: None,
-        task_manager_sock: None,
-        database: None,
-        build: None,
-        commit: None,
-        log_file: None,
+        ..Default::default()
     };
 
     let endpoints = daemon_endpoints_from_pid_file(Some(&pid), 3999);
@@ -799,13 +788,7 @@ async fn wait_for_vm_session_daemon_endpoints_rejects_live_daemon_without_fleet(
                 host: "127.0.0.1".to_string(),
                 port: 3001,
             }),
-            fleet: None,
-            acp_sock: None,
-            task_manager_sock: None,
-            database: None,
-            build: None,
-            commit: None,
-            log_file: None,
+            ..Default::default()
         },
     )
     .expect("write pid file");
@@ -9342,14 +9325,8 @@ async fn recorded_acp_daemon_sockets_follow_the_daemon_that_serves_the_launch() 
         version: "test".into(),
         started_at: "now".into(),
         control_sock: dir.path().join("control.sock"),
-        rest: None,
-        fleet: None,
-        acp_sock: None,
         task_manager_sock: Some(custom.clone()),
-        database: None,
-        build: None,
-        commit: None,
-        log_file: None,
+        ..Default::default()
     };
     let observe = |label: &str| {
         let candidates = daemon_task_manager_socket_candidates(&pid_file, cold_start.clone());
@@ -17544,8 +17521,10 @@ fn a_direct_launchs_browser_network_is_never_wider_than_its_sandbox() {
 }
 
 /// The launcher pins the conversation a Claude Code launch names itself,
-/// started (`--session-id`, the Manager's proxy-fed baseline) or resumed in
-/// place, and a new one for a fork or any other agent.
+/// started (`--session-id`, the Manager's proxy-fed baseline), resumed in
+/// place, or forked under an id the fork names (`--fork-session
+/// --session-id F`, the baseline's forks), and a new one for a fork that
+/// names none or any other agent.
 #[test]
 fn a_launch_keeps_the_conversation_its_arguments_name() {
     const ID: &str = "4b8d6c3e-2f1a-4c5d-9e7f-0a1b2c3d4e5f";
@@ -17565,10 +17544,75 @@ fn a_launch_keeps_the_conversation_its_arguments_name() {
         ),
         None
     );
+    const FORK: &str = "0e9d7c6b-5a49-4382-a170-ffeeddccbbaa";
+    assert_eq!(
+        launch_own_conversation(
+            AgentSoftware::Claude,
+            &args(&["--resume", ID, "--fork-session", "--session-id", FORK])
+        )
+        .as_deref(),
+        Some(FORK),
+        "a fork's own id is pinned, not a new one"
+    );
     assert_eq!(
         launch_own_conversation(AgentSoftware::Codex, &args(&["--session-id", ID])),
         None
     );
+}
+
+/// The Manager's fork launch, as the executor renders it from a
+/// `managerFeed` setting that names the fork's conversation F (the feed spec
+/// in `--manager-feed`, Claude Code's own arguments after `--`, which the
+/// `ah claude` launcher hands on as `passthrough_args`): the launcher accepts
+/// it and pins F as the conversation it runs under. A fork spec naming F
+/// whose arguments fork under another id, or under none, is refused; a spec
+/// naming no F (a host from before forks named theirs) and no spec pass as
+/// before. The executor's own test
+/// (`task_executor_manager_feed_fork_names_its_own_conversation`) checks that
+/// it renders exactly these arguments.
+#[test]
+fn a_manager_fork_launch_pins_the_conversation_its_spec_names() {
+    const ID: &str = "4b8d6c3e-2f1a-4c5d-9e7f-0a1b2c3d4e5f";
+    const FORK: &str = "0e9d7c6b-5a49-4382-a170-ffeeddccbbaa";
+    const OTHER: &str = "5b1f3c1e-0000-4000-8000-000000000001";
+    let args = |list: &[&str]| list.iter().map(|arg| (*arg).to_string()).collect::<Vec<_>>();
+    let spec = ah_domain_types::manager_feed::ManagerFeedSpec::from_json(&format!(
+        r#"{{"role":"fork","baseline_conversation":"{ID}","fork_conversation":"{FORK}","state_dir":"/var/lib/ah/feed/c"}}"#
+    ))
+    .expect("the fork's feed spec");
+    let spec = &spec;
+    let passthrough = args(&[
+        "--resume",
+        ID,
+        "--fork-session",
+        "--session-id",
+        FORK,
+        "--strict-mcp-config",
+    ]);
+    assert!(manager_feed_fork_check(Some(spec), &passthrough).is_ok());
+    assert_eq!(
+        launch_own_conversation(AgentSoftware::Claude, &passthrough).as_deref(),
+        Some(FORK),
+        "the launcher pins F, not a random id"
+    );
+
+    for passthrough in [
+        args(&["--resume", ID, "--fork-session", "--session-id", OTHER]),
+        args(&["--resume", ID, "--fork-session"]),
+        args(&["--resume", ID]),
+    ] {
+        let error = manager_feed_fork_check(Some(spec), &passthrough).expect_err("refused");
+        assert!(error.to_string().contains(FORK), "{error}");
+    }
+
+    let unnamed = ah_domain_types::manager_feed::ManagerFeedSpec::from_json(&format!(
+        r#"{{"role":"fork","baseline_conversation":"{ID}","state_dir":"/var/lib/ah/feed/c"}}"#
+    ))
+    .expect("spec");
+    assert!(
+        manager_feed_fork_check(Some(&unnamed), &args(&["--resume", ID, "--fork-session"])).is_ok()
+    );
+    assert!(manager_feed_fork_check(None, &args(&["--resume", ID])).is_ok());
 }
 
 /// The Manager's feed stage reads Anthropic Messages only and runs in the
@@ -17785,6 +17829,46 @@ fn the_prefix_normalization_flag_parses_a_validated_spec() {
             "{bad}"
         );
     }
+}
+
+/// Agent Session Supervision M2 P9b: the REST executor hands Cursor CLI its
+/// provider key as `CURSOR_API_KEY`, never as `--llm-api-key`, so a Cursor
+/// CLI launch at a custom `--llm-api` endpoint keeps an exported key (in any
+/// form of its credential role) instead of configuring the custom-endpoint
+/// placeholder, which its launcher would take for the remote LLM proxy's.
+/// No other agent changes: each applies the placeholder precedence itself.
+#[test]
+fn test_session_supervision_cursor_cli_keeps_its_exported_key_at_a_custom_endpoint() {
+    let exporting = |names: &'static [&'static str]| {
+        move |name: &str| names.contains(&name).then(|| "exported-value".to_string())
+    };
+    let keeps = AgentStartArgs::exported_credential_reaches_custom_endpoint;
+    assert!(keeps(
+        AgentSoftware::CursorCli,
+        &exporting(&["CURSOR_API_KEY"])
+    ));
+    assert!(keeps(
+        AgentSoftware::CursorCli,
+        &exporting(&["CURSOR_AUTH_TOKEN"])
+    ));
+    assert!(!keeps(AgentSoftware::CursorCli, &exporting(&[])));
+    assert!(!keeps(
+        AgentSoftware::CursorCli,
+        &exporting(&["OPENAI_API_KEY"])
+    ));
+    // The Cursor GUI and every other agent keep the placeholder path.
+    assert!(!keeps(
+        AgentSoftware::Cursor,
+        &exporting(&["CURSOR_API_KEY"])
+    ));
+    assert!(!keeps(
+        AgentSoftware::Claude,
+        &exporting(&["ANTHROPIC_API_KEY"])
+    ));
+    assert!(!keeps(
+        AgentSoftware::AntiGravity,
+        &exporting(&["CURSOR_API_KEY"])
+    ));
 }
 
 /// `--acp-stdio` hands an ACP agent's stdio to the launch's caller: it is

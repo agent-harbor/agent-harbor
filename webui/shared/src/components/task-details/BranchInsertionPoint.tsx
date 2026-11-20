@@ -116,7 +116,7 @@ export function BranchInsertionPoint(props: BranchInsertionPointProps): JSX.Elem
             ${isClicking() ? 'scale-95' : 'hover:scale-[1.02]'}
             focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400 focus-visible:ring-offset-2 focus-visible:ring-offset-surface-page
           `}
-          aria-label={`Branch from position ${props.position}`}
+          aria-label={`Fork from position ${props.position}`}
           data-testid="branch-insertion-button"
         >
           {/* Background line */}
@@ -179,7 +179,7 @@ export function BranchInsertionPoint(props: BranchInsertionPointProps): JSX.Elem
                 ${props.disabled ? 'text-muted' : 'text-cyan-400'}
               `}
             >
-              Branch here
+              Fork here
             </span>
 
             {/* Plus icon */}

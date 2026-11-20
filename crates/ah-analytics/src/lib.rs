@@ -76,7 +76,8 @@ pub enum AnalyticsError {
 
 pub use activity::{Interval, SessionActivity, reconstruct};
 pub use badge::{
-    BadgeObservations, DeepResearchDerivation, GitThroughputDerivation, ledger_observations,
+    BadgeObservations, BadgeOpenPullRequest, BadgePullRequestBase, DeepResearchDerivation,
+    GitThroughputDerivation, ledger_observations, open_pull_requests,
 };
 pub use cost::{
     AccountCostReport, AvoidableMiss, RequestCostReport, SessionCostReport, session_cost_report,

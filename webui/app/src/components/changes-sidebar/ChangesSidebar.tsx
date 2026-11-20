@@ -15,7 +15,9 @@
 
 import {
   For,
+  Match,
   Show,
+  Switch,
   createEffect,
   createMemo,
   createSignal,
@@ -32,9 +34,13 @@ import type {
   ChangesApi,
   ChangesScope,
   FileChange,
-  NeedsYouItem,
+  ManagerCommentInput,
+  ManagerCommentResult,
+  MilestoneReview,
   ReviewRecord,
 } from './changes-api';
+import { createHttpChangesApi } from './changes-api';
+import { sortVerifications } from './milestone-review';
 import {
   CHANGES_POLL_MS,
   DEFAULT_BRANCH_GROUPING,
@@ -44,16 +50,38 @@ import {
   type BranchGrouping,
   type UndeliveredGrouping,
 } from './changes-config';
+import { emptyHistoryFacets } from '@agent-harbor/webui-shared/lib/history-completion';
+import { replaceFilterKey } from '@agent-harbor/webui-shared/lib/filter-language';
 import {
-  ageInStage,
+  CHANGES_FILTER_SPEC,
+  changesCompletionLanguage,
+  changesFilterValues,
+  parseChangesQuery,
+} from './changes-query';
+import { HistorySearch } from '../task-details/HistorySearch';
+import { AreqCard, type AreqCardProps, type AreqField } from './AreqCard';
+import { ChangedFilesPanel, type DiffRange } from './ChangedFilesPanel';
+import type { SelectedRange } from './SelectionComment';
+import {
+  areqFilterItem,
   areqsInScope,
   chooseInitialTab,
+  groupFilterItem,
+  milestoneFilterItem,
+  filterAreqs,
+  filterMilestones,
+  filterScopeGroups,
   filesForTab,
+  managerCommentText,
   scopeGroups,
   sidebarTabs,
+  specFileSummaries,
+  verificationCounts,
   splitAreqs,
   stageLabel,
+  toModifiedFile,
   undeliveredGroups,
+  uniqueFiles,
   type ScopeData,
   type ScopeGroup,
   type SidebarTabId,
@@ -64,40 +92,95 @@ export interface ChangesSidebarProps {
   scope: ChangesScope;
   /** Poll period in ms; `0` disables polling (tests). Default `CHANGES_POLL_MS`. */
   pollMs?: number;
-  /** Opens the Manager conversation an AREQ came from. */
-  onOpenConversation?: (conversationId: string) => void;
-  /** Opens a session (a "Needs you" item, a session working on an AREQ). */
+  /**
+   * Whether the page holding the sidebar is on screen (a warm task page is
+   * not): the poll skips its ticks while it is not, and while the browser tab
+   * is hidden. Absent: always.
+   */
+  active?: () => boolean;
+  /** Opens a session (a session working on an AREQ). */
   onOpenSession?: (sessionId: string) => void;
+  /** A range comment reached the Manager, in this conversation. */
+  onCommentSent?: (conversationId: string) => void;
+  /** The tab to open on instead of RS-AREQ13's choice (Storybook). */
+  initialTab?: SidebarTabId;
+  /** The filter box's text to open with (Storybook). */
+  initialFilter?: string;
+  /** Opens the Undelivered block (Storybook). */
+  initialUndeliveredOpen?: boolean;
+  /**
+   * The Code category's view, when the page has its own (the task page's diff
+   * of the session, with Load Full File and the context files). Absent: the
+   * scope groups' diffs.
+   */
+  renderCode?: () => JSX.Element;
+  /** Opens a file a milestone names (Key Source Files, a test's file). */
+  onOpenFile?: (path: string) => void;
   class?: string;
 }
 
-const BTN =
-  'rounded border border-bdr px-2 py-0.5 text-xs text-secondary transition-colors hover:border-cyan-500/50 hover:text-brand disabled:opacity-50';
-const BTN_PRIMARY =
-  'rounded border border-cyan-500/60 bg-cyan-500/10 px-2 py-0.5 text-xs font-medium text-brand transition-colors hover:bg-cyan-500/20 disabled:opacity-50';
+/** Wrapper clients without `sendToManager` post through the REST routes directly. */
+function sendToManagerFallback(input: ManagerCommentInput): Promise<ManagerCommentResult> {
+  const send = createHttpChangesApi().sendToManager;
+  if (!send) return Promise.reject(new Error('Sending to the Manager is not available'));
+  return send(input);
+}
 
 export function ChangesSidebar(props: ChangesSidebarProps): JSX.Element {
   // A store reconciled by id keeps each AREQ's object identity across polls, so a card's
-  // open Reword editor, draft and reject reason survive the 5 s refresh.
+  // open inline editor and its draft survive the 5 s refresh.
   const [areqs, setAreqs] = createStore<Areq[]>([]);
   const [scopeData, setScopeData] = createSignal<ScopeData | undefined>();
-  const [needsYou, setNeedsYou] = createSignal<NeedsYouItem[]>([]);
+  const [milestones, setMilestones] = createSignal<MilestoneReview[]>([]);
   const [error, setError] = createSignal<string | undefined>();
   const [loaded, setLoaded] = createSignal(false);
-  const [tab, setTab] = createSignal<SidebarTabId | undefined>();
-  const [userPickedTab, setUserPickedTab] = createSignal(false);
+  const [tab, setTab] = createSignal<SidebarTabId | undefined>(props.initialTab);
+  const [userPickedTab, setUserPickedTab] = createSignal(props.initialTab !== undefined);
   const [grouping, setGrouping] = createSignal<BranchGrouping>(DEFAULT_BRANCH_GROUPING);
-  const [undeliveredOpen, setUndeliveredOpen] = createSignal(!UNDELIVERED_COLLAPSED_BY_DEFAULT);
+  // The filter box's text, one per category (the operator, 2026-11-19: the
+  // filter sits under the tab bar, as filters may be section-specific); a
+  // category without its own starts from `initialFilter`.
+  const [filters, setFilters] = createSignal<Partial<Record<SidebarTabId, string>>>({});
+  const filterFor = (id: SidebarTabId) => filters()[id] ?? props.initialFilter ?? '';
+  const currentTab = () => tab() ?? 'areqs';
+  const filter = () => filterFor(currentTab());
+  const setFilter = (text: string) => setFilters(prev => ({ ...prev, [currentTab()]: text }));
+  const [undeliveredOpen, setUndeliveredOpen] = createSignal(
+    props.initialUndeliveredOpen ?? !UNDELIVERED_COLLAPSED_BY_DEFAULT,
+  );
   const [undeliveredBy, setUndeliveredBy] = createSignal<UndeliveredGrouping>(
     DEFAULT_UNDELIVERED_GROUPING,
   );
 
   const tabs = sidebarTabs({ keepImplementationDetails: KEEP_IMPLEMENTATION_DETAILS_TAB });
-  const ledger = createMemo(() => splitAreqs(areqs));
-  const groups = createMemo<ScopeGroup[]>(() => {
+  const ledgerFor = (text: string) => splitAreqs(filterAreqs(areqs, text));
+  const groupsFor = (text: string): ScopeGroup[] => {
     const data = scopeData();
-    return data ? scopeGroups(data, grouping()) : [];
+    return data
+      ? filterScopeGroups(
+          scopeGroups(data, grouping()),
+          text,
+          data.kind === 'branch' ? data.branch.branch : undefined,
+        )
+      : [];
+  };
+  const milestonesFor = (text: string) => filterMilestones(milestones(), text);
+  const ledger = createMemo(() => ledgerFor(filter()));
+  const groups = createMemo<ScopeGroup[]>(() => groupsFor(filter()));
+  // The filter box's language: the left sidebar's, over the changes' keys and
+  // the values this scope has (completion of `#`, `@`, `!` and `key:`).
+  const filterLanguage = createMemo(() => {
+    const data = scopeData();
+    const branch = data?.kind === 'branch' ? data.branch.branch : undefined;
+    return changesCompletionLanguage(
+      changesFilterValues([
+        ...areqs.map(areqFilterItem),
+        ...(data ? scopeGroups(data, grouping()) : []).map(g => groupFilterItem(g, branch)),
+        ...milestones().map(milestoneFilterItem),
+      ]),
+    );
   });
+  const shownMilestones = createMemo(() => milestonesFor(filter()));
 
   // Refreshes can overlap (the timer, an action, a scope change); only the newest may apply.
   let refreshSeq = 0;
@@ -106,7 +189,7 @@ export function ChangesSidebar(props: ChangesSidebarProps): JSX.Element {
     const scope = props.scope;
     const seq = ++refreshSeq;
     try {
-      const [list, data, needs] = await Promise.all([
+      const [list, data] = await Promise.all([
         props.api.listAreqs(),
         scope.kind === 'manager'
           ? props.api
@@ -115,12 +198,16 @@ export function ChangesSidebar(props: ChangesSidebarProps): JSX.Element {
           : props.api
               .sessionChanges(scope.sessionId)
               .then((branch): ScopeData => ({ kind: 'branch', branch })),
-        props.api.needsYou(scope).catch(() => [] as NeedsYouItem[]),
       ]);
+      // The Tests and Implementation Details tabs read the scope's milestones files.
+      const branches = data.kind === 'manager' ? data.branches : [data.branch];
+      const reviews = props.api.milestoneReviews
+        ? await props.api.milestoneReviews(branches).catch(() => [] as MilestoneReview[])
+        : [];
       if (seq !== refreshSeq) return;
       setAreqs(reconcile(list.items, { key: 'key' }));
+      setMilestones(reviews);
       setScopeData(data);
-      setNeedsYou(needs);
       setError(undefined);
       setLoaded(true);
       // RS-AREQ13: open on what needs the operator; never move a tab the operator picked.
@@ -129,11 +216,16 @@ export function ChangesSidebar(props: ChangesSidebarProps): JSX.Element {
           chooseInitialTab({
             needsApproval: splitAreqs(list.items).needsApproval.length,
             groups: scopeGroups(data, grouping()),
+            milestones: reviews,
+            fallback: props.renderCode ? 'code' : 'areqs',
           }),
         );
       }
     } catch (e) {
-      if (seq === refreshSeq) setError(e instanceof Error ? e.message : String(e));
+      if (seq !== refreshSeq) return;
+      setError(e instanceof Error ? e.message : String(e));
+      // Without the changes service the page's own diff is what there is to review.
+      if (!loaded() && !userPickedTab() && props.renderCode) setTab('code');
     }
   }
 
@@ -143,7 +235,7 @@ export function ChangesSidebar(props: ChangesSidebarProps): JSX.Element {
       () => JSON.stringify(props.scope),
       () => {
         setScopeData(undefined);
-        setNeedsYou([]);
+        setMilestones([]);
         setLoaded(false);
         setUserPickedTab(false);
         setGrouping(DEFAULT_BRANCH_GROUPING);
@@ -157,16 +249,59 @@ export function ChangesSidebar(props: ChangesSidebarProps): JSX.Element {
     void refresh();
     const period = props.pollMs ?? CHANGES_POLL_MS;
     if (period > 0) {
-      const timer = setInterval(() => void refresh(), period);
+      const timer = setInterval(() => {
+        if (props.active && !props.active()) return;
+        if (typeof document !== 'undefined' && document.hidden) return;
+        void refresh();
+      }, period);
       onCleanup(() => clearInterval(timer));
     }
   });
 
-  const currentTab = () => tab() ?? 'areqs';
+  async function sendToManager(input: ManagerCommentInput): Promise<void> {
+    const send = props.api.sendToManager?.bind(props.api) ?? sendToManagerFallback;
+    const result = await send(input);
+    props.onCommentSent?.(result.conversationId);
+  }
+
+  const commentOnAreq = (areq: Areq, selection: SelectedRange<AreqField>, comment: string) =>
+    sendToManager({
+      conversationId: areq.conversationId ?? null,
+      text: managerCommentText({
+        target: { kind: 'areq', key: areq.key, title: areq.title, field: selection.where },
+        quote: selection.quote,
+        comment,
+      }),
+    });
+
+  const managerConversation = () =>
+    props.scope.kind === 'manager' ? props.scope.conversationId : undefined;
+
+  const commentOnDiff = (
+    group: ScopeGroup,
+    selection: SelectedRange<DiffRange>,
+    comment: string,
+  ) => {
+    const data = scopeData();
+    const branch = data?.kind === 'branch' ? data.branch.branch : group.key;
+    return sendToManager({
+      conversationId: managerConversation() ?? null,
+      text: managerCommentText({
+        target: {
+          kind: 'diff',
+          path: selection.where.path,
+          ...(selection.where.lines ? { lines: selection.where.lines } : {}),
+          branch,
+        },
+        quote: selection.quote,
+        comment,
+      }),
+    });
+  };
 
   return (
     <aside
-      class={`flex min-h-0 flex-col bg-surface-card text-sm ${props.class ?? ''}`}
+      class={`flex min-h-0 flex-col bg-surface-section text-sm ${props.class ?? ''}`}
       data-testid="changes-sidebar"
       data-scope={props.scope.kind}
     >
@@ -181,20 +316,33 @@ export function ChangesSidebar(props: ChangesSidebarProps): JSX.Element {
         )}
       </Show>
 
-      <NeedsYouStrip items={needsYou()} onOpenSession={props.onOpenSession} />
-
-      <div class="flex items-center gap-2 border-b border-bdr px-2 pt-1">
-        <div role="tablist" class="flex min-w-0 flex-1 flex-wrap gap-x-1" aria-label="Changes">
+      {/* The tab bar's height puts the filter box below it at the height of the
+          left sidebar's (under its New Conversation button), so the two line up
+          (the operator, 2026-11-19). */}
+      <div
+        class="flex min-h-[42px] items-end border-b border-bdr px-2"
+        data-testid="changes-tab-bar"
+      >
+        <div role="tablist" class="flex w-full flex-wrap gap-x-1" aria-label="Changes">
           <For each={tabs}>
             {t => {
-              const count = () => tabCount(t.id, ledger().needsApproval.length, groups());
+              // Each category counts under its own filter.
+              const count = createMemo(() => {
+                const text = filterFor(t.id);
+                return tabCount(
+                  t.id,
+                  ledgerFor(text).needsApproval.length,
+                  groupsFor(text),
+                  milestonesFor(text),
+                );
+              });
               return (
                 <button
                   type="button"
                   role="tab"
                   aria-selected={currentTab() === t.id}
                   data-testid={`changes-tab-${t.id}`}
-                  class={`border-b-2 px-2 py-1 text-xs ${
+                  class={`flex-auto border-b-2 px-1.5 py-1 text-center text-xs whitespace-nowrap ${
                     currentTab() === t.id
                       ? 'border-brand font-medium text-heading'
                       : 'border-transparent text-secondary hover:text-heading'
@@ -215,89 +363,439 @@ export function ChangesSidebar(props: ChangesSidebarProps): JSX.Element {
             }}
           </For>
         </div>
-        <Show when={props.scope.kind === 'branch'}>
-          <select
-            data-testid="changes-grouping"
-            aria-label="Group changes by"
-            class="rounded border border-bdr bg-surface-page px-1 py-0.5 text-xs text-secondary"
-            value={grouping()}
-            onChange={e => setGrouping(e.currentTarget.value as BranchGrouping)}
-          >
-            <option value="milestone">Per milestone</option>
-            <option value="commit">Per commit</option>
-          </select>
-        </Show>
       </div>
 
-      <div class="min-h-0 flex-1 overflow-y-auto p-2">
-        <Show when={loaded()} fallback={<p class="p-2 text-xs text-muted">Loading changes…</p>}>
-          <Show
-            when={currentTab() === 'areqs'}
-            fallback={<FilesTab tab={currentTab()} groups={groups()} />}
-          >
-            <AreqsTab
-              api={props.api}
-              ledger={ledger()}
-              groups={groups()}
-              allAreqs={areqs}
-              undeliveredOpen={undeliveredOpen()}
-              onToggleUndelivered={() => setUndeliveredOpen(v => !v)}
-              undeliveredBy={undeliveredBy()}
-              onUndeliveredBy={setUndeliveredBy}
-              onChanged={refresh}
-              onOpenConversation={props.onOpenConversation}
-              onOpenSession={props.onOpenSession}
+      {/* The filter box under the tab bar, the current category's own (the
+          operator, 2026-11-19), as the left sidebar's history search (the same
+          component); grouping is in its advanced panel. What waits on the
+          operator is the task page's centre column's, above the instructions
+          card. */}
+      <div class="border-b border-bdr-subtle p-2">
+        <HistorySearch
+          language={filterLanguage()}
+          value={filter()}
+          onChange={setFilter}
+          facets={NO_FACETS}
+          placeholder={filterPlaceholder(currentTab())}
+          inputLabel="Filter the changes"
+          advancedLabel="Filter options"
+          testId="changes-filter"
+          inputTestId="changes-filter-input"
+          toggleTestId="changes-filter-advanced-toggle"
+          advancedPanel={panelId => (
+            <ChangesFilterPanel
+              id={panelId}
+              scope={props.scope.kind}
+              grouping={grouping()}
+              onGrouping={setGrouping}
+              filter={filter()}
+              onFilter={setFilter}
+              values={filterLanguage().candidates}
+              onClear={() => setFilter('')}
             />
-          </Show>
+          )}
+        />
+      </div>
+
+      {/* A CSS container: the content reflows by the sidebar's own width (1 → 2 → 3+ columns). */}
+      <div class="@container min-h-0 flex-1 overflow-y-auto p-2">
+        {/* The page's own Code view does not wait for the changes service. */}
+        <Show
+          when={loaded() || (currentTab() === 'code' && props.renderCode !== undefined)}
+          fallback={<p class="p-2 text-xs text-muted">Loading changes…</p>}
+        >
+          <Switch>
+            <Match when={currentTab() === 'areqs'}>
+              <AreqsTab
+                api={props.api}
+                ledger={ledger()}
+                groups={groups()}
+                allAreqs={areqs}
+                undeliveredOpen={undeliveredOpen()}
+                onToggleUndelivered={() => setUndeliveredOpen(v => !v)}
+                undeliveredBy={undeliveredBy()}
+                onUndeliveredBy={setUndeliveredBy}
+                onChanged={refresh}
+                onComment={commentOnAreq}
+                onSendComment={(areq, text) =>
+                  sendToManager({ conversationId: areq.conversationId ?? null, text })
+                }
+                onOpenSession={props.onOpenSession}
+              />
+            </Match>
+            {/* A render function, not an element: a JSX prop would be built again on
+                every read, and the page's diff view loads diffs as it mounts. */}
+            <Match when={currentTab() === 'code' && props.renderCode}>
+              {render => (
+                <div class="-m-2 flex min-h-full flex-col" data-testid="changes-code-view">
+                  {render()()}
+                </div>
+              )}
+            </Match>
+            <Match when={currentTab() !== 'areqs'}>
+              <div class="space-y-4">
+                <Show when={currentTab() === 'spec'}>
+                  <SpecSummaries groups={groups()} />
+                </Show>
+                <Show when={currentTab() === 'tests'}>
+                  <TestsByMilestone milestones={shownMilestones()} onOpenFile={props.onOpenFile} />
+                </Show>
+                <Show when={currentTab() === 'implementation'}>
+                  <ImplementationByMilestone
+                    milestones={shownMilestones()}
+                    onOpenFile={props.onOpenFile}
+                  />
+                </Show>
+                <FilesTab
+                  tab={currentTab()}
+                  groups={groups()}
+                  onComment={commentOnDiff}
+                  commentDestination={
+                    managerConversation() ? 'in this conversation' : 'in a new conversation'
+                  }
+                  {...(currentTab() === 'code' ? {} : { heading: 'Changed files' })}
+                />
+              </div>
+            </Match>
+          </Switch>
         </Show>
       </div>
     </aside>
   );
 }
 
-function tabCount(tab: SidebarTabId, needsApproval: number, groups: readonly ScopeGroup[]): number {
+/** The filter box's placeholder for a category: "Filter requirements… Type ? for help". */
+function filterPlaceholder(tab: SidebarTabId): string {
+  const what: Record<SidebarTabId, string> = {
+    areqs: 'requirements',
+    spec: 'specs',
+    implementation: 'implementation details',
+    tests: 'tests',
+    code: 'code',
+  };
+  return `Filter ${what[tab]}… Type ? for help`;
+}
+
+function tabCount(
+  tab: SidebarTabId,
+  needsApproval: number,
+  groups: readonly ScopeGroup[],
+  milestones: readonly MilestoneReview[],
+): number {
   if (tab === 'areqs') {
     return needsApproval + groups.reduce((n, g) => n + g.record.areq_changes.length, 0);
+  }
+  if (tab === 'tests') {
+    const entries = milestones.reduce((n, m) => n + m.verifications.length, 0);
+    if (entries > 0) return entries;
+  }
+  if (tab === 'implementation') {
+    const described = milestones.filter(
+      m => m.implementationDetails !== '' || m.keySourceFiles.length > 0,
+    ).length;
+    if (described > 0) return described;
   }
   return groups.reduce((n, g) => n + filesForTab(g.record, tab).length, 0);
 }
 
-function NeedsYouStrip(props: {
-  items: readonly NeedsYouItem[];
-  onOpenSession: ((sessionId: string) => void) | undefined;
-}): JSX.Element {
+const STATUS_DOT: Record<string, string> = {
+  passing: 'bg-status-success',
+  failing: 'bg-status-error',
+  pending: 'bg-status-neutral',
+};
+
+function FileLink(props: { path: string; onOpenFile: ((path: string) => void) | undefined }) {
   return (
-    <Show when={props.items.length > 0}>
-      <section
-        class="border-b border-amber-500/40 bg-amber-500/10 px-3 py-2"
-        data-testid="needs-you-strip"
-        aria-label="Needs you"
-      >
-        <h3 class="mb-1 text-xs font-semibold uppercase tracking-wide text-amber-400">Needs you</h3>
-        <ul class="space-y-1">
-          <For each={props.items}>
-            {item => (
-              <li class="flex items-start gap-2 text-xs">
-                <span class="rounded bg-amber-500/20 px-1 text-[10px] uppercase text-amber-300">
-                  {item.kind}
-                </span>
-                <button
-                  type="button"
-                  class="min-w-0 flex-1 text-left text-heading hover:text-brand"
-                  onClick={() => props.onOpenSession?.(item.sessionId)}
-                >
-                  <span class="block truncate">{item.title}</span>
-                  <Show when={item.question}>
-                    <span class="block truncate text-muted">{item.question}</span>
+    <Show
+      when={props.onOpenFile}
+      fallback={<span class="truncate font-mono text-[11px] text-muted">{props.path}</span>}
+    >
+      {open => (
+        <button
+          type="button"
+          class="truncate text-left font-mono text-[11px] text-brand/80 hover:text-brand hover:underline"
+          onClick={() => open()(props.path)}
+        >
+          {props.path}
+        </button>
+      )}
+    </Show>
+  );
+}
+
+/** RS-AREQ3 and the summaries: each spec file in one line, wide-blast-radius files first. */
+function SpecSummaries(props: { groups: readonly ScopeGroup[] }): JSX.Element {
+  const rows = createMemo(() =>
+    props.groups.flatMap(g => specFileSummaries(g.record).map(summary => ({ group: g, summary }))),
+  );
+  return (
+    <Show when={rows().length > 0}>
+      <section data-testid="spec-summaries" aria-label="Spec changes">
+        <SectionHeading count={rows().length}>Spec changes</SectionHeading>
+        <ul class={PROSE_CARD_GRID}>
+          <For each={rows()}>
+            {({ group, summary }) => (
+              <li
+                class="min-w-0 rounded border border-bdr-subtle bg-surface-page px-2 py-1.5"
+                data-testid={`spec-summary-${group.key}-${summary.file.path}`}
+              >
+                <div class="flex items-center gap-2">
+                  <span class="min-w-0 flex-1 truncate font-mono text-[11px] text-heading">
+                    {summary.file.path}
+                  </span>
+                  <Show when={summary.wideBlastRadius}>
+                    <span class="rounded bg-amber-500/15 px-1 text-[9px] uppercase text-amber-400">
+                      wide blast radius
+                    </span>
                   </Show>
-                </button>
-                <span class="text-muted">{item.sessionAlias ?? item.sessionId}</span>
+                  <span class="flex-none text-[10px] text-muted">{group.label}</span>
+                </div>
+                <p class="mt-0.5 text-xs text-secondary">{summary.summary}</p>
+                <Show when={summary.areqs.length > 0}>
+                  <div class="mt-1 flex flex-wrap gap-1">
+                    <For each={summary.areqs}>
+                      {a => (
+                        <span
+                          class="rounded border border-bdr-subtle px-1 font-mono text-[10px] text-secondary"
+                          data-testid={`spec-areq-${a.id}`}
+                        >
+                          <span class="uppercase text-muted">{a.change}</span> {a.id}
+                        </span>
+                      )}
+                    </For>
+                  </div>
+                </Show>
               </li>
             )}
           </For>
         </ul>
       </section>
     </Show>
+  );
+}
+
+/** RS-AREQ5: each milestone's Verification entries, failing first. */
+function TestsByMilestone(props: {
+  milestones: readonly MilestoneReview[];
+  onOpenFile: ((path: string) => void) | undefined;
+}): JSX.Element {
+  const withTests = createMemo(() => props.milestones.filter(m => m.verifications.length > 0));
+  const counts = createMemo(() => verificationCounts(withTests()));
+  return (
+    <Show when={withTests().length > 0}>
+      <section data-testid="tests-by-milestone" aria-label="Tests by milestone">
+        <SectionHeading count={counts().passing + counts().failing + counts().pending}>
+          Verification
+        </SectionHeading>
+        <p class="mb-2 text-[11px] text-muted" data-testid="tests-counts">
+          {counts().failing} failing · {counts().pending} pending · {counts().passing} passing
+          <Show when={counts().added > 0}> · {counts().added} added by these changes</Show>
+        </p>
+        <div class={CARD_GRID}>
+          <For each={withTests()}>
+            {m => (
+              <div
+                class="min-w-0 rounded border border-bdr-subtle bg-surface-page p-2"
+                data-testid={`tests-milestone-${m.id}`}
+              >
+                <h4 class="mb-1 flex items-center gap-2 text-xs text-heading">
+                  <span class="font-mono text-muted">{m.id}</span>
+                  <span class="min-w-0 flex-1 truncate">{m.title}</span>
+                </h4>
+                <ul class="space-y-1">
+                  <For each={sortVerifications(m.verifications)}>
+                    {v => (
+                      <li class="text-xs" data-testid="verification-entry" data-status={v.status}>
+                        <div class="flex items-center gap-1.5">
+                          <span
+                            class={`h-2 w-2 flex-none rounded-full ${STATUS_DOT[v.status]}`}
+                            aria-hidden="true"
+                          />
+                          <span class="min-w-0 flex-1 truncate text-primary">{v.name}</span>
+                          <Show when={v.added}>
+                            <span class="rounded bg-brand/15 px-1 text-[9px] uppercase text-brand">
+                              added
+                            </span>
+                          </Show>
+                          <span class="flex-none text-[10px] text-muted">{v.status}</span>
+                        </div>
+                        <Show when={v.description}>
+                          <p class="ml-3.5 text-[11px] text-muted">{v.description}</p>
+                        </Show>
+                        <Show when={v.file}>
+                          {file => (
+                            <div class="ml-3.5 flex min-w-0">
+                              <FileLink path={file()} onOpenFile={props.onOpenFile} />
+                            </div>
+                          )}
+                        </Show>
+                      </li>
+                    )}
+                  </For>
+                </ul>
+              </div>
+            )}
+          </For>
+        </div>
+      </section>
+    </Show>
+  );
+}
+
+/** RS-AREQ6: each milestone's Implementation Details as written, and its Key Source Files. */
+function ImplementationByMilestone(props: {
+  milestones: readonly MilestoneReview[];
+  onOpenFile: ((path: string) => void) | undefined;
+}): JSX.Element {
+  const described = createMemo(() =>
+    props.milestones.filter(m => m.implementationDetails !== '' || m.keySourceFiles.length > 0),
+  );
+  return (
+    <Show when={described().length > 0}>
+      <section data-testid="implementation-by-milestone" aria-label="Implementation details">
+        <SectionHeading count={described().length}>Implementation details</SectionHeading>
+        <div class={PROSE_CARD_GRID}>
+          <For each={described()}>
+            {m => (
+              <article
+                class="min-w-0 rounded border border-bdr-subtle bg-surface-page p-2"
+                data-testid={`implementation-milestone-${m.id}`}
+              >
+                <h4 class="mb-1 flex items-center gap-2 text-xs text-heading">
+                  <span class="font-mono text-muted">{m.id}</span>
+                  <span class="min-w-0 flex-1 truncate">{m.title}</span>
+                  <span class="flex-none text-[10px] text-muted">{m.status}</span>
+                </h4>
+                <Show when={m.implementationDetails}>
+                  <div class="whitespace-pre-wrap text-xs leading-relaxed text-secondary">
+                    {m.implementationDetails}
+                  </div>
+                </Show>
+                <Show when={m.keySourceFiles.length > 0}>
+                  <h5 class="mt-2 text-[10px] font-semibold uppercase text-muted">
+                    Key source files
+                  </h5>
+                  <ul class="flex flex-col">
+                    <For each={m.keySourceFiles}>
+                      {path => (
+                        <li class="flex min-w-0">
+                          <FileLink path={path} onOpenFile={props.onOpenFile} />
+                        </li>
+                      )}
+                    </For>
+                  </ul>
+                </Show>
+              </article>
+            )}
+          </For>
+        </div>
+      </section>
+    </Show>
+  );
+}
+
+const NO_FACETS = emptyHistoryFacets();
+
+/**
+ * The filter box's advanced panel: how a branch's changes are grouped (per
+ * milestone or per commit, once the tab bar's dropdown), and Clear.
+ */
+function ChangesFilterPanel(props: {
+  id: string;
+  scope: ChangesScope['kind'];
+  grouping: BranchGrouping;
+  onGrouping: (grouping: BranchGrouping) => void;
+  filter: string;
+  onFilter: (text: string) => void;
+  /** The values the scope has per key (the completion's). */
+  values: (key: string, text: string) => { value: string }[];
+  onClear: () => void;
+}): JSX.Element {
+  // The panel edits the same terms as the box (`status:`, `branch:`).
+  const chosen = (key: string) => {
+    const clause = parseChangesQuery(props.filter).clauses.find(c => c.key === key && !c.negated);
+    return clause?.values[0] ?? '';
+  };
+  const termSelect = (key: 'status' | 'branch', label: string) => (
+    <label class="flex items-center gap-2">
+      <span class="w-20 flex-none text-muted">{label}</span>
+      <select
+        data-testid={`changes-filter-${key}`}
+        aria-label={`Filter by ${key}`}
+        class="min-w-0 flex-1 rounded border border-bdr bg-surface-card px-1 py-0.5 text-xs text-secondary"
+        value={chosen(key)}
+        onChange={e =>
+          props.onFilter(
+            replaceFilterKey(
+              props.filter,
+              CHANGES_FILTER_SPEC,
+              key,
+              e.currentTarget.value ? [e.currentTarget.value] : [],
+            ),
+          )
+        }
+      >
+        <option value="">Any</option>
+        <For each={props.values(key, props.filter)}>
+          {v => <option value={v.value}>{v.value}</option>}
+        </For>
+      </select>
+    </label>
+  );
+  return (
+    <div
+      id={props.id}
+      class="space-y-2 rounded-lg border border-bdr-subtle bg-surface-page p-2 text-xs"
+      data-testid="changes-filter-panel"
+    >
+      <label class="flex items-center gap-2">
+        <span class="w-20 flex-none text-muted">Group by</span>
+        <Show
+          when={props.scope === 'branch'}
+          fallback={<span class="text-secondary">Branch (the Manager's scope)</span>}
+        >
+          <select
+            data-testid="changes-grouping"
+            aria-label="Group changes by"
+            class="rounded border border-bdr bg-surface-card px-1 py-0.5 text-xs text-secondary"
+            value={props.grouping}
+            onChange={e => props.onGrouping(e.currentTarget.value as BranchGrouping)}
+          >
+            <option value="milestone">Milestone</option>
+            <option value="commit">Commit</option>
+          </select>
+        </Show>
+      </label>
+      {termSelect('status', 'Status (!)')}
+      {termSelect('branch', 'Branch (#)')}
+      <div class="flex items-center justify-between gap-2">
+        <span class="text-[11px] text-muted">
+          Type ? for the keys; #branch, @agent, !status; - excludes.
+        </span>
+        <button
+          type="button"
+          class="rounded border border-bdr px-2 py-0.5 text-secondary hover:text-heading disabled:opacity-50"
+          disabled={props.filter === ''}
+          data-testid="changes-filter-clear"
+          onClick={props.onClear}
+        >
+          Clear
+        </button>
+      </div>
+    </div>
+  );
+}
+
+const CARD_GRID = 'grid grid-cols-1 gap-2 @xl:grid-cols-2 @4xl:grid-cols-3 @7xl:grid-cols-4';
+/** The prose cards' grid: columns of at least --card-min, one below --card-split (app.css). */
+const PROSE_CARD_GRID = 'prose-card-grid';
+
+function SectionHeading(props: { children: JSX.Element; count: number }): JSX.Element {
+  return (
+    <h3 class="mb-1.5 text-xs font-semibold uppercase tracking-wide text-secondary">
+      {props.children}
+      <span class="ml-1 text-muted">{props.count}</span>
+    </h3>
   );
 }
 
@@ -311,7 +809,8 @@ function AreqsTab(props: {
   undeliveredBy: UndeliveredGrouping;
   onUndeliveredBy: (by: UndeliveredGrouping) => void;
   onChanged: () => Promise<void>;
-  onOpenConversation: ((id: string) => void) | undefined;
+  onComment: NonNullable<AreqCardProps['onComment']>;
+  onSendComment: NonNullable<AreqCardProps['onSendComment']>;
   onOpenSession: ((id: string) => void) | undefined;
 }): JSX.Element {
   const inScope = createMemo(() =>
@@ -319,60 +818,59 @@ function AreqsTab(props: {
       areqsInScope(g.record, props.allAreqs).map(scoped => ({ group: g, scoped })),
     ),
   );
+  const card = (areq: Areq) => (
+    <AreqCard
+      areq={areq}
+      api={props.api}
+      onChanged={props.onChanged}
+      onComment={props.onComment}
+      onSendComment={props.onSendComment}
+      onOpenSession={props.onOpenSession}
+    />
+  );
 
   return (
     <div class="space-y-4">
       <section data-testid="areqs-needs-approval" aria-label="Needs your approval">
-        <h3 class="mb-1 text-xs font-semibold uppercase tracking-wide text-secondary">
+        <SectionHeading count={props.ledger.needsApproval.length}>
           Needs your approval
-          <span class="ml-1 text-muted">{props.ledger.needsApproval.length}</span>
-        </h3>
+        </SectionHeading>
         <Show
           when={props.ledger.needsApproval.length > 0}
           fallback={<p class="text-xs text-muted">No AREQ is waiting for your approval.</p>}
         >
-          <div class="space-y-2">
-            <For each={props.ledger.needsApproval}>
-              {areq => (
-                <ProposedAreqCard
-                  areq={areq}
-                  api={props.api}
-                  onChanged={props.onChanged}
-                  onOpenConversation={props.onOpenConversation}
-                />
-              )}
-            </For>
+          <div class={PROSE_CARD_GRID}>
+            <For each={props.ledger.needsApproval}>{card}</For>
           </div>
         </Show>
       </section>
 
       <section data-testid="areqs-in-scope" aria-label="In this scope">
-        <h3 class="mb-1 text-xs font-semibold uppercase tracking-wide text-secondary">
-          In this scope
-          <span class="ml-1 text-muted">{inScope().length}</span>
-        </h3>
+        <SectionHeading count={inScope().length}>In this scope</SectionHeading>
         <Show
           when={inScope().length > 0}
           fallback={<p class="text-xs text-muted">No AREQ changes in this scope.</p>}
         >
-          <ul class="space-y-1">
+          <ul class="grid grid-cols-1 gap-1 @xl:grid-cols-2 @4xl:grid-cols-3 @7xl:grid-cols-4">
             <For each={inScope()}>
               {({ group, scoped }) => (
                 <li
-                  class="rounded border border-bdr-subtle bg-surface-page px-2 py-1"
+                  class="min-w-0 rounded border border-bdr-subtle bg-surface-page px-2 py-1"
                   data-testid={`areq-scope-${group.key}-${scoped.id}`}
                 >
                   <div class="flex items-center gap-2 text-xs">
-                    <span class="rounded bg-surface-hover px-1 uppercase text-[10px] text-muted">
+                    <span class="rounded bg-surface-hover px-1 text-[10px] uppercase text-muted">
                       {scoped.change}
                     </span>
                     <span class="font-mono text-heading">{scoped.id}</span>
                     <Show when={scoped.areq}>
-                      {a => <span class="truncate text-secondary">{a().title}</span>}
+                      {a => <span class="min-w-0 truncate text-secondary">{a().title}</span>}
                     </Show>
-                    <span class="ml-auto truncate text-muted">{group.label}</span>
                   </div>
-                  <div class="truncate font-mono text-[11px] text-muted">{scoped.path}</div>
+                  <div class="flex gap-2 font-mono text-[11px] text-muted">
+                    <span class="min-w-0 flex-1 truncate">{scoped.path}</span>
+                    <span class="flex-none truncate">{group.label}</span>
+                  </div>
                 </li>
               )}
             </For>
@@ -418,16 +916,8 @@ function AreqsTab(props: {
                         : g.key}
                     <span class="ml-1">{g.items.length}</span>
                   </h4>
-                  <div class="space-y-1.5">
-                    <For each={g.items}>
-                      {areq => (
-                        <UndeliveredAreqCard
-                          areq={areq}
-                          onOpenConversation={props.onOpenConversation}
-                          onOpenSession={props.onOpenSession}
-                        />
-                      )}
-                    </For>
+                  <div class={PROSE_CARD_GRID}>
+                    <For each={g.items}>{card}</For>
                   </div>
                 </div>
               )}
@@ -439,246 +929,18 @@ function AreqsTab(props: {
   );
 }
 
-function ProposedAreqCard(props: {
-  areq: Areq;
-  api: ChangesApi;
-  onChanged: () => Promise<void>;
-  onOpenConversation: ((id: string) => void) | undefined;
+function FilesTab(props: {
+  tab: SidebarTabId;
+  groups: readonly ScopeGroup[];
+  onComment: (
+    group: ScopeGroup,
+    selection: SelectedRange<DiffRange>,
+    comment: string,
+  ) => Promise<void>;
+  commentDestination: string;
+  /** A heading over the groups (the categories that show milestone data above them). */
+  heading?: string;
 }): JSX.Element {
-  const id = () => props.areq.key;
-  const [editing, setEditing] = createSignal(false);
-  const [draft, setDraft] = createSignal(props.areq.text);
-  const [rejecting, setRejecting] = createSignal(false);
-  const [reason, setReason] = createSignal('');
-  const [busy, setBusy] = createSignal(false);
-  const [failure, setFailure] = createSignal<string | undefined>();
-
-  /** Runs an action, then re-reads the ledger; true when both succeeded. */
-  async function run(action: () => Promise<unknown>): Promise<boolean> {
-    setBusy(true);
-    setFailure(undefined);
-    try {
-      await action();
-      await props.onChanged();
-      return true;
-    } catch (e) {
-      setFailure(e instanceof Error ? e.message : String(e));
-      return false;
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  return (
-    <article
-      class="rounded border border-cyan-500/40 bg-surface-page p-2"
-      data-testid={`areq-card-${id()}`}
-    >
-      <header class="flex items-start gap-2">
-        <div class="min-w-0 flex-1">
-          <div class="truncate text-xs font-medium text-heading">{props.areq.title}</div>
-          <div class="truncate font-mono text-[11px] text-muted">
-            {props.areq.repo} · {props.areq.specPath}
-          </div>
-        </div>
-        <Show when={props.areq.conversationId}>
-          {conversation => (
-            <button
-              type="button"
-              class="text-[11px] text-brand hover:underline"
-              data-testid={`areq-conversation-${id()}`}
-              onClick={() => props.onOpenConversation?.(conversation())}
-            >
-              conversation
-            </button>
-          )}
-        </Show>
-      </header>
-
-      <Show
-        when={editing()}
-        fallback={<p class="mt-1 whitespace-pre-wrap text-xs text-secondary">{props.areq.text}</p>}
-      >
-        <textarea
-          data-testid={`areq-editor-${id()}`}
-          class="mt-1 w-full rounded border border-bdr bg-surface-card p-1 text-xs text-heading"
-          rows={4}
-          value={draft()}
-          onInput={e => setDraft(e.currentTarget.value)}
-        />
-      </Show>
-
-      <Show when={props.areq.origin}>
-        <p class="mt-1 text-[11px] italic text-muted">{props.areq.origin}</p>
-      </Show>
-
-      <Show when={failure()}>
-        {message => <p class="mt-1 text-[11px] text-red-400">{message()}</p>}
-      </Show>
-
-      <Show when={rejecting()}>
-        <input
-          data-testid={`areq-reject-reason-${id()}`}
-          class="mt-1 w-full rounded border border-bdr bg-surface-card px-1 py-0.5 text-xs"
-          placeholder="Reason (optional)"
-          value={reason()}
-          onInput={e => setReason(e.currentTarget.value)}
-        />
-      </Show>
-
-      <footer class="mt-2 flex flex-wrap items-center gap-1.5">
-        <Show
-          when={!editing()}
-          fallback={
-            <>
-              <button
-                type="button"
-                class={BTN_PRIMARY}
-                disabled={busy()}
-                data-testid={`areq-save-${id()}`}
-                onClick={() =>
-                  void run(() => props.api.rewordAreq(id(), { text: draft() })).then(ok => {
-                    if (ok) setEditing(false);
-                  })
-                }
-              >
-                Save
-              </button>
-              <button
-                type="button"
-                class={BTN}
-                data-testid={`areq-cancel-${id()}`}
-                onClick={() => {
-                  setDraft(props.areq.text);
-                  setEditing(false);
-                }}
-              >
-                Cancel
-              </button>
-            </>
-          }
-        >
-          <Show
-            when={!rejecting()}
-            fallback={
-              <>
-                <button
-                  type="button"
-                  class={BTN}
-                  disabled={busy()}
-                  data-testid={`areq-reject-confirm-${id()}`}
-                  onClick={() =>
-                    void run(() => props.api.rejectAreq(id(), reason().trim() || undefined))
-                  }
-                >
-                  Confirm reject
-                </button>
-                <button type="button" class={BTN} onClick={() => setRejecting(false)}>
-                  Cancel
-                </button>
-              </>
-            }
-          >
-            <button
-              type="button"
-              class={BTN_PRIMARY}
-              disabled={busy()}
-              data-testid={`areq-approve-${id()}`}
-              onClick={() => void run(() => props.api.approveAreq(id()))}
-            >
-              Approve
-            </button>
-            <button
-              type="button"
-              class={BTN}
-              data-testid={`areq-reword-${id()}`}
-              onClick={() => {
-                setDraft(props.areq.text);
-                setEditing(true);
-              }}
-            >
-              Reword
-            </button>
-            <button
-              type="button"
-              class={BTN}
-              data-testid={`areq-reject-${id()}`}
-              onClick={() => setRejecting(true)}
-            >
-              Reject
-            </button>
-          </Show>
-        </Show>
-      </footer>
-    </article>
-  );
-}
-
-function UndeliveredAreqCard(props: {
-  areq: Areq;
-  onOpenConversation: ((id: string) => void) | undefined;
-  onOpenSession: ((id: string) => void) | undefined;
-}): JSX.Element {
-  const a = () => props.areq;
-  return (
-    <article
-      class="rounded border border-bdr-subtle bg-surface-page p-2"
-      data-testid={`areq-card-${a().key}`}
-    >
-      <header class="flex items-center gap-2 text-xs">
-        <span class="font-mono text-heading">{a().id ?? 'new'}</span>
-        <span class="truncate text-secondary">{a().title}</span>
-        <Show when={a().stuck}>
-          <span
-            class="ml-auto rounded bg-red-500/15 px-1 text-[10px] uppercase text-red-400"
-            data-testid={`areq-stuck-${a().key}`}
-          >
-            stuck
-          </span>
-        </Show>
-      </header>
-      <dl class="mt-1 grid grid-cols-[auto_1fr] gap-x-2 gap-y-0.5 text-[11px] text-muted">
-        <dt>Stage</dt>
-        <dd>
-          {stageLabel(a().stage)} · {ageInStage(a().stageSince, Date.now())}
-        </dd>
-        <Show when={a().initiative}>
-          <dt>Initiative</dt>
-          <dd>{a().initiative}</dd>
-        </Show>
-        <Show when={a().milestones.length > 0}>
-          <dt>Milestones</dt>
-          <dd class="font-mono">
-            {a()
-              .milestones.map(m => `${m.file.split('/').pop()} (${m.id})`)
-              .join(', ')}
-          </dd>
-        </Show>
-        <Show when={a().sessions.length > 0}>
-          <dt>Sessions</dt>
-          <dd>
-            <For each={a().sessions}>
-              {(s, i) => (
-                <>
-                  {i() > 0 ? ', ' : ''}
-                  <button
-                    type="button"
-                    class="hover:text-brand"
-                    onClick={() => props.onOpenSession?.(s)}
-                  >
-                    {s}
-                  </button>
-                </>
-              )}
-            </For>
-          </dd>
-        </Show>
-      </dl>
-    </article>
-  );
-}
-
-function FilesTab(props: { tab: SidebarTabId; groups: readonly ScopeGroup[] }): JSX.Element {
   const visible = createMemo(() =>
     props.groups.filter(
       g => filesForTab(g.record, props.tab).length > 0 || wide(g.record).length > 0,
@@ -695,52 +957,52 @@ function FilesTab(props: { tab: SidebarTabId; groups: readonly ScopeGroup[] }): 
       fallback={<p class="p-2 text-xs text-muted">No changes in this category.</p>}
     >
       <div class="space-y-3">
-        <For each={visible()}>
-          {g => (
-            <section data-testid={`scope-group-${g.key}`} class="rounded border border-bdr-subtle">
-              <header class="flex items-center gap-2 border-b border-bdr-subtle bg-surface-hover px-2 py-1">
-                <span class="truncate text-xs font-medium text-heading">{g.label}</span>
-                <span class="truncate text-[11px] text-muted">{g.subtitle}</span>
-                <Show when={g.stageLabel}>
-                  <span class="ml-auto rounded bg-surface-page px-1 text-[10px] text-secondary">
-                    {g.stageLabel}
-                  </span>
-                </Show>
-              </header>
-              <Show when={wide(g.record).length > 0}>
-                <div class="border-b border-bdr-subtle bg-amber-500/5 px-2 py-1">
-                  <div class="text-[10px] font-semibold uppercase text-amber-400">
-                    Wide blast radius
-                  </div>
-                  <For each={wide(g.record)}>{f => <FileRow file={f} showPatch={false} />}</For>
-                </div>
-              </Show>
-              <For each={filesForTab(g.record, props.tab)}>
-                {f => <FileRow file={f} showPatch={props.tab === 'code'} />}
-              </For>
-            </section>
+        <Show when={props.heading}>
+          {heading => (
+            <SectionHeading
+              count={visible().reduce((n, g) => n + filesForTab(g.record, props.tab).length, 0)}
+            >
+              {heading()}
+            </SectionHeading>
           )}
+        </Show>
+        <For each={visible()}>
+          {g => {
+            const files = createMemo(() =>
+              uniqueFiles([...filesForTab(g.record, props.tab), ...wide(g.record)]),
+            );
+            const patches = createMemo(() => new Map(files().map(f => [f.path, f.patch ?? ''])));
+            return (
+              <ChangedFilesPanel
+                testId={`scope-group-${g.key}`}
+                class="overflow-hidden rounded-lg border border-bdr-subtle"
+                title={g.label}
+                subtitle={g.subtitle}
+                {...(g.stageLabel ? { status: g.stageLabel } : {})}
+                files={files().map(toModifiedFile)}
+                diffFor={path => patches().get(path) ?? ''}
+                onComment={(selection, comment) => props.onComment(g, selection, comment)}
+                commentDestination={props.commentDestination}
+                notice={
+                  <Show when={wide(g.record).length > 0}>
+                    <div class="border-b border-bdr-subtle bg-amber-500/5 px-3 py-1">
+                      <div class="text-[10px] font-semibold uppercase text-amber-400">
+                        Wide blast radius
+                      </div>
+                      <For each={wide(g.record)}>
+                        {f => (
+                          <div class="truncate font-mono text-[11px] text-secondary">{f.path}</div>
+                        )}
+                      </For>
+                    </div>
+                  </Show>
+                }
+              />
+            );
+          }}
         </For>
       </div>
     </Show>
-  );
-}
-
-function FileRow(props: { file: FileChange; showPatch: boolean }): JSX.Element {
-  return (
-    <div class="px-2 py-1">
-      <div class="flex items-center gap-2 text-xs">
-        <span class="w-14 flex-shrink-0 text-[10px] uppercase text-muted">{props.file.status}</span>
-        <span class="truncate font-mono text-secondary">{props.file.path}</span>
-      </div>
-      <Show when={props.showPatch && props.file.patch}>
-        {patch => (
-          <pre class="mt-1 overflow-x-auto rounded bg-surface-page p-1 font-mono text-[11px] leading-snug text-secondary">
-            {patch()}
-          </pre>
-        )}
-      </Show>
-    </div>
   );
 }
 

@@ -17,6 +17,26 @@
 //!   M1 [`crate::slack_inbound::SlackInboundDispatcher`] (or 202
 //!   accept-without-route when no dispatcher is wired up).
 //!
+//! - `network = "github"`: every installation of the Agent Harbor GitHub
+//!   App delivers to the App's single webhook URL, so the handler verifies
+//!   the App-level `X-Hub-Signature-256` (`ServerConfig::github_webhook_secret`)
+//!   before reading anything else and resolves the install by the signed
+//!   payload's `installation.id`; the `{secret}` segment is not read
+//!   (operator decision 2026-11-18).
+//!
+//! - `network = "gitlab"`: the server registers each install's hook at
+//!   `POST /api/v1/chat/gitlab/webhook/{install_id}/{secret}`
+//!   ([`handle_install_webhook`]), resolved by both, and accepts GitLab
+//!   deliveries on no other URL: the one-segment form is refused with the
+//!   generic 404 on every deployment (operator decision 2026-11-18), so a
+//!   hook registered before the install id was in the URL must be
+//!   re-registered.
+//!
+//! The GitHub route and the GitLab two-segment route are exempt from the
+//! tenant middleware (a delivery carries no user credential), and on the
+//! real-hosted plane they resolve their install through id-keyed SECURITY
+//! DEFINER resolvers (`specs/Hosted-Tenant-Isolation.md` rule 4).
+//!
 //! Unknown `network` segments return 404 (uniform with axum's
 //! unregistered-route response — the `secret` is the only auth gate
 //! and we don't reveal which networks have any active routing).
@@ -70,8 +90,11 @@ use std::sync::Arc;
 pub const CHAT_WEBHOOK_BODY_LIMIT_BYTES: usize = 2 * 1024 * 1024;
 
 /// Networks the unified webhook handler accepts.
+///
+/// `gitlab` is not one of them: GitLab deliveries arrive only on the
+/// per-install URL [`handle_install_webhook`] serves.
 const SUPPORTED_NETWORKS: &[&str] = &[
-    "telegram", "slack", "github", "gitlab", "linear", "email", "whatsapp", "zulip",
+    "telegram", "slack", "github", "linear", "email", "whatsapp", "zulip",
 ];
 
 /// `POST /api/v1/chat/{network}/webhook/{secret}`.
@@ -93,14 +116,67 @@ pub async fn handle_webhook(
     match network.as_str() {
         "telegram" => handle_telegram(state, secret, headers, body).await,
         "slack" => handle_slack(state, secret, headers, body).await,
-        "github" => handle_github(state, secret, headers, body).await,
-        "gitlab" => handle_gitlab(state, secret, headers, body).await,
+        // The GitHub App's single webhook URL carries a `{secret}` segment
+        // fixed at App registration; the delivery is authenticated by the
+        // App-level signature and resolved by its signed `installation.id`, so
+        // the segment is not read.
+        "github" => handle_github(state, headers, body).await,
         "linear" => handle_linear(state, secret, headers, body).await,
         "email" => handle_email(state, secret, headers, body).await,
         "whatsapp" => handle_whatsapp(state, secret, headers, body).await,
         "zulip" => handle_zulip(state, secret, headers, body).await,
         _ => generic_404(),
     }
+}
+
+/// `POST /api/v1/chat/{network}/webhook/{install_id}/{secret}`.
+///
+/// The per-install hook URL the server registers for a GitLab install
+/// (`specs/External-Conversation-Routing.md`, "Webhook receivers"; operator
+/// decision 2026-11-17, option (a)): the install resolves by its id and its
+/// routing secret together, on every deployment, including the real-hosted
+/// plane through the id-keyed resolver. Every other network, and an id that is
+/// not a number, gets the same generic 404 as an unregistered route.
+pub async fn handle_install_webhook(
+    State(state): State<AppState>,
+    Path((network, install_id, secret)): Path<(String, String, String)>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if network != "gitlab" {
+        return generic_404();
+    }
+    let Ok(install_id) = install_id.parse::<i64>() else {
+        return generic_404();
+    };
+    handle_gitlab(state, install_id, secret, headers, body).await
+}
+
+/// The path of the GitLab-facing tenant-exempt webhook route:
+/// `/api/v1/chat/gitlab/webhook/{install_id}/{secret}` with a numeric id and a
+/// non-empty secret. GitLab deliveries carry no user credential and are
+/// authenticated by the handler (the URL pair, then the hook's signature), so
+/// the tenant middleware lets exactly this shape through.
+pub fn is_gitlab_install_webhook_path(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("/api/v1/chat/gitlab/webhook/") else {
+        return false;
+    };
+    let mut segments = rest.split('/');
+    matches!(
+        (segments.next(), segments.next(), segments.next()),
+        (Some(id), Some(secret), None)
+            if !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()) && !secret.is_empty()
+    )
+}
+
+/// The path of the GitHub App's tenant-exempt webhook route:
+/// `/api/v1/chat/github/webhook/{segment}` with one non-empty segment. GitHub
+/// deliveries carry no user credential; the handler authenticates each by the
+/// App-level `X-Hub-Signature-256` before it reads anything else, so the
+/// tenant middleware lets exactly this shape through.
+pub fn is_github_app_webhook_path(path: &str) -> bool {
+    path.strip_prefix("/api/v1/chat/github/webhook/")
+        .is_some_and(|segment| !segment.is_empty() && !segment.contains('/'))
 }
 
 /// `GET /api/v1/chat/{network}/webhook/{secret}`.
@@ -726,16 +802,38 @@ fn constant_time_str_eq(a: &str, b: &str) -> bool {
 // GitHub-Channel M1
 // ---------------------------------------------------------------------------
 
-async fn handle_github(
-    state: AppState,
-    secret: String,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
-    // Step 1: dedup BEFORE anything else.  The X-GitHub-Delivery
-    // header is the canonical idempotency key.  Missing header → 400
-    // (we can't dedup without it, and accepting would risk
-    // double-dispatch on a retry).
+async fn handle_github(state: AppState, headers: HeaderMap, body: Bytes) -> Response {
+    // Step 1: verify the App-level signature BEFORE reading anything else
+    // (operator decision 2026-11-18; External-Conversation-Routing.md
+    // "Webhook receivers"). GitHub delivers every installation's events to the
+    // App's single webhook URL, signed with the App's one webhook secret
+    // (`ServerConfig::github_webhook_secret`); `verify_signature` compares the
+    // HMAC-SHA256 of the raw body in constant time. A server without the App
+    // secret configured can verify nothing, so it refuses every delivery.
+    // Neither the delivery id, the payload nor any install is read before this
+    // check passes, so an unsigned caller learns nothing and writes nothing.
+    let sig_header = headers
+        .get(github_sig::GITHUB_SIGNATURE_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let verified = match state.config.github_webhook_secret.as_deref() {
+        Some(app_secret) if !app_secret.is_empty() => {
+            github_sig::verify_signature(app_secret.as_bytes(), &body, sig_header)
+                .map_err(|err| format!("{err:?}"))
+        }
+        _ => Err("no App webhook secret is configured".to_string()),
+    };
+    if let Err(reason) = verified {
+        tracing::warn!(
+            reason = %reason,
+            "chat_webhook/github: App signature verification failed; returning 401"
+        );
+        return (StatusCode::UNAUTHORIZED, "").into_response();
+    }
+
+    // Step 2: the X-GitHub-Delivery header is the canonical idempotency key.
+    // Missing header → 400 (we can't dedup without it, and accepting would
+    // risk double-dispatch on a retry).
     let delivery_id = match headers
         .get(github_sig::GITHUB_DELIVERY_HEADER)
         .and_then(|v| v.to_str().ok())
@@ -752,53 +850,115 @@ async fn handle_github(
         .and_then(|v| v.to_str().ok())
         .map(String::from);
 
-    // Step 2: resolve the install by webhook-routing secret.  We need
-    // the install BEFORE the dedup write so we can record its row id
-    // (helpful for forensics on duplicate deliveries).
-    let install = match state.chat_org_installs.find_by_webhook_secret("github", &secret).await {
-        Ok(Some(i)) => i,
-        Ok(None) => return generic_404(),
+    // Step 3: parse the (now authenticated) envelope.  Malformed JSON → 400.
+    let envelope: serde_json::Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
         Err(err) => {
             tracing::warn!(
                 error = %err,
-                "chat_webhook/github: find_by_webhook_secret failed; returning 404"
+                "chat_webhook/github: malformed envelope JSON; returning 400"
             );
-            return generic_404();
+            return (StatusCode::BAD_REQUEST, "").into_response();
         }
     };
 
-    // Step 3: verify HMAC-SHA256 signature against the install's
-    // webhook secret BEFORE the dedup write.  GitHub publishes the
-    // signing secret separately from the URL-routing secret (the App's
-    // "Webhook secret" config); we store it under
-    // `install_metadata.signing_secret`.  The dedup `delivery_id` is
-    // attacker-influenced, so recording it before verifying the
-    // signature would let a caller who only knows the URL secret
-    // pre-insert a chosen id and suppress a later legitimate delivery.
-    let metadata = install.metadata_json();
-    let signing_secret = match metadata.get("signing_secret").and_then(|v| v.as_str()) {
-        Some(s) if !s.is_empty() => s.to_string(),
-        _ => {
-            tracing::warn!(
-                install_id = install.id,
-                "chat_webhook/github: install_metadata missing signing_secret"
-            );
-            return generic_404();
-        }
+    // Step 4: resolve the installs by the signed payload's `installation.id`.
+    // The App signature proves the id is GitHub's, which is what lets the
+    // real-hosted store resolve it through its id-keyed definer
+    // (Hosted-Tenant-Isolation.md rule 4). A delivery without an installation,
+    // or for an installation no active install carries, is the generic 404.
+    let Some(forge_installation_id) = github_installation_id_from_envelope(&envelope) else {
+        tracing::info!("chat_webhook/github: delivery names no installation; returning 404");
+        return generic_404();
     };
+    let installs =
+        match state.chat_org_installs.find_for_github_delivery(forge_installation_id).await {
+            Ok(installs) if !installs.is_empty() => installs,
+            Ok(_) => {
+                tracing::info!(
+                    installation_id = forge_installation_id,
+                    "chat_webhook/github: no install for the delivery's installation; returning 404"
+                );
+                return generic_404();
+            }
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "chat_webhook/github: install resolution failed; returning 404"
+                );
+                return generic_404();
+            }
+        };
 
-    let sig_header = headers
-        .get(github_sig::GITHUB_SIGNATURE_HEADER)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-    if let Err(err) = github_sig::verify_signature(signing_secret.as_bytes(), &body, sig_header) {
-        tracing::warn!(
-            install_id = install.id,
-            error = ?err,
-            "chat_webhook/github: signature verification failed; returning 401"
-        );
-        return (StatusCode::UNAUTHORIZED, "").into_response();
+    // Operator decision 2026-11-18, "apply in each, rows decide"
+    // (External-Conversation-Routing.md "Webhook receivers"): when several
+    // organizations' installs link the forge installation, the delivery is
+    // processed once per install, each in its own organization's scope, and
+    // what each organization holds decides what changes. With one install the
+    // answer is that install's; with several, a server error in any of them
+    // is answered so GitHub redelivers (the installs that completed see a
+    // duplicate: the badge confirmation is idempotent and the conversation
+    // half dedupes per install), and otherwise 200.
+    if let [install] = installs.as_slice() {
+        return handle_github_for_install(
+            &state,
+            install,
+            &delivery_id,
+            &delivery_id,
+            false,
+            forge_installation_id,
+            event_type_header.as_deref(),
+            &envelope,
+            &body,
+        )
+        .await;
     }
+    let mut failure = None;
+    for install in &installs {
+        // The delivery-id table's key is the delivery id alone, so each
+        // install records its own key to keep the redelivery dedupe per
+        // install.
+        let dedupe_key = format!("{delivery_id}/install/{}", install.id);
+        let response = handle_github_for_install(
+            &state,
+            install,
+            &delivery_id,
+            &dedupe_key,
+            true,
+            forge_installation_id,
+            event_type_header.as_deref(),
+            &envelope,
+            &body,
+        )
+        .await;
+        if response.status().is_server_error() && failure.is_none() {
+            failure = Some(response);
+        }
+    }
+    failure.unwrap_or_else(ok_empty_json)
+}
+
+/// One install's share of a verified GitHub delivery: the badge confirmation,
+/// then (on single-database deployments) the delivery dedupe under
+/// `dedupe_key`, the management events and the conversation dispatch, all
+/// acting on `install` alone. `shared` is set when several organizations'
+/// installs link the forge installation: a share then dispatches only for a
+/// project binding its own organization holds
+/// ([`crate::github_inbound::binding_routes_through`]).
+#[allow(clippy::too_many_arguments)]
+async fn handle_github_for_install(
+    state: &AppState,
+    install: &ChatOrgInstall,
+    delivery_id: &str,
+    dedupe_key: &str,
+    shared: bool,
+    forge_installation_id: u64,
+    event_type_header: Option<&str>,
+    envelope: &serde_json::Value,
+    body: &Bytes,
+) -> Response {
+    let state = state.clone();
+    let delivery_id = delivery_id.to_string();
 
     // Public-Telemetry-Badges M3: a verified merged `pull_request` confirms
     // the badge ledger's rows of that request, and nothing else. It runs
@@ -808,27 +968,37 @@ async fn handle_github(
     // whether the ledger held the request.
     if let Some(retry) = crate::badge_forge_webhook::apply_verified_delivery(
         &state,
-        &install,
+        install,
         ah_rest_api_contract::BadgeForgeKind::Github,
-        event_type_header.as_deref().unwrap_or(""),
-        &body,
+        event_type_header.unwrap_or(""),
+        body,
     )
     .await
     {
         return retry;
     }
 
-    // Step 4: INSERT OR IGNORE into chat_webhook_deliveries (AFTER the
-    // signature check).  When the row already exists this is a retry —
-    // return 200 immediately.
+    // On the real-hosted plane the conversation half of the handler has no
+    // store (`chat_webhook_deliveries` and `chat_project_bindings` exist only
+    // on single-database deployments), so a verified delivery is acknowledged
+    // once the badge confirmation has run (External-Conversation-Routing.md
+    // "Hosted storage").
+    if state.chat_org_installs.is_request_scoped() {
+        tracing::info!(
+            install_id = install.id,
+            "chat_webhook/github: verified delivery on the real-hosted plane; acknowledged"
+        );
+        return ok_empty_json();
+    }
+
+    // Step 5: INSERT OR IGNORE into chat_webhook_deliveries (AFTER the
+    // signature check: the delivery id is attacker-influenced, so recording
+    // it first would let an unsigned caller pre-insert a chosen id and
+    // suppress a later legitimate delivery).  When the row already exists
+    // this is a retry — return 200 immediately.
     match state
         .chat_webhook_deliveries
-        .record_if_new(
-            &delivery_id,
-            "github",
-            Some(install.id),
-            event_type_header.as_deref(),
-        )
+        .record_if_new(dedupe_key, "github", Some(install.id), event_type_header)
         .await
     {
         Ok(true) => { /* fresh delivery — proceed */ }
@@ -849,25 +1019,13 @@ async fn handle_github(
         }
     }
 
-    // Step 5: parse the envelope.  Malformed JSON → 400.
-    let envelope: serde_json::Value = match serde_json::from_slice(&body) {
-        Ok(v) => v,
-        Err(err) => {
-            tracing::warn!(
-                error = %err,
-                "chat_webhook/github: malformed envelope JSON; returning 400"
-            );
-            return (StatusCode::BAD_REQUEST, "").into_response();
-        }
-    };
-
-    let event_type = event_type_header.as_deref().unwrap_or("");
+    let event_type = event_type_header.unwrap_or("");
 
     // GitHub-Channel M2: maintenance events (repo.renamed,
     // installation_repositories.*) + M3 (installation.deleted).
     // Handled inline (no dispatcher invocation; no binding lookup).
-    if let Some(mgmt) = github_events::parse_management_event(event_type, &envelope) {
-        handle_github_management_event(&state, &install, mgmt).await;
+    if let Some(mgmt) = github_events::parse_management_event(event_type, envelope) {
+        handle_github_management_event(&state, install, mgmt).await;
         return ok_empty_json();
     }
 
@@ -876,29 +1034,29 @@ async fn handle_github(
     // delivery in-memory so the sweeper can re-dispatch it once the
     // pause window expires.  We still return 200 so GitHub does not
     // retry.
-    let installation_id = github_installation_id_from_envelope(&envelope);
-    if let Some(install_id) = installation_id {
+    {
         let now = chrono::Utc::now().timestamp();
-        if state.github_pause_state.is_paused(install_id, now) {
+        if state.github_pause_state.is_paused(forge_installation_id, now) {
             tracing::info!(
                 install_id = install.id,
-                installation_id = install_id,
+                installation_id = forge_installation_id,
                 delivery_id = %delivery_id,
                 "chat_webhook/github: install paused; queuing delivery"
             );
             state.github_pause_state.enqueue(
-                install_id,
+                forge_installation_id,
                 ah_bot_manager::QueuedDelivery {
                     delivery_id: delivery_id.clone(),
                     event_type: event_type.to_string(),
                     body: body.to_vec(),
+                    install_id: Some(install.id),
                 },
             );
             return ok_empty_json();
         }
     }
 
-    let parsed = match github_events::parse_inbound(event_type, &delivery_id, &envelope) {
+    let parsed = match github_events::parse_inbound(event_type, &delivery_id, envelope) {
         Some(p) => p,
         None => {
             // Acknowledge with 200 — events we don't model are not
@@ -907,7 +1065,7 @@ async fn handle_github(
         }
     };
 
-    let client = resolve_github_client(&state, &install);
+    let client = resolve_github_client(&state, install);
 
     // GitHub-Channel M2: `/connect <token>` and bare `/connect` are
     // carved out from the binding-lookup path so an unbound repo can
@@ -945,11 +1103,24 @@ async fn handle_github(
         _ => None,
     };
 
-    if binding.is_none() {
+    let Some(binding) = binding else {
         tracing::info!(
             install_id = install.id,
             repo_id = %parsed.repo_id,
             "chat_webhook/github: no active project binding; dropping"
+        );
+        return ok_empty_json();
+    };
+    // "Apply in each, rows decide" (External-Conversation-Routing.md
+    // "Webhook receivers"): the binding is a row of one organization, so of
+    // the installs sharing a forge installation only that organization's
+    // dispatches it.
+    if !crate::github_inbound::binding_routes_through(&binding, install, shared) {
+        tracing::info!(
+            install_id = install.id,
+            repo_id = %parsed.repo_id,
+            "chat_webhook/github: the project binding belongs to another organization \
+             linking this installation; dropping this install's share"
         );
         return ok_empty_json();
     }
@@ -974,25 +1145,24 @@ async fn handle_github(
         // pause-until in `github_pause_state`.  In that case we
         // queue the delivery for retry and 200 the caller (GitHub
         // must not retry — we own the retry policy).
-        if let Some(install_id) = installation_id {
-            let now = chrono::Utc::now().timestamp();
-            if state.github_pause_state.is_paused(install_id, now) {
-                tracing::info!(
-                    install_id = install.id,
-                    installation_id = install_id,
-                    delivery_id = %delivery_id,
-                    "chat_webhook/github: dispatch hit secondary rate limit; queuing delivery for retry"
-                );
-                state.github_pause_state.enqueue(
-                    install_id,
-                    ah_bot_manager::QueuedDelivery {
-                        delivery_id: delivery_id.clone(),
-                        event_type: event_type.to_string(),
-                        body: body.to_vec(),
-                    },
-                );
-                return ok_empty_json();
-            }
+        let now = chrono::Utc::now().timestamp();
+        if state.github_pause_state.is_paused(forge_installation_id, now) {
+            tracing::info!(
+                install_id = install.id,
+                installation_id = forge_installation_id,
+                delivery_id = %delivery_id,
+                "chat_webhook/github: dispatch hit secondary rate limit; queuing delivery for retry"
+            );
+            state.github_pause_state.enqueue(
+                forge_installation_id,
+                ah_bot_manager::QueuedDelivery {
+                    delivery_id: delivery_id.clone(),
+                    event_type: event_type.to_string(),
+                    body: body.to_vec(),
+                    install_id: Some(install.id),
+                },
+            );
+            return ok_empty_json();
         }
         tracing::warn!(
             install_id = install.id,
@@ -1048,8 +1218,7 @@ async fn handle_github_management_event(
             }
         }
         InstallationRepositoriesAdded {
-            installation_id,
-            repositories_added,
+            repositories_added, ..
         } => {
             // Refresh the install's cached repo allowlist.  We add the
             // newly-accessible repos to the existing list rather than
@@ -1058,7 +1227,6 @@ async fn handle_github_management_event(
             if let Err(err) = update_install_repos_with_delta(
                 state,
                 install,
-                installation_id,
                 &repositories_added,
                 /*add=*/ true,
             )
@@ -1072,8 +1240,8 @@ async fn handle_github_management_event(
             }
         }
         InstallationRepositoriesRemoved {
-            installation_id,
             repositories_removed,
+            ..
         } => {
             // Revoke any matching project bindings.
             for repo in &repositories_removed {
@@ -1093,7 +1261,6 @@ async fn handle_github_management_event(
             if let Err(err) = update_install_repos_with_delta(
                 state,
                 install,
-                installation_id,
                 &repositories_removed,
                 /*add=*/ false,
             )
@@ -1110,36 +1277,23 @@ async fn handle_github_management_event(
             installation_id,
             repositories,
         } => {
-            // Find every install row matching this installation_id and
-            // mark it revoked.  The dispatcher's
-            // `chat_org_installs.revoked_at` filter then makes future
-            // webhook deliveries on the same secret 404 silently.
-            let target = match state
-                .chat_org_installs
-                .find_by_installation_id("github", installation_id)
-                .await
-            {
-                Ok(Some(t)) => Some(t),
-                Ok(None) => Some(install.clone()),
-                Err(err) => {
-                    tracing::warn!(error = %err, "find_by_installation_id failed; falling back to URL-secret install");
-                    Some(install.clone())
-                }
-            };
-            if let Some(t) = target {
-                if let Err(err) = state.chat_org_installs.revoke(t.id).await {
-                    tracing::warn!(
-                        install_id = t.id,
-                        error = %err,
-                        "chat_webhook/github: installation.deleted revoke failed"
-                    );
-                } else {
-                    tracing::info!(
-                        install_id = t.id,
-                        installation_id = installation_id,
-                        "chat_webhook/github: installation.deleted; install row revoked"
-                    );
-                }
+            // Revoke the install this share of the delivery was resolved
+            // to. Every install linking the installation receives its own
+            // share (one per organization), so each linked install is
+            // revoked, and the `chat_org_installs.revoked_at` filter then
+            // makes future deliveries for the same installation 404.
+            if let Err(err) = state.chat_org_installs.revoke(install.id).await {
+                tracing::warn!(
+                    install_id = install.id,
+                    error = %err,
+                    "chat_webhook/github: installation.deleted revoke failed"
+                );
+            } else {
+                tracing::info!(
+                    install_id = install.id,
+                    installation_id = installation_id,
+                    "chat_webhook/github: installation.deleted; install row revoked"
+                );
             }
             // And revoke every project binding for the repos last known
             // to be accessible to this install.
@@ -1161,32 +1315,19 @@ async fn handle_github_management_event(
 }
 
 /// Update the install's cached repo allowlist by adding or removing
-/// the named repos.  Looks up the install by `installation_id` (which
-/// may differ from the install resolved by URL secret, although in
-/// practice they match — defensive lookup keeps things uniform).
+/// the named repos.  Looks up the install by `installation_id` (the
+/// delivery's install is resolved by the same id, so in practice they
+/// match — defensive lookup keeps things uniform).
 async fn update_install_repos_with_delta(
     state: &AppState,
     install: &ChatOrgInstall,
-    installation_id: u64,
     delta: &[github_events::GitHubInstallRepoRef],
     add: bool,
 ) -> anyhow::Result<()> {
-    // Resolve the install row matching `installation_id`.  Falls back
-    // to the URL-secret install when no row matches (the URL-secret
-    // resolution already implies the same install for the
-    // canonical M2 path).
-    let target = match state
-        .chat_org_installs
-        .find_by_installation_id("github", installation_id)
-        .await
-    {
-        Ok(Some(t)) => t,
-        Ok(None) => install.clone(),
-        Err(err) => {
-            tracing::warn!(error = %err, "find_by_installation_id failed; using URL-secret install");
-            install.clone()
-        }
-    };
+    // The install this share of the delivery was resolved to by the payload's
+    // installation id; an installation several organizations link updates
+    // each linked install in its own share.
+    let target = install.clone();
 
     let mut metadata = target.metadata_json();
     let map = metadata
@@ -1609,8 +1750,11 @@ async fn install_with_decrypted_tokens(
     out
 }
 
+/// A GitLab delivery to `/api/v1/chat/gitlab/webhook/{install_id}/{secret}`
+/// (the only GitLab hook URL; see [`handle_install_webhook`]).
 async fn handle_gitlab(
     state: AppState,
+    install_id: i64,
     secret: String,
     headers: HeaderMap,
     body: Bytes,
@@ -1628,14 +1772,16 @@ async fn handle_gitlab(
             }
         };
 
-    // Step 2: resolve the install by webhook-routing secret.
-    let install = match state.chat_org_installs.find_by_webhook_secret("gitlab", &secret).await {
+    // Step 2: resolve the install from the hook URL by its install id and
+    // routing secret together (the URL the server registers; resolvable on
+    // the real-hosted plane through the id-keyed definer).
+    let install = match state.chat_org_installs.find_for_gitlab_webhook(install_id, &secret).await {
         Ok(Some(i)) => i,
         Ok(None) => return generic_404(),
         Err(err) => {
             tracing::warn!(
                 error = %err,
-                "chat_webhook/gitlab: find_by_webhook_secret failed; returning 404"
+                "chat_webhook/gitlab: install resolution failed; returning 404"
             );
             return generic_404();
         }
@@ -1693,6 +1839,16 @@ async fn handle_gitlab(
     .await
     {
         return retry;
+    }
+
+    // The real-hosted plane has no conversation store (see the GitHub
+    // handler): the verified delivery is acknowledged after the confirmation.
+    if state.chat_org_installs.is_request_scoped() {
+        tracing::info!(
+            install_id = install.id,
+            "chat_webhook/gitlab: verified delivery on the real-hosted plane; acknowledged"
+        );
+        return ok_empty_json();
     }
 
     // Step 4: INSERT OR IGNORE into chat_webhook_deliveries (AFTER the

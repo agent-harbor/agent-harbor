@@ -8,7 +8,7 @@
  * (https://github.com/agent-harbor/oq) and reads its JSON output — the
  * operator decision of 2026-11-08 recorded in
  * `ah-lib/specs/Milestones-Files.md` § "Declarative Org-Document Schema &
- * oq". Rust links the same engine as the `oq-core` crate, pinned in
+ * oq". Rust links the same engine as the `org-query` crate, pinned in
  * `Cargo.lock`; the dev shell builds the CLI from that pin
  * (`nix/packages.nix`, `oq`).
  *

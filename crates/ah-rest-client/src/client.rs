@@ -210,6 +210,11 @@ pub struct RestClient {
     auth: AuthConfig,
     /// Renews the credential after a `401` ([`Self::with_credential_renewal`]).
     renewal: Option<RenewalHook>,
+    /// CA certificates trusted for this server besides the system roots
+    /// ([`crate::trust`]), kept so every rebuild of the HTTP transport
+    /// ([`Self::with_connect_timeout`], [`Self::with_persistent_transport`])
+    /// trusts them too.
+    server_anchors: Vec<reqwest::Certificate>,
 }
 
 /// A [`CredentialRenewal`] plus the credential it last produced.
@@ -239,8 +244,10 @@ impl std::fmt::Debug for RenewalHook {
 impl RestClient {
     /// Create a new REST client
     pub fn new(base_url: Url, auth: AuthConfig) -> Self {
-        let http_client =
-            Self::http_client_builder().build().expect("Failed to create HTTP client");
+        let anchors = crate::trust::anchors_for(&base_url);
+        let http_client = Self::http_client_builder(&anchors)
+            .build()
+            .expect("Failed to create HTTP client");
 
         Self {
             http_client,
@@ -248,6 +255,7 @@ impl RestClient {
             alternate_bases: Arc::new(Vec::new()),
             auth,
             renewal: None,
+            server_anchors: anchors,
         }
     }
 
@@ -463,8 +471,11 @@ impl RestClient {
     }
 
     /// The HTTP client settings every [`RestClient`] shares.
-    fn http_client_builder() -> reqwest::ClientBuilder {
-        HttpClient::builder().user_agent("ah-tui/1.0")
+    fn http_client_builder(anchors: &[reqwest::Certificate]) -> reqwest::ClientBuilder {
+        anchors.iter().cloned().fold(
+            HttpClient::builder().user_agent("ah-tui/1.0"),
+            reqwest::ClientBuilder::add_root_certificate,
+        )
     }
 
     /// Bound how long establishing a connection to the server may take
@@ -475,7 +486,9 @@ impl RestClient {
     /// the connection but never answers is bounded by the caller's own request
     /// timeout.
     pub fn with_connect_timeout(mut self, timeout: std::time::Duration) -> RestClientResult<Self> {
-        self.http_client = Self::http_client_builder().connect_timeout(timeout).build()?;
+        self.http_client = Self::http_client_builder(&self.server_anchors)
+            .connect_timeout(timeout)
+            .build()?;
         Ok(self)
     }
 
@@ -487,7 +500,8 @@ impl RestClient {
         mut self,
         transport: &PersistentTransport,
     ) -> RestClientResult<Self> {
-        self.http_client = transport.apply(Self::http_client_builder()).build()?;
+        self.http_client =
+            transport.apply(Self::http_client_builder(&self.server_anchors)).build()?;
         Ok(self)
     }
 
@@ -2276,6 +2290,16 @@ impl RestClient {
         self.get(&path).await
     }
 
+    /// The account limits the server serves (`GET /api/v1/account-limits`,
+    /// `specs/Account-Limits-Dashboard.md`): every account with its windows
+    /// and, on a hub, the fleet-wide `runway` of each (AL-AREQ13). The session
+    /// viewer's runway segment and account popup render what it serves.
+    pub async fn get_account_limits(
+        &self,
+    ) -> RestClientResult<ah_rest_api_contract::AccountLimitsList> {
+        self.get("/api/v1/account-limits").await
+    }
+
     /// Change a session's priority (`PATCH /api/v1/sessions/{id}`).
     ///
     /// The server records a `priority_changed` timeline event when the level
@@ -3130,6 +3154,44 @@ impl RestClient {
         workspace_id: &str,
     ) -> RestClientResult<ah_rest_api_contract::WorkspaceConfiguration> {
         self.get(&format!("/api/v1/workspaces/{workspace_id}/configuration")).await
+    }
+
+    /// The named starting-point definitions of workspace `workspace_id`
+    /// (`GET /api/v1/workspaces/{id}/starting-points`).
+    pub async fn list_named_starting_points(
+        &self,
+        workspace_id: &str,
+    ) -> RestClientResult<ah_rest_api_contract::NamedStartingPointList> {
+        self.get(&format!(
+            "/api/v1/workspaces/{workspace_id}/starting-points"
+        ))
+        .await
+    }
+
+    /// One named starting-point definition of workspace `workspace_id`.
+    pub async fn get_named_starting_point(
+        &self,
+        workspace_id: &str,
+        name: &str,
+    ) -> RestClientResult<ah_rest_api_contract::NamedStartingPoint> {
+        self.get(&format!(
+            "/api/v1/workspaces/{workspace_id}/starting-points/{name}"
+        ))
+        .await
+    }
+
+    /// Resolve a named starting point of workspace `workspace_id` to its
+    /// descriptor (`GET .../starting-points/{name}/resolution`). Pure: the
+    /// server plans from a recorded snapshot and never fetches.
+    pub async fn resolve_named_starting_point(
+        &self,
+        workspace_id: &str,
+        name: &str,
+    ) -> RestClientResult<ah_rest_api_contract::NamedStartingPointResolution> {
+        self.get(&format!(
+            "/api/v1/workspaces/{workspace_id}/starting-points/{name}/resolution"
+        ))
+        .await
     }
 
     /// Read the Org-Chart & Heartbeat projection of workspace `workspace_id`

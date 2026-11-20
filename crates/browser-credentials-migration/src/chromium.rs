@@ -392,6 +392,15 @@ impl ChromiumCookieStore {
 
     /// Read all cookies from this Chromium cookie store without domain filtering.
     pub fn read_all_cookies(&self) -> Result<Vec<Cookie>, CookieError> {
+        ah_foreign_helper::run_or_inline(
+            crate::CHROMIUM_COOKIES_READ_ALL_OPERATION,
+            self.profile_dir.clone(),
+            |profile_dir: PathBuf| Self::new(profile_dir).read_all_cookies_in_process(),
+        )
+    }
+
+    /// [`Self::read_all_cookies`] in this process: what the helper runs.
+    pub fn read_all_cookies_in_process(&self) -> Result<Vec<Cookie>, CookieError> {
         let conn = self.open_readonly()?;
         let mut stmt = conn.prepare(
             "SELECT host_key, name, value, encrypted_value, path, \
@@ -463,6 +472,15 @@ impl ChromiumCookieStore {
     /// (`expires_utc` is microseconds since 1601-01-01 UTC; 0 means a
     /// browser-session cookie).
     pub fn read_cookie_metadata(&self) -> Result<Vec<CookieMetadata>, CookieError> {
+        ah_foreign_helper::run_or_inline(
+            crate::CHROMIUM_COOKIES_METADATA_OPERATION,
+            self.profile_dir.clone(),
+            |profile_dir: PathBuf| Self::new(profile_dir).read_cookie_metadata_in_process(),
+        )
+    }
+
+    /// [`Self::read_cookie_metadata`] in this process: what the helper runs.
+    pub fn read_cookie_metadata_in_process(&self) -> Result<Vec<CookieMetadata>, CookieError> {
         crate::read_cookie_metadata_rows(
             &self.cookie_db_path(),
             &["cookies"],
@@ -506,93 +524,17 @@ impl CookieReader for ChromiumCookieStore {
     }
 
     fn read_cookies(&self, domains: &[&str]) -> Result<Vec<Cookie>, CookieError> {
-        let conn = self.open_readonly()?;
-        let expanded = Self::expand_domains(domains);
-
-        if expanded.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        let mut like_patterns: Vec<String> =
-            domains.iter().map(|d| format!("%.{}", d.trim_start_matches('.'))).collect();
-        like_patterns.sort();
-        like_patterns.dedup();
-
-        let placeholders: Vec<&str> = expanded.iter().map(|_| "?").collect();
-        let like_clauses: Vec<&str> = like_patterns.iter().map(|_| "host_key LIKE ?").collect();
-        let where_clause = if like_clauses.is_empty() {
-            format!("host_key IN ({})", placeholders.join(", "))
-        } else {
-            format!(
-                "host_key IN ({}) OR {}",
-                placeholders.join(", "),
-                like_clauses.join(" OR ")
-            )
-        };
-        let sql = format!(
-            "SELECT host_key, name, value, encrypted_value, path, \
-                    expires_utc, is_secure, is_httponly, samesite, \
-                    creation_utc, last_access_utc \
-             FROM cookies WHERE {where_clause}"
-        );
-
-        let mut stmt = conn.prepare(&sql)?;
-        let mut params: Vec<&dyn rusqlite::types::ToSql> =
-            expanded.iter().map(|s| s as &dyn rusqlite::types::ToSql).collect();
-        params.extend(like_patterns.iter().map(|s| s as &dyn rusqlite::types::ToSql));
-
-        let rows = stmt.query_map(rusqlite::params_from_iter(params.iter()), |row| {
-            let host_key: String = row.get(0)?;
-            let name: String = row.get(1)?;
-            let value: String = row.get(2)?;
-            let encrypted_value: Vec<u8> = row.get(3)?;
-            let path: String = row.get(4)?;
-            let expires_utc: i64 = row.get(5)?;
-            let is_secure: bool = row.get(6)?;
-            let is_httponly: bool = row.get(7)?;
-            let samesite: i32 = row.get(8)?;
-            let creation_utc: i64 = row.get(9)?;
-            let last_access_utc: i64 = row.get(10)?;
-
-            let cookie_value = if encrypted_value.is_empty() {
-                CookieValue::Plaintext(value)
-            } else {
-                CookieValue::ChromiumEncrypted {
-                    plaintext_field: value,
-                    encrypted_blob: encrypted_value,
-                }
-            };
-
-            let expires = if expires_utc == 0 {
-                CookieExpiry::Session
-            } else {
-                CookieExpiry::AtUnixSeconds(chromium_to_unix_seconds(expires_utc))
-            };
-
-            Ok(Cookie {
-                domain: host_key,
-                name,
-                path,
-                value: cookie_value,
-                expires,
-                secure: is_secure,
-                http_only: is_httponly,
-                same_site: SameSite::from_chromium(samesite),
-                created: chromium_to_unix_seconds(creation_utc),
-                last_accessed: chromium_to_unix_seconds(last_access_utc),
-            })
-        })?;
-
-        let mut cookies = Vec::new();
-        for row in rows {
-            match row {
-                Ok(cookie) => cookies.push(cookie),
-                Err(e) => warn!("Failed to read cookie row: {e}"),
-            }
-        }
-
-        debug!(count = cookies.len(), "Read cookies from Chromium store");
-        Ok(cookies)
+        ah_foreign_helper::run_or_inline(
+            crate::CHROMIUM_COOKIES_READ_OPERATION,
+            (
+                self.profile_dir.clone(),
+                domains.iter().map(|d| (*d).to_owned()).collect::<Vec<_>>(),
+            ),
+            |(profile_dir, domains): (PathBuf, Vec<String>)| {
+                let domains: Vec<&str> = domains.iter().map(String::as_str).collect();
+                Self::new(profile_dir).read_cookies_in_process(&domains)
+            },
+        )
     }
 }
 
@@ -637,94 +579,13 @@ fn normalize_unpartitioned_rows(conn: &Connection) -> Result<(), CookieError> {
 
 impl CookieWriter for ChromiumCookieStore {
     fn write_cookies(&self, cookies: &[Cookie]) -> Result<usize, CookieError> {
-        if cookies.is_empty() {
-            return Ok(0);
-        }
-
-        let conn = self.open_readwrite()?;
-        normalize_unpartitioned_rows(&conn)?;
-        let mut written = 0;
-
-        let mut delete_stmt =
-            conn.prepare("DELETE FROM cookies WHERE host_key = ?1 AND name = ?2 AND path = ?3")?;
-
-        // Use INSERT OR REPLACE to upsert cookies.
-        let mut stmt = conn.prepare(
-            "INSERT OR REPLACE INTO cookies (
-                creation_utc, host_key, top_frame_site_key, name, value,
-                encrypted_value, path, expires_utc, is_secure, is_httponly,
-                last_access_utc, has_expires, is_persistent, priority,
-                samesite, source_scheme, source_port, last_update_utc,
-                source_type, has_cross_site_ancestor
-            ) VALUES (
-                ?1, ?2, ?3, ?4, ?5,
-                ?6, ?7, ?8, ?9, ?10,
-                ?11, ?12, ?13, ?14,
-                ?15, ?16, ?17, ?18,
-                ?19, ?20
-            )",
-        )?;
-
-        for cookie in cookies {
-            let _ = delete_stmt.execute(params![&cookie.domain, &cookie.name, &cookie.path]);
-
-            let (value_field, encrypted_field): (String, Vec<u8>) = match &cookie.value {
-                CookieValue::Plaintext(v) => (v.clone(), Vec::new()),
-                CookieValue::ChromiumEncrypted {
-                    plaintext_field,
-                    encrypted_blob,
-                } => (plaintext_field.clone(), encrypted_blob.clone()),
-            };
-
-            let (expires_utc, has_expires, is_persistent) = match cookie.expires {
-                CookieExpiry::Session => (0i64, 0i32, 0i32),
-                CookieExpiry::AtUnixSeconds(s) => (unix_seconds_to_chromium(s), 1, 1),
-            };
-
-            // source_scheme: 0 = unset, 1 = non-secure, 2 = secure
-            let source_scheme: i32 = if cookie.secure { 2 } else { 1 };
-            let source_port: i32 = if cookie.secure { 443 } else { 80 };
-
-            let result = stmt.execute(params![
-                unix_seconds_to_chromium(cookie.created), // creation_utc
-                &cookie.domain,                           // host_key
-                "",                                       // top_frame_site_key
-                &cookie.name,                             // name
-                &value_field,                             // value
-                &encrypted_field,                         // encrypted_value
-                &cookie.path,                             // path
-                expires_utc,                              // expires_utc
-                cookie.secure,                            // is_secure
-                cookie.http_only,                         // is_httponly
-                unix_seconds_to_chromium(cookie.last_accessed), // last_access_utc
-                has_expires,                              // has_expires
-                is_persistent,                            // is_persistent
-                1i32,                                     // priority (1 = medium)
-                cookie.same_site.to_chromium(),           // samesite
-                source_scheme,                            // source_scheme
-                source_port,                              // source_port
-                unix_seconds_to_chromium(cookie.last_accessed), // last_update_utc
-                0i32,                                     // source_type (0 = unknown)
-                UNPARTITIONED_HAS_CROSS_SITE_ANCESTOR,    // has_cross_site_ancestor
-            ]);
-
-            match result {
-                Ok(_) => written += 1,
-                Err(e) => warn!(
-                    domain = %cookie.domain,
-                    name = %cookie.name,
-                    "Failed to write cookie: {e}"
-                ),
-            }
-        }
-
-        debug!(
-            written,
-            total = cookies.len(),
-            "Wrote cookies to Chromium store"
-        );
-        harden_cookie_storage_permissions(&self.cookie_db_path())?;
-        Ok(written)
+        ah_foreign_helper::run_or_inline(
+            crate::CHROMIUM_COOKIES_WRITE_OPERATION,
+            (self.profile_dir.clone(), cookies.to_vec()),
+            |(profile_dir, cookies): (PathBuf, Vec<Cookie>)| {
+                Self::new(profile_dir).write_cookies_in_process(&cookies)
+            },
+        )
     }
 }
 
@@ -1166,6 +1027,195 @@ fn non_empty_str(value: Option<&serde_json::Value>) -> Option<String> {
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
+
+/// The cookie-store operations that parse the store, run in this process.
+/// The trait methods above send them to the foreign-database helper in a
+/// process that must not parse a browser's store itself (the daemon, SDS3;
+/// `ah_foreign_helper`); the helper calls these.
+impl ChromiumCookieStore {
+    /// [`CookieReader::read_cookies`] in this process.
+    pub fn read_cookies_in_process(&self, domains: &[&str]) -> Result<Vec<Cookie>, CookieError> {
+        let conn = self.open_readonly()?;
+        let expanded = Self::expand_domains(domains);
+
+        if expanded.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut like_patterns: Vec<String> =
+            domains.iter().map(|d| format!("%.{}", d.trim_start_matches('.'))).collect();
+        like_patterns.sort();
+        like_patterns.dedup();
+
+        let placeholders: Vec<&str> = expanded.iter().map(|_| "?").collect();
+        let like_clauses: Vec<&str> = like_patterns.iter().map(|_| "host_key LIKE ?").collect();
+        let where_clause = if like_clauses.is_empty() {
+            format!("host_key IN ({})", placeholders.join(", "))
+        } else {
+            format!(
+                "host_key IN ({}) OR {}",
+                placeholders.join(", "),
+                like_clauses.join(" OR ")
+            )
+        };
+        let sql = format!(
+            "SELECT host_key, name, value, encrypted_value, path, \
+                    expires_utc, is_secure, is_httponly, samesite, \
+                    creation_utc, last_access_utc \
+             FROM cookies WHERE {where_clause}"
+        );
+
+        let mut stmt = conn.prepare(&sql)?;
+        let mut params: Vec<&dyn rusqlite::types::ToSql> =
+            expanded.iter().map(|s| s as &dyn rusqlite::types::ToSql).collect();
+        params.extend(like_patterns.iter().map(|s| s as &dyn rusqlite::types::ToSql));
+
+        let rows = stmt.query_map(rusqlite::params_from_iter(params.iter()), |row| {
+            let host_key: String = row.get(0)?;
+            let name: String = row.get(1)?;
+            let value: String = row.get(2)?;
+            let encrypted_value: Vec<u8> = row.get(3)?;
+            let path: String = row.get(4)?;
+            let expires_utc: i64 = row.get(5)?;
+            let is_secure: bool = row.get(6)?;
+            let is_httponly: bool = row.get(7)?;
+            let samesite: i32 = row.get(8)?;
+            let creation_utc: i64 = row.get(9)?;
+            let last_access_utc: i64 = row.get(10)?;
+
+            let cookie_value = if encrypted_value.is_empty() {
+                CookieValue::Plaintext(value)
+            } else {
+                CookieValue::ChromiumEncrypted {
+                    plaintext_field: value,
+                    encrypted_blob: encrypted_value,
+                }
+            };
+
+            let expires = if expires_utc == 0 {
+                CookieExpiry::Session
+            } else {
+                CookieExpiry::AtUnixSeconds(chromium_to_unix_seconds(expires_utc))
+            };
+
+            Ok(Cookie {
+                domain: host_key,
+                name,
+                path,
+                value: cookie_value,
+                expires,
+                secure: is_secure,
+                http_only: is_httponly,
+                same_site: SameSite::from_chromium(samesite),
+                created: chromium_to_unix_seconds(creation_utc),
+                last_accessed: chromium_to_unix_seconds(last_access_utc),
+            })
+        })?;
+
+        let mut cookies = Vec::new();
+        for row in rows {
+            match row {
+                Ok(cookie) => cookies.push(cookie),
+                Err(e) => warn!("Failed to read cookie row: {e}"),
+            }
+        }
+
+        debug!(count = cookies.len(), "Read cookies from Chromium store");
+        Ok(cookies)
+    }
+
+    /// [`CookieWriter::write_cookies`] in this process.
+    pub fn write_cookies_in_process(&self, cookies: &[Cookie]) -> Result<usize, CookieError> {
+        if cookies.is_empty() {
+            return Ok(0);
+        }
+
+        let conn = self.open_readwrite()?;
+        normalize_unpartitioned_rows(&conn)?;
+        let mut written = 0;
+
+        let mut delete_stmt =
+            conn.prepare("DELETE FROM cookies WHERE host_key = ?1 AND name = ?2 AND path = ?3")?;
+
+        // Use INSERT OR REPLACE to upsert cookies.
+        let mut stmt = conn.prepare(
+            "INSERT OR REPLACE INTO cookies (
+                creation_utc, host_key, top_frame_site_key, name, value,
+                encrypted_value, path, expires_utc, is_secure, is_httponly,
+                last_access_utc, has_expires, is_persistent, priority,
+                samesite, source_scheme, source_port, last_update_utc,
+                source_type, has_cross_site_ancestor
+            ) VALUES (
+                ?1, ?2, ?3, ?4, ?5,
+                ?6, ?7, ?8, ?9, ?10,
+                ?11, ?12, ?13, ?14,
+                ?15, ?16, ?17, ?18,
+                ?19, ?20
+            )",
+        )?;
+
+        for cookie in cookies {
+            let _ = delete_stmt.execute(params![&cookie.domain, &cookie.name, &cookie.path]);
+
+            let (value_field, encrypted_field): (String, Vec<u8>) = match &cookie.value {
+                CookieValue::Plaintext(v) => (v.clone(), Vec::new()),
+                CookieValue::ChromiumEncrypted {
+                    plaintext_field,
+                    encrypted_blob,
+                } => (plaintext_field.clone(), encrypted_blob.clone()),
+            };
+
+            let (expires_utc, has_expires, is_persistent) = match cookie.expires {
+                CookieExpiry::Session => (0i64, 0i32, 0i32),
+                CookieExpiry::AtUnixSeconds(s) => (unix_seconds_to_chromium(s), 1, 1),
+            };
+
+            // source_scheme: 0 = unset, 1 = non-secure, 2 = secure
+            let source_scheme: i32 = if cookie.secure { 2 } else { 1 };
+            let source_port: i32 = if cookie.secure { 443 } else { 80 };
+
+            let result = stmt.execute(params![
+                unix_seconds_to_chromium(cookie.created), // creation_utc
+                &cookie.domain,                           // host_key
+                "",                                       // top_frame_site_key
+                &cookie.name,                             // name
+                &value_field,                             // value
+                &encrypted_field,                         // encrypted_value
+                &cookie.path,                             // path
+                expires_utc,                              // expires_utc
+                cookie.secure,                            // is_secure
+                cookie.http_only,                         // is_httponly
+                unix_seconds_to_chromium(cookie.last_accessed), // last_access_utc
+                has_expires,                              // has_expires
+                is_persistent,                            // is_persistent
+                1i32,                                     // priority (1 = medium)
+                cookie.same_site.to_chromium(),           // samesite
+                source_scheme,                            // source_scheme
+                source_port,                              // source_port
+                unix_seconds_to_chromium(cookie.last_accessed), // last_update_utc
+                0i32,                                     // source_type (0 = unknown)
+                UNPARTITIONED_HAS_CROSS_SITE_ANCESTOR,    // has_cross_site_ancestor
+            ]);
+
+            match result {
+                Ok(_) => written += 1,
+                Err(e) => warn!(
+                    domain = %cookie.domain,
+                    name = %cookie.name,
+                    "Failed to write cookie: {e}"
+                ),
+            }
+        }
+
+        debug!(
+            written,
+            total = cookies.len(),
+            "Wrote cookies to Chromium store"
+        );
+        harden_cookie_storage_permissions(&self.cookie_db_path())?;
+        Ok(written)
+    }
+}
 
 #[cfg(test)]
 mod tests {

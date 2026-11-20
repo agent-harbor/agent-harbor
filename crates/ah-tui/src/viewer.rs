@@ -10,6 +10,7 @@
 // See: specs/ah-agent-record.md section 6 for complete specification
 
 use crate::session_viewer_deps::AgentSessionDependencies;
+use crate::settings::KeyboardOperation;
 use crate::settings::Settings;
 use crate::terminal::{self, TerminalConfig};
 use crate::theme::Theme;
@@ -244,6 +245,11 @@ pub struct ViewerContextBreakdown {
     /// The template the last frame laid the row out from, which a click on
     /// a contributed widget resolves its index against.
     last_template: Option<crate::view::status_bar::StatusTemplate>,
+    /// The version popup's sources and its requests (SVSB-AREQ12, § Version
+    /// popup, "In a replay"): the local version the `ah` binary handed the
+    /// viewer, the hubs asked when the popup opens, and the recording's
+    /// agent.
+    versions: crate::view_model::version_popup::VersionPopupModel,
 }
 
 /// The one-row status bar of a standalone viewer whose session uses the
@@ -290,6 +296,7 @@ impl ViewerContextBreakdown {
             layout: settings.status_bar_layout.clone(),
             widgets: crate::status_widgets::StatusWidgetHost::from_env(),
             last_template: None,
+            versions: Default::default(),
         }
     }
 
@@ -309,6 +316,7 @@ impl ViewerContextBreakdown {
     pub fn apply_to(&self, view_model: &mut SessionViewerViewModel) {
         view_model.set_footer_context_percent(self.usage.context_percent());
         view_model.set_footer_cost(self.usage.cost_segment());
+        view_model.footer_model = self.usage.current_model();
         view_model.set_status_row_gutter_setting(self.gutter);
         view_model.set_status_bar_layout(self.layout.clone());
     }
@@ -340,6 +348,68 @@ impl ViewerContextBreakdown {
     /// Whether the cost popup is open.
     pub fn cost_popup_open(&self) -> bool {
         self.popup_is(&crate::view::status_popup::StatusPopupKind::Cost)
+    }
+
+    /// Whether the version popup is open.
+    pub fn version_popup_open(&self) -> bool {
+        self.popup_is(&crate::view::status_popup::StatusPopupKind::Version)
+    }
+
+    /// Open the context breakdown popup: a click on `N% ctx`, or the leader
+    /// followed by `c` (LRK-AREQ9).
+    pub fn open_context_popup(&mut self) {
+        self.close_popup();
+        self.popup = Some(crate::view::context_breakdown::context_popup());
+    }
+
+    /// Open the cost popup anchored to the cost segment: the leader followed
+    /// by `$` (LRK-AREQ9).
+    pub fn open_cost_popup(&mut self) {
+        self.close_popup();
+        self.popup = Some(crate::view::cost_popup::cost_popup_at(0));
+    }
+
+    /// Open the version popup (SVSB-AREQ12): a click on the leader-mode row's
+    /// version item, or the leader followed by `v` (LRK-AREQ9). Opening asks
+    /// the daemon for its hubs and each hub for its version.
+    pub fn open_version_popup(&mut self) {
+        self.close_popup();
+        self.popup = Some(crate::view::version_popup::version_popup());
+        self.versions.open();
+    }
+
+    /// The version popup's sources and the state of its requests.
+    pub fn version_popup(&self) -> &crate::view_model::version_popup::VersionPopupModel {
+        &self.versions
+    }
+
+    /// Set what the version popup and the version item show besides the
+    /// hubs: the local version the `ah` binary hands over, the daemon whose
+    /// hubs are listed, and the recording's agent.
+    pub fn set_version_sources(
+        &mut self,
+        sources: crate::view_model::version_popup::VersionSources,
+    ) {
+        self.versions.set_sources(sources);
+    }
+
+    /// Whether a hub or the daemon answered the version popup since the last
+    /// check: the replay loop redraws the popup.
+    pub fn version_popup_changed(&self) -> bool {
+        self.versions.changed()
+    }
+
+    /// Close the open popup; the version popup's requests still awaited are
+    /// not asked for any more.
+    fn close_popup(&mut self) {
+        self.popup = None;
+        self.versions.close();
+    }
+
+    /// The status row action whose hit zone the last frame drew at
+    /// (`column`, `row`), if any.
+    pub fn hit_at(&self, column: u16, row: u16) -> Option<SessionViewerMouseAction> {
+        self.hits.hit_test(column, row).map(|hit| hit.action.clone())
     }
 
     /// Draw `view_model`'s frame, keeping its status row's hit zones, then
@@ -381,10 +451,7 @@ impl ViewerContextBreakdown {
                 anchor,
                 &self.usage,
                 &mut self.widgets,
-                // The replay viewer cannot open the version popup: it has
-                // no leader-mode row (Session-Viewer-Status-Bar.md § Open
-                // questions, question 3).
-                None,
+                Some(&self.versions),
                 theme,
             );
         }
@@ -414,7 +481,8 @@ impl ViewerContextBreakdown {
     }
 
     /// A left click at (`column`, `row`): on `N% ctx` it opens the
-    /// breakdown, on the cost or the spending rate the cost popup, on a
+    /// breakdown, on the cost or the spending rate the cost popup, on the
+    /// leader-mode row's version item the version popup (SVSB-AREQ12), on a
     /// contributed widget its action (SVSB-AREQ9); while a popup is open
     /// (SVSB-AREQ11), a click outside it closes it and does nothing else, and
     /// one inside runs its content's target there (the cost popup's
@@ -423,7 +491,7 @@ impl ViewerContextBreakdown {
         use crate::view::status_popup::{PopupClickOutcome, StatusPopupKind};
         if let Some(popup) = self.popup.as_mut() {
             match popup.handle_click(column, row) {
-                PopupClickOutcome::Close => self.popup = None,
+                PopupClickOutcome::Close => self.close_popup(),
                 PopupClickOutcome::Action(action) => self.run_popup_action(action),
                 PopupClickOutcome::Taken => {}
             }
@@ -458,25 +526,30 @@ impl ViewerContextBreakdown {
                 self.popup = Some(crate::view::cost_popup::cost_popup_at(at));
                 true
             }
+            SessionViewerMouseAction::OpenVersionPopup => {
+                self.open_version_popup();
+                true
+            }
             _ => false,
         }
     }
 
-    /// A key: while a popup is open it takes every key (SVSB-AREQ11): `Esc`
-    /// closes it, the scroll keys scroll it, its content's keys act (`Space`
-    /// or `Enter` toggles the cost popup's checkbox); otherwise no key is
-    /// taken. The popups open from the row's segments only: the context
-    /// breakdown's key is the live recorder's leader follower `c`, and `F2`
-    /// is the Agent Activity view's context sidebar, not a key of this
-    /// viewer (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ3). Returns
-    /// whether the key was taken.
+    /// A key: while a popup is open it takes every key (SVSB-AREQ11), the
+    /// leader included: `Esc` closes it, the scroll keys scroll it, its
+    /// content's keys act (`Space` or `Enter` toggles the cost popup's
+    /// checkbox); otherwise no key is taken. The popups open from the row's
+    /// segments and from the replay viewer's leader followers
+    /// ([`ReplayViewer`], LRK-AREQ9); `F2` is the Agent Activity view's
+    /// context sidebar, not a key of this viewer
+    /// (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ3). Returns whether the
+    /// key was taken.
     pub fn handle_key(&mut self, key: &KeyEvent) -> bool {
         use crate::view::status_popup::PopupKeyOutcome;
         let Some(popup) = self.popup.as_mut() else {
             return false;
         };
         match popup.handle_key(key) {
-            PopupKeyOutcome::Close => self.popup = None,
+            PopupKeyOutcome::Close => self.close_popup(),
             PopupKeyOutcome::Action(action) => self.run_popup_action(action),
             PopupKeyOutcome::Taken => {}
         }
@@ -567,7 +640,385 @@ pub(crate) async fn launch_task_from_instruction(
     }
 }
 
-// Viewer state for the terminal display
+/// What a key did in the `.ahr` replay viewer ([`ReplayViewer::handle_key`]).
+#[derive(Debug, Clone, PartialEq)]
+pub enum ReplayKeyOutcome {
+    /// Agent Harbor's leader layer took the key and the view's own keys never
+    /// saw it: an open status-row popup, the leader, the key after the leader
+    /// (a follower, `Esc` or a discarded key), or a key release.
+    Taken,
+    /// The view's own key routing handled it: a bare key, the instruction
+    /// overlay or a search (a key none of them uses does nothing).
+    View,
+    /// `Enter` in the instruction overlay: launch a task from the
+    /// instruction at the current snapshot with the agents it selected. The
+    /// loop runs the launch ([`launch_task_from_instruction`]).
+    Launch {
+        instruction: String,
+        agents: Vec<ah_domain_types::AgentChoice>,
+    },
+    /// The viewer quits: `q`, or the second `Esc`.
+    Quit,
+}
+
+/// The `.ahr` replay viewer (`ah agent replay --viewer`): its view model, its
+/// status row's popups and its leader (`specs/ah-agent-record.md` §6.0.5
+/// LRK-AREQ9), with every key and mouse event routed here, apart from any
+/// terminal, so the routing a test drives on ratatui's `TestBackend` is the
+/// one [`ViewerEventLoop`] runs.
+///
+/// Key routing, in order:
+///
+/// 1. a key release does nothing (only presses and auto-repeats act);
+/// 2. an open status-row popup takes every key, the leader included
+///    (SVSB-AREQ11);
+/// 3. an auto-repeat of a held leader does nothing, and leaves leader mode
+///    as it was (LRK-AREQ2);
+/// 4. in leader mode the key is a follower: `c`, `$` and `v`
+///    ([`crate::live_keys::REPLAY_FOLLOWERS`], with or without Shift) open
+///    the context breakdown, the cost popup and the version popup; `Esc`
+///    leaves leader mode without arming the exit confirmation; any other key
+///    is discarded (leader `q` does not quit);
+/// 5. outside the instruction overlay and a search, which take the leader
+///    like any other key, a press of `keys:ah-leader` (every spelling the
+///    user's keymap matches) enters leader mode;
+/// 6. everything else is the viewer's own bare keys, exactly as before the
+///    leader: `q`, `i`, `/`, the scroll keys, `[`/`]`, the snapshot keys and
+///    `Esc` (twice to quit).
+pub struct ReplayViewer {
+    view_model: SessionViewerViewModel,
+    /// The status row's segments and the one open popup.
+    context: ViewerContextBreakdown,
+    /// The user's settings: the keymap the leader, its followers and the
+    /// snapshot keys resolve against (`[tui.keymap]`), and the status row's.
+    settings: Settings,
+    /// How the caption names the leader in this host (LRK-AREQ2).
+    leader_form: crate::live_keys::LeaderForm,
+    /// Leader mode: the next key press is a follower (LRK-AREQ9).
+    leader_pending: bool,
+    theme: Theme,
+}
+
+impl ReplayViewer {
+    /// A replay viewer over `view_model` with the default settings and no
+    /// usage source; [`Self::set_session_usage_with_settings`] attaches the
+    /// recording's.
+    pub fn new(view_model: SessionViewerViewModel, theme: Theme) -> Self {
+        Self {
+            view_model,
+            context: ViewerContextBreakdown::default(),
+            settings: Settings::default(),
+            leader_form: crate::live_keys::LeaderForm::default(),
+            leader_pending: false,
+            theme,
+        }
+    }
+
+    /// Attach the view's usage source (the recording's usage records) with
+    /// the cost figure, rate window, gutter, templates and keymap `settings`
+    /// configure. The version popup's sources are kept.
+    pub fn set_session_usage_with_settings(
+        &mut self,
+        usage: crate::view_model::context_breakdown::SessionUsage,
+        settings: &Settings,
+    ) {
+        let sources = self.context.version_popup().sources().clone();
+        self.context = ViewerContextBreakdown::with_settings(usage, settings);
+        self.context.set_version_sources(sources);
+        self.context.apply_to(&mut self.view_model);
+        self.settings = settings.clone();
+    }
+
+    /// Set the version popup's sources (SVSB-AREQ12, "In a replay").
+    pub fn set_version_sources(
+        &mut self,
+        sources: crate::view_model::version_popup::VersionSources,
+    ) {
+        self.context.set_version_sources(sources);
+    }
+
+    /// Name the leader as `form` in the status row's caption (LRK-AREQ2):
+    /// the replay command passes [`crate::live_keys::LeaderForm::detect`].
+    pub fn set_leader_form(&mut self, form: crate::live_keys::LeaderForm) {
+        self.leader_form = form;
+    }
+
+    /// The view model.
+    pub fn view_model(&self) -> &SessionViewerViewModel {
+        &self.view_model
+    }
+
+    /// See [`Self::view_model`].
+    pub fn view_model_mut(&mut self) -> &mut SessionViewerViewModel {
+        &mut self.view_model
+    }
+
+    /// The status row's segments and popups.
+    pub fn context(&self) -> &ViewerContextBreakdown {
+        &self.context
+    }
+
+    /// See [`Self::context`] (a pinned clock, a test's widget feed).
+    pub fn context_mut(&mut self) -> &mut ViewerContextBreakdown {
+        &mut self.context
+    }
+
+    /// The open status-row popup, if any.
+    pub fn status_popup(&self) -> Option<&crate::view::status_popup::StatusPopup> {
+        self.context.status_popup()
+    }
+
+    /// Whether leader mode is active: the next key press is a follower.
+    pub fn leader_pending(&self) -> bool {
+        self.leader_pending
+    }
+
+    /// Draw the frame: the status row with the leader caption, or the
+    /// leader-mode row while leader mode is active, then the open popup.
+    pub fn render(&mut self, frame: &mut Frame) {
+        let keymap = self.settings.keymap();
+        self.view_model.status_shortcuts =
+            crate::live_keys::replay_status_shortcuts(&keymap, self.leader_form);
+        self.view_model.replay_leader =
+            Some(crate::view_model::session_viewer_model::ReplayLeaderRow {
+                leader_followers: self
+                    .leader_pending
+                    .then(|| crate::live_keys::replay_leader_followers(&keymap)),
+                version_item: self
+                    .leader_pending
+                    .then(|| self.context.version_popup().item_version()),
+            });
+        self.context.render(frame, &mut self.view_model, &self.theme);
+    }
+
+    /// Route one key event (see the type's documentation for the order).
+    pub fn handle_key(&mut self, key: KeyEvent) -> ReplayKeyOutcome {
+        use ratatui::crossterm::event::KeyEventKind;
+        if key.kind == KeyEventKind::Release {
+            return ReplayKeyOutcome::Taken;
+        }
+        // The open popup takes every key (§ Popups).
+        if self.context.handle_key(&key) {
+            return ReplayKeyOutcome::Taken;
+        }
+        let keymap = self.settings.keymap();
+        let overlay = self.view_model.task_entry_visible || self.view_model.search_state.is_some();
+        let is_leader = !overlay && keymap.matches(KeyboardOperation::AhLeader, &key);
+        if is_leader && key.kind == KeyEventKind::Repeat {
+            return ReplayKeyOutcome::Taken;
+        }
+        if std::mem::take(&mut self.leader_pending) {
+            self.run_follower(&key, &keymap);
+            return ReplayKeyOutcome::Taken;
+        }
+        if is_leader {
+            self.leader_pending = true;
+            self.disarm_exit_confirmation();
+            return ReplayKeyOutcome::Taken;
+        }
+        self.handle_view_key(key)
+    }
+
+    /// The key after the leader (LRK-AREQ9).
+    fn run_follower(&mut self, key: &KeyEvent, keymap: &crate::settings::KeymapConfig) {
+        if key.code == KeyCode::Esc {
+            return;
+        }
+        match crate::live_keys::replay_follower_for(keymap, key) {
+            Some(KeyboardOperation::ShowContextBreakdown) => self.context.open_context_popup(),
+            Some(KeyboardOperation::ShowCostBreakdown) => self.context.open_cost_popup(),
+            Some(KeyboardOperation::ShowVersionPopup) => self.context.open_version_popup(),
+            // Meant for Agent Harbor, so never run as the viewer's own key.
+            _ => {}
+        }
+    }
+
+    fn disarm_exit_confirmation(&mut self) {
+        self.view_model.exit_confirmation_armed = false;
+        self.view_model.status_bar.exit_confirmation_message = None;
+    }
+
+    /// Handle ESC key dismissal logic (similar to dashboard's handle_dismiss_overlay)
+    fn handle_dismiss_overlay(&mut self) -> bool {
+        // First priority: dismiss instruction entry if it exists
+        if self.view_model.task_entry_visible {
+            self.view_model.cancel_instruction_overlay();
+            // Don't return here - continue to check for exit confirmation
+        }
+
+        // Second priority: exit search mode if active
+        if self.view_model.search_state.is_some() {
+            self.view_model.exit_search();
+            self.disarm_exit_confirmation();
+            return false;
+        }
+
+        // Third priority: handle exit confirmation (return expression style)
+        if self.view_model.exit_confirmation_armed {
+            // Second ESC - quit
+            true
+        } else {
+            // First ESC - arm confirmation
+            self.view_model.exit_confirmation_armed = true;
+            self.view_model.status_bar.exit_confirmation_message =
+                Some("Press ESC again to quit".to_string());
+            false
+        }
+    }
+
+    /// The viewer's own keys, as they were before the leader.
+    fn handle_view_key(&mut self, key: KeyEvent) -> ReplayKeyOutcome {
+        // Clear exit confirmation on any non-ESC key
+        if !matches!(key.code, KeyCode::Esc) {
+            self.disarm_exit_confirmation();
+        }
+
+        // Handle ESC key with dismiss overlay logic
+        if key.code == KeyCode::Esc {
+            return if self.handle_dismiss_overlay() {
+                ReplayKeyOutcome::Quit
+            } else {
+                ReplayKeyOutcome::View
+            };
+        }
+
+        // Check if this is a MoveToPreviousSnapshot or MoveToNextSnapshot operation that should be handled
+        // by the session viewer model even when task entry is visible
+        if let Some(operation) = SESSION_VIEWER_MODE.resolve_key_to_operation(&key, &self.settings)
+        {
+            if matches!(
+                operation,
+                KeyboardOperation::MoveToPreviousSnapshot | KeyboardOperation::MoveToNextSnapshot
+            ) {
+                // These operations should be handled by the session viewer model
+                // Convert to SessionViewerMsg and handle it
+                let msgs = self.view_model.update(SessionViewerMsg::Key(key));
+                // Process any returned messages (though these operations typically return empty vec)
+                if msgs.contains(&super::Msg::Quit) {
+                    return ReplayKeyOutcome::Quit;
+                }
+                return ReplayKeyOutcome::View;
+            }
+        }
+
+        // First handle draft card input if it exists
+        if self.view_model.task_entry_visible {
+            let handled = self.view_model.handle_instruction_key(&key);
+            if handled {
+                return ReplayKeyOutcome::View;
+            }
+
+            if key.code == KeyCode::Enter {
+                if let Some(instruction) = self.view_model.instruction_text() {
+                    self.view_model.cancel_instruction_overlay();
+                    let agents = self
+                        .view_model
+                        .task_entry_overlay()
+                        .map(|entry| entry.selected_agents.clone())
+                        .unwrap_or_default();
+                    return ReplayKeyOutcome::Launch {
+                        instruction,
+                        agents,
+                    };
+                }
+                return ReplayKeyOutcome::View;
+            }
+
+            // If the overlay is active, consume all other keys
+            return ReplayKeyOutcome::View;
+        }
+
+        // Handle keys that are not for the draft card
+
+        match key.code {
+            KeyCode::Char('q') => {
+                return ReplayKeyOutcome::Quit;
+            }
+            KeyCode::Char('i') if key.modifiers.is_empty() => {
+                let row_id = self.view_model.scroll_offset.as_usize().to_string();
+                self.view_model.start_instruction_overlay(&row_id, None);
+            }
+            KeyCode::Char('/') => {
+                self.view_model.start_search();
+            }
+            KeyCode::Up => {
+                self.view_model.scroll_up(1);
+            }
+            KeyCode::Down => {
+                self.view_model.scroll_down(1, self.view_model.display_rows() as usize);
+            }
+            KeyCode::PageUp => {
+                let viewport = self.view_model.display_rows() as usize;
+                self.view_model.scroll_up(viewport);
+            }
+            KeyCode::PageDown => {
+                let viewport = self.view_model.display_rows() as usize;
+                self.view_model.scroll_down(viewport, viewport);
+            }
+            KeyCode::Char('[') => {
+                self.view_model.prev_search_result();
+            }
+            KeyCode::Char(']') => {
+                self.view_model.next_search_result();
+            }
+            _ => {}
+        }
+
+        ReplayKeyOutcome::View
+    }
+
+    /// Route one mouse event: the wheel scrolls the view, a left click on the
+    /// leader caption enters leader mode (LRK-AREQ9), one on a segment or the
+    /// version item opens its popup (and ends leader mode). While a status-row
+    /// popup is open only a left click does anything (SVSB-AREQ11, "Clicks"):
+    /// the wheel scrolls nothing under it.
+    pub fn handle_mouse(&mut self, mouse: MouseEvent) {
+        let left_press = matches!(
+            mouse.kind,
+            event::MouseEventKind::Down(event::MouseButton::Left)
+        );
+        if self.context.any_popup_open() && !left_press {
+            return;
+        }
+        match mouse.kind {
+            event::MouseEventKind::Down(event::MouseButton::Left) => {
+                if !self.context.any_popup_open()
+                    && matches!(
+                        self.context.hit_at(mouse.column, mouse.row),
+                        Some(SessionViewerMouseAction::EnterLeader)
+                    )
+                {
+                    self.leader_pending = true;
+                    return;
+                }
+                // `? All shortcuts` opens the help modal, as `?` does
+                // (SVSB-AREQ14).
+                if !self.context.any_popup_open()
+                    && matches!(
+                        self.context.hit_at(mouse.column, mouse.row),
+                        Some(SessionViewerMouseAction::ShowAllShortcuts)
+                    )
+                {
+                    self.view_model.show_shortcut_help = true;
+                    return;
+                }
+                self.context.handle_click(mouse.column, mouse.row);
+                if self.context.any_popup_open() {
+                    self.leader_pending = false;
+                }
+            }
+            event::MouseEventKind::ScrollUp | event::MouseEventKind::ScrollLeft => {
+                // ScrollLeft included: Ghostty+tmux 3.6 encodes vertical wheel as
+                // SGR buttons 6/7 (horizontal) instead of 4/5 (vertical).
+                let _ = self.view_model.update(SessionViewerMsg::MouseScrollUp);
+            }
+            event::MouseEventKind::ScrollDown | event::MouseEventKind::ScrollRight => {
+                let _ = self.view_model.update(SessionViewerMsg::MouseScrollDown);
+            }
+            _ => {}
+        }
+    }
+}
 
 // Restore terminal state when the event loop drops
 impl Drop for ViewerEventLoop {
@@ -578,10 +1029,11 @@ impl Drop for ViewerEventLoop {
     }
 }
 
-/// Event loop for the terminal viewer
+/// Event loop for the terminal viewer: a [`ReplayViewer`] on the real
+/// terminal, and the task launch its instruction overlay asks for.
 pub struct ViewerEventLoop {
     terminal: Terminal<CrosstermBackend<io::Stdout>>,
-    view_model: SessionViewerViewModel,
+    viewer: ReplayViewer,
     config: ViewerConfig,
     task_manager: std::sync::Arc<dyn TaskManager>,
     /// Multiplexer-backed launcher for the instruction-overlay launch flow
@@ -589,9 +1041,6 @@ pub struct ViewerEventLoop {
     /// "launch_task moved" failure from the headless task manager.
     session_launcher:
         Option<std::sync::Arc<crate::view_model::dashboard_model::DashboardSessionLauncher>>,
-    theme: Theme,
-    /// `N% ctx` and its breakdown popup (SVSB-AREQ3).
-    context: ViewerContextBreakdown,
 }
 
 impl ViewerEventLoop {
@@ -629,13 +1078,16 @@ impl ViewerEventLoop {
 
         Ok(Self {
             terminal,
-            view_model,
+            viewer: ReplayViewer::new(view_model, theme),
             config,
             task_manager,
             session_launcher: None,
-            theme,
-            context: ViewerContextBreakdown::default(),
         })
+    }
+
+    /// The viewer the loop drives.
+    pub fn viewer_mut(&mut self) -> &mut ReplayViewer {
+        &mut self.viewer
     }
 
     /// Attach the view's usage source (the recording's usage records): the
@@ -647,14 +1099,14 @@ impl ViewerEventLoop {
     /// [`Self::set_session_usage`] showing the cost figure and rate window
     /// `settings` configure (`tui.status-bar.cost`,
     /// `tui.status-bar.cost-rate-window`), with the status-row gutter they
-    /// configure (`tui.status-bar.gutter`, see [`ViewerContextBreakdown`]).
+    /// configure (`tui.status-bar.gutter`, see [`ViewerContextBreakdown`])
+    /// and their keymap (`[tui.keymap]`, the leader's among them).
     pub fn set_session_usage_with_settings(
         &mut self,
         usage: crate::view_model::context_breakdown::SessionUsage,
         settings: &Settings,
     ) {
-        self.context = ViewerContextBreakdown::with_settings(usage, settings);
-        self.context.apply_to(&mut self.view_model);
+        self.viewer.set_session_usage_with_settings(usage, settings);
     }
 
     /// Configure the multiplexer-backed session launcher used by the
@@ -666,17 +1118,17 @@ impl ViewerEventLoop {
         self.session_launcher = Some(launcher);
     }
 
-    /// Run the event loop until quit
+    /// Run the event loop until quit. Every pass draws a frame, at least one
+    /// per poll interval, so each answer the version popup receives is drawn
+    /// within 100 ms of arriving.
     pub async fn run(&mut self) -> io::Result<()> {
         loop {
             // Update viewer state
-            update_row_metadata_with_autofollow(&mut self.view_model, &self.config);
+            update_row_metadata_with_autofollow(self.viewer.view_model_mut(), &self.config);
 
             // Draw the UI
-            let view_model_ptr = &mut self.view_model;
-            let theme = &self.theme;
-            let context = &mut self.context;
-            self.terminal.draw(|f| context.render(f, view_model_ptr, theme))?;
+            let viewer = &mut self.viewer;
+            self.terminal.draw(|f| viewer.render(f))?;
 
             // Handle input with timeout
             if event::poll(Duration::from_millis(100))? {
@@ -687,16 +1139,30 @@ impl ViewerEventLoop {
                             key_code = ?key.code,
                             modifiers = ?key.modifiers,
                             key_kind = ?key.kind,
-                            focus_element = ?self.view_model.focus_element,
+                            focus_element = ?self.viewer.view_model().focus_element,
                             "Key event received in replay viewer"
                         );
 
-                        if self.handle_key(key).await? {
-                            break; // Quit
+                        match self.viewer.handle_key(key) {
+                            ReplayKeyOutcome::Quit => break,
+                            ReplayKeyOutcome::Launch {
+                                instruction,
+                                agents,
+                            } => {
+                                launch_task_from_instruction(
+                                    self.viewer.view_model().recording_terminal_state.clone(),
+                                    Arc::clone(&self.task_manager),
+                                    self.session_launcher.clone(),
+                                    instruction,
+                                    &agents,
+                                )
+                                .await;
+                            }
+                            ReplayKeyOutcome::Taken | ReplayKeyOutcome::View => {}
                         }
                     }
                     Event::Mouse(mouse) => {
-                        self.handle_mouse(mouse);
+                        self.viewer.handle_mouse(mouse);
                     }
                     _ => {}
                 }
@@ -704,177 +1170,6 @@ impl ViewerEventLoop {
         }
 
         Ok(())
-    }
-
-    /// Handle ESC key dismissal logic (similar to dashboard's handle_dismiss_overlay)
-    fn handle_dismiss_overlay(&mut self) -> bool {
-        // First priority: dismiss instruction entry if it exists
-        if self.view_model.task_entry_visible {
-            self.view_model.cancel_instruction_overlay();
-            // Don't return here - continue to check for exit confirmation
-        }
-
-        // Second priority: exit search mode if active
-        if self.view_model.search_state.is_some() {
-            self.view_model.exit_search();
-            self.view_model.exit_confirmation_armed = false;
-            self.view_model.status_bar.exit_confirmation_message = None;
-            return false;
-        }
-
-        // Third priority: handle exit confirmation (return expression style)
-        if self.view_model.exit_confirmation_armed {
-            // Second ESC - quit
-            true
-        } else {
-            // First ESC - arm confirmation
-            self.view_model.exit_confirmation_armed = true;
-            self.view_model.status_bar.exit_confirmation_message =
-                Some("Press ESC again to quit".to_string());
-            false
-        }
-    }
-
-    /// Handle keyboard input, returns true if should quit
-    async fn handle_key(&mut self, key: KeyEvent) -> io::Result<bool> {
-        // The context breakdown popup takes every key while open (§ Popups).
-        if self.context.handle_key(&key) {
-            return Ok(false);
-        }
-        // Clear exit confirmation on any non-ESC key
-        if !matches!(key.code, ratatui::crossterm::event::KeyCode::Esc) {
-            self.view_model.exit_confirmation_armed = false;
-            self.view_model.status_bar.exit_confirmation_message = None;
-        }
-
-        // Handle ESC key with dismiss overlay logic
-        if key.code == KeyCode::Esc {
-            return Ok(self.handle_dismiss_overlay());
-        }
-
-        // Check if this is a MoveToPreviousSnapshot or MoveToNextSnapshot operation that should be handled
-        // by the session viewer model even when task entry is visible
-        if let Some(operation) =
-            SESSION_VIEWER_MODE.resolve_key_to_operation(&key, &Default::default())
-        {
-            if matches!(
-                operation,
-                crate::settings::KeyboardOperation::MoveToPreviousSnapshot
-                    | crate::settings::KeyboardOperation::MoveToNextSnapshot
-            ) {
-                // These operations should be handled by the session viewer model
-                // Convert to SessionViewerMsg and handle it
-                let msgs = self.view_model.update(SessionViewerMsg::Key(key));
-                // Process any returned messages (though these operations typically return empty vec)
-                for msg in msgs {
-                    if msg == super::Msg::Quit {
-                        return Ok(true);
-                    }
-                }
-                return Ok(false);
-            }
-        }
-
-        // First handle draft card input if it exists
-        if self.view_model.task_entry_visible {
-            let handled = self.view_model.handle_instruction_key(&key);
-            if handled {
-                return Ok(false);
-            }
-
-            if key.code == KeyCode::Enter {
-                if let Some(instruction) = self.view_model.instruction_text() {
-                    let recording_state = self.view_model.recording_terminal_state.clone();
-                    let task_manager = Arc::clone(&self.task_manager);
-                    let session_launcher = self.session_launcher.clone();
-                    self.view_model.cancel_instruction_overlay();
-                    let empty_agents = Vec::new();
-                    let selected_agents = self
-                        .view_model
-                        .task_entry_overlay()
-                        .map(|entry| &entry.selected_agents)
-                        .unwrap_or(&empty_agents);
-                    launch_task_from_instruction(
-                        recording_state,
-                        task_manager,
-                        session_launcher,
-                        instruction,
-                        selected_agents,
-                    )
-                    .await;
-                }
-                return Ok(false);
-            }
-
-            // If the overlay is active, consume all other keys
-            return Ok(false);
-        }
-
-        // Handle keys that are not for the draft card
-
-        match key.code {
-            KeyCode::Char('q') => {
-                return Ok(true); // Quit
-            }
-            KeyCode::Char('i') if key.modifiers.is_empty() => {
-                let row_id = self.view_model.scroll_offset.as_usize().to_string();
-                self.view_model.start_instruction_overlay(&row_id, None);
-            }
-            KeyCode::Char('/') => {
-                self.view_model.start_search();
-            }
-            KeyCode::Up => {
-                self.view_model.scroll_up(1);
-            }
-            KeyCode::Down => {
-                self.view_model.scroll_down(1, self.view_model.display_rows() as usize);
-            }
-            KeyCode::PageUp => {
-                let viewport = self.view_model.display_rows() as usize;
-                self.view_model.scroll_up(viewport);
-            }
-            KeyCode::PageDown => {
-                let viewport = self.view_model.display_rows() as usize;
-                self.view_model.scroll_down(viewport, viewport);
-            }
-            KeyCode::Char('[') => {
-                self.view_model.prev_search_result();
-            }
-            KeyCode::Char(']') => {
-                self.view_model.next_search_result();
-            }
-            _ => {}
-        }
-
-        Ok(false)
-    }
-
-    /// Handle mouse input (the scroll wheel)
-    fn handle_mouse(&mut self, mouse: MouseEvent) {
-        // While a status-row popup is open only a left click does anything
-        // (SVSB-AREQ11, "Clicks"): the wheel scrolls nothing under it.
-        if self.context.any_popup_open()
-            && !matches!(
-                mouse.kind,
-                event::MouseEventKind::Down(event::MouseButton::Left)
-            )
-        {
-            return;
-        }
-        match mouse.kind {
-            event::MouseEventKind::Down(event::MouseButton::Left) => {
-                self.context.handle_click(mouse.column, mouse.row);
-            }
-            event::MouseEventKind::ScrollUp | event::MouseEventKind::ScrollLeft => {
-                // ScrollLeft included: Ghostty+tmux 3.6 encodes vertical wheel as
-                // SGR buttons 6/7 (horizontal) instead of 4/5 (vertical).
-                let _ = self.view_model.update(SessionViewerMsg::MouseScrollUp);
-            }
-            event::MouseEventKind::ScrollDown | event::MouseEventKind::ScrollRight => {
-                let _ = self.view_model.update(SessionViewerMsg::MouseScrollDown);
-            }
-            _ => {}
-        }
     }
 }
 

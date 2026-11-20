@@ -143,6 +143,7 @@ impl HubAddresses {
             api_key_file: None,
             user_id: None,
             enabled: true,
+            ca_cert_file: None,
         };
         // The selector's attempt timeout is not applied to the whole
         // attempt: the cap bounds connecting (above), and an attempt runs to

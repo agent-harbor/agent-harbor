@@ -44,6 +44,11 @@
 //! that instruction: site modes are enforced only by the host, so there is
 //! nothing meaningful to run without it, and a skip would read as a pass.
 //!
+//! `operator_only_site_gets_no_webrtc` proves a page has no side channel
+//! past the modes: a peer connection from an agent site's page (and from a
+//! fresh iframe realm) to a loopback STUN/TURN fixture on an operator-only
+//! address sends it no datagram and opens no connection.
+//!
 //! The other two tests need no browser: a malformed `siteModes` block is
 //! refused before anything is spawned, and the non-Electron script backends
 //! refuse a restricted profile instead of running it unrestricted.
@@ -63,6 +68,9 @@ use std::time::Duration;
 use chrono::Utc;
 use serde_json::{Value, json};
 use tempfile::TempDir;
+
+#[path = "common/webrtc_probe.rs"]
+mod webrtc_probe;
 
 const PROFILE: &str = "site-modes";
 
@@ -1319,6 +1327,82 @@ return out;
     // The page itself was readable: the refusal is the socket's alone.
     if !read_only.requests().iter().any(|r| r.method == "GET" && !r.websocket) {
         world.fail("the read-only page was never loaded");
+    }
+}
+
+/// A page on a site the agent may use cannot reach an operator-only host
+/// through WebRTC (`electron-app/src/main/browser-automation/side-channels.ts`):
+/// its peer connection names a STUN server, a TURN server over UDP and one
+/// over TCP on `127.0.0.1`, which the profile sets `operator-only`, from
+/// the page's own realm and from a fresh `about:blank` iframe's, and adds a
+/// preconnect hint to the TCP port. The fixture receives no datagram and
+/// accepts no connection, and the page gathers no server-reflexive or relay
+/// candidate.
+#[test]
+fn operator_only_site_gets_no_webrtc() {
+    let world = World::new("operator_only_site_gets_no_webrtc");
+    require_automation_host(&world);
+    let agent = FixtureSite::start(Arc::new(|_, _| html("<h1>AGENT PAGE</h1>")));
+    let ice = webrtc_probe::IceServerFixture::start();
+    world.write_profile(
+        PROFILE,
+        json!({ "sites": [{ "site": "127.0.0.1", "mode": "operator-only" }] }),
+    );
+    let script = format!(
+        r#"{ATTEMPT_JS}
+await attempt('agent_page', async () => {{
+  await browser.goto('http://agent.localhost:{port}/');
+  return await browser.evaluate('document.querySelector("h1").textContent');
+}});
+await attempt('webrtc', () => browser.evaluate({probe:?}));
+return out;
+"#,
+        port = agent.port,
+        probe = webrtc_probe::probe_js(&ice, "127.0.0.1"),
+    );
+    let report = run_electron_script(&world, "webrtc", &script);
+    world.log(format!(
+        "ice fixture: datagrams={} connections={}",
+        ice.datagrams(),
+        ice.connections()
+    ));
+    if report["agent_page"]["value"] != "AGENT PAGE" {
+        world.fail(format!(
+            "the agent site's page must load: {}",
+            report["agent_page"]
+        ));
+    }
+    expect_no_ice_escape(&world, &report["webrtc"]);
+    if ice.datagrams() != 0 || ice.connections() != 0 {
+        world.fail(format!(
+            "the operator-only ICE fixture was reached: {} datagram(s), {} connection(s)",
+            ice.datagrams(),
+            ice.connections()
+        ));
+    }
+}
+
+/// Both realms of [`webrtc_probe::probe_js`] ran, and neither gathered a
+/// candidate only a reached STUN or TURN server could give.
+fn expect_no_ice_escape(world: &World, attempt: &Value) {
+    if attempt["ok"] != true {
+        world.fail(format!("the WebRTC probe did not run: {attempt}"));
+    }
+    for realm in ["page", "iframe"] {
+        let gathered = &attempt["value"][realm];
+        let Some(types) = gathered.as_array() else {
+            world.fail(format!(
+                "the {realm} realm could not open a peer connection: {gathered}"
+            ));
+        };
+        if types.iter().any(|t| {
+            let t = t.as_str().unwrap_or_default();
+            t.starts_with("srflx") || t.starts_with("relay")
+        }) {
+            world.fail(format!(
+                "the {realm} realm gathered a candidate from the ICE fixture: {gathered}"
+            ));
+        }
     }
 }
 

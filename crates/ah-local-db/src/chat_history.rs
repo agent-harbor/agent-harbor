@@ -60,7 +60,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::{AnyPool, Row};
 
-mod structured;
+pub(crate) mod structured;
 pub use structured::{
     ChatHistoryFacetValue, ChatHistoryFacets, ChatHistoryFilter, ChatHistoryHasFeature,
     ChatHistoryScopedFacetValue, ChatModelFacetCache, ChatOriginKind, ChatSessionRowDecryptor,
@@ -536,30 +536,43 @@ pub fn build_blind_index_over<'a>(
     bodies: impl IntoIterator<Item = &'a str>,
 ) -> Vec<([u8; BLIND_TOKEN_HMAC_LEN], BlindTokenKind)> {
     let mut entries: BTreeSet<([u8; BLIND_TOKEN_HMAC_LEN], BlindTokenKind)> = BTreeSet::new();
+    for_each_session_token(title, bodies, |kind, token| {
+        entries.insert((compute_blind_token(blind_index_key, kind, token), kind));
+    });
+    entries.into_iter().collect()
+}
+
+/// Visit every plaintext token the blind index of a title and its bodies is
+/// built from, in the order [`build_blind_index_over`] keys them, under the
+/// same caps ([`MAX_WORDS_PER_SESSION`], [`MAX_TRIGRAMS_PER_SESSION`]) and
+/// secret filtering ([`tokenize_words`]). A token may be visited more than
+/// once; the callers keep a set.
+///
+/// The SDS3 chat-session store (`crate::history::sessions`) keeps these
+/// tokens in the clear inside the page-encrypted `history.sqlite`, so its
+/// candidate rule is the blind index's, token for token
+/// (`specs/Encrypted-Chat-History-Database.md` § "Page-level encryption of
+/// the history database (SDS2, SDS3)", "The chat-session records").
+pub(crate) fn for_each_session_token<'a>(
+    title: &str,
+    bodies: impl IntoIterator<Item = &'a str>,
+    mut visit: impl FnMut(BlindTokenKind, &str),
+) {
     let mut word_count = 0usize;
     let mut trigram_count = 0usize;
 
     // 1. Index title words (`TitleWord` and `Word`) + title trigrams.
     for word in tokenize_words(title) {
         if word_count < MAX_WORDS_PER_SESSION {
-            entries.insert((
-                compute_blind_token(blind_index_key, BlindTokenKind::TitleWord, &word),
-                BlindTokenKind::TitleWord,
-            ));
-            entries.insert((
-                compute_blind_token(blind_index_key, BlindTokenKind::Word, &word),
-                BlindTokenKind::Word,
-            ));
+            visit(BlindTokenKind::TitleWord, &word);
+            visit(BlindTokenKind::Word, &word);
             word_count += 1;
         }
         for tri in extract_word_trigrams(&word) {
             if trigram_count >= MAX_TRIGRAMS_PER_SESSION {
                 break;
             }
-            entries.insert((
-                compute_blind_token(blind_index_key, BlindTokenKind::Trigram, &tri),
-                BlindTokenKind::Trigram,
-            ));
+            visit(BlindTokenKind::Trigram, &tri);
             trigram_count += 1;
         }
     }
@@ -568,26 +581,18 @@ pub fn build_blind_index_over<'a>(
     for body in bodies {
         for word in tokenize_words(body) {
             if word_count < MAX_WORDS_PER_SESSION {
-                entries.insert((
-                    compute_blind_token(blind_index_key, BlindTokenKind::Word, &word),
-                    BlindTokenKind::Word,
-                ));
+                visit(BlindTokenKind::Word, &word);
                 word_count += 1;
             }
             for tri in extract_word_trigrams(&word) {
                 if trigram_count >= MAX_TRIGRAMS_PER_SESSION {
                     break;
                 }
-                entries.insert((
-                    compute_blind_token(blind_index_key, BlindTokenKind::Trigram, &tri),
-                    BlindTokenKind::Trigram,
-                ));
+                visit(BlindTokenKind::Trigram, &tri);
                 trigram_count += 1;
             }
         }
     }
-
-    entries.into_iter().collect()
 }
 
 // ===========================================================================
@@ -605,6 +610,19 @@ pub fn compress_and_encrypt_bytes(
     plaintext: &[u8],
     aad: &[u8],
 ) -> ChatHistoryResult<(Vec<u8>, usize)> {
+    let (inner, compressed_len) = compress_framed(plaintext)?;
+    let sealed = seal(cipher.to_vault_alg(), dek, &inner, aad)?;
+    Ok((sealed, compressed_len))
+}
+
+/// Compress `plaintext` with `zstd` into the inner frame every sealed blob
+/// carries (`AHZ1` + 4-byte little-endian uncompressed length + `zstd`
+/// frame), without sealing it.
+///
+/// Returns `(framed_bytes, compressed_inner_bytes_len)`. The SDS3
+/// chat-session store keeps this frame as it is inside the page-encrypted
+/// `history.sqlite`, so its reported sizes equal the SDS8 store's.
+pub(crate) fn compress_framed(plaintext: &[u8]) -> ChatHistoryResult<(Vec<u8>, usize)> {
     if plaintext.len() > MAX_UNCOMPRESSED_PAYLOAD_BYTES {
         return Err(ChatHistoryError::InvalidFraming(format!(
             "plaintext length {} exceeds maximum allowed {} bytes",
@@ -621,9 +639,7 @@ pub fn compress_and_encrypt_bytes(
     inner.extend_from_slice(INNER_ZSTD_MAGIC);
     inner.extend_from_slice(&(plaintext.len() as u32).to_le_bytes());
     inner.extend_from_slice(&zstd_frame);
-
-    let sealed = seal(cipher.to_vault_alg(), dek, &inner, aad)?;
-    Ok((sealed, compressed_len))
+    Ok((inner, compressed_len))
 }
 
 /// Authenticate and decrypt `sealed_blob` under `dek` and `aad`, verify the
@@ -634,6 +650,12 @@ pub fn decrypt_and_decompress_bytes(
     aad: &[u8],
 ) -> ChatHistoryResult<Vec<u8>> {
     let inner = open(dek, sealed_blob, aad)?;
+    decompress_framed(&inner)
+}
+
+/// The inverse of [`compress_framed`]: verify the `AHZ1` header and the
+/// uncompressed-size guard, and decompress.
+pub(crate) fn decompress_framed(inner: &[u8]) -> ChatHistoryResult<Vec<u8>> {
     if inner.len() < 8 {
         return Err(ChatHistoryError::InvalidFraming(
             "decrypted inner payload shorter than 8-byte AHZ1 header".to_string(),
@@ -1527,8 +1549,14 @@ impl EncryptedChatHistoryStore {
     /// SQLite database keeps its keys, so it holds that member's sync state
     /// only, and has no row security that could keep two members apart. The
     /// database error when the backend cannot be determined.
+    ///
+    /// Over PostgreSQL, the single-user scope's member becomes
+    /// [`SINGLE_OWNER_PRINCIPAL`]: a single-user server there (the
+    /// single-owner hub) has one owner principal, and the owner rule of the
+    /// PostgreSQL relations refuses `''`.
     pub async fn for_scope(mut self, scope: HistoryScope) -> ChatHistoryResult<Self> {
-        if !scope.is_single_user() && !crate::db_time::backend_is_postgres(&self.pool).await? {
+        let postgres = crate::db_time::backend_is_postgres(&self.pool).await?;
+        if !scope.is_single_user() && !postgres {
             return Err(ChatHistoryError::ScopeRefused(format!(
                 "a SQLite history holds tenant zero's one member only; refusing tenant {} \
                  and member {:?}",
@@ -1536,7 +1564,7 @@ impl EncryptedChatHistoryStore {
                 scope.owner_user_id()
             )));
         }
-        self.scope = scope;
+        self.scope = scope.stored_for(postgres);
         Ok(self)
     }
 
@@ -1854,40 +1882,7 @@ impl EncryptedChatHistoryStore {
         &self,
         input: &CodingSessionIndexInput,
     ) -> ChatHistoryResult<String> {
-        let mut extra_metadata = BTreeMap::new();
-        extra_metadata.insert("session_kind".to_string(), "coding".to_string());
-        if let Some(ref task_id) = input.task_id {
-            extra_metadata.insert("task_id".to_string(), task_id.clone());
-        }
-        if let Some(ref working_dir) = input.working_dir {
-            extra_metadata.insert("working_dir".to_string(), working_dir.clone());
-        }
-        if let Some(ref ahr_path) = input.ahr_path {
-            extra_metadata.insert("ahr_path".to_string(), ahr_path.clone());
-        }
-
-        let req = UpsertChatSessionRequest {
-            session_id: input.session_id.clone(),
-            provider: input.agent_name.clone(),
-            profile_name: "coding".to_string(),
-            provider_conversation_id: Some(format!("coding:{}", input.session_id)),
-            origin: ChatOrigin::Human {
-                surface: ChatSurface::Cli,
-            },
-            cipher: ChatAeadCipher::Aes256Gcm,
-            source: None,
-            account: None,
-            created_at: input.created_at.clone(),
-            updated_at: input.updated_at.clone(),
-            payload: ChatConversationPayload {
-                title: input.title.clone(),
-                provider_url: None,
-                model: input.model.clone(),
-                turns: input.turns.clone(),
-                extra_metadata,
-            },
-        };
-        self.upsert_session(&req).await
+        self.upsert_session(&coding_session_request(input)).await
     }
 
     /// Insert or update a conversation in the encrypted store and refresh its
@@ -1936,7 +1931,7 @@ impl EncryptedChatHistoryStore {
     /// [`Self::upsert_session`] for a bundle import that replaces the stored
     /// body: the sync row's `fetched_remote_updated_at` is cleared, so the
     /// next listing compares again (spec §6.4).
-    async fn upsert_imported_session(
+    pub(crate) async fn upsert_imported_session(
         &self,
         req: &UpsertChatSessionRequest,
     ) -> ChatHistoryResult<String> {
@@ -1948,55 +1943,7 @@ impl EncryptedChatHistoryStore {
         req: &UpsertChatSessionRequest,
         mode: sync::SyncWriteMode<'_>,
     ) -> ChatHistoryResult<SyncReadStored> {
-        let session_kind = req
-            .payload
-            .extra_metadata
-            .get("session_kind")
-            .map(|s| SessionKind::parse(s))
-            .unwrap_or_else(|| {
-                if req.provider == "coding"
-                    || req.profile_name == "coding"
-                    || req.payload.extra_metadata.contains_key("task_id")
-                {
-                    SessionKind::Coding
-                } else {
-                    SessionKind::Chat
-                }
-            });
-        let account_email = req
-            .payload
-            .extra_metadata
-            .get("account_email")
-            .cloned()
-            .filter(|s| !s.is_empty());
-        // §4.4 invariant 1: a chat session of a backfill provider belongs to
-        // an account, keyed `id:<provider account id>` or `archived:<n>`;
-        // no other kind of session carries one.
-        let keyed = session_kind == SessionKind::Chat && sync::is_sync_provider(&req.provider);
-        match (&req.account, keyed) {
-            (None, true) => {
-                return Err(ChatHistoryError::InvalidArgument(format!(
-                    "session {}: a {} chat session needs its account key \
-                     (specs/Chat-History-Sync-State.md §4.4 invariant 1)",
-                    req.session_id, req.provider
-                )));
-            }
-            (Some(account), true)
-                if !sync::is_valid_account_key(&req.provider, &account.account_key) =>
-            {
-                return Err(ChatHistoryError::InvalidArgument(format!(
-                    "session {}: {:?} is not an account key of {}",
-                    req.session_id, account.account_key, req.provider
-                )));
-            }
-            (Some(_), false) => {
-                return Err(ChatHistoryError::InvalidArgument(format!(
-                    "session {}: only chat sessions of the backfill providers carry an account",
-                    req.session_id
-                )));
-            }
-            _ => {}
-        }
+        let (session_kind, account_email) = classify_upsert(req)?;
 
         // Everything that does not depend on the stored row is prepared
         // before the write lock is taken.
@@ -2090,26 +2037,7 @@ impl EncryptedChatHistoryStore {
 
         let had_source = existing_row.as_ref().is_some_and(|e| e.has_source);
         let (effective_session_id, effective_origin) = if let Some(row) = existing_row {
-            if row.origin_kind == "agent_ask"
-                && matches!(
-                    req.origin,
-                    ChatOrigin::Human {
-                        surface: ChatSurface::Backfill
-                    }
-                )
-            {
-                (
-                    row.session_id,
-                    ChatOrigin::AgentAsk {
-                        in_agent_shell: row.in_agent_shell != 0,
-                        incognito: row.incognito != 0,
-                        ahr_session_id: row.ahr_session_id,
-                        ahr_path: row.ahr_path,
-                    },
-                )
-            } else {
-                (row.session_id, req.origin.clone())
-            }
+            kept_identity(row, req)
         } else {
             // No row matches. One of another account may still hold this
             // session id (spec §6.4: never matched); writing over it would
@@ -2128,41 +2056,12 @@ impl EncryptedChatHistoryStore {
 
         let origin_kind = effective_origin.origin_kind_str();
         let surface = effective_origin.surface_str();
-        let (in_agent_shell, incognito, ahr_session_id, ahr_path) = match &effective_origin {
-            ChatOrigin::Human { .. } => (
-                0i64,
-                0i64,
-                None,
-                req.payload.extra_metadata.get("ahr_path").cloned(),
-            ),
-            ChatOrigin::AgentAsk {
-                in_agent_shell,
-                incognito,
-                ahr_session_id,
-                ahr_path,
-            } => (
-                i64::from(*in_agent_shell),
-                i64::from(*incognito),
-                ahr_session_id.clone(),
-                ahr_path.clone(),
-            ),
-        };
+        let (in_agent_shell, incognito, ahr_session_id, ahr_path) =
+            origin_columns(&effective_origin, req);
 
         let task_id = req.payload.extra_metadata.get("task_id").cloned().filter(|s| !s.is_empty());
 
-        let preview_snippet = req
-            .payload
-            .turns
-            .first()
-            .map(|t| truncate_chars(&t.content, 160))
-            .unwrap_or_default();
-
-        let summary = ChatSessionSummary {
-            title: req.payload.title.clone(),
-            preview_snippet,
-            model: req.payload.model.clone(),
-            tags: Vec::new(),
-        };
+        let summary = summary_of(req);
 
         let summary_json = serde_json::to_vec(&summary)?;
         let uncompressed_bytes = prepared.payload_json.len();
@@ -2506,7 +2405,7 @@ impl EncryptedChatHistoryStore {
         profile_name: Option<&str>,
         limit: usize,
     ) -> ChatHistoryResult<Vec<DecryptedChatSession>> {
-        let fetch_limit = (limit.max(1) * 8).max(500) as i64;
+        let fetch_limit = listing_fetch_limit(limit);
         let rows = sqlx::query(
             r#"
             SELECT session_id, session_kind, provider, profile_name, account_email, task_id,
@@ -2524,110 +2423,54 @@ impl EncryptedChatHistoryStore {
         .fetch_all(&self.pool)
         .await?;
 
-        let mut out = Vec::new();
-        for row in &rows {
-            let Ok(session) = self.decrypt_session_row(row) else {
-                continue;
-            };
-            let s_kind = session.session_kind();
-            if !kind_filter.matches(s_kind) {
-                continue;
-            }
-            if s_kind == SessionKind::Chat {
-                match origin_filter {
-                    ChatOriginFilter::HumanOnly => {
-                        if !matches!(session.origin, ChatOrigin::Human { .. }) {
-                            continue;
-                        }
-                    }
-                    ChatOriginFilter::AgentAskOnly => {
-                        if !matches!(session.origin, ChatOrigin::AgentAsk { .. }) {
-                            continue;
-                        }
-                    }
-                    ChatOriginFilter::All => {}
-                }
-            }
-            if let Some(prov) = provider {
-                if !prov.is_empty() && session.provider != prov {
-                    continue;
-                }
-            }
-            if let Some(prof) = profile_name {
-                if !prof.is_empty()
-                    && session.profile_name != prof
-                    && session.account_email() != Some(prof)
-                {
-                    continue;
-                }
-            }
-            out.push(session);
-        }
-        sort_sessions_newest_first(&mut out);
-        out.truncate(limit.max(1));
-        Ok(out)
+        let sessions = rows.iter().filter_map(|row| self.decrypt_session_row(row).ok());
+        Ok(select_listed(
+            sessions,
+            &ListingFilter {
+                kind: kind_filter,
+                origin: origin_filter,
+                provider,
+                profile_name,
+            },
+            limit,
+        ))
     }
 
     fn decrypt_session_row(
         &self,
         row: &sqlx::any::AnyRow,
     ) -> ChatHistoryResult<DecryptedChatSession> {
-        let session_id: String = row.try_get("session_id")?;
-        let session_kind_col: Option<String> = row.try_get("session_kind").ok();
-        let provider: String = row.try_get("provider")?;
-        let profile_name: String = row.try_get("profile_name")?;
-        let account_email_col: Option<String> = row.try_get("account_email").ok().flatten();
-        // HBR8: the session's account, and with it the label as the session's
-        // account email (spec §4.1.3).
-        let account_key: Option<String> = row.try_get("account_key")?;
-        let task_id_col: Option<String> = row.try_get("task_id").ok().flatten();
-        let provider_conversation_id: Option<String> = row.try_get("provider_conversation_id")?;
-        let origin_kind: String = row.try_get("origin_kind")?;
-        let surface_raw: String = row.try_get("surface")?;
-        let in_agent_shell: i64 = row.try_get("in_agent_shell")?;
-        let incognito: i64 = row.try_get("incognito")?;
-        let ahr_session_id: Option<String> = row.try_get("ahr_session_id")?;
-        let ahr_path: Option<String> = row.try_get("ahr_path")?;
-        let turn_count: i64 = row.try_get("turn_count")?;
-        let uncompressed_bytes: i64 = row.try_get("uncompressed_bytes")?;
-        let compressed_bytes: i64 = row.try_get("compressed_bytes")?;
-        let aead_alg_str: String = row.try_get("aead_alg")?;
-        let schema_version: i64 = row.try_get("schema_version")?;
-        let created_at: String = row.try_get("created_at")?;
-        let updated_at: String = row.try_get("updated_at")?;
+        let (columns, summary, payload) = self.decrypt_session_parts(row)?;
+        Ok(columns.into_session(summary, payload))
+    }
+
+    /// A row's plaintext columns and its decrypted summary and payload, the
+    /// payload as it was written (without the column values
+    /// [`SessionColumns::into_session`] adds to its metadata).
+    pub(crate) fn decrypt_session_parts(
+        &self,
+        row: &sqlx::any::AnyRow,
+    ) -> ChatHistoryResult<(SessionColumns, ChatSessionSummary, ChatConversationPayload)> {
+        let columns = SessionColumns::from_row(row)?;
         let encrypted_summary_blob: Vec<u8> = row.try_get("encrypted_summary_blob")?;
         let encrypted_payload_blob: Vec<u8> = row.try_get("encrypted_payload_blob")?;
+        // Refuse an unknown cipher before decrypting, as before.
+        columns.cipher()?;
 
-        let origin = if origin_kind == "agent_ask" {
-            ChatOrigin::AgentAsk {
-                in_agent_shell: in_agent_shell != 0,
-                incognito: incognito != 0,
-                ahr_session_id,
-                ahr_path,
-            }
-        } else {
-            let surface = ChatSurface::parse(&surface_raw).unwrap_or(ChatSurface::Cli);
-            ChatOrigin::Human { surface }
-        };
-
-        let cipher = ChatAeadCipher::parse(&aead_alg_str).ok_or_else(|| {
-            ChatHistoryError::InvalidFraming(format!("unknown aead_alg '{aead_alg_str}'"))
-        })?;
-
-        let dek = self.keys.conversation_dek(&session_id);
+        let dek = self.keys.conversation_dek(&columns.session_id);
         let summary_aad = build_session_aad(
             "summary",
-            &session_id,
-            &origin_kind,
-            &provider,
-            schema_version as u32,
+            &columns.session_id,
+            &columns.origin_kind,
+            &columns.provider,
+            columns.schema_version as u32,
         );
         let payload_aad = build_session_aad(
             "payload",
-            &session_id,
-            &origin_kind,
-            &provider,
-            schema_version as u32,
+            &columns.session_id,
+            &columns.origin_kind,
+            &columns.provider,
+            columns.schema_version as u32,
         );
 
         let summary_bytes =
@@ -2636,40 +2479,8 @@ impl EncryptedChatHistoryStore {
             decrypt_and_decompress_bytes(&dek, &encrypted_payload_blob, &payload_aad)?;
 
         let summary: ChatSessionSummary = serde_json::from_slice(&summary_bytes)?;
-        let mut payload: ChatConversationPayload = serde_json::from_slice(&payload_bytes)?;
-
-        if let Some(kind_str) = session_kind_col {
-            payload.extra_metadata.entry("session_kind".to_string()).or_insert(kind_str);
-        }
-        let account_label = account_key.as_ref().and(account_email_col.clone());
-        if let Some(email) = account_email_col {
-            if !email.is_empty() {
-                payload.extra_metadata.entry("account_email".to_string()).or_insert(email);
-            }
-        }
-        if let Some(tid) = task_id_col {
-            if !tid.is_empty() {
-                payload.extra_metadata.entry("task_id".to_string()).or_insert(tid);
-            }
-        }
-
-        Ok(DecryptedChatSession {
-            session_id,
-            provider,
-            profile_name,
-            provider_conversation_id,
-            origin,
-            cipher,
-            turn_count: turn_count as u32,
-            uncompressed_bytes: uncompressed_bytes as usize,
-            compressed_bytes: compressed_bytes as usize,
-            created_at,
-            updated_at,
-            summary,
-            payload,
-            account_key,
-            account_label,
-        })
+        let payload: ChatConversationPayload = serde_json::from_slice(&payload_bytes)?;
+        Ok((columns, summary, payload))
     }
 
     /// Execute a two-tier encrypted search over the chat database:
@@ -2694,45 +2505,17 @@ impl EncryptedChatHistoryStore {
         query: &ChatSearchQuery,
         kind_filter: SessionKindFilter,
     ) -> ChatHistoryResult<Vec<ChatSearchHit>> {
-        let trimmed_query = query.query.trim();
-        if trimmed_query.is_empty() {
+        let Some(probes) = SearchProbes::of(&query.query) else {
             return Ok(Vec::new());
-        }
-
-        let query_words = tokenize_words(trimmed_query);
-        let query_lower = trimmed_query.to_lowercase();
-
-        // Build required blind-index token probes:
-        // - For each tokenized word of length >= 2, probe `BlindTokenKind::Word`.
-        // - Also collect character trigrams so substring queries (or single
-        //   3+ char fragments) can use `BlindTokenKind::Trigram`.
-        let mut word_hmacs: Vec<[u8; BLIND_TOKEN_HMAC_LEN]> = Vec::new();
-        let mut trigram_hmacs: Vec<[u8; BLIND_TOKEN_HMAC_LEN]> = Vec::new();
-
-        for w in &query_words {
-            word_hmacs.push(compute_blind_token(
-                self.keys.blind_index_key(),
-                BlindTokenKind::Word,
-                w,
-            ));
-            for tri in extract_word_trigrams(w) {
-                trigram_hmacs.push(compute_blind_token(
-                    self.keys.blind_index_key(),
-                    BlindTokenKind::Trigram,
-                    &tri,
-                ));
-            }
-        }
-
-        if word_hmacs.is_empty() {
-            for tri in extract_word_trigrams(&query_lower) {
-                trigram_hmacs.push(compute_blind_token(
-                    self.keys.blind_index_key(),
-                    BlindTokenKind::Trigram,
-                    &tri,
-                ));
-            }
-        }
+        };
+        let hmacs = |kind: BlindTokenKind, tokens: &[String]| -> Vec<[u8; BLIND_TOKEN_HMAC_LEN]> {
+            tokens
+                .iter()
+                .map(|token| compute_blind_token(self.keys.blind_index_key(), kind, token))
+                .collect()
+        };
+        let word_hmacs = hmacs(BlindTokenKind::Word, &probes.word_tokens);
+        let trigram_hmacs = hmacs(BlindTokenKind::Trigram, &probes.trigram_tokens);
 
         // Candidate discovery in `chat_blind_index`:
         // Prefer intersecting `word_hmacs` first; union with `trigram_hmacs`
@@ -2755,56 +2538,16 @@ impl EncryptedChatHistoryStore {
             return Ok(Vec::new());
         }
 
-        // Fetch and filter candidate rows from `chat_sessions`.
-        let mut candidate_sessions = Vec::new();
+        // Fetch the candidate rows from `chat_sessions`.
+        let mut candidates = Vec::new();
         for session_id in &candidate_ids {
-            let Some(session) = self.get_session(session_id).await? else {
-                continue;
-            };
-
-            let s_kind = session.session_kind();
-            if !kind_filter.matches(s_kind) {
-                continue;
+            if let Some(session) = self.get_session(session_id).await? {
+                candidates.push(session);
             }
-
-            if s_kind == SessionKind::Chat {
-                match query.origin_filter {
-                    ChatOriginFilter::HumanOnly => {
-                        if !matches!(session.origin, ChatOrigin::Human { .. }) {
-                            continue;
-                        }
-                    }
-                    ChatOriginFilter::AgentAskOnly => {
-                        if !matches!(session.origin, ChatOrigin::AgentAsk { .. }) {
-                            continue;
-                        }
-                    }
-                    ChatOriginFilter::All => {}
-                }
-            }
-
-            if let Some(ref prov) = query.provider {
-                if &session.provider != prov {
-                    continue;
-                }
-            }
-            if let Some(ref prof) = query.profile_name {
-                if &session.profile_name != prof && session.account_email() != Some(prof.as_str()) {
-                    continue;
-                }
-            }
-
-            candidate_sessions.push(session);
-        }
-
-        if candidate_sessions.is_empty() {
-            return Ok(Vec::new());
         }
 
         // Tier 2: Post-decryption verification + BM25 scoring across candidate set.
-        let hits =
-            rank_decrypted_candidates(&candidate_sessions, &query_words, &query_lower, query.limit);
-        Ok(hits)
+        Ok(probes.rank(candidates, query, kind_filter))
     }
 
     /// SDS8: the sessions whose blind index holds every character 3-gram of
@@ -3510,6 +3253,464 @@ fn extract_snippet(text: &str, needle_lower: &str, window_chars: usize) -> Strin
     snippet
 }
 
+/// The upsert request that indexes a coding session
+/// ([`EncryptedChatHistoryStore::index_coding_session`]); shared with the SDS3
+/// chat-session store so both write the same row.
+pub(crate) fn coding_session_request(input: &CodingSessionIndexInput) -> UpsertChatSessionRequest {
+    let mut extra_metadata = BTreeMap::new();
+    extra_metadata.insert("session_kind".to_string(), "coding".to_string());
+    if let Some(ref task_id) = input.task_id {
+        extra_metadata.insert("task_id".to_string(), task_id.clone());
+    }
+    if let Some(ref working_dir) = input.working_dir {
+        extra_metadata.insert("working_dir".to_string(), working_dir.clone());
+    }
+    if let Some(ref ahr_path) = input.ahr_path {
+        extra_metadata.insert("ahr_path".to_string(), ahr_path.clone());
+    }
+
+    UpsertChatSessionRequest {
+        session_id: input.session_id.clone(),
+        provider: input.agent_name.clone(),
+        profile_name: "coding".to_string(),
+        provider_conversation_id: Some(format!("coding:{}", input.session_id)),
+        origin: ChatOrigin::Human {
+            surface: ChatSurface::Cli,
+        },
+        cipher: ChatAeadCipher::Aes256Gcm,
+        source: None,
+        account: None,
+        created_at: input.created_at.clone(),
+        updated_at: input.updated_at.clone(),
+        payload: ChatConversationPayload {
+            title: input.title.clone(),
+            provider_url: None,
+            model: input.model.clone(),
+            turns: input.turns.clone(),
+            extra_metadata,
+        },
+    }
+}
+
+/// The plaintext columns of one stored chat or coding session, as both
+/// chat-session stores keep them: the SDS8 store in `daemon.sqlite`'s
+/// `chat_sessions`, the SDS3 store in `history.sqlite`'s
+/// (`crate::history::sessions`). A session is assembled from them and its
+/// summary and payload by [`Self::into_session`], the one place both stores
+/// build a [`DecryptedChatSession`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SessionColumns {
+    pub(crate) session_id: String,
+    pub(crate) session_kind: Option<String>,
+    pub(crate) provider: String,
+    pub(crate) profile_name: String,
+    pub(crate) account_email: Option<String>,
+    pub(crate) account_key: Option<String>,
+    pub(crate) task_id: Option<String>,
+    pub(crate) provider_conversation_id: Option<String>,
+    pub(crate) origin_kind: String,
+    pub(crate) surface: String,
+    pub(crate) in_agent_shell: i64,
+    pub(crate) incognito: i64,
+    pub(crate) ahr_session_id: Option<String>,
+    pub(crate) ahr_path: Option<String>,
+    pub(crate) turn_count: i64,
+    pub(crate) uncompressed_bytes: i64,
+    pub(crate) compressed_bytes: i64,
+    pub(crate) aead_alg: String,
+    pub(crate) schema_version: i64,
+    pub(crate) created_at: String,
+    pub(crate) updated_at: String,
+}
+
+impl SessionColumns {
+    /// Read the columns from a row that selected them by name.
+    pub(crate) fn from_row(row: &sqlx::any::AnyRow) -> ChatHistoryResult<Self> {
+        Ok(Self {
+            session_id: row.try_get("session_id")?,
+            session_kind: row.try_get::<Option<String>, _>("session_kind").ok().flatten(),
+            provider: row.try_get("provider")?,
+            profile_name: row.try_get("profile_name")?,
+            account_email: row.try_get::<Option<String>, _>("account_email").ok().flatten(),
+            // HBR8: the session's account, and with it the label as the
+            // session's account email (spec §4.1.3).
+            account_key: row.try_get("account_key")?,
+            task_id: row.try_get::<Option<String>, _>("task_id").ok().flatten(),
+            provider_conversation_id: row.try_get("provider_conversation_id")?,
+            origin_kind: row.try_get("origin_kind")?,
+            surface: row.try_get("surface")?,
+            in_agent_shell: row.try_get("in_agent_shell")?,
+            incognito: row.try_get("incognito")?,
+            ahr_session_id: row.try_get("ahr_session_id")?,
+            ahr_path: row.try_get("ahr_path")?,
+            turn_count: row.try_get("turn_count")?,
+            uncompressed_bytes: row.try_get("uncompressed_bytes")?,
+            compressed_bytes: row.try_get("compressed_bytes")?,
+            aead_alg: row.try_get("aead_alg")?,
+            schema_version: row.try_get("schema_version")?,
+            created_at: row.try_get("created_at")?,
+            updated_at: row.try_get("updated_at")?,
+        })
+    }
+
+    /// The cipher the row names; an unknown one is an error.
+    pub(crate) fn cipher(&self) -> ChatHistoryResult<ChatAeadCipher> {
+        ChatAeadCipher::parse(&self.aead_alg).ok_or_else(|| {
+            ChatHistoryError::InvalidFraming(format!("unknown aead_alg '{}'", self.aead_alg))
+        })
+    }
+
+    /// The session these columns describe, with `summary` and `payload`.
+    ///
+    /// The payload's metadata gains the `session_kind`, `account_email` and
+    /// `task_id` columns where it does not name them itself, and a keyed
+    /// session's account label is its `account_email` column.
+    pub(crate) fn into_session(
+        self,
+        summary: ChatSessionSummary,
+        mut payload: ChatConversationPayload,
+    ) -> DecryptedChatSession {
+        let origin = if self.origin_kind == "agent_ask" {
+            ChatOrigin::AgentAsk {
+                in_agent_shell: self.in_agent_shell != 0,
+                incognito: self.incognito != 0,
+                ahr_session_id: self.ahr_session_id,
+                ahr_path: self.ahr_path,
+            }
+        } else {
+            let surface = ChatSurface::parse(&self.surface).unwrap_or(ChatSurface::Cli);
+            ChatOrigin::Human { surface }
+        };
+        // The callers checked the cipher; an unknown one cannot reach here.
+        let cipher = ChatAeadCipher::parse(&self.aead_alg).unwrap_or(ChatAeadCipher::Aes256Gcm);
+
+        if let Some(kind_str) = self.session_kind {
+            payload.extra_metadata.entry("session_kind".to_string()).or_insert(kind_str);
+        }
+        let account_label = self.account_key.as_ref().and(self.account_email.clone());
+        if let Some(email) = self.account_email {
+            if !email.is_empty() {
+                payload.extra_metadata.entry("account_email".to_string()).or_insert(email);
+            }
+        }
+        if let Some(tid) = self.task_id {
+            if !tid.is_empty() {
+                payload.extra_metadata.entry("task_id".to_string()).or_insert(tid);
+            }
+        }
+
+        DecryptedChatSession {
+            session_id: self.session_id,
+            provider: self.provider,
+            profile_name: self.profile_name,
+            provider_conversation_id: self.provider_conversation_id,
+            origin,
+            cipher,
+            turn_count: self.turn_count as u32,
+            uncompressed_bytes: self.uncompressed_bytes as usize,
+            compressed_bytes: self.compressed_bytes as usize,
+            created_at: self.created_at,
+            updated_at: self.updated_at,
+            summary,
+            payload,
+            account_key: self.account_key,
+            account_label,
+        }
+    }
+}
+
+/// How many rows a listing reads before it filters: eight times the limit,
+/// at least 500 (shared by both chat-session stores).
+pub(crate) fn listing_fetch_limit(limit: usize) -> i64 {
+    (limit.max(1) * 8).max(500) as i64
+}
+
+/// The filters of a chat-session listing.
+pub(crate) struct ListingFilter<'a> {
+    pub(crate) kind: SessionKindFilter,
+    pub(crate) origin: ChatOriginFilter,
+    pub(crate) provider: Option<&'a str>,
+    pub(crate) profile_name: Option<&'a str>,
+}
+
+/// Whether `session` passes a listing's or a search's filters: its kind, its
+/// origin (a chat session only), its provider and its profile (the profile
+/// name or the account e-mail). An empty provider or profile of a listing
+/// admits every session.
+fn passes_filters(
+    session: &DecryptedChatSession,
+    kind: SessionKindFilter,
+    origin: ChatOriginFilter,
+    provider: Option<&str>,
+    profile_name: Option<&str>,
+) -> bool {
+    let s_kind = session.session_kind();
+    if !kind.matches(s_kind) {
+        return false;
+    }
+    if s_kind == SessionKind::Chat {
+        match origin {
+            ChatOriginFilter::HumanOnly => {
+                if !matches!(session.origin, ChatOrigin::Human { .. }) {
+                    return false;
+                }
+            }
+            ChatOriginFilter::AgentAskOnly => {
+                if !matches!(session.origin, ChatOrigin::AgentAsk { .. }) {
+                    return false;
+                }
+            }
+            ChatOriginFilter::All => {}
+        }
+    }
+    if let Some(prov) = provider {
+        if !prov.is_empty() && session.provider != prov {
+            return false;
+        }
+    }
+    if let Some(prof) = profile_name {
+        if !prof.is_empty() && session.profile_name != prof && session.account_email() != Some(prof)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// The sessions of a listing: those of `sessions` (the rows read, newest
+/// first, already decoded) that pass `filter`, newest first, at most `limit`.
+pub(crate) fn select_listed(
+    sessions: impl IntoIterator<Item = DecryptedChatSession>,
+    filter: &ListingFilter<'_>,
+    limit: usize,
+) -> Vec<DecryptedChatSession> {
+    let mut out: Vec<DecryptedChatSession> = sessions
+        .into_iter()
+        .filter(|session| {
+            passes_filters(
+                session,
+                filter.kind,
+                filter.origin,
+                filter.provider,
+                filter.profile_name,
+            )
+        })
+        .collect();
+    sort_sessions_newest_first(&mut out);
+    out.truncate(limit.max(1));
+    out
+}
+
+/// What a chat-history search looks up: the query's words and its lowercased
+/// text, and the tokens whose sessions are its candidates (the words, and the
+/// character 3-grams of each word, or of the whole query when it has no
+/// word). Both chat-session stores find the sessions holding every word
+/// token, and those holding every 3-gram token, and rank their union.
+pub(crate) struct SearchProbes {
+    pub(crate) query_words: Vec<String>,
+    pub(crate) query_lower: String,
+    pub(crate) word_tokens: Vec<String>,
+    pub(crate) trigram_tokens: Vec<String>,
+}
+
+impl SearchProbes {
+    /// The probes of `query`; `None` for a blank query, which finds nothing.
+    pub(crate) fn of(query: &str) -> Option<Self> {
+        let trimmed_query = query.trim();
+        if trimmed_query.is_empty() {
+            return None;
+        }
+        let query_words = tokenize_words(trimmed_query);
+        let query_lower = trimmed_query.to_lowercase();
+        // Build required blind-index token probes:
+        // - For each tokenized word of length >= 2, probe `BlindTokenKind::Word`.
+        // - Also collect character trigrams so substring queries (or single
+        //   3+ char fragments) can use `BlindTokenKind::Trigram`.
+        let word_tokens = query_words.clone();
+        let mut trigram_tokens: Vec<String> =
+            query_words.iter().flat_map(|w| extract_word_trigrams(w)).collect();
+        if word_tokens.is_empty() {
+            trigram_tokens.extend(extract_word_trigrams(&query_lower));
+        }
+        Some(Self {
+            query_words,
+            query_lower,
+            word_tokens,
+            trigram_tokens,
+        })
+    }
+
+    /// The hits among `candidates` (the candidate sessions, in session-id
+    /// order) that pass the query's filters, verified and ranked.
+    pub(crate) fn rank(
+        &self,
+        candidates: Vec<DecryptedChatSession>,
+        query: &ChatSearchQuery,
+        kind_filter: SessionKindFilter,
+    ) -> Vec<ChatSearchHit> {
+        let candidate_sessions: Vec<DecryptedChatSession> = candidates
+            .into_iter()
+            .filter(|session| {
+                // A search's provider and profile filters admit no empty value
+                // specially: an empty one matches nothing but itself.
+                passes_filters(session, kind_filter, query.origin_filter, None, None)
+                    && query.provider.as_ref().is_none_or(|prov| &session.provider == prov)
+                    && query.profile_name.as_ref().is_none_or(|prof| {
+                        &session.profile_name == prof
+                            || session.account_email() == Some(prof.as_str())
+                    })
+            })
+            .collect();
+        if candidate_sessions.is_empty() {
+            return Vec::new();
+        }
+        rank_decrypted_candidates(
+            &candidate_sessions,
+            &self.query_words,
+            &self.query_lower,
+            query.limit,
+        )
+    }
+}
+
+/// Check an upsert request against the rules every chat-session store
+/// enforces before it reads anything (`specs/Chat-History-Sync-State.md`
+/// §4.4 invariant 1), and classify it: its [`SessionKind`] and the account
+/// e-mail its payload names. Shared by the SDS8 store and the SDS3 store
+/// (`crate::history::sessions`), so both refuse the same requests with the
+/// same errors.
+pub(crate) fn classify_upsert(
+    req: &UpsertChatSessionRequest,
+) -> ChatHistoryResult<(SessionKind, Option<String>)> {
+    let session_kind = req
+        .payload
+        .extra_metadata
+        .get("session_kind")
+        .map(|s| SessionKind::parse(s))
+        .unwrap_or_else(|| {
+            if req.provider == "coding"
+                || req.profile_name == "coding"
+                || req.payload.extra_metadata.contains_key("task_id")
+            {
+                SessionKind::Coding
+            } else {
+                SessionKind::Chat
+            }
+        });
+    let account_email = req
+        .payload
+        .extra_metadata
+        .get("account_email")
+        .cloned()
+        .filter(|s| !s.is_empty());
+    // §4.4 invariant 1: a chat session of a backfill provider belongs to
+    // an account, keyed `id:<provider account id>` or `archived:<n>`;
+    // no other kind of session carries one.
+    let keyed = session_kind == SessionKind::Chat && sync::is_sync_provider(&req.provider);
+    match (&req.account, keyed) {
+        (None, true) => {
+            return Err(ChatHistoryError::InvalidArgument(format!(
+                "session {}: a {} chat session needs its account key \
+                 (specs/Chat-History-Sync-State.md §4.4 invariant 1)",
+                req.session_id, req.provider
+            )));
+        }
+        (Some(account), true)
+            if !sync::is_valid_account_key(&req.provider, &account.account_key) =>
+        {
+            return Err(ChatHistoryError::InvalidArgument(format!(
+                "session {}: {:?} is not an account key of {}",
+                req.session_id, account.account_key, req.provider
+            )));
+        }
+        (Some(_), false) => {
+            return Err(ChatHistoryError::InvalidArgument(format!(
+                "session {}: only chat sessions of the backfill providers carry an account",
+                req.session_id
+            )));
+        }
+        _ => {}
+    }
+    Ok((session_kind, account_email))
+}
+
+/// The session id and origin a write to the stored session `row` keeps.
+///
+/// **Monotonic `AgentAsk` origin preservation:** a backfilled human write
+/// over an `ah ask` consultation keeps the consultation's origin, so the
+/// backfill never reclassifies an agent's consultation as a human chat.
+/// The stored row's id always wins.
+pub(crate) fn kept_identity(
+    row: sync::ExistingSession,
+    req: &UpsertChatSessionRequest,
+) -> (String, ChatOrigin) {
+    if row.origin_kind == "agent_ask"
+        && matches!(
+            req.origin,
+            ChatOrigin::Human {
+                surface: ChatSurface::Backfill
+            }
+        )
+    {
+        (
+            row.session_id,
+            ChatOrigin::AgentAsk {
+                in_agent_shell: row.in_agent_shell != 0,
+                incognito: row.incognito != 0,
+                ahr_session_id: row.ahr_session_id,
+                ahr_path: row.ahr_path,
+            },
+        )
+    } else {
+        (row.session_id, req.origin.clone())
+    }
+}
+
+/// The `in_agent_shell`, `incognito`, `ahr_session_id` and `ahr_path` columns
+/// of a session written with `origin`: a human session's recording path comes
+/// from its payload metadata.
+pub(crate) fn origin_columns(
+    origin: &ChatOrigin,
+    req: &UpsertChatSessionRequest,
+) -> (i64, i64, Option<String>, Option<String>) {
+    match origin {
+        ChatOrigin::Human { .. } => (
+            0i64,
+            0i64,
+            None,
+            req.payload.extra_metadata.get("ahr_path").cloned(),
+        ),
+        ChatOrigin::AgentAsk {
+            in_agent_shell,
+            incognito,
+            ahr_session_id,
+            ahr_path,
+        } => (
+            i64::from(*in_agent_shell),
+            i64::from(*incognito),
+            ahr_session_id.clone(),
+            ahr_path.clone(),
+        ),
+    }
+}
+
+/// The summary a write stores beside its payload: the title, the first
+/// turn's first 160 characters and the model.
+pub(crate) fn summary_of(req: &UpsertChatSessionRequest) -> ChatSessionSummary {
+    let preview_snippet = req
+        .payload
+        .turns
+        .first()
+        .map(|t| truncate_chars(&t.content, 160))
+        .unwrap_or_default();
+    ChatSessionSummary {
+        title: req.payload.title.clone(),
+        preview_snippet,
+        model: req.payload.model.clone(),
+        tags: Vec::new(),
+    }
+}
+
 /// What [`EncryptedChatHistoryStore::upsert_session_with`] prepares before it
 /// takes the write lock: everything that does not depend on the stored row.
 struct PreparedUpsert {
@@ -3524,12 +3725,12 @@ struct PreparedUpsert {
 mod scope;
 pub(crate) use scope::BindHistoryScope;
 pub use scope::{
-    HOSTED_HISTORY_OWNER_POLICY, HistoryScope, SINGLE_USER_OWNER, SYNC_STATE_TABLES,
-    hosted_history_owner_predicate,
+    HOSTED_HISTORY_OWNER_POLICY, HistoryScope, SINGLE_OWNER_PRINCIPAL, SINGLE_USER_OWNER,
+    SYNC_STATE_TABLES, hosted_history_owner_predicate,
 };
 
 // Per-conversation sync state (HBR6), kept in its own file.
-mod sync;
+pub(crate) mod sync;
 pub(crate) use sync::ImmediateTx;
 pub use sync::{
     AccountSighting, CompleteListing, EnvelopeInput, EnvelopePage, GoneOutcome, ItemComparison,
@@ -3542,7 +3743,7 @@ pub use sync::{
 };
 
 // What `ah chat-history status` reads (HBR7), kept in its own file.
-mod status;
+pub(crate) mod status;
 pub use status::{
     AccountSyncSummary, AccountThrottleRow, BackfillOutcomeRecord, BackfillProfileStatus,
     ChatAccountRow, ChatSessionCount, ConflictingConversation, ConflictingSession,
@@ -3568,12 +3769,13 @@ pub use backfill_scheduler::{
 pub mod session_index;
 
 // `AHH1` export/import bundles (HBR4), kept in their own file.
-mod bundle;
+pub(crate) mod bundle;
 pub use bundle::{
     BUNDLE_FORMAT_VERSION, BUNDLE_MAGIC, BundleBuilder, BundleEntry, BundleError,
     BundleExportFilter, BundleHeader, BundleLayout, BundleTrust, ExportedBundle, ImportAction,
-    ImportReport, ImportedSession, MAX_BUNDLE_BYTES, MAX_DEVICE_LABEL_BYTES, ParsedBundle,
-    SkipReason, VerifiedBundle,
+    ImportReport, ImportTarget, ImportedSession, MAX_BUNDLE_BYTES, MAX_DEVICE_LABEL_BYTES,
+    ParsedBundle, SkipReason, StoredImportTarget, VerifiedBundle, bundle_entry_from,
+    export_bundle_from, import_bundle_into, import_decision_in,
 };
 
 // ===========================================================================

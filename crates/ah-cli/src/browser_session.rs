@@ -539,6 +539,7 @@ pub(crate) async fn execute_in_daemon(
         viewport: viewport_size(target.viewport),
         include_body: options.include_body,
         acts_on_current_page: target.acts_on_current_page,
+        site_pack: options.session_site_pack.clone(),
     };
     match target.client.run(&request).await {
         Ok(outcome) => {
@@ -874,6 +875,28 @@ impl DaemonBrowserHosts {
         self
     }
 
+    /// [`Self::command`], handed the daemon key of [`Self::database`] when
+    /// this process holds it (SDS3 decision 3c,
+    /// `ah_local_db::daemon_db_key`): the helper opens that database. Keep
+    /// the returned handoff until the child is spawned, then drop it.
+    fn keyed_command(
+        &self,
+        caller: &BrowserHostCaller,
+    ) -> std::result::Result<(tokio::process::Command, HelperKeyHandoff), BrowserHostError> {
+        let mut command = self.command(caller);
+        #[cfg(unix)]
+        let handoff = ah_core::daemon_db_key_handoff::hand_daemon_database_key_to_child(
+            command.as_std_mut(),
+            &self.database,
+        )
+        .map_err(|error| {
+            BrowserHostError::Unavailable(format!("handing ah browser the database key: {error}"))
+        })?;
+        #[cfg(not(unix))]
+        let handoff = ();
+        Ok((command, handoff))
+    }
+
     fn command(&self, caller: &BrowserHostCaller) -> tokio::process::Command {
         let mut command = tokio::process::Command::new(&self.ah_binary);
         for key in HELPER_REMOVED_ENV {
@@ -920,9 +943,11 @@ impl DaemonBrowserHosts {
         args: &[String],
         _slot: HelperSlot,
     ) -> std::result::Result<Value, BrowserHostError> {
-        let mut child = self.command(caller).args(args).spawn().map_err(|error| {
+        let (mut command, key_handoff) = self.keyed_command(caller)?;
+        let mut child = command.args(args).spawn().map_err(|error| {
             BrowserHostError::Unavailable(format!("starting ah browser: {error}"))
         })?;
+        drop(key_handoff);
         let (read_out, read_err) = read_helper_output(&mut child);
         let status = child.wait().await.map_err(|error| {
             BrowserHostError::Failed(format!("waiting for ah browser: {error}"))
@@ -1173,7 +1198,7 @@ impl SessionBrowserHosts for DaemonBrowserHosts {
             .handoff_hosts
             .as_ref()
             .map(|hosts| hosts.register_helper(&caller.org_id, &caller.session_id));
-        let mut command = self.command(caller);
+        let (mut command, key_handoff) = self.keyed_command(caller)?;
         if let Some(registration) = &registration {
             command.envs(registration.env());
         }
@@ -1184,6 +1209,7 @@ impl SessionBrowserHosts for DaemonBrowserHosts {
             .map_err(|error| {
                 BrowserHostError::Unavailable(format!("starting ah browser: {error}"))
             })?;
+        drop(key_handoff);
         if let Some(mut stdin) = child.stdin.take() {
             stdin
                 .write_all(&body)
@@ -1335,6 +1361,13 @@ impl SessionBrowserHosts for DaemonBrowserHosts {
         Ok(())
     }
 }
+
+/// The parent's side of a helper's daemon key handoff
+/// ([`DaemonBrowserHosts::keyed_command`]).
+#[cfg(unix)]
+type HelperKeyHandoff = Option<ah_core::daemon_db_key_handoff::ChildKeyHandoff>;
+#[cfg(not(unix))]
+type HelperKeyHandoff = ();
 
 #[cfg(test)]
 mod tests {

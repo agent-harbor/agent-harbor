@@ -1855,7 +1855,88 @@ export type SessionEvent =
   | SessionWaitingForRateLimitResetEvent
   | SessionRateLimitWaitCompletedEvent
   | SessionAccountSwitchedEvent
-  | LinkSpansEvent;
+  | LinkSpansEvent
+  | WireThoughtEvent
+  | WireToolUseEvent
+  | WireToolResultEvent
+  | LlmUsageEvent
+  | SessionActivityObservationEvent;
+
+/**
+ * The agent's reasoning as the server publishes it on
+ * `GET /api/v1/sessions/{id}/events` (the AHR `thought` payload). The
+ * normalized `thinking` event carries the same text.
+ */
+export interface WireThoughtEvent {
+  type: 'thought';
+  thought: string;
+  /** Where the reasoning was captured (e.g. `session-file:thinking`). */
+  reasoning?: string;
+  /** Epoch milliseconds. */
+  timestamp: number;
+}
+
+/**
+ * A tool call the agent started (AHR `tool_use`). Its outcome arrives later
+ * as a {@link WireToolResultEvent} with the same `tool_execution_id`.
+ */
+export interface WireToolUseEvent {
+  type: 'tool_use';
+  tool_name: string;
+  tool_args: Record<string, unknown>;
+  tool_execution_id: string;
+  status?: string;
+  /** Epoch milliseconds. */
+  timestamp: number;
+}
+
+/**
+ * The outcome of a tool call (AHR `tool_result`), paired to its
+ * {@link WireToolUseEvent} by `tool_execution_id`. `exit_code` is
+ * `4294967295` (`u32::MAX`) when the agent reported none.
+ */
+export interface WireToolResultEvent {
+  type: 'tool_result';
+  tool_name: string;
+  tool_output?: string;
+  tool_execution_id: string;
+  /** `completed` or `failed`. */
+  status?: string;
+  exit_code?: number;
+  /** Epoch milliseconds. */
+  timestamp: number;
+}
+
+/** Token usage of one LLM response (AHR `llm_usage`). */
+export interface LlmUsageEvent {
+  type: 'llm_usage';
+  requestId?: string;
+  role?: string;
+  model?: string;
+  usage?: {
+    source?: string;
+    inputTokens?: number;
+    outputTokens?: number;
+    totalTokens?: number;
+    inputCachedTokens?: number;
+    outputReasoningTokens?: number;
+  };
+  estimated?: boolean;
+  source?: string;
+  sessionId?: string;
+  /** Epoch milliseconds. */
+  timestamp: number;
+}
+
+/** A monitoring observation about the session (AHR `session_activity_observation`). */
+export interface SessionActivityObservationEvent {
+  type: 'session_activity_observation';
+  name: string;
+  /** JSON-encoded observation payload. */
+  payload?: string;
+  /** Epoch milliseconds. */
+  timestamp: number;
+}
 
 /**
  * One resolved target of a click-to-open link span (wire shape).
@@ -2250,6 +2331,16 @@ export const isProgressEvent = (e: SessionEvent): e is ProgressEvent => e.type =
  * Type guard for ThinkingEvent.
  */
 export const isThinkingEvent = (e: SessionEvent): e is ThinkingEvent => e.type === 'thinking';
+
+/** Type guard for the wire `thought` event. */
+export const isWireThoughtEvent = (e: SessionEvent): e is WireThoughtEvent => e.type === 'thought';
+
+/** Type guard for the wire `tool_use` event. */
+export const isWireToolUseEvent = (e: SessionEvent): e is WireToolUseEvent => e.type === 'tool_use';
+
+/** Type guard for the wire `tool_result` event. */
+export const isWireToolResultEvent = (e: SessionEvent): e is WireToolResultEvent =>
+  e.type === 'tool_result';
 
 /**
  * Type guard for ToolExecutionEvent.
@@ -3570,6 +3661,26 @@ export interface ContractLlmPolicy {
   associatedAccount?: string;
 }
 
+/**
+ * The contraction of a session started from a named starting point
+ * (`specs/Named-Starting-Points.md`, "A contracted session"). Empty (nothing
+ * removed, no artifact removed or rebuilt, no reason) for the full selection.
+ */
+export interface ContractContraction {
+  startingPoint: string;
+  /** The artifact the starting point's publication serves */
+  artifact: string;
+  cacheMode: 'composable' | 'whole-workspace';
+  remainingRepositories: string[];
+  removedRepositories?: string[];
+  /** Composable: the removed repositories' own artifacts */
+  removedArtifacts?: string[];
+  /** Whole-workspace: the publication's artifact, rebuilt over the remaining selection */
+  rebuiltArtifacts?: string[];
+  /** Why repositories were removed; present exactly when one is */
+  reason?: string;
+}
+
 /** An admitted execution contract (`sha256:` content-addressed). */
 export interface ExecutionContract {
   schemaVersion: number;
@@ -3595,6 +3706,8 @@ export interface ExecutionContract {
   launchSlot?: { name: string; settings: Record<string, unknown> };
   /** The repository LLM policy it was resolved under (RAR3), when resolved */
   llmPolicy?: ContractLlmPolicy;
+  /** The contraction of a session started from a named starting point */
+  contraction?: ContractContraction;
   policyRevision: string;
 }
 
@@ -9916,6 +10029,18 @@ export interface ConnectorProposalDecision {
   person?: string;
   at: string;
   note?: string;
+  /**
+   * Which proof of the local owner decided: `approver_token`, `gui_token` or
+   * `webui_session`. Absent for a signed-in principal and for decisions
+   * recorded before it existed.
+   */
+  credential?: string;
+}
+
+/** The body of `POST /api/v1/proposals/{id}/approve` and `…/reject`. */
+export interface ConnectorProposalDecideRequest {
+  /** The approver's note; required (non-blank) to reject. */
+  note?: string;
 }
 
 /** An over-envelope approval attempt that was escalated. */
@@ -10054,7 +10179,8 @@ export type ApprovalStepKind =
   | 'transfer'
   | 'payment'
   | 'contract'
-  | 'captcha';
+  | 'captcha'
+  | 'site_pack';
 
 /** One labelled fact the person needs to judge the step. */
 export interface ApprovalDetail {

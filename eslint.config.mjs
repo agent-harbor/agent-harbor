@@ -236,6 +236,14 @@ export default defineConfig(
     },
   },
   {
+    // `ah-recording:<scenario>` is a virtual module of the WebUI's Vite plugin
+    // (webui/app/vite/ah-recording-plugin.ts), typed by its ambient declaration.
+    files: ['webui/app/src/**/*.{ts,tsx}'],
+    rules: {
+      'import-x/no-unresolved': ['error', { ignore: ['^ah-recording:'] }],
+    },
+  },
+  {
     // Compile-time type tests. These files have no runtime behaviour and are
     // not run by vitest; their assertions are `@ts-expect-error` directives
     // enforced by `tsc --noEmit` (`just test-sdk`), which FAILS if a marked

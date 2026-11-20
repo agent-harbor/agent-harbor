@@ -1,0 +1,52 @@
+#+TITLE: Six live_anti_halting_record tests fail on NixOS hosts because their node fixtures spawn /bin/bash and /bin/zsh, which NixOS does not have
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-18
+  :observed_in: agent-harbor @ 4af4d98a6a (origin/agents), on nixos-ci-bare-004
+  :area: `crates/ah-cli/tests/live_anti_halting_record.rs` (node agent fixtures)
+  :END:
+
+  On a NixOS host the suite cannot pass: six of its 23 tests fail before they
+  test anything, because a fixture's node agent spawns a shell by an absolute
+  path that does not exist there. The failures look like anti-halting
+  regressions (a missing `stall.concluded`, a tool call that never completes),
+  so they cost time in every change that runs this suite as a regression gate.
+
+* Observed
+
+  `just test-rust-package ah-cli --test live_anti_halting_record` at
+  4af4d98a6a, with no local changes to the code these tests exercise:
+
+  ```text
+  FAIL test_a_claude_code_bash_tool_call_is_released_by_the_takeover
+  FAIL test_a_codex_unified_exec_call_is_released_by_the_takeover
+  FAIL test_a_gemini_cli_child_process_call_is_released_by_the_takeover
+  FAIL test_a_relayed_sessions_ordinary_commands_are_unchanged
+  FAIL test_a_run_that_fails_mid_flight_leaves_no_process_behind
+  FAIL test_a_self_relaunching_agent_s_commands_are_monitored
+  Summary: 6 tests run: 0 passed, 6 failed
+  ```
+
+  The captured agent output names the cause:
+
+  ```text
+  Error: spawn /bin/bash ENOENT     (syscall: 'spawn /bin/bash', path: '/bin/bash')
+  Error: spawn /bin/zsh ENOENT
+  ```
+
+  On this host `/bin` holds only `sh`. The fixtures hard-code macOS's system
+  shells: `write_node_agent(…, "/bin/zsh", …)` (line 817), `node_agent(…,
+  "/bin/bash")` / `node_agent(…, "/bin/zsh")` (lines 1002, 1008) and the
+  `spawn('/bin/bash', …)` in the generated agent (line 388).
+
+* Expected
+
+  The suite's own docs (lines 30-41) say these shells matter on macOS, where
+  they are SIP-protected (`specs/Agent-Anti-Halting.md` AAH-AREQ1). On Linux a
+  test either uses a shell that exists (resolved from `PATH`, as the dev shell
+  provides `bash` and `zsh`) or states that it does not apply, rather than
+  failing as if the monitor were broken. The fleet's Linux hosts
+  (`nixos-ci-bare-*`) are NixOS, and agents run this suite there as a
+  regression gate for anti-halting changes.

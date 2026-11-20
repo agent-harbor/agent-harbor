@@ -9,7 +9,6 @@ import {
   branchMaintenanceStatusResponse,
   branchesResponse,
   diffResponse,
-  expectedStartingPointObservability,
   feedbackResponse,
   filesResponse,
   imageGcStatusResponse,
@@ -18,6 +17,7 @@ import {
   seedM66StartingPointMockResponses,
   semanticSearchStatusResponse,
   sessionDetailsResponse,
+  startingPointId,
   taskId,
   taskSessionsResponse,
   timelineResponse,
@@ -33,8 +33,18 @@ async function fulfillJson(page: Page, urlPattern: string | RegExp, body: unknow
   });
 }
 
+/*
+ * The task page once drew the focused session's starting point, its branch
+ * maintenance and the image GC as status-bar chips (M66). The operator removed
+ * the chips on 2026-11-18 and then decided "The starting point is a timeline
+ * event": a session launched from a starting-point image opens with a STARTED
+ * event at the top of the activity timeline ("Started from <starting point> ·
+ * build … · image …"), its details behind the card's expand control, and the
+ * build and image cleanup raised only when pending or failed. The maintenance
+ * and GC statuses are read once for the session, not polled.
+ */
 test.describe('Complete REST M66 Task Details starting-point observability', () => {
-  test('e2e_complete_rest_m66_task_details_renders_starting_point_observability', async ({
+  test('e2e_complete_rest_m66_task_details_shows_the_starting_point_as_the_first_timeline_event', async ({
     page,
   }) => {
     const mockServer = new MockServerClient();
@@ -93,69 +103,46 @@ test.describe('Complete REST M66 Task Details starting-point observability', () 
     });
 
     try {
-      const branchMaintenanceRequest = page.waitForRequest(request =>
-        request.url().includes('/api/v1/starting-points/branch-maintenance/status'),
-      );
-      const imageGcRequest = page.waitForRequest(request =>
-        request.url().includes('/api/v1/starting-points/gc/status'),
-      );
-
       await context.gotoWithMockData(page, `/tasks/${taskId}`, '[data-testid="task-details"]');
-      await branchMaintenanceRequest;
-      await imageGcRequest;
+      await expect(page.getByTestId('task-details-status-bar')).toBeVisible({ timeout: 10_000 });
+      await page.waitForLoadState('networkidle');
 
-      await expect(page.getByTestId('task-details-starting-point-summary')).toBeVisible({
-        timeout: 10_000,
-      });
-      await expect(page.getByTestId('task-details-selected-starting-point-id')).toHaveText(
-        expectedStartingPointObservability.selectedStartingPointId,
+      // No chips in the status bar or the header.
+      await expect(page.getByTestId('task-details-starting-point-summary')).toHaveCount(0);
+      await expect(page.getByTestId('task-details-starting-point-maintenance-status')).toHaveCount(
+        0,
       );
-      await expect(page.getByTestId('task-details-selected-artifact-identity')).toHaveText(
-        expectedStartingPointObservability.selectedArtifactIdentity,
-      );
-      await expect(page.getByTestId('task-details-starting-point-fallback-reason')).toHaveText(
-        expectedStartingPointObservability.fallbackReason,
-      );
+      await expect(page.getByTestId('task-details-starting-point-image-gc-status')).toHaveCount(0);
 
-      await expect(
-        page.getByTestId('task-details-starting-point-maintenance-status'),
-      ).toBeVisible();
-      await expect(page.getByTestId('task-details-starting-point-maintenance-state')).toHaveText(
-        expectedStartingPointObservability.branchMaintenanceState,
+      // The STARTED event leads the timeline.
+      const event = page.getByTestId('starting-point-event');
+      await expect(event).toBeVisible({ timeout: 10_000 });
+      const feed = page.getByTestId('activity-timeline-scroll-container');
+      await expect(feed.getByTestId('activity-card').first()).toHaveAttribute(
+        'data-card-type',
+        'started',
       );
-      await expect(page.getByTestId('task-details-starting-point-maintenance-commit')).toHaveText(
-        expectedStartingPointObservability.branchMaintenanceCommit,
+      await expect(event.getByTestId('starting-point-name')).toHaveText(startingPointId);
+      const headline = event.getByTestId('starting-point-headline');
+      await expect(headline).toContainText(`Started from ${startingPointId}`);
+      await expect(headline).toContainText('build');
+      await expect(headline).toContainText('image');
+      // The fixture's build is current: not raised. Its cleanup has an
+      // unfinished cloud image intent: raised as pending.
+      await expect(event.getByTestId('starting-point-alert-build')).toHaveCount(0);
+      await expect(event.getByTestId('starting-point-alert-image-cleanup')).toHaveAttribute(
+        'data-tone',
+        'pending',
       );
-      await expect(
-        page.getByTestId('task-details-starting-point-maintenance-selected-artifact'),
-      ).toHaveText(expectedStartingPointObservability.branchMaintenanceSelectedArtifact);
-      await expect(page.getByTestId('task-details-starting-point-maintenance-message')).toHaveText(
-        expectedStartingPointObservability.branchMaintenanceMessage,
-      );
+      // The details the chips' tooltips carried, behind the expand control.
+      await event.hover();
+      await event.getByTestId('card-expand-button').click();
+      await expect(event.getByTestId('starting-point-details')).toContainText(startingPointId);
 
-      await expect(page.getByTestId('task-details-starting-point-image-gc-status')).toBeVisible();
-      await expect(page.getByTestId('task-details-starting-point-image-gc-state')).toHaveText(
-        expectedStartingPointObservability.imageGcState,
-      );
-      await expect(page.getByTestId('task-details-starting-point-image-gc-count')).toHaveText(
-        expectedStartingPointObservability.imageGcCount,
-      );
-      await expect(page.getByTestId('task-details-starting-point-image-gc-intents')).toHaveText(
-        expectedStartingPointObservability.imageGcIntents,
-      );
-      await expect(page.getByTestId('task-details-starting-point-image-gc-group')).toHaveText(
-        expectedStartingPointObservability.imageGcGroup,
-      );
-      await expect(page.getByTestId('task-details-starting-point-image-gc-message')).toHaveText(
-        expectedStartingPointObservability.imageGcMessage,
-      );
-      await expect(page.getByTestId('task-details-starting-point-image-gc-status')).toHaveAttribute(
-        'title',
-        expectedStartingPointObservability.reconciliationTitle,
-      );
-
-      expect(branchMaintenanceStatusRequests).toBeGreaterThan(0);
-      expect(imageGcStatusRequests).toBeGreaterThan(0);
+      // Read once for the session, not polled.
+      await page.waitForTimeout(1_000);
+      expect(branchMaintenanceStatusRequests).toBe(1);
+      expect(imageGcStatusRequests).toBe(1);
     } finally {
       await context.cleanup();
       await defaultContext.cleanup();

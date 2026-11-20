@@ -1,0 +1,53 @@
+#+TITLE: CI tests scripts/install.sh, which is not the install script users are served
+
+* Issue
+  :PROPERTIES:
+  :status: resolved (2026-11-19) by c04e819ff2f (IS-M1)
+  :recorded: 2026-11-19
+  :observed_in: agent-harbor @ d46e96568b3 (the parent of c04e819ff2f)
+  :area: =scripts/install.sh=, =scripts/verify-install-script-e2e.sh=, =.github/workflows/ci.yml= (=verify-install-script=), Justfile
+  :END:
+
+* Observed
+
+  The repository had two install scripts:
+  - =install/= (bundled by =scripts/bundle-install-script.sh=) is what
+    install.agent-harbor.com serves. It took over the domain on 2026-02-12
+    (34cb86bddf).
+  - =scripts/install.sh= (5a2810ea77, 2026-02-05) was never retired.
+
+  CI's only end-to-end install test ran the second one.
+  =scripts/verify-install-script-e2e.sh= documented =--install-script PATH
+  Path to install.sh (default: scripts/install.sh)=. ci.yml
+  =verify-install-script= used that default, and =scripts/build-test-repos.sh=
+  copied =scripts/install.sh= into the test repositories. The served script
+  had no end-to-end test. The two had drifted in detection, repository lines
+  and verification; those differences are separate issues filed today.
+
+* Expected
+
+  [[file:../specs/Packaging.md][Packaging.md]] § "Install Script
+  Specification": "*Canonical Script:* =install/install.sh=". The tests
+  should run the canonical script. The operator's decision of 2026-11-19
+  (Zahary Karadjov): "Take the best of all scripts. Make the codebase DRY."
+
+* Resolution
+
+  c04e819ff2f deletes =scripts/install.sh=, =scripts/verify-install-script.sh=
+  and =scripts/test-install.sh=, with their Justfile recipes. The e2e harness
+  now bundles =install/= itself and pipes the bundle into the container's
+  =sh=. Behaviour that only =scripts/install.sh= had was carried over to
+  =install/=; see the other IS-M1 issues filed today.
+
+  Test: =tests/install-script-ci-contract-test= (=just
+  test-install-script-ci-contract=, run by ci.yml). It checks that no Justfile
+  recipe, workflow or script names =scripts/install.sh=, that the harness
+  defaults to the bundle and pipes it into =sh=, and that ci.yml includes
+  debian:12. It failed 22 of 36 checks on the old tree, and passes 42 of 42
+  at HEAD d9b57eca664 (run 2026-11-19).
+
+* Related
+
+  - Milestone =milestones/2026-11-19-Install-Script-and-Nix-Route.milestones.org=, IS-M1.
+  - =2026-11-19-five-documents-point-at-the-retired-scripts-install-sh-and-options-the-served-installer-rejects.org=
+    (the documents that still name it; open).

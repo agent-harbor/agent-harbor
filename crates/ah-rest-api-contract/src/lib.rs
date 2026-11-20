@@ -9,6 +9,7 @@
 
 pub mod account_limits;
 pub mod account_picker;
+pub mod account_switch;
 pub mod approvals;
 pub mod areq_ledger;
 pub mod bindings;
@@ -32,6 +33,7 @@ pub mod llm_proxy;
 pub mod llm_traffic_chunks;
 pub mod llm_traffic_sources;
 pub mod login_mailboxes;
+pub mod named_starting_points;
 pub mod org;
 pub mod person_passkeys;
 pub mod proposals;
@@ -48,6 +50,7 @@ pub mod suggestions;
 pub mod switch_os;
 pub mod telemetry_badge;
 pub mod telemetry_otel;
+pub mod tray_traffic;
 pub mod types;
 pub mod usage_summary;
 pub mod validation;
@@ -57,6 +60,7 @@ pub mod workflow_run;
 
 pub use account_limits::*;
 pub use account_picker::*;
+pub use account_switch::*;
 pub use ah_domain_types::{
     AcpLaunchCommand, AgentCatalog, AgentChoice, AgentMetadata, LogLevel, SessionPriority,
 };
@@ -91,6 +95,7 @@ pub use login_mailboxes::{
     OpenPendingLoginResponse, PendingLoginSummary, PositiveProbeRecord, TakePendingLoginResponse,
     login_mailbox_problem,
 };
+pub use named_starting_points::*;
 pub use person_passkeys::*;
 pub use proposals::{
     CreateProposalRequest, CreateProposalResponse, DecideProposalRequest, Proposal,
@@ -223,10 +228,13 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             SessionGitCommitAttributedEvent, SessionGitCommitPatchIdEvent,
             SessionGitCommitMessageDigestEvent,
             SessionPullRequestAttributedEvent,
+            SessionPullRequestMergeObservedEvent,
+            SessionPullRequestBaseBranchEvent,
             SessionRepoInventorySampleEvent,
             SessionDeepResearchCompletedEvent,
             BadgeForgeKind,
             BadgePullRequestState,
+            BadgeMergeEvidence,
             DeepResearchProvider,
             AwaitingInputKind,
             SessionResumedEvent,
@@ -357,6 +365,7 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             ContractGrants,
             ContractLaunchSlot,
             ContractLlmPolicy,
+            ContractContraction,
             ExecutionContract,
             ExecutionContractRecord,
             PutBindingBudgetRequest,
@@ -850,6 +859,17 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             llm_proxy::LlmProxyContextRequests,
             llm_proxy::LlmProxyContextError,
             llm_proxy::LlmProxyContextAnswer,
+            // Operator-initiated account switch (M7) — POST /api/v1/sessions/{id}/account-switch and the proxy's switch-requests routes
+            account_switch::AccountSwitchRequest,
+            account_switch::AccountSwitchResponse,
+            account_switch::AccountSwitchRefusalReason,
+            account_switch::AccountSwitchRefusal,
+            account_switch::UnknownStrategyBody,
+            account_switch::LlmProxySwitchRequest,
+            account_switch::LlmProxySwitchRequests,
+            account_switch::LlmProxySwitched,
+            account_switch::LlmProxySwitchError,
+            account_switch::LlmProxySwitchAnswer,
             context_breakdown::ContextBreakdown,
             context_breakdown::ContextBreakdownWindow,
             context_breakdown::ContextBreakdownTokens,
@@ -933,6 +953,8 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             account_limits::AccountResetCredits,
             account_limits::AccountPacing,
             account_limits::AccountLimitEtas,
+            account_limits::AccountRunway,
+            account_limits::AccountRunways,
             account_limits::AccountLimitEta,
             account_limits::AccountFiveHourLimit,
             account_limits::AccountFiveHourEvidence,

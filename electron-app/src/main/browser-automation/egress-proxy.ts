@@ -16,6 +16,10 @@
  * connects to:
  *
  * - `none`: nothing is admitted.
+ * - `host` (not a session's: a person's own `ah browser` at the terminal,
+ *   whose profile has site modes or runs a site pack): every destination
+ *   the machine reaches, as without the proxy. Such a host routes only its
+ *   HTTPS through the proxy, and only for the tunnel check below.
  * - `public`: a destination is admitted only when every address its name
  *   resolves to is a public address ({@link isPublicAddress}) that is not one
  *   of this machine's own interfaces. A host the profile's `siteModes` names
@@ -25,6 +29,13 @@
  *   the daemon's ports, this host's DevTools port, the proxy's own port and
  *   every open remote view are never reached on a local address
  *   ({@link EgressPolicy.forbiddenLocalPorts}).
+ *
+ * Tunnels a web request did not open: a `CONNECT` is admitted only when
+ * {@link EgressProxyOptions.admitsTunnel} admits its target, which the host
+ * answers from the tickets its request gate issues (`side-channels.ts`). A
+ * page's WebRTC peer connection sends its TCP (TURN over TCP, ICE-TCP)
+ * through the session's proxy as a tunnel no web request asked for, so it
+ * reaches nothing; its UDP is off by the WebRTC IP handling policy.
  *
  * DNS rebinding: the proxy resolves a name once, checks every address, and
  * dials the address it checked, never the name, so a name that answers the
@@ -69,6 +80,9 @@ export const DAEMON_HOSTED_ENV = 'AH_BROWSER_DAEMON_HOSTED';
 const DAEMON_PORTS_ENV = 'AH_BROWSER_DAEMON_PORTS';
 
 export type SessionNetwork = 'public' | 'none';
+
+/** What a proxy admits: a session's network, or the host machine's own (`host`). */
+export type EgressNetwork = SessionNetwork | 'host';
 
 /**
  * The session network this host runs under, or `null` when the daemon does
@@ -225,7 +239,7 @@ export function hostInterfaceAddresses(): Set<string> {
 
 /** What one Electron session's proxy admits (module docs). */
 export interface EgressPolicy {
-  network: SessionNetwork;
+  network: EgressNetwork;
   /** Whether `host` (a hostname or IP literal) may reach local addresses. */
   allowsLocal(host: string): boolean;
   /** Ports never reached on a local address, whatever {@link allowsLocal} says. */
@@ -234,7 +248,13 @@ export interface EgressPolicy {
   hostAddresses(): ReadonlySet<string>;
 }
 
-export type EgressDecision = { admit: true; address: string } | { admit: false; reason: string };
+/**
+ * `address` is dialled; `fallbacks`, when given, are dialled in order if it
+ * cannot be reached (a `localhost` name, which is both `127.0.0.1` and `::1`).
+ */
+export type EgressDecision =
+  | { admit: true; address: string; fallbacks?: string[] }
+  | { admit: false; reason: string };
 
 /**
  * Whether a connection to `host`:`port`, whose name resolved to `addresses`,
@@ -246,6 +266,11 @@ export function decideEgress(
   port: number,
   addresses: readonly string[],
 ): EgressDecision {
+  if (policy.network === 'host') {
+    // The machine's own network: whatever it reaches, in the order given.
+    if (addresses.length === 0) return { admit: false, reason: `${host} does not resolve` };
+    return { admit: true, address: addresses[0]!, fallbacks: addresses.slice(1) };
+  }
   if (policy.network !== 'public') {
     return { admit: false, reason: 'the agent session has no network' };
   }
@@ -295,6 +320,13 @@ export interface EgressRefusal {
 
 export interface EgressProxyOptions {
   policy: EgressPolicy;
+  /**
+   * Why a `CONNECT` tunnel to `host`:`port` is refused although the network
+   * admits it, or `null`: the host refuses a tunnel none of the session's
+   * web requests opened (`side-channels.ts` `TunnelTickets`). Absent: every
+   * tunnel the network admits.
+   */
+  admitsTunnel?: (host: string, port: number) => string | null;
   resolve?: EgressResolver;
   onRefused?: (refusal: EgressRefusal) => void;
   /** Bound on a request head and on dialling the destination. */
@@ -439,7 +471,12 @@ export class EgressProxy {
             ? [bare]
             : isLocalhostName(host)
               ? ['127.0.0.1', '::1']
-              : await this.resolve(host);
+              : this.options.policy.network === 'host'
+                ? // Dialled by name: nothing is checked against the address,
+                  // and Node tries each address family the name has.
+                  // https://nodejs.org/api/net.html#socketconnectoptions-connectlistener
+                  [bare]
+                : await this.resolve(host);
       } catch {
         addresses = [];
       }
@@ -449,6 +486,23 @@ export class EgressProxy {
       this.options.onRefused?.({ host, port, url, reason: decision.reason });
     }
     return decision;
+  }
+
+  /** Dial the decision's address, then each fallback in turn, until one connects. */
+  private async dialDecided(
+    decision: { address: string; fallbacks?: string[] },
+    port: number,
+  ): Promise<Socket> {
+    const candidates = [decision.address, ...(decision.fallbacks ?? [])];
+    let lastError: unknown;
+    for (const address of candidates) {
+      try {
+        return await this.dial(address, port);
+      } catch (error) {
+        lastError = error;
+      }
+    }
+    throw lastError instanceof Error ? lastError : new Error('connect failed');
   }
 
   /** Dial `address`:`port`, bounded by the timeout. */
@@ -478,18 +532,28 @@ export class EgressProxy {
       return;
     }
     const authority = target.host.includes(':') ? `[${target.host}]` : target.host;
-    const decision = await this.decide(
-      target.host,
-      target.port,
-      `https://${authority}:${target.port}`,
-    );
+    const url = `https://${authority}:${target.port}`;
+    // A tunnel no web request opened (a WebRTC peer connection's TCP) is
+    // refused before the name is even resolved.
+    const tunnelRefusal = this.options.admitsTunnel?.(target.host, target.port) ?? null;
+    if (tunnelRefusal !== null) {
+      this.options.onRefused?.({
+        host: target.host,
+        port: target.port,
+        url,
+        reason: tunnelRefusal,
+      });
+      client.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
+      return;
+    }
+    const decision = await this.decide(target.host, target.port, url);
     if (!decision.admit) {
       client.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
       return;
     }
     let upstream: Socket;
     try {
-      upstream = await this.dial(decision.address, target.port);
+      upstream = await this.dialDecided(decision, target.port);
     } catch {
       client.end('HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
       return;

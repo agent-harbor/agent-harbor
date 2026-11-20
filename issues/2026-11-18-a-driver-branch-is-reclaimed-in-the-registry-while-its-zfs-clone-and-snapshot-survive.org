@@ -1,0 +1,91 @@
+#+TITLE: A driver's branch is marked reclaimed in the registry and its processes are killed, while its ZFS clone and snapshot survive
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-18
+  :observed_in: nixos-ci-bare-002, branch sup-side (branch-e11a238e-6092-42f6-bd82-0eb646bd0a96), ah 0.6.x, ah-fs-snapshots daemon
+  :area: ah branch registry (branch reclamation, owner-death teardown or the leak collector), specs/Agent-Session-Supervision.md §3.1 rule 7, milestone M5
+  :severity: high (a live driver session lost its execution and its branch after 3 days; a 1.12 TB snapshot stays pinned)
+  :END:
+
+* Observed
+
+  The Agent Session Supervision driver =sup-side= ran for 3 days 12 hours inside the
+  Agent Harbor branch =sup-side= (ZFS, cow-overlay). On 2026-11-18 at about 14:09 EET its
+  agent process exited with status 143 (SIGTERM). Afterwards:
+
+  - =ah branch exec sup-side -- …= refuses: "branch 'sup-side (branch-e11a238e-…)' has been
+    reclaimed: all of its resources are terminated".
+  - =ah branch show sup-side= prints "no owned resources" and still shows the workspace path
+    =/tmp/ah-zfs-clones/zfs_root_root_home-ah_branch_branch-e11a238e-…/zahary/ah/dev/=.
+  - The resources are not terminated. =zfs list= still lists
+    =zfs_root/root/home-ah_branch_branch-e11a238e-…= (223 GB used, mounted at that path, with
+    the driver's worktrees and its uncommitted work) and its origin snapshot
+    =zfs_root/root/home@ah_snapshot_branch-e11a238e-…= (1.12 TB used). The registry has lost the
+    ownership of resources that exist.
+  - The systemd unit =ah-reap-expired-zfs-resources= ran at 14:07:55 (minimum age 25 h) and
+    reported "0 destroyed": the clone and the snapshot were "protected: active AH lease has not
+    expired". So that reaper did not destroy them. What marked the branch reclaimed and sent the
+    SIGTERM is not known: no log line naming the branch id was found in the journal or in the
+    agent-harbor state directory for 13:55 to 14:15.
+  - The branch was not idle: a session named after it (=sup-side@supervision-mgr=) was running in
+    a tmux window, with sub-agents working in worktrees inside the branch.
+
+  The driver's pushed work was safe. Its uncommitted close-out edits were readable through the
+  surviving mount and were copied out by hand
+  (=/home/zahary/.local/state/supervision-mgr-salvage-p10/=). Three source files in them
+  carried leftover mutation edits from the interrupted mutation run, so a recovery that
+  restored the old worktree blindly would have kept mutated code.
+
+* Update (2026-11-18, evening): cause and consequence
+
+  Reported by agent-upgrades' manager and confirmed on nixos-ci-bare-002:
+
+  - The snapshots daemon marked the resource intents of both of the host's large branches
+    =terminated= with the reason "reaped intent whose durable on-disk data no longer exists"
+    while the datasets did exist (the clone and its origin snapshot). That is the mismatch
+    recorded above: the intent says reaped, the pool disagrees, and neither =ah gc= nor
+    =ah branch rm= reclaims what the intent no longer owns. The unknown in the Observed
+    section is therefore narrowed to "the reconciler's reaped-intent decision", not to a
+    manual removal.
+  - The branch's origin snapshot pinned 1.12 TB (see the companion issue
+    =2026-11-18-a-cow-overlay-branch-of-a-directory-that-is-not-its-own-dataset-clones-the-whole-parent-dataset.org=),
+    which filled the pool (0 B free on /, /home and /nix) and made =ah branch rm= fail with
+    "database or disk is full", so the leak could not be cleaned by the tool built for it.
+  - The operator decided to release the branch; the clone and snapshot were destroyed with
+    =zfs destroy= in a root pane because =ah branch rm= could not write its database.
+
+* Expected
+
+  A branch that a live session or an open supervision obligation names is never marked
+  reclaimed, and its processes are never terminated by reclamation (specification §3.1
+  rule 7 and the pending M5 entry =test_session_supervision_salvage_reaper_consults_open_obligation=).
+  When a branch is reclaimed, its resources are destroyed together with the record, or the
+  record keeps them, so the registry and the pool agree. A reclaimed record must not leave a
+  1 TB snapshot that nothing owns and that =ah branch rm= no longer reaches.
+
+* Evidence
+
+  - Journal of nixos-ci-bare-002, =ah-reap-expired-zfs-resources.service=, 2026-11-18 14:07:55
+    (the GC report quoted above).
+  - =ah branch show sup-side=, =zfs list -t all | grep e11a238e=, the pane of the driver's window
+    ("Error: Process exited with non-zero status: 143" after "took 3d12h19m27s").
+  - The driver's transcript was last written at 14:09.
+
+* Suggested direction
+
+  Find which component sets the branch record to reclaimed (owner-death teardown, the leak
+  collector, the retention tooling of the snapshot cap, or a manual =ah branch rm=) and why it
+  did so for a branch with a live window. The M5 reconciler entries already name part of this;
+  the part that is not named is a reclamation that kills the branch's processes while leaving
+  its datasets behind. Until then, a long-lived driver should be cut on a branch and its
+  uncommitted work pushed to a remote branch at each stop point.
+
+* Related
+
+  - =specs/Agent-Session-Supervision.md= §3.1 rule 7, SS-2.
+  - =milestones/Agent-Session-Supervision.milestones.org= M5 (reclaim by reconciliation, the
+    salvage reaper consulting the ledger).
+  - =issues/2026-11-12-home-pc-snapshot-daemon-refuses-the-home-dataset.org=.
+  - Recorded by =supervision-mgr=.

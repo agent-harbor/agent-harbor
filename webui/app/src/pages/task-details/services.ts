@@ -14,17 +14,26 @@
 
 import type { Accessor } from 'solid-js';
 
+import type { VoiceRecorder } from './composer-attachments';
+
 import type { apiClient } from '../../lib/api.js';
 import type { PlatformCapabilities } from '../../contexts/PlatformContext';
 import type { StepUpRequirement } from '../../lib/data-access';
 import type { CenterView } from '../../viewmodel/center-view-vm';
-import type { HistoryFacets } from '@agent-harbor/webui-shared/lib/history-completion';
-import type { SessionListStore } from '../../state/session-list-store';
 import type { SessionLinkDirectoryStore } from '../../state/session-link-directory-store';
 import type { subscribeToSession } from '../../lib/sse-manager.js';
 import type { StatusChipsServices } from '@agent-harbor/webui-shared/viewmodel/status-chips-vm';
 import type { ContextBreakdownServices } from '@agent-harbor/webui-shared/viewmodel/context-breakdown-vm';
-import type { ChatHistorySessionDetailDto, ChatHistorySessionItemDto } from './history-types';
+import type { ChatHistorySessionDetailDto } from './history-types';
+import type { WorkspaceSwitcherServices } from '../../viewmodel/workspace-switcher-services';
+import type { ChangesApi } from '../../components/changes-sidebar/changes-api';
+import type { WorkspaceSidebarServices } from '../../components/sidebar/workspace-sidebar-services';
+import type { SessionModelsService } from './session-models';
+import type {
+  RecordingEventSource,
+  TerminalSocket,
+} from '../../components/task-details/TerminalPanel';
+import type { LlmTrafficServices } from '../../components/llm-traffic/llm-traffic-services';
 
 /** The REST client; a fake implements the methods the page calls. */
 export type TaskDetailsApi = typeof apiClient;
@@ -32,10 +41,8 @@ export type TaskDetailsApi = typeof apiClient;
 /** The live session event subscription (one multiplexed SSE per session). */
 export type SessionEvents = typeof subscribeToSession;
 
-/** The encrypted chat-history reads behind the left sidebar. */
+/** The encrypted chat-history read of a chat the route names (its transcript). */
 export interface HistoryService {
-  /** The facet values for completion and the advanced-search panel. */
-  facets(): Promise<HistoryFacets>;
   /** One chat transcript; `stepUp` is set when the daemon asks for a step-up. */
   detail(
     sessionId: string,
@@ -53,7 +60,7 @@ export interface RouterService {
   /** The route's id parameter (a task, session or chat id). */
   routeId: Accessor<string | undefined>;
   navigate(path: string): void;
-  /** The URL's query parameters (`?q=` carries the sidebar query). */
+  /** The URL's query parameters (`?at=` names a moment of the session). */
   searchParams: Accessor<Record<string, string | string[] | undefined>>;
   setSearchParams(
     params: Record<string, string | undefined>,
@@ -61,12 +68,18 @@ export interface RouterService {
   ): void;
 }
 
+/** The clipboard, as the page writes it. */
+export interface ClipboardService {
+  /** Resolves once copied; rejects when the clipboard refuses (no permission). */
+  writeText(text: string): Promise<void>;
+}
+
 export interface TaskDetailsServices {
   api: TaskDetailsApi;
   events: SessionEvents;
   history: HistoryService;
-  /** The app-wide sessions sidebar list (TDP-AREQ12, TDP-AREQ14). */
-  sessionList: SessionListStore<ChatHistorySessionItemDto>;
+  /** The left sidebar's services, the same as the home page's. */
+  sidebar: WorkspaceSidebarServices;
   /** The sessions terminal links may name, app-wide (specs/WebUI-Terminal-Links.md). */
   terminalLinkDirectory: SessionLinkDirectoryStore;
   preferences: PreferencesService;
@@ -81,5 +94,57 @@ export interface TaskDetailsServices {
    */
   contextBreakdown: ContextBreakdownServices;
   router: RouterService;
-  platform: { capabilities: Accessor<PlatformCapabilities> };
+  /** The workspace switcher, the breadcrumb's first crumb; absent: the task's workspace alone. */
+  workspaceSwitcher?: WorkspaceSwitcherServices;
+  /**
+   * The right sidebar's reads and writes (the changes sidebar in the branch
+   * scope, RS-AREQ9..14): the AREQ ledger, the branch's changes and the
+   * milestones it changes. Production: the REST routes; Storybook: the stand-in.
+   */
+  changes: ChangesApi;
+  /**
+   * Records the composer's voice messages (the instructions card's microphone
+   * button). Production: the browser's microphone; Storybook: a stand-in clip.
+   * Absent: no microphone button.
+   */
+  voice?: VoiceRecorder;
+  /**
+   * Writes text to the clipboard (the pie popup's copy-branch button).
+   * Production: the browser's clipboard; Storybook: a stand-in that records
+   * the copies and can refuse. Absent: no copy button.
+   */
+  clipboard?: ClipboardService;
+  /**
+   * The main session's model: the catalog of agent software and models, the
+   * live model switch, the stop-and-resume agent switch, and the spend per
+   * model with the sub-agents (the instructions card's centre group).
+   * Production: the REST routes; Storybook: the stand-in. Absent: the model
+   * shows as text only.
+   */
+  models?: SessionModelsService;
+  /**
+   * The session's LLM traffic (the RAW LLM view, TDP-AREQ24, and the view
+   * switch's availability check). Production: the REST routes; Storybook: a
+   * recorded run. Absent: read through `api`.
+   */
+  llmTraffic?: LlmTrafficServices;
+  /**
+   * The terminal's recording playback: opens the `GET …/pty` stream of a
+   * session that has ended (the TUI view's replay). Production: absent, the
+   * browser's `EventSource`; Storybook: a stand-in replaying a recorded run.
+   */
+  terminal?: {
+    createEventSource(url: string): RecordingEventSource;
+    /**
+     * Opens the live terminal's socket of a running session (the TUI view).
+     * Production: absent, the browser's `WebSocket`; Storybook: a stand-in
+     * replaying a recorded run.
+     */
+    createSocket?(url: string): TerminalSocket;
+  };
+  platform: {
+    capabilities: Accessor<PlatformCapabilities>;
+    /** A browser signed in to a hub: the menu offers Sign out (WSIGN-AREQ3), as the Navbar's does. */
+    signedInToHub?: Accessor<boolean>;
+  };
 }

@@ -1,0 +1,65 @@
+<!doctype html>
+<!--
+Copyright 2026 Schelling Point Labs Inc
+SPDX-License-Identifier: AGPL-3.0-only
+
+The diff a stand-in agent asks to confirm (a `url` attachment of a
+confirmation request), laid out at 960 x 640.
+-->
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self' 'unsafe-inline' data: blob: https:; connect-src 'self'; frame-src 'self' https:; form-action 'none'; base-uri 'none'"
+    />
+    <title>The migration diff</title>
+    <style>
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        width: 960px;
+        height: 640px;
+        overflow: hidden;
+        background: #0d1117;
+        color: #c9d1d9;
+        font:
+          13px/1.5 ui-monospace,
+          SFMono-Regular,
+          Menlo,
+          monospace;
+        padding: 14px 0;
+      }
+      pre {
+        margin: 0;
+        font: inherit;
+      }
+      pre span {
+        display: block;
+        min-height: 1.5em;
+        padding: 0 16px;
+      }
+      .add {
+        background: rgba(46, 160, 67, 0.18);
+        color: #7ee787;
+      }
+      .del {
+        background: rgba(248, 81, 73, 0.18);
+        color: #ffa198;
+      }
+      .hunk {
+        color: #79c0ff;
+        background: rgba(56, 139, 253, 0.1);
+      }
+      .file {
+        color: #8b949e;
+        font-weight: 600;
+      }
+    </style>
+  </head>
+  <body>
+    <pre><span class="file">diff --git a/migrations/0042_token_families.sql b/migrations/0042_token_families.sql</span><span class="file">new file mode 100644</span><span class="file">--- /dev/null</span><span class="file">+++ b/migrations/0042_token_families.sql</span><span class="hunk">@@ -0,0 +1,9 @@</span><span class="add">+CREATE TABLE token_families (</span><span class="add">+  id UUID PRIMARY KEY,</span><span class="add">+  user_id UUID NOT NULL REFERENCES users(id),</span><span class="add">+  revoked_at TIMESTAMPTZ</span><span class="add">+);</span><span class="add">+ALTER TABLE refresh_tokens ADD COLUMN family_id UUID REFERENCES token_families(id);</span><span class="add">+UPDATE refresh_tokens SET family_id = gen_random_uuid();</span><span class="add">+ALTER TABLE refresh_tokens ALTER COLUMN family_id SET NOT NULL;</span><span class="add">+CREATE INDEX refresh_tokens_family ON refresh_tokens (family_id);</span><span class="file">diff --git a/src/auth/refresh.ts b/src/auth/refresh.ts</span><span class="file">--- a/src/auth/refresh.ts</span><span class="file">+++ b/src/auth/refresh.ts</span><span class="hunk">@@ -12,7 +12,11 @@ export async function rotate(token: RefreshToken) {</span><span class="ctx">   const stored = await tokens.find(token.id);</span><span class="del">-  if (!stored) throw new InvalidToken();</span><span class="del">-  await tokens.delete(stored.id);</span><span class="add">+  if (!stored) throw new InvalidToken();</span><span class="add">+  if (stored.usedAt) {</span><span class="add">+    await families.revoke(stored.familyId);</span><span class="add">+    throw new ReusedToken(stored.familyId);</span><span class="add">+  }</span><span class="add">+  await tokens.markUsed(stored.id);</span><span class="ctx">   return issue(stored.userId, stored.familyId);</span><span class="ctx"> }</span></pre>
+  </body>
+</html>

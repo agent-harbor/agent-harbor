@@ -29,7 +29,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use ah_config_types::server::{ServerAuthMode, ServerEntry};
-use ah_rest_server::bootstrap_token::{FINGERPRINT_SEPARATOR, TOKEN_PREFIX};
+use ah_rest_server::bootstrap_token::{TOKEN_PREFIX, token_fingerprint};
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use zeroize::Zeroizing;
@@ -37,6 +37,7 @@ use zeroize::Zeroizing;
 use crate::config::ConfigResult;
 use crate::login::LoginArgs;
 use crate::login::api_key::{SessionResponse, complete_sign_in, known_exchange_failure};
+use crate::login::tls_pin::PinnedTrust;
 
 /// What the hub returns for a successful redemption: the session of the
 /// API-key exchange plus the durable key.
@@ -178,18 +179,25 @@ pub(crate) async fn claim(
     credentials_dir: &Path,
     config: &ConfigResult,
 ) -> Result<Claimed> {
-    // The `_fp_<sha256>` suffix asks the client to pin the hub's internal TLS
-    // root (`tls_mode = "internal-ca"`). Pinning is the One-Click-Cloud-
-    // Launchers M2 deliverable; ignoring the pin would silently accept any
-    // certificate, so a pinned token is refused until it can be honoured.
-    if token.contains(FINGERPRINT_SEPARATOR) {
-        bail!(
-            "this bootstrap token pins the hub's TLS root certificate, which this build of `ah` \
-             cannot verify yet; use a hub with a publicly trusted certificate (tls_mode = acme)"
-        );
-    }
+    // The `_fp_<sha256>` suffix pins the hub's internal TLS root
+    // (`tls_mode = "internal-ca"`): the redemption connection is verified
+    // against the pin and nothing else, so no other certificate, however
+    // well signed, receives the token. A pinned token over plain `http://`
+    // (the loopback SSH-tunnel form) has no handshake to pin; the tunnel's
+    // far end is the hub itself.
+    let pin = match token_fingerprint(token).flatten() {
+        Some(fingerprint) if target.url.starts_with("https://") => {
+            Some(PinnedTrust::new(&fingerprint)?)
+        }
+        Some(fingerprint) => {
+            // Still refuse a malformed pin: it signals a damaged token.
+            PinnedTrust::new(&fingerprint)?;
+            None
+        }
+        None => None,
+    };
 
-    let session_and_key = redeem(&target.url, token, &device_name).await?;
+    let session_and_key = redeem(&target.url, token, &device_name, pin.as_ref()).await?;
     let RedeemResponse { api_key, session } = session_and_key;
     let api_key = Zeroizing::new(api_key);
 
@@ -198,6 +206,28 @@ pub(crate) async fn claim(
     let config_path = crate::server_catalog::user_config_path(config);
     let key_file = crate::server_catalog::store_api_key_file(&config_path, &target.name, &api_key)
         .context("the hub accepted the token but its API key could not be stored")?;
+    // The verified root is saved beside the key and referenced by the entry,
+    // so every later `ah` and daemon connection verifies the hub's certificate
+    // against it without any flag. The key file is already safe, so a failure
+    // here names both.
+    let ca_cert_file = match pin.as_ref().and_then(PinnedTrust::verified_root_pem) {
+        Some(pem) => {
+            let path = crate::server_catalog::store_ca_cert_file(&config_path, &target.name, &pem)
+                .with_context(|| {
+                    format!(
+                        "the hub was claimed and its API key is saved in {}, but its CA \
+                         certificate could not be stored",
+                        key_file.display()
+                    )
+                })?;
+            // This process's own later connections (the daemon poke, the
+            // session store) must trust it before the catalog is re-read.
+            ah_rest_client::trust::register_server_ca_pem(&target.url, pem.as_bytes())
+                .map_err(|error| anyhow::anyhow!("{error}"))?;
+            Some(path)
+        }
+        None => None,
+    };
     let entry = ServerEntry {
         url: target.url.clone(),
         fallback_urls: Vec::new(),
@@ -206,6 +236,7 @@ pub(crate) async fn claim(
         api_key_file: Some(key_file.clone()),
         user_id: None,
         enabled: true,
+        ca_cert_file,
     };
     let reload = crate::server_catalog::daemon_reload_base_url(config);
     crate::server_catalog::run_add(&config_path, &target.name, entry, reload.as_deref())
@@ -239,18 +270,40 @@ pub(crate) async fn claim(
 
 /// `POST /api/v1/auth/bootstrap-token/redeem`, with fixed CLI messages for the
 /// statuses an operator can act on (the server's prose is never echoed).
-async fn redeem(url: &str, token: &str, device_name: &str) -> Result<RedeemResponse> {
+async fn redeem(
+    url: &str,
+    token: &str,
+    device_name: &str,
+    pin: Option<&PinnedTrust>,
+) -> Result<RedeemResponse> {
     let endpoint = format!("{url}/api/v1/auth/bootstrap-token/redeem");
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(30))
-        .build()
-        .context("build the bootstrap-token HTTP client")?;
-    let response = client
+    let timeout = Duration::from_secs(30);
+    let client = match pin {
+        Some(pin) => pin.http_client(timeout)?,
+        None => reqwest::Client::builder()
+            .timeout(timeout)
+            .build()
+            .context("build the bootstrap-token HTTP client")?,
+    };
+    let response = match client
         .post(&endpoint)
         .json(&serde_json::json!({ "bootstrap_token": token, "device_name": device_name }))
         .send()
         .await
-        .with_context(|| format!("POST {endpoint}"))?;
+    {
+        Ok(response) => response,
+        Err(error) => {
+            // A handshake the pin refused is reported in the pin's words, and
+            // fails closed: nothing was sent.
+            if let Some(message) = pin.and_then(|pin| {
+                let host = url::Url::parse(url).ok()?.host_str()?.to_string();
+                pin.refusal_message(&host)
+            }) {
+                bail!("{message}");
+            }
+            return Err(error).with_context(|| format!("POST {endpoint}"));
+        }
+    };
     let status = response.status();
     let body = response.bytes().await.unwrap_or_default();
     if status.is_success() {

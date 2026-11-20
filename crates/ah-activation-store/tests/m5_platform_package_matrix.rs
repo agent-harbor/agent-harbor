@@ -191,6 +191,116 @@ fn e2e_native_linux_nfpm_packages_install_the_approval_polkit_action() {
     }
 }
 
+/// `specs/Packaging.md` § Package Components (operator decision 2026-11-17):
+/// both native Linux packages that ship `ah` put the bundled `oq` on `PATH`
+/// through the same stable launcher as `ah`, at `/usr/bin/oq`, beside the
+/// versioned `pkg/<version>/bin/oq` payload that `ah` names in `AH_OQ_BIN`.
+///
+/// The launcher is the real `packaging/nfpm/launchers/agent-harbor-launcher`,
+/// run under the name `oq` against a real temporary package-source tree: it
+/// must exec the `oq` payload, not the `ah` one beside it, and with no `oq`
+/// payload it must fail naming `oq` rather than run anything else (the
+/// negative control). The manifest check is also run on each package with its
+/// `/usr/bin/oq` entry removed, and must reject it.
+#[test]
+#[cfg(unix)]
+fn e2e_native_linux_nfpm_packages_put_oq_on_path() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut log = TestLog::new("e2e_native_linux_nfpm_packages_put_oq_on_path");
+    const OQ_LAUNCHER: &str = "/usr/bin/oq";
+    const OQ_PAYLOAD: &str = "/usr/lib/agent-harbor/pkg/${VERSION}/bin/oq";
+    for path in [
+        "packaging/nfpm/agent-harbor.yaml",
+        "packaging/nfpm/agent-harbor-cli.yaml",
+    ] {
+        let entries = nfpm_entries(path, &log);
+        assert_launcher_entry(&entries, OQ_LAUNCHER, &log);
+        assert!(
+            entries
+                .iter()
+                .any(|entry| entry.src == "${BINDIR}/oq" && entry.dst == OQ_PAYLOAD),
+            "{path} must install ${{BINDIR}}/oq at {OQ_PAYLOAD}; entries={entries:#?}; {}",
+            log.failure_hint()
+        );
+        assert_eq!(
+            entries.iter().filter(|entry| entry.dst == OQ_LAUNCHER).count(),
+            1,
+            "{path} must declare {OQ_LAUNCHER} exactly once; {}",
+            log.failure_hint()
+        );
+
+        // Negative control: the same manifest without its oq launcher fails
+        // the check above, so the check is not vacuous.
+        let without: Vec<PackageEntry> =
+            entries.into_iter().filter(|entry| entry.dst != OQ_LAUNCHER).collect();
+        assert!(
+            !has_launcher_entry(&without, OQ_LAUNCHER),
+            "{path} without {OQ_LAUNCHER} must fail the launcher check; {}",
+            log.failure_hint()
+        );
+    }
+
+    let temp = TempDir::new().expect("tempdir");
+    let launcher = temp.path().join("oq");
+    fs::copy(
+        repo_root().join("packaging/nfpm/launchers/agent-harbor-launcher"),
+        &launcher,
+    )
+    .expect("copy nFPM launcher");
+    fs::set_permissions(&launcher, fs::Permissions::from_mode(0o755)).expect("chmod nFPM launcher");
+    let bin = temp.path().join("pkg/2026.11.17/bin");
+    fs::create_dir_all(&bin).expect("create payload bin");
+    let write_payload = |name: &str, text: &str| {
+        let payload = bin.join(name);
+        fs::write(
+            &payload,
+            format!("#!/bin/sh\nprintf '{text} %s\\n' \"$*\"\n"),
+        )
+        .expect("write payload");
+        fs::set_permissions(&payload, fs::Permissions::from_mode(0o755)).expect("chmod payload");
+    };
+    write_payload("ah", "nfpm-versioned-ah");
+    let run_launcher = |log: &mut TestLog, label: &str| {
+        let output = Command::new(&launcher)
+            .arg("--version")
+            .env("AH_ACTIVATION_STORE", temp.path().join("empty-store"))
+            .env("AH_PACKAGE_SOURCE_ROOT", temp.path().join("pkg"))
+            .reliable_output()
+            .expect("run nFPM launcher as oq");
+        writeln!(
+            log.file,
+            "{label} status={} stdout={} stderr={}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )
+        .expect("write launcher log");
+        output
+    };
+
+    // Negative control first: only `ah` is staged, so the launcher named `oq`
+    // has nothing to run and must say so instead of running `ah`.
+    let missing = run_launcher(&mut log, "oq_launcher_without_payload");
+    assert_eq!(missing.status.code(), Some(127), "{}", log.failure_hint());
+    assert!(missing.stdout.is_empty(), "{}", log.failure_hint());
+    assert!(
+        String::from_utf8_lossy(&missing.stderr).contains("no activated or package payload for oq"),
+        "{}",
+        log.failure_hint()
+    );
+
+    write_payload("oq", "nfpm-versioned-oq");
+    let found = run_launcher(&mut log, "oq_launcher_with_payload");
+    assert!(found.status.success(), "{}", log.failure_hint());
+    assert_eq!(
+        String::from_utf8(found.stdout).expect("launcher stdout utf8"),
+        "nfpm-versioned-oq --version\n",
+        "{}",
+        log.failure_hint()
+    );
+}
+
 #[test]
 fn e2e_native_linux_nfpm_desktop_runtime_declares_dbus_send() {
     let log = TestLog::new("e2e_native_linux_nfpm_desktop_runtime_declares_dbus_send");
@@ -712,9 +822,13 @@ fn e2e_docker_upgrade_strategy_requires_rolling_replacement() {
     );
 }
 
+/// Portable tarball installs keep each version in its own extracted root and
+/// move a current pointer; cleanup must refuse the root a live runner still
+/// uses. Until 2026-11-18 this test also staged AppImage extraction roots, for
+/// the hot-upgrade Linux AppImage activation channel retired in BPP-M2n.
 #[test]
-fn e2e_portable_and_appimage_side_by_side_upgrade() {
-    let log = TestLog::new("e2e_portable_and_appimage_side_by_side_upgrade");
+fn e2e_portable_side_by_side_upgrade() {
+    let log = TestLog::new("e2e_portable_side_by_side_upgrade");
     let temp = TempDir::new().expect("tempdir");
     let store = ActivationStore::open(temp.path().join("portable-state")).expect("store");
 
@@ -741,25 +855,6 @@ fn e2e_portable_and_appimage_side_by_side_upgrade() {
     assert_file_eq(portable_v1.join("bin/ah"), "portable-v1-ah\n", &log);
     assert_file_eq(portable_v2.join("bin/ah"), "portable-v2-ah\n", &log);
 
-    let appimage_v1 = temp.path().join("Agent-Harbor-1.0.0.AppImage.extract");
-    let appimage_v2 = temp.path().join("Agent-Harbor-1.1.0.AppImage.extract");
-    stage_external_payload(&appimage_v1, "appimage-v1");
-    stage_external_payload(&appimage_v2, "appimage-v2");
-    store
-        .write_live_reference(&LiveReference::immutable_package_root(
-            "appimage-runner-v1",
-            LiveReferenceKind::Runner,
-            Some(std::process::id()),
-            "appimage-extract",
-            appimage_v1.clone(),
-        ))
-        .expect("write appimage reference");
-    assert_live_blockers_exactly(
-        store.cleanup_external_root(&appimage_v1),
-        &[("appimage-runner-v1", LiveReferenceKind::Runner)],
-        &log,
-    );
-
     let unsafe_same_path = temp.path().join("unsafe-live-extract");
     stage_external_payload(&unsafe_same_path, "unsafe-v1");
     fs::write(unsafe_same_path.join("bin/ah"), "unsafe-v2-ah\n").expect("overwrite unsafe root");
@@ -774,7 +869,7 @@ fn e2e_portable_and_appimage_side_by_side_upgrade() {
         packaging
             .contains("Hot upgrade requires user-managed side-by-side extraction/current pointer")
             && packaging.contains("Overwriting an extracted live directory voids the guarantee"),
-        "Packaging.md must document portable/AppImage side-by-side requirements and same-path overwrite boundary; {}",
+        "Packaging.md must document portable side-by-side requirements and same-path overwrite boundary; {}",
         log.failure_hint()
     );
 }
@@ -1226,11 +1321,16 @@ fn assert_resource_to(resources: &[ResourceEntry], expected_to: &str, label: &st
     );
 }
 
+/// Whether `entries` install the stable nFPM launcher at `dst`.
+fn has_launcher_entry(entries: &[PackageEntry], dst: &str) -> bool {
+    entries
+        .iter()
+        .any(|entry| entry.dst == dst && entry.src == "${LAUNCHER_DIR}/agent-harbor-launcher")
+}
+
 fn assert_launcher_entry(entries: &[PackageEntry], dst: &str, log: &TestLog) {
     assert!(
-        entries
-            .iter()
-            .any(|entry| entry.dst == dst && entry.src == "${LAUNCHER_DIR}/agent-harbor-launcher"),
+        has_launcher_entry(entries, dst),
         "nFPM package missing stable launcher entry for {dst}; entries={entries:#?}; {}",
         log.failure_hint()
     );

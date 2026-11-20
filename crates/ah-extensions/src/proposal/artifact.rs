@@ -373,6 +373,9 @@ pub fn render_decision(record: &ProposalRecord, decision: &ProposalDecision) -> 
         None => code_span(&decision.subject),
     };
     out.push_str(&format!("- Decided by: {by}\n"));
+    if let Some(credential) = &decision.credential {
+        out.push_str(&format!("- Credential: {}\n", code_span(credential)));
+    }
     out.push_str(&format!("- Decided at: {}\n", code_span(&decision.at)));
     if let Some(note) = &decision.note {
         out.push_str("- Note:\n\n");

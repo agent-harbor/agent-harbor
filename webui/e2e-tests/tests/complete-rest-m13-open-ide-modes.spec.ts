@@ -286,7 +286,11 @@ test.describe('Complete REST M13 Open IDE Modes', () => {
 
       await page.goto(`/tasks/${taskId}`, { waitUntil: 'domcontentloaded' });
       await expect(page.getByTestId('task-details')).toBeVisible();
-      await expect(page.getByTestId('open-ide-preference')).toHaveValue('cursor');
+      // The stored editor names the breadcrumb's IDE icon (the status bar has no editor select).
+      await expect(page.getByTestId('open-ide-button')).toHaveAttribute(
+        'aria-label',
+        'Open in IDE (Cursor)',
+      );
       await page.getByTestId('open-ide-button').click();
 
       const localUrls = await page.evaluate(
@@ -310,9 +314,13 @@ test.describe('Complete REST M13 Open IDE Modes', () => {
 
       await page.goto(`/tasks/${taskId}`, { waitUntil: 'domcontentloaded' });
       await expect(page.getByTestId('task-details')).toBeVisible();
-      const preferenceSelect = page.getByTestId('open-ide-preference');
-      await expect(preferenceSelect).toHaveValue('windsurf');
-      await preferenceSelect.selectOption('cursor');
+      // The editor is chosen from the IDE icon's caret.
+      await expect(page.getByTestId('open-ide-button')).toHaveAttribute(
+        'aria-label',
+        'Open in IDE (Windsurf)',
+      );
+      await page.getByTestId('open-ide-editor-toggle').click();
+      await page.getByTestId('open-ide-editor-option-cursor').click();
       await expect
         .poll(() => state.preferenceUpdates.length, { timeout: 5_000 })
         .toBeGreaterThanOrEqual(1);

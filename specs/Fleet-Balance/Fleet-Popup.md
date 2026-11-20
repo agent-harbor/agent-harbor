@@ -1,11 +1,11 @@
 ---
-status: Draft
+status: Approved
 last_updated: 2026-11-09
 ---
 
 # Fleet Popup
 
-> **Status:** ☐ Proposed, 2026-11-09. Serves
+> **Status:** Approved by the operator, 2026-11-18, as written and not staged. Proposed 2026-11-09. Serves
 > [FBAL-AREQ2](Fleet-Balance.md#fbal-areq2-the-tray-icon-opens-a-fleet-popup) and
 > [FBAL-AREQ1](Fleet-Balance.md#fbal-areq1-the-balance-of-inference-compute-and-backlog-is-measured-and-shown).
 > Part of the [Fleet Balance](Fleet-Balance.md) suite.

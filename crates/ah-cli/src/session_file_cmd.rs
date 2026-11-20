@@ -1769,6 +1769,8 @@ fn rest_session_event_to_observed_kind(event: SessionEvent) -> Option<ObservedEv
         | SessionEvent::SessionRepoInventorySample(_)
         | SessionEvent::SessionGitCommitPatchId(_)
         | SessionEvent::SessionGitCommitMessageDigest(_)
+        | SessionEvent::SessionPullRequestMergeObserved(_)
+        | SessionEvent::SessionPullRequestBaseBranch(_)
         | SessionEvent::LlmUsage(_)
         | SessionEvent::AgentSessionReport(_)
         | SessionEvent::LlmUsageTiming(_)
@@ -3303,6 +3305,32 @@ pub(crate) fn writer_for_agent(
         }
     };
     Ok(writer)
+}
+
+/// The agents [`writer_for_agent`] writes (given a target version), as
+/// production [`AgentType`]s, in [`SessionFileAgent`] declaration order.
+///
+/// `ah session-file convert` and AHR export build their writer here, while the
+/// forker registers its own list
+/// (`ah_agents::session_writer_registry::production_session_writer_agent_types`).
+/// The two maps are written by hand, so
+/// `test_session_supervision_registry_writer_maps_agree` (in
+/// `tests/session_supervision_registry_single_source.rs`) requires them to
+/// name the same agents, and those to be the recovery capability registry's
+/// AHR import targets plus the writers it names.
+pub fn session_file_writer_agent_types() -> Vec<AgentType> {
+    // A version for the writers that stamp one; no writer reads it here.
+    let version = TargetVersion {
+        version: "0.0.0".to_string(),
+        source: TargetVersionSource::Flag,
+        binary: None,
+    };
+    SessionFileAgent::value_variants()
+        .iter()
+        .copied()
+        .filter(|agent| writer_for_agent(*agent, Some(&version)).is_ok())
+        .map(SessionFileAgent::to_agent_type)
+        .collect()
 }
 
 pub(crate) fn write_session_content(

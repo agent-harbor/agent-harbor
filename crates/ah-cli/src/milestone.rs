@@ -6,6 +6,7 @@
 //! `ah milestone` — Milestone file management and verification commands.
 
 use ah_config_types::milestones::{MilestonesConfig, SpecApprovalMode};
+use ah_lib_loader::AhLib;
 use clap::{Args, Subcommand};
 use orgize::Org;
 use orgize::ast::{Headline, List, ListItem, OrgTable, OrgTableRow, PropertyDrawer};
@@ -125,12 +126,27 @@ pub enum MilestoneCommands {
     },
 }
 
+/// Run an `ah milestone` subcommand.
+///
+/// `ah_lib` is the invocation's ah-lib chain (`--ah-lib`, `--ah-lib-overlay`,
+/// the configured ah-lib). The structural-lint gate of `check` and `complete`
+/// lints through it and the configured Manager Journal directories, so it
+/// judges a file exactly as `ah lint` in the same invocation would
+/// (`ah-lib/specs/Milestones-Files.md` § "Closing a Milestone").
 pub async fn run(
     args: &MilestoneArgs,
     repo_root: &Path,
     config: &crate::config::Config,
+    ah_lib: &AhLib,
 ) -> anyhow::Result<()> {
     let policy = config.milestones().cloned().unwrap_or_default();
+    let lint_context = || {
+        crate::lint::LintContext::new(
+            repo_root,
+            ah_lib.clone(),
+            &crate::lint::configured_journal_dirs(config),
+        )
+    };
     match &args.command {
         MilestoneCommands::Create {
             name,
@@ -145,13 +161,30 @@ pub async fn run(
             }
         }
         MilestoneCommands::Check { file, run_tests } => {
-            check_milestone(file.as_deref(), repo_root, *run_tests, &policy).await
+            check_milestone(
+                file.as_deref(),
+                repo_root,
+                *run_tests,
+                &policy,
+                &lint_context(),
+            )
+            .await
         }
         MilestoneCommands::Complete {
             id,
             file,
             run_tests,
-        } => complete_milestone(id, file.as_deref(), repo_root, *run_tests, &policy).await,
+        } => {
+            complete_milestone(
+                id,
+                file.as_deref(),
+                repo_root,
+                *run_tests,
+                &policy,
+                &lint_context(),
+            )
+            .await
+        }
         MilestoneCommands::Announce { id, file } => {
             announce_milestone(id, file.as_deref(), repo_root).await
         }
@@ -359,6 +392,7 @@ async fn check_milestone(
     repo_root: &Path,
     run_tests: bool,
     policy: &MilestonesConfig,
+    lint_context: &crate::lint::LintContext,
 ) -> anyhow::Result<()> {
     let path = resolve_milestone_file(file, repo_root)?;
     println!("Checking: {}\n", path.display());
@@ -375,7 +409,7 @@ async fn check_milestone(
         // Gate 4 judges Spec Changes records; the lint warning would repeat it.
         suppressed_rules: vec![crate::lint::SPEC_CHANGES_RECORD_RULE.to_string()],
     };
-    match crate::lint::run(&lint_args, repo_root).await {
+    match crate::lint::run_with_context(&lint_args, repo_root, lint_context).await {
         Ok(()) => println!("PASS"),
         Err(e) => {
             println!("FAIL");
@@ -557,6 +591,7 @@ pub async fn complete_milestone(
     repo_root: &Path,
     run_tests: bool,
     policy: &MilestonesConfig,
+    lint_context: &crate::lint::LintContext,
 ) -> anyhow::Result<()> {
     let path = resolve_milestone_file(file, repo_root)?;
     println!("Completing milestone {id} in: {}\n", path.display());
@@ -573,7 +608,7 @@ pub async fn complete_milestone(
         // Gate 4 judges Spec Changes records; the lint warning would repeat it.
         suppressed_rules: vec![crate::lint::SPEC_CHANGES_RECORD_RULE.to_string()],
     };
-    match crate::lint::run(&lint_args, repo_root).await {
+    match crate::lint::run_with_context(&lint_args, repo_root, lint_context).await {
         Ok(()) => println!("PASS"),
         Err(e) => {
             println!("FAIL");

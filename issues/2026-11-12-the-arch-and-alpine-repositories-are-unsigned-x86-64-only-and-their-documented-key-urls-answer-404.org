@@ -49,3 +49,42 @@
   docs/Linux-Repository-Setup.md to say "unsigned" with the =SigLevel= and
   =--allow-untrusted= settings, is the owner's decision (recorded in the issue's
   Suggested direction). Nothing in PRC2 changed it.
+
+* The installer's side (2026-11-19, agent-harbor @ d9b57eca664)
+
+  Re-probed with =curl -sI= on 2026-11-19: =arch.agent-harbor.com/gpg-key.asc=,
+  =apk.agent-harbor.com/keys/agent-harbor.rsa.pub=,
+  =arch…/aarch64/agent-harbor.db.tar.gz= and
+  =apk…/v3.19/main/aarch64/APKINDEX.tar.gz= still answer 404.
+
+  IS-M1 (c04e819ff2f) made =install/= the one installer, with corrected
+  repository lines. Against these unsigned repositories it now does:
+  - Arch (=plan_pacman()=): writes =SigLevel = Optional TrustAll=, so pacman
+    installs the unsigned packages without verifying anything and without
+    saying so.
+  - Alpine (=plan_apk()=): fetches =${APK_REPO_URL}/keys/agent-harbor.rsa.pub=
+    into =/etc/apk/keys=. That URL answers 404, so =fetch_into_root= stops
+    the install with "Could not fetch … into: tee
+    /etc/apk/keys/agent-harbor.rsa.pub", after the prerequisites step and
+    =mkdir -p /etc/apk/keys= have run. Read from the code; not run against
+    the live repository.
+
+  The plan's answer is the draft's §0 A9 (pending approval): the installer
+  does not install unverified packages. It stops before any change and
+  prints the manual unsigned configuration, unless =SKIP_GPG_CHECK=true=.
+  The Arch repository is to be signed with the release GPG key, and the
+  Alpine key is the operator's decision Q1.
+
+  Planned in =milestones/2026-11-19-Install-Script-and-Nix-Route.milestones.org=,
+  IS-M3:
+  - "Prerequisites (A7). Repository lines and keys per A8. Unsigned Arch and
+    Alpine repositories handled per A9."
+  - "The Arch repository database is signed with the release GPG key and the
+    key is published at arch.agent-harbor.com/gpg-key.asc; the Alpine
+    repository is signed per decision Q1. issues/2026-11-12-the-arch-and-alpine-repositories-…
+    is closed by this deliverable."
+
+  The test is the planned =tests/install-script-repo-lines-test=: with the
+  Arch or Alpine key answering 404, the run exits 1 before any change.
+  The x86_64-only half is, on the installer's side,
+  =2026-11-19-on-aarch64-linux-the-installer-adds-repositories-that-carry-no-aarch64-packages.org=.

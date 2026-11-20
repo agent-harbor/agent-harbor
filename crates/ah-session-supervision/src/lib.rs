@@ -10,6 +10,7 @@ pub mod capability_selection;
 pub mod inventory;
 pub mod launch;
 pub mod model_check;
+pub mod oom_evidence;
 pub mod production_inventory;
 pub mod production_launch;
 pub mod recovery_registry_report;
@@ -40,6 +41,10 @@ pub use launch::{
 pub use model_check::{
     ExpectedModelOutcome, ModelCase, ModelCaseReport, ModelCheckReport, ModelSuite,
     TLA2TOOLS_SHA256, TLA2TOOLS_VERSION, run_model_suite,
+};
+pub use oom_evidence::{
+    CgroupMemoryEvents, CgroupOomWatch, MEMORY_EVENTS_FILE, MemoryEventsError, parse_memory_events,
+    read_memory_events,
 };
 pub use production_inventory::{
     PRODUCTION_LAUNCH_INVENTORY, ProductionLaunchClassification, ProductionLaunchInventoryEntry,

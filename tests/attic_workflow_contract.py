@@ -49,7 +49,7 @@ EXPECTED_CALLERS = {
     "nix-ci.yml": 4,
     "packer-images.yml": 2,
     "publish-release.yml": 1,
-    "release.yml": 9,
+    "release.yml": 8,
     "reusable-deploy-site.yml": 1,
     "sandbox-mutants.yml": 1,
     "sdk-release.yml": 1,
@@ -429,15 +429,15 @@ def validate(workflows: dict[str, str], helper_text: str) -> int:
     # numbers are independent transcriptions of the same reviewed inventory, so
     # a typo in one of them cannot hide behind the other.
     require(
-        total_calls == 60,
-        f"expected 60 active setup-nix calls, found {total_calls}; update the "
+        total_calls == 59,
+        f"expected 59 active setup-nix calls, found {total_calls}; update the "
         f"literal in {CONTRACT_FILE} and EXPECTED_SETUP_CALLS in {TOTAL_SIBLING}",
     )
 
     nix_ci = workflows["nix-ci.yml"]
     publisher_names = (
         "Build and push devshell to Attic",
-        "Build, push to Attic, and collect metadata",
+        "Build and push package to Attic",
     )
     publisher_blocks = []
     for publisher_name in publisher_names:
@@ -449,18 +449,15 @@ def validate(workflows: dict[str, str], helper_text: str) -> int:
             f"nix-ci.yml/{publisher_name}: wrong Attic publisher env {env}",
         )
 
-    metadata_publisher = publisher_blocks[1]
-    for installable in (
-        'MAIN_PKG=".#packages.${{ matrix.system }}.agent-harbor"',
-        '".#packages.${{ matrix.system }}.ah-agents"',
-    ):
-        require(
-            metadata_publisher.count(installable) == 1,
-            f"nix-ci.yml metadata publisher must retain {installable!r} exactly once",
-        )
+    package_publisher = publisher_blocks[1]
+    installable = 'MAIN_PKG=".#packages.${{ matrix.system }}.agent-harbor"'
     require(
-        "agent-harbor-cli" not in metadata_publisher,
-        "nix-ci.yml metadata publisher must use the exported unified agent-harbor output",
+        package_publisher.count(installable) == 1,
+        f"nix-ci.yml package publisher must retain {installable!r} exactly once",
+    )
+    require(
+        "agent-harbor-cli" not in package_publisher,
+        "nix-ci.yml package publisher must use the exported unified agent-harbor output",
     )
 
     non_publisher_nix_ci = nix_ci
@@ -659,7 +656,7 @@ def source_mutation_tests(workflows: dict[str, str], helper_text: str) -> int:
 
     for publisher_name in (
         "Build and push devshell to Attic",
-        "Build, push to Attic, and collect metadata",
+        "Build and push package to Attic",
     ):
         for key, value in NIX_CI_PUBLISH_ENV.items():
             mutated = copy.deepcopy(workflows)
@@ -677,12 +674,12 @@ def source_mutation_tests(workflows: dict[str, str], helper_text: str) -> int:
 
     mutated = copy.deepcopy(workflows)
     mutated["nix-ci.yml"] = mutated["nix-ci.yml"].replace(
-        "      - name: Download all build metadata",
+        "      - name: Generate PR comment",
         "      - name: Leak writer credential\n"
         "        env:\n"
         "          ATTIC_TOKEN: ${{ secrets.ATTIC_TOKEN }}\n"
         "        run: true\n\n"
-        "      - name: Download all build metadata",
+        "      - name: Generate PR comment",
         1,
     )
     expect_rejected(mutated, helper_text, "leak writer token outside publisher steps")
@@ -693,11 +690,6 @@ def source_mutation_tests(workflows: dict[str, str], helper_text: str) -> int:
             'MAIN_PKG=".#packages.${{ matrix.system }}.agent-harbor"',
             'MAIN_PKG=".#packages.${{ matrix.system }}.agent-harbor-cli"',
             "restore unexported Linux installer output",
-        ),
-        (
-            '".#packages.${{ matrix.system }}.ah-agents"',
-            '".#ah-agents"',
-            "weaken qualified agents installable",
         ),
     ):
         mutated = copy.deepcopy(workflows)
@@ -2361,14 +2353,18 @@ exec "{REAL_MV}" "$@"
             "summary",
             "--job-status",
             "build=success",
-            str(metadata_path),
+            "--deployment-url",
+            "https://preview.example",
         )
         require(result.returncode == 0, f"comment helper failed: {result.stderr}")
+        # The install script embeds no store paths (IS-M2): the summary carries
+        # the job statuses and the preview URL, and no package statistics.
         require(
             "## Nix CI Results" in result.stdout
             and "| build | success |" in result.stdout
-            and "https://attic.example/agent-harbor/aaaaaaaa.narinfo" in result.stdout,
-            "comment helper did not preserve metadata summary behavior",
+            and "**Install Script URL:** https://preview.example" in result.stdout
+            and "/nix/store/" not in result.stdout,
+            "comment helper did not produce the job-status summary",
         )
         require(
             event_log.read_text(encoding="utf-8") == "",
