@@ -1510,7 +1510,9 @@ mod finance_connector_tests {
         assert_practice_wraps_skill, assert_preset_expands_to,
     };
     use super::*;
-    use crate::gateway_launch::{GatewayLaunchError, refuse_cleartext_write_gated_credentials};
+    use crate::gateway_launch::{
+        ConnectorCredentialDelivery, GatewayLaunchError, refuse_cleartext_write_gated_credentials,
+    };
     use crate::schema::{FORBID_ALL_TOOLS, SAAS_CONNECTOR_CATEGORY, WriteGatedToolRule};
     use crate::store::DirExtensionStore;
     use crate::with_selection::expand_connector_selection_in;
@@ -1806,9 +1808,10 @@ mod finance_connector_tests {
     /// connectors (Xero included) in catalog order and the
     /// `accounting-operations` practice, and nothing else. A connector named
     /// beside it keeps its pin and is not repeated, and requesting the
-    /// practice first puts it first. Until credential brokering (decision C,
-    /// M7d) a launch of the expanded stack is refused by its first
-    /// credentialed write-gated connector.
+    /// practice first puts it first. On a launch path that cannot broker
+    /// (decision C; M7d brokers the local and REST launches) a launch of the
+    /// expanded stack is refused by its first credentialed write-gated
+    /// connector.
     #[test]
     fn test_with_finance_suite_expands_to_the_practice_and_four_connectors() {
         let (catalog, _cache) = catalog();
@@ -1853,13 +1856,14 @@ mod finance_connector_tests {
             .map(|name| (*name, &catalog.get(name).unwrap().manifest))
             .collect();
         assert!(matches!(
-            refuse_cleartext_write_gated_credentials(stack),
+            refuse_cleartext_write_gated_credentials(stack, ConnectorCredentialDelivery::Cleartext),
             Err(GatewayLaunchError::CleartextWriteGatedCredential { extension, .. })
                 if extension == "stripe-finance"
         ));
     }
 
-    /// Operator decision C, as it stands until credential brokering (M7d): a
+    /// Operator decision C on a launch path that cannot broker (M7d brokers
+    /// every connector credential on the local and REST launches): such a
     /// launch refuses every packaged write-gated finance connector because it
     /// declares a credential a launch would put into the sandbox in
     /// cleartext, naming the connector and its credential, while the
@@ -1875,7 +1879,10 @@ mod finance_connector_tests {
         ] {
             let manifest = &catalog.get(name).unwrap().manifest;
             assert_eq!(
-                refuse_cleartext_write_gated_credentials([(name, manifest)]),
+                refuse_cleartext_write_gated_credentials(
+                    [(name, manifest)],
+                    ConnectorCredentialDelivery::Cleartext
+                ),
                 Err(GatewayLaunchError::CleartextWriteGatedCredential {
                     extension: name.to_string(),
                     credential: credential.to_string(),
@@ -1885,7 +1892,10 @@ mod finance_connector_tests {
         }
         let treasury = &catalog.get("mercury-brex-treasury").unwrap().manifest;
         assert_eq!(
-            refuse_cleartext_write_gated_credentials([("mercury-brex-treasury", treasury)]),
+            refuse_cleartext_write_gated_credentials(
+                [("mercury-brex-treasury", treasury)],
+                ConnectorCredentialDelivery::Cleartext
+            ),
             Ok(())
         );
         // In one launch with the treasury connector, the first write-gated one
@@ -1895,7 +1905,7 @@ mod finance_connector_tests {
             refuse_cleartext_write_gated_credentials([
                 ("mercury-brex-treasury", treasury),
                 ("stripe-finance", stripe),
-            ]),
+            ], ConnectorCredentialDelivery::Cleartext),
             Err(GatewayLaunchError::CleartextWriteGatedCredential { extension, .. })
                 if extension == "stripe-finance"
         ));
@@ -1918,7 +1928,9 @@ mod marketing_connector_tests {
     };
     use super::*;
     use crate::capability::{ConnectorToolDecision, ForbiddenReason, evaluate_connector_tool};
-    use crate::gateway_launch::{GatewayLaunchError, refuse_cleartext_write_gated_credentials};
+    use crate::gateway_launch::{
+        ConnectorCredentialDelivery, GatewayLaunchError, refuse_cleartext_write_gated_credentials,
+    };
     use crate::schema::{FORBID_ALL_TOOLS, SAAS_CONNECTOR_CATEGORY, WriteGatedToolRule};
     use crate::store::DirExtensionStore;
     use crate::with_selection::expand_connector_selection_in;
@@ -2356,9 +2368,10 @@ mod marketing_connector_tests {
     /// Decision K: `--with marketing-suite` selects the preset, the three
     /// connectors § Department Preset Bundles names (not `salesforce-crm`)
     /// and the `marketing-operations` practice, and nothing else; naming
-    /// `salesforce-crm` beside it adds it. Until credential brokering
-    /// (decision C, M7d) a launch of the expanded stack is refused by its
-    /// first credentialed write-gated connector.
+    /// `salesforce-crm` beside it adds it. On a launch path that cannot
+    /// broker (decision C; M7d brokers the local and REST launches) a launch
+    /// of the expanded stack is refused by its first credentialed write-gated
+    /// connector.
     #[test]
     fn test_with_marketing_suite_expands_to_the_practice_and_its_connectors() {
         let (catalog, _cache) = catalog();
@@ -2390,13 +2403,14 @@ mod marketing_connector_tests {
         let stack: Vec<(&str, &ExtraManifest)> =
             members.iter().map(|name| (*name, manifest(&catalog, name))).collect();
         assert!(matches!(
-            refuse_cleartext_write_gated_credentials(stack),
+            refuse_cleartext_write_gated_credentials(stack, ConnectorCredentialDelivery::Cleartext),
             Err(GatewayLaunchError::CleartextWriteGatedCredential { extension, .. })
                 if extension == "hubspot-crm"
         ));
     }
 
-    /// Operator decision C, as it stands until credential brokering (M7d): a
+    /// Operator decision C on a launch path that cannot broker (M7d brokers
+    /// every connector credential on the local and REST launches): such a
     /// launch refuses each credentialed write-gated marketing connector,
     /// naming the connector and its first credential, while the read-only
     /// analytics connector launches; combined with it, the write-gated one
@@ -2410,7 +2424,10 @@ mod marketing_connector_tests {
             ("cms-social-publisher", "wordpress-com-oauth"),
         ] {
             assert_eq!(
-                refuse_cleartext_write_gated_credentials([(name, manifest(&catalog, name))]),
+                refuse_cleartext_write_gated_credentials(
+                    [(name, manifest(&catalog, name))],
+                    ConnectorCredentialDelivery::Cleartext
+                ),
                 Err(GatewayLaunchError::CleartextWriteGatedCredential {
                     extension: name.to_string(),
                     credential: credential.to_string(),
@@ -2420,17 +2437,17 @@ mod marketing_connector_tests {
         }
         let analytics = manifest(&catalog, "google-analytics-search-console");
         assert_eq!(
-            refuse_cleartext_write_gated_credentials([(
-                "google-analytics-search-console",
-                analytics
-            )]),
+            refuse_cleartext_write_gated_credentials(
+                [("google-analytics-search-console", analytics)],
+                ConnectorCredentialDelivery::Cleartext
+            ),
             Ok(())
         );
         assert!(matches!(
             refuse_cleartext_write_gated_credentials([
                 ("google-analytics-search-console", analytics),
                 ("hubspot-crm", manifest(&catalog, "hubspot-crm")),
-            ]),
+            ], ConnectorCredentialDelivery::Cleartext),
             Err(GatewayLaunchError::CleartextWriteGatedCredential { extension, .. })
                 if extension == "hubspot-crm"
         ));
@@ -2451,7 +2468,9 @@ mod legal_connector_tests {
 
     use super::*;
     use crate::capability::{ConnectorToolDecision, ForbiddenReason, evaluate_connector_tool};
-    use crate::gateway_launch::refuse_cleartext_write_gated_credentials;
+    use crate::gateway_launch::{
+        ConnectorCredentialDelivery, refuse_cleartext_write_gated_credentials,
+    };
     use crate::schema::{DEPARTMENT_PRESET_CATEGORY, FORBID_ALL_TOOLS, SAAS_CONNECTOR_CATEGORY};
     use crate::store::DirExtensionStore;
     use crate::with_selection::expand_connector_selection_in;
@@ -2795,8 +2814,9 @@ mod legal_connector_tests {
         );
     }
 
-    /// Operator decision C, as it stands until credential brokering (M7d),
-    /// refuses a credentialed connector with a write tier. None of the three
+    /// Operator decision C, on a launch path that cannot broker (M7d brokers
+    /// the local and REST launches), refuses a credentialed connector with a
+    /// write tier. None of the three
     /// legal connectors has one while decision O is open, so each launches,
     /// and so does `legal-suite`'s stack.
     #[test]
@@ -2812,17 +2832,23 @@ mod legal_connector_tests {
         ] {
             assert!(!manifest.credentials.is_empty(), "{name} is credentialed");
             assert_eq!(
-                refuse_cleartext_write_gated_credentials([(name, manifest)]),
+                refuse_cleartext_write_gated_credentials(
+                    [(name, manifest)],
+                    ConnectorCredentialDelivery::Cleartext
+                ),
                 Ok(()),
                 "{name}"
             );
         }
         assert_eq!(
-            refuse_cleartext_write_gated_credentials([
-                ("google-workspace-docs", docs),
-                ("docusign-pandadoc-legal", legal),
-                ("notion-knowledge", notion),
-            ]),
+            refuse_cleartext_write_gated_credentials(
+                [
+                    ("google-workspace-docs", docs),
+                    ("docusign-pandadoc-legal", legal),
+                    ("notion-knowledge", notion),
+                ],
+                ConnectorCredentialDelivery::Cleartext
+            ),
             Ok(())
         );
     }

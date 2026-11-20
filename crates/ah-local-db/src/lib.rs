@@ -27,6 +27,7 @@ pub mod connection;
 pub mod connector_proposals;
 pub mod conversation_dispatches;
 pub mod crash_recovery;
+pub mod credential_pool_claims;
 pub mod daemon_db_key;
 pub mod db_time;
 pub mod delegated_agents;
@@ -282,6 +283,10 @@ pub use account_standings::AccountStandingStore;
 /// which the cache-warmth estimate fits a surface's lifetime
 /// (specs/Inbox-Prioritization.md).
 pub use cache_gap_samples::{CacheGapSampleRow, CacheGapSampleStore};
+pub use credential_pool_claims::{
+    CredentialPoolClaimStore, NewPoolClaim, PoolClaim, PoolClaimRelease, PoolClaimState,
+    ReserveOutcome,
+};
 /// The remote proxy's stored usage bindings (LRC-AREQ1, "A binding outlasts a
 /// hub restart").
 pub use llm_proxy_usage_bindings::{ProxyUsageBinding, ProxyUsageBindingStore};
@@ -919,8 +924,10 @@ pub use chat_history::{
 /// owner policy (FSA12, `specs/Encrypted-Chat-History-Database.md`
 /// "Tenant-scoped history"; `specs/Hosted-Tenant-Isolation.md`).
 pub use chat_history::{
-    HOSTED_HISTORY_OWNER_POLICY, HistoryScope, SINGLE_OWNER_PRINCIPAL, SINGLE_USER_OWNER,
-    SYNC_STATE_TABLES, hosted_history_owner_predicate,
+    HISTORY_CONTENT_TABLES, HOSTED_HISTORY_OWNER_POLICY, HistoryScope, SINGLE_OWNER_PRINCIPAL,
+    SINGLE_USER_OWNER, SYNC_STATE_TABLES, TENANT_WIDE_OWNER, history_relation_holds_tenant_rows,
+    hosted_history_owner_predicate, hosted_history_owner_predicate_deparsed,
+    hosted_history_owner_predicate_of, is_hosted_history_owner_relation,
 };
 
 /// Where the chat history master key lives and how it is loaded (OS store

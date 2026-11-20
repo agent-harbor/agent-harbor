@@ -204,3 +204,56 @@ fn test_tui_analytics_renders_plugin_panel_and_slot() {
 fn buffer_dump(buf: &Buffer) -> String {
     (0..HEIGHT).map(|y| row_text(buf, y)).collect::<Vec<_>>().join("\n")
 }
+
+/// Draw the Analytics screen with the plugin surface into a `width` x
+/// `height` terminal, then take the box reports the dashboard sends after the
+/// frame (`specs/Plugin-Framework.md` § Box size).
+fn draw_and_take_box_reports(
+    vm: &mut AnalyticsViewModel,
+    width: u16,
+    height: u16,
+) -> Vec<ah_plugin_protocol::messages::ContributionResizeParams> {
+    let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("terminal");
+    terminal
+        .draw(|f| {
+            let area = f.area();
+            render_analytics_screen(f, vm, area, &Theme::default())
+        })
+        .expect("render");
+    vm.plugin_surface_mut().expect("surface attached").panels.take_box_reports()
+}
+
+/// PF-AREQ3: the box a TUI plugin is told is the content rect of the band the
+/// Analytics screen draws it into (inside the screen's border, less the tab
+/// strip), never the terminal's size; it is sent after the first frame and
+/// after a frame whose box changed, and an unchanged box is not resent.
+#[test]
+fn test_tui_analytics_reports_the_drawn_plugin_box_not_the_terminal_size() {
+    let mut vm = base_view_model();
+    vm.attach_plugin_surface(plugin_surface());
+
+    let first = draw_and_take_box_reports(&mut vm, 120, 40);
+    assert_eq!(
+        first.len(),
+        1,
+        "one report after the first frame: {first:?}"
+    );
+    assert_eq!(first[0].contribution_id, PANEL_ID);
+    assert_eq!(
+        first[0].box_size,
+        BoxSize::new(118, 6),
+        "the band's content rect in a 120 x 40 terminal"
+    );
+
+    // The next frame at the same size changes nothing, so nothing is resent.
+    assert!(draw_and_take_box_reports(&mut vm, 120, 40).is_empty());
+
+    // Resized to 80 x 30: the band keeps its 7 rows and loses 40 columns.
+    let resized = draw_and_take_box_reports(&mut vm, 80, 30);
+    assert_eq!(resized.len(), 1, "{resized:?}");
+    assert_eq!(resized[0].box_size, BoxSize::new(78, 6));
+    assert!(draw_and_take_box_reports(&mut vm, 80, 30).is_empty());
+
+    // Taller is not a new box: the band's height is fixed.
+    assert!(draw_and_take_box_reports(&mut vm, 80, 50).is_empty());
+}
