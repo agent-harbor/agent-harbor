@@ -1263,7 +1263,7 @@ async fn ensure_unified_daemon(
         // tens of seconds while making progress. The previous `idle_timeout.min(10)`
         // capped this at 10s and failed to reach a healthy-but-slow daemon under
         // load.
-        overall_timeout: ah_server::client::DEFAULT_DAEMON_DISCOVERY_TIMEOUT,
+        overall_timeout: ah_server::client::daemon_discovery_timeout(),
     };
 
     if matches!(mode, DaemonizeMode::Never) {

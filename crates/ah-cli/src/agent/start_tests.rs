@@ -707,7 +707,7 @@ fn vm_session_daemon_options_start_fleet_enabled_daemon_with_payload_identity() 
     assert_eq!(opts.spawn_args, expected_args);
     assert_eq!(
         opts.overall_timeout,
-        ah_server::client::DEFAULT_DAEMON_DISCOVERY_TIMEOUT
+        ah_server::client::daemon_discovery_timeout()
     );
     assert!(opts.spawn_env.contains(&(OsString::from("AH_TEST_ENV"), OsString::from("1"))));
     assert!(opts.spawn_env.contains(&(

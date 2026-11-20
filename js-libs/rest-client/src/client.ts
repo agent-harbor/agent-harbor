@@ -354,6 +354,8 @@ import type {
   AccountLimitsRefreshRequest,
   AccountLimitsRefreshResult,
   AccountPickerItems,
+  AccountSwitchRequest,
+  AccountSwitchResponse,
   SessionUsageSummary,
   SessionWatchCardFrame,
   SessionWatchDetailFrame,
@@ -1906,6 +1908,25 @@ export class ApiClient {
     if (query.sessionId) params.set('sessionId', query.sessionId);
     if (query.repo) params.set('repo', query.repo);
     return this.request(`/account-picker?${params.toString()}`);
+  }
+
+  /**
+   * The operator-initiated switch of a session's LLM account
+   * (`POST /api/v1/sessions/{id}/account-switch`, REST-Service/API.md
+   * § Switch Session Account): `target_account` names an account, `strategy`
+   * an automatic strategy, never both (neither is the default `balanced`). A
+   * refusal (`400`, `409`, `429`, `502` to `504`) throws `ApiClientError`;
+   * {@link readAccountSwitchFailure} reads its status, `reason` and `error`
+   * code.
+   */
+  async postAccountSwitch(
+    sessionId: string,
+    request: AccountSwitchRequest,
+  ): Promise<AccountSwitchResponse> {
+    return this.request(`/sessions/${encodeURIComponent(sessionId)}/account-switch`, {
+      method: 'POST',
+      body: JSON.stringify(request),
+    });
   }
 
   /** The plan-worth listing (`GET /api/v1/account-limits/plan-worth`, AL-AREQ12). */

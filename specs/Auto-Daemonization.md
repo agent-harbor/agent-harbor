@@ -523,6 +523,37 @@ they never delete the PID file or sockets of a daemon holding it, never spawn a 
 one beside it, and after asking an unreachable daemon to stop they confirm it is gone
 (lock released, pid exited) before replacing it — or fail, naming the PID file.
 
+A client never replaces a running daemon because it is slow. After discovery, a
+command that reaches the local daemon over REST (`ah session list` and the other
+`ah session` commands among them) probes `/api/v1/healthz` and `/api/v1/readyz`, 5 s
+per attempt. A running daemon that has not answered is probed again every 0.5 s until
+the discovery timeout runs out, and the wait is announced once on stderr, so a slow
+daemon (a loaded host, a recorder) is used as soon as it answers. Between attempts the
+client re-reads the PID file, so it follows a hot upgrade to the successor's port; the
+window in which a daemon holds the instance lock but no PID file exists yet (the
+predecessor removed its file, the successor has not written one) is waited out within
+the same budget. Each attempt is two requests of at most 5 s, so the probing phase
+ends within the budget plus about 10 s; a wedged daemon therefore holds a command for
+the whole budget before it reports. When the probe still fails, the client:
+
+- replaces the daemon only when the process the PID file records is gone (its PID
+  file is stale; nothing is killed), or when the daemon is running and answered
+  `/readyz` with HTTP 503 (its session schema is not ready) and the command is about
+  to create work. A read-only observer such as `ah session list` or
+  `ah session traffic` never replaces a running daemon. Before it replaces one, the
+  client prints the reason on stderr whatever the log level, because replacing a
+  daemon ends the sessions it runs. It stops only the daemon it judged: when the PID
+  file names another daemon by then (another client replaced it already, or a
+  hot-upgrade successor took over), that daemon is left alone. With no PID file, a
+  daemon that holds the instance lock counts as running, not gone;
+- otherwise (a timeout, a refused or reset connection, any other answer) leaves the
+  daemon running and fails with an error that names its pid and PID file, says it
+  was left running and how long the client waited, and suggests raising
+  `AH_DAEMON_DISCOVERY_TIMEOUT`, `ah daemon status`, or `kill <pid>` for a wedged
+  daemon. A daemon that misses a probe on a loaded host, or under a recorder or
+  tracer, is slow, not dead; clients used to send it SIGTERM and then SIGKILL after a
+  single 5 s probe, which ended every session it served.
+
 #### Startup: what the PID file waits for
 
 The PID file is the daemon's readiness signal: clients that find the instance lock
@@ -538,6 +569,40 @@ is not awaited. On a busy host those passes issue several substrate commands per
 ledger row and took longer than ten minutes, during which the daemon was
 unreachable (issue
 [2026-10-29-hot-upgrade-successor-stuck-starting](../issues/2026-10-29-hot-upgrade-successor-stuck-starting.org)).
+
+The **discovery timeout** bounds the waits for a daemon to become reachable that go
+through `ah_server::client::daemon_discovery_timeout()`: a client's discovery and
+auto-spawn readiness wait, the REST readiness probe of the commands that reach the
+local daemon over REST (above), the recorder's and the TUI's waits for the daemon's
+sockets, `ah webui`/`ah acp`/`ah tui` attaching to the daemon, a daemon waiting for the
+instance lock its predecessor holds, and the hot-upgrade coordinator's default budget
+for its successor ([Daemon-Hot-Upgrades.md](Daemon-Hot-Upgrades.md)). It defaults to
+120 s. A few waits keep their own fixed budgets, for example the Tier-1 launcher's
+10 s daemon check. The hot-upgrade salvage-window extension is not a wait and
+stays at 120 s: raising it would keep leases and executors that really died from being
+reaped for as long.
+
+The environment variable `AH_DAEMON_DISCOVERY_TIMEOUT` overrides the discovery timeout
+for every one of those waits at once, in the configuration duration syntax (`45s`,
+`30m`, `2h`, `1d`, or a bare number of seconds; [Configuration.md](Configuration.md)),
+up to one year. It is read once per process. Unset or empty means the default. A value
+that is set but unusable (malformed, zero, or longer than a year) is an error: the
+process prints it on stderr, naming the variable and the value, logs it, and uses the
+120 s default. A harness that runs `ah` under a recorder or tracer, which slows a
+daemon's cold start by an order of magnitude (a hub recorded under MCR took about 20
+minutes to listen), sets it in the environment of both the daemon and its clients,
+for example `AH_DAEMON_DISCOVERY_TIMEOUT=2h`. A spawned daemon inherits it.
+
+A wait inside the daemon process for something the same process does is not a
+discovery wait and has no deadline. `ah server start` (the hub) runs its fleet QUIC
+listener beside the unified server, and the listener adds its bound endpoint
+(`"fleet": {"host", "port"}`) to the PID file the unified server writes at the end of
+its startup. The listener waits for the unified server's in-process notice that the
+PID file (and the legacy `daemon.pid` shim) has been written, however long startup
+takes, then publishes once. If the unified server ends before it writes the PID file,
+its own result ends the hub; the listener reports nothing of its own. (It used to poll
+the PID file under the 120 s discovery timeout and ended a slow-starting hub with
+"failed to publish fleet QUIC endpoint ... PID file is not ready".)
 
 Every startup step is named in the daemon log as it finishes, with its duration
 (`daemon startup step finished step=...`), and a step that takes 5 s or more is

@@ -151,6 +151,12 @@ export function createLiveTaskDetailsServices(): TaskDetailsServices {
       fetchBreakdown: (sessionId, query) => apiClient.getContextBreakdown(sessionId, query),
       now: () => Date.now(),
     },
+    account: {
+      listAccountLimits: () => apiClient.listAccountLimits(),
+      getAccountPicker: query => apiClient.getAccountPicker(query),
+      postAccountSwitch: (sessionId, request) => apiClient.postAccountSwitch(sessionId, request),
+      now: () => Date.now(),
+    },
     router: {
       routeId: () => params['id'],
       navigate: path => navigate(path),
