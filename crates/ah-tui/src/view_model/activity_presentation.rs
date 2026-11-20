@@ -138,6 +138,9 @@ struct TableText {
     levels: Vec<LevelText>,
     tools: HashMap<String, Vec<String>>,
     commands: Vec<CommandText>,
+    /// The verb a shell call is titled by, by its category.
+    #[serde(default)]
+    verbs: HashMap<String, String>,
     runs: RunsText,
 }
 
@@ -146,6 +149,7 @@ struct Table {
     level_names: Vec<String>,
     tools: HashMap<String, String>,
     commands: Vec<(Category, Regex)>,
+    verbs: HashMap<String, String>,
     titles: HashMap<String, String>,
     summary_title: String,
     /// In the table's order.
@@ -177,6 +181,7 @@ static TABLE_DATA: LazyLock<Table> = LazyLock::new(|| {
                 )
             })
             .collect(),
+        verbs: text.verbs,
         titles: text.runs.titles,
         summary_title: text.runs.summary.title,
         summary_parts: text.runs.summary.parts,
@@ -317,12 +322,14 @@ fn tool_label(row: &AgentActivityRow, category: Category) -> String {
         {
             tool_name.clone()
         }
-        _ => match category {
-            Category::Read => "Read".into(),
-            Category::Search => "Search".into(),
-            Category::Edit => "Edit".into(),
-            _ => "Bash".into(),
-        },
+        // A shell call (Codex's `exec_command`) by what it does, with the
+        // table's verbs (Claude Code's tool names).
+        _ => TABLE_DATA
+            .verbs
+            .get(category.key())
+            .or_else(|| TABLE_DATA.verbs.get("command"))
+            .cloned()
+            .unwrap_or_else(|| "Bash".into()),
     }
 }
 
@@ -532,6 +539,25 @@ mod tests {
         AgentActivityRow::AgentThought {
             thought: text.into(),
         }
+    }
+
+    #[test]
+    fn afp_areq3b_a_codex_shell_call_is_named_by_the_tables_verbs() {
+        let rows = vec![
+            tool(
+                "exec_command",
+                Some("cat \"Cargo.toml\""),
+                ToolStatus::Completed,
+            ),
+            tool("exec_command", Some("cargo test"), ToolStatus::Completed),
+            tool("exec_command", Some("cargo build"), ToolStatus::Completed),
+        ];
+        let presented = present(&rows, 1, &HashSet::new());
+        let PresentedRow::Group(group) = &presented[0] else {
+            panic!("{presented:?}")
+        };
+        assert_eq!(group.detail, "Read, Bash \u{d7}2");
+        assert!(!group.detail.contains("exec_command"));
     }
 
     #[test]

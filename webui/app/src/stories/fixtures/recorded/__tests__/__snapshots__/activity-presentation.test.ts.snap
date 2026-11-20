@@ -132,10 +132,10 @@ exports[`afp_areq6 the presentation of the recorded sessions > codex_all_events 
 "· hidden ·
 event     user     Create a data validation module for the project. Read the existing config, create the modu
 summary   Worked · read 3 files · ran 4 commands · edited 3 files · 2 sub-agents · 14 messages
-    event     command  exec_command(cat <<'EOF' · running 3 tests
-    event     command  exec_command(printf 'cleanup child armed; awaiting parent interrupt\\n') · cleanup child armed; awaiting parent interrupt
-  event     command  exec_command(printf "All files are formatted correctly.\\n") · All files are formatted correctly.
-  event     command  exec_command(printf 'Checking data-pipeline v0.2.0\\nFinished \`dev\` profile [unoptimized +  · Checking data-pipeline v0.2.0
+    event     command  Bash(cat <<'EOF' · running 3 tests
+    event     command  Bash(printf 'cleanup child armed; awaiting parent interrupt\\n') · cleanup child armed; awaiting parent interrupt
+  event     command  Bash(printf "All files are formatted correctly.\\n") · All files are formatted correctly.
+  event     command  Bash(printf 'Checking data-pipeline v0.2.0\\nFinished \`dev\` profile [unoptimized + debuginf · Checking data-pipeline v0.2.0
   event     edit     Edit(src/lib.rs) · +2 −0
   event     edit     Edit(src/validate.rs) · +52 −0
   event     edit     Edit(tests/test_validate.rs) · +22 −0
@@ -153,9 +153,9 @@ summary   Worked · read 3 files · ran 4 commands · edited 3 files · 2 sub-ag
   event     message  The spawn result confirms that the validation sub-agent is
   event     message  The test-writing sub-agent completed successfully. I'll preserve
   event     message  Updated lib.rs to include the validate module and
-  event     read     exec_command(cat "Cargo.toml") · Read 10 lines
-  event     read     exec_command(cat "src/lib.rs") · Read 6 lines
-  event     read     exec_command(cat "src/validate.rs") · Read 52 lines
+  event     read     Read(Cargo.toml) · Read 10 lines
+  event     read     Read(src/lib.rs) · Read 6 lines
+  event     read     Read(src/validate.rs) · Read 52 lines
   event     subagent Agent(cleanup_probe) · Done (7s)
   event     subagent Agent(validation_tests) · Done (10s)
   group     command  Ran 2 commands
@@ -166,21 +166,21 @@ exports[`afp_areq6 the presentation of the recorded sessions > codex_all_events 
 "· hidden ·
 event     user     Create a data validation module for the project. Read the existing config, create the modu
 event     message  I'll create a data validation module for the project. Let me
-event     read     exec_command(cat "Cargo.toml") · Read 10 lines
+event     read     Read(Cargo.toml) · Read 10 lines
 event     message  The project uses serde for serialization and thiserror for
-event     read     exec_command(cat "src/lib.rs") · Read 6 lines
+event     read     Read(src/lib.rs) · Read 6 lines
 event     message  I see the project has config and transform modules. I'll
 event     edit     Edit(src/validate.rs) · +52 −0
 event     message  Created the validation module. Now I need to register it
 event     edit     Edit(src/lib.rs) · +2 −0
 event     message  Updated lib.rs to include the validate module and
-event     command  exec_command(printf 'Checking data-pipeline v0.2.0\\nFinished \`dev\` profile [unoptimized +  · Checking data-pipeline v0.2.0
+event     command  Bash(printf 'Checking data-pipeline v0.2.0\\nFinished \`dev\` profile [unoptimized + debuginf · Checking data-pipeline v0.2.0
 event     message  Clippy passes with no warnings. I'll run a quick format
-event     command  exec_command(printf "All files are formatted correctly.\\n") · All files are formatted correctly.
+event     command  Bash(printf "All files are formatted correctly.\\n") · All files are formatted correctly.
 event     message  Format check passes. Now I'll dispatch a sub-agent to
 event     subagent Agent(validation_tests) · Done (10s)
 event     message  I'll read the validation module source to understand the
-event     read     exec_command(cat "src/validate.rs") · Read 52 lines
+event     read     Read(src/validate.rs) · Read 52 lines
 event     message  The spawn result confirms that the validation sub-agent is
 event     message  I see all three functions and the error types. Let me
 event     edit     Edit(tests/test_validate.rs) · +22 −0
@@ -188,8 +188,8 @@ event     message  The test-writing sub-agent completed successfully. I'll prese
 event     subagent Agent(cleanup_probe) · Done (7s)
 event     message  Test file created. Let me run the tests to verify they
 group     command  Ran 2 commands
-  event     command  exec_command(cat <<'EOF' · running 3 tests
-  event     command  exec_command(printf 'cleanup child armed; awaiting parent interrupt\\n') · cleanup child armed; awaiting parent interrupt
+  event     command  Bash(cat <<'EOF' · running 3 tests
+  event     command  Bash(printf 'cleanup child armed; awaiting parent interrupt\\n') · cleanup child armed; awaiting parent interrupt
 event     message  The disposable child is running. I'll interrupt it now.
 event     message  All validation tests pass. I'll notify the parent before returning
 event     message  The data validation module is complete. Here is a summary:"
@@ -199,29 +199,29 @@ exports[`afp_areq6 the presentation of the recorded sessions > codex_all_events 
 "· hidden ·
 event     user     Create a data validation module for the project. Read the existing config, create the modu
 event     message  I'll create a data validation module for the project. Let me
-event     read     exec_command(cat "Cargo.toml") · Read 10 lines
+event     read     Read(Cargo.toml) · Read 10 lines
 event     message  The project uses serde for serialization and thiserror for
-event     read     exec_command(cat "src/lib.rs") · Read 6 lines
+event     read     Read(src/lib.rs) · Read 6 lines
 event     message  I see the project has config and transform modules. I'll
 event     edit     Edit(src/validate.rs) · +52 −0
 event     message  Created the validation module. Now I need to register it
 event     edit     Edit(src/lib.rs) · +2 −0
 event     message  Updated lib.rs to include the validate module and
-event     command  exec_command(printf 'Checking data-pipeline v0.2.0\\nFinished \`dev\` profile [unoptimized +  · Checking data-pipeline v0.2.0
+event     command  Bash(printf 'Checking data-pipeline v0.2.0\\nFinished \`dev\` profile [unoptimized + debuginf · Checking data-pipeline v0.2.0
 event     message  Clippy passes with no warnings. I'll run a quick format
-event     command  exec_command(printf "All files are formatted correctly.\\n") · All files are formatted correctly.
+event     command  Bash(printf "All files are formatted correctly.\\n") · All files are formatted correctly.
 event     message  Format check passes. Now I'll dispatch a sub-agent to
 event     subagent Agent(validation_tests) · Done (10s)
 event     message  I'll read the validation module source to understand the
-event     read     exec_command(cat "src/validate.rs") · Read 52 lines
+event     read     Read(src/validate.rs) · Read 52 lines
 event     message  The spawn result confirms that the validation sub-agent is
 event     message  I see all three functions and the error types. Let me
 event     edit     Edit(tests/test_validate.rs) · +22 −0
 event     message  The test-writing sub-agent completed successfully. I'll preserve
 event     subagent Agent(cleanup_probe) · Done (7s)
 event     message  Test file created. Let me run the tests to verify they
-event     command  exec_command(cat <<'EOF' · running 3 tests
-event     command  exec_command(printf 'cleanup child armed; awaiting parent interrupt\\n') · cleanup child armed; awaiting parent interrupt
+event     command  Bash(cat <<'EOF' · running 3 tests
+event     command  Bash(printf 'cleanup child armed; awaiting parent interrupt\\n') · cleanup child armed; awaiting parent interrupt
 event     message  The disposable child is running. I'll interrupt it now.
 event     message  All validation tests pass. I'll notify the parent before returning
 event     message  The data validation module is complete. Here is a summary:"
@@ -230,29 +230,29 @@ event     message  The data validation module is complete. Here is a summary:"
 exports[`afp_areq6 the presentation of the recorded sessions > codex_all_events at level 3 1`] = `
 "event     user     Create a data validation module for the project. Read the existing config, create the modu
 event     message  I'll create a data validation module for the project. Let me
-event     read     exec_command(cat "Cargo.toml") · Read 10 lines
+event     read     Read(Cargo.toml) · Read 10 lines
 event     message  The project uses serde for serialization and thiserror for
-event     read     exec_command(cat "src/lib.rs") · Read 6 lines
+event     read     Read(src/lib.rs) · Read 6 lines
 event     message  I see the project has config and transform modules. I'll
 event     edit     Edit(src/validate.rs) · +52 −0
 event     message  Created the validation module. Now I need to register it
 event     edit     Edit(src/lib.rs) · +2 −0
 event     message  Updated lib.rs to include the validate module and
-event     command  exec_command(printf 'Checking data-pipeline v0.2.0\\nFinished \`dev\` profile [unoptimized +  · Checking data-pipeline v0.2.0
+event     command  Bash(printf 'Checking data-pipeline v0.2.0\\nFinished \`dev\` profile [unoptimized + debuginf · Checking data-pipeline v0.2.0
 event     message  Clippy passes with no warnings. I'll run a quick format
-event     command  exec_command(printf "All files are formatted correctly.\\n") · All files are formatted correctly.
+event     command  Bash(printf "All files are formatted correctly.\\n") · All files are formatted correctly.
 event     message  Format check passes. Now I'll dispatch a sub-agent to
 event     subagent Agent(validation_tests) · Done (10s)
 event     message  I'll read the validation module source to understand the
-event     read     exec_command(cat "src/validate.rs") · Read 52 lines
+event     read     Read(src/validate.rs) · Read 52 lines
 event     message  The spawn result confirms that the validation sub-agent is
 event     message  I see all three functions and the error types. Let me
 event     edit     Edit(tests/test_validate.rs) · +22 −0
 event     message  The test-writing sub-agent completed successfully. I'll preserve
 event     subagent Agent(cleanup_probe) · Done (7s)
 event     message  Test file created. Let me run the tests to verify they
-event     command  exec_command(cat <<'EOF' · running 3 tests
-event     command  exec_command(printf 'cleanup child armed; awaiting parent interrupt\\n') · cleanup child armed; awaiting parent interrupt
+event     command  Bash(cat <<'EOF' · running 3 tests
+event     command  Bash(printf 'cleanup child armed; awaiting parent interrupt\\n') · cleanup child armed; awaiting parent interrupt
 event     message  The disposable child is running. I'll interrupt it now.
 event     message  All validation tests pass. I'll notify the parent before returning
 event     message  The data validation module is complete. Here is a summary:"
