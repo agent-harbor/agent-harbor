@@ -12,21 +12,25 @@
 
 use std::sync::OnceLock;
 
-use ah_local_db::TenantContext;
+use ah_local_db::history::ChatSessionStore;
 use ah_local_db::{
     ChatHistoryFacets, ChatHistoryFilter, ChatHistoryHasFeature, ChatModelFacetCache,
-    ChatOriginKind, ChatSessionRowDecryptor, EncryptedChatHistoryStore, SessionKind,
+    ChatOriginKind, SessionKind,
 };
+#[cfg(test)]
+use ah_local_db::{ChatSessionRowDecryptor, EncryptedChatHistoryStore};
+use ah_local_db::{TeamContext, TenantContext};
 use axum::{Extension, Json, extract::State};
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
 
 use super::{
-    ChatHistorySessionsResponse, index_recorded_sessions, item_from_decrypted,
-    map_chat_history_err, open_store_for_tenant,
+    ChatHistorySessionsResponse, HistoryAudience, attributed_principal, index_recorded_sessions,
+    item_from_decrypted, map_chat_history_err, open_session_store_for_tenant,
 };
 use crate::data_auth::DataPrincipal;
 use crate::error::{ServerError, ServerResult};
+use crate::middleware::tenant::AuthenticatedTenantPrincipal;
 use crate::state::AppState;
 
 /// Default and maximum page sizes of the session list.
@@ -260,18 +264,68 @@ impl SessionsRequest {
     }
 }
 
-/// Answer a validated sessions request from `store`, decrypting through
-/// `decryptor` (the store itself outside tests).
+/// Answer a validated sessions request from `store`, through the
+/// chat-session seam (`ah_local_db::history::ChatSessionStore`, SDS3 cutover
+/// step 2).
 pub async fn sessions_response(
+    store: &dyn ChatSessionStore,
+    request: &SessionsRequest,
+) -> ServerResult<ChatHistorySessionsResponse> {
+    let found = if let Some(text) = request.text.as_deref() {
+        Found::Hits(
+            store
+                .search_sessions_structured(text, &request.filter, request.limit)
+                .await
+                .map_err(map_chat_history_err)?,
+        )
+    } else {
+        Found::Sessions(
+            store
+                .list_sessions_structured(&request.filter, request.limit)
+                .await
+                .map_err(map_chat_history_err)?,
+        )
+    };
+    Ok(respond(request, found))
+}
+
+/// [`sessions_response`] over the SDS8 store, decrypting through
+/// `decryptor`, so a test can observe which rows are decrypted.
+#[cfg(test)]
+async fn sessions_response_with(
     store: &EncryptedChatHistoryStore,
     request: &SessionsRequest,
     decryptor: &dyn ChatSessionRowDecryptor,
 ) -> ServerResult<ChatHistorySessionsResponse> {
-    let sessions = if let Some(text) = request.text.as_deref() {
-        store
-            .search_sessions_structured_with(text, &request.filter, request.limit, decryptor)
-            .await
-            .map_err(map_chat_history_err)?
+    let found = if let Some(text) = request.text.as_deref() {
+        Found::Hits(
+            store
+                .search_sessions_structured_with(text, &request.filter, request.limit, decryptor)
+                .await
+                .map_err(map_chat_history_err)?,
+        )
+    } else {
+        Found::Sessions(
+            store
+                .list_sessions_structured_with(&request.filter, request.limit, decryptor)
+                .await
+                .map_err(map_chat_history_err)?,
+        )
+    };
+    Ok(respond(request, found))
+}
+
+/// What a sessions request found: ranked hits of a search, or the sessions
+/// of a listing.
+enum Found {
+    Hits(Vec<ah_local_db::ChatStructuredSearchHit>),
+    Sessions(Vec<ah_local_db::DecryptedChatSession>),
+}
+
+/// The response for what a request found.
+fn respond(request: &SessionsRequest, found: Found) -> ChatHistorySessionsResponse {
+    let sessions = match found {
+        Found::Hits(hits) => hits
             .into_iter()
             .map(|found| {
                 let mut item = item_from_decrypted(found.session);
@@ -281,25 +335,18 @@ pub async fn sessions_response(
                 item.score = Some(found.hit.bm25_score);
                 item
             })
-            .collect::<Vec<_>>()
-    } else {
-        store
-            .list_sessions_structured_with(&request.filter, request.limit, decryptor)
-            .await
-            .map_err(map_chat_history_err)?
-            .into_iter()
-            .map(item_from_decrypted)
-            .collect()
+            .collect::<Vec<_>>(),
+        Found::Sessions(sessions) => sessions.into_iter().map(item_from_decrypted).collect(),
     };
 
     let total = sessions.len();
-    Ok(ChatHistorySessionsResponse {
+    ChatHistorySessionsResponse {
         items: sessions.clone(),
         sessions,
         total,
         kind: request.kind_label.to_string(),
         query: request.text.clone(),
-    })
+    }
 }
 
 /// The daemon's model-facet cache.
@@ -327,13 +374,19 @@ pub async fn get_facets(
     State(state): State<AppState>,
     principal: Option<Extension<DataPrincipal>>,
     tenant: Option<Extension<TenantContext>>,
+    caller: Option<Extension<AuthenticatedTenantPrincipal>>,
+    team: Option<Extension<TeamContext>>,
 ) -> ServerResult<Json<ChatHistoryFacets>> {
-    let store = open_store_for_tenant(
+    let audience = HistoryAudience::of(caller, team);
+    let principal = attributed_principal(
         &state,
         tenant.as_ref(),
         principal.as_ref().map(|Extension(principal)| principal),
-    )
-    .await?;
+        &audience,
+    );
+    let store =
+        open_session_store_for_tenant(&state, tenant.as_ref(), principal.as_ref(), &audience)
+            .await?;
     let _ = index_recorded_sessions(&state, store.scope().org_id()).await;
     let facets = store.facets(model_facet_cache()).await.map_err(map_chat_history_err)?;
     Ok(Json(facets))
@@ -615,7 +668,7 @@ mod tests {
     ) -> Vec<String> {
         let request = SessionsRequest::parse(&params(query))
             .unwrap_or_else(|err| panic!("{query}: rejected: {err}"));
-        sessions_response(store, &request, decryptor)
+        sessions_response_with(store, &request, decryptor)
             .await
             .unwrap_or_else(|err| panic!("{query}: failed: {err}"))
             .items

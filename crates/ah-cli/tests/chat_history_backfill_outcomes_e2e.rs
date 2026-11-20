@@ -67,6 +67,8 @@ use tempfile::TempDir;
 
 #[path = "common/failure_log.rs"]
 mod failure_log;
+#[path = "common/history_db.rs"]
+mod history_db;
 #[path = "common/isolated_keychain.rs"]
 mod isolated_keychain;
 #[path = "common/source_chrome.rs"]
@@ -154,6 +156,9 @@ impl Device {
                 "AH_CHAT_HISTORY_KEY_FILE",
                 self.root.path().join("chat-history.master.key"),
             )
+            // The OS store is this test's own (`isolated_keychain`): a test
+            // run may use it only when the harness says so.
+            .env(ah_local_db::TEST_ISOLATED_OS_STORE_ENV, "1")
             .env("AH_VAULT_PASSPHRASE", PASSPHRASE)
             .env("NO_COLOR", "1")
             .env_remove("AGENT_BROWSER_PROFILE")
@@ -862,12 +867,16 @@ fn reads(host: &SyncHost) -> Vec<String> {
 
 /// Rows of the device's chat history store, read directly (no decryption).
 fn store_rows(device: &Device, sql: &str) -> Vec<Vec<Option<Vec<u8>>>> {
-    let db = rusqlite::Connection::open_with_flags(
-        device.home().join("daemon.sqlite"),
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-    )
-    .expect("open the chat history store");
-    let mut statement = db.prepare(sql).expect("prepare store query");
+    // The sessions are in `history.sqlite`, the sync state in
+    // `daemon.sqlite` (SDS3); the view sees both.
+    let daemon = device.home().join("daemon.sqlite");
+    let db = history_db::open_history_view(
+        &daemon,
+        &device.root.path().join("chat-history.master.key"),
+        true,
+    );
+    let sql = history_db::history_sql(&daemon, sql);
+    let mut statement = db.prepare(&sql).expect("prepare store query");
     let columns = statement.column_count();
     statement
         .query_map([], |row| {
@@ -1327,10 +1336,11 @@ fn backfill_reports_page_scraped_fallback_as_partial() {
 /// Run `sql` against the device's chat history store, writable. The tests
 /// below use it to make one store read fail with a real SQLite error.
 fn store_exec(device: &Device, sql: &str) {
-    rusqlite::Connection::open(device.home().join("daemon.sqlite"))
-        .expect("open the chat history store for writing")
-        .execute_batch(sql)
-        .expect("alter the chat history store");
+    history_db::exec_on_store(
+        &device.home().join("daemon.sqlite"),
+        &device.root.path().join("chat-history.master.key"),
+        sql,
+    );
 }
 
 /// Parse the `--json` report a failing single-sweep run still prints.

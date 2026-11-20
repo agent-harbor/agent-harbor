@@ -366,6 +366,7 @@ impl MockServerDependencies {
             cache_warmth: Default::default(),
             proxy_usage: Default::default(),
             context_asks: Default::default(),
+            account_switches: Default::default(),
             reconnect_window: Default::default(),
             upgrade_marks: Default::default(),
             inbox: Default::default(),
@@ -1839,6 +1840,8 @@ impl AcpBridgeSessionStore {
             session_id: session_id.to_string(),
             prompt: prompt.to_string(),
             protocol_version: 1,
+            // The mock ACP bridge admits no session obligation.
+            supervision: None,
         };
 
         self.inner.bridge.spawn_agent(config).await?;
@@ -2296,6 +2299,7 @@ impl RealAgentDependencies {
             cache_warmth: Default::default(),
             proxy_usage: Default::default(),
             context_asks: Default::default(),
+            account_switches: Default::default(),
             reconnect_window: Default::default(),
             upgrade_marks: Default::default(),
             inbox: Default::default(),

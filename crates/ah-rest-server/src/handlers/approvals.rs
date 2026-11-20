@@ -181,6 +181,28 @@ fn parse_category(raw: &str) -> ServerResult<RequestCategory> {
         })
 }
 
+/// The category a stored request's decider must hold: one of
+/// [`APPROVAL_CATEGORIES`], or, for a step only Agent Harbor's site-pack gates
+/// raise ([`ApprovalStepKind::gate_raised_category`]: a pack version's run,
+/// `handlers/site_pack_approvals.rs`, under `org.change`;
+/// its promotion to the organization's set, under `org.change`; its
+/// publication outward, under `publication.approve`), exactly that kind's
+/// category.
+fn decision_category(document: &ApprovalDocument) -> ServerResult<RequestCategory> {
+    if let Some(required) = document.step.kind.gate_raised_category() {
+        return RequestCategory::parse(&document.category)
+            .filter(|category| *category == required)
+            .ok_or_else(|| {
+                ServerError::BadRequest(format!(
+                    "a site pack's approval request of this kind needs category {}; got '{}'",
+                    required.as_str(),
+                    document.category
+                ))
+            });
+    }
+    parse_category(&document.category)
+}
+
 pub(crate) fn parse_expiry(raw: &str) -> ServerResult<String> {
     let at = DateTime::parse_from_rfc3339(raw.trim())
         .map_err(|error| ServerError::BadRequest(format!("expiresAt is not ISO 8601: {error}")))?
@@ -664,6 +686,19 @@ async fn raise_approval_for_session_with(
 ) -> ServerResult<LoginRequestRecord> {
     let category = parse_category(&body.category)?;
     let expires_at = parse_expiry(&body.expires_at)?;
+    // A site pack's version (its run, its promotion to the organization's
+    // set, its publication) is raised only by Agent Harbor's own gates
+    // (`handlers/site_pack_approvals.rs`), from the pack's bytes: a caller
+    // could otherwise word a card for a hash it chose.
+    if body.step.kind.gate_raised_category().is_some() {
+        return Err(ServerError::BadRequest(format!(
+            "a {} step is raised only by Agent Harbor's site-pack gates",
+            serde_json::to_value(body.step.kind)
+                .ok()
+                .and_then(|value| value.as_str().map(str::to_string))
+                .unwrap_or_else(|| "site pack".to_string())
+        )));
+    }
 
     // `renderedFromTemplate` is Agent Harbor's statement, never the caller's.
     // When the agent supplies template fields, the text is rendered here from
@@ -1257,7 +1292,7 @@ pub async fn get_approval_request(
 
 /// Record a refused attempt on the request (it stays as it was) and answer
 /// `403`.
-async fn refuse(
+pub(crate) async fn refuse(
     state: &AppState,
     tenant: &TenantContext,
     record: &LoginRequestRecord,
@@ -1319,9 +1354,9 @@ const PROMPT_SUMMARY_CHARS: usize = 120;
 /// audit log, so a viewer's retries do not grow the request's record.
 ///
 /// A multi-tenant deployment has no UI credential and no person's operating
-/// system to ask; there the caller's validated credential decides as before,
-/// and the deployment does not meet APR-AREQ6 (no payment capability,
-/// `crate::person_credential::apr_areq6_status`).
+/// system to ask; there the person credential is a passkey assertion with
+/// user verification bound to the request (`crate::person_passkey`), which
+/// earned a confirmation for the credential this call carries.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn require_person_credential(
     state: &AppState,
@@ -1333,14 +1368,50 @@ pub(crate) async fn require_person_credential(
     method: &Method,
     confirmation: Confirmation<'_>,
 ) -> ServerResult<()> {
+    let request_id = record.id.0.to_string();
+    let org = tenant.org_id().as_str().to_string();
     if matches!(
         state.config.deployment_mode,
         crate::config::DeploymentMode::MultiTenant
     ) {
-        return Ok(());
+        // The hosted person credential: a passkey assertion with user
+        // verification for this request, given with the credential this call
+        // carries (`crate::person_passkey`). The server cannot prompt anyone
+        // here, so `Ask` and `Existing` both accept only a confirmation the
+        // person already gave.
+        let refusal = match crate::person_passkey::hosted_person_credential(headers) {
+            Some(credential) if state.person_credentials.holds(&org, &request_id, &credential) => {
+                return Ok(());
+            }
+            Some(_) => format!(
+                "acting on approval request {request_id} needs the person credential \
+                 (APR-AREQ6): a passkey assertion with user verification bound to this request, \
+                 given with this credential (POST /api/v1/person-passkeys/assertion/options with \
+                 purpose approval_request and this requestId, then POST \
+                 /api/v1/person-passkeys/assertion)"
+            ),
+            None => "acting on an approval request needs the person credential (APR-AREQ6): a \
+                     passkey assertion with user verification; this request carried no \
+                     credential"
+                .to_string(),
+        };
+        return Err(match confirmation {
+            Confirmation::Ask { .. } => {
+                refuse(state, tenant, record, caller, category, &refusal).await
+            }
+            Confirmation::Existing => {
+                tracing::warn!(
+                    target: "ah_audit",
+                    event = "person_credential_refused",
+                    request_id = %request_id,
+                    actor = %caller.id,
+                    reason = %refusal,
+                    "an approval surface was refused without the person credential"
+                );
+                ServerError::Forbidden(refusal)
+            }
+        });
     }
-    let request_id = record.id.0.to_string();
-    let org = tenant.org_id().as_str().to_string();
     let refusal = match crate::data_auth::person_ui_credential(state, headers, method) {
         None => {
             "acting on an approval request needs the person credential (APR-AREQ6): a signed-in \
@@ -1442,7 +1513,7 @@ pub async fn decide_approval_request(
     let caller = resolve_caller(&principal, &tenant_principal, sdk.as_ref().map(|s| &s.0));
     let record = load_request(&state, &tenant, &caller, &id).await?;
     let document = approval_document(&record)?;
-    let category = parse_category(&document.category)?;
+    let category = decision_category(&document)?;
 
     // No agent approves a request it or another agent raised (APR-AREQ2).
     if caller.kind != ApprovalActorKind::Person {

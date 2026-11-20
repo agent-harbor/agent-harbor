@@ -353,10 +353,9 @@ impl SelectionSettings {
     /// The scored selection's weights under these settings, before any
     /// agent's overdue-boost override ([`Self::weights_for`]).
     pub fn weights(&self) -> PolicyWeights {
-        PolicyWeights {
-            max_concurrent_per_account: self.max_concurrent_per_account.max(1),
-            ..PolicyWeights::default()
-        }
+        // The one shared conversion of the configured cap (`MAS-INV7`): the
+        // local launcher builds its base weights through it too.
+        PolicyWeights::with_configured_cap(Some(self.max_concurrent_per_account))
     }
 
     /// The scored selection's weights for sessions of `agent`: [`Self::weights`]
@@ -680,7 +679,8 @@ pub struct RankedAccount {
     pub weekly_expiry: Option<ah_account_limits::WeeklyExpiry>,
     /// How a scored account passed the five-hour admission stage
     /// ([`candidate_order_admitted`]): `Admitted`, `Unavailable` (the shipped
-    /// cap applied) or `Overridden` (with its warning). `None` for an account
+    /// cap applied, or the configured one for `NoBindingWindow`) or
+    /// `Overridden` (with its warning). `None` for an account
     /// the stage did not rank (a named, affinity or hint binding, the load
     /// fallback) and for every account of [`candidate_order_explained`].
     pub admission: Option<SlotAdmission>,
@@ -757,6 +757,38 @@ impl BindingDecision {
             ah_account_limits::DAYS_UNKNOWN,
             ah_account_limits::WeeklyExpiry::bucket,
         )
+    }
+}
+
+/// The pool's admission hook (VAR-AREQ3, milestone M27.2; Q120, Q121, Q86):
+/// the [`OrderInputs::limited`] set of a selection whose held accounts are
+/// `holds`, each with its cause.
+///
+/// Without `pool` (no claim owner's view of the members in use: the pool is
+/// disabled) the set is every held account, as before the pool, and no
+/// verdict is returned. With it, an account held only for its tried
+/// member's own fault leaves the set while its pool has an unused, usable
+/// member ([`ah_credentials::pool_admission::apply_pool_admission`]); an
+/// account held for its shared limit never does. Either way only the set
+/// changes: the ranking that consumes it is the same (no second
+/// dispatcher, Q121).
+pub fn held_after_pool(
+    accounts: &[Account],
+    holds: &std::collections::BTreeMap<String, ah_credentials::pool_admission::HoldCause>,
+    pool: Option<&dyn ah_credentials::pool_admission::PoolMemberUse>,
+) -> (
+    HashSet<String>,
+    Option<ah_credentials::pool_admission::PoolAdmission>,
+) {
+    match pool {
+        None => (holds.keys().cloned().collect(), None),
+        Some(in_use) => {
+            let pooled =
+                ah_credentials::pool_admission::apply_pool_admission(accounts, holds, &|name| {
+                    in_use.members_in_use(name)
+                });
+            (pooled.held.clone(), Some(pooled))
+        }
     }
 }
 
@@ -1120,6 +1152,95 @@ fn rank_candidates(
         push(&mut order, &candidate.account.name, reason);
     }
     Ok(order)
+}
+
+/// What a selection strategy other than the default reads of each account
+/// (`specs/Remote-LLM-Proxy-Account-Selection.md` ASTR-AREQ1).
+pub struct StrategyReadings<'a> {
+    /// The share of an account's binding window still unspent, 0-1: the
+    /// smaller remaining share of its account-wide `rolling_5h` and `weekly`
+    /// windows ([`binding_headroom`]); `None` when the limit book holds no
+    /// reading of either.
+    pub headroom: &'a dyn Fn(&str) -> Option<f64>,
+    /// When each account was last used by a session of this proxy host
+    /// (the latest `last_used` of the capture sessions bound to it); an
+    /// account no session is bound to is absent.
+    pub last_used: &'a HashMap<String, DateTime<Utc>>,
+}
+
+/// The headroom of an account in its binding window: the smaller share still
+/// unspent of its account-wide `rolling_5h` window (unless the 5-hour limit is
+/// absent, AL48) and `weekly` window, which is what limits it first. `None`
+/// when neither window has a reading.
+pub fn binding_headroom(limits: &ah_credentials::AccountLimits) -> Option<f64> {
+    let five_hour = limits
+        .rolling_5h
+        .as_ref()
+        .filter(|_| !limits.five_hour_superseded())
+        .and_then(ah_credentials::remaining_fraction);
+    let weekly = limits.weekly.as_ref().and_then(ah_credentials::remaining_fraction);
+    match (five_hour, weekly) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
+}
+
+/// `order` (the ranking of the scored selection, [`RankedAccount`]) with the
+/// scored accounts reordered by `strategy`: a strategy replaces only the
+/// ordering of step 4 (ASTR-AREQ1), so the accounts a hint named come first
+/// as before, the load fallback follows as before, and the candidates, the
+/// per-account cap and the five-hour admission are exactly those of the
+/// scored selection, because only accounts it ranked are reordered, among
+/// the places it gave them. Ties keep the scored order (`sort_by` is stable),
+/// "ties as `balanced`".
+///
+/// - `balanced`: `order` unchanged.
+/// - `highest-limit`: the account with the most headroom in its binding window
+///   ([`binding_headroom`]) first; an account with no reading after every
+///   account with one.
+/// - `round-robin`: the account used least recently by this proxy host's
+///   sessions first, one no session of the host is bound to before all.
+///
+/// An account whose place a strategy decided is not one the weekly reset
+/// ordering decided, so that flag is cleared for the reordered accounts.
+pub fn order_by_strategy(
+    mut order: Vec<RankedAccount>,
+    strategy: ah_domain_types::AccountStrategy,
+    readings: &StrategyReadings<'_>,
+) -> Vec<RankedAccount> {
+    use ah_domain_types::AccountStrategy;
+    use std::cmp::Ordering;
+    if strategy == AccountStrategy::Balanced {
+        return order;
+    }
+    let scored = |ranked: &RankedAccount| {
+        matches!(
+            ranked.reason,
+            SelectionReason::Policy | SelectionReason::OnlyAccount
+        )
+    };
+    let slots: Vec<usize> = (0..order.len()).filter(|index| scored(&order[*index])).collect();
+    let mut picked: Vec<RankedAccount> = slots.iter().map(|index| order[*index].clone()).collect();
+    picked.sort_by(|a, b| match strategy {
+        AccountStrategy::Balanced => Ordering::Equal,
+        AccountStrategy::HighestLimit => {
+            match ((readings.headroom)(&a.name), (readings.headroom)(&b.name)) {
+                (Some(a), Some(b)) => b.total_cmp(&a),
+                (Some(_), None) => Ordering::Less,
+                (None, Some(_)) => Ordering::Greater,
+                (None, None) => Ordering::Equal,
+            }
+        }
+        // `None` (never used) sorts before every `Some`.
+        AccountStrategy::RoundRobin => {
+            readings.last_used.get(&a.name).cmp(&readings.last_used.get(&b.name))
+        }
+    });
+    for (slot, mut ranked) in slots.into_iter().zip(picked) {
+        ranked.reset_ordering_decided = false;
+        order[slot] = ranked;
+    }
+    order
 }
 
 /// Live sessions per session agent and bound account name, every device
@@ -1569,5 +1690,110 @@ mod tests {
         );
         assert_eq!(counts.get("a"), Some(&2));
         assert_eq!(counts.get("b"), Some(&1));
+    }
+
+    fn ranked(name: &str, reason: SelectionReason) -> RankedAccount {
+        RankedAccount {
+            name: name.to_string(),
+            reason,
+            decided_by: None,
+            reset_ordering_decided: true,
+            weekly_expiry: None,
+            admission: None,
+        }
+    }
+
+    fn ranked_names(order: &[RankedAccount]) -> Vec<&str> {
+        order.iter().map(|ranked| ranked.name.as_str()).collect()
+    }
+
+    /// ASTR-AREQ1: the strategies order only the scored accounts (the places
+    /// the scored selection gave them), and ties keep the scored order.
+    #[test]
+    fn strategies_reorder_only_the_scored_accounts() {
+        use ah_domain_types::AccountStrategy;
+        // A hint account first, three scored accounts, a load-fallback account.
+        let scored = vec![
+            ranked("hinted", SelectionReason::SessionAffinity),
+            ranked("a", SelectionReason::Policy),
+            ranked("b", SelectionReason::Policy),
+            ranked("c", SelectionReason::Policy),
+            ranked("busy", SelectionReason::LoadFallback),
+        ];
+        // Remaining shares worked out by hand: a 0.25, b 0.75, c unknown.
+        let headroom = |name: &str| match name {
+            "a" => Some(0.25),
+            "b" => Some(0.75),
+            _ => None,
+        };
+        let t = |minutes: i64| now() - chrono::Duration::minutes(minutes);
+        // a used 5 minutes ago, b 50 minutes ago, c never.
+        let last_used: HashMap<String, DateTime<Utc>> =
+            [("a".to_string(), t(5)), ("b".to_string(), t(50))].into_iter().collect();
+        let readings = StrategyReadings {
+            headroom: &headroom,
+            last_used: &last_used,
+        };
+
+        let balanced = order_by_strategy(scored.clone(), AccountStrategy::Balanced, &readings);
+        assert_eq!(ranked_names(&balanced), ["hinted", "a", "b", "c", "busy"]);
+        assert!(balanced.iter().all(|ranked| ranked.reset_ordering_decided));
+
+        // Most headroom first: b (0.75), a (0.25), then c (no reading).
+        let highest = order_by_strategy(scored.clone(), AccountStrategy::HighestLimit, &readings);
+        assert_eq!(ranked_names(&highest), ["hinted", "b", "a", "c", "busy"]);
+        // Least recently used first: c (never), b (50 min), a (5 min).
+        let round_robin = order_by_strategy(scored.clone(), AccountStrategy::RoundRobin, &readings);
+        assert_eq!(
+            ranked_names(&round_robin),
+            ["hinted", "c", "b", "a", "busy"]
+        );
+        // The reordered accounts are no longer decided by the reset ordering;
+        // the ones in their own places keep what the scored selection said.
+        assert!(highest[1..4].iter().all(|ranked| !ranked.reset_ordering_decided));
+        assert!(highest[0].reset_ordering_decided && highest[4].reset_ordering_decided);
+
+        // Ties keep the scored order: equal headroom, the scored order stands.
+        let flat = |_: &str| Some(0.5);
+        let tied = StrategyReadings {
+            headroom: &flat,
+            last_used: &last_used,
+        };
+        let highest = order_by_strategy(scored, AccountStrategy::HighestLimit, &tied);
+        assert_eq!(ranked_names(&highest), ["hinted", "a", "b", "c", "busy"]);
+    }
+
+    /// The binding window of an account is the one with the smaller share
+    /// left, and an absent 5-hour limit leaves the 5-hour reading out.
+    #[test]
+    fn headroom_is_the_smaller_remaining_share_of_the_two_windows() {
+        let window = |used: u8| -> ah_credentials::RateLimitInfo {
+            serde_json::from_value(serde_json::json!({ "usage-percent": used }))
+                .expect("a window that reports only a usage percentage")
+        };
+        let limits = ah_credentials::AccountLimits {
+            rolling_5h: Some(window(40)),
+            weekly: Some(window(70)),
+            ..Default::default()
+        };
+        // 60 % left of the 5-hour window, 30 % of the weekly: 0.3.
+        let headroom = binding_headroom(&limits).expect("a reading");
+        assert!((headroom - 0.3).abs() < 1e-9, "{headroom}");
+        let absent = ah_credentials::AccountLimits {
+            five_hour_limit: ah_account_limits::FiveHourLimitState::Absent,
+            ..limits.clone()
+        };
+        let headroom = binding_headroom(&absent).expect("the weekly reading");
+        assert!((headroom - 0.3).abs() < 1e-9);
+        let only_five_hour = ah_credentials::AccountLimits {
+            weekly: None,
+            ..limits
+        };
+        let headroom = binding_headroom(&only_five_hour).expect("the 5-hour reading");
+        assert!((headroom - 0.6).abs() < 1e-9);
+        assert_eq!(
+            binding_headroom(&ah_credentials::AccountLimits::default()),
+            None
+        );
     }
 }

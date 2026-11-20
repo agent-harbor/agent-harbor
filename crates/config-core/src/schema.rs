@@ -267,6 +267,16 @@ pub struct SchemaRoot {
     #[serde(default, rename = "plugin-host")]
     pub plugin_host: Option<ah_config_types::plugin_host::PluginHostPolicyConfig>,
 
+    /// `[multiplexer.navigation]`, read into this key when its layer loads
+    /// (`ah_config_types::multiplexer_navigation::normalize_layer`): the
+    /// user's commands that focus a session's pane the multiplexer backend
+    /// cannot reach. See
+    /// `specs/Terminal-Multiplexers/TUI-Multiplexers-Overview.md` § External
+    /// focus commands.
+    #[serde(default, rename = "multiplexer-navigation")]
+    pub multiplexer_navigation:
+        Option<ah_config_types::multiplexer_navigation::MultiplexerNavigation>,
+
     /// Collections stay at known top-level keys
     #[serde(default)]
     pub server: Vec<ah_config_types::server::Server>,
@@ -290,6 +300,19 @@ pub struct SchemaRoot {
         std::collections::BTreeMap<
             String,
             ah_config_types::execution_profiles::ExecutionProfileBody,
+        >,
+    >,
+    /// Named starting-point definitions (`[starting-points.<name>]`): a
+    /// workspace or a subset of one, its materializer, recipe, cache algebra
+    /// and tracked refs. Read only from the workspace file and the DB
+    /// workspace layer, and validated field by field (each refusal with its
+    /// own reason) by `ah-named-starting-points`. See
+    /// `specs/Named-Starting-Points.md` § "Definition".
+    #[serde(default, rename = "starting-points")]
+    pub starting_points: Option<
+        std::collections::BTreeMap<
+            String,
+            ah_config_types::starting_point_definitions::StartingPointDefinitionBody,
         >,
     >,
     /// Deprecated: the legacy `[[sandbox-profile]]` list (`name`, `type`), read

@@ -1,0 +1,64 @@
+#+TITLE: The installer stops on minimal Debian and Ubuntu images instead of installing gnupg and ca-certificates
+
+* Issue
+  :PROPERTIES:
+  :status: resolved (2026-11-19) by c04e819ff2f (IS-M1); live with the next release
+  :recorded: 2026-11-19
+  :observed_in: agent-harbor @ d46e96568b3 (the parent of c04e819ff2f); the served script, read anonymously 2026-11-19
+  :area: =install/lib/common.sh= (=missing_prerequisites=), =install/install-native.sh= (=plan_prerequisites=)
+  :END:
+
+* Observed
+
+  =install_apt()= needs =gpg= to dearmor the repository key. The minimal
+  =debian= and =ubuntu= container images ship neither =gnupg= nor
+  =ca-certificates=. Without =gpg= the installer stopped, telling the user
+  to install it:
+
+  #+begin_example
+  [WARN] gpg command not found - required for GPG key verification
+  [WARN] Install gpg with: apt-get install gnupg
+  [WARN] Or set SKIP_GPG_CHECK=true to skip GPG verification (not recommended)
+  #+end_example
+
+  It did not install =gnupg= itself, and without =ca-certificates= the HTTPS
+  fetch of the key fails as well (inferred: curl cannot verify the
+  server certificate without a CA bundle; not run).
+
+* Expected
+
+  [[file:../specs/Packaging.md][Packaging.md]] PKG-AREQ1: a user who
+  installs through channel 9 (the install script) gets the release. §
+  "Native Installation Flow" step 2 has the script add the GPG key, which
+  needs =gpg=; the spec does not say what the script does when it is
+  missing. The draft's §0 A7
+  (pending approval) installs =ca-certificates=, =curl= (when neither curl
+  nor wget is present) and =gnupg= for APT through the same confirmation as
+  the repository step. The operator's decision of 2026-11-19 lists
+  "prerequisites" in what IS-M1 keeps.
+
+* Resolution
+
+  c04e819ff2f adds =missing_prerequisites= and =plan_prerequisites=. Every
+  Linux plan starts by installing what is missing, as part of the plan the
+  user confirms: =apt-get install -y curl gnupg ca-certificates= on a bare
+  Debian.
+
+  Test: =tests/install-script-native-routes-test= (=just
+  test-install-script-native-routes=, run by ci.yml). It runs both entry
+  points (=install/install.sh= under bash, and the bundle on stdin under
+  dash) on faked hosts. It failed 128 of 205 checks on the old tree, and
+  passes 224 of 224 at HEAD d9b57eca664 (run 2026-11-19). The "apt prerequisites" checks record
+  =sudo apt-get install -y curl gnupg ca-certificates= before the key is
+  fetched, and a complete Debian installs none. ci.yml =verify-install-script=
+  adds debian:12, which has no gnupg, for the unmocked run.
+
+  Not live yet: https://install.agent-harbor.com still serves the v0.6.17
+  bundle (read 2026-11-19), which has the defect. =release.yml=
+  =generate-install-script= deploys the live script, so the fix reaches users
+  with the next release.
+
+* Related
+
+  - Milestone =milestones/2026-11-19-Install-Script-and-Nix-Route.milestones.org=:
+    IS-M3 lists this ("stops on a minimal image without gnupg"); IS-M1 fixed it.

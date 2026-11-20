@@ -226,6 +226,8 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
         // Loaded when the server starts.
         llm_proxy: None,
         fleet_server_leaf: Default::default(),
+        // No fleet listener in this process waits for the PID file.
+        pid_file_written: None,
     };
 
     run_unified_server(config).await
@@ -358,6 +360,8 @@ pub(super) struct HostManagerSettings {
     pub account: Option<String>,
     /// `manager.acp-command`.
     pub acp_command: Option<String>,
+    /// `task.agent-ui-style`, which the Manager's sessions follow.
+    pub agent_ui_style: ah_domain_types::AgentUiStyle,
 }
 
 pub(super) fn configured_manager() -> HostManagerSettings {
@@ -384,6 +388,8 @@ pub(super) fn configured_manager() -> HostManagerSettings {
 ///   blank value is logged naming its layer and no account is named; a
 ///   configuration that did not load names none either.
 /// - The ACP agent command (`manager.acp-command`), read the same way.
+/// - The agent UI style (`task.agent-ui-style`), which picks the Manager's
+///   mode; a value that is not a style is logged and the native one used.
 fn manager_from_host_config(
     loaded: anyhow::Result<crate::config::ConfigResult>,
     is_available: &dyn Fn(ah_domain_types::AgentSoftware) -> bool,
@@ -400,6 +406,7 @@ fn manager_from_host_config(
                 claims: InboxClaims::default(),
                 account: None,
                 acp_command: None,
+                agent_ui_style: Default::default(),
             };
         }
     };
@@ -443,11 +450,19 @@ fn manager_from_host_config(
             warn!(error = %format!("{err:#}"), "manager.acp-command: no command is named");
             None
         });
+    let agent_ui_style = crate::manager_session_agent::layered_agent_ui_style(
+        &config.resolved_json,
+    )
+    .unwrap_or_else(|err| {
+        warn!(error = %format!("{err:#}"), "the Manager's sessions use the native UI style");
+        Default::default()
+    });
     HostManagerSettings {
         agent,
         claims,
         account,
         acp_command,
+        agent_ui_style,
     }
 }
 
@@ -588,9 +603,11 @@ mod manager_config_tests {
             claims,
             account,
             acp_command,
+            agent_ui_style,
         } = from_user_file(
             "[manager]\nagent = \"codex\"\nmodel = \"m\"\nclaim-lifetime = \"5m\"\n\
-             account = \"work\"\nacp-command = \"claude-code-acp\"\n",
+             account = \"work\"\nacp-command = \"claude-code-acp\"\n\
+             [task]\nagent-ui-style = \"ah\"\n",
         );
         let agent = agent.expect("the agent resolves");
         assert_eq!(agent.agent, AgentSoftware::Codex);
@@ -598,6 +615,7 @@ mod manager_config_tests {
         assert_eq!(claims.lifetime(), Duration::from_secs(5 * 60));
         assert_eq!(account.as_deref(), Some("work"));
         assert_eq!(acp_command.as_deref(), Some("claude-code-acp"));
+        assert_eq!(agent_ui_style, ah_domain_types::AgentUiStyle::Ah);
 
         // A blank account or ACP command names none, and the server still
         // starts.

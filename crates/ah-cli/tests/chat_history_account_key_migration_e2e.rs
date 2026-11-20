@@ -183,6 +183,9 @@ impl Device {
             .env_remove("DBUS_SESSION_BUS_ADDRESS")
             .env("AGENT_BROWSER_PROFILES_DIR", self.profiles_dir())
             .env("AH_CHAT_HISTORY_KEY_FILE", self.key_file())
+            // The OS store is this test's own (`isolated_keychain`): a test
+            // run may use it only when the harness says so.
+            .env(ah_local_db::TEST_ISOLATED_OS_STORE_ENV, "1")
             .env("NO_COLOR", "1")
             .env_remove("AGENT_BROWSER_PROFILE")
             .env_remove("AH_DAEMON_DB_PATH")
@@ -1327,7 +1330,12 @@ fn e2e_account_key_migration_procedure_migrates_a_store_written_by_ah() {
         )
         .await
         .expect("open the store");
-        let session = store
+        // The store the CLI reads: `history.sqlite` (SDS3).
+        let backend = ah_local_db::history::open_history_backend(store)
+            .await
+            .expect("open the history store");
+        let session = backend
+            .sessions()
             .get_session("chatgpt:p-wrong:conv-r1")
             .await
             .expect("read")

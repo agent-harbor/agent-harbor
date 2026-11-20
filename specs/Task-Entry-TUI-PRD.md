@@ -92,6 +92,35 @@ Used when branching an existing session where context is inherited.
   - **Saved**: Green dot/text.
   - **Error**: Red dot/text.
 
+### 2.6 Conversation Layout (New Conversation)
+
+☐ Proposed (operator, 2026-11-18; the layout's requirements are
+[WebUI-PRD.md → WHOME-AREQ4](WebUI-PRD.md#whome-areq4-the-input-names-no-model-or-repository-settings-open-the-advanced-launch-task-dialog)
+and [WHOME-AREQ5](WebUI-PRD.md#whome-areq5-messages-go-through-the-router-unless-a-mode-is-forced)).
+The input of the TUI's home ([TUI-PRD.md → Home](TUI-PRD.md#home-the-conversation-layout))
+names no repository, branch, agent or model:
+
+```
+    │ ╭───────────────────────────────────────────────────────────────────╮ │
+    │ │ Ask the Manager, or anything...                                   │ │
+    │ │                                                                   │ │
+    │ │ ╭────────────╮                                ╭──────┬──────────╮ │ │
+    │ ╰─┤ SEND: AUTO ├────────────────────────────────┤ ⏎ GO │ ≡ OPTIONS├─╯ │
+    │   ╰────────────╯                                ╰──────┴──────────╯   │
+```
+
+- `SEND: AUTO` shows the destination: `AUTO` (the conversation-kind router of
+  [External-Conversation-Routing.md](External-Conversation-Routing.md#the-conversation-kind-router)
+  decides), or the mode a trigger word or the options forced (`MANAGER`,
+  `WEB CHAT`, `TASK`). It is a reading of the text and the options, not separate
+  state.
+- `≡ OPTIONS` (`keys:show-launch-options`) opens the Advanced Task Launch Options
+  modal ([TUI-PRD.md](TUI-PRD.md#advanced-task-launch-options-modal)) with its
+  **Send to** section; choosing **Coding task** there (decided 2026-11-19) brings back the
+  repository, branch and agent chips of §2.1 for that message.
+- In an existing conversation the compact layout of §2.2 is used and the router
+  does not run.
+
 ## 3. Interaction Model
 
 The component has two distinct focus states: **Text Editing** and **Button Navigation**.

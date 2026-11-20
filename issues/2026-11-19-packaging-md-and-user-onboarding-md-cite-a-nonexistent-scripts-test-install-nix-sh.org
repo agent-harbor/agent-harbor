@@ -1,0 +1,41 @@
+#+TITLE: Packaging.md and User-Onboarding.md cite a nonexistent scripts/test-install-nix.sh
+
+* Issue
+  :PROPERTIES:
+  :status: open (IS-M1 deliverable "Specs and docs as approved", draft S8 and S12b, pending approval)
+  :recorded: 2026-11-19
+  :observed_in: agent-harbor @ d9b57eca664 (bg-packaging, equal to origin/agents)
+  :area: =specs/Packaging.md= § "Testing"; =specs/User-Onboarding.md= § "Install Script Tests"
+  :END:
+
+* Observed
+
+  - =specs/Packaging.md= § "Testing", under "Automated tests:":
+    "=scripts/test-install-nix.sh= - Test install script on Linux/macOS
+    containers", followed by "Verify daemon running", "Verify PATH updated"
+    and "Verify shell completions installed".
+  - =specs/User-Onboarding.md= § "Install Script Tests":
+    "*Automated Tests* (=scripts/test-install-nix.sh=):".
+
+  The file does not exist at HEAD, and =git log --all -- scripts/test-install-nix.sh=
+  finds no commit that ever added it. The tests that do exist are not named:
+  ci.yml =verify-install-script=, nix-ci =test-distro=
+  (=tests/install-script-distro-test/=), and the unit tests
+  =tests/install-script-{posix-entry,one-dispatcher,ci-contract,native-routes,nix-route,release-contract,intel-macos}-test=.
+
+* Expected
+
+  The spec describes the tests that verify the install script, so a reader
+  can find and run them. =metacraft-dev-guidelines/policies/documentation-conventions.md=:
+  the main body of a spec describes the implemented state.
+
+* Plan
+
+  Fixed by IS-M1's deliverable "Specs and docs as approved: S1, S8, S12b,
+  S13, S14 and D2 to D5", with the draft's replacement text S8 (Packaging.md
+  § Testing) and S12b (User-Onboarding.md § Install Script Tests). The text
+  awaits the operator's approval (IS-M1 Outstanding Tasks).
+
+* Related
+
+  - Milestone =milestones/2026-11-19-Install-Script-and-Nix-Route.milestones.org=, IS-M1.

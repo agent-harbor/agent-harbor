@@ -19,7 +19,10 @@
 //! 5. **forward** — open AF_UNIX `StreamLocalForward`s over the ControlMaster so
 //!    the local client connects to a *local* socket
 //!    ([`ah_remote_exec::StreamLocalForward`]);
-//! 6. **teardown** — [`RemoteSession::close`] drops the forwards, signals the
+//! 6. **hold** — keep one handshaken FS connection open through the forward
+//!    for the session's lifetime, so the daemon's idle clock runs only once
+//!    the owner is gone, not while it is between commands (`hold`);
+//! 7. **teardown** — [`RemoteSession::close`] drops the forwards, signals the
 //!    remote daemon to exit, removes the remote scratch dir, and drops the
 //!    ControlMaster. Teardown is idempotent and disconnect-safe.
 //!
@@ -31,6 +34,7 @@
 #![deny(missing_docs)]
 
 pub mod deploy;
+mod hold;
 pub mod launch;
 pub mod probe;
 
@@ -54,7 +58,8 @@ pub const DEFAULT_MANAGED_IDLE_TIMEOUT_SECS: u64 = 60 * 60;
 /// Seven days is deliberately generous for intermittently active development
 /// sessions while still rejecting values that are operationally equivalent to
 /// disabling cleanup. A live connection pauses the idle clock, so this limit
-/// does not cap the duration of an active session.
+/// does not cap the duration of an active session, and a [`RemoteSession`]
+/// holds one open from `open()` until it is closed or dropped.
 pub const MAX_MANAGED_IDLE_TIMEOUT_SECS: u64 = 7 * 24 * 60 * 60;
 
 /// Configuration for opening a [`RemoteSession`].
@@ -136,6 +141,10 @@ pub struct RemoteSession {
     remote_command_exec_socket: PathBuf,
     fs_forward: Option<StreamLocalForward>,
     command_exec_forward: Option<StreamLocalForward>,
+    /// The FS connection that keeps the daemon's idle clock paused while this
+    /// value owns the session (see [`hold`]). Released before teardown and on
+    /// drop; re-opened after a reconnect.
+    hold: Option<hold::SessionHold>,
     local_socket_dir: Option<tempfile::TempDir>,
     /// SHA-256 of the daemon binary deployed for this session — checksum-pinned
     /// provenance the caller can record/verify (M7).
@@ -330,7 +339,7 @@ impl RemoteSession {
             "remote session forwards established"
         );
 
-        Ok(Self {
+        let mut session = Self {
             executor,
             host,
             ssh_config,
@@ -340,11 +349,74 @@ impl RemoteSession {
             remote_command_exec_socket: launched.command_exec_socket,
             fs_forward: Some(fs_forward),
             command_exec_forward: Some(command_exec_forward),
+            hold: None,
             local_socket_dir: Some(local_socket_dir),
             daemon_sha256,
             idle_timeout_secs,
             closed: false,
+        };
+
+        // Hold the session open before handing it to the caller. Until this
+        // connection lands the daemon's idle clock is running, so it is taken
+        // immediately; everything the caller does afterwards (agent start-up,
+        // a first command minutes later on a loaded host) happens with the
+        // clock paused. A hold that cannot be opened means the FS forward does
+        // not reach the daemon, so the session would not be usable anyway:
+        // tear it down eagerly rather than leave it to the idle backstop.
+        if let Err(e) = session.open_hold().await {
+            warn!(error = %e, "could not hold the remote session open; closing it");
+            let _ = session.close().await;
+            return Err(e);
+        }
+
+        Ok(session)
+    }
+
+    /// Open (or re-open) the [`hold::SessionHold`] on the forwarded FS socket.
+    async fn open_hold(&mut self) -> Result<()> {
+        self.hold.take();
+        let local_fs = self
+            .fs_forward
+            .as_ref()
+            .ok_or_else(|| {
+                ah_remote_exec::RemoteExecError::Other(anyhow::anyhow!(
+                    "FS forward missing; cannot hold the remote session open"
+                ))
+            })?
+            .local_socket()
+            .to_path_buf();
+        let hold = tokio::task::spawn_blocking(move || {
+            hold::SessionHold::open(&local_fs, hold::HOLD_HANDSHAKE_TIMEOUT)
         })
+        .await
+        .map_err(|e| {
+            ah_remote_exec::RemoteExecError::Other(anyhow::anyhow!("session hold task failed: {e}"))
+        })?
+        .map_err(ah_remote_exec::RemoteExecError::Other)?;
+        debug!("remote session hold established");
+        self.hold = Some(hold);
+        Ok(())
+    }
+
+    /// Stop holding the remote daemon's idle clock paused, without closing the
+    /// session.
+    ///
+    /// For an owner that hands the session to processes it does not track
+    /// (the detached `ah task --remote` launcher): once released, the daemon
+    /// is reclaimed by its idle timeout after the last forwarded connection
+    /// closes, exactly as for a dropped session. A later
+    /// [`ensure_connected`](Self::ensure_connected) takes a new hold.
+    pub fn release_hold(&mut self) {
+        self.hold.take();
+    }
+
+    /// Whether this session currently holds the remote daemon's idle clock
+    /// paused (its hold connection is open and the daemon end is connected).
+    ///
+    /// It turns false when the transport or the daemon goes away;
+    /// [`ensure_connected`](Self::ensure_connected) re-establishes it.
+    pub fn holds_daemon(&self) -> bool {
+        self.hold.as_ref().is_some_and(hold::SessionHold::is_alive)
     }
 
     /// SHA-256 (hex) of the daemon binary deployed for this session — the
@@ -409,9 +481,24 @@ impl RemoteSession {
             )));
         }
 
-        // Fast path: master still healthy and forwards still bound.
+        // Fast path: master still healthy and forwards still bound. A session
+        // is healthy only while it also holds the daemon (without the hold its
+        // idle clock is running), but a missing hold over a healthy transport
+        // — released, or its channel alone closed — is retaken on the existing
+        // forward: the full reconnect below would replace the forwards and cut
+        // every connection the caller has in flight through them. If the
+        // retake fails (the daemon is gone, or the forward no longer reaches
+        // it), the full path diagnoses it.
         if self.executor.control_master_healthy().await && self.forwards_alive() {
-            return Ok(());
+            if self.holds_daemon() {
+                return Ok(());
+            }
+            match self.open_hold().await {
+                Ok(()) => return Ok(()),
+                Err(e) => {
+                    warn!(error = %e, "could not retake the session hold; reconnecting");
+                }
+            }
         }
 
         let max_attempts = self.ssh_config.retry.max_attempts.max(1);
@@ -548,7 +635,10 @@ impl RemoteSession {
 
         self.fs_forward = Some(fs_forward);
         self.command_exec_forward = Some(command_exec_forward);
-        Ok(())
+
+        // The old hold rode the dropped forward; take a fresh one so the idle
+        // clock pauses again now that the session is usable.
+        self.open_hold().await
     }
 
     /// Local AF_UNIX socket forwarding to the remote FS service.
@@ -591,6 +681,11 @@ impl RemoteSession {
             return Ok(());
         }
         self.closed = true;
+
+        // 0. Release the hold. The daemon is signalled below, so this only
+        //    matters if that signal cannot be delivered: the idle timeout then
+        //    reclaims the daemon instead of waiting on a held connection.
+        self.hold.take();
 
         // 1. Drop the local forwards (kills the `ssh -N -L` processes, removes
         //    the local sockets).
@@ -647,12 +742,14 @@ impl Drop for RemoteSession {
             // ControlMaster. Drop cannot run the async remote SIGTERM path, so
             // the mandatory managed idle timeout is the remote cleanup backstop.
             // Merely losing SSH does not send a lifecycle signal to the detached
-            // daemon; once forwarded connections close, its idle clock advances.
+            // daemon; once forwarded connections (the hold among them) close,
+            // its idle clock advances.
             warn!(
                 idle_timeout_secs = self.idle_timeout_secs,
                 "RemoteSession dropped without close(); local SSH resources are being torn \
                  down and the remote daemon will self-clean after its bounded idle timeout"
             );
+            self.hold.take();
             self.fs_forward.take();
             self.command_exec_forward.take();
             self.local_socket_dir.take();

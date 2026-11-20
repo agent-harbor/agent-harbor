@@ -59,6 +59,69 @@ pub fn hosted_history_owner_predicate(security_schema: &str) -> String {
     format!("owner_user_id = {security_schema}.current_user_id()")
 }
 
+/// The history's content relations on PostgreSQL (migration
+/// `20261120000100_history_content_store`; Encrypted-Chat-History-Database.md
+/// "The PostgreSQL content store"): the conversations and the per-source sync
+/// cursors. Like [`SYNC_STATE_TABLES`] they carry `org_id` and
+/// `owner_user_id`, the forced tenant floor and
+/// [`HOSTED_HISTORY_OWNER_POLICY`]; unlike them they exist on PostgreSQL
+/// only (on SQLite the content store is SDS3's `history.sqlite`).
+pub const HISTORY_CONTENT_TABLES: [&str; 2] = ["conversations", "history_sync_cursors"];
+
+/// The owner of a row of the tenant as a whole: a coding session's
+/// conversation, which the team filter scopes (Encrypted-Chat-History-Database.md,
+/// "Visibility"). Only `conversations` holds such rows on PostgreSQL.
+pub const TENANT_WIDE_OWNER: &str = "";
+
+/// Whether `relation` holds tenant-wide rows (owned by [`TENANT_WIDE_OWNER`])
+/// beside its members' rows, so that its owner policy admits `''` too.
+pub fn history_relation_holds_tenant_rows(relation: &str) -> bool {
+    relation == "conversations"
+}
+
+/// Whether `relation` carries [`HOSTED_HISTORY_OWNER_POLICY`] on a hosted
+/// database: the sync-state tables and the content relations.
+pub fn is_hosted_history_owner_relation(relation: &str) -> bool {
+    SYNC_STATE_TABLES.contains(&relation) || HISTORY_CONTENT_TABLES.contains(&relation)
+}
+
+/// The predicate of [`HOSTED_HISTORY_OWNER_POLICY`] on `relation`, against
+/// `security_schema` (already quoted): [`hosted_history_owner_predicate`]
+/// on a relation of one member's rows, and on `conversations`, which also
+/// holds the tenant's coding sessions,
+/// `owner_user_id = '' OR owner_user_id = current_user_id()`. `None` for a
+/// relation without the policy.
+pub fn hosted_history_owner_predicate_of(relation: &str, security_schema: &str) -> Option<String> {
+    if !is_hosted_history_owner_relation(relation) {
+        return None;
+    }
+    if history_relation_holds_tenant_rows(relation) {
+        return Some(format!(
+            "owner_user_id = '' OR owner_user_id = {security_schema}.current_user_id()"
+        ));
+    }
+    Some(hosted_history_owner_predicate(security_schema))
+}
+
+/// [`hosted_history_owner_predicate_of`] as PostgreSQL deparses the stored
+/// policy (`pg_get_expr`) once spaces and parentheses are removed, the form
+/// the real-hosted boot compares: the literal `''` is deparsed with its
+/// `::text` cast and `OR` keeps its letters.
+pub fn hosted_history_owner_predicate_deparsed(
+    relation: &str,
+    security_schema: &str,
+) -> Option<String> {
+    if !is_hosted_history_owner_relation(relation) {
+        return None;
+    }
+    if history_relation_holds_tenant_rows(relation) {
+        return Some(format!(
+            "owner_user_id=''::textORowner_user_id={security_schema}.current_user_id"
+        ));
+    }
+    Some(format!("owner_user_id={security_schema}.current_user_id"))
+}
+
 /// The `ALTER TABLE .. ADD COLUMN` statements that give `table` its tenant
 /// and owner on SQLite, exactly as migration
 /// `20261117000100_chat_history_sync_state_tenancy` writes them, so a store
@@ -76,6 +139,13 @@ pub(super) fn owner_column_alters(table: &str) -> [String; 2] {
 /// The owner of a single-user server's rows: its one user, which has no
 /// platform user id (Encrypted-Chat-History-Database.md, "Visibility").
 pub const SINGLE_USER_OWNER: &str = "";
+
+/// The owner principal of a single-user deployment, as a stored owner id:
+/// the one id its executor enrollment, badges and placement anchor the owner
+/// to. A single-user server on PostgreSQL (the single-owner hub) writes its
+/// history rows under it, because the PostgreSQL owner rule refuses `''`
+/// (FSA12, manager decision 2026-11-17: keep the rule strict).
+pub const SINGLE_OWNER_PRINCIPAL: &str = "single-user";
 
 /// The tenant and the member a store's sync-state statements are scoped to.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -148,6 +218,21 @@ impl HistoryScope {
     pub fn is_single_user(&self) -> bool {
         self.org_id == DEFAULT_TENANT_ID && self.owner_user_id == SINGLE_USER_OWNER
     }
+
+    /// The scope as rows of a `postgres` (or SQLite) database store it: over
+    /// PostgreSQL the single-user scope's member is [`SINGLE_OWNER_PRINCIPAL`],
+    /// because the PostgreSQL owner rule refuses `''`; every other scope is
+    /// unchanged.
+    pub fn stored_for(self, postgres: bool) -> Self {
+        if postgres && self.is_single_user() {
+            Self {
+                org_id: self.org_id,
+                owner_user_id: SINGLE_OWNER_PRINCIPAL.to_string(),
+            }
+        } else {
+            self
+        }
+    }
 }
 
 /// Bind a [`HistoryScope`] to the `org_id = ? AND owner_user_id = ?` of a
@@ -167,6 +252,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_single_user_scope_is_stored_under_the_owner_principal_on_postgres_only() {
+        let postgres = HistoryScope::single_user().stored_for(true);
+        assert_eq!(postgres.org_id(), DEFAULT_TENANT_ID);
+        assert_eq!(postgres.owner_user_id(), SINGLE_OWNER_PRINCIPAL);
+        assert!(HistoryScope::single_user().stored_for(false).is_single_user());
+        let member = HistoryScope::new("org-invented", "user-invented").expect("a scope");
+        assert_eq!(member.clone().stored_for(true), member);
+    }
+
+    #[test]
     fn single_user_scope_is_tenant_zero_and_the_empty_owner() {
         let scope = HistoryScope::single_user();
         assert_eq!(scope.org_id(), DEFAULT_TENANT_ID);
@@ -184,6 +279,34 @@ mod tests {
         assert!(HistoryScope::new("", "user-1").is_err());
         assert!(HistoryScope::new("org\n", "user-1").is_err());
         assert!(HistoryScope::new(DEFAULT_TENANT_ID, "user\u{0}").is_err());
+    }
+
+    /// The content relations' owner predicates: `conversations` admits the
+    /// tenant's coding sessions (`''`), `history_sync_cursors` does not, and
+    /// a relation outside the history has none.
+    #[test]
+    fn the_content_relations_owner_predicates() {
+        assert_eq!(
+            hosted_history_owner_predicate_of("conversations", "sec").as_deref(),
+            Some("owner_user_id = '' OR owner_user_id = sec.current_user_id()")
+        );
+        assert_eq!(
+            hosted_history_owner_predicate_of("history_sync_cursors", "sec"),
+            Some(hosted_history_owner_predicate("sec"))
+        );
+        assert_eq!(
+            hosted_history_owner_predicate_of("chat_accounts", "sec"),
+            Some(hosted_history_owner_predicate("sec"))
+        );
+        assert_eq!(hosted_history_owner_predicate_of("drafts", "sec"), None);
+        assert_eq!(
+            hosted_history_owner_predicate_deparsed("conversations", "sec").as_deref(),
+            Some("owner_user_id=''::textORowner_user_id=sec.current_user_id")
+        );
+        assert_eq!(
+            hosted_history_owner_predicate_deparsed("chat_accounts", "sec").as_deref(),
+            Some("owner_user_id=sec.current_user_id")
+        );
     }
 
     #[test]

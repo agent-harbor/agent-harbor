@@ -1,0 +1,19 @@
+{
+  "protocol_version": 1,
+  "operation": "import",
+  "result": {
+    "artifacts": [
+      {
+        "identity": "cae1-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "members": {
+          "app": {
+            "revision": "1111111111111111111111111111111111111111",
+            "path": "app"
+          }
+        },
+        "content_digest": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+        "parents": []
+      }
+    ]
+  }
+}

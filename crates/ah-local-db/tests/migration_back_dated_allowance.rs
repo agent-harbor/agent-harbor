@@ -65,9 +65,9 @@ fn without(migrator: &Migrator, version: i64) -> Migrator {
 /// created them. A build old enough to lack the spend ledger lacks these
 /// too: each was written after the ledger reached `agents`.
 const SPEND_LEDGER_DEPENDENTS: [i64; 1] = [
-    // `20261118000100_spend_budget_override_approvals` (Spend-Circuit-Breakers
+    // `20261120000200_spend_budget_override_approvals` (Spend-Circuit-Breakers
     // M5 round D) adds `spend_budget_overrides.approval_id`.
-    20261118000100,
+    20261120000200,
 ];
 
 /// The migrations of a build that predates the spend ledger's landing, as

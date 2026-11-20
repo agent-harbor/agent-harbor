@@ -1,6 +1,6 @@
 ---
 status: Draft
-last_updated: 2026-10-21
+last_updated: 2026-11-19
 ---
 
 # Workspace Feed
@@ -70,6 +70,22 @@ therefore adds one producer and one log:
 
 A subscriber is thus a consumer of facts the substrate records — session state
 and commits — which is what keeps the feed from becoming a tax on every other agent.
+
+**☐ Planned (RSF-M2): the fetch half moves to the repository state fetcher.**
+The producer's fetching is generalized into the workspace-level
+[repository state fetcher](Repository-State-Fetcher.md), and the feed becomes
+one of its consumers. The producer then runs no `git fetch` or `git ls-remote`
+of its own: it subscribes to the fetcher's change notifications for the
+remotes of enrolled workspaces, compares the branches the workspace `track`s
+with its own `workspace_feed_refs`, and reads newly reachable commits and the
+paths they change from the fetcher's mirror
+([Repository-State-Fetcher.md § Workspace feed commit producer](Repository-State-Fetcher.md#workspace-feed-commit-producer)).
+What the feed records, its exactly-once guarantees and baselines do not
+change. The multi-tenant credential and network rules below become the
+fetcher's multi-tenant mode unchanged (`workspace-feed.fetch-allow` keeps its
+name), the sweep interval becomes `repository-fetcher.interval`, and the
+producer's own `workspace-feed/` cache is retired. Until RSF-M2 lands, the text
+below describes the producer as implemented.
 
 **Implemented (EP17, 2026-10-14).** The log is `workspace_feed_events`, ordered
 per workspace, with `workspace_feed_checkpoints` holding each subscriber's
@@ -186,4 +202,5 @@ marks as immediate is delivered at once, together with every other unread event.
 - [Persistent Agents → Lifecycle](Persistent-Agents.md#lifecycle)
 - [Workspace Repositories → Tracked branches](Workspace-Repositories.md#project-materializer-protocol)
 - [Hosted Tenant Isolation](Hosted-Tenant-Isolation.md)
+- [Repository State Fetcher](Repository-State-Fetcher.md)
 - [Enabled Practices → EP17](../milestones/2026-10-06-Enabled-Practices.milestones.org)

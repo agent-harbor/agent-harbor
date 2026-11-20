@@ -160,6 +160,49 @@ async fn ensure_daemon_retries_bounded_on_crash_during_init() {
     );
 }
 
+/// A daemon whose home is removed while it starts is not started again there.
+///
+/// Regression: a real-agent test cell removed its throwaway home while an `ah`
+/// client of the cell was still waiting for the daemon it had started. The
+/// daemon's test-run binding shut it down ("test home removed"), the client
+/// took that for a transient crash during initialisation and respawned it, the
+/// respawn recreated the home, and the new daemon outlived the test
+/// (`specs/Auto-Daemonization.md` § On-demand spawn). Here the stand-in daemon
+/// removes the directory of its PID file and exits without signalling, as the
+/// released daemon did.
+#[tokio::test]
+async fn ensure_daemon_does_not_respawn_into_a_removed_home() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let home = dir.path().join("home");
+    std::fs::create_dir(&home).expect("create the daemon home");
+    let pid_file = home.join("server.pid");
+    let control_sock = home.join("control.sock");
+    // Outside the home, so the count survives its removal.
+    let counter = dir.path().join("spawn-count");
+
+    let script = format!(
+        "printf x >> '{counter}'; rm -rf -- '{home}'; exit 0",
+        counter = counter.display(),
+        home = home.display()
+    );
+    let mut opts = EnsureDaemonOptions::new(pid_file, control_sock);
+    opts.spawn_args = vec!["/bin/sh".into(), "-c".into(), script.into()];
+    opts.overall_timeout = Duration::from_secs(30);
+
+    let res = ensure_daemon_running(opts).await;
+    let msg = format!(
+        "{:#}",
+        res.err().expect("a daemon whose home went away is an error")
+    );
+    assert!(
+        msg.contains("was removed") && msg.contains(&home.display().to_string()),
+        "the error names the removed home: {msg}"
+    );
+    let spawns = std::fs::read(&counter).map(|b| b.len()).unwrap_or(0);
+    assert_eq!(spawns, 1, "no respawn after the home was removed");
+    assert!(!home.exists(), "the removed home was not recreated");
+}
+
 /// A daemon that neither signals readiness nor exits before the deadline is
 /// reported as a timeout, and the report must not claim the daemon exited.
 ///

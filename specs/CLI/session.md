@@ -396,13 +396,6 @@ OPTIONS
                          the terminal it ran in shows the run from now on.
                          Conflicts with --running, --split and --title. Attaching
                          does not restart the session's own process.
-  --check-viewer <STATE_FILE>, --resume-viewer <STATE_FILE>
-                         Internal, hidden: the two halves of an in-place viewer
-                         upgrade, run by the old viewer in the new build
-                         (Live-Upgrades.md § Viewer Upgrades). --check-viewer
-                         follows the session the state names, prints `ready`
-                         and exits; --resume-viewer becomes the viewer the state
-                         describes, its duties included, and removes the file.
   --token <TOKEN>        Capability token, when the id names a session shared
                          from outside your fleet. Alias: `--st`. Not accepted
                          with --split or --running (see PLACEMENT).
@@ -469,6 +462,14 @@ DESCRIPTION
   running the session does NOT need a public address, an SSH daemon, or an open
   inbound port. Its executor already holds an outbound connection to the
   server, and the terminal stream rides that.
+
+  Two internal flags are hidden from `--help` and are not part of the
+  reference: `--check-viewer <STATE_FILE>` and `--resume-viewer <STATE_FILE>`
+  are the two halves of an in-place viewer upgrade, run by the old viewer in
+  the new build (Live-Upgrades.md § Viewer Upgrades). `--check-viewer` follows
+  the session the state names, prints `ready` and exits; `--resume-viewer`
+  becomes the viewer the state describes, its duties included, and removes the
+  file.
 
 BEHAVIOR
   - On attach the current screen is repainted from the session's scrollback
@@ -1104,6 +1105,8 @@ DESCRIPTION
 ah session resume <SESSION_ID> [OPTIONS] [-- <AGENT_ARGS>...]
 ah session resume --native <AGENT:NATIVE_ID> --executor <EXECUTOR>
                   --non-interactive --message <TEXT> [OPTIONS]
+ah session resume <SESSION_ID> --approve-budget <DELTA>
+                  [--top-up <LEVEL=DELTA>]... [--reason <NOTE>]
 
 DESCRIPTION
   Without --agent: ask the server to resume a paused or dormant session
@@ -1204,6 +1207,8 @@ DESCRIPTION
   ancestor's, a narrower level's, or another window of the tripped level),
   the approval is refused and names each level's minimum, the largest gap
   among its ceilings; nothing is ever topped up automatically.
+  The approver needs `spend.approve` authority within their `[org.spend]`
+  monthly envelope; --reason is kept in the override's audit row.
 
 ARGS
   SESSION_ID   The session on the server (not with --native)
@@ -1232,18 +1237,20 @@ OPTIONS
                                command; launch and register nothing
   --non-interactive            One non-interactive turn; needs --message
   --approve-budget <DELTA>     Raise the tripped spend ceiling and resume:
-                               +$50, +$12.50 or +50usd add to a USD ceiling,
-                               $150 or 150usd set it, +2M-tokens,
-                               +500k-tokens or +20000t add to a token ceiling
+                               `+$50`, `+$12.50` or `+50usd` add to a USD
+                               ceiling, `$150` or `150usd` set it (above what
+                               was spent), `+2M-tokens`, `+500k-tokens` or
+                               `+20000t` add to a token ceiling
   --top-up <LEVEL=DELTA>       Raise another ceiling's level with it
                                (repeatable; needs --approve-budget): LEVEL is
                                branch, campaign, role, department or org,
                                DELTA in the --approve-budget grammar
-                               (campaign=+$50, org=+2M-tokens, or a new USD
-                               ceiling, org=$150), at most one per level and
-                               unit
-  --reason <NOTE>              The approval's note, kept in the audit row
-                               (needs --approve-budget)
+                               (`campaign=+$50`, `org=+2M-tokens`, or a new
+                               USD ceiling, `org=$150`), at most one per level
+                               and unit
+  --reason <NOTE>              The approval's note, kept in the
+                               `spend_budget_overrides` audit row; needs
+                               --approve-budget
   --json                       (global) Print the result as JSON
 ```
 

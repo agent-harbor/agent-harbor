@@ -315,7 +315,7 @@
       allowed_mocks: mock-agent stands in for the LLM-driven agent
       falsifying_mutation: The same mutation fails it (applied 2026-10-23 with ah rebuilt: red, the row stayed running; reverted)
     - test_name: e2e_cli_recorder_wrapped_sandboxed_agent_start_sigterm_settles_interrupted
-      renamed: 2026-11-15, from ..._settles_stopped; the row now reads interrupted (NI-M7 (1), Needs-Input-Classifier milestones: a SIGTERM nobody recorded a stop for is a lost execution); not yet run on Linux since
+      renamed: 2026-11-15, from ..._settles_stopped; the row now reads interrupted (NI-M7 (1), Needs-Input-Classifier milestones: a SIGTERM nobody recorded a stop for is a lost execution); passing on Linux under that name 2026-11-18 (nixos-ci-bare-001, a997a163b39, whole file 29/29)
       file: tests/e2e-tests/launcher-commands/tests/launcher_session_priority.rs
       description: Higher layer, launcher-commands, Linux. A recorder-wrapped interactive ah agent start --agent claude --sandbox whose claude is signal-counting-agent, found running inside the sandbox in the process table (the sandbox sees the fixture read-only; mock-agent cannot hold a turn open there, see Deviations). The recorded tree is checked to hold the relaunch (a second ah agent start) and the row to read ("high", "running"). SIGTERM to the outermost ah agent start: the launch stops its scope with it, the recorder reports 128 + SIGTERM, nothing of the recorded tree (the daemon excepted) is left running, the row reads ("high", "stopped") straight from the daemon database (("high", "interrupted") since NI-M7 (1)), and the daemon that ran before the signal still runs.
       status: passing 2026-10-23
@@ -406,9 +406,10 @@
       description: Unit, ah-cli, Linux. DelegatedRelaunchEnd::outcome: Exited(0) / Exited(3) are those codes with no stop (completed / failed), Signalled(SIGKILL) is a death by SIGKILL with no stop (failed; the launch then dies by SIGKILL through exit_like), Stopped(SIGTERM) is a death by SIGTERM with that stop (stopped).
       status: passing 2026-10-23
       falsifying_mutation: Reading Signalled(N) as a stop fails it (applied 2026-10-23: red, (Some(9), None, Some(9)); reverted)
-    - test_name: e2e_cli_recorder_wrapped_sandboxed_agent_start_relaunch_killed_settles_failed
+    - test_name: e2e_cli_recorder_wrapped_sandboxed_agent_start_relaunch_killed_settles_interrupted
+      renamed: 2026-11-18, from ..._settles_failed; the row now reads interrupted (NI-M7 (2), Needs-Input-Classifier milestones: a death by a signal nobody recorded a stop for is a lost execution, as DelegatedRelaunchEnd::outcome's unit test already asserted). The expectation was not updated with the code and failed when the file was first run on Linux since (nixos-ci-bare-001, 2026-11-18); passing there after the rename
       file: tests/e2e-tests/launcher-commands/tests/launcher_session_priority.rs
-      description: Higher layer, launcher-commands, Linux. The sandboxed SIGTERM test's scaffolding, but SIGKILL to the relaunched ah agent start (the one whose parent is an ah agent start) instead of a signal to the launch: the launch terminates the scope, settles the row ("high", "failed") and dies by SIGKILL (the recorder reports 128 + SIGKILL), nothing of the recorded tree is left running, and the daemon that ran before still runs.
+      description: Higher layer, launcher-commands, Linux. The sandboxed SIGTERM test's scaffolding, but SIGKILL to the relaunched ah agent start (the one whose parent is an ah agent start) instead of a signal to the launch: the launch terminates the scope, settles the row ("high", "failed"; ("high", "interrupted") since NI-M7 (2)) and dies by SIGKILL (the recorder reports 128 + SIGKILL), nothing of the recorded tree is left running, and the daemon that ran before still runs.
       status: passing 2026-10-23
       allowed_mocks: signal-counting-agent stands in for the LLM-driven agent
       falsifying_mutation: Reading Signalled(N) as a stop fails it (applied 2026-10-23 with ah rebuilt: red, ("high", "stopped"); reverted)
@@ -1457,6 +1458,13 @@
    the TUI's sub-agent rows), but nothing marks one as a fork. This item
    serves every session's forks, not only the Manager's.
 
+   One fork-visualization UI (operator, 2026-11-18: "in both plans I've
+   tried to describe the same fork visualization UI"): this item and the
+   Fleet and Campaign Manager plan's FM13 (the Manager visualizer) are the
+   same UI, owned by specs/Manager-Agent.md § The Manager visualizer. This
+   item provides the forks' relation and their cards and tree rows; FM13
+   draws the same forks as tmux-like tabs with their real TUIs.
+
 *** Deliverables
     - [ ] A live sub-session carries its relation to its parent (sub_agent or fork), as an imported one does (parent_relation, Fleet-Session-Archive.md §3), and the REST session view returns it.
     - [ ] The WebUI task details page: a fork's sub-agent card says it is a fork and links to the fork's own session; the fork's page names its parent and the point it was forked at.
@@ -1484,7 +1492,7 @@
    remaining pieces.
 
 *** Deliverables
-    - [ ] Native TUI path: Mechanism selection by the agent UI style (task.agent-ui-style from the host's layers) in manager_fresh_spawn::install. native: Claude Code on the proxy-fed baseline over native TUI tasks. ah, or manager.agent = acp: the long-lived ACP host.
+    - [x] Native TUI path: Mechanism selection by the agent UI style (task.agent-ui-style from the host's layers) in manager_fresh_spawn::install. native: Claude Code on the proxy-fed baseline over native TUI tasks. ah, or manager.agent = acp: the long-lived ACP host. Built: manager_mode (manager_fresh_spawn.rs) over ServerConfig::manager_agent_ui_style, which the daemon reads with layered_agent_ui_style; tests the_native_style_is_the_native_mode, the_ah_style_is_the_acp_mode_when_the_agent_has_an_acp_command, an_acp_manager_agent_needs_a_command_the_host_runs.
     - [x] Native TUI path: The proxy-fed baseline's feeds and forks are recorded as sub-agent sessions of its start session (the Manager session), attachable like any task session: each launch after the start names it as parentSessionId (manager_proxy_fed.rs; test feeds_and_forks_are_sub_agent_sessions_of_the_start).
     - [ ] Native TUI path: A full-loop e2e on the native path: a real leaf agent and a native-TUI Manager fork, both scripted from one scenario under scenarios/manager/. Covers an ended turn continued, a blocking question answered, and a permission request handled; the Manager's decision is delivered back into the leaf, which continues.
 
@@ -1493,11 +1501,11 @@
     - [x] A --manager-feed of role host needs --acp-stdio (acp_stdio_launch_check).
     - [ ] Production ManagerAcpAgent over AcpForkHost for claude-code-acp: session/new and session/fork carry _meta.claudeCode.options.strictMcpConfig; is_alive from the peer's closed output; a turn's updates for the recorder (AcpForkHost::prompt keeps only the text).
     - [ ] The same for agy: ForkConversation through its language server, then session/load (AcpForkHost has no session/set_model).
-    - [ ] Production ManagerAcpAgentStarter: ah agent start --acp-stdio under the Manager session's row (--session-id), on manager.account.
-    - [ ] Production ManagerSessionRecorder over the session store: the fork as a sub-session of the Manager session (register_parent_session), its prompt, turn and end.
+    - [x] Production ManagerAcpAgentStarter: ah agent start --acp-stdio under the Manager session's row (--session-id), on manager.account. Built: AhAgentStartStarter makes the row through ManagerSessionRecorder::open_manager before the launch, and fails it if the launch fails.
+    - [x] Production ManagerSessionRecorder over the session store: the fork as a sub-session of the Manager session (register_parent_session), its prompt, turn and end. Built: StoreRecorder (manager_acp_recorder.rs), tested against the real DatabaseSessionStore; the Manager session is labelled feed, so its feed turns are never inbox items.
     - [x] Production HostSessionRegistry: StateDirRegistry (crates/ah-rest-server/src/manager_acp_launch.rs), files in each process's feed state directory through register_host_session.
-    - [ ] Production FeedLedger: CaptureDirLedger reads the "claude" capture directory; an --agent acp launch writes under "acp".
-    - [ ] Install wiring: manager_fresh_spawn::install takes manager.acp-command (◐ the daemon reads it: layered_manager_acp_command) and installs the host for ClaudeCodeAcp and Agy in the ACP mode.
+    - [x] Production FeedLedger: CaptureDirLedger reads the "claude" capture directory; an --agent acp launch writes under "acp". Built: CaptureDirLedger::claude() and ::acp().
+    - [x] Install wiring: manager_fresh_spawn::install takes manager.acp-command (◐ the daemon reads it: layered_manager_acp_command) and installs the host for ClaudeCodeAcp and Agy in the ACP mode. Built: the ACP mode installs LongLivedAcpHost for claude-code-acp (agy is refused until its fork agent is built); a leftover row with no task is ended by marking it cancelled.
     - [ ] The full-loop e2e in ACP mode: claude-code-acp first, then agy.
     - [ ] Review findings left open (third review, 2026-11-17): the --acp-stdio bridge has no group_watchdog, so the agent's helpers can leak when the host SIGKILLs the ah group; --sandbox (local) is not refused with --acp-stdio; AcpForkHost applies request_timeout to initialize, so a hung ah agent start blocks a spawn for up to 30 min; the bridge drops --model; per-process feed state directories are never removed; the sudo-broker preamble skip under --acp-stdio has no test.
     - [ ] Review findings left open (second review of the host, 2026-11-17): a fork that is never ended keeps its retired process alive until shutdown; the ledger check assumes the proxy writes its record before the turn's response ends, and a record not flushed yet reads as unanswered; shutdown queues behind a spawn that holds the baseline's lock, up to several feed limits.

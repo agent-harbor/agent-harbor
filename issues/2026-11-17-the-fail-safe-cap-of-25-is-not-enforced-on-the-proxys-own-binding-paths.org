@@ -1,0 +1,73 @@
+#+TITLE: The fail-safe cap of 25 is not enforced on the proxy's own binding paths
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-17
+  :observed_in: the fleet's remote LLM proxy (Prometheus on high-mem-server, read-only, 2026-11-02 08:50 to 2026-11-17 09:30 UTC); code read on agent-harbor =agents= =57b093c886=
+  :area: =crates/llm-api-proxy/src/remote/selection.rs= (=rank_candidates=), =crates/ah-credentials/src/selection.rs= (=rank_load_fallback=)
+  :END:
+
+* Expected
+
+  =specs/Credentials-Management.md=, =OD-10= (operator, 2026-11-14): "any hard cap is a very
+  conservative fail-safe", and the fleet configures =[credentials.selection]
+  max-concurrent-per-account= = 25 as that fail-safe (§ Five-hour admission, "Availability and
+  the concurrency cap"; EWS8). A fail-safe hard cap holds at every path that binds a session
+  to an account, so no account carries more than 25 live sessions except by the reasoned
+  interactive override (=five_hour_override=, the manager's answer of 2026-11-17).
+
+* Observed
+
+  =sum by (account) (ah_llm_proxy_account_live_sessions)= at a 5-minute step, account labels
+  replaced by the recording's anonymised ids:
+
+  | account  | 5-hour window | max live | at (UTC) | 5-min samples above 25 | first above 25 |
+  |----------+---------------+----------+----------+-------------------------+----------------|
+  | acct-020 | yes           | 143      | 11-14 21:40 | 24                   | 11-14 20:35    |
+  | acct-013 | yes           | 77       | 11-16 06:35 | 9                    | 11-16 06:15    |
+  | acct-005 | yes           | 47       | 11-04 15:00 | 68                   | 11-04 11:35    |
+  | acct-008 | (not Claude)  | 46       | 11-03 06:25 | 6                    | 11-03 06:20    |
+  | acct-012 | (not Claude)  | 44       | 11-03 06:35 | 5                    | 11-03 06:25    |
+  | acct-006 | yes           | 37       | 11-04 18:25 | 40                   | 11-04 18:10    |
+  | acct-022 | yes           | 33       | 11-04 12:20 | 115                  | 11-04 11:35    |
+  | acct-031 | no (ungated)  | 63       | 11-04 22:00 | 162                  | 11-04 18:10    |
+  | acct-019 | no (ungated)  | 34       | 11-17 03:50 | 204                  | 11-15 09:45    |
+  | acct-014 | no (ungated)  | 30       | 11-17 08:25 | 15                   | 11-17 01:25    |
+  | acct-032 | no (ungated)  | 31       | 11-17 09:05 | 11                   | 11-17 06:35    |
+
+  The counts go over 25 on accounts with and without a 5-hour window, so the 5-hour state is
+  not the cause. The gauge counts the proxy's capture sessions only, so these sessions were
+  all bound at the proxy; the local launcher (which caps at 2,
+  =issues/2026-11-15-the-local-launcher-ignores-the-configured-max-concurrent-per-account.org=)
+  does not explain them.
+
+* Cause (inferred)
+
+  Every binding path of the proxy that is not the scored selection binds without the cap:
+
+  - the step-5 load fallback: =crates/llm-api-proxy/src/remote/selection.rs:1108= ranks every
+    eligible account the scored passes left, at its cap or not, through
+    =rank_load_fallback= (=crates/ah-credentials/src/selection.rs:505=, which "admits and
+    excludes nothing"); =specs/Remote-LLM-Proxy-Account-Selection.md= step 5 specifies it ("a
+    13th takes the load fallback");
+  - the hints, bound before any ranking and never gated (=MAS-INV5=): session affinity, native
+    session affinity and the device's associated account,
+    =crates/llm-api-proxy/src/remote/selection.rs:947-961=;
+  - the cap itself is only a stage-1 exclusion of the scored selection
+    (=crates/ah-credentials/src/selection.rs:279=, =score_account=, and =:1041= in
+    =run_selection= with admission).
+
+  This is an inference from the code, not a measurement: the deployed proxy exports neither
+  the binding reason (=ah_llm_proxy_account_bindings_total{reason}=, which current code has)
+  nor its configured cap, so which path bound the sessions above 25, and whether the deployed
+  configuration was 25 at those times, cannot be read from the series.
+
+* Fix
+
+  Not fixed here (the manager's decision of 2026-11-17). The manager's direction for EWS9: the
+  fail-safe holds at every binding path, with a test for each path. Whether a hint or the
+  load fallback that would exceed the cap waits, overrides with a warning, or spills, is a
+  spec decision for =specs/Remote-LLM-Proxy-Account-Selection.md= step 5 and =MAS-INV5=.
+  Deploying the proxy that exports =account_bindings_total{reason}= turns the inference into
+  a measurement.

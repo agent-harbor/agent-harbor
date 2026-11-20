@@ -52,6 +52,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     tracing::info!("Starting Agent Harbor REST API server");
 
+    // SDS3: this process will hold the history key, which must never share a
+    // process with the parse of a foreign database (the SDS2 isolation
+    // condition). Declare that first, so that without a helper every such
+    // operation fails instead of running here, then install the helpers of
+    // the `ah` binary beside this one (or `AH_BIN`), as the daemon does.
+    ah_foreign_helper::require_isolation();
+    match ah_core::agent_executor::ah_full_path() {
+        Ok(ah) => {
+            ah_foreign_helper::install_for_process(ah_foreign_helper::ForeignHelper::with_program(
+                &ah,
+            ));
+            ah_agents::session_writer_helper::install_for_process(
+                ah_agents::session_writer_helper::SessionWriterHelper::with_program(&ah),
+            );
+        }
+        Err(error) => tracing::error!(
+            error = %error,
+            "could not locate the ah binary; operations on foreign databases (session \
+             writers, cookie stores, Cursor's state, the semantic index) will fail"
+        ),
+    }
+
     // Create base server configuration from command-line arguments
     let mut config = ServerConfig {
         bind_addr: args.bind,

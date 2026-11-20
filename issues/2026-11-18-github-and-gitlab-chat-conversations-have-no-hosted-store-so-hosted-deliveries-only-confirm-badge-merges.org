@@ -1,0 +1,66 @@
+#+TITLE: GitHub and GitLab chat conversations have no hosted store, so a hosted delivery only confirms badge merges
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-18
+  :observed_in: agent-harbor @ f85b3ff0db (with the Public-Telemetry-Badges M3 webhook resolution in the working tree)
+  :area: crates/ah-rest-server/src/handlers/chat_webhook.rs, crates/ah-bot-manager (ChatWebhookDeliveryStore, ChatProjectBindingStore), crates/ah-local-db/migrations/postgres
+  :END:
+
+* Observed
+
+  Since the operator decisions of 2026-11-17 and 2026-11-18 the GitHub App
+  route and the GitLab per-install route reach their install on the
+  real-hosted (multi-tenant PostgreSQL) plane: they are tenant-exempt and
+  resolve the install through the id-keyed resolvers
+  =chat_install_for_github_installation= and =chat_install_for_gitlab_webhook=.
+
+  The rest of each handler cannot run there. The delivery dedup
+  (=chat_webhook_deliveries=) and the project bindings
+  (=chat_project_bindings=) exist only in the SQLite genesis migration;
+  there is no PostgreSQL relation for either, so on that plane
+  =ChatWebhookDeliveryStore::record_if_new= would fail and every delivery
+  would be answered 500 (and retried, and for GitLab eventually auto-disable
+  the hook). The handlers therefore stop after the forge merge confirmation
+  of the telemetry badges on the hosted plane and answer 200 with nothing
+  dispatched (=ChatOrgInstallStore::is_request_scoped=).
+
+  Consequences on the hosted plane:
+  - no GitHub or GitLab conversation (=/connect=, mentions, replies) is
+    served;
+  - the GitHub management events are not applied: an =installation.deleted=
+    does not revoke the hosted install row, and =installation_repositories=
+    and =repository.renamed= update nothing;
+  - the GitLab delivery-health counters (=record_webhook_delivery_result=)
+    are not kept.
+
+* Expected
+
+  =specs/External-Conversation-Routing.md= describes the GitHub and GitLab
+  conversations and the management events per install, with no exception
+  for the hosted plane other than the one its "Hosted storage" section now
+  states for this gap. A hosted deployment should dedup deliveries, keep
+  project bindings and apply uninstalls in the install's organization's
+  signed transaction (Hosted-Tenant-Isolation class rules).
+
+* Notes
+
+  Found by the Public-Telemetry-Badges M3 implementation of the 2026-11-18
+  webhook decision (milestones/2026-10-22-Public-Telemetry-Badges.milestones.org).
+  Porting =chat_webhook_deliveries= and =chat_project_bindings= to
+  PostgreSQL (class R, keyed on =org_id=, as =chat_org_installs= was) and
+  running the management events through the =*_in_org= store calls is a
+  scope decision for the operator; the badge confirmation does not need it.
+
+* Ownership (2026-11-19)
+
+  Not part of Public-Telemetry-Badges M3: by the operator's decision of
+  2026-11-19 (relayed by fm-mgr) the badges move to git-primary merge
+  detection and forge webhooks become optional for them, and the port of the
+  GitHub and GitLab conversation stores to hosted PostgreSQL belongs to the
+  chat-integration area
+  ([[file:../specs/External-Conversation-Routing.md][External-Conversation-Routing.md]]).
+  Until it is ported, a verified hosted delivery is answered 200 after the
+  badge confirmation with nothing else processed, as the operator approved on
+  2026-11-18.

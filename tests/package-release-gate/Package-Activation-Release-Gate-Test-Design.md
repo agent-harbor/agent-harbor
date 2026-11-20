@@ -37,14 +37,22 @@ Release mode requires evidence for every canonical package family/channel:
 - RPM native Linux (`rpm-native-linux` / `rpm`)
 - APK native Linux (`apk-native-linux` / `apk`)
 - Pacman native Linux (`pacman-native-linux` / `pacman`)
-- Linux portable tarball/AppImage (`linux-portable-tarball-appimage` /
-  `portable-appimage`)
+- Linux portable tarball (`linux-portable-tarball` /
+  `portable`)
 - Homebrew (`homebrew` / `homebrew`)
 - macOS app bundle, DMG, or cask (`macos-app-bundle-dmg-cask` /
   `macos-dmg-cask`)
 - Windows NSIS (`windows-nsis` / `windows-nsis`)
 - Windows MSI (`windows-msi` / `windows-msi`)
 - Docker rolling replacement (`docker-rolling-replacement` / `docker-image`)
+
+The Linux portable family was `linux-portable-tarball-appimage` /
+`portable-appimage` (producer `linux-portable-appimage-gate`) until
+2026-11-18, when the hot-upgrade Linux AppImage activation channel was retired
+(BPP-M2n). It is now `linux-portable-tarball` / `portable` (producer
+`linux-portable-gate`); an ID that named AppImage would claim coverage that no
+longer exists. Evidence bundles under `target/test-logs/` are local and are
+regenerated with the new IDs.
 
 The Docker image family is explicitly outside the in-place hot-upgrade
 guarantee. Its evidence must prove the documented rolling-replacement boundary:

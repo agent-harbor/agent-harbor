@@ -219,6 +219,13 @@ pub enum KeyboardOperation {
     /// version item and the command palette open it too.
     ShowVersionPopup,
 
+    /// Show the account popup (`specs/Session-Viewer-Status-Bar.md`
+    /// § Account popup, SVSB-AREQ7): the session's account with its windows,
+    /// their burn rate and runway, and the alternates. A follower of the live
+    /// recorder's leader only (LRK-AREQ2): default `a`; a click on the runway
+    /// segment and the command palette open it too.
+    ShowAccountPopup,
+
     /// Toggle the cost popup's **Show real cost** checkbox: which figure the
     /// status row's cost and spending rate show, persisted as
     /// `tui.status-bar.cost` (SVSB-AREQ6). No default binding: offered in
@@ -409,6 +416,7 @@ impl KeyboardOperation {
             KeyboardOperation::ShowContextBreakdown => "shortcut-show-context-breakdown",
             KeyboardOperation::ShowCostBreakdown => "shortcut-show-cost-breakdown",
             KeyboardOperation::ShowVersionPopup => "shortcut-show-version-popup",
+            KeyboardOperation::ShowAccountPopup => "shortcut-show-account-popup",
             KeyboardOperation::ToggleRealCost => "shortcut-toggle-real-cost",
             KeyboardOperation::ToggleAgentActivityUi => "shortcut-toggle-agent-activity-ui",
             KeyboardOperation::OpenViewSwitcher => "shortcut-open-view-switcher",
@@ -541,17 +549,18 @@ impl KeyboardOperation {
             KeyboardOperation::ShowContextBreakdown => "Show the context breakdown",
             KeyboardOperation::ShowCostBreakdown => "Show the session cost",
             KeyboardOperation::ShowVersionPopup => "Show the Agent Harbor versions",
+            KeyboardOperation::ShowAccountPopup => "Show the session's account",
             KeyboardOperation::ToggleRealCost => "Show real cost",
             KeyboardOperation::ToggleAgentActivityUi => {
-                "Switch between native and Agent Activity UI"
+                "Switch between the agent's TUI and the AH TUI"
             }
             KeyboardOperation::OpenViewSwitcher => "Open the view switcher sub-menu",
             KeyboardOperation::ShowExecutionFollower => "Show sandbox execution follower pane",
             KeyboardOperation::AhLeader => "Leader for Agent Harbor commands in the live recorder",
             KeyboardOperation::OpenCommandPalette => "Show all commands",
             KeyboardOperation::SwitchToAhTui => "Switch to the AH TUI",
-            KeyboardOperation::InboxNext => "Show the next inbox item's session",
-            KeyboardOperation::InboxPrev => "Show the previous inbox item's session",
+            KeyboardOperation::InboxNext => "Next in inbox",
+            KeyboardOperation::InboxPrev => "Previous in inbox",
             KeyboardOperation::ShowRecordedChanges => "Open the recorded-changes management modal",
             KeyboardOperation::ScrollUpThreeLines => "Scroll the session view up three lines",
             KeyboardOperation::ScrollDownThreeLines => "Scroll the session view down three lines",
@@ -1067,6 +1076,8 @@ pub struct KeymapConfig {
     pub show_cost_breakdown: Option<Vec<KeyMatcher>>,
     // The version popup's follower (SVSB-AREQ12)
     pub show_version_popup: Option<Vec<KeyMatcher>>,
+    // The account popup's follower (SVSB-AREQ7)
+    pub show_account_popup: Option<Vec<KeyMatcher>>,
     pub toggle_real_cost: Option<Vec<KeyMatcher>>,
     // Runtime native <-> Agent Activity UI switch (Session-Viewer-UI-Extensions M2)
     pub toggle_agent_activity_ui: Option<Vec<KeyMatcher>>,
@@ -1537,6 +1548,11 @@ impl KeymapConfig {
                 KeyboardOperation::ShowVersionPopup,
                 vec!["v".to_string()],
             ),
+            // `a` the account popup (SVSB-AREQ7).
+            KeyboardOperationDefinition::new(
+                KeyboardOperation::ShowAccountPopup,
+                vec!["a".to_string()],
+            ),
             KeyboardOperationDefinition::new(
                 KeyboardOperation::OpenCommandPalette,
                 vec!["h".to_string()],
@@ -1790,6 +1806,7 @@ impl KeymapConfig {
             KeyboardOperation::ShowContextBreakdown => &self.show_context_breakdown,
             KeyboardOperation::ShowCostBreakdown => &self.show_cost_breakdown,
             KeyboardOperation::ShowVersionPopup => &self.show_version_popup,
+            KeyboardOperation::ShowAccountPopup => &self.show_account_popup,
             KeyboardOperation::ToggleRealCost => &self.toggle_real_cost,
             KeyboardOperation::ToggleAgentActivityUi => &self.toggle_agent_activity_ui,
             KeyboardOperation::OpenViewSwitcher => &self.open_view_switcher,
@@ -2036,6 +2053,9 @@ impl KeymapConfig {
             KeyboardOperation::ShowVersionPopup => {
                 self.show_version_popup.clone().unwrap_or_default()
             }
+            KeyboardOperation::ShowAccountPopup => {
+                self.show_account_popup.clone().unwrap_or_default()
+            }
             KeyboardOperation::ToggleRealCost => self.toggle_real_cost.clone().unwrap_or_default(),
             KeyboardOperation::ToggleAgentActivityUi => {
                 self.toggle_agent_activity_ui.clone().unwrap_or_default()
@@ -2224,6 +2244,7 @@ impl Default for KeymapConfig {
             show_context_breakdown: None,
             show_cost_breakdown: None,
             show_version_popup: None,
+            show_account_popup: None,
             toggle_real_cost: None,
             toggle_agent_activity_ui: None,
             open_view_switcher: None,
@@ -2468,6 +2489,9 @@ impl Default for KeymapConfig {
                     }
                     KeyboardOperation::ShowVersionPopup => {
                         config.show_version_popup = Some(matchers)
+                    }
+                    KeyboardOperation::ShowAccountPopup => {
+                        config.show_account_popup = Some(matchers)
                     }
                     KeyboardOperation::ToggleRealCost => config.toggle_real_cost = Some(matchers),
                     KeyboardOperation::ToggleAgentActivityUi => {
@@ -2743,7 +2767,7 @@ pub fn status_bar_gutter_setting(
         .and_then(parse_status_bar_gutter)
 }
 
-/// The status row's templates and drop order, read from the **user**
+/// The status row's templates, drop order and tiers, read from the **user**
 /// configuration file alone like the other `tui.status-bar` keys
 /// ([`status_bar_cost_settings`]). A value of the wrong type is left out
 /// (the schema reports it); a template that does not parse is kept, so the
@@ -2767,6 +2791,20 @@ pub fn status_bar_layout(user_config: &toml::Value) -> crate::view::status_bar::
             .and_then(toml::Value::as_array)
             .map(|names| {
                 names.iter().filter_map(toml::Value::as_str).map(str::to_string).collect()
+            }),
+        tiers: section
+            .and_then(|section| section.get("tiers"))
+            .and_then(toml::Value::as_table)
+            .map(|table| {
+                table
+                    .iter()
+                    .filter_map(|(name, tier)| {
+                        let tier = tier.as_integer()?;
+                        ah_config_types::status_bar_template::parse_tier_entry(name, tier)
+                            .ok()
+                            .map(|tier| (name.clone(), tier))
+                    })
+                    .collect()
             }),
     }
 }

@@ -1456,6 +1456,7 @@ pub fn run_workspace_init(
     let store = crate::extras_resolve::resolution_store(config);
     let credentials_dir = ah_credentials::CredentialsConfig::from_resolved_config(
         &config.resolved_json,
+        &config.provenance,
         crate::config::base_config_dir(&config.paths),
     )
     .ok()
@@ -3024,7 +3025,7 @@ mod tests {
         std::fs::write(
             connector.join("extension.toml"),
             "name = \"stripe-finance\"\nversion = \"1.0.0\"\ndescription = \"stripe\"\n\n\
-             [[credentials]]\nname = \"stripe-restricted-key\"\nkind = \"api_key\"\n\
+             [[credentials]]\nname = \"stripe-restricted-key\"\nservice = \"stripe\"\nkind = \"api_key\"\n\
              inject_as = { env = \"STRIPE_API_KEY\" }\n",
         )
         .unwrap();
@@ -3070,7 +3071,7 @@ mod tests {
             .collect();
         assert_eq!(recorded, ["acme-clm-legal", "stripe-finance"]);
         assert!(
-            output.contains("ah credentials add --service stripe-finance --credential stripe-restricted-key --kind api_key"),
+            output.contains("ah credentials add --service stripe --credential stripe-restricted-key --kind api_key"),
             "{output}"
         );
         assert!(
@@ -3113,7 +3114,7 @@ mod tests {
              [connector_policy]\ndepartment = \"finance\"\n\
              allowed_egress_hosts = [\"api.stripe.com\"]\n\
              read_only_tools = [\"stripe.balance.get\"]\n\n\
-             [[credentials]]\nname = \"stripe-restricted-key\"\nkind = \"api_key\"\n\
+             [[credentials]]\nname = \"stripe-restricted-key\"\nservice = \"stripe\"\nkind = \"api_key\"\n\
              inject_as = { env = \"STRIPE_API_KEY\" }\n",
         );
         // `netsuite-accounting` is a connector no store holds (the packaged
@@ -3163,7 +3164,7 @@ mod tests {
             );
         }
         assert!(
-            output.contains("ah credentials add --service stripe-finance --credential stripe-restricted-key --kind api_key"),
+            output.contains("ah credentials add --service stripe --credential stripe-restricted-key --kind api_key"),
             "{output}"
         );
     }
@@ -3640,13 +3641,8 @@ mod tests {
                     host: advertised.host_str().expect("host").to_string(),
                     port: advertised.port().expect("port"),
                 }),
-                fleet: None,
-                acp_sock: None,
-                task_manager_sock: None,
-                commit: None,
-                log_file: None,
                 database: ah_local_db::Database::default_daemon_path().ok(),
-                build: None,
+                ..Default::default()
             },
         )
         .expect("PID file");

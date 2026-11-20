@@ -21,7 +21,8 @@ use crate::error::ProjectMaterializerError as Error;
 use crate::invocation::InvocationKey;
 use crate::preparer::{AuthorizedPlan, PreparerDirs, PreparerOptions, ProjectMaterializerPreparer};
 use crate::protocol::{
-    DescribeParams, ErrorCode, MaterializeParams, MaterializeResult, Operation, Plan, PlanParams,
+    DescribeParams, ErrorCode, MaterializeParams, MaterializeResult, Operation,
+    PATH_SELECTION_SCHEMA_VERSION, PathIsolation, PathSelection, Plan, PlanParams,
     ResolutionSnapshot, SourceSpec,
 };
 use crate::registry::ProjectMaterializerDescriptor;
@@ -67,9 +68,17 @@ pub mod checks {
     /// A killed `materialize` publishes nothing, and a retry with its key
     /// after a restart succeeds.
     pub const KILLED_PUBLISHES_NOTHING: &str = "killed-materialize-publishes-nothing";
+    /// Path-prefix selections (schema version 2): a materializer that reports
+    /// schema version 2 or later plans a prefix of a materialized
+    /// repository focus-only with the closure unchanged, and refuses a prefix
+    /// the repository lacks with `unknown-path`; for one that reports schema
+    /// version 1 the preparer refuses a path selection with
+    /// `UnsupportedSchemaVersion` naming the version, and the materializer
+    /// itself refuses one sent to it directly.
+    pub const PATH_PREFIX_PLAN: &str = "path-prefix-plan";
 
     /// Every check.
-    pub const ALL: [&str; 12] = [
+    pub const ALL: [&str; 13] = [
         DESCRIBE,
         VERSION_REFUSAL,
         RESOLVE_CACHE_ONLY,
@@ -82,6 +91,7 @@ pub mod checks {
         MATERIALIZE_MATCHES,
         RETRY_IDEMPOTENT,
         KILLED_PUBLISHES_NOTHING,
+        PATH_PREFIX_PLAN,
     ];
 }
 
@@ -105,6 +115,11 @@ pub struct ConformanceFixture {
     /// An empty directory the suite owns: preparer state, cache and
     /// destinations go here.
     pub work_dir: PathBuf,
+    /// A directory of a closure repository for `path-prefix-plan`:
+    /// `(repository, prefix)`. `None`: the suite takes the first directory of
+    /// the first closure repository that has one, from the layout
+    /// `materialize` published.
+    pub path_prefix: Option<(String, String)>,
 }
 
 /// How the suite runs.
@@ -413,7 +428,181 @@ pub async fn run_conformance(
         checks::KILLED_PUBLISHES_NOTHING,
         killed_materialize(&preparer, &plan, &snapshot, fixture).await,
     );
+    report.record(
+        checks::PATH_PREFIX_PLAN,
+        path_prefix_plan(&preparer(), &snapshot, fixture, &plan, &destination, pure).await,
+    );
     report
+}
+
+/// The first directory (by name, `.git` excluded) of the first repository
+/// of `plan` that has one, as materialized under `destination`. The suite
+/// learns a real prefix from the layout `materialize` published, so it needs
+/// nothing materializer-specific from the fixture.
+fn first_directory(plan: &Plan, destination: &Path) -> Option<(String, String)> {
+    for repo in &plan.repositories {
+        let mut names: Vec<String> = std::fs::read_dir(destination.join(&repo.path))
+            .ok()?
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name != ".git")
+            .collect();
+        names.sort();
+        if let Some(name) = names.into_iter().next() {
+            return Some((repo.id.clone(), name));
+        }
+    }
+    None
+}
+
+/// Plan `paths` for the fixture's selection. Purity is `plan-is-pure`'s to
+/// judge: a materializer that failed that check is asked as a plain process
+/// in a throwaway directory (after the preparer's schema-version check), so
+/// that one broken property fails one check. The preparer checks that the
+/// plan answers the request; the unconfined route leaves that to the caller.
+async fn plan_paths(
+    preparer: &ProjectMaterializerPreparer,
+    snapshot: &ResolutionSnapshot,
+    fixture: &ConformanceFixture,
+    paths: &PathSelection,
+    pure: bool,
+) -> Result<Plan, Error> {
+    if pure {
+        return preparer
+            .plan_with_paths(
+                snapshot,
+                &fixture.projects,
+                fixture.repositories.as_deref(),
+                Some(paths),
+            )
+            .await
+            .map(|planned| planned.plan);
+    }
+    let described = preparer.describe().await?.result;
+    if described.schema_version() < PATH_SELECTION_SCHEMA_VERSION {
+        // The refusal happens before any invocation, so the sandbox does
+        // not matter.
+        return preparer
+            .plan_with_paths(
+                snapshot,
+                &fixture.projects,
+                fixture.repositories.as_deref(),
+                Some(paths),
+            )
+            .await
+            .map(|planned| planned.plan);
+    }
+    plan_paths_directly(preparer, snapshot, fixture, paths).await
+}
+
+/// Send `plan` with `paths` straight to the materializer, as a plain process
+/// in a throwaway directory, past the preparer's schema-version check.
+async fn plan_paths_directly(
+    preparer: &ProjectMaterializerPreparer,
+    snapshot: &ResolutionSnapshot,
+    fixture: &ConformanceFixture,
+    paths: &PathSelection,
+) -> Result<Plan, Error> {
+    let cwd = fresh_dir(&fixture.work_dir, "path-prefix-plan")
+        .map_err(|e| Error::io("cannot create", &fixture.work_dir, e))?;
+    let params = PlanParams {
+        snapshot: snapshot.clone(),
+        projects: fixture.projects.clone(),
+        repositories: fixture.repositories.clone(),
+        paths: Some(paths.clone()),
+    };
+    preparer
+        .client()
+        .invoke::<_, Plan>(Operation::Plan, &params, &Confinement::Direct { cwd }, None)
+        .await
+        .map(|invoked| invoked.result)
+}
+
+async fn path_prefix_plan(
+    preparer: &ProjectMaterializerPreparer,
+    snapshot: &ResolutionSnapshot,
+    fixture: &ConformanceFixture,
+    plan: &Plan,
+    destination: &Path,
+    pure: bool,
+) -> Result<(), String> {
+    let described = preparer.describe().await.map_err(|e| e.to_string())?.result;
+    let chosen = fixture.path_prefix.clone().or_else(|| first_directory(plan, destination));
+    let Some((repository, prefix)) = (match chosen {
+        Some(chosen) => Some(chosen),
+        // A materializer below schema version 2 is never sent the selection:
+        // the preparer refuses before invoking it, so any prefix of a closure
+        // repository exercises that refusal, whether or not the repository
+        // has directories.
+        None if described.schema_version() < PATH_SELECTION_SCHEMA_VERSION => plan
+            .repositories
+            .first()
+            .map(|repo| (repo.id.clone(), "ah-conformance-prefix".to_string())),
+        None => None,
+    }) else {
+        return Err(format!(
+            "no repository of the materialized closure under {} has a directory to select",
+            destination.display()
+        ));
+    };
+    let selection = |prefix: &str| PathSelection {
+        repository: repository.clone(),
+        prefixes: vec![prefix.to_string()],
+    };
+    let planned = plan_paths(preparer, snapshot, fixture, &selection(&prefix), pure).await;
+    if described.schema_version() < PATH_SELECTION_SCHEMA_VERSION {
+        // A materializer that predates path-prefix selections: the preparer
+        // refuses to send it one, naming the version it reports ...
+        match planned {
+            Err(Error::UnsupportedSchemaVersion { reported, .. })
+                if reported == described.schema_version() => {}
+            other => {
+                return Err(format!(
+                    "a path selection was not refused for a materializer reporting schema \
+                     version {}: {other:?}",
+                    described.schema_version()
+                ));
+            }
+        }
+        // ... and the materializer itself refuses one sent past that check,
+        // so a caller that skips the preparer never gets a plan that ignores
+        // the selection (it would hold the whole repository, unfocused).
+        return match plan_paths_directly(preparer, snapshot, fixture, &selection(&prefix)).await {
+            Err(Error::Refused { .. }) => Ok(()),
+            other => Err(format!(
+                "a materializer reporting schema version {} did not refuse a path selection \
+                 sent to it directly: {other:?}",
+                described.schema_version()
+            )),
+        };
+    }
+    let planned =
+        planned.map_err(|e| format!("planning prefix {prefix:?} of {repository}: {e}"))?;
+    let answered = planned.path_selection.as_ref().ok_or("the plan reports no path_selection")?;
+    if answered.isolation != PathIsolation::FocusOnly
+        || answered.repository != repository
+        || answered.prefixes != vec![prefix.clone()]
+    {
+        return Err(format!(
+            "the path selection does not answer {repository}:{prefix} focus-only: {answered:?}"
+        ));
+    }
+    let ids = |plan: &Plan| plan.repositories.iter().map(|r| r.id.clone()).collect::<Vec<_>>();
+    if ids(&planned) != ids(plan) {
+        return Err(format!(
+            "a path selection changed the closure from {:?} to {:?}",
+            ids(plan),
+            ids(&planned)
+        ));
+    }
+    let missing = format!("{prefix}/ah-conformance-no-such-directory");
+    match plan_paths(preparer, snapshot, fixture, &selection(&missing), pure).await {
+        Err(Error::Refused { error, .. }) if error.code == ErrorCode::UnknownPath => Ok(()),
+        other => Err(format!(
+            "a prefix the repository lacks ({missing}) was not refused with unknown-path: {other:?}"
+        )),
+    }
 }
 
 async fn version_refusal(
@@ -469,6 +658,7 @@ async fn unconfined_plan(
         snapshot: snapshot.clone(),
         projects: fixture.projects.clone(),
         repositories: fixture.repositories.clone(),
+        paths: None,
     };
     client
         .invoke::<_, Plan>(Operation::Plan, &params, &Confinement::Direct { cwd }, None)
@@ -517,6 +707,7 @@ async fn unknown_project(
             snapshot: snapshot.clone(),
             projects: projects.to_vec(),
             repositories: None,
+            paths: None,
         };
         outcome = preparer
             .client()

@@ -1,0 +1,43 @@
+#+TITLE: The install-script test repositories use an Alpine layout that production does not have
+
+* Issue
+  :PROPERTIES:
+  :status: resolved (2026-11-19) by c04e819ff2f (IS-M1)
+  :recorded: 2026-11-19
+  :observed_in: agent-harbor @ d46e96568b3 (the parent of c04e819ff2f)
+  :area: =scripts/build-test-repos.sh=, =scripts/build-alpine-repo.sh=
+  :END:
+
+* Observed
+
+  =scripts/build-test-repos.sh= built the Alpine test repository with
+  =--repo-path packages/main=. Its comment said why: "for compatibility with
+  install.sh (install.sh uses ${APK_REPO_URL}/packages/main as the repo
+  line)". The production repository is laid out as
+  =${APK_REPO_URL}/v3.19/main/<arch>/= (=scripts/build-alpine-repo.sh='s
+  default; =https://apk.agent-harbor.com/v3.19/main/x86_64/APKINDEX.tar.gz=
+  answers 200). So the e2e test passed against a layout that no user's
+  installer meets. The script also copied =scripts/install.sh= into the test
+  output.
+
+* Expected
+
+  The end-to-end test should install from the layout production publishes,
+  so that a pass means a user's install works.
+  [[file:../specs/Packaging.md][Packaging.md]] § "Linux Package
+  Repositories" lists that layout as the one published.
+
+* Resolution
+
+  c04e819ff2f makes =scripts/build-test-repos.sh= build the production layout
+  (apk =v3.19/main=), without =--repo-path=, and copy no script.
+
+  Test: =tests/install-script-ci-contract-test= checks that
+  =build-test-repos.sh= passes no =--repo-path= to =build-alpine-repo.sh=. It
+  passes at HEAD d9b57eca664 (run 2026-11-19). The installer's own Alpine
+  line is covered by =tests/install-script-native-routes-test=; see
+  =2026-11-19-the-installer-writes-a-malformed-alpine-repository-line-and-a-gpg-key-into-etc-apk-keys.org=.
+
+* Related
+
+  - Milestone =milestones/2026-11-19-Install-Script-and-Nix-Route.milestones.org=, IS-M1.

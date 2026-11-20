@@ -2482,7 +2482,7 @@ async fn handle_session_attach(config: &Config, mut args: SessionAttachArgs) -> 
             server = %server,
             "attached through the local daemon to a session on a connected server"
         );
-        let snapshots = spawn_attach_fs_snapshot_mode(&args.rest, None, &session_id);
+        let facts = spawn_attach_session_facts(&args.rest, None, &session_id);
         let _viewing = attach_viewing_heartbeat(&args.rest, None, &session_id);
         let exit = run_attached_terminal(
             stream,
@@ -2494,7 +2494,7 @@ async fn handle_session_attach(config: &Config, mut args: SessionAttachArgs) -> 
                 transport: crate::show_execution::PredictionTransport::RemoteViaDaemon,
             },
             Some(stop_on_close(&session_id)),
-            snapshots,
+            facts,
             None,
             // Through the daemon: no runner socket to find again.
             None,
@@ -2524,7 +2524,7 @@ async fn handle_session_attach(config: &Config, mut args: SessionAttachArgs) -> 
         AttachRoute::Local { .. } => {
             let socket = local_socket.context("local route without a resolved socket")?;
             let stream = crate::session_attach_terminal::connect_local(&socket).await?;
-            let snapshots = spawn_attach_fs_snapshot_mode(&args.rest, None, &session_id);
+            let facts = spawn_attach_session_facts(&args.rest, None, &session_id);
             let _viewing = attach_viewing_heartbeat(&args.rest, None, &session_id);
             // A viewer of the runner's own socket upgrades in place (LU-M4);
             // the other routes reach the session through a daemon or a server,
@@ -2548,7 +2548,7 @@ async fn handle_session_attach(config: &Config, mut args: SessionAttachArgs) -> 
                     transport: crate::show_execution::PredictionTransport::Local,
                 },
                 Some(stop_on_close(&session_id)),
-                snapshots,
+                facts,
                 upgrade,
                 // The runner's own socket: the viewer lives through the
                 // runner's replacement for an agent upgrade by connecting to
@@ -2580,7 +2580,7 @@ async fn handle_session_attach(config: &Config, mut args: SessionAttachArgs) -> 
             // server that holds the session, whose scheduler holds its item.
             let _viewing =
                 attach_viewing_heartbeat(&args.rest, snapshot_client.clone(), &session_id);
-            let snapshots = spawn_attach_fs_snapshot_mode(&args.rest, snapshot_client, &session_id);
+            let facts = spawn_attach_session_facts(&args.rest, snapshot_client, &session_id);
             let (cols, rows) = crate::session_attach_terminal::current_viewport();
             let stream = crate::session_attach::connect_within(
                 crate::session_attach::AttachRequest {
@@ -2611,7 +2611,7 @@ async fn handle_session_attach(config: &Config, mut args: SessionAttachArgs) -> 
                     },
                 },
                 Some(stop_on_close(&close_target)),
-                snapshots,
+                facts,
                 None,
                 // Through a server: a hand-over ends the stream, as before.
                 None,
@@ -3709,39 +3709,61 @@ async fn session_fs_snapshot_mode(
     }
 }
 
-/// How long `ah session attach` keeps asking for the snapshot mode. The
-/// answer only trims the palette, so it is never waited for: until it
-/// arrives, and when it does not, the palette lists every command.
+/// How long `ah session attach` keeps asking for the snapshot mode and for
+/// the session record. Neither answer is ever waited for: until the snapshot
+/// mode arrives, and when it does not, the palette lists every command; until
+/// the record arrives the version popup's agent row reads `checking…`, and
+/// `unknown` when it does not.
 const ATTACH_SNAPSHOT_MODE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
-/// Ask, in the background, whether the session `ah session attach` attaches to
-/// takes filesystem snapshots, and return the cell the answer lands in; the
-/// attached viewer's palette reads it when it opens
-/// (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ1).
+/// Ask, in the background, what `ah session attach` learns about the session
+/// it attaches to, and return the cells the answers land in
+/// ([`crate::session_attach_terminal::AttachSessionFacts`]): whether it takes
+/// filesystem snapshots, which the attached viewer's palette reads when it
+/// opens (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ1), and the agent its
+/// record names, which the version popup's agent row reads (§ The version
+/// popup in the attach viewer).
 ///
 /// The server asked is `client` when the attach already holds one (a fleet
 /// server, or this machine's daemon on the daemon route), otherwise this
-/// machine's daemon if its pid file names a running one. The daemon is never
-/// started, probed or restarted for this: the local route is answered without
-/// it, and an attach must not wait for or disturb anything to trim a palette.
-/// A server that cannot say within [`ATTACH_SNAPSHOT_MODE_TIMEOUT`] leaves the
-/// cell empty, which reads as a session that takes snapshots.
-fn spawn_attach_fs_snapshot_mode(
+/// machine's daemon if its pid file names a running one ([`attach_rest_client`]).
+/// The daemon is never started, probed or restarted for this: the local route
+/// is answered without it, and an attach must not wait for or disturb
+/// anything for a palette row or a version.
+fn spawn_attach_session_facts(
     rest: &crate::rest_cli::RestTargetArgs,
     client: Option<ah_rest_client::RestClient>,
     session_id: &str,
-) -> crate::session_attach_terminal::SnapshotModeCell {
-    let cell = crate::session_attach_terminal::SnapshotModeCell::default();
-    let Some(client) = attach_rest_client(rest, client) else {
-        tracing::debug!("session attach: no server to ask for the snapshot mode");
-        return cell;
+) -> crate::session_attach_terminal::AttachSessionFacts {
+    attach_session_facts_from(attach_rest_client(rest, client), session_id)
+}
+
+/// [`spawn_attach_session_facts`] asking `client`, or nobody. Each question
+/// is asked once, at most [`ATTACH_SNAPSHOT_MODE_TIMEOUT`]; a server that
+/// cannot say in time leaves the snapshot cell empty (a session that takes
+/// snapshots) and the agent `unknown`. With no server to ask nothing is asked
+/// and the agent is `unknown` at once.
+fn attach_session_facts_from(
+    client: Option<ah_rest_client::RestClient>,
+    session_id: &str,
+) -> crate::session_attach_terminal::AttachSessionFacts {
+    use crate::session_attach_terminal::AttachAgentRecord;
+    let facts = crate::session_attach_terminal::AttachSessionFacts::default();
+    let Some(client) = client else {
+        tracing::debug!("session attach: no server to ask for the snapshot mode or the agent");
+        return facts;
     };
-    let answer = std::sync::Arc::clone(&cell);
-    let session_id = session_id.to_string();
+    if let Ok(mut agent) = facts.agent.lock() {
+        *agent = AttachAgentRecord::Checking;
+    }
+
+    let answer = std::sync::Arc::clone(&facts.snapshots);
+    let snapshot_client = client.clone();
+    let id = session_id.to_string();
     tokio::spawn(async move {
         match tokio::time::timeout(
             ATTACH_SNAPSHOT_MODE_TIMEOUT,
-            session_fs_snapshot_mode(&client, &session_id),
+            session_fs_snapshot_mode(&snapshot_client, &id),
         )
         .await
         {
@@ -3751,7 +3773,35 @@ fn spawn_attach_fs_snapshot_mode(
             Err(_) => tracing::debug!("session attach: the snapshot mode did not arrive in time"),
         }
     });
-    cell
+
+    let agent = std::sync::Arc::clone(&facts.agent);
+    let id = session_id.to_string();
+    tokio::spawn(async move {
+        let record = match tokio::time::timeout(
+            ATTACH_SNAPSHOT_MODE_TIMEOUT,
+            client.get_session(&id),
+        )
+        .await
+        {
+            Ok(Ok(session)) => AttachAgentRecord::Recorded {
+                software: session.agent.agent.software,
+                version: session.agent.agent.version,
+            },
+            Ok(Err(error)) => {
+                tracing::debug!(%error, "session attach: the server did not give the session record");
+                AttachAgentRecord::Unknown
+            }
+            Err(_) => {
+                tracing::debug!("session attach: the session record did not arrive in time");
+                AttachAgentRecord::Unknown
+            }
+        };
+        match agent.lock() {
+            Ok(mut agent) => *agent = record,
+            Err(poisoned) => *poisoned.into_inner() = record,
+        }
+    });
+    facts
 }
 
 /// The server an attach asks about its session: `client` when the route
@@ -9445,6 +9495,257 @@ mod approve_budget_tests {
         assert!(
             admitted(&next),
             "after the approval the next turn runs: {next:?}"
+        );
+
+        serving.abort();
+        let _ = serving.await;
+        Ok(())
+    }
+}
+
+/// The attach viewer's version popup reads its agent row from the session
+/// record (`specs/Session-Viewer-Status-Bar.md` § The version popup in the
+/// attach viewer).
+///
+/// The sessions are held by a real `ah-rest-server` on loopback, created
+/// through its real task endpoint and read back through its real session
+/// endpoint, as the attach asks it. The one mock is [`SilentListener`]: a
+/// loopback listener that accepts and never answers, the only way to observe
+/// the row while the answer is awaited (`checking…`) and the 3-second limit
+/// that turns it `unknown`. Nothing it would answer is ever shown.
+#[cfg(test)]
+mod attach_version_sources_tests {
+    use super::*;
+    use ah_domain_types::{AgentChoice, AgentSoftwareBuild};
+    use ah_rest_api_contract::{
+        CreateTaskRequest, CreateTaskResponse, OutputConfig, RepoConfig, RepoMode, RuntimeConfig,
+        RuntimeType,
+    };
+    use ah_tui::view_model::version_popup::{VersionPopupModel, VersionRow};
+    use std::collections::HashMap;
+
+    const KEY: &str = "attach-version-key";
+    /// A version no default produces.
+    const FIXTURE_VERSION: &str = "9.8.7-fixture";
+
+    /// A task for the `claude` agent at `version`.
+    fn task_request(workspace: &std::path::Path, version: &str) -> CreateTaskRequest {
+        CreateTaskRequest {
+            execution_profile: None,
+            budget: None,
+            org_id: None,
+            project_id: None,
+            prompt: "a session the attach viewer names the agent of".to_string(),
+            repo: RepoConfig {
+                mode: RepoMode::None,
+                url: None,
+                branch: None,
+                commit: None,
+            },
+            runtime: RuntimeConfig {
+                runtime_type: RuntimeType::Local,
+                devcontainer_path: None,
+                resources: None,
+            },
+            workspace: None,
+            workspace_path: Some(workspace.to_string_lossy().to_string()),
+            working_copy_mode: Some("in_place".to_string()),
+            sandbox: None,
+            secret_shielding: None,
+            sudo: None,
+            agents: vec![AgentChoice {
+                agent: AgentSoftwareBuild {
+                    software: AgentSoftware::Claude,
+                    version: version.to_string(),
+                },
+                model: "sonnet".to_string(),
+                count: 1,
+                settings: HashMap::new(),
+                display_name: None,
+                acp_stdio_launch_command: None,
+                tier: None,
+            }],
+            llm_provider: None,
+            statistics: None,
+            delivery: None,
+            output: OutputConfig::default(),
+            task_executor: None,
+            extras: None,
+            manager: None,
+            labels: HashMap::new(),
+            webhooks: Vec::new(),
+            fleet: None,
+            from_snapshot: None,
+            context_files: None,
+            task_context_files: None,
+            with_desktop: None,
+            allow_desktop_sharing: false,
+            parent_session_id: None,
+            requires: Vec::new(),
+            origin: None,
+            sub_session_launch: None,
+            priority: None,
+            allowed_tools: None,
+        }
+    }
+
+    /// The version popup's agent row (label, value) for `facts` as known now.
+    fn agent_row(facts: &crate::session_attach_terminal::AttachSessionFacts) -> (String, String) {
+        let rows = VersionPopupModel::new(facts.version_sources())
+            .rows(&ah_tui::view_model::context_breakdown::SessionUsage::default());
+        let heading = rows
+            .iter()
+            .position(|row| *row == VersionRow::Heading("Agentic software".to_string()))
+            .expect("the agentic software group");
+        match &rows[heading + 1] {
+            VersionRow::Figure { label, value } => (label.clone(), value.clone()),
+            other => panic!("not an agent row: {other:?}"),
+        }
+    }
+
+    /// Wait until the agent row is no longer `checking…`, at most 10 s.
+    async fn settled(
+        facts: &crate::session_attach_terminal::AttachSessionFacts,
+    ) -> (String, String) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let row = agent_row(facts);
+            if row.1 != "checking\u{2026}" || tokio::time::Instant::now() >= deadline {
+                return row;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// A loopback listener that accepts and never answers (see the module
+    /// header for why it is the one mock).
+    struct SilentListener {
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for SilentListener {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    async fn silent_listener() -> (SilentListener, String) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("address");
+        let task = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                held.push(stream);
+            }
+        });
+        (SilentListener { task }, format!("http://{addr}"))
+    }
+
+    /// Run on `ah`'s own main-thread stack and a runtime whose workers have
+    /// the entrypoint's stack, as `ah` itself runs (the in-process server's
+    /// request handling overflows the default test-thread stack in a debug
+    /// build: `ah_core::async_entrypoint`).
+    #[test]
+    #[serial_test::parallel(env)]
+    fn attach_version_sources_read_the_session_record() -> anyhow::Result<()> {
+        crate::on_ah_main_stack(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(4)
+                .thread_stack_size(ah_core::async_entrypoint::ENTRYPOINT_STACK_BYTES)
+                .enable_all()
+                .build()?
+                .block_on(Box::pin(read_the_session_record()))
+        })
+    }
+
+    async fn read_the_session_record() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let config = ah_rest_server::ServerConfig {
+            bind_addr: "127.0.0.1:0".parse()?,
+            database_path: temp.path().join("rest.sqlite").to_string_lossy().to_string(),
+            recordings_dir: Some(temp.path().join("recordings")),
+            api_key: Some(KEY.to_string()),
+            ..ah_rest_server::ServerConfig::default()
+        };
+        let deps =
+            ah_rest_server::dependencies::DefaultServerDependencies::new_read_only(config.clone())
+                .await?;
+        let (state, _abort_handles) = deps.into_state_with_abort_handles();
+        let server = ah_rest_server::Server::with_state(config, state).await?;
+        let bound = server.bind().await?;
+        let base_url = format!("http://{}", bound.local_addr());
+        let serving = tokio::spawn(async move {
+            let _ = bound.serve().await;
+        });
+        let client = ah_rest_client::RestClient::from_url(
+            &base_url,
+            ah_rest_client::AuthConfig::with_api_key(KEY),
+        )?;
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir_all(&workspace)?;
+        let session_of = |created: CreateTaskResponse| {
+            created
+                .session_ids
+                .first()
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("the task has a session: {created:?}"))
+        };
+        let fixture =
+            session_of(client.create_task(&task_request(&workspace, FIXTURE_VERSION)).await?)?;
+        let stand_in = session_of(client.create_task(&task_request(&workspace, "latest")).await?)?;
+
+        // Vacuity guard: the server's own session endpoint holds the fixture.
+        let record = client.get_session(&fixture).await?;
+        assert_eq!(record.agent.agent.version, FIXTURE_VERSION);
+
+        let recorded = attach_session_facts_from(Some(client.clone()), &fixture);
+        assert_eq!(
+            settled(&recorded).await,
+            ("Claude Code".to_string(), FIXTURE_VERSION.to_string())
+        );
+
+        // A record carrying the `latest` stand-in names the agent but not a
+        // version.
+        let latest = attach_session_facts_from(Some(client.clone()), &stand_in);
+        assert_eq!(
+            settled(&latest).await,
+            ("Claude Code".to_string(), "unknown".to_string())
+        );
+
+        // A session the server does not hold: it answers 404.
+        let missing = attach_session_facts_from(Some(client.clone()), "no-such-session");
+        assert_eq!(
+            settled(&missing).await,
+            ("Agent".to_string(), "unknown".to_string())
+        );
+
+        // No server to ask: nothing is asked, `unknown` at once.
+        let nobody = attach_session_facts_from(None, &fixture);
+        assert_eq!(
+            agent_row(&nobody),
+            ("Agent".to_string(), "unknown".to_string())
+        );
+        assert!(nobody.snapshots.get().is_none());
+
+        // A server that holds its answer: `checking…`, then `unknown` once
+        // the 3-second limit passes.
+        let (_silent, silent_url) = silent_listener().await;
+        let silent = ah_rest_client::RestClient::from_url(
+            &silent_url,
+            ah_rest_client::AuthConfig::with_api_key(KEY),
+        )?;
+        let asked = tokio::time::Instant::now();
+        let held = attach_session_facts_from(Some(silent), &fixture);
+        assert_eq!(
+            agent_row(&held),
+            ("Agent".to_string(), "checking\u{2026}".to_string())
+        );
+        let row = settled(&held).await;
+        let elapsed = asked.elapsed();
+        assert_eq!(row, ("Agent".to_string(), "unknown".to_string()));
+        assert!(
+            elapsed >= Duration::from_millis(2_900) && elapsed < Duration::from_secs(8),
+            "the limit is 3 seconds: settled after {elapsed:?}"
         );
 
         serving.abort();

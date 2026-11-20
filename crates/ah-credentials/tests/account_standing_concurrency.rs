@@ -707,6 +707,39 @@ async fn standing_enable_refuses_over_a_live_automatic_read_and_force_is_recorde
     assert!(enabled.changed);
     assert!(enabled.current.is_active());
     assert_eq!(enabled.current.detail, "");
+
+    // A fresh automatic `unknown` is not a read that says the account may not
+    // be used (the source could not say why): enable proceeds without force
+    // and records no `forced over` detail.
+    let unknown_at = stale_at + window_ms + 2;
+    let unknown = set_standing(
+        &config,
+        "work",
+        AGENT,
+        StandingChange {
+            state: StandingState::Unknown,
+            ..automatic_suspended()
+        },
+        unknown_at,
+    )
+    .await
+    .expect("automatic unknown");
+    assert!(unknown.changed);
+    let enabled = enable_standing(
+        &config,
+        "work",
+        AGENT,
+        ACTOR.to_string(),
+        false,
+        unknown_at + 1,
+    )
+    .await
+    .expect("enable over a fresh automatic unknown needs no force");
+    log.append(format!("enable over unknown: {enabled:?}"));
+    assert!(enabled.changed);
+    assert_eq!(enabled.previous.state, StandingState::Unknown);
+    assert!(enabled.current.is_active());
+    assert_eq!(enabled.current.detail, "");
 }
 
 /// The race the refusal must close: an automatic source writes its read

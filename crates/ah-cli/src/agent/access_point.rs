@@ -2935,6 +2935,10 @@ impl AccessPointArgs {
                 .await?;
             unified_config.fleet_server_leaf = server_tls.leaf.clone();
             let pid_file_path = unified_config.pid_file_path.clone();
+            // The fleet listener adds its endpoint to the PID file the unified
+            // server writes at the end of its startup; it waits for this notice.
+            let (pid_file_written_tx, pid_file_written) = tokio::sync::watch::channel(false);
+            unified_config.pid_file_written = Some(pid_file_written_tx);
             let unified_future = crate::daemon::runtime::run_unified_server(unified_config);
 
             // Open either the local SQLite developer store or the shared
@@ -2953,6 +2957,7 @@ impl AccessPointArgs {
                 Some(shared_executor_router.clone()),
                 Some(shared_host_registry.clone()),
                 pid_file_path,
+                pid_file_written,
                 fleet_endpoint.clone(),
             );
 
@@ -3117,6 +3122,8 @@ impl AccessPointArgs {
             llm_proxy: self.server_llm_proxy.clone(),
             // Set by the caller once the fleet listener's TLS is built.
             fleet_server_leaf: Default::default(),
+            // Set by the caller that runs a fleet listener beside it.
+            pid_file_written: None,
         })
     }
 
@@ -3240,6 +3247,8 @@ impl AccessPointArgs {
             llm_proxy: self.server_llm_proxy.clone(),
             // Set by the caller once the fleet listener's TLS is built.
             fleet_server_leaf: Default::default(),
+            // Set by the caller that runs a fleet listener beside it.
+            pid_file_written: None,
         })
     }
 
@@ -3311,6 +3320,9 @@ impl AccessPointArgs {
             .await?;
         unified_config.fleet_server_leaf = server_tls.leaf.clone();
         let pid_file_path = unified_config.pid_file_path.clone();
+        // See `run`: the fleet listener waits for the PID-file notice.
+        let (pid_file_written_tx, pid_file_written) = tokio::sync::watch::channel(false);
+        unified_config.pid_file_written = Some(pid_file_written_tx);
         let unified_future = crate::daemon::runtime::run_unified_server(unified_config);
 
         let database = self.open_fleet_database().await?;
@@ -3327,6 +3339,7 @@ impl AccessPointArgs {
             Some(shared_executor_router),
             Some(shared_host_registry),
             pid_file_path,
+            pid_file_written,
             fleet_endpoint.clone(),
         );
 
@@ -3463,6 +3476,9 @@ impl AccessPointArgs {
         // stack (tests, legacy wiring).
         host_registry: Option<Arc<ah_rest_server::fleet_assignment::DynamicHostRegistry>>,
         pid_file_path: PathBuf,
+        // Turns `true` once the unified server of this process has written the
+        // PID file this listener adds its endpoint to.
+        pid_file_written: tokio::sync::watch::Receiver<bool>,
         // Receives the bound endpoint so an orderly shutdown can close the
         // executors' connections ([`FleetEndpointHandle`]).
         endpoint_handle: FleetEndpointHandle,
@@ -3529,7 +3545,12 @@ impl AccessPointArgs {
             listen_addr = %local_addr,
             "Fleet QUIC service listening"
         );
-        Self::publish_fleet_endpoint_to_pid_file_with_retry(&pid_file_path, local_addr).await?;
+        Self::publish_fleet_endpoint_once_pid_file_written(
+            &pid_file_path,
+            local_addr,
+            pid_file_written,
+        )
+        .await?;
 
         // Every gateway runs the leaderless durable command worker. It only
         // claims commands for executor connections present in this replica's
@@ -3610,41 +3631,52 @@ impl AccessPointArgs {
         bail!("QUIC endpoint closed unexpectedly")
     }
 
-    async fn publish_fleet_endpoint_to_pid_file_with_retry(
+    /// Add this process's fleet QUIC endpoint to its daemon PID file once the
+    /// unified server running beside the listener has written that file.
+    ///
+    /// The PID file is written by the same process, at the end of the unified
+    /// server's startup (database migrations, the REST stack, the IPC
+    /// sockets). That is an in-process event, not a peer becoming reachable, so
+    /// it gets no wall-clock deadline: this waits for `pid_file_written` for as
+    /// long as the startup takes. It used to poll the file under the
+    /// cross-process discovery timeout (120 s) and ended the hub with "PID file
+    /// is not ready" whenever startup ran longer, which it does by an order of
+    /// magnitude under a recorder (`specs/Auto-Daemonization.md` § "Startup:
+    /// what the PID file waits for").
+    ///
+    /// When the notice is dropped unset, the unified server ended before it
+    /// wrote the PID file, and its own result is what ends the hub (the
+    /// caller selects over both). This then never returns, so a second
+    /// "fleet service terminated" error cannot race the real one.
+    async fn publish_fleet_endpoint_once_pid_file_written(
         pid_file_path: &Path,
         local_addr: SocketAddr,
+        mut pid_file_written: tokio::sync::watch::Receiver<bool>,
     ) -> Result<()> {
         let endpoint = Self::fleet_endpoint_from_socket_addr(local_addr);
-        let deadline = Instant::now() + ah_server::client::DEFAULT_DAEMON_DISCOVERY_TIMEOUT;
-        let mut attempts: u64 = 0;
-        loop {
-            attempts += 1;
-            match Self::publish_fleet_endpoint_to_pid_file(pid_file_path, &endpoint) {
-                Ok(()) => {
-                    info!(
-                        pid_file = %pid_file_path.display(),
-                        fleet_host = %endpoint.host,
-                        fleet_port = endpoint.port,
-                        attempts,
-                        "published fleet QUIC endpoint in daemon PID file"
-                    );
-                    return Ok(());
-                }
-                Err(err) => {
-                    if Instant::now() >= deadline {
-                        bail!(
-                            "failed to publish fleet QUIC endpoint {}:{} in daemon PID file {} within {:?}: {}",
-                            endpoint.host,
-                            endpoint.port,
-                            pid_file_path.display(),
-                            ah_server::client::DEFAULT_DAEMON_DISCOVERY_TIMEOUT,
-                            err
-                        );
-                    }
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                }
-            }
+        if !*pid_file_written.borrow() {
+            info!(
+                pid_file = %pid_file_path.display(),
+                fleet_host = %endpoint.host,
+                fleet_port = endpoint.port,
+                "waiting for the daemon PID file before publishing the fleet QUIC endpoint"
+            );
         }
+        if pid_file_written.wait_for(|written| *written).await.is_err() {
+            debug!(
+                pid_file = %pid_file_path.display(),
+                "the unified server ended before writing its PID file; not publishing the fleet endpoint"
+            );
+            return std::future::pending().await;
+        }
+        Self::publish_fleet_endpoint_to_pid_file(pid_file_path, &endpoint)?;
+        info!(
+            pid_file = %pid_file_path.display(),
+            fleet_host = %endpoint.host,
+            fleet_port = endpoint.port,
+            "published fleet QUIC endpoint in daemon PID file"
+        );
+        Ok(())
     }
 
     fn publish_fleet_endpoint_to_pid_file(
@@ -8589,14 +8621,7 @@ mod tests {
             version: "test".to_string(),
             started_at: "2026-06-22T00:00:00Z".to_string(),
             control_sock: dir.path().join("daemon.sock"),
-            rest: None,
-            fleet: None,
-            acp_sock: None,
-            task_manager_sock: None,
-            database: None,
-            build: None,
-            commit: None,
-            log_file: None,
+            ..Default::default()
         };
         crate::daemon::write_pid_file_atomic(&pid_file, &contents).unwrap();
         let endpoint = crate::daemon::RestEndpoint {
@@ -8626,14 +8651,7 @@ mod tests {
             version: "test".to_string(),
             started_at: "2026-06-22T00:00:00Z".to_string(),
             control_sock: dir.path().join("daemon.sock"),
-            rest: None,
-            fleet: None,
-            acp_sock: None,
-            task_manager_sock: None,
-            database: None,
-            build: None,
-            commit: None,
-            log_file: None,
+            ..Default::default()
         };
         crate::daemon::write_pid_file_atomic(&pid_file, &contents).unwrap();
         let endpoint = crate::daemon::RestEndpoint {
@@ -8651,6 +8669,116 @@ mod tests {
         let parsed = crate::daemon::read_pid_file(&pid_file).unwrap();
         assert!(parsed.fleet.is_none());
         write_test_log(&log, "foreign PID file left unchanged");
+    }
+
+    fn own_pid_file_contents(dir: &Path) -> crate::daemon::DaemonPidFile {
+        crate::daemon::DaemonPidFile {
+            pid: std::process::id(),
+            version: "test".to_string(),
+            started_at: "2026-06-22T00:00:00Z".to_string(),
+            control_sock: dir.join("daemon.sock"),
+            rest: None,
+            ..Default::default()
+        }
+    }
+
+    /// Regression: `ah server start` recorded under a CodeTracer recorder
+    /// died with "failed to publish fleet QUIC endpoint ... within 120s: PID
+    /// file is not ready". The fleet listener and the unified server run in
+    /// the same process; the unified server writes the PID file at the end
+    /// of its startup, which a recorder slows past any fixed budget (a hub
+    /// recorded under MCR took 1,175 s to listen). The publisher must wait
+    /// for that in-process event however long startup takes, then publish.
+    ///
+    /// Virtual time: the startup "takes" an hour without the test waiting it.
+    #[tokio::test(start_paused = true)]
+    #[serial_test::parallel(env)]
+    async fn fleet_endpoint_publisher_waits_for_a_pid_file_written_after_a_slow_startup() {
+        let log = create_test_log(
+            "fleet_endpoint_publisher_waits_for_a_pid_file_written_after_a_slow_startup",
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("server.pid");
+        let (pid_file_written_tx, pid_file_written_rx) = tokio::sync::watch::channel(false);
+
+        let publisher = tokio::spawn({
+            let pid_file = pid_file.clone();
+            async move {
+                AccessPointArgs::publish_fleet_endpoint_once_pid_file_written(
+                    &pid_file,
+                    "0.0.0.0:39543".parse().unwrap(),
+                    pid_file_written_rx,
+                )
+                .await
+            }
+        });
+
+        // A startup far slower than the cross-process discovery budget.
+        let slow_startup = ah_server::client::DEFAULT_DAEMON_DISCOVERY_TIMEOUT * 30;
+        tokio::time::sleep(slow_startup).await;
+        if publisher.is_finished() {
+            let outcome = publisher.await.unwrap();
+            write_test_log(&log, &format!("publisher finished early: {outcome:?}"));
+            panic!(
+                "the publisher stopped waiting for its own PID file after {slow_startup:?}: \
+                 {outcome:?} (log: {})",
+                log.display()
+            );
+        }
+
+        // The unified server writes the PID file, then announces it.
+        crate::daemon::write_pid_file_atomic(&pid_file, &own_pid_file_contents(dir.path()))
+            .unwrap();
+        pid_file_written_tx.send_replace(true);
+
+        tokio::time::timeout(Duration::from_secs(5), publisher)
+            .await
+            .expect("the publisher should publish once the PID file is written")
+            .unwrap()
+            .expect("publishing the fleet endpoint should succeed");
+        let parsed = crate::daemon::read_pid_file(&pid_file).unwrap();
+        assert_eq!(
+            parsed.fleet,
+            Some(crate::daemon::RestEndpoint {
+                host: "127.0.0.1".to_string(),
+                port: 39543,
+            })
+        );
+        write_test_log(&log, "fleet endpoint published after a one-hour startup");
+    }
+
+    /// A unified server that ends before it writes the PID file (a startup
+    /// error, or a stop request during startup) drops the notice. The
+    /// publisher then reports nothing of its own: the unified server's result
+    /// is what ends the hub, and a second, misleading "fleet service
+    /// terminated" error must not race it.
+    #[tokio::test(start_paused = true)]
+    #[serial_test::parallel(env)]
+    async fn fleet_endpoint_publisher_stays_quiet_when_the_server_ends_before_its_pid_file() {
+        let log = create_test_log(
+            "fleet_endpoint_publisher_stays_quiet_when_the_server_ends_before_its_pid_file",
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("server.pid");
+        let (pid_file_written_tx, pid_file_written_rx) = tokio::sync::watch::channel(false);
+        drop(pid_file_written_tx);
+
+        let outcome = tokio::time::timeout(
+            ah_server::client::DEFAULT_DAEMON_DISCOVERY_TIMEOUT * 2,
+            AccessPointArgs::publish_fleet_endpoint_once_pid_file_written(
+                &pid_file,
+                "127.0.0.1:39543".parse().unwrap(),
+                pid_file_written_rx,
+            ),
+        )
+        .await;
+
+        assert!(
+            outcome.is_err(),
+            "the publisher should keep waiting, got {outcome:?}"
+        );
+        assert!(!pid_file.exists());
+        write_test_log(&log, "publisher kept waiting after the notice was dropped");
     }
 
     #[test]

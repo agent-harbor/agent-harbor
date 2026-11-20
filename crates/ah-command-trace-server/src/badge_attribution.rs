@@ -17,7 +17,9 @@
 //! - a forge CLI request command (`gh pr create|merge|edit|ready|reopen`,
 //!   `glab mr create|merge|update|reopen`): when it exits successfully, the
 //!   request its output (or its command line) names becomes a
-//!   `SessionPullRequestAttributed` event.
+//!   `SessionPullRequestAttributed` event, followed by a
+//!   `SessionPullRequestBaseBranch` event when the command line names the
+//!   request's base (target) branch (`--base`, `--target-branch`).
 //!
 //! This complements the session's `start..end` range attribution at
 //! finalization (`session_git`): it also sees commits in repositories that
@@ -33,7 +35,8 @@
 
 use ah_badge_attribution::forge::{self, ForgeCommand};
 use ah_badge_attribution::{
-    PullRequestAttribution, RepoFingerprints, RepoIdentity, commit_events, git, pull_request_event,
+    PullRequestAttribution, RepoFingerprints, RepoIdentity, commit_events, git,
+    pull_request_base_branch_event, pull_request_event,
 };
 use ah_command_trace_proto::Request;
 use ah_rest_api_contract::SessionEvent;
@@ -230,7 +233,7 @@ impl AttributionJob {
     pub fn run(self) -> Vec<SessionEvent> {
         match &self.kind {
             TrackedKind::Git => self.commits(),
-            TrackedKind::Forge(command) => self.request(command).into_iter().collect(),
+            TrackedKind::Forge(command) => self.request(command),
         }
     }
 
@@ -259,7 +262,14 @@ impl AttributionJob {
             .collect()
     }
 
-    fn request(&self, command: &ForgeCommand) -> Option<SessionEvent> {
+    /// The request event of a forge command, and its base-branch event when
+    /// the command line names the base. Nothing when the request's number or
+    /// repository cannot be read.
+    fn request(&self, command: &ForgeCommand) -> Vec<SessionEvent> {
+        self.request_events(command).unwrap_or_default()
+    }
+
+    fn request_events(&self, command: &ForgeCommand) -> Option<Vec<SessionEvent>> {
         let reported = forge::parse_output_reference(command.forge_kind, &self.output);
         let number = reported.as_ref().map(|r| r.number).or(command.selector_number)?;
         let named_repo = reported
@@ -298,8 +308,27 @@ impl AttributionJob {
             attribution.state.as_str(),
             attribution.head_sha
         );
-        self.first_emission(key)
-            .then(|| pull_request_event(&self.session_id, &attribution, self.end_secs))
+        let mut events = Vec::new();
+        if self.first_emission(key) {
+            events.push(pull_request_event(
+                &self.session_id,
+                &attribution,
+                self.end_secs,
+            ));
+        }
+        // The base is recorded on every command that names it, never
+        // deduplicated: the latest one is the request's base, so a base set
+        // back to an earlier value (`--base a`, `--base b`, `--base a`) must
+        // be recorded again even when the request event itself repeats.
+        if let Some(base) = command.base_branch.as_deref() {
+            events.extend(pull_request_base_branch_event(
+                &self.session_id,
+                &attribution,
+                base,
+                self.end_secs,
+            ));
+        }
+        Some(events)
     }
 }
 

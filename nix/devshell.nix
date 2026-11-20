@@ -357,7 +357,7 @@
           # (`js-libs/milestones-file`) and the Manager Journal helpers
           # (`packages/workflow-sdk/src/manager-journal.ts`) run it as a
           # subprocess and resolve it from PATH (or `AH_OQ_BIN`); built from
-          # the revision Cargo.lock pins for `oq-core` (nix/packages.nix).
+          # the revision Cargo.lock pins for `org-query` (nix/packages.nix).
           self'.packages.oq
 
           # libclang for whisper-rs-sys (ah-voice local-whisper feature)
@@ -433,11 +433,17 @@
           # Only expose the static multi-call binary for empty-root tests.
           # BusyBox's applet links must not shadow real dpkg-deb/coreutils in
           # the build environment (notably electron-builder's package tools).
+          # dash: Debian's and Ubuntu's /bin/sh, under which the served install
+          # script must run (`curl ... | sh`, tests/install-script-*-test).
+          pkgs.dash
           (pkgs.runCommand "ah-background-test-shell" { } ''
             mkdir -p "$out/bin"
             ln -s ${pkgs.pkgsStatic.busybox}/bin/busybox "$out/bin/busybox"
           '')
           pkgs.qemu # qemu-system-*, qemu-img
+          # The guest-session runtime (Batch K2c-2) runs each guest's QEMU in
+          # a network namespace of its own made by `pasta`.
+          pkgs.passt
           pkgs.openssh # ssh, scp, ssh-keygen
           # System monitoring tools for performance tests
           pkgs.procps # ps, top, etc. for memory monitoring

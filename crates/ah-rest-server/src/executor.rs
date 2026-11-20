@@ -1043,6 +1043,8 @@ fn session_event_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::SessionDeepResearchCompleted(_) => "session_deep_research_completed",
         SessionEvent::SessionGitCommitPatchId(_) => "session_git_commit_patch_id",
         SessionEvent::SessionGitCommitMessageDigest(_) => "session_git_commit_message_digest",
+        SessionEvent::SessionPullRequestMergeObserved(_) => "session_pull_request_merge_observed",
+        SessionEvent::SessionPullRequestBaseBranch(_) => "session_pull_request_base_branch",
         SessionEvent::AgentCacheReport(_) => "agent_cache_report",
         SessionEvent::LlmUsage(_) => "llm_usage",
         SessionEvent::AgentSessionReport(_) => "agent_session_report",
@@ -1515,6 +1517,34 @@ fn session_extension_mcp_config(
     Ok(Some(path))
 }
 
+/// Hand the task's credentialed connectors (their Extension directories) to
+/// the launcher this server spawns, in
+/// [`ah_extras::gateway_launch::HANDED_OFF_CONNECTORS_ENV`] (Department SaaS
+/// Connectors M7d): the launcher starts the session's egress broker for them,
+/// materializes their credentials as broker placeholders and gives their
+/// servers its proxy and CA. Nothing is added when there are none.
+///
+/// Only this server's own resolution of the task's set may name connectors
+/// there: the launcher brokers whatever the variable lists and gives the
+/// servers of those names the broker's proxy secret, so a value from an
+/// operator's `agent_env_overrides` is dropped here, and the spawn removes the
+/// variable from the environment the launcher would inherit from this process
+/// (`HANDED_OFF_CONNECTORS_ENV` in its `env_remove`).
+fn push_brokered_connectors_env(
+    env_vars: &mut Vec<(String, String)>,
+    connectors: &[PathBuf],
+) -> Result<()> {
+    let name = ah_extras::gateway_launch::HANDED_OFF_CONNECTORS_ENV;
+    env_vars.retain(|(key, _)| key != name);
+    if connectors.is_empty() {
+        return Ok(());
+    }
+    let list = std::env::join_paths(connectors)
+        .context("a connector's Extension directory cannot be put into a path list")?;
+    env_vars.push((name.to_string(), list.to_string_lossy().into_owned()));
+    Ok(())
+}
+
 /// The Extensions request stored with a session
 /// ([`crate::models::InternalSession::extras_request`]): `None` when its task
 /// named no Extension, an error naming the reason when one was stored but
@@ -1735,6 +1765,10 @@ fn rest_provider_credential_roles(agent_software: &AgentSoftware) -> &'static [C
         AgentSoftware::Goose | AgentSoftware::Qwen => &[llm_credentials::OPENAI_API_KEY_ROLE],
         AgentSoftware::Grok => &[llm_credentials::XAI_API_KEY_ROLE],
         AgentSoftware::Muse => &[llm_credentials::META_API_KEY_ROLE],
+        // `cursor-agent` reads `CURSOR_API_KEY` (specs/3rd-Party-Agents/Cursor-CLI.md
+        // "API key authentication"), the credential its recovery registry
+        // entry declares; `ah cursor-cli` passes it on in the environment.
+        AgentSoftware::CursorCli => &[llm_credentials::CURSOR_API_KEY_ROLE],
         // Keep the historical generic OpenAI fallback for agent families
         // without a dedicated REST-provider contract. The endpoint mapping is
         // likewise generic in `configure_llm_provider_env_vars` below.
@@ -1791,10 +1825,19 @@ fn rest_provider_credential_transport(
         // Muse reads `META_API_KEY` (`llm_credentials::META_API_KEY_ROLE`,
         // released by `configure_llm_provider_env_vars`) and `ah muse` applies
         // the same precedence to it before spawning `muse` (Muse campaign M4).
-        | AgentSoftware::Muse => RestProviderCredentialTransport::EnvironmentComplete,
-        AgentSoftware::CursorCli
-        | AgentSoftware::Cursor
-        | AgentSoftware::AntiGravity
+        | AgentSoftware::Muse
+        // Supported recovery entries (M2 P9b, Agent-Session-Supervision D2:
+        // no credential in a launch argv, where any local user can read it).
+        // Cursor CLI reads `CURSOR_API_KEY`, as its registry entry declares;
+        // `ah cursor-cli` leaves an exported key in place of its custom-endpoint
+        // placeholder and passes it to `cursor-agent` in the environment
+        // (`AgentStartArgs::exported_credential_reaches_custom_endpoint`).
+        | AgentSoftware::CursorCli
+        // `agy` has no API-key surface at all: it authenticates with its own
+        // stored login (specs/3rd-Party-Agents/AntiGravity.md), and its
+        // launcher never read the `--llm-api-key` it was handed.
+        | AgentSoftware::AntiGravity => RestProviderCredentialTransport::EnvironmentComplete,
+        AgentSoftware::Cursor
         | AgentSoftware::Antigravity
         | AgentSoftware::Acp
         | AgentSoftware::CloudCodex
@@ -2047,9 +2090,10 @@ fn configure_llm_provider_env_vars_with(
 /// credential) is refused, as is one whose configured key is not in hand
 /// (read back after a restart; the caller fills it from the session's vault
 /// first). An agent whose provider contract needs the command line
-/// (`--llm-api-key`, or Muse's `--llm-api` endpoint) is refused too: a cloud
-/// VM session launch carries environment variables to the agent, not
-/// arguments. Each error names what cannot be carried, so the caller can
+/// (`--llm-api-key`, or the `--llm-api` endpoint of Muse and Cursor CLI) is
+/// refused too: a cloud VM session launch carries environment variables to
+/// the agent, not arguments. So is `agy`, which reads no provider endpoint or
+/// key at all. Each error names what cannot be carried, so the caller can
 /// refuse the launch before anything is booted.
 pub fn cloud_guest_llm_provider_env(
     agent_software: &AgentSoftware,
@@ -2077,10 +2121,21 @@ pub fn cloud_guest_llm_provider_env(
              (`--llm-api-key`), which a cloud VM session launch does not carry"
         );
     }
-    if *agent_software == AgentSoftware::Muse {
+    // Muse and Cursor CLI read no endpoint variable: the launcher's `--llm-api`
+    // becomes their `--base-url` / `--endpoint`.
+    if matches!(
+        agent_software,
+        AgentSoftware::Muse | AgentSoftware::CursorCli
+    ) {
         anyhow::bail!(
             "agent `{agent}` takes its LLM provider endpoint only on the command line \
              (`--llm-api`), which a cloud VM session launch does not carry"
+        );
+    }
+    if *agent_software == AgentSoftware::AntiGravity {
+        anyhow::bail!(
+            "agent `{agent}` reads no LLM provider endpoint or key; it authenticates with its \
+             own stored login, so a cloud VM session launch cannot pin it to the session's provider"
         );
     }
     let mut env_vars = Vec::new();
@@ -4514,6 +4569,12 @@ impl TaskExecutor {
         let mut envelope =
             envelope_launch(launch_context.plan.as_ref(), &agent_type, &mut env_vars);
         envelope.env_remove.extend(telemetry.remove);
+        // M7d: as on the first launch, the launcher brokers only the
+        // connectors this server names below, never ones this process
+        // inherited (`push_brokered_connectors_env`).
+        envelope
+            .env_remove
+            .push(ah_extras::gateway_launch::HANDED_OFF_CONNECTORS_ENV.to_string());
         // The relaunch runs under the same sandbox and tool allow-list as the
         // first launch (`start_task_inner`); before the sandbox flags were
         // rendered here too, a relaunched direct-launcher session kept the
@@ -4546,8 +4607,9 @@ impl TaskExecutor {
         // launch wrote does not survive a park (`cleanup_session_socket`) or a
         // server restart. A request that cannot be read, or Extensions that can
         // no longer be resolved or materialized, refuse the relaunch.
+        let mut brokered_connectors = Vec::new();
         if let Some(extras_request) = stored_task_extras_request(&session, session_id)? {
-            let mcp_config = self
+            let (mcp_config, brokered) = self
                 .consume_task_extras(session_id, &session, None, &extras_request)
                 .await
                 .with_context(|| format!("refusing to relaunch session {session_id}"))?;
@@ -4555,7 +4617,12 @@ impl TaskExecutor {
                 extra_cli_args.push("--mcp-config".to_string());
                 extra_cli_args.push(mcp_config.to_string_lossy().into_owned());
             }
+            brokered_connectors = brokered;
         }
+        // M7d: the relaunch brokers the task's connectors as the first launch
+        // did, and only those.
+        push_brokered_connectors_env(&mut env_vars, &brokered_connectors)
+            .with_context(|| format!("refusing to relaunch session {session_id}"))?;
         // The task's LLM provider, as on the first launch. Read back after a
         // server restart, the record holds its endpoint only: the configured
         // credential is the one kept at rest in the vault for this session
@@ -4750,7 +4817,19 @@ impl TaskExecutor {
         Ok(())
     }
 
-    /// Inject newline-terminated terminal input into a connected recorder.
+    /// Inject terminal input into a connected recorder, ended with Enter as
+    /// a terminal sends it: a carriage return (`\r`).
+    ///
+    /// A TUI agent reads its terminal in raw mode, where Enter is `\r` and a
+    /// line feed is Ctrl+J: Claude Code's input inserts a line break for it
+    /// and does not submit, so a message ended with `\n` was typed into its
+    /// prompt and never sent (found by the Manager's full-loop end-to-end
+    /// test: the Manager's decision reached the leaf's terminal and the leaf
+    /// never ran its next turn). A program reading its terminal line by line
+    /// (canonical mode) gets the `\r` translated to `\n` by the terminal
+    /// (`ICRNL`, <https://man7.org/linux/man-pages/man3/termios.3.html>), so
+    /// it reads one line, as before. Line feeds inside `message` are kept:
+    /// a TUI shows them as line breaks within the one message.
     ///
     /// This is the fallback delivery route for a live session whose launcher
     /// registered no structured-prompt consumer (every one-turn
@@ -4762,7 +4841,7 @@ impl TaskExecutor {
     /// a silent success.
     pub async fn inject_message(&self, session_id: &str, message: &str) -> anyhow::Result<()> {
         let mut payload = message.as_bytes().to_vec();
-        payload.push(b'\n');
+        payload.push(b'\r');
         self.deliver_terminal_control(session_id, TaskManagerMessage::InjectInput(payload))
             .await
     }
@@ -5279,14 +5358,17 @@ impl TaskExecutor {
         )
     }
 
-    /// Department SaaS Connectors M7f (operator decision E): refuse a session
-    /// whose task's Extension set has a connector declaring `shield_patterns`,
-    /// before its workspace is provisioned and before its launch is routed
-    /// (local, a remote REST executor or a delegated VM). No route from this
-    /// server hands the patterns to the session's LLM proxy
-    /// ([`crate::extras_consume::SERVER_LAUNCH_UNSHIELDED_WHY`]). A session
-    /// whose task named no Extensions is not consumed and so not checked.
-    async fn refuse_unshielded_connector_shield_patterns(
+    /// Department SaaS Connectors M7f (operator decision E) and decision F3:
+    /// refuse a session whose task's Extension set has a connector declaring
+    /// `shield_patterns`, or, under a third-party grant, a connector declaring
+    /// a credential, before its workspace is provisioned and before its launch
+    /// is routed (local, a remote REST executor or a delegated VM). No route
+    /// from this server hands the patterns to the session's LLM proxy
+    /// ([`crate::extras_consume::SERVER_LAUNCH_UNSHIELDED_WHY`]), and no broker
+    /// may hold a third-party session's connector credential until M8. A
+    /// session whose task named no Extensions is not consumed and so not
+    /// checked.
+    async fn refuse_unlaunchable_connector_set(
         &self,
         session_id: &str,
         internal_session: &crate::models::InternalSession,
@@ -5296,12 +5378,15 @@ impl TaskExecutor {
             return Ok(());
         };
         let scope = self.extras_config_scope(session_id, internal_session).await;
-        crate::extras_consume::refuse_unshielded_connector_shield_patterns(
+        crate::extras_consume::refuse_unlaunchable_connector_set(
             &self.db,
             &scope,
             &request,
             &Self::extras_store_with_builtins(),
             &self.entitlement_source,
+            // The grant marker of this process, as the gateway this path
+            // wraps connector servers in is told (`translate_and_materialize`).
+            ah_config_types::session_trust::third_party_grant_presence_from_env(),
         )
         .await
         .with_context(|| format!("refusing to launch session {session_id}"))
@@ -5321,14 +5406,16 @@ impl TaskExecutor {
     /// Returns the session's Extension MCP configuration file when the set's
     /// MCP servers reach the agent through its launch (Claude Code), for the
     /// caller to pass as `--mcp-config`
-    /// ([`session_extension_mcp_config`]).
+    /// ([`session_extension_mcp_config`]), and the directories of the set's
+    /// credentialed connectors, which the launcher brokers
+    /// ([`crate::extras_consume::ConsumedExtras::brokered_connectors`]).
     async fn consume_task_extras(
         &self,
         session_id: &str,
         internal_session: &crate::models::InternalSession,
         provisioned_workspace: Option<&std::path::Path>,
         request: &ah_rest_api_contract::ExtrasRequest,
-    ) -> Result<Option<PathBuf>> {
+    ) -> Result<(Option<PathBuf>, Vec<PathBuf>)> {
         let workspace_root: PathBuf = provisioned_workspace
             .map(|p| p.to_path_buf())
             .unwrap_or_else(|| PathBuf::from(&internal_session.session.workspace.mount_path));
@@ -5376,11 +5463,14 @@ impl TaskExecutor {
                     launch_mcp_servers = consumed.launch_mcp_servers.len(),
                     "Consumed structured ExtrasRequest into task workspace"
                 );
-                session_extension_mcp_config(session_id, &consumed.launch_mcp_servers)
-                    .with_context(|| format!("refusing to launch session {session_id}"))
+                let mcp_config =
+                    session_extension_mcp_config(session_id, &consumed.launch_mcp_servers)
+                        .with_context(|| format!("refusing to launch session {session_id}"))?;
+                Ok((mcp_config, consumed.brokered_connectors))
             }
             Ok(None) => session_extension_mcp_config(session_id, &[])
-                .with_context(|| format!("refusing to launch session {session_id}")),
+                .with_context(|| format!("refusing to launch session {session_id}"))
+                .map(|mcp_config| (mcp_config, Vec::new())),
             Err(err) => Err(err.context(format!(
                 "refusing to launch session {session_id}: its Extensions could not be resolved \
                  or materialized"
@@ -6017,13 +6107,13 @@ impl TaskExecutor {
             }
         };
 
-        // Department SaaS Connectors M7f (decision E): a task whose
-        // connectors declare `shield_patterns` cannot run from this server,
+        // Department SaaS Connectors M7f (decision E) and decision F3: a task
+        // whose connectors declare `shield_patterns`, or a third-party task
+        // whose connectors declare credentials, cannot run from this server,
         // whichever way it would be routed below; it is refused before its
         // workspace is provisioned, and its own record says why.
-        if let Err(error) = self
-            .refuse_unshielded_connector_shield_patterns(session_id, &internal_session)
-            .await
+        if let Err(error) =
+            self.refuse_unlaunchable_connector_set(session_id, &internal_session).await
         {
             error!(session_id = %session_id, error = %format!("{error:#}"), "refusing to launch");
             let _ = self
@@ -6245,9 +6335,13 @@ impl TaskExecutor {
             (Ok(_), None) => None,
         };
         let mut extension_mcp_config: Option<PathBuf> = None;
+        let mut brokered_connectors: Vec<PathBuf> = Vec::new();
         if let Some(consumed) = consumed {
             match consumed {
-                Ok(mcp_config) => extension_mcp_config = mcp_config,
+                Ok((mcp_config, brokered)) => {
+                    extension_mcp_config = mcp_config;
+                    brokered_connectors = brokered;
+                }
                 Err(error) => {
                     // The task's Extensions were refused, or could not be resolved or
                     // materialized: the agent does not start, and the session's own
@@ -6454,6 +6548,12 @@ impl TaskExecutor {
             extra_cli_args.push(mcp_config.to_string_lossy().into_owned());
         }
         let mut env_vars = self.agent_env_overrides.clone();
+        // Department SaaS Connectors M7d: the task's credentialed connectors,
+        // handed to the launcher, which starts the session's egress broker for
+        // them and gives their servers (in the `--mcp-config` above) its proxy
+        // and CA; their credentials reach the session only as placeholders.
+        push_brokered_connectors_env(&mut env_vars, &brokered_connectors)
+            .with_context(|| format!("refusing to launch session {session_id}"))?;
         // The task's launch envelope, rendered from the copy stored on the task
         // row (`crate::sub_session_workspace`): its launcher flags, its
         // supervisor channel, and the credential scrub (`envelope_launch`).
@@ -6882,6 +6982,9 @@ impl TaskExecutor {
         // inherits the daemon's own telemetry variables (`session_telemetry_env`).
         let mut env_remove = envelope.env_remove;
         env_remove.extend(telemetry_remove);
+        // M7d: the launcher brokers only the connectors this server named
+        // (`push_brokered_connectors_env`), never ones this process inherited.
+        env_remove.push(ah_extras::gateway_launch::HANDED_OFF_CONNECTORS_ENV.to_string());
 
         // The last check, held across the spawn and the registration: a stop
         // or cancel either reached the launch before this point, and the agent

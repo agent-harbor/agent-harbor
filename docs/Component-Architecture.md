@@ -409,7 +409,7 @@ install:
   - `ah-imds-firewall.service` (SC13 IMDS leak guard).
 - The `apt.agent-harbor.com` repo metadata files.
 
-`packaging/appimage/` produces a portable AppImage; `packaging/portable/`
+The Linux AppImage is the Electron app's; `packaging/portable/`
 produces a tarball with no system-wide install.
 
 ### 1.4.3 Linux containers — GHCR images
@@ -855,8 +855,10 @@ relay), `crates/ah-acp-bridge/`, `crates/ah-agents/src/acp.rs`,
 `ah` CLI commands discover an already-running server via the PID
 file. If no PID file exists (or the recorded PID is stale), they
 spawn the hidden `ah daemon serve --daemon-child` (with `--rest-host …`
-where a caller needs one), wait up to `DEFAULT_DAEMON_DISCOVERY_TIMEOUT` for the
-new server's PID file to materialize, and proceed.
+where a caller needs one), wait up to the daemon discovery timeout (120 s;
+`AH_DAEMON_DISCOVERY_TIMEOUT` overrides it, see
+[Auto-Daemonization.md](../specs/Auto-Daemonization.md)) for the new
+server's PID file to materialize, and proceed.
 
 Discovery is read-only for observer commands (`ah session list`, `ah
 session show`) — they connect if a server is already running but do
@@ -3150,8 +3152,8 @@ Tokio `broadcast::Sender<SessionEvent>` instances feed:
 
 ## 14.1 Linux native packages
 
-`packaging/nfpm/` produces `.deb`, `.rpm`, `.apk`. `packaging/appimage/`
-produces a portable AppImage. `packaging/portable/` produces a
+`packaging/nfpm/` produces `.deb`, `.rpm`, `.apk`. The Linux AppImage
+is the Electron app's. `packaging/portable/` produces a
 no-install tarball. `packaging/systemd/` ships the systemd units
 described in Part 1.4.2.
 

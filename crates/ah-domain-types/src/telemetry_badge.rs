@@ -244,6 +244,12 @@ pub enum BadgePullRequestAction {
     Updated,
     /// The session merged the request.
     Merged,
+    /// A session's checkout showed the request merged into its repository's
+    /// default branch (§ "Merges observed in Git"). Like `Updated` it only
+    /// changes a request the ledger already has: it marks the observer's own
+    /// row merged when the observed head is one the row's user produced or
+    /// last saw, and never admits a request.
+    MergeObserved,
 }
 
 impl BadgePullRequestAction {
@@ -253,6 +259,7 @@ impl BadgePullRequestAction {
             Self::Opened => "opened",
             Self::Updated => "updated",
             Self::Merged => "merged",
+            Self::MergeObserved => "merge_observed",
         }
     }
 }

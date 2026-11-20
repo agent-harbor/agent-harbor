@@ -5,14 +5,15 @@
  * The Marketplace **Department Connectors** tab (Department SaaS Connectors
  * M6, `specs/Department-SaaS-Connectors.md` "WebUI Surface"). It lists the
  * `saas-connector` and `department-preset` Extensions grouped by department,
- * each connector card showing its access-policy mode, allowed egress hosts
- * and tool tiers, and below them the queue of held write-gated tool calls as
- * read-only proposal cards.
+ * each connector card showing its vault credential health badge (operator
+ * decision R, from `GET /api/v1/extensions/{name}/credential-status`), its
+ * access-policy mode, allowed egress hosts and tool tiers, and below them the
+ * queue of held write-gated tool calls as proposal cards with their role
+ * spend envelope and, on a pending card, **Approve & Execute** / **Reject
+ * with Feedback** (operator decision Q).
  *
- * Everything here is read-only. Not built, because operator decisions govern
- * them: the vault credential health badge and the "remaining role spend
- * envelope" (decision R), the **Configure Credentials** wizard (decisions H
- * and F), and Approve / Reject actions (decision Q).
+ * The catalog is read-only. Not built yet: the **Configure Credentials**
+ * wizard (decisions H and F).
  */
 
 import { createResource, createSignal, For, Show } from 'solid-js';
@@ -27,21 +28,36 @@ import {
 import {
   loadProposalQueue,
   PROPOSAL_QUEUE_FILTERS,
+  type DecideConnectorProposals,
   type ListConnectorProposals,
   type ProposalQueueFilter,
 } from '~/viewmodel/connector-proposal-card-vm';
+import {
+  loadCredentialHealth,
+  type CredentialHealth,
+  type CredentialHealthBadge,
+  type GetExtensionCredentialStatus,
+} from '~/viewmodel/connector-credential-health-vm';
 import { ConnectorProposalCardView } from './ConnectorProposalCard';
 
-/** What the tab reads; the default is the live REST client. */
+/** What the tab reads and sends; the default is the live REST client. */
 export interface DepartmentConnectorsTabServices extends DepartmentConnectorsServices {
   listConnectorProposals: ListConnectorProposals;
+  getExtensionCredentialStatus: GetExtensionCredentialStatus;
+  /** Approve & Execute / Reject with Feedback (operator decision Q). */
+  decideConnectorProposals: DecideConnectorProposals;
 }
 
 const liveServices: DepartmentConnectorsTabServices = {
   listSaasConnectors: () => apiClient.listSaasConnectors(),
   listDepartmentPresets: () => apiClient.listDepartmentPresets(),
+  getExtensionCredentialStatus: name => apiClient.getExtensionCredentialStatus(name),
   listConnectorProposals: query =>
     apiClient.listConnectorProposals(query.status ? { status: query.status } : {}),
+  decideConnectorProposals: {
+    approve: (id, request) => apiClient.approveConnectorProposal(id, request),
+    reject: (id, note) => apiClient.rejectConnectorProposal(id, note),
+  },
 };
 
 const MODE_CLASS: Record<string, string> = {
@@ -68,8 +84,79 @@ function Chips(props: { items: string[]; testId?: string; tone?: string; empty?:
   );
 }
 
-function ConnectorCardView(props: { card: ConnectorCard }) {
+const BADGE_CLASS: Record<CredentialHealthBadge, string> = {
+  Connected: 'bg-emerald-400/15 text-emerald-400',
+  'Token Expired': 'bg-amber-400/15 text-amber-400',
+  'Needs Setup': 'bg-red-400/15 text-red-400',
+};
+
+/** The vault credential health badge, or why there is none. */
+function CredentialHealthView(props: { name: string; health: CredentialHealth | undefined }) {
+  const badge = () => (props.health?.kind === 'badge' ? props.health.badge : undefined);
+  const reason = () => (props.health?.kind === 'unavailable' ? props.health.reason : undefined);
+  const rows = () =>
+    props.health?.kind === 'badge' || props.health?.kind === 'unavailable'
+      ? props.health.credentials
+      : [];
+  return (
+    <div class="mt-2 text-xs" data-testid={`credential-health-${props.name}`}>
+      <Show when={props.health === undefined || props.health.kind === 'loading'}>
+        <span class="text-muted">Checking credentials…</span>
+      </Show>
+      <Show when={props.health?.kind === 'none-declared'}>
+        <span class="text-muted">No credentials needed</span>
+      </Show>
+      <Show when={badge()}>
+        {current => (
+          <span
+            class={`rounded-full px-2 py-0.5 ${BADGE_CLASS[current()]}`}
+            data-testid={`credential-badge-${props.name}`}
+          >
+            {current()}
+          </span>
+        )}
+      </Show>
+      <Show when={reason()}>
+        {text => (
+          <span class="text-amber-400" data-testid={`credential-unavailable-${props.name}`}>
+            Credential status unavailable: {text()}
+          </span>
+        )}
+      </Show>
+      <Show when={rows().length > 0}>
+        <ul class="mt-1 space-y-0.5 font-mono text-[11px] text-secondary">
+          <For each={rows()}>
+            {row => (
+              <li>
+                {row.name} ({row.kind}): {row.state}
+                <Show when={row.service}>{service => <span> · service {service()}</span>}</Show>
+                <Show when={row.expiresAt}>
+                  {expiry => <span> · token expires {expiry()}</span>}
+                </Show>
+                <Show when={row.intersectedHosts && row.intersectedHosts.length > 0}>
+                  <span> · released to {row.intersectedHosts!.join(', ')}</span>
+                </Show>
+                <Show when={row.problem}>
+                  {problem => <span class="text-amber-400"> · {problem()}</span>}
+                </Show>
+              </li>
+            )}
+          </For>
+        </ul>
+      </Show>
+    </div>
+  );
+}
+
+function ConnectorCardView(props: {
+  card: ConnectorCard;
+  getCredentialStatus: GetExtensionCredentialStatus;
+}) {
   const card = () => props.card;
+  const [health] = createResource(
+    () => card().name,
+    name => loadCredentialHealth(props.getCredentialStatus, name),
+  );
   const mode = () => card().accessMode;
   const titleId = () => `connector-${card().name}-title`;
   return (
@@ -102,6 +189,7 @@ function ConnectorCardView(props: { card: ConnectorCard }) {
         </span>
       </div>
       <p class="mt-1 text-xs text-secondary">{card().description}</p>
+      <CredentialHealthView name={card().name} health={health()} />
       <dl class="mt-2 space-y-1.5 text-xs">
         <div>
           <dt class="text-muted">Allowed egress hosts</dt>
@@ -166,7 +254,10 @@ function PresetCardView(props: { card: PresetCard }) {
   );
 }
 
-function GroupView(props: { group: DepartmentGroup }) {
+function GroupView(props: {
+  group: DepartmentGroup;
+  getCredentialStatus: GetExtensionCredentialStatus;
+}) {
   const headingId = () => `department-group-${props.group.id}`;
   return (
     <section
@@ -182,15 +273,21 @@ function GroupView(props: { group: DepartmentGroup }) {
       </h3>
       <For each={props.group.presets}>{card => <PresetCardView card={card} />}</For>
       <div class="grid gap-2 md:grid-cols-2">
-        <For each={props.group.connectors}>{card => <ConnectorCardView card={card} />}</For>
+        <For each={props.group.connectors}>
+          {card => (
+            <ConnectorCardView card={card} getCredentialStatus={props.getCredentialStatus} />
+          )}
+        </For>
       </div>
     </section>
   );
 }
 
-function ProposalQueue(props: { list: ListConnectorProposals }) {
+function ProposalQueue(props: { list: ListConnectorProposals; decide: DecideConnectorProposals }) {
   const [filter, setFilter] = createSignal<ProposalQueueFilter>('pending');
-  const [queue] = createResource(filter, current => loadProposalQueue(props.list, current));
+  const [queue, { refetch }] = createResource(filter, current =>
+    loadProposalQueue(props.list, current),
+  );
   return (
     <section aria-labelledby="proposal-queue-title" class="space-y-2" data-testid="proposal-queue">
       <div class="flex flex-wrap items-center justify-between gap-2">
@@ -248,7 +345,15 @@ function ProposalQueue(props: { list: ListConnectorProposals }) {
                   </p>
                 }
               >
-                {card => <ConnectorProposalCardView card={card} />}
+                {card => (
+                  <ConnectorProposalCardView
+                    card={card}
+                    decide={props.decide}
+                    onSettled={reload => {
+                      if (reload) void refetch();
+                    }}
+                  />
+                )}
               </For>
             </div>
           );
@@ -290,13 +395,21 @@ export function DepartmentConnectors(props: { services?: DepartmentConnectorsTab
                 each={state().groups}
                 fallback={<p class="text-sm text-secondary">No department connectors offered.</p>}
               >
-                {group => <GroupView group={group} />}
+                {group => (
+                  <GroupView
+                    group={group}
+                    getCredentialStatus={name => services().getExtensionCredentialStatus(name)}
+                  />
+                )}
               </For>
             </>
           )}
         </Show>
       </Show>
-      <ProposalQueue list={query => services().listConnectorProposals(query)} />
+      <ProposalQueue
+        list={query => services().listConnectorProposals(query)}
+        decide={services().decideConnectorProposals}
+      />
     </div>
   );
 }

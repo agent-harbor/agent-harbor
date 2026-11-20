@@ -496,11 +496,15 @@ fn passthrough_debug_log(event: &str, fields: Option<&str>) {
         .filter(|fields| !fields.trim().is_empty())
         .map(|fields| format!(",{fields}"))
         .unwrap_or_default();
-    let _ = writeln!(
-        file,
-        "{{\"event\":\"passthrough-{event}\",\"pid\":{}{extra}}}",
+    // One `write(2)` per line: the file is shared by every shimmed process of
+    // a launch, and `O_APPEND` keeps a single small write whole, while
+    // `writeln!` on a `File` may split a line into several writes that
+    // another process's line can land between.
+    let line = format!(
+        "{{\"event\":\"passthrough-{event}\",\"pid\":{}{extra}}}\n",
         std::process::id()
     );
+    let _ = file.write_all(line.as_bytes());
 }
 
 fn truncate_for_log(value: &str, max_chars: usize) -> String {

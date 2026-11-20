@@ -598,36 +598,6 @@ ci-backstore-macos:
     just check
     just test-rust-package-focused agentharborfs-backstore-macos
 
-# ============================================================================
-# Nix Package Installation Testing
-# ============================================================================
-# Test Nix package installation across multiple Linux distributions
-# See tests/nix-install-test/README.md for details
-
-# Test Nix installation using docker-test.sh with any args
-# Examples:
-#   just test-nix-install all                    # Test all 14 default distros (batch mode)
-#   just test-nix-install --watch                # Watch all distros with live updates
-#   just test-nix-install --watch fedora:41      # Watch specific distro
-#   just test-nix-install --clean --watch fedora:41  # Clean cache, then watch
-#   just test-nix-install --cache-packages all   # Cache packages for faster reruns
-#   just test-nix-install list                   # List available distros
-# Default runs: all (batch mode with all 14 default distros)
-test-nix-install +ARGS="all":
-    {{root-dir}}/tests/nix-install-test/docker-test.sh {{ARGS}}
-
-# List available distros for Nix installation testing
-test-nix-install-list:
-    {{root-dir}}/tests/nix-install-test/docker-test.sh list
-
-# Regression test: ensure PR build detection does not disable native install on main builds
-test-nix-install-pr-build-context:
-    {{root-dir}}/tests/nix-install-test/test-pr-build-context.sh
-
-# Regression test: ensure native install backends include tmux installation
-test-nix-install-native-tmux:
-    {{root-dir}}/tests/nix-install-test/test-native-installer-tmux.sh
-
 # Build the reusable Docker image used by the Home Manager switch-flow test.
 prepare-nix-home-manager-switch-base:
     {{root-dir}}/tests/nix-home-manager-switch/prepare-base-image.sh
@@ -680,15 +650,6 @@ test-nix-darwin-switch:
 # running system-switch, home-switch, or any live activation.
 test-local-dotfiles-agent-harbor-build:
     {{root-dir}}/tests/local-dotfiles-agent-harbor-build.sh
-
-# Update install.nix with current store path for the local system
-# This updates the default path for the current architecture (or sets to null if not built)
-test-nix-install-update:
-    ./scripts/test-nix-install-update.sh
-
-# Reset all store paths to null in install.nix (useful before releases)
-test-nix-install-reset:
-    ./scripts/test-nix-install-reset.sh
 
 # ============================================================================
 # Local Nix Profile Installation
@@ -1342,9 +1303,10 @@ test-ah-cli-integration-linux *args: clean-ci-skipped-tests
     "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p ah-cli --profile single --no-tests=fail --test session_report --test supervisor_notify_endpoint --test daemon_rest --test recorder_daemon_channel --test unsandboxed_stop_reaps_agent_tree --test sub_session_reporting -E "not (binary(sub_session_reporting) & test(/sandbox/))"'"$({{quote-args}})"
 
 # The ah-cli suites that launch the real sandbox: the sandboxed
-# `sub_session_reporting` tests (`ah <agent>` in the default posture) and
-# `sandbox_repository_boundary` without its ZFS-only tests (see
-# SANDBOX_REPOSITORY_BOUNDARY_ZFS_TESTS). They need unprivileged user
+# `sub_session_reporting` tests (`ah <agent>` in the default posture),
+# `connector_broker_launch` (a brokered SaaS connector session, Department SaaS
+# Connectors M7d) and `sandbox_repository_boundary` without its ZFS-only tests
+# (see SANDBOX_REPOSITORY_BOUNDARY_ZFS_TESTS). They need unprivileged user
 # namespaces, the systemd user bus and a writable delegated cgroup -- the
 # boundary suite subdivides the cgroup it runs in rather than asking systemd for
 # a scope, so `in-delegated-cgroup.sh` enters a `Delegate=yes` scope unless the
@@ -1356,7 +1318,7 @@ test-ah-cli-integration-linux *args: clean-ci-skipped-tests
 # the job uploads them.
 [positional-arguments]
 test-sandboxed-session-suites-linux *args:
-    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" "{{root-dir}}/scripts/in-delegated-cgroup.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p ah-cli --profile single --no-tests=fail --test sub_session_reporting --test sandbox_repository_boundary -E "(binary(sub_session_reporting) & test(/sandbox/)) | (binary(sandbox_repository_boundary) & not test(/^({{SANDBOX_REPOSITORY_BOUNDARY_ZFS_TESTS}})$/))"'"$({{quote-args}})"
+    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" "{{root-dir}}/scripts/in-delegated-cgroup.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p ah-cli --profile single --no-tests=fail --test sub_session_reporting --test connector_broker_launch --test sandbox_repository_boundary -E "(binary(sub_session_reporting) & test(/sandbox/)) | binary(connector_broker_launch) | (binary(sandbox_repository_boundary) & not test(/^({{SANDBOX_REPOSITORY_BOUNDARY_ZFS_TESTS}})$/))"'"$({{quote-args}})"
 
 # The ZFS-only `sandbox_repository_boundary` tests, for a host with a ZFS pool
 # and the ah-fs-snapshots daemon (`just create-test-filesystems`,
@@ -2283,7 +2245,7 @@ test-prepared-incus-snapshot-recipe:
 test-portable-linux-tarball-upgrade:
     @./tests/portable-linux-upgrade/run-portable-tarball-upgrade-test.sh
 
-# Run the Linux-only portable/AppImage evidence-bundle gate over fresh Docker proofs.
+# Run the Linux-only portable evidence-bundle gate over a fresh Docker proof.
 test-portable-linux-evidence-gate:
     @./tests/portable-linux-upgrade/run-portable-linux-evidence-gate.sh
 
@@ -2308,18 +2270,6 @@ test-package-activation-release-gate-self-test:
 # Run the Linux-verifiable package/prepared harness log hygiene gate.
 test-package-test-log-hygiene:
     @./tests/package-test-log-hygiene/run-package-test-log-hygiene-test.sh
-
-# Run the Linux-only AppImage side-by-side activation proof.
-test-appimage-linux-upgrade:
-    @./tests/appimage-linux-upgrade/run-appimage-upgrade-test.sh
-
-# Run the Linux-only AppImage rollback fault-injection proof.
-test-appimage-linux-rollback-upgrade:
-    @./tests/appimage-linux-upgrade/run-appimage-rollback-upgrade-test.sh
-
-# Run the Linux-only AppImage post-takeover publication-failure rollback proof.
-test-appimage-linux-post-takeover-rollback-upgrade:
-    @./tests/appimage-linux-upgrade/run-appimage-post-takeover-rollback-upgrade-test.sh
 
 # Download and validate local voice model caches.
 voice-models *args:
@@ -3265,6 +3215,21 @@ test-zfs-cleanup-scope:
 test-umount-fuse-scope:
     scripts/tests/test-umount-fuse-scope.sh
 
+# Verify that winfsp-rebaseall-kill-scope.ps1 (used by
+# scripts/winfsp-rebaseall.bat) kills only a process whose own executable
+# lives under the target Git-Bash root's usr\bin, never every bash.exe/
+# mintty.exe/dash.exe/sh.exe/ssh-agent.exe/ssh-pageant.exe on the machine
+# (Windows only; a no-op PASS elsewhere).
+test-winfsp-rebaseall-kill-scope:
+    bash scripts/tests/test-winfsp-rebaseall-kill-scope.sh
+
+# Verify that winfsp-rebaseall.bat's consent gate actually refuses (kills
+# nothing, never reaches dash/rebaseall) without confirmation, and that a
+# confirmed `/y` run kills only the matched process and proceeds (Windows
+# only; a no-op PASS elsewhere).
+test-winfsp-rebaseall-consent-gate:
+    bash scripts/tests/test-winfsp-rebaseall-consent-gate.sh
+
 # Verify complete and inherited ZFS test delegation without mutating host ZFS.
 test-zfs-test-delegation:
     @scripts/tests/test-zfs-test-delegation.sh
@@ -4058,20 +4023,16 @@ test-cgroups:
 # Install Script Generation
 # ==========================
 
-# Generate a bundled install script for deployment with embedded store paths
-# Embeds lib/common.sh, install-nix.sh, and install-native.sh into a single
-# self-contained script suitable for curl|bash. Store paths are evaluated from
-# the Nix flake and embedded directly into the script, so no external JSON
-# file is needed at install time.
+# Generate the bundled install script served at https://install.agent-harbor.com
+# (scripts/bundle-install-script.sh): a POSIX sh entry, then install/lib/common.sh,
+# install/install-native.sh and install/install.sh. It embeds nothing built at
+# bundle time except its provenance (GIT_COMMIT_SHA, GIT_PR_URL).
 #
 # Usage:
 #   just generate-install-script                    # Use default output dir
 #   just generate-install-script ./output           # Custom output dir
-#
-# Note: CI uses nix-pkg-build.sh metadata to get store paths from build artifacts.
-# This recipe is for local development, evaluating paths directly from the flake.
 generate-install-script OUTPUT_DIR="apps/docs.agent-harbor.com/public":
-    ./scripts/generate-install-script.sh "{{OUTPUT_DIR}}"
+    ./scripts/bundle-install-script.sh "{{OUTPUT_DIR}}"
 
 # Agent Harbor Dev Site Development Targets
 # ==========================================
@@ -4263,6 +4224,13 @@ webui-storybook: webui-build-libs
 # Capture Storybook screenshots for visual design review
 webui-screenshot-stories *args:
     cd webui/app && npx tsx scripts/capture-storybook-screenshots.ts {{args}}
+
+# Measure how quickly stories populate under simulated network profiles
+# (WTA-AREQ12): opens each story against a running Storybook and prints the
+# readiness marks as JSON. Example:
+#   just webui-measure-readiness --story pages-home--default --profile slow-3g
+webui-measure-readiness *args:
+    cd webui/app && npx tsx scripts/measure-story-readiness.ts {{args}}
 
 # Capture Slint Tier-1 launcher screenshots for visual design review
 launcher-screenshot-stories output="target/visual-captures/launcher":
@@ -4763,6 +4731,12 @@ test-attic-workflow-contract:
 test-package-store-symlinks:
     @"{{root-dir}}/tests/package-store-symlink-test"
 
+# Validate that the portable Linux tarball carries the polkit policy, oq,
+# ah-mcp-connector and llm-api-proxy, and that verify-portable-linux-tarballs
+# rejects one without.
+test-portable-linux-tarball-contents:
+    @"{{root-dir}}/tests/portable-linux-tarball-contents-test"
+
 # Validate the Windows WebUI release check's launch, fail-fast and diagnostics.
 test-assert-webui-ps1:
     @"{{root-dir}}/tests/assert-webui-ps1-test"
@@ -4775,14 +4749,99 @@ test-release-shell-tools:
 test-collect-windows-artifacts:
     @"{{root-dir}}/tests/collect-windows-artifacts-test"
 
+# Validate that collecting the Electron Linux packages takes exactly each
+# architecture's AppImage, deb and rpm (electron-builder's x64 AppImage name
+# carries no architecture), and that the release verify job requires them.
+test-collect-electron-artifacts:
+    @python3 "{{root-dir}}/tests/collect_electron_artifacts_test.py"
+
 # Validate that Nix bundler packages never reach the APT/YUM input and that a
 # repository is only built from the release's own package files.
 test-release-linux-repo-packages:
     @"{{root-dir}}/tests/release-linux-repo-packages-test"
 
+# Validate that the release bundles only agent-harbor-fs with the Nix bundler
+# and that its 2 GiB asset guard fails instead of moving a file (BPP-M2n).
+test-nix-bundler-release-outputs:
+    @python3 -I "{{root-dir}}/tests/nix_bundler_release_outputs_test.py"
+
+# Validate that the retired Linux AppImage activation channel has no launcher,
+# proof, recipe, bundler or gate family left (BPP-M2n).
+test-appimage-activation-channel-retired:
+    @python3 -I "{{root-dir}}/tests/appimage_activation_channel_retired_test.py"
+
 # Validate that the install script refuses an Intel Mac and requests the arm64 DMG on Apple Silicon.
 test-install-script-intel-macos:
     @"{{root-dir}}/tests/install-script-intel-macos-test"
+
+# The served install script runs under dash, busybox sh and bash (`curl | sh`),
+# and installs bash on Alpine when it is missing. Needs the dev shell (dash, busybox).
+test-install-script-posix-entry:
+    @"{{root-dir}}/tests/install-script-posix-entry-test"
+
+# The bundle's dispatcher, usage and options are install/install.sh's own.
+test-install-script-one-dispatcher:
+    @"{{root-dir}}/tests/install-script-one-dispatcher-test"
+
+# CI and the recipes run the served installer; scripts/install.sh is retired.
+test-install-script-ci-contract:
+    @"{{root-dir}}/tests/install-script-ci-contract-test"
+
+# The native route: derivative distributions, prerequisites, repository lines,
+# refusals, --dry-run and per-variant verification, on faked hosts.
+test-install-script-native-routes:
+    @"{{root-dir}}/tests/install-script-native-routes-test"
+
+# Which route each host takes: derivatives by ID, ID_LIKE and PATH, dnf or yum,
+# openSUSE/SLES refused, NixOS the module, non-x86_64 Linux refused (IS-M3).
+test-install-script-distro-detection:
+    @"{{root-dir}}/tests/install-script-distro-detection-test"
+
+# Re-running the installer: an installed variant is offered the upgrade
+# ([y/N]), left as it is on n or without a terminal, upgraded with --yes (IS-M3).
+test-install-script-rerun:
+    @"{{root-dir}}/tests/install-script-rerun-test"
+
+# Per-variant verification, --version refused on Linux before any command and
+# honoured on macOS (IS-M3).
+test-install-script-verify:
+    @"{{root-dir}}/tests/install-script-verify-test"
+
+# The Arch repository publishes agent-harbor.db and .files as regular files,
+# and the channel probe reads x86_64/agent-harbor.db (IS-M3). Needs repo-add
+# (the dev shell's pacman).
+test-arch-repo-files:
+    @python3 -I "{{root-dir}}/tests/arch_repo_files_test.py"
+
+# The Nix route is retired (IS-M2): NixOS gets the agent-harbor/nixpkgs
+# module's configuration and nothing installed, --nix and its options are
+# refused with exit 2, and a host with Nix takes the native route.
+test-install-script-nix-route:
+    @"{{root-dir}}/tests/install-script-nix-route-test"
+
+# The release and nix-ci publish the install script without Nix store paths,
+# and test-distro runs the distro harness (IS-M2). No network, no containers.
+test-install-script-release-contract:
+    @"{{root-dir}}/tests/install-script-release-contract-test"
+
+# The distro harness's own logic (matrix, docker invocation, outcome
+# judgement) with a fake docker. No containers.
+test-install-script-distro-harness:
+    @"{{root-dir}}/tests/install-script-distro-test/harness-test"
+
+# This branch's bundle piped into each distribution container's own sh
+# (--yes --variant agent-harbor-fs) against the production repositories, with
+# the outcome tests/install-script-distro-test/distro-test.sh expects per
+# distribution (nix-ci test-distro runs one distribution per job). Needs docker.
+#   just test-install-script-distro                 # every distribution
+#   just test-install-script-distro debian:12       # one
+test-install-script-distro +DISTROS="all":
+    "{{root-dir}}/tests/install-script-distro-test/distro-test.sh" run {{DISTROS}}
+
+# The same with --dry-run: each container shows its route and plan and
+# nothing is installed, even in the container. Needs docker.
+test-install-script-distro-dry-run +DISTROS="all":
+    "{{root-dir}}/tests/install-script-distro-test/distro-test.sh" run --dry-run {{DISTROS}}
 
 # Validate that the Homebrew cask is staged for Apple Silicon from the arm64 DMG alone.
 test-stage-homebrew-cask:
@@ -4792,9 +4851,25 @@ test-stage-homebrew-cask:
 test-stage-windows-cli:
     @python3 "{{root-dir}}/tests/stage_windows_cli_test.py"
 
-# Validate that the bundled oq is built from Cargo.lock's oq-core pin.
+# Validate the Windows onnxruntime.dll provisioning from the pinned NuGet
+# package (crafted packages over file:// URLs; no network).
+test-provision-onnxruntime-windows:
+    @python3 -I "{{root-dir}}/tests/provision_onnxruntime_windows_test.py"
+
+# Validate that the bundled oq is built from Cargo.lock's org-query pin.
 test-build-oq-from-cargo-lock:
     @python3 "{{root-dir}}/tests/build_oq_from_cargo_lock_test.py"
+
+# Validate that the apk and Arch packages conflict with the unrelated `oq`
+# package, and the deb and rpm do not (real nfpm packages).
+test-nfpm-oq-conflict:
+    @python3 "{{root-dir}}/tests/nfpm_oq_conflict_test.py"
+
+# Validate that the Nix-bundler agent-harbor-fs .deb and .rpm link the same
+# executables beside the bundler's own link, and that the whole agent-harbor
+# package is refused.
+test-bundle-linux-package:
+    @python3 "{{root-dir}}/tests/bundle_linux_package_test.py"
 
 # Package and import the real Playwright dependency closure with production rules.
 [positional-arguments]
@@ -6010,6 +6085,16 @@ test-mock-agent-integration:
 # Replay mock-agent session recordings (shows menu)
 replay-mock-agent-sessions:
     tests/tools/mock-agent/replay-recording.sh
+
+# Record REAL session data for the WebUI task page's Storybook stand-ins
+# (GUI activity feed, TUI terminal replay, RAW LLM traffic) by running scenario
+# files through `ah agent record` with the real codex/claude CLI on the mock
+# LLM. Uses the prebuilt `ah` and its `llm-api-proxy`; no cargo build, no
+# provider credentials. Output: target/webui-recordings/manual/<name>/
+# (webui/app/src/stories/fixtures/recorded/README.md). With no names, records every recordable scenario.
+[doc('Record WebUI scenario recordings (the ah-recording plugin runs it on a cache miss): just record-webui-fixtures [name...]')]
+record-webui-fixtures *names:
+    scripts/record-webui-fixtures.sh {{names}}
 
 # Replay the most recent mock-agent session recording
 replay-last-mock-agent-session:
@@ -7505,8 +7590,8 @@ run-loop-driver *args:
 #    - Declare proper system package dependencies (fuse3)
 #    - Recommended for standard distribution
 #
-# 2. Nix bundler packages: `bundle-deb-nix`, `bundle-rpm-nix`
-#    - Built with NixOS/bundlers (~77MB)
+# 2. Nix bundler packages: `bundle-deb-fs-nix`, `bundle-rpm-fs-nix` (agent-harbor-fs only)
+#    - Built with NixOS/bundlers (~23 MB)
 #    - Fully self-contained with Nix store closure
 #    - No external dependencies required
 #    - Use for offline/air-gapped environments
@@ -7520,18 +7605,27 @@ run-loop-driver *args:
 #
 # Package naming after M18:
 #   - agent-harbor_*.deb     (lightweight, default)
-#   - agent-harbor-nix_*.deb (Nix bundler, self-contained)
+#   - agent-harbor-fs-nix_*.deb (Nix bundler, self-contained)
 
 # Package portable + musl-static Linux CLI tarballs (release pipeline).
 package-portable-linux-tarballs version arch="x86_64":
     ./scripts/package-portable-linux-tarballs.sh {{version}} {{arch}}
 
-# Verify the portable + static Linux tarballs have no /nix/store deps (M25).
+# Verify the portable + static Linux tarballs have no /nix/store deps (M25),
+# and that the portable one carries what its repackagers rely on (oq,
+# ah-mcp-connector and llm-api-proxy beside ah, the approval polkit action;
+# IS-M2).
 verify-portable-linux-tarballs version arch="x86_64":
     ./scripts/verify-package-deps.sh agent-harbor-portable-{{version}}-{{arch}}-linux.tar.gz
+    ./scripts/verify-portable-linux-tarball-contents.sh agent-harbor-portable-{{version}}-{{arch}}-linux.tar.gz
     ./scripts/verify-package-deps.sh --check-static agent-harbor-static-{{version}}-{{arch}}-linux.tar.gz
 
-# Collect the Nix-bundler Linux packages (+ AppImage) into dist/ (release pipeline).
+# The contents check alone, for the aarch64 release job, which builds no static
+# tarball for verify-portable-linux-tarballs to check (IS-M2).
+verify-portable-linux-tarball-contents version arch="x86_64":
+    ./scripts/verify-portable-linux-tarball-contents.sh agent-harbor-portable-{{version}}-{{arch}}-linux.tar.gz
+
+# Collect the Nix-bundler Linux packages into dist/ (release pipeline).
 collect-linux-artifacts:
     ./scripts/collect-linux-artifacts.sh
 
@@ -7651,7 +7745,7 @@ bundle-ai-tools-all:
     ./scripts/build-lightweight-packages.sh apk agent-harbor-ai-tools
 
 # ============================================================================
-# Nix Bundler Packages (self-contained, ~77MB)
+# Nix Bundler Packages (agent-harbor-fs only, self-contained, ~23 MB)
 # ============================================================================
 # These targets produce fully self-contained packages using NixOS/bundlers.
 # The packages include the entire Nix store closure, making them larger but
@@ -7662,43 +7756,16 @@ bundle-ai-tools-all:
 #
 # Bundler functions are re-exported in nix/packages.nix.
 
-# Bundle the agent-harbor package as a .deb file (Nix bundler, self-contained)
-bundle-deb-nix:
-    ./scripts/bundle-linux-package.sh deb
-
-# Bundle the agent-harbor-fs package as a .deb file (Nix bundler)
+# Bundle the agent-harbor-fs package as a .deb file (Nix bundler). The release
+# bundles no other package with the Nix bundler: the agent-harbor .deb/.rpm and
+# AppImage recipes were removed in BPP-M2n (specs/Packaging.md, "1. Nix Bundler
+# Packages").
 bundle-deb-fs-nix:
     ./scripts/bundle-linux-package.sh deb agent-harbor-fs
-
-# Bundle the agent-harbor-cli package as a .deb file (Nix bundler)
-bundle-deb-cli-nix:
-    ./scripts/bundle-linux-package.sh deb agent-harbor-cli
-
-# Bundle all split packages as .deb files (Nix bundler)
-# Produces: agent-harbor-fs-nix.deb, agent-harbor-cli-nix.deb, agent-harbor-nix.deb
-bundle-deb-all-nix:
-    ./scripts/bundle-linux-package.sh deb all
-
-# Bundle the agent-harbor package as an .rpm file (Nix bundler, self-contained)
-bundle-rpm-nix:
-    ./scripts/bundle-linux-package.sh rpm
 
 # Bundle the agent-harbor-fs package as an .rpm file (Nix bundler)
 bundle-rpm-fs-nix:
     ./scripts/bundle-linux-package.sh rpm agent-harbor-fs
-
-# Bundle the agent-harbor-cli package as an .rpm file (Nix bundler)
-bundle-rpm-cli-nix:
-    ./scripts/bundle-linux-package.sh rpm agent-harbor-cli
-
-# Bundle all split packages as .rpm files (Nix bundler)
-# Produces: agent-harbor-fs-nix.rpm, agent-harbor-cli-nix.rpm, agent-harbor-nix.rpm
-bundle-rpm-all-nix:
-    ./scripts/bundle-linux-package.sh rpm all
-
-# Bundle the agent-harbor package as an AppImage (Linux only)
-bundle-appimage:
-    ./scripts/bundle-linux-package.sh appimage
 
 # Verify a .deb package installs correctly in a Debian-based container
 # Usage: just verify-deb <path-to-deb> [distro]
@@ -7721,11 +7788,6 @@ verify-deb-all-distros path:
 # Usage: just verify-rpm-all-distros <path-to-rpm>
 verify-rpm-all-distros path:
     ./scripts/verify-rpm-all-distros.sh "{{path}}"
-
-# Verify an AppImage runs correctly in an Ubuntu container
-# Usage: just verify-appimage <path-to-appimage>
-verify-appimage path:
-    ./scripts/verify-appimage.sh "{{path}}"
 
 # Verify an Arch Linux package installs correctly in an Arch container
 # Usage: just verify-arch <path-to-pkg.tar.zst>
@@ -7860,37 +7922,16 @@ upload-repos-dry-run:
 # ============================================================================
 # Install Script (curl | sh installer)
 # ============================================================================
-# The install script provides a one-liner installation experience:
+# The install script (install/, bundled by scripts/bundle-install-script.sh)
+# provides a one-liner installation experience:
 #   curl -fsSL https://install.agent-harbor.com | sh
 #
 # It detects the OS/distro and configures the appropriate package repository.
 
-# Run install script in dry-run mode to test detection
-test-install-script-dry-run:
-    ./scripts/install.sh --dry-run
-
-# Verify the install script works correctly
-# Runs syntax checks and optional container tests
-verify-install-script *args="":
-    ./scripts/verify-install-script.sh {{args}}
-
-# Verify install script syntax only (no container tests)
-verify-install-script-syntax:
-    ./scripts/verify-install-script.sh --syntax-only
-
-# Verify install script in Ubuntu container only
-verify-install-script-ubuntu *args="":
-    ./scripts/verify-install-script.sh --ubuntu-only {{args}}
-
-# Verify install script in Fedora container only
-verify-install-script-fedora *args="":
-    ./scripts/verify-install-script.sh --fedora-only {{args}}
-
-# Verify install script with local repository
-# Usage: just verify-install-script-local dist/apt-repo  (for APT)
-# Usage: just verify-install-script-local dist/yum-repo  (for YUM)
-verify-install-script-local repo:
-    ./scripts/verify-install-script.sh --local-repo "{{repo}}"
+# Install-script tests: see test-install-script-posix-entry, -one-dispatcher,
+# -native-routes, -nix-route, -distro-harness and -ci-contract (no packages
+# needed), test-install-script-distro (containers, production repositories),
+# and the end-to-end recipes below.
 
 # ============================================================================
 # Install Script E2E Testing (M19)
@@ -8163,7 +8204,7 @@ verify-portable-ah binary_path="result-ah-portable":
 #   just verify-portable-ah-fs-snapshots-daemon
 #   # Tests the binary in an Ubuntu container without Nix
 
-# The bundled oq (static musl, the oq-core pin of Cargo.lock) for the portable
+# The bundled oq (static musl, the org-query pin of Cargo.lock) for the portable
 # tarballs; `ah` finds it beside itself and names it in AH_OQ_BIN.
 build-portable-oq:
     {{nix}} build .#oq-portable -o result-oq-portable
@@ -8176,6 +8217,13 @@ build-portable-oq:
 build-portable-ah-mcp-connector:
     {{nix}} build .#ah-mcp-connector-portable -o result-ah-mcp-connector-portable
     @echo "Portable ah-mcp-connector binary built: result-ah-mcp-connector-portable/bin/ah-mcp-connector"
+
+# The capture proxy (static musl, the build the native packages ship) for the
+# portable tarball: `ah agent start` looks for it beside its own executable,
+# and the agent-harbor/nixpkgs package installs it from there (IS-M2).
+build-portable-llm-api-proxy:
+    {{nix}} build .#llm-api-proxy-portable -o result-llm-api-proxy-portable
+    @echo "Portable llm-api-proxy binary built: result-llm-api-proxy-portable/bin/llm-api-proxy"
 
 # The shipped connector server is a production build: it refuses the test-only
 # `fixture` connector and lists no test connector (decision S).
@@ -8413,14 +8461,22 @@ build-electron-linux-appimage: electron-build-webui build-cli-linux build-appima
 # The tools electron-builder 26 would otherwise download, which are dynamically
 # linked and do not run on NixOS, come from the dev shell or our toolset
 # instead (see `electron-builder-linux-env` above).
-build-electron-linux-x64: electron-build-webui build-cli-linux-x64 build-appimage-toolset
+#
+# No Cargo build (BPP-M2m): electron-builder bundles
+# target/x86_64-unknown-linux-gnu/release/{ah,ah-fs-snapshots-daemon,
+# ah-mcp-connector,llm-api-proxy,oq} into the app's resources/cli/, and every one
+# of them is staged below from the portable musl-static Nix outputs (the same ones
+# shipped as /usr/bin/ah), so the bundled CLI is self-contained on any distro and
+# passes the unified package's M25 portability gate. A glibc `cargo build` of
+# them (`build-cli-linux-x64`, linked against the Nix glibc) was overwritten
+# unused, after 1 h 25 m and 2 h 30 m in the two jobs that ran it in release
+# dry run 44049785248. The
+# Background Process is staged alone from its portable Nix output. Build the
+# glibc binaries with `just build-cli-linux-x64` when you need them.
+build-electron-linux-x64: electron-build-webui build-appimage-toolset
     @echo "Building Electron app for Linux x64 (AppImage, deb, rpm)..."
-    # electron-builder bundles target/x86_64-unknown-linux-gnu/release/{ah,...} into
-    # the app's resources/cli/. Those are raw `cargo build` outputs linked against the
-    # Nix glibc (interpreter under /nix/store) and would fail the unified package's M25
-    # portability gate. Overwrite them with the portable musl-static binaries (the same
-    # ones shipped as /usr/bin/ah) so the bundled CLI is self-contained on any distro.
-    @echo "Swapping in portable musl-static CLI binaries for the Electron bundle..."
+    bash "{{root-dir}}/scripts/stage-linux-cli-binaries.sh" x64 --background-only
+    @echo "Staging the portable musl-static CLI binaries for the Electron bundle..."
     just stage-electron-linux-portable-cli-x64
     @echo "Compiling Electron main process and preload scripts..."
     # build:dev is the complete build every release target runs: the shared
@@ -8437,6 +8493,37 @@ build-electron-linux-x64: electron-build-webui build-cli-linux-x64 build-appimag
 [positional-arguments]
 stage-electron-linux-portable-cli-x64 *args:
     @"{{root-dir}}/scripts/stage-electron-linux-portable-cli.sh" "$@"
+
+# The hand-over of the Electron Linux x64 app from the release job that builds
+# it to the Linux packages job (BPP-M2m; specs/Packaging.md § "WebUI embedding
+# and verification", Build contract; scripts/electron-linux-app-artifact.py).
+#
+# Record the release CLI derivations the app will carry. Run on a clean tree,
+# before `build-electron-linux-x64`: the release outputs refuse a dirty tree at
+# evaluation, and the Electron build rewrites a tracked file.
+record-electron-linux-x64-derivations output:
+    python3 "{{root-dir}}/scripts/electron-linux-app-artifact.py" derivations --output "{{output}}"
+
+# Pack electron-app/release/<version>/linux-unpacked as the electron-linux-x64-app
+# artifact (tar archive and manifest) in <output-dir>.
+pack-electron-linux-x64-app derivations output-dir:
+    python3 "{{root-dir}}/scripts/electron-linux-app-artifact.py" pack --derivations "{{derivations}}" --output-dir "{{output-dir}}"
+
+# Check the electron-linux-x64-app artifact in <artifact-dir> against this
+# checkout (archive digest, commit, version, a fresh evaluation of the
+# derivations: clean tree, before any WebUI embed), then unpack the app at
+# electron-app/release/<version>/linux-unpacked.
+unpack-electron-linux-x64-app artifact-dir:
+    python3 "{{root-dir}}/scripts/electron-linux-app-artifact.py" unpack --artifact-dir "{{artifact-dir}}"
+
+# Refuse a unified agent-harbor .deb, .rpm, .apk or Arch package in <dist> whose
+# Electron tree is not the app the manifest describes.
+verify-unified-electron-app manifest dist="dist":
+    python3 "{{root-dir}}/scripts/electron-linux-app-artifact.py" verify-unified --manifest "{{manifest}}" --dist "{{dist}}"
+
+# The hand-over's own tests (real tar, unpack and nfpm packages).
+test-electron-linux-app-artifact:
+    @python3 "{{root-dir}}/tests/electron_linux_app_artifact_test.py"
 
 # Build Electron for Linux arm64 (AppImage, .deb, .rpm)
 # The tools electron-builder 26 would otherwise download, which are dynamically
@@ -8638,7 +8725,7 @@ build-ai-agents-darwin:
 # Build CLI binaries for Linux (both architectures)
 # Note: Cross-compilation from macOS requires appropriate toolchains
 # Output: target/{x86_64,aarch64}-unknown-linux-gnu/release/{ah,ah-fs-snapshots-daemon,ah-mcp-connector,llm-api-proxy,oq}
-# (oq at Cargo.lock's oq-core pin, scripts/build-oq-from-cargo-lock.py;
+# (oq at Cargo.lock's org-query pin, scripts/build-oq-from-cargo-lock.py;
 # ah-mcp-connector, the built-in SaaS connector server, beside ah: decision S)
 build-cli-linux: build-cli-linux-x64 build-cli-linux-arm64
 
@@ -8654,6 +8741,17 @@ build-cli-linux-arm64:
     python3 "{{root-dir}}/scripts/build-oq-from-cargo-lock.py" --target aarch64-unknown-linux-gnu
     bash "{{root-dir}}/scripts/stage-linux-cli-binaries.sh" arm64
 
+# Type-check, without codegen, the Windows x64 CLI packages build-cli-windows-x64
+# builds, with the same features and C toolchain environment. A crate that uses a
+# Unix-only API outside a `#[cfg(unix)]` item fails here in minutes instead of
+# after the WebUI and installer steps (issue
+# issues/2026-11-20-ah-cli-does-not-compile-for-windows-ah-session-view-uses-the-unix-only-snapshots-daemon-client.org).
+# `--release` matches the build's profile, so the build scripts' outputs (the
+# vendored OpenSSL, whisper.cpp) are shared with the build that follows. Runs on
+# a Windows host inside the dev environment.
+check-cli-windows-x64:
+    env {{ggml-portable-env-x64}} CC_x86_64_pc_windows_msvc=clang-cl CXX_x86_64_pc_windows_msvc=clang-cl CFLAGS_x86_64_pc_windows_msvc=--target=x86_64-pc-windows-msvc CXXFLAGS_x86_64_pc_windows_msvc=--target=x86_64-pc-windows-msvc cargo check --locked --release --target x86_64-pc-windows-msvc --package ah-cli --features ah-cli/voice --package ah-background --package agentharborfs-winfsp-host --package llm-api-proxy --package ah-sandbox-interpose-shim --package ah-mcp-connector
+
 # Build CLI binaries for Windows x64
 # Output: target/x86_64-pc-windows-msvc/release/
 #   - ah.exe                           (CLI with embedded webui + voice)
@@ -8661,7 +8759,7 @@ build-cli-linux-arm64:
 #   - agentharborfs-winfsp-host.exe          (AgentHarborFS WinFsp adapter host)
 #   - llm-api-proxy.exe                (LLM API proxy)
 #   - ah_sandbox_interpose_shim.dll    (sandbox interpose DLL — cdylib)
-#   - oq.exe                           (Org query/schema CLI at Cargo.lock's oq-core
+#   - oq.exe                           (Org query/schema CLI at Cargo.lock's org-query
 #                                       pin; scripts/build-oq-from-cargo-lock.py)
 #   - ah-mcp-connector.exe             (built-in SaaS connector server; the Connector
 #                                       Tool Gateway starts it only from beside ah.exe)
@@ -9517,9 +9615,12 @@ bench-builtin: bench-nim bench-llvm-subset bench-chromium
 # MUST be invoked from a fresh cmd.exe with no bash sessions alive;
 # the script will refuse otherwise. See
 # specs/AgentHarborFS/Cygwin-Binary-Rebasing.md for the why.
+# Only processes with this install's DLLs actually loaded are ever killed,
+# and only after confirmation -- pass `/y` to confirm non-interactively
+# (e.g. `just winfsp-rebaseall /y`).
 [windows]
-winfsp-rebaseall:
-    cmd /c scripts\winfsp-rebaseall.bat
+winfsp-rebaseall *args:
+    cmd /c scripts\winfsp-rebaseall.bat {{args}}
 
 # Windows-only: read the PE ImageBase of the active msys-2.0.dll and
 # report whether it has been moved out of the Cygwin factory range.

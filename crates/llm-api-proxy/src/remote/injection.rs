@@ -113,6 +113,7 @@ use ah_credentials::held::{
     HeldFailure, HeldLoginShape, HeldLogins, RefreshEndpoints, accounts_serving,
 };
 use ah_credentials::held_placeholder::PlaceholderDescriptor;
+use ah_credentials::pool_admission::{HoldCause, PoolVerdict};
 use ah_credentials::provider_headers::{
     AuthMode, ProviderKind, credential_info_from_stored, opencode_provider_key_info,
     provider_headers,
@@ -1371,6 +1372,16 @@ pub struct SelectionRequest {
     /// request; interactive when absent): what happens when no account
     /// passes the five-hour admission gate.
     pub launch_class: ah_credentials::LaunchClass,
+    /// The strategy that orders the scored selection
+    /// (`specs/Remote-LLM-Proxy-Account-Selection.md` ASTR-AREQ1): `balanced`
+    /// unless the capture-session request or the operator's switch names
+    /// another. A strategy replaces only the ordering of step 4
+    /// ([`super::selection::order_by_strategy`]).
+    pub strategy: ah_domain_types::AccountStrategy,
+    /// When each account was last used by a session of this proxy host
+    /// ([`CaptureSessions::last_used_by_account`]): what `round-robin` orders
+    /// by. Read only for that strategy.
+    pub recency: std::collections::HashMap<String, chrono::DateTime<chrono::Utc>>,
 }
 
 impl SelectionRequest {
@@ -1387,6 +1398,8 @@ impl SelectionRequest {
             exclude: Vec::new(),
             alternates_only: false,
             launch_class: ah_credentials::LaunchClass::Interactive,
+            strategy: ah_domain_types::AccountStrategy::Balanced,
+            recency: std::collections::HashMap::new(),
         }
     }
 }
@@ -1529,6 +1542,12 @@ pub struct RegistryCredentialSource {
     /// calibration exists, so such a window is gated in percentage points
     /// (capacity 100, the operator's ruling of 2026-11-15).
     five_hour_capacity: Arc<std::collections::HashMap<String, f64>>,
+    /// The claim owner's view of the pool members in use (VAR-AREQ3, Q120,
+    /// Q122): with it, an account held back only by its tried member's own
+    /// fault stays admissible while its pool has an unused, usable member
+    /// ([`ah_credentials::pool_admission`]). `None` (no claim owner is
+    /// configured on this host) is the selection without the pool.
+    pool: Option<Arc<dyn ah_credentials::pool_admission::PoolMemberUse>>,
 }
 
 impl RegistryCredentialSource {
@@ -1561,7 +1580,20 @@ impl RegistryCredentialSource {
             google,
             cursor,
             five_hour_capacity: Arc::default(),
+            pool: None,
         }
+    }
+
+    /// Enable the pool's admission hook (VAR-AREQ3, milestone M27.2) with
+    /// the claim owner's view of the members in use. The hook changes only
+    /// which accounts are held back before the scored selection; the
+    /// selection order is unchanged (Q121).
+    pub fn with_pool_admission(
+        mut self,
+        in_use: Arc<dyn ah_credentials::pool_admission::PoolMemberUse>,
+    ) -> Self {
+        self.pool = Some(in_use);
+        self
     }
 
     /// Admission reads `capacities` (account name to `C-hat`, in the
@@ -1854,15 +1886,43 @@ impl RegistryCredentialSource {
                 book.health().record_verified(account.agent, &account.name, at);
             }
         }
-        let limited: std::collections::HashSet<String> = agent_accounts
+        // Each held account with its cause: a usage limit is the account's,
+        // shared by every member (Q86); an unhealthy account without one is
+        // held for its tried credential's own authentication fault (Q95).
+        let holds: std::collections::BTreeMap<String, HoldCause> = agent_accounts
             .iter()
-            .filter(|account| {
-                book.is_unhealthy(account.agent, &account.name)
-                    || account_limited_until(view.as_ref(), book, account.agent, &account.name, now)
-                        .is_some()
+            .filter_map(|account| {
+                if account_limited_until(view.as_ref(), book, account.agent, &account.name, now)
+                    .is_some()
+                {
+                    Some((account.name.clone(), HoldCause::SharedLimit))
+                } else if book.is_unhealthy(account.agent, &account.name) {
+                    Some((account.name.clone(), HoldCause::TriedMember))
+                } else {
+                    None
+                }
             })
-            .map(|account| account.name.clone())
             .collect();
+        // The pool's admission hook (VAR-AREQ3, Q120; `held_after_pool`).
+        let (limited, pooled) =
+            super::selection::held_after_pool(&agent_accounts, &holds, self.pool.as_deref());
+        for (name, verdict) in pooled.iter().flat_map(|pooled| &pooled.verdicts) {
+            match verdict {
+                PoolVerdict::Kept { member_id } => tracing::info!(
+                    account = %name,
+                    member = %member_id,
+                    "remote proxy: the account's pool keeps it admissible"
+                ),
+                PoolVerdict::Held { skipped } => tracing::debug!(
+                    account = %name,
+                    skipped = ?skipped
+                        .iter()
+                        .map(|m| (m.member_id.as_str(), m.reason.as_str()))
+                        .collect::<Vec<_>>(),
+                    "remote proxy: no usable pool member keeps the account admissible"
+                ),
+            }
+        }
         // An account its organization refused (spec § The organization
         // refusal) is no last resort: unlike a limited one it never serves
         // again by itself, so neither the load fallback nor an affinity or
@@ -1909,9 +1969,11 @@ impl RegistryCredentialSource {
                 calibrated_capacity: (*self.five_hour_capacity).clone(),
                 // No `burn_hint` is read yet: the candidate is rung 4.
                 candidate: None,
-                // While an account's gate is unavailable the shipped cap of 2
-                // bounds the configured one (`OD-10`, the manager's decision
-                // of 2026-11-15): an account without admission is not widened.
+                // While an account's gate cannot read its binding window the
+                // shipped cap of 2 bounds the configured one (`OD-10`, the
+                // manager's decision of 2026-11-15): such an account is not
+                // widened. An account with no binding window takes the
+                // configured cap (the library decides, by the reason).
                 no_telemetry_cap: Some(ah_credentials::SHIPPED_MAX_CONCURRENT_PER_ACCOUNT),
                 ..ah_credentials::AdmissionInputs::new(request.launch_class)
             };
@@ -1930,6 +1992,26 @@ impl RegistryCredentialSource {
             admitted.ranked
         } else {
             candidate_order_explained(&inputs).map_err(|error| policy_error(error.to_string()))?
+        };
+        // ASTR-AREQ1: a strategy other than `balanced` replaces only the
+        // ordering of the scored step; what the scored selection admitted and
+        // excluded is unchanged.
+        let order = {
+            let headroom = |name: &str| {
+                agent_accounts.iter().find(|account| account.name == name).and_then(|account| {
+                    super::selection::binding_headroom(
+                        &ah_credentials::LimitSnapshotSource::account_limits(&snapshots, account),
+                    )
+                })
+            };
+            super::selection::order_by_strategy(
+                order,
+                request.strategy,
+                &super::selection::StrategyReadings {
+                    headroom: &headroom,
+                    last_used: &request.recency,
+                },
+            )
         };
         let order = order
             .into_iter()
@@ -2785,6 +2867,30 @@ fn read_credentials_config(path: &Path) -> anyhow::Result<CredentialsConfig> {
     }
 }
 
+/// What an operator-initiated switch did ([`RemoteAccounts::operator_switch`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OperatorSwitched {
+    /// The account the session was on.
+    pub(crate) previous: String,
+    /// The account its next request uses.
+    pub(crate) account: String,
+}
+
+/// Why an operator-initiated switch moved nothing
+/// ([`RemoteAccounts::operator_switch`]); the first three are the `409`
+/// reasons of `POST /api/v1/sessions/{id}/account-switch`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OperatorSwitchRefusal {
+    /// The session was launched with a named account.
+    Pinned,
+    /// No permitted alternate that is not limited.
+    NoAlternate,
+    /// The named target cannot be the session's account.
+    TargetNotPermitted,
+    /// The host could not decide (its credential store is unavailable).
+    Failed,
+}
+
 /// What account selection and runtime switching share across the
 /// connections of one `serve-remote` process: the credential source, the
 /// limit book and the capture-session table (for the live load and the
@@ -2848,6 +2954,8 @@ impl RemoteAccounts {
             exclude: Vec::new(),
             alternates_only: false,
             launch_class: request.launch_class.unwrap_or(ah_credentials::LaunchClass::Interactive),
+            strategy: request.strategy(),
+            recency: self.sessions.last_used_by_account(),
         };
         self.source.select(&selection, &self.book).await
     }
@@ -3102,6 +3210,107 @@ impl RemoteAccounts {
                 None
             }
         }
+    }
+
+    /// The operator-initiated switch of `session`
+    /// (`specs/Remote-LLM-Proxy-Account-Selection.md` § Operator-initiated
+    /// switch): move it to `target`, or, with none, to the account `strategy`
+    /// chooses under the session's policy, excluding the current and the
+    /// limited accounts. Performed before any fault, for the session's next
+    /// request: every connection of the session reads its binding again at its
+    /// next request ([`ConnectionInjection::current_credential`]) while a
+    /// request in flight finishes on the old account. Re-bound as a fault's
+    /// switch is: the durable binding, the AH session's affinity record, the
+    /// `account_switched` event (reason `operator`) and the switch counter.
+    ///
+    /// Refused, with nothing moved: a session launched with a named account
+    /// ([`OperatorSwitchRefusal::Pinned`]); no permitted alternate that is
+    /// not limited ([`OperatorSwitchRefusal::NoAlternate`]); a target the
+    /// policy does not permit, that is limited or unhealthy, that the host
+    /// cannot present, or that already is the session's account
+    /// ([`OperatorSwitchRefusal::TargetNotPermitted`]).
+    ///
+    /// Serialized with the selections of new sessions and the other moves of
+    /// sessions (the selection turn), so the switch counts in the live load of
+    /// the next selection and two switches of one session do not interleave.
+    pub(crate) async fn operator_switch(
+        &self,
+        session: &CaptureSession,
+        target: Option<&str>,
+        strategy: ah_domain_types::AccountStrategy,
+    ) -> Result<OperatorSwitched, OperatorSwitchRefusal> {
+        if session.is_named() {
+            return Err(OperatorSwitchRefusal::Pinned);
+        }
+        let _turn = self.selection_turn.lock().await;
+        let agent = session.agent();
+        let now = chrono::Utc::now();
+        // A session recorded before proxy-side selection has no account yet:
+        // it is bound now, so there is an account to move away from.
+        if session.binding().account.is_none() {
+            self.credential_for(session).await.map_err(|_| OperatorSwitchRefusal::Failed)?;
+        }
+        let Some(previous) = session.binding().account else {
+            return Err(OperatorSwitchRefusal::Failed);
+        };
+        let selected = match target {
+            Some(target) => {
+                if target == previous {
+                    return Err(OperatorSwitchRefusal::TargetNotPermitted);
+                }
+                // A named choice is checked against the session's policy and
+                // resolved to a credential by the one selection path.
+                let request = SelectionRequest {
+                    named: Some(target.to_string()),
+                    policy: session.llm_policy().cloned(),
+                    ..SelectionRequest::unnamed(agent)
+                };
+                let selected =
+                    self.source.select(&request, &self.book).await.map_err(
+                        |error| match error {
+                            InjectionError::CredentialStoreUnavailable => {
+                                OperatorSwitchRefusal::Failed
+                            }
+                            _ => OperatorSwitchRefusal::TargetNotPermitted,
+                        },
+                    )?;
+                // A target that is limited or unhealthy cannot continue the
+                // session, as an alternate never is.
+                let account = selected.credential.account_name();
+                let credential_agent = selected.credential.agent();
+                if self.book.is_unhealthy(credential_agent, account)
+                    || account_limited_until(
+                        self.source.limit_view().as_ref(),
+                        &self.book,
+                        credential_agent,
+                        account,
+                        now,
+                    )
+                    .is_some()
+                {
+                    return Err(OperatorSwitchRefusal::TargetNotPermitted);
+                }
+                selected
+            }
+            None => {
+                let request = SelectionRequest {
+                    policy: session.llm_policy().cloned(),
+                    live: self.sessions.live_bindings(now),
+                    exclude: vec![previous.clone()],
+                    alternates_only: true,
+                    strategy,
+                    recency: self.sessions.last_used_by_account(),
+                    ..SelectionRequest::unnamed(agent)
+                };
+                self.source.select(&request, &self.book).await.map_err(|error| match error {
+                    InjectionError::CredentialStoreUnavailable => OperatorSwitchRefusal::Failed,
+                    _ => OperatorSwitchRefusal::NoAlternate,
+                })?
+            }
+        };
+        let account = selected.credential.account_name().to_string();
+        self.rebind(session, &account, &previous, SwitchReason::Operator);
+        Ok(OperatorSwitched { previous, account })
     }
 
     /// When every account `session` may use is limited at `now_ms`, the

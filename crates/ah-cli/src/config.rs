@@ -796,6 +796,7 @@ fn resolve_layers(
     config.server_access = Some(crate::server_access::ServerAccessContext::from_resolution(
         &paths,
         &resolved.json,
+        &resolved.provenance,
     ));
 
     // ---- TPWI M19: substitute the floor's CLAMPED values back, ONCE, here ----

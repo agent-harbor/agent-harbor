@@ -279,6 +279,13 @@ pub struct AgentSessionViewModel {
     /// modal listing every session-viewer control, with key labels sourced from
     /// the live keymap so user overrides show correctly.
     show_shortcut_help: bool,
+    /// The shortcut widgets the status row offers and the keys they show
+    /// (SVSB-AREQ14): `? All shortcuts` alone outside the live recorder,
+    /// whose switchable session sets the same widgets as its native view's.
+    status_shortcuts: crate::view::status_bar::StatusShortcuts,
+    /// What the status row says about the last inbox step whose focus
+    /// command failed (§ External focus commands).
+    navigation_notice: Option<String>,
 }
 
 /// Mouse actions produced by hit testing in the Agent Activity view.
@@ -304,11 +311,22 @@ pub enum AgentSessionMouseAction {
     /// (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ6, SVSB-AREQ10), which
     /// the switchable session draws over either view.
     OpenCostPopup,
+    /// Click on the runway segment: open the account popup (SVSB-AREQ7),
+    /// which the switchable session draws over either view.
+    OpenAccountPopup,
     /// Click on a contributed status row widget with an action (SVSB-AREQ9):
     /// the index of its name among the template's contributed widgets
     /// ([`crate::view::status_bar::StatusTemplate::contributed_names`]). The
     /// switchable session runs the action the widget's plugin declared.
     ContributedWidget(usize),
+    /// Click on the bell or on `Alt+] Next in inbox` (SVSB-AREQ14).
+    InboxNext,
+    /// Click on `<key> New conversation` (SVSB-AREQ14).
+    NewConversation,
+    /// Click on `<key> All shortcuts` (SVSB-AREQ14): the `?` help modal.
+    ShowAllShortcuts,
+    /// Click on the leader caption (SVSB-AREQ14): leader mode.
+    EnterLeader,
 }
 
 /// Minor-mode table for the Agent Activity timeline. Public so the runtime
@@ -403,6 +421,8 @@ impl AgentSessionViewModel {
             status_template: Default::default(),
             contributed_widgets: Default::default(),
             show_shortcut_help: false,
+            status_shortcuts: crate::view::status_bar::StatusShortcuts::without_leader(None),
+            navigation_notice: None,
         }
     }
 
@@ -478,6 +498,26 @@ impl AgentSessionViewModel {
     /// The status row's template state.
     pub fn status_template(&self) -> &crate::view::status_bar::StatusTemplateState {
         &self.status_template
+    }
+
+    /// The shortcut widgets the status row offers (SVSB-AREQ14).
+    pub fn status_shortcuts(&self) -> &crate::view::status_bar::StatusShortcuts {
+        &self.status_shortcuts
+    }
+
+    /// The notice of the last inbox step whose focus command failed.
+    pub fn navigation_notice(&self) -> Option<&str> {
+        self.navigation_notice.as_deref()
+    }
+
+    /// Set (or clear) the notice of the last inbox step.
+    pub fn set_navigation_notice(&mut self, notice: Option<String>) {
+        self.navigation_notice = notice;
+    }
+
+    /// Set the shortcut widgets the status row offers (SVSB-AREQ14).
+    pub fn set_status_shortcuts(&mut self, shortcuts: crate::view::status_bar::StatusShortcuts) {
+        self.status_shortcuts = shortcuts;
     }
 
     /// Set the contributed widgets the status row may show (SVSB-AREQ9).
@@ -696,6 +736,12 @@ impl AgentSessionViewModel {
     /// (SVSB-AREQ6, SVSB-AREQ10); `None` hides both.
     pub fn cost_segment(&self) -> Option<crate::view_model::context_breakdown::CostSegment> {
         self.usage.cost_segment()
+    }
+
+    /// The runway segment while the hub serves the session's account a runway
+    /// or a reset (SVSB-AREQ7); `None` hides it.
+    pub fn runway_segment(&self) -> Option<crate::view_model::account_popup::RunwaySegment> {
+        self.usage.runway_segment()
     }
 
     /// The usage source behind [`Self::context_breakdown`], with the state of
@@ -1559,10 +1605,16 @@ impl AgentSessionViewModel {
                 self.usage.open_context();
                 None
             }
-            // The cost popup and the contributed widgets' actions belong to
-            // the switchable session, which takes the click before the model
-            // sees it.
-            OpenCostPopup | ContributedWidget(_) => None,
+            // `? All shortcuts` opens the help modal, as `?` does.
+            ShowAllShortcuts => {
+                self.show_shortcut_help = true;
+                Some(AgentSessionMsg::RedrawRequested)
+            }
+            // The cost and account popups, the contributed widgets' actions, the inbox,
+            // New conversation and the leader belong to the switchable
+            // session, which takes the click before the model sees it.
+            OpenCostPopup | OpenAccountPopup | ContributedWidget(_) | InboxNext
+            | NewConversation | EnterLeader => None,
         }
     }
 

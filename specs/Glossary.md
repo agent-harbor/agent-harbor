@@ -141,20 +141,33 @@ refer to the canonical term and include the legacy name in parentheses.
   and not a prompt sigil's launch option; how the launcher separates them is an
   open decision in Input-Commands.md.
 
-**Initiative**
+**Active branch**
 
-- **Definition**: A body of work that has a goal and version-control
-  coordinates where the work happens: a workspace branch, where a workspace may
-  span several repositories (typically managed with `repro workspace`, but not
-  necessarily). Most initiatives land their work in the workspace's agent
-  landing branch. An initiative may have one or more dedicated manager agents,
-  as the main manager agent decides ([Manager-Agent.md](Manager-Agent.md)), and
-  typically one or more milestones files whose milestones are completed through
-  Agent Harbor's implement and review loops ([Milestones-Files.md](Milestones-Files.md)).
-- **Notes**: Defined by the developer on 2026-11-04. A front-end shows the
-  active initiatives, each with its state and its progress (milestones completed
-  of milestones planned) and the sessions working on it. Not a single session,
-  and not a task: an initiative outlives its sessions.
+- **Definition**: A shared landing target for several milestones files: in a
+  workspace, typically one branch name shared by the workspace's repositories.
+  A milestones file declares the branch it lands on with the `:landing_branch:`
+  property of its `* Document` heading
+  ([Milestones-Files.md](Milestones-Files.md)); a file without one lands on its
+  repository's agentic mainline (`agents`, or `latest` in a spec repository).
+  A branch is active while a milestones file declaring it has a milestone that
+  is not completed, or while a live session works on it.
+- **Notes**: Defined by the operator on 2026-11-19, replacing **initiative**:
+  "I'm moving towards dropping the vaguely defined term initiative in favor of
+  the precisely defined term 'active branch'. An active branch is a shared
+  landing target for multiple milestones files. In a workspace, it's typically a
+  shared branch name in the VCS system. In my setup, these are typically created
+  with repro branch, etc (repro is not mandatory to use in agent harbor)." The
+  AREQ ledger and the home tree group by active branch
+  ([Manager-Agent.md → FM-AREQ43](Manager-Agent.md#fm-areq43-who-works-on-each-areq-is-computed-and-the-manager-fills-the-gaps-in-its-journal),
+  [WebUI-PRD.md → WHOME-AREQ2](WebUI-PRD.md#whome-areq2-the-left-sidebar-is-a-tree-conversations-then-active-branches)).
+
+**Initiative** (retired)
+
+- **Definition**: Retired on 2026-11-19 in favour of **active branch**, above.
+  Until then: a body of work with a goal and version-control coordinates
+  (defined 2026-11-04). Older specs that still say "initiative" for that
+  grouping mean the active branch; the word's ordinary English use is
+  unaffected.
 
 **Hero Card**
 
@@ -196,7 +209,7 @@ refer to the canonical term and include the legacy name in parentheses.
 
 - **Definition**: The primary coding agent (e.g., Claude Code, Codex) that executes milestone work within a session. Receives context-rich prompts from the Manager Agent including cited specs and past decisions.
 - **Code**: `implementation` session role.
-- **Notes**: See [Implementation-Agent.md](Implementation-Agent.md).
+- **Notes**: See [Implementation-Agent.md](Implementation-Agent.md). It reads the approved spec files and does not maintain their requirements; a gap it finds goes to a spec-maintaining role (the Manager, the distillation agents, the spec reviewers), which owns spec-file maintenance. It keeps updating milestones files as it works (status, progress, findings, outstanding tasks), which are not covered by that split (operator, 2026-11-19; [ah-lib/roles/README.md → Who maintains the spec files](../ah-lib/roles/README.md#who-maintains-the-spec-files)).
 
 **Auditor**
 

@@ -30,6 +30,7 @@ pub mod host_data;
 pub mod inbox;
 pub mod marketplace;
 pub mod messages;
+pub mod plugin_options;
 pub mod poll;
 pub mod providers;
 pub mod relay;
@@ -74,8 +75,13 @@ pub use messages::{
     DataSampleParams, DataSamplePoint, DataSubscribeParams, EventPayload, HelloParams, InboxAction,
     InboxItem, InboxRetractParams, InboxUpsertParams, ItemLink, Message, Negotiation,
     PROTOCOL_MAJOR, PROTOCOL_MINOR, PanelContribution, PanelTuiFrameParams, PanelWebFrameParams,
-    PanelsRegisterParams, PluginManifest, SlotAction, SlotContribution, SlotForm, SlotFrameParams,
-    SlotUpsertParams, TimeseriesAppendParams, TimeseriesPoint, TimeseriesQueryParams, negotiate,
+    PanelsRegisterParams, PluginManifest, PluginOptionsParams, SlotAction, SlotContribution,
+    SlotForm, SlotFrameParams, SlotUpsertParams, TimeseriesAppendParams, TimeseriesPoint,
+    TimeseriesQueryParams, negotiate,
+};
+pub use plugin_options::{
+    OptionDeclError, PLUGIN_OPTION_INVALID, PLUGIN_OPTION_MISSING, PLUGIN_OPTIONS_METHOD,
+    PluginOptionDecl, PluginOptionType, check_option_value, declared_options,
 };
 pub use poll::{CursorStore, InMemoryCursorStore, PollCursor, PollItem, PollScheduler};
 pub use providers::{

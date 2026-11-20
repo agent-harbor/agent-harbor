@@ -452,6 +452,159 @@ fn palette_takes_the_keys_while_open_and_returns_them_on_close() {
     );
 }
 
+/// `Ctrl+^ v` opens the version popup over the agent's screen, at the
+/// window's right edge above the status row, naming the attach binary's own
+/// version; keys typed while it is open do not reach the agent; `Esc` closes
+/// it, the agent's screen comes back whole, and keys reach the agent again.
+/// A bare `v` is the agent's and draws no popup
+/// (`specs/Session-Viewer-Status-Bar.md` § The version popup in the attach
+/// viewer).
+#[test]
+fn leader_v_opens_the_version_popup_in_the_attach_viewer() {
+    let mut log = FailureLog::new(SUITE, "attach-viewer-versions");
+    if !tmux_available() {
+        panic!("tmux is required: {}", log.path().display());
+    }
+    // The attach binary's version, as its own `--version` prints it.
+    let out = Command::new(foreground_launch::ah_bin())
+        .arg("--version")
+        .reliable_output()
+        .expect("ah --version");
+    let line = String::from_utf8_lossy(&out.stdout).to_string();
+    let version = line.split_whitespace().nth(1).expect("`ah <version> (...)`").to_string();
+    log.note(&format!("ah --version: {line:?}"));
+
+    // `cat` echoes what the agent receives, so the agent's input is visible.
+    let fixture = Fixture::new("cat");
+    let _cleanup = Cleanup { fixture: &fixture };
+    let temp = TempDir::new().expect("tmux dir");
+    let keep = PrivateTmux::start(temp.path(), "m3-versions", "sleep 3600\n", 120, 40);
+
+    let (_launch, session_id, _agent_pid) = start_launch(&keep, &fixture, &mut log);
+    let attach = spawn_pane(&keep, &fixture.attach_script(&session_id));
+    let capture = || tmux_out(&keep, &["capture-pane", "-p", "-t", &attach]);
+    assert!(
+        wait_for(Duration::from_secs(30), || capture().contains(MARKER)),
+        "the attach never showed the agent (see {})",
+        log.path().display()
+    );
+    tmux_out(
+        &keep,
+        &[
+            "send-keys",
+            "-t",
+            &attach,
+            "b",
+            "e",
+            "f",
+            "o",
+            "r",
+            "e",
+            "Enter",
+        ],
+    );
+    assert!(
+        wait_for(Duration::from_secs(20), || capture().contains("before")),
+        "the agent never echoed (see {})",
+        log.path().display()
+    );
+    let before = capture();
+
+    // Negative control: a bare `v` is the agent's.
+    tmux_out(&keep, &["send-keys", "-t", &attach, "v", "Enter"]);
+    assert!(
+        wait_for(Duration::from_secs(20), || {
+            capture().lines().filter(|line| line.trim() == "v").count() >= 1
+        }),
+        "a bare v must reach the agent (see {})",
+        log.path().display()
+    );
+    assert!(
+        !capture().contains("Versions"),
+        "a bare v drew the popup (see {})",
+        log.path().display()
+    );
+    let before_popup = capture();
+
+    tmux_out(&keep, &["send-keys", "-t", &attach, "C-^", "v"]);
+    let opened = wait_for(Duration::from_secs(20), || {
+        let screen = capture();
+        screen.contains(" Versions ") && screen.contains(&version)
+    });
+    let screen = capture();
+    log.note(&format!("screen after Ctrl+^ v:\n{screen}"));
+    assert!(
+        opened,
+        "Ctrl+^ v must open the version popup naming {version} (see {}):\n{screen}",
+        log.path().display()
+    );
+    let lines: Vec<&str> = screen.lines().collect();
+    let top = lines
+        .iter()
+        .position(|line| line.contains("\u{250c} Versions "))
+        .expect("the popup's top border");
+    assert!(
+        lines[top].ends_with('\u{2510}') && lines[top].chars().count() == 120,
+        "the popup's right edge is the window's (see {}):\n{screen}",
+        log.path().display()
+    );
+    assert!(
+        lines.get(38).is_some_and(|line| line.ends_with('\u{2518}')),
+        "the popup's bottom border is on the row above the status row (see {}):\n{screen}",
+        log.path().display()
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.contains("This machine") && line.contains(&version)),
+        "This machine names the attach binary's version (see {}):\n{screen}",
+        log.path().display()
+    );
+    assert!(
+        lines.last().is_some_and(|line| line.contains("Ctrl+6 to execute AH commands")),
+        "the status row stays (see {}):\n{screen}",
+        log.path().display()
+    );
+
+    // Keys typed while it is open are not the agent's.
+    tmux_out(&keep, &["send-keys", "-t", &attach, "z", "z", "Enter"]);
+    std::thread::sleep(Duration::from_secs(1));
+    tmux_out(&keep, &["send-keys", "-t", &attach, "Escape"]);
+    let closed = wait_for(Duration::from_secs(20), || {
+        !capture().contains(" Versions ")
+    });
+    let after = capture();
+    log.note(&format!("screen after Esc:\n{after}"));
+    assert!(
+        closed,
+        "Esc must close the popup (see {})",
+        log.path().display()
+    );
+    assert_eq!(
+        after,
+        before_popup,
+        "the agent's screen must come back whole (see {})",
+        log.path().display()
+    );
+    assert!(after.contains("before") && after.contains(MARKER));
+    assert_ne!(before, after, "vacuous: the bare v changed nothing");
+
+    tmux_out(&keep, &["send-keys", "-t", &attach, "o", "k", "Enter"]);
+    let echoed = wait_for(Duration::from_secs(20), || capture().contains("ok"));
+    let screen = capture();
+    log.note(&format!("screen after the popup:\n{screen}"));
+    assert!(
+        echoed,
+        "keys after the popup must reach the agent (see {})",
+        log.path().display()
+    );
+    assert!(
+        !screen.contains("zz"),
+        "keys typed while the popup was open reached the agent (see {})",
+        log.path().display()
+    );
+}
+
 /// `Ctrl+^ F4` opens the AH TUI in this terminal; when it exits, the viewer is
 /// back on the agent's screen, repainted (LU-M3: F4 into ah tui and back).
 #[test]

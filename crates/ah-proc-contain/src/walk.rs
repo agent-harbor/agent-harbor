@@ -115,6 +115,34 @@
 //! Sources: Linux `/proc/<pid>/stat` (`proc(5)`: field 4 `ppid`, field 22
 //! `starttime`), macOS `proc_listallpids` / `proc_pidinfo(PROC_PIDTBSDINFO)`
 //! and `sysctl(CTL_KERN, KERN_PROC, KERN_PROC_PID)` (`kinfo_proc`).
+//!
+//! # Observing a tree without listing the table
+//!
+//! A full listing reads every process on the host, so it costs the size of
+//! the machine, not of the tree. The paths that go on to *signal* need it
+//! (they must also see what a racing fork created). A periodic observer does
+//! not: [`Walker::remember_tree`] proves the same members by descending the
+//! anchor's `/proc/<pid>/task/<tid>/children` files, which costs the size of
+//! the tree. The anti-halt watchdog refreshes every taken-over tree's lease
+//! members on each sampling tick, and doing that with full listings held idle
+//! agent wrappers at a large share of a core on busy hosts
+//! (`specs/Agent-Anti-Halting.md` § "Membership refresh cost").
+//! [`process_table_listings`] counts full listings so tests can prove an
+//! observer makes none.
+
+/// How many full process-table listings [`Walker`] has made in this process
+/// (see [`process_table_listings`]). An atomic add is async-signal-safe, so
+/// counting does not change what the reaper may call.
+static TABLE_LISTINGS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The number of full process-table listings this process has made so far.
+///
+/// A diagnostic: it lets a test, or a status line, prove that a periodic
+/// observer of a tree is not re-reading the whole machine.
+#[must_use]
+pub fn process_table_listings() -> u64 {
+    TABLE_LISTINGS.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 /// Walk passes before giving up on a tree that keeps producing new members
 /// (each pass stops every member it finds, so a well-behaved tree settles in
@@ -1024,6 +1052,10 @@ pub struct Walker {
     /// above the caller's own PID; see [`Walker::kill_children`]).
     #[cfg(target_os = "linux")]
     sweep_next: i32,
+    /// The children [`Walker::remember_tree`] read from one member's
+    /// `children` files, before they are admitted (reused, fallibly grown).
+    #[cfg(target_os = "linux")]
+    listed_children: Vec<i32>,
 }
 
 impl Walker {
@@ -1043,6 +1075,8 @@ impl Walker {
             limit,
             #[cfg(target_os = "linux")]
             sweep_next: 0,
+            #[cfg(target_os = "linux")]
+            listed_children: Vec::new(),
         }
     }
 
@@ -1163,6 +1197,121 @@ impl Walker {
             }
         }
         remembered
+    }
+
+    /// [`Walker::remember`] without listing the process table: prove and
+    /// remember every live descendant of the guard's anchor by descending its
+    /// `/proc/<pid>/task/<tid>/children` files (see the module docs, "Observing
+    /// a tree without listing the table"). Costs the size of the tree, not of
+    /// the host.
+    ///
+    /// Each child found is admitted exactly as a listed one is
+    /// ([`Guard::admit`]: identity read now, parent links re-read up to the
+    /// still-identical anchor), and only an admitted child is descended into,
+    /// so the set proven is the one a complete listing would prove. A child
+    /// whose state cannot be read (`hidepid`, an LSM) or that cannot be
+    /// remembered marks the set incomplete, as a partial listing does.
+    ///
+    /// The children files are a live list read without a snapshot (proc(5):
+    /// a child forked during the read may be missed). That is the right trade
+    /// for an observer that only ever adds to what it knows and runs again;
+    /// the paths that signal keep the table walk.
+    ///
+    /// Returns how many members were proven, or `None` when this kernel has
+    /// no children files (`CONFIG_PROC_CHILDREN` unset; see
+    /// [`children_files_available`]): the caller falls back to
+    /// [`Walker::remember`]. Linux only; no listing is made, so
+    /// [`process_table_listings`] does not move.
+    #[cfg(target_os = "linux")]
+    pub fn remember_tree(&mut self, guard: &mut Guard) -> Option<usize> {
+        if !guard.armed() {
+            return Some(0);
+        }
+        if proc_restricted() {
+            // What a listing of a restricted `/proc` reports as partial.
+            guard.members_lost = true;
+        }
+        let anchor = guard.anchor();
+        let mut remembered = 0usize;
+        // The processes whose children are still to be listed: the anchor,
+        // then every member admitted below it. `self.entries` is the walk's
+        // scratch buffer; this call leaves it holding the tree it proved.
+        self.entries.clear();
+        if !children_files_available() {
+            return None;
+        }
+        let mut next = 0usize;
+        let mut parent = anchor;
+        loop {
+            let mut listed = std::mem::take(&mut self.listed_children);
+            listed.clear();
+            let limit = self.limit;
+            let mut overflow = false;
+            let readable = for_each_listed_child_of(parent, &mut |pid| {
+                if room_for_one(&mut listed, limit) {
+                    listed.push(pid);
+                } else {
+                    overflow = true;
+                }
+            });
+            // A process that exited meanwhile (its children went with it, to
+            // a reaper) is the ordinary failure. Anything else — the process
+            // is still there or its state cannot be read (a shortage of
+            // descriptors or memory) — leaves its subtree unproven, which
+            // is what a partial listing reports too.
+            if overflow
+                || (!readable
+                    && !matches!(
+                        probe(parent),
+                        Probe::Gone | Probe::Live(Stat { zombie: true, .. })
+                    ))
+            {
+                guard.members_lost = true;
+            }
+            for pid in listed.iter().copied() {
+                if pid <= 1 || pid == anchor || self.entries.iter().any(|entry| entry.pid == pid) {
+                    continue;
+                }
+                let stat = match probe(pid) {
+                    Probe::Live(stat) => stat,
+                    Probe::Gone => continue,
+                    Probe::Hidden | Probe::Unknown => {
+                        guard.members_lost = true;
+                        continue;
+                    }
+                };
+                // A zombie has exited; its children were reparented when it
+                // did, so there is nothing below it either.
+                if stat.zombie {
+                    continue;
+                }
+                let entry = Entry {
+                    pid,
+                    ppid: stat.ppid,
+                    start: stat.start,
+                    zombie: false,
+                    marked: true,
+                };
+                if guard.admit(&entry).is_err() {
+                    continue;
+                }
+                if !room_for_one(&mut self.entries, self.limit) {
+                    // Proven, but its subtree cannot be followed.
+                    guard.members_lost = true;
+                    continue;
+                }
+                self.entries.push(entry);
+                remembered = remembered.saturating_add(1);
+            }
+            self.listed_children = listed;
+            let Some(entry) = self.entries.get(next) else {
+                break;
+            };
+            parent = entry.pid;
+            next = next.saturating_add(1);
+        }
+        self.entries.sort_unstable_by_key(|entry| entry.pid);
+        Some(remembered)
     }
 
     /// How a fresh listing of the process table went (the namespace tests
@@ -1341,6 +1490,7 @@ impl Walker {
     #[cfg(target_os = "linux")]
     fn list(&mut self) -> Listing {
         self.entries.clear();
+        TABLE_LISTINGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let restricted = proc_restricted();
         // SAFETY: NUL-terminated literal path; plain syscalls on an owned fd.
         let fd = unsafe {
@@ -1410,6 +1560,7 @@ impl Walker {
     #[cfg(target_os = "macos")]
     fn list(&mut self) -> Listing {
         self.entries.clear();
+        TABLE_LISTINGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut complete = false;
         let mut count = 0usize;
         for _ in 0..MAX_LIST_GROWTHS {
@@ -1667,10 +1818,98 @@ pub(crate) fn mount_restricts(line: &[u8], truncated: bool) -> bool {
 /// list cannot be read.
 #[cfg(target_os = "linux")]
 pub(crate) fn for_each_listed_child(each: &mut dyn FnMut(i32)) -> bool {
-    // SAFETY: NUL-terminated literal path.
+    for_each_listed_child_of(0, each)
+}
+
+/// Append `value` in decimal to `path` at `*length` (no allocation: the
+/// reaper calls this). Bytes past the buffer are dropped, which the callers
+/// detect as a path that filled the buffer.
+#[cfg(target_os = "linux")]
+fn push_decimal(path: &mut [u8], length: &mut usize, value: u32) {
+    let mut digits = [0u8; 12];
+    let mut count = 0usize;
+    let mut value = value;
+    loop {
+        if let Some(slot) = digits.get_mut(count) {
+            *slot = b'0' + u8::try_from(value % 10).unwrap_or(0);
+            count += 1;
+        }
+        value /= 10;
+        if value == 0 {
+            break;
+        }
+    }
+    for index in (0..count).rev() {
+        if let (Some(slot), Some(digit)) = (path.get_mut(*length), digits.get(index)) {
+            *slot = *digit;
+            *length += 1;
+        }
+    }
+}
+
+/// Append `bytes` to `path` at `*length`; see [`push_decimal`].
+#[cfg(target_os = "linux")]
+fn push_bytes(path: &mut [u8], length: &mut usize, bytes: &[u8]) {
+    for byte in bytes {
+        if let Some(slot) = path.get_mut(*length) {
+            *slot = *byte;
+            *length += 1;
+        }
+    }
+}
+
+/// `/proc/self` (`owner` 0) or `/proc/<owner>`, then `rest`, NUL-terminated,
+/// in `path`. `false` if it does not fit.
+#[cfg(target_os = "linux")]
+fn proc_path(path: &mut [u8; 64], owner: i32, rest: &[u8]) -> bool {
+    let mut length = 0usize;
+    push_bytes(path, &mut length, b"/proc/");
+    if owner == 0 {
+        push_bytes(path, &mut length, b"self");
+    } else {
+        push_decimal(path, &mut length, u32::try_from(owner).unwrap_or(0));
+    }
+    push_bytes(path, &mut length, rest);
+    push_bytes(path, &mut length, b"\0");
+    length < path.len()
+}
+
+/// Whether this kernel has `/proc/<pid>/task/<tid>/children`
+/// (`CONFIG_PROC_CHILDREN`), asked of the calling thread's own file: one
+/// `access` call, async-signal-safe.
+#[cfg(target_os = "linux")]
+pub(crate) fn children_files_available() -> bool {
+    let mut rest = [0u8; 32];
+    let mut length = 0usize;
+    push_bytes(&mut rest, &mut length, b"/task/");
+    // SAFETY: plain syscall.
+    let tid = unsafe { libc::syscall(libc::SYS_gettid) };
+    push_decimal(&mut rest, &mut length, u32::try_from(tid).unwrap_or(0));
+    push_bytes(&mut rest, &mut length, b"/children");
+    let mut path = [0u8; 64];
+    if length >= rest.len() || !proc_path(&mut path, 0, rest.get(..length).unwrap_or_default()) {
+        return false;
+    }
+    // SAFETY: NUL-terminated path in a local buffer.
+    unsafe { libc::access(path.as_ptr().cast(), libc::R_OK) == 0 }
+}
+
+/// [`for_each_listed_child`] for any process: every PID in
+/// `/proc/<owner>/task/<tid>/children` for every thread of `owner` (`0`:
+/// this process). A thread that exits between the task listing and its
+/// children file is skipped. `false` when the task list or a children file
+/// cannot be read for another reason — the kernel has no such files, `owner`
+/// exited meanwhile, or a read failed.
+#[cfg(target_os = "linux")]
+pub(crate) fn for_each_listed_child_of(owner: i32, each: &mut dyn FnMut(i32)) -> bool {
+    let mut path = [0u8; 64];
+    if owner < 0 || !proc_path(&mut path, owner, b"/task") {
+        return false;
+    }
+    // SAFETY: NUL-terminated path in a local buffer.
     let tasks = unsafe {
         libc::open(
-            c"/proc/self/task".as_ptr(),
+            path.as_ptr().cast(),
             libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
         )
     };
@@ -1706,9 +1945,18 @@ pub(crate) fn for_each_listed_child(each: &mut dyn FnMut(i32)) -> bool {
             }
             let end = offset.saturating_add(reclen).min(read);
             if let Some(tid) = buffer.get(offset + 19..end).and_then(parse_pid) {
-                if !read_children(tid, each) {
-                    listed = false;
-                    break 'tasks;
+                match read_children(owner, tid, each) {
+                    Ok(()) => {}
+                    // The thread exited after the task list was read: it has
+                    // no children left to list (the kernel handed them to
+                    // another thread of the group, or the whole process is
+                    // gone). Not a failure — a busy multi-threaded process
+                    // would otherwise read as unlistable.
+                    Err(libc::ENOENT | libc::ESRCH) if children_files_available() => {}
+                    Err(_) => {
+                        listed = false;
+                        break 'tasks;
+                    }
                 }
             }
             offset = offset.saturating_add(reclen);
@@ -1719,50 +1967,30 @@ pub(crate) fn for_each_listed_child(each: &mut dyn FnMut(i32)) -> bool {
     listed
 }
 
-/// Call `each` with every PID in `/proc/self/task/<tid>/children` (space-
-/// separated decimals). `false` if the file cannot be opened or read.
+/// Call `each` with every PID in `/proc/<owner>/task/<tid>/children` (`owner`
+/// 0: `/proc/self`; space-separated decimals). The `errno` of the open or
+/// read that failed, if one did.
 #[cfg(target_os = "linux")]
-fn read_children(tid: i32, each: &mut dyn FnMut(i32)) -> bool {
-    let mut path = [0u8; 64];
+fn read_children(owner: i32, tid: i32, each: &mut dyn FnMut(i32)) -> Result<(), i32> {
+    let mut rest = [0u8; 32];
     let mut length = 0usize;
-    let mut push = |bytes: &[u8]| {
-        for byte in bytes {
-            if let Some(slot) = path.get_mut(length) {
-                *slot = *byte;
-                length += 1;
-            }
-        }
-    };
-    push(b"/proc/self/task/");
-    let mut digits = [0u8; 12];
-    let mut count = 0usize;
-    let mut value = u32::try_from(tid).unwrap_or(0);
-    loop {
-        if let Some(slot) = digits.get_mut(count) {
-            *slot = b'0' + u8::try_from(value % 10).unwrap_or(0);
-            count += 1;
-        }
-        value /= 10;
-        if value == 0 {
-            break;
-        }
-    }
-    for index in (0..count).rev() {
-        push(digits.get(index..=index).unwrap_or_default());
-    }
-    push(b"/children\0");
-    if length >= path.len() {
-        return false;
+    push_bytes(&mut rest, &mut length, b"/task/");
+    push_decimal(&mut rest, &mut length, u32::try_from(tid).unwrap_or(0));
+    push_bytes(&mut rest, &mut length, b"/children");
+    let mut path = [0u8; 64];
+    if length >= rest.len() || !proc_path(&mut path, owner, rest.get(..length).unwrap_or_default())
+    {
+        return Err(libc::ENAMETOOLONG);
     }
     // SAFETY: NUL-terminated path in a local buffer.
     let fd = unsafe { libc::open(path.as_ptr().cast(), libc::O_RDONLY | libc::O_CLOEXEC) };
     if fd < 0 {
-        return false;
+        return Err(errno());
     }
     let mut buffer = [0u8; 4096];
     let mut pid: i32 = 0;
     let mut digits_seen = false;
-    let mut ok = true;
+    let mut failed = None;
     loop {
         // SAFETY: valid buffer; owned fd.
         let read = unsafe { libc::read(fd, buffer.as_mut_ptr().cast(), buffer.len()) };
@@ -1770,7 +1998,7 @@ fn read_children(tid: i32, each: &mut dyn FnMut(i32)) -> bool {
             if errno() == libc::EINTR {
                 continue;
             }
-            ok = false;
+            failed = Some(errno());
             break;
         }
         if read == 0 {
@@ -1795,7 +2023,7 @@ fn read_children(tid: i32, each: &mut dyn FnMut(i32)) -> bool {
     }
     // SAFETY: owned fd.
     unsafe { libc::close(fd) };
-    ok
+    failed.map_or(Ok(()), Err)
 }
 
 /// The PID space's bound (`/proc/sys/kernel/pid_max`, at most

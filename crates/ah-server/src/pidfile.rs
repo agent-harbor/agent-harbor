@@ -16,7 +16,12 @@ use ah_domain_types::BuildIdentity;
 use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+/// The PID file a daemon publishes.
+///
+/// Every field besides the first four is optional, so a file an older daemon
+/// wrote still reads. `Default` gives an empty file, for test fixtures and
+/// writers that fill only the fields they know (`..Default::default()`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DaemonPidFile {
     pub pid: u32,
     pub version: String,
@@ -58,6 +63,79 @@ pub struct DaemonPidFile {
     /// endpoints of their own.
     #[serde(flatten)]
     pub build: Option<BuildIdentity>,
+    /// The executable file the daemon runs (device and inode of
+    /// `/proc/self/exe` on Linux, of `current_exe()` on other Unix systems),
+    /// as the daemon itself read it at startup. `None` on Windows and in a
+    /// file written by a daemon that predates the field.
+    ///
+    /// A client compares it with its own executable when it may not read
+    /// `/proc/<pid>/exe`, which the kernel refuses for a non-dumpable
+    /// daemon (APR-AREQ6), so it still recognizes a daemon of its own
+    /// package ([`crate::current_build::runs_this_package`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executable: Option<ExecutableIdentity>,
+    /// The daemon's `AH_RUNTIME_ROOT` at startup (the installed package its
+    /// launcher runs from). `None` when the daemon had none, and in a file
+    /// written by a daemon that predates [`Self::executable`]: a reader tells
+    /// the two apart by whether `executable` is present. Read in place of
+    /// `/proc/<pid>/environ` when that is refused, as `executable` is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_root: Option<PathBuf>,
+    /// The daemon's `AH_ACTIVATION_STORE` at startup (the activation store
+    /// whose installed version it runs), `None` when it had none. The
+    /// activation keep rule (`ah upgrade apply`, specs/Daemon-Hot-Upgrades.md)
+    /// reads it in place of `/proc/<pid>/environ` when that is refused, as
+    /// [`Self::runtime_root`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activation_store: Option<PathBuf>,
+    /// The daemon's `PATH` at startup, `None` when it had none or it is not
+    /// UTF-8. A hand-over successor inherits its predecessor's `PATH`
+    /// (specs/Live-Upgrades.md OD-18), read from `/proc/<pid>/environ`, and
+    /// reads this instead when that is refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path_env: Option<String>,
+}
+
+/// The identity of an executable file: the device and inode it lives at.
+///
+/// It names the binary actually running, past every wrapper script, and a
+/// rebuilt binary is a new file (cargo and Nix write new inodes), so two
+/// processes with equal identities run the same build of the same binary.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+pub struct ExecutableIdentity {
+    pub device: u64,
+    pub inode: u64,
+}
+
+impl ExecutableIdentity {
+    /// The identity of the file at `path`, following symlinks (so
+    /// `/proc/<pid>/exe` gives the running binary's).
+    #[cfg(unix)]
+    pub fn of_path(path: &Path) -> std::io::Result<Self> {
+        use std::os::unix::fs::MetadataExt;
+        let metadata = fs::metadata(path)?;
+        Ok(Self {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+        })
+    }
+
+    /// The identity of the executable the calling process runs. `None` when
+    /// it cannot be read, and on Windows, which has no inode to compare.
+    pub fn of_current_process() -> Option<Self> {
+        #[cfg(target_os = "linux")]
+        {
+            Self::of_path(Path::new("/proc/self/exe")).ok()
+        }
+        #[cfg(all(unix, not(target_os = "linux")))]
+        {
+            Self::of_path(&std::env::current_exe().ok()?).ok()
+        }
+        #[cfg(not(unix))]
+        {
+            None
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -445,6 +523,64 @@ mod tests {
         assert!(back.build.is_some(), "{text}");
     }
 
+    /// A PID file a daemon wrote before it published its executable identity,
+    /// runtime root, activation store and `PATH` still reads, with none of
+    /// them; a newer file round-trips them, and a daemon without a runtime root writes no `runtime_root`
+    /// (issue `2026-11-17-a-client-cannot-tell-that-a-non-dumpable-daemon-runs-its-own-package`).
+    #[test]
+    fn an_older_daemons_pid_file_reads_without_the_executable_identity() {
+        let older = r#"{"pid": 42, "version": "0.6.16", "started_at": "2026-11-05T00:00:00Z",
+            "control_sock": "/tmp/ah.sock", "channel": "release", "commit": "3c6591578f8a"}"#;
+        let parsed: DaemonPidFile = serde_json::from_str(older).expect("an older PID file reads");
+        assert_eq!(parsed.executable, None);
+        assert_eq!(parsed.runtime_root, None);
+        assert_eq!(parsed.activation_store, None);
+        assert_eq!(parsed.path_env, None);
+        assert!(parsed.build.is_some(), "{parsed:?}");
+        let text = serde_json::to_string(&parsed).unwrap();
+        for field in ["executable", "runtime_root", "activation_store", "path_env"] {
+            assert!(!text.contains(field), "{field}: {text}");
+        }
+
+        let newer = DaemonPidFile {
+            executable: Some(ExecutableIdentity {
+                device: 2049,
+                inode: 1_234_567,
+            }),
+            runtime_root: Some(PathBuf::from("/nix/store/abc-agent-harbor")),
+            activation_store: Some(PathBuf::from("/home/u/.local/state/ah/activation")),
+            path_env: Some("/home/u/.nix-profile/bin:/usr/bin".into()),
+            ..parsed.clone()
+        };
+        let text = serde_json::to_string(&newer).unwrap();
+        assert!(
+            text.contains(r#""executable":{"device":2049,"inode":1234567}"#),
+            "{text}"
+        );
+        let back: DaemonPidFile = serde_json::from_str(&text).unwrap();
+        assert_eq!(back, newer);
+
+        let without_root = DaemonPidFile {
+            runtime_root: None,
+            ..newer
+        };
+        let text = serde_json::to_string(&without_root).unwrap();
+        assert!(!text.contains("runtime_root"), "{text}");
+        assert_eq!(
+            serde_json::from_str::<DaemonPidFile>(&text).unwrap(),
+            without_root
+        );
+    }
+
+    /// The identity a process reads of itself is that of the file it runs.
+    #[cfg(unix)]
+    #[test]
+    fn the_current_process_identity_is_its_executable_file() {
+        let own = ExecutableIdentity::of_current_process().expect("readable");
+        let exe = std::env::current_exe().unwrap();
+        assert_eq!(ExecutableIdentity::of_path(&exe).unwrap(), own);
+    }
+
     /// An exited, unreaped child is alive to a pid probe but is a zombie; once
     /// reaped it is neither. This is the state a daemon stopped by its own
     /// parent's child is in, which `ah session list`'s restart must treat as
@@ -479,14 +615,7 @@ mod tests {
             version: "0.0.0-test".into(),
             started_at: "2026-05-01T00:00:00Z".into(),
             control_sock: PathBuf::from("/tmp/test.sock"),
-            rest: None,
-            fleet: None,
-            acp_sock: None,
-            task_manager_sock: None,
-            database: None,
-            build: None,
-            commit: None,
-            log_file: None,
+            ..Default::default()
         };
         write_pid_file_atomic(&path, &contents).unwrap();
         assert!(path.exists());
@@ -507,13 +636,7 @@ mod tests {
                 host: "127.0.0.1".into(),
                 port: 3001,
             }),
-            fleet: None,
-            acp_sock: None,
-            task_manager_sock: None,
-            database: None,
-            build: None,
-            commit: None,
-            log_file: None,
+            ..Default::default()
         };
         write_pid_file_atomic(&path, &contents).unwrap();
         let parsed = read_pid_file(&path).unwrap();
@@ -537,12 +660,7 @@ mod tests {
                 host: "127.0.0.1".into(),
                 port: 4433,
             }),
-            acp_sock: None,
-            task_manager_sock: None,
-            database: None,
-            build: None,
-            commit: None,
-            log_file: None,
+            ..Default::default()
         };
         write_pid_file_atomic(&path, &contents).unwrap();
         let parsed = read_pid_file(&path).unwrap();
@@ -558,14 +676,8 @@ mod tests {
             version: "0.0.0-test".into(),
             started_at: "2026-05-01T00:00:00Z".into(),
             control_sock: PathBuf::from("/tmp/test.sock"),
-            rest: None,
-            fleet: None,
             acp_sock: Some(PathBuf::from("/tmp/acp.sock")),
-            task_manager_sock: None,
-            database: None,
-            build: None,
-            commit: None,
-            log_file: None,
+            ..Default::default()
         };
         write_pid_file_atomic(&path, &contents).unwrap();
         let parsed = read_pid_file(&path).unwrap();
@@ -581,14 +693,8 @@ mod tests {
             version: "0.0.0-test".into(),
             started_at: "2026-05-01T00:00:00Z".into(),
             control_sock: PathBuf::from("/tmp/test.sock"),
-            rest: None,
-            fleet: None,
-            acp_sock: None,
             task_manager_sock: Some(PathBuf::from("/tmp/task-manager.sock")),
-            database: None,
-            build: None,
-            commit: None,
-            log_file: None,
+            ..Default::default()
         };
         write_pid_file_atomic(&path, &contents).unwrap();
         let parsed = read_pid_file(&path).unwrap();
@@ -677,14 +783,8 @@ mod tests {
                 version: "0.0.0-test".to_string(),
                 started_at: "2026-10-25T00:00:00Z".to_string(),
                 control_sock: PathBuf::from("/tmp/test.sock"),
-                rest: None,
-                fleet: None,
-                acp_sock: None,
-                task_manager_sock: None,
-                database: None,
                 build: Some(build.clone()),
-                commit: None,
-                log_file: None,
+                ..Default::default()
             };
             write_pid_file_atomic(&path, &contents).unwrap();
             let raw: serde_json::Value =

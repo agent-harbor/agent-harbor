@@ -20,7 +20,7 @@
 import { cleanup, render, screen, waitFor } from '@solidjs/testing-library';
 import { MemoryRouter, Route, createMemoryHistory, useNavigate, useParams } from '@solidjs/router';
 import { ErrorBoundary, createSignal } from 'solid-js';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { InboxContext, type InboxContextValue } from '../../contexts/InboxContext';
 import TaskDetailsRoute from '../../routes/(app)/tasks/[id]';
@@ -53,17 +53,24 @@ async function mount(
     }
   }
   // A page whose data layer throws while it renders (the operator's crash, whatever its cause).
+  const list = base.sidebar.history.list;
   const services: typeof base = failures
     ? {
         ...base,
-        sessionList: {
-          ...base.sessionList,
-          refresh: (...args: Parameters<typeof base.sessionList.refresh>) => {
-            if (failures === 'always' || thrown < 1) {
-              thrown += 1;
-              throw new Error('Stale read from <Show>.');
-            }
-            return base.sessionList.refresh(...args);
+        sidebar: {
+          ...base.sidebar,
+          history: {
+            ...base.sidebar.history,
+            list: {
+              ...list,
+              refresh: (...args: Parameters<typeof list.refresh>) => {
+                if (failures === 'always' || thrown < 1) {
+                  thrown += 1;
+                  throw new Error('Stale read from <Show>.');
+                }
+                return list.refresh(...args);
+              },
+            },
           },
         },
       }
@@ -172,6 +179,10 @@ async function mount(
 }
 
 const settle = () => new Promise(resolve => setTimeout(resolve, 30));
+
+// The page renders a recorded run (WTA-AREQ13), heavier in jsdom than the
+// hand-written events it replaced.
+vi.setConfig({ testTimeout: 30_000 });
 
 describe('task details: swapping warm pages never throws', () => {
   it('tdp_areq1_rapid_next_through_a_dozen_items_never_reaches_the_error_boundary', async () => {

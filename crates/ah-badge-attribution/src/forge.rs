@@ -20,9 +20,15 @@
 //! Only the command line and the command's own output are read — never the
 //! forge's API — so a request counts only when a process of the session ran
 //! the command (the "Agent Harbor-exclusive" invariant).
+//!
+//! The request's base (target) branch is read from the command line when the
+//! command names one ([`ForgeCommand::base_branch`]): it decides which
+//! branch the finalization's merge check reads
+//! (`specs/Public-Telemetry-Badges.md` § "Merges observed in Git", "Target
+//! branch").
 
 use crate::identity::canonicalize_remote;
-use ah_rest_api_contract::{BadgeForgeKind, BadgePullRequestState};
+use ah_rest_api_contract::{BadgeForgeKind, BadgePullRequestState, is_plain_ref_name};
 use regex::Regex;
 use std::sync::OnceLock;
 
@@ -43,6 +49,12 @@ pub struct ForgeCommand {
     /// selector was given at all. Then the checkout's `HEAD` is the request's
     /// head commit.
     pub targets_current_branch: bool,
+    /// The base (target) branch the command line names for the request, when
+    /// it names one (see [`base_branch_flag`]) and the name is a
+    /// [plain ref name](is_plain_ref_name); `None` otherwise, an unsafe name
+    /// included. The forge's choice when no base is given (the repository's
+    /// default branch, or a per-branch setting of the CLI) is not known here.
+    pub base_branch: Option<String>,
 }
 
 /// A request reference read from a command's output.
@@ -120,6 +132,27 @@ fn is_boolean_shorthand(forge_kind: BadgeForgeKind, verb: &str, flag: &str) -> b
     }
 }
 
+/// Whether `flag` names the request's base (target) branch for this verb:
+///
+/// - `gh pr create` and `gh pr edit`: `-B` / `--base`
+///   (<https://cli.github.com/manual/gh_pr_create>,
+///   <https://cli.github.com/manual/gh_pr_edit>);
+/// - `glab mr create` (and its alias `new`): `-b` / `--target-branch`
+///   (<https://gitlab.com/gitlab-org/cli/-/blob/main/docs/source/mr/create.md>);
+/// - `glab mr update`: `--target-branch`
+///   (<https://gitlab.com/gitlab-org/cli/-/blob/main/docs/source/mr/update.md>).
+///
+/// The letters are per CLI and verb: `gh`'s `-b` is `--body`, and no merge
+/// command takes a base.
+fn base_branch_flag(forge_kind: BadgeForgeKind, verb: &str, flag: &str) -> bool {
+    match (forge_kind, verb) {
+        (BadgeForgeKind::Github, "create" | "edit") => matches!(flag, "-B" | "--base"),
+        (BadgeForgeKind::Gitlab, "create" | "new") => matches!(flag, "-b" | "--target-branch"),
+        (BadgeForgeKind::Gitlab, "update") => flag == "--target-branch",
+        _ => false,
+    }
+}
+
 /// The file name of an argv[0] or executable path, without a `.exe` suffix.
 fn program_name(program: &str) -> String {
     let name = program.rsplit(['/', '\\']).next().unwrap_or(program);
@@ -142,18 +175,33 @@ pub fn classify(args: &[String]) -> Option<ForgeCommand> {
     let mut repo_flag: Option<String> = None;
     let mut positionals = Vec::new();
     let mut pending_value_flag: Option<String> = None;
+    // Every flag the command line gives a value, in order: a flag may come
+    // before the verb, so which one names the base is decided afterwards.
+    let mut flag_values: Vec<(String, String)> = Vec::new();
     for arg in &args[1..] {
         if let Some(flag) = pending_value_flag.take() {
             if matches!(flag.as_str(), "-R" | "--repo") {
                 repo_flag = Some(arg.clone());
             }
+            flag_values.push((flag, arg.clone()));
             continue;
         }
         if let Some((flag, value)) = arg.split_once('=').filter(|(f, _)| f.starts_with('-')) {
             if matches!(flag, "-R" | "--repo") {
                 repo_flag = Some(value.to_string());
             }
+            flag_values.push((flag.to_string(), value.to_string()));
             continue;
+        }
+        // A short flag with its value attached (`-Brelease`), which both CLIs
+        // accept (they parse flags with spf13/pflag,
+        // <https://github.com/spf13/pflag#command-line-flag-syntax>). Only a
+        // base flag reads it; for any other flag it is ignored as before.
+        if let Some(rest) = arg.strip_prefix('-').filter(|rest| !rest.starts_with('-')) {
+            if let Some(letter) = rest.chars().next().filter(|_| rest.len() > 1) {
+                let value = &rest[letter.len_utf8()..];
+                flag_values.push((format!("-{letter}"), value.to_string()));
+            }
         }
         if arg.starts_with('-') && arg.len() > 1 {
             let verb = words.get(1).copied().unwrap_or_default();
@@ -195,12 +243,21 @@ pub fn classify(args: &[String]) -> Option<ForgeCommand> {
             }
         }
     }
+    // The last base flag wins, as it does for the CLIs' own flag parsing.
+    let verb = words.get(1).copied().unwrap_or_default();
+    let base_branch = flag_values
+        .iter()
+        .rev()
+        .find(|(flag, _)| base_branch_flag(forge_kind, verb, flag))
+        .map(|(_, value)| value.clone())
+        .filter(|value| is_plain_ref_name(value));
     Some(ForgeCommand {
         forge_kind,
         state,
         selector_number,
         selector_repo,
         targets_current_branch: state == BadgePullRequestState::Opened || selector.is_none(),
+        base_branch,
     })
 }
 
@@ -395,6 +452,58 @@ mod tests {
             "glab's -m is --message: 42 is its value"
         );
         assert!(message.targets_current_branch);
+    }
+
+    /// The base branch is read from `gh pr create|edit -B/--base` and `glab
+    /// mr create -b/--target-branch` / `mr update --target-branch`, in every
+    /// spelling the CLIs accept, the last one winning; it is absent when the
+    /// command names none, for a command that takes no base, and for a name
+    /// that is not a plain ref name.
+    #[test]
+    fn base_branch_is_read_from_the_command_line() {
+        let base = |line: &str| classify(&argv(line)).expect(line).base_branch;
+        for line in [
+            "gh pr create --base release --title x",
+            "gh pr create --base=release",
+            "gh pr create -B release",
+            "gh pr create -Brelease",
+            "gh -R octo/widgets pr create -B main --base release",
+            "gh pr edit 42 --base release",
+            "glab mr create --target-branch release --fill",
+            "glab mr create -b release",
+            "glab mr new --target-branch=release",
+            "glab mr update 4 --target-branch release",
+        ] {
+            assert_eq!(base(line).as_deref(), Some("release"), "{line}");
+        }
+        assert_eq!(
+            base("gh pr create --base release/1.2").as_deref(),
+            Some("release/1.2")
+        );
+        for line in [
+            // No base named: the forge's default applies, unknown here.
+            "gh pr create --title fix --body done",
+            "glab mr create --fill --yes",
+            // gh's -b is --body, not a base.
+            "gh pr create -b release",
+            // glab mr update has no -b.
+            "glab mr update 4 -b release",
+            // A merge takes no base.
+            "gh pr merge 42 --squash",
+            // Unsafe names are never recorded.
+            "gh pr create --base=-x",
+            "gh pr create --base=--upload-pack=evil",
+            "gh pr create --base a..b",
+            "gh pr create --base main^",
+            "gh pr create --base @{u}",
+            "gh pr create --base=",
+        ] {
+            assert_eq!(base(line), None, "{line}");
+        }
+        // The base flag's value is still never taken for the selector.
+        let edit = classify(&argv("gh pr edit -B release 7")).expect("edit");
+        assert_eq!(edit.selector_number, Some(7));
+        assert_eq!(edit.base_branch.as_deref(), Some("release"));
     }
 
     #[test]

@@ -1391,6 +1391,33 @@ pub trait SessionStore: Send + Sync + ah_local_db::session_git_state::Store {
             .await?
             .map(|_| None))
     }
+    /// Of `session_ids`, for which a read of the database's `sessions` table
+    /// found no row in organization `org_id`, those this store still holds
+    /// there ([`Self::session_team_scope_for_tenant`] is `Some`): a session it
+    /// keeps only in memory. A batched lookup that read the table once
+    /// (`handlers::sessions::session_launchers_in_org`) asks this about the
+    /// ids it did not find, so a store that answers from memory adds no query.
+    ///
+    /// The default asks [`Self::session_team_scope_for_tenant`] of each id, which
+    /// is right for every store and costs whatever that costs.
+    async fn unpersisted_sessions_for_tenant(
+        &self,
+        session_ids: &[&str],
+        org_id: &str,
+        allow_unscoped: bool,
+    ) -> anyhow::Result<HashSet<String>> {
+        let mut held = HashSet::new();
+        for session_id in session_ids {
+            if self
+                .session_team_scope_for_tenant(session_id, org_id, allow_unscoped)
+                .await?
+                .is_some()
+            {
+                held.insert((*session_id).to_string());
+            }
+        }
+        Ok(held)
+    }
     async fn add_session_event(&self, session_id: &str, event: SessionEvent) -> anyhow::Result<()>;
     async fn add_session_log(&self, session_id: &str, log: LogEntry) -> anyhow::Result<()>;
     async fn get_session_logs(
@@ -1414,6 +1441,28 @@ pub trait SessionStore: Send + Sync + ah_local_db::session_git_state::Store {
             );
         }
         Ok(events)
+    }
+
+    /// The stored request events of every session of `session_id`'s badge
+    /// owner (`specs/Public-Telemetry-Badges.md` §2, "Who the user is"),
+    /// this one included, by session id: what a session's finalization folds
+    /// into the owner's still-open requests to check them for merges in its
+    /// checkout (§1 item 5, "Merges observed in Git"). Empty for a session
+    /// that belongs to no badge.
+    ///
+    /// Each session's list holds at least its request events, in order
+    /// (`ah_local_db::BADGE_REQUEST_EVENT_KINDS`); it may hold other events
+    /// too, which the fold ignores. The default knows no owner and returns
+    /// this session's own events alone; the database store reads the
+    /// owner's sessions' request events, never the rest of their logs.
+    async fn badge_owner_request_events(
+        &self,
+        session_id: &str,
+    ) -> anyhow::Result<Vec<(String, Vec<SessionEvent>)>> {
+        Ok(vec![(
+            session_id.to_string(),
+            self.get_session_events(session_id).await?,
+        )])
     }
 
     /// Publish an already-persisted event to live subscribers without storing
@@ -2348,6 +2397,14 @@ pub struct DatabaseSessionStore {
     /// tenant-chosen path on its organization's executor and the server never
     /// reads or writes it ([`Self::with_server_workspace_inspection`]).
     server_workspace_inspection: bool,
+    /// The deployment's mode, which decides whose badge a session of a task
+    /// without a recorded creator is
+    /// ([`crate::telemetry_badges::BadgeOwner::for_principal`]); read when a
+    /// session's finalization looks up its owner's open requests
+    /// ([`SessionStore::badge_owner_request_events`],
+    /// [`Self::with_badge_deployment_mode`]). Single-user by default, the
+    /// configuration's default.
+    badge_deployment_mode: crate::DeploymentMode,
     /// The agent notification channel's class-3 publisher, over the queue the
     /// recipient's `ah agent monitor` reads, when this server has one
     /// ([`Self::with_inbound_message_publisher`]). `None` disables the pointer
@@ -2620,6 +2677,7 @@ impl DatabaseSessionStore {
             ahr_event_writers: None,
             event_storage_policy: EventStoragePolicy::default(),
             server_workspace_inspection: true,
+            badge_deployment_mode: crate::DeploymentMode::default(),
             inbound_messages: None,
             session_credentials: None,
             #[cfg(feature = "test-support")]
@@ -2678,6 +2736,7 @@ impl DatabaseSessionStore {
             ahr_event_writers: Some(ahr_event_writers),
             event_storage_policy,
             server_workspace_inspection: true,
+            badge_deployment_mode: crate::DeploymentMode::default(),
             inbound_messages: None,
             session_credentials: None,
             #[cfg(feature = "test-support")]
@@ -2713,6 +2772,7 @@ impl DatabaseSessionStore {
             ahr_event_writers: self.ahr_event_writers.clone(),
             event_storage_policy: self.event_storage_policy,
             server_workspace_inspection: self.server_workspace_inspection,
+            badge_deployment_mode: self.badge_deployment_mode,
             inbound_messages: self.inbound_messages.clone(),
             session_credentials: self.session_credentials.clone(),
             #[cfg(feature = "test-support")]
@@ -2821,6 +2881,13 @@ impl DatabaseSessionStore {
 
     pub fn with_server_workspace_inspection(mut self, allowed: bool) -> Self {
         self.server_workspace_inspection = allowed;
+        self
+    }
+
+    /// Set the deployment mode that decides whose badge a session of a task
+    /// without a recorded creator is (see the field).
+    pub fn with_badge_deployment_mode(mut self, mode: crate::DeploymentMode) -> Self {
+        self.badge_deployment_mode = mode;
         self
     }
 
@@ -4845,6 +4912,41 @@ impl SessionStore for DatabaseSessionStore {
         Ok(Some(internal_session))
     }
 
+    /// Only a session in this store's cache can be held without a row (the
+    /// cache-before-DB window), so only the cached ones that match the
+    /// organization are asked about, through the full check, which fails
+    /// closed as it does for one session. The others cost no query.
+    async fn unpersisted_sessions_for_tenant(
+        &self,
+        session_ids: &[&str],
+        org_id: &str,
+        allow_unscoped: bool,
+    ) -> anyhow::Result<HashSet<String>> {
+        let cached: Vec<&str> = {
+            let cache = self.sessions.read().await;
+            session_ids
+                .iter()
+                .copied()
+                .filter(|id| {
+                    cache.get(*id).is_some_and(|cached| {
+                        session_matches_tenant(&cached.session, org_id, allow_unscoped)
+                    })
+                })
+                .collect()
+        };
+        let mut held = HashSet::new();
+        for session_id in cached {
+            if self
+                .session_team_scope_for_tenant(session_id, org_id, allow_unscoped)
+                .await?
+                .is_some()
+            {
+                held.insert(session_id.to_string());
+            }
+        }
+        Ok(held)
+    }
+
     async fn session_team_scope_for_tenant(
         &self,
         session_id: &str,
@@ -5619,6 +5721,85 @@ impl SessionStore for DatabaseSessionStore {
         self.load_session_events_batch(session_ids).await
     }
 
+    async fn badge_owner_request_events(
+        &self,
+        session_id: &str,
+    ) -> anyhow::Result<Vec<(String, Vec<SessionEvent>)>> {
+        use ah_local_db::BadgeLedgerStore;
+        // A database whose request connections see tenant rows only inside a
+        // signed organization transaction is the hosted plane's, where no
+        // session's workspace is inspected on the server; an owner's sessions
+        // across organizations are not read from here.
+        if self.db.has_tenant_transaction_context() {
+            return Ok(vec![(
+                session_id.to_string(),
+                self.get_session_events(session_id).await?,
+            )]);
+        }
+        let ownership = {
+            let mut conn = self.db.pool().acquire().await?;
+            BadgeLedgerStore::session_owner_on(&mut conn, session_id).await?
+        };
+        let Some(ownership) = ownership else {
+            return Ok(Vec::new());
+        };
+        let Some(owner) = crate::telemetry_badges::BadgeOwner::for_principal(
+            self.badge_deployment_mode,
+            ownership.created_by_user_id.as_deref(),
+        ) else {
+            return Ok(Vec::new());
+        };
+        let ledger = BadgeLedgerStore::new(self.db.pool());
+        if !self.event_storage_policy.writes_to_sqlite() {
+            // Events kept in memory alone: the owner's sessions' logs are
+            // already in this process, and no database row holds them.
+            let session_ids: Vec<String> = ledger
+                .owned_sessions(&owner.user_id, owner.owns_unattributed_sessions)
+                .await?
+                .into_iter()
+                .map(|owned| owned.session_id)
+                .collect();
+            let mut events = self.get_session_events_batch(&session_ids).await?;
+            return Ok(session_ids
+                .into_iter()
+                .map(|id| {
+                    let session_events = events.remove(&id).unwrap_or_default();
+                    (id, session_events)
+                })
+                .collect());
+        }
+        // The other sessions' request events, read from the durable log
+        // through the partial index that holds those alone, so the read
+        // follows the owner's requests rather than everything their sessions
+        // ever recorded. Those sessions' events were stored long before this
+        // finalization; the finalizing session's own log is read in full
+        // below, cache included, as its last events may not be durable yet.
+        let rows = ledger
+            .owned_request_event_payloads(&owner.user_id, owner.owns_unattributed_sessions)
+            .await?;
+        let mut sessions: Vec<(String, Vec<SessionEvent>)> = Vec::new();
+        for row in rows {
+            if row.session_id == session_id {
+                continue;
+            }
+            let event: SessionEvent = serde_json::from_str(&row.payload).map_err(|error| {
+                anyhow::anyhow!(
+                    "failed to decode a stored request event of session {}: {error}",
+                    row.session_id
+                )
+            })?;
+            match sessions.last_mut() {
+                Some((id, events)) if *id == row.session_id => events.push(event),
+                _ => sessions.push((row.session_id, vec![event])),
+            }
+        }
+        sessions.push((
+            session_id.to_string(),
+            self.get_session_events(session_id).await?,
+        ));
+        Ok(sessions)
+    }
+
     async fn publish_session_event(
         &self,
         session_id: &str,
@@ -5843,6 +6024,54 @@ mod tests {
     struct TestLog {
         path: PathBuf,
         file: File,
+    }
+
+    /// The durable kinds the owner's request events are read by
+    /// ([`ah_local_db::BADGE_REQUEST_EVENT_KINDS`], and the partial index
+    /// whose predicate spells them) are the kinds the store writes for the
+    /// three request events: a renamed variant would otherwise make the
+    /// finalization's merge check silently see no request (or no request's
+    /// base branch).
+    #[test]
+    fn badge_request_event_kinds_are_the_stored_kinds() {
+        let attributed = SessionEvent::SessionPullRequestAttributed(
+            ah_rest_api_contract::SessionPullRequestAttributedEvent {
+                session_id: b"s".to_vec(),
+                repo_fingerprint: vec![b'a'; 64],
+                forge_kind: ah_rest_api_contract::BadgeForgeKind::Github,
+                pr_number: 1,
+                head_sha: vec![b'b'; 40],
+                state: ah_rest_api_contract::BadgePullRequestState::Opened,
+                observed_at: b"2026-11-19T00:00:00Z".to_vec(),
+                timestamp: 1,
+            },
+        );
+        let observed = SessionEvent::SessionPullRequestMergeObserved(
+            ah_rest_api_contract::SessionPullRequestMergeObservedEvent {
+                session_id: b"s".to_vec(),
+                repo_fingerprint: vec![b'a'; 64],
+                forge_kind: ah_rest_api_contract::BadgeForgeKind::Github,
+                pr_number: 1,
+                head_sha: vec![b'b'; 40],
+                evidence: ah_rest_api_contract::BadgeMergeEvidence::Ancestor,
+                timestamp: 1,
+            },
+        );
+        let base = SessionEvent::SessionPullRequestBaseBranch(
+            ah_rest_api_contract::SessionPullRequestBaseBranchEvent {
+                session_id: b"s".to_vec(),
+                repo_fingerprint: vec![b'a'; 64],
+                forge_kind: ah_rest_api_contract::BadgeForgeKind::Github,
+                pr_number: 1,
+                base_branch: b"release".to_vec(),
+                timestamp: 1,
+            },
+        );
+        let kinds: Vec<String> = [attributed, observed, base]
+            .iter()
+            .map(|event| durable_session_event_kind(event).unwrap().0)
+            .collect();
+        assert_eq!(kinds, ah_local_db::BADGE_REQUEST_EVENT_KINDS);
     }
 
     /// The list a session is created with is written to its row and read back
