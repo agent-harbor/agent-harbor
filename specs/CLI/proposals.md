@@ -82,8 +82,12 @@ DESCRIPTION
   Approve a proposal and execute the held tool call once, with the proposal id
   as its idempotency key, through the server's shared operation executor
   (Graph-Workflows.md): the call is sent to the integration action the operator
-  registered under the tool's name. The execution receipt is appended to the
-  proposal artifact and printed.
+  registered under the tool's name, or, when none is registered, to the
+  connector's stdio MCP server, which the server starts for the call from its
+  own Extension store, in a new sandbox with the requesting session's sandbox
+  profile and with the connector's executor credentials only through a broker
+  (Department-SaaS-Connectors.md § Approval Proposals, "The stdio executor").
+  The execution receipt is appended to the proposal artifact and printed.
 
   Only a person in the category's escalation chain, or holding its grant, may
   approve; approving a spend also needs a `[spend]` envelope that covers the
@@ -107,7 +111,10 @@ DESCRIPTION
   retry), `failed` when the connector refused the call (not retried), and
   `ambiguous` when the call may have reached the connector and no answer came
   back, or a gateway in front of it answered `502`, `503` or `504` (not re-sent,
-  because that could do the effect twice).
+  because that could do the effect twice). A stdio connector that never
+  answered `initialize` is `failed` and retryable; one that exited or went
+  quiet after the call was written is `ambiguous`, and is re-sent only when the
+  connector declares the tool `idempotent`.
 
 OPTIONS
   --note <TEXT>              A note recorded with the decision
@@ -223,4 +230,37 @@ OPTIONS
                              to start
   --server <NAME|URL>        The server that holds the proposals (default: this
                              machine's daemon)
+```
+
+## ah extensions connector-call (internal)
+
+_(Department SaaS Connectors M7e; agent-proposed, pending approval.)_
+
+```text
+ah extensions connector-call --plan <FILE>
+
+DESCRIPTION
+  Internal, hidden from help: the server's approved-call executor starts it,
+  once per attempt, to run the stdio MCP server of the connector whose held
+  call was approved (Department-SaaS-Connectors.md § Approval Proposals, "The
+  stdio executor"). The plan is a JSON file the server wrote, from its own
+  Extension store, into a private run directory inside the connector
+  proposal directory, which every sandbox hides: the connector, its declared
+  command, arguments and environment, its executor credentials (names and
+  variables, never secrets), its allowed hosts and the requesting session's
+  sandbox profile.
+
+  The command starts an egress broker bound to the executor credentials (the
+  vault passphrase comes on the launch-secrets descriptor; the command never
+  prompts), then the connector's server in a new Linux sandbox with the
+  session's profile, a private home and temporary directory in the run
+  directory, the placeholders, the broker's proxy and CA, and a network that
+  reaches only the broker. The server's standard streams are this command's,
+  so the server talks MCP to the connector directly. It exits with the
+  connector server's status. On a host without a Linux sandbox it refuses,
+  and the attempt is recorded as dispatch_failed.
+
+OPTIONS
+  --plan <FILE>              The call's plan, an absolute path in its run
+                             directory
 ```

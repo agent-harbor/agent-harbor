@@ -49,6 +49,35 @@ fn is_terminal_status_event(event: &SessionEvent) -> bool {
     }
 }
 
+/// [`write_event_to_ahr`] on the blocking pool, for the async store paths: a
+/// write takes the session's events lock, which can wait for another holder,
+/// and can reopen the session's writer, which reads its whole recording
+/// (Auto-Daemonization.md § "Event writer lifetime"); on an async worker
+/// either stops every request that worker would serve. A sub-agent's upload
+/// projects each of its events into its parent's recording this way.
+async fn write_event_to_ahr_off_worker(
+    writers: Option<&Arc<AhrEventWriterRegistry>>,
+    session_id: &str,
+    event: &SessionEvent,
+    event_idx: u32,
+) -> bool {
+    let Some(writers) = writers.cloned() else {
+        return write_event_to_ahr(None, session_id, event, event_idx);
+    };
+    let (session_id, event) = (session_id.to_string(), event.clone());
+    match tokio::task::spawn_blocking(move || {
+        write_event_to_ahr(Some(&writers), &session_id, &event, event_idx)
+    })
+    .await
+    {
+        Ok(written) => written,
+        Err(error) => {
+            warn!(error = %error, "writing an event to AHR did not finish");
+            false
+        }
+    }
+}
+
 fn write_event_to_ahr(
     writers: Option<&Arc<AhrEventWriterRegistry>>,
     session_id: &str,
@@ -1292,6 +1321,37 @@ pub trait SessionStore: Send + Sync + ah_local_db::session_git_state::Store {
         self.list_sessions_for_tenant(filters, org_id, allow_unscoped).await
     }
 
+    /// The sessions of `session_ids` that [`Self::list_sessions_for_team`]
+    /// lists under the same scope and `filters`, in no particular order: for
+    /// a reader that already knows which sessions it wants (the inbox's
+    /// waiting sessions, read from their persisted wait state), so it does
+    /// not read the whole listing.
+    ///
+    /// The default filters the whole listing; the database-backed store reads
+    /// only the named rows.
+    async fn sessions_by_ids_for_team(
+        &self,
+        session_ids: &[String],
+        filters: &FilterQuery,
+        org_id: &str,
+        team: Option<&str>,
+        allow_unscoped: bool,
+    ) -> anyhow::Result<Vec<Session>> {
+        let wanted = session_ids.iter().map(String::as_str).collect::<HashSet<_>>();
+        let mut sessions =
+            self.list_sessions_for_team(filters, org_id, team, allow_unscoped).await?;
+        sessions.retain(|session| wanted.contains(session.id.as_str()));
+        Ok(sessions)
+    }
+
+    /// The event stream that advances this store's sessions' persisted wait
+    /// state ([`crate::wait_state`]): `None` for a store that keeps none (the
+    /// in-memory test stores, a multi-tenant server), and then the server
+    /// reads each session's wait the way it did before the rows existed.
+    fn wait_state_stream(&self) -> Option<crate::wait_state::Stream> {
+        None
+    }
+
     /// Return a newest-first prefix and full count for the REST list endpoint.
     ///
     /// Non-database stores retain their existing full-list behavior. The
@@ -1813,12 +1873,13 @@ impl SessionStore for InMemorySessionStore {
                 let (tx, _) = broadcast::channel(128);
                 tx.send(SessionEvent::status(SessionStatus::Queued, now_ms)).ok();
                 self.broadcasters.write().await.insert(session_id.clone(), tx);
-                write_event_to_ahr(
+                write_event_to_ahr_off_worker(
                     self.ahr_event_writers.as_ref(),
                     &session_id,
                     &status_event,
                     0,
-                );
+                )
+                .await;
 
                 session_ids.push(session_id.clone());
             }
@@ -1842,12 +1903,13 @@ impl SessionStore for InMemorySessionStore {
         let (tx, _) = broadcast::channel(128);
         for (idx, event) in session.events.iter().enumerate() {
             let _ = tx.send(event.clone());
-            write_event_to_ahr(
+            write_event_to_ahr_off_worker(
                 self.ahr_event_writers.as_ref(),
                 &session_id,
                 event,
                 idx as u32,
-            );
+            )
+            .await;
         }
         self.broadcasters.write().await.insert(session_id, tx);
         Ok(())
@@ -2116,12 +2178,13 @@ impl SessionStore for InMemorySessionStore {
                     }
                     drop(sessions);
                     if let Some(idx) = parent_event_idx {
-                        write_event_to_ahr(
+                        write_event_to_ahr_off_worker(
                             self.ahr_event_writers.as_ref(),
                             &parent_id,
                             &wrapped,
                             idx,
-                        );
+                        )
+                        .await;
                     }
                     if let Some(tx) = self.broadcasters.read().await.get(&parent_id).cloned() {
                         let _ = tx.send(wrapped);
@@ -2204,12 +2267,13 @@ impl InMemorySessionStore {
         };
         drop(sessions);
 
-        write_event_to_ahr(
+        write_event_to_ahr_off_worker(
             self.ahr_event_writers.as_ref(),
             session_id,
             &event,
             event_idx,
-        );
+        )
+        .await;
 
         // Broadcast to child session subscribers
         if let Some(tx) = self.broadcasters.try_read().ok().and_then(|m| m.get(session_id).cloned())
@@ -2248,12 +2312,13 @@ impl InMemorySessionStore {
                     }
                     drop(sessions);
                     if let Some(idx) = parent_event_idx {
-                        write_event_to_ahr(
+                        write_event_to_ahr_off_worker(
                             self.ahr_event_writers.as_ref(),
                             &parent_id,
                             &wrapped,
                             idx,
-                        );
+                        )
+                        .await;
                     }
                     // Broadcast to parent's subscribers
                     if let Some(tx) =
@@ -2397,6 +2462,13 @@ pub struct DatabaseSessionStore {
     /// tenant-chosen path on its organization's executor and the server never
     /// reads or writes it ([`Self::with_server_workspace_inspection`]).
     server_workspace_inspection: bool,
+    /// Advances each session's persisted wait state (`session_wait_state`,
+    /// [`crate::wait_state`]) inside the transaction of every session event
+    /// this store appends, and is the switch for the store's other
+    /// wait-state writes (creation, status changes, deletion, AHR-only
+    /// events). `None` keeps no rows: a multi-tenant server
+    /// ([`Self::with_wait_state`]).
+    wait_state_hook: Option<ah_local_db::SharedSessionEventHook>,
     /// The deployment's mode, which decides whose badge a session of a task
     /// without a recorded creator is
     /// ([`crate::telemetry_badges::BadgeOwner::for_principal`]); read when a
@@ -2471,6 +2543,10 @@ struct UncommittedSessionCache {
     session_team_ids: Arc<tokio::sync::RwLock<HashMap<String, Option<String>>>>,
     broadcasters: Arc<tokio::sync::RwLock<HashMap<String, broadcast::Sender<SessionEvent>>>>,
     events: Arc<tokio::sync::RwLock<HashMap<String, Vec<SessionEvent>>>>,
+    /// The pool of the session's persisted wait-state row, when the store
+    /// keeps one: the row is created before the insert commits, so a failed
+    /// insert removes it (review of milestone M16, finding 8).
+    wait_state_pool: Option<sqlx::AnyPool>,
     armed: bool,
 }
 
@@ -2486,6 +2562,7 @@ impl UncommittedSessionCache {
             deleted_sessions: Arc::clone(&store.deleted_sessions),
             session_task_ids: Arc::clone(&store.session_task_ids),
             session_team_ids: Arc::clone(&store.session_team_ids),
+            wait_state_pool: store.wait_state_hook.as_ref().map(|_| store.db.pool().clone()),
             broadcasters: Arc::clone(&store.broadcasters),
             events: Arc::clone(&store.events),
             armed: true,
@@ -2501,6 +2578,20 @@ impl UncommittedSessionCache {
     async fn forget(mut self) {
         self.armed = false;
         self.remove(true).await;
+        self.forget_wait_state().await;
+    }
+
+    /// Remove the wait-state row the insert created before its row
+    /// committed: the session does not exist.
+    async fn forget_wait_state(&self) {
+        if let Some(pool) = &self.wait_state_pool {
+            if let Err(error) = crate::wait_state::delete(pool, &self.session_id).await {
+                warn!(
+                    session_id = %self.session_id,
+                    "removing the wait-state row of a session whose insert failed: {error:#}"
+                );
+            }
+        }
     }
 
     /// Remove the entries; `mark_deleted` only when the row is known never to
@@ -2542,6 +2633,7 @@ impl Drop for UncommittedSessionCache {
             session_team_ids: Arc::clone(&self.session_team_ids),
             broadcasters: Arc::clone(&self.broadcasters),
             events: Arc::clone(&self.events),
+            wait_state_pool: self.wait_state_pool.take(),
             armed: false,
         };
         runtime.spawn(async move {
@@ -2550,7 +2642,10 @@ impl Drop for UncommittedSessionCache {
                 None => Ok(false),
             };
             match committed {
-                Ok(false) => pending.remove(false).await,
+                Ok(false) => {
+                    pending.remove(false).await;
+                    pending.forget_wait_state().await;
+                }
                 Ok(true) => {}
                 Err(error) => warn!(
                     session_id = %pending.session_id,
@@ -2585,6 +2680,14 @@ impl DatabaseSessionStore {
     ) -> anyhow::Result<()> {
         let session_id = session_id.to_string();
 
+        // Its empty, complete wait-state row before its first event, so the
+        // events below advance it and the session never needs the backfill
+        // (review finding M5 of milestone M16).
+        self.wait_state_session_created(
+            &session.session,
+            team.map(|team| team.as_str().to_string()),
+        )
+        .await;
         let (tx, _) = broadcast::channel(128);
         for (idx, event) in session.events.iter().enumerate() {
             let _ = tx.send(event.clone());
@@ -2677,6 +2780,7 @@ impl DatabaseSessionStore {
             ahr_event_writers: None,
             event_storage_policy: EventStoragePolicy::default(),
             server_workspace_inspection: true,
+            wait_state_hook: Some(crate::wait_state::WaitStateHook::shared()),
             badge_deployment_mode: crate::DeploymentMode::default(),
             inbound_messages: None,
             session_credentials: None,
@@ -2736,6 +2840,7 @@ impl DatabaseSessionStore {
             ahr_event_writers: Some(ahr_event_writers),
             event_storage_policy,
             server_workspace_inspection: true,
+            wait_state_hook: Some(crate::wait_state::WaitStateHook::shared()),
             badge_deployment_mode: crate::DeploymentMode::default(),
             inbound_messages: None,
             session_credentials: None,
@@ -2772,6 +2877,7 @@ impl DatabaseSessionStore {
             ahr_event_writers: self.ahr_event_writers.clone(),
             event_storage_policy: self.event_storage_policy,
             server_workspace_inspection: self.server_workspace_inspection,
+            wait_state_hook: self.wait_state_hook.clone(),
             badge_deployment_mode: self.badge_deployment_mode,
             inbound_messages: self.inbound_messages.clone(),
             session_credentials: self.session_credentials.clone(),
@@ -2881,6 +2987,85 @@ impl DatabaseSessionStore {
 
     pub fn with_server_workspace_inspection(mut self, allowed: bool) -> Self {
         self.server_workspace_inspection = allowed;
+        self
+    }
+
+    /// Re-project `session_id`'s wait-state row for `status`, which the
+    /// store just wrote without an event that carries it (a stop, a cancel, a
+    /// re-registration). A failure is logged: the session's row is then
+    /// stale until its next event or the backfill.
+    async fn wait_state_status_changed(&self, session_id: &str, status: SessionStatus) {
+        if self.wait_state_hook.is_none() {
+            return;
+        }
+        if let Err(error) =
+            crate::wait_state::set_status_now(self.db.pool(), session_id, status).await
+        {
+            warn!(session_id = %session_id, "re-projecting the wait state failed: {error:#}");
+        }
+    }
+
+    /// Give a session this store just created its empty, complete wait-state
+    /// row ([`crate::wait_state::create_live`]). A failure is logged: the
+    /// session's first relevant event then starts a `partial` row the
+    /// backfill rebuilds.
+    async fn wait_state_session_created(&self, session: &Session, team: Option<String>) {
+        if self.wait_state_hook.is_none() {
+            return;
+        }
+        if let Err(error) = crate::wait_state::create_live(
+            self.db.pool(),
+            &session.id,
+            session.org_id.clone(),
+            team,
+            Some(session.status.clone()),
+        )
+        .await
+        {
+            warn!(session_id = %session.id, "creating the wait-state row failed: {error:#}");
+        }
+    }
+
+    /// The hook that advances the wait-state row inside the transaction of
+    /// each `session_events` append, when SQL is the session's one ordered
+    /// event stream: on a server that keeps rows and writes no `events.ahr`.
+    ///
+    /// A store with an AHR registry mirrors every event it appends, and every
+    /// delivery, into the session's `events.ahr`, which also holds what only
+    /// the recording has (the daemon's local recorder, uploaded frames). There
+    /// the recording-summary maintainer advances the row from that one file,
+    /// in its order ([`crate::recording_summaries`]), and the hook stays off:
+    /// applying the SQL copy too would apply each event twice, on two streams
+    /// whose order differs (review finding H1 of milestone M16).
+    fn sql_wait_state_hook(&self) -> Option<ah_local_db::SharedSessionEventHook> {
+        let mirrored = self
+            .ahr_event_writers
+            .as_ref()
+            .is_some_and(|writers| writers.policy().writes_to_ahr());
+        self.wait_state_hook.clone().filter(|_| !mirrored)
+    }
+
+    /// The hook of the delivery journal's appends. Where the row is advanced
+    /// in SQL ([`Self::sql_wait_state_hook`]), the same hook. Where it is
+    /// advanced from the recording, the journal commits a delivery in SQL
+    /// before it projects it into the recording, possibly much later, so
+    /// the recording's order is not the session's: the hook marks the row
+    /// `partial` in the delivery's transaction, and the backfill rebuilds it
+    /// from the merged history (review of milestone M16, finding 1).
+    fn delivery_wait_state_hook(&self) -> Option<ah_local_db::SharedSessionEventHook> {
+        self.wait_state_hook.as_ref()?;
+        self.sql_wait_state_hook()
+            .or_else(|| Some(crate::wait_state::UntrustedStreamHook::shared()))
+    }
+
+    /// Whether this store keeps each session's persisted wait state
+    /// (`session_wait_state`, [`crate::wait_state`]). On by default; a
+    /// multi-tenant server turns it off until the table's hosted grants are
+    /// designed (`UNSERVED_TENANT_TABLES` in `ah-migrate`): its request and
+    /// background logins hold no authority on the table, and the row is
+    /// written in the transaction of every event append.
+    pub fn with_wait_state(mut self, enabled: bool) -> Self {
+        self.wait_state_hook = enabled.then(crate::wait_state::WaitStateHook::shared);
         self
     }
 
@@ -3847,7 +4032,8 @@ impl DatabaseSessionStore {
                 SessionDatabaseAccess::BackgroundWorker => {
                     DbSessionDeliveryStore::new(self.db.pool())
                 }
-            };
+            }
+            .with_hook(self.sql_wait_state_hook());
             let sequence = store
                 .append_projection_event_once(
                     parent_id,
@@ -4042,11 +4228,23 @@ impl DatabaseSessionStore {
             return;
         };
 
-        if !write_event_to_ahr(Some(writers), session_id, event, event_idx) {
+        if !write_event_to_ahr_off_worker(Some(writers), session_id, event, event_idx).await {
+            // The event is in SQL but not in the recording the session's
+            // wait state is advanced from: the row is rebuilt from the
+            // merged history (review of milestone M16, finding 2).
+            if self.wait_state_hook.is_some() {
+                crate::wait_state::mark_untrusted(self.db.pool(), session_id, event).await;
+            }
             return;
         }
 
         let event_seq = i64::from(event_idx) + 1;
+        // The session's wait-state row is advanced from this recording by
+        // the recording-summary maintainer, at the record's place in the file
+        // ([`crate::recording_summaries`]), under every storage policy. Not
+        // here: `event_idx` comes from this process's in-memory event list,
+        // which a restart or a delivery replaces, so it is no durable
+        // position (review finding H2 of milestone M16).
         let events_path = crate::ahr_events::events_ahr_path(writers.recordings_dir(), session_id)
             .to_string_lossy()
             .to_string();
@@ -4090,13 +4288,29 @@ impl DatabaseSessionStore {
             .map_err(|_| {
                 anyhow::anyhow!("durable session event sequence {sequence} exceeds AHR")
             })?;
-        let (_, ahr_event_idx) = writers.write_delivery_event_once(
-            session_id,
-            event,
-            operation_id,
-            operation_event_index,
-            event_idx,
-        )?;
+        // The write takes the session's events lock, may reopen its writer
+        // (reading the whole recording) and scans the file for the delivery's
+        // index: on the blocking pool, never on an async worker
+        // (Auto-Daemonization.md § "Event writer lifetime").
+        let (_, ahr_event_idx) = {
+            let (writers, session_id, event, operation_id) = (
+                Arc::clone(writers),
+                session_id.to_string(),
+                event.clone(),
+                operation_id.to_string(),
+            );
+            tokio::task::spawn_blocking(move || {
+                writers.write_delivery_event_once(
+                    &session_id,
+                    &event,
+                    &operation_id,
+                    operation_event_index,
+                    event_idx,
+                )
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("writing a delivery event to AHR did not finish: {e}"))??
+        };
 
         let events_path = crate::ahr_events::events_ahr_path(writers.recordings_dir(), session_id)
             .to_string_lossy()
@@ -4130,6 +4344,7 @@ impl DatabaseSessionStore {
                 match tenant.await {
                     Ok(tenant) => {
                         SessionEventStore::for_database(&self.db, tenant.org_id().as_str())
+                            .with_hook(self.sql_wait_state_hook())
                             .append(session_id, &kind, Some(&payload))
                             .await?;
                     }
@@ -4144,6 +4359,7 @@ impl DatabaseSessionStore {
                             "session event appended outside a signed tenant transaction: {error}"
                         );
                         SessionEventStore::new(self.db.pool())
+                            .with_hook(self.sql_wait_state_hook())
                             .append(session_id, &kind, Some(&payload))
                             .await?;
                     }
@@ -4153,6 +4369,7 @@ impl DatabaseSessionStore {
             // through its named cross-organization policies.
             SessionDatabaseAccess::BackgroundWorker => {
                 SessionEventStore::new(self.db.pool())
+                    .with_hook(self.sql_wait_state_hook())
                     .append(session_id, &kind, Some(&payload))
                     .await?;
             }
@@ -4487,6 +4704,14 @@ impl DatabaseSessionStore {
                     events.insert(session_id.clone(), vec![status_event.clone()]);
                 }
                 self.broadcasters.write().await.insert(session_id.clone(), tx);
+                // Its empty, complete wait-state row before its first event,
+                // so the event advances it and the session never needs the
+                // backfill (review finding M5 of milestone M16).
+                self.wait_state_session_created(
+                    &internal_session.session,
+                    owning_team.as_ref().map(|team| team.as_str().to_string()),
+                )
+                .await;
                 self.write_event_to_ahr_and_index(&session_id, &status_event, 0).await;
                 if let Err(error) = self.persist_event_to_sqlite(&session_id, &status_event).await {
                     uncommitted.forget().await;
@@ -4630,12 +4855,17 @@ impl SessionStore for DatabaseSessionStore {
     }
 
     fn session_delivery_store(&self, org_id: &str) -> Option<DbSessionDeliveryStore<'_>> {
-        Some(match self.database_access {
-            SessionDatabaseAccess::Request => {
-                DbSessionDeliveryStore::for_database(self.db.as_ref(), org_id)
+        Some(
+            match self.database_access {
+                SessionDatabaseAccess::Request => {
+                    DbSessionDeliveryStore::for_database(self.db.as_ref(), org_id)
+                }
+                SessionDatabaseAccess::BackgroundWorker => {
+                    DbSessionDeliveryStore::new(self.db.pool())
+                }
             }
-            SessionDatabaseAccess::BackgroundWorker => DbSessionDeliveryStore::new(self.db.pool()),
-        })
+            .with_hook(self.delivery_wait_state_hook()),
+        )
     }
 
     fn session_delivery_worker_store(&self) -> Option<DbSessionDeliveryStore<'_>> {
@@ -4643,7 +4873,9 @@ impl SessionStore for DatabaseSessionStore {
             self.database_access,
             SessionDatabaseAccess::BackgroundWorker
         )
-        .then(|| DbSessionDeliveryStore::new(self.db.pool()))
+        .then(|| {
+            DbSessionDeliveryStore::new(self.db.pool()).with_hook(self.delivery_wait_state_hook())
+        })
     }
 
     async fn publish_delivered_inbound_message(
@@ -5065,6 +5297,7 @@ impl SessionStore for DatabaseSessionStore {
         if !moved {
             return Ok(false);
         }
+        self.wait_state_status_changed(session_id, to.clone()).await;
         let updated = {
             let mut sessions = self.sessions.write().await;
             sessions.get_mut(session_id).map(|session| {
@@ -5209,6 +5442,7 @@ impl SessionStore for DatabaseSessionStore {
             }
             session_store.update(&record).await?;
         }
+        self.wait_state_status_changed(session_id, session.session.status.clone()).await;
         let team = self.lifecycle_team_scope(session_id).await;
         self.lifecycle.session_updated(&session.session, previous_status.as_ref(), team);
 
@@ -5299,6 +5533,11 @@ impl SessionStore for DatabaseSessionStore {
             .await?;
         let session_store = self.db_session_store(&tenant);
         session_store.delete(session_id).await?;
+        if self.wait_state_hook.is_some() {
+            if let Err(error) = crate::wait_state::delete(self.db.pool(), session_id).await {
+                warn!(session_id = %session_id, "deleting the wait-state row failed: {error:#}");
+            }
+        }
         self.lifecycle.session_removed(
             session_id,
             removed_session.as_ref().map(|removed| &removed.session),
@@ -5435,6 +5674,73 @@ impl SessionStore for DatabaseSessionStore {
         let mut sessions: Vec<Session> = sessions_map.into_values().collect();
         Self::apply_session_filters(&mut sessions, filters);
         Ok(sessions)
+    }
+
+    async fn sessions_by_ids_for_team(
+        &self,
+        session_ids: &[String],
+        filters: &FilterQuery,
+        org_id: &str,
+        team: Option<&str>,
+        allow_unscoped: bool,
+    ) -> anyhow::Result<Vec<Session>> {
+        if session_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        // A task filter is answered by the listing's own task query, which
+        // this narrower read does not repeat.
+        if filters.task_id.is_some() {
+            let wanted = session_ids.iter().map(String::as_str).collect::<HashSet<_>>();
+            let mut sessions =
+                self.list_sessions_for_team(filters, org_id, team, allow_unscoped).await?;
+            sessions.retain(|session| wanted.contains(session.id.as_str()));
+            return Ok(sessions);
+        }
+        // The same scope and merge as `list_sessions_for_team`, over the
+        // named rows only.
+        let tenant = Self::tenant_context(org_id)?;
+        let active_team = team.and_then(|t| ah_local_db::TeamId::new(t).ok());
+        let session_store = self.db_session_store(&tenant).with_team(active_team);
+        let task_store = self.db_task_store(&tenant);
+        let wanted = session_ids.iter().map(String::as_str).collect::<HashSet<_>>();
+        let cached_sessions = self
+            .cached_sessions_by_id()
+            .await
+            .into_iter()
+            .filter(|(session_id, _)| wanted.contains(session_id.as_str()))
+            .collect::<HashMap<_, _>>();
+        let cached_ids = cached_sessions.keys().cloned().collect::<Vec<_>>();
+        let persisted_cached_ids = self.db_session_store(&tenant).existing_ids(&cached_ids).await?;
+        let cache_only_sessions = cached_sessions
+            .into_iter()
+            .filter(|(session_id, _)| !persisted_cached_ids.contains(session_id))
+            .collect::<HashMap<_, _>>();
+        let session_records = session_store.list_by_ids(session_ids).await?;
+        let mut sessions_map = self
+            .merge_persisted_records_over_cache(session_records, &task_store, Some(org_id))
+            .await?;
+        let cached_team_scopes = self.session_team_ids.read().await.clone();
+        Self::add_cached_sessions_not_in_db(
+            &mut sessions_map,
+            cache_only_sessions,
+            &cached_team_scopes,
+            None,
+            Some(org_id),
+            team,
+            allow_unscoped,
+        );
+        let mut sessions: Vec<Session> = sessions_map.into_values().collect();
+        Self::apply_session_filters(&mut sessions, filters);
+        Ok(sessions)
+    }
+
+    fn wait_state_stream(&self) -> Option<crate::wait_state::Stream> {
+        self.wait_state_hook.as_ref()?;
+        Some(if self.sql_wait_state_hook().is_some() {
+            crate::wait_state::Stream::Store
+        } else {
+            crate::wait_state::Stream::Recording
+        })
     }
 
     async fn list_session_prefix_for_team(

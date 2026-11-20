@@ -110,6 +110,14 @@ sku = "extension-figma-pro"        # platform price-catalog SKU; gates install/l
   **refused fail-closed** — no materialization, no credential injection —
   exactly like a revoked version. See the EX9 milestone.
 
+- **Executor credentials.** A `saas-connector` with write-gated tools may
+  also declare `[[executor_credentials]]`, entries shaped like
+  `[[credentials]]` that hold the write scopes an approved call needs. They
+  are never materialized into a session: only the server's executor of an
+  approved call receives them (§ Credential Integration;
+  [Department-SaaS-Connectors](Department-SaaS-Connectors.md) § "Extension
+  Manifest Schema"; this item is agent-proposed, pending approval).
+
 - **Resolution** produces an _effective Extension set_ for a task (see
   Layering). **Translation** (per agent) emits the native artifacts.
   **Injection** places credentials into the launched agent's sandbox.
@@ -720,6 +728,21 @@ write-gated one in any case, decision C). A session under a third-party grant (`
 that enables any connector declaring a credential is refused at launch on every
 path (operator decision F3), until the out-of-uid broker serves connector
 hosts.
+
+**Executor credentials are never a session's** (the write-scopes decision,
+option (b), approved 2026-11-19 by operator, relayed by fm-mgr; this wording is
+agent-proposed, pending approval). A `saas-connector`'s `[[credentials]]` are
+the session's, with read scopes; the write scopes of its approved calls are in
+`[[executor_credentials]]`, the same shape, following decision L's rule for a
+server-only credential. No launch path materializes an executor credential:
+its placeholder is written into no target, the session's egress broker does
+not bind it, and a session launch does not open the vault for it. Only the
+server's approved-call executor binds it, in the broker it starts for one call
+([Department-SaaS-Connectors](Department-SaaS-Connectors.md) § "Approval
+Proposals", "The stdio executor"). An executor credential declares `service`,
+is injected as an environment variable, and has a name no `[[credentials]]`
+entry of the Extension has; only a connector with write-gated tools declares
+one.
 
 ### Migrating the Figma setup off a plaintext `.mcp.json`
 

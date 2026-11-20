@@ -35,10 +35,13 @@ use super::{DaemonPidFile, is_pid_alive, read_pid_file_opt};
 /// Default budget for the hot-upgrade successor daemon to reach commit — to
 /// initialise and ask the predecessor to drain. Exceeding it rolls the
 /// hand-over back cleanly (the predecessor was never signalled), so it bounds
-/// only the part of the hand-over that is safe to abandon. Override with
+/// only the part of the hand-over that is safe to abandon. It is the daemon
+/// discovery timeout ([`ah_server::client::daemon_discovery_timeout`], so
+/// `AH_DAEMON_DISCOVERY_TIMEOUT` raises it too); override it alone with
 /// [`ACTIVATION_PREPARE_TIMEOUT_ENV`].
-pub(crate) const ACTIVATION_SUCCESSOR_READY_TIMEOUT: Duration =
-    ah_server::client::DEFAULT_DAEMON_DISCOVERY_TIMEOUT;
+pub(crate) fn activation_successor_ready_timeout() -> Duration {
+    ah_server::client::daemon_discovery_timeout()
+}
 
 /// Seconds the coordinator gives the successor to reach commit.
 pub(crate) const ACTIVATION_PREPARE_TIMEOUT_ENV: &str = "AH_DAEMON_ACTIVATION_PREPARE_TIMEOUT_SECS";
@@ -385,7 +388,7 @@ impl ActivationBudgets {
         Self {
             prepare: duration_secs_from_env(
                 ACTIVATION_PREPARE_TIMEOUT_ENV,
-                ACTIVATION_SUCCESSOR_READY_TIMEOUT,
+                activation_successor_ready_timeout(),
             ),
             takeover: duration_secs_from_env(
                 ACTIVATION_TAKEOVER_TIMEOUT_ENV,
@@ -740,7 +743,7 @@ pub(crate) fn describe_daemon_state(pid_file_path: &Path, old_pid: u32) -> Strin
         return format!(
             "{predecessor}no daemon is serving yet, but a daemon process holds the instance lock {} without a PID file (it is starting or shutting down), so `ah` commands wait for it (each up to {:?}, then fail) and never start a second daemon beside it",
             ah_server::pidfile::instance_lock_path(pid_file_path).display(),
-            ah_server::client::DEFAULT_DAEMON_DISCOVERY_TIMEOUT
+            ah_server::client::daemon_discovery_timeout()
         );
     }
     if predecessor.is_empty() {
@@ -800,7 +803,7 @@ pub(crate) fn describe_committed_successor_still_starting(s: &CommittedSuccessor
         format!(
             "no daemon is serving yet; the instance lock {} is held, so `ah` commands wait for the successor (each up to {:?}, then fail) and never start a second daemon beside it",
             ah_server::pidfile::instance_lock_path(pid_file_path).display(),
-            ah_server::client::DEFAULT_DAEMON_DISCOVERY_TIMEOUT
+            ah_server::client::daemon_discovery_timeout()
         )
     } else {
         "no daemon is serving yet and the successor has not taken the instance lock (it is still waiting for the predecessor)".to_string()

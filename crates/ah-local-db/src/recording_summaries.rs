@@ -214,9 +214,22 @@ impl RecordingSummaries {
         org_id: &str,
         record: &RecordingSummaryRecord,
     ) -> crate::Result<()> {
-        let now = crate::db_time::db_now(pool).await?;
-        let sql = portable(
-            pool,
+        let mut conn = pool.acquire().await?;
+        Self::upsert_in_tx(&mut conn, org_id, record).await
+    }
+
+    /// [`Self::upsert`] on the caller's connection, inside its transaction:
+    /// the REST server's maintainer writes a recording's summary and the
+    /// session's wait-state row, both advanced from the same blocks, in one
+    /// transaction, so neither can be ahead of the other.
+    pub async fn upsert_in_tx(
+        conn: &mut sqlx::AnyConnection,
+        org_id: &str,
+        record: &RecordingSummaryRecord,
+    ) -> crate::Result<()> {
+        let now = crate::db_time::db_now_conn(conn).await?;
+        let sql = portable_conn(
+            conn,
             &format!(
                 "INSERT INTO recording_summaries ({COLUMNS}, org_id, updated_at) \
                  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
@@ -240,8 +253,7 @@ impl RecordingSummaries {
                  org_id = excluded.org_id, \
                  updated_at = excluded.updated_at"
             ),
-        )
-        .await?;
+        );
         sqlx::query(&sql)
             .bind(&record.session_id)
             .bind(record.fold_version)
@@ -262,7 +274,7 @@ impl RecordingSummaries {
             .bind(&record.fold_state)
             .bind(org_id)
             .bind(&now)
-            .execute(pool)
+            .execute(&mut *conn)
             .await?;
         Ok(())
     }

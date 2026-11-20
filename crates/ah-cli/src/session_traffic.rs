@@ -166,7 +166,9 @@ async fn run_rest(config: &Config, args: SessionTrafficArgs, json: bool) -> Resu
     let Some(session_id) = args.session_id.clone() else {
         bail!("name a session (`ah session traffic <SESSION_ID>`), or a recording with --ahr");
     };
-    let target = args.rest.client_or_start_local_daemon(config).await?;
+    // Read-only: it observes the daemon and never replaces it
+    // (`specs/Auto-Daemonization.md`).
+    let target = args.rest.client_or_observe_local_daemon(config).await?;
     let filter = args.filter();
     let base = base_path(&session_id);
 

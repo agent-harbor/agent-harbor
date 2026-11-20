@@ -1305,7 +1305,8 @@ test-ah-cli-integration-linux *args: clean-ci-skipped-tests
 # The ah-cli suites that launch the real sandbox: the sandboxed
 # `sub_session_reporting` tests (`ah <agent>` in the default posture),
 # `connector_broker_launch` (a brokered SaaS connector session, Department SaaS
-# Connectors M7d) and `sandbox_repository_boundary` without its ZFS-only tests
+# Connectors M7d), `connector_approved_call` (an approved call's connector in a
+# fresh sandbox, M7e) and `sandbox_repository_boundary` without its ZFS-only tests
 # (see SANDBOX_REPOSITORY_BOUNDARY_ZFS_TESTS). They need unprivileged user
 # namespaces, the systemd user bus and a writable delegated cgroup -- the
 # boundary suite subdivides the cgroup it runs in rather than asking systemd for
@@ -1318,7 +1319,7 @@ test-ah-cli-integration-linux *args: clean-ci-skipped-tests
 # the job uploads them.
 [positional-arguments]
 test-sandboxed-session-suites-linux *args:
-    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" "{{root-dir}}/scripts/in-delegated-cgroup.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p ah-cli --profile single --no-tests=fail --test sub_session_reporting --test connector_broker_launch --test sandbox_repository_boundary -E "(binary(sub_session_reporting) & test(/sandbox/)) | binary(connector_broker_launch) | (binary(sandbox_repository_boundary) & not test(/^({{SANDBOX_REPOSITORY_BOUNDARY_ZFS_TESTS}})$/))"'"$({{quote-args}})"
+    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" "{{root-dir}}/scripts/in-delegated-cgroup.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p ah-cli --profile single --no-tests=fail --test sub_session_reporting --test connector_broker_launch --test connector_approved_call --test sandbox_repository_boundary -E "(binary(sub_session_reporting) & test(/sandbox/)) | binary(connector_broker_launch) | binary(connector_approved_call) | (binary(sandbox_repository_boundary) & not test(/^({{SANDBOX_REPOSITORY_BOUNDARY_ZFS_TESTS}})$/))"'"$({{quote-args}})"
 
 # The ZFS-only `sandbox_repository_boundary` tests, for a host with a ZFS pool
 # and the ah-fs-snapshots daemon (`just create-test-filesystems`,
@@ -4850,6 +4851,11 @@ test-stage-homebrew-cask:
 # Validate Windows CLI staging, including a relocated Cargo target directory.
 test-stage-windows-cli:
     @python3 "{{root-dir}}/tests/stage_windows_cli_test.py"
+
+# Validate the Windows onnxruntime.dll provisioning from the pinned NuGet
+# package (crafted packages over file:// URLs; no network).
+test-provision-onnxruntime-windows:
+    @python3 -I "{{root-dir}}/tests/provision_onnxruntime_windows_test.py"
 
 # Validate that the bundled oq is built from Cargo.lock's org-query pin.
 test-build-oq-from-cargo-lock:
