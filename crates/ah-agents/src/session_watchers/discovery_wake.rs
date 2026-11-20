@@ -133,6 +133,9 @@ struct Pending {
     /// directory over the watch limit, or a backend error): discovery falls
     /// back to its timer.
     failed: Option<String>,
+    /// Changes were lost (a kernel queue overflow): a directory created then
+    /// may not be watched, so the recursive roots are walked again.
+    rewalk: bool,
 }
 
 /// Where changes are collected: written by the backend (the macOS/Windows
@@ -195,7 +198,11 @@ impl Shared {
 
     /// Record that changes were lost: a full pass is due.
     fn note_rescan(&self) {
-        self.lock().changes.rescan = true;
+        {
+            let mut pending = self.lock();
+            pending.changes.rescan = true;
+            pending.rewalk = true;
+        }
         self.wake.notify_one();
     }
 
@@ -286,6 +293,12 @@ mod backend {
                 self.add_below(path)?;
             }
             Ok(())
+        }
+
+        /// Whether `path` itself still has its watch (the kernel drops one
+        /// whose directory is removed).
+        pub(super) fn is_watching(&self, path: &Path) -> bool {
+            self.by_path.contains_key(path)
         }
 
         /// Stop watching `path`, and with `recursive` every directory below
@@ -526,6 +539,12 @@ mod backend {
             }
         }
 
+        /// `notify` keeps the watch of a removed path and reports its
+        /// recreation itself.
+        pub(super) fn is_watching(&self, _path: &Path) -> bool {
+            true
+        }
+
         pub(super) fn unwatch(&mut self, path: &Path, _recursive: bool) {
             // The path may already be gone, which removed its watch.
             let _ = self.watcher.unwatch(path);
@@ -751,6 +770,29 @@ impl DiscoveryWake {
         if let Some(reason) = failed {
             self.fall_back(format!("the file-system watcher failed: {reason}"));
             return false;
+        }
+        {
+            let Some(backend) = self.backend.as_mut() else {
+                return false;
+            };
+            // A top-level watch the kernel dropped (its directory was
+            // removed, perhaps recreated since) is added again.
+            self.watched.retain(|target| backend.is_watching(&target.path));
+            // After lost changes the recursive roots are walked again: a
+            // directory whose creation was lost is watched only by a new
+            // walk. Re-adding a watched directory keeps its watch.
+            let rewalk = std::mem::take(&mut self.shared.lock().rewalk);
+            if rewalk {
+                for target in self.watched.iter().filter(|target| target.recursive) {
+                    match backend.watch(&target.path, true) {
+                        Ok(()) | Err(WatchError::NotFound) => {}
+                        Err(WatchError::Failed(reason)) => {
+                            self.shared.note_failure(reason);
+                            return false;
+                        }
+                    }
+                }
+            }
         }
         let targets = self.targets();
         if targets == self.watched {
@@ -1114,6 +1156,64 @@ mod tests {
         let backend = wake.backend.as_mut().expect("a watcher");
         backend.handle_event(None, inotify::EventMask::Q_OVERFLOW, None, &shared);
         assert!(wake.take_changes().rescan);
+    }
+
+    /// A directory whose creation was lost in an overflow is watched once
+    /// the overflow is taken: the next `ensure_watches` walks the recursive
+    /// roots again, and a file created in it afterwards is reported. (The
+    /// lost creation is stood in for by removing the directory's watch.)
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn an_overflow_rewatches_directories_whose_creation_was_lost() {
+        let temp = tempfile::TempDir::new().expect("temp");
+        let root = temp.path().join("projects");
+        std::fs::create_dir_all(&root).expect("root");
+        let mut wake = DiscoveryWake::new(std::slice::from_ref(&root), &[], None);
+        wake.ensure_watches();
+        let lost = root.join("lost");
+        std::fs::create_dir_all(&lost).expect("lost");
+        wake.changed_within(Duration::from_secs(2)).await;
+        let _ = wake.take_changes();
+        let shared = Arc::clone(&wake.shared);
+        let backend = wake.backend.as_mut().expect("a watcher");
+        backend.unwatch(&lost, true);
+        assert!(!backend.is_watching(&lost));
+        backend.handle_event(None, inotify::EventMask::Q_OVERFLOW, None, &shared);
+        assert!(wake.take_changes().rescan);
+        wake.ensure_watches();
+        let transcript = lost.join("s.jsonl");
+        std::fs::write(&transcript, "{}\n").expect("transcript");
+        wake.changed_within(Duration::from_secs(2)).await;
+        let changes = wake.take_changes();
+        assert_eq!(changes.paths.get(&transcript), Some(&ChangeKind::Structure));
+    }
+
+    /// A top-level watched directory removed and recreated between passes is
+    /// watched again.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_recreated_side_directory_is_watched_again() {
+        let temp = tempfile::TempDir::new().expect("temp");
+        let root = temp.path().join("config/projects");
+        let sessions = temp.path().join("config/sessions");
+        std::fs::create_dir_all(&root).expect("root");
+        std::fs::create_dir_all(&sessions).expect("sessions");
+        let mut wake = DiscoveryWake::new(
+            std::slice::from_ref(&root),
+            std::slice::from_ref(&sessions),
+            None,
+        );
+        wake.ensure_watches();
+        std::fs::remove_dir(&sessions).expect("remove");
+        std::fs::create_dir(&sessions).expect("recreate");
+        wake.changed_within(Duration::from_secs(2)).await;
+        let _ = wake.take_changes();
+        wake.ensure_watches();
+        let entry = sessions.join("1.json");
+        std::fs::write(&entry, "{}").expect("entry");
+        wake.changed_within(Duration::from_secs(2)).await;
+        let changes = wake.take_changes();
+        assert!(changes.paths.contains_key(&entry), "{changes:?}");
     }
 
     /// Dropping the change source closes its inotify instance at once.
