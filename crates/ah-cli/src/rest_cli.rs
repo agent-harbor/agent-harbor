@@ -934,14 +934,10 @@ where
                 pid_file_path.display()
             ));
         }
-        tokio::time::sleep(LOCAL_DAEMON_PROBE_RETRY_INTERVAL).await;
         // A hot upgrade may have replaced the daemon (and its port) meanwhile.
-        match local_daemon_rest_base_url_from_pid_file(pid_file_path) {
+        match next_local_daemon_base_url(pid_file_path, started, budget).await {
             Ok(url) => base_url = url,
-            Err(lost) => {
-                let pid = recorded_local_daemon_pid(pid_file_path);
-                break (lost, pid, recorded_daemon_running(pid_file_path, pid));
-            }
+            Err(lost) => break lost,
         }
     };
     let daemon = describe_local_daemon(recorded_pid);
@@ -989,6 +985,38 @@ where
                     pid_file_path.display()
                 )
             })
+        }
+    }
+}
+
+/// After a pause, the REST base URL the PID file advertises now, for the next
+/// readiness-probe attempt.
+///
+/// During a hot upgrade there is always a window with no PID file: the
+/// predecessor has removed its file, and the successor writes one only after
+/// its database open and migration (minutes under a recorder), while one of
+/// them holds the instance lock. That window is waited out until `budget`
+/// (counted from `started`) runs out, the same way discovery waits for a lock
+/// holder without a PID file. Any other failure to read a target ends the wait
+/// with the error, the pid the PID file records (if any), and whether the
+/// daemon is running.
+async fn next_local_daemon_base_url(
+    pid_file_path: &Path,
+    started: Instant,
+    budget: Duration,
+) -> std::result::Result<String, (anyhow::Error, Option<u32>, bool)> {
+    loop {
+        tokio::time::sleep(LOCAL_DAEMON_PROBE_RETRY_INTERVAL).await;
+        match local_daemon_rest_base_url_from_pid_file(pid_file_path) {
+            Ok(url) => return Ok(url),
+            Err(lost) => {
+                let pid = recorded_local_daemon_pid(pid_file_path);
+                let running = recorded_daemon_running(pid_file_path, pid);
+                let upgrade_gap = pid.is_none() && running;
+                if !upgrade_gap || started.elapsed() >= budget {
+                    return Err((lost, pid, running));
+                }
+            }
         }
     }
 }
@@ -2717,5 +2745,81 @@ mod tests {
             "the instance-lock holder is a running daemon (log: {})",
             log.display()
         );
+    }
+
+    /// R2-S1 regression: during a hot upgrade there is always a window with no
+    /// PID file (the predecessor removed its file; the successor writes one
+    /// only after its database open and migration, minutes under a recorder),
+    /// while a daemon holds the instance lock. The readiness wait must sit out
+    /// that window within its budget and use the successor at its new port,
+    /// not give up claiming the budget ran out.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::parallel(env)]
+    async fn a_hot_upgrade_gap_is_waited_out_and_the_successor_used() {
+        let log =
+            unhealthy_daemon_test_log("a_hot_upgrade_gap_is_waited_out_and_the_successor_used");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pid_file = dir.path().join("server.pid");
+        // The upgrading daemons hold the instance lock throughout.
+        let lock = ah_server::pidfile::acquire_instance_lock(
+            &pid_file,
+            std::time::Instant::now() + Duration::from_secs(5),
+        )
+        .await
+        .expect("take the instance lock")
+        .expect("no other holder");
+
+        // The predecessor: draining, it no longer answers.
+        let predecessor_port = spawn_probe_server(|_path| None);
+        let mut predecessor = spawn_stand_in_daemon();
+        write_test_daemon_pid_file(&pid_file, predecessor.id(), predecessor_port);
+        // The successor, at another port, answers once it is up.
+        let successor_port = spawn_probe_server(|_path| Some("200 OK"));
+        let mut successor = spawn_stand_in_daemon();
+
+        let upgrade = tokio::spawn({
+            let pid_file = pid_file.clone();
+            let successor_pid = successor.id();
+            async move {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                std::fs::remove_file(&pid_file).expect("the predecessor removes its PID file");
+                // The gap: lock held, no PID file.
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                write_test_daemon_pid_file(&pid_file, successor_pid, successor_port);
+            }
+        });
+
+        let result = ready_local_daemon_base_url(
+            &pid_file,
+            &AuthConfig::default(),
+            LocalDaemonEnsureMode::Observer,
+            Duration::from_secs(60),
+            || async { bail!("the test does not start a replacement daemon") },
+        )
+        .await;
+        upgrade.await.expect("upgrade task");
+        let both_running = predecessor.try_wait().expect("poll predecessor").is_none()
+            && successor.try_wait().expect("poll successor").is_none();
+        append_test_log(
+            &log,
+            &format!(
+                "result={:?} both_running={both_running}",
+                result.as_ref().map_err(|error| format!("{error:#}"))
+            ),
+        );
+        for child in [&mut predecessor, &mut successor] {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        drop(lock);
+
+        assert_eq!(
+            result.as_ref().map_err(|error| format!("{error:#}")),
+            Ok(&format!("http://127.0.0.1:{successor_port}")),
+            "the wait follows the upgrade to the successor (log: {})",
+            log.display()
+        );
+        assert!(both_running, "nothing is killed (log: {})", log.display());
     }
 }

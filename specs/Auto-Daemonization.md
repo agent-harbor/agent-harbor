@@ -528,8 +528,13 @@ command that reaches the local daemon over REST (`ah session list` and the other
 `ah session` commands among them) probes `/api/v1/healthz` and `/api/v1/readyz`, 5 s
 per attempt. A running daemon that has not answered is probed again every 0.5 s until
 the discovery timeout runs out, and the wait is announced once on stderr, so a slow
-daemon (a loaded host, a recorder) is used as soon as it answers. When the probe still
-fails, the client:
+daemon (a loaded host, a recorder) is used as soon as it answers. Between attempts the
+client re-reads the PID file, so it follows a hot upgrade to the successor's port; the
+window in which a daemon holds the instance lock but no PID file exists yet (the
+predecessor removed its file, the successor has not written one) is waited out within
+the same budget. Each attempt is two requests of at most 5 s, so the probing phase
+ends within the budget plus about 10 s; a wedged daemon therefore holds a command for
+the whole budget before it reports. When the probe still fails, the client:
 
 - replaces the daemon only when the process the PID file records is gone (its PID
   file is stale; nothing is killed), or when the daemon is running and answered
