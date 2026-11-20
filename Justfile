@@ -8735,6 +8735,17 @@ build-cli-linux-arm64:
     python3 "{{root-dir}}/scripts/build-oq-from-cargo-lock.py" --target aarch64-unknown-linux-gnu
     bash "{{root-dir}}/scripts/stage-linux-cli-binaries.sh" arm64
 
+# Type-check, without codegen, the Windows x64 CLI packages build-cli-windows-x64
+# builds, with the same features and C toolchain environment. A crate that uses a
+# Unix-only API outside a `#[cfg(unix)]` item fails here in minutes instead of
+# after the WebUI and installer steps (issue
+# issues/2026-11-20-ah-cli-does-not-compile-for-windows-ah-session-view-uses-the-unix-only-snapshots-daemon-client.org).
+# `--release` matches the build's profile, so the build scripts' outputs (the
+# vendored OpenSSL, whisper.cpp) are shared with the build that follows. Runs on
+# a Windows host inside the dev environment.
+check-cli-windows-x64:
+    env {{ggml-portable-env-x64}} CC_x86_64_pc_windows_msvc=clang-cl CXX_x86_64_pc_windows_msvc=clang-cl CFLAGS_x86_64_pc_windows_msvc=--target=x86_64-pc-windows-msvc CXXFLAGS_x86_64_pc_windows_msvc=--target=x86_64-pc-windows-msvc cargo check --locked --release --target x86_64-pc-windows-msvc --package ah-cli --features ah-cli/voice --package ah-background --package agentharborfs-winfsp-host --package llm-api-proxy --package ah-sandbox-interpose-shim --package ah-mcp-connector
+
 # Build CLI binaries for Windows x64
 # Output: target/x86_64-pc-windows-msvc/release/
 #   - ah.exe                           (CLI with embedded webui + voice)

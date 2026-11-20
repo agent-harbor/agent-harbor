@@ -1,0 +1,66 @@
+#+TITLE: ah-cli does not compile for Windows: ah-session-view uses the Unix-only snapshots daemon client
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-20
+  :observed_in: agent-harbor =agents= @ =36afe47356df= (eli-pc, =just build-cli-windows-x64=, 2026-11-19); still present at =5b9246cdf8=
+  :area: =crates/ah-session-view/src/provider.rs=, =crates/ah-rest-server/src/named_starting_point_maintenance.rs=
+  :END:
+
+* Observed
+
+  =cargo build --release --target x86_64-pc-windows-msvc --package ah-cli …=
+  (=just build-cli-windows-x64=, which =just build-electron-windows-nsis=
+  runs) fails in =ah-session-view=:
+  =crates/ah-session-view/src/provider.rs:17= imports
+  =ah_fs_snapshots_daemon::client::DaemonClient=, and
+  =crates/ah-fs-snapshots-daemon/src/lib.rs:9= declares =pub mod client;=
+  only under =#[cfg(unix)]=, while =ah-session-view/src/lib.rs:35= declares
+  =pub mod provider;= on every platform. =ah-cli= reaches =ah-session-view=
+  through =ah-named-starting-points= and =ah-rest-server=, so no Windows
+  =ah.exe= can be built. Introduced by =c14887cd6b2= (WA3, 2026-11-14).
+
+  Reading the other Windows-built crates for the same pattern found a second
+  instance that the first error hid: =229148d5f5c6= (2026-11-19) builds a
+  =ZfsDaemonProvider= with =ah_fs_snapshots_daemon::client::DaemonClient::new()=
+  in =ah-rest-server='s =named_starting_point_maintenance.rs= with no gate.
+
+  Found by the FM1 Windows packaging check on eli-pc
+  (=milestones/2026-10-28-Fleet-and-Campaign-Manager.milestones.org=, FM1,
+  "Ship oq with the packaged ah runtime"). =agents= has no CI, and the CI job
+  that builds the Windows CLI (=ci.yml= =build-electron-windows=) runs only on
+  pull requests to =dev=, so nothing compiled these commits for Windows
+  before they landed.
+
+* Expected
+
+  =ah.exe= builds for =x86_64-pc-windows-msvc= and =aarch64-pc-windows-msvc=
+  (=specs/Packaging.md=, the Windows installer). The snapshots daemon is
+  Unix-only, so on Windows there is no copy-on-write provider, and
+  preparation takes the fallback path that =specs/Workspace-Repositories.md=
+  § "Full workspace starting points and session views" defines for a
+  provider without same-filesystem copy-on-write clones.
+
+* Fix (on =fm-campaign=, pending the Windows rerun)
+
+  - =ah-session-view=: the ZFS provider moves to =provider/zfs.rs=, declared
+    and re-exported only under =#[cfg(unix)]=; =CowProvider= and
+    =ClonedInstance= stay on every platform.
+  - =ah-rest-server=: =copy_on_write_provider= answers the ZFS provider on
+    Unix and =None= elsewhere, so a named starting point's preparation on
+    Windows takes the fallback path.
+  - Regression check: =just check-cli-windows-x64= type-checks the packages
+    =build-cli-windows-x64= builds, with its features and C toolchain
+    environment, and =ci.yml= =build-electron-windows= runs it before the JS
+    install and the WebUI build. It runs only on a Windows host: the Linux dev
+    shell has no Windows standard library, and the vendored OpenSSL and
+    whisper.cpp need the MSVC headers.
+
+  Close this issue when =just check-cli-windows-x64= and
+  =just build-cli-windows-x64= pass on a Windows host at the fix.
+
+* Related
+
+  - =milestones/2026-10-28-Fleet-and-Campaign-Manager.milestones.org= (FM1)
+  - =milestones/2026-10-06-Workspace-and-Execution-Profiles.milestones.org= (WA3)
