@@ -18,7 +18,12 @@ use url::Url;
 
 use crate::config::Config;
 
+/// One readiness-probe request's budget. A daemon that misses it is probed
+/// again until the discovery budget runs out
+/// ([`ah_server::client::daemon_discovery_timeout`]).
 const LOCAL_DAEMON_HEALTH_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+/// The pause between readiness-probe attempts.
+const LOCAL_DAEMON_PROBE_RETRY_INTERVAL: Duration = Duration::from_millis(500);
 const LOCAL_DAEMON_RESTART_GRACE: Duration = Duration::from_secs(5);
 const LOCAL_DAEMON_RESTART_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
@@ -810,14 +815,20 @@ async fn ensure_local_daemon_rest_base_url(
     drop(stream);
 
     let pid_file_path = crate::daemon::resolve_active_pid_file_path();
-    ready_local_daemon_base_url(&pid_file_path, auth, mode, || async move {
-        let opts = local_daemon_ensure_options(mode)?;
-        let stream = ah_server::ensure_daemon_running(opts)
-            .await
-            .context("ensuring restarted local daemon REST endpoint is available")?;
-        drop(stream);
-        Ok(())
-    })
+    ready_local_daemon_base_url(
+        &pid_file_path,
+        auth,
+        mode,
+        ah_server::client::daemon_discovery_timeout(),
+        || async move {
+            let opts = local_daemon_ensure_options(mode)?;
+            let stream = ah_server::ensure_daemon_running(opts)
+                .await
+                .context("ensuring restarted local daemon REST endpoint is available")?;
+            drop(stream);
+            Ok(())
+        },
+    )
     .await
 }
 
@@ -871,42 +882,69 @@ fn unhealthy_local_daemon_action(
         };
     }
     UnhealthyLocalDaemonAction::LeaveRunning {
-        reason: format!(
-            "it did not pass its readiness probe within {LOCAL_DAEMON_HEALTH_PROBE_TIMEOUT:?}, \
-             which a running daemon misses when it is slow (a loaded host, a recorder) as \
-             well as when it is wedged"
-        ),
+        reason: "it did not pass its readiness probe within the discovery budget, which a \
+                 running daemon misses when it is slow (a loaded host, a recorder) as well as \
+                 when it is wedged"
+            .to_string(),
     }
 }
 
 /// The REST base URL of the local daemon recorded in `pid_file_path`, once it
-/// passes its readiness probe. `respawn` starts a replacement daemon after
-/// this has stopped the recorded one.
+/// passes its readiness probe.
+///
+/// A running daemon that does not answer yet (a loaded host, a recorder) is
+/// probed again until `budget` (the discovery timeout in production) runs out.
+/// The first miss is announced on stderr, so a long wait is not silent. A
+/// daemon that is gone, or that answered "not ready" (HTTP 503), is decided at
+/// once ([`unhealthy_local_daemon_action`]). `respawn` starts a replacement
+/// after this has stopped the daemon it judged.
 async fn ready_local_daemon_base_url<F, Fut>(
     pid_file_path: &Path,
     auth: &AuthConfig,
     mode: LocalDaemonEnsureMode,
+    budget: Duration,
     respawn: F,
 ) -> Result<String>
 where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = Result<()>>,
 {
-    let base_url = local_daemon_rest_base_url_from_pid_file(pid_file_path)?;
-    let first_error = match probe_local_daemon_ready(&base_url, auth).await {
-        Ok(()) => return Ok(base_url),
-        Err(error) => error,
+    let mut base_url = local_daemon_rest_base_url_from_pid_file(pid_file_path)?;
+    let started = Instant::now();
+    let mut announced = false;
+    let (first_error, recorded_pid, daemon_running) = loop {
+        let recorded_pid = recorded_local_daemon_pid(pid_file_path);
+        let error = match probe_local_daemon_ready(&base_url, auth).await {
+            Ok(()) => return Ok(base_url),
+            Err(error) => error,
+        };
+        let daemon_running = recorded_daemon_running(pid_file_path, recorded_pid);
+        if !daemon_running
+            || local_daemon_session_probe_failure_is_restartable(&error)
+            || started.elapsed() >= budget
+        {
+            break (error, recorded_pid, daemon_running);
+        }
+        if !announced {
+            announced = true;
+            let _ = write_stderr_line(format!(
+                "ah: the {} recorded in {} has not answered yet ({error:#}); waiting up to {budget:?} \
+                 (AH_DAEMON_DISCOVERY_TIMEOUT)",
+                describe_local_daemon(recorded_pid),
+                pid_file_path.display()
+            ));
+        }
+        tokio::time::sleep(LOCAL_DAEMON_PROBE_RETRY_INTERVAL).await;
+        // A hot upgrade may have replaced the daemon (and its port) meanwhile.
+        match local_daemon_rest_base_url_from_pid_file(pid_file_path) {
+            Ok(url) => base_url = url,
+            Err(lost) => {
+                let pid = recorded_local_daemon_pid(pid_file_path);
+                break (lost, pid, recorded_daemon_running(pid_file_path, pid));
+            }
+        }
     };
-    let recorded_pid = crate::daemon::read_pid_file_opt(pid_file_path)
-        .ok()
-        .flatten()
-        .map(|pid_file| pid_file.pid);
-    let daemon_running =
-        recorded_pid.is_some_and(|pid| local_daemon_is_running(pid_file_path, pid));
-    let daemon = match recorded_pid {
-        Some(pid) => format!("local daemon pid {pid}"),
-        None => "local daemon".to_string(),
-    };
+    let daemon = describe_local_daemon(recorded_pid);
     match unhealthy_local_daemon_action(mode, daemon_running, &first_error) {
         UnhealthyLocalDaemonAction::Replace { reason } => {
             warn!(
@@ -921,7 +959,7 @@ where
                 "ah: replacing the {daemon} recorded in {}: {reason}",
                 pid_file_path.display()
             ));
-            restart_local_daemon_from_pid_file(pid_file_path)
+            restart_local_daemon_from_pid_file(pid_file_path, recorded_pid)
                 .await
                 .context("restarting unhealthy local daemon")?;
             respawn().await?;
@@ -937,15 +975,47 @@ where
             Ok(restarted_base_url)
         }
         UnhealthyLocalDaemonAction::LeaveRunning { reason } => {
+            let waited = started.elapsed();
+            let stop = match recorded_pid {
+                Some(pid) => format!("`kill {pid}`"),
+                None => "stopping the process that holds its instance lock".to_string(),
+            };
             Err(first_error).with_context(|| {
                 format!(
-                    "the {daemon} recorded in {} is running but not ready: {reason}. \
-                     `ah` left it running. Retry once it answers, see `ah daemon status`, \
-                     or stop that process yourself if it is wedged",
+                    "the {daemon} recorded in {} is running but not ready after {waited:.1?}: \
+                     {reason}. `ah` left it running. Retry once it answers (raise \
+                     AH_DAEMON_DISCOVERY_TIMEOUT to wait longer), see `ah daemon status`, or, if \
+                     it is wedged, stop it with {stop}",
                     pid_file_path.display()
                 )
             })
         }
+    }
+}
+
+/// The pid the PID file records now, if it can be read.
+fn recorded_local_daemon_pid(pid_file_path: &Path) -> Option<u32> {
+    crate::daemon::read_pid_file_opt(pid_file_path)
+        .ok()
+        .flatten()
+        .map(|pid_file| pid_file.pid)
+}
+
+fn describe_local_daemon(pid: Option<u32>) -> String {
+    match pid {
+        Some(pid) => format!("local daemon pid {pid}"),
+        None => "local daemon".to_string(),
+    }
+}
+
+/// Whether the daemon behind `pid_file_path` is running, given the pid its PID
+/// file recorded (`None`: no readable PID file). Without a PID file a daemon
+/// can still be running: one that holds the instance lock is starting, or is a
+/// hot-upgrade successor that has not written its PID file yet.
+fn recorded_daemon_running(pid_file_path: &Path, pid: Option<u32>) -> bool {
+    match pid {
+        Some(pid) => local_daemon_is_running(pid_file_path, pid),
+        None => ah_server::pidfile::daemon_instance_running(pid_file_path),
     }
 }
 
@@ -1025,9 +1095,33 @@ fn local_daemon_session_probe_failure_is_restartable(error: &anyhow::Error) -> b
     )
 }
 
-async fn restart_local_daemon_from_pid_file(pid_file_path: &Path) -> Result<()> {
+/// Stop the local daemon this client judged (`expected_pid`, the pid its PID
+/// file recorded then; `None` when there was no PID file) and remove its
+/// coordinates so a replacement can start.
+///
+/// The PID file is read again here, and when it now names another daemon
+/// (another client replaced the judged one already, or a hot-upgrade successor
+/// took over) that daemon is left alone and its coordinates are kept:
+/// discovery finds it next. Without this, two clients replacing the same
+/// unready daemon killed each other's healthy replacement.
+async fn restart_local_daemon_from_pid_file(
+    pid_file_path: &Path,
+    expected_pid: Option<u32>,
+) -> Result<()> {
     let pid_file = crate::daemon::read_pid_file_opt(pid_file_path)
         .with_context(|| format!("reading daemon PID file {}", pid_file_path.display()))?;
+
+    if let Some(current) = pid_file.as_ref() {
+        if Some(current.pid) != expected_pid {
+            warn!(
+                pid_file = %pid_file_path.display(),
+                current_pid = current.pid,
+                expected_pid = ?expected_pid,
+                "the PID file now names a different daemon than the one judged unhealthy; leaving it running"
+            );
+            return Ok(());
+        }
+    }
 
     if let Some(pid_file) = pid_file {
         if ah_server::pidfile::daemon_is_running(pid_file_path, pid_file.pid) {
@@ -2201,7 +2295,10 @@ mod tests {
     #[test]
     #[serial_test::parallel(env)]
     fn a_running_daemon_that_answers_slowly_is_never_replaced() {
+        let log =
+            unhealthy_daemon_test_log("a_running_daemon_that_answers_slowly_is_never_replaced");
         for mode in ALL_LOCAL_DAEMON_MODES {
+            append_test_log(&log, &format!("mode={mode:?}"));
             let action = unhealthy_local_daemon_action(mode, true, &timed_out_probe_error());
             assert!(
                 matches!(action, UnhealthyLocalDaemonAction::LeaveRunning { .. }),
@@ -2216,6 +2313,10 @@ mod tests {
     #[test]
     #[serial_test::parallel(env)]
     fn only_a_launcher_replaces_a_running_daemon_that_reports_itself_unready() {
+        let log = unhealthy_daemon_test_log(
+            "only_a_launcher_replaces_a_running_daemon_that_reports_itself_unready",
+        );
+        append_test_log(&log, "deciding for Strict, ThisBuild and Observer");
         for mode in [
             LocalDaemonEnsureMode::Strict,
             LocalDaemonEnsureMode::ThisBuild,
@@ -2245,7 +2346,9 @@ mod tests {
     #[test]
     #[serial_test::parallel(env)]
     fn a_daemon_that_is_not_running_is_replaced() {
+        let log = unhealthy_daemon_test_log("a_daemon_that_is_not_running_is_replaced");
         for mode in ALL_LOCAL_DAEMON_MODES {
+            append_test_log(&log, &format!("mode={mode:?}"));
             match unhealthy_local_daemon_action(mode, false, &timed_out_probe_error()) {
                 UnhealthyLocalDaemonAction::Replace { reason } => assert!(
                     reason.contains("not running"),
@@ -2308,13 +2411,19 @@ mod tests {
             .expect("write PID file");
 
             let respawned = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let result = ready_local_daemon_base_url(&pid_file, &AuthConfig::default(), mode, {
-                let respawned = respawned.clone();
-                || async move {
-                    respawned.store(true, std::sync::atomic::Ordering::SeqCst);
-                    bail!("the test does not start a replacement daemon")
-                }
-            })
+            let result = ready_local_daemon_base_url(
+                &pid_file,
+                &AuthConfig::default(),
+                mode,
+                Duration::from_secs(1),
+                {
+                    let respawned = respawned.clone();
+                    || async move {
+                        respawned.store(true, std::sync::atomic::Ordering::SeqCst);
+                        bail!("the test does not start a replacement daemon")
+                    }
+                },
+            )
             .await;
 
             let still_running = daemon.try_wait().expect("poll stand-in daemon").is_none();
@@ -2351,5 +2460,262 @@ mod tests {
                 "{mode:?}: the live daemon's PID file is kept"
             );
         }
+    }
+
+    /// A minimal HTTP/1.1 responder standing in for the daemon's REST port.
+    /// `respond(path)` gives the status line to answer with, or `None` to
+    /// close the connection without answering.
+    #[cfg(unix)]
+    fn spawn_probe_server(respond: impl Fn(&str) -> Option<&'static str> + Send + 'static) -> u16 {
+        use std::io::Read as _;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind probe server");
+        let port = listener.local_addr().expect("probe server address").port();
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let mut request = Vec::new();
+                let mut chunk = [0_u8; 1024];
+                while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    match stream.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(read) => request.extend_from_slice(&chunk[..read]),
+                    }
+                }
+                let request = String::from_utf8_lossy(&request);
+                let path = request.split_whitespace().nth(1).unwrap_or("").to_string();
+                if let Some(status) = respond(&path) {
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n\
+                         Content-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+                    );
+                }
+            }
+        });
+        port
+    }
+
+    #[cfg(unix)]
+    fn write_test_daemon_pid_file(path: &Path, pid: u32, rest_port: u16) {
+        crate::daemon::write_pid_file_atomic(
+            path,
+            &crate::daemon::DaemonPidFile {
+                pid,
+                version: "test".to_string(),
+                started_at: chrono::Utc::now().to_rfc3339(),
+                control_sock: path.with_extension("sock"),
+                rest: Some(crate::daemon::RestEndpoint {
+                    host: "127.0.0.1".to_string(),
+                    port: rest_port,
+                }),
+                ..Default::default()
+            },
+        )
+        .expect("write PID file");
+    }
+
+    #[cfg(unix)]
+    fn spawn_stand_in_daemon() -> std::process::Child {
+        std::process::Command::new("sleep")
+            .arg("600")
+            .spawn()
+            .expect("spawn stand-in daemon process")
+    }
+
+    /// S3 regression: the readiness probe was one 5 s attempt whatever
+    /// `AH_DAEMON_DISCOVERY_TIMEOUT` said, so under a recorder every REST
+    /// command failed against a daemon that discovery had just found. A daemon
+    /// that starts answering within the discovery budget is used.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::parallel(env)]
+    async fn a_slow_daemon_is_waited_for_within_the_discovery_budget() {
+        let log =
+            unhealthy_daemon_test_log("a_slow_daemon_is_waited_for_within_the_discovery_budget");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let started = std::time::Instant::now();
+        // Closes every connection unanswered for its first 3 s, then is ready.
+        let port = spawn_probe_server(move |_path| {
+            (started.elapsed() >= Duration::from_secs(3)).then_some("200 OK")
+        });
+        let mut daemon = spawn_stand_in_daemon();
+        let pid_file = dir.path().join("server.pid");
+        write_test_daemon_pid_file(&pid_file, daemon.id(), port);
+
+        let result = ready_local_daemon_base_url(
+            &pid_file,
+            &AuthConfig::default(),
+            LocalDaemonEnsureMode::Observer,
+            Duration::from_secs(60),
+            || async { bail!("the test does not start a replacement daemon") },
+        )
+        .await;
+        let still_running = daemon.try_wait().expect("poll stand-in daemon").is_none();
+        append_test_log(
+            &log,
+            &format!(
+                "result={:?} still_running={still_running} after {:?}",
+                result.as_ref().map_err(|error| format!("{error:#}")),
+                started.elapsed()
+            ),
+        );
+        let _ = daemon.kill();
+        let _ = daemon.wait();
+
+        assert_eq!(
+            result.as_ref().map_err(|error| format!("{error:#}")),
+            Ok(&format!("http://127.0.0.1:{port}")),
+            "a daemon that answers within the budget is used (log: {})",
+            log.display()
+        );
+        assert!(
+            still_running,
+            "the slow daemon is never killed (log: {})",
+            log.display()
+        );
+    }
+
+    /// The probe-and-replace path end to end: a running daemon answers
+    /// `/readyz` with HTTP 503, a launcher replaces it, the replacement is
+    /// started, and its URL is returned.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::parallel(env)]
+    async fn a_launcher_replaces_a_daemon_that_reports_itself_unready() {
+        let log =
+            unhealthy_daemon_test_log("a_launcher_replaces_a_daemon_that_reports_itself_unready");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let unready_port = spawn_probe_server(|path| {
+            Some(if path.ends_with("/readyz") {
+                "503 Service Unavailable"
+            } else {
+                "200 OK"
+            })
+        });
+        let ready_port = spawn_probe_server(|_path| Some("200 OK"));
+        let mut daemon = spawn_stand_in_daemon();
+        let pid_file = dir.path().join("server.pid");
+        write_test_daemon_pid_file(&pid_file, daemon.id(), unready_port);
+
+        let respawned = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let result = ready_local_daemon_base_url(
+            &pid_file,
+            &AuthConfig::default(),
+            LocalDaemonEnsureMode::Strict,
+            Duration::from_secs(60),
+            {
+                let respawned = respawned.clone();
+                let pid_file = pid_file.clone();
+                move || async move {
+                    respawned.store(true, std::sync::atomic::Ordering::SeqCst);
+                    // The replacement: this (live) process, answering ready.
+                    write_test_daemon_pid_file(&pid_file, std::process::id(), ready_port);
+                    Ok(())
+                }
+            },
+        )
+        .await;
+        let exited = daemon.try_wait().expect("poll stand-in daemon").is_some();
+        append_test_log(
+            &log,
+            &format!(
+                "result={:?} exited={exited}",
+                result.as_ref().map_err(|error| format!("{error:#}"))
+            ),
+        );
+        let _ = daemon.kill();
+        let _ = daemon.wait();
+
+        assert!(
+            exited,
+            "the unready daemon was stopped (log: {})",
+            log.display()
+        );
+        assert!(
+            respawned.load(std::sync::atomic::Ordering::SeqCst),
+            "a replacement was started (log: {})",
+            log.display()
+        );
+        assert_eq!(
+            result.as_ref().map_err(|error| format!("{error:#}")),
+            Ok(&format!("http://127.0.0.1:{ready_port}")),
+            "(log: {})",
+            log.display()
+        );
+    }
+
+    /// S2 regression: the restart re-read the PID file and killed whatever
+    /// daemon it named by then, so a client that judged pid A could kill a
+    /// healthy daemon B that another client (or a hot upgrade) had just
+    /// started. It must stop only the daemon it judged.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::parallel(env)]
+    async fn the_restart_stops_only_the_daemon_that_was_judged() {
+        let log = unhealthy_daemon_test_log("the_restart_stops_only_the_daemon_that_was_judged");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut newer_daemon = spawn_stand_in_daemon();
+        let pid_file = dir.path().join("server.pid");
+        write_test_daemon_pid_file(&pid_file, newer_daemon.id(), 1);
+        let judged_pid = newer_daemon.id().wrapping_add(100_000);
+
+        for expected in [Some(judged_pid), None] {
+            let result = restart_local_daemon_from_pid_file(&pid_file, expected).await;
+            let still_running = newer_daemon.try_wait().expect("poll daemon").is_none();
+            append_test_log(
+                &log,
+                &format!(
+                    "expected={expected:?} result={:?} still_running={still_running} pid_file_kept={}",
+                    result.as_ref().map_err(|error| format!("{error:#}")),
+                    pid_file.exists()
+                ),
+            );
+            if !still_running {
+                let _ = newer_daemon.wait();
+            }
+            assert!(
+                still_running,
+                "expected={expected:?}: a daemon the client did not judge was killed (log: {})",
+                log.display()
+            );
+            assert!(
+                pid_file.exists(),
+                "expected={expected:?}: its PID file is kept (log: {})",
+                log.display()
+            );
+        }
+        let _ = newer_daemon.kill();
+        let _ = newer_daemon.wait();
+    }
+
+    /// S2: with no PID file (a hot upgrade between the predecessor removing
+    /// its file and the successor writing one), a daemon that holds the
+    /// instance lock is running, not gone.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_daemon_holding_the_instance_lock_without_a_pid_file_is_running() {
+        let log = unhealthy_daemon_test_log(
+            "a_daemon_holding_the_instance_lock_without_a_pid_file_is_running",
+        );
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pid_file = dir.path().join("server.pid");
+        assert!(
+            !recorded_daemon_running(&pid_file, None),
+            "no lock, no PID file: gone"
+        );
+        let lock = ah_server::pidfile::acquire_instance_lock(
+            &pid_file,
+            std::time::Instant::now() + Duration::from_secs(5),
+        )
+        .await
+        .expect("take the instance lock")
+        .expect("no other holder");
+        let running = recorded_daemon_running(&pid_file, None);
+        append_test_log(&log, &format!("lock held, no PID file: running={running}"));
+        drop(lock);
+        assert!(
+            running,
+            "the instance-lock holder is a running daemon (log: {})",
+            log.display()
+        );
     }
 }

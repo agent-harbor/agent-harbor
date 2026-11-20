@@ -525,20 +525,29 @@ one beside it, and after asking an unreachable daemon to stop they confirm it is
 
 A client never replaces a running daemon because it is slow. After discovery, a
 command that reaches the local daemon over REST (`ah session list` and the other
-`ah session` commands among them) probes `/api/v1/healthz` and `/api/v1/readyz` with a 5 s budget. When
-the probe fails, the client:
+`ah session` commands among them) probes `/api/v1/healthz` and `/api/v1/readyz`, 5 s
+per attempt. A running daemon that has not answered is probed again every 0.5 s until
+the discovery timeout runs out, and the wait is announced once on stderr, so a slow
+daemon (a loaded host, a recorder) is used as soon as it answers. When the probe still
+fails, the client:
 
 - replaces the daemon only when the process the PID file records is gone (its PID
   file is stale; nothing is killed), or when the daemon is running and answered
   `/readyz` with HTTP 503 (its session schema is not ready) and the command is about
-  to create work. A read-only observer such as `ah session list` never replaces a
-  running daemon. Before it replaces one, the client prints the reason on stderr
-  whatever the log level, because replacing a daemon ends the sessions it runs;
+  to create work. A read-only observer such as `ah session list` or
+  `ah session traffic` never replaces a running daemon. Before it replaces one, the
+  client prints the reason on stderr whatever the log level, because replacing a
+  daemon ends the sessions it runs. It stops only the daemon it judged: when the PID
+  file names another daemon by then (another client replaced it already, or a
+  hot-upgrade successor took over), that daemon is left alone. With no PID file, a
+  daemon that holds the instance lock counts as running, not gone;
 - otherwise (a timeout, a refused or reset connection, any other answer) leaves the
   daemon running and fails with an error that names its pid and PID file, says it
-  was left running, and suggests `ah daemon status`. A daemon that misses a 5 s probe
-  on a loaded host, or under a recorder or tracer, is slow, not dead; clients used to
-  send it SIGTERM and then SIGKILL, which ended every session it served.
+  was left running and how long the client waited, and suggests raising
+  `AH_DAEMON_DISCOVERY_TIMEOUT`, `ah daemon status`, or `kill <pid>` for a wedged
+  daemon. A daemon that misses a probe on a loaded host, or under a recorder or
+  tracer, is slow, not dead; clients used to send it SIGTERM and then SIGKILL after a
+  single 5 s probe, which ended every session it served.
 
 #### Startup: what the PID file waits for
 
@@ -558,7 +567,8 @@ unreachable (issue
 
 The **discovery timeout** bounds the waits for a daemon to become reachable that go
 through `ah_server::client::daemon_discovery_timeout()`: a client's discovery and
-auto-spawn readiness wait, the recorder's and the TUI's waits for the daemon's
+auto-spawn readiness wait, the REST readiness probe of the commands that reach the
+local daemon over REST (above), the recorder's and the TUI's waits for the daemon's
 sockets, `ah webui`/`ah acp`/`ah tui` attaching to the daemon, a daemon waiting for the
 instance lock its predecessor holds, and the hot-upgrade coordinator's default budget
 for its successor ([Daemon-Hot-Upgrades.md](Daemon-Hot-Upgrades.md)). It defaults to
