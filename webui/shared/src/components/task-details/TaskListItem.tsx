@@ -12,6 +12,7 @@
 import { Show, type JSX } from 'solid-js';
 
 import type { SessionHandleDisplay } from '../../lib/session-handle.js';
+import type { CompactCostChip } from '../../viewmodel/watch-stream-vm.js';
 
 export interface TaskListItemProps {
   /** Unique session identifier */
@@ -38,6 +39,11 @@ export interface TaskListItemProps {
   agentName?: string;
   /** The handle the server sent, shown as a second muted line (WSID-AREQ1). */
   handle?: SessionHandleDisplay;
+  /**
+   * The session's compact cost chip (M12a; WUI-AREQ1 exception): the figure alone, no
+   * rate and no popup. Absent or `null` when the session's list item has no `cost`.
+   */
+  costChip?: CompactCostChip | null;
   /** Callback when clicked */
   onClick?: (sessionId: string) => void;
 }
@@ -95,6 +101,17 @@ export function TaskListItem(props: TaskListItemProps): JSX.Element {
           >
             {props.agentName}
           </span>
+        </Show>
+        <Show when={props.costChip}>
+          {chip => (
+            <span
+              class="flex-shrink-0 font-mono text-[10px] text-muted"
+              data-testid={`task-list-item-cost-${props.sessionId}`}
+              aria-label={chip().ariaLabel}
+            >
+              {chip().text}
+            </span>
+          )}
         </Show>
       </div>
 

@@ -22,6 +22,7 @@ import { useFocus } from '../../../contexts/FocusContext';
 import { useToast } from '../../../contexts/ToastContext';
 import { useSessionCardServices } from '../../../contexts/SessionCardServicesContext';
 import { useSessionLiveActivity } from './useSessionLiveActivity';
+import { useSessionCardWatch } from './useSessionCardWatch';
 import { SessionCardView } from './SessionCardView';
 import { SessionCardVM } from '../../../viewmodel/session-card-vm';
 import { formatDiffSummary } from '../../../viewmodel/task-diff-summary-vm';
@@ -92,6 +93,7 @@ export const SessionCard = (props: SessionCardProps) => {
     canStop,
     canCancel,
   } = useSessionLiveActivity(session);
+  const cardWatch = useSessionCardWatch(session);
   const shareableScopes = createMemo(() => {
     const current = session();
     return {
@@ -282,7 +284,11 @@ export const SessionCard = (props: SessionCardProps) => {
 
   return (
     <>
-      <SessionCardView {...viewProps()} />
+      <SessionCardView
+        {...viewProps()}
+        costChip={cardWatch.costChip()}
+        rootRef={cardWatch.rootRef}
+      />
       <Show when={shareDialog()}>
         {dialog => (
           <div

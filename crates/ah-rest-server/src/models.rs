@@ -1673,6 +1673,7 @@ impl SessionStore for InMemorySessionStore {
                     .as_ref()
                     .and_then(|snapshot| starting_point_selection_from_snapshot(snapshot, None));
                 let session = Session {
+                    cost: None,
                     id: session_id.clone(),
                     org_id: request.org_id.clone(),
                     project_id: request.project_id.clone(),
@@ -3183,6 +3184,7 @@ impl DatabaseSessionStore {
         });
         InternalSession {
             session: Session {
+                cost: None,
                 id: record.id,
                 org_id: persisted.org_id,
                 project_id: record.project_id.clone().or(persisted.project_id),
@@ -4302,6 +4304,7 @@ impl DatabaseSessionStore {
                     manager_request: request.manager.clone(),
                     provisioned_workspace_cleanup: None,
                     session: Session {
+                        cost: None,
                         id: session_id.clone(),
                         org_id: request.org_id.clone(),
                         project_id: request.project_id.clone(),
@@ -7854,6 +7857,7 @@ mod tests {
             manager_request: None,
             provisioned_workspace_cleanup: None,
             session: Session {
+                cost: None,
                 id: session_id.to_string(),
                 org_id: Some("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa".to_string()),
                 project_id: Some("project-devcontainer".to_string()),

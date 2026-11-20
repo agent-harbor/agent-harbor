@@ -295,6 +295,7 @@ impl RestHarness {
             side_effects: Default::default(),
             cache_warmth: cache_warmth.clone(),
             proxy_usage: Default::default(),
+            watch_limits: Default::default(),
             context_asks: Default::default(),
             inbox: inbox.clone(),
             reconnect_window: reconnect_window.clone(),

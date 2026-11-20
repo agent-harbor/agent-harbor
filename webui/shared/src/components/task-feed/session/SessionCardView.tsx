@@ -17,6 +17,7 @@
 import { For, Show } from 'solid-js';
 
 import type { SessionCardViewProps } from '../../../viewmodel/session-card-vm.js';
+import type { CompactCostChip } from '../../../viewmodel/watch-stream-vm.js';
 import { sessionAccountBadges } from '../../../viewmodel/session-account-affinity-vm.js';
 import { getStatusDisplay } from './SessionStatusDisplay.js';
 import { FeedbackBadge } from './FeedbackBadge.js';
@@ -58,7 +59,17 @@ const ACTION_BUTTON = `
 /**
  * Pure presentational view for a session card.
  */
-export const SessionCardView = (props: SessionCardViewProps) => {
+/**
+ * The compact cost chip and the card's root element (M12a; WebUI-PRD.md § Where the
+ * figures come from). The chip is the one dollar figure a card shows, and only when
+ * the page has one for the card; `rootRef` lets the page watch the card's visibility.
+ */
+export interface SessionCardWatchViewProps {
+  costChip?: CompactCostChip | null;
+  rootRef?: (element: HTMLElement) => void;
+}
+
+export const SessionCardView = (props: SessionCardViewProps & SessionCardWatchViewProps) => {
   const statusDisplay = () => getStatusDisplay(props.sessionStatus);
   const accountBadges = () => sessionAccountBadges(props.accountAffinity, Date.now());
   const permittedTitle = () => {
@@ -97,6 +108,7 @@ export const SessionCardView = (props: SessionCardViewProps) => {
 
   return (
     <article
+      ref={element => props.rootRef?.(element)}
       data-testid="task-card"
       id={`task-${props.sessionId}`}
       data-task-id={props.sessionId}
@@ -303,6 +315,17 @@ export const SessionCardView = (props: SessionCardViewProps) => {
         <Show when={props.pendingFeedbackCount && props.pendingFeedbackCount > 0}>
           <span class="mx-0.5">·</span>
           <FeedbackBadge pendingCount={props.pendingFeedbackCount!} />
+        </Show>
+
+        {/* Compact cost chip: the figure alone, no rate and no popup (WUI-AREQ1 exception) */}
+        <Show when={props.costChip}>
+          <span
+            data-testid="session-cost-chip"
+            class="ml-auto whitespace-nowrap text-[10px] text-zinc-400"
+            aria-label={props.costChip!.ariaLabel}
+          >
+            {props.costChip!.text}
+          </span>
         </Show>
       </div>
 

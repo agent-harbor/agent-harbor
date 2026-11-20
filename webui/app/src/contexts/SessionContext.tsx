@@ -363,3 +363,10 @@ export const useSession = () => {
   }
   return context;
 };
+
+/**
+ * The session context when a provider is mounted, else `undefined`. For views that
+ * show a figure from the list when the list is there (stories and tests render the
+ * views without it).
+ */
+export const useOptionalSession = () => useContext(SessionContext);

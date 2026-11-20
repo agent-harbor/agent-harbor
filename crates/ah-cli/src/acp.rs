@@ -803,6 +803,7 @@ mod tests {
 
     fn sample_session(id: &str) -> Session {
         Session {
+            cost: None,
             id: id.to_string(),
             org_id: None,
             project_id: None,

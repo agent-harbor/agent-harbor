@@ -13,8 +13,9 @@
  * "Programmable Mock Server"):
  *
  * - Real: the SSR WebUI in a real browser, and the mock REST server's real
- *   `GET /api/v1/sessions/{id}/usage-summary` and `.../usage-summary/stream`
- *   routes (the production handlers of `ah-rest-server`, which the mock mounts)
+ *   `GET /api/v1/sessions/{id}/usage-summary` route and the session watch stream
+ *   `GET /api/v1/sessions/{id}/watch?level=detail` (the production handlers of
+ *   `ah-rest-server`, which the mock mounts)
  *   and its real `GET`/`PUT /api/v1/user/preferences`. The usage records are
  *   the ones the Rust tests replay (`crates/ah-rest-server/tests/
  *   usage_summary_fixture/mod.rs`, `resumed_session`: ten records, eight
@@ -384,13 +385,18 @@ test.describe('Status row chips on the task details page (WPAR-AREQ1, WPAR-AREQ2
   }) => {
     const usageRequests: string[] = [];
     page.on('request', req => {
-      if (req.url().includes('/usage-summary')) usageRequests.push(new URL(req.url()).pathname);
+      const url = new URL(req.url());
+      if (url.pathname.endsWith('/usage-summary')) usageRequests.push(url.pathname);
+      if (url.pathname.endsWith('/watch')) {
+        usageRequests.push(`${url.pathname}?level=${url.searchParams.get('level')}`);
+      }
     });
     await openPage(page);
     await expect(chip(page, 'cost')).toHaveText('$0.61', { timeout: 20_000 });
     // Past several rate frames (one per 2 seconds while the rate is not zero).
     await page.waitForTimeout(7_000);
-    expect(usageRequests).toEqual([`/api/v1/sessions/${sessionId}/usage-summary/stream`]);
+    // One detail watch stream, and no one-shot usage-summary read.
+    expect(usageRequests).toEqual([`/api/v1/sessions/${sessionId}/watch?level=detail`]);
 
     // WUI-AREQ1: the rest of the header and the page body hold no dollar figure.
     const outside = await page.evaluate(() => {

@@ -234,6 +234,7 @@ async fn spawn_m2_server_with_recordings_dir(
         ))
     });
     let state = AppState {
+        watch_limits: Default::default(),
         context_asks: Default::default(),
         marketplace_catalog: ah_rest_server::state::MarketplaceCatalogState::new().into(),
         credentials: None,

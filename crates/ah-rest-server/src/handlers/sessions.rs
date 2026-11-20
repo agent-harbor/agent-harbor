@@ -360,7 +360,7 @@ const PROXY_USAGE_ROUTES: [&str; 4] = [
     "/sessions/:id/events",
     CONTEXT_BREAKDOWN_ROUTE,
     "/sessions/:id/usage-summary",
-    "/sessions/:id/usage-summary/stream",
+    "/sessions/:id/watch",
 ];
 
 /// Whether `matched_path` is one of [`PROXY_USAGE_ROUTES`]. A function of its
@@ -3440,6 +3440,7 @@ fn legacy_internal_session_from_summary_and_recorders(
         manager_request: None,
         provisioned_workspace_cleanup: None,
         session: Session {
+            cost: None,
             id: session_id.to_string(),
             org_id: Some(tenant_id_string(tenant_ctx)),
             project_id: None,
@@ -4683,6 +4684,7 @@ pub async fn create_session(
         manager_request: None,
         provisioned_workspace_cleanup: None,
         session: Session {
+            cost: None,
             id: session_id.clone(),
             org_id: Some(tenant_id_string(&tenant_ctx)),
             project_id: None,
@@ -4834,6 +4836,7 @@ pub async fn list_sessions(
     Extension(team_ctx): Extension<ah_local_db::TeamContext>,
     State(state): State<AppState>,
     Query(filters): Query<FilterQuery>,
+    extensions: axum::http::Extensions,
 ) -> ServerResult<Json<SessionListResponse>> {
     let live_recorder_session_ids = live_agent_record_session_ids();
     let org_id = tenant_id_string(&tenant_ctx);
@@ -4984,6 +4987,15 @@ pub async fn list_sessions(
     // installed one, or with an agent upgrade pending
     // (`specs/Live-Upgrades.md` § Display).
     state.upgrade_marks.attach(&mut filtered_sessions).await;
+    // Each item's compact cost, for the page being returned only
+    // (`specs/REST-Service/API.md` § list sessions, `cost`).
+    crate::handlers::usage_summary::attach_list_costs(
+        &state,
+        &tenant_ctx,
+        &extensions,
+        &mut filtered_sessions,
+    )
+    .await;
 
     let response_total = session_list_response_total(total)?;
     Ok(Json(SessionListResponse {
@@ -6163,6 +6175,7 @@ async fn create_hosted_session_branch(
     };
 
     let child_session = Session {
+        cost: None,
         id: child_session_id.clone(),
         org_id: parent.session.org_id.clone(),
         project_id: parent.session.project_id.clone(),
@@ -6706,6 +6719,7 @@ async fn create_session_branch_from_request(
         };
 
     let child_session = Session {
+        cost: None,
         id: child_session_id.clone(),
         org_id: parent.session.org_id.clone(),
         project_id: parent.session.project_id.clone(),
@@ -17164,6 +17178,7 @@ mod tests {
 
     fn test_session(id: &str, status: SessionStatus, started_at: DateTime<Utc>) -> Session {
         Session {
+            cost: None,
             id: id.to_string(),
             org_id: Some("00000000-0000-0000-0000-000000000000".to_string()),
             project_id: Some("ah-local-default".to_string()),
@@ -20090,6 +20105,7 @@ mod tests {
                 Extension(ah_local_db::TeamContext::new(self.tenant.clone(), None)),
                 State(self.state.clone()),
                 Query(FilterQuery::default()),
+                axum::http::Extensions::new(),
             )
             .await
             .expect("session list");
@@ -20185,6 +20201,7 @@ mod tests {
                 Extension(ah_local_db::TeamContext::new(self.tenant.clone(), None)),
                 State(self.state.clone()),
                 Query(FilterQuery::default()),
+                axum::http::Extensions::new(),
             )
             .await
             .expect("session list");

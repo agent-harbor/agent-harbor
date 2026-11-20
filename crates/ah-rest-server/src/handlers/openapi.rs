@@ -155,7 +155,7 @@ use utoipa::OpenApi;
         crate::handlers::session_llm_traffic::export_llm_traffic,
         crate::handlers::session_llm_traffic::get_llm_traffic_availability,
         crate::handlers::usage_summary::get_usage_summary,
-        crate::handlers::usage_summary::stream_usage_summary,
+        crate::handlers::watch::watch_session,
         crate::handlers::approvals::create_approval_request,
         crate::handlers::approvals::list_approval_requests,
         crate::handlers::approvals::get_approval_request,

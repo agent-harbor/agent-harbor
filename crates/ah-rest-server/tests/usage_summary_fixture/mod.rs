@@ -330,6 +330,8 @@ impl Env {
         if let Some(keep_alive) = keep_alive {
             config.usage_summary_keep_alive_millis =
                 u32::try_from(keep_alive.as_millis()).expect("a short keep-alive");
+            config.watch_keep_alive_millis =
+                u32::try_from(keep_alive.as_millis()).expect("a short keep-alive");
         }
         let deps = DefaultServerDependencies::new_read_only(config.clone())
             .await
@@ -589,22 +591,6 @@ impl Env {
         let (status, body) = self.summary(session, Some(&Self::auth(&self.alice_key))).await;
         assert_eq!(status, StatusCode::OK, "summary: {body}");
         body
-    }
-
-    /// Open the session's usage-summary stream. A non-`200` answer is
-    /// returned as it is.
-    pub async fn open_stream(
-        &self,
-        session: &str,
-        authorization: Option<&str>,
-        headers: &[(&str, &str)],
-    ) -> Result<SseReader, StatusCode> {
-        self.open_sse(
-            &format!("/api/v1/sessions/{session}/usage-summary/stream"),
-            authorization,
-            headers,
-        )
-        .await
     }
 
     /// Open any SSE route.

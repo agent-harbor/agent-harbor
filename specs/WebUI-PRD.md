@@ -1283,7 +1283,7 @@ chip of item 3.
    [`SessionUsageSummary`](REST-Service/API.md#session-usage-summary): once at
    `GET /api/v1/sessions/{id}/usage-summary`, and as it changes over a
    dedicated Server-Sent Events stream,
-   [`GET /api/v1/sessions/{id}/usage-summary/stream`](REST-Service/API.md#session-usage-summary-stream).
+   the `detail` level of [`GET /api/v1/sessions/{id}/watch`](REST-Service/API.md#session-watch-streams).
    The chips and the popup's usage rows are drawn from that stream; the page
    does not poll. The stream is separate from the session event stream: its
    frames are never persisted, never enter the session's AHR recording or any

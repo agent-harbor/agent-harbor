@@ -4631,10 +4631,7 @@ fn usage_summary_routes() -> Router<AppState> {
             "/sessions/:id/usage-summary",
             get(handlers::usage_summary::get_usage_summary),
         )
-        .route(
-            "/sessions/:id/usage-summary/stream",
-            get(handlers::usage_summary::stream_usage_summary),
-        )
+        .route("/sessions/:id/watch", get(handlers::watch::watch_session))
 }
 
 /// The remote LLM proxy routes, relative to `/api/v1` (specs/Remote-LLM-Proxy.md,

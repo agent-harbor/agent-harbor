@@ -20,6 +20,7 @@ import {
   normalizeHistoryFacets,
   type HistoryFacets,
 } from '@agent-harbor/webui-shared/lib/history-completion';
+import { detailWatchHandlers } from '@agent-harbor/webui-shared/viewmodel/watch-stream-vm';
 import { createSessionListStore, type ListReadResult } from '../../state/session-list-store';
 import { createSessionLinkDirectoryStore } from '../../state/session-link-directory-store';
 import {
@@ -155,7 +156,13 @@ export function createLiveTaskDetailsServices(): TaskDetailsServices {
         await apiClient.updateUserPreferences({ show_real_cost: value });
       },
       openStream: (sessionId, handlers) => {
-        const source = apiClient.subscribeToSessionUsageSummary(sessionId, handlers);
+        // The status row's stream is the session's `detail` watch level (REST-Service/API.md
+        // § Session watch streams); the adapter maps its frames to the summary handlers.
+        const source = apiClient.subscribeToSessionWatch(
+          sessionId,
+          'detail',
+          detailWatchHandlers(handlers),
+        );
         return () => source.close();
       },
     },

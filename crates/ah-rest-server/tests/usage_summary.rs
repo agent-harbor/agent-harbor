@@ -407,16 +407,11 @@ async fn a_session_with_a_row_is_read_by_its_launcher_alone() {
     let (status, body) = env.summary(&session, Some(&alice)).await;
     assert_eq!(status, StatusCode::OK, "the launcher reads: {body}");
     assert_eq!(body["requests"], json!(8), "vacuity guard: it has records");
-    assert!(env.open_stream(&session, Some(&alice), &[]).await.is_ok());
 
     let (status, _) = env.summary(&session, None).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED, "no credential");
-    assert_eq!(
-        env.open_stream(&session, None, &[]).await.err(),
-        Some(StatusCode::UNAUTHORIZED)
-    );
     for query in ["view=shared", "st=anything", "view=shared&st=anything"] {
-        for path in ["usage-summary", "usage-summary/stream"] {
+        for path in ["usage-summary"] {
             let response = env
                 .client
                 .get(env.url(&format!("/api/v1/sessions/{session}/{path}?{query}")))
@@ -459,10 +454,6 @@ async fn a_session_with_a_row_is_read_by_its_launcher_alone() {
         Err(refused) => {
             assert_eq!(refused, StatusCode::NOT_FOUND);
             assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
-            assert_eq!(
-                env.open_stream(&session, Some(&bob), &[]).await.err(),
-                Some(StatusCode::NOT_FOUND)
-            );
         }
         Ok(mut events) => {
             let carried = events
@@ -479,9 +470,6 @@ async fn a_session_with_a_row_is_read_by_its_launcher_alone() {
                 Some(carried > 0),
                 "the summary and the event stream agree on bob's records: {carried}, {body}"
             );
-            let mut stream = env.open_stream(&session, Some(&bob), &[]).await.expect("stream");
-            let first = stream.next_summary(Duration::from_secs(2)).await;
-            assert_eq!(first["requests"], body["requests"], "{first}");
         }
     }
 }
@@ -507,7 +495,7 @@ fn tenant_jwt(secret: &str, user: &str, org: &str, role: &str) -> String {
 /// its device's proxy posted; another organization's owner, who holds a valid
 /// credential, gets `404` on both routes and never learns the session exists.
 #[tokio::test(flavor = "multi_thread")]
-async fn another_tenant_gets_404_for_the_summary_and_the_stream() {
+async fn another_tenant_gets_404_for_the_summary() {
     use sha2::Digest as _;
     let secret = format!("tenant-secret-{}", uuid::Uuid::new_v4().simple());
     let config = ServerConfig {
@@ -617,10 +605,7 @@ async fn another_tenant_gets_404_for_the_summary_and_the_stream() {
     assert_eq!(own["requests"], json!(1), "vacuity guard: it has a record");
     // 1_000 input at 4 and 1_000 output at 20 USD per million.
     assert_eq!(cost_of(&own, "apiEquivalentMicroUsd"), 24_000);
-    for (route, label) in [
-        (summary_url.clone(), "summary"),
-        (format!("{summary_url}/stream"), "stream"),
-    ] {
+    for (route, label) in [(summary_url.clone(), "summary")] {
         let other_tenant = get(route.clone(), owner_b.clone()).await;
         assert_eq!(
             other_tenant.status(),

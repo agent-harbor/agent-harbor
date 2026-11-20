@@ -19,7 +19,7 @@
  * (`crates/ah-tui/src/view_model/cost_popup.rs`).
  *
  * **Data flow.** One `SessionUsageSummary` per session arrives on the
- * usage-summary stream: the first frame at once on every connect, then a frame on
+ * level=detail watch stream: the snapshot at once on every connect, then a change on
  * each change. Each frame replaces the whole state (nothing is a delta, so a
  * reconnect needs no reconciliation) and the ViewModel never asks for the summary
  * again: there is no timer here, and so no polling.
@@ -33,41 +33,19 @@ import type {
   SessionUsageContext,
   SessionUsageCostRow,
   SessionUsageSummary,
-  UsageSummaryEnd,
-  UsageSummaryStreamHandlers,
 } from '@agent-harbor/rest-client';
 
-// =============================================================================
-// Formatting of figures the server computed
-// =============================================================================
+import {
+  APPROXIMATE_MARK,
+  formatMicroUsd,
+  formatTokenCount,
+  formatWindow,
+  selectedFigure,
+  type CostFigure,
+} from './cost-figures';
+import type { UsageSummaryHandlers } from './watch-stream-vm';
 
-/** `count` with thousands separators (`68,000`). */
-export function formatTokenCount(count: number): string {
-  return Math.max(0, Math.round(count))
-    .toString()
-    .replace(/\B(?=(\d{3})+(?!\d))/g, ',');
-}
-
-/**
- * Millionths of a dollar as the status row writes dollars: `$12.34`, with
- * thousands separators from `$1,000.00`, rounded to the cent (halves up, as
- * the TUI's `format_usd`).
- */
-export function formatMicroUsd(microUsd: number): string {
-  const cents = Math.floor((Math.max(0, microUsd) + 5_000) / 10_000);
-  const dollars = formatTokenCount(Math.floor(cents / 100));
-  return `$${dollars}.${(cents % 100).toString().padStart(2, '0')}`;
-}
-
-/** The mark of a figure that is the API-equivalent although the real one was chosen. */
-export const APPROXIMATE_MARK = '~';
-
-/** A window size as people say it: `200K`, `1M`. */
-export function formatWindow(tokens: number): string {
-  if (tokens >= 1_000_000 && tokens % 1_000_000 === 0) return `${tokens / 1_000_000}M`;
-  if (tokens >= 1_000 && tokens % 1_000 === 0) return `${tokens / 1_000}K`;
-  return formatTokenCount(tokens);
-}
+export type { UsageSummaryHandlers };
 
 // =============================================================================
 // Chips
@@ -85,13 +63,8 @@ export interface StatusChip {
   ariaLabel: string;
 }
 
-/** The two figures a summary carries. */
-export type CostFigure = 'real' | 'api-equivalent';
-
-/** The figure the Show real cost choice selects. */
-export function selectedFigure(showRealCost: boolean): CostFigure {
-  return showRealCost ? 'real' : 'api-equivalent';
-}
+export { APPROXIMATE_MARK, formatMicroUsd, formatTokenCount, formatWindow, selectedFigure };
+export type { CostFigure };
 
 /**
  * Whether the figure carries the `~` mark: the real figure when the summary says
@@ -428,8 +401,6 @@ export type UsageStreamStatus =
   | 'live'
   /** The connection broke and the browser is reconnecting; the last summary stays. */
   | 'reconnecting'
-  /** The server sent `end`: the session is finished and the summary is final. */
-  | 'ended'
   /** The browser gave up (`401`, `404`); the last summary, if any, stays. */
   | 'closed';
 
@@ -439,8 +410,8 @@ export interface StatusChipsServices {
   readShowRealCost(): Promise<boolean | undefined>;
   /** Writes `show_real_cost` through `PUT /api/v1/user/preferences`. */
   writeShowRealCost(value: boolean): Promise<void>;
-  /** Opens the session's usage-summary stream; the returned function closes it. */
-  openStream(sessionId: string, handlers: UsageSummaryStreamHandlers): () => void;
+  /** Opens the session's `level=detail` watch stream; the returned function closes it. */
+  openStream(sessionId: string, handlers: UsageSummaryHandlers): () => void;
 }
 
 /** What a view renders. */
@@ -517,14 +488,16 @@ export class StatusChipsVM {
     void this.readPreference(generation);
     try {
       this.closeStream = this.services.openStream(sessionId, {
-        onSummary: summary => {
+        onSnapshot: summary => {
           if (generation !== this.generation) return;
           this.update({ summary, status: 'live' });
         },
-        onEnd: (_end: UsageSummaryEnd) => {
+        onChange: fields => {
           if (generation !== this.generation) return;
-          this.closeStream = null;
-          this.update({ status: 'ended' });
+          // A change before any snapshot has no summary to change; the snapshot comes first.
+          const base = this.current.summary;
+          if (base === null) return;
+          this.update({ summary: { ...base, ...fields }, status: 'live' });
         },
         onError: closed => {
           if (generation !== this.generation) return;

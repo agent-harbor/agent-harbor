@@ -141,6 +141,7 @@ pub fn session_from_fleet(entry: &FleetSession) -> Session {
     let mut labels = HashMap::new();
     set_origin_labels(&mut labels, entry);
     Session {
+        cost: None,
         id: id.clone(),
         org_id: None,
         project_id: None,

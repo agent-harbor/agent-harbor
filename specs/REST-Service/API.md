@@ -1924,7 +1924,7 @@ spending rate and its context occupancy
 `ah_llm_cost` from the session's usage records
 ([Usage records](#logs-and-events)). Two routes carry it: a one-shot read for
 the initial state, and a dedicated Server-Sent Events stream that pushes each
-change ([The usage-summary stream](#session-usage-summary-stream)). Neither is
+change ([Session watch streams](#session-watch-streams)). Neither is
 part of the session event stream.
 
 - `GET /api/v1/sessions/{id}/usage-summary` → `200` `SessionUsageSummary`
@@ -2046,7 +2046,7 @@ part of the session event stream.
 - `rate` is `SessionCost::rate_per_hour` over the default window of 5 minutes
   and `rate_history` in 1-minute buckets, oldest first, both at `asOfMs`; the
   stream pushes the later figures
-  ([The usage-summary stream](#session-usage-summary-stream)).
+  ([Session watch streams](#session-watch-streams)).
 - `context` is absent before the first measurable main request; its fields are
   `ContextOccupancy` and `compactions` (`compactions` is
   `ah_llm_cost::occupancy::compactions`; a `before` or `after` that does not
@@ -2087,15 +2087,13 @@ part of the session event stream.
 - `503` `holder_unreachable` is not answered: the hub has no record of which sessions are
   local-MITM, so it serves the records it holds.
 
-<a id="session-usage-summary-stream"></a>
+##### The usage-summary stream is removed
 
-##### The usage-summary stream
-
-- `GET /api/v1/sessions/{id}/usage-summary/stream` (SSE,
-  `text/event-stream`) → the session's `SessionUsageSummary`, pushed when a
-  figure changes. A page reads `GET /api/v1/sessions/{id}/usage-summary` for
-  the initial state if it needs it before the stream connects, and draws every
-  later change from the stream; nothing polls.
+The `GET /api/v1/sessions/{id}/usage-summary/stream` route is removed (2026-11-19).
+Its job is the `detail` level of [Session watch streams](#session-watch-streams),
+which the details page uses (the operator's decision 4, 2026-11-17). The one-shot
+`GET /api/v1/sessions/{id}/usage-summary` stays. The stream's `summary` and `end`
+event names are gone with it.
 
 **Not part of the session event stream, never persisted.** The session event
 stream is `GET /api/v1/sessions/{id}/events` (and, multiplexed,
@@ -2184,8 +2182,7 @@ follow their sessions; over HTTP/1.1 the WebUI falls back as described below.
   absent when the caller may not read the usage records or the session has no
   usage source, and then a card shows no chip.
 - `detail`: everything `card` carries, and `summary`, the session's
-  `SessionUsageSummary`. The usage-summary stream is this level
-  ([The usage-summary stream](#session-usage-summary-stream)), until that stream is removed.
+  `SessionUsageSummary`, as the status row's figures.
 
 **Frames.** The first frame is a snapshot; later frames are changes.
 
@@ -2196,7 +2193,7 @@ follow their sessions; over HTTP/1.1 the WebUI falls back as described below.
   displayed cost figure (the figure the Show real cost choice selects, with its
   `~` mark). A record that changes no displayed figure sends nothing. For
   `detail`, the `summary`'s top-level fields that changed (`asOfMs` always), each
-  replacing the client's field whole, as the usage-summary stream defines a change.
+  replacing the client's field whole, as the `detail` level defines a change.
 - `data` is a JSON object: `{"sessionId": "...", "level": "card" | "detail", ...}`
   with the fields above. Frames carry no `id`, `Last-Event-ID` is ignored, and a
   reconnect starts with a new snapshot, so a client never reconciles missed
@@ -2219,16 +2216,16 @@ does not exist both get `404`, so a caller cannot tell them apart; `503`
 never shared between streams or tenants. No `cost` is sent for a session the
 caller may not read.
 
-**Coalescing.** Per stream, as the usage-summary stream: at most one `change`
+**Coalescing.** Per stream, as the `detail` level: at most one `change`
 per 2 s. A change inside the interval is sent when it ends, with the figures of
 that moment; the latest wins and none is queued. A `card` is recomputed when the
 session's status or `awaitsInput` changes and when a usage record is counted; a
 `detail` follows the usage-summary rules.
 
-**The usage-summary alias.** `GET /api/v1/sessions/{id}/usage-summary/stream`
-(landed in M12a) keeps its existing names, `event: summary` and `event: end`,
-and its behaviour, until it is removed. It is removed once the details page
-uses `?level=detail`. Its frames are the `detail` frames under those names.
+**The usage-summary alias is removed.** `GET /api/v1/sessions/{id}/usage-summary/stream`
+and its `event: summary` and `event: end` frames no longer exist; the details page
+uses `GET /api/v1/sessions/{id}/watch?level=detail`, whose frames are the
+`snapshot` and `change` frames above.
 
 **Deployment: TLS and HTTP/2.** A stream is one HTTP response, so over HTTP/1.1 a
 browser's six-connections-per-origin limit caps how many a page can hold. Over
@@ -2247,9 +2244,17 @@ HTTP/2 each stream is one of up to 128 concurrent streams on a connection
 - A plain `listen 80` deployment and direct access to the hub stay on HTTP/1.1,
   and the WebUI uses the fallback there.
 
-**Fallback over HTTP/1.1.** The client learns the protocol from the first watch
-response: `nextHopProtocol` in its Resource Timing entry (`h2` or `http/1.1`).
-Until the first answer it assumes HTTP/1.1.
+**Fallback over HTTP/1.1.** The client learns the protocol from the session list
+request: the `nextHopProtocol` of its Resource Timing entry for `GET /api/v1/sessions`
+(`h2` or `http/1.1`), a same-origin request the page makes before any card renders.
+An empty value, which a cross-origin response without `Timing-Allow-Origin` gives, is
+HTTP/1.1. Until that entry exists the page assumes HTTP/1.1, and no card opens a stream.
+_Manager's correction, 2026-11-19 (approved detail): the first watch response's entry
+was the source before. A browser creates a Resource Timing entry only when a response
+completes, and a live watch stream never completes, so the decision could not be
+reached and every page fell back. The operator's decision (per-session HTTP/2 streams
+with the HTTP/1.1 fallback) is unchanged; only the source of the protocol moved. No probe
+request and no protocol field are needed._
 
 - Over HTTP/2 the component opens its streams as described above.
 - Over HTTP/1.1 the behaviour is today's: the dashboard keeps four live slots for

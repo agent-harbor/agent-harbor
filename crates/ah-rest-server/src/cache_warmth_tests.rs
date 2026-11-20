@@ -63,6 +63,7 @@ impl WarmthClock for UnwakingClock {
 /// own Anthropic endpoint and key (`llmProvider`).
 fn claude_session(id: &str, api_endpoint: bool) -> Session {
     Session {
+        cost: None,
         id: id.to_string(),
         org_id: None,
         project_id: None,

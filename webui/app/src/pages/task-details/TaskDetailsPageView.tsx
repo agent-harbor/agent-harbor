@@ -13,7 +13,7 @@ import { answerOwnedQuestion, sessionClosedToAnswers } from '../../lib/answer-ow
 import { SIGN_IN_COMMAND } from '../../lib/chat-history-access';
 import { StepUpPrompt } from '../../components/data-access/StepUpPrompt';
 import { formatLastActivity } from '../../lib/chat-history-time';
-import { Show, For, createEffect, type JSX } from 'solid-js';
+import { Show, For, createEffect, createMemo, type JSX } from 'solid-js';
 import { addHistoryQueryFilterValue } from '@agent-harbor/webui-shared/lib/history-query-edit';
 import {
   sessionFsSnapshotsToBrowserSnapshots,
@@ -64,6 +64,8 @@ import { SuggestionCard } from '../../components/task-details/cards/SuggestionCa
 import { ApprovalRequestCard } from '../../components/task-details/cards/ApprovalRequestCard';
 import { LoginRequiredCard } from '../../components/task-details/cards/LoginRequiredCard';
 import { promptDisplayTitle } from '../../viewmodel/session-card-vm';
+import { compactCostChip } from '@agent-harbor/webui-shared/viewmodel/watch-stream-vm';
+import { useOptionalSession } from '../../contexts/SessionContext';
 import { Markdown } from '../../components/markdown/Markdown';
 import { CitationChips } from '../../components/markdown/CitationChips';
 import { buildTaskDetailsSessionOptionLabel } from '../../viewmodel/task-details-route-breadcrumbs-vm';
@@ -325,6 +327,18 @@ function hiddenWhen(hidden: () => boolean): (element: HTMLElement) => void {
   return element => createEffect(() => element.toggleAttribute('inert', hidden()));
 }
 export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
+  // The sidebar's session rows (M12a; WUI-AREQ1 exception) show the compact cost chip of
+  // the session's list item `cost`, in the figure the Show real cost choice selects. The
+  // list is the one the provider already holds; a view without a provider shows no chip.
+  const listedSessions = useOptionalSession();
+  const listedCosts = createMemo(
+    () =>
+      new Map(
+        (listedSessions?.sessionsData().items ?? []).map(item => [item.id, item.cost] as const),
+      ),
+  );
+  const sidebarCostChip = (sessionId: string) =>
+    compactCostChip(listedCosts().get(sessionId), statusChips.state().showRealCost);
   const {
     api,
     answerQuestion,
@@ -903,7 +917,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                   </div>
                 </Show>
                 <For each={filteredCodingTaskHistoryItems()}>
-                  {item => <TaskListItem {...item} />}
+                  {item => <TaskListItem {...item} costChip={sidebarCostChip(item.sessionId)} />}
                 </For>
                 <For each={sidebarChatHistoryItems()}>
                   {chatItem => {

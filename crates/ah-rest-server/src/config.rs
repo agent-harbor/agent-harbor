@@ -1175,6 +1175,14 @@ pub struct ServerConfig {
     /// body overflow it with little growth).
     pub usage_summary_keep_alive_millis: u32,
 
+    /// How often a session watch stream (`GET /api/v1/sessions/{id}/watch`)
+    /// sends a `: keep-alive` comment while it has nothing else to send
+    /// (`specs/REST-Service/API.md` § Session watch streams). Defaults to
+    /// [`crate::usage_summary::DEFAULT_KEEP_ALIVE_MILLIS`] (15 s);
+    /// `[watch] keep-alive-millis` in the TOML file. Milliseconds in a `u32`,
+    /// as [`Self::usage_summary_keep_alive_millis`] explains.
+    pub watch_keep_alive_millis: u32,
+
     /// How often each replica's operation progress driver advances every
     /// unsettled operation (`specs/Graph-Workflows.md` §"Shared operation
     /// API", GW2).
@@ -1574,6 +1582,7 @@ impl Default for ServerConfig {
             workspace_feed_fetch_allow: crate::outbound_address::OutboundAllowList::none(),
             llm_proxy_allow_plain_http: false,
             usage_summary_keep_alive_millis: crate::usage_summary::DEFAULT_KEEP_ALIVE_MILLIS,
+            watch_keep_alive_millis: crate::usage_summary::DEFAULT_KEEP_ALIVE_MILLIS,
             operation_progress_interval: DEFAULT_OPERATION_PROGRESS_INTERVAL,
             operation_execution_lease: DEFAULT_OPERATION_EXECUTION_LEASE,
             operations: crate::operation_registry::OperationsConfig::default(),
@@ -2241,6 +2250,10 @@ pub struct TomlConfig {
     #[serde(default, rename = "usage-summary")]
     pub usage_summary: TomlUsageSummaryConfig,
 
+    /// `[watch]`: the session watch streams' keep-alive period.
+    #[serde(default)]
+    pub watch: TomlWatchConfig,
+
     /// `[operations]`: registered workflow commands and integration actions,
     /// and the operation execution and wait-event limits.
     #[serde(default)]
@@ -2279,6 +2292,17 @@ impl TomlLlmProxyConfig {
 pub struct TomlUsageSummaryConfig {
     /// `keep-alive-millis` ([`ServerConfig::usage_summary_keep_alive_millis`]); must
     /// be positive.
+    #[serde(rename = "keep-alive-millis")]
+    pub keep_alive_millis: Option<u64>,
+}
+
+/// `[watch]` section of the server's TOML config
+/// (`specs/Configuration.md` § "`[watch]` Section (server)").
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TomlWatchConfig {
+    /// `keep-alive-millis` ([`ServerConfig::watch_keep_alive_millis`]); must be
+    /// positive.
     #[serde(rename = "keep-alive-millis")]
     pub keep_alive_millis: Option<u64>,
 }
@@ -2597,6 +2621,12 @@ impl ServerConfig {
         std::time::Duration::from_millis(u64::from(self.usage_summary_keep_alive_millis))
     }
 
+    /// The session watch streams' keep-alive period
+    /// ([`Self::watch_keep_alive_millis`]).
+    pub fn watch_keep_alive(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(u64::from(self.watch_keep_alive_millis))
+    }
+
     /// Apply a server `[llm-proxy]` section (`specs/Configuration.md`
     /// § "`[llm-proxy]` Section (server)"). The one place the section reaches
     /// a [`ServerConfig`]: `ah-rest-server --config` applies its TOML file's
@@ -2753,6 +2783,19 @@ impl ServerConfig {
                 u32::try_from(millis).map_err(|_| ConfigError::Invalid {
                     path: path.to_string(),
                     message: "usage-summary.keep-alive-millis is too large".to_string(),
+                })?;
+        }
+        if let Some(millis) = toml_config.watch.keep_alive_millis {
+            if millis == 0 {
+                return Err(ConfigError::Invalid {
+                    path: path.to_string(),
+                    message: "watch.keep-alive-millis must be positive".to_string(),
+                });
+            }
+            config.watch_keep_alive_millis =
+                u32::try_from(millis).map_err(|_| ConfigError::Invalid {
+                    path: path.to_string(),
+                    message: "watch.keep-alive-millis is too large".to_string(),
                 })?;
         }
         // Outbound exceptions widen what tenants' URLs can reach, so a
