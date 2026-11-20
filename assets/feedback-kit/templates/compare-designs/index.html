@@ -1,0 +1,110 @@
+<!doctype html>
+<!--
+Copyright 2026 Schelling Point Labs Inc
+SPDX-License-Identifier: AGPL-3.0-only
+
+Feedback-kit template: three designs to compare (specs/Agent-Feedback.md §
+The feedback kit, § Variant comparison). Each candidate is a page of its
+own under previews/ (laid out at 1280 x 800); this page shows them side by
+side at equal scale (ah-compare), one choice per card, and a comment.
+The same previews can instead be the attachments of an `options` request,
+which the WebUI shows as a comparison by itself; use this page when the
+choice needs more than a pick (a reason, a ranking, a follow-up question).
+-->
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self' 'unsafe-inline' data: blob: https:; connect-src 'self'; frame-src 'self' https:; form-action 'none'; base-uri 'none'"
+    />
+    <title>Which layout?</title>
+    <link rel="stylesheet" href="/api/v1/feedback-kit.css" />
+    <script src="/api/v1/feedback-client.js"></script>
+    <style>
+      /* A 1280 x 800 page drawn at the card's width. */
+      .preview {
+        position: relative;
+        overflow: hidden;
+        aspect-ratio: 16 / 10;
+        border: 1px solid var(--ah-border-subtle);
+        border-radius: var(--ah-radius-sm);
+      }
+      .preview iframe {
+        position: absolute;
+        top: 0;
+        left: 0;
+        width: 1280px;
+        max-width: none;
+        height: 800px;
+        border: 0;
+        border-radius: 0;
+        transform-origin: 0 0;
+        pointer-events: none;
+      }
+    </style>
+  </head>
+  <body>
+    <form class="ah-stack">
+      <div>
+        <h2>Which layout should the indexer dashboard use?</h2>
+        <p class="ah-muted">The same data in three layouts. Pick one; say why if it is close.</p>
+      </div>
+
+      <fieldset class="ah-compare" data-ah-required style="border: 0; padding: 0">
+        <label class="ah-card">
+          <div class="preview">
+            <iframe src="previews/layout-a/index.html" title="Layout A"></iframe>
+          </div>
+          <div class="ah-row" style="margin-top: 8px">
+            <input type="radio" name="layout" value="a" />
+            <b>A: a sidebar</b>
+          </div>
+          <small>Navigation in a sidebar; the numbers above the jobs.</small>
+        </label>
+        <label class="ah-card">
+          <div class="preview">
+            <iframe src="previews/layout-b/index.html" title="Layout B"></iframe>
+          </div>
+          <div class="ah-row" style="margin-top: 8px">
+            <input type="radio" name="layout" value="b" />
+            <b>B: a top bar</b>
+          </div>
+          <small>Navigation across the top; the jobs beside the numbers.</small>
+        </label>
+        <label class="ah-card">
+          <div class="preview">
+            <iframe src="previews/layout-c/index.html" title="Layout C"></iframe>
+          </div>
+          <div class="ah-row" style="margin-top: 8px">
+            <input type="radio" name="layout" value="c" />
+            <b>C: cards</b>
+          </div>
+          <small>No navigation; every job is a card.</small>
+        </label>
+      </fieldset>
+
+      <label>
+        Why (optional)
+        <textarea name="reason" rows="2"></textarea>
+      </label>
+
+      <div class="ah-actions">
+        <button type="button" data-ah-cancel>Not now</button>
+        <button type="submit" data-ah-submit>Use this layout</button>
+      </div>
+    </form>
+
+    <script>
+      // Scale each 1280 x 800 preview to its card.
+      function fit() {
+        document.querySelectorAll('.preview').forEach(function (box) {
+          box.firstElementChild.style.transform = 'scale(' + box.clientWidth / 1280 + ')';
+        });
+      }
+      window.addEventListener('resize', fit);
+      fit();
+    </script>
+  </body>
+</html>

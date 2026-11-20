@@ -308,6 +308,9 @@ members = [
   "crates/ah-remote-session-daemon",
   "crates/ah-repo",
   "crates/ah-repo-providers",
+  # The Reprobuild cache backend: the cache algebra contract over repro's
+  # cache keys (Named Starting Points, NSP8)
+  "crates/ah-reprobuild-cache",
   # Reprobuild project materializer: maps Reprobuild projects, repo-sets,
   # repo fragments and lock records onto the project materializer protocol
   "crates/ah-reprobuild-materializer",
@@ -669,6 +672,7 @@ ah-remote-session = { path = "./crates/ah-remote-session" }
 ah-remote-session-daemon = { path = "./crates/ah-remote-session-daemon" }
 ah-repo = { path = "./crates/ah-repo" }
 ah-repo-providers = { path = "./crates/ah-repo-providers" }
+ah-reprobuild-cache = { path = "./crates/ah-reprobuild-cache" }
 ah-reprobuild-materializer = { path = "./crates/ah-reprobuild-materializer" }
 ah-rest-api-contract = { path = "./crates/ah-rest-api-contract" }
 ah-rest-client = { path = "./crates/ah-rest-client" }

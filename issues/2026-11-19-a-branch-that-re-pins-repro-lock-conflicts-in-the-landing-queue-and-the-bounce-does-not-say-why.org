@@ -1,0 +1,56 @@
+#+TITLE: A branch that re-pins repro.lock conflicts in the landing queue, and the bounce does not say why
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-19
+  :corrected: 2026-11-20
+  :observed_in: agent-harbor cloud-launchers @ 97c3f0076b7, agents @ 49d98e5b56c
+  :area: repro.lock, the managed pre-commit hook of repro, scripts/land_queue.py (bounce record)
+  :END:
+
+* Observed
+
+  Branch =cloud-launchers= was bounced four times with reason =conflict=,
+  detail =Conflicting paths: repro.lock=: snapshots =2e5f650b15d= (red, an
+  unrelated push race), =ef85636bf7d=, =aafd451fdbd=, =a97e47ad2f7= and
+  =97c3f0076b7=. An earlier version of this entry blamed the queue. That was
+  wrong. The cause was the branch's own lock edits:
+
+  - After a merge the pre-push gate refused the push with
+    =committed_lock_sibling_pin_stale=, so the branch committed a
+    =repro lock refresh= (=63f11816d1f=). That commit recorded the branch's own
+    merge commit as the =agent-harbor= self revision in =repro.lock=.
+  - =deps= in =repro.lock= is one long line, so every change to the self
+    revision or to a sibling pin conflicts with any other change to the same
+    line. The queue merges candidates one after another, so a branch that
+    edits the line conflicts with =agents= as soon as =agents= changed it.
+  - =97c3f0076b7= conflicted for real: =agents= (=49d98e5b56c=) had changed
+    =repro.lock=, and the local merge conflicted on it too. The earlier "clean
+    local merge" had been taken against an =agents= that had not yet moved.
+  - The fix was on the branch: merge =origin/agents=, take its =repro.lock=,
+    and fast-forward the =reprobuild-packages= checkout to the revision the
+    lock pins when the managed pre-commit hook refuses a backward pin. The
+    result (=e69d20005c0=, then =a586f5b322d=) landed as =5514b8d2c68= and
+    =b01bd3b9ad2=.
+
+* Remaining gap
+
+  Two things made the diagnosis slower than it needed to be, and neither is a
+  queue defect to fix urgently:
+
+  - The bounce record names the conflicting path but not the base it merged
+    against in a form the owner can reproduce, and its =log= path is on the
+    gate host (=nixos-ci-bare-004=), not on the owner's host.
+  - A branch cannot commit without the managed hook re-pinning the siblings to
+    the local checkouts, so a branch whose sibling checkouts differ from the
+    lock on =agents= always carries a lock diff. Landing then depends on
+    =agents= not having touched the line meanwhile.
+
+* Direction
+
+  Have the bounce record carry the =git merge-tree= conflict hunk (or a
+  readable copy of the log), and document in the landing section of
+  =AGENTS.md= that on a =repro.lock= conflict the owner merges =origin/agents=,
+  takes its =repro.lock=, brings the sibling checkouts forward as the hook
+  prints, and pushes again.

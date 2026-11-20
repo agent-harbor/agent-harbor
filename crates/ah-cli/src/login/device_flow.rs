@@ -221,13 +221,15 @@ async fn poll_once(client: &RestClient, device_code: &str) -> Result<PollOutcome
 /// helpers eat the status on error, but the device flow must inspect the
 /// machine-readable `error` code, so we issue the request directly via reqwest
 /// using the client's resolved base URL.
-async fn post_json_raw<B: Serialize>(
+pub(crate) async fn post_json_raw<B: Serialize>(
     client: &RestClient,
     path: &str,
     body: &B,
 ) -> Result<(StatusCode, Vec<u8>)> {
     let url = client.base_url().join(path)?;
-    let resp = reqwest::Client::new().post(url).json(body).send().await?;
+    // Trusts the CA the server's catalog entry names (`ca_cert_file`).
+    let http = ah_rest_client::trust::client_builder(client.base_url().as_str()).build()?;
+    let resp = http.post(url).json(body).send().await?;
     let status = resp.status();
     let bytes = resp.bytes().await?.to_vec();
     Ok((status, bytes))

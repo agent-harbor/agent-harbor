@@ -489,6 +489,30 @@ pub trait SwitchOsHandoff: Send + Sync {
     ) -> Result<SwitchOsResponse>;
 }
 
+/// `<server>/api/v1/sessions/<id>/<verb>`.
+pub(crate) fn session_verb_url(remote_server: &str, session_id: &str, verb: &str) -> String {
+    format!(
+        "{}/api/v1/sessions/{session_id}/{verb}",
+        remote_server.trim_end_matches('/')
+    )
+}
+
+/// POST `body` as JSON to a session route of the session's upstream server.
+/// The client trusts that server's catalog `ca_cert_file`
+/// ([`ah_rest_client::trust`]), so a hub with an internal CA is reachable.
+pub(crate) async fn post_session_json<B: serde::Serialize + ?Sized>(
+    url: &str,
+    body: &B,
+) -> reqwest::Result<reqwest::Response> {
+    // `url` is on the session's upstream server: trust its catalog CA.
+    ah_rest_client::trust::client_builder(url)
+        .build()?
+        .post(url)
+        .json(body)
+        .send()
+        .await
+}
+
 /// Production handoff requester: POSTs to
 /// `POST /api/v1/sessions/{id}/switch-os` on the session's upstream server.
 pub struct HttpSwitchOsHandoff {
@@ -509,15 +533,10 @@ impl SwitchOsHandoff for HttpSwitchOsHandoff {
         ctx: &SessionContext,
         request: &SwitchOsRequest,
     ) -> Result<SwitchOsResponse> {
-        let url = format!(
-            "{}/api/v1/sessions/{}/switch-os",
-            self.remote_server.trim_end_matches('/'),
-            ctx.session_id
-        );
-        let response =
-            reqwest::Client::new().post(&url).json(request).send().await.with_context(|| {
-                format!("failed to POST the switch-os handoff request to {url}")
-            })?;
+        let url = session_verb_url(&self.remote_server, &ctx.session_id, "switch-os");
+        let response = post_session_json(&url, request)
+            .await
+            .with_context(|| format!("failed to POST the switch-os handoff request to {url}"))?;
         let status = response.status();
         if !status.is_success() {
             let body = response.text().await.unwrap_or_default();
@@ -778,16 +797,8 @@ impl MessageDispatcher for HttpMessageDispatcher {
         ctx: &SessionContext,
         request: &CrossAgentRequest,
     ) -> Result<MessageOutcome> {
-        let url = format!(
-            "{}/api/v1/sessions/{}/messages",
-            self.remote_server.trim_end_matches('/'),
-            ctx.session_id
-        );
-        let client = reqwest::Client::new();
-        let resp = client
-            .post(&url)
-            .json(request)
-            .send()
+        let url = session_verb_url(&self.remote_server, &ctx.session_id, "messages");
+        let resp = post_session_json(&url, request)
             .await
             .with_context(|| format!("failed to POST cross-agent message to {url}"))?;
         let status = resp.status();

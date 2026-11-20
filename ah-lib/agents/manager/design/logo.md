@@ -16,6 +16,7 @@ You are orchestrating a logo design process. The developer has requested a logo 
    - Use the feedback API (e.g., `feedback.ask` with `type: 'options'`) where each option is a distinct logo concept.
    - Attach the live preview to each option using a `url` attachment pointing to the respective preview path within the `contentDir`.
    - This will securely serve the arbitrary HTML files through the WebUI inside sandboxed iframes, allowing the developer to visually compare and select the winning design.
+   - The request itself (its content directory, and any custom form around the concepts) is authored by a sub-agent forked from your session (`ah agent command fork`), not by you: give it the feedback kit's reference (`feedback-kit.md`, `/api/v1/feedback-kit.md`) and templates (`assets/feedback-kit/templates/compare-designs` is the nearest); it renders the request in a headless browser, reviews the screenshots, creates the request and returns its id.
 5. **Final Asset Generation**: After the developer selects a winning concept via the WebUI, migrate the logo into its final production format (Phase 4).
    - Extract the pure SVG from the prototype.
    - Clean up the SVG markup (remove extraneous HTML wrapper, inline CSS, or unnecessary attributes) to produce a production-ready SVG file.

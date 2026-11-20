@@ -486,6 +486,7 @@ ah-notification-routing = { workspace = true }
 # OpenTelemetry M4: an in-process OTLP collector, so the executor's telemetry
 # tests can show what a launched session does (and does not) export.
 ah-otel = { workspace = true, features = ["test-support"] }
+ah-rest-client = { workspace = true, features = ["test-tls"] }
 # NI-M1: the session-state scenario files, replayed through the shipped inbox fold.
 ah-scenario-format = { workspace = true }
 ah-screen-activity = { workspace = true }
@@ -549,6 +550,8 @@ tempfile = "3"
 # when a test fails.
 tracing-subscriber = { workspace = true }
 tracing-test = "0.2"
+# TDP-AREQ7: the keyframe tests check the screen a seek renders.
+vt100 = { workspace = true }
 # Email-Channel M1: locate the `mailpit` binary on PATH for the
 # MailpitFixture test helper.  Fixture panics with an install hint
 # when the binary is missing — tests are NOT skipped.

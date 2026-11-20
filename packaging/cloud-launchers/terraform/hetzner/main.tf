@@ -25,10 +25,9 @@ data "hcloud_image" "hub" {
 }
 
 resource "hcloud_primary_ip" "hub" {
-  name          = "${var.name}-ipv4"
-  type          = "ipv4"
-  location      = var.location
-  assignee_type = "server"
+  name     = "${var.name}-ipv4"
+  type     = "ipv4"
+  location = var.location
   # The address is part of the hub's identity (certificate, DNS record): it
   # outlives the server.
   auto_delete = false

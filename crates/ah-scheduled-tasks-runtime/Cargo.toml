@@ -16,6 +16,8 @@ ah-local-db = { workspace = true }
 # `CreateTaskResponse` and `SessionStatus`, the shapes `RestFireDispatcher`
 # reads back from the tasks and sessions endpoints.
 ah-rest-api-contract = { workspace = true }
+# Trusts a server's catalog `ca_cert_file` (`ah_rest_client::trust`).
+ah-rest-client = { workspace = true }
 ah-scheduled-tasks-parser = { workspace = true }
 async-trait = { workspace = true }
 chrono = { workspace = true }
@@ -39,5 +41,6 @@ tracing = { workspace = true }
 uuid = { workspace = true }
 
 [dev-dependencies]
+ah-rest-client = { workspace = true, features = ["test-tls"] }
 serial_test = { version = "3", features = ["file_locks"] }
 tempfile = { workspace = true }

@@ -72,6 +72,12 @@ export interface LlmTrafficPageVM {
   jsonlUrl: Accessor<string>;
   setFilter(filter: TrafficPageFilter): void;
   select(id: string): void;
+  /**
+   * Selects the last exchange started at or before `ms` (the activity strip's
+   * seek, TDP-AREQ7); the first when every one starts later. Does nothing
+   * before the list has loaded.
+   */
+  selectAt(ms: number): void;
   /** The terminal at a moment; absent: the detail's Terminal tab is empty. */
   loadTerminal?: (atMs: number) => Promise<TerminalAtMoment>;
 }
@@ -209,6 +215,20 @@ export function createLlmTrafficPageVM(
     jsonlUrl: () => services.exportUrl(sessionId(), 'jsonl'),
     setFilter: filter => store.write({ filter, selected: state().selected }, { replace: true }),
     select: id => store.write({ filter: state().filter, selected: id }),
+    selectAt: ms => {
+      let before: { id: string; at: number } | undefined;
+      let first: { id: string; at: number } | undefined;
+      for (const exchange of list()?.exchanges ?? []) {
+        const at = exchange.startedAtMs;
+        if (at === undefined) continue;
+        if (at <= ms && (!before || at >= before.at)) before = { id: exchange.id, at };
+        if (!first || at < first.at) first = { id: exchange.id, at };
+      }
+      const chosen = (before ?? first)?.id;
+      if (chosen && chosen !== state().selected) {
+        store.write({ filter: state().filter, selected: chosen }, { replace: true });
+      }
+    },
     ...(getTerminalAt ? { loadTerminal: (atMs: number) => getTerminalAt(sessionId(), atMs) } : {}),
   };
 }

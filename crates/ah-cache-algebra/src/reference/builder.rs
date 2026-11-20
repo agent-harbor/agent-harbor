@@ -11,11 +11,12 @@
 //! (NSP-AREQ4).
 
 use crate::digest::{canonical_hex, copy_tree};
-use crate::protocol::Member;
+use crate::protocol::{Difference, Member};
+use crate::reference::store::EntryManifest;
 use ah_process_output::ReliableOutput;
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// What a builder is asked to build.
@@ -52,6 +53,29 @@ pub trait Builder: Send + Sync {
     fn id(&self) -> String;
     /// Build `request` into `outputs` (an empty directory).
     fn build(&self, request: &BuildRequest<'_>, outputs: &Path) -> Result<BuildOutcome, String>;
+
+    /// What the build system itself can say about why two entries differ,
+    /// beyond the inputs the backend compares (tenant, toolchain, revision,
+    /// path, configuration keys): a build system with its own account of
+    /// why two keys differ (Reprobuild's key-difference output) gives it
+    /// here, and `compatible` reports it with the backend's own. `left` and
+    /// `right` are entries the store holds, with the directories holding
+    /// their outputs. The default says nothing more.
+    fn explain(
+        &self,
+        _left: &EntryRef<'_>,
+        _right: &EntryRef<'_>,
+    ) -> Result<Vec<Difference>, String> {
+        Ok(Vec::new())
+    }
+}
+
+/// A stored entry, as [`Builder::explain`] is given it.
+pub struct EntryRef<'a> {
+    /// The entry's manifest.
+    pub manifest: &'a EntryManifest,
+    /// The directory holding its outputs.
+    pub outputs: PathBuf,
 }
 
 /// A deterministic builder for tests and the conformance fixture: each

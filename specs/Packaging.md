@@ -1084,9 +1084,13 @@ refuses to package without the compiled workflows and the staged packages
 (`electron-app/scripts/check-ah-lib-runtime.mjs`), because electron-builder
 skips a missing `extraResources` source silently.
 
-The other formats in the table above ship ah-lib's assets (`ah-lib/` as
-tracked), but not yet `ah-lib/dist` or these packages. On them, `ah exec`
-workflows need a checkout's ah-lib, given with `--ah-lib`.
+The other formats in the table above, and the Nix-built macOS app
+([Nix-Built macOS App](#nix-built-macos-app)), ship ah-lib's assets (`ah-lib/`
+as tracked), but not yet `ah-lib/dist` or these packages. On them, `ah exec`
+workflows need a checkout's ah-lib, given with `--ah-lib`. For the Nix-built
+app that falls short of
+[PKG-AREQ5](#pkg-areq5-the-shipped-macos-app-runs-on-electron-35-or-newer-so-it-can-run-the-workflows-itself-statusapproved)
+(`issues/2026-11-20-the-nix-macos-app-ships-no-compiled-ah-lib-workflows.org`).
 
 ### Customization
 
