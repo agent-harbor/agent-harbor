@@ -3828,7 +3828,7 @@
    :PROPERTIES:
    :status: planned
    :depends_on: AL39 AL40 AL55
-   :external_prereqs: approval of the AL55-hub spec (Account-Limits-Dashboard.md); Open Question 30 (holder-gone-after value) to confirm
+   :external_prereqs: approval of the AL55-hub spec (Account-Limits-Dashboard.md); Open Question 30 (holder-gone-after value) and Open Question 32 (the 403 reason code and `forgotten_by` value for the WebUI cookie) to confirm
    :complexity: large
    :owner: hub-auth
    :END:
