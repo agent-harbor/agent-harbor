@@ -706,10 +706,17 @@ placeholder `ah_broker_ref:<svc>:<cred>`, never the sealed secret; the session's
 egress broker, outside the sandbox, substitutes the secret only on requests to
 the connector's allowed hosts. There is no per-connector switch: the
 `broker_only` field once proposed for `[connector_policy]` does not exist, and
-the table refuses it as an unknown key. The brokered launch path is not built
-yet (Department SaaS Connectors milestone M7d): until it is, a connector credential is materialized as above, and a
-write-gated connector with a credential is refused at launch rather than given
-it in cleartext. A session under a third-party grant (`third_party_no_store`)
+the table refuses it as an unknown key. ✓ The brokered launch is built
+(Department SaaS Connectors M7d; this wording is agent-proposed, pending
+approval): the launch starts the session's egress broker with the connectors'
+credentials bound from the vault before anything is materialized (a
+credential it cannot bind refuses the launch), writes the placeholder into
+each declared target without reading the vault for it, and gives the
+connector's MCP server the broker's proxy and CA; a task the REST server
+launches hands its connectors to the launcher it spawns, which does the same.
+No connector credential is ever materialized in cleartext: a launch that
+cannot run the broker refuses a connector declaring one (and refuses a
+write-gated one in any case, decision C). A session under a third-party grant (`third_party_no_store`)
 that enables any connector declaring a credential is refused at launch on every
 path (operator decision F3), until the out-of-uid broker serves connector
 hosts.
