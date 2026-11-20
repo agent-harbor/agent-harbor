@@ -1076,7 +1076,10 @@ the closure into `target/ah-lib-runtime/node_modules`
 - the workspace packages as their `package.json` and built `dist/` only;
 - a flat tree, in which two versions of one package name are refused.
 
-Every `build-electron-*` recipe runs it. electron-builder's `beforePack` hook
+Every recipe that runs electron-builder runs it first: each `build-electron-*`
+recipe, and `build-macos-electron-app`, which the release's macOS job calls.
+`tests/electron_build_outputs_test.py` checks this for every Electron recipe
+`release.yml` calls. electron-builder's `beforePack` hook
 refuses to package without the compiled workflows and the staged packages
 (`electron-app/scripts/check-ah-lib-runtime.mjs`), because electron-builder
 skips a missing `extraResources` source silently.

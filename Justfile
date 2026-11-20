@@ -5145,7 +5145,8 @@ test-electron-linux-release-channels:
     @python3 "{{root-dir}}/tests/electron_linux_release_channels.py"
 
 # Every release recipe builds, and refuses to package without, the preloads and
-# renderers the Electron windows load. `--contract-only` skips the real build.
+# renderers the Electron windows load, and stages ah-lib's runtime before
+# electron-builder. `--contract-only` skips the real build.
 [positional-arguments]
 test-electron-build-outputs *args:
     @python3 "{{root-dir}}/tests/electron_build_outputs_test.py" "$@"
@@ -7662,7 +7663,12 @@ collect-electron-artifacts arch:
     ./scripts/collect-electron-artifacts.sh {{arch}}
 
 # Build the unsigned macOS Electron .app (arm64) + prerequisites (release pipeline).
-build-macos-electron-app version:
+# Depends on `stage-ah-lib-runtime` as every `build-electron-*` recipe does:
+# beforePack.cjs refuses to package without ah-lib's compiled workflows and
+# staged runtime packages, which is how release dry run 44756029326's macOS
+# job failed (tests/electron_build_outputs_test.py,
+# `release_recipes_stage_the_ah_lib_runtime`).
+build-macos-electron-app version: stage-ah-lib-runtime
     ./scripts/build-macos-electron-app.sh {{version}}
 
 # Package the standalone macOS arm64 CLI tarball (release pipeline).
