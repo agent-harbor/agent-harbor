@@ -59,10 +59,11 @@ The same job then runs `just test-sandboxed-session-suites-linux`, the ah-cli
 suites that launch the real sandbox and are outside the `--lib` shard of the
 `Rust tests` job (pinned by `tests/agents_branch_ci_contract.py`):
 
-| Suite                                                                  | Drives                                                                       | Covers                                                                                            |
-| ---------------------------------------------------------------------- | ---------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------- |
-| `crates/ah-cli/tests/sub_session_reporting.rs` (the `*sandbox*` tests) | the real `ah <agent>` launch in the default sandbox posture                  | the blocker command over the carried endpoint; background jobs observed at settle                 |
-| `crates/ah-cli/tests/sandbox_repository_boundary.rs` (all but ZFS)     | the production sandbox command in a child of the test's own delegated cgroup | Git metadata binds, in-place launches, repo-tool workspaces, retargeted object stores stay sealed |
+| Suite                                                                  | Drives                                                                                      | Covers                                                                                                   |
+| ---------------------------------------------------------------------- | ------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------- |
+| `crates/ah-cli/tests/sub_session_reporting.rs` (the `*sandbox*` tests) | the real `ah <agent>` launch in the default sandbox posture                                 | the blocker command over the carried endpoint; background jobs observed at settle                        |
+| `crates/ah-cli/tests/connector_broker_launch.rs`                       | the real `ah claude` launch of a credentialed SaaS connector in the default sandbox posture | the session holds only broker placeholders; the connector reaches the SaaS API through the egress broker |
+| `crates/ah-cli/tests/sandbox_repository_boundary.rs` (all but ZFS)     | the production sandbox command in a child of the test's own delegated cgroup                | Git metadata binds, in-place launches, repo-tool workspaces, retargeted object stores stay sealed        |
 
 The boundary suite subdivides the cgroup it runs in rather than asking systemd
 for a scope, so the recipe runs through `scripts/in-delegated-cgroup.sh`, which
