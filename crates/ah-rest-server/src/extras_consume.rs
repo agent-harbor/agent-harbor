@@ -129,6 +129,15 @@ pub struct ConsumedExtras {
     /// executor writes them into a file of the session's own and passes it to the
     /// launch as `--mcp-config` (`TaskExecutor::session_extension_mcp_config`).
     pub launch_mcp_servers: Vec<McpServerConfig>,
+    /// The Extension directories of the per-task set's credentialed connectors
+    /// (Department SaaS Connectors M7d). Their credentials are brokered
+    /// (decision G): this server, which holds no vault, materializes none of
+    /// them, and the executor hands these to the launcher it spawns
+    /// ([`ah_extras::gateway_launch::HANDED_OFF_CONNECTORS_ENV`]), which starts
+    /// the session's egress broker for them, puts their placeholders
+    /// (`ah_broker_ref:<svc>:<cred>`) into their declared targets and gives
+    /// their servers the broker's proxy and CA.
+    pub brokered_connectors: Vec<PathBuf>,
 }
 
 /// Load the merged configuration document a session resolves — its `extras`
@@ -317,11 +326,22 @@ fn translate_and_materialize(
     for_launch: bool,
     session_id: Option<&str>,
 ) -> Result<(Vec<MaterializedArtifact>, Vec<McpServerConfig>)> {
-    // Department SaaS Connectors operator decision C (2026-11-08): refuse a
-    // write-gated connector whose credential would reach the sandbox in
-    // cleartext, before anything is translated or written (as the CLI does).
+    // Department SaaS Connectors operator decision C (2026-11-08), as M7d
+    // leaves it: refuse a write-gated connector whose credential would reach
+    // the sandbox in cleartext, before anything is translated or written. The
+    // task's own set is handed to the launcher, which brokers every connector
+    // credential (decision G; [`ConsumedExtras::brokered_connectors`]), so it
+    // is refused only where no broker runs (a platform without one). A role's
+    // set is materialized for the role's sessions, to which nothing hands its
+    // connectors, so there it is still refused.
+    let delivery = if for_launch && cfg!(unix) {
+        ah_extras::gateway_launch::ConnectorCredentialDelivery::Brokered
+    } else {
+        ah_extras::gateway_launch::ConnectorCredentialDelivery::Cleartext
+    };
     ah_extras::gateway_launch::refuse_cleartext_write_gated_credentials(
         resolved.iter().map(|item| (item.extra.name(), &item.extra.manifest)),
+        delivery,
     )?;
     // Operator decision B: a write-gated call is held only for a session the
     // daemon knows (the task's own session, which this path always has).
@@ -950,6 +970,15 @@ async fn consume_task_extras_in(
         );
     }
 
+    let brokered_connectors = resolved
+        .iter()
+        .filter(|item| {
+            item.extra.manifest.connector_policy.is_some()
+                && !item.extra.manifest.credentials.is_empty()
+        })
+        .map(|item| item.dir.clone())
+        .collect();
+
     Ok(Some(ConsumedExtras {
         session_extras,
         artifacts,
@@ -957,5 +986,6 @@ async fn consume_task_extras_in(
         disabled: enablement.disabled,
         root,
         launch_mcp_servers,
+        brokered_connectors,
     }))
 }

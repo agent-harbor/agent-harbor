@@ -1303,9 +1303,10 @@ test-ah-cli-integration-linux *args: clean-ci-skipped-tests
     "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p ah-cli --profile single --no-tests=fail --test session_report --test supervisor_notify_endpoint --test daemon_rest --test recorder_daemon_channel --test unsandboxed_stop_reaps_agent_tree --test sub_session_reporting -E "not (binary(sub_session_reporting) & test(/sandbox/))"'"$({{quote-args}})"
 
 # The ah-cli suites that launch the real sandbox: the sandboxed
-# `sub_session_reporting` tests (`ah <agent>` in the default posture) and
-# `sandbox_repository_boundary` without its ZFS-only tests (see
-# SANDBOX_REPOSITORY_BOUNDARY_ZFS_TESTS). They need unprivileged user
+# `sub_session_reporting` tests (`ah <agent>` in the default posture),
+# `connector_broker_launch` (a brokered SaaS connector session, Department SaaS
+# Connectors M7d) and `sandbox_repository_boundary` without its ZFS-only tests
+# (see SANDBOX_REPOSITORY_BOUNDARY_ZFS_TESTS). They need unprivileged user
 # namespaces, the systemd user bus and a writable delegated cgroup -- the
 # boundary suite subdivides the cgroup it runs in rather than asking systemd for
 # a scope, so `in-delegated-cgroup.sh` enters a `Delegate=yes` scope unless the
@@ -1317,7 +1318,7 @@ test-ah-cli-integration-linux *args: clean-ci-skipped-tests
 # the job uploads them.
 [positional-arguments]
 test-sandboxed-session-suites-linux *args:
-    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" "{{root-dir}}/scripts/in-delegated-cgroup.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p ah-cli --profile single --no-tests=fail --test sub_session_reporting --test sandbox_repository_boundary -E "(binary(sub_session_reporting) & test(/sandbox/)) | (binary(sandbox_repository_boundary) & not test(/^({{SANDBOX_REPOSITORY_BOUNDARY_ZFS_TESTS}})$/))"'"$({{quote-args}})"
+    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" "{{root-dir}}/scripts/in-delegated-cgroup.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p ah-cli --profile single --no-tests=fail --test sub_session_reporting --test connector_broker_launch --test sandbox_repository_boundary -E "(binary(sub_session_reporting) & test(/sandbox/)) | binary(connector_broker_launch) | (binary(sandbox_repository_boundary) & not test(/^({{SANDBOX_REPOSITORY_BOUNDARY_ZFS_TESTS}})$/))"'"$({{quote-args}})"
 
 # The ZFS-only `sandbox_repository_boundary` tests, for a host with a ZFS pool
 # and the ah-fs-snapshots daemon (`just create-test-filesystems`,

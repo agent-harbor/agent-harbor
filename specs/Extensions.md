@@ -706,10 +706,17 @@ placeholder `ah_broker_ref:<svc>:<cred>`, never the sealed secret; the session's
 egress broker, outside the sandbox, substitutes the secret only on requests to
 the connector's allowed hosts. There is no per-connector switch: the
 `broker_only` field once proposed for `[connector_policy]` does not exist, and
-the table refuses it as an unknown key. The brokered launch path is not built
-yet (Department SaaS Connectors milestone M7d): until it is, a connector credential is materialized as above, and a
-write-gated connector with a credential is refused at launch rather than given
-it in cleartext. A session under a third-party grant (`third_party_no_store`)
+the table refuses it as an unknown key. ✓ The brokered launch is built
+(Department SaaS Connectors M7d; this wording is agent-proposed, pending
+approval): the launch starts the session's egress broker with the connectors'
+credentials bound from the vault before anything is materialized (a
+credential it cannot bind refuses the launch), writes the placeholder into
+each declared target without reading the vault for it, and gives the
+connector's MCP server the broker's proxy and CA; a task the REST server
+launches hands its connectors to the launcher it spawns, which does the same.
+No connector credential is ever materialized in cleartext: a launch that
+cannot run the broker refuses a connector declaring one (and refuses a
+write-gated one in any case, decision C). A session under a third-party grant (`third_party_no_store`)
 that enables any connector declaring a credential is refused at launch on every
 path (operator decision F3), until the out-of-uid broker serves connector
 hosts.
@@ -1355,6 +1362,170 @@ and every refused host (`domain_refused`) is appended to
 one) is SP4; promotion and publication are SP2; scheduled health checks are
 SP3.
 
+### Promotion and publication (SP2)
+
+Fixed by milestone SP2; implemented in
+`crates/ah-extensions/src/site_pack_promotion.rs` (the captured Extension,
+the organization's set and its history, the publisher interface),
+`crates/ah-rest-server/src/handlers/site_pack_approvals.rs` (the two gates,
+`promote_site_packs` and `publish_site_packs`) and
+`crates/ah-cli/src/extras/site_pack.rs` (`ah extensions site-pack`). A pack an
+agent wrote in a workspace's `tools/`, shaped as an Extension with a
+`[[site_packs]]` entry (SITE-AREQ1, SITE-AREQ6), leaves the workspace in two
+ways, each behind a person's approval of its exact version.
+
+**The bytes approved are the bytes written.** Both gates capture the
+Extension once through the payload capture and hash each pack from that
+capture (the SP1 pack hash). A promotion's or publication's approval is bound
+to the pack (`<extension>/<pack>`), its pack hash **and** the Extension's
+version identity (`name@version+blake3:<content address>`), whose content
+address covers every captured byte, so code the Extension carries beside the
+pack (a skill, an MCP server) is covered too. The writer re-captures the
+source and refuses it when its content address differs from the captured one
+(`Registry::publish`), so a file changed after the approval check is never
+written. An Extension with several packs needs each pack's approval; one
+request per pack.
+
+**Promotion to the organization's set.** The organization's set is the
+signed, versioned registry at `<workspace>/.ah/org/extras` that
+`ah extensions install --marketplace .ah/org/extras` already reads:
+
+```text
+.ah/org/extras/
+├── publishers.toml                       # trust anchor (Registry)
+└── <extension>/
+    ├── <version>/                        # one immutable artifact per version
+    │   ├── extension.toml, scripts/…, fixtures/…
+    │   ├── publisher.toml                # scheme, publisher, version identity
+    │   └── extra.sig                     # signature, the commit marker
+    └── site-pack-history.jsonl           # one line per promoted pack version
+```
+
+Each line of `site-pack-history.jsonl` is a promoted pack version:
+
+```json
+{
+  "extension": "shop-tools",
+  "version": "1.0.0",
+  "extensionIdentity": "shop-tools@1.0.0+blake3:…",
+  "pack": "shop",
+  "packHash": "…",
+  "approvalRequest": "…",
+  "approvedBy": "person-1",
+  "promotedBy": "session:…",
+  "promotedAt": "2026-11-19T10:00:00Z"
+}
+```
+
+A version in the set never changes: a later promotion adds a version
+directory and a history line and leaves the earlier ones as they were (the
+history is appended under a lock and never rewritten; `.ah/org/` is versioned
+in git besides). The same Extension version with other bytes is refused
+(`SITE_PACK_VERSION_CONFLICT`) before any request is raised, so a changed pack
+needs a new Extension version, which is a new pack hash in any case. Promoting
+bytes the set already holds writes nothing but a missing history line.
+Promotions of one Extension are serialized by an exclusive lock on its
+history file held from the presence check to the history line, so two
+promotions of the same version racing each other write it once: the second
+finds the first one's artifact and adds no second record.
+
+`ah extensions site-pack promote <DIR>` (or `POST /api/v1/extras/publish`
+with `orgInternal`, which routes a site-pack Extension here) writes the set
+only when a person holding `org.change` approved each pack's exact version for
+that set: an approval request of step kind `site_pack_promotion`, category
+`org.change`, its `details` carrying the SP1 labels plus `orgSet` (the set's
+absolute path). Without one the gate raises it, writes nothing and refuses
+with `SITE_PACK_UNAPPROVED` naming the request; a pending request is reused, a
+rejected version stays refused, an expired or withdrawn one is raised again,
+exactly as the SP1 run gate does. Running the command again after the
+approval promotes.
+
+**Why a promotion needs its own approval, not the run approval.** The SP1 run
+approval (`site_pack`) says "let this version run in a credentialed profile",
+decided where the pack runs. A promotion puts the version in the set every
+workspace of the organization installs from, and an Extension installed from
+a signed registry counts as signed (SITE-AREQ3), so it then runs everywhere
+without a per-workspace approval. An approval covers the step the person was
+shown (APR-AREQ1), so the promotion is its own card. Both use `org.change`,
+the authority over the organization's own set (see "Why `org.change`"), so the
+person who may admit a pack's code to run is the one who may admit it to the
+set; no new category is added.
+
+**Publication to the Marketplace.** `ah extensions site-pack publish <DIR>
+--marketplace <REGISTRY>` (or `POST /api/v1/extras/publish` with
+`marketplace`) sends an Extension outward only when both hold:
+
+1. each pack's exact version was **reviewed**: the set holds these bytes and
+   a person holding `org.change` approved their promotion. Otherwise it is
+   refused with `SITE_PACK_UNREVIEWED` and no request is raised: promote it
+   first. A Marketplace install counts as signed, and an organization that
+   installs from the registry it publishes to would run the pack without
+   anyone holding `org.change` having seen it, so the review stays with the
+   grant that admits code (the separation "Why `org.change`" keeps); and
+2. a person holding `publication.approve` approved each pack's exact version
+   for this **target**: step kind `site_pack_publication`, category
+   `publication.approve`, its `details` carrying the SP1 labels plus `target`
+   (`SitePackPublisher::target`; a registry directory is named by its
+   absolute, symlink-resolved path, as the set is, so a relative spelling
+   never stands for another directory). A version approved for one target is not
+   approved for another. Without the approval the gate raises the request,
+   sends nothing and refuses with `SITE_PACK_UNAPPROVED`.
+
+Only a person decides either kind, through
+`POST /api/v1/approval-requests/{id}/decision` or the inbox card, and only
+with that kind's grant: `org.change` alone does not publish and
+`publication.approve` alone does not promote; an agent's credential (an SDK
+token or a JWT with the `agent` role) is refused; no session capability covers
+either kind; and `POST /api/v1/approval-requests` refuses both, so no caller
+words a card for a hash it chose.
+
+**Why publishing requires the promotion.** SITE-AREQ2 asks for a person's
+review before a pack leaves the workspace in either direction, and for
+`publication.approve` on the outward one. The review is the `org.change`
+decision on the promotion, so a publication needs both grants' decisions, by
+the same person or by two; `publication.approve` alone stays a decision about
+where the code goes, not whether its code is fit to run (the separation "Why
+`org.change`" keeps). The review is looked up in the approval requests of the
+server that gates the publication: a version promoted on another machine and
+synced through git is promoted again here (the set already holds it, so the
+approval only adds the local decision; no second history line is written).
+
+**What the gates do not cover.** The gates are the paths Agent Harbor
+offers. `.ah/org/` is a directory in the organization's repository, so a
+commit that writes `.ah/org/extras` by hand, or an org sync pulling one, is an
+`org.change` edit governed by the review of that commit
+([Organizational-Context → Gated org changes](Organizational-Context.md)),
+not by these approval requests; such a version has no line in
+`site-pack-history.jsonl` naming an approval, which is how a reviewer tells
+the two apart.
+
+**The generic publish refuses site packs.** `ah extensions publish` and its
+REST form refuse an Extension that declares site packs on both targets: their
+org-internal path is ungated and their outward check trusts the requester's
+own `--as`. The REST form routes such an Extension to the gates above instead.
+
+**The publisher interface.** The outward target is the `SitePackPublisher`
+trait (`target()`, a stable label the approval names; `publish(captured)`,
+handed the captured Extension whose version identity the approvals cover).
+`RegistryPublisher` writes a signed filesystem registry (a Marketplace mirror
+directory, the same layout and signature as `ah extensions publish
+--marketplace`); the tests plug in a local recording fake and show that
+nothing is sent before the approval and that the bytes sent hash to the
+approved pack hash. No implementation contacts a network. Uploading to the
+hosted Extensions Marketplace on the AH website is a second implementation of
+the same trait, not built yet: it needs the website's upload endpoint, an
+authenticated publisher account whose key the Marketplace's trust anchor
+holds, the artifact signed under `AH/extension/publish/v2` for that account,
+the complete captured payload (manifest, payload files and
+`payload-metadata.toml`) as the request body, and the Marketplace's own
+install-time verification of that signature; its `target()` names the
+Marketplace and the account, so an approval for a mirror does not cover it.
+
+**Audit.** Each promotion and publication, refused or done, is a line of the
+site-pack audit log (`promotion_refused`, `promoted`, `publication_refused`,
+`published`, with the pack hash, the requester, the approval request and the
+approver).
+
 ## Extensions Marketplace
 
 The AH website gains an **Extensions Marketplace** to publish, browse, and
@@ -1374,7 +1545,9 @@ install Extensions. Design borrows the deferred adapter-marketplace framing
 
 - **Publishing an Extension outward is gated by `publication.approve`**
   ([Organizational-Context](Organizational-Context.md)); org-internal
-  Extensions live in the versioned `.ah/org/` set.
+  Extensions live in the versioned `.ah/org/` set. An Extension carrying site
+  packs reaches either only through a person's approval of each pack's exact
+  version ([Promotion and publication](#promotion-and-publication-sp2)).
 - **Trust:** signed, versioned, content-addressed; the manifest's
   declared capabilities (which MCP servers, which credential scopes,
   which network egress) are the **audit surface**; third-party Extensions run

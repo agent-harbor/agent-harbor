@@ -3312,6 +3312,7 @@ fn execute_agent_request_for_launch(
         credential_projection: None,
         output_files: req.output_files.clone(),
         prompt_snapshot: None,
+        session_deadline_unix: None,
     }
 }
 
