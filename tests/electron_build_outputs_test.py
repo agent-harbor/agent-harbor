@@ -15,6 +15,12 @@ Nothing here is mocked. `real_build_produces_every_output` runs the real
 hook against small directories standing in for a build, because missing outputs
 are the input under test and a real build cannot produce them on demand.
 
+Release dry run 44756029326 found a second gap of the same kind: its macOS
+job (`build-macos`, job "Build macOS app") stopped in beforePack because
+`build-macos-electron-app` never ran `stage-ah-lib-runtime`, which every
+`build-electron-*` recipe depends on. `release_recipes_stage_the_ah_lib_runtime`
+pins that each release entry point stages ah-lib's runtime before it packages.
+
 `--contract-only` skips the real build, for CI jobs with no JS dependencies
 installed (`electron-tests.yml` runs the real build itself).
 """
@@ -173,25 +179,69 @@ def justfile_recipe(text, name):
     return match.group(1)
 
 
-def release_recipes_run_the_complete_build():
+def justfile_dependencies(text, name):
+    """The names of the recipes `name` depends on, from its header line.
+
+    Just runs a recipe's dependencies before its body, so a dependency runs
+    before anything the body (or a script the body calls) does. A dependency
+    with arguments is written `(dep arg)`; only its name matters here.
+    """
+    match = re.search(rf"^{re.escape(name)}(?: [^:\n]*)?:(?!=)(.*)$", text, re.MULTILINE)
+    assert match, f"Justfile has no recipe {name}"
+    return set(re.findall(r"[A-Za-z_][\w-]*", match.group(1).split("#", 1)[0]))
+
+
+def release_recipes():
+    """The Electron packaging recipes release.yml calls, all of them."""
     workflow = RELEASE_WORKFLOW.read_text()
-    justfile = (ROOT / "Justfile").read_text()
     recipes = sorted(set(re.findall(r"just (build-electron-[\w-]+|build-macos-electron-app)\b", workflow)))
-    # Every Electron release target must be seen, or the loop below proves little.
+    # Every Electron release target must be seen, or a loop over them proves little.
     assert {"build-electron-linux-x64", "build-electron-linux-arm64", "build-electron-windows-x64",
             "build-electron-windows-arm64", "build-macos-electron-app"} <= set(recipes), recipes
-    for recipe in recipes:
-        body = RECIPE_SCRIPTS[recipe].read_text() if recipe in RECIPE_SCRIPTS else justfile_recipe(justfile, recipe)
+    return recipes
+
+
+def release_recipe_body(justfile, recipe):
+    return RECIPE_SCRIPTS[recipe].read_text() if recipe in RECIPE_SCRIPTS else justfile_recipe(justfile, recipe)
+
+
+def release_recipes_run_the_complete_build():
+    justfile = (ROOT / "Justfile").read_text()
+    for recipe in release_recipes():
+        body = release_recipe_body(justfile, recipe)
         assert "yarn vite build" not in body, f"{recipe} runs a partial build"
         build = body.find("yarn build:dev")
         package = body.find("yarn electron-builder")
         assert 0 <= build < package, f"{recipe} does not run `yarn build:dev` before electron-builder"
 
 
+def release_recipes_stage_the_ah_lib_runtime():
+    """Each release entry point stages ah-lib's runtime before electron-builder.
+
+    beforePack.cjs refuses to package without it (check-ah-lib-runtime.mjs),
+    so a release recipe that skips `stage-ah-lib-runtime` fails late, on the
+    release runner, after its CLI builds. Staging counts as a dependency of
+    the recipe or as a `just stage-ah-lib-runtime` in its body (or the script
+    it calls) before the first `yarn electron-builder`.
+    """
+    justfile = (ROOT / "Justfile").read_text()
+    for recipe in release_recipes():
+        if "stage-ah-lib-runtime" in justfile_dependencies(justfile, recipe):
+            continue
+        body = release_recipe_body(justfile, recipe)
+        stage = body.find("just stage-ah-lib-runtime")
+        package = body.find("yarn electron-builder")
+        assert package >= 0, f"{recipe} runs no electron-builder"
+        assert 0 <= stage < package, (
+            f"{recipe} packages the Electron app without staging ah-lib's runtime: "
+            "make it depend on stage-ah-lib-runtime"
+        )
+
+
 def main():
     cases = [check_refuses_each_missing_output, before_pack_hook_refuses_incomplete_build,
              expected_outputs_cover_what_the_main_process_loads, build_scripts_do_not_mask_failure,
-             release_recipes_run_the_complete_build]
+             release_recipes_run_the_complete_build, release_recipes_stage_the_ah_lib_runtime]
     if "--contract-only" not in sys.argv[1:]:
         cases.insert(0, real_build_produces_every_output)
     failed = 0
