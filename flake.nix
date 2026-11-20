@@ -87,22 +87,12 @@
             "x86_64-linux"
             "aarch64-linux"
           ];
-          mkBundlers =
-            system:
-            (inputs.bundlers.bundlers.${system} or { })
-            // (
-              let
-                appimage = inputs.nix-appimage.bundlers.${system} or { };
-              in
-              if appimage ? default then { toAppImageNS = appimage.default; } else { }
-            );
         in
-        builtins.listToAttrs (
-          map (system: {
-            name = system;
-            value = mkBundlers system;
-          }) linuxSystems
-        );
+        # The release bundles only agent-harbor-fs (toDEB/toRPM). The
+        # nix-appimage `toAppImageNS` bundler is gone with the Linux AppImage
+        # activation channel (BPP-M2n, specs/Packaging.md "1. Nix Bundler
+        # Packages").
+        inputs.nixpkgs.lib.genAttrs linuxSystems (system: inputs.bundlers.bundlers.${system} or { });
     };
 
   # IMPORTANT: Do NOT use `git+file:./vendor/<submodule>` style URLs for flake inputs!
@@ -111,6 +101,19 @@
   # Always reference the upstream GitHub URL directly (e.g., `github:owner/repo`).
   inputs = {
     nixos-modules.url = "github:metacraft-labs/devops-modules";
+
+    # The `repro` the tests run (WA2b: the Reprobuild project materializer
+    # needs `repro ws projects resolve --at`, `repro ws restore` and the
+    # clone-object policies, which Reprobuild 0.2.13 introduced). It is the
+    # revision the workspace flake pins, taken the way that flake takes it:
+    # through `devops-modules`, the single source of truth for the Reprobuild
+    # revision across these repos. `nixos-modules` above pins an older
+    # Reprobuild (0.2.10) that has none of those commands, and moving it would
+    # rebuild the dev shell's world, so this second pin is used for `repro`
+    # alone. Roll it forward to the workspace flake's `devops-modules` revision
+    # (`nix flake update repro-pin`); the adapter's tests refuse a `repro`
+    # older than the minimum they name.
+    repro-pin.url = "github:metacraft-labs/devops-modules/88e4d74b07f58f341be48f2c4ddc0a28991a9028";
 
     nixpkgs.follows = "nixos-modules/nixpkgs-unstable";
 
@@ -184,19 +187,11 @@
       flake = false;
     };
 
-    # Linux package bundlers for generating .deb, .rpm, and AppImage packages
-    # from Nix derivations. Used via `nix bundle --bundler` CLI commands.
+    # Linux package bundlers (`toDEB`/`toRPM`) for the `agent-harbor-fs`
+    # Nix-bundler packages. Used via `nix bundle --bundler` CLI commands.
     # See: https://github.com/NixOS/bundlers
     bundlers = {
       url = "github:NixOS/bundlers";
-      inputs.nixpkgs.follows = "nixpkgs";
-    };
-
-    # Alternative AppImage bundler with User Namespace support.
-    # Produces self-contained AppImage executables for Linux.
-    # See: https://github.com/ralismark/nix-appimage
-    nix-appimage = {
-      url = "github:ralismark/nix-appimage";
       inputs.nixpkgs.follows = "nixpkgs";
     };
 

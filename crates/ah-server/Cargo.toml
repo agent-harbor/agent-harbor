@@ -13,6 +13,13 @@ repository.workspace = true
 [features]
 default = []
 test-support = ["dep:sysinfo"]
+# Reads `AH_TEST_DAEMON_IS_PRIMARY` (`direct_upstream::test_daemon_is_primary`):
+# a test that stands up several machines on one host marks their daemons
+# primary so they hold the reverse stream. Kept apart from `test-support`,
+# which a workspace member enables as a normal dependency, so that no
+# `cargo build` of the workspace honours it; only `ah-cli`'s
+# dev-dependencies enable it.
+test-daemon-primary-switch = []
 
 [dependencies]
 # Federated-Remote-Daemon M1: the upstream connection pool reads the
@@ -32,6 +39,9 @@ ah-notification-routing = { workspace = true }
 # `spawn::DetachedChild` is the shared reap-on-drop child handle.
 ah-proc-contain = { workspace = true }
 ah-recorder = { workspace = true }
+# Agent Session Supervision §8: the recorder judges a supervised session's
+# execution end against the capability revision its obligation recorded.
+ah-recovery-capability = { workspace = true }
 ah-rest-api-contract = { workspace = true }
 ah-rest-client = { workspace = true }
 ah-rest-server = { workspace = true }

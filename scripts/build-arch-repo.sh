@@ -73,10 +73,11 @@
 # Repository Structure (output):
 #   dist/arch-repo/
 #     x86_64/                     Architecture directory
-#       agent-harbor.db           Symlink to latest database
+#       agent-harbor.db           Repository database, the file pacman fetches
+#                                 (a copy of agent-harbor.db.tar.gz, not repo-add's symlink)
 #       agent-harbor.db.tar.gz    Repository database
 #       agent-harbor.db.tar.gz.sig GPG signature (if signed)
-#       agent-harbor.files        Symlink to latest files db
+#       agent-harbor.files        Files database, a copy of agent-harbor.files.tar.gz
 #       agent-harbor.files.tar.gz Files database
 #       agent-harbor.files.tar.gz.sig GPG signature (if signed)
 #       *.pkg.tar.zst             Package files
@@ -332,7 +333,7 @@ for ARCH_DIR in "${OUTPUT_DIR}"/*/; do
     cd "${ARCH_DIR}"
 
     # Remove any existing database files to start fresh
-    rm -f "${REPO_NAME}.db"* "${REPO_NAME}.files"*
+    rm -f "${REPO_NAME:?}.db"* "${REPO_NAME:?}.files"*
 
     # Add all packages to the repository
     # repo-add automatically handles versioning and creates symlinks
@@ -344,6 +345,18 @@ for ARCH_DIR in "${OUTPUT_DIR}"/*/; do
     if [[ ${#PKG_LIST[@]} -gt 0 ]]; then
       repo-add "${REPO_ADD_ARGS[@]}" "${REPO_NAME}.db.tar.gz" "${PKG_LIST[@]}"
     fi
+
+    # pacman fetches <repo>.db and <repo>.files (and their .sig when the
+    # database is signed; https://man.archlinux.org/man/pacman.conf.5), which
+    # repo-add makes symlinks to the .tar.gz files. The upload (rclone sync,
+    # scripts/upload-repo-cloudflare.sh) skips symlinks, so each is replaced
+    # by a regular copy of its target here, before upload.
+    for link in "${REPO_NAME}.db" "${REPO_NAME}.db.sig" "${REPO_NAME}.files" "${REPO_NAME}.files.sig"; do
+      [[ -L "${link}" ]] || continue
+      target="$(readlink "${link}")"
+      rm -f "${link:?}"
+      cp "${target}" "${link}"
+    done
   )
 
   log_info "  Database created: ${ARCH_DIR}/${REPO_NAME}.db.tar.gz"

@@ -122,6 +122,16 @@ const WATCHER_DRAIN_MINIMUM: Duration = Duration::from_millis(500);
 /// timestamp formats remain usable.
 const MAX_FUTURE_CLOCK_SKEW: Duration = Duration::from_secs(5 * 60);
 
+/// How much earlier than the launch a fork's transcript may be born and still
+/// be the launch's ([`forked_native_session_source_proof`]): the same lower
+/// tolerance the record-time proof allows a session's first record
+/// ([`native_session_file_matching_metadata`]). A file system may stamp a
+/// birth from a clock that is coarser than, and slightly behind, the one
+/// `SystemTime::now` reads. The pre-spawn baseline still holds every file
+/// that existed when the launch was prepared, so the tolerance admits no
+/// pre-launch transcript.
+const FORK_TRANSCRIPT_BIRTH_TOLERANCE: Duration = Duration::from_secs(2);
+
 /// Maximum difference between AntiGravity's transcript entry timestamp and its
 /// correlated prompt-history timestamp. They are written by separate parts of
 /// the CLI and are normally less than a second apart.
@@ -139,6 +149,15 @@ const ANTIGRAVITY_LOG_FILE_LIMIT: usize = 64;
 /// Maximum number of native tool-output characters retained in the REST/WebUI
 /// event projection. The AHR fusion path keeps the complete native payload.
 pub const NATIVE_SESSION_TOOL_OUTPUT_MAX_CHARS: usize = 16 * 1024;
+
+/// Maximum number of characters of one agent message (or thinking block)
+/// retained in the REST/WebUI event projection
+/// (`specs/AHR-Event-Fusion.md`, the bounded REST representation). The
+/// server reads an agent's reply from these events (the Manager's decision,
+/// `specs/Manager-Agent.md` § The evaluation scheduler), so the bound must
+/// hold a whole reply: the tool-output bound. It was 200, which cut every
+/// Manager decision. The AHR fusion path keeps the complete message.
+pub const NATIVE_SESSION_AGENT_MESSAGE_MAX_CHARS: usize = 16 * 1024;
 
 /// Maximum unresolved native tool calls retained while projecting REST/WebUI
 /// events. Native session files are agent-controlled input, so an endless run
@@ -259,6 +278,9 @@ pub struct NativeSessionWatchPlan {
     /// The id of the earlier session of the agent the launch continues, as
     /// the recorder named it before spawn ([`Self::continuing_launch`]).
     continued_session_id: Option<String>,
+    /// The new session the launch forks into, under an id it names before
+    /// spawn ([`Self::forking_launch`]).
+    forked: Option<LaunchFork>,
     /// The recorded agent's process ([`Self::with_agent_pid`]).
     agent_pid: Option<u32>,
     /// Set once the watcher follows the agent's main transcript and has read
@@ -503,6 +525,56 @@ impl NativeSessionWatchPlan {
     pub fn continued_session_id(&self) -> Option<&str> {
         self.continued_session_id.as_deref()
     }
+
+    /// Say that the launch forks a native session into a new one whose id
+    /// it names ([`launch_fork`], from the launch's arguments: Claude Code's
+    /// `--resume S --fork-session --session-id F`).
+    ///
+    /// The fork writes a new transcript, `F.jsonl`, that opens with S's
+    /// copied history. Its first records are S's, stamped before the launch,
+    /// so the ordinary proof, which bounds a session by its first record's
+    /// time, rejects it. Named here, before the child starts, discovery
+    /// accepts that one file in its place when it is a new (non-baseline)
+    /// main transcript, a regular file with one link born at or after the
+    /// launch (its file system birth time; none known means not accepted),
+    /// declaring F (or S, whose records it copied) and the launch's
+    /// workspace. Attribution (rule 3) and the lease apply as for any
+    /// candidate, and only the fork's own records are forwarded, not the
+    /// copied history (`specs/AHR-Event-Fusion.md` § "Native Session
+    /// Ownership Invariant", rule 4, the fork exception; operator,
+    /// 2026-11-18). Only Claude Code forks this way; for another agent the
+    /// fork is ignored.
+    #[must_use]
+    pub fn forking_launch(mut self, fork: Option<LaunchFork>) -> Self {
+        self.forked = fork.filter(|fork| {
+            let claude = self.agent == AgentType::ClaudeCode;
+            if !claude {
+                debug!(
+                    agent = ?self.agent,
+                    fork_session_id = %fork.session_id,
+                    "recorder session watcher: only a Claude Code fork names its transcript; \
+                     not following the fork by its id"
+                );
+            }
+            claude
+        });
+        if let Some(fork) = &self.forked {
+            info!(
+                fork_session_id = %fork.session_id,
+                origin_session_id = ?fork.origin_session_id,
+                "recorder session watcher: the launch forks a native session under a named id; \
+                 its transcript is followed from its own records"
+            );
+        }
+        self
+    }
+
+    /// The new session the launch forks into, as [`Self::forking_launch`]
+    /// named it; `None` when it named none.
+    #[must_use]
+    pub fn forked_session(&self) -> Option<&LaunchFork> {
+        self.forked.as_ref()
+    }
 }
 
 /// List the native session file a launch pinned in its ledger, if it has one.
@@ -608,6 +680,20 @@ struct NativeSessionSourceProof {
     /// [`resumed_store_still_matches`]; its history is kept out by the
     /// watcher (`OpenCodeSessionWatcher::with_history_before`).
     resumed_store: bool,
+    /// `Some` for the transcript of the fork the launch named
+    /// ([`NativeSessionWatchPlan::forking_launch`]): ownership is the
+    /// launch's naming of the file, its birth time and its declared workspace
+    /// ([`forked_native_session_source_proof`]), not its first record's
+    /// time, and its copied history is not forwarded ([`ForkHistorySkip`]).
+    forked: Option<ForkedTranscript>,
+}
+
+/// What the proof of a fork's transcript keeps of the fork the launch named.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ForkedTranscript {
+    /// The session the fork copies, when the launch named it: the copied
+    /// history's records may declare it rather than the fork.
+    origin_session_id: Option<String>,
 }
 
 /// Two proofs are equal when they name the same session in the same file; the
@@ -620,6 +706,7 @@ impl PartialEq for NativeSessionSourceProof {
             && self.created == other.created
             && self.resumed_from == other.resumed_from
             && self.resumed_store == other.resumed_store
+            && self.forked == other.forked
     }
 }
 
@@ -661,6 +748,17 @@ impl NativeSessionSourceProof {
                 expected_cwd,
                 &self.session_id,
                 self.identity,
+            );
+        }
+        if let Some(fork) = &self.forked {
+            return forked_native_source_still_matches(
+                path,
+                agent,
+                expected_cwd,
+                &self.session_id,
+                fork.origin_session_id.as_deref(),
+                self.identity,
+                self.created,
             );
         }
         if let Some(start_offset) = self.resumed_from {
@@ -2195,6 +2293,7 @@ pub fn prepare_recorder_session_watcher_resuming(
         ledger: None,
         resumed_in_place: false,
         continued_session_id: None,
+        forked: None,
         agent_pid: None,
         main_followed: Arc::new(AtomicBool::new(false)),
         agentless_leases: std::sync::Mutex::new(HashMap::new()),
@@ -2615,6 +2714,39 @@ pub fn launch_resume(agent: &AgentType, args: &[String]) -> Option<LaunchResume>
         }
         _ => None,
     }
+}
+
+/// A launch that forks a native session into a new one whose id its own
+/// arguments name ([`launch_fork`]), so the recorder knows the new session's
+/// transcript before the child starts
+/// ([`NativeSessionWatchPlan::forking_launch`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LaunchFork {
+    /// The id the fork runs under (F), in its canonical lowercase hyphenated
+    /// spelling. Claude Code writes the fork's transcript as `F.jsonl`.
+    pub session_id: String,
+    /// The session the fork copies (S), when the arguments name it by id.
+    /// The fork's transcript opens with S's history, whose records may
+    /// declare S rather than F.
+    pub origin_session_id: Option<String>,
+}
+
+/// The fork a launch of `agent` makes under an id it names, read from its own
+/// arguments (`args`, Claude Code's: the words after `ah claude … --`): a
+/// resume or continue with `--fork-session` and `--session-id F`
+/// ([`crate::passthrough_args::claude_fork_session_id`]), the session it
+/// forks being the one its `--resume` names
+/// ([`crate::passthrough_args::claude_continued_session_id`]). `None` for any
+/// other launch, and for every agent but Claude Code, the one agent whose
+/// fork is started under an id the launch picks.
+pub fn launch_fork(agent: &AgentType, args: &[String]) -> Option<LaunchFork> {
+    if *agent != AgentType::ClaudeCode {
+        return None;
+    }
+    Some(LaunchFork {
+        session_id: crate::passthrough_args::claude_fork_session_id(args)?,
+        origin_session_id: crate::passthrough_args::claude_continued_session_id(args),
+    })
 }
 
 /// The session a launch that continues "the most recent session" continues,
@@ -4638,7 +4770,10 @@ fn native_session_file_event_to_api_event_with_tool_name(
             };
             Some(SessionEvent::log(
                 SessionLogLevel::Info,
-                format!("{prefix} {}", truncate_native_session_text(content, 200)),
+                format!(
+                    "{prefix} {}",
+                    truncate_native_session_text(content, NATIVE_SESSION_AGENT_MESSAGE_MAX_CHARS)
+                ),
                 None,
                 ts,
             ))
@@ -4699,7 +4834,175 @@ fn native_session_file_source_proof(
         _inode_pin: inode_pin,
         resumed_from: None,
         resumed_store: false,
+        forked: None,
     })
+}
+
+/// Whether `path` is the main transcript of the fork session `fork_id`: a file
+/// named `<fork_id>.jsonl`, as Claude Code names a session's transcript in its
+/// project directory, and not inside a `subagents` directory (a sub-agent's
+/// transcript, `<session>/subagents/agent-<id>.jsonl`, joins its family by
+/// lineage instead).
+fn is_forked_main_transcript(path: &Path, fork_id: &str) -> bool {
+    path.file_name()
+        .and_then(OsStr::to_str)
+        .is_some_and(|name| name == format!("{fork_id}.jsonl"))
+        && path.parent().and_then(Path::file_name) != Some(OsStr::new("subagents"))
+}
+
+/// Whether the fork's transcript at `path` declares, in its first complete
+/// record, the fork `fork_id` or the session it copies (`origin`), as a main
+/// transcript (not a sub-agent's) of the launch's workspace. A fork's first
+/// records are the copied history, which may declare the origin; the file
+/// name, which only the launch's own `--session-id` gives it, is what ties it
+/// to the fork.
+fn forked_transcript_declares(
+    path: &Path,
+    agent: &AgentType,
+    expected_cwd: &Path,
+    fork_id: &str,
+    origin: Option<&str>,
+) -> bool {
+    let declared = native_session_file_declared_metadata(path, agent);
+    declared
+        .session_id
+        .as_deref()
+        .is_some_and(|declared| declared == fork_id || Some(declared) == origin)
+        && !declared.is_subagent
+        && declared.parent_session_id.is_none()
+        && declared
+            .cwd
+            .as_deref()
+            .is_some_and(|cwd| native_session_cwd_matches(cwd, expected_cwd))
+}
+
+/// Establish the source proof of the fork's transcript, the one exception to
+/// the record-time bound (`specs/AHR-Event-Fusion.md` § "Native Session
+/// Ownership Invariant", rule 4, the fork exception; operator, 2026-11-18).
+///
+/// `None` when `path` is not the main transcript of `fork` (the ordinary
+/// rejection then stands); otherwise the proof, or the rule it fails, for
+/// the discovery's log. The caller has already refused a file of the
+/// pre-spawn baseline, and still refuses one whose object the baseline holds;
+/// attribution (rule 3) and the lease apply after, as for any candidate.
+///
+/// The transcript must be a regular file with one link whose file system
+/// birth time is at or after the launch (less
+/// [`FORK_TRANSCRIPT_BIRTH_TOLERANCE`], and not beyond the future skew the
+/// record-time proof allows), declaring the fork or its origin and the
+/// launch's workspace ([`forked_transcript_declares`]). The birth time stands
+/// in for the first record's time, which is the origin's: Rust's
+/// `Metadata::created` reads it from `statx` on Linux (`STATX_BTIME`),
+/// `st_birthtime` on macOS and the creation time on Windows. A file system
+/// that records none (some Linux ones, and `statx` before kernel 4.11)
+/// cannot bound the file's start, so the transcript is not accepted: the
+/// launch then records the fork's transcript as before, not at all.
+fn forked_native_session_source_proof(
+    path: &Path,
+    agent: &AgentType,
+    expected_cwd: &Path,
+    launch_started_at: SystemTime,
+    fork: &LaunchFork,
+) -> Option<Result<NativeSessionSourceProof, &'static str>> {
+    if *agent != AgentType::ClaudeCode || !is_forked_main_transcript(path, &fork.session_id) {
+        return None;
+    }
+    let Ok(metadata) = std::fs::symlink_metadata(path) else {
+        return Some(Err("the fork's transcript cannot be read"));
+    };
+    if !native_session_metadata_is_single_link_regular(&metadata) {
+        return Some(Err(
+            "the fork's transcript is not a regular file with one link",
+        ));
+    }
+    let identity = native_session_file_identity(path, &metadata);
+    if !identity.is_available() {
+        return Some(Err(
+            "the fork's transcript has no filesystem identity to pin",
+        ));
+    }
+    let Ok(born) = metadata.created() else {
+        return Some(Err(
+            "the fork's transcript: the file system reports no birth time, so its start \
+             cannot be bounded; not accepted (fail closed)",
+        ));
+    };
+    let born_in_launch = born
+        .checked_add(FORK_TRANSCRIPT_BIRTH_TOLERANCE)
+        .is_some_and(|latest| latest >= launch_started_at)
+        && launch_started_at
+            .checked_add(MAX_FUTURE_CLOCK_SKEW)
+            .is_some_and(|latest| born <= latest);
+    if !born_in_launch {
+        return Some(Err("the fork's transcript was not born during this launch"));
+    }
+    let inode_pin = if cfg!(unix) {
+        match open_native_session_inode(path, identity) {
+            Some(file) => Some(Arc::new(file)),
+            None => {
+                return Some(Err(
+                    "the fork's transcript changed while it was being opened",
+                ));
+            }
+        }
+    } else {
+        None
+    };
+    if !forked_transcript_declares(
+        path,
+        agent,
+        expected_cwd,
+        &fork.session_id,
+        fork.origin_session_id.as_deref(),
+    ) {
+        return Some(Err(
+            "the fork's transcript does not declare the fork (or the session it copies) and \
+             this launch's workspace",
+        ));
+    }
+    Some(Ok(NativeSessionSourceProof {
+        session_id: fork.session_id.clone(),
+        parent_session_id: None,
+        identity,
+        created: Some(born),
+        _inode_pin: inode_pin,
+        resumed_from: None,
+        resumed_store: false,
+        forked: Some(ForkedTranscript {
+            origin_session_id: fork.origin_session_id.clone(),
+        }),
+    }))
+}
+
+/// Revalidate the fork's transcript before forwarding one of its events: the
+/// same filesystem object with one link and the birth time the proof took
+/// (so the bound it passed still holds), still the fork's main transcript by
+/// name, and still declaring the fork or its origin and the launch's
+/// workspace. The record-time bound does not apply: the copied history
+/// predates the launch by construction, and is kept out by the forwarder
+/// ([`ForkHistorySkip`]).
+fn forked_native_source_still_matches(
+    path: &Path,
+    agent: &AgentType,
+    expected_cwd: &Path,
+    expected_session_id: &str,
+    origin: Option<&str>,
+    expected_identity: NativeSessionFileIdentity,
+    expected_created: Option<SystemTime>,
+) -> bool {
+    let Ok(metadata) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !native_session_metadata_is_single_link_regular(&metadata)
+        || !expected_identity.is_available()
+        || native_session_file_identity(path, &metadata) != expected_identity
+        || expected_created.is_none()
+        || metadata.created().ok() != expected_created
+    {
+        return false;
+    }
+    is_forked_main_transcript(path, expected_session_id)
+        && forked_transcript_declares(path, agent, expected_cwd, expected_session_id, origin)
 }
 
 /// Open the regular file `path` names, provided it is still the object whose
@@ -4874,6 +5177,19 @@ async fn run_watch_loop(
     // declares (rule 3), and the sessions already reported as not followed.
     let mut attributor = SessionAttributor::new(native_session_process_map(&agent), plan.agent_pid);
     let mut not_followed: HashSet<PathBuf> = HashSet::new();
+    // Each native file a discovery rule rejected, logged once with the rule:
+    // a launch whose transcript is never followed is otherwise silent about
+    // why, as every rule below drops a candidate without a word.
+    let mut rejected: HashSet<(PathBuf, &'static str)> = HashSet::new();
+    let mut reject = |session_file: &Path, rule: &'static str| {
+        if rejected.insert((session_file.to_path_buf(), rule)) {
+            debug!(
+                session_file = %session_file.display(),
+                rule,
+                "recorder session watcher: not a candidate for this launch"
+            );
+        }
+    };
     // Roots absent at launch are pinned here when they first appear.
     let mut root_identities = plan.root_identities.clone();
     let mut leases_refreshed_at = tokio::time::Instant::now();
@@ -4929,6 +5245,7 @@ async fn run_watch_loop(
             _inode_pin: resumed.inode_pin,
             resumed_from: Some(resumed.start_offset),
             resumed_store: false,
+            forked: None,
         };
         if !plan.resumed_in_place {
             list_pinned_session(
@@ -4954,12 +5271,20 @@ async fn run_watch_loop(
                 ownership_locks: Arc::clone(&plan.ownership_locks),
                 fail_closed: Arc::clone(&fail_closed),
                 main_followed: Some(plan.main_transcript_followed()),
+                fork_history: None,
             },
         )));
     }
 
     'discovery: loop {
         if tx.is_closed() || fail_closed.load(Ordering::Relaxed) {
+            // Ends discovery for good: say why, as nothing else will.
+            debug!(
+                ?agent,
+                event_feed_closed = tx.is_closed(),
+                failed_closed = fail_closed.load(Ordering::Relaxed),
+                "recorder session watcher: discovery ended"
+            );
             break;
         }
         if leases_refreshed_at.elapsed() >= OWNERSHIP_LEASE_REFRESH_INTERVAL {
@@ -4989,6 +5314,11 @@ async fn run_watch_loop(
                 // Created since launch (by the agent, normally): pinned now,
                 // and held to that identity from here on.
                 (Some(pinned @ None), Ok(Some(identity))) => {
+                    debug!(
+                        ?agent,
+                        root = %root.display(),
+                        "recorder session watcher: native session root appeared; pinned"
+                    );
                     *pinned = Some(identity);
                     true
                 }
@@ -5135,6 +5465,7 @@ async fn run_watch_loop(
                                     // The session the launch continues is
                                     // the agent's main one (T0).
                                     main_followed: Some(plan.main_transcript_followed()),
+                                    fork_history: None,
                                 },
                             )));
                         }
@@ -5165,20 +5496,49 @@ async fn run_watch_loop(
             // only files absent from the pre-spawn baseline.
             let baseline_shared_store = plan.baseline.shared_stores.get(&session_file);
             if plan.baseline.files.contains(&session_file) && baseline_shared_store.is_none() {
+                reject(&session_file, "it existed before the launch");
                 continue;
             }
-            let Some(source_proof) = native_session_file_source_proof(
+            let source_proof = match native_session_file_source_proof(
                 &session_file,
                 &agent,
                 &plan.expected_cwd,
                 plan.launch_started_at,
-            ) else {
-                continue;
+            ) {
+                Some(proof) => proof,
+                // Rule 4, the fork exception: the transcript of the fork the
+                // launch named opens with the copied history of the session
+                // it forks, whose first record predates the launch. It is
+                // proved by its name, birth time and workspace instead, and
+                // the rest of this pass treats it as any candidate.
+                None => match plan.forked.as_ref().and_then(|fork| {
+                    forked_native_session_source_proof(
+                        &session_file,
+                        &agent,
+                        &plan.expected_cwd,
+                        plan.launch_started_at,
+                        fork,
+                    )
+                }) {
+                    Some(Ok(proof)) => proof,
+                    Some(Err(rule)) => {
+                        reject(&session_file, rule);
+                        continue;
+                    }
+                    None => {
+                        reject(
+                            &session_file,
+                            "no source proof: its cwd or its start is not this launch's",
+                        );
+                        continue;
+                    }
+                },
             };
             let session_id = source_proof.session_id().to_owned();
             if baseline_shared_store.is_none()
                 && plan.baseline.holds_object(source_proof.identity, source_proof.created)
             {
+                reject(&session_file, "the pre-launch baseline holds its object");
                 continue;
             }
             if let Some(baseline) = baseline_shared_store {
@@ -5189,6 +5549,7 @@ async fn run_watch_loop(
                         .as_ref()
                         .is_none_or(|session_ids| session_ids.contains(&session_id))
                 {
+                    reject(&session_file, "a shared store's baseline holds it");
                     continue;
                 }
             }
@@ -5424,7 +5785,23 @@ async fn run_watch_loop(
                 }
             };
             pending_sources.remove(&session_file);
-            list_pinned_session(plan.ledger.as_ref(), &agent, &session_id, &session_file);
+            // A fork's transcript holds the copied history of the session it
+            // forks, which this recording never saw (the fork's own records
+            // are all it forwards). As for a native session resumed in place,
+            // it is left out of the ledger, so `ah session import --upload`
+            // still uploads it whole (`specs/Fleet-Session-Archive.md` §3
+            // "Exclusions"): a duplicate at worst, never a loss.
+            if source_proof.forked.is_none() {
+                list_pinned_session(plan.ledger.as_ref(), &agent, &session_id, &session_file);
+            } else {
+                info!(
+                    ?agent,
+                    session_file = %session_file.display(),
+                    fork_session_id = %session_id,
+                    "recorder session watcher: following the fork's transcript from its own \
+                     records; its copied history is not forwarded"
+                );
+            }
             pinned_session_id.get_or_insert_with(|| session_id.clone());
             let session_file_for_forwarder = session_file.clone();
             watched_sources.insert(session_file, source_proof.clone());
@@ -5439,6 +5816,10 @@ async fn run_watch_loop(
                 .parent_session_id
                 .is_none()
                 .then(|| plan.main_transcript_followed());
+            let fork_history = source_proof
+                .forked
+                .as_ref()
+                .map(|_| ForkHistorySkip::new(plan.launch_started_at));
             forwarders.push(tokio::spawn(async move {
                 forward_events(
                     watcher,
@@ -5454,6 +5835,7 @@ async fn run_watch_loop(
                         ownership_locks,
                         fail_closed,
                         main_followed,
+                        fork_history,
                     },
                 )
                 .await;
@@ -5552,6 +5934,7 @@ async fn start_resumed_session(
                     _inode_pin: inode_pin,
                     resumed_from: Some(start_offset),
                     resumed_store: false,
+                    forked: None,
                 },
                 watcher,
                 rx,
@@ -5588,6 +5971,7 @@ async fn start_resumed_session(
                     _inode_pin: None,
                     resumed_from: None,
                     resumed_store: true,
+                    forked: None,
                 },
                 watcher,
                 rx,
@@ -5609,6 +5993,90 @@ struct NativeSessionForwardContext {
     /// [`NativeSessionWatchPlan::main_transcript_followed`], set once this
     /// source has been read to its end and every event forwarded received.
     main_followed: Option<Arc<AtomicBool>>,
+    /// For the transcript of the fork the launch named: what keeps the
+    /// copied history out of the forwarded events.
+    fork_history: Option<ForkHistorySkip>,
+}
+
+/// Keeps the copied history out of what a fork's transcript forwards
+/// (`specs/AHR-Event-Fusion.md` rule 4, the fork exception: "the copied
+/// history is skipped").
+///
+/// A fork's transcript opens with the history of the session it forks,
+/// copied with that history's own record times, all before the launch; the
+/// fork's own records follow, written by the child, all after it. So an
+/// event is the fork's own when its record is stamped at or after the
+/// launch, and history when stamped before it. A record that carries no time
+/// (a metadata row) is the fork's own once a stamped own record has been
+/// seen, and history before that: in file order, forwarding starts at the
+/// first record stamped at or after the launch.
+///
+/// Why the record's time, and not "everything after the copied prefix" as a
+/// byte offset: the prefix's end is not known when the transcript is found
+/// (the fork may still be writing its copy, or have written none of its own
+/// records yet), and Claude Code's watcher releases a turn's records in
+/// causal rather than file order (its parent-chain gate), so the first own
+/// event to arrive need not be at the lowest own offset. Each record's own
+/// time classifies it wherever it arrives.
+///
+/// Why the launch time itself (to the millisecond), without the tolerance the
+/// ownership proofs allow: Claude Code stamps records to the millisecond from
+/// the clock the launch time was read from, and the child writes nothing before it is
+/// spawned, after the launch time was taken. The baseline's last fed turn
+/// can end a moment before the fork is launched, and a copied fed reply let
+/// through by a tolerance would be read as the fork's reply
+/// (`specs/Manager-Agent.md`, "a fork's session events hold only its own
+/// turn").
+#[derive(Debug)]
+struct ForkHistorySkip {
+    /// The launch's start: a record stamped earlier is copied history.
+    own_records_from: SystemTime,
+    /// Set once a record stamped at or after `own_records_from` was seen.
+    own_record_seen: AtomicBool,
+}
+
+impl ForkHistorySkip {
+    /// The skip for a fork launched at `launch_started_at`. The bound is
+    /// taken to the whole millisecond, the precision Claude Code stamps its
+    /// records with (and [`timestamp_from_json_value`] reads them at): a
+    /// record the child writes in the launch's own millisecond is stamped
+    /// with that millisecond, which would otherwise read as earlier than the
+    /// launch.
+    fn new(launch_started_at: SystemTime) -> Self {
+        let own_records_from = launch_started_at
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .ok()
+            .and_then(|since| u64::try_from(since.as_millis()).ok())
+            .and_then(|millis| SystemTime::UNIX_EPOCH.checked_add(Duration::from_millis(millis)))
+            .unwrap_or(launch_started_at);
+        Self {
+            own_records_from,
+            own_record_seen: AtomicBool::new(false),
+        }
+    }
+
+    /// Whether `event` belongs to the fork's own records rather than to the
+    /// copied history.
+    fn is_own(&self, event: &SessionFileEvent) -> bool {
+        match native_event_record_time(event) {
+            Some(stamped) => {
+                let own = stamped >= self.own_records_from;
+                if own {
+                    self.own_record_seen.store(true, Ordering::Relaxed);
+                }
+                own
+            }
+            None => self.own_record_seen.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// The time the native record behind `event` declares (its raw line's
+/// `timestamp`, or the other spellings [`declared_json_timestamp`] reads), or
+/// `None` when it carries none or its raw line was not kept.
+fn native_event_record_time(event: &SessionFileEvent) -> Option<SystemTime> {
+    let record: serde_json::Value = serde_json::from_str(event.raw_json.as_deref()?).ok()?;
+    declared_json_timestamp(&record)
 }
 
 /// How a forwarder's read loop ended.
@@ -5752,6 +6220,12 @@ async fn forward_event(
             context.stop.store(true, Ordering::Relaxed);
             return false;
         }
+    }
+    // A fork's copied history is not this launch's to forward, though it is
+    // no sign that the source changed hands: it is dropped, and forwarding
+    // goes on.
+    if context.fork_history.as_ref().is_some_and(|skip| !skip.is_own(&ev)) {
+        return true;
     }
     if context.fail_closed.load(Ordering::Relaxed) {
         return false;
@@ -7847,6 +8321,7 @@ mod tests {
             _inode_pin: None,
             resumed_from: None,
             resumed_store: false,
+            forked: None,
         };
         let none_watched = HashMap::new();
         let no_baseline = HashSet::new();
@@ -8182,7 +8657,7 @@ mod tests {
         let event = SessionFileEvent::new(
             "utf8-agent-message".to_owned(),
             SessionEntryType::AgentMessage {
-                content: "é".repeat(201),
+                content: "é".repeat(NATIVE_SESSION_AGENT_MESSAGE_MAX_CHARS + 1),
                 is_thinking: false,
             },
             0,
@@ -8204,8 +8679,12 @@ mod tests {
         })?;
         log.append(format!("rendered_chars={}", rendered.chars().count()))?;
         anyhow::ensure!(
-            rendered == format!("[session-file:agent] {}...", "é".repeat(200)),
-            "agent projection did not preserve the 200-character bound; {}",
+            rendered
+                == format!(
+                    "[session-file:agent] {}...",
+                    "é".repeat(NATIVE_SESSION_AGENT_MESSAGE_MAX_CHARS)
+                ),
+            "agent projection did not preserve the agent-message bound; {}",
             log.failure_hint()
         );
         log.append("result=ok")?;
@@ -9529,10 +10008,12 @@ mod tests {
                 _inode_pin: resumed.inode_pin.clone(),
                 resumed_from: Some(start_offset),
                 resumed_store: false,
+                forked: None,
             },
             ownership_locks: Arc::clone(&plan.ownership_locks),
             fail_closed: Arc::new(AtomicBool::new(false)),
             main_followed: None,
+            fork_history: None,
         };
         let event = |offset: u64| {
             SessionFileEvent::new(
@@ -13174,5 +13655,511 @@ mod tests {
         session("ses_tied", &workspace, None, 1_000)?;
         assert_eq!(named()?, None);
         Ok(())
+    }
+
+    // --- Rule 4, the fork exception (operator, 2026-11-18) ---
+    //
+    // A Claude Code fork launched with `--resume S --fork-session
+    // --session-id F` writes a new transcript `F.jsonl` that opens with S's
+    // copied history, stamped before the launch, then the fork's own records.
+    // These tests write that transcript on the real file system, in a
+    // temporary Claude Code home, and run the real discovery loop and Claude
+    // Code watcher: nothing is mocked.
+
+    /// The session a fork copies (S) and the fork's own id (F).
+    const FORK_ORIGIN: &str = "4b8d6c3e-2f1a-4c5d-9e7f-0a1b2c3d4e5f";
+    const FORK_ID: &str = "0e9d7c6b-5a49-4382-a170-ffeeddccbbaa";
+
+    /// One Claude Code user record of `session_id` in `cwd`, stamped `at`.
+    fn claude_record_at(cwd: &Path, session_id: &str, content: &str, at: SystemTime) -> String {
+        serde_json::json!({
+            "parentUuid": null,
+            "isSidechain": false,
+            "userType": "external",
+            "cwd": cwd,
+            "sessionId": session_id,
+            "version": "test",
+            "type": "user",
+            "message": { "role": "user", "content": content },
+            "uuid": uuid::Uuid::new_v4().to_string(),
+            "timestamp": chrono::DateTime::<chrono::Utc>::from(at)
+                .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        })
+        .to_string()
+            + "\n"
+    }
+
+    /// A Claude Code home with one project directory, its workspace, and S's
+    /// own transcript, written before any launch (so every launch's baseline
+    /// holds it).
+    struct ForkFixture {
+        _temp: tempfile::TempDir,
+        workspace: PathBuf,
+        project: PathBuf,
+        env: Vec<(String, String)>,
+    }
+
+    impl ForkFixture {
+        fn new() -> Result<Self> {
+            let temp = tempfile::TempDir::new().context("create the fork fixture")?;
+            let workspace = temp.path().join("workspace");
+            std::fs::create_dir_all(&workspace).context("create the workspace")?;
+            let config = temp.path().join("claude-config");
+            let project = config.join("projects").join("-workspace");
+            std::fs::create_dir_all(&project).context("create the project directory")?;
+            let env = env(&[(
+                "CLAUDE_CONFIG_DIR",
+                config.to_str().context("UTF-8 Claude config path")?,
+            )]);
+            let old = SystemTime::now() - Duration::from_secs(3600);
+            std::fs::write(
+                project.join(format!("{FORK_ORIGIN}.jsonl")),
+                claude_record_at(&workspace, FORK_ORIGIN, "HISTORY_FEED_ITEM", old),
+            )
+            .context("write S's transcript")?;
+            Ok(Self {
+                _temp: temp,
+                workspace,
+                project,
+                env,
+            })
+        }
+
+        fn fork() -> LaunchFork {
+            LaunchFork {
+                session_id: FORK_ID.to_string(),
+                origin_session_id: Some(FORK_ORIGIN.to_string()),
+            }
+        }
+
+        /// `F.jsonl`, the fork's transcript.
+        fn transcript(&self) -> PathBuf {
+            self.project.join(format!("{FORK_ID}.jsonl"))
+        }
+
+        /// The fork's transcript as Claude Code starts it: S's copied history
+        /// (declaring S, stamped an hour ago), then the fork's own first
+        /// record (declaring F, stamped now), all declaring `cwd`.
+        fn fork_lines(cwd: &Path) -> String {
+            let old = SystemTime::now() - Duration::from_secs(3600);
+            claude_record_at(cwd, FORK_ORIGIN, "HISTORY_FEED_ITEM", old)
+                + &claude_record_at(
+                    cwd,
+                    FORK_ORIGIN,
+                    "HISTORY_FED_REPLY",
+                    old + Duration::from_secs(1),
+                )
+                + &claude_record_at(cwd, FORK_ID, "OWN_FORK_QUESTION", SystemTime::now())
+        }
+
+        fn prepare(&self, fork: Option<LaunchFork>) -> io::Result<NativeSessionWatchPlan> {
+            Ok(prepare_recorder_session_watcher(
+                &AgentType::ClaudeCode,
+                &self.env,
+                &self.workspace,
+            )?
+            .forking_launch(fork))
+        }
+    }
+
+    /// The raw lines of what the watcher forwards until one contains `wanted`
+    /// or `limit` passes.
+    async fn forwarded_raw_until(
+        events: &mut mpsc::Receiver<SessionFileEvent>,
+        wanted: &str,
+        limit: Duration,
+    ) -> Vec<String> {
+        let deadline = tokio::time::Instant::now() + limit;
+        let mut forwarded = Vec::new();
+        while tokio::time::Instant::now() < deadline {
+            match tokio::time::timeout(Duration::from_millis(100), events.recv()).await {
+                Ok(Some(event)) => {
+                    let raw = event.raw_json.unwrap_or_default();
+                    let done = raw.contains(wanted);
+                    forwarded.push(raw);
+                    if done {
+                        break;
+                    }
+                }
+                Ok(None) => break,
+                Err(_) => {}
+            }
+        }
+        forwarded
+    }
+
+    /// What the watcher forwards in `window`, waiting for nothing in
+    /// particular.
+    async fn forwarded_raw_within(
+        events: &mut mpsc::Receiver<SessionFileEvent>,
+        window: Duration,
+    ) -> Vec<String> {
+        forwarded_raw_until(events, "\u{0}nothing is this", window).await
+    }
+
+    /// (a) With F named, discovery accepts the new `F.jsonl` although its
+    /// first records are S's, stamped before the launch, and forwards only
+    /// the fork's own records: the one it opened with and one appended later,
+    /// never the copied history. On a file system that records no birth
+    /// time, the transcript is not accepted at all (fail closed).
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_named_fork_transcript_is_followed_from_its_own_records() -> Result<()> {
+        let log = RecorderIngestTestLog::new("a-named-fork-transcript-is-followed")?;
+        let fixture = ForkFixture::new()?;
+        let plan = fixture.prepare(Some(ForkFixture::fork()))?;
+        anyhow::ensure!(plan.forked_session() == Some(&ForkFixture::fork()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut events = spawn_recorder_session_watcher(AgentType::ClaudeCode, plan, stop.clone())
+            .context("Claude recorder watcher unavailable")?;
+
+        std::fs::write(
+            fixture.transcript(),
+            ForkFixture::fork_lines(&fixture.workspace),
+        )
+        .context("write the fork's transcript")?;
+        let birth = std::fs::metadata(fixture.transcript())?.created();
+        log.append(format!("transcript birth time: {birth:?}"))?;
+        if birth.is_err() {
+            let forwarded = forwarded_raw_within(&mut events, Duration::from_secs(2)).await;
+            log.append(format!("no birth time; forwarded={forwarded:?}"))?;
+            anyhow::ensure!(
+                forwarded.is_empty(),
+                "a fork transcript with no birth time must not be accepted: {forwarded:?}; {}",
+                log.failure_hint()
+            );
+            stop.store(true, Ordering::Relaxed);
+            return Ok(());
+        }
+
+        let mut forwarded =
+            forwarded_raw_until(&mut events, "OWN_FORK_QUESTION", Duration::from_secs(5)).await;
+        {
+            use std::io::Write as _;
+            let mut transcript = std::fs::OpenOptions::new()
+                .append(true)
+                .open(fixture.transcript())
+                .context("open the fork's transcript for append")?;
+            transcript
+                .write_all(
+                    claude_record_at(
+                        &fixture.workspace,
+                        FORK_ID,
+                        "OWN_FORK_FOLLOW_UP",
+                        SystemTime::now(),
+                    )
+                    .as_bytes(),
+                )
+                .context("append the fork's next record")?;
+            transcript.sync_all().context("sync the fork's transcript")?;
+        }
+        forwarded.extend(
+            forwarded_raw_until(&mut events, "OWN_FORK_FOLLOW_UP", Duration::from_secs(5)).await,
+        );
+        log.append(format!("forwarded={forwarded:?}"))?;
+        for own in ["OWN_FORK_QUESTION", "OWN_FORK_FOLLOW_UP"] {
+            anyhow::ensure!(
+                forwarded.iter().any(|raw| raw.contains(own)),
+                "the fork's own record {own} was not forwarded: {forwarded:?}; {}",
+                log.failure_hint()
+            );
+        }
+        anyhow::ensure!(
+            !forwarded.iter().any(|raw| raw.contains("HISTORY_")),
+            "the copied history was forwarded: {forwarded:?}; {}",
+            log.failure_hint()
+        );
+        stop.store(true, Ordering::Relaxed);
+        drop(events);
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    /// (b) Without F named, the same transcript stays rejected, as before
+    /// the fork exception: its first record predates the launch.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn an_unnamed_fork_transcript_stays_rejected() -> Result<()> {
+        let log = RecorderIngestTestLog::new("an-unnamed-fork-transcript-stays-rejected")?;
+        let fixture = ForkFixture::new()?;
+        let plan = fixture.prepare(None)?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut events = spawn_recorder_session_watcher(AgentType::ClaudeCode, plan, stop.clone())
+            .context("Claude recorder watcher unavailable")?;
+        std::fs::write(
+            fixture.transcript(),
+            ForkFixture::fork_lines(&fixture.workspace),
+        )
+        .context("write the fork's transcript")?;
+        let forwarded = forwarded_raw_within(&mut events, Duration::from_secs(2)).await;
+        log.append(format!("forwarded={forwarded:?}"))?;
+        anyhow::ensure!(
+            forwarded.is_empty(),
+            "a fork's transcript no launch named was followed: {forwarded:?}; {}",
+            log.failure_hint()
+        );
+        stop.store(true, Ordering::Relaxed);
+        drop(events);
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    /// (c) F named, but `F.jsonl` existed before the launch (the pre-spawn
+    /// baseline holds it): it is rejected, and what is appended to it after
+    /// the launch is not forwarded either.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_named_fork_transcript_from_before_the_launch_is_rejected() -> Result<()> {
+        let log = RecorderIngestTestLog::new("a-named-fork-transcript-from-before-the-launch")?;
+        let fixture = ForkFixture::new()?;
+        std::fs::write(
+            fixture.transcript(),
+            ForkFixture::fork_lines(&fixture.workspace),
+        )
+        .context("write the fork's transcript before the launch")?;
+        let plan = fixture.prepare(Some(ForkFixture::fork()))?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut events = spawn_recorder_session_watcher(AgentType::ClaudeCode, plan, stop.clone())
+            .context("Claude recorder watcher unavailable")?;
+        {
+            use std::io::Write as _;
+            let mut transcript = std::fs::OpenOptions::new()
+                .append(true)
+                .open(fixture.transcript())
+                .context("open the fork's transcript for append")?;
+            transcript
+                .write_all(
+                    claude_record_at(
+                        &fixture.workspace,
+                        FORK_ID,
+                        "OWN_AFTER_LAUNCH",
+                        SystemTime::now(),
+                    )
+                    .as_bytes(),
+                )
+                .context("append to the fork's transcript")?;
+        }
+        let forwarded = forwarded_raw_within(&mut events, Duration::from_secs(2)).await;
+        log.append(format!("forwarded={forwarded:?}"))?;
+        anyhow::ensure!(
+            forwarded.is_empty(),
+            "a pre-launch fork transcript was followed: {forwarded:?}; {}",
+            log.failure_hint()
+        );
+        stop.store(true, Ordering::Relaxed);
+        drop(events);
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    /// (d) F named, but the transcript declares another workspace: it is
+    /// rejected, its name and birth time notwithstanding.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_named_fork_transcript_of_another_workspace_is_rejected() -> Result<()> {
+        let log = RecorderIngestTestLog::new("a-named-fork-transcript-of-another-workspace")?;
+        let fixture = ForkFixture::new()?;
+        let elsewhere = fixture.workspace.with_file_name("another-workspace");
+        std::fs::create_dir_all(&elsewhere).context("create the other workspace")?;
+        let plan = fixture.prepare(Some(ForkFixture::fork()))?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut events = spawn_recorder_session_watcher(AgentType::ClaudeCode, plan, stop.clone())
+            .context("Claude recorder watcher unavailable")?;
+        std::fs::write(fixture.transcript(), ForkFixture::fork_lines(&elsewhere))
+            .context("write the fork's transcript")?;
+        let forwarded = forwarded_raw_within(&mut events, Duration::from_secs(2)).await;
+        log.append(format!("forwarded={forwarded:?}"))?;
+        anyhow::ensure!(
+            forwarded.is_empty(),
+            "a fork transcript of another workspace was followed: {forwarded:?}; {}",
+            log.failure_hint()
+        );
+        stop.store(true, Ordering::Relaxed);
+        drop(events);
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    /// The fork's proof, rule by rule, on the real file system: only the
+    /// main transcript named F is considered at all; it is proved as F's
+    /// when it declares F or S and the workspace, and refused, with the rule,
+    /// when it declares neither or another workspace. A launch time after
+    /// the file's birth (beyond the tolerance) refuses it too.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn the_fork_proof_takes_only_the_named_main_transcript() -> Result<()> {
+        let fixture = ForkFixture::new()?;
+        let launch = SystemTime::now();
+        let fork = ForkFixture::fork();
+        let proof = |path: &Path, started: SystemTime| {
+            forked_native_session_source_proof(
+                path,
+                &AgentType::ClaudeCode,
+                &fixture.workspace,
+                started,
+                &fork,
+            )
+        };
+
+        std::fs::write(
+            fixture.transcript(),
+            ForkFixture::fork_lines(&fixture.workspace),
+        )?;
+        if std::fs::metadata(fixture.transcript())?.created().is_err() {
+            anyhow::ensure!(
+                matches!(
+                    proof(&fixture.transcript(), launch),
+                    Some(Err(rule)) if rule.contains("birth time")
+                ),
+                "no birth time: refused, saying so"
+            );
+            return Ok(());
+        }
+        let accepted = proof(&fixture.transcript(), launch)
+            .context("the fork's transcript is considered")?
+            .map_err(|rule| anyhow::anyhow!("refused: {rule}"))?;
+        anyhow::ensure!(accepted.session_id() == FORK_ID, "pinned as F");
+        anyhow::ensure!(accepted.parent_session_id.is_none(), "a main transcript");
+        anyhow::ensure!(
+            accepted.still_matches(
+                &fixture.transcript(),
+                &AgentType::ClaudeCode,
+                &fixture.workspace,
+                launch,
+            ),
+            "it revalidates"
+        );
+        anyhow::ensure!(
+            matches!(
+                proof(&fixture.transcript(), launch + Duration::from_secs(60)),
+                Some(Err(_))
+            ),
+            "born a minute before the launch: refused"
+        );
+
+        // Not F's main transcript: not considered.
+        let other = fixture.project.join(format!("{}.jsonl", uuid::Uuid::new_v4()));
+        std::fs::write(&other, ForkFixture::fork_lines(&fixture.workspace))?;
+        anyhow::ensure!(proof(&other, launch).is_none(), "another session's file");
+        let sub = fixture.project.join(FORK_ID).join("subagents");
+        std::fs::create_dir_all(&sub)?;
+        let sub = sub.join(format!("{FORK_ID}.jsonl"));
+        std::fs::write(&sub, ForkFixture::fork_lines(&fixture.workspace))?;
+        anyhow::ensure!(proof(&sub, launch).is_none(), "under subagents");
+
+        // Named F, declaring neither F nor S, or another workspace: refused.
+        let stranger = uuid::Uuid::new_v4().to_string();
+        std::fs::remove_file(fixture.transcript())?;
+        std::fs::write(
+            fixture.transcript(),
+            claude_record_at(&fixture.workspace, &stranger, "X", SystemTime::now()),
+        )?;
+        anyhow::ensure!(
+            matches!(proof(&fixture.transcript(), launch), Some(Err(_))),
+            "declares another session"
+        );
+        std::fs::remove_file(fixture.transcript())?;
+        let elsewhere = fixture.workspace.with_file_name("elsewhere");
+        std::fs::create_dir_all(&elsewhere)?;
+        std::fs::write(fixture.transcript(), ForkFixture::fork_lines(&elsewhere))?;
+        anyhow::ensure!(
+            matches!(proof(&fixture.transcript(), launch), Some(Err(_))),
+            "declares another workspace"
+        );
+        Ok(())
+    }
+
+    /// The forwarder's history rule: a record stamped before the launch is
+    /// history wherever it arrives (even after an own record, as Claude
+    /// Code's causal gate may release one), one stamped at or after it is the
+    /// fork's own, and an unstamped record is history until an own record
+    /// has been seen and the fork's own after.
+    #[test]
+    fn a_forks_history_is_told_by_each_records_own_time() {
+        let launch = SystemTime::now();
+        let skip = ForkHistorySkip::new(launch);
+        let event = |raw: serde_json::Value| {
+            let mut event = SessionFileEvent::new(
+                "e".to_string(),
+                SessionEntryType::UserMessage {
+                    content: "x".to_string(),
+                },
+                0,
+                AgentType::ClaudeCode,
+            );
+            event.raw_json = Some(raw.to_string());
+            event
+        };
+        let stamped = |at: SystemTime| {
+            event(serde_json::json!({
+                "timestamp": chrono::DateTime::<chrono::Utc>::from(at)
+                    .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            }))
+        };
+        let unstamped = event(serde_json::json!({ "type": "mode" }));
+        let before = launch - Duration::from_millis(1);
+        assert!(!skip.is_own(&stamped(before)), "stamped before: history");
+        assert!(
+            !skip.is_own(&unstamped),
+            "unstamped, no own record yet: history"
+        );
+        let mut raw_less = stamped(launch);
+        raw_less.raw_json = None;
+        assert!(
+            !skip.is_own(&raw_less),
+            "no raw line, no own record yet: history"
+        );
+        assert!(skip.is_own(&stamped(launch)), "stamped at the launch: own");
+        assert!(
+            skip.is_own(&unstamped),
+            "unstamped after an own record: own"
+        );
+        assert!(
+            !skip.is_own(&stamped(launch - Duration::from_secs(3600))),
+            "a copied record released late is still history"
+        );
+        assert!(skip.is_own(&stamped(launch + Duration::from_secs(1))));
+    }
+
+    /// A fork is read from Claude Code's own arguments: F with S, canonical;
+    /// not for another agent, a fork that names no id, or an in-place
+    /// resume.
+    #[test]
+    fn a_launch_names_the_fork_it_makes() {
+        let words = |list: &[&str]| list.iter().map(|w| (*w).to_string()).collect::<Vec<_>>();
+        let fork = words(&[
+            "--resume",
+            FORK_ORIGIN,
+            "--fork-session",
+            "--session-id",
+            &FORK_ID.to_uppercase(),
+        ]);
+        assert_eq!(
+            launch_fork(&AgentType::ClaudeCode, &fork),
+            Some(ForkFixture::fork())
+        );
+        assert_eq!(launch_fork(&AgentType::Codex, &fork), None);
+        assert_eq!(
+            launch_fork(
+                &AgentType::ClaudeCode,
+                &words(&["--resume", FORK_ORIGIN, "--fork-session"])
+            ),
+            None
+        );
+        assert_eq!(
+            launch_fork(&AgentType::ClaudeCode, &words(&["--resume", FORK_ORIGIN])),
+            None
+        );
+        assert_eq!(
+            launch_fork(
+                &AgentType::ClaudeCode,
+                &words(&["--continue", "--fork-session", "--session-id", FORK_ID])
+            ),
+            Some(LaunchFork {
+                session_id: FORK_ID.to_string(),
+                origin_session_id: None,
+            }),
+            "a continue names no origin"
+        );
     }
 }

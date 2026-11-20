@@ -1,0 +1,99 @@
+#+TITLE: The browser brain bench cannot tell a note typed into a pause inside the reply from one typed after it
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-19
+  :observed_in: agent-harbor =agents= =71b3e3b3ee=, code read: =electron-app/src/main/browser-automation/voice/voice-browser.ts= (=deliverBrainNote=, the =brain_note= stages of =runVoiceTurn=), =side-channel.ts= (=typeDuringVoice=), =PoC/voice-mode/latency/browser_brain.py= (=browser_reasons=, =NOTE_GRACE_SECS=); the exports =latency/results/2026-11-19-m1-mini-grok-brain.json= and =-chatgpt-brain-b.json=
+  :area: voice PoC latency bench, the brain on the browser voice paths (=brain_bench.py --browser chatgpt|grok=, VMP-M11)
+  :END:
+
+* Expected
+
+  =specs/Voice-Backend-System.md=, "Benchmark Harness", defines the measure
+  this bench reports: "From the true end of speech to the first audible
+  reply ..., and to the thinking assistant's finding being audible". A
+  measured stage must be what it names: =note_audible= must be the page
+  speaking the note, and the reply's stages must be the reply's. The
+  delivery the bench imitates is the conductor's (=specs/Voice-Channel.md=,
+  "Manager Thinking Assistant Contract"): the finding follows the reply "and
+  nothing is cut off", so the note must not be typed while the reply is
+  still under way. A run where either cannot be shown should be rejected,
+  as the bench already rejects a note typed while audio played.
+
+* Observed
+
+  Found by reading the code. =deliverBrainNote= waits for the first audible
+  window at or after the true end of speech (=reply_started_at=), then for
+  the note and for the output to have been quiet for =graceMs= (600 ms,
+  =NOTE_GRACE_SECS=, the conductor's =--note-grace=), measured from the end
+  of the last audible window (=lastAudibleEnd=). It then hands the note to
+  =typeDuringVoice=, which types it and presses Enter (=sent_at=). Nothing
+  tells the end of the reply from a pause inside it: 0.6 s of quiet is the
+  whole test, and the adapters' =VoiceModeControls= have no control for the
+  page's own speaking state to consult.
+
+  =runVoiceTurn= then classifies the output by time alone:
+  =audible_while_typing= is true only for audio between =injected_at= and
+  =sent_at=; =reply_last_audible= is the last audible window before
+  =injected_at=; and =note_first_audible= is the first audible window at or
+  after =sent_at=. =browser_reasons= rejects a run with
+  =audible_while_typing=, with a note injected before =reply_first_audible=,
+  or with less than 0.6 s between =quiet_since= and =injected_at=. A reply
+  that pauses for more than 0.6 s, stays quiet through the typing (2.6-12.2 s
+  over both providers), and resumes after Enter passes every one of these:
+  the resumed reply becomes =note_first_audible=, the reply's stages end at
+  the pause, and the run is accepted with a =note_audible= that measures the
+  reply, not the note. The side channel's text evidence does not close the
+  gap: =answered_in_text= only says the last assistant message changed after
+  the send, which a resumed reply also does, and on ChatGPT, which shows no
+  transcript, it is =null=.
+
+  The risk is real, not only possible in principle. In the 2026-11-19 Grok
+  run (stamp =20261119-m1-grok-brain=) repos r3, attempt 1, was rejected
+  because Grok spoke while the note was typed: its first reply ran 2.10-3.06
+  s from the true end, the note was handed over at 3.66 s (0.60 s after the
+  last audible window), and Grok spoke again during the typing, which ended
+  at 14.99 s. That case was caught only because Grok resumed before Enter.
+  The VMP-M11 Implementation Details, "The browser brain runs (2026-11-19)",
+  list it as deviation (4): "A reply's inner pause before typing starts is
+  not detected".
+
+  In the accepted runs the delivery fired at the first gap of 0.6 s in most
+  of them (=note_injected= − =reply_last_audible= 0.61-0.62 s in 4 of 5 Grok
+  runs and 5 of 6 ChatGPT runs), so their records cannot show whether the
+  reply had ended there. ChatGPT repos r1 is the shortest: its reply was
+  audible only 6.72-7.34 s from the true end before the note was handed over
+  at 7.95 s, and its =note_first_audible= (17.32 s) cannot be checked
+  against a transcript.
+
+* Proposed fix
+
+  - Require positive evidence that the reply had ended before the note was
+    typed, recorded in =brain_note=: the page's own speaking-state indicator
+    where the adapter can observe one (a new, verified control in
+    =VoiceModeControls=, its state recorded at =injected_at= and at
+    =sent_at=), or, where there is none, a longer grace than the
+    conductor's 0.6 s for the browser path, with the gap actually waited
+    recorded so the checker can re-check it.
+  - Require the audio counted as the note's reply to start after =sent_at=
+    and to be attributable to the note: where the page shows a transcript
+    (Grok), the assistant message that answers must be a new message after
+    the typed user message, not the reply's message growing; where it does
+    not (ChatGPT), record that the attribution is by timing only and keep it
+    a listed deviation.
+  - Have =browser_reasons= reject a run that lacks that evidence, so
+    =check_brain_results.py --browser= re-applies it to an export; tests in
+    =electron-app= with the local test page made to pause mid-reply for
+    longer than the grace and resume after the send, and in
+    =PoC/voice-mode/latency/tests/test_brain_browser.py= for the records.
+
+* Evidence
+
+  - The rejected attempt =20261119-m1-grok-brain-brain-early-facts-repos-r3-a1=
+    in =results/2026-11-19-m1-mini-grok-brain.json= (=rejected=):
+    =from_true_end= =reply_first_audible= 2.10, =reply_last_audible= 3.06,
+    =note_injected= 3.664, =note_sent= 14.992, =note_first_audible= 15.00;
+    =brain_note.audible_while_typing= true.
+  - The accepted runs' =from_true_end= stages in the same export and in
+    =results/2026-11-19-m1-mini-chatgpt-brain-b.json=.

@@ -1,0 +1,11 @@
+{
+  "protocol_version": 1,
+  "operation": "describe",
+  "error": {
+    "code": "unsupported-protocol-version",
+    "message": "cache backend protocol version 0 is not supported; this side speaks [1]",
+    "supported_versions": [
+      1
+    ]
+  }
+}

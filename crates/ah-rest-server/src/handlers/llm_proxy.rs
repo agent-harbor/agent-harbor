@@ -66,7 +66,8 @@ use chrono::{DateTime, SecondsFormat, TimeZone as _, Utc};
 use rand::RngCore as _;
 use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
 
 use ah_local_db::{
     DeviceTokenRefusal, LlmProxyStore, NewProxyToken, ProxyRegistrationRow, ProxyTokenFilter,
@@ -158,7 +159,8 @@ fn store(state: &AppState) -> LlmProxyStore<'_> {
 /// pool, so introspection never waits for a pooled connection that a writer
 /// holds while it waits for SQLite's write lock, as a session import's index
 /// writes made it do (Fleet-Session-Archive FSA13; `Database::read_pool`).
-/// Both lookups only read.
+/// Every lookup through it only reads: the service-token check,
+/// introspection and the usage post's device-token lookups.
 fn read_store(state: &AppState) -> LlmProxyStore<'_> {
     LlmProxyStore::new(state.db.read_pool())
 }
@@ -1040,6 +1042,73 @@ pub async fn get_registration(
 mod tests {
     use super::*;
 
+    /// The hub's log of usage posts (`specs/REST-Service/API.md`
+    /// `POST /api/v1/llm-proxy/usage`, "Diagnostics"): a failed post, a slow
+    /// one (at [`USAGE_POST_SLOW`] and over) and one dropped before it was
+    /// answered are each logged at warn level with the latency and the item
+    /// count; a post answered under the threshold is not logged as slow.
+    #[tracing_test::traced_test]
+    #[test]
+    #[serial_test::parallel(env)]
+    fn failed_slow_and_dropped_usage_posts_are_logged_with_latency_and_items() {
+        let answer = |accepted, refused| {
+            Ok(Json(ah_rest_api_contract::LlmProxyUsageAccepted {
+                accepted,
+                refused,
+            }))
+        };
+        log_usage_post(
+            &Err(ServerError::Auth("not a service token".into())),
+            7,
+            Duration::from_millis(15),
+        );
+        log_usage_post(&answer(3, 1), 4, USAGE_POST_SLOW);
+        log_usage_post(&answer(5, 0), 5, USAGE_POST_SLOW - Duration::from_millis(1));
+        {
+            let _abandoned = UsagePostLog::start(9);
+        }
+        UsagePostLog::start(6).finish(&answer(6, 0));
+        logs_assert(|lines: &[&str]| {
+            let warn = |needle: &str| {
+                lines
+                    .iter()
+                    .filter(|line| line.contains(" WARN ") && line.contains(needle))
+                    .copied()
+                    .collect::<Vec<_>>()
+            };
+            let failed = warn("usage post failed");
+            let slow = warn("usage post was slow");
+            let dropped = warn("dropped before the hub answered");
+            if failed.len() != 1
+                || !failed[0].contains("latency_ms=15")
+                || !failed[0].contains("items=7")
+                || !failed[0].contains("not a service token")
+            {
+                return Err(format!("the failed post: {failed:?}"));
+            }
+            if slow.len() != 1
+                || !slow[0].contains("latency_ms=2000")
+                || !slow[0].contains("items=4")
+                || !slow[0].contains("accepted=3")
+            {
+                return Err(format!("only the post at the threshold is slow: {slow:?}"));
+            }
+            if dropped.len() != 1 || !dropped[0].contains("items=9") {
+                return Err(format!("the dropped post: {dropped:?}"));
+            }
+            let quiet = lines
+                .iter()
+                .filter(|line| line.contains("took a remote proxy's usage post"))
+                .count();
+            if quiet != 2 {
+                return Err(format!(
+                    "two posts under the threshold at debug, got {quiet}"
+                ));
+            }
+            Ok(())
+        });
+    }
+
     /// Decision Q29: the token-issuing routes' channel rule.
     #[test]
     #[serial_test::parallel(env)]
@@ -1361,12 +1430,114 @@ mod tests {
 /// ([`crate::proxy_usage`]) to callers of the token's organization. The
 /// whole batch is refused when one item is malformed, so a proxy never
 /// learns that part of it was taken.
+///
+/// A post that fails, is slow ([`USAGE_POST_SLOW`]) or is dropped before the
+/// hub answers is logged with its latency and item count ([`UsagePostLog`]).
 pub async fn post_usage(
     State(state): State<AppState>,
     headers: HeaderMap,
     Json(batch): Json<ah_rest_api_contract::LlmProxyUsageBatch>,
 ) -> ServerResult<Json<ah_rest_api_contract::LlmProxyUsageAccepted>> {
-    let caller = authenticate_service(&state, &headers).await?;
+    let log = UsagePostLog::start(batch.items.len());
+    let result = take_usage_batch(&state, &headers, batch).await;
+    log.finish(&result);
+    result
+}
+
+/// A usage post that takes this long or longer is logged as slow: a fifth of
+/// the remote proxy's 10-second limit on a request to the hub
+/// (`llm_api_proxy::remote::server_verifier::DEFAULT_SERVER_TIMEOUT`), so the
+/// hub's log shows posts drifting toward that limit well before the proxy
+/// gives up on one (`specs/REST-Service/API.md` `POST /api/v1/llm-proxy/usage`).
+pub const USAGE_POST_SLOW: Duration = Duration::from_secs(2);
+
+/// The log of one `POST /api/v1/llm-proxy/usage`: its latency and item count,
+/// at warn level when the post failed, was slow, or was dropped unanswered
+/// (the client gave up or disconnected before the hub answered, and the
+/// server dropped the handler), at debug level otherwise.
+pub(crate) struct UsagePostLog {
+    started: Instant,
+    items: usize,
+    finished: bool,
+}
+
+impl UsagePostLog {
+    pub(crate) fn start(items: usize) -> Self {
+        Self {
+            started: Instant::now(),
+            items,
+            finished: false,
+        }
+    }
+
+    /// Log the post's answer.
+    pub(crate) fn finish(
+        mut self,
+        result: &ServerResult<Json<ah_rest_api_contract::LlmProxyUsageAccepted>>,
+    ) {
+        self.finished = true;
+        log_usage_post(result, self.items, self.started.elapsed());
+    }
+}
+
+impl Drop for UsagePostLog {
+    fn drop(&mut self) {
+        if !self.finished {
+            tracing::warn!(
+                latency_ms = duration_ms(self.started.elapsed()),
+                items = self.items,
+                "a remote proxy's usage post was dropped before the hub answered \
+                 (the proxy gave up or disconnected); items already attached stay"
+            );
+        }
+    }
+}
+
+fn duration_ms(elapsed: Duration) -> u64 {
+    u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// Log a usage post of `items` items that answered `result` after `elapsed`
+/// (see [`UsagePostLog`]).
+fn log_usage_post(
+    result: &ServerResult<Json<ah_rest_api_contract::LlmProxyUsageAccepted>>,
+    items: usize,
+    elapsed: Duration,
+) {
+    let latency_ms = duration_ms(elapsed);
+    match result {
+        Err(error) => tracing::warn!(
+            latency_ms,
+            items,
+            error = %error,
+            "a remote proxy's usage post failed"
+        ),
+        Ok(Json(answer)) if elapsed >= USAGE_POST_SLOW => tracing::warn!(
+            latency_ms,
+            items,
+            accepted = answer.accepted,
+            refused = answer.refused,
+            slow_after_ms = duration_ms(USAGE_POST_SLOW),
+            "a remote proxy's usage post was slow"
+        ),
+        Ok(Json(answer)) => tracing::debug!(
+            latency_ms,
+            items,
+            accepted = answer.accepted,
+            refused = answer.refused,
+            "took a remote proxy's usage post"
+        ),
+    }
+}
+
+/// [`post_usage`]'s work: authenticate the proxy, validate the batch and
+/// attach its items.
+async fn take_usage_batch(
+    state: &AppState,
+    headers: &HeaderMap,
+    batch: ah_rest_api_contract::LlmProxyUsageBatch,
+) -> ServerResult<Json<ah_rest_api_contract::LlmProxyUsageAccepted>> {
+    let caller = authenticate_service(state, headers).await?;
     if !caller.scopes.iter().any(|scope| scope == ah_local_db::LLM_USAGE_WRITE_SCOPE) {
         return Err(ServerError::Forbidden(format!(
             "the proxy service token lacks the {} scope",
@@ -1389,12 +1560,14 @@ pub async fn post_usage(
     // organization issued for the item's device. The device cannot name
     // another identity: the proxy took the digest from the token it
     // authenticated.
+    // Read through the read pool, as every lookup of this route: a usage
+    // post must not queue behind the hub's writers (`read_store`).
     let mut owners: HashMap<String, Option<crate::proxy_usage::UsageOwner>> = HashMap::new();
     for item in &batch.items {
         if owners.contains_key(&item.token_sha256) {
             continue;
         }
-        let owner = store(&state).lookup(&item.token_sha256).await?.and_then(|row| {
+        let owner = read_store(state).lookup(&item.token_sha256).await?.and_then(|row| {
             (row.kind == ProxyTokenKind::Device && row.org_id == caller.org_id).then(|| {
                 crate::proxy_usage::UsageOwner {
                     user_id: row.user_id,
@@ -1407,20 +1580,21 @@ pub async fn post_usage(
     // A session the hub holds a row for takes items only from its launcher on
     // record (the user who created its task), and is never bound to anyone
     // else; a session with no row is bound to the owner of its first item
-    // (`crate::proxy_usage`).
-    let mut launchers: HashMap<String, Option<Option<String>>> = HashMap::new();
-    for item in &batch.items {
-        if launchers.contains_key(&item.ah_session_id) {
-            continue;
-        }
-        let launcher = crate::handlers::sessions::session_launcher_in_org(
-            &state,
-            &caller.org_id,
-            &item.ah_session_id,
-        )
-        .await?;
-        launchers.insert(item.ah_session_id.clone(), launcher);
-    }
+    // (`crate::proxy_usage`). The launchers of the whole batch are read in
+    // one statement (`session_launchers_in_org`): a lookup per session made a
+    // batch of many sessions as slow as that many session reads.
+    let session_ids: Vec<&str> = {
+        let mut seen = HashSet::new();
+        batch
+            .items
+            .iter()
+            .map(|item| item.ah_session_id.as_str())
+            .filter(|id| seen.insert(*id))
+            .collect()
+    };
+    let launchers =
+        crate::handlers::sessions::session_launchers_in_org(state, &caller.org_id, &session_ids)
+            .await?;
     let (mut accepted, mut refused) = (0, 0);
     for item in batch.items {
         // An item whose token is no device token of this organization for its
@@ -1435,8 +1609,8 @@ pub async fn post_usage(
         };
         // The session's launcher replaces a binding anyone else made before
         // the row existed (`ProxyUsageBus::accept_with`).
-        let launchers_item = matches!(launchers.get(&item.ah_session_id), Some(Some(_)));
-        if let Some(Some(launcher)) = launchers.get(&item.ah_session_id) {
+        let launchers_item = launchers.contains_key(&item.ah_session_id);
+        if let Some(launcher) = launchers.get(&item.ah_session_id) {
             if launcher.as_deref() != owner.user_id.as_deref() {
                 tracing::warn!(
                     target: "ah_audit",
@@ -1449,7 +1623,12 @@ pub async fn post_usage(
             }
         }
         match state.proxy_usage.accept_with(&caller.org_id, owner, item, launchers_item) {
-            crate::proxy_usage::Accepted::Attached => accepted += 1,
+            // A re-post of a record the session holds is answered as taken,
+            // so the proxy that re-posted it stops (`crate::proxy_usage`,
+            // "Re-posts").
+            crate::proxy_usage::Accepted::Attached | crate::proxy_usage::Accepted::Duplicate => {
+                accepted += 1
+            }
             crate::proxy_usage::Accepted::OtherOwner => {
                 tracing::warn!(
                     target: "ah_audit",

@@ -38,8 +38,8 @@ use crate::click_to_open::{self, EditorPlacement, OpenAction, OpenContext};
 use crate::compositor::{ViewCompositor, ViewRef, ViewSwitcher};
 pub use crate::live_keys::{CommandPalette, InboxSource, InboxStep, PaletteEntry};
 use crate::live_keys::{
-    INBOX_STEPS, LIVE_RECORDER_COMMANDS, LeaderForm, leader_caption, leader_caption_key,
-    leader_caption_short, leader_followers,
+    INBOX_STEPS, LIVE_RECORDER_COMMANDS, LeaderForm, leader_followers_offering,
+    live_status_shortcuts,
 };
 use crate::live_mouse::AgentMouseTracking;
 use crate::settings::{KeyboardOperation, Settings};
@@ -546,14 +546,24 @@ pub struct SwitchableSession {
     /// Where the palette was drawn by the last render, for click-outside.
     palette_rect: Option<Rect>,
     /// The one open status-row popup (`specs/Session-Viewer-Status-Bar.md`
-    /// SVSB-AREQ11): the context breakdown, the cost popup or a contributed
-    /// widget's panel. While it is open it takes every key and every click.
+    /// SVSB-AREQ11): the context breakdown, the cost popup, the version popup
+    /// or a contributed widget's panel. While it is open it takes every key and every click.
     status_popup: Option<StatusPopup>,
+    /// The version popup's sources and its requests
+    /// (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ12): the local version
+    /// the leader-mode row's version item shows, and the hubs asked when the
+    /// popup opens.
+    versions: crate::view_model::version_popup::VersionPopupModel,
     /// The status row widgets Extensions contribute, whose panels open as
     /// status-row popups (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ9).
     status_widgets: crate::status_widgets::StatusWidgetHost,
     /// The attached inbox order (LRK-AREQ7); `None` until `ah inbox` ships.
     inbox: Option<Box<dyn InboxSource>>,
+    /// What brings an inbox item's own pane to the front before Next
+    /// follows it in this window (`specs/Agent-Activity-TUI-PRD.md` § "What
+    /// Next does to the screen", the 2026-11-19 amendment); `None`: every
+    /// step follows here.
+    navigator: Option<crate::external_focus::PaneNavigator>,
 
     // ── The hardware cursor (`specs/ah-agent-record.md` §6.0.6) ──
     /// The cursor the most recent [`Self::render`] decided.
@@ -729,8 +739,10 @@ impl SwitchableSession {
             palette: None,
             palette_rect: None,
             status_popup: None,
+            versions: crate::view_model::version_popup::VersionPopupModel::default(),
             status_widgets: crate::status_widgets::StatusWidgetHost::from_env(),
             inbox: None,
+            navigator: None,
             frame_cursor: FrameCursor::default(),
             cursor_shape: CursorShapeSync::default(),
         };
@@ -760,9 +772,9 @@ impl SwitchableSession {
     ///
     /// Its native view routes keys through [`Self::handle_live_key`]: every
     /// key is the agent's unless it follows the leader (§6.0.5), so the native
-    /// status row names the leader and shows no switch affordance: the leader
-    /// and the palette reach the switch (`specs/Session-Viewer-Status-Bar.md`
-    /// SVSB-AREQ4).
+    /// status row names the leader, and its switch affordance names the
+    /// switch's post-leader key; both views show the same row
+    /// (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ1).
     pub fn for_live_recording(
         native: SessionViewerViewModel,
         activity: AgentSessionViewModel,
@@ -875,6 +887,96 @@ impl SwitchableSession {
         self.status_popup = Some(crate::view::cost_popup::cost_popup_at(anchor_index));
     }
 
+    /// Whether the version popup is open (`specs/Session-Viewer-Status-Bar.md`
+    /// § Version popup).
+    pub fn version_popup_open(&self) -> bool {
+        self.status_popup_is(&StatusPopupKind::Version)
+    }
+
+    /// Open the version popup over either view (SVSB-AREQ12): a click on the
+    /// leader-mode row's version item, the leader followed by
+    /// `keys:show-version-popup` (`v`), or the palette's "Show the Agent
+    /// Harbor versions". Opening asks the daemon for its hubs and each hub
+    /// for its version.
+    pub fn open_version_popup(&mut self) {
+        self.status_popup = Some(crate::view::version_popup::version_popup());
+        self.versions.open();
+    }
+
+    /// The version popup's sources and the state of its requests.
+    pub fn version_popup(&self) -> &crate::view_model::version_popup::VersionPopupModel {
+        &self.versions
+    }
+
+    /// Set what the version popup and the version item show besides the
+    /// hubs: the local version the `ah` binary hands over, the daemon whose
+    /// hubs are listed, and the agent CLI's recorded version.
+    pub fn set_version_sources(
+        &mut self,
+        sources: crate::view_model::version_popup::VersionSources,
+    ) {
+        self.versions.set_sources(sources);
+        self.refresh_live_status();
+    }
+
+    /// Whether a hub or the daemon answered the version popup since the last
+    /// check: the live loop redraws the popup.
+    pub fn version_popup_changed(&self) -> bool {
+        self.versions.changed()
+    }
+
+    /// Whether the account popup is open (`specs/Session-Viewer-Status-Bar.md`
+    /// § Account popup).
+    pub fn account_popup_open(&self) -> bool {
+        self.status_popup_is(&StatusPopupKind::Account)
+    }
+
+    /// Open the account popup over either view (SVSB-AREQ7): a click on the
+    /// runway segment, the leader followed by `keys:show-account-popup` (`a`)
+    /// or the palette's "Show the session's account". Opening asks the hub
+    /// again for the account's limits and for the alternates. A session with
+    /// no hub to read its account from does not offer it, and nothing opens.
+    pub fn open_account_popup(&mut self) {
+        let usage = self.activity.session_usage();
+        if !usage.account_popup_offered() {
+            return;
+        }
+        usage.open_account();
+        self.status_popup = Some(crate::view::account_popup::account_popup());
+    }
+
+    /// Read the session's account data (the runway segment and the account
+    /// popup) from `source`: the hub of a remote-proxy launch. Attaching one
+    /// offers the account popup, its follower `a` and its palette entry.
+    pub fn set_account_source(
+        &mut self,
+        source: std::sync::Arc<dyn crate::view_model::account_popup::AccountSource>,
+    ) {
+        self.activity.session_usage_mut().account_mut().set_source(source);
+        self.refresh_live_status();
+    }
+
+    /// Whether the hub answered for the runway segment or the account popup
+    /// since the last check: the live loop redraws.
+    pub fn account_changed(&self) -> bool {
+        self.activity.session_usage().account().changed()
+    }
+
+    /// The viewer's clock ticked (the live loop calls it every second): ask
+    /// the hub for the account's limits when they are due, and say whether
+    /// the row or the popup must be drawn again (an answer arrived, or the
+    /// countdown's minute changed).
+    pub fn tick_account(&mut self) -> bool {
+        self.activity.session_usage().tick_account()
+    }
+
+    /// Close the open status-row popup; the version popup's requests still
+    /// awaited are not asked for any more.
+    fn close_status_popup(&mut self) {
+        self.status_popup = None;
+        self.versions.close();
+    }
+
     /// Run what a status-row popup's content key or click target does.
     fn run_popup_action(&mut self, action: PopupAction) {
         match action {
@@ -892,7 +994,7 @@ impl SwitchableSession {
             return LiveKeyOutcome::Consumed;
         };
         match popup.handle_key(&key) {
-            PopupKeyOutcome::Close => self.status_popup = None,
+            PopupKeyOutcome::Close => self.close_status_popup(),
             PopupKeyOutcome::Action(action) => self.run_popup_action(action),
             PopupKeyOutcome::Taken => {}
         }
@@ -906,7 +1008,7 @@ impl SwitchableSession {
             return;
         };
         match popup.handle_click(col, row) {
-            PopupClickOutcome::Close => self.status_popup = None,
+            PopupClickOutcome::Close => self.close_status_popup(),
             PopupClickOutcome::Action(action) => self.run_popup_action(action),
             PopupClickOutcome::Taken => {}
         }
@@ -1025,6 +1127,10 @@ impl SwitchableSession {
     fn sync_native_usage(&mut self) {
         self.sync_native_context_percent();
         self.native.set_footer_cost(self.activity.cost_segment());
+        self.native.footer_model = self.activity.context_usage().current_model();
+        // The runway counts down against the clock like the spending rate
+        // moves with it (SVSB-AREQ7).
+        self.native.set_footer_runway(self.activity.runway_segment());
     }
 
     /// Resolve the display string of the **primary** key currently bound to
@@ -1044,11 +1150,22 @@ impl SwitchableSession {
     /// same propagation path as `show_switch_affordance`).
     fn refresh_switch_labels(&mut self) {
         let key = self.toggle_key_hint();
-        // The live recorder's native view draws no affordance (SVSB-AREQ4):
-        // there the toggle is a follower of the leader. The post-record
-        // viewer's and the Activity view's affordances name the bare key.
+        // The post-record viewer's and the Activity view's affordances name
+        // the bare key.
         let agent = self.agent_display_name.as_deref();
-        self.native.switch_affordance_label = switch_label_to_activity(key.as_deref());
+        // The live recorder's native view shows the switch too (SVSB-AREQ1:
+        // both views show the same row), by its post-leader key: there every
+        // bare key is the agent's.
+        let native_key = if self.live {
+            crate::live_keys::command_key_label(
+                &self.settings.keymap(),
+                KeyboardOperation::ToggleAgentActivityUi,
+            )
+        } else {
+            key.clone()
+        };
+        self.native.switch_after_leader = self.live;
+        self.native.switch_affordance_label = switch_label_to_activity(native_key.as_deref());
         self.native.switch_affordance_short = switch_label_to_activity_short();
         self.activity
             .set_switch_affordance_label(switch_label_to_native(key.as_deref(), agent));
@@ -1717,6 +1834,7 @@ impl SwitchableSession {
         // model the `F2` sidebar reads too.
         let status_popup = &mut self.status_popup;
         let usage = self.activity.session_usage();
+        let versions = Some(&self.versions);
         // The frame's hardware cursor (`specs/ah-agent-record.md` §6.0.6):
         // the topmost thing that takes the keys owns it. Above the primary
         // view come the compositor's layer (a focused live pane shows its
@@ -1754,7 +1872,15 @@ impl SwitchableSession {
                     }
                     if let Some(popup) = status_popup.as_mut() {
                         let anchor = find_anchor(reg.zones(), popup);
-                        render_status_popup(f, popup, anchor, usage, status_widgets, theme);
+                        render_status_popup(
+                            f,
+                            popup,
+                            anchor,
+                            usage,
+                            status_widgets,
+                            versions,
+                            theme,
+                        );
                         cursor = FrameCursor::resolve(Some(OverlayCursor::hidden()), None);
                         apply_frame_cursor(f, cursor);
                     }
@@ -1786,7 +1912,15 @@ impl SwitchableSession {
                     }
                     if let Some(popup) = status_popup.as_mut() {
                         let anchor = find_anchor(reg.zones(), popup);
-                        render_status_popup(f, popup, anchor, usage, status_widgets, theme);
+                        render_status_popup(
+                            f,
+                            popup,
+                            anchor,
+                            usage,
+                            status_widgets,
+                            versions,
+                            theme,
+                        );
                         cursor = FrameCursor::resolve(Some(OverlayCursor::hidden()), None);
                     }
                     if let Some(palette) = palette {
@@ -2280,9 +2414,35 @@ impl SwitchableSession {
                         self.open_cost_popup_at(at);
                         return Ok(SwitchMouseOutcome::Composited);
                     }
+                    if hit.action == AgentSessionMouseAction::OpenAccountPopup {
+                        self.open_account_popup();
+                        return Ok(SwitchMouseOutcome::Composited);
+                    }
                     if let AgentSessionMouseAction::ContributedWidget(index) = hit.action {
                         self.activate_contributed_widget(index);
                         return Ok(SwitchMouseOutcome::Composited);
+                    }
+                    // The shortcut widgets run their commands without the
+                    // leader (SVSB-AREQ14).
+                    match hit.action {
+                        AgentSessionMouseAction::InboxNext => {
+                            self.step_inbox(InboxStep::Next);
+                            return Ok(SwitchMouseOutcome::Composited);
+                        }
+                        AgentSessionMouseAction::NewConversation => {
+                            self.new_conversation(switch)?;
+                            return Ok(SwitchMouseOutcome::Composited);
+                        }
+                        AgentSessionMouseAction::ShowAllShortcuts => {
+                            self.show_all_shortcuts();
+                            return Ok(SwitchMouseOutcome::Composited);
+                        }
+                        AgentSessionMouseAction::EnterLeader => {
+                            self.leader_pending = true;
+                            self.refresh_live_status();
+                            return Ok(SwitchMouseOutcome::Composited);
+                        }
+                        _ => {}
                     }
                     let msg = self.activity.handle_mouse_action(hit.action);
                     return Ok(SwitchMouseOutcome::Activity(msg));
@@ -2316,6 +2476,16 @@ impl SwitchableSession {
                             self.step_inbox(InboxStep::Next);
                             return Ok(SwitchMouseOutcome::Composited);
                         }
+                        // `n New conversation` and `? All shortcuts` run
+                        // their commands without the leader (SVSB-AREQ14).
+                        SessionViewerMouseAction::NewConversation => {
+                            self.new_conversation(switch)?;
+                            return Ok(SwitchMouseOutcome::Composited);
+                        }
+                        SessionViewerMouseAction::ShowAllShortcuts => {
+                            self.show_all_shortcuts();
+                            return Ok(SwitchMouseOutcome::Composited);
+                        }
                         // `N% ctx` opens the context breakdown (SVSB-AREQ3).
                         SessionViewerMouseAction::OpenContextBreakdown => {
                             self.open_context_popup();
@@ -2330,6 +2500,19 @@ impl SwitchableSession {
                                 hit.rect,
                             );
                             self.open_cost_popup_at(at);
+                            return Ok(SwitchMouseOutcome::Composited);
+                        }
+                        // The runway segment opens the account popup
+                        // (SVSB-AREQ7).
+                        SessionViewerMouseAction::OpenAccountPopup => {
+                            self.open_account_popup();
+                            return Ok(SwitchMouseOutcome::Composited);
+                        }
+                        // The leader-mode row's version item ends leader
+                        // mode and opens the version popup (SVSB-AREQ12).
+                        SessionViewerMouseAction::OpenVersionPopup => {
+                            self.leader_pending = false;
+                            self.open_version_popup();
                             return Ok(SwitchMouseOutcome::Composited);
                         }
                         // A contributed widget runs its plugin's action
@@ -2382,24 +2565,91 @@ impl SwitchableSession {
         }
         let keymap = self.settings.keymap();
         self.native.live_status = Some(crate::view_model::session_viewer_model::LiveStatusRow {
-            leader_caption: leader_caption(&keymap, self.leader_form),
-            leader_caption_short: leader_caption_short(&keymap, self.leader_form),
-            leader_key: leader_caption_key(&keymap, self.leader_form),
-            leader_followers: self.leader_pending.then(|| leader_followers(&keymap)),
-            inbox_count: self.inbox.as_ref().map(|inbox| inbox.count()),
+            leader_followers: self.leader_pending.then(|| {
+                leader_followers_offering(
+                    &keymap,
+                    self.activity.session_usage().account_popup_offered(),
+                )
+            }),
+            version_item: self.leader_pending.then(|| self.versions.item_version()),
         });
+        // Both views of the live recorder show the same shortcut widgets
+        // (SVSB-AREQ1, SVSB-AREQ14).
+        let shortcuts = live_status_shortcuts(
+            &keymap,
+            self.leader_form,
+            self.inbox.as_ref().map(|inbox| inbox.count()),
+        );
+        self.activity.set_status_shortcuts(shortcuts.clone());
+        self.native.status_shortcuts = shortcuts;
+    }
+
+    /// `New conversation` from its status-row widget (SVSB-AREQ14): the
+    /// native view's instruction overlay, as `keys:draft-new-task` opens it,
+    /// shown over the Agent Activity view first.
+    fn new_conversation<S: TerminalModeSwitch>(&mut self, switch: &mut S) -> io::Result<()> {
+        if self.active.is_activity() {
+            self.set_active(ActiveUi::Native, switch)?;
+        }
+        let _ = self.native.run_operation(KeyboardOperation::DraftNewTask);
+        Ok(())
+    }
+
+    /// `All shortcuts` from its status-row widget (SVSB-AREQ14): in the live
+    /// recorder the command palette, which lists every command with its keys
+    /// (LRK-AREQ4); elsewhere the active view's `?` help modal.
+    fn show_all_shortcuts(&mut self) {
+        if self.live {
+            self.open_palette();
+        } else if self.active.is_activity() {
+            self.activity.open_shortcut_help();
+        } else {
+            self.native.show_shortcut_help = true;
+        }
     }
 
     /// Take one inbox step on the attached source; without one the step is
     /// not offered and nothing happens.
+    ///
+    /// Under a navigator (an external multiplexer, the user's focus
+    /// commands) the step first brings the item's own pane to the front:
+    /// then this window keeps its session. It follows the item here only
+    /// when no pane could be focused, and a command's failure is said in the
+    /// status row (§ External focus commands).
     fn step_inbox(&mut self, step: InboxStep) -> LiveKeyOutcome {
-        match self.inbox.as_mut() {
-            Some(inbox) => {
-                inbox.step(step);
-                LiveKeyOutcome::Inbox(step)
+        let Some(inbox) = self.inbox.as_mut() else {
+            return LiveKeyOutcome::Consumed;
+        };
+        let target = self.navigator.as_ref().and_then(|_| inbox.target(step));
+        if let (Some(navigator), Some(target)) = (self.navigator.as_ref(), target) {
+            match navigator.focus(&target) {
+                crate::external_focus::FocusOutcome::Focused => {
+                    inbox.advance(step);
+                    self.set_navigation_notice(None);
+                    return LiveKeyOutcome::Inbox(step);
+                }
+                crate::external_focus::FocusOutcome::NotFocused { notice } => {
+                    self.set_navigation_notice(notice);
+                }
             }
-            None => LiveKeyOutcome::Consumed,
         }
+        if let Some(inbox) = self.inbox.as_mut() {
+            inbox.step(step);
+        }
+        LiveKeyOutcome::Inbox(step)
+    }
+
+    /// Bring inbox items' own panes to the front before following them here
+    /// (§ External focus commands); `None` follows every item here.
+    pub fn set_pane_navigator(&mut self, navigator: Option<crate::external_focus::PaneNavigator>) {
+        self.navigator = navigator;
+    }
+
+    /// The status-row notice of the last navigation step, if its focus
+    /// command failed.
+    fn set_navigation_notice(&mut self, notice: Option<String>) {
+        self.native.navigation_notice = notice.clone();
+        self.activity.set_navigation_notice(notice);
     }
 
     /// The inbox step `key` is bound to, while an inbox source is attached.
@@ -2443,6 +2693,7 @@ impl SwitchableSession {
         crate::live_keys::LiveCommandAvailability {
             inbox: self.inbox.is_some(),
             recorded_changes: self.native.fs_snapshot_mode().records_changes(),
+            account_popup: self.activity.session_usage().account_popup_offered(),
         }
     }
 
@@ -2480,6 +2731,16 @@ impl SwitchableSession {
             }
             KeyboardOperation::ToggleRealCost => {
                 self.toggle_real_cost();
+                LiveKeyOutcome::Consumed
+            }
+            // The account popup (SVSB-AREQ7), over either view.
+            KeyboardOperation::ShowAccountPopup => {
+                self.open_account_popup();
+                LiveKeyOutcome::Consumed
+            }
+            // The version popup (SVSB-AREQ12), over either view.
+            KeyboardOperation::ShowVersionPopup => {
+                self.open_version_popup();
                 LiveKeyOutcome::Consumed
             }
             KeyboardOperation::InboxNext => self.step_inbox(InboxStep::Next),
@@ -2622,6 +2883,11 @@ impl SwitchableSession {
             .find(|cmd| cmd.mnemonic.is_some_and(|follower| keymap.matches(follower, &key)));
         if let Some(cmd) = mnemonic {
             return self.run_live_command(cmd.operation, switch);
+        }
+        // New conversation's post-leader key acts over either view, as its
+        // widget says in both (SVSB-AREQ14).
+        if keymap.matches(KeyboardOperation::DraftNewTask, &key) {
+            return self.run_live_command(KeyboardOperation::DraftNewTask, switch);
         }
         if self.active.is_activity() {
             return self.handle_activity_key(key, keymap, switch);

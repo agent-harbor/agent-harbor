@@ -4,7 +4,7 @@ status: Draft
 last_updated: 2026-10-21
 ---
 
-<!-- cspell:words Apalache bootid Byzantine cgroupfs pidfd reapproval rediscoverable STONITH systemd TLAPS -->
+<!-- cspell:words Apalache bootid Byzantine cgroupfs pidfd reapproval rediscoverable STONITH systemd TLAPS SIGFPE -->
 
 # Agent Session Supervision
 
@@ -406,7 +406,14 @@ so no adapter invents its own:
    because §3 allows a secret to be stored only as a reference. Recovery of
    the session reads the entry through the reference. The entry is deleted
    automatically when the session is cleaned up, so no key outlives its
-   session. When the entry is gone or cannot be read, recovery reports the
+   session. A launch with a one-off key is refused, before anything starts,
+   when the vault is locked; the error asks the owner to unlock it. Retaining
+   a one-off key for recovery needs its own permit, separate from the checks
+   that govern the launch, which an organisation can switch off. When the
+   permit is off, the launch proceeds without retention and prints a warning
+   that the session cannot recover unattended; its recovery then reports the
+   missing-credential cause below. When the
+   entry is gone or cannot be read, recovery reports the
    missing-credential cause of SS-3: it does not guess a value, and it does
    not reuse another key, such as the credential of a different account. The
    obligation stays open, and the owner can supply the key again.
@@ -576,6 +583,40 @@ binary in the runner.
 OOM-specific wording is forbidden without authoritative OOM evidence. A host
 boot change is durable evidence of restart, not of OOM. Planned-maintenance
 classification requires a committed maintenance intent or checkpoint event.
+
+A raw termination is classified conservatively, and only evidence attributed
+to the execution counts:
+
+- **OOM.** A kernel OOM-kill record names the execution's process; a cgroup
+  v2 `memory.events` read before and after the execution shows an
+  `oom_group_kill` increase, or an `oom_kill` increase while the execution
+  itself ended by `SIGKILL` (an `oom_kill` alone may be a tool the agent ran);
+  the service manager reports the `oom-kill` result for the execution's unit;
+  the execution's Job Object reports a memory-limit notification; or the
+  provider states its job ran out of memory. The source is recorded with the
+  cause.
+- **Crash.** A crash signal (`SIGSEGV`, `SIGBUS`, `SIGABRT`, `SIGILL`,
+  `SIGFPE`, `SIGTRAP` or `SIGSYS`, delivered or reported as exit status
+  `128 + N`), panic evidence, or a non-zero exit status that names no signal.
+- **Unexpected termination.** Everything else except a zero exit: `SIGKILL`
+  or exit status 137 without OOM evidence, another signal sent from outside
+  (`SIGTERM`, `SIGHUP`, `SIGINT`, `SIGQUIT`), and a process that vanished
+  without a status.
+- **Zero exit without proof.** An exit with status 0 and no completion proof
+  is neither completion (SS-2, §8) nor OOM or crash evidence. Its recovery
+  classification is not yet specified.
+- **Ambiguous liveness.** The end of a recorder's stream, a lost recorder and
+  a daemon restart observe nothing of the process itself.
+
+A deliberate stop is decided by its stop record (SS-6), before any of these.
+
+**Implementation.** The evidence classes and the classification are
+`RecoveryEvidence` and `classify_termination` in
+`crates/ah-domain-types/src/session_supervision/recovery_evidence.rs`; the
+cgroup reader is `crates/ah-session-supervision/src/oom_evidence.rs`. No
+production path reads a session's cgroup, a kernel record, a service result or
+a Job Object notification yet, and production OOM evidence collection is not
+yet assigned to a milestone.
 
 Recovery messages are system-authored instructions, not anonymous user input.
 They carry a stable instruction identity, cause, recovery generation, and
@@ -1266,6 +1307,19 @@ Completion racing with recovery is resolved transactionally. A valid terminal
 proof prevents a stale recovery claim from launching or sending a prompt; a
 newer accepted recovery/input generation prevents an older proof from closing
 the session.
+
+The selected capability revision is the one the obligation recorded. A
+revision the registry no longer holds accepts no completion proof. An
+authorized terminal action closes the obligation whatever the revision, by
+SS-2 items 2 and 3.
+
+**Implementation.** The capability's decision is
+`RecoveryCapability::evaluate_completion` and `judge_execution_end` in
+`crates/ah-recovery-capability/src/completion.rs`. The REST server's ACP
+bridge (`classify_acp_execution_end`) and the daemon's recorder
+(`RecordingAggregator::supervised_execution_ends`) judge every end they
+observe of a session that has a managed obligation; no production path
+commits terminal state yet.
 
 ## 9. Daemon and service lifecycle
 

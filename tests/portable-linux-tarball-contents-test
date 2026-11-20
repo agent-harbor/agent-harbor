@@ -1,0 +1,156 @@
+#!/usr/bin/env bash
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Regression test for scripts/package-portable-linux-tarballs.sh and
+# scripts/verify-portable-linux-tarball-contents.sh (run by
+# `just verify-portable-linux-tarballs`).
+#
+# The agent-harbor/nixpkgs fork's package repackages the portable tarball,
+# and since 2026-11-19 the fork's NixOS module is the only Nix route, so the
+# tarball must carry the approval polkit action the native packages install
+# (issue 2026-11-19-the-nixos-route-installs-no-approval-polkit-action-and-the-
+# portable-tarball-carries-none.org). Until IS-M2 it carried none, and nothing
+# checked.
+#
+# The verifier must reject a tarball without
+# share/polkit-1/actions/org.agentharbor.approval.policy, with a policy that
+# differs from packaging/linux/polkit/org.agentharbor.approval.policy, or
+# without oq, ah-mcp-connector or llm-api-proxy beside ah; the real
+# packager's tarball must pass it. llm-api-proxy, the capture proxy `ah agent
+# start` looks for beside its own executable, is in the native packages but
+# was in no tarball, so the fork had no source for it (issue
+# 2026-11-19-the-nixpkgs-fork-package-ships-no-oq-ah-mcp-connector-or-llm-api-
+# proxy-beside-ah.org).
+#
+# Fixture, not mocks: the packager copies its inputs from the `result-*` build
+# symlinks in the current directory. Building the real portable binaries is a
+# multi-hour release build, so the test points the real packager at a fixture
+# tree of `result-*` directories holding small placeholder files. The packager
+# only copies them and runs `file` on them, so what it lays out and what the
+# verifier checks are exactly what a release build gets. The ELF portability
+# of the real binaries stays verify-package-deps.sh's job (and
+# tests/package-store-symlink-test's).
+
+set -euo pipefail
+
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+packager="${root}/scripts/package-portable-linux-tarballs.sh"
+verifier="${root}/scripts/verify-portable-linux-tarball-contents.sh"
+policy_source="${root}/packaging/linux/polkit/org.agentharbor.approval.policy"
+policy_path="share/polkit-1/actions/org.agentharbor.approval.policy"
+log_dir="${AH_TEST_LOG_DIR:-${root}/.result/test-logs}"
+mkdir -p "$log_dir"
+log_file="$(mktemp "${log_dir}/portable-linux-tarball-contents.XXXXXX.log")"
+work="$(mktemp -d)"
+trap 'rm -rf "${work:?}"' EXIT
+
+fail() {
+  printf 'portable Linux tarball contents regression failed: %s; log: %s (%s bytes)\n' \
+    "$1" "$log_file" "$(wc -c <"$log_file")" >&2
+  exit 1
+}
+
+for tool in file tar cmp; do
+  if ! command -v "$tool" >/dev/null 2>&1; then
+    echo "${tool} is required (enter the dev shell)" >"$log_file"
+    fail "${tool} not found"
+  fi
+done
+
+# expect <tarball> <exit code> [<required output fragment>]
+expect() {
+  local tarball="$1" want="$2" fragment="${3:-}"
+  local out rc=0
+  out="$("$verifier" "$tarball" 2>&1)" || rc=$?
+  printf '=== %s (exit %s)\n%s\n' "$(basename "$tarball")" "$rc" "$out" >>"$log_file"
+  [[ "$rc" == "$want" ]] || fail "$(basename "$tarball") exited ${rc}, expected ${want}"
+  if [[ -n "$fragment" && "$out" != *"$fragment"* ]]; then
+    fail "$(basename "$tarball") output lacks '${fragment}'"
+  fi
+}
+
+# The build outputs the packager reads, laid out as the release's `result-*`
+# symlinks resolve: <result>/bin/<binary> and <result>/lib/<library>.
+build="${work}/build"
+mkdir -p "$build"
+placeholder() {
+  mkdir -p "$(dirname "$1")"
+  printf '#!/bin/sh\necho %s\n' "$(basename "$1")" >"$1"
+  chmod 0755 "$1"
+}
+placeholder "${build}/result-agentharborfs-fuse-portable/bin/agentharborfs-fuse"
+placeholder "${build}/result-agentharborfs-daemon-portable/bin/agentharborfs-daemon"
+placeholder "${build}/result-ah-portable/bin/ah"
+placeholder "${build}/result-oq-portable/bin/oq"
+placeholder "${build}/result-ah-mcp-connector-portable/bin/ah-mcp-connector"
+placeholder "${build}/result-llm-api-proxy-portable/bin/llm-api-proxy"
+placeholder "${build}/result-ah-fs-snapshots-daemon-portable/bin/ah-fs-snapshots-daemon"
+placeholder "${build}/result-agentharborfs-interpose-shim-portable/lib/libagentharborfs_interpose_shim.so"
+mkdir -p "${build}/ah-lib/std"
+printf '# fixture\n' >"${build}/ah-lib/std/README.md"
+
+# 1. The real packager's tarball passes, and its policy is the source file.
+#    The packager runs under the release runners' umask (066: the 0.6.17
+#    tarball has 0711 directories and 0400 files), which must not make the
+#    policy or its directories unreadable to polkitd.
+if ! (cd "$build" && umask 066 && "$packager" 0.0.0-fixture x86_64) >>"$log_file" 2>&1; then
+  fail "the packager failed on the fixture tree"
+fi
+packaged="${build}/agent-harbor-portable-0.0.0-fixture-x86_64-linux.tar.gz"
+[[ -f "$packaged" ]] || fail "the packager wrote no portable tarball"
+expect "$packaged" 0 "[PASS]"
+tar -xzf "$packaged" -C "$work"
+cmp -s "${work}/agent-harbor-portable-x86_64-linux/${policy_path}" "$policy_source" ||
+  fail "the packaged polkit policy is not the source file"
+
+# Negative fixtures, each the packaged tree with one defect.
+staged="${work}/agent-harbor-portable-x86_64-linux"
+variant() {
+  local name="$1"
+  rm -rf "${work:?}/variant"
+  mkdir -p "${work}/variant"
+  cp -a "$staged" "${work}/variant/"
+  "$2" "${work}/variant/agent-harbor-portable-x86_64-linux"
+  tar -C "${work}/variant" -czf "${work}/${name}.tar.gz" agent-harbor-portable-x86_64-linux
+}
+drop_policy() { rm -rf "${1:?}/share/polkit-1"; }
+edit_policy() { printf '<!-- edited -->\n' >>"${1:?}/${policy_path}"; }
+unreadable_policy() { chmod 0600 "${1:?}/${policy_path}"; }
+unlistable_actions() { chmod 0711 "${1:?}/share/polkit-1/actions"; }
+drop_oq() { rm -f "${1:?}/bin/oq"; }
+drop_connector() { rm -f "${1:?}/bin/ah-mcp-connector"; }
+drop_proxy() { rm -f "${1:?}/bin/llm-api-proxy"; }
+
+# 2. Without the policy, as every tarball before IS-M2 was.
+variant no-policy drop_policy
+expect "${work}/no-policy.tar.gz" 1 "missing file: ${policy_path}"
+# 3. A policy that is not the one source of truth.
+variant edited-policy edit_policy
+expect "${work}/edited-policy.tar.gz" 1 "differs from packaging/linux/polkit"
+# 4. A policy polkitd could not read.
+variant unreadable-policy unreadable_policy
+expect "${work}/unreadable-policy.tar.gz" 1 "readable by all"
+variant unlistable-actions unlistable_actions
+expect "${work}/unlistable-actions.tar.gz" 1 "listable by all"
+# 5. Without oq, ah-mcp-connector or llm-api-proxy beside ah.
+variant no-oq drop_oq
+expect "${work}/no-oq.tar.gz" 1 "missing file: bin/oq"
+variant no-connector drop_connector
+expect "${work}/no-connector.tar.gz" 1 "missing file: bin/ah-mcp-connector"
+variant no-proxy drop_proxy
+expect "${work}/no-proxy.tar.gz" 1 "missing file: bin/llm-api-proxy"
+
+# 6. `just verify-portable-linux-tarballs` runs the contents check on the
+#    portable tarball, so the release job enforces it.
+recipe="$(awk '/^verify-portable-linux-tarballs /{on=1; next} on && /^[^ \t]/{on=0} on' "${root}/Justfile")"
+printf '=== recipe\n%s\n' "$recipe" >>"$log_file"
+[[ "$recipe" == *"verify-portable-linux-tarball-contents.sh agent-harbor-portable-"* ]] ||
+  fail "just verify-portable-linux-tarballs does not run the contents check"
+#    The aarch64 release job builds no static tarball, so it runs the
+#    contents check through its own recipe.
+grep -q 'just verify-portable-linux-tarball-contents "${GITHUB_REF_NAME#v}" aarch64' \
+  "${root}/.github/workflows/release.yml" ||
+  fail "the aarch64 release job does not run the contents check"
+
+printf 'ok: the portable tarball carries the polkit policy, oq, ah-mcp-connector and llm-api-proxy, and the verifier rejects one that does not\n'

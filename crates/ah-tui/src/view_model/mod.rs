@@ -56,6 +56,7 @@
 //!   and simulated time
 
 pub mod account_picker;
+pub mod account_popup;
 pub mod agent_session_model;
 pub mod agents_selector_model;
 pub mod analytics_model;
@@ -90,6 +91,7 @@ pub mod task_execution;
 pub mod task_title;
 pub mod team_management;
 pub mod token_usage;
+pub mod version_popup;
 
 // Re-export the main types
 pub use account_picker::{

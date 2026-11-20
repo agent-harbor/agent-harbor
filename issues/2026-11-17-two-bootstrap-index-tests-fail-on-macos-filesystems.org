@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: fixed (2026-11-17; verified on Linux only, not yet re-run on macOS)
   :recorded: 2026-11-17
   :observed_in: agent-harbor @ 36aef8ed5d
   :area: crates/ah-cli/src/spec/bootstrap_index.rs (tests)
@@ -50,3 +50,21 @@
   Found while reviewing AQ6 part 4 of
   =milestones/2026-11-12-Agent-Driven-Acquisition-Gaps.milestones.org=;
   unrelated to it.
+
+* Resolution
+
+  Fixed in the tests, as suggested, during FM1's final gates
+  (=milestones/2026-10-28-Fleet-and-Campaign-Manager.milestones.org=):
+
+  - =test_bootstrap_index_fails_on_malformed_or_unreadable_input= creates the
+    non-UTF-8 file name and, when the file system refuses it with =EILSEQ=,
+    skips that arm only: such a file system cannot hold the name, so
+    discovery never meets one. Any other creation failure still fails the
+    test, and on ext4/btrfs the arm runs as before.
+  - =test_bootstrap_index_links_but_does_not_read_other_readmes= moves
+    =Readme.md= into a repository of its own (=mixed/=), so it no longer
+    shares a directory with =README.md=, which a case-insensitive file system
+    folds it into. The test now also asserts that =mixed= has no README.
+
+  Both tests pass on Linux (btrfs). They have not been re-run on a macOS host;
+  re-run them there before closing this issue.

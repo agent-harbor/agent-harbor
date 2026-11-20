@@ -62,6 +62,7 @@ pub mod server;
 pub mod server_verifier;
 pub mod shim_link;
 pub mod state;
+pub mod switch_asks;
 pub(crate) mod switch_coordinator;
 #[cfg(all(test, unix))]
 pub(crate) mod test_process;
@@ -96,4 +97,4 @@ pub use state::{
     CaCustody, CaMetadata, CaStateDir, CredentialEvidence, KeyLocation, KeySource, KeySourceRecord,
     ProxyCa,
 };
-pub use usage_feed::{UsageForwarder, UsagePoster, UsageSink};
+pub use usage_feed::{RetryPolicy, UsageForwarder, UsagePoster, UsageSink};

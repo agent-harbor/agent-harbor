@@ -35,10 +35,183 @@ The TUI properly manages terminal state to ensure clean restoration:
 - **Multiple Concurrent Dashboards**: Users can launch multiple independent TUI dashboard windows (`ah tui`) across terminal windows, tabs, or tmux sessions. Every instance connects to the local daemon, receiving live events without redundant upstream polling or state divergence.
 - The TUI auto-attaches to the configured multiplexer session (creating one if needed) and launches the TUI dashboard in a single window initially. Existing task windows are left intact.
 - The TUI dashboard (`ah tui dashboard`) is the main interface for task management and runs inside a multiplexer window.
-- Launching a new task from the dashboard creates a new multiplexer window with split panes:
-  - Right pane = agent activity and logs, left pane = terminal or configured editor in the workspace.
-  - Devcontainer and remote-server runs: panes are inside the container/remote context.
+- Launching a new task from the dashboard opens **one pane per session, running only the
+  Agent Harbor session TUI** ([Agent-Activity-TUI-PRD.md](Agent-Activity-TUI-PRD.md)): the
+  agent's native TUI and the Agent Activity view, switchable at run time. Where that pane
+  goes — a new window, or a split beside the dashboard — follows the launch split mode
+  (`t`/`s`/`h`/`v`, below). No second pane is opened for a shell or an editor.
+- A terminal, a VCS changes viewer and an editor in the task's workspace are one keystroke
+  away from the session TUI instead ([Task Window and Workspace Tools](#task-window-and-workspace-tools)).
 - The multiplexer provides the windowing environment; the TUI dashboard coordinates task creation and monitoring across windows.
+
+### Task Window and Workspace Tools
+
+☐ Proposed (2026-10-23). A task's window shows the session and nothing else, so the
+session keeps the whole screen area. The tools a developer reaches for while an agent
+works are opened from the session TUI on demand.
+
+The operator's request (2026-10-23, verbatim): "always open just the agent harbor session
+TUI, but to offer shortcuts in that TUI for opening a terminal in the task branch, another
+shortcut for opening a configured VCS changes viewer (e.g. lazy git), another shortcut for
+opening a configured editor … The shortcuts can be listed in the agent harbor session
+status bar".
+
+<a id="twt-areq1"></a>
+
+#### TWT-AREQ1: A task window runs only the session TUI
+
+Launching a task opens one pane, running the session TUI; no shell or editor pane is
+opened beside it. _Why_: the session keeps the whole screen area, and the tools are a
+keystroke away (TWT-AREQ2). _Observed_: `ah task` under tmux creates one pane per task
+window, marked `@ah_attach_session`.
+
+<a id="twt-areq2"></a>
+
+#### TWT-AREQ2: One key each for a terminal, a changes viewer and an editor
+
+From the session TUI, `keys:open-workspace-terminal`, `keys:open-workspace-changes` and
+`keys:open-workspace-editor` open (or focus, when already open) a terminal, the configured
+VCS changes viewer and the configured editor in the task's workspace, in the session's
+runtime context, with the user's own rights. They are mnemonic followers of the leader
+(`Ctrl+6 t`, `Ctrl+6 g`, `Ctrl+6 e`; [ah-agent-record.md §6.0.5](ah-agent-record.md#605-leader-key-command-palette-and-mouse-in-the-live-recorder)
+LRK-AREQ2), so no bare key is taken from the agent; the operator chose `t` for the
+terminal on 2026-11-17, and the switch to the AH TUI moved to leader `Tab`. The
+post-record viewer has no leader and the `.ahr` replay viewer's leader opens only its
+popups (LRK-AREQ9), so both open the tools from their status-bar chips. _Why_: the operator's request above.
+_Observed_: pressing the key twice leaves one tool pane, focused; the tool's working
+directory is the session's workspace.
+
+<a id="twt-areq3"></a>
+
+#### TWT-AREQ3: The keys are listed in the status bar
+
+The session viewer's status row shows one clickable chip per configured tool, with its key
+from the live keymap ([Session-Viewer-Status-Bar.md](Session-Viewer-Status-Bar.md),
+widget `tools`). _Why_: with no second pane in the window, the status row is where the
+tools are discovered. _Observed_: with only `terminal` and `editor` configured the row
+shows `Ctrl+6: t Shell  e Editor`, and a click on a chip does what its key does.
+
+The tools:
+
+| Tool               | Opens                                                         | Key (`keys:`)                   | Configured by              |
+| ------------------ | ------------------------------------------------------------- | ------------------------------- | -------------------------- |
+| **Terminal**       | An interactive shell in the task's workspace                  | `open-workspace-terminal` (`t`) | `workspace-tools.terminal` |
+| **Changes viewer** | A VCS changes viewer on the task's branch (e.g. `lazygit`)    | `open-workspace-changes` (`g`)  | `workspace-tools.changes`  |
+| **Editor**         | The configured editor on the workspace (e.g. `nvim`, `emacs`) | `open-workspace-editor` (`e`)   | `workspace-tools.editor`   |
+
+The three followers are shown in the session TUI's status bar as clickable chips
+([Session-Viewer-Status-Bar.md](Session-Viewer-Status-Bar.md), widget `tools`); a tool with no
+command configured has no chip and its key reports "not configured" with the key to set.
+
+**Where the tool runs.** In the task's workspace — the session's branch checkout — and in
+the same runtime context as the session: on the same machine, inside the same devcontainer
+or VM, on the same remote executor. It runs with the user's own rights, not under the
+agent's sandbox policy: it is the user's tool, opened next to the agent's work. Every
+tool runs through one entry, `ah session run <SESSION_ID> -- <command>`
+([CLI/session.md → ah session run](CLI/session.md#ah-session-run)), which knows the
+session's runtime: a local session runs the command in its workspace directly, a
+devcontainer or VM session inside the container or VM, and a remote session on its
+executor over the session's existing terminal channel (the attach WebSocket of
+[Self-Hosted-Fleet.md §3.5](Self-Hosted-Fleet.md#35-session-commands-attach-and-multiplexer-placement)),
+so no SSH details are needed. The multiplexer pane is always local; the tool runs where
+the workspace is. `ah session run` is specified but not implemented today; this is its
+first required use.
+
+**Where it opens.** `workspace-tools.placement`:
+
+- `new-window` (default): under an external multiplexer (tmux, zellij, WezTerm, Kitty,
+  …) the tool opens in a new window named after the session and tool, so the session pane
+  keeps its size; it goes through the multiplexer abstraction
+  ([TUI-Multiplexers-Overview.md](Terminal-Multiplexers/TUI-Multiplexers-Overview.md)).
+  With no external multiplexer, or under Agent Harbor's own, it opens as a full-screen
+  `ah-mux-ah` view reached through the status-bar view switcher.
+- `split`: the tool opens beside the session through the viewer's one split routine
+  ([Clickable-Identifiers.md § Split routine](Clickable-Identifiers.md#split-routine),
+  CLK-AREQ8), like an opened file or a follower pane: the session keeps half of the window
+  and the tool joins the side split, in the direction `session-viewer.side-split-direction`
+  sets. The tool never splits the multiplexer itself.
+
+**Pressing the key again focuses the tool already open** for that session rather than
+opening a second one. The command palette's "Open another terminal", "Open another
+changes viewer" and "Open another editor" (`keys:open-new-workspace-terminal`,
+`keys:open-new-workspace-changes`, `keys:open-new-workspace-editor`; no default key)
+open another. The opened
+pane or window is marked (on tmux the pane option `@ah_workspace_tool=<session>:<tool>`,
+elsewhere the multiplexer's pane markers or the window title) so it is found again after
+the session TUI restarts.
+
+**When the tool exits.** A tool that exits with status 0 closes its pane or window (or its
+in-viewer view). A non-zero exit keeps it open showing the exit status and "press any key
+to close", so a failing command is not lost. Tools outlive the session: ending or
+cancelling a session does not close tools the user opened for it; their working directory
+remains the session's workspace until branch cleanup removes it
+([Task-Resource-Management.md](Task-Resource-Management.md)).
+
+**Configuration** (replacing `tui-user-shell`):
+
+```toml
+[workspace-tools]
+terminal = "$SHELL"                    # default: the user's login shell
+changes = "lazygit"                    # default: none (no chip, key reports "not configured")
+editor = "{editor} ."                  # default: the `editor` key on the workspace
+placement = "new-window"               # new-window | split
+```
+
+Commands are templates with `{workspace}` (the workspace path), `{branch}` (the session's
+branch), `{session}` (the session id) and `{editor}` (the `editor` key); each runs with its
+working directory set to the workspace. The keys follow the standard precedence
+([Configuration.md](Configuration.md)). `tui-user-shell`, which named the command of the
+former left pane, is read as a deprecated alias of `workspace-tools.terminal` and reported
+as such by `ah config`.
+
+<a id="home-the-conversation-layout"></a>
+
+### Home: the Conversation Layout
+
+Decided (operator, 2026-11-18: "So far, I'm describing the WebUI, but the TUI
+can have a similar organization as well."; 2026-11-19: "The TUI and WebUI should
+use consistent workflows and terminology, so feel free to align the design of the
+TUI to the latest changes to the WebUI."). The TUI mirrors the WebUI's home
+([WebUI-PRD.md → Home: the Conversation Page](WebUI-PRD.md#home-the-conversation-page),
+`WHOME-AREQ1`..`WHOME-AREQ6`), which owns the layout's requirements; this
+section says only where the TUI differs.
+
+- **Opens on a new conversation.** `ah tui` opens on the conversation layout:
+  the tree pane on the left (the tree of live work of
+  [TUI-Dashboard-MVP.md → R12](TUI-Dashboard-MVP.md#r12-tree-view-of-live-work--proposed-2026-10-23),
+  with Manager conversations at the top as
+  [R13](TUI-Dashboard-MVP.md#r13-conversations-and-active-branches-head-the-tree-decided-2026-11-18-and-2026-11-19)
+  orders it), the Manager conversation in the Agent Activity view in the
+  centre, and the changes pane on the right.
+- **Maximizing is not the dashboard.** Maximizing the tree pane
+  (`keys:toggle-sidebar-fullscreen`) reflows its rows into a card grid, as the
+  WebUI's maximized sidebar does (WHOME-AREQ3). The existing TUI dashboard, the
+  card grid of [Simplified Task-Centric Layout](#simplified-task-centric-layout)
+  with its managers row and filters, stays a screen of its own, opened by
+  `keys:open-dashboard` as the WebUI's hamburger menu opens `/dashboard`
+  (WHOME-AREQ1).
+- **Narrow terminals.** Below 120 columns the tree and changes panes are
+  overlays over the conversation instead of columns: the tree through
+  `keys:toggle-sidebar-fullscreen`, the changes pane through `keys:toggle-changes-pane`;
+  below 80 columns only one pane shows at a time.
+- **Input.** The input is the Task Entry component in its conversation layout
+  ([Task-Entry-TUI-PRD.md → 2.6](Task-Entry-TUI-PRD.md#26-conversation-layout-new-conversation)):
+  no repository, branch or agent chips; `≡ OPTIONS` (or
+  `keys:show-launch-options`) opens the [Advanced Task Launch Options
+  Modal](#advanced-task-launch-options-modal) with its **Send to** choice, and
+  the router runs as in the WebUI.
+- **Actions are keys.** Edit, Approve, Reject and Comment on a proposed AREQ,
+  as on the WebUI's cards (RS-AREQ11), and settle a conversation, are keys in
+  the changes pane and the tree
+  ([TUI-Keyboard-Shortcuts.md](TUI-Keyboard-Shortcuts.md), the **Conversations
+  and AREQs** group, which owns the key assignments). Editing is inline: the
+  AREQ's text opens in the Task Entry text area, and the configured editor on
+  `Ctrl+X Ctrl+E` (☐ Open: whether the TUI keeps a separate reword step).
+- **Same names.** The changes pane's tabs are Requirements, Specs,
+  Implementation Details, Tests and Code (RS-AREQ9); feedback requests are
+  Questions in the conversation, not in the pane (RS-AREQ12).
+- **No terminal emulator inside a pane.** A session's live TUI opens in its own
+  multiplexer window, as today; the centre pane shows the Activity view only.
 
 ### Simplified Task-Centric Layout
 
@@ -73,7 +246,7 @@ The dashboard screen has the following elements:
   - **Scrollable Viewport**: When the number of task cards exceeds available screen space, the task list becomes scrollable with a visible scrollbar indicator. Users can scroll through cards using mouse wheel, arrow keys, or Page Up/Page Down.
   - **Federated Multi-Server Feed**: In Connected Servers Mode, the task feed seamlessly merges tasks across the local workstation and all connected upstream servers (`[servers.<name>]`). Each card displays an origin badge: `[local]`, `[work-server]`, `[lab-server]`.
   - **Multiplexer-Aware Task Inspection vs. Remote Attach**:
-    - **Local Sessions**: For tasks spawned locally through the dashboard's multiplexer, pressing Enter or clicking switches to or splits the local terminal multiplexer pane (tmux/zellij).
+    - **Local Sessions**: For tasks spawned locally through the dashboard's multiplexer, pressing Enter or clicking focuses the session's pane (switching to its window), or, when it has none — the window was closed — opens one per the launch split mode.
     - **Remote / External Sessions**: For tasks running on a remote server or external workstation, pressing Enter activates the embedded **remote attach viewer** (powered by `ah session attach` / PTY stream proxied by the local daemon), providing real-time terminal output, prompt submission, and log tailing without requiring a local workspace or process.
   - **Existing Tasks Section**: Below draft tasks, a horizontal line separator with "Existing Tasks" label and filter controls:
     - **Inline Selection Dialogs**: Filter controls use embedded dropdown/selection interface
@@ -995,7 +1168,7 @@ The Task Information modal displays read-only execution metadata for active and 
 
 ### Remote Sessions
 
-- If the REST service indicates the task will run on another machine, the TUI uses provided SSH details to create/attach a remote multiplexer window.
+- If the REST service indicates the task will run on another machine, the TUI opens the session's pane locally, running the session TUI attached to the remote session (`ah session attach`); its workspace tools run on the remote executor ([Task Window and Workspace Tools](#task-window-and-workspace-tools)).
 
 ### Persistence
 

@@ -737,7 +737,21 @@ impl AgentSoftware {
         ]
     }
 
-    /// Whether this agent supports session resume (loading previous conversation)
+    /// Whether this agent supports session resume (loading previous conversation).
+    ///
+    /// Deprecated: this hand-written list disagrees with the recovery
+    /// capability registry (it omits Gemini, Qwen, Copilot and Cursor CLI,
+    /// which the registry resumes). Ask the registry instead:
+    /// `ah_recovery_capability::registry().native_resume(software).is_ok()`,
+    /// or `.seeded_resume(software)` when Agent Harbor also writes the session
+    /// it resumes (`specs/Agent-Session-Supervision.md` §6). The value is kept
+    /// unchanged for compatibility; no production code calls it, which
+    /// `ah-cli`'s `session_supervision_registry_single_source` scan enforces.
+    #[deprecated(
+        note = "a hand-written list that drifts from the recovery capability registry; use \
+                `ah_recovery_capability::registry().native_resume(software).is_ok()` \
+                (or `.seeded_resume(software)`)"
+    )]
     pub fn supports_resume(&self) -> bool {
         // Muse resumes by session id (`muse resume <ref>`, `muse exec
         // --session-id <uuid>`), verified with its offline echo provider.
@@ -795,7 +809,21 @@ impl AgentSoftware {
         }
     }
 
-    /// Whether this agent has a session writer for generating native session files
+    /// Whether this agent has a session writer for generating native session files.
+    ///
+    /// Deprecated: this hand-written list disagrees with the production
+    /// writers (it omits Gemini and Qwen). Ask the production writer registry,
+    /// `ah_agents::session_writer_registry::has_production_session_writer(&agent_type)`,
+    /// or the recovery capability registry's AHR import declaration,
+    /// `ah_recovery_capability::registry().seeded_resume(software).is_ok()`
+    /// (`specs/Agent-Session-Supervision.md` §7.3). The value is kept
+    /// unchanged for compatibility; no production code calls it, which
+    /// `ah-cli`'s `session_supervision_registry_single_source` scan enforces.
+    #[deprecated(
+        note = "a hand-written list that drifts from the production session writers; use \
+                `ah_agents::session_writer_registry::has_production_session_writer` or \
+                `ah_recovery_capability::registry().seeded_resume(software)`"
+    )]
     pub fn has_session_writer(&self) -> bool {
         matches!(
             self,
@@ -3591,6 +3619,8 @@ mod tests {
     }
 
     #[test]
+    // Pins the deprecated booleans' unchanged values (M2 P9b).
+    #[allow(deprecated)]
     fn grok_agent_software_helpers() {
         let log_path = std::env::temp_dir().join(format!(
             "ah-domain-grok-supports-credentials-{}.log",
@@ -3627,6 +3657,8 @@ mod tests {
     /// this stage. Exhaustive matches make a missing arm a compile error; this
     /// pins the values.
     #[test]
+    // Pins the deprecated booleans' unchanged values (M2 P9b).
+    #[allow(deprecated)]
     fn test_muse_agent_software_helpers() {
         let log_path = std::env::temp_dir().join(format!(
             "ah-domain-muse-agent-software-helpers-{}.log",

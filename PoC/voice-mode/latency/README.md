@@ -629,9 +629,253 @@ warm-up as soon as it starts and each run's turns, rejects the run, and
 stops at once with **exit 5**, printing the reset time the provider gave;
 it writes no export (resume with the same `--stamp` once the limit has
 reset). `check_brain_results.py` refuses an export in which an accepted
-run's turn is such a refusal. The bench's other exits: 2 another bench holds
-the lock, 3 the hosts were not ready (or m1-mini's memory pressure turned
-critical), 4 a run was rejected `--attempts` times.
+run's turn is such a refusal. A turn or warm-up the provider refused for the
+account itself is the same kind of failure (`brain.account_refusal`:
+`errorKind` `authentication_failed`, `oauth_org_not_allowed` or
+`billing_error`, or the notice "Your organization has disabled Claude
+subscription access for Claude Code …"; seen 2026-11-17, below): the run is
+rejected, never accepted as unanswered, and the bench stops at once with
+**exit 6**, writing no export, since no retry on that account clears it;
+the checker refuses an export that accepted one. The bench's other exits: 2
+another bench holds the lock, 3 the hosts were not ready (or m1-mini's
+memory pressure turned critical), 4 a run was rejected `--attempts` times.
+
+**With the cloud talker (`--cloud gemini`, VMP-M11).** The conversation's
+talker is Gemini Live (the conductor's `--talker gemini`) instead of the gpu
+talker; STT stays `--stt`. As in `bench.py --preset gemini`, the gpu talker
+is not probed, each run declares the cloud talker in its configuration and
+records `guard.cloud_talker()` in place of the talker host's load and
+health, and the bench refuses to start without the key. The key reaches the
+conductor only: each brain starts without `GEMINI_API_KEY` and
+`GOOGLE_API_KEY` (`brain_bench.brain_env`), because the brain hands its
+environment to its agent (through `ah acp server`, to the adapter and
+Claude Code), which needs no talker key. `--variants` and `--utts` choose
+the cases; the export records the talker (`cloud`) and the cases, and the
+checker checks exactly those:
+
+```bash
+../keys/with-gemini-key -- latency/run.sh brain --host-mode m1-mini --cloud gemini --brain-ah-acp-server \
+    --variants early-facts --utts branch --repeat 1 --attempts 1 --stamp <stamp>   # one question and repeat at a time
+latency/run.sh brain --summarize --host-mode m1-mini --cloud gemini --brain-ah-acp-server \
+    --variants early-facts --stamp <stamp> --export latency/results/<date>-m1-mini-gemini-brain
+python3 latency/check_brain_results.py latency/results/<date>-m1-mini-gemini-brain.json --host-mode m1-mini \
+    --cloud gemini --variants early-facts
+```
+
+Attempted on 2026-11-17 on m1-mini (early-facts, branch and repos × 3):
+stopped after run 1 of 6, invalid. Agent Harbor's local account selection
+gave the brain a Claude account whose organization refuses Claude Code
+subscription access, so its warm-up and its turn failed with
+`oauth_org_not_allowed`; the bench of the time accepted the run as
+unanswered, and Gemini spoke the refusal as the finding. No valid run,
+nothing exported. The pipeline itself worked end to end (Gemini Live, the
+gpu STT, the brain through `ah acp server`, the note spoken). The bench now
+stops on such a refusal (exit 6, above), and the key no longer reaches the
+brain (it did in that run: `with-gemini-key` wrapped the whole bench).
+
+**Measured on 2026-11-18 on m1-mini, with the brain's account pinned.** The
+operator chose one stored account for the brain's launch (call it
+account-B; Q5 (b), decided 2026-11-17 by Zahary Karadjov), pinned through
+`ah agent access-point --account` (`AH_ACP_ACCOUNT`, `../brain/README.md`;
+`specs/ACP.md`, "An operator's account pin"), with `ah` 0.6.17 built from
+agents `f54f288fe2`. Early-facts, branch and repos × 3, stamp
+`20261118-m1-gemini-brain-b`: 6 of 6 runs accepted, 0 rejected, every run
+answered. The access point's log names account-B for all 6 sessions, with
+no account refusal, and the access point's environment had no
+`GEMINI_API_KEY` or `GOOGLE_API_KEY`. The export,
+[results/2026-11-18-m1-mini-gemini-brain.md](results/2026-11-18-m1-mini-gemini-brain.md)
+(and `.json`), and its check:
+
+```bash
+python3 latency/check_brain_results.py latency/results/2026-11-18-m1-mini-gemini-brain.json --host-mode m1-mini \
+    --cloud gemini --variants early-facts
+```
+
+Everyday-use figures: measured on m1-mini, the operator's desktop, under
+its everyday load (decided 2026-11-04 by Zahary Karadjov). They are not
+idle-host figures. m1-mini's 1-minute load was 5.5–12.5 before and after
+the runs, memory pressure warning (30–38 % free). Medians of 3, seconds
+from the true end of speech (range in brackets):
+
+| Question | Brain's answer (first useful) | Answer spoken (note audible) | First audible reply |
+| -------- | ----------------------------- | ---------------------------- | ------------------- |
+| branch   | 2.64 (2.36–3.21)              | 6.16 (4.38–7.46)             | 2.54 (1.96–3.98)    |
+| repos    | 3.88 (3.81–4.13)              | 7.04 (6.87–24.64)            | 2.72 (2.36–3.82)    |
+
+The answer spoken is each run's `from_true_end.note_audible`, which this
+export's markdown, made before the exports gained the `spoken` table, does
+not tabulate. In one repos run Gemini held the
+injected note for about 19 s (injected at 5.74 s, audible at 24.64 s); in
+every other run it was spoken 1–2 s after injection. On the gpu path
+(VMP-M5's export, pre-fetched facts) the answer was spoken at 7.58 and
+13.66 s: Gemini's holding reply ("Let me check.") ends sooner, so the note
+waits less behind it. The export's validity line says the ACP server
+"selected each session's account"; with the pin it did not select, and the
+export does not record the pin
+(`issues/2026-11-18-the-brain-export-says-ah-selected-the-account-when-the-access-point-was-pinned.org`).
+
+**On a browser path (`--browser chatgpt|grok`, VMP-M11).** The talker is
+the provider's web voice mode, driven by the browser voice backend as
+`browser_bench.py` drives it (the question's WAV through Chromium's fake
+microphone, the replies from the in-page output tap, the end-user posture,
+a copy of the managed profile), and the bench plays the conductor's part
+for the brain (`browser_brain.py`):
+
+- the driver reports the true end of speech live, and the brain is asked
+  then, once, over the brain protocol (the conductor's `BrainClient`). This
+  path has no speech recognition of ours, so the request carries the
+  question's own words as a final transcript, sent at the end of speech
+  (on the gpu path the early-facts request left 0.17–0.89 s after it);
+- the brain's note is typed into the same voice conversation through the
+  side channel (Grok's voice-mode text box, ChatGPT voice mode's "Type"
+  box), in the conductor's template on one line (`conductor/notes.py`),
+  once the page's reply to the question has started and its output has
+  been quiet for the conductor's grace (0.6 s), so it never lands on the
+  reply. A provider refusal of the brain's turn is never typed (exit 5 or
+  6, as above);
+- each run's report has the conductor's shape and stage names, so
+  `brain_bench.measure` and the export read it unchanged:
+  `audible_playback` (the first audible reply), `brain_sent`,
+  `brain_first_note`, `brain_done`, `note_injected` (the note handed to the side channel),
+  `note_sent` (Enter; the browser's own) and `note_audible` (the first
+  audible window the page played after the note was sent). `note_sent` −
+  `note_injected` is the cost of delivering the note through the page:
+  finding the provider's composer, then typing at the side channel's
+  verified pace (15 ms a character).
+
+A run counts only when, besides the hosts and the brain, the browser's own
+rules hold (`browser_bench.turn_reasons`: the fake microphone, no real
+audio device, the page signed in, the profile recorded) and the note was
+delivered as the conductor would: asked within 0.1 s of the true end of
+speech, typed as given into a live voice conversation (voice mode on before
+and after; joining the conversation where the page shows one: Grok does,
+ChatGPT shows no transcript), after the reply and its grace, with no audio
+while it was typed, and answered aloud. A brain with nothing to add is an
+unanswered result, as on the other paths. Only the variants that ask at
+once apply (`--variants early-facts`, or `early`). Every export now
+tabulates the brain's answer spoken (`spoken`, per case: first audible
+reply, note handed over, note audible), on the gpu and cloud paths too.
+`--browser local-test` runs the same pipeline against the local voice test
+page: functional, not a measurement (`tests/test_brain_browser.py`).
+
+The runs cover ChatGPT and Grok only (Q11, decided 2026-11-18 by Zahary
+Karadjov): Gemini in the browser is recorded as not measurable (VMP-M7's
+O1 finding), so `--browser` takes `chatgpt`, `grok` or `local-test`. On
+m1-mini, per provider, 2 questions × 3 runs, in a `.noindex` checkout, from
+the desktop session's tmux (Claude Code and the managed profile are the
+operator's; the brain pinned to the stored account `account-B`). The
+conversations are paced like a person's (approved by the operator,
+2026-11-18): before every conversation after the stamp's first (a bench
+resumed on the same `--stamp` pauses before its own first too) the bench
+waits a random 60–180 s (`--pace MIN-MAX`, the default for a provider; 0–0 for
+`local-test`), then the load guard's wait; the export records the range
+(`pace`) and each run's pause (`paused_s`), and the checker requires them.
+For a provider it also enforces the pace (the operator, 2026-11-19): the
+range must lie within 60–180 s, and every conversation after the bench's
+first, rejected attempts included, must have paused within it, so an export
+with no pauses fails; `local-test` is exempt:
+
+```bash
+AH_BIN=<ah built from cc0707bb2f or later> AH_COMMIT=<its commit> AH_ACP_ACCOUNT=account-B \
+  latency/run.sh brain --host-mode m1-mini --max-load 16 --browser grok --browser-profile default --chrome \
+    --brain-ah-acp-server --variants early-facts --repeat 3 --pace 60-180 --stamp <date>-m1-grok-brain \
+    --export latency/results/<date>-m1-mini-grok-brain
+python3 -B latency/check_brain_results.py latency/results/<date>-m1-mini-grok-brain.json --host-mode m1-mini \
+    --browser grok --variants early-facts
+# ChatGPT: the same with --browser chatgpt and its own stamp and export
+```
+
+**Grok: measured on 2026-11-19 on m1-mini, with repos n = 2 by decision.**
+Grok in the browser (grok.com in the installed Chrome, end-user posture, a
+copy of the managed profile), the brain pinned to account-B, `ah` 0.6.17
+built from agents `f54f288fe2`, under m1-mini's everyday load; early-facts,
+stamp `20261119-m1-grok-brain`, `--attempts 1` under the operator's cap of
+6 conversations. 5 runs were accepted. The 6th conversation, repos r3, was
+rejected correctly: Grok's first reply was short, and Grok spoke again
+while the note was being typed, so its answer to the note could not be told
+from it. The cap was reached and the raw run records needed to resume the
+bench were deleted, so the operator accepted repos with 2 runs (Q14 (a),
+decided 2026-11-19 by Zahary Karadjov: "accept repos with n=2 (31.20 s),
+recorded as a deviation, with an explicit, narrowly scoped checker
+allowance (this export, this question, decided by name). Do not rebuild
+records, and run no 7th conversation."). `check_brain_results.py` carries
+that decision as a named allowance (`ALLOWANCES`): for this export's file
+stem and the repos question only, and only with exactly runs 1 and 2, repos
+r3 may be missing and the alternating order is checked without it; the
+allowance and its decision are printed on every check of the export, and
+every other check applies in full. The export,
+[results/2026-11-19-m1-mini-grok-brain.md](results/2026-11-19-m1-mini-grok-brain.md)
+(and `.json`), and its check:
+
+```bash
+python3 -B latency/check_brain_results.py latency/results/2026-11-19-m1-mini-grok-brain.json --host-mode m1-mini \
+    --browser grok --variants early-facts
+```
+
+Everyday-use figures (m1-mini's 1-minute load 4.24–13.86 before and after
+the runs). Medians, seconds from the true end of speech (range in
+brackets):
+
+| Question | Runs | Brain's answer (first useful) | Answer spoken (note audible) | First audible reply |
+| -------- | ---- | ----------------------------- | ---------------------------- | ------------------- |
+| branch   | 3    | 6.68 (5.51–14.93)             | 14.86 (13.82–31.04)          | 1.16 (1.16–1.18)    |
+| repos    | 2    | 3.47 (3.30–3.65)              | 31.20 (30.64–31.76)          | 2.33 (1.88–2.78)    |
+
+The note waits for two things. First, Grok's own reply: in branch r1 and
+both repos runs Grok spoke a long first answer of 15–21 s, and the note is
+typed only once that reply has been quiet for 0.6 s. Second, the page:
+typing the note takes 7.5–12.2 s of the answer spoken (`note_sent −
+note_injected`: 7.5 s for the branch note, about 115 characters, and
+11.4–12.2 s for the repos note, about 250), which is finding the composer
+and typing at 15 ms a character. After Enter, Grok spoke within 0.65–0.91 s.
+The brain gets the question's own words at the true end of speech (no
+speech recognition of ours on this path). The access point's log names
+account-B for all 6 sessions, with no account refusal; the export's
+validity line says the ACP server "selected each session's account", as in
+the cloud export above.
+
+**ChatGPT: measured on 2026-11-19 on m1-mini, 6 of 6 accepted.** ChatGPT in
+the browser (chatgpt.com in the installed Chrome, end-user posture, a copy
+of the managed profile `default`), the brain pinned to account-B, `ah`
+0.6.17 built from agents `f54f288fe2`, under m1-mini's everyday load;
+early-facts, stamp `20261119-m1-chatgpt-brain-b`, `--attempts 1` under the
+operator's cap of 6 conversations. All 6 runs were accepted, with no
+rejected attempt. The stamp supersedes `20261119-m1-chatgpt-brain`, whose
+one conversation ended at the login check (`unknown`): the managed
+profile's ChatGPT session, imported on 2026-11-15, had expired on the
+server side, and the operator re-imported it before this run (Q15 (a),
+decided 2026-11-19 by Zahary Karadjov). The export,
+[results/2026-11-19-m1-mini-chatgpt-brain-b.md](results/2026-11-19-m1-mini-chatgpt-brain-b.md)
+(and `.json`), and its check:
+
+```bash
+python3 -B latency/check_brain_results.py latency/results/2026-11-19-m1-mini-chatgpt-brain-b.json --host-mode m1-mini \
+    --browser chatgpt --variants early-facts
+```
+
+Everyday-use figures (m1-mini's 1-minute load 3.93–8.52 before and after
+the runs). Medians, seconds from the true end of speech (range in
+brackets):
+
+| Question | Runs | Brain's answer (first useful) | Answer spoken (note audible) | First audible reply |
+| -------- | ---- | ----------------------------- | ---------------------------- | ------------------- |
+| branch   | 3    | 5.58 (2.44–6.44)              | 10.23 (6.97–14.76)           | 1.50 (1.49–2.34)    |
+| repos    | 3    | 3.62 (3.05–4.59)              | 27.90 (17.32–29.73)          | 1.48 (0.86–6.72)    |
+
+As on Grok, the note waits for the provider's own reply and then for the
+page. In 2 of the 3 repos runs ChatGPT's own first reply ran to 18–20 s
+before the note could be typed. Typing the note into voice mode's "Type"
+box takes 2.6–2.7 s for the branch note (116 characters as typed) and
+6.8–8.1 s for the repos note (325–395 characters as typed), which is
+finding the box and typing at 15 ms a character; after Enter, ChatGPT spoke
+within 1.1–2.6 s. ChatGPT's voice mode shows no transcript, so the spoken
+words cannot be read from the page (the export's `transcript` is null and
+the WAVs were not kept); what the bench verified, per run, is that the note
+was typed as given into the live voice conversation after the reply and its
+grace, with no audio while it was typed, and that the page then spoke a
+reply (3.96–4.90 s long for the branch note, 15.76–18.78 s for the repos
+note). The access point's log names account-B for all 6 sessions, with no
+account refusal.
 
 Every run records both hosts' load and is accepted only inside
 `guard.IdleThreshold`, as for `bench.py`; the brain's turn is broken down
@@ -1292,7 +1536,13 @@ not recorded. The captured reply audio ran 1.06–13.38 s; without a
 transcript it is not known whether the shorter ones are whole replies or
 end at a pause the turn took as the end, so only the first audible reply
 is claimed. The typed-question side channel was not
-verified: after the spoken reply no composer was visible.
+verified in that run: after the spoken reply no composer was found. A
+second check the same day found it: voice mode keeps a hidden copy of its
+"Type" box ahead of the shown one, and the check had looked only at the
+first match; a question typed into the shown box was answered aloud with
+voice mode kept on. The page shows no transcript, so whether the message
+joined the conversation is unknown (the check now reports it as unknown,
+not false).
 
 Gemini on m1-mini, 2026-11-17: not measured. Under option O1 (decided
 2026-11-17 by Zahary Karadjov) the operator signed a new managed profile,

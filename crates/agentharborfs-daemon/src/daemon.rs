@@ -7207,11 +7207,16 @@ pub(crate) fn windows_fd_open(
         OPEN_EXISTING
     };
 
-    // Encode the backstore path as UTF-16 with a NUL terminator for CreateFileW.
-    let wide: Vec<u16> = {
-        use std::os::windows::ffi::OsStrExt;
-        backstore_path.as_os_str().encode_wide().chain(std::iter::once(0)).collect()
-    };
+    // Encode the backstore path as UTF-16 with a NUL terminator for CreateFileW,
+    // adding the `\\?\` extended-length prefix when the path is long enough to
+    // need it (see `agentharborfs_core::win_host_object::long_path_wide`) — a raw
+    // `CreateFileW` call, unlike `std::fs`, does not do this on its own. Without
+    // it, an overlay-backed cache create whose backstore path crosses `MAX_PATH`
+    // (`FsCore::overlay_cache_upper_path` nests the full original path a second
+    // time under the backstore root) failed `ERROR_PATH_NOT_FOUND`, reported to
+    // the sandboxed process as `STATUS_OBJECT_NAME_NOT_FOUND` — agent-harbor-pm
+    // `issues/2026-10-14-overlay-cache-creates-fail-object-name-not-found-when-the-session-is-on-c.md`.
+    let wide: Vec<u16> = agentharborfs_core::win_host_object::long_path_wide(&backstore_path);
 
     // M3.7: detect whether the resolved backstore path is a directory.
     // CreateFileW on a directory requires FILE_FLAG_BACKUP_SEMANTICS;

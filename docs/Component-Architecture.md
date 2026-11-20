@@ -68,7 +68,7 @@ host.
 
 Any `ah` invocation that needs the server (the CLI's `DaemonDiscovery`
 helper, `ah webui`, the ACP client, agent launchers) lazily spawns
-`ah server start --no-access-point-loop` if the PID file is missing
+the hidden `ah daemon serve --daemon-child` if the PID file is missing
 or stale. The spawned process detaches via `setsid()`, writes its
 loopback REST port + control-socket path into the PID file, and
 idles out after a configurable inactivity window (default 24 h).
@@ -409,7 +409,7 @@ install:
   - `ah-imds-firewall.service` (SC13 IMDS leak guard).
 - The `apt.agent-harbor.com` repo metadata files.
 
-`packaging/appimage/` produces a portable AppImage; `packaging/portable/`
+The Linux AppImage is the Electron app's; `packaging/portable/`
 produces a tarball with no system-wide install.
 
 ### 1.4.3 Linux containers — GHCR images
@@ -788,7 +788,7 @@ SC2 (consolidation contract);
   `ah-server-host` in a follow-up.
 - `crates/ah-cli/src/webui.rs`, `tui.rs`, `acp.rs` — discover-or-spawn
   callers that auto-daemonize via
-  `ah server start --no-access-point-loop`.
+  the hidden `ah daemon serve --daemon-child`.
 - `packaging/macos/com.agent-harbor.server.plist` — LaunchAgent
   template for workstation supervised mode.
 - `packaging/sc27-base-images/ubuntu/ah-server-enrollment-agent.service`
@@ -854,8 +854,8 @@ relay), `crates/ah-acp-bridge/`, `crates/ah-agents/src/acp.rs`,
 
 `ah` CLI commands discover an already-running server via the PID
 file. If no PID file exists (or the recorded PID is stale), they
-spawn `ah server start --no-access-point-loop --daemon-child
---rest-host …`, wait up to `DEFAULT_DAEMON_DISCOVERY_TIMEOUT` for the
+spawn the hidden `ah daemon serve --daemon-child` (with `--rest-host …`
+where a caller needs one), wait up to `DEFAULT_DAEMON_DISCOVERY_TIMEOUT` for the
 new server's PID file to materialize, and proceed.
 
 Discovery is read-only for observer commands (`ah session list`, `ah
@@ -3150,8 +3150,8 @@ Tokio `broadcast::Sender<SessionEvent>` instances feed:
 
 ## 14.1 Linux native packages
 
-`packaging/nfpm/` produces `.deb`, `.rpm`, `.apk`. `packaging/appimage/`
-produces a portable AppImage. `packaging/portable/` produces a
+`packaging/nfpm/` produces `.deb`, `.rpm`, `.apk`. The Linux AppImage
+is the Electron app's. `packaging/portable/` produces a
 no-install tarball. `packaging/systemd/` ships the systemd units
 described in Part 1.4.2.
 

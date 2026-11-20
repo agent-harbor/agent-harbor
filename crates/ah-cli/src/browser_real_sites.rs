@@ -70,7 +70,7 @@ const MAX_RETRIES: u32 = 3;
 const DEFAULT_TIMEOUT_SECS: u64 = 300;
 const MIN_TIMEOUT_SECS: u64 = 10;
 /// The Electron host runs a script for at most five minutes
-/// (`MAX_SCRIPT_TIMEOUT_MS` in `electron-app/src/main/automation-rpc.ts`);
+/// (`MAX_SCRIPT_TIMEOUT_MS` in `electron-app/src/main/browser-automation/site-modes.ts`);
 /// a longer attempt would be refused by the host, not run.
 const MAX_TIMEOUT_SECS: u64 = 300;
 const DEFAULT_RESULTS: u32 = 3;
@@ -1358,8 +1358,8 @@ pub struct SignInArgs {
     #[arg(long = "site", value_name = "ID")]
     pub site: String,
 
-    /// How long the sign-in run may take, in seconds (60-300; the person has
-    /// this less 30 s)
+    /// How long the sign-in run may take, in seconds (60-3600; the person
+    /// has this less 30 s, so they may come to it later)
     #[arg(long, value_name = "SECS", default_value_t = DEFAULT_SIGN_IN_SECS)]
     pub timeout: u64,
 
@@ -1368,29 +1368,71 @@ pub struct SignInArgs {
     pub json: bool,
 }
 
-/// Time of a sign-in run kept for loading the page and reading the result.
+/// Time of a sign-in run kept for loading the pages and reading the result.
 const SIGN_IN_MARGIN_SECS: u64 = 30;
 
-/// Default time the person has to sign in.
-const DEFAULT_SIGN_IN_SECS: u64 = MAX_TIMEOUT_SECS;
+/// The shortest sign-in run.
+const MIN_SIGN_IN_SECS: u64 = 60;
+
+/// The longest sign-in run: the Electron host's limit on a sign-in run
+/// (`MAX_PERSON_SIGN_IN_TIMEOUT_MS` in
+/// `electron-app/src/main/browser-automation/site-modes.ts`), an hour, so a
+/// person who works asynchronously can still arrive after the request is
+/// raised. Every other script keeps the host's five minutes
+/// ([`MAX_TIMEOUT_SECS`]).
+const MAX_SIGN_IN_SECS: u64 = 3600;
+
+/// Default length of a sign-in run: half an hour.
+const DEFAULT_SIGN_IN_SECS: u64 = 1800;
+
+/// Why a sign-in did not sign the site in, as `reason` of its result:
+/// the person declined or nobody came before the request expired (the
+/// handoff's own outcome), or the check after the person's turn found the
+/// start page redirected to a sign-in page, on a challenge page, on another
+/// host than its own, or not loading.
+const SIGN_IN_REASONS: &[&str] = &[
+    "declined",
+    "timeout",
+    "still_on_sign_in",
+    "interstitial",
+    "left_the_start_page",
+    "start_page_failed",
+];
 
 /// The script of a sign-in: load the sign-in page (a GET), hand the page to
-/// the person, then report only whether the page left the sign-in page.
+/// the person, then check that the console opens signed in. Where the
+/// person left the page proves nothing (Done may be pressed on a bot-check
+/// interstitial or any account page), so the check loads the site's
+/// `start_url` (a GET) with the suite's own flow in its sign-in check mode
+/// (`signInCheck` in `browser_real_sites_flow.js`), judged by the suite's
+/// sign-in and challenge rules. The flow's source is put in front.
 const SIGN_IN_SCRIPT: &str = r#"
-const SIGN_IN = /(^|[/_.?=&-])(login|log-in|signin|sign-in|logon|sso|auth|oauth|authenticate)([/_.?=&-]|$)/i;
-const here = async () => browser.evaluate('location.pathname + location.search');
 await browser.goto(CFG.sign_in_url, { waitUntil: 'domcontentloaded', timeout: 45000 });
-await ah.requestHumanAttention({
-  kind: 'login_expired',
-  title: 'Sign in for the real-site suite',
-  body: 'Sign this site in on the real-site suite profile ' + CFG.profile + '; the suite will then only read its pages.',
-  expect_response: false,
-  urgency: 'medium',
-  expires_in_secs: CFG.expires_in_secs,
-});
-const signedIn = !SIGN_IN.test(await here());
-ah.reportHandoffOutcome(signedIn, signedIn ? 'signed in' : 'still on the sign-in page');
-return { signed_in: signedIn };
+let ended = null;
+try {
+  await ah.requestHumanAttention({
+    kind: 'login_expired',
+    title: 'Sign in for the real-site suite',
+    body: 'Sign this site in on the real-site suite profile ' + CFG.profile + '; the suite will then only read its pages.',
+    expect_response: false,
+    urgency: 'medium',
+    expires_in_secs: CFG.expires_in_secs,
+  });
+} catch (error) {
+  const code = error && error.code;
+  if (code === 'HANDOFF_DECLINED') ended = 'declined';
+  else if (code === 'HANDOFF_TIMEOUT') ended = 'timeout';
+  else throw error;
+}
+if (ended !== null) {
+  ah.reportHandoffOutcome(false, ended);
+  return { signed_in: false, reason: ended };
+}
+const check = await globalThis.ahRealSiteFlow(Object.freeze(CFG.check));
+const signedIn = check.outcome === 'pass';
+const reason = signedIn ? null : (check.reason || 'start_page_failed');
+ah.reportHandoffOutcome(signedIn, signedIn ? 'signed in' : reason);
+return { signed_in: signedIn, reason, landed_host: check.landed_host || null };
 "#;
 
 /// What a sign-in runs, once its suite, site and profile are checked
@@ -1402,6 +1444,79 @@ struct SignInRun {
     site: String,
     script: String,
     timeout: Duration,
+    /// The site's `start_url`, for the operator's hint ([`sign_in_hint`]).
+    start_url: String,
+}
+
+/// What a sign-in found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignInOutcome {
+    pub signed_in: bool,
+    /// One of [`SIGN_IN_REASONS`] when not signed in.
+    pub reason: Option<String>,
+    /// For `left_the_start_page`: the host the start page opened on, when
+    /// it is a plain host name ([`landed_host_of`]).
+    pub landed_host: Option<String>,
+}
+
+impl SignInOutcome {
+    /// The outcome a sign-in script returned. Anything but a run that
+    /// reported `signed_in: true` is not signed in, and its reason is one
+    /// of [`SIGN_IN_REASONS`] (`start_page_failed` for anything else).
+    fn from_result(result: Option<&Value>) -> Self {
+        let signed_in = result.is_some_and(|result| result["signed_in"] == true);
+        let reason = (!signed_in).then(|| {
+            result
+                .and_then(|result| token_in(&result["reason"], SIGN_IN_REASONS))
+                .unwrap_or_else(|| "start_page_failed".to_string())
+        });
+        let landed_host = (reason.as_deref() == Some("left_the_start_page"))
+            .then(|| result.and_then(|result| landed_host_of(&result["landed_host"])))
+            .flatten();
+        Self {
+            signed_in,
+            reason,
+            landed_host,
+        }
+    }
+}
+
+/// The host a sign-in's check landed on, as the page reported it: kept
+/// only when it is a plain DNS name or IPv4 address (lower case letters,
+/// digits, dots and hyphens, at most 253 characters), so the operator's
+/// terminal shows nothing else the page put there.
+fn landed_host_of(value: &Value) -> Option<String> {
+    value
+        .as_str()
+        .filter(|host| {
+            (1..=253).contains(&host.len())
+                && host
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'-')
+        })
+        .map(str::to_string)
+}
+
+/// What the operator should change after a sign-in that ended with
+/// `reason`, when the remedy is theirs: for `left_the_start_page`, the
+/// check is strict about `start_url`'s own host (a page on any other host,
+/// an account host after an OAuth redirect say, proves nothing about the
+/// console), so `start_url` must name a page of the console's own host.
+fn sign_in_hint(reason: &str, start_url: &str, landed_host: Option<&str>) -> Option<String> {
+    (reason == "left_the_start_page").then(|| {
+        let landed = landed_host.map_or_else(
+            || "another host".to_string(),
+            |host| format!("{host}, another host than its own"),
+        );
+        let example = landed_host
+            .map(|host| format!(" (a page on {host}, if that is the console)"))
+            .unwrap_or_default();
+        format!(
+            "its start_url {start_url} opened on {landed}; set start_url in \
+             browser-real-sites.toml to a page of the console's own host{example}, \
+             then run the sign-in again"
+        )
+    })
 }
 
 /// The site a sign-in widens, in memory and while its handoff waits only:
@@ -1409,6 +1524,40 @@ struct SignInRun {
 /// `read-only` there (the Electron host refuses any other).
 fn sign_in_widened_site(plan: &SitePlan) -> &str {
     &plan.site
+}
+
+/// The script of a sign-in of `plan` on `profile`, the person having
+/// `expires_in_secs` ([`SIGN_IN_SCRIPT`]).
+fn sign_in_script(
+    plan: &SitePlan,
+    sign_in_url: &Url,
+    profile: &str,
+    pacing: &Pacing,
+    expires_in_secs: u64,
+) -> Result<String> {
+    // The check after the person's turn: the suite's flow, its start page
+    // only (`signInCheck`).
+    let check = json!({
+        "sign_in_check": true,
+        "start_url": plan.start_url.as_str(),
+        "site": plan.site,
+        "settle_ms": pacing.settle_ms,
+        "step_timeout_ms": STEP_TIMEOUT_MS,
+        "min_delay_ms": 0,
+        "max_delay_ms": 0,
+    });
+    // The request expires before the run's own limit, so an unanswered
+    // sign-in ends as a handoff timeout rather than a killed run.
+    let cfg = json!({
+        "sign_in_url": sign_in_url.as_str(),
+        "profile": profile,
+        "expires_in_secs": expires_in_secs,
+        "check": check,
+    });
+    Ok(format!(
+        "{FLOW_SCRIPT}\nconst CFG = Object.freeze({});\n{SIGN_IN_SCRIPT}",
+        serde_json::to_string(&cfg)?
+    ))
 }
 
 impl SignInArgs {
@@ -1433,8 +1582,8 @@ impl SignInArgs {
                 suite_file.display()
             )
         })?;
-        if !(60..=MAX_TIMEOUT_SECS).contains(&self.timeout) {
-            bail!("--timeout must be between 60 and {MAX_TIMEOUT_SECS} seconds");
+        if !(MIN_SIGN_IN_SECS..=MAX_SIGN_IN_SECS).contains(&self.timeout) {
+            bail!("--timeout must be between {MIN_SIGN_IN_SECS} and {MAX_SIGN_IN_SECS} seconds");
         }
         let base_dir = agent_browser_profiles::resolve_base_dir()?;
         let profile_dir = base_dir.join(plan.profile_name());
@@ -1450,26 +1599,23 @@ impl SignInArgs {
             bail!("a sign-in of site {} is already running", plan.id);
         }
         let profile = prepare_profile(&base_dir, plan)?;
-        // The request expires before the run's own limit, so an unanswered
-        // sign-in ends as a handoff timeout rather than a killed run.
-        let cfg = json!({
-            "sign_in_url": sign_in_url.as_str(),
-            "profile": profile,
-            "expires_in_secs": self.timeout - SIGN_IN_MARGIN_SECS,
-        });
-        let script = format!(
-            "const CFG = Object.freeze({});\n{SIGN_IN_SCRIPT}",
-            serde_json::to_string(&cfg)?
-        );
+        let script = sign_in_script(
+            plan,
+            sign_in_url,
+            &profile,
+            &suite.pacing,
+            self.timeout - SIGN_IN_MARGIN_SECS,
+        )?;
         Ok(SignInRun {
             profile,
             site: sign_in_widened_site(plan).to_string(),
             script,
             timeout: Duration::from_secs(self.timeout),
+            start_url: plan.start_url.to_string(),
         })
     }
 
-    /// Run the sign-in; `Ok(true)` when the page left the sign-in page.
+    /// Run the sign-in and say whether the console now opens signed in.
     ///
     /// The person's form may post only through the widening the run gives
     /// the Electron host it starts itself, in memory, while the handoff
@@ -1478,7 +1624,7 @@ impl SignInArgs {
     /// `ah browser` command on the profile, during the sign-in or after it,
     /// is held to them, and a sign-in that is killed leaves nothing to put
     /// back.
-    async fn run(self) -> Result<bool> {
+    async fn run(self) -> Result<(SignInOutcome, String)> {
         let run = tokio::task::spawn_blocking(move || self.prepare())
             .await
             .context("the sign-in stopped")??;
@@ -1489,7 +1635,10 @@ impl SignInArgs {
             // The operator's own terminal: the message may name the site.
             bail!("the sign-in run failed: {}: {}", error.code, error.message);
         }
-        Ok(execution.result.as_ref().is_some_and(|result| result["signed_in"] == true))
+        Ok((
+            SignInOutcome::from_result(execution.result.as_ref()),
+            run.start_url,
+        ))
     }
 }
 
@@ -1512,21 +1661,33 @@ impl RealSitesArgs {
             Some(RealSitesCommand::SignIn(args)) => {
                 let site = args.site.clone();
                 let json = json || args.json;
-                let signed_in = args.run().await?;
+                let (outcome, start_url) = args.run().await?;
+                let hint = outcome.reason.as_deref().and_then(|reason| {
+                    sign_in_hint(reason, &start_url, outcome.landed_host.as_deref())
+                });
                 if json {
-                    println!("{}", json!({ "site": site, "signed_in": signed_in }));
+                    println!(
+                        "{}",
+                        json!({
+                            "site": site,
+                            "signed_in": outcome.signed_in,
+                            "reason": outcome.reason,
+                            "hint": hint,
+                        })
+                    );
+                } else if outcome.signed_in {
+                    println!("{site}: signed in");
                 } else {
                     println!(
-                        "{site}: {}",
-                        if signed_in {
-                            "signed in"
-                        } else {
-                            "not signed in"
-                        }
+                        "{site}: not signed in ({})",
+                        outcome.reason.as_deref().unwrap_or("start_page_failed")
                     );
                 }
-                if !signed_in {
-                    bail!("site {site} is not signed in: the page is still a sign-in page");
+                if let Some(reason) = outcome.reason {
+                    match hint {
+                        Some(hint) => bail!("site {site} is not signed in: {reason}: {hint}"),
+                        None => bail!("site {site} is not signed in: {reason}"),
+                    }
                 }
                 return Ok(());
             }
@@ -2064,6 +2225,146 @@ retries = 0
             SuiteFile::parse(&elsewhere).and_then(SuiteFile::validate).is_err(),
             "a sign-in page on another site is refused"
         );
+    }
+
+    /// The sign-in judges the console by loading its start page with the
+    /// suite's own flow (`signInCheck`), not by where the person left the
+    /// page; the person has the run less its margin.
+    #[test]
+    fn a_sign_in_checks_the_start_page_with_the_suites_flow() {
+        let console = SAMPLE.replace(
+            "class = \"server-auction\"",
+            "class = \"hosting-console\"\nsign_in_url = \"https://auction.example.net/login\"",
+        );
+        let suite = SuiteFile::parse(&console).unwrap().validate().unwrap();
+        let plan = &suite.sites[1];
+        let script = sign_in_script(
+            plan,
+            plan.sign_in_url.as_ref().unwrap(),
+            "real-sites-auction",
+            &suite.pacing,
+            1770,
+        )
+        .unwrap();
+        assert!(
+            script.starts_with(FLOW_SCRIPT),
+            "the suite's flow comes first"
+        );
+        let cfg_line = script
+            .lines()
+            .find_map(|line| line.strip_prefix("const CFG = Object.freeze("))
+            .and_then(|rest| rest.strip_suffix(");"))
+            .expect("the sign-in's config");
+        let cfg: Value = serde_json::from_str(cfg_line).unwrap();
+        assert_eq!(cfg["sign_in_url"], "https://auction.example.net/login");
+        assert_eq!(cfg["expires_in_secs"], 1770);
+        assert_eq!(cfg["check"]["sign_in_check"], true);
+        assert_eq!(cfg["check"]["start_url"], plan.start_url.as_str());
+        assert_eq!(cfg["check"]["site"], plan.site);
+        assert!(script.contains("globalThis.ahRealSiteFlow(Object.freeze(CFG.check))"));
+        // No path rule of its own: the flow's is the only one.
+        assert!(!SIGN_IN_SCRIPT.contains("SIGN_IN"), "{SIGN_IN_SCRIPT}");
+    }
+
+    /// Only a run that reported `signed_in: true` signed the site in; any
+    /// other result is not signed in, with a known reason.
+    #[test]
+    fn a_sign_in_outcome_is_signed_in_only_when_the_check_passed() {
+        let outcome = |value: Value| SignInOutcome::from_result(Some(&value));
+        assert_eq!(
+            outcome(json!({ "signed_in": true, "reason": null })),
+            SignInOutcome {
+                signed_in: true,
+                reason: None,
+                landed_host: None
+            }
+        );
+        for reason in SIGN_IN_REASONS {
+            assert_eq!(
+                outcome(json!({ "signed_in": false, "reason": reason })),
+                SignInOutcome {
+                    signed_in: false,
+                    reason: Some(reason.to_string()),
+                    landed_host: None
+                }
+            );
+        }
+        for result in [
+            json!({ "signed_in": false, "reason": "something the page said" }),
+            json!({ "signed_in": "true" }),
+            json!(null),
+        ] {
+            assert_eq!(
+                outcome(result.clone()),
+                SignInOutcome {
+                    signed_in: false,
+                    reason: Some("start_page_failed".into()),
+                    landed_host: None
+                },
+                "{result}"
+            );
+        }
+        assert!(!SignInOutcome::from_result(None).signed_in);
+    }
+
+    /// A start page that opened on another host tells the operator to
+    /// point `start_url` at the console's own host, naming the host it
+    /// opened on when that is a plain host name; no other reason gets a
+    /// hint, and a host the page made up is not repeated.
+    #[test]
+    fn a_sign_in_that_left_its_start_host_says_to_point_start_url_at_the_console() {
+        let outcome = |value: Value| SignInOutcome::from_result(Some(&value));
+        let left = outcome(json!({
+            "signed_in": false,
+            "reason": "left_the_start_page",
+            "landed_host": "account.example.net",
+        }));
+        assert_eq!(left.landed_host.as_deref(), Some("account.example.net"));
+        let hint = sign_in_hint(
+            "left_the_start_page",
+            "https://auction.example.net/console",
+            left.landed_host.as_deref(),
+        )
+        .expect("a hint");
+        assert_eq!(
+            hint,
+            "its start_url https://auction.example.net/console opened on account.example.net, \
+             another host than its own; set start_url in browser-real-sites.toml to a page of \
+             the console's own host (a page on account.example.net, if that is the console), \
+             then run the sign-in again"
+        );
+        for made_up in [
+            json!("evil.example\n\u{1b}[2J"),
+            json!("Account.Example.Net"),
+            json!("a".repeat(254)),
+            json!(42),
+        ] {
+            let result = outcome(json!({
+                "signed_in": false,
+                "reason": "left_the_start_page",
+                "landed_host": made_up,
+            }));
+            assert_eq!(result.landed_host, None, "{made_up}");
+        }
+        let unnamed = sign_in_hint("left_the_start_page", "https://a.example/", None).unwrap();
+        assert!(
+            unnamed.contains("opened on another host; set start_url"),
+            "{unnamed}"
+        );
+        // Only that reason, and only its result's host.
+        let other = outcome(json!({
+            "signed_in": false,
+            "reason": "still_on_sign_in",
+            "landed_host": "account.example.net",
+        }));
+        assert_eq!(other.landed_host, None);
+        for reason in SIGN_IN_REASONS.iter().filter(|r| **r != "left_the_start_page") {
+            assert_eq!(
+                sign_in_hint(reason, "https://a.example/", None),
+                None,
+                "{reason}"
+            );
+        }
     }
 
     #[test]

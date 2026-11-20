@@ -263,6 +263,14 @@
           inputs'.guiassert.packages.guiassert
           inputs'.guiassert.packages.guiassert-fixture
 
+          # `repro` — Reprobuild, at the revision the `repro-pin` flake input
+          # pins (see the comment there). The Reprobuild project materializer
+          # (`crates/ah-reprobuild-materializer`, WA2b) runs it, and its tests
+          # use this one: `ws projects resolve --at`, `ws restore` and the
+          # clone-object policies need 0.2.13 or newer, and the `repro` on a
+          # developer's PATH is whatever they installed.
+          inputs.repro-pin.inputs.reprobuild.packages.${system}.default
+
           # Server management utilities for test orchestration
           pkgs.netcat # For port checking (nc command)
           pkgs.procps # For process management (pgrep, kill, etc.)
@@ -349,7 +357,7 @@
           # (`js-libs/milestones-file`) and the Manager Journal helpers
           # (`packages/workflow-sdk/src/manager-journal.ts`) run it as a
           # subprocess and resolve it from PATH (or `AH_OQ_BIN`); built from
-          # the revision Cargo.lock pins for `oq-core` (nix/packages.nix).
+          # the revision Cargo.lock pins for `org-query` (nix/packages.nix).
           self'.packages.oq
 
           # libclang for whisper-rs-sys (ah-voice local-whisper feature)
@@ -425,6 +433,9 @@
           # Only expose the static multi-call binary for empty-root tests.
           # BusyBox's applet links must not shadow real dpkg-deb/coreutils in
           # the build environment (notably electron-builder's package tools).
+          # dash: Debian's and Ubuntu's /bin/sh, under which the served install
+          # script must run (`curl ... | sh`, tests/install-script-*-test).
+          pkgs.dash
           (pkgs.runCommand "ah-background-test-shell" { } ''
             mkdir -p "$out/bin"
             ln -s ${pkgs.pkgsStatic.busybox}/bin/busybox "$out/bin/busybox"
@@ -967,10 +978,16 @@
         # values env.ps1 publishes on Windows (M2).
         ${agentVersionsEnv}
 
-        # Enable dev mode for worktree-isolated daemon and database paths.
-        # This prevents conflicts when multiple git worktrees have different daemon instances.
-        # In production, AH_DEV_MODE is not set, so a single well-known path is used.
-        export AH_DEV_MODE=1
+        # AH_DEV_MODE is deliberately NOT exported here. It selects this
+        # checkout's per-worktree snapshots daemon, which is a test daemon (it
+        # serves only the test pool's dataset), and the worktree-isolated state
+        # paths. Every other `ah` started from this shell (an agent session,
+        # `ah branch create`, `ah branch exec`) must reach the user's production
+        # daemon. The test entry points select it themselves:
+        # scripts/run-test-suite.sh, the nextest resource-guard setup script,
+        # dev-bin/cargo's `cargo test` path and the test-daemon scripts
+        # (specs/FS-Snapshots/FS-Snapshots-Overview.md § "Development Mode";
+        # guarded by scripts/check_test_daemon_selection.py).
         export SSL_CERT_FILE="${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt"
         export NIX_SSL_CERT_FILE="${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt"
 

@@ -13,7 +13,10 @@
 //!   unchanged).
 //! - [`set_standing`] and [`clear_standing`] write it into the registry
 //!   entry, idempotently: writing the state and detail the account already
-//!   has changes nothing (no new `since`).
+//!   has changes nothing (no new `since`). [`enable_standing`] is the
+//!   operator's `enable`, which refuses over a live automatic read
+//!   ([`Error::LiveAutomaticRead`]) decided under the same registry lock as
+//!   its write.
 //! - [`share_standings`] exchanges the registry's records with the hub
 //!   ([`StandingHub`]), which stores them in its database (`MAS-INV29`), and
 //!   merges the hub's answer back. A hub that cannot be reached leaves the
@@ -145,6 +148,10 @@ pub struct StandingWrite {
 /// overwrites it with a stale copy. Only the account's `standing` table is
 /// rewritten; every other byte of `accounts.toml` is kept, and a no-op or a
 /// refusal writes nothing at all.
+///
+/// This write is unconditional: an operator's `ah accounts enable` goes
+/// through [`enable_standing`] instead, whose refusal over a live automatic
+/// read must be decided under the same lock as its write.
 pub async fn set_standing(
     config: &CredentialsConfig,
     name: &str,
@@ -152,7 +159,70 @@ pub async fn set_standing(
     change: StandingChange,
     now_ms: i64,
 ) -> Result<StandingWrite> {
-    let detail = normalize_standing_detail(&change.detail)?;
+    // Refused before the registry is locked: the detail is the caller's.
+    normalize_standing_detail(&change.detail)?;
+    edit_standing(config, name, agent, now_ms, |_| Ok(Some(change))).await
+}
+
+/// `ah accounts enable` (spec § `enable`): put the account `(name, agent)`
+/// back to `active` by the operator `actor`, stamped `now_ms`.
+///
+/// - An account that is already `active` is left alone, with or without
+///   `force`, and whatever its detail says (a `forced over …` is kept until
+///   the state changes again): `changed: false`, nothing written.
+/// - While the record is a live automatic read ([`live_automatic_read`]: an
+///   automatic source's non-`active` state within
+///   [`LIVE_AUTOMATIC_READ_WINDOW`] of `now_ms`), the enable is refused with
+///   [`Error::LiveAutomaticRead`], which names the read, and the registry is
+///   left byte-for-byte unchanged, unless `force` is set; a forced enable
+///   records the detail [`forced_over_detail`] of the overridden state.
+/// - Otherwise the record becomes `active` with no detail.
+///
+/// The decision reads the record under the registry lock, the same lock
+/// the write is made under (the one write path, [`set_standing`]'s): an
+/// automatic source that writes between a caller's read and this call is
+/// what the decision sees, so it is never overridden without `force`.
+/// Every other refusal, and the audit event of a real change, are
+/// [`set_standing`]'s.
+pub async fn enable_standing(
+    config: &CredentialsConfig,
+    name: &str,
+    agent: AgentSoftware,
+    actor: String,
+    force: bool,
+    now_ms: i64,
+) -> Result<StandingWrite> {
+    edit_standing(config, name, agent, now_ms, |previous| {
+        if previous.is_active() {
+            return Ok(None);
+        }
+        let detail = match live_automatic_read(previous, now_ms) {
+            Some(live) if !force => return Err(Error::LiveAutomaticRead(live)),
+            Some(live) => forced_over_detail(live.state),
+            None => String::new(),
+        };
+        Ok(Some(StandingChange {
+            state: StandingState::Active,
+            detail,
+            source: StandingSource::Operator,
+            actor,
+        }))
+    })
+    .await
+}
+
+/// The one write path of the record: under the registry lock, find the
+/// account `(name, agent)` (refusing what [`set_standing`] documents),
+/// let `decide` turn its current record into the change to write (`None`
+/// leaves it alone; an error refuses, writing nothing), and write that
+/// change unless it is a no-op. A real change then appends its audit event.
+async fn edit_standing(
+    config: &CredentialsConfig,
+    name: &str,
+    agent: AgentSoftware,
+    now_ms: i64,
+    decide: impl FnOnce(&AccountStanding) -> Result<Option<StandingChange>>,
+) -> Result<StandingWrite> {
     let not_found = || Error::AccountNotFound(format!("{}:{name}", agent.cli_arg()));
     let edited = edit_registry_document(config, |registry, document| {
         // Refuse what `load_registry` refuses, and treat an account its
@@ -176,14 +246,19 @@ pub async fn set_standing(
         }
         let account_id = standing_account_id(agent, name);
         let previous = standing_of(account);
+        let unchanged = |previous: AccountStanding| StandingWrite {
+            account_id: account_id.clone(),
+            current: previous.clone(),
+            previous,
+            changed: false,
+            audit_error: None,
+        };
+        let Some(change) = decide(&previous)? else {
+            return Ok(unchanged(previous));
+        };
+        let detail = normalize_standing_detail(&change.detail)?;
         if previous.state == change.state && previous.detail == detail {
-            return Ok(StandingWrite {
-                account_id,
-                current: previous.clone(),
-                previous,
-                changed: false,
-                audit_error: None,
-            });
+            return Ok(unchanged(previous));
         }
         let current = AccountStanding {
             state: change.state,
@@ -317,12 +392,18 @@ pub struct LiveAutomaticRead {
 
 /// The automatic read `ah accounts enable` must not override without
 /// `--force` (spec § `enable`): the record's source is an automatic one
-/// ([`StandingSource::is_automatic`]), its state is not `active`, and its
+/// ([`StandingSource::is_automatic`]), its state is one that says the
+/// account may not be used (`suspended`, `payment_expired`, `disabled` or
+/// `credential_revoked`, [`StandingState::OPERATOR_REASONS`]), and its
 /// `since` is within [`LIVE_AUTOMATIC_READ_WINDOW`] of `now_ms` (a `since`
 /// ahead of the clock, a skewed proxy clock, counts as live).
+///
+/// An automatic `unknown` is not such a read: the source could not say
+/// why, so it says nothing the operator's `enable` would override, and
+/// `active` is the state `enable` writes.
 pub fn live_automatic_read(standing: &AccountStanding, now_ms: i64) -> Option<LiveAutomaticRead> {
     let source = standing.source.filter(|source| source.is_automatic())?;
-    if standing.is_active() {
+    if !StandingState::OPERATOR_REASONS.contains(&standing.state) {
         return None;
     }
     let window_ms = i64::try_from(LIVE_AUTOMATIC_READ_WINDOW.as_millis()).unwrap_or(i64::MAX);
@@ -421,8 +502,10 @@ fn standing_item(standing: &AccountStanding) -> Result<toml_edit::Item> {
 }
 
 /// Put the account `(name, agent)` back to `active`, with no detail, from
-/// `source` (`ah accounts enable`, or an `active` answer from the provider
-/// after `since`). An active account is left alone.
+/// `source` (an `active` answer from the provider after `since`),
+/// unconditionally. An active account is left alone. The operator's
+/// `ah accounts enable` is [`enable_standing`], which refuses over a live
+/// automatic read.
 pub async fn clear_standing(
     config: &CredentialsConfig,
     name: &str,
@@ -743,6 +826,26 @@ mod tests {
         };
         assert!(live_automatic_read(&active, now).is_none());
         assert!(live_automatic_read(&AccountStanding::default(), now).is_none());
+        // Every refusing state is live; an automatic `unknown` is not (the
+        // source could not say why, so `enable` proceeds without --force).
+        for state in StandingState::OPERATOR_REASONS {
+            let read = AccountStanding {
+                state,
+                ..suspended(StandingSource::UsageBody, now)
+            };
+            assert!(live_automatic_read(&read, now).is_some(), "{state}");
+        }
+        for source in [
+            StandingSource::UsageBody,
+            StandingSource::Fault403,
+            StandingSource::SecondChannel,
+        ] {
+            let unknown = AccountStanding {
+                state: StandingState::Unknown,
+                ..suspended(source, now)
+            };
+            assert!(live_automatic_read(&unknown, now).is_none(), "{source}");
+        }
     }
 
     #[test]

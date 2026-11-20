@@ -1043,6 +1043,8 @@ fn session_event_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::SessionDeepResearchCompleted(_) => "session_deep_research_completed",
         SessionEvent::SessionGitCommitPatchId(_) => "session_git_commit_patch_id",
         SessionEvent::SessionGitCommitMessageDigest(_) => "session_git_commit_message_digest",
+        SessionEvent::SessionPullRequestMergeObserved(_) => "session_pull_request_merge_observed",
+        SessionEvent::SessionPullRequestBaseBranch(_) => "session_pull_request_base_branch",
         SessionEvent::AgentCacheReport(_) => "agent_cache_report",
         SessionEvent::LlmUsage(_) => "llm_usage",
         SessionEvent::AgentSessionReport(_) => "agent_session_report",
@@ -1735,6 +1737,10 @@ fn rest_provider_credential_roles(agent_software: &AgentSoftware) -> &'static [C
         AgentSoftware::Goose | AgentSoftware::Qwen => &[llm_credentials::OPENAI_API_KEY_ROLE],
         AgentSoftware::Grok => &[llm_credentials::XAI_API_KEY_ROLE],
         AgentSoftware::Muse => &[llm_credentials::META_API_KEY_ROLE],
+        // `cursor-agent` reads `CURSOR_API_KEY` (specs/3rd-Party-Agents/Cursor-CLI.md
+        // "API key authentication"), the credential its recovery registry
+        // entry declares; `ah cursor-cli` passes it on in the environment.
+        AgentSoftware::CursorCli => &[llm_credentials::CURSOR_API_KEY_ROLE],
         // Keep the historical generic OpenAI fallback for agent families
         // without a dedicated REST-provider contract. The endpoint mapping is
         // likewise generic in `configure_llm_provider_env_vars` below.
@@ -1791,10 +1797,19 @@ fn rest_provider_credential_transport(
         // Muse reads `META_API_KEY` (`llm_credentials::META_API_KEY_ROLE`,
         // released by `configure_llm_provider_env_vars`) and `ah muse` applies
         // the same precedence to it before spawning `muse` (Muse campaign M4).
-        | AgentSoftware::Muse => RestProviderCredentialTransport::EnvironmentComplete,
-        AgentSoftware::CursorCli
-        | AgentSoftware::Cursor
-        | AgentSoftware::AntiGravity
+        | AgentSoftware::Muse
+        // Supported recovery entries (M2 P9b, Agent-Session-Supervision D2:
+        // no credential in a launch argv, where any local user can read it).
+        // Cursor CLI reads `CURSOR_API_KEY`, as its registry entry declares;
+        // `ah cursor-cli` leaves an exported key in place of its custom-endpoint
+        // placeholder and passes it to `cursor-agent` in the environment
+        // (`AgentStartArgs::exported_credential_reaches_custom_endpoint`).
+        | AgentSoftware::CursorCli
+        // `agy` has no API-key surface at all: it authenticates with its own
+        // stored login (specs/3rd-Party-Agents/AntiGravity.md), and its
+        // launcher never read the `--llm-api-key` it was handed.
+        | AgentSoftware::AntiGravity => RestProviderCredentialTransport::EnvironmentComplete,
+        AgentSoftware::Cursor
         | AgentSoftware::Antigravity
         | AgentSoftware::Acp
         | AgentSoftware::CloudCodex
@@ -2047,9 +2062,10 @@ fn configure_llm_provider_env_vars_with(
 /// credential) is refused, as is one whose configured key is not in hand
 /// (read back after a restart; the caller fills it from the session's vault
 /// first). An agent whose provider contract needs the command line
-/// (`--llm-api-key`, or Muse's `--llm-api` endpoint) is refused too: a cloud
-/// VM session launch carries environment variables to the agent, not
-/// arguments. Each error names what cannot be carried, so the caller can
+/// (`--llm-api-key`, or the `--llm-api` endpoint of Muse and Cursor CLI) is
+/// refused too: a cloud VM session launch carries environment variables to
+/// the agent, not arguments. So is `agy`, which reads no provider endpoint or
+/// key at all. Each error names what cannot be carried, so the caller can
 /// refuse the launch before anything is booted.
 pub fn cloud_guest_llm_provider_env(
     agent_software: &AgentSoftware,
@@ -2077,10 +2093,21 @@ pub fn cloud_guest_llm_provider_env(
              (`--llm-api-key`), which a cloud VM session launch does not carry"
         );
     }
-    if *agent_software == AgentSoftware::Muse {
+    // Muse and Cursor CLI read no endpoint variable: the launcher's `--llm-api`
+    // becomes their `--base-url` / `--endpoint`.
+    if matches!(
+        agent_software,
+        AgentSoftware::Muse | AgentSoftware::CursorCli
+    ) {
         anyhow::bail!(
             "agent `{agent}` takes its LLM provider endpoint only on the command line \
              (`--llm-api`), which a cloud VM session launch does not carry"
+        );
+    }
+    if *agent_software == AgentSoftware::AntiGravity {
+        anyhow::bail!(
+            "agent `{agent}` reads no LLM provider endpoint or key; it authenticates with its \
+             own stored login, so a cloud VM session launch cannot pin it to the session's provider"
         );
     }
     let mut env_vars = Vec::new();
@@ -4750,7 +4777,19 @@ impl TaskExecutor {
         Ok(())
     }
 
-    /// Inject newline-terminated terminal input into a connected recorder.
+    /// Inject terminal input into a connected recorder, ended with Enter as
+    /// a terminal sends it: a carriage return (`\r`).
+    ///
+    /// A TUI agent reads its terminal in raw mode, where Enter is `\r` and a
+    /// line feed is Ctrl+J: Claude Code's input inserts a line break for it
+    /// and does not submit, so a message ended with `\n` was typed into its
+    /// prompt and never sent (found by the Manager's full-loop end-to-end
+    /// test: the Manager's decision reached the leaf's terminal and the leaf
+    /// never ran its next turn). A program reading its terminal line by line
+    /// (canonical mode) gets the `\r` translated to `\n` by the terminal
+    /// (`ICRNL`, <https://man7.org/linux/man-pages/man3/termios.3.html>), so
+    /// it reads one line, as before. Line feeds inside `message` are kept:
+    /// a TUI shows them as line breaks within the one message.
     ///
     /// This is the fallback delivery route for a live session whose launcher
     /// registered no structured-prompt consumer (every one-turn
@@ -4762,7 +4801,7 @@ impl TaskExecutor {
     /// a silent success.
     pub async fn inject_message(&self, session_id: &str, message: &str) -> anyhow::Result<()> {
         let mut payload = message.as_bytes().to_vec();
-        payload.push(b'\n');
+        payload.push(b'\r');
         self.deliver_terminal_control(session_id, TaskManagerMessage::InjectInput(payload))
             .await
     }
@@ -5279,14 +5318,17 @@ impl TaskExecutor {
         )
     }
 
-    /// Department SaaS Connectors M7f (operator decision E): refuse a session
-    /// whose task's Extension set has a connector declaring `shield_patterns`,
-    /// before its workspace is provisioned and before its launch is routed
-    /// (local, a remote REST executor or a delegated VM). No route from this
-    /// server hands the patterns to the session's LLM proxy
-    /// ([`crate::extras_consume::SERVER_LAUNCH_UNSHIELDED_WHY`]). A session
-    /// whose task named no Extensions is not consumed and so not checked.
-    async fn refuse_unshielded_connector_shield_patterns(
+    /// Department SaaS Connectors M7f (operator decision E) and decision F3:
+    /// refuse a session whose task's Extension set has a connector declaring
+    /// `shield_patterns`, or, under a third-party grant, a connector declaring
+    /// a credential, before its workspace is provisioned and before its launch
+    /// is routed (local, a remote REST executor or a delegated VM). No route
+    /// from this server hands the patterns to the session's LLM proxy
+    /// ([`crate::extras_consume::SERVER_LAUNCH_UNSHIELDED_WHY`]), and no broker
+    /// may hold a third-party session's connector credential until M8. A
+    /// session whose task named no Extensions is not consumed and so not
+    /// checked.
+    async fn refuse_unlaunchable_connector_set(
         &self,
         session_id: &str,
         internal_session: &crate::models::InternalSession,
@@ -5296,12 +5338,15 @@ impl TaskExecutor {
             return Ok(());
         };
         let scope = self.extras_config_scope(session_id, internal_session).await;
-        crate::extras_consume::refuse_unshielded_connector_shield_patterns(
+        crate::extras_consume::refuse_unlaunchable_connector_set(
             &self.db,
             &scope,
             &request,
             &Self::extras_store_with_builtins(),
             &self.entitlement_source,
+            // The grant marker of this process, as the gateway this path
+            // wraps connector servers in is told (`translate_and_materialize`).
+            ah_config_types::session_trust::third_party_grant_presence_from_env(),
         )
         .await
         .with_context(|| format!("refusing to launch session {session_id}"))
@@ -6017,13 +6062,13 @@ impl TaskExecutor {
             }
         };
 
-        // Department SaaS Connectors M7f (decision E): a task whose
-        // connectors declare `shield_patterns` cannot run from this server,
+        // Department SaaS Connectors M7f (decision E) and decision F3: a task
+        // whose connectors declare `shield_patterns`, or a third-party task
+        // whose connectors declare credentials, cannot run from this server,
         // whichever way it would be routed below; it is refused before its
         // workspace is provisioned, and its own record says why.
-        if let Err(error) = self
-            .refuse_unshielded_connector_shield_patterns(session_id, &internal_session)
-            .await
+        if let Err(error) =
+            self.refuse_unlaunchable_connector_set(session_id, &internal_session).await
         {
             error!(session_id = %session_id, error = %format!("{error:#}"), "refusing to launch");
             let _ = self

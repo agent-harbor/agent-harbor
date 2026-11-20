@@ -21,6 +21,13 @@ Automate GNU Screen sessions, windows, and regions using its CLI and `-X` comman
 
 ## Creating a New Tab With Split Layout
 
+> **Layout changed (☐ proposed 2026-10-23).** A task window now holds **one pane** running
+> the Agent Harbor session TUI; a terminal, a changes viewer and an editor are opened from it
+> on demand as a new window or a pane beside it
+> ([TUI-PRD.md → Task Window and Workspace Tools](../TUI-PRD.md#task-window-and-workspace-tools)).
+> The split recipe below remains the backend's primitive for that second step — opening a
+> tool beside the session pane — not a layout opened at launch.
+
 Agent Harbor uses GNU Screen's layout system to organize task workspaces. The implementation follows this pattern:
 
 ### Initial Setup (One-Time)

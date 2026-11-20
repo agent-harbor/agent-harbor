@@ -339,11 +339,14 @@ pub struct ConvertedSession {
     pub covered: CoveredBytes,
     /// Every native record is one the agent's format is known to write
     /// (`specs/Native-Session-Migration.md` R2): set only for a format whose
-    /// record vocabulary is pinned (Claude Code, Codex, Muse), and for a
+    /// record vocabulary is pinned (Claude Code, Codex, Grok, Muse), and for a
     /// store session whose store holds no record of it. A conversion with no
     /// conversation event and this set is an [`EmptySession`], not a refusal
     /// of the wrong file.
     pub recognized_records_only: bool,
+    /// The native records the converter did not understand (carried raw as
+    /// not understood, or not JSON), apart from those carried raw by design.
+    pub unrecognized_records: u64,
 }
 
 /// The refusal of a session with nothing to import: its records are all the
@@ -378,6 +381,55 @@ impl std::fmt::Display for EmptySession {
 }
 
 impl std::error::Error for EmptySession {}
+
+/// The refusal of a conversion that found no conversation event although
+/// not every record is one the agent writes without conversation (R2 of
+/// `specs/Native-Session-Migration.md`): some record is not understood, so
+/// the file may not be a session of this agent, or its format drifted.
+/// Unlike [`EmptySession`] this is a failure. Its message names the path;
+/// `ah session-file audit` reports only its structural class
+/// ([`NoConversationEvents::class`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NoConversationEvents {
+    pub agent: SessionFileAgent,
+    pub path: PathBuf,
+    /// The native records read.
+    pub native_records: u64,
+    /// How many of them the converter did not understand (carried raw as
+    /// not understood, or not JSON).
+    pub unrecognized_records: u64,
+}
+
+impl NoConversationEvents {
+    /// The structural class of the refusal, which never quotes a record or
+    /// a path: `no-conversation-events`, with `:unrecognized-records` when
+    /// some record was not understood (the usual cause: a record type the
+    /// reader does not know, which the audit lists as `unknown`) and
+    /// `:all-known-records` when every record was understood but none
+    /// converted and the agent's record vocabulary is not pinned.
+    pub fn class(&self) -> &'static str {
+        if self.unrecognized_records > 0 {
+            "no-conversation-events:unrecognized-records"
+        } else {
+            "no-conversation-events:all-known-records"
+        }
+    }
+}
+
+impl std::fmt::Display for NoConversationEvents {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "parsed no conversation events from {} as a {} session ({} native records, all \
+             carried raw); is this the right file and --agent?",
+            self.path.display(),
+            self.agent.as_str(),
+            self.native_records
+        )
+    }
+}
+
+impl std::error::Error for NoConversationEvents {}
 
 /// The _covered bytes_ of a converted session (`specs/Fleet-Session-Archive.md`
 /// §3 "Native-file check"): a JSONL session file up to and including its last
@@ -580,13 +632,13 @@ fn require_conversation_events(
             }
             .into());
         }
-        bail!(
-            "parsed no conversation events from {} as a {} session ({} native records, all \
-             carried raw); is this the right file and --agent?",
-            path.display(),
-            agent.as_str(),
-            converted.stats.native_records
-        );
+        return Err(NoConversationEvents {
+            agent,
+            path: path.to_path_buf(),
+            native_records: converted.stats.native_records,
+            unrecognized_records: converted.unrecognized_records,
+        }
+        .into());
     }
     Ok(converted)
 }
@@ -1122,6 +1174,7 @@ impl FrameBuilder {
             warnings: self.warnings,
             covered: CoveredBytes::default(),
             recognized_records_only: false,
+            unrecognized_records: self.unrecognized_records,
         }
     }
 }
@@ -1493,6 +1546,15 @@ fn convert_lines(header: &ImportHeader, format: RecordFormat, bytes: &[u8]) -> C
             // A Codex rollout says what it is in its `session_meta` header,
             // as `holds_recognized_records` requires of a read.
             RecordFormat::Codex => builder.session_headers > 0,
+            // The Grok reader converts or names a reason for every record
+            // type it knows and hands any other on as `Unknown`
+            // (`GrokSessionWatcher::no_event_reason`), so a transcript whose
+            // every record was understood and none converted is an empty
+            // session: Grok 1.0.77 writes `chat_history.jsonl` with its
+            // `system` record when a session starts, and the skill and memory
+            // listing (a synthetic `system_reminder` user record) right after
+            // it, before the user's first prompt (FSA2m, m1-mini).
+            RecordFormat::Grok => builder.stats.native_records > 0,
             // No other line format's record vocabulary is pinned yet.
             _ => false,
         };

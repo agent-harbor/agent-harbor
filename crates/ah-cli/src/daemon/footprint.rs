@@ -539,7 +539,7 @@ async fn measure_phase(pid: u32) -> Result<PhaseFootprint> {
     let idle_cpu_pct = process.cpu_usage() as f64;
 
     let threads = count_threads(pid)?;
-    let fds = count_fds(pid);
+    let fds = count_fds(pid)?;
 
     Ok(PhaseFootprint {
         rss_bytes,
@@ -578,21 +578,35 @@ fn count_threads(pid: u32) -> Result<u64> {
 // Counting open FDs cross-platform is intentionally minimal: /proc/{pid}/fd
 // is the canonical Linux source; macOS would need libproc; Windows uses
 // GetProcessHandleCount but the daemon is Unix-only today, so we report 0.
+//
+// On Linux an unreadable directory is an error, not a count of 0: the kernel
+// refuses it for a non-dumpable daemon (APR-AREQ6, a daemon started with
+// `AH_LOGIN_AUTO_PROVISION=1`), even to its own user, and a report of 0 fds
+// would be taken for a measurement.
 #[cfg(target_os = "linux")]
-fn count_fds(pid: u32) -> u64 {
+fn count_fds(pid: u32) -> Result<u64> {
     let path = PathBuf::from(format!("/proc/{pid}/fd"));
     match std::fs::read_dir(&path) {
-        Ok(entries) => entries.filter(|e| e.is_ok()).count() as u64,
-        Err(_) => 0,
+        Ok(entries) => Ok(entries.filter(|e| e.is_ok()).count() as u64),
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => Err(anyhow!(
+            "the daemon's open file descriptors cannot be counted: {} is refused \
+             ({error}): the daemon is non-dumpable, as one that provisions \
+             approval surfaces is (AH_LOGIN_AUTO_PROVISION=1 in its \
+             environment); measure it without that setting",
+            path.display()
+        )),
+        Err(error) => {
+            Err(error).with_context(|| format!("reading the fd directory {}", path.display()))
+        }
     }
 }
 
 // Only `measure_phase` (unix-only) calls this, so no Windows fallback is
 // needed — restrict the non-linux path to unix hosts.
 #[cfg(all(unix, not(target_os = "linux")))]
-fn count_fds(pid: u32) -> u64 {
+fn count_fds(pid: u32) -> Result<u64> {
     let _ = pid;
-    0
+    Ok(0)
 }
 
 #[cfg(unix)]
@@ -615,6 +629,78 @@ async fn wait_for_pid_file_with_tm_sock(path: &std::path::Path, timeout: Duratio
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Issue `2026-11-17-a-client-cannot-tell-that-a-non-dumpable-daemon-runs-its-own-package`:
+    /// a non-dumpable daemon's fd count is reported as unavailable, with the
+    /// reason, instead of as 0. A process's own fds are always countable.
+    /// Without `CAP_SYS_PTRACE` the kernel refuses the non-dumpable child's
+    /// `/proc/<pid>/fd`; a privileged run can read it and counts it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_non_dumpable_daemons_fd_count_is_an_error_not_zero() {
+        assert!(count_fds(std::process::id()).expect("own fds") > 0);
+        let mut child = std::process::Command::new("/proc/self/exe")
+            .args([
+                "--exact",
+                "daemon::footprint::tests::helper_non_dumpable_wait",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn helper");
+        // The helper prints its marker once it is non-dumpable; the read is
+        // bounded so a helper that never prints cannot hang the test.
+        let stdout = child.stdout.take().expect("helper stdout");
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            use std::io::BufRead;
+            let ready = std::io::BufReader::new(stdout)
+                .lines()
+                .map_while(Result::ok)
+                .any(|line| line.contains("NONDUMPABLE"));
+            let _ = sender.send(ready);
+        });
+        let ready = receiver.recv_timeout(Duration::from_secs(60)).unwrap_or(false);
+        let counted = count_fds(child.id());
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(ready, "the helper became non-dumpable");
+        let status = std::fs::read_to_string("/proc/self/status").expect("own status");
+        let effective = status
+            .lines()
+            .find_map(|line| line.strip_prefix("CapEff:"))
+            .and_then(|caps| u64::from_str_radix(caps.trim(), 16).ok())
+            .expect("CapEff");
+        // capability(7): CAP_SYS_PTRACE is capability number 19.
+        if effective & (1 << 19) == 0 {
+            let error = counted.expect_err("a refused fd directory is not a count");
+            assert!(format!("{error:#}").contains("non-dumpable"), "{error:#}");
+        } else {
+            assert!(counted.expect("a privileged run reads it") > 0);
+        }
+    }
+
+    /// Helper process for [`a_non_dumpable_daemons_fd_count_is_an_error_not_zero`]:
+    /// becomes non-dumpable, says so, and waits until its stdin closes.
+    /// Ignored, so it never runs on its own.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "helper process of a_non_dumpable_daemons_fd_count_is_an_error_not_zero"]
+    fn helper_non_dumpable_wait() {
+        use std::io::{Read, Write};
+        // SAFETY: `prctl(PR_SET_DUMPABLE)` takes only integer arguments and
+        // touches no memory of this process.
+        assert_eq!(unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) }, 0);
+        let mut stdout = std::io::stdout();
+        stdout.write_all(b"\nNONDUMPABLE\n").expect("write marker");
+        stdout.flush().expect("flush marker");
+        let mut sink = String::new();
+        let _ = std::io::stdin().read_to_string(&mut sink);
+    }
 
     #[cfg(unix)]
     #[tokio::test]

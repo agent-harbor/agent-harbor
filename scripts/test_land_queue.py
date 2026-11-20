@@ -69,7 +69,9 @@ and what was checked out: the two facts the queue is responsible for.
 from __future__ import annotations
 
 import base64
+import contextlib
 import dataclasses
+import io
 import json
 import os
 import shutil
@@ -194,11 +196,40 @@ if delay.exists():
         time.sleep(0.25)
         with open(CONTROL / "holds.log", "a") as log:
             log.write(f"during {{time.time():.1f}} - {{holds()}}\n")
+# A refusal by the reproducibility check of the queue's own workspace, after
+# every gate hook passed: what ``repro check --mode=pre-push`` prints.
+own = CONTROL / "refuse-own"
+only_if = CONTROL / "refuse-own-if"  # refuse only a tree holding this file (a candidate's own lock)
+refused = own.exists() and not errors and (not only_if.exists() or only_if.read_text().strip() in files)
 with open(CONTROL / "gate.log", "a") as log:
-    log.write(f"{{tree}} {{'fail' if errors else 'pass'}}\n")
+    log.write(f"{{tree}} {{'fail' if errors else 'refused' if refused else 'pass'}}\n")
+if errors:
+    # prek's header for a failed hook, then the hook's own output.
+    print("lint (whole workspace)..........Failed")
+elif not refused:
+    print("lint (whole workspace)..........Passed")
 print("\n".join(errors))
-sys.exit(1 if errors else 0)
+if refused:
+    print(own.read_text())
+elif own.exists() and not only_if.exists() and errors:
+    print(own.read_text())
+sys.exit(1 if errors or refused else 0)
 '''
+
+#: What ``repro check --mode=pre-push`` printed when it refused the queue's own
+#: push on nixos-ci-bare-004 (2026-11-19, log 20261119T123126Z), trimmed.
+OWN_REFUSAL = (
+    "repro check: committed solved-graph lock present (/q/agent-harbor/repro.lock)\n"
+    "repro check: mode=pre-push project=agent-harbor branch=landing-queue-host\n"
+    "repro check: agent-harbor: committed_lock_sibling_pin_stale \u2014 run `repro lock refresh /q/agent-harbor`, "
+    "commit repro.lock, then re-push [reprobuild-packages (../reprobuild-packages): repro.lock pins adb067c4c366, "
+    "checkout is at 29b7bb9bac83 (ahead)]\n"
+    "repro check: lock coherence: 1 needing attention, 0 informational\n"
+    "repro check:   agent-harbor: checked out b1d636f547c7\n"
+    "repro check: info: /q/agent-harbor/flake.nix:186 pins input 'x' at 3536c2efdbb9; no reason stated\n"
+    "error: failed to push some refs to 'https://github.com/agent-harbor/agent-harbor'\n"
+)
+
 
 #: Moves `agents` to the commit named in `move-to` just before accepting a
 #: push, so the push loses the race exactly as on GitHub ("cannot lock ref").
@@ -1050,6 +1081,118 @@ class QueueTests(Harness, unittest.TestCase):
                 self.assertEqual(q.metrics["landing_lease_reclaims_total"], int(taken))
                 clock[0] += q.c.lease_stale_seconds + 1  # let the next case start from a stale lease
 
+    def test_a_failed_lease_push_is_not_logged_as_another_holder(self) -> None:
+        """A lease push that fails says so; only a live other holder is "another instance" (hand-off, 07:21 on bare-004)."""
+
+        lines: list[str] = []
+        q = self.make_queue("q", use_lease=True)
+        q.log = lines.append
+        subprocess.run(["git", "-C", str(q.c.store), "remote", "set-url", "--push", "origin", str(self.tmp / "no-such-store")],
+                       check=True, capture_output=True)
+        self.assertFalse(q.step())
+        self.assertTrue(any("could not push the lease" in line for line in lines), lines)
+        self.assertFalse(any("another queue instance" in line for line in lines), lines)
+
+        lines.clear()
+        holder = self.make_queue("holder", use_lease=True, instance="elsewhere.example:42")
+        self.assertTrue(holder.acquire_lease())
+        other = self.make_queue("other", use_lease=True)
+        other.log = lines.append
+        self.assertFalse(other.step())
+        self.assertIn("another queue instance (elsewhere.example:42) holds the lease; standing by", lines)
+
+    # -- status: the queue's own health (§4) ------------------------------------
+
+    def status(self) -> str:
+        """What ``just land-status`` (no ``--branch``) prints, read from a manager's clone of the store."""
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(lq.main(["status", "--store", str(self.manager_store.path)]), 0)
+        return out.getvalue()
+
+    def test_status_without_a_branch_reports_the_queue_s_own_health(self) -> None:
+        """Gate host, unit and its level, running since, depth and last landing (agent-upgrades, 2026-11-17).
+
+        A system-level ``systemctl is-active`` on the gate host said ``inactive``
+        while the queue ran as a user unit; the status names the level.
+        """
+
+        self.push(self.session("one"), ("one.rs", "fn one\n"))
+        q = self.make_queue("q", use_lease=True, instance="gate-host:4242",
+                            service_unit=("agent-harbor-land-queue.service", "user"))
+        self.assertTrue(q.step())
+        first = self.status()
+        health = first.splitlines()[0]
+        self.assertIn("gate host gate-host (pid 4242)", health)
+        self.assertIn("user unit agent-harbor-land-queue.service (systemctl --user status agent-harbor-land-queue.service)", health)
+        self.assertIn("running since ", health)
+        self.assertRegex(first, r"\n  depth 1 ready candidate\(s\) measured at \d{4}-", "the depth collect measured is published at once, with when")
+        self.assertIn("last landing: one@", first)
+        self.assertIn("one [active]", first, "the branches are still listed")
+
+        self.assertFalse(q.step())
+        self.assertRegex(self.status(), r"\n  depth 0 ready", "a changed depth is published again")
+
+    def test_a_queue_that_cannot_republish_its_lease_stands_by_instead_of_landing(self) -> None:
+        """Publishing the measured depth renews the lease; losing it there stops the round (§4)."""
+
+        sha = self.push(self.session("one"), ("one.rs", "fn one\n"))
+        q = self.make_queue("q", use_lease=True)
+        real = q.acquire_lease
+        calls: list[int] = []
+
+        def first_only() -> bool:
+            calls.append(1)
+            return real() if len(calls) == 1 else False
+
+        q.acquire_lease = first_only
+        self.assertFalse(q.step())
+        self.assertEqual(len(calls), 2, "the depth changed, so the lease was renewed after collect")
+        self.assertEqual(self.landed_snapshots(self.base), [], f"{sha[:12]} must not land without the lease")
+
+    def test_status_says_when_no_queue_holds_the_lease_or_its_heartbeat_is_stale(self) -> None:
+        self.assertIn("no queue instance holds the lease", self.status().splitlines()[0])
+
+        clock = [time.time() - 3600]
+        q = self.make_queue("q", use_lease=True, clock=lambda: clock[0], service_unit=None)
+        self.assertTrue(q.acquire_lease())
+        health = self.status().splitlines()[0]
+        self.assertIn("not running under a systemd unit", health)
+        self.assertIn("heartbeat 60 min ago: STALE", health)
+
+    def test_a_lease_with_unreadable_fields_still_reports_the_rest(self) -> None:
+        """``status`` must not fail on a lease another version wrote (review, 2026-11-17)."""
+
+        store = self.manager_store.path
+        tree = lq.git(store, "mktree", input_text="").stdout.strip()
+        message = "landing queue lease\n\nholder=gate-host:7\nheartbeat=not-a-number\nstarted=\ndepth=3\n"
+        commit = lq.git(store, "commit-tree", tree, "-m", message, env={**os.environ, **lq._bot_identity()}).stdout.strip()
+        lq.git(store, "push", "-q", "--no-verify", "origin", f"{commit}:refs/landing/{lq.REPO}/lease")
+        health = self.status().splitlines()
+        self.assertIn("gate host gate-host (pid 7)", health[0])
+        self.assertIn("heartbeat unknown", health[0])
+        self.assertNotIn("running since", health[0])
+        self.assertTrue(any(line.startswith("  depth 3 ready") for line in health), health)
+
+    def test_the_service_unit_and_its_level_are_read_from_the_cgroup(self) -> None:
+        cases = {
+            "0::/user.slice/user-1004.slice/user@1004.service/app.slice/agent-harbor-land-queue.service\n":
+                ("agent-harbor-land-queue.service", "user"),
+            "0::/system.slice/agent-harbor-land-queue.service\n": ("agent-harbor-land-queue.service", "system"),
+            "0::/user.slice/user-1004.slice/session-3.scope\n": None,
+            # A unit that delegates its cgroup runs in a sub-cgroup of it.
+            "0::/user.slice/user-1004.slice/user@1004.service/app.slice/agent-harbor-land-queue.service/payload\n":
+                ("agent-harbor-land-queue.service", "user"),
+            # cgroup v1: no unified line; systemd's own hierarchy names the unit.
+            "12:pids:/user.slice\n1:name=systemd:/user.slice/user-1004.slice/user@1004.service/agent-harbor-land-queue.service\n":
+                ("agent-harbor-land-queue.service", "user"),
+            "": None,
+        }
+        for text, expected in cases.items():
+            with self.subTest(cgroup=text):
+                self.assertEqual(lq.service_unit_of(text), expected)
+
     def test_a_queue_that_stops_releases_its_lease(self) -> None:
         """A clean stop (SIGTERM ends ``run``) hands the lease over at once (§4)."""
 
@@ -1199,6 +1342,201 @@ class QueueTests(Harness, unittest.TestCase):
         self.assertEqual(len(self.gate_log()), gates, "no gate run while paused")
         self.assertIn("landing_gate_suspect 2", (self.tmp / "q.prom").read_text())
 
+    # -- the queue's own refusals (§3.5) ----------------------------------------
+
+    def test_a_refusal_of_the_queues_own_push_alerts_and_bounces_no_one(self) -> None:
+        """nixos-ci-bare-004, 2026-11-19: ``repro check`` refused every queue push
+        for its own sibling checkout (committed_lock_sibling_pin_stale) after
+        every gate hook passed; the queue read that as twelve reds and bounced
+        ux-home for it."""
+
+        (self.control / "refuse-own").write_text(OWN_REFUSAL)
+        one = self.push(self.session("one"), ("one.rs", "x\n"))
+        q = self.make_queue(alert="ops-host:ops@mgr")
+        q.step()
+        self.assertIsNone(self.bounce("one", one), "a refusal of the queue's own push bounces no candidate")
+        self.assertEqual(self.agents(), self.base)
+        self.assertEqual(q.suspect, 0, "nor does it count as a candidate's red")
+        self.assertEqual(q.state["queue_error"]["codes"], ["committed_lock_sibling_pin_stale"])
+        [alert] = self.sent("ops-host:ops@mgr")
+        self.assertIn("committed_lock_sibling_pin_stale", alert)
+        self.assertIn("repro lock refresh", alert, "the alert carries the check's own remedy")
+        self.assertIn("landing_queue_errors_total 1", (self.tmp / "q.prom").read_text())
+        gates = len(self.gate_log())
+        self.assertFalse(q.step(), "the queue pauses after its own error")
+        self.assertEqual(len(self.gate_log()), gates)
+
+        q.suspect_until = 0.0  # the pause is over; the same error again
+        q.step()
+        self.assertIsNone(self.bounce("one", one))
+        self.assertEqual(len(self.sent("ops-host:ops@mgr")), 1, "the same error is alerted once")
+
+        (self.control / "refuse-own").unlink()
+        q.suspect_until = 0.0
+        q.step()
+        self.assertEqual(self.landed_snapshots(self.base), [one], "the candidate lands once the host is fixed")
+        self.assertIsNone(q.state.get("queue_error"))
+        self.assertEveryTipGated()
+
+    def test_a_gate_hook_failure_stays_red_even_beside_an_own_refusal(self) -> None:
+        (self.control / "refuse-own").write_text(OWN_REFUSAL)
+        bad = self.push(self.session("bad"), ("bad.rs", "LINT\n"))
+        q = self.make_queue(alert="ops-host:ops@mgr")
+        q.step()
+        self.assertEqual(self.bounce("bad", bad)["reason"], lq.RED)
+        self.assertIsNone(q.state.get("queue_error"))
+        self.assertEqual(self.sent("ops-host:ops@mgr"), [])
+
+    def test_a_queue_error_is_published_with_the_lease_for_land_status(self) -> None:
+        (self.control / "refuse-own").write_text(OWN_REFUSAL)
+        self.push(self.session("one"), ("one.rs", "x\n"))
+        q = self.make_queue(use_lease=True)
+        q.step()
+        q.lease_renewed_at = float("-inf")
+        self.assertTrue(q.acquire_lease())
+        status = "\n".join(lq.queue_health(self.manager_store, time.time()))
+        self.assertIn("QUEUE ERROR", status)
+        self.assertIn("committed_lock_sibling_pin_stale", status)
+
+    def test_a_refusal_of_one_candidates_tree_cannot_hold_the_others(self) -> None:
+        """A refusal the candidate's own tree causes (its lock leaves a sibling
+        out, say) is first a queue error; the batch lands one at a time, and
+        when the same candidate is refused again after another landed, it is
+        bounced."""
+
+        (self.control / "refuse-own").write_text(OWN_REFUSAL)
+        (self.control / "refuse-own-if").write_text("bad.lock")
+        bad = self.push(self.session("bad"), ("bad.lock", "x\n"))
+        good = self.push(self.session("good"), ("good.rs", "x\n"))
+        q = self.make_queue()
+        q.state["seen"] = {"bad": {"sha": bad, "first_seen": 1}, "good": {"sha": good, "first_seen": 2}}
+        q.step()
+        self.assertEqual(self.landed_snapshots(self.base), [good], "the other candidate is not held")
+        self.assertIsNone(self.bounce("bad", bad), "a first refusal bounces no one")
+        q.suspect_until = 0.0
+        q.step()
+        self.assertEqual(self.bounce("bad", bad)["reason"], lq.RED)
+        self.assertIn("committed_lock_sibling_pin_stale", self.bounce("bad", bad)["detail"])
+        self.assertEveryTipGated()
+
+    def test_an_alert_that_was_not_delivered_is_sent_again(self) -> None:
+        (self.control / "refuse-own").write_text(OWN_REFUSAL)
+        (self.control / "refuse").write_text("ops-host:ops@mgr")
+        self.push(self.session("one"), ("one.rs", "x\n"))
+        q = self.make_queue(alert="ops-host:ops@mgr")
+        q.step()
+        self.assertFalse(q.state["queue_error"]["alerted"])
+        (self.control / "refuse").unlink()
+        q.suspect_until = 0.0
+        q.step()
+        self.assertTrue(q.state["queue_error"]["alerted"])
+        q.suspect_until = 0.0
+        q.step()
+        self.assertEqual(len(self.ah_calls("ops-host:ops@mgr")), 2, "one failed delivery, one delivered, no more")
+
+    # -- siblings at the lock's pins (§3.3) ------------------------------------
+
+    def sibling(self, name: str) -> tuple[Path, list[str]]:
+        """A sibling repository beside the queue's checkout, with two published commits."""
+
+        remote = self.tmp / f"{name}.git"
+        self.run_git(self.tmp, "init", "-q", "--bare", "-b", "agents", str(remote))
+        work = self.tmp / f"{name}-author"
+        self.run_git(self.tmp, "clone", "-q", str(remote), str(work))
+        self.run_git(work, "checkout", "-q", "-b", "agents")
+        # ``keep`` is the same in both commits: a local edit of it survives a checkout.
+        shas = [self.write_commit(work, {"v": f"{i}\n", "keep": "k\n"}, f"v{i}") for i in range(2)]
+        self.run_git(work, "push", "-q", "origin", "agents")
+        self.declare(name)
+        return remote, shas
+
+    def declare(self, name: str) -> None:
+        """Declares ``name`` in the workspace (``repos/<name>.toml``) the queue's checkout sits in."""
+
+        (self.tmp / "repos").mkdir(exist_ok=True)
+        (self.tmp / "repos" / f"{name}.toml").write_text(f'schema = "reprobuild.workspace.repo.v2"\n\n[repo]\nname = "{name}"\npath = "{name}"\n')
+
+    def lock_pinning(self, name: str, url: str, rev: str) -> str:
+        return (
+            'schema = "reprobuild.solved-graph-lock.v3"\n\n[lock]\n'
+            f'deps = [{{ name = "agent-harbor", self = "true", coord_kind = "vcs", revision = "{self.base}" }}, '
+            f'{{ name = "{name}", coord_kind = "vcs", url = "{url}", revision = "{rev}" }}]\n'
+        )
+
+    def test_the_gate_runs_with_siblings_at_the_revisions_the_lock_pins(self) -> None:
+        remote, (old, new) = self.sibling("pkgs")
+        q = self.make_queue()
+        here = self.clone(remote, "pkgs")  # beside the queue's checkout, at the newer commit
+        self.run_git(here, "checkout", "-q", "-b", "landing-queue-host")
+        self.assertEqual(self.out(here, "rev-parse", "HEAD"), new)
+        one = self.push(self.session("one"), ("repro.lock", self.lock_pinning("pkgs", str(remote), old)))
+        q.step()
+        self.assertEqual(self.landed_snapshots(self.base), [one])
+        self.assertEqual(self.out(here, "rev-parse", "HEAD"), old, "the sibling is checked out at the lock's pin")
+        self.assertEqual(self.out(here, "rev-parse", "landing-queue-host"), new, "detached: its branch is left as it was")
+
+    def test_a_lock_moves_no_undeclared_repository(self) -> None:
+        remote, (old, new) = self.sibling("pkgs")
+        q = self.make_queue()
+        here = self.clone(remote, "pkgs")
+        (self.tmp / "repos" / "pkgs.toml").unlink()  # a checkout the workspace does not declare
+        one = self.push(self.session("one"), ("repro.lock", self.lock_pinning("pkgs", str(remote), old)))
+        q.step()
+        self.assertEqual(self.landed_snapshots(self.base), [one])
+        self.assertEqual(self.out(here, "rev-parse", "HEAD"), new, "an undeclared name moves nothing")
+
+    def test_a_lock_never_moves_the_queues_own_checkout(self) -> None:
+        q = self.make_queue()
+        self.declare("q-checkout")  # even when the workspace declares it
+        lock = (
+            'schema = "reprobuild.solved-graph-lock.v3"\n\n[lock]\n'
+            f'deps = [{{ name = "q-checkout", coord_kind = "vcs", url = "x", revision = "{self.base}" }}]\n'
+        )
+        one = self.push(self.session("one"), ("repro.lock", lock))
+        q.step()
+        self.assertEqual(self.landed_snapshots(self.base), [one])
+        self.assertEqual(self.agents(), self.out(q.c.checkout, "rev-parse", "HEAD"), "the gated checkout is the landed tip, not the lock's pin")
+
+    def test_a_pin_on_no_branch_of_the_siblings_origin_is_a_queue_error(self) -> None:
+        remote, _ = self.sibling("pkgs")
+        q = self.make_queue()
+        here = self.clone(remote, "pkgs")
+        local = self.write_commit(here, {"local": "x\n"}, "never pushed")
+        self.run_git(here, "checkout", "-q", "HEAD~1")
+        one = self.push(self.session("one"), ("repro.lock", self.lock_pinning("pkgs", str(remote), local)))
+        q.step()
+        self.assertIsNone(self.bounce("one", one))
+        self.assertEqual(q.state["queue_error"]["codes"], ["sibling_not_pinned"])
+        self.assertIn("on no branch of its origin", q.state["queue_error"]["detail"])
+
+    def test_a_pin_the_sibling_lacks_is_fetched(self) -> None:
+        remote, (old, _) = self.sibling("pkgs")
+        q = self.make_queue()
+        self.run_git(self.tmp, "init", "-q", "-b", "main", str(self.tmp / "pkgs"))
+        here = self.tmp / "pkgs"
+        self.run_git(here, "remote", "add", "origin", str(remote))
+        self.write_commit(here, {"other": "x\n"}, "unrelated")
+        self.push(self.session("one"), ("repro.lock", self.lock_pinning("pkgs", str(remote), old)))
+        q.step()
+        self.assertEqual(self.out(here, "rev-parse", "HEAD"), old)
+
+    def test_a_sibling_that_cannot_be_pinned_is_a_queue_error_not_a_red(self) -> None:
+        remote, (old, _) = self.sibling("pkgs")
+        q = self.make_queue(alert="ops-host:ops@mgr")
+        here = self.clone(remote, "pkgs")
+        # A file both pins share: git would carry the edit across a checkout,
+        # so only the queue's own refusal keeps the sibling untouched.
+        (here / "keep").write_text("local edit\n")
+        one = self.push(self.session("one"), ("repro.lock", self.lock_pinning("pkgs", str(remote), old)))
+        gates = len(self.gate_log())
+        q.step()
+        self.assertEqual(len(self.gate_log()), gates, "no gate runs on a workspace the lock does not describe")
+        self.assertIsNone(self.bounce("one", one))
+        self.assertEqual((here / "keep").read_text(), "local edit\n")
+        self.assertEqual(self.out(here, "rev-parse", "HEAD"), self.out(remote, "rev-parse", "agents"), "the sibling did not move")
+        self.assertIn("pkgs", q.state["queue_error"]["detail"])
+        self.assertEqual(len(self.sent("ops-host:ops@mgr")), 1)
+
     def test_a_gate_that_times_out_twice_bounces(self) -> None:
         (self.control / "sleep").write_text("5")
         sha = self.push(self.session("slow"), ("slow.rs", "x\n"))
@@ -1306,6 +1644,37 @@ class DiagnosticsTests(unittest.TestCase):
         "  error: could not compile `gamma` (lib) due to 1 previous error\n"
         "   --> /nix/store/abc-dep/src/lib.rs:1:1\n"
     )
+
+    def test_a_reproducibility_refusal_after_passing_hooks_is_the_queues_own(self) -> None:
+        log = "clippy (whole workspace)......Passed\n" + OWN_REFUSAL
+        self.assertEqual(lq.own_refusal(log)[0], ["committed_lock_sibling_pin_stale"])
+        self.assertIn("repro lock refresh", lq.own_refusal(log)[1])
+
+    def test_a_failed_hook_makes_any_refusal_a_red(self) -> None:
+        self.assertIsNone(lq.own_refusal(self.LOG + OWN_REFUSAL))
+
+    def test_any_property_the_check_fails_is_named(self) -> None:
+        log = (
+            "repro check: mode=pre-push project=agent-harbor branch=b\n"
+            "repro check: reprobuild-packages: dirty [2 files]\n"
+            "repro check: platform: lock-backend-unreachable \u2014 retry\n"
+            "repro check: lock coherence: 1 needing attention, 0 informational\n"
+        )
+        self.assertEqual(lq.own_refusal(log)[0], ["dirty", "lock-backend-unreachable"])
+
+    def test_a_check_that_refused_without_a_named_property_is_still_the_queues(self) -> None:
+        log = "repro check: mode=pre-push project=agent-harbor branch=b\nrepro check: error: cannot read the lock\n"
+        self.assertEqual(lq.own_refusal(log)[0], ["repro_check_refused"])
+
+    def test_a_passing_check_is_no_refusal(self) -> None:
+        log = "repro check: mode=pre-push project=agent-harbor branch=b\nrepro check: OK\nerror: failed to push some refs\n"
+        self.assertIsNone(lq.own_refusal(log))
+
+    def test_advisory_and_informational_check_lines_are_no_refusal(self) -> None:
+        advisory = "".join(line + "\n" for line in OWN_REFUSAL.splitlines() if "committed_lock_sibling_pin_stale" not in line)
+        self.assertEqual(lq.own_refusal(advisory)[0], ["repro_check_refused"], "notices are never named as a property")
+        self.assertIsNone(lq.own_refusal(advisory + "repro check: OK\n"))
+        self.assertIsNone(lq.own_refusal(""), "no check ran")
 
     def test_locations_are_read_from_rustc_arrows_and_leading_paths_but_not_absolute_ones(self) -> None:
         self.assertEqual(lq.diagnostic_paths(self.LOG), {"crates/gamma/src/lib.rs", "scripts/tool.py"})

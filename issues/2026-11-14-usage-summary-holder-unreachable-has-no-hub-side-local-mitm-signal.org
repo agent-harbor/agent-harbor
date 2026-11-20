@@ -50,6 +50,15 @@
   has no match; =git grep -n holder_unreachable -- specs= finds the two
   API.md passages above. Not run.
 
+* Same gap in the account switch (M7 part 1)
+
+  =POST /api/v1/sessions/{id}/account-switch= forwards to the proxy that
+  announced the session's capture session. For a session no proxy announced,
+  which may be local-MITM (the hub cannot tell), the route answers
+  =503 holder_unreachable=. Switching the account of a local-MITM session is
+  not specified at all (the local switcher has no operator entry point), so
+  it is not built.
+
 * Related
 
   - =milestones/2026-11-04-Status-Row-And-Cost-Meter.milestones.org= M12a (this

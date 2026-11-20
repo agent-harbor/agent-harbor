@@ -588,6 +588,7 @@ digest, credential, device id or capture session id is exported.
 | `capture_sessions_active`, `account_live_sessions{agent,account}`                                                                                                                                                                                             | gauge          | serve-remote |
 | `live_tokens_active`, `live_connections`, `attached_shims`, `switch_not_adopted_versions`                                                                                                                                                                     | gauge          | serve-remote |
 | `account_switches_total{agent,reason}`, `switch_shim_outcomes_total{agent,outcome,reason}`                                                                                                                                                                    | counter        | serve-remote |
+| `account_bindings_total{agent,account,reason,days_to_reset,reset_ordering_decided}` (MAS-AREQ7)                                                                                                                                                               | counter        | serve-remote |
 | `limits_passed_on_total{agent,cause}`                                                                                                                                                                                                                         | counter        | serve-remote |
 | `account_unspent_limit_loss_ratio_total{agent,account,window,cause}`, `account_windows_ended_total{agent,account,window,outcome}` (LOSS-AREQ1)                                                                                                                | counter        | serve-remote |
 | `account_unspent_ratio{agent,account,window}`, `account_hours_to_reset{agent,account,window}` (LOSS-AREQ2)                                                                                                                                                    | gauge          | serve-remote |
@@ -616,6 +617,22 @@ than kept beside the new ones:
 is `0`; `account_health_state` tells suspect from unhealthy). A family with no
 sample (no server link, no window observed yet) is still described by its
 `# HELP` and `# TYPE` lines.
+
+`account_bindings_total` (MAS-AREQ7, `specs/Credentials-Management.md`
+§ Expiry-weighted ordering) counts the capture-session bindings made since the
+proxy started, one increment per binding, so that an operator can ask whether the
+weekly reset ordering is spending the accounts that expire first. `reason` is the
+decision reason of the 201 answer's `selection_reason` (`policy`, `load_fallback`,
+`only_account`, `named`, …). `days_to_reset` is the bucket of the account's
+account-wide WEEKLY window's reset when the binding was made (`0-1`, `1-2`, `2-4`,
+`4-7` days, or `unknown` when the window has no reset or one not ahead); it is
+never derived from the 5-hour window. `reset_ordering_decided` is `true` when the
+ordering by weekly reset changed which account was chosen and `false` otherwise
+(a binding by a named account is `false`). The `account` label is the account
+name every other family carries; the family adds no other free text. Counters
+start again at zero with a restart. The latest binding of each account is also
+kept in the proxy host's store file `account-bindings.json`, which
+`ah credentials status` reads on that host; it is not a field of any API payload.
 
 The RLP-AREQ7 series exist only while they say something. `account_health_cause`
 has one sample, `1`, for the cause of an account's current unhealthy mark

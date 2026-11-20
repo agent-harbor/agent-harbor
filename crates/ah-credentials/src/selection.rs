@@ -184,8 +184,10 @@ pub struct PolicyWeights {
     /// ([`AccountCandidate::overdue_target_seconds`]) replaces it for that
     /// account.
     pub overdue_target_seconds: f64,
-    /// `τ` of the overdue boost: its time constant, in seconds. Default 1
-    /// day (a hypothesis of experiment `X14`).
+    /// `τ` of the overdue boost: its time constant, in seconds. Default half
+    /// a day, the operator's choice of 2026-11-17 from the `X14` grid
+    /// (`specs/Credentials-Management.md` § Expiry-weighted ordering); the
+    /// one source of the default, which every site reads.
     pub overdue_tau_seconds: f64,
     /// The unused weekly share below which an account has no quota left to
     /// spend and the boost is neutral: 2 %, as in `SEL-T-504`.
@@ -210,7 +212,7 @@ impl Default for PolicyWeights {
                 crate::selection_admission::SHIPPED_MAX_CONCURRENT_PER_ACCOUNT,
             w_overdue: 2_500.0,
             overdue_target_seconds: 2.0 * 86_400.0,
-            overdue_tau_seconds: 86_400.0,
+            overdue_tau_seconds: 0.5 * 86_400.0,
             overdue_floor_fraction: 0.02,
             admission_min_headroom: AT_LIMIT_FRACTION,
         }
@@ -218,6 +220,21 @@ impl Default for PolicyWeights {
 }
 
 impl PolicyWeights {
+    /// The base weights under the operator's configured
+    /// `[credentials.selection] max-concurrent-per-account`: the shipped
+    /// defaults with that cap, never below 1 (a cap of 0 would exclude every
+    /// account). `None` (unset) keeps the shipped cap. The one place both
+    /// selection sites (the local launcher and the proxy host) turn the
+    /// configured cap into weights (`MAS-INV7`, `MAS-CON1`).
+    pub fn with_configured_cap(max_concurrent_per_account: Option<u32>) -> Self {
+        let shipped = Self::default();
+        Self {
+            max_concurrent_per_account: max_concurrent_per_account
+                .map_or(shipped.max_concurrent_per_account, |cap| cap.max(1)),
+            ..shipped
+        }
+    }
+
     /// The combined spread (largest possible total minus smallest) of the
     /// score terms the overdue boost must dominate: `weekly_pressure`,
     /// `new_window_bonus`, `five_hour_risk` at the lowest headroom admission
@@ -661,7 +678,7 @@ fn five_hour_risk_score(candidate: &AccountCandidate, weights: &PolicyWeights) -
 /// when both are present, so a reading that carries counts scores exactly as
 /// it did before percentages were read. `None` when the window reports
 /// neither, which every component reads as "no telemetry".
-fn remaining_fraction(rl: &RateLimitInfo) -> Option<f64> {
+pub fn remaining_fraction(rl: &RateLimitInfo) -> Option<f64> {
     match (rl.requests_limit, rl.requests_remaining) {
         (Some(limit), Some(remaining)) if limit > 0 => {
             Some((remaining as f64 / limit as f64).clamp(0.0, 1.0))
@@ -874,7 +891,8 @@ impl CandidateGate {
 ///    account the gate denies is not a candidate for that slot. The
 ///    concurrency bound is [`AdmissionInputs::no_telemetry_cap`] (the
 ///    configured cap unless the caller lowers it) while the account's gate is
-///    unavailable, and the configured cap, as a fail-safe, while it decides
+///    unavailable for a window it cannot read, and the configured cap while
+///    it decides (as a fail-safe) or the account has no binding window
 ///    ([`concurrency_bound`], `OD-10`);
 /// 3. and 4. the ranking of what is left: the fewest slots of this call, then
 ///    the preference tier, then the score with the overdue boost.
@@ -1779,6 +1797,31 @@ pub fn plan_concentrate_to_unlock(
 
 #[cfg(test)]
 mod tests {
+    /// The configured cap becomes the weights' cap at both selection sites:
+    /// unset keeps the shipped 2, 0 is lifted to 1, any other value stands, and
+    /// nothing else in the weights moves.
+    #[test]
+    fn t_with_configured_cap_applies_the_cap_and_nothing_else() {
+        let shipped = PolicyWeights::default();
+        assert_eq!(shipped.max_concurrent_per_account, 2);
+        assert_eq!(
+            PolicyWeights::with_configured_cap(None).max_concurrent_per_account,
+            2
+        );
+        assert_eq!(
+            PolicyWeights::with_configured_cap(Some(0)).max_concurrent_per_account,
+            1
+        );
+        assert_eq!(
+            PolicyWeights::with_configured_cap(Some(25)).max_concurrent_per_account,
+            25
+        );
+        let widened = PolicyWeights::with_configured_cap(Some(25));
+        assert_eq!(widened.w_overdue, shipped.w_overdue);
+        assert_eq!(widened.overdue_tau_seconds, shipped.overdue_tau_seconds);
+        assert_eq!(widened.w_pressure, shipped.w_pressure);
+    }
+
     use super::*;
     use crate::account_limits::InMemoryLimitSnapshots;
     use crate::types::{RateLimitInfo, VerifyResult};
@@ -3378,9 +3421,9 @@ mod tests {
 
     /// `B * (exp(o / τ) - 1) / (exp(O / τ) - 1)` from the specification,
     /// written independently of the implementation: `o` and `O` in hours,
-    /// `τ` of one day, the window a week long and the target 2 days in.
+    /// `τ` of half a day (the default), the window a week long and the target 2 days in.
     fn specified_boost(scale: f64, hours_to_reset: f64) -> f64 {
-        let (window, target, tau) = (168.0, 48.0, 24.0);
+        let (window, target, tau) = (168.0, 48.0, 12.0);
         let past_target = (window - hours_to_reset - target).clamp(0.0, window - target);
         scale * ((past_target / tau).exp() - 1.0) / (((window - target) / tau).exp() - 1.0)
     }

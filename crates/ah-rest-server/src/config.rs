@@ -646,6 +646,14 @@ pub struct ServerConfig {
     /// daemon's credential registry (`credential_registry`), when it has one;
     /// without either, no payment is ever filled.
     pub payment_methods: Option<crate::payment_methods::SharedPaymentMethods>,
+    /// Where the secret-free facts of the sealed service credentials are read
+    /// for `GET /api/v1/extensions/{name}/credential-status`
+    /// ([`crate::service_credential_status`], operator decision R). `None`
+    /// uses the vault of the daemon's credential registry
+    /// (`credential_registry`), when it has one; without either the endpoint
+    /// answers `404`.
+    pub service_credential_facts:
+        Option<crate::service_credential_status::SharedServiceCredentialFacts>,
     /// The organization's compute acquisition document
     /// (`fleet.compute-acquisition.guide-path`): the Markdown file whose
     /// `Delivery details` and `Hosting details` sections a prepared compute
@@ -775,6 +783,18 @@ pub struct ServerConfig {
     /// scheduler. A shared handle, empty when the server starts.
     pub inbox_claims: crate::inbox_claims::InboxClaims,
 
+    /// The AREQ ledger (`specs/Manager-Agent.md` § The AREQ Ledger,
+    /// `GET /api/v1/areqs`): a shared handle. The default reads no workspace
+    /// and serves an empty ledger that says which setting is missing; the
+    /// embedding daemon configures it from `[areq-ledger]`.
+    pub areq_ledger: std::sync::Arc<crate::areq_ledger::AreqLedgerService>,
+
+    /// The Manager conversation registry (`specs/Manager-Agent.md` § Manager
+    /// Conversations, `GET /api/v1/manager/conversations`): a shared handle.
+    /// The default keeps conversations in memory; the embedding daemon keeps
+    /// them beside its database.
+    pub manager_conversations: std::sync::Arc<crate::manager_conversations::ConversationStore>,
+
     /// Where the Manager's sessions are made from: the workspace whose
     /// journal seeds them and the directory they run in
     /// (`specs/Manager-Agent.md` § The seed). With a resolved
@@ -788,6 +808,19 @@ pub struct ServerConfig {
     /// so a baseline and the forks of it share one provider prompt cache.
     /// `None` by default: each launch picks its account as any other does.
     pub manager_account: Option<String>,
+
+    /// The command of the ACP agent the Manager runs (`manager.acp-command`,
+    /// `specs/Configuration.md` → `[manager]` Section), as `--acp-agent-cmd`
+    /// names one. Read only in the ACP mode (`specs/Manager-Agent.md` §
+    /// Mechanism selection follows the session UI style). `None` by default.
+    pub manager_acp_command: Option<String>,
+
+    /// The agent UI style the Manager's sessions follow (`task.agent-ui-style`
+    /// from the host's layers; `specs/Manager-Agent.md` § Mechanism selection
+    /// follows the session UI style): `native`, the default, makes them
+    /// native TUI processes under the normal runner; `ah` runs them on the
+    /// long-lived ACP host when the agent has an ACP command.
+    pub manager_agent_ui_style: ah_domain_types::AgentUiStyle,
 
     /// The device daemon's breakage-report outbox (milestone BI5b,
     /// `specs/Breakage-Ingestion-API.md` § Architecture): the routes
@@ -971,14 +1004,13 @@ pub struct ServerConfig {
     /// real GitHub.
     pub github_oauth_base_url: String,
 
-    /// GitHub-Channel M2: app-level webhook signing secret.  This is the
-    /// shared HMAC secret GitHub uses for the App's "Webhook secret"
-    /// config (distinct from per-install signing secrets, which live in
-    /// `install_metadata.signing_secret` and may diverge from this value
-    /// when individual installs rotate).  Used as the default seed when
-    /// the install-callback handler stores a per-install signing secret.
-    /// `None` falls back to a per-install secret that callers must
-    /// supply out of band.
+    /// GitHub-Channel M2: app-level webhook signing secret, the HMAC secret
+    /// configured in the GitHub App's "Webhook secret" field. GitHub signs
+    /// every installation's deliveries with it (`X-Hub-Signature-256`), and
+    /// `POST /api/v1/chat/github/webhook/{segment}` verifies it before reading
+    /// anything else, then resolves the install by the signed payload's
+    /// `installation.id` (operator decision 2026-11-18). `None` (or empty)
+    /// refuses every GitHub delivery with `401`.
     pub github_webhook_secret: Option<String>,
 
     /// GitHub-Channel M3: per-installation in-flight cap.  Defaults to
@@ -1152,6 +1184,21 @@ pub struct ServerConfig {
     /// an operator's own internal forge. Empty by default. A single-tenant
     /// server does not vet its operator's repositories, so it ignores this.
     pub workspace_feed_fetch_allow: crate::outbound_address::OutboundAllowList,
+
+    /// `[named-starting-points]`: keep the named starting points of enrolled
+    /// workspaces prepared and current on this server
+    /// (`specs/Named-Starting-Points.md` § "Preparation", "Tracked-ref
+    /// maintenance"; [`crate::named_starting_point_maintenance`]). `None` (the
+    /// default) starts no maintenance worker, as the tracked-branch
+    /// maintenance of `[starting-point] tracked-refs` starts none until refs
+    /// are configured.
+    ///
+    /// Boxed: `AppState` holds this configuration inline and request futures
+    /// carry copies of it, and a debug build's task-creation path runs within
+    /// a few KiB of a 2 MiB thread stack
+    /// (`issues/2026-11-19-a-debug-builds-task-creation-request-runs-within-8-kib-of-a-2-mib-stack.org`),
+    /// so a section only the maintenance worker reads costs a pointer here.
+    pub named_starting_points: Option<Box<NamedStartingPointsConfig>>,
 
     /// `[llm-proxy] allow-plain-http`: issue device and service proxy tokens
     /// to requests that reached the server over plain HTTP from another host
@@ -1479,6 +1526,7 @@ impl Default for ServerConfig {
             endpoint_credentials: None,
             session_credentials: None,
             payment_methods: None,
+            service_credential_facts: None,
             compute_acquisition_guide: None,
             history_store_reader: None,
             endpoint_approval_timeout: crate::endpoint_brokers::DEFAULT_APPROVAL_TIMEOUT,
@@ -1500,8 +1548,14 @@ impl Default for ServerConfig {
             manager_evaluation: Default::default(),
             manager_agent: None,
             inbox_claims: Default::default(),
+            areq_ledger: crate::areq_ledger::AreqLedgerService::new(Default::default()),
+            manager_conversations: std::sync::Arc::new(
+                crate::manager_conversations::ConversationStore::open(Default::default()),
+            ),
             manager_spawn: None,
             manager_account: None,
+            manager_acp_command: None,
+            manager_agent_ui_style: Default::default(),
             breakage_reports: None,
             rendezvous_url: None,
             workspace_root: None,
@@ -1572,6 +1626,7 @@ impl Default for ServerConfig {
             operation_orphan_sweep_interval: DEFAULT_OPERATION_ORPHAN_SWEEP_INTERVAL,
             workspace_feed_sweep_interval: DEFAULT_WORKSPACE_FEED_SWEEP_INTERVAL,
             workspace_feed_fetch_allow: crate::outbound_address::OutboundAllowList::none(),
+            named_starting_points: None,
             llm_proxy_allow_plain_http: false,
             usage_summary_keep_alive_millis: crate::usage_summary::DEFAULT_KEEP_ALIVE_MILLIS,
             operation_progress_interval: DEFAULT_OPERATION_PROGRESS_INTERVAL,
@@ -1599,6 +1654,42 @@ pub const DEFAULT_OPERATION_DISPATCH_LEASE: std::time::Duration =
 /// stopped long before a human would wonder why two sessions ran.
 pub const DEFAULT_OPERATION_ORPHAN_SWEEP_INTERVAL: std::time::Duration =
     std::time::Duration::from_secs(15);
+
+/// The named starting-point maintenance of a server
+/// ([`ServerConfig::named_starting_points`], `[named-starting-points]`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NamedStartingPointsConfig {
+    /// The preparation state root: one directory per organization below it
+    /// (`<state-dir>/<org id>/`, `ah_named_starting_points::PreparationState`).
+    /// It must be on the filesystem the snapshots daemon captures baselines
+    /// from (a ZFS dataset it serves).
+    pub state_dir: std::path::PathBuf,
+    /// The execution environment the starting points are prepared for (the
+    /// updater key's environment). [`DEFAULT_NAMED_STARTING_POINT_ENVIRONMENT`]
+    /// unless configured.
+    pub environment: String,
+    /// How often a pass runs when no feed sweep wakes the worker (a pass also
+    /// runs after every workspace feed sweep). The tracked-branch
+    /// maintenance's default cadence unless configured.
+    pub refresh_cadence: std::time::Duration,
+}
+
+impl NamedStartingPointsConfig {
+    /// Maintenance over `state_dir` with the default environment and cadence.
+    pub fn new(state_dir: impl Into<std::path::PathBuf>) -> Self {
+        Self {
+            state_dir: state_dir.into(),
+            environment: DEFAULT_NAMED_STARTING_POINT_ENVIRONMENT.to_string(),
+            refresh_cadence:
+                ah_starting_point::branch_maintenance::BranchMaintenancePolicy::default()
+                    .refresh_cadence,
+        }
+    }
+}
+
+/// The environment of [`NamedStartingPointsConfig::environment`] when none is
+/// configured: the server's own executor.
+pub const DEFAULT_NAMED_STARTING_POINT_ENVIRONMENT: &str = "local";
 
 /// Default value for [`ServerConfig::workspace_feed_sweep_interval`]: a push
 /// reaches the workspace log within a minute, and an idle repository costs
@@ -2015,10 +2106,124 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn an_api_key_file_owned_by_another_user_is_refused() {
-        let problem = key_file_access_problem(0o100600, 1000, 0).expect("another user's");
+        let problem = key_file_access_problem(0o100600, 1000, 0, false).expect("another user's");
         assert!(problem.contains("owned by uid 1000"), "{problem}");
-        assert!(key_file_access_problem(0o100600, 1000, 1000).is_none());
-        assert!(key_file_access_problem(0o100640, 1000, 1000).is_some());
+        let problem = key_file_access_problem(0o100400, 1000, 986, true).expect("another user's");
+        assert!(problem.contains("owned by uid 1000"), "{problem}");
+        assert!(key_file_access_problem(0o100600, 1000, 1000, false).is_none());
+        assert!(key_file_access_problem(0o100640, 1000, 1000, false).is_some());
+    }
+
+    /// systemd's `LoadCredential=` file is root's, mode 0400, and readable by
+    /// the service user through an ACL whose mask `stat` shows as group read
+    /// (0440). Root can rewrite any file anyway, so a root-owned key is the
+    /// server's to use; group read is accepted only in the credentials
+    /// directory, where it is that mask (decision: operator via
+    /// agent-upgrades, 2026-11-19).
+    #[cfg(unix)]
+    #[test]
+    fn a_root_owned_systemd_credential_is_accepted() {
+        assert_eq!(key_file_access_problem(0o100400, 0, 986, true), None);
+        assert_eq!(key_file_access_problem(0o100440, 0, 986, true), None);
+        assert_eq!(key_file_access_problem(0o100400, 0, 986, false), None);
+        assert_eq!(key_file_access_problem(0o100600, 986, 986, true), None);
+        // Group read outside the credentials directory is a real group's.
+        assert!(key_file_access_problem(0o100440, 0, 986, false).is_some());
+        // Only a root-owned credential's group bits are systemd's ACL mask.
+        assert!(key_file_access_problem(0o100440, 986, 986, true).is_some());
+    }
+
+    /// Writable by its group, executable by its group, or accessible to
+    /// others: refused wherever the file is and whoever owns it.
+    #[cfg(unix)]
+    #[test]
+    fn a_group_writable_or_world_accessible_key_file_is_refused() {
+        for (mode, owner) in [
+            (0o100460, 0),
+            (0o100420, 0),
+            (0o100450, 0),
+            (0o100404, 0),
+            (0o100401, 0),
+            (0o100620, 986),
+            (0o100604, 986),
+        ] {
+            for in_credentials_dir in [true, false] {
+                let problem = key_file_access_problem(mode, owner, 986, in_credentials_dir)
+                    .unwrap_or_else(|| panic!("mode {mode:o} owner {owner} accepted"));
+                assert!(problem.contains("group or others"), "{problem}");
+            }
+        }
+    }
+
+    /// A key file is in the credentials directory only when it is directly
+    /// in the directory `$CREDENTIALS_DIRECTORY` names, after symbolic links
+    /// are resolved: a link there to a file elsewhere is not, nor is a file
+    /// in a subdirectory, and a relative or unset variable names nothing.
+    #[cfg(unix)]
+    #[test]
+    fn a_key_file_is_in_the_credentials_directory_only_directly() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let creds = root.path().join("credentials");
+        std::fs::create_dir(&creds).unwrap();
+        std::fs::create_dir(creds.join("sub")).unwrap();
+        for file in [
+            creds.join("api-key"),
+            creds.join("sub/api-key"),
+            root.path().join("elsewhere"),
+        ] {
+            std::fs::write(file, "k").unwrap();
+        }
+        std::os::unix::fs::symlink(root.path().join("elsewhere"), creds.join("link")).unwrap();
+        std::os::unix::fs::symlink(creds.join("api-key"), root.path().join("in")).unwrap();
+        let dir = Some(creds.as_os_str());
+        let placed =
+            |path: &std::path::Path| credential_in_directory(path, dir).map(|(file, _)| file);
+        let canonical = std::fs::canonicalize(creds.join("api-key")).unwrap();
+        assert_eq!(placed(&creds.join("api-key")), Some(canonical.clone()));
+        assert_eq!(
+            placed(&creds.join("sub/../api-key")),
+            Some(canonical.clone())
+        );
+        assert_eq!(placed(&root.path().join("in")), Some(canonical));
+        assert_eq!(placed(&creds.join("sub/api-key")), None);
+        assert_eq!(placed(&creds.join("link")), None);
+        assert_eq!(placed(&root.path().join("elsewhere")), None);
+        assert!(credential_in_directory(&creds.join("api-key"), None).is_none());
+        assert!(
+            credential_in_directory(
+                &creds.join("api-key"),
+                Some(std::ffi::OsStr::new("credentials"))
+            )
+            .is_none()
+        );
+    }
+
+    /// Group read is a systemd credential's only in a directory protected as
+    /// systemd makes it: root's, 0500 or 0700 (0550 with its ACL mask), not
+    /// a user's or a group-writable or world-accessible one that
+    /// `$CREDENTIALS_DIRECTORY` happens to name.
+    #[cfg(unix)]
+    #[test]
+    fn only_a_root_protected_directory_is_a_credentials_directory() {
+        for mode in [0o040500, 0o040700, 0o040550, 0o040750] {
+            assert!(credentials_directory_is_protected(mode, 0), "{mode:o}");
+        }
+        assert!(!credentials_directory_is_protected(0o040500, 986));
+        for mode in [0o040770, 0o040720, 0o040705, 0o040701, 0o040755] {
+            assert!(!credentials_directory_is_protected(mode, 0), "{mode:o}");
+        }
+    }
+
+    /// The refusal of a root-owned group-readable key outside the credentials
+    /// directory names the exception, so a unit whose `LoadCredential=` path
+    /// is copied or whose `$CREDENTIALS_DIRECTORY` is missing is diagnosable.
+    #[cfg(unix)]
+    #[test]
+    fn a_refused_root_owned_group_readable_key_names_the_credentials_directory() {
+        let problem = key_file_access_problem(0o100440, 0, 986, false).expect("refused");
+        assert!(problem.contains("$CREDENTIALS_DIRECTORY"), "{problem}");
+        let problem = key_file_access_problem(0o100604, 986, 986, false).expect("refused");
+        assert!(!problem.contains("$CREDENTIALS_DIRECTORY"), "{problem}");
     }
 
     /// Of the database names a hosted server refuses, the `AH_*` ones are the
@@ -2233,6 +2438,10 @@ pub struct TomlConfig {
     #[serde(default, rename = "workspace-feed")]
     pub workspace_feed: TomlWorkspaceFeedConfig,
 
+    /// `[named-starting-points]`: named starting-point maintenance.
+    #[serde(default, rename = "named-starting-points")]
+    pub named_starting_points: Option<TomlNamedStartingPointsConfig>,
+
     /// `[llm-proxy]`: the remote LLM proxy rules of this server.
     #[serde(default, rename = "llm-proxy")]
     pub llm_proxy: TomlLlmProxyConfig,
@@ -2281,6 +2490,21 @@ pub struct TomlUsageSummaryConfig {
     /// be positive.
     #[serde(rename = "keep-alive-millis")]
     pub keep_alive_millis: Option<u64>,
+}
+
+/// `[named-starting-points]` section of the TOML config
+/// ([`NamedStartingPointsConfig`]).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TomlNamedStartingPointsConfig {
+    /// `state-dir`: the preparation state root (required).
+    #[serde(rename = "state-dir")]
+    pub state_dir: Option<std::path::PathBuf>,
+    /// `environment`: the execution environment prepared for.
+    pub environment: Option<String>,
+    /// `refresh-cadence-secs`: seconds between passes no sweep woke.
+    #[serde(rename = "refresh-cadence-secs")]
+    pub refresh_cadence_secs: Option<u64>,
 }
 
 /// `[workspace-feed]` section of the TOML config.
@@ -2397,8 +2621,9 @@ impl ApiKeySources {
 }
 
 /// Read a key file only if it is a regular file (a symbolic link to one is
-/// followed, as a provisioning system's secrets are) that neither its group nor
-/// others can access. Checked on the opened descriptor, so what is checked is
+/// followed, as a provisioning system's secrets are) owned by the server's user
+/// or by root that neither its group nor others can access, but for the group
+/// read of a systemd credential ([`key_file_access_problem`]). Checked on the opened descriptor, so what is checked is
 /// what is read; opened non-blocking, so a FIFO in its place cannot hang the
 /// server's start. A key anyone else can read is not a credential.
 fn read_private_key_file(path: &std::path::Path) -> Result<String, String> {
@@ -2425,9 +2650,23 @@ fn read_private_key_file(path: &std::path::Path) -> Result<String, String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        if let Some(problem) =
-            key_file_access_problem(metadata.mode(), metadata.uid(), unsafe { libc::geteuid() })
-        {
+        // Placing the file resolves its path again: the canonical path must
+        // still name the file that was opened, and the directory must be
+        // protected like systemd's, whose files only root can replace.
+        let in_credentials_dir =
+            credential_in_directory(path, std::env::var_os("CREDENTIALS_DIRECTORY").as_deref())
+                .is_some_and(|(file, dir)| {
+                    credentials_directory_is_protected(dir.mode(), dir.uid())
+                        && std::fs::metadata(file).is_ok_and(|placed| {
+                            placed.dev() == metadata.dev() && placed.ino() == metadata.ino()
+                        })
+                });
+        if let Some(problem) = key_file_access_problem(
+            metadata.mode(),
+            metadata.uid(),
+            unsafe { libc::geteuid() },
+            in_credentials_dir,
+        ) {
             return Err(format!("API key file {} {problem}", path.display()));
         }
     }
@@ -2437,22 +2676,84 @@ fn read_private_key_file(path: &std::path::Path) -> Result<String, String> {
     Ok(raw)
 }
 
-/// Why a key file with this `st_mode` and owner must not be used by `euid`: it
-/// is another user's (who can rewrite it, so a root server would accept a key
-/// that user chose), or its group or others can access it.
+/// Why a key file with this `st_mode` and owner must not be used by `euid`.
+///
+/// - It must be owned by `euid` or by root. Another user could rewrite it, so
+///   a root server would accept a key that user chose; root can rewrite any
+///   file anyway, so a root-owned key is no one else's choice.
+/// - Its group may not write or execute it, and others may not access it.
+/// - Its group may read it only when it is root's and `in_credentials_dir`
+///   (directly in the unit's `$CREDENTIALS_DIRECTORY`). systemd writes a
+///   `LoadCredential=` file as root with mode 0400 and gives the service user
+///   read access through a POSIX ACL entry, and `stat` then reports the ACL
+///   mask in the group bits (systemd `src/core/exec-credential.c`,
+///   `write_credential()`: `fchmod(0400)`, then
+///   `fd_add_uid_acl_permission(uid, ACL_READ)`). The same rule as
+///   `ah_proxy_ca_custody::systemd_credential::file_protection`.
 #[cfg(unix)]
-fn key_file_access_problem(mode: u32, owner: u32, euid: u32) -> Option<String> {
-    if owner != euid {
+fn key_file_access_problem(
+    mode: u32,
+    owner: u32,
+    euid: u32,
+    in_credentials_dir: bool,
+) -> Option<String> {
+    if owner != euid && owner != 0 {
         return Some(format!(
-            "is owned by uid {owner}, not by this server's uid {euid}"
+            "is owned by uid {owner}, neither root nor this server's uid {euid}"
         ));
     }
     let mode = mode & 0o777;
+    if owner == 0 && in_credentials_dir {
+        return (mode & 0o037 != 0).then(|| {
+            format!(
+                "is accessible to its group or others (mode {mode:03o}); a systemd credential's \
+                 group may only read it"
+            )
+        });
+    }
     (mode & 0o077 != 0).then(|| {
+        let credential_hint = if owner == 0 && mode & 0o077 == 0o040 {
+            " (a root-owned file may be group-readable only directly in the unit's \
+             systemd credentials directory, $CREDENTIALS_DIRECTORY)"
+        } else {
+            ""
+        };
         format!(
-            "is accessible to its group or others (mode {mode:03o}); it must be its owner's alone"
+            "is accessible to its group or others (mode {mode:03o}); it must be its owner's \
+             alone{credential_hint}"
         )
     })
+}
+
+/// The canonical path of the file `path` names, with the metadata of
+/// `credentials_dir`, when that file is directly in `credentials_dir`, the
+/// unit's systemd credentials directory (`$CREDENTIALS_DIRECTORY`), once
+/// symbolic links are resolved: a link there to a file elsewhere is not in it,
+/// and a link elsewhere to a file there is. A relative directory names nothing
+/// (systemd always sets an absolute one).
+#[cfg(unix)]
+fn credential_in_directory(
+    path: &std::path::Path,
+    credentials_dir: Option<&std::ffi::OsStr>,
+) -> Option<(std::path::PathBuf, std::fs::Metadata)> {
+    let dir = credentials_dir.map(std::path::Path::new).filter(|dir| dir.is_absolute())?;
+    let file = std::fs::canonicalize(path).ok()?;
+    let dir = std::fs::canonicalize(dir).ok()?;
+    if file.parent() != Some(dir.as_path()) {
+        return None;
+    }
+    let dir_metadata = std::fs::metadata(&dir).ok()?;
+    Some((file, dir_metadata))
+}
+
+/// Whether a credentials directory with this `st_mode` and owner is protected
+/// as systemd makes it: root's, writable by no one else and inaccessible to
+/// others (systemd gives the service user access through an ACL, shown in the
+/// group bits). Then only root can replace a file in it, so a file found there
+/// by its canonical path is the one root put there.
+#[cfg(unix)]
+fn credentials_directory_is_protected(mode: u32, owner: u32) -> bool {
+    owner == 0 && mode & 0o027 == 0
 }
 
 /// Auth section of TOML config
@@ -2755,6 +3056,16 @@ impl ServerConfig {
                     message: "usage-summary.keep-alive-millis is too large".to_string(),
                 })?;
         }
+        if let Some(named) = &toml_config.named_starting_points {
+            config.named_starting_points =
+                Some(Box::new(named_starting_points_from_toml(named).map_err(
+                    |(key, message)| ConfigError::InvalidValue {
+                        path: path.to_string(),
+                        key: format!("named-starting-points.{key}"),
+                        message,
+                    },
+                )?));
+        }
         // Outbound exceptions widen what tenants' URLs can reach, so a
         // malformed entry stops the server rather than being skipped.
         if let Some(entries) = &toml_config.workspace_feed.fetch_allow {
@@ -2973,6 +3284,44 @@ impl ServerConfig {
 
         config
     }
+}
+
+/// [`NamedStartingPointsConfig`] from its TOML section: `state-dir` is
+/// required and absolute, `environment` an identifier, the cadence positive.
+/// An error names the key and why.
+fn named_starting_points_from_toml(
+    toml: &TomlNamedStartingPointsConfig,
+) -> Result<NamedStartingPointsConfig, (&'static str, String)> {
+    let state_dir = toml.state_dir.clone().ok_or_else(|| {
+        (
+            "state-dir",
+            "is required: the preparation state root on the snapshots daemon's filesystem"
+                .to_string(),
+        )
+    })?;
+    if !state_dir.is_absolute() {
+        return Err((
+            "state-dir",
+            format!("{} is not an absolute path", state_dir.display()),
+        ));
+    }
+    let mut config = NamedStartingPointsConfig::new(state_dir);
+    if let Some(environment) = &toml.environment {
+        if !ah_named_starting_points::definition::valid_id(environment) {
+            return Err((
+                "environment",
+                format!("{environment:?} is not an identifier"),
+            ));
+        }
+        config.environment = environment.clone();
+    }
+    if let Some(secs) = toml.refresh_cadence_secs {
+        if secs == 0 {
+            return Err(("refresh-cadence-secs", "must be positive".to_string()));
+        }
+        config.refresh_cadence = std::time::Duration::from_secs(secs);
+    }
+    Ok(config)
 }
 
 /// Configuration loading errors
@@ -3243,6 +3592,74 @@ mod toml_tests {
         std::fs::write(&path, "[server]\nport = 8080\n").unwrap();
         let loaded = ServerConfig::default().load_toml_file(path.to_str().unwrap()).unwrap();
         assert!(loaded.workspace_feed_fetch_allow.is_empty());
+    }
+
+    /// `[named-starting-points]` enables named starting-point maintenance
+    /// (absent: off, as the tracked-branch maintenance is until refs are
+    /// configured); a missing or relative `state-dir`, a bad environment or a
+    /// zero cadence fails the load naming the key.
+    #[test]
+    fn test_load_toml_named_starting_points() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("server.toml");
+        std::fs::write(&path, "[server]\nport = 8080\n").unwrap();
+        let loaded = ServerConfig::default().load_toml_file(path.to_str().unwrap()).unwrap();
+        assert_eq!(loaded.named_starting_points, None, "off by default");
+
+        std::fs::write(&path, "[named-starting-points]\nstate-dir = \"/zfs/nsp\"\n").unwrap();
+        let loaded = ServerConfig::default().load_toml_file(path.to_str().unwrap()).unwrap();
+        assert_eq!(
+            loaded.named_starting_points,
+            Some(Box::new(NamedStartingPointsConfig::new("/zfs/nsp")))
+        );
+        let defaults = NamedStartingPointsConfig::new("/zfs/nsp");
+        assert_eq!(
+            defaults.environment,
+            DEFAULT_NAMED_STARTING_POINT_ENVIRONMENT
+        );
+        assert_eq!(
+            defaults.refresh_cadence,
+            std::time::Duration::from_secs(15 * 60)
+        );
+
+        std::fs::write(
+            &path,
+            "[named-starting-points]\nstate-dir = \"/zfs/nsp\"\nenvironment = \"linux-local\"\n\
+             refresh-cadence-secs = 30\n",
+        )
+        .unwrap();
+        let loaded = ServerConfig::default().load_toml_file(path.to_str().unwrap()).unwrap();
+        let named = loaded.named_starting_points.unwrap();
+        assert_eq!(named.environment, "linux-local");
+        assert_eq!(named.refresh_cadence, std::time::Duration::from_secs(30));
+
+        for (text, key) in [
+            (
+                "[named-starting-points]\nenvironment = \"x\"\n",
+                "state-dir",
+            ),
+            (
+                "[named-starting-points]\nstate-dir = \"rel\"\n",
+                "state-dir",
+            ),
+            (
+                "[named-starting-points]\nstate-dir = \"/a\"\nenvironment = \"a b\"\n",
+                "environment",
+            ),
+            (
+                "[named-starting-points]\nstate-dir = \"/a\"\nrefresh-cadence-secs = 0\n",
+                "refresh-cadence-secs",
+            ),
+        ] {
+            std::fs::write(&path, text).unwrap();
+            let error = ServerConfig::default()
+                .load_toml_file(path.to_str().unwrap())
+                .expect_err("an invalid section fails the load");
+            assert!(
+                error.to_string().contains(&format!("named-starting-points.{key}")),
+                "{text}: {error}"
+            );
+        }
     }
 
     /// `[usage-summary] keep-alive-millis` sets the usage-summary stream's

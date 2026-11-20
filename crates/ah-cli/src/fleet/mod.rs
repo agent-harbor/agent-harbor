@@ -1137,7 +1137,7 @@ async fn mint_self_enroll_token(
         .join("/api/v1/executors/self-enroll")
         .context("build the self-enroll URL")?;
 
-    let client = reqwest::Client::builder()
+    let client = ah_rest_client::trust::client_builder(&session.server)
         .timeout(MINT_TIMEOUT)
         .build()
         .context("build the self-enroll HTTP client")?;

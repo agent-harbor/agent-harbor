@@ -256,6 +256,13 @@ pub(crate) async fn turn_of(
             .chain(stored)
             .find(SessionStatus::is_terminal)
         {
+            // A runtime that records its turn's end only as an activity
+            // record (an installed `ah` older than the ended-turn wait) still
+            // finished the turn: a session that completed with an answer
+            // replied. A failed or cancelled one did not, whatever it wrote.
+            if status == SessionStatus::Completed && !reply_text(&events).trim().is_empty() {
+                return Ok(Turn::Replied(events));
+            }
             return Err(ManagerLlmError::Provider(format!(
                 "the Manager session {session} ended ({status:?}) without replying"
             )));
@@ -409,5 +416,125 @@ impl Drop for EndGuard {
                 tracing::warn!(%session, "no runtime to end the Manager session on");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod turn_tests {
+    //! How [`turn_of`] reads a session that ends without the ended-turn
+    //! wait. The host is a stand-in for the session store: it returns fixed
+    //! events and a fixed status, which is the whole of what `turn_of` reads.
+    use super::*;
+    use ah_rest_api_contract::SessionLogLevel;
+
+    struct Ended {
+        events: Vec<SessionEvent>,
+        status: SessionStatus,
+    }
+
+    #[async_trait]
+    impl ManagerSessionHost for Ended {
+        async fn spawn(&self, _spawn: &ManagerSpawn) -> anyhow::Result<String> {
+            anyhow::bail!("not spawned in these tests")
+        }
+        async fn end(&self, _session: &str) {}
+        async fn events(&self, _session: &str) -> anyhow::Result<Vec<SessionEvent>> {
+            Ok(self.events.clone())
+        }
+        async fn status(&self, _session: &str) -> anyhow::Result<Option<SessionStatus>> {
+            Ok(Some(self.status.clone()))
+        }
+        async fn subscribe(&self, _session: &str) -> Option<broadcast::Receiver<SessionEvent>> {
+            None
+        }
+        fn now_ms(&self) -> u64 {
+            0
+        }
+    }
+
+    fn answered(status: SessionStatus) -> Ended {
+        Ended {
+            events: vec![
+                SessionEvent::log(
+                    SessionLogLevel::Info,
+                    "[session-file:agent] The ledger tracks requirements.".to_string(),
+                    None,
+                    1,
+                ),
+                SessionEvent::status(status.clone(), 2),
+            ],
+            status,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_completed_session_with_an_answer_replied() {
+        let host = answered(SessionStatus::Completed);
+        let Turn::Replied(events) = turn_of(&host, "s").await.expect("replied") else {
+            panic!("expected a reply");
+        };
+        assert_eq!(reply_text(&events), "The ledger tracks requirements.");
+    }
+
+    #[tokio::test]
+    async fn a_failed_session_did_not_reply_whatever_it_wrote() {
+        let error = turn_of(&answered(SessionStatus::Failed), "s").await.err().expect("no reply");
+        assert!(format!("{error}").contains("without replying"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_completed_session_without_an_answer_did_not_reply() {
+        let host = Ended {
+            events: vec![SessionEvent::status(SessionStatus::Completed, 1)],
+            status: SessionStatus::Completed,
+        };
+        assert!(turn_of(&host, "s").await.is_err());
+    }
+
+    /// A Manager decision longer than the recorder's old 200-character bound
+    /// reaches the evaluation whole. The fork's reply is projected into its
+    /// session events by the recorder, as a native session's agent message
+    /// is (`ah_agents::session_watchers::recorder_ingest`), read back as the
+    /// evaluation reads it ([`reply_text`]), and its last JSON object is the
+    /// decision ([`ah_manager_agent::decision::ManagerAction::parse`]). With
+    /// the 200-character bound the JSON at the reply's end was cut off and
+    /// nothing parsed (`specs/AHR-Event-Fusion.md`, the bounded REST
+    /// representation).
+    #[tokio::test]
+    async fn a_long_manager_reply_is_parsed_whole() {
+        use ah_agents::session_watchers::{SessionEntryType, SessionFileEvent};
+        use ah_manager_agent::decision::{ManagerAction, ManagerActionKind};
+
+        let message = format!("steer {}", "x".repeat(600));
+        let reply = format!(
+            "{} The leaf is on track. {}",
+            "Reasoning about the session. ".repeat(40),
+            serde_json::json!({"action": "continue", "message": message})
+        );
+        assert!(reply.chars().count() > 1_500, "longer than the old bound");
+        let native = SessionFileEvent::new(
+            "reply".to_string(),
+            SessionEntryType::AgentMessage {
+                content: reply,
+                is_thinking: false,
+            },
+            0,
+            ah_core::observed_events::AgentType::ClaudeCode,
+        );
+        let projected =
+            ah_agents::session_watchers::recorder_ingest::native_session_file_event_to_api_event(
+                &native,
+            )
+            .expect("an agent message is projected");
+        let host = Ended {
+            events: vec![projected, SessionEvent::status(SessionStatus::Completed, 2)],
+            status: SessionStatus::Completed,
+        };
+        let Turn::Replied(events) = turn_of(&host, "s").await.expect("replied") else {
+            panic!("a completed session with an answer replied");
+        };
+        let action = ManagerAction::parse(&reply_text(&events)).expect("the decision parses");
+        assert_eq!(action.action, ManagerActionKind::Continue);
+        assert_eq!(action.message.as_deref(), Some(message.as_str()));
     }
 }

@@ -56,7 +56,7 @@ use crate::state::AppState;
 use ah_bot_manager::{
     CHAT_USER_BIND_SCOPE, ChannelStore, CreateChannelParams, CreateOrgInstallParams,
     GitHubApiClient, GitHubInstallationMetadata, GitHubInstallationRepo, RealGitHubApiClient,
-    StartTokenError, adapters::github::auth::mint_app_jwt, fresh_jti,
+    StartTokenError, adapters::github::auth::mint_app_jwt,
 };
 use ah_local_db::{TenantContext, TenantId};
 use axum::{
@@ -204,17 +204,14 @@ pub async fn install_callback(
         .await
         .map_err(|e| ServerError::Internal(format!("list_installation_repositories: {e}")))?;
 
-    // Mint a per-install webhook routing secret (different from the
-    // app-level signing secret) so the URL component on
-    // `/api/v1/chat/github/webhook/{secret}` resolves uniquely to this
-    // install.
-    let webhook_secret = fresh_jti();
-    let signing_secret = state.config.github_webhook_secret.clone().unwrap_or_else(fresh_jti);
-
+    // No per-install webhook secret is minted (operator decision
+    // 2026-11-18, which retired the per-install routing secret for GitHub):
+    // GitHub delivers every installation's events to the App's single webhook
+    // URL, signed with the App's one webhook secret, so the webhook handler
+    // verifies `ServerConfig::github_webhook_secret` and resolves the install
+    // by the signed payload's `installation.id`, stored below.
     let install_metadata = build_install_metadata(
         query.installation_id,
-        &webhook_secret,
-        &signing_secret,
         &meta,
         &repos,
         app_id,
@@ -488,8 +485,6 @@ async fn mint_app_jwt_for_callback(
 
 fn build_install_metadata(
     installation_id: u64,
-    webhook_secret: &str,
-    signing_secret: &str,
     meta: &GitHubInstallationMetadata,
     repos: &[GitHubInstallationRepo],
     app_id: Option<u64>,
@@ -499,14 +494,6 @@ fn build_install_metadata(
     json.insert(
         "installation_id".to_string(),
         serde_json::Value::from(installation_id),
-    );
-    json.insert(
-        "webhook_secret".to_string(),
-        serde_json::Value::String(webhook_secret.to_string()),
-    );
-    json.insert(
-        "signing_secret".to_string(),
-        serde_json::Value::String(signing_secret.to_string()),
     );
     json.insert(
         "account_type".to_string(),

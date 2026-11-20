@@ -219,16 +219,16 @@ describe('M14: BranchInsertionPoint Component Tests', () => {
       render(() => <BranchInsertionPoint position={7} onBranch={() => {}} alwaysVisible />);
 
       const button = screen.getByTestId('branch-insertion-button');
-      expect(button.getAttribute('aria-label')).toBe('Branch from position 7');
+      expect(button.getAttribute('aria-label')).toBe('Fork from position 7');
     });
   });
 
   describe('Content Display', () => {
-    it('shows "Branch here" text in indicator', () => {
+    it('shows "Fork here" text in indicator', () => {
       render(() => <BranchInsertionPoint position={0} onBranch={() => {}} alwaysVisible />);
 
       const content = screen.getByTestId('branch-indicator-content');
-      expect(content.textContent).toContain('Branch here');
+      expect(content.textContent).toContain('Fork here');
     });
   });
 });

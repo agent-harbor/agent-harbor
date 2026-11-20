@@ -1,0 +1,79 @@
+#+TITLE: The app pins Electron 41, which upstream no longer supports
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-18
+  :observed_in: agent-harbor @ 66ae650c5d5 (agents) plus the PKG-AREQ5 change, which pins Electron 41.10.7
+  :area: electron-app/package.json (=electron= pin); nix/macos-app.nix (=electronDarwinZipHashes=); electron-app/src/main/notifications.ts and the other =Notification= users
+  :END:
+
+* Observed
+
+  PKG-AREQ5 moved the app from Electron 33.4.11 to 41.10.7 (specs/Packaging.md
+  § PKG-AREQ5, "Why 41.10.7"). Electron supports its three newest stable
+  majors (https://www.electronjs.org/docs/latest/tutorial/electron-timelines).
+  The npm registry on 2026-11-18: 45.0.0 shipped 2026-10-21 and 44.0.0 on
+  2026-08-25, so 43, 44 and 45 are supported (latest 43.8.11, 44.11.4,
+  45.3.4). 41.10.7, published 2026-08-25, is the last 41 release, and 42
+  ended with 42.11.18 on 2026-10-21. The pinned Electron receives no further
+  Chromium or Node.js security fixes. The app drives browsers to arbitrary
+  sites (browser automation), so an unpatched Chromium matters more here than
+  for an app that shows only its own pages.
+
+  Every supported major is past 42, so moving to one means taking 42's
+  changes as well as its own
+  ([[https://www.electronjs.org/docs/latest/breaking-changes][breaking changes]]):
+
+  - 42: macOS notifications use =UNNotification=. The breaking-changes page:
+    "The new API requires that an application be code-signed in order for
+    notifications to be displayed. If an application is not code-signed,
+    notifications will emit a =failed= event". The app uses =Notification=
+    (=electron-app/src/main/notifications.ts=) for inbox items, account
+    limits, the background process's status and a WebUI crash. What that
+    means per build:
+    - The release DMG is signed with the Developer ID and notarized
+      (=.github/workflows/release.yml=), so its notifications keep working.
+    - The Nix-built app (=nix/macos-app.nix=) is ad-hoc signed (=rcodesign=),
+      and so is the =Electron.app= in =node_modules/electron= that
+      development runs start (=codesign -dv=: =Signature=adhoc= for 41.10.7).
+      Whether =UNUserNotificationCenter= accepts an ad-hoc signature was not
+      checked. Other toolkits report that an ad-hoc signature (=codesign -s -=)
+      is enough, but this was not measured for Electron. If it is not enough,
+      the Nix app's and development runs' notifications fail silently (the =failed= event).
+  - 42: the =electron= package no longer downloads its binary in
+    =postinstall=. It downloads on the first run of its =bin= script, or
+    through =install-electron=. The DMG (electron-builder fetches Electron
+    itself) and the Nix app (the fixed-output zip) are not affected. The dev
+    shell's =yarn install= and the Playwright tests that launch
+    =node_modules/electron= rely on the old behaviour and need an explicit
+    download step.
+  - 42: offscreen rendering defaults to a device scale factor of 1.0, which
+    the browser-automation frame capture uses.
+  - 43: dialogs default to the Downloads directory, and
+    =NativeImage.toBitmap()= normalizes to sRGB.
+  - 44: needs macOS 13 or newer. The =clipboard= module leaves the renderer
+    (the app already uses =navigator.clipboard= there).
+  - 45: sandboxed preloads lose the Node.js module shims and =Buffer=, and
+    =window.open()= children of unsandboxed windows get their own sandboxed
+    process.
+
+  nixpkgs does not constrain the choice. =nix/macos-app.nix= fetches the
+  upstream release zip and does not use nixpkgs' =electron=. For checking a
+  hash: the flake's pinned nixpkgs carries up to =electron_41= (41.3.0) and
+  =nixpkgs-agents= up to 42.4.0. The tip of the Agent Harbor nixpkgs fork
+  (=agent-harbor= branch, 2026-11-14) carries 43.8.7, 44.10.2 and 45.2.3 for
+  =aarch64-darwin=.
+
+* Expected
+
+  The shipped app runs a supported Electron, so it receives upstream security
+  fixes. Not otherwise specified; specs/Packaging.md PKG-AREQ5 requires only
+  "35 or newer".
+
+* Related
+
+  - specs/Packaging.md PKG-AREQ5 and § Nix-Built macOS App.
+  - The Agent Harbor nixpkgs fork's
+    =pkgs/development/tools/electron/binary/info.json=, whose hashes
+    =nix/macos-app.nix= can be checked against.

@@ -860,14 +860,26 @@ fn render_status_bar(
         return;
     }
 
-    // The live recorder's leader-mode row replaces the whole status row with
-    // the followers (`specs/Session-Viewer-Status-Bar.md` § Leader mode).
-    if let Some(followers) = view_model
-        .live_status
-        .as_ref()
-        .and_then(|live| live.leader_followers.as_deref())
-    {
-        render_leader_followers(frame, area, followers, theme, gutter);
+    // The leader-mode row (the live recorder's, or the `.ahr` replay
+    // viewer's) replaces the whole status row with the followers and, at its
+    // right end, the version item (`specs/Session-Viewer-Status-Bar.md`
+    // § Leader mode, § The version item).
+    let leader_mode = match (&view_model.live_status, &view_model.replay_leader) {
+        (Some(live), _) => live
+            .leader_followers
+            .as_deref()
+            .map(|followers| (followers, live.version_item.as_deref())),
+        (None, Some(replay)) => replay
+            .leader_followers
+            .as_deref()
+            .map(|followers| (followers, replay.version_item.as_deref())),
+        (None, None) => None,
+    };
+    if let Some((followers, version)) = leader_mode {
+        let item = render_leader_followers(frame, area, followers, version, theme, gutter);
+        if let Some(rect) = item {
+            hit_registry.register(rect, SessionViewerMouseAction::OpenVersionPopup);
+        }
         return;
     }
 
@@ -887,6 +899,8 @@ fn render_status_bar(
         view_model.relay_notice.as_deref(),
         view_model.moment_notice(),
         template_notice.as_deref(),
+        // A focus command's failure (§ External focus commands).
+        view_model.navigation_notice.as_deref(),
     ]
     .into_iter()
     .flatten()
@@ -910,29 +924,34 @@ fn render_status_bar(
 /// configured drop order. The view supplies the widgets it shows at the
 /// moment; the template places them:
 ///
-/// - the native live recorder: the inbox segment `‹ N ›` while an inbox
-///   source is attached (LRK-AREQ7) and the leader caption, whose click
-///   enters leader mode (LRK-AREQ5). It has no switch affordance
-///   (SVSB-AREQ4): the leader followed by `keys:toggle-agent-activity-ui` and
-///   the command palette reach the switch;
-/// - the native post-record viewer: the switch affordance.
-///
-/// Both supply the halts, the changes segment when the session takes
-/// snapshots (SVSB-AREQ1), the cost and spending-rate segments while a usage
-/// source is attached (SVSB-AREQ6, SVSB-AREQ10), `N% ctx`, and the
-/// contributed widgets the template names (SVSB-AREQ9). The runway and
-/// shared widgets are not built yet, so a template naming them shows
-/// nothing in their place.
+/// - the shortcut widgets the view offers ([`SessionViewerViewModel::status_shortcuts`],
+///   SVSB-AREQ14): the bell and `Next in inbox` while an inbox source is
+///   attached (LRK-AREQ7), New conversation, All shortcuts and, in a view
+///   with a leader, the leader caption (LRK-AREQ5, LRK-AREQ9), whose click
+///   enters leader mode;
+/// - the switch affordance where the view shows one;
+/// - the model, the halts, the changes segment when the session takes
+///   snapshots (SVSB-AREQ1), the cost and spending-rate segments while a
+///   usage source is attached (SVSB-AREQ6, SVSB-AREQ10), `N% ctx`, and the
+///   contributed widgets the template names (SVSB-AREQ9), and the runway
+///   while the hub serves the session's account one (SVSB-AREQ7). The
+///   shared and tools widgets are not built yet, so a template naming them
+///   shows nothing in their place.
 fn native_status_row(
     view_model: &SessionViewerViewModel,
     indicators: &crate::view_model::session_indicators::SessionIndicatorsViewModel,
     theme: &Theme,
     template: &crate::view::status_bar::StatusTemplate,
 ) -> crate::view::status_bar::StatusRow<SessionViewerMouseAction> {
-    use crate::view::status_bar::{StatusRow, StatusWidget, contributed_status_widgets};
+    use crate::view::status_bar::{
+        ShortcutHits, StatusRow, StatusWidget, contributed_status_widgets, shortcut_widgets,
+    };
 
     let gutter = view_model.status_row_gutter();
     let mut available = vec![
+        view_model.footer_model.as_deref().and_then(|model| {
+            StatusWidget::model(model, theme, SessionViewerMouseAction::OpenCostPopup)
+        }),
         Some(StatusWidget::halts(indicators, theme)),
         StatusWidget::changes(indicators, theme),
         view_model.footer_cost().map(|segment| {
@@ -941,6 +960,9 @@ fn native_status_row(
         view_model.footer_cost().map(|segment| {
             StatusWidget::cost_rate(segment, theme, SessionViewerMouseAction::OpenCostPopup)
         }),
+        view_model.footer_runway().map(|segment| {
+            StatusWidget::runway(segment, theme, SessionViewerMouseAction::OpenAccountPopup)
+        }),
         view_model.footer_context_percent().map(|percent| {
             StatusWidget::context(
                 percent,
@@ -948,80 +970,88 @@ fn native_status_row(
                 SessionViewerMouseAction::OpenContextBreakdown,
             )
         }),
-    ];
-    match &view_model.live_status {
-        Some(live) => {
-            available.push(live.inbox_count.map(|count| {
-                StatusWidget::inbox(
-                    count,
+        // Runtime UI-switch affordance (Session-Viewer-UI-Extensions M2): a
+        // clickable switch segment docked at the right of the row. Native
+        // sessions never carry a passive ACP label.
+        view_model
+            .show_switch_affordance
+            .then(|| {
+                StatusWidget::switch(
+                    &view_model.switch_affordance_label,
+                    &view_model.switch_affordance_short,
                     theme,
-                    SessionViewerMouseAction::InboxPrev,
-                    SessionViewerMouseAction::InboxNext,
+                    SessionViewerMouseAction::SwitchUi,
                 )
-            }));
-            let captions: Vec<&str> = [
-                &live.leader_caption,
-                &live.leader_caption_short,
-                &live.leader_key,
-            ]
-            .into_iter()
-            .filter_map(|form| form.as_deref())
-            .collect();
-            available.push(StatusWidget::leader(
-                &captions,
-                theme,
-                SessionViewerMouseAction::EnterLeader,
-            ));
-        }
-        None => {
-            // Runtime UI-switch affordance (Session-Viewer-UI-Extensions M2): a
-            // clickable switch segment docked at the right of the row. Native
-            // sessions never carry a passive ACP label.
-            available.push(
-                view_model
-                    .show_switch_affordance
-                    .then(|| {
-                        StatusWidget::switch(
-                            &view_model.switch_affordance_label,
-                            &view_model.switch_affordance_short,
-                            theme,
-                            SessionViewerMouseAction::SwitchUi,
-                        )
-                    })
-                    .flatten(),
-            );
-        }
-    }
+            })
+            .flatten()
+            .map(|switch| switch.after_leader(view_model.switch_after_leader)),
+    ];
+    available.extend(shortcut_widgets(
+        &view_model.status_shortcuts,
+        theme,
+        ShortcutHits {
+            inbox: SessionViewerMouseAction::InboxNext,
+            next: SessionViewerMouseAction::InboxNext,
+            new: SessionViewerMouseAction::NewConversation,
+            help: SessionViewerMouseAction::ShowAllShortcuts,
+            leader: SessionViewerMouseAction::EnterLeader,
+        },
+    ));
     available.extend(contributed_status_widgets(
         template,
         view_model.contributed_widgets(),
         theme,
         SessionViewerMouseAction::ContributedWidget,
     ));
+    let layout = view_model.status_template().layout();
     StatusRow::from_template(gutter, template, available)
-        .with_drop_order(view_model.status_template().layout().drop_order().as_deref())
+        .with_drop_order(layout.drop_order().as_deref())
+        .with_tiers(layout.tiers.as_ref())
 }
 
-/// The live recorder's leader-mode status row: the followers in order,
-/// truncated from the right at whole items to fit the row, between the row's
-/// gutters (`specs/Session-Viewer-Status-Bar.md` § Leader mode).
+/// The leader-mode status row of the live recorder and of the `.ahr` replay
+/// viewer (`specs/Session-Viewer-Status-Bar.md` § Leader mode, § The version
+/// item), between the row's gutters:
+///
+/// 1. the version item is laid out first, its last column the one before the
+///    right gutter: `Agent Harbor <version>` when that fits between the
+///    gutters, else `<version>` alone when that fits, else nothing; the
+///    version itself is never cut;
+/// 2. the followers fill the columns from the left gutter to three columns
+///    before the item (the whole row without it), in order, separated by
+///    three blank columns and cut from the right at whole items.
+///
+/// Returns the cells the version item is drawn in, for its hit zone; `None`
+/// when it is not drawn.
 fn render_leader_followers(
     frame: &mut Frame<'_>,
     area: Rect,
     followers: &[String],
+    version: Option<&str>,
     theme: &Theme,
     gutter: crate::view::status_bar::Gutter,
-) {
+) -> Option<Rect> {
+    use unicode_width::UnicodeWidthStr;
     let separator = "   ";
     let room =
         (area.width as usize).saturating_sub(usize::from(gutter.left) + usize::from(gutter.right));
+    let item = version.and_then(|version| {
+        crate::live_keys::version_item_forms(version)
+            .into_iter()
+            .find(|(prefix, version)| prefix.width() + version.width() <= room)
+    });
+    let item_width = item.as_ref().map_or(0, |(prefix, version)| prefix.width() + version.width());
+    // The followers stop three columns before the item.
+    let follower_room = match item {
+        Some(_) => room.saturating_sub(item_width + separator.width()),
+        None => room,
+    };
     let mut spans = vec![Span::raw(" ".repeat(usize::from(gutter.left)))];
     let mut used = 0;
-    for (index, item) in followers.iter().enumerate() {
+    for (index, follower) in followers.iter().enumerate() {
         let sep = if index == 0 { "" } else { separator };
-        let width = unicode_width::UnicodeWidthStr::width(sep)
-            + unicode_width::UnicodeWidthStr::width(item.as_str());
-        if used + width > room {
+        let width = sep.width() + follower.width();
+        if used + width > follower_room {
             break;
         }
         used += width;
@@ -1030,7 +1060,7 @@ fn render_leader_followers(
             Style::default().fg(theme.border),
         ));
         // The key is accented, its label plain.
-        let (key, label) = item.split_once(' ').unwrap_or((item.as_str(), ""));
+        let (key, label) = follower.split_once(' ').unwrap_or((follower.as_str(), ""));
         spans.push(Span::styled(
             key.to_string(),
             Style::default().fg(theme.accent),
@@ -1040,10 +1070,23 @@ fn render_leader_followers(
             Style::default().fg(theme.text),
         ));
     }
+    let zone = item.map(|(prefix, version)| {
+        // Right-aligned: the blank columns between the followers and the item.
+        spans.push(Span::raw(" ".repeat(room - used - item_width)));
+        spans.push(Span::styled(prefix, Style::default().fg(theme.muted)));
+        spans.push(Span::styled(version, Style::default().fg(theme.text)));
+        Rect {
+            x: area.x + gutter.left + (room - item_width) as u16,
+            y: area.y,
+            width: item_width as u16,
+            height: 1,
+        }
+    });
     frame.render_widget(
         Paragraph::new(Line::from(spans)).style(Style::default().bg(theme.bg)),
         area,
     );
+    zone
 }
 
 /// Render the exit-confirmation footer special state: the row's left group

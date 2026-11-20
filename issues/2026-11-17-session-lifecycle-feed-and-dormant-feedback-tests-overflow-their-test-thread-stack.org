@@ -56,3 +56,96 @@
   =#[inline(never)]= functions (=server::budget_approval_routes=, the usage
   routes), or running the body on =ah_core::async_entrypoint='s
   =ENTRYPOINT_STACK_BYTES= stack.
+
+* Also observed (2026-11-18)
+
+  macOS arm64, debug build (=CARGO_PROFILE_DEV_DEBUG=0=), in a clean detached
+  worktree of =origin/agents= at =8ba9f45269=, the same class aborts more of
+  the server-driving tests, each on its own test thread's stack:
+
+  #+begin_example
+  just test-rust-package-focused ah-rest-server --test account_limits_api --test complete_rest_m12_time_travel --test complete_rest_m17_feedback --test complete_rest_m8_branches -E 'test(=e2e_mock_account_limits_routes_are_absent_from_the_real_server) | test(=test_session_timeline_seek_round_trip) | binary(complete_rest_m17_feedback) | test(=e2e_complete_rest_m8_branch_divergence)'
+
+  Summary [  42.677s] 17 tests run: 9 passed, 8 failed, 34 skipped
+  SIGABRT account_limits_api e2e_mock_account_limits_routes_are_absent_from_the_real_server
+  SIGABRT complete_rest_m12_time_travel test_session_timeline_seek_round_trip
+  SIGABRT complete_rest_m17_feedback test_a_derived_mockup_names_its_source_capture
+  SIGABRT complete_rest_m17_feedback test_an_anchored_comment_round_trips_with_its_location
+  SIGABRT complete_rest_m17_feedback test_session_feedback_respond_delivers_over_live_transport
+  SIGABRT complete_rest_m17_feedback test_session_feedback_respond_reports_pending_when_queued_behind_materializer
+  SIGABRT complete_rest_m17_feedback test_session_feedback_respond_resumes_dormant_session
+  SIGABRT complete_rest_m8_branches e2e_complete_rest_m8_branch_divergence
+  #+end_example
+
+  Seen while reviewing the AQ6 terminal handoff-host routes, which build
+  their two routes in their own =#[inline(never)]= function
+  (=server::terminal_handoff_host_routes=) so as not to grow =build_app='s
+  frame; with that change the same run aborts the same tests except
+  =test_session_timeline_seek_round_trip=, which then passes, so where each
+  of these tests sits relative to the stack limit shifts with unrelated
+  frame sizes.
+
+* Also observed (2026-11-18, full package run)
+
+  macOS arm64, debug build (=CARGO_PROFILE_DEV_DEBUG=0=), a clean detached
+  worktree of =origin/agents= at =b35f6468a0=, own target directory: the
+  complete =ah-rest-server= package (the lib and all 347 integration
+  targets, in nine batches of =just test-rust-package-focused ah-rest-server
+  --no-fail-fast --test ...=) aborts 64 tests with "has overflowed its
+  stack" (SIGABRT). 19 of them are already named in =issues/= (this file,
+  =issues/2026-10-18-debug-build-tokio-worker-threads-run-server-tasks-near-their-2-mib-stack.org=
+  and others). These 45 were named in no issue:
+
+  #+begin_example
+  SIGABRT complete_rest_m7_snapshots e2e_complete_rest_m7_snapshot_diff
+  SIGABRT ep1_session_repository_layer test_task_repository_reaches_session_configuration
+  SIGABRT feedback_channel_symmetry test_a_channel_store_blip_defers_delivery_instead_of_failing_it
+  SIGABRT feedback_channel_symmetry test_a_handed_off_task_returns_its_requests_on_the_originating_channel
+  SIGABRT feedback_channel_symmetry test_a_retraction_owed_by_a_withdrawal_survives_a_crash_and_a_stale_read
+  SIGABRT feedback_channel_symmetry test_a_withdrawal_after_an_uncertain_delivery_posts_a_notice
+  SIGABRT gw_script_action_wait a_read_of_the_later_wait_serves_the_earlier_holder_with_the_driver_off
+  SIGABRT gw_script_action_wait e2e_gw_progress_driver_races_reads_during_recovery
+  SIGABRT hosted_readiness hosted_passkey_and_totp_require_tokens_and_challenges
+  SIGABRT install_placement_info placement_info_rest_endpoint_404_unknown_install
+  SIGABRT install_placement_info placement_info_rest_endpoint_422_unsatisfiable
+  SIGABRT install_placement_info placement_info_rest_endpoint_returns_200_with_candidates
+  SIGABRT install_placement_info placement_info_rest_endpoint_unregistered_channel_200
+  SIGABRT telemetry_otel_api otel_test_export_reaches_a_local_collector_and_replaces_the_canary
+  SIGABRT tenant_isolation email_install_revocation_is_tenant_scoped
+  SIGABRT tenant_isolation gitlab_install_gat_cannot_inject_into_another_tenants_install
+  SIGABRT tenant_isolation irc_install_revocation_is_tenant_scoped
+  SIGABRT tenant_isolation matrix_install_revocation_is_tenant_scoped
+  SIGABRT tenant_isolation test_api_cross_tenant_by_id_returns_404
+  SIGABRT tenant_isolation test_api_key_auth_uses_default_tenant_in_multi_tenant_mode
+  SIGABRT tenant_isolation test_cross_tenant_api_fuzzing
+  SIGABRT tenant_isolation test_executor_list_returns_tenant_id
+  SIGABRT tenant_isolation test_health_endpoints_exempt_from_tenant_middleware
+  SIGABRT tenant_isolation test_http_rate_limit_isolation_uses_resolved_tenant_context
+  SIGABRT tenant_isolation test_invalid_api_key_returns_401
+  SIGABRT tenant_isolation test_jwt_invalid_tenant_id_returns_403
+  SIGABRT tenant_isolation test_jwt_issuer_and_audience_enforced_in_multi_tenant_mode
+  SIGABRT tenant_isolation test_jwt_missing_tenant_id_returns_403
+  SIGABRT tenant_isolation test_jwt_tenant_extraction
+  SIGABRT tenant_isolation test_manager_channels_are_isolated_by_authenticated_tenant
+  SIGABRT tenant_isolation test_manager_thinking_assistants_are_isolated_by_authenticated_tenant
+  SIGABRT tenant_isolation test_multi_tenant_rejects_server_local_browser_profile_onboarding
+  SIGABRT tenant_isolation test_multi_tenant_requires_jwt
+  SIGABRT tenant_isolation test_parent_session_references_are_scoped_to_authenticated_tenant
+  SIGABRT tenant_isolation test_semantic_search_workspace_path_is_scoped_to_authenticated_tenant
+  SIGABRT tenant_isolation test_session_routes_are_isolated_by_authenticated_tenant
+  SIGABRT tenant_isolation test_single_user_configured_api_key_requires_authorization
+  SIGABRT tenant_isolation test_single_user_mock_namespaces_partition_created_sessions
+  SIGABRT tenant_isolation test_single_user_mode_uses_default_tenant
+  SIGABRT tenant_isolation test_sql_injection_resistance
+  SIGABRT tenant_isolation test_user_preferences_are_isolated_by_authenticated_tenant
+  SIGABRT tenant_isolation test_voice_always_on_streams_are_isolated_by_authenticated_tenant
+  SIGABRT tenant_isolation test_voice_call_state_is_isolated_by_authenticated_tenant
+  SIGABRT tenant_isolation zulip_install_revocation_is_tenant_scoped
+  SIGABRT wa5_admission an_idempotency_key_is_scoped_to_its_principal_and_team
+  #+end_example
+
+  The same nine binaries run at =b35f6468a0^= (=5f0641f387=) abort exactly
+  the same tests (=tenant_isolation= 34 of its tests, =feedback_channel_symmetry=
+  6, =gw_script_action_wait= 4, =install_placement_info= 4,
+  =telemetry_otel_api= 2, the others 1 each), so they predate the AQ6
+  handoff-host routes.

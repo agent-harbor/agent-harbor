@@ -16,6 +16,7 @@ pub mod compositor;
 pub mod dashboard_loop;
 pub mod error;
 pub mod event;
+pub mod external_focus;
 pub mod follower_updates;
 pub mod frame_pacer;
 pub mod golden;
@@ -124,7 +125,9 @@ pub use view_model::{
     ViewModel,
     phase_to_status_text,
 };
-pub use viewer::{ViewerConfig, ViewerContextBreakdown, ViewerEventLoop};
+pub use viewer::{
+    ReplayKeyOutcome, ReplayViewer, ViewerConfig, ViewerContextBreakdown, ViewerEventLoop,
+};
 
 use ratatui::{Terminal, backend::TestBackend};
 

@@ -57,6 +57,8 @@ pub mod loss_backtest;
 pub mod onboarding;
 pub mod opencode_login;
 pub mod outbound_guard;
+pub mod pool_admission;
+pub mod pool_claim;
 pub mod profile_safe;
 pub mod projection;
 pub mod provider_headers;
@@ -187,9 +189,10 @@ pub use selection::{
     LiveSessionCounts, LoadFallbackDecider, NoPermittedAccountError, PolicyFilteredCandidates,
     PolicyWeights, ResetSpendPlan, candidates_with_live_counts, filter_candidates_by_repo_policy,
     overdue_boost, plan_concentrate_to_unlock, plan_reset_spend, rank_load_fallback,
-    reset_ordering_decided, reset_ordering_decided_with_tiers, reset_spend_priority, score_account,
-    select_assignments, select_assignments_with_plan, select_assignments_with_repo_policy,
-    select_assignments_with_tiers, select_permitted_fallback, weekly_expiry,
+    remaining_fraction, reset_ordering_decided, reset_ordering_decided_with_tiers,
+    reset_spend_priority, score_account, select_assignments, select_assignments_with_plan,
+    select_assignments_with_repo_policy, select_assignments_with_tiers, select_permitted_fallback,
+    weekly_expiry,
 };
 pub use standing::{AccountStanding, StandingSource, StandingState};
 pub use two_factor::{

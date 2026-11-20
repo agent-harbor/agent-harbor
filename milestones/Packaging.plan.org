@@ -236,7 +236,7 @@
       status: passing
 
     - test_name: verify_appimage_runs_in_container
-      description: Run AppImage in Ubuntu container (no Nix), verify functionality
+      description: Run AppImage in Ubuntu container (no Nix), verify functionality. Retired 2026-11-18 (operator decision, BPP-M2n): the Nix-bundler AppImage is no longer built and scripts/verify-appimage.sh was deleted.
       file: scripts/verify-appimage.sh
       status: passing
 
@@ -309,7 +309,7 @@
 
     - test_name: e2e_appimage_ubuntu_container
       file: scripts/verify-appimage.sh
-      description: Run AppImage in Ubuntu container (no Nix), verify functionality
+      description: Run AppImage in Ubuntu container (no Nix), verify functionality. Retired 2026-11-18 (operator decision, BPP-M2n): the Nix-bundler AppImage is no longer built and scripts/verify-appimage.sh was deleted.
       status: passing
 
     - test_name: e2e_deb_uninstall_clean
@@ -319,7 +319,7 @@
 
     - test_name: e2e_webui_smoke_test
       file: scripts/verify-deb-install.sh, scripts/verify-rpm-install.sh, scripts/verify-appimage.sh
-      description: Verify ah webui serves index.html in container
+      description: Verify ah webui serves index.html in container. Its AppImage part was retired 2026-11-18 (operator decision, BPP-M2n): scripts/verify-appimage.sh was deleted.
       status: passing
 
 *** Implementation Details

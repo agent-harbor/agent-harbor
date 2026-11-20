@@ -65,6 +65,13 @@
     "required_capabilities": [
       "network.fetch",
       "credentials.repository"
-    ]
+    ],
+    "path_selection": {
+      "repository": "app",
+      "prefixes": [
+        "src"
+      ],
+      "isolation": "focus-only"
+    }
   }
 }

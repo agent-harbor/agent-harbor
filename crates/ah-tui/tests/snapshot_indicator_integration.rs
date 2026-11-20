@@ -1046,7 +1046,7 @@ fn screen_shows_unsubmitted_initial_prompt(screen: &str, prompt: &str) -> bool {
 #[test]
 fn unsubmitted_initial_prompt_detector_handles_wrapped_prompt() {
     let screen = "\
-\u{26E8} 0 halts prevented \u{2022} \u{25F3} 0 changes recorded \u{00B7} 0 MB \u{2022} NORMAL
+0 halts prevented \u{2022} 0 changes recorded \u{00B7} 0 MB \u{2022} NORMAL
   > Create a utils module for the project. Read the existing config, search
     for related patterns, then create and refine the module. Delegate test file
     creation to a sub-agent.";
@@ -1060,7 +1060,7 @@ fn unsubmitted_initial_prompt_detector_handles_wrapped_prompt() {
 #[test]
 fn unsubmitted_initial_prompt_detector_ignores_started_sessions() {
     let screen = "\
-\u{26E8} 0 halts prevented \u{2022} \u{25F3} 1 changes recorded \u{00B7} 0 MB \u{2022} NORMAL
+0 halts prevented \u{2022} 1 changes recorded \u{00B7} 0 MB \u{2022} NORMAL
   > Create a utils module for the project. Delegate test file creation to a sub-agent.";
 
     assert!(!screen_shows_unsubmitted_initial_prompt(
@@ -2077,14 +2077,7 @@ fn isolated_daemon_cleanup_terminates_exact_tree_and_rejects_caller() -> anyhow:
                 version: "test-fixture".to_string(),
                 started_at: "test-fixture".to_string(),
                 control_sock: runtime.daemon_control_sock.clone(),
-                rest: None,
-                fleet: None,
-                acp_sock: None,
-                task_manager_sock: None,
-                database: None,
-                build: None,
-                commit: None,
-                log_file: None,
+                ..Default::default()
             },
         )?;
         let process = TestDaemonEnvironment::new(
@@ -2144,14 +2137,7 @@ fn isolated_daemon_cleanup_terminates_exact_tree_and_rejects_caller() -> anyhow:
                 version: "test-fixture".to_string(),
                 started_at: "test-fixture".to_string(),
                 control_sock: stale_runtime.daemon_control_sock.clone(),
-                rest: None,
-                fleet: None,
-                acp_sock: None,
-                task_manager_sock: None,
-                database: None,
-                build: None,
-                commit: None,
-                log_file: None,
+                ..Default::default()
             },
         )?;
         let stale_guard = TestDaemonEnvironment::new(
@@ -2185,14 +2171,7 @@ fn isolated_daemon_cleanup_terminates_exact_tree_and_rejects_caller() -> anyhow:
                 version: "test-fixture".to_string(),
                 started_at: "test-fixture".to_string(),
                 control_sock: caller_runtime.daemon_control_sock.clone(),
-                rest: None,
-                fleet: None,
-                acp_sock: None,
-                task_manager_sock: None,
-                database: None,
-                build: None,
-                commit: None,
-                log_file: None,
+                ..Default::default()
             },
         )?;
         let caller_guard = TestDaemonEnvironment::new(
@@ -3123,7 +3102,7 @@ impl TestHarness {
     /// Extract the recorded-changes count from a screen text string.
     ///
     /// The SessionViewer status bar (Session-Analytics M3) replaced the raw
-    /// `Snapshots: N` counter with the `◳ N changes recorded · S MB` indicator;
+    /// `Snapshots: N` counter with the `N changes recorded · S MB` indicator;
     /// the recorded-changes count equals the number of filesystem snapshots.
     fn parse_snapshot_count(screen: &str) -> Option<usize> {
         regex::Regex::new(r"(\d+)\s+changes recorded")

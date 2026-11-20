@@ -1510,6 +1510,49 @@
         "null"
       ]
     },
+    "multiplexer-navigation": {
+      "additionalProperties": false,
+      "default": null,
+      "description": "`[multiplexer.navigation]`, read into this key when its layer loads (`ah_config_types::multiplexer_navigation::normalize_layer`): the user's commands that focus a session's pane the multiplexer backend cannot reach. See `specs/Terminal-Multiplexers/TUI-Multiplexers-Overview.md` § External focus commands.",
+      "properties": {
+        "command-timeout": {
+          "description": "Seconds before either command is abandoned (default 5).",
+          "format": "uint64",
+          "maximum": 60.0,
+          "minimum": 1.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "focus-command": {
+          "description": "Run to focus a session's pane that the backend cannot focus itself: an argv array, never passed to a shell. Each element may contain the placeholders `{session_id}`, `{session_name}`, `{host}`, `{multiplexer}`, `{mux_session}`, `{window}`, `{window_id}`, `{pane}` and `{local_host}`; an element whose placeholder has no value is dropped. Exit status 0 means the pane is in front.",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "locate-command": {
+          "description": "Run to find a session's pane when Agent Harbor has no complete record of it: prints one JSON object with any of `host`, `multiplexer`, `mux_session`, `window`, `window_id` and `pane`.",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "type": [
+            "array",
+            "null"
+          ]
+        }
+      },
+      "type": [
+        "object",
+        "null"
+      ]
+    },
     "plugin-host": {
       "additionalProperties": false,
       "default": null,
@@ -2225,6 +2268,167 @@
         "null"
       ]
     },
+    "starting-points": {
+      "additionalProperties": {
+        "additionalProperties": false,
+        "description": "One `[starting-points.<name>]` table.",
+        "properties": {
+          "cache": {
+            "additionalProperties": false,
+            "description": "The cache algebra declaration; absent means whole-workspace.",
+            "properties": {
+              "mode": {
+                "description": "`composable` or `whole-workspace`; kept as written so that another value is refused with its own reason.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "description": {
+            "description": "Free text. Not part of the definition's content digest.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "materializer": {
+            "description": "The registered materializer id (default `plain-git`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "recipe": {
+            "additionalProperties": false,
+            "description": "The build recipe; absent means a clean clone.",
+            "properties": {
+              "commands": {
+                "default": [],
+                "description": "Commands, each an argv, run in order.",
+                "items": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "type": "array"
+              },
+              "environment": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "default": {},
+                "description": "Environment the recipe sets.",
+                "type": "object"
+              },
+              "toolchain": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "default": {},
+                "description": "Toolchain identities the recipe's outputs depend on.",
+                "type": "object"
+              }
+            },
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "source": {
+            "additionalProperties": false,
+            "description": "The workspace and the selection.",
+            "properties": {
+              "paths": {
+                "additionalProperties": false,
+                "description": "Path prefixes of one repository (a monorepo subset).",
+                "properties": {
+                  "isolation": {
+                    "description": "Only `focus-only` is accepted (NSP-AREQ11); kept as written so that `enforced` is refused with its own reason.",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "prefixes": {
+                    "description": "Prefixes relative to the repository root.",
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "repository": {
+                    "description": "The repository id.",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "prefixes",
+                  "repository"
+                ],
+                "type": [
+                  "object",
+                  "null"
+                ]
+              },
+              "repositories": {
+                "description": "Repository ids of the workspace.",
+                "items": {
+                  "type": "string"
+                },
+                "type": [
+                  "array",
+                  "null"
+                ]
+              },
+              "subset": {
+                "description": "The name of an externally defined subset (a plain-Git project).",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "workspace": {
+                "description": "The workspace's `ws_<ULID>` identity.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "workspace"
+            ],
+            "type": "object"
+          },
+          "track": {
+            "additionalProperties": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "description": "Repository id to the branches kept warm. Absent: the branches the materializer's plan reports as each closure repository's `track`.",
+            "type": [
+              "object",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "source"
+        ],
+        "type": "object"
+      },
+      "default": null,
+      "type": [
+        "object",
+        "null"
+      ]
+    },
     "step-up": {
       "additionalProperties": false,
       "description": "Minimal step-up section for schema generation (mirrors `ah_config_types::data_sources::StepUpConfig`).",
@@ -2314,7 +2518,7 @@
               ]
             },
             "drop-order": {
-              "description": "The order in which widgets give up their space on a narrow row, replacing steps 6 to 12 of \"When the row is too narrow\"; a widget it does not list drops before every listed one.",
+              "description": "The order in which widgets give up their space on a narrow row, replacing steps 7 to 12 of \"When the row is too narrow\"; a widget it does not list drops before every listed one.",
               "items": {
                 "type": "string"
               },
@@ -2363,7 +2567,7 @@
               "description": "The blank columns at the two ends of the native views' status row: `\"auto\"` (the default) measures them from the third-party agent's own screen (SVSB-AREQ5); `<n>` sets both ends, `[<left>, <right>]` each, 0 to 4."
             },
             "template": {
-              "description": "The widgets the status row shows, in order, in every view: widget names in braces separated by spaces, `{spacer}` where the right-aligned group starts (SVSB-AREQ8). Unset: each view's default template.",
+              "description": "The widgets the status row shows, in order, in every view: widget names in braces separated by spaces; up to two `{spacer}`s split it into the left, centre and right groups (SVSB-AREQ8, SVSB-AREQ14). Unset: each view's default template.",
               "type": [
                 "string",
                 "null"
@@ -2387,6 +2591,20 @@
               "description": "The native post-record viewer's template; wins over `template`.",
               "type": [
                 "string",
+                "null"
+              ]
+            },
+            "tiers": {
+              "additionalProperties": {
+                "description": "A shortcut widget's tier in `tui.status-bar.tiers`: 1 (dropped last) to 3 (dropped first).",
+                "format": "uint8",
+                "maximum": 3.0,
+                "minimum": 1.0,
+                "type": "integer"
+              },
+              "description": "A shortcut widget's tier, overriding its default (SVSB-AREQ14): `{ tools = 2 }`. Tier 3 widgets drop first, tier 1 last; a contributed widget given a tier is a shortcut. `drop-order` wins for the widgets it lists.",
+              "type": [
+                "object",
                 "null"
               ]
             }

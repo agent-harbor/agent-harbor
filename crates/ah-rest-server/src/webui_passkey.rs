@@ -124,6 +124,13 @@ pub struct PasskeyRelyingParty {
 }
 
 impl PasskeyRelyingParty {
+    /// The relying party whose RP ID is `host` and whose origin is
+    /// `https://{host}`: the hosted deployment's canonical origin
+    /// (`crate::person_passkey::hosted_relying_party`, which checks it).
+    pub(crate) fn for_host(host: String) -> Self {
+        Self { host }
+    }
+
     /// The WebAuthn RP ID: the host name, without scheme or port.
     pub fn rp_id(&self) -> &str {
         &self.host

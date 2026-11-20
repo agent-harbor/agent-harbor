@@ -217,6 +217,11 @@ fn traced_gh_pr_create_and_merge_attribute_the_reported_request() {
     );
     let expected = RepoIdentity::Remote("github.com/acme/widgets".into()).repo_fingerprint();
     assert_eq!(opened.repo_fingerprint, expected.as_bytes());
+    assert_eq!(
+        created.len(),
+        1,
+        "no base named, no base-branch event: {created:?}"
+    );
 
     // Merged by number: the request repo comes from the checkout's remote;
     // the head is unknown because the command did not act on HEAD's branch.
@@ -239,6 +244,55 @@ fn traced_gh_pr_create_and_merge_attribute_the_reported_request() {
     assert_eq!(merged.pr_number, 42);
     assert!(merged.head_sha.is_empty());
     assert_eq!(merged.repo_fingerprint, expected.as_bytes());
+
+    // A command naming the base records it right after the request event,
+    // for the same request; every such command records it again, so the
+    // latest one is the request's base.
+    for (id, base, at) in [
+        (25, "release", 1_700_000_050),
+        (26, "main", 1_700_000_060),
+        (27, "release", 1_700_000_070),
+    ] {
+        let line = ["gh", "pr", "edit", "42", "--base", base];
+        observer.observe(&start(id, &repo, &line, at));
+        observer.observe(&chunk(id, 0, "https://github.com/acme/widgets/pull/42\n"));
+        let edited = observer.observe(&end(id, 0, at + 1)).expect("job").run();
+        let Some(SessionEvent::SessionPullRequestBaseBranch(recorded)) = edited.last() else {
+            panic!("expected a base-branch event last: {edited:?}");
+        };
+        assert_eq!(recorded.base_branch, base.as_bytes(), "{line:?}");
+        assert_eq!(recorded.pr_number, 42);
+        assert_eq!(recorded.forge_kind, BadgeForgeKind::Github);
+        assert_eq!(recorded.repo_fingerprint, expected.as_bytes());
+        assert_eq!(recorded.session_id, b"ses-pr");
+        assert_eq!(recorded.timestamp, at + 1);
+        if id == 25 {
+            assert!(
+                matches!(
+                    edited.first(),
+                    Some(SessionEvent::SessionPullRequestAttributed(e))
+                        if e.state == BadgePullRequestState::Updated && e.pr_number == 42
+                ),
+                "the request event comes first: {edited:?}"
+            );
+        }
+    }
+    // An unsafe base is never recorded; the request still is.
+    observer.observe(&start(
+        28,
+        &repo,
+        &["gh", "pr", "create", "--base=-x"],
+        1_700_000_080,
+    ));
+    observer.observe(&chunk(28, 0, "https://github.com/acme/widgets/pull/44\n"));
+    let unsafe_base = observer.observe(&end(28, 0, 1_700_000_081)).expect("job").run();
+    assert!(
+        matches!(
+            unsafe_base.as_slice(),
+            [SessionEvent::SessionPullRequestAttributed(e)] if e.pr_number == 44
+        ),
+        "{unsafe_base:?}"
+    );
 
     // A failed command and a read-only one attribute nothing.
     observer.observe(&start(23, &repo, &["gh", "pr", "create"], 1_700_000_030));

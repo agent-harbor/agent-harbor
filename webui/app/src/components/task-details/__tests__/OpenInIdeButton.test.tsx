@@ -101,6 +101,57 @@ describe('OpenInIdeButton', () => {
     expect(second.searchParams.get('ide')).toBe('vscode');
   });
 
+  it("the small icon's caret lists the editors, stores the pick, and the icon and link name it", async () => {
+    const client = preferencesClient({});
+    const openExternal = vi.fn();
+    render(() => (
+      <OpenInIdeButton
+        variant="icon"
+        small
+        taskId="task-rest-m13"
+        session={session()}
+        platformMode="local"
+        preferencesClient={client}
+        openExternal={openExternal}
+      />
+    ));
+    await waitFor(() => expect(client.getUserPreferences).toHaveBeenCalled());
+    const icon = screen.getByTestId('open-ide-button');
+    // No editor stored: the icon names none and nothing in the menu is checked.
+    expect(icon.getAttribute('aria-label')).toBe('Open in IDE');
+    expect(icon.querySelector('[data-editor-mark="generic"]')).not.toBeNull();
+    const toggle = screen.getByTestId('open-ide-editor-toggle');
+    expect(toggle.getAttribute('aria-expanded')).toBe('false');
+    await fireEvent.click(toggle);
+    const menu = screen.getByTestId('open-ide-editor-menu');
+    expect(toggle.getAttribute('aria-expanded')).toBe('true');
+    expect(menu.querySelectorAll('[aria-selected="true"]')).toHaveLength(0);
+
+    await fireEvent.click(screen.getByTestId('open-ide-editor-option-cursor'));
+    expect(screen.queryByTestId('open-ide-editor-menu')).toBeNull();
+    await waitFor(() =>
+      expect(client.updateUserPreferences).toHaveBeenCalledWith({ open_ide_preference: 'cursor' }),
+    );
+    expect(icon.getAttribute('aria-label')).toBe('Open in Cursor');
+    // The stored editor's own mark, not a generic glyph (operator, 2026-11-18).
+    expect(icon.querySelector('[data-editor-mark="cursor"]')).not.toBeNull();
+    await fireEvent.click(icon);
+    expect(new URL(openExternal.mock.calls[0]![0] as string).searchParams.get('ide')).toBe(
+      'cursor',
+    );
+
+    // Reopened, the pick is checked; Escape and a press outside close the menu.
+    await fireEvent.click(toggle);
+    expect(screen.getByTestId('open-ide-editor-option-cursor').getAttribute('aria-selected')).toBe(
+      'true',
+    );
+    await fireEvent.keyDown(document, { key: 'Escape' });
+    expect(screen.queryByTestId('open-ide-editor-menu')).toBeNull();
+    await fireEvent.click(toggle);
+    await fireEvent.pointerDown(document.body);
+    expect(screen.queryByTestId('open-ide-editor-menu')).toBeNull();
+  });
+
   it('shows hosted remote instructions and persists IDE changes without opening a local URL', async () => {
     const client = preferencesClient({ open_ide_preference: 'windsurf' });
     const openExternal = vi.fn();

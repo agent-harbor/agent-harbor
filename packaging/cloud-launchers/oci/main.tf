@@ -1,0 +1,107 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Agent Harbor OSS fleet hub as an OCI Resource Manager stack
+# (specs/One-Click-Cloud-Launchers.md, "Provider-Specific 1-Click Launchers",
+# section 6). This file, schema.yaml and a copy of ../terraform/oci as ./module
+# make up stack.zip (the Deploy to Oracle Cloud button's stack source); the
+# resources live in that module once, so the stack and the plain Terraform
+# module cannot drift apart. schema.yaml renders the variables below as the
+# Console form (dropdowns for the compartment, the shape and the SSH key).
+
+variable "region" {
+  type        = string
+  description = "Supplied by Resource Manager."
+}
+
+variable "compartment_ocid" {
+  type = string
+}
+
+variable "shape" {
+  type    = string
+  default = "VM.Standard.E4.Flex"
+}
+
+variable "ocpus" {
+  type    = number
+  default = 2
+}
+
+variable "memory_in_gbs" {
+  type    = number
+  default = 12
+}
+
+variable "ssh_public_key" {
+  type = string
+}
+
+variable "ssh_source_cidr" {
+  type = string
+}
+
+variable "data_volume_size_gb" {
+  type    = number
+  default = 100
+}
+
+variable "public_domain" {
+  type    = string
+  default = ""
+}
+
+variable "acme_email" {
+  type    = string
+  default = ""
+}
+
+variable "tls_mode" {
+  type    = string
+  default = "auto"
+}
+
+variable "tls_extra_sans" {
+  type    = string
+  default = ""
+}
+
+variable "image_ocid" {
+  type    = string
+  default = ""
+}
+
+provider "oci" {
+  region = var.region
+}
+
+module "hub" {
+  source = "./module"
+
+  compartment_ocid    = var.compartment_ocid
+  shape               = var.shape
+  ocpus               = var.ocpus
+  memory_in_gbs       = var.memory_in_gbs
+  ssh_public_key      = var.ssh_public_key
+  ssh_source_ranges   = [var.ssh_source_cidr]
+  data_volume_size_gb = var.data_volume_size_gb
+  public_domain       = var.public_domain
+  acme_email          = var.acme_email
+  tls_mode            = var.tls_mode
+  # Resource Manager variables are strings: a comma-separated list here.
+  tls_extra_sans = var.tls_extra_sans == "" ? [] : split(",", var.tls_extra_sans)
+  image_ocid     = var.image_ocid
+}
+
+output "public_ip" {
+  description = "Public address of the hub. Point the public domain's DNS record here."
+  value       = module.hub.public_ip
+}
+
+output "hub_url" {
+  value = module.hub.hub_url
+}
+
+output "data_volume" {
+  value = module.hub.data_volume
+}

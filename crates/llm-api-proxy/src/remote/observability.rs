@@ -748,6 +748,13 @@ pub fn health_body(ca: &super::state::CaMetadata) -> Vec<u8> {
         "status": "ok",
         "service": "serve-remote",
         "ca": { "sha256": ca.sha256, "not_after": ca.not_after },
+        // What this host serves beyond the first protocol, for a device to
+        // read before it sends a field an older host refuses
+        // (`specs/Remote-LLM-Proxy-Account-Selection.md` ASTR-AREQ1: a host
+        // that serves strategies advertises `selection_strategies`).
+        "capabilities": {
+            "selection_strategies": ah_domain_types::AccountStrategy::served_names(),
+        },
     })
     .to_string()
     .into_bytes()

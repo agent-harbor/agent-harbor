@@ -172,20 +172,17 @@ async fn ensure_daemon_url(
         let _ = std::fs::create_dir_all(parent);
     }
 
-    // SC2 (B): the spawned process is now `ah server start --no-access-point-loop`
-    // (the unified server WITHOUT the access-point ACP loop, which is
-    // exactly what the legacy `ah daemon serve` payload covered).
-    // `ah daemon serve` itself is a deprecation alias for the same
-    // path — see Commit C — but we prefer the canonical name in the
-    // spawn argv so logs and process listings make it obvious which
-    // command is responsible.
+    // The on-demand spawn's argv (`specs/Auto-Daemonization.md` AD-AREQ7):
+    // the hidden `ah daemon serve`, whose `--daemon-child` keeps the
+    // deprecation banner meant for a person out of the daemon's log and
+    // shows the process for what it is in a process listing.
     let spawn_args: Vec<std::ffi::OsString> = vec![
         exe.clone().into(),
         "--log-file".into(),
         log_file.into(),
-        "server".into(),
-        "start".into(),
-        "--no-access-point-loop".into(),
+        "daemon".into(),
+        "serve".into(),
+        "--daemon-child".into(),
     ];
 
     let mut spawn_env: Vec<(std::ffi::OsString, std::ffi::OsString)> =
@@ -222,7 +219,7 @@ async fn ensure_daemon_url(
         .context("ensuring unified daemon is running")?;
 
     // Re-resolve after `ensure_daemon_running` returns, since the
-    // spawned `ah server start` writes to `server.pid` first; the
+    // spawned daemon writes to `server.pid` first; the
     // legacy `daemon.pid` shim is written immediately after, but our
     // initial `resolve_active_pid_file_path` may have picked the
     // legacy path if a stale `daemon.pid` was on disk at startup.

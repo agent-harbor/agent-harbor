@@ -34,5 +34,10 @@ pub(crate) const TOOL_RESULT_TYPES: &[&str] = &[
     "SEARCH_WEB",
     "READ_URL_CONTENT",
     "INVOKE_SUBAGENT",
+    // The result of a `browser_subagent` call: the browser sub-agent's
+    // report, written as one step after the planner step that made the call
+    // (FSA2m, m1-mini). A store also has the browser's own steps
+    // (`OPEN_BROWSER_URL`, …), which name their calls.
+    "BROWSER_SUBAGENT",
     "GENERIC",
 ];

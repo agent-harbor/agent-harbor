@@ -14,10 +14,13 @@
 //! Each test runs the real `ah agent access-point` (the foreground ACP server
 //! of `ACP.md`) against a real credential registry in the test's own
 //! `AH_HOME`, and talks ACP to it over its Unix socket as a client would. The
-//! server is given no account and no strategy: what steers the selection is
-//! what steers any launch's, the governed repository's LLM policy
-//! (`[repo.llm-policy] allowed-accounts`, in real git repositories) of the
-//! session's `cwd`.
+//! server is given no strategy, and no account except in the tests of the
+//! operator's account pin (`ACP.md` § "An operator's account pin", approved
+//! 2026-11-17: `--account`, which never falls back to another account, and
+//! which only `ah agent access-point` takes). What
+//! otherwise steers the selection is what steers any launch's, the governed
+//! repository's LLM policy (`[repo.llm-policy] allowed-accounts`, in real git
+//! repositories) of the session's `cwd`.
 //!
 //! Local mode is exercised end to end. Remote mode is exercised up to the
 //! proxy: with `[llm-proxy] url` set to an address nothing listens on, a
@@ -196,6 +199,12 @@ impl World {
 
     /// Start the access point serving `adapter`, and wait for its socket.
     async fn start_access_point_with(&self, adapter: &Path) -> (Child, PathBuf) {
+        self.start_access_point_pinned(adapter, None).await
+    }
+
+    /// The access point's command serving `adapter`, pinned to `account`
+    /// (`--account`) when one is given.
+    fn access_point_command(&self, adapter: &Path, account: Option<&str>) -> (Command, PathBuf) {
         let uds = self.sockets.join("acp.sock");
         let ah = PathBuf::from(env!("CARGO_BIN_EXE_ah"));
         let mut command = Command::new(&ah);
@@ -212,6 +221,7 @@ impl World {
             ])
             .arg("--acp-agent-cmd")
             .arg(adapter)
+            .args(account.map(|account| ["--account", account]).into_iter().flatten())
             .current_dir(&self.home)
             .env("HOME", &self.home)
             .env(ah_core::AH_TEST_HOME_ENV, &self.home)
@@ -232,6 +242,17 @@ impl World {
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .kill_on_drop(true);
+        (command, uds)
+    }
+
+    /// Start the access point serving `adapter`, pinned to `account` when one
+    /// is given, and wait for its socket.
+    async fn start_access_point_pinned(
+        &self,
+        adapter: &Path,
+        account: Option<&str>,
+    ) -> (Child, PathBuf) {
+        let (mut command, uds) = self.access_point_command(adapter, account);
         let mut child = command.spawn().expect("start the access point");
         let started = Instant::now();
         while !uds.exists() {
@@ -731,5 +752,157 @@ async fn remote_mode_fails_closed_and_never_falls_back_to_a_local_account() {
         );
 
         server.kill().await.expect("stop the access point");
+    }
+}
+
+/// The operator's account pin (`ACP.md` § "An operator's account pin"): with
+/// `--account`, every session's adapter runs on that account, whichever
+/// account the per-session selection would have chosen, so all sessions share
+/// one adapter. Each of the two accounts is pinned in turn, so a server that
+/// ignored the pin and chose one itself fails at least one of the two.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pinned_account_serves_every_session() {
+    for (pin, account) in [("alpha", "alpha"), ("claude:beta", "beta")] {
+        let world = World::new();
+        world.store_accounts(&["alpha", "beta"]).await;
+        let (mut server, uds) = world.start_access_point_pinned(&world.adapter, Some(pin)).await;
+
+        let mut clients = Vec::new();
+        for _ in 0..2 {
+            let (client, answer) = Client::new_session(&uds).await;
+            assert_session_created(&world, &answer);
+            clients.push(client);
+        }
+        let served = world.session_starts();
+        assert_eq!(served.len(), 2, "pin {pin}: {served:?}");
+        for start in &served {
+            assert_projected(start, &[account]);
+        }
+        assert_eq!(
+            world.session_adapters().len(),
+            1,
+            "pin {pin}: one account, one adapter; log:\n{}",
+            world.log_text()
+        );
+
+        drop(clients);
+        server.kill().await.expect("stop the access point");
+    }
+}
+
+/// A pin never falls back (`ACP.md` § "An operator's account pin"): a pinned
+/// account that is missing, another agent's, outside the session's
+/// repository policy, or served by an adapter that names no agent fails the
+/// session with that error, and no adapter is started for it, although
+/// another stored account could have served it and the adapter has a login
+/// of its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pin_that_cannot_be_honoured_fails_the_session_and_falls_back_to_nothing() {
+    enum Cwd {
+        None,
+        AllowsOnlyBeta,
+    }
+    for (pin, mystery, cwd, expected) in [
+        ("missing", false, Cwd::None, "missing"),
+        ("codex:alpha", false, Cwd::None, "names a codex account"),
+        ("alpha", false, Cwd::AllowsOnlyBeta, "alpha"),
+        ("alpha", true, Cwd::None, "cannot run on the pinned account"),
+    ] {
+        let world = World::new();
+        world.store_accounts(&["alpha", "beta"]).await;
+        let adapter = if mystery {
+            world.mystery_adapter.clone()
+        } else {
+            world.adapter.clone()
+        };
+        let cwd = match cwd {
+            Cwd::None => None,
+            Cwd::AllowsOnlyBeta => Some(world.governed_repository("only-beta", &["beta"])),
+        };
+        let (mut server, uds) = world.start_access_point_pinned(&adapter, Some(pin)).await;
+        let probe_starts = world.starts().len();
+
+        let (_client, answer) = Client::new_session_in(&uds, cwd.as_deref()).await;
+        let message = session_error(&answer);
+        assert!(
+            message.contains(expected),
+            "pin {pin}: the session fails with the pin's error ({expected:?}): {message}"
+        );
+        assert_eq!(
+            world.starts().len(),
+            probe_starts,
+            "pin {pin}: no adapter starts, on no other account and on no own login: {:?}",
+            world.starts()
+        );
+
+        server.kill().await.expect("stop the access point");
+    }
+}
+
+/// A malformed pin (here a selector of one credential, where a launch takes a
+/// whole account) stops the server before it listens.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_malformed_pin_stops_the_server_before_it_listens() {
+    let world = World::new();
+    world.store_accounts(&["alpha"]).await;
+    let (mut command, uds) = world.access_point_command(&world.adapter, Some("alpha/primary"));
+    command.stderr(std::process::Stdio::piped());
+    let output = tokio::time::timeout(STEP, command.output())
+        .await
+        .expect("the access point exits")
+        .expect("run the access point");
+    assert!(!output.status.success(), "a malformed pin is refused");
+    assert!(!uds.exists(), "the refused server never listened");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("names one credential of an account"),
+        "the refusal says why: {stderr}"
+    );
+}
+
+/// Only `ah agent access-point` takes the pin (`ACP.md` § "An operator's
+/// account pin", scope approved 2026-11-17): a server may start many sessions
+/// on different accounts, so `ah server`, `ah server start` and
+/// `ah server executor-gateway` refuse `--account` before they start
+/// anything.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_server_refuses_an_account_pin() {
+    let world = World::new();
+    let ah = PathBuf::from(env!("CARGO_BIN_EXE_ah"));
+    for server in [
+        &["server"][..],
+        &["server", "start"][..],
+        &["server", "executor-gateway"][..],
+    ] {
+        let output = tokio::time::timeout(
+            STEP,
+            Command::new(&ah)
+                .arg("--log-file")
+                .arg(&world.log)
+                .args(server)
+                .args(["--account", "alpha"])
+                .env("HOME", &world.home)
+                .env(ah_core::AH_TEST_HOME_ENV, &world.home)
+                .env("AH_HOME", &world.ah_home)
+                .env("AH_SOCKET_DIR", &world.sockets)
+                .stdin(std::process::Stdio::null())
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        .expect("the refusal is immediate")
+        .expect("run ah");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "`ah {}` refuses --account as a usage error: {stderr}",
+            server.join(" ")
+        );
+        assert!(
+            stderr.contains("--account"),
+            "`ah {}` names the refused flag: {stderr}",
+            server.join(" ")
+        );
     }
 }

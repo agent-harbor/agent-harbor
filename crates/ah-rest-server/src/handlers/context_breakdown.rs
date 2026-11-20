@@ -180,29 +180,16 @@ pub async fn get_context_breakdown(
     let user_id = extensions
         .get::<AuthenticatedTenantPrincipal>()
         .and_then(|principal| principal.user_id.clone());
-    let binding = state.proxy_usage.owner_of(&org_id, &session_id);
-    let bound_to_caller = binding.as_ref().is_some_and(|owner| owner.may_read(user_id.as_deref()));
-
-    // Who may ask: the launcher on record of a session with a hub row; for a
-    // session with no row, the user its records are bound to. A single-user
-    // daemon's caller carries no user id, and neither does the launcher of its
-    // sessions.
-    let launcher =
-        crate::handlers::sessions::session_launcher_in_org(&state, &org_id, &session_id).await?;
-    let allowed = match &launcher {
-        Some(Some(launcher)) => Some(launcher.as_str()) == user_id.as_deref(),
-        Some(None) => user_id.is_none() || bound_to_caller,
-        None => bound_to_caller || (binding.is_none() && user_id.is_none()),
-    };
-    if !allowed {
+    let Some(access) =
+        proxy_session_access(&state, &org_id, user_id.as_deref(), &session_id).await?
+    else {
         return Err(session_not_found());
-    }
+    };
 
     // Where the plaintext is: a remote proxy that posted for the session, else
     // this host's own capture.
-    let capture_session_id = state.proxy_usage.capture_session_of(&org_id, &session_id);
-    let outcome = match capture_session_id {
-        Some(capture_session_id) if bound_to_caller || launcher.is_some() => {
+    let outcome = match access.capture_session_id {
+        Some(capture_session_id) => {
             state
                 .context_asks
                 .ask(AskRequest {
@@ -221,6 +208,54 @@ pub async fn get_context_breakdown(
         Ok(breakdown) => Ok(Json((*breakdown).clone())),
         Err(error) => Err(failure(error)),
     }
+}
+
+/// What the caller may do with a session a remote proxy may serve.
+pub(crate) struct ProxySessionAccess {
+    /// The capture session the proxy holds the session under, when a remote
+    /// proxy of the organization posted for the session and its records are
+    /// the caller's to read; `None` for a session this host's own capture
+    /// serves.
+    pub(crate) capture_session_id: Option<String>,
+    /// Whether the session has a row on this server.
+    pub(crate) has_row: bool,
+}
+
+/// Whether the caller may ask the holder of `session_id`'s request bodies, or
+/// act on the session it serves, and where the holder is: authorization is
+/// that of the session's usage records ([`crate::proxy_usage`], LRC-AREQ1).
+/// `None` means the caller may not (the routes answer `404`, never told apart
+/// from a session that does not exist).
+///
+/// Who may: the launcher on record of a session with a hub row; for a session
+/// with no row, the user its records are bound to. A single-user daemon's
+/// caller carries no user id, and neither does the launcher of its sessions.
+pub(crate) async fn proxy_session_access(
+    state: &AppState,
+    org_id: &str,
+    user_id: Option<&str>,
+    session_id: &str,
+) -> ServerResult<Option<ProxySessionAccess>> {
+    let binding = state.proxy_usage.owner_of(org_id, session_id);
+    let bound_to_caller = binding.as_ref().is_some_and(|owner| owner.may_read(user_id));
+    let launcher =
+        crate::handlers::sessions::session_launcher_in_org(state, org_id, session_id).await?;
+    let allowed = match &launcher {
+        Some(Some(launcher)) => Some(launcher.as_str()) == user_id,
+        Some(None) => user_id.is_none() || bound_to_caller,
+        None => bound_to_caller || (binding.is_none() && user_id.is_none()),
+    };
+    if !allowed {
+        return Ok(None);
+    }
+    let capture_session_id = state
+        .proxy_usage
+        .capture_session_of(org_id, session_id)
+        .filter(|_| bound_to_caller || launcher.is_some());
+    Ok(Some(ProxySessionAccess {
+        capture_session_id,
+        has_row: launcher.is_some(),
+    }))
 }
 
 /// Ask this host's own capture process over its owner-only channel (the

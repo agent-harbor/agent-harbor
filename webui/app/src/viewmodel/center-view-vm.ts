@@ -3,19 +3,25 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  *
  * Which center-panel view a Task Details page opens on: the agent's native
- * terminal or the Activity timeline (specs/WebUI-PRD.md, "View switch
- * (Activity ⇄ Terminal, Coding Sessions)", amended 2026-11-04).
+ * terminal or the Rich Text view, the activity timeline (specs/WebUI-PRD.md,
+ * "View switch (Activity ⇄ Terminal, Coding Sessions)", amended 2026-11-04;
+ * the operator renamed the Activity tab "Rich Text" on 2026-11-18, the id
+ * stays `activity` so stored choices still apply).
  *
  * - The Terminal is the default for a session that has one: every coding
  *   session whose agent runs under a PTY, live or ended with a recording.
  * - A session with no terminal — an ACP launch, or an ended session whose
- *   recording held no terminal output — opens on Activity.
- * - A click on either tab is the viewer's choice. It is kept per browser and
+ *   recording held no terminal output — opens on Rich Text.
+ * - A click on any tab is the viewer's choice. It is kept per browser and
  *   wins over the default on every session page afterwards, except that a
- *   session with no terminal still shows Activity.
+ *   session with no terminal shows Rich Text for a Terminal choice.
+ * - The third view, RAW LLM (`raw-llm`, TDP-AREQ24), is the session's LLM
+ *   traffic in the centre column; every session can show it.
  */
 
-export type CenterView = 'activity' | 'terminal';
+export type CenterView = 'activity' | 'terminal' | 'raw-llm';
+
+const CENTER_VIEWS: readonly string[] = ['activity', 'terminal', 'raw-llm'];
 
 /** The `localStorage` key of the viewer's choice. */
 export const CENTER_VIEW_STORAGE_KEY = 'ah.taskDetails.centerView';
@@ -39,7 +45,7 @@ export function readCenterViewPreference(
 ): CenterView | null {
   try {
     const value = storage?.getItem(CENTER_VIEW_STORAGE_KEY);
-    return value === 'activity' || value === 'terminal' ? value : null;
+    return value && CENTER_VIEWS.includes(value) ? (value as CenterView) : null;
   } catch {
     return null;
   }
@@ -89,6 +95,7 @@ export function centerViewFor(input: {
   preference: CenterView | null;
 }): CenterView | null {
   if (input.hasTerminal === undefined) return null;
-  if (!input.hasTerminal) return 'activity';
+  // RAW LLM needs no terminal; a session without one shows GUI in its place.
+  if (!input.hasTerminal) return input.preference === 'raw-llm' ? 'raw-llm' : 'activity';
   return input.preference ?? 'terminal';
 }

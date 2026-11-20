@@ -114,6 +114,19 @@ describe('test_webui_task_details_health_chips_store', () => {
       expect(changesRecordedNavIntent('sess-42')).toEqual(chips.changesRecorded.nav);
     });
 
+    it("shows the changes recorded by the TUI's rule: whenever snapshots are taken, at any count", () => {
+      for (const changesRecorded of [0, 7]) {
+        const base = { sessionId: 's', preventedHalts: 0, changesRecorded, diskBytes: 0 };
+        expect(deriveTaskHealthChips(base).changesRecorded.shown).toBe(true);
+        expect(deriveTaskHealthChips({ ...base, recordsChanges: true }).changesRecorded.shown).toBe(
+          true,
+        );
+        expect(
+          deriveTaskHealthChips({ ...base, recordsChanges: false }).changesRecorded.shown,
+        ).toBe(false);
+      }
+    });
+
     it('clamps negative/fractional inputs and formats zero disk', () => {
       const chips = deriveTaskHealthChips({
         sessionId: 's',

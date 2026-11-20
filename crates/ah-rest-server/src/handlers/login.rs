@@ -387,7 +387,8 @@ pub(crate) fn build_approval_surface_args(
 /// Every failure is logged and swallowed: the request stands without a live
 /// surface, and the person can still decide it.
 ///
-/// The daemon creates the surface browser's debugging pipe here, passes the
+/// The daemon creates the surface browser's debugging pipe here (which also
+/// makes the daemon non-dumpable, `ah_approval_surface::nodump`), passes the
 /// browser's ends to the login-session on its file descriptors 3 and 4, and
 /// keeps its own ends in `state.approval_surface_hosts`: the server that
 /// guards the page is the only process that can drive it (APR-AREQ6).
@@ -431,8 +432,11 @@ pub(crate) fn maybe_auto_provision_approval_surface(
                 return;
             }
         };
+        // The login-session only hands the ends on: it starts the browser on
+        // them with the non-dumpable preload (`ChildPipeEnds::install`) and
+        // makes itself non-dumpable first.
         let launched = launch_surface_session(request_id, &args, move |command| {
-            browser_ends.install(command);
+            browser_ends.pass_to(command);
             Ok(())
         });
         if launched {

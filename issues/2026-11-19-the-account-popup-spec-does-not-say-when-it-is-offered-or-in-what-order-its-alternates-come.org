@@ -1,0 +1,75 @@
+#+TITLE: The account popup's spec does not say when it is offered, which account it describes, or in what order its alternates come
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-19
+  :observed_in: agent-harbor =agents= =267de3236e9= plus the M7 part 2 change (specs/Session-Viewer-Status-Bar.md § Account popup, § Leader mode; crates/ah-tui/src/view_model/account_popup.rs)
+  :area: =specs/Session-Viewer-Status-Bar.md= SVSB-AREQ7, § Account popup, § Leader mode ("=a Account= (while the account popup is offered)"), § Click targets and mouse
+  :END:
+
+* Observed
+
+  The spec text for the popup was written ahead of its implementation (M7
+  part 2) and names the content but not four conditions the implementation
+  had to decide (listed under Expected). The popup has a home in milestone M7
+  of =milestones/2026-11-04-Status-Row-And-Cost-Meter.milestones.org=, which
+  does not decide them. Archive search: =issues/= holds no record of the
+  account popup;
+  =issues/2026-11-09-the-status-bar-spec-does-not-name-the-keys-that-follow-the-leader-to-open-its-popups.org=
+  is not in the tree (the follower keys it asked for are now named in the
+  spec's followers table).
+
+* Expected
+
+  Not specified. Proposed:
+
+  1. *When the popup is offered.* § Leader mode lists =a Account= "while the
+     account popup is offered" and does not say when that is. Proposed: while a
+     hub serves the session's account, which is a remote-proxy launch (the
+     launcher hands the recorder the hub's client with its usage feed). A
+     session served by a local capture has no hub whose account limits carry
+     the fleet's runway, and the operator-initiated switch is a remote-proxy
+     route (=503 holder_unreachable= for a local capture), so the popup,
+     its follower and its palette entry are not offered there, and neither is
+     it in the =.ahr= replay viewer (its leader-mode row lists =c=, =$= and
+     =Esc= only). The implementation does this.
+  2. *Which account it describes.* The spec says "the active account" and the
+     usage records name the account that served each request. Proposed: the
+     account of the session's latest request, so the row and the popup follow
+     a switch with the next request. The implementation does this.
+  3. *The order of the alternates.* § Account popup says "the alternates the
+     proxy would pick next, with their headroom". No endpoint serves the
+     proxy's scored order: =GET /api/v1/account-picker= serves the choosable
+     accounts in the account limits page's order. Proposed: list the accounts
+     the picker serves as choosable, in its order, and say so, until a route
+     serves the order the selection strategy would pick. The implementation
+     lists them in the picker's order.
+  4. *How often the viewer asks, and what shows with no countdown.* The spec
+     says the segment renders what the hub serves and does not say how current
+     it is, nor what the row shows when no window exhausts and none has a reset
+     ahead. Proposed: the viewer asks for =GET /api/v1/account-limits= every 30
+     seconds (and when the popup opens), keeps the last answer when the hub
+     stops answering, shows =⟳ resets <duration>= to the account's nearest
+     reset (to the last reset, in =color:error=, while a window is limited),
+     and shows no segment when no 5-hour or weekly window has a reset ahead.
+     The implementation does this.
+
+* Evidence
+
+  Read from the spec and the code, not measured: the =[status:proposed]=
+  markers in the spec's =Runway= label detail and § Account popup are the
+  proposals above, and =crates/ah-tui/src/view_model/account_popup.rs= and
+  =crates/ah-tui/tests/status_row_account.rs= implement and test them.
+
+* Suggested direction
+
+  The operator decides the four points; the spec then drops its
+  =[status:proposed]= markers and states the decision. If the order must be the
+  proxy's own, the hub needs to serve it (a field on the account picker's
+  items), which is server work of M7b's picker.
+
+* Related
+
+  M7 and M7b in =milestones/2026-11-04-Status-Row-And-Cost-Meter.milestones.org=;
+  =specs/Account-Limits-Dashboard.md= AL-AREQ13.

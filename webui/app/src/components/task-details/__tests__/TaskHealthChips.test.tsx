@@ -32,6 +32,7 @@ describe('TaskHealthChips', () => {
       label: '0 snapshots recorded · 0 B',
       diskBytes: 0,
       diskLabel: '0 B',
+      shown: true,
       testId: 'task-health-chip-changes-recorded',
       nav: {
         target: 'snapshot-browser',
@@ -54,7 +55,11 @@ describe('TaskHealthChips', () => {
 
     expect(halts.getAttribute('aria-label')).toBe('0 halts prevented');
     expect(changes.getAttribute('aria-label')).toBe('0 snapshots recorded · 0 B');
-    expect(halts.querySelector('span:last-child')?.className).toContain('hidden sm:inline');
-    expect(changes.querySelector('span:last-child')?.className).toContain('hidden sm:inline');
+    // No symbol before either count (the operator, 2026-11-19): each label
+    // is its chip's only content, at every width.
+    expect(halts.textContent).toBe('0 halts prevented');
+    expect(halts.querySelector('[aria-hidden="true"]')).toBeNull();
+    expect(changes.textContent).toBe('0 snapshots recorded · 0 B');
+    expect(changes.querySelector('[aria-hidden="true"]')).toBeNull();
   });
 });

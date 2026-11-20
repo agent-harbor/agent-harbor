@@ -394,7 +394,7 @@ and listener binding, and an API key read from a file.
   names the host of `AH_EXECUTOR_GATEWAY_URL`, so executors can enroll by IP.
 - Clients get their own keys (Credential-Threat-Model.md T7): `AH_API_KEYS_DIR`
   holds one key file per client name, next to the shared `AH_API_KEY` (or
-  `AH_API_KEY_FILE`, read only if it is a regular file neither its group nor others can access; no agent launch inherits it, `AH_API_KEY`, `AH_API_KEYS_DIR`, `AH_JWT_SECRET` or `AH_VAULT_PASSPHRASE`). A session exchanged for a named key carries the key's name
+  `AH_API_KEY_FILE`, read only if it is a regular file owned by the server's user or by root (root can rewrite any file, so a root-owned key is no one else's choice), which its group may not write or execute and others may not access, and which its group may read only when it is root's and, once symbolic links are resolved, directly in the unit's systemd credentials directory (`$CREDENTIALS_DIRECTORY`, itself root's, writable by no one else and inaccessible to others): a `LoadCredential=` file is root's, mode 0400, and the service user reads it through an ACL whose mask `stat` reports as group read (operator, 2026-11-19: the pin-23 hub refused its own credential and could not start); no agent launch inherits it, `AH_API_KEY`, `AH_API_KEYS_DIR`, `AH_JWT_SECRET` or `AH_VAULT_PASSPHRASE`). A session exchanged for a named key carries the key's name
   and a binding to its value; removing the key or replacing its value revokes
   that client's key, sessions and refresh grant only. The server reads its keys
   when it starts, so adding, removing or replacing a key takes effect at the
@@ -1425,6 +1425,55 @@ proxy and the home hub, because it travels off the home network. Its entry lists
   original contract does not name it; the implementer chose it on 2026-11-03 so
   that the 1000 ms cap binds per address. **Pending operator confirmation.**
 
+### 3.11 Executors and clients of other builds
+
+#### Authoritative Requirements
+
+Decision of the operator, 2026-11-18:
+
+> we need to be smart about hub/client compatibility anyway because we cannot
+> guarantees that agent harbor users in the wild will use the latest agent
+> harbor version
+
+The protocol rules are in
+[REST-Service/API.md § Hub/client version compatibility](REST-Service/API.md#hubclient-version-compatibility)
+(HCC-AREQ1 to HCC-AREQ6); the order in which the operator's own fleet moves
+is [Live-Upgrades.md § Canary Rollout](Live-Upgrades.md#canary-rollout). This
+section states what they mean for a self-hosted fleet, where the hub and its
+executors are upgraded by one person, at different times.
+
+##### SHF-AREQ4: The hub shows each machine's build, and treats one outside the window as incompatible, not offline
+
+☐ Not met.
+
+The hub's executor list and its list of connected machines show each one's
+Agent Harbor version and API revision (HCC-AREQ2). An executor whose revision
+is outside the hub's window is listed `incompatible` with both versions and
+what to upgrade, not `offline`; placement skips it with that reason, and a
+session the operator asks for on it explicitly is refused with the same
+message. An executor inside the window is placed on as usual; a task needing a
+capability it lacks is placed elsewhere or refused, naming the capability.
+
+Decided (operator, 2026-11-18, adopting the recommendation): the operator's own fleet moves in rings (Live-Upgrades.md § Canary Rollout), so a
+hub routinely serves executors one pin older or newer than itself; the window
+of HCC-AREQ1 is what makes that safe, and this requirement is how the
+operator sees it.
+
+A user's own fleet that updates automatically moves in rings too (operator,
+2026-11-18: "I guess we can indeed allow our users to apply similar canary
+updates when they have configured their agent harbor fleets for automatic
+updates"). Its hub's update policy, rings and automatic promotion are in
+[Live-Upgrades.md LU-AREQ17](Live-Upgrades.md#lu-areq17-a-users-fleet-with-automatic-updates-can-roll-out-in-rings)
+and § Canary Rollout, "User fleets"; this requirement is what its
+administrator sees of the hosts a rollout has not reached yet.
+
+- _Rationale:_ an executor the hub cannot use looks, today, like one that
+  is down, and the operator looks for the wrong cause.
+- _Observed:_ `ah executor list --server <hub>` on a fleet end-to-end
+  harness with an executor of a build below the hub's floor shows it
+  `incompatible` with both versions; a task with `fleet.requiredHosts`
+  naming it is refused with that reason.
+
 ## 4. Platform split
 
 Most of the work is OS-independent and is developed and tested on Linux. Only
@@ -1502,10 +1551,20 @@ owner-only directory), refusing another user and closing after one read or two m
 `ah agent start`. Not available on Windows, where a launch needing these values refuses at the
 unlock or the entitlement check.
 
-Left to the child by name, because `ah` needs them and they open nothing of the server's:
-`AH_CHAT_HISTORY_KEY_FILE` (a path: `ah` hides it from the sandbox) and `AH_SHIELD_SECRET` (the
-values to mask: `ah agent start` hands them to the capture proxy in a 0600 file, in a directory only this user can enter, which the proxy reads once and removes (`--shield-secrets-file`), never on its command line, and removes them from its own environment before the agent
-runs, so the agent's environment holds none). The file does not outlive the launch: a proxy that cannot remove it
+The secret shield's variables (`AH_SHIELD_SECRET`, the values to mask; `AH_SHIELD_FROM`, the files
+they are read from; `AH_SHIELD_ENV`, the variables that hold them) are removed from every process the
+server starts, like its own secrets, and handed only to a launch that shields secrets
+(`AH_SECRET_SHIELD_MODE` `on` or `strict`, which stays in the environment): `--print-launch-secret-needs`
+answers `shield`, and the values go on the same one-shot descriptor as the passphrase and the token.
+Before 2026-11-17 they stayed in the server's environment for `ah`, so every child inherited them: the
+plugin host, the server's Git and the tools it runs, found by the L0 dispatch gate's exec trace
+(codetracer-observability-e2e, HS-M4 unit U5). A person running `ah agent start` with them in their
+own environment is unchanged: `ah` reads its environment first, then what it was handed.
+
+Left to the child by name, because `ah` needs it and it opens nothing of the server's:
+`AH_CHAT_HISTORY_KEY_FILE` (a path: `ah` hides it from the sandbox). However the shield's values reach
+`ah agent start`, it hands them to the capture proxy in a 0600 file, in a directory only this user can enter, which the proxy reads once and removes (`--shield-secrets-file`), never on its command line, and removes them from its own environment before the agent
+runs, so the agent's environment holds none. The file does not outlive the launch: a proxy that cannot remove it
 refuses to start, naming the file; a proxy whose command line does not parse removes a file `ah` wrote (one in an
 `ah-shield-*` directory) before it exits; and `ah` removes it, with its directory, when the launch fails before the
 proxy took it (a later launch step fails, the proxy cannot be started, or it exits first).
@@ -1516,6 +1575,7 @@ Every other `AH_*` name the rule removes and a reader in the sources:
 | ------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------ | ----------------------------------------------------------------------- | ----------------------------------------------------------------------- |
 | `AH_VAULT_PASSPHRASE`, `_FILE`                                                                                                                   | vault unlock                   | yes, `ah agent start`                                                   | handed over when needed; other readers are `ah credentials`, `ah login` |
 | `AH_PLATFORM_TOKEN`                                                                                                                              | entitlement check              | yes, `ah agent start`                                                   | handed over when needed; the other reader is `ah credentials`           |
+| `AH_SHIELD_SECRET`, `AH_SHIELD_FROM`, `AH_SHIELD_ENV`                                                                                            | the capture proxy's flags      | yes, `ah agent start`                                                   | handed over when the launch shields secrets                             |
 | `AH_API_KEY`, `AH_JWT`, `AH_BEARER`                                                                                                              | `ah acp` client, TUI dashboard | no                                                                      | scrubbed                                                                |
 | `AH_CHROME_SAFE_STORAGE_PASSWORD`                                                                                                                | browser import, macOS only     | no: `ah credentials`, `ah browser-profiles`                             | scrubbed; the keychain still answers                                    |
 | `AH_EXECUTOR_BOOTSTRAP_TOKEN`                                                                                                                    | `ah enroll`                    | no                                                                      | scrubbed                                                                |
