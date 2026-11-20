@@ -52,7 +52,7 @@ import {
   type JSX,
 } from 'solid-js';
 
-import { modelDisplayName } from '../../lib/model-display-name.js';
+import { modelDisplayName, modelLabel } from '../../lib/model-display-name.js';
 import { createStickToBottom } from '../../lib/stick-to-bottom.js';
 import { useActivityTimeline, type SSEConnectionState } from '../../hooks/useActivityTimeline.js';
 import type { SessionEventSubscriber } from '../../lib/sse-manager.js';
@@ -328,7 +328,8 @@ function getCardSummary(card: ActivityCardType, questionsResolved = false): stri
       return entries.length > 1 ? `${first} (+${entries.length - 1} more)` : first;
     }
     case 'llm-request': {
-      const model = (content['model'] as string) ?? 'LLM';
+      // Spoken and announced: the model's name, never its raw id.
+      const model = modelLabel(content['model'] as string | undefined) || 'LLM';
       const inputTokens = (content['inputTokens'] as number) ?? 0;
       const outputTokens = (content['outputTokens'] as number) ?? 0;
       return `${model} (${(inputTokens + outputTokens).toLocaleString()} tokens)`;
