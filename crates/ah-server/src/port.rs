@@ -114,7 +114,7 @@ impl CurrentPortOptions {
 /// new daemon, provided the existing daemon is still alive.
 ///
 /// Errors if the daemon cannot be discovered or spawned within
-/// [`DEFAULT_OVERALL_TIMEOUT`], or if the running daemon was launched
+/// [`crate::client::daemon_discovery_timeout`], or if the running daemon was launched
 /// without a REST endpoint (`--no-rest`).
 pub async fn current_port() -> Result<u16> {
     let opts = CurrentPortOptions::from_env()?;

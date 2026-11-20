@@ -1459,6 +1459,12 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                 // blocks the upgrade — the reconciler still honours its
                 // configured salvage window, only the extra extension is lost.
                 {
+                    // Not the discovery timeout: this durably widens the
+                    // reconciler's salvage window, during which leases and
+                    // executors that really died are not reaped. A harness
+                    // that raises `AH_DAEMON_DISCOVERY_TIMEOUT` to hours must
+                    // not stretch that window with it, so it stays at the
+                    // 120 s the drain has always been granted.
                     let drain_interval = ah_server::client::DEFAULT_DAEMON_DISCOVERY_TIMEOUT;
                     // An invalid selection stops the start (it would stop it
                     // moments later at the hub database resolution anyway): the
