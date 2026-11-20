@@ -720,9 +720,29 @@ or scanning the repositories it does not use.
 1. Prepare a full workspace baseline under its own preparation principal, and
    keep it immutable.
 2. Create the session instance as a copy-on-write clone or snapshot of the
-   baseline (ZFS clone, Btrfs snapshot, or AgentHarborFS branch), so warm build
-   artifacts of every repository are
-   present at their original relative paths.
+   baseline, so warm build artifacts of every repository are present at
+   their original relative paths. The instance comes from the provider that
+   captured the baseline, and only from that provider. The provider is
+   selected for the host and the baseline's root by the same selection
+   every other workspace preparation uses
+   ([CLI FS Snapshot Provider Selection](CLI-FS-Snapshot-Provider-Selection.md),
+   `ah_fs_snapshots::provider_for_kind`), honouring the deployment's
+   `fs-snapshots` setting. Session views do not have a selection of their
+   own. The provider is one of:
+
+   | Platform | Copy-on-write providers for session views                                                                              |
+   | -------- | ---------------------------------------------------------------------------------------------------------------------- |
+   | Linux    | ZFS clone (through the snapshots daemon), Btrfs snapshot, AgentHarborFS branch (FUSE)                                  |
+   | macOS    | AgentHarborFS branch (FSKit, FUSE-T fallback); ZFS clone is experimental and hidden: used only when explicitly enabled |
+   | Windows  | AgentHarborFS branch (WinFsp)                                                                                          |
+
+   AgentHarborFS's interpose mode is experimental on all three platforms.
+   It is used only when the deployment names it
+   (`fs-snapshots = agentharborfs-interpose`); `auto` never selects it for
+   a session view.
+   [FS Snapshots Overview](FS-Snapshots/FS-Snapshots-Overview.md#providers-by-platform)
+   gives the full matrix.
+
 3. Rename each repository outside the selection and its dependency closure into
    the instance's **parking directory**, `<session-root>/.ah-parked/<repo-id>`.
    The parking directory is on the same filesystem, so each move is one `rename(2)`
@@ -775,10 +795,17 @@ adds four abort points of its own with the same control and the same release-bui
 guarantee ([Named Starting Points](Named-Starting-Points.md#preparation-serves-nsp-areq1-nsp-areq2-nsp-areq3--nsp3),
 "Crash recovery").
 
-On a provider without same-filesystem copy-on-write clones, fall back to
-materializing only the selected closure into a fresh directory and report the
-slower path; never copy and then delete excluded repositories. The session reports
-the path it took (`clone`, with the provider, or `fallback`, with the reason).
+When the selection finds no copy-on-write provider for the baseline's root,
+fall back to materializing only the selected closure into a fresh
+directory, and report the slower path. That happens when only Git
+qualifies, or when the platform's providers are present but cannot serve
+that path: no ZFS dataset or Btrfs subvolume holds it, and the
+AgentHarborFS host cannot be started. Never copy and then delete excluded
+repositories. A provider that cannot serve the root is a reason to fall
+back, not a preparation failure. The session reports the path it took:
+`clone` with the provider, or `fallback` with the reason, including the
+probed providers' capability notes. The fallback is not a platform's
+design: every supported platform has a copy-on-write provider (step 2).
 
 **Server-side preparation under the admitted contract.** A server prepares a
 session's workspace from its admitted execution contract at dispatch: after the
@@ -875,8 +902,16 @@ hidden, so the parking directory is not the only place excluded code exists:
 
 - **Hosted and shared executors — an access boundary.** The session's
   `hidden_paths` also covers the baseline, the provider's snapshot directories
-  (for example `.zfs/snapshot`), and the clones-cache directory of every excluded
-  repository. The executor's clones cache is per tenant, so even a readable cache
+  (`.zfs/snapshot` for ZFS, the snapshot subvolume directory for Btrfs, and
+  the mount's `branches/` tree for AgentHarborFS, apart from the session's
+  own branch directory), AgentHarborFS's `snapshots/` directory, its
+  `.agentharborfs/` control directory (`control`, `aliases/`) and every
+  per-branch `.agentharborfs/control` endpoint, the one inside the session's
+  own branch directory included
+  ([Branch Directory Architecture](AgentHarborFS/Branch-Directory-Architecture.md),
+  "Control Plane"), and the clones-cache directory of every excluded
+  repository. A reachable AgentHarborFS control plane could branch the
+  baseline, so it is hidden like the baseline itself. The executor's clones cache is per tenant, so even a readable cache
   never spans tenants. Full baseline preparation does not authorize a narrower
   session to read every repository. This needs a sandbox backend whose path-class
   cell in the [Sandbox Spec](Sandboxing/Sandbox-Spec.md) capability matrix is
