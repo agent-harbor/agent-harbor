@@ -602,15 +602,35 @@ fn an_orphan_that_exits_before_a_pass_sees_it_is_reaped() {
     let _adoption = Subreaper::acquire().expect("become a subreaper");
     let dir = tempfile::tempdir().expect("temp dir");
     let orphan_file = dir.path().join("orphan-pid");
+    let gone = dir.path().join("parent-gone");
+    // Both halves of the premise hold by construction here, not by a race.
+    // The middle `sh` forks the orphan, records its PID and exits, so the
+    // orphan is adopted while it is still alive and cannot be reaped by the
+    // shell that started it; only then does the outer shell -- which waited
+    // for that middle one -- create `parent-gone`, which is what the orphan
+    // is waiting for, so it exits only once it is already this process's
+    // child. And the reaper is started afterwards, so no pass can have seen
+    // it alive.
+    //
+    // What this replaces was a 50 ms sleep that had to outlast an `echo` and
+    // a `mv`, and a reaper started before it: on the x86_64-linux shard of
+    // 0e65b8fd1b nothing was reaped in 20 s (40 passes). That interleaving
+    // was not reproduced -- 100 runs of this fixture, and 100 of a faithful
+    // replay of a pass against the same kernel surface, all reaped on a host
+    // at load 78 of 32 threads -- so this is the removal of a timing
+    // assumption, not a diagnosed fix.
     let mut own = shell(&format!(
-        "( sleep 0.05 & echo $! > {orphan}.tmp && mv {orphan}.tmp {orphan} ); sleep 30",
+        "sh -c 'while [ ! -e {gone} ]; do sleep 0.01; done & \
+         echo $! > {orphan}.tmp && mv {orphan}.tmp {orphan}'; \
+         touch {gone}; sleep 30",
+        gone = gone.display(),
         orphan = orphan_file.display()
     ));
     let group = own.id();
-    // The orphan lives 50 ms; a pass comes every 500 ms.
+    let orphan = read_pid(&orphan_file);
+    wait_until("the orphan has exited", || !alive(orphan));
     let reaper = OrphanReaper::start(in_group(group), Duration::from_millis(500)).expect("start");
     reaper.own_child(group);
-    let orphan = read_pid(&orphan_file);
     wait_until("the orphan is reaped", || reaper.reaped() == 1);
     assert!(
         !Path::new(&format!("/proc/{orphan}")).exists(),

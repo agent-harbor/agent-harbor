@@ -2563,6 +2563,127 @@
    the fifth root, and it closes the half of the =temp_dir()= finding that
    belongs to CI rather than to the ~70 call sites.
 
+* Draw 20 (=0e65b8fd1b=): 9 of 10, and the tenth is seven tests on the slow half of one pool
+
+  The AREQ2 reservation and the fifth log root of draw 19 were never reached:
+  =Rust tests | x86_64-linux= stopped in the *unit* suite, which draw 19 had
+  finished clean, with seven failures across five crates (run 44775167107, job
+  136423632537):
+
+  #+begin_example
+  FAIL [  5.276s] ah-core        agent_executor::tests::test_agent_process_cancellation_retires_writers_after_waiter_retry
+  FAIL [  5.575s] ah-core        agent_executor::tests::test_agent_process_normal_exit_preserves_late_output
+  FAIL [  1.359s] ah-proc-contain forward_signals::tests::only_a_signal_the_command_did_not_receive_itself_is_forwarded
+  FAIL [  2.745s] ah-proc-contain retirement::tests::retirement_filtered_stopped_child_receives_term_then_cont
+  FAIL+LEAK [20.492s] ah-proc-contain linux::process_tree::tests::an_orphan_that_exits_before_a_pass_sees_it_is_reaped
+  TIMEOUT [ 60.400s] ah-rest-server account_limits::scheduler::tests::test_scheduler_shortens_interval_near_limit_and_targets_reset
+  FAIL [  0.950s] ah-server      recorder::tests::closed_running_recorder_is_marked_stopped_after_grace
+  #+end_example
+
+** The number that explains six of the seven
+
+   Every one of these passed in draw 18 or 19, and nothing in the promotion
+   touched them. What changed is which half of the x86_64-linux pool drew the
+   shard:
+
+   | draw            | runner                         | unit suite | SLOW markers | unit failures |
+   |-----------------+--------------------------------+------------+--------------+---------------|
+   | 18 =c9b042188a= | gpu-server-001-agent-harbor-001 | 1172 s     |            2 | 1             |
+   | 19 =b00a8bb331= | gpu-server-002-agent-harbor-001 | *678 s*    |            2 | 0             |
+   | 20 =0e65b8fd1b= | gpu-server-001-agent-harbor-002 | *1373 s*   |           13 | 6 + 1 timeout |
+
+   The two hosts are the *same silicon* -- i9-12900K, 16C/24T, per infra's
+   =docs/dossiers/gpu-servers.md= -- so 678 s against 1373 s is not hardware,
+   it is company. Only this PR's =lint= overlapped on gpu-server-001, and it
+   had finished before the tests began, so the company came from another
+   repository of the org: invisible from here, and item (13)'s subject.
+
+   Six of the seven are a wall-clock bound that a 2x host missed, and each one
+   is now a liveness bound with the semantic assertion left exactly as it was:
+
+   - *ah-core*, both: the fixture's five-second readiness wait, for two
+     =python3= interpreters to start, fork, bind a socket and write three
+     files (=Error: deadline has elapsed= is that =timeout=). 60 s now, with
+     the phase wait 1 s -> 30 s, the retirement wait 7 s -> 60 s and the
+     fallback's 5 s -> 30 s.
+   - *forward_signals*: =settle()= was a flat 300 ms for =trap 'echo TERM >>
+     file'= to run; the assertion read 0 forwards instead of 1. The positive
+     assertions now poll for the count (30 s cap), and the two that assert
+     *nothing* was forwarded keep a flat settle, raised to 3 s -- a poll
+     cannot tell "not forwarded" from "not yet".
+   - *retirement*: a 1 s wait for =python3= to resume from SIGSTOP and run its
+     TERM handler, missed by 10 ms. The loop makes no further =step=, so
+     nothing could have killed the child inside it: what proves the handler
+     ran rather than a KILL is the exit code 17 asserted after it, never the
+     clock. 30 s, and the message now says so.
+   - *ah-rest-server*: six schedulers, each with a database, ticked -- 41.252 s
+     on gpu-server-001 in draw 18, under 30 s on gpu-server-002 in draw 19,
+     killed at 60.400 s here. A =slow-timeout= override of 60 s x 5, the same
+     allowance the session-delivery and vm-recipe modules already carry.
+   - *ah-server*: a flat 50 ms sleep after a 10 ms disconnect grace, which read
+     =[Running]= alone. It now waits for the second status, 30 s, and still
+     asserts the sequence exactly.
+
+** The seventh is not a bound, and I could not reproduce it
+
+   =an_orphan_that_exits_before_a_pass_sees_it_is_reaped= waits 20 s for the
+   reaper to take one zombie, with a pass every 500 ms: it missed *forty
+   passes*. A wider number is not the answer, so I went looking for the
+   mechanism on home-pc (32 threads, load 33-78 throughout):
+
+   - the fixture itself, 60 runs: the orphan became the subreaper's child
+     every time;
+   - a faithful replay of =pass()= -- the =waitid(P_ALL, WNOWAIT)= gate,
+     =/proc/self/task/*/children=, the zombie filter, =getpgid= selection, the
+     =waitid(P_PID)= reap -- 100 runs against that fixture: reaped every time,
+     never later than 2 s;
+   - both orderings of the adoption, with a probe: an orphan still *alive*
+     when its parent exits and one already a *zombie* then are adopted,
+     listed, selected and reaped identically (kernel 6.12.63). So neither the
+     kernel path nor =bash= leaving the zombie unreaped explains it.
+
+   What the fixture did rely on was a race: =( sleep 0.05 & echo $! > f.tmp &&
+   mv f.tmp f )= gave the subshell 50 ms to exit before its background child
+   did, and started the reaper before either. The rewrite removes the
+   assumption instead of widening it -- a middle =sh= forks the orphan and
+   exits, the outer shell (which waited for it) then creates the file the
+   orphan is waiting for, and the reaper starts only once the orphan is
+   already a zombie, so no pass can have seen it alive. 60 runs of the new
+   fixture on the same loaded host: adopted alive, zombie before the reaper
+   exists, reaped by its first pass, every time.
+
+   *This one is a removal of a timing assumption, not a diagnosed fix.* If the
+   mechanism was something else, the rewritten test is deterministic enough to
+   say so in one pass instead of after 20 s.
+
+** A way to lint the other platform from here, found while checking this
+
+   Two of the five edits are =#[cfg(target_os = "linux")]= and so invisible to
+   m3's clippy -- the hazard that has cost this campaign a draw before. The
+   devshell's toolchain ships =aarch64-unknown-linux-gnu= std, and =cargo
+   check= does not link, so
+
+   #+begin_src bash
+   cargo check  --target aarch64-unknown-linux-gnu -p <crate> --lib --tests
+   cargo clippy --target aarch64-unknown-linux-gnu -p <crate> --lib --tests
+   #+end_src
+
+   type-checks and lints the Linux cfg paths on a darwin host: 8 s for
+   =ah-proc-contain=, both clean. Worth knowing for every later change to
+   cfg-gated code; it is not a substitute for running the tests, only for
+   compiling them.
+
+** The next-closest cells, with their numbers
+
+   Three more were marked =SLOW= in this draw and survived; under the same 2x
+   company they are the next to be killed at 60 s, and the override above is
+   the answer for each. I have not pre-emptively written one, because none has
+   failed: =ah-vm-recipe docker::tests::production_style_stage_state_...=
+   (38.321 s), =ah-test-process-tree executable::tests::a_stand_in_runs_at_once_...=
+   (38.376 s), =ah-cli agent::launch_wait::tests::test_a_rerun_settles_the_row_...=
+   (34.481 s) and =ah-cli agent::limit_rollover::tests::..._limit_met_at_start=
+   (30.425 s).
+
 * The open questions of this campaign, and who can answer each
 
   Everything below needs a decision or an action *outside* this repository.

@@ -4175,17 +4175,36 @@ mod tests {
         drop(client);
 
         server.await.unwrap().unwrap();
-        tokio::time::sleep(Duration::from_millis(50)).await;
 
+        // The 10 ms disconnect grace above is what this test is about; how
+        // long the aggregator then takes to write the status it decided on is
+        // not. A flat 50 ms wait here read `[Running]` alone on the
+        // x86_64-linux shard of 0e65b8fd1b, a runner that finished the same
+        // 22142 tests in 1373 s where a quiet one takes 678 s. So wait for
+        // the second status, with a bound that means "it never came"; the
+        // sequence itself is still asserted exactly.
         let path = events_ahr_path(tmp.path(), "sess-stale");
-        let events = reconstruct_session_events(&path).unwrap();
-        let statuses = events
-            .iter()
-            .filter_map(|event| match event {
-                SessionEvent::Status(status) => Some(status.status.clone()),
-                _ => None,
-            })
-            .collect::<Vec<_>>();
+        let recorded = |events: &[SessionEvent]| {
+            events
+                .iter()
+                .filter_map(|event| match event {
+                    SessionEvent::Status(status) => Some(status.status.clone()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        let statuses = loop {
+            let seen = reconstruct_session_events(&path).map(|events| recorded(&events));
+            if seen.as_ref().is_ok_and(|seen| seen.len() >= 2) {
+                break seen.unwrap();
+            }
+            if std::time::Instant::now() >= deadline {
+                // Surface a read error rather than an empty sequence.
+                break recorded(&reconstruct_session_events(&path).unwrap());
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
         assert_eq!(
             statuses,
             vec![SessionStatus::Running, SessionStatus::Stopped],

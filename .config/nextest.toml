@@ -2970,3 +2970,24 @@ slow-timeout = { period = "60s", terminate-after = 5, grace-period = "10s" }
 # unchanged.
 filter = 'package(=ah-cli) & kind(lib) & test(/^vm::recipe::/)'
 slow-timeout = { period = "60s", terminate-after = 5, grace-period = "10s" }
+
+[[profile.default.overrides]]
+# `ah-rest-server`'s account-limit scheduler test builds six schedulers, each
+# with its own database and temporary directory, and ticks each one: five
+# readings through the first, three through five more for the jitter draws. It
+# is a sequence of round trips and file work, not a computation, and it does
+# not sleep.
+#
+# It sits just under the default 60 s kill (30 s x 2) and crossed it on the
+# x86_64-linux shard of 0e65b8fd1b: `SLOW [ 41.252s]` on gpu-server-001 in
+# draw c9b042188a, under 30 s on gpu-server-002 in draw b00a8bb331, then
+# `TIMEOUT [ 60.400s]` on gpu-server-001 again (run 44775167107, job
+# 136423632537) -- identical silicon (i9-12900K, 16C/24T), and that runner
+# finished the same 22142 tests in 1373 s where the quiet one takes 678 s.
+#
+# 300 s (60 s x 5), as for the session-delivery module above. It is a bound on
+# a wedged connection, not a latency claim: what this test asserts is the
+# interval each reading earns and the reset it targets, and every one of those
+# assertions is unchanged.
+filter = 'package(=ah-rest-server) & kind(lib) & test(=account_limits::scheduler::tests::test_scheduler_shortens_interval_near_limit_and_targets_reset)'
+slow-timeout = { period = "60s", terminate-after = 5, grace-period = "10s" }

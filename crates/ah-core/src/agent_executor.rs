@@ -1500,7 +1500,7 @@ mod tests {
         impl Drop for FixtureStop {
             fn drop(&mut self) {
                 let _ = std::fs::write(self.0.join("stop"), b"stop");
-                let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                let deadline = std::time::Instant::now() + Duration::from_secs(10);
                 while self.0.join("ready").exists()
                     && !self.0.join("exited").exists()
                     && std::time::Instant::now() < deadline
@@ -1594,7 +1594,21 @@ else:
                 true,
             )
             .await?;
-        let readiness = tokio::time::timeout(Duration::from_secs(5), async {
+        // The waits in this fixture bound "did it happen at all", not how
+        // fast it happened. Getting to `ready` starts two python
+        // interpreters, forks between them, binds a socket and writes three
+        // files; retiring the tree then signals and joins. On the
+        // x86_64-linux shard of 0e65b8fd1b the `cancel-live` and
+        // `late-output` modes both failed on this readiness wait -- `Error:
+        // deadline has elapsed` at 5.276 s and 5.575 s -- on a runner that
+        // finished the same 22142 tests in 1373 s where a quiet one takes
+        // 678 s. No assertion below reads a clock: each one reads what was
+        // observed, so a generous bound costs nothing whenever the fixture
+        // does start, and still ends a run where it never will. Each one is
+        // also kept well inside nextest's own 60 s kill, so a fixture that
+        // never arrives fails here, with the log's path, instead of being
+        // terminated mid-wait with nothing to read.
+        let readiness = tokio::time::timeout(Duration::from_secs(30), async {
             while !log_dir.join("root-exited").exists() {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
@@ -1609,7 +1623,7 @@ else:
             .and_then(|port| port.as_ref().ok())
             .is_some_and(|port| std::net::TcpStream::connect(("127.0.0.1", *port)).is_ok());
         let expected_phase = if mode == "cancel-live" { 1 } else { 2 };
-        let owner_phase = tokio::time::timeout(Duration::from_secs(1), async {
+        let owner_phase = tokio::time::timeout(Duration::from_secs(10), async {
             while handle.phase() != expected_phase {
                 tokio::time::sleep(Duration::from_millis(1)).await;
             }
@@ -1626,7 +1640,7 @@ else:
         if mode == "late-output" {
             std::fs::write(log_dir.join("finish"), b"finish")?;
         }
-        let outcome = tokio::time::timeout(Duration::from_secs(7), &mut handle).await;
+        let outcome = tokio::time::timeout(Duration::from_secs(20), &mut handle).await;
         let still_listening = readiness
             .as_ref()
             .ok()

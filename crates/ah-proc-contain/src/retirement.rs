@@ -316,7 +316,15 @@ mod tests {
                     state == RetirementState::Pending,
                     "first step: {state:?}"
                 );
-                let deadline = Instant::now() + Duration::from_secs(1);
+                // Only a later `step` kills, and this loop makes none: what
+                // proves the TERM handler ran rather than a KILL is the exit
+                // code asserted below, not this clock. So the wait is a
+                // liveness bound -- `python3` resuming from SIGSTOP, running
+                // its handler and exiting. One second of it was missed by
+                // 10 ms on the x86_64-linux shard of 0e65b8fd1b, a runner
+                // that finished the same 22142 tests in 1373 s where a quiet
+                // one takes 678 s.
+                let deadline = Instant::now() + Duration::from_secs(30);
                 let status = loop {
                     if let Some(status) = child.0.try_wait().map_err(|e| e.to_string())? {
                         break status;
@@ -324,7 +332,7 @@ mod tests {
                     ensure!(
                         log,
                         Instant::now() < deadline,
-                        "TERM/CONT must finish before KILL"
+                        "the TERM handler must run after CONT"
                     );
                     std::thread::sleep(Duration::from_millis(10));
                 };

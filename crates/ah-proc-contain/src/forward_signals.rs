@@ -380,8 +380,32 @@ mod tests {
         std::fs::read_to_string(path).unwrap_or_default().lines().count()
     }
 
+    /// Waits until the counting shell has recorded `count` forwards.
+    ///
+    /// The bound is on "did the trap run at all", not on how fast it ran: a
+    /// forward is a `kill(2)` from a signal handler, then `sh` waking from
+    /// `sleep 0.02`, taking the signal and appending a line. 300 ms of flat
+    /// settling was enough on a quiet host and read 0 forwards instead of 1
+    /// on the x86_64-linux shard of 0e65b8fd1b, a runner that finished the
+    /// same 22142 tests in 1373 s where a quiet one takes 678 s. The exact
+    /// count is still asserted by the caller, from the file, after this
+    /// returns.
+    fn settle_until(path: &std::path::Path, count: usize) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while received(path) < count && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Flat settling, for an assertion that nothing was forwarded.
+    ///
+    /// A poll cannot serve those: it cannot tell "not forwarded" from "not
+    /// yet". So this has to outlast the slowest run of the trap above on a
+    /// host running the rest of the suite beside it -- the same latency
+    /// `settle_until` waits out, for which 300 ms was measured to be too
+    /// short.
     fn settle() {
-        std::thread::sleep(Duration::from_millis(300));
+        std::thread::sleep(Duration::from_secs(3));
     }
 
     /// A child, killed and reaped when dropped (also when an assertion
@@ -472,7 +496,7 @@ mod tests {
         // kill(2): addressed to this launcher, as far as anybody can tell.
         // SAFETY: plain syscall to this process; the handler is installed.
         unsafe { libc::kill(libc::getpid(), libc::SIGTERM) };
-        settle();
+        settle_until(&same, 1);
         assert_eq!(received(&same), 1, "a kill(2) is forwarded");
 
         // The terminal's: the command, in this group, received it too.
@@ -495,13 +519,13 @@ mod tests {
 
         // Any other queued signal is forwarded.
         queue_to_self(libc::SIGTERM, libc::SI_QUEUE, 7);
-        settle();
+        settle_until(&same, 2);
         assert_eq!(received(&same), 2, "an unmarked queued signal is forwarded");
 
         // A command outside this group did not receive the terminal's.
         forwarding.target(elsewhere.0.id() as libc::pid_t);
         queue_to_self(libc::SIGTERM, libc::SI_KERNEL, 0);
-        settle();
+        settle_until(&other, 1);
         assert_eq!(
             received(&other),
             1,
@@ -548,7 +572,7 @@ mod tests {
         );
         // SAFETY: plain syscall to this process; the handler is installed.
         unsafe { libc::kill(libc::getpid(), libc::SIGTERM) };
-        settle();
+        settle_until(&count, 1);
         assert_eq!(received(&count), 1, "the kill(2) was passed on");
         assert_eq!(
             termination_signal_received_while_forwarding(),
@@ -618,7 +642,7 @@ mod tests {
         SESSION_LEADER.store(true, Ordering::SeqCst);
         forwarding.target(child.0.id() as libc::pid_t);
         queue_to_self(libc::SIGHUP, libc::SI_KERNEL, 0);
-        settle();
+        settle_until(&log, 2);
         let seen = std::fs::read_to_string(&log).unwrap_or_default();
         assert_eq!(
             seen.lines().collect::<Vec<_>>(),
