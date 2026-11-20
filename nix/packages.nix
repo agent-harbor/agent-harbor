@@ -521,6 +521,9 @@
         # ah-cli's server installer embeds this launchd unit at compile time.
         # Select the file, not the entire packaging tree.
         ../packaging/macos/com.agent-harbor.server.plist
+        # ah-cloud-bootstrap embeds the launchers' hub volume-mount script and
+        # unit with `include_str!` (crates/ah-cloud-bootstrap/src/launcher.rs).
+        ../packaging/cloud-launchers/common
         # ah-credentials embeds the credential-switching strategy table with
         # `include_str!` (crates/ah-credentials/src/switch_strategy.rs). Select
         # only the table: the per-agent measurement logs beside it are not
@@ -1953,9 +1956,9 @@
       #   - codex-acp: Codex with Agent Client Protocol support
       #   - claude-code-acp: Claude Code with Agent Client Protocol support
       #
-      # These binaries are sourced from nixpkgs so flake input bumps can reuse
-      # the official binary cache instead of compiling pinned upstream agent
-      # flakes locally.
+      # codex-acp is sourced from nixpkgs so flake input bumps can reuse the
+      # official binary cache instead of compiling pinned upstream agent flakes
+      # locally. codex is not: see the comment on `ai-coding-agents` below.
       # ==========================================================================
       # The adapter and its `claude-code-acp` alias are the ones
       # nix/package-sets/tools.nix defines for the dev shell (`aiCodingAgents`):
@@ -1968,10 +1971,25 @@
       claude-code-acp-bin = config.legacyPackages.claude-code-acp-package;
       claude-code-acp-alias = config.legacyPackages.claude-code-acp-alias;
 
+      # codex is upstream's prebuilt release at `codex-default`
+      # (nix/agent-versions.nix), packaged by `mkCodexVersionEntry` in
+      # nix/package-sets/tools.nix, not nixpkgs' `pkgs.codex`. The nixpkgs
+      # derivation (0.128.0 at the locked revision) is not on cache.nixos.org,
+      # release jobs cannot push to Attic, and building it from source took
+      # one to more than three hours on the macOS release runners, which ran
+      # `build-macos` past GitHub's six-hour limit in dry run 44565465437.
+      # Operator decision C1 (a), Zahary Karadjov, 2026-11-20
+      # (issues/2026-11-20-the-release-macos-job-hits-the-six-hour-default-limit-while-it-builds-codex-from-source.org).
+      # The bundle and the dev shell now also run the same codex. One
+      # derivation serves every system, so Linux Nix consumers of this
+      # package (`agent-harbor-ai-tools`, the `ai-tools` component) get the
+      # same prebuilt codex. `codex-portable` below, used by the lightweight
+      # Linux packages, still repackages `pkgs.codex`.
+      # tests/macos_release_codex_contract.py pins this wiring.
       ai-coding-agents = pkgs.symlinkJoin {
         name = "ai-coding-agents";
         paths = [
-          pkgs.codex
+          config.legacyPackages.codex-default-package
           pkgs.codex-acp
           claude-code-acp-bin
           claude-code-acp-alias

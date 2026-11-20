@@ -27,6 +27,7 @@ SUBCOMMANDS
                                (see "ah desktop doctor (deprecated)")
   tree                         Dump the accessibility tree of active windows
   windows                      List open GUI application windows with titles and process IDs
+  focus-window <WINDOW_ID>     Bring a window to the front by the windowId that `windows --json` reports (M11)
   find                         Search accessibility elements matching query
   element                      Inspect a specific accessibility element
   focus <WINDOW_ID>            Bring a specific application window to the foreground

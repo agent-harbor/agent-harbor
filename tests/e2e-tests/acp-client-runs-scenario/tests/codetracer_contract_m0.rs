@@ -548,10 +548,16 @@ async fn e2e_codetracer_m7_real_agent_server_runs_runcmd_in_git_worktree() -> Re
     let session_id = response.session_ids.first().context("task returned no session")?.clone();
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
+    // The session's changed files while it runs, as CodeTracer's Agent
+    // Workspace lists them: measured from the session's Git launch baseline.
+    let mut changed_while_running: Vec<Vec<String>> = Vec::new();
     let session = loop {
         let session = client.get_session(&session_id).await?;
         if session.status.is_terminal() {
             break session;
+        }
+        if let Ok(files) = client.list_session_files(&session_id, None).await {
+            changed_while_running.push(files.items.into_iter().map(|file| file.path).collect());
         }
         if tokio::time::Instant::now() > deadline {
             bail!(
@@ -597,6 +603,16 @@ async fn e2e_codetracer_m7_real_agent_server_runs_runcmd_in_git_worktree() -> Re
     assert!(
         history_text.contains("feature value computed 42"),
         "the command's real output must reach the session history; history={history:#}"
+    );
+    // The launch baseline is the worktree as provisioned, before the agent
+    // ran: recorded after the agent had started, it already held the edit,
+    // and `src/feature.nim` was missing from the session's changes.
+    assert!(
+        changed_while_running
+            .iter()
+            .any(|files| files.iter().any(|path| path == "src/feature.nim")),
+        "the running session's changed files must include the agent's edit; \
+         lists seen while it ran: {changed_while_running:?}"
     );
     Ok(())
 }

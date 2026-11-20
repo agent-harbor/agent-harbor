@@ -26,7 +26,9 @@
 #      --repo-path) and copies no install script.
 #   4. ci.yml's install-script job runs the harness without --install-script on
 #      Debian (dash, no gnupg) and Rocky Linux too, and the fast job runs the
-#      install script's unit tests.
+#      install script's unit tests and the nFPM contracts of the packages its
+#      native route installs (the .apk's OpenRC service, IS-M6, and the oq
+#      conflict).
 
 set -uo pipefail
 
@@ -122,7 +124,8 @@ else
 fi
 for recipe in test-install-script-posix-entry test-install-script-one-dispatcher \
   test-install-script-ci-contract test-install-script-native-routes test-install-script-nix-route \
-  test-install-script-distro-harness test-install-script-release-contract; do
+  test-install-script-distro-harness test-install-script-release-contract \
+  test-nfpm-openrc-service test-nfpm-oq-conflict; do
   expect_contains "ci fast step" "$(cat "$ci")" "just ${recipe}"
   if grep -qE "^${recipe}:" "${root}/Justfile"; then pass; else fail "[recipes] Justfile has no ${recipe}"; fi
 done

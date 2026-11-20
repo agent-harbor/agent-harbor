@@ -1611,7 +1611,7 @@
 
 ** M7e: Approved-Call Execution Against Stdio Connectors
    :PROPERTIES:
-   :status: planned
+   :status: partially_completed
    :depends_on: M7d
    :complexity: large
    :END:
@@ -1624,32 +1624,88 @@
    approved 2026-11-15 by operator (relayed by fm-mgr): a fresh-sandbox executor. Its brokered credential path needs M7d
    (decision H, which M7d waited on, was decided 2026-11-19). The write
    scopes were decided 2026-11-19 (Outstanding Tasks): a second,
-   write-scoped credential only the executor receives.
+   write-scoped credential only the executor receives. Every deliverable and
+   Verification entry is done (2026-11-20); the status stays
+   `partially_completed` until the Spec Changes text is approved (Outstanding
+   Tasks).
 
 *** Deliverables
-    - [ ] (Decision I: a fresh sandbox per approved call; the brokered credentials wait on M7d. Decision H was decided 2026-11-19.) Let an approval execute a held call against the connector's declared stdio MCP server: the daemon starts the command its own Extension store declares for the proposal's connector (never one from the request or the workspace) in a new sandbox with the session's profile, with credentials only through the broker (the M7c broker), performs `initialize` and the one `tools/call` with the proposal id as idempotency key, and records the outcome through the existing claim/outcome state machine.
-    - [ ] Map stdio outcomes onto the specified table (§ Approval Proposals "Execution"): a tool result is `executed` or `execution_failed` as for HTTP; a server that never starts is `dispatch_failed` (retryable); a server that exits, times out or answers nothing after the call was written is a lost answer and, since stdio has no reconcile URL, `ambiguous` unless the connector's registration declares it idempotent.
-    - [ ] Keep the launch refusal of `http`/`sse` connector servers (decision I chose the stdio executor, not agent-side `http`/`sse` proxying), and keep the registered HTTP integration action as the alternative execution target, chosen per tool by whether an action is registered.
-    - [ ] Amend `specs/Department-SaaS-Connectors.md` § Approval Proposals "Execution" and "Scope", `specs/Graph-Workflows.md` § Shared operation API (a proposal may execute against a stdio connector) and `specs/CLI/proposals.md` § ah proposals approve; pending Spec Changes entries.
+    - [x] (Decision I: a fresh sandbox per approved call; the brokered credentials wait on M7d. Decision H was decided 2026-11-19.) Let an approval execute a held call against the connector's declared stdio MCP server: the daemon starts the command its own Extension store declares for the proposal's connector (never one from the request or the workspace) in a new sandbox with the session's profile, with credentials only through the broker (the M7c broker), performs `initialize` and the one `tools/call` with the proposal id as idempotency key, and records the outcome through the existing claim/outcome state machine.
+    - [x] Map stdio outcomes onto the specified table (§ Approval Proposals "Execution"): a tool result is `executed` or `execution_failed` as for HTTP; a server that never starts is `dispatch_failed` (retryable); a server that exits, times out or answers nothing after the call was written is a lost answer and, since stdio has no reconcile URL, `ambiguous` unless the connector's registration declares it idempotent.
+    - [x] Keep the launch refusal of `http`/`sse` connector servers (decision I chose the stdio executor, not agent-side `http`/`sse` proxying), and keep the registered HTTP integration action as the alternative execution target, chosen per tool by whether an action is registered.
+    - [x] Amend `specs/Department-SaaS-Connectors.md` § Approval Proposals "Execution" and "Scope", `specs/Graph-Workflows.md` § Shared operation API (a proposal may execute against a stdio connector) and `specs/CLI/proposals.md` § ah proposals approve; pending Spec Changes entries.
+    - [x] (The write-scopes decision, option (b), 2026-11-19.) Add the executor-only write credential: `[[executor_credentials]]` in the manifest schema (`crates/ah-extensions/src/schema.rs`), never materialized into a session and bound only by the executor's per-call broker; declare one in each built-in connector whose approved writes need write scopes (`stripe-finance`, `hubspot-crm`, and `cms-social-publisher` for WordPress.com, Webflow, X and LinkedIn) with the scopes below, keep their session credentials read-only, and add the `ah credentials add` lines to their READMEs; amend `specs/Extensions.md` § The Extension Model and § Credential Integration; pending Spec Changes entries.
 
 *** Verification
     - test_name: approving_a_proposal_for_a_stdio_connector_runs_the_call_once
       file: crates/ah-rest-server/tests/connector_proposals.rs
-      description: With no integration action registered, approving a held stripe.refunds.create runs it once through a server-started recording stdio connector, with the proposal id as idempotency key; a replay is 409 and the connector records one call
-      status: pending
-      falsifying_mutation: Starting the connector once per approval attempt without the claim check records two calls on a concurrent double approval
+      description: With no integration action registered, approving a held ledger.refunds.create (a recording stdio connector installed in the server's store) starts the store's command, never the session workspace's different copy, through the server's `ah extensions connector-call` (AH_BIN names a stand-in that records its arguments and plan and runs the plan's command; the sandbox and broker are the next entries'), with a plan carrying the session's recorded sandbox profile; the connector receives initialize and one tools/call with the proposal id as JSON-RPC id and as params._meta idempotency key; the receipt is effect_performed with no HTTP status and appended to the artifact; a replay is 409 and starts nothing; of two concurrent approvals one wins and the connector records one call
+      status: passing 2026-11-20
+      falsifying_mutation: Starting the connector for every approval attempt before the claim decides (no claim check: a concurrent or repeated approval starts it too) starts it twice for one approval and fails (run 2026-11-20); resolving the connector from the session's workspace instead of the server's store plans the workspace copy's command and fails (run 2026-11-20)
     - test_name: a_stdio_connector_that_dies_after_the_call_is_ambiguous_and_never_resent
       file: crates/ah-rest-server/tests/connector_proposals.rs
-      description: A connector that reads the call and exits without answering leaves the proposal ambiguous; approving again sends nothing to a non-idempotent connector
-      status: pending
-    - test_name: the_stdio_executor_starts_only_the_store_declared_command_with_brokered_credentials
+      description: A connector that reads the call and exits without answering leaves the proposal ambiguous, and approving again starts nothing and sends nothing to the non-idempotent connector; a tool whose rule declares idempotent = true is re-sent under the same key, three sends in all; a connector that exits before answering initialize is dispatch_failed (retryable), and approving again runs it once
+      status: passing 2026-11-20
+      falsifying_mutation: Re-sending an ambiguous call whatever the rule declares sends the non-idempotent refund three times and fails (run 2026-11-20)
+    - test_name: an_approval_with_no_action_and_no_stdio_server_is_refused_unclaimed
       file: crates/ah-rest-server/tests/connector_proposals.rs
-      description: The command run is the one the server's Extension store declares even when the workspace carries a different manifest, and it runs in a new sandbox with the session's profile; the connector's environment carries placeholders and the mock SaaS API receives the real secret through the broker
-      status: pending
+      description: A connector whose only server is http, with no integration action registered, is refused (422) before anything is claimed; the proposal stays pending and nothing is started
+      status: passing 2026-11-20
+    - test_name: the_stdio_executor_starts_only_the_store_declared_command_with_brokered_credentials
+      file: crates/ah-cli/tests/connector_approved_call.rs
+      description: The real ah (AH_BIN) runs an approved call for a connector installed in the server's store while the workspace carries a different copy, which never runs. The connector runs in a new sandbox with the session's profile (it cannot read the approver credential the sandbox hides or see the host test process, its HOME is the call's private run directory inside the hidden connector proposal directory, and another call's run directory planted there is not visible to it); its environment carries the executor credential's placeholder, the call broker's proxy through the sandbox uplink and its CA, and no secret or vault passphrase in any encoding of the leak oracle; the loopback mock SaaS receives the real write key through the broker; the run directory is gone afterwards. Moved here from connector_proposals.rs: a real sandbox needs the ah binary, which only ah-cli's tests build
+      status: passing 2026-11-20
+      falsifying_mutation: Planning the connector's session credential instead of its executor credential (plan_approved_call reading [[credentials]]) gives the connector the read key's placeholder and fails (run 2026-11-20)
+    - test_name: an_approved_write_uses_the_executor_write_credential
+      file: crates/ah-cli/tests/connector_approved_call.rs
+      description: The session's broker (start_session_connector_broker, what a launch runs) substitutes the session's read key for its placeholder and refuses the executor credential's placeholder, forwarding nothing; an approved write through the real ah reaches the mock SaaS with the executor's write key, and the read key never reaches it on the write nor the write key outside it
+      status: passing 2026-11-20
+      falsifying_mutation: The same mutation sends the read key on the approved write and fails (run 2026-11-20)
+    - test_name: the_session_never_sees_the_executor_write_credential
+      file: crates/ah-cli/tests/connector_broker_launch.rs
+      description: The M7d brokered launch (ah claude in the real sandbox) of a connector that also declares an executor credential in the session key's own variable, sealed beside it in the vault: neither its name nor its key is in the agent's environment, the connector's /proc/self/environ, the injected files, the session keychain or the MCP configuration; the shared variable holds the session credential's placeholder; a request with the executor credential's placeholder through the session's broker is refused there and nothing reaches the mock. The write key is also in EVERY_SECRET, so the file's other leak scans cover it
+      status: passing 2026-11-20
+      falsifying_mutation: Binding the executor credentials in the session's broker (connector_binding_specs chaining them in) lets the session's request with the write placeholder through with the write key, and fails (run 2026-11-20); also chaining them into the session's translation is refused by the launch's confinement check (an undeclared credential), so the launch fails and so does the test (run 2026-11-20)
     - test_name: e2e_proposals_approve_executes_against_a_stdio_connector
       file: crates/ah-cli/tests/connector_gateway_cli.rs
-      description: The ah binary end to end: a gateway holds a refund, ah proposals approve runs it once against the stdio stand-in connector the server starts, and the receipt is appended to the artifact
-      status: pending
+      description: The ah binary end to end: a gateway holds a refund, ah proposals approve (no integration action registered) makes the server start the stdio connector its own store declares through the real ah extensions connector-call in a fresh sandbox, which runs the call once with the proposal id as idempotency key; the receipt is appended to the artifact, nothing went over HTTP, and a replay is refused and starts nothing
+      status: passing 2026-11-20
+    - test_name: executor_credentials_are_a_write_gated_connectors_own
+      file: crates/ah-extensions/src/schema.rs
+      description: An executor credential may share its session twin's variable but not its name; it declares a service and an env target, two do not share a variable, and only a connector with a write-gated tool declares one; a rule's idempotent defaults to false
+      status: passing 2026-11-20
+    - test_name: a_stdio_server_that_answers_the_call_answered_it, a_stdio_server_that_never_answers_initialize_received_nothing, a_stdio_server_that_read_the_call_and_said_nothing_is_ambiguous, a_stdio_server_that_outlives_its_call_is_asked_to_stop_first
+      file: crates/ah-rest-server/src/operation_effects.rs
+      description: call_stdio_connector against shell stand-ins: an answer (after a stray line and a notification) is answered; a server that exits, exits after reading initialize, refuses initialize or cannot be started received nothing; a server that read the call and exited or went quiet past the answer timeout is ambiguous; a server that ignores the end of its input is sent SIGTERM (it records the signal) before it is killed
+      status: passing 2026-11-20
+      falsifying_mutation: Killing the command without sending SIGTERM first leaves no record of the signal and fails a_stdio_server_that_outlives_its_call_is_asked_to_stop_first (run 2026-11-20)
+
+*** Spec Changes
+    - spec: specs/Department-SaaS-Connectors.md
+      sections: Extension Manifest Schema ("The executor's write credential", new); Manifest Validation Rules (`[[executor_credentials]]`, `idempotent` on write_gated_tools rules, the table's rule row); Marketing and CRM connector handlers (the idempotent writes, the write scopes); the finance and marketing handler status lines
+      summary: The write-scopes decision (option (b), approved 2026-11-19); this wording is agent-proposed. A saas-connector with write-gated tools may declare [[executor_credentials]], shaped like [[credentials]], holding the write scopes of its approved calls; following decision L's server-only credential rule, an executor credential is never materialized into a session (no placeholder in any target, not bound by the session's broker, which refuses its placeholder, not counted among the session's needs) and only the approved-call executor binds it, in the broker it starts for one call, giving its placeholder in the declared variable (usually the session credential's own). Rules: only a connector with a write-gated tool; a declared service and placeholder-component names; an env target; a name distinct from every [[credentials]] name; two executor credentials never share a variable, one may share its session twin's. A write_gated_tools rule may declare idempotent = true (the connector's server performs a repeated call with the same key once), which lets the stdio executor re-send a lost answer. The handler sections now name each connector's executor write scopes and note that WordPress.com's posts scope cannot be narrowed to reads.
+      commits: 5a0b227249
+      approval: pending
+    - spec: specs/Department-SaaS-Connectors.md
+      sections: Approval Proposals ("Execution", "A registered integration action", "The stdio executor" (new, with its outcome table), "The claim", "Scope"); Implementation; Key Integration Tests
+      summary: Decision I (approved 2026-11-15); this wording is agent-proposed. An approval runs the held call against the integration action registered under the tool's name when there is one, otherwise against the connector's stdio MCP server, as a third dispatch of the shared operation executor (operation_effects::call_stdio_connector) under the same claim, outcomes and effect log; with neither, the approval is refused (422) before anything is claimed. The command is the one the server's own Extension store declares (options at their defaults, a built-in's ah-mcp-connector only beside ah), never the request's, the record's or the workspace's; http/sse connector servers and a connector with several stdio servers are refused. Each attempt runs in a new sandbox started by the server's own ah (the internal ah extensions connector-call) with the requesting session's recorded sandbox profile (posture, containers, KVM; the local default when none), a private home and temporary directory in a run directory inside the connector proposal directory (hidden from every sandbox, so no session reads or rewrites the plan), and a network reaching only the call's broker (decision X); that broker binds the connector's [[executor_credentials]] from the server's vault (passphrase on the launch-secrets descriptor) and the server gets only placeholders, the proxy and the CA. The server performs initialize and one tools/call with the proposal id as JSON-RPC id and as params._meta["agent-harbor.com/idempotency-key"], waiting up to two minutes for each, then closes its input, and asks a server still running five seconds later to stop (SIGTERM, ending the sandbox and the call's broker) before killing it. Outcomes: a tool result is executed; a JSON-RPC error or isError is execution_failed; never answering initialize (or closing its input before the call was written whole) is dispatch_failed, retryable; exiting, closing its output or going quiet after the call was written is a lost answer, re-sent (new sandbox, same key, three sends) only to a tool declared idempotent, otherwise ambiguous and never re-sent. A stdio receipt has no status. The claim lease covers three attempts' start and answer waits plus a minute. Scope: the stdio executor runs the operator's installed connector with the executor credentials in the operator's vault.
+      commits: 3931b6d33e
+      approval: pending
+    - spec: specs/Graph-Workflows.md
+      sections: Shared operation API (the integration bullet, the Department SaaS connectors paragraph)
+      summary: M7e; agent-proposed. A proposal may also execute against a stdio connector: with no action registered for the tool, call_stdio_connector starts the server the server's own store declares, in a new sandbox with the session's profile and brokered executor credentials, performs initialize and one tools/call keyed by the proposal id, and classifies like send (never answered initialize: not sent, retryable; a tool result: answered; written then lost: ambiguous); with no lookup, an ambiguous call is re-sent only to a tool the connector declares idempotent.
+      commits: 3931b6d33e
+      approval: pending
+    - spec: specs/CLI/proposals.md
+      sections: ah proposals approve (DESCRIPTION); ah extensions connector-call (internal, new)
+      summary: M7e; agent-proposed. A new section documents the internal, hidden `ah extensions connector-call --plan <file>`: the executor starts it per attempt with a plan it wrote from its own store (no secrets), and the plan's run directory is inside the connector proposal directory, which every sandbox hides; it brokers the executor credentials, runs the connector's server in a new Linux sandbox with the session's profile and the broker as its only network, hands the server its standard streams, and refuses on a host without a Linux sandbox. The held call goes to the integration action registered under the tool's name or, when none is, to the connector's stdio server the server starts from its own store in a new sandbox with the session's profile and the executor credentials brokered; a stdio connector that never answered initialize is failed and retryable, one that exited or went quiet after the call was written is ambiguous and re-sent only when the connector declares the tool idempotent.
+      commits: 3931b6d33e
+      approval: pending
+    - spec: specs/Extensions.md
+      sections: The Extension Model (the executor-credentials item); Credential Integration ("Executor credentials are never a session's", new)
+      summary: The write-scopes decision (approved 2026-11-19); agent-proposed wording. A saas-connector with write-gated tools may declare [[executor_credentials]] (the [[credentials]] shape) for the write scopes of its approved calls; no launch path materializes one (no placeholder in any target, not bound by the session's broker, the vault not opened for it), and only the server's approved-call executor binds it in the broker it starts for one call. It declares service, injects as an environment variable and has a name no [[credentials]] entry of the Extension has.
+      commits: 5a0b227249
+      approval: pending
 
 *** Implementation Details
     The executor is a third `operation_effects` dispatch (beside `send` and
@@ -1659,6 +1715,84 @@
     code execution with the operator's authority, so the daemon starts it in
     a new sandbox with the session's profile, and a lost reply is ambiguous
     unless the connector declares the call idempotent.
+
+    Built 2026-11-20. The pieces, each a reuse of what M3, M7c and M7d built:
+
+    - *Where the work is split.* The server decides what runs and speaks MCP;
+      its own `ah` builds what runs. `stdio_target`
+      (`crates/ah-rest-server/src/handlers/proposals.rs`) resolves the
+      proposal's connector from the server's own store
+      (`InstalledWithBuiltins::layered().resolve`, the store
+      `POST /api/v1/proposals` reads the policy from) and plans the call
+      (`ah_extensions::approved_call::plan_approved_call`: the one stdio
+      server, `${options.…}` at the declared defaults, the
+      `[[executor_credentials]]` with their variables, the allowed hosts, and
+      the session's sandbox profile read from the session store). For each
+      attempt `stdio_attempt` writes the plan into a fresh owner-only run
+      directory `<connector proposal directory>/calls/<uuid>` (hidden from
+      every sandbox like the rest of that directory, so no session can read
+      the plan, rewrite it before `ah` reads it or plant files in the
+      connector's home; not `<AH_HOME>`, which a session can reach, nor the
+      workspace) and starts `<ah> extensions connector-call
+      --plan <file>` (`ah_core::agent_executor::ah_full_path`, so `AH_BIN`
+      names it) with the server's secrets scrubbed and, when the plan binds a
+      credential, the vault passphrase on the launch-secrets descriptor.
+      `operation_effects::call_stdio_connector` then speaks to that process's
+      standard streams, which are the sandboxed connector's: `initialize`, then
+      `notifications/initialized` and the call in one write, and classifies
+      what happened by whether that write completed (`StdioCallOutcome`).
+      A server still running five seconds after its input is closed is sent
+      `SIGTERM` (which `ah extensions connector-call` passes on to the
+      delegated scope it may have relaunched itself into, ending the sandbox
+      and the call's broker) and killed five seconds later; a bare `SIGKILL`
+      ended only the outer `ah` and left the connector and its broker running.
+      The run directory is removed after the attempt; a failed attempt's
+      stderr tail is logged. The call's own sandbox hides the proposal
+      directory too and carries its run directory, one of its own mounts,
+      across the cover (`hide_carrying`), so the connector sees its run
+      directory and no other call's.
+    - *The sandbox and the call's broker* (`crates/ah-cli/src/extras/connector_call.rs`):
+      decision S's resolution of the program, the delegated cgroup scope every
+      sandbox launcher enters, the broker started by
+      `connector_broker_launch::start_connector_broker` (the session broker's
+      core, factored out of `start_session_connector_broker` so the two differ
+      only in which credentials they bind) over the vault opened by
+      `start::open_launch_vault_with` (factored out of `open_launch_vault`,
+      with a never-prompt policy because stdin is the connector's), then
+      `create_sandbox_from_args_with_cgroup_root` with the profile's posture,
+      containers and KVM, the run directory as working directory and home,
+      the data sources hidden, a cleared environment (the plan's server
+      environment, `PATH`, a private `HOME`/`TMPDIR`, the placeholders, the
+      broker's proxy and CA), a deny-by-default egress allowlist holding only
+      the uplink host and the broker's port as the one host-loopback exception.
+      The sandbox inherits the command's standard streams, so the server talks
+      MCP to the connector directly.
+    - *The outcome rules* (`perform_stdio`) reuse the claim, the receipt and
+      the effect log. `may_have_sent` (a resumed ambiguous or lapsed claim)
+      sends only to an idempotent tool; otherwise the effect stays ambiguous.
+      The lease (`claim_lease_seconds`) covers three attempts' two-minute
+      start and answer waits plus a minute.
+    - *What the session never sees.* `[[executor_credentials]]` is a separate
+      table rather than a flag on `[[credentials]]`, so the translation, the
+      injection, the session broker's `connector_binding_specs`, the
+      cross-Extension target check and every other consumer of
+      `manifest.credentials` cannot reach an executor credential; only
+      `plan_approved_call` reads the table. The workspace template's setup
+      hints name the executor credentials too, so the operator seals them.
+    - *Closed by M4/M5 (2026-11-20).* The built-in `ah-mcp-connector`
+      refused every write received over stdio, so an approved write to a
+      built-in connector was answered `execution_failed`. M4/M5's "Execute an
+      approved write-gated call through the write functions" now has the
+      executor start the server with the proposal id in
+      `AH_CONNECTOR_APPROVED_CALL` (from the plan's new `idempotency_key`),
+      and the server runs the write function only for the call carrying that
+      key in `params._meta` (M4's Implementation Details). Two gaps found in
+      review are recorded as issues: the credential status endpoint does not
+      report executor credentials
+      (`issues/2026-11-20-the-connector-credential-status-omits-the-executor-write-credentials.org`),
+      and the executor resolves options at their defaults, not the session's
+      overrides
+      (`issues/2026-11-20-the-approved-call-executor-ignores-the-sessions-connector-option-overrides.org`).
 
     Credential scopes for execution (recorded 2026-11-15 with M5): the M4
     and M5 connector manifests request read scopes only, as the spec's
@@ -1670,9 +1804,12 @@
     `crm.objects.contacts.write` and `automation.sequences.enrollments.write`;
     Webflow `cms:write`, X `tweet.write` and LinkedIn
     `w_organization_social` (WordPress.com's `posts` scope covers both).
+    These are now the scopes of each connector's `[[executor_credentials]]`
+    (2026-11-20); the session credentials keep their read scopes.
 
 *** Outstanding Tasks
-    - [X] Write scopes, approved 2026-11-19 by operator (relayed by fm-mgr): option (b). A second, write-scoped credential per connector that only the executor process receives, never the session; the session's credential stays read-only. The manifest field (modelled on decision L's server-only credential) is added to § Extension Manifest Schema as a Spec Changes entry, approval pending for its exact wording; tests show the session never sees the write credential and that an approved write uses it. Not built yet: the field, its Spec Changes entry and the executor's use of it are M7e work. The question as relayed: Decide where the write scopes come from before an approved write is executed (Implementation Details above): (a) add them to the connectors' `[[credentials]] scopes`, so the session's key can write and only the gateway stands between the agent and a write (today's design, the gateway being the consent boundary); (b) a second, write-scoped credential per connector that only the executor's process receives, never the session (it needs a manifest field, like decision L's server-only credential); (c) keep read-only session credentials and have the executor use the operator's own vault entry. Recommended: (b), so a sandbox escape past the gateway still holds only read scopes; it changes § Extension Manifest Schema and needs approval.
+    - [ ] Operator approval of the Spec Changes entries above (all `approval: pending`; decision I and the write-scopes decision approved the design, not this text, and the `[[executor_credentials]]` table, the rule's `idempotent`, the `params._meta` idempotency key and the stdio outcome table are agent-chosen). `:status:` stays `partially_completed` until they are approved.
+    - [X] Write scopes, approved 2026-11-19 by operator (relayed by fm-mgr): option (b). A second, write-scoped credential per connector that only the executor process receives, never the session; the session's credential stays read-only. The manifest field (modelled on decision L's server-only credential) is added to § Extension Manifest Schema as a Spec Changes entry, approval pending for its exact wording; tests show the session never sees the write credential and that an approved write uses it. Built 2026-11-20: `[[executor_credentials]]`, its Spec Changes entries and the executor's use of it (deliverable 5, `the_session_never_sees_the_executor_write_credential`, `an_approved_write_uses_the_executor_write_credential`). The question as relayed: Decide where the write scopes come from before an approved write is executed (Implementation Details above): (a) add them to the connectors' `[[credentials]] scopes`, so the session's key can write and only the gateway stands between the agent and a write (today's design, the gateway being the consent boundary); (b) a second, write-scoped credential per connector that only the executor's process receives, never the session (it needs a manifest field, like decision L's server-only credential); (c) keep read-only session credentials and have the executor use the operator's own vault entry. Recommended: (b), so a sandbox escape past the gateway still holds only read scopes; it changes § Extension Manifest Schema and needs approval.
 
 ** M7f: Live Shielding of Connector Data
    :PROPERTIES:
@@ -1947,7 +2084,7 @@
     - [x] Filter `tools/list` (M7a, completed 2026-11-15).
     - [ ] The chat-binding fallback for proposal decisions (M7b; blocked on decision J, still open).
     - [ ] The SaaS egress broker (M7c) and brokered launch materialization, lifting operator decision C (M7d); decisions F and G taken 2026-11-15, H 2026-11-19. M7c is built (its spec text awaits approval); M7d is next.
-    - [ ] Approved-call execution against stdio connectors in a fresh sandbox, `http`/`sse` connector servers staying refused (M7e; decision I taken 2026-11-15, the executor-only write credential 2026-11-19; its credential path waits on M7d).
+    - [ ] Approved-call execution against stdio connectors in a fresh sandbox, `http`/`sse` connector servers staying refused (M7e; decision I taken 2026-11-15, the executor-only write credential 2026-11-19). Built 2026-11-20 with the executor-only write credential; its spec text awaits approval.
     - [ ] Live shielding of connector data in the LLM proxy (M7f; decision E taken 2026-11-15; unblocked).
 
 *** Verification
@@ -2003,7 +2140,7 @@
 
 ** M4: Built-In Finance & Billing Connectors (Stripe, QuickBooks, Xero, Mercury/Brex)
    :PROPERTIES:
-   :status: planned
+   :status: partially_completed
    :depends_on: M2, M3, M7d, M7e
    :external_prereqs: Graph-Workflows-and-Triggers/GW8
    :complexity: medium
@@ -2023,7 +2160,7 @@
     - [x] (Decision S.) Have the Connector Tool Gateway resolve a built-in connector's bare `ah-mcp-connector` command only beside `ah`'s own executable, never on `PATH` (as the recorder finds `ah-command-relay`); a third-party Extension's command keeps the ordinary resolution. Amend § The connector server (`ah-mcp-connector`) and § The interceptor; pending Spec Changes entry.
     - [x] Implement the Finance MCP connector handlers (`stripe`, `quickbooks`, `xero`, `mercury-brex`): read tools normalizing balance sheets, general ledger entries, invoices, bank transactions, and SaaS subscription metrics into finance records returned as MCP content, and the write tools as transport-independent functions (refunds, credit notes, dispute evidence, journal entries, bill categorization, invoices, draft bills, draft credit notes). The skills direct the agent to file the records under `departments/finance/inbox/` and `departments/finance/ledgers/`.
     - [ ] (Unspecified; Outstanding Tasks.) The connector server itself writing normalized records into `departments/finance/inbox/` and `departments/finance/ledgers/`.
-    - [ ] (Waits on M7e, the fresh-sandbox executor of decision I, whose credential path waits on M7d; decision H was decided 2026-11-19, and the write scopes come from an executor-only write credential, decided 2026-11-19.) Execute an approved write-gated call through the write functions.
+    - [x] (M7e's executor with the executor-only write credential, declared for Stripe, QuickBooks and Xero; built 2026-11-20. QuickBooks' session credential cannot be read-only, since Intuit has no read-only scope: an operator question in Outstanding Tasks.) Execute an approved write-gated call through the write functions: a built-in connector runs a write tool's function only in the process the approved-call executor started for that proposal (`AH_CONNECTOR_APPROVED_CALL`, from the plan) and only for the one call carrying the same `params._meta` idempotency key, passing the proposal id to the provider's idempotency key (Stripe and Xero `Idempotency-Key`, QuickBooks `requestid`); every other write call stays refused, and the gateway removes `AH_CONNECTOR_APPROVED_CALL` from a session's connector server. Pending Spec Changes entry.
     - [ ] (Decisions L and N: webhooks through GW8's intake with a server-only `credential` on `[[trigger_adapters]]`, and `source = "polling"` adapters; waits on GW8.) Wire HMAC webhook verification adapters (`Stripe-Signature`, Intuit HMAC, `x-xero-signature`) and scheduled statement polling triggers for `[triggers]`.
 
 *** Spec Changes
@@ -2058,7 +2195,52 @@
       commits: d019841cbf
       approval: pending
 
+    - spec: specs/Department-SaaS-Connectors.md
+      sections: Extension Manifest Schema ("The executor's write credential": the built-ins that declare one, the QuickBooks exception); Finance connector handlers (status; Modes; "Approved execution" (new); Write functions); Marketing and CRM connector handlers (status; Modes); The connector server (Command line); Approval Proposals ("The stdio executor", Its credentials); Manifest Validation Rules (`AH_CONNECTOR_APPROVED_CALL` is the executor's, new); Implementation; Key Integration Tests
+      summary: M4/M5 approved execution; agent-proposed. A built-in connector runs a write tool's function only when its process was started with `AH_CONNECTOR_APPROVED_CALL` holding a key (an idempotency-key-shaped value; malformed refuses startup, exit 1), the call's `params._meta["agent-harbor.com/idempotency-key"]` equals it, and no earlier call of the process claimed it (one approved execution per process); the function gets that key as its idempotency key (Stripe and Xero `Idempotency-Key`, QuickBooks `requestid`; the marketing providers take none, so it is only carried in the result). Every other write call is the not-executed tool error. Only the executor sets the variable: the server writes the approved proposal's id into the plan (`idempotency_key`; a plan not keyed by a proposal id is refused) and `ah extensions connector-call` sets it after everything a manifest could name; manifest validation refuses the variable as an `[[mcp_servers]] env` key and as any credential's `inject_as` target. Defense in depth, not the consent boundary (the gateway holds session writes; a session's connector holds read scopes only). The mode still applies (a `read-only` connector's approved call is `-32602`, `execution_failed`). The Salesforce handler with no client sends nothing even for an approved call. The Connector Tool Gateway removes the variable from the environment it starts a session's connector server with, so a value in the session's own environment never reaches it. Every built-in write-gated connector declares an executor credential: added here for QuickBooks (`qbo-write-oauth`, `com.intuit.quickbooks.accounting`) and Xero (`xero-write-oauth`, `accounting.transactions`), implementing the write-scopes decision (b); QuickBooks' session credential carries the same scope because Intuit has none narrower, recorded as the exception and an open operator question (Outstanding Tasks).
+      commits: 268832785c
+      approval: pending
 *** Verification
+    - test_name: approving_a_held_stripe_refund_runs_the_write_function_once
+      file: crates/ah-cli/tests/connector_builtin_approved_call.rs
+      description: Approving a stripe.refunds.create held for the built-in stripe-finance (nothing installed) runs it through the real executor (ah extensions connector-call, a new sandbox, the call's broker binding stripe-write-key from a real vault) into the production ah-mcp-connector beside ah (built by the build-workspace-bin-ah-mcp-connector setup script); the loopback mock Stripe receives the charge read and one form-encoded refund, both with the executor's write key, the refund with the proposal id as Idempotency-Key, and nothing else; the proposal is executed
+      status: passing 2026-11-20
+      allowed_mocks: The loopback TLS mock stands in for the Stripe API (minimal provider-shaped answers); the broker trusts its root only through the test-only upstream variables, as in connector_approved_call.rs
+      falsifying_mutation: Passing a fixed key instead of the approved execution's to create_refund (stripe::write) sends a refund whose Idempotency-Key is not the proposal id and fails (run 2026-11-20); the same mutation fails only_the_executors_keyed_call_runs_the_write_once and each_finance_handler_runs_a_write_only_as_an_approved_execution
+    - test_name: a_session_side_write_with_a_forged_key_is_not_executed, only_the_executors_keyed_call_runs_the_write_once, a_malformed_approved_call_refuses_startup, the_executor_and_the_connector_name_the_approved_call_alike
+      file: crates/ah-mcp-connector/tests/approved_execution.rs
+      description: The built binary (stripe --mode write-gated) started as a session's launch starts it refuses a refund carrying the executor's _meta key and one carrying none, and Stripe receives nothing; started with AH_CONNECTOR_APPROVED_CALL it refuses a call carrying another key or none, runs the call carrying its key once (charge read, refund with that key as Idempotency-Key through the proxy to api.stripe.com) and refuses a second; a malformed value refuses startup (exit 1, nothing on stdout); the variable and the _meta key are ah-extensions' names
+      status: passing 2026-11-20
+      allowed_mocks: The intercepting proxy replays the Stripe API (hand-authored answers), as in finance_connectors.rs
+      falsifying_mutation: Marking every call carrying a _meta key as the approved execution, whatever the process was started with (the server ignoring AH_CONNECTOR_APPROVED_CALL), runs the session-side refund and the executor process's other-key call, and fails both process tests (run 2026-11-20)
+    - test_name: approving_a_held_quickbooks_journal_entry_runs_the_write_function_once, approving_a_held_xero_draft_bill_runs_the_write_function_once
+      file: crates/ah-cli/tests/connector_builtin_approved_call.rs
+      description: As the Stripe entry, for the built-in quickbooks-accounting (quickbooks.journal_entries.create: one POST to the company's journalentry with the executor's qbo-write-oauth access token and the proposal id as requestid) and xero-accounting (xero.bills.create_draft: one PUT of Invoices with the executor's xero-write-oauth access token, the proposal id as Idempotency-Key and the tenant's xero-tenant-id); the proposals are executed and nothing else is sent
+      status: passing 2026-11-20
+      allowed_mocks: As the Stripe entry, for the QuickBooks Online and Xero APIs
+    - test_name: the_gateway_never_passes_the_approved_call_variable_to_the_server
+      file: crates/ah-cli/tests/connector_gateway_cli.rs
+      description: ah extensions connector-gateway, started with AH_CONNECTOR_APPROVED_CALL in its own environment (as a session's environment would hand it down), starts the built-in connector's server without it
+      status: passing 2026-11-20
+      allowed_mocks: The connector's server is a shell script beside the ah under test that records the variable as it sees it, as in the decision-S tests of the same file
+      falsifying_mutation: Dropping the env_remove from gateway::server_command starts the server with the variable and fails the test (run 2026-11-20)
+    - test_name: each_finance_handler_runs_a_write_only_as_an_approved_execution
+      file: crates/ah-mcp-connector/tests/finance_write_functions.rs
+      description: The stripe, quickbooks and xero handlers in process refuse an unmarked write (executed false, nothing sent) and run the same call marked as an approved execution through create_refund, create_journal_entry and create_draft_bill with its key as Idempotency-Key or requestid (the fixtures match the exact path and header)
+      status: passing 2026-11-20
+      allowed_mocks: The fixture-replay server stands in for the three APIs, as for the write functions above
+    - test_name: no_manifest_sets_the_approved_call_variable
+      file: crates/ah-extensions/src/schema.rs
+      description: AH_CONNECTOR_APPROVED_CALL as an mcp server env key, a credential's inject_as variable or an executor credential's is refused
+      status: passing 2026-11-20
+    - test_name: a_call_is_keyed_only_by_a_proposal_id, a_plan_runs_the_declared_command_with_only_the_executor_credential
+      file: crates/ah-extensions/src/approved_call.rs
+      description: The plan carries the approved proposal's id as its idempotency_key, and anything not a proposal id is refused before planning
+      status: passing 2026-11-20
+    - test_name: the_server_environment_is_the_plans_and_placeholders_only, a_plan_not_keyed_by_a_proposal_id_is_refused
+      file: crates/ah-cli/src/extras/connector_call.rs
+      description: ah extensions connector-call gives the server AH_CONNECTOR_APPROVED_CALL from the plan's key and refuses a plan not keyed by a proposal id
+      status: passing 2026-11-20
     - test_name: stdio_initialize_list_and_call_round_trip_through_the_binary
       file: crates/ah-mcp-connector/tests/stdio_server.rs
       description: The built ah-mcp-connector binary over real pipes. initialize negotiates the protocol revision, a notification gets no answer, and tools/list lists every tool with its inputSchema on one page. tools/call returns structuredContent plus a JSON text block, a tool failure is an isError result, invalid arguments and an unknown tool are -32602, and a closed stdin is a clean exit with nothing unsolicited on stdout
@@ -2321,6 +2503,58 @@
     - Not built or run here: no Nix package was built (`nix-instantiate
       --parse` only), no Windows or macOS build, and no package was assembled.
 
+    Built (2026-11-20, executing approved writes, with M5's half):
+    - *The condition.* `crates/ah-mcp-connector/src/approved.rs`
+      (`ApprovedCall`): the binary reads `AH_CONNECTOR_APPROVED_CALL` at
+      startup (`cli::approved_call_from_env`; a malformed value is exit 1);
+      `McpServer::with_approved_call` marks a `tools/call` as the approved
+      execution (`ToolCall::approved_execution`) when its `params._meta`
+      idempotency key equals it, once per process, and only after the call's
+      name and arguments passed the server's checks. Each handler's write arm
+      calls its module's `write` (the tool's write function with that key)
+      only for a marked call; otherwise it is `write_tool_not_executed_here`
+      as before. A malformed write is `-32602` and a provider's refusal
+      `isError`, which the executor records as `execution_failed`.
+    - *Who sets it.* The server's `stdio_target` passes the proposal id to
+      `plan_approved_call`, which refuses one that is not a proposal id and
+      writes it into the plan (`idempotency_key`); `connector-call`'s
+      `server_environment` sets the variable from the plan after the plan's
+      own environment, the placeholders and nothing else; `ExtraManifest`
+      validation refuses the variable as an MCP server's `env` key or a
+      credential's target. Not a `--mode` value or argument: the arguments
+      are the manifest's, which a session's launch uses too. The gateway
+      (`gateway::server_command`) starts a session's connector server
+      without the variable, so one the session's environment carries (an
+      operator shell, `ah agent start`'s or a REST task's environment, an
+      agent's MCP configuration) never reaches it; a gateway holds every
+      write anyway, and an agent that ran the binary itself would hold only
+      the read-scoped credential (QuickBooks excepted, below).
+    - *Executor credentials.* The review added `[[executor_credentials]]`
+      to `quickbooks-accounting` (`qbo-write-oauth`) and `xero-accounting`
+      (`xero-write-oauth`), which the write-scopes decision (b) already
+      required; the workspace template's setup hints name them without a
+      code change, and the READMEs give the second `ah credentials add`.
+    - *Mode.* Unchanged: the executor runs the manifest's `--mode` at the
+      option's default (`write-gated` in every write-gated built-in), and a
+      `read-only` connector lists no write tool, so its approved call is
+      `-32602`.
+    - *Tests.* The e2e (`connector_builtin_approved_call.rs`) uses the
+      packaged manifests unchanged, resolved as built-ins, and the production
+      `ah-mcp-connector`, which `.config/nextest.toml`'s new
+      `build-workspace-bin-ah-mcp-connector` setup script builds into the
+      target directory beside the `ah` under test (the test checks the two
+      are the same file). `common/connector_saas.rs`'s mock gained a
+      per-request responder and records the method and body.
+    - *The session side.* M7e's
+      `the_session_never_sees_the_executor_write_credential`
+      (`connector_broker_launch.rs`, a real brokered session) now also
+      asserts that neither the agent's environment, the connector's
+      `/proc/self/environ`, the injected files nor the MCP configuration
+      carries `AH_CONNECTOR_APPROVED_CALL`; setting it in the session's
+      connector servers' environment (`give_connector_servers_broker_access`)
+      fails it (run 2026-11-20). Its Verification entry stays M7e's.
+
+
 *** Key Source Files
     - ah-lib/extensions/stripe-finance/extension.toml - Stripe Finance connector manifest and skill
     - ah-lib/extensions/quickbooks-accounting/extension.toml - QuickBooks Online connector manifest and skill
@@ -2379,10 +2613,11 @@
     - [ ] Catalog capabilities with no public API endpoint, left out: QuickBooks "uncategorized bank feed items" (the QuickBooks Online API exposes no bank-feed review queue), Xero "bank rule match proposals" (no bank-rules endpoint in the Accounting API) and "tax summary reports" (no such report; only regional BAS/GST reports). The catalog row needs amending or a source named.
     - [ ] Statement documents (Mercury and Brex statement endpoints) were left out pending confirmation of their response shapes; a day's transactions stand in for the daily settlement statement.
     - [ ] Spend envelopes are USD (`amount_field = "$.amount_usd"`/`"$.total_usd"`), so the write functions move only USD and refuse other currencies; a non-USD ledger has no approval path. Needs a decision on currency conversion for spend envelopes.
+    - [ ] (Operator question, found 2026-11-20.) QuickBooks' session credential cannot be read-only. The write-scopes decision (b) says "the session's credential stays read-only", and QuickBooks and Xero now declare their executor-only write credentials (`qbo-write-oauth`, `xero-write-oauth`), but Intuit offers no scope narrower than `com.intuit.quickbooks.accounting` (https://developer.intuit.com/app/developer/qbo/docs/learn/scopes), so the session's `qbo-oauth` carries the same grant and can write if a request carrying its placeholder reaches `quickbooks.api.intuit.com` through the session's broker outside the gateway (a sandbox escape past the gateway, or the agent calling the broker directly). Options: (1) accept it: the session's QuickBooks grant is write-capable and the gateway, which holds every write tool call, is its only barrier; document it in § The executor's write credential and the README (the README says so now, as the current state); (2) drop QuickBooks' write tools (journal entries, bill categorization, invoices), so the connector is read-only and only the session credential remains; (3) narrow what the session's broker forwards for `qbo-oauth`: release it only on `GET` requests to `quickbooks.api.intuit.com` (the connector's reads, the query endpoint included, are all `GET`), a method/path rule the broker has no notion of today (a broker and spec change); (4) give the session no QuickBooks credential and run its reads through the executor too, as approved calls (heavy: every read becomes a proposal). Not chosen; the manifests and spec record the exception.
 
 ** M5: Built-In Marketing & CRM Connectors (HubSpot, Salesforce, GA4/GSC, CMS/Social)
    :PROPERTIES:
-   :status: planned
+   :status: partially_completed
    :depends_on: M2, M3
    :external_prereqs: Graph-Workflows-and-Triggers/GW8
    :complexity: medium
@@ -2401,7 +2636,7 @@
     - [ ] (Blocked on approval of the per-tenant host template, § Manifest Validation Rules.) The `salesforce-crm` tenant egress host (`${options.<key>}` with a `.my.salesforce.com` suffix) and a Salesforce API base the `salesforce` handler can reach; until then it declares only `login.salesforce.com` and sends nothing. The same template would serve Ghost and self-hosted WordPress in `cms-social-publisher`.
     - [x] Implement the Marketing & CRM MCP connector handlers (`hubspot`, `salesforce`, `google-analytics`, `cms-social`): HubSpot contacts, companies, deals, pipelines, deal search and a pipeline summary (stage funnel, amounts, win cycle); bounded structured SOQL with a 2000-row hard cap and a pipeline hygiene audit (Salesforce, in process only, above); GA4 reports and landing pages, Search Console sites, search analytics, URL inspection and CTR regression detection as a pure function; WordPress.com, Webflow, X and LinkedIn reads and a local preview renderer; and the write tools as transport-independent functions with the proposal id as idempotency key (deal stage, notes, tasks, sequence enrolment, opportunity stage, call-prep notes, live publication; staging drafts are decision P, above). The skills direct the agent to file records under `departments/marketing/inbox/` and findings into `specs/Marketing/`.
     - [ ] (Unspecified; Outstanding Tasks.) Ghost and Bluesky publishing, sitemap inventory and broken-link verification, renewal risk summaries.
-    - [ ] (Waits on M7e, the fresh-sandbox executor of decision I, whose credential path waits on M7d; decision H was decided 2026-11-19, and the write scopes come from an executor-only write credential, decided 2026-11-19.) Execute an approved write-gated call through the write functions.
+    - [x] (M7e's executor with the executor-only write credential; built 2026-11-20 with M4's half.) Execute an approved write-gated call through the write functions: HubSpot, the CMS/social providers and (once it has a client) Salesforce run a write tool's function only for the approved-call executor's one call (M4's condition), with the proposal id carried in the result (no provider takes an idempotency key). Pending Spec Changes entry (M4's).
     - [ ] (Decisions L and N: GW8 intake with a server-only adapter `credential`, and `source = "polling"` adapters; waits on GW8.) Wire `X-HubSpot-Signature-v3` webhook verification, Salesforce CDC polling, and Search Console CTR regression triggers.
 
 *** Spec Changes
@@ -2451,7 +2686,22 @@
       commits: 57323a2887
       approval: pending
 
+    - spec: specs/Department-SaaS-Connectors.md
+      sections: Marketing and CRM connector handlers (status; Modes), with the rest of M4's entry of 2026-11-20
+      summary: The marketing half of M4's approved-execution entry (one text for both): the marketing handlers run a write only as an approved execution (§ Finance connector handlers, "Approved execution"); the Salesforce handler with no client sends nothing even then.
+      commits: 268832785c
+      approval: pending
 *** Verification
+    - test_name: approving_a_held_hubspot_stage_change_runs_the_write_function_once, approving_a_held_webflow_publication_runs_the_write_function_once
+      file: crates/ah-cli/tests/connector_builtin_approved_call.rs
+      description: As M4's Stripe entry, for the built-in hubspot-crm (hubspot.deals.update_stage: one PATCH of dealstage with the executor's hubspot-write-oauth access token) and cms-social-publisher (webflow.items.publish: one POST of the item ids with the executor's webflow-write-token; the other three executor credentials are bound, as every declared one must be, and reach no provider); the proposals are executed and nothing else is sent
+      status: passing 2026-11-20
+      allowed_mocks: As M4's entry, for the HubSpot and Webflow APIs
+    - test_name: each_marketing_handler_runs_a_write_only_as_an_approved_execution
+      file: crates/ah-mcp-connector/tests/marketing_write_functions.rs
+      description: The hubspot, cms-social and salesforce handlers in process refuse an unmarked write (executed false, nothing sent) and run it marked as an approved execution (update_deal_stage, webflow_publish, update_opportunity_stage given a client), the result carrying the key with provider_deduplicates false; the salesforce handler with no client answers TENANT_HOST_PENDING with nothing sent even then
+      status: passing 2026-11-20
+      allowed_mocks: The fixture-replay server stands in for the APIs, as for the write functions above
     - test_name: each_marketing_connector_lists_exactly_its_manifest_tiers_in_each_mode
       file: crates/ah-mcp-connector/tests/marketing_connectors.rs
       description: The built binary for hubspot, salesforce, google-analytics and cms-social lists exactly the packaged Extension's read tier in read-only mode and its read and write tiers in write-gated mode, in manifest order and never a forbidden tool; a write tool is -32602 in read-only mode and an unexecuted tool error in write-gated mode; nothing reaches the network
@@ -2640,6 +2890,14 @@
       in the preset (Outstanding Tasks). Decision C refuses a launch of the
       preset (`hubspot-crm` and `cms-social-publisher` are credentialed and
       write-gated) until M7d.
+
+    Built (2026-11-20, executing approved writes): M4's Implementation
+    Details. Each marketing module's `write` dispatches to its write
+    functions; Salesforce's handler checks the marking first and then needs
+    its client like a read, so an approved call is `TENANT_HOST_PENDING`
+    until the tenant host template lands. `IDEMPOTENT_WRITE_TOOLS` is still
+    information only: what the executor re-sends is the rule's `idempotent`
+    (M7e), which no packaged marketing rule declares (Outstanding Tasks).
 
 *** Key Source Files
     - ah-lib/extensions/hubspot-crm/extension.toml - HubSpot CRM connector manifest and skill

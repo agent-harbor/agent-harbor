@@ -55,6 +55,54 @@ pub const ACCOUNT_EVENT_KINDS: &[&str] = &[
     "session_account_switched",
 ];
 
+/// A session event just inserted into `session_events`, as a
+/// [`SessionEventHook`] is told of it.
+#[derive(Debug, Clone, Copy)]
+pub struct AppendedSessionEvent<'e> {
+    pub session_id: &'e str,
+    /// The `seq` the insert assigned.
+    pub seq: i64,
+    pub kind: &'e str,
+    pub payload: Option<&'e str>,
+}
+
+/// Work that must commit atomically with every session event append
+/// (the persisted wait state, milestone M1: the REST server folds the event
+/// into the session's `session_wait_state` row).
+///
+/// This crate does not know the REST contract, so the work is passed in. It
+/// runs inside the append's transaction, after the insert and before the
+/// commit, on the transaction's connection: an error fails the append, which
+/// is rolled back, so the event and what the hook wrote commit together or
+/// not at all. It runs in [`SessionEventStore::append`],
+/// [`SessionEventStore::append_fenced`] and every append of the delivery
+/// journal ([`crate::SessionDeliveryStore::with_hook`]).
+#[async_trait::async_trait]
+pub trait SessionEventHook: Send + Sync {
+    /// `event` was inserted on `conn`, whose transaction is still open.
+    async fn after_append(
+        &self,
+        conn: &mut sqlx::AnyConnection,
+        event: AppendedSessionEvent<'_>,
+    ) -> crate::Result<()>;
+}
+
+/// A shared [`SessionEventHook`].
+pub type SharedSessionEventHook = std::sync::Arc<dyn SessionEventHook>;
+
+/// Run `hook`, if any, for `event` on `conn` (inside the append's
+/// transaction).
+pub(crate) async fn run_hook(
+    hook: Option<&SharedSessionEventHook>,
+    conn: &mut sqlx::AnyConnection,
+    event: AppendedSessionEvent<'_>,
+) -> crate::Result<()> {
+    match hook {
+        Some(hook) => hook.after_append(conn, event).await,
+        None => Ok(()),
+    }
+}
+
 /// Errors specific to the session-event store.
 #[derive(Debug, thiserror::Error)]
 pub enum SessionEventError {
@@ -88,11 +136,24 @@ pub type SessionEventResult<T> = std::result::Result<T, SessionEventError>;
 pub struct SessionEventStore<'a> {
     pool: &'a AnyPool,
     tenant: Option<(&'a crate::Database, String)>,
+    /// Run inside every append's transaction ([`SessionEventHook`]).
+    hook: Option<SharedSessionEventHook>,
 }
 
 impl<'a> SessionEventStore<'a> {
     pub fn new(pool: &'a AnyPool) -> Self {
-        Self { pool, tenant: None }
+        Self {
+            pool,
+            tenant: None,
+            hook: None,
+        }
+    }
+
+    /// This store, running `hook` inside every append's transaction.
+    #[must_use]
+    pub fn with_hook(mut self, hook: Option<SharedSessionEventHook>) -> Self {
+        self.hook = hook;
+        self
     }
 
     /// A store whose appends run in `org_id`'s signed tenant transaction
@@ -102,6 +163,7 @@ impl<'a> SessionEventStore<'a> {
         Self {
             pool: database.pool(),
             tenant: Some((database, org_id.to_string())),
+            hook: None,
         }
     }
 
@@ -165,6 +227,18 @@ impl<'a> SessionEventStore<'a> {
                     let seq: i64 = row.try_get("seq")?;
                     crate::workspace_feed::mirror_session_event(
                         &mut tx, session_id, seq, kind, payload, &now,
+                    )
+                    .await?;
+                    // A hook error drops `tx`, which rolls the insert back.
+                    run_hook(
+                        self.hook.as_ref(),
+                        &mut tx,
+                        AppendedSessionEvent {
+                            session_id,
+                            seq,
+                            kind,
+                            payload,
+                        },
                     )
                     .await?;
                     tx.commit().await?;
@@ -290,6 +364,18 @@ impl<'a> SessionEventStore<'a> {
                     // The workspace feed's session producer (EP17).
                     crate::workspace_feed::mirror_session_event(
                         &mut tx, session_id, next, kind, payload, &now,
+                    )
+                    .await?;
+                    // A hook error drops `tx`, which rolls the append back.
+                    run_hook(
+                        self.hook.as_ref(),
+                        &mut tx,
+                        AppendedSessionEvent {
+                            session_id,
+                            seq: next,
+                            kind,
+                            payload,
+                        },
                     )
                     .await?;
                     tx.commit().await?;

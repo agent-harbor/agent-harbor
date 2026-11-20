@@ -106,6 +106,7 @@ async fn listed(state: &AppState, session_id: &str) -> Session {
         Extension(TeamContext::new(TenantContext::default(), None)),
         State(state.clone()),
         Query(FilterQuery::default()),
+        axum::http::Extensions::new(),
     )
     .await
     .expect("the hub lists its sessions")

@@ -283,7 +283,10 @@ impl ConnectorHandler for XeroConnector {
             }
             "xero.reports.profit_and_loss" => profit_and_loss(&self.api, arguments).await,
             "xero.reports.balance_sheet" => balance_sheet(&self.api, arguments).await,
-            name if WRITE_TOOLS.contains(&name) => Err(write_tool_not_executed_here(name)),
+            name if WRITE_TOOLS.contains(&name) => match call.approved_execution.as_deref() {
+                Some(key) => write(&self.api, name, arguments, key).await,
+                None => Err(write_tool_not_executed_here(name)),
+            },
             other => Err(ToolError::failed(format!(
                 "the xero connector has no tool {other}"
             ))),
@@ -736,4 +739,21 @@ pub async fn create_draft_credit_note(
         "CreditNoteID",
         "credit_note",
     ))
+}
+
+/// Run write tool `name` as an approved proposal's execution, under its
+/// idempotency key `key` (the proposal id, [`crate::approved`]). Only
+/// [`ConnectorHandler::call_tool`] calls this, and only for a call the server
+/// marked as the approved execution.
+async fn write(
+    api: &XeroApi,
+    name: &str,
+    arguments: &Map<String, Value>,
+    key: &str,
+) -> Result<ToolOutput, ToolError> {
+    match name {
+        "xero.bills.create_draft" => create_draft_bill(api, arguments, key).await,
+        "xero.credit_notes.create_draft" => create_draft_credit_note(api, arguments, key).await,
+        other => Err(write_tool_not_executed_here(other)),
+    }
 }

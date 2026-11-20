@@ -421,32 +421,49 @@
 
 ** M11: Primary TUI dashboard and host-window focus (AUL-AREQ2)
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: M10
    :END:
 
-   Proposed, unclaimed (recommended owner: the TUI owner, with the GA7 session for
-   the macOS raise through the daemon). Spec: the same section, "The primary
+   Claimed by the credential campaign (2026-11-13). The pure decision core has
+   landed (2026-11-20); the daemon wiring, =OpenTarget= delivery and the live
+   window enumerations are open. Spec: the same section, "The primary
    dashboard", "Finding and focusing the hosting window", "Security of surface
-   links". Recorded gaps: =ah desktop windows= has no pid or window id and no raise
+   links". Recorded gaps at the start: =ah desktop windows= has no pid or window id and no raise
    (=windows.rs=, =macos_substrate.rs:1005-1028=), exists only on macOS natively;
    =detect-windows= has no process identity.
 
 *** Deliverables
-    - [ ] Dashboard registry in the daemon (lease, liveness by pid and start time, primary selection, =ah tui --primary=), per user, attested clients only.
+    - [-] Dashboard registry in the daemon (lease, liveness by pid and start time, primary selection, =ah tui --primary=), per user, attested clients only.
+      Done: the registry as a pure state machine (=crates/ah-desktop-focus/src/dashboard_registry.rs=: register, renew, claim, release, reap, primary; clock and process table as parameters). Open: holding it in the daemon, its socket requests, =ah tui --primary=.
     - [ ] =OpenTarget= delivery to the dashboard (follow view, limits page, joiner) before any focus.
-    - [ ] =HostWindowLocator= with macOS, Windows, X11 and compositor-specific Wayland implementations, the tmux-client walk and title beacon; =pid= and =windowId= in the window listing and an =ah desktop focus-window= verb (macOS through the daemon and its grant).
-    - [ ] Fail-soft result vocabulary and notifications; the focus throttle and coalescing.
+      Prepared: the Electron parser takes =tuiAvailable= (default =false=, so =surface=tui= still falls back to the app with a notice), and the Rust mirror =crates/ah-link-surface= makes the same surface decision from one shared fixture table. Open: asking the registry and delivering the target.
+    - [-] =HostWindowLocator= with macOS, Windows, X11 and compositor-specific Wayland implementations, the tmux-client walk and title beacon; =pid= and =windowId= in the window listing and an =ah desktop focus-window= verb (macOS through the daemon and its grant).
+      Done: the walk and the no-guess choice over a supplied enumeration (=host_window.rs=, tmux =list-clients= parsing, title beacon); =pid= and =windowId= in =WindowInfo= as a contract minor (=pid= filled on macOS); the =FocusWindow= desktop op (input class, so an observe-only agent is refused) and =ah desktop focus-window=, routed through the daemon and its grant. Open: the per-OS enumerations and the raise; the macOS daemon answers =backend-unavailable= for =focus-window= until the window-to-element mapping exists (NEEDS-LIVE).
+    - [-] Fail-soft result vocabulary and notifications; the focus throttle and coalescing.
+      Done: =FocusOutcome= and =FocusThrottle= (=focus.rs=). Open: the notification that reports the outcome.
 
 *** Verification
     - test_name: primary selection
-      file: crates/ah-tui/tests/dashboard_registry.rs
-      description: Planned. Pure function over a registry table with a fake clock: earliest local live, remote-only, promotion, lease expiry, pid reuse, claims, two uids, unattested claim refused.
-      status: pending
+      file: crates/ah-desktop-focus/tests/dashboard_registry.rs
+      description: Pure function over a registry table with a fake clock: earliest local live, remote-only, promotion, lease expiry, pid reuse, claims, two uids, unattested claim refused. (Moved from =crates/ah-tui= to the crate the daemon and the TUI both use.)
+      status: passing
     - test_name: host window location
       file: crates/ah-desktop-focus/tests/locator_fixtures.rs
-      description: Planned. A fake window-enumeration trait with a fixture of windows, process-tree fixtures and recorded tmux list-clients, swaymsg and hyprctl outputs; plain shell, tmux, nested tmux, ssh (none), duplicates (beacon, else app only); refused/unsupported results; throttling. Mocks justified in the header: no window manager or permission exists in CI.
-      status: pending
+      description: A fake window-enumeration trait with a fixture of windows, process-tree fixtures and recorded tmux list-clients output; plain shell, tmux, nested tmux, ssh (none), duplicates (beacon, else app only); refused/unsupported results. Mocks justified in the header: no window manager or permission exists in CI. The recorded swaymsg and hyprctl outputs come with the Wayland enumerations.
+      status: passing
+    - test_name: focus throttle
+      file: crates/ah-desktop-focus/tests/focus_throttle.rs
+      description: Coalescing and throttling of repeated focus requests, and the fail-soft outcome codes.
+      status: passing
+    - test_name: surface parity
+      file: crates/ah-link-surface/tests/surface_parity.rs, electron-app/src/main/__tests__/protocol-handler-surface-parity.test.ts
+      description: The Rust mirror and the Electron parser agree on every case of =crates/ah-link-surface/tests/fixtures/surface-links.json=.
+      status: passing
+    - test_name: focus-window through the daemon
+      file: crates/ah-server/src/desktop_input.rs (tests), crates/ah-core/src/desktop_input.rs (tests)
+      description: The user's own focus is performed; an observe-only capability is refused before the backend; a missing Accessibility grant is named; the wire shape and the input class.
+      status: passing
     - NEEDS-LIVE: real raises on macOS (Terminal, iTerm2, Ghostty, inside tmux; with and without the Agent Harbor Accessibility grant), Windows Terminal and conhost, X11, sway, Hyprland, GNOME Wayland (expected unsupported), SSH-only host.
 
 * References

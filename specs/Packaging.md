@@ -1,6 +1,6 @@
 # Agent Harbor Packaging
 
-<!-- cspell:words accesspointd espeak followerd GGML ggml HKLM Intune Kokoro lessac libclang libonnxruntime onnxruntime phonemize postupgrade preremove preun preupgrade soname -->
+<!-- cspell:words accesspointd dearmored espeak followerd GGML ggml gpasswd gpgcheck HKLM Intune Kokoro lessac libclang libonnxruntime onnxruntime phonemize postupgrade preremove preun preupgrade SLES soname Zorin -->
 
 ## Overview
 
@@ -181,17 +181,17 @@ no longer a row of this table (see
 [Not a public channel](#not-a-public-channel-the-github-release-repository)) and is
 not reused.
 
-| #   | Channel                                                                    | URL                                                                                                                                                | Published by                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        | Version read from                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
-| --- | -------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 1   | Website (marketing site, Next.js static export in `apps/agent-harbor.com`) | `https://get.agent-harbor.com`                                                                                                                     | `.github/workflows/deploy-sites.yml`: a push to branch `live-marketing-website` runs `wrangler pages deploy` (manual promotion of `dev`; not part of `release.yml`)                                                                                                                                                                                                                                                                                                                                                                                                 | The page renders no version number. Its download entries are the install one-liner (`installCommand`) and the macOS and Linux download links (`macosDmgUrl`, `linuxPortableUrl`, `apps/agent-harbor.com/app/lib/constants.ts`), which are `latest` aliases on channel 3, so the site never names a version. Read the link targets: each alias must be the released file (compared with the versioned file as channel 3 is). A link to a GitHub `releases/latest` page, if the site ever has one, is read as a redirect to the tag. |
-| 3   | Direct downloads (Cloudflare R2)                                           | `https://downloads.agent-harbor.com`                                                                                                               | `release.yml` publish job: `scripts/upload-macos-cloudflare.sh` and `scripts/upload-linux-portable-cloudflare.sh`                                                                                                                                                                                                                                                                                                                                                                                                                                                   | Versioned paths exist (HTTP 200 on HEAD): `macos/v<ver>/ah-macos-arm64.tar.gz`, `macos/v<ver>/AgentHarbor-<ver>-arm64.dmg`, `linux/v<ver>/agent-harbor-portable-<ver>-x86_64-linux.tar.gz`. Aliases `macos/latest/ah-macos-arm64.tar.gz`, `macos/latest/AgentHarbor-latest-arm64.dmg` and `linux/latest/agent-harbor-portable-latest-x86_64-linux.tar.gz` carry no version, so compare their `content-length` and checksum with the versioned file. There is no `latest.json` and directory URLs answer 404.                       |
-| 4   | APT                                                                        | `https://apt.agent-harbor.com`                                                                                                                     | `release.yml` job `build-and-upload-repos` (`scripts/check-repo-package-versions.sh`, `scripts/generate-repo-index.sh`, `scripts/upload-repo-cloudflare.sh`); the same job republishes an existing release from the release's package files when the workflow is dispatched with `republish_tag`                                                                                                                                                                                                                                                                    | `dists/stable/Release` and `dists/stable/main/binary-amd64/Packages`: the `Version:` of each package (`0:<ver>-1` for `agent-harbor-cli` and `agent-harbor-ai-tools`). `binary-arm64/Packages` exists and is empty.                                                                                                                                                                                                                                                                                                                |
-| 5   | YUM                                                                        | `https://yum.agent-harbor.com`                                                                                                                     | same job                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            | `repodata/repomd.xml`, which names `repodata/<hash>-primary.xml.zst`; read each package's `<version ver= rel=>`.                                                                                                                                                                                                                                                                                                                                                                                                                   |
-| 6   | Arch (pacman)                                                              | `https://arch.agent-harbor.com` (root answers 404)                                                                                                 | same job (`scripts/build-arch-repo.sh`)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             | `x86_64/agent-harbor.db.tar.gz`, a tar of `<pkg>-<epoch>:<ver>-<rel>/desc` entries. `aarch64/agent-harbor.db.tar.gz` answers 404.                                                                                                                                                                                                                                                                                                                                                                                                  |
-| 7   | Alpine (apk)                                                               | `https://apk.agent-harbor.com` (root answers 404)                                                                                                  | same job (`scripts/build-alpine-repo.sh`)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           | `v3.19/main/x86_64/APKINDEX.tar.gz`, whose `P:` and `V:` lines give `<pkg>` and `<ver>-r<rel>`. `v3.19/main/aarch64/APKINDEX.tar.gz` answers 404.                                                                                                                                                                                                                                                                                                                                                                                  |
-| 8   | Homebrew tap: formula `agent-harbor`, cask `agent-harbor`                  | `https://github.com/agent-harbor/homebrew-tap` (`brew install agent-harbor/tap/agent-harbor`; `brew install --cask agent-harbor/tap/agent-harbor`) | `release.yml` job `stage-homebrew-tap-release-assets` (`scripts/stage-homebrew-tap-release-assets.sh`) stages the tarballs and cask on a `release-assets/*` branch; the tap's `publish-release-assets.yml` publishes the release and updates the formula                                                                                                                                                                                                                                                                                                            | Formula: `RELEASE_VERSION` in `Formula/agent-harbor.rb`, plus the tap's latest release tag. Cask: `version` in `Casks/agent-harbor.rb`.                                                                                                                                                                                                                                                                                                                                                                                            |
-| 9   | Install script                                                             | `https://install.agent-harbor.com` (also `/install.sh`)                                                                                            | `.github/workflows/release.yml` job `generate-install-script` bundles `install/install.sh` and `install/lib/*` with the Nix store paths of the release's build (`scripts/generate-install-script.sh`) and deploys it to the Cloudflare Pages project `agent-harbor-install` (`--branch=main`): a release is what changes the live script. `nix-ci.yml` job `build-install-script` deploys a per-branch build (`--branch=<ref>`) to the same project; it is not what serves the domain (the live script carries the store paths of v0.6.17 while `dev` is at 0.6.16) | The script embeds no version. On macOS it requests `macos/latest/AgentHarbor-latest-arm64.dmg` (or `macos/v<ver>/...` with `--version`), and on an Intel Mac it stops with a message before any download; the native path installs from channels 4 to 7; the Nix path installs a store path baked in when the script was built. The probe checks that the defaults resolve to the latest version.                                                                                                                                  |
-| 10  | nixpkgs fork package `agent-harbor`                                        | `https://github.com/agent-harbor/nixpkgs`, branch `agent-harbor`, `pkgs/by-name/ag/agent-harbor/package.nix`                                       | `release.yml` job `nixpkgs-package-bump` (reusable `nixpkgs-package-bump.yml`, `scripts/publish-nixpkgs-package-bump.sh`): after `publish`, a pull request into branch `agent-harbor`, merged by the job                                                                                                                                                                                                                                                                                                                                                            | `version` in `package.nix`. Its URLs point at channel 3 (`linux/v<ver>/...x86_64-linux.tar.gz` and `macos/v<ver>/ah-macos-arm64.tar.gz`). Supports `x86_64-linux` and `aarch64-darwin` only.                                                                                                                                                                                                                                                                                                                                       |
+| #   | Channel                                                                    | URL                                                                                                                                                | Published by                                                                                                                                                                                                                                                                                                                                                                                          | Version read from                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| --- | -------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 1   | Website (marketing site, Next.js static export in `apps/agent-harbor.com`) | `https://get.agent-harbor.com`                                                                                                                     | `.github/workflows/deploy-sites.yml`: a push to branch `live-marketing-website` runs `wrangler pages deploy` (manual promotion of `dev`; not part of `release.yml`)                                                                                                                                                                                                                                   | The page renders no version number. Its download entries are the install one-liner (`installCommand`) and the macOS and Linux download links (`macosDmgUrl`, `linuxPortableUrl`, `apps/agent-harbor.com/app/lib/constants.ts`), which are `latest` aliases on channel 3, so the site never names a version. Read the link targets: each alias must be the released file (compared with the versioned file as channel 3 is). A link to a GitHub `releases/latest` page, if the site ever has one, is read as a redirect to the tag. |
+| 3   | Direct downloads (Cloudflare R2)                                           | `https://downloads.agent-harbor.com`                                                                                                               | `release.yml` publish job: `scripts/upload-macos-cloudflare.sh` and `scripts/upload-linux-portable-cloudflare.sh`                                                                                                                                                                                                                                                                                     | Versioned paths exist (HTTP 200 on HEAD): `macos/v<ver>/ah-macos-arm64.tar.gz`, `macos/v<ver>/AgentHarbor-<ver>-arm64.dmg`, `linux/v<ver>/agent-harbor-portable-<ver>-x86_64-linux.tar.gz`. Aliases `macos/latest/ah-macos-arm64.tar.gz`, `macos/latest/AgentHarbor-latest-arm64.dmg` and `linux/latest/agent-harbor-portable-latest-x86_64-linux.tar.gz` carry no version, so compare their `content-length` and checksum with the versioned file. There is no `latest.json` and directory URLs answer 404.                       |
+| 4   | APT                                                                        | `https://apt.agent-harbor.com`                                                                                                                     | `release.yml` job `build-and-upload-repos` (`scripts/check-repo-package-versions.sh`, `scripts/generate-repo-index.sh`, `scripts/upload-repo-cloudflare.sh`); the same job republishes an existing release from the release's package files when the workflow is dispatched with `republish_tag`                                                                                                      | `dists/stable/Release` and `dists/stable/main/binary-amd64/Packages`: the `Version:` of each package (`0:<ver>-1` for `agent-harbor-cli` and `agent-harbor-ai-tools`). `binary-arm64/Packages` exists and is empty.                                                                                                                                                                                                                                                                                                                |
+| 5   | YUM                                                                        | `https://yum.agent-harbor.com`                                                                                                                     | same job                                                                                                                                                                                                                                                                                                                                                                                              | `repodata/repomd.xml`, which names `repodata/<hash>-primary.xml.zst`; read each package's `<version ver= rel=>`.                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| 6   | Arch (pacman)                                                              | `https://arch.agent-harbor.com` (root answers 404)                                                                                                 | same job (`scripts/build-arch-repo.sh`)                                                                                                                                                                                                                                                                                                                                                               | `x86_64/agent-harbor.db`, the file pacman fetches (the same content as `agent-harbor.db.tar.gz`), a tar of `<pkg>-<epoch>:<ver>-<rel>/desc` entries. `aarch64/agent-harbor.db.tar.gz` answers 404.                                                                                                                                                                                                                                                                                                                                 |
+| 7   | Alpine (apk)                                                               | `https://apk.agent-harbor.com` (root answers 404)                                                                                                  | same job (`scripts/build-alpine-repo.sh`)                                                                                                                                                                                                                                                                                                                                                             | `v3.19/main/x86_64/APKINDEX.tar.gz`, whose `P:` and `V:` lines give `<pkg>` and `<ver>-r<rel>`. `v3.19/main/aarch64/APKINDEX.tar.gz` answers 404.                                                                                                                                                                                                                                                                                                                                                                                  |
+| 8   | Homebrew tap: formula `agent-harbor`, cask `agent-harbor`                  | `https://github.com/agent-harbor/homebrew-tap` (`brew install agent-harbor/tap/agent-harbor`; `brew install --cask agent-harbor/tap/agent-harbor`) | `release.yml` job `stage-homebrew-tap-release-assets` (`scripts/stage-homebrew-tap-release-assets.sh`) stages the tarballs and cask on a `release-assets/*` branch; the tap's `publish-release-assets.yml` publishes the release and updates the formula                                                                                                                                              | Formula: `RELEASE_VERSION` in `Formula/agent-harbor.rb`, plus the tap's latest release tag. Cask: `version` in `Casks/agent-harbor.rb`.                                                                                                                                                                                                                                                                                                                                                                                            |
+| 9   | Install script                                                             | `https://install.agent-harbor.com` (also `/install.sh`)                                                                                            | `.github/workflows/release.yml` job `generate-install-script` bundles `install/` (`scripts/bundle-install-script.sh`) and deploys it to the Cloudflare Pages project `agent-harbor-install` (`--branch=main`): a release is what changes the live script. `nix-ci.yml` job `build-install-script` deploys a per-branch build (`--branch=<ref>`) to the same project; it is not what serves the domain | The script embeds no version. On macOS it requests `macos/latest/AgentHarbor-latest-arm64.dmg` (or `macos/v<ver>/...` with `--version`), and on an Intel Mac it stops with a message before any download; the native path installs from channels 4 to 7; on NixOS it prints the configuration of channel 10's module and installs nothing. The probe checks that the defaults resolve to the latest version.                                                                                                                       |
+| 10  | nixpkgs fork package `agent-harbor`                                        | `https://github.com/agent-harbor/nixpkgs`, branch `agent-harbor`, `pkgs/by-name/ag/agent-harbor/package.nix`                                       | `release.yml` job `nixpkgs-package-bump` (reusable `nixpkgs-package-bump.yml`, `scripts/publish-nixpkgs-package-bump.sh`): after `publish`, a pull request into branch `agent-harbor`, merged by the job                                                                                                                                                                                              | `version` in `package.nix`. Its URLs point at channel 3 (`linux/v<ver>/...x86_64-linux.tar.gz` and `macos/v<ver>/ah-macos-arm64.tar.gz`). Supports `x86_64-linux` and `aarch64-darwin` only.                                                                                                                                                                                                                                                                                                                                       |
 
 Not in the table, and outside [PKG-AREQ1](#pkg-areq1-every-public-channel-serves-the-latest-release-statusproposed)
 until this spec adds them: the Docker image (`ghcr.io/agent-harbor/agent-harbor`) and
@@ -254,9 +254,7 @@ as follows:
 - A `latest` alias on `downloads.agent-harbor.com` is current when its `etag`
   (else its `content-length`) equals that of the versioned file.
 - The Homebrew tap is reported as three lines: the latest release, the formula
-  and the cask. The install script is current when its default macOS DMG alias
-  is current and its baked-in `aarch64-darwin` Nix store path names the expected
-  version.
+  and the cask. The install script is current when its default macOS DMG alias is current.
 - The website is read through its download links: the `latest` aliases on
   `downloads.agent-harbor.com` (each is checked as channel 3 checks its alias,
   against the versioned file) and any GitHub `releases/latest` link (followed to
@@ -1056,6 +1054,40 @@ An explicitly supplied `AH_LIB_DIR` is authoritative: if it is missing or
 incomplete, asset loading fails with that base path in the diagnostic rather
 than silently using executable-relative or embedded assets.
 
+#### Compiled workflows and the Node.js packages they load
+
+`ah exec <workflow>` and the review loops run ah-lib's compiled scripts,
+`ah-lib/dist/workflows/*.js` and `ah-lib/dist/loops/*.js`, with Node.js. Those
+scripts `require()` `@agent-harbor/workflow-sdk`, `@agent-harbor/sdk` and
+`@agent-harbor/milestones-file`, which in turn load registry packages
+(`commander`, `zod`). In a checkout, Node.js finds them in the workspace's
+`node_modules`; an installed copy of ah-lib has no such tree above it.
+
+The Electron bundles (the macOS DMG and pkg, the Windows installers and the
+Linux Electron packages) therefore ship `ah-lib/dist` compiled, and beside it
+`ah-lib/node_modules` holding exactly that closure. That is the first
+`node_modules` Node.js reaches from `ah-lib/dist/...`
+([Loading from node_modules folders](https://nodejs.org/api/modules.html#loading-from-node_modules-folders)).
+`just stage-ah-lib-runtime` compiles ah-lib (`build-loop-driver`) and stages
+the closure into `target/ah-lib-runtime/node_modules`
+(`scripts/stage-ah-lib-runtime.py`):
+
+- the packages ah-lib's compiled scripts name, and their `dependencies`;
+- the workspace packages as their `package.json` and built `dist/` only;
+- a flat tree, in which two versions of one package name are refused.
+
+Every recipe that runs electron-builder runs it first: each `build-electron-*`
+recipe, and `build-macos-electron-app`, which the release's macOS job calls.
+`tests/electron_build_outputs_test.py` checks this for every Electron recipe
+`release.yml` calls. electron-builder's `beforePack` hook
+refuses to package without the compiled workflows and the staged packages
+(`electron-app/scripts/check-ah-lib-runtime.mjs`), because electron-builder
+skips a missing `extraResources` source silently.
+
+The other formats in the table above ship ah-lib's assets (`ah-lib/` as
+tracked), but not yet `ah-lib/dist` or these packages. On them, `ah exec`
+workflows need a checkout's ah-lib, given with `--ah-lib`.
+
 ### Customization
 
 Users can override the standard library for project-specific needs:
@@ -1386,7 +1418,8 @@ Agent Harbor.app/                    # Electron app bundle (one per architecture
         llm-api-proxy                # LLM API proxy (routing, metrics, translation)
         oq                           # Org query/schema CLI (named in AH_OQ_BIN by ah)
         ah-mcp-connector             # Built-in SaaS connector server (started only from beside ah)
-        codex                        # AI coding agent
+        codex                        # AI coding agent (upstream's executable, not the Nix wrapper; see below)
+        codex-code-mode-host         # Code Mode host codex spawns from beside itself
         codex-acp                    # AI coding agent (ACP variant)
         claude-code-acp              # AI coding agent (ACP variant)
         activate-system-extension    # FSKit extension activator utility
@@ -1400,6 +1433,23 @@ Agent Harbor.app/                    # Electron app bundle (one per architecture
     Info.plist
     embedded.provisionprofile        # Production only (Developer ID builds)
 ```
+
+**Bundled AI agents:** `build-ai-agents-darwin` stages the agents from
+`.#ai-coding-agents` through `scripts/stage-macos-ai-agents.sh`. In that Nix
+output `bin/codex` is a `makeBinaryWrapper` executable that execs an absolute
+`/nix/store` path, so the bundle ships the executable it wraps
+(`bin/.codex-wrapped`, upstream's prebuilt release binary) as `cli/codex`,
+with `cli/codex-code-mode-host` beside it: since 0.143.0 codex spawns Code
+Mode's host from the directory of its own executable. The wrapper's `PATH`
+prefix (the store's `ripgrep`) is not recreated; codex finds `rg` on the
+user's `PATH`, as upstream's standalone binary does. The staging script
+refuses a `codex` or `codex-code-mode-host` that contains any `/nix/store`
+string, and a `codex-acp` that is a Nix wrapper; `codex-acp`'s remaining store
+references are dylib load commands, which `scripts/fix-macos-nix-refs.sh`
+rewrites or refuses. `claude-code-acp` is still a Nix shell wrapper around a
+Node.js program and does not run without Nix (open issue
+`issues/2026-11-20-the-macos-app-bundles-a-claude-code-acp-shell-wrapper-that-needs-nix.org`);
+the staging script warns about it.
 
 **Background Process bundle:** The GUI starts the Tier-1 Background Process from
 `Contents/Library/LoginItems/Agent Harbor Background Process.app`
@@ -2230,162 +2280,187 @@ See ../milestones/Packaging.plan.org:
 
 ## Install Script Specification
 
-**Canonical Script:** `install/install.sh` (available at `https://install.agent-harbor.com/install.sh`)
+**Canonical Script:** `install/install.sh`, with `install/install-native.sh` and `install/lib/common.sh`. It is the only install script in the repository. `scripts/bundle-install-script.sh` bundles it into the one file served at `https://install.agent-harbor.com` (also `/install.sh`): a POSIX `sh` entry, then the bash installer unchanged, so `curl -fsSL https://install.agent-harbor.com | sh` works under dash and busybox `sh` as well as bash. Without bash, the entry offers to install it on Alpine (`apk add bash`, with the installer's confirmation) and otherwise stops before any change, saying what to install. The bundle's dispatcher is `install/install.sh`'s own.
 
-The install script provides automated setup via `curl | bash`. Users choose between **Nix** (binary cache, all agents included) or **native** (system package manager, minimal footprint) installation methods.
+The install script provides automated setup via `curl | sh`. The host decides what it does: on Linux it installs the native packages with the system package manager, on NixOS it prints how to enable the NixOS module of the `agent-harbor/nixpkgs` fork and installs nothing, and on macOS it installs the DMG ([Installation Method Selection](#installation-method-selection)).
 
 The script is an implementation of this specification—when this spec changes, the script implementation changes in response.
 
 ### Design Principles
 
-- **User choice**: Prompt for installation method (Nix vs native) if not specified via flag
+- **One route per host**: The host decides the route (native packages, the NixOS module, or the DMG); there is no method prompt
 - **Leverage existing sudo**: Use `sudo` for system-level tasks to minimize redundant privilege prompts
 - **Platform-aware**: Adapt behavior based on OS (Linux vs macOS) and chosen method
-- **Idempotent**: Safe to run multiple times; detect and skip existing installations
+- **Idempotent**: Safe to run multiple times. An existing installation is detected, and re-running offers to upgrade it; `--yes` upgrades
+- **Inspectable**: `--dry-run` prints every command that would change the system, in order, and changes nothing
 - **Graceful degradation**: If optional components fail, continue installation with warnings
 - **Clear next steps**: Guide user to appropriate onboarding flow after installation
 
 ### Installation Method Selection
 
-**Platform-specific behavior:**
+| Host                                                                     | Route                                                                                                                    |
+| ------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------ |
+| Linux x86_64 that is not NixOS, whether or not it has Nix                | [Native Installation Flow](#native-installation-flow)                                                                    |
+| NixOS                                                                    | [NixOS and Hosts with Nix](#nixos-and-hosts-with-nix): prints the module configuration, installs nothing                 |
+| macOS on Apple Silicon                                                   | [macOS (DMG/App Bundle)](#macos-dmgapp-bundle)                                                                           |
+| Linux on another architecture, an unsupported distribution, an Intel Mac | Stops before any change and prints the routes that exist ([Native Installation Flow](#native-installation-flow), step 1) |
 
-- **Linux**: User chooses between Nix (binary cache, all agents) or native (system package manager)
-- **macOS**: Always uses DMG/app bundle (no Nix required, binaries bundled in app)
-
-**Command-line flags (Linux only):**
+**Options:**
 
 ```bash
-curl -fsSL https://install.agent-harbor.com/install.sh | bash -s -- --nix     # Nix installation
-curl -fsSL https://install.agent-harbor.com/install.sh | bash -s -- --native  # Native packages
-curl -fsSL https://install.agent-harbor.com/install.sh | bash                 # Interactive prompt
+curl -fsSL https://install.agent-harbor.com | sh                                   # the route for this host
+curl -fsSL https://install.agent-harbor.com | sh -s -- --yes                       # no prompts (automation)
+curl -fsSL https://install.agent-harbor.com | sh -s -- --dry-run                   # print the commands, change nothing
+curl -fsSL https://install.agent-harbor.com | sh -s -- --variant agent-harbor-cli  # agent-harbor (default), agent-harbor-cli or agent-harbor-fs
 ```
 
-**Interactive prompt (Linux, no flag provided):**
+`--version <version>` selects the DMG on macOS. The Linux repositories carry only the current
+release, so on Linux any value other than `latest` stops with exit status 2 before any change. On
+every platform, a value that is neither `latest` nor a release version such as `0.6.17` or
+`v0.6.17` (a path, a URL, a shell metacharacter) stops with exit status 2 before any command runs
+(approved with A13, 2026-11-20, Zahary Karadjov).
 
-```
-Choose installation method:
+`--native` and `--auto`, the former method names, are accepted and change nothing. `--nix`,
+`--with-agents`, `--without-agents` and `INSTALL_MODE=nix` belonged to the retired Nix route
+(operator decision 2026-11-19): the script refuses them with exit status 2 before any change and
+prints the route this host takes. On NixOS it prints the module configuration first, then refuses
+the option with exit status 2 (operator decision 2026-11-20, Zahary Karadjov).
 
-  1) Nix Installation (recommended)
-     • Fast: Pre-built binaries from cache (seconds, not minutes)
-     • Complete: Includes ALL AI coding agents (Claude Code, Goose, Gemini, OpenCode, etc.)
-     • Isolated: Installed in /nix, doesn't interfere with system packages
-     • Requires: Installing Nix package manager (~1GB storage)
-
-  2) Native Installation
-     • Familiar: Uses your system's package manager (APT, YUM, DNF, etc.)
-     • Minimal: Agent Harbor only, install agents separately
-     • No extra package manager required
-
-Enter choice [1-2]:
-```
-
-Default: Option 1 (Nix)
+`--full`, `--cli-only`, `--fs-only`, `--skip-verify` and `--no-color` were dropped (operator
+decision 2026-11-20, Zahary Karadjov). The script refuses each with exit status 2 before any change,
+saying `<option> is no longer supported`, what to use instead (`--variant agent-harbor`,
+`--variant agent-harbor-cli`, `--variant agent-harbor-fs`; verification always runs; `NO_COLOR=true`)
+and `Nothing was installed.` The environment variable `SKIP_VERIFY` went with `--skip-verify`.
 
 ---
 
-### Nix Installation Flow (Linux Only)
+### NixOS and Hosts with Nix
 
-1. **Check for existing installation**
-   - If `ah` is already in PATH and working: Prompt "Already installed. Reinstall? [y/N]"
-   - Default: Skip installation
+Agent Harbor's Nix packaging is the `agent-harbor` package and the NixOS module
+`services.agent-harbor` in the public fork `agent-harbor/nixpkgs`
+([channel 10](#public-release-channels)). The module, not a profile install, sets up what Agent
+Harbor needs from the system: the socket-activated `ah-fs-snapshots-daemon` (socket
+`/run/agentharborfsd/ah-fs-snapshots-daemon`, restricted to the group in
+`services.agent-harbor.snapshotDaemon.accessGroup`, default `agent-harbor`), installed-version
+activation, and FUSE `allow_other`. The install script therefore installs nothing with Nix. Its
+former `--nix` route installed a store path with a hand-written unit and never the system services
+(operator decision 2026-11-19, Zahary Karadjov).
 
-2. **Install Nix package manager** (if not present)
-   - Run Nix installer: `sh <(curl -L https://nixos.org/nix/install) --daemon`
-   - Requires `sudo` for multi-user installation
-   - Update PATH to include Nix
-
-3. **Install Agent Harbor from binary cache**
-   - Download pre-built binaries from Cachix binary cache
-   - Install `ah` CLI binary
-   - Install `ah-fs-snapshots-daemon` binary
-   - Install all AI coding agents (Claude Code, Goose, Gemini, OpenCode, etc.)
-   - Set up shell completions (bash, zsh, fish)
-   - Add to PATH
-
-4. **Install daemon as systemd service**
-   - Function: `setup_snapshot_daemon_systemd_unit_for_nix_profile()`
-   - Write `ah-fs-snapshots-daemon.socket` and `ah-fs-snapshots-daemon.service` (the
-     units in `packaging/systemd/`, with `ExecStart` pointing at the installed binary) to
-     `/etc/systemd/system/` with `sudo`
-   - Create the `agent-harbor` group the socket is restricted to
-   - Run `sudo systemctl daemon-reload`; the operator adds trusted users to the group and
-     enables `ah-fs-snapshots-daemon.socket`
-
-5. **Install tmux** (if needed)
-   - Check if tmux is installed: `which tmux`
-   - If not found: Detect package manager and install via `sudo <pkg-mgr> install tmux` (with user confirmation)
-   - If installation fails: Print warning, continue
-
-6. **Print completion message**
+1. **NixOS** (`ID=nixos` in `/etc/os-release`). The script changes nothing, prints the following
+   and exits 0:
 
    ```
-   ╭─────────────────────────────────────────╮
-   │  Agent Harbor installation complete! ✅  │
-   ╰─────────────────────────────────────────╯
+   Agent Harbor on NixOS comes from the NixOS module of the agent-harbor/nixpkgs fork.
+   This installer changes nothing on NixOS. In your flake:
 
-   Next steps:
-     1. Enable and start the daemon:
-        sudo systemctl enable --now ah-fs-snapshots-daemon
+     inputs.nixpkgs.url = "github:agent-harbor/nixpkgs/nixos-<release>-agent-harbor";
 
-     2. Run onboarding wizard:
-        ah onboard
+   and in your NixOS configuration:
 
-     3. Launch TUI dashboard:
-        ah tui
+     nixpkgs.config.allowUnfree = true;   # the agent-harbor package is unfree
+     services.agent-harbor.enable = true;
+     services.agent-harbor.snapshotDaemon.allowedUsers = [ "<user>" ];
 
-   For help: ah --help
+   Then run: sudo nixos-rebuild switch
+   Branches and updates: https://github.com/agent-harbor/nixpkgs#installing
    ```
 
-**Exit status:**
+   `<release>` is the host's `VERSION_ID` when the fork has a `nixos-<VERSION_ID>-agent-harbor`
+   branch (an anonymous HEAD request), else `unstable`. `<user>` is the invoking user
+   (`SUDO_USER`, else `USER`). The snapshot daemon operates only on the datasets and paths listed
+   in `snapshotDaemon.allowedZfsDatasets` and `allowedBtrfsPaths`, which are empty (deny-all) by
+   default.
 
-- `0` - Installation succeeded
-- `1` - Installation failed
+2. **Any other Linux host, whether or not it has Nix**: the
+   [Native Installation Flow](#native-installation-flow). The native packages bring the system
+   services (the `ah-fs-snapshots-daemon` systemd units, the `agent-harbor` group, the approval
+   polkit action, activation hooks) and upgrade with the system package manager. A Nix profile
+   install brings none of them. A Nix user who wants only the CLI in a profile can install the
+   fork's package themselves
+   (`NIXPKGS_ALLOW_UNFREE=1 nix profile install --impure github:agent-harbor/nixpkgs/nixpkgs-unstable-agent-harbor#agent-harbor`);
+   the script does not offer it.
+
+3. **macOS**: the [DMG](#macos-dmgapp-bundle), whether or not the host has Nix.
+
+4. **Retired options.** `--nix`, `--with-agents`, `--without-agents` and `INSTALL_MODE=nix` exit
+   with status 2 before any change and name the route above that applies. On NixOS they print the
+   configuration of item 1 first, then exit with status 2 (operator decision 2026-11-20, Zahary
+   Karadjov).
 
 ---
 
-### Native Installation Flow (Option 2)
+### Native Installation Flow
 
-When user selects native installation, behavior depends on platform and detected package manager.
+Every host that is not NixOS takes this flow ([Installation Method Selection](#installation-method-selection)). Its steps depend on the platform and the package manager.
 
 #### Linux (APT/DNF/YUM/APK/Pacman)
 
-1. **Detect package manager**
-   - Debian/Ubuntu: `apt`
-   - Fedora: `dnf`
-   - RHEL/CentOS/Rocky/AlmaLinux: `yum`
-   - Alpine: `apk`
-   - Arch/Manjaro: `pacman`
-   - openSUSE: `zypper`
+1. **Detect the host** from `uname -m`, `/etc/os-release` and `PATH`.
+   - Architecture: `x86_64` only. The repositories carry no other architecture.
+   - Distribution family: `ID`, then each word of `ID_LIKE`, then the first of `apt-get`, `dnf`,
+     `yum`, `pacman`, `apk` on `PATH`, then `/etc/debian_version`, `/etc/redhat-release`,
+     `/etc/alpine-release`:
 
-2. **Add repository and GPG key**
-   - Download GPG public key from repository URL
-   - Add to system keyring
-   - Add Agent Harbor repository to package manager sources:
-     - APT: `/etc/apt/sources.list.d/agent-harbor.list`
-     - YUM/DNF: `/etc/yum.repos.d/agent-harbor.repo`
-     - APK: `/etc/apk/repositories`
-     - Pacman: `/etc/pacman.conf`
+     | Family | `ID` or `ID_LIKE` word                                                                       | Package manager                                       |
+     | ------ | -------------------------------------------------------------------------------------------- | ----------------------------------------------------- |
+     | Debian | `debian`, `ubuntu` (so Linux Mint, Pop!\_OS, elementary OS, Zorin OS, Raspberry Pi OS, Kali) | `apt`                                                 |
+     | Fedora | `fedora`                                                                                     | `dnf`                                                 |
+     | RHEL   | `rhel`, `centos`, `rocky`, `almalinux`, `ol`, `amzn`                                         | `dnf`, else `yum`                                     |
+     | Arch   | `arch` (so Manjaro, EndeavourOS)                                                             | `pacman`                                              |
+     | Alpine | `alpine`                                                                                     | `apk`                                                 |
+     | NixOS  | `nixos`                                                                                      | [NixOS and Hosts with Nix](#nixos-and-hosts-with-nix) |
 
-3. **Update package lists**
-   - APT: `sudo apt-get update`
-   - DNF: `sudo dnf makecache`
-   - YUM: `sudo yum makecache`
-   - APK: `sudo apk update`
-   - Pacman: `sudo pacman -Sy`
+   - openSUSE and SLES (`suse`) are not supported: the `.rpm` packages depend on Fedora package
+     names.
+   - On an unsupported architecture or distribution the script stops with exit status 1 before
+     any change, and prints the routes that exist: the portable tarball
+     `https://downloads.agent-harbor.com/linux/latest/agent-harbor-portable-latest-x86_64-linux.tar.gz`
+     (x86_64), the Docker image `ghcr.io/agent-harbor/agent-harbor`, and on NixOS the module.
 
-4. **Install Agent Harbor package**
-   - Install package: `sudo <pkg-mgr> install agent-harbor tmux`
-   - Package includes:
-     - `ah` CLI binary
-     - `ah-fs-snapshots-daemon` binary
-     - Systemd unit file (auto-installed by package manager)
-     - Shell completions
+2. **Check for an existing installation** of the selected variant (`dpkg-query`, `rpm -q`,
+   `pacman -Q`, `apk info -e`).
+   - If it is installed, the script asks "Agent Harbor <version> is installed. Upgrade? [y/N]".
+     `--yes` answers yes. With no terminal and no `--yes`, it changes nothing and exits 0.
+   - Yes continues with the steps below, which upgrade the installed packages.
 
-5. **Start daemon**
-   - Systemd unit is installed by package
-   - Daemon can be enabled and started: `sudo systemctl enable --now ah-fs-snapshots-daemon`
+3. **Install the prerequisites** that are missing: `ca-certificates`; `curl` when neither `curl`
+   nor `wget` is present; and `gnupg` for APT. They go through the same confirmation as step 4.
 
-6. **Print completion message**
+4. **Add the repository and its key.** `SKIP_GPG_CHECK=true`, a test hook, skips the key and marks
+   the repository trusted.
+   - APT: `${APT_REPO_URL}/gpg-key.asc`, dearmored into `/etc/apt/keyrings/agent-harbor.gpg`;
+     `/etc/apt/sources.list.d/agent-harbor.list` holds
+     `deb [signed-by=/etc/apt/keyrings/agent-harbor.gpg] ${APT_REPO_URL} stable main`.
+   - DNF/YUM: `rpm --import ${YUM_REPO_URL}/gpg-key.asc`, then
+     `/etc/yum.repos.d/agent-harbor.repo` with `repo_gpgcheck=1` and `gpgcheck=0`: the repository
+     metadata is signed (`repodata/repomd.xml.asc`) and the packages are not.
+   - Pacman: an `[agent-harbor]` section with `Server = ${ARCH_REPO_URL}/$arch` in
+     `/etc/pacman.conf`, and the key `${ARCH_REPO_URL}/gpg-key.asc` added with `pacman-key`.
+   - APK: `${APK_REPO_URL}/v3.19/main` in `/etc/apk/repositories`, and the key
+     `${APK_REPO_URL}/keys/agent-harbor.rsa.pub` in `/etc/apk/keys/`.
+   - While a repository's key answers 404 (the Arch and Alpine repositories in the
+     [Observed state](#observed-state-2026-11-13)), the script installs no unverified package. It
+     stops with exit status 1 before any change and prints the manual configuration for an unsigned
+     repository (`SigLevel = Never`; `apk add --allow-untrusted`) and why.
+   - `${APT_REPO_URL}`, `${YUM_REPO_URL}`, `${ARCH_REPO_URL}` and `${APK_REPO_URL}` default to the
+     production URLs and are overridden only by the tests.
+
+5. **Install or upgrade** the variant (`agent-harbor` by default) and `tmux`:
+   - APT: `apt-get update`, then `apt-get install -y <variant> tmux`.
+   - DNF/YUM: `dnf install -y <variant> tmux`, then `dnf upgrade -y <variant>`.
+   - Pacman: `pacman -Syu --needed --noconfirm <variant> tmux`. This is a full upgrade, because
+     Arch does not support partial upgrades.
+   - APK: `apk update`, then `apk add --upgrade <variant> tmux`.
+
+   `agent-harbor` installs `ah`, `oq`, `ah-fs-snapshots-daemon`, the AgentHarborFS binaries, the
+   socket-activated systemd units, the approval polkit action and the desktop app, and pulls in
+   `agent-harbor-ai-tools`. `agent-harbor-cli` is the CLI without the desktop app.
+   `agent-harbor-fs` is the filesystem only.
+
+6. **Verify.** For `agent-harbor` and `agent-harbor-cli` the script runs `ah --version` and
+   `oq --version`; for `agent-harbor-fs` it runs `agentharborfs-fuse --help`. A failure exits 1.
+
+7. **Print the completion message**
 
    ```
    ╭─────────────────────────────────────────╮
@@ -2393,8 +2468,9 @@ When user selects native installation, behavior depends on platform and detected
    ╰─────────────────────────────────────────╯
 
    Next steps:
-     1. Enable and start the daemon:
-        sudo systemctl enable --now ah-fs-snapshots-daemon
+     1. Let yourself use the snapshot daemon, and enable its socket:
+        sudo gpasswd -a "$USER" agent-harbor
+        sudo systemctl enable --now ah-fs-snapshots-daemon.socket
 
      2. Run onboarding wizard:
         ah onboard
@@ -2404,6 +2480,9 @@ When user selects native installation, behavior depends on platform and detected
 
    For help: ah --help
    ```
+
+**Exit status:** `0` installed, upgraded, or left as it was on request; `1` failed or unsupported;
+`2` a retired option or an unsupported `--version`.
 
 #### macOS (DMG/App Bundle)
 
@@ -2534,190 +2613,6 @@ You can launch Agent Harbor anytime from:
 
 ---
 
-1. **Check for existing installation**
-   - If `ah` is already in PATH and working: Prompt "Already installed. Reinstall? [y/N]"
-   - Default: Skip installation
-
-2. **Install Nix package manager** (if not present)
-   - Run Nix installer: `sh <(curl -L https://nixos.org/nix/install) --daemon`
-   - Requires `sudo` for multi-user installation
-   - Update PATH to include Nix
-
-3. **Install Agent Harbor CLI from binary cache**
-   - Download pre-built binaries from Cachix binary cache
-   - Install `ah` CLI binary
-   - Install `ah-fs-snapshots-daemon` binary
-   - Set up shell completions (bash, zsh, fish)
-   - Add to PATH
-
-4. **Install daemon as systemd service**
-   - Function: `setup_snapshot_daemon_systemd_unit_for_nix_profile()`
-   - Locate `ah-fs-snapshots-daemon` binary
-   - Write the socket-activated unit pair from `packaging/systemd/` to
-     `/etc/systemd/system/` with `sudo`, `ExecStart` pointing at the located binary:
-     `ah-fs-snapshots-daemon.socket` listens on the machine-wide
-     `/run/agentharborfsd/ah-fs-snapshots-daemon` (`root:agent-harbor`, `0660`, directory
-     `0750`), and `ah-fs-snapshots-daemon.service` is `Type=notify` with no
-     mount-namespacing hardening (see
-     [FS-Snapshots-Overview.md](FS-Snapshots/FS-Snapshots-Overview.md) § "Mount
-     Visibility"). The installer cannot read the repository, so it restates both units;
-     `scripts/check-snapshot-daemon-units.sh` keeps the copies identical.
-   - Create the `agent-harbor` group and run `sudo systemctl daemon-reload`
-
-5. **Install tmux** (if needed)
-   - Check if tmux is installed: `which tmux`
-   - If not found:
-     - Detect package manager (apt, yum, dnf, pacman, apk)
-     - Run: `sudo <pkg-mgr> install tmux` (with user confirmation)
-   - If installation fails: Print warning, continue
-
-6. **Print completion message**
-
-   ```
-   ╭─────────────────────────────────────────╮
-   │  Agent Harbor installation complete! ✅  │
-   ╰─────────────────────────────────────────╯
-
-   Next steps:
-     1. Enable and start the daemon:
-        sudo systemctl enable --now ah-fs-snapshots-daemon
-
-     2. Run onboarding wizard:
-        ah onboard
-
-     3. Launch TUI dashboard:
-        ah tui
-
-   For help: ah --help
-   ```
-
-**Exit status:**
-
-- `0` - Installation succeeded
-- `1` - Installation failed (missing dependencies, download failed, etc.)
-
-### macOS Installation Flow
-
-When the install script runs on macOS:
-
-1. **Check for existing installation**
-
-- If `ah` is already in PATH and working: Prompt "Already installed. Reinstall? [y/N]"
-- Default: Skip installation
-
-2. **Install Nix package manager** (if not present)
-
-- Run Nix installer for macOS
-- Update PATH
-
-3. **Download and install Agent Harbor.app**
-
-- Download `Agent Harbor.app` from release artifacts
-- Verify code signature (if available)
-- Use `sudo` to stage the app under `/Applications` and atomically replace or
-  move aside the previous bundle for deferred cleanup
-- Set ownership and permissions
-
-4. **Activate CLI tools**
-
-- Stage `ah`, `llm-api-proxy`, bundled agents, `ah-lib`, and sandbox tools into
-  the user activation store
-- Install or update a stable launcher in PATH
-- Set up shell completions
-
-5. **Install daemon as LaunchDaemon** (using existing sudo)
-
-- Function: `setup_snapshot_daemon_launchd_for_macos()`
-- Locate `ah-fs-snapshots-daemon` in the app bundle or user activation store
-- Execute: `sudo "$daemon_bin" install`
-  - Delegates to daemon's built-in install subcommand
-  - Stages the privileged daemon payload into the privileged activation store
-  - Creates `/Library/LaunchDaemons/com.agentharbor.daemon.plist`
-  - Runs `launchctl bootstrap system /Library/LaunchDaemons/com.agentharbor.daemon.plist`
-  - Waits for daemon socket to appear (30-second timeout)
-- On success: Print "✓ Daemon installed and running"
-- On failure: Print warning with manual install instructions:
-  ```
-  Warning: Daemon installation failed
-  You can install it manually later:
-    sudo ah-fs-snapshots-daemon install
-  ```
-
-6. **Enable FSKit extension**
-
-- Execute: `ah system enable-extensions`
-- Activates the FSKit extension bundled in the app via the SystemExtensions framework
-- Does not require `sudo`
-- On failure: Print warning with manual activation instructions
-
-7. **Install tmux** (if needed)
-
-- Check if tmux is installed
-- If not found and Homebrew is available:
-  - Prompt: "Install tmux via Homebrew? [Y/n]"
-  - Run: `brew install tmux`
-- If Homebrew not available: Print install instructions for tmux
-
-8. **Prompt to launch GUI app**
-
-```text
-╭──────────────────────────────────────────╮
-│ Agent Harbor installation complete! ✅ │
-╰──────────────────────────────────────────╯
-
-Agent Harbor has been installed to:
-/Applications/Agent Harbor.app
-
-The daemon has been installed and is running.
-FSKit extension is enabled.
-
-Launch Agent Harbor now? [Y/n]:
-
-```
-
-**User input handling:**
-
-- Default choice: **Yes** (pressing Enter launches app)
-- Accepted inputs for "Yes": `Y`, `y`, `yes`, `YES`, `<Enter>`
-- Accepted inputs for "No": `N`, `n`, `no`, `NO`
-- Invalid input: Re-prompt
-
-9a. **If user chooses Yes:**
-
-- Execute: `open -a "Agent Harbor"`
-- Print: "Opening Agent Harbor..."
-- GUI app launches
-- GUI wizard runs remaining onboarding steps:
-- Daemon installation step is skipped (already installed)
-- FSKit extension activation step is skipped (already enabled by install script)
-- Agent setup (credential import, selection)
-- Completion
-
-9b. **If user chooses No:**
-
-- Print next steps:
-
-```text
-You can launch Agent Harbor anytime from:
-• Applications folder (Finder)
-• Spotlight (⌘+Space, type "Agent Harbor")
-• Command line: open -a "Agent Harbor"
-
-Or run CLI onboarding wizard:
-ah onboard
-
-Then launch TUI dashboard:
-ah tui
-
-For help: ah --help
-
-```
-
-**Exit status:**
-
-- `0` - Installation succeeded
-- `1` - Installation failed
-
 ### GUI Integration After Install Script
 
 When the GUI app is launched (either by install script or manually):
@@ -2741,8 +2636,10 @@ This prevents redundant daemon installation and FSKit activation prompts for ins
 
 **Critical errors** (stop installation):
 
-- Nix installation fails
-- Cannot download binaries from cache
+- An unsupported host, a retired option or an unsupported `--version`: stop before any change
+- The repository key or package index cannot be fetched, or the repository is unsigned
+- The package manager fails to install or upgrade the packages
+- An installed command fails verification
 - Cannot create /Applications directory (macOS)
 
 **Non-critical errors** (warn and continue):
@@ -2753,7 +2650,7 @@ This prevents redundant daemon installation and FSKit activation prompts for ins
 
 **Idempotency:**
 
-- Detect existing installations before overwriting
+- Detect existing installations, and offer the upgrade before changing them
 - Skip steps that are already complete
 - Safe to re-run after partial installation
 
@@ -2761,11 +2658,18 @@ This prevents redundant daemon installation and FSKit activation prompts for ins
 
 **Automated tests:**
 
-- `scripts/test-install-nix.sh` - Test install script on Linux/macOS containers
-- Verify all binaries installed
-- Verify daemon running
-- Verify PATH updated
-- Verify shell completions installed
+- `ci.yml` `verify-install-script` (`scripts/verify-install-script-e2e.sh`): the bundled script, piped
+  into `sh` as users run it, installs from unsigned test repositories built from the run's packages, in
+  the production layout, on Ubuntu, Debian, Fedora, Rocky Linux, Arch and Alpine. `ah --version`,
+  `oq --version` and `ah --help` then work.
+- `nix-ci.yml` `test-distro` (`tests/install-script-distro-test/`): a branch's bundle against the
+  production repositories, on each listed distribution, with the expected outcome per distribution.
+- Unit tests of the bundle, with fake package managers (`just test-install-script-posix-entry`,
+  `-one-dispatcher`, `-distro-detection`, `-repo-lines`, `-prerequisites`, `-rerun`, `-dry-run`,
+  `-verify`, `-nix-route`): the POSIX entry under dash, busybox `sh` and bash, the route and the exact
+  commands for each host, and the refusals.
+- `tests/install-script-intel-macos-test`: an Intel Mac is refused before any download; Apple Silicon
+  requests the arm64 DMG.
 
 **Manual tests:**
 
@@ -3210,32 +3114,22 @@ architecture slice. The check must cover:
 | Docker image                          | Linux/macOS | Server deployments, CI/CD pipelines      | REQ-IM5  |
 | macOS .dmg                            | macOS       | Typical macOS users (drag-and-drop)      | REQ-IM6  |
 | Homebrew formula                      | macOS       | CLI-only users, developers               | REQ-IM7  |
-| Nix flake                             | Linux/macOS | Nix users, development                   | REQ-IM9  |
+| NixOS module (agent-harbor/nixpkgs)   | NixOS       | NixOS users                              | REQ-IM9  |
 | Arch Linux package                    | Linux       | Arch/Manjaro users                       | REQ-IM10 |
 | Alpine APK package                    | Linux       | Alpine users, container base images      | REQ-IM11 |
 | Windows installer                     | Windows     | Windows users (future)                   | REQ-IM8  |
 
-The website install-script path now has two operational modes:
+The install script is published in two ways:
 
-- Production distribution from the canonical install endpoint.
-- PR preview distribution from temporary Cloudflare Pages deployments generated by CI.
+- **Production:** `.github/workflows/release.yml` job `generate-install-script` bundles the script and
+  deploys it to `https://install.agent-harbor.com` with each release ([channel 9](#public-release-channels)).
+- **Previews:** `.github/workflows/nix-ci.yml` job `build-install-script` deploys the script of each
+  branch and pull request to `https://agent-harbor-install.pages.dev` and branch-specific preview
+  subdomains.
 
-The install script itself exposes two installation paths:
-
-- **Nix path** (`--nix` / auto-fallback): available in both production and PR preview.
-- **Non-Nix distro package-manager path** (`--native`): production-only.
-
-The non-Nix path is production-only by design: distro package managers (APT/YUM/APK/pacman)
-expect stable, signed, repository-style metadata and trust configuration that are tied to
-production repository domains and release semantics. PR preview deployments therefore only
-guarantee the Nix store-path flow.
-
-Publishing is handled by `.github/workflows/nix-ci.yml`:
-
-- On `main`, `build-install-script` redeploys the production installer on
-  `https://install.agent-harbor.com`.
-- On pull requests, the same job deploys preview installers to
-  `https://agent-harbor-install.pages.dev` and branch-specific preview subdomains.
+A preview is the script under review, not the code under review: it installs the released packages
+from the production repositories (on NixOS it prints the module configuration). Neither bundle carries
+anything built at bundle time except its provenance (commit, pull request).
 
 ---
 
@@ -3432,9 +3326,9 @@ the post-build check stay, so the runtime keeps a known source.
 | `scripts/build-dmg.sh`                                        | DMG creation with drag-to-Applications layout                                |
 | `scripts/notarize-local.sh`                                   | Local notarization pipeline (rcodesign)                                      |
 | `scripts/verify-macos-signing.sh`                             | Signing and notarization verification                                        |
-| `.github/workflows/nix-ci.yml`                                | Nix install-script pipeline: publishes production + PR preview domains       |
+| `.github/workflows/nix-ci.yml`                                | Install-script previews (per branch) and the distribution test               |
 | `scripts/nix-pkg-build.sh`                                    | Unified Nix build/eval/stats/metadata/comment helper used by CI              |
-| `scripts/bundle-install-script.sh`                            | Bundles install components and injects store paths + build provenance        |
+| `scripts/bundle-install-script.sh`                            | Bundles `install/` behind a POSIX `sh` entry, with build provenance          |
 | `.github/workflows/release.yml`                               | CI release pipeline (all platforms)                                          |
 | `apps/macos/AgentHarbor/AgentHarbor/CLISymlinkHelper.swift`   | First-launch `/usr/local/bin/ah` symlink (SwiftUI, to be ported to Electron) |
 | `adapters/macos/xcode/AgentHarborFSKitExtension/`             | FSKit extension source and entitlements                                      |

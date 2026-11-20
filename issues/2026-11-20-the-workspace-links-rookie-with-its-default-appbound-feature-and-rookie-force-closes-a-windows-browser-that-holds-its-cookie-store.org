@@ -1,0 +1,98 @@
+#+TITLE: The workspace takes rookie with its default =appbound= feature, which impersonates SYSTEM through =lsass.exe=, and rookie force-closes a Windows browser that holds its cookie store whatever the features
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-20
+  :observed_in: agent-harbor origin/agents @ 0ab06ee601d; rookie 0.5.6 from crates.io (=Cargo.lock:16812-16814=), read from the registry source
+  :area: Cargo.toml (workspace =rookie=), crates/ah-cli/Cargo.toml, crates/ah-browser-detect/Cargo.toml, crates/ah-cli/src/login_acquisition/import.rs, crates/ah-cli/src/foreign_helper_cmd.rs
+  :END:
+
+* Observed
+
+  The workspace declares =rookie = "0.5.6"= (=Cargo.toml:886=), so it gets
+  rookie's default features. =ah-cli= (=crates/ah-cli/Cargo.toml:702=) and
+  =ah-browser-detect= (=crates/ah-browser-detect/Cargo.toml:22=) take it as
+  an unconditional dependency, so it is built for Windows too.
+
+  rookie 0.5.6 on Windows:
+  - =default = ["appbound"]= (its =Cargo.toml=). With =appbound=, a
+    =Local State= that has =os_crypt.app_bound_encrypted_key= is unwrapped
+    by =windows::appbound::get_keys= (=src/browser/chromium.rs:44-60=,
+    =src/windows/appbound/mod.rs:27-60=). That code:
+    - enables =SeDebugPrivilege= (=impersonate.rs:24-33=);
+    - finds =lsass.exe= (or =winlogon.exe=), opens it, duplicates its token
+      and impersonates SYSTEM (=impersonate.rs:85-155=);
+    - DPAPI-decrypts the key as SYSTEM and then as the user, and finishes
+      with an AES key hard-coded from =elevation_service.exe=
+      (=mod.rs:36-55=).
+    It needs administrator rights, and it is the technique App-Bound
+    Encryption exists to stop.
+  - Before every Chromium read, =query_cookies= calls =unlock_file=
+    (=src/browser/chromium.rs:262-299=). That is *not* behind =appbound=:
+    - as administrator it takes a Volume Shadow Copy of the store;
+    - otherwise it calls =restart_manager::release_file_lock=, which runs
+      =RmShutdown(…, RmForceShutdown)= on whatever holds the file
+      (=src/windows/restart_manager.rs:16-42=). Chrome 114 and later hold
+      the cookie database open while they run, so this closes the user's
+      browser.
+
+  Today no Windows code path calls rookie: every call site is
+  =cfg(any(target_os = "linux", target_os = "macos"))= or Linux-only
+  (=crates/ah-cli/src/login_acquisition/mod.rs:9-10=,
+  =crates/ah-cli/src/foreign_helper_cmd.rs:43-44=, =:137=, =:146=;
+  =crates/ah-browser-detect/src/lib.rs:15-16=). The code is compiled for
+  Windows but unreachable from =ah.exe=. It becomes reachable as soon as the
+  Windows import (M10) routes a Chromium read through
+  =rookie_chromium_read_in_process= (=login_acquisition/import.rs:612-630=)
+  or =rookie::chromium_based= by any other route.
+
+  Turning off the default features removes the =lsass.exe= impersonation
+  only. The Restart Manager force-close stays, so rookie must not read a
+  Chromium store on Windows at all.
+
+* Expected
+
+  - =specs/Agent-Browsers/Agent-Browser-Profiles.md:330-334= (Login
+    Acquisition Workflow, step 3): import "fails closed for
+    App-Bound-Encrypted Chrome". Decrypting App-Bound keys by impersonating
+    SYSTEM is the opposite.
+  - =milestones/Browser-Automation/Session-Acquisition.milestones.org:260=
+    (M10): "Detect Chrome App-Bound Encryption (~Chrome 127+) and *fail
+    closed* to interactive login (extraction by another process is
+    intentionally defeated)"; =:310=, the Phase 3 decision to confirm:
+    "App-Bound-Encryption is always fail-closed (no attempt to invoke the
+    elevation service)".
+  - =specs/Browser-Automation/README.md:100=: import "is best-effort and
+    MUST fall back to interactive login … when … the store is unreadable".
+    A store locked by the running browser is unreadable; the answer is the
+    fallback, not closing the browser.
+  - =specs/Browser-Session-Migration.md:201-202= (Collector B, Path B1):
+    the store is read "from a read-only snapshot so import succeeds even
+    while the user's personal browser is open". The import is designed
+    around a running browser, not around stopping it.
+
+  No approved spec names rookie's =appbound= feature, the Restart Manager or
+  shadow copies explicitly. The draft Windows import spec (awaiting
+  approval) states both as rules: "Agent Harbor never force-closes or
+  restarts the browser (no Restart Manager =RmShutdown=). It never takes a
+  Volume Shadow Copy …", and "the rookie =appbound= feature is not
+  compiled".
+
+* Suggested direction
+
+  - Workspace =Cargo.toml=: =rookie = { version = "0.5.6", default-features = false }=,
+    so =appbound= and the =lsass.exe= code are not compiled anywhere.
+  - Keep every rookie Chromium read Unix-only, and say why at the gate: on
+    Windows rookie force-closes the browser. M10's Windows reader goes
+    through =ChromiumCookieStore= and its own DPAPI decryptor.
+  - A check that fails the build if a Windows target enables rookie's
+    =appbound= (for example =cargo tree -e features --target
+    x86_64-pc-windows-msvc= in the lint job), so the default cannot come
+    back with a version bump.
+
+* Related
+
+  - issues/2026-11-20-on-windows-ah-credentials-import-from-browser-decrypts-chromium-cookies-with-the-macos-and-linux-keys.org.
+  - issues/2026-11-20-browser-session-migration-md-says-windows-v20-cookies-decrypt-through-the-elevation-service-but-agent-browser-profiles-md-and-m10-fail-closed.org.
+  - Milestone =milestones/Browser-Automation/Session-Acquisition.milestones.org=, M10.

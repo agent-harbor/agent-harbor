@@ -2251,6 +2251,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-desktop-focus"
+version = "0.6.17"
+
+[[package]]
 name = "ah-desktop-guiassert"
 version = "0.6.17"
 dependencies = [
@@ -2987,6 +2991,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-link-surface"
+version = "0.6.17"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
 name = "ah-llm-cost"
 version = "0.6.17"
 dependencies = [
@@ -3242,6 +3253,7 @@ name = "ah-mcp-connector"
 version = "0.6.17"
 dependencies = [
  "ah-cli",
+ "ah-extensions",
  "ah-local-db",
  "ah-mcp-connector",
  "ah-rest-api-contract",
@@ -4003,6 +4015,7 @@ dependencies = [
  "ah-client-api",
  "ah-domain-types",
  "ah-rest-api-contract",
+ "ah-rest-client",
  "async-stream",
  "async-trait",
  "axum 0.7.9",
@@ -4012,13 +4025,18 @@ dependencies = [
  "futures",
  "hyper 0.14.32",
  "hyper-rustls 0.24.2",
+ "rcgen",
  "reqwest 0.12.28",
  "rustls 0.21.12",
+ "rustls 0.23.40",
  "rustls-native-certs 0.6.3",
+ "rustls-native-certs 0.8.4",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror 1.0.69",
  "tokio",
+ "tokio-rustls 0.26.4",
  "tokio-stream",
  "tokio-test",
  "tracing",
@@ -4419,6 +4437,7 @@ dependencies = [
  "ah-domain-types",
  "ah-local-db",
  "ah-rest-api-contract",
+ "ah-rest-client",
  "ah-scheduled-tasks-parser",
  "async-trait",
  "chrono",
@@ -5070,6 +5089,7 @@ dependencies = [
 name = "ah-vault-sync-client"
 version = "0.6.17"
 dependencies = [
+ "ah-rest-client",
  "ah-vault",
  "ah-vault-crypto",
  "axum 0.7.9",
@@ -5265,6 +5285,7 @@ dependencies = [
  "ah-domain-types",
  "ah-process-output",
  "ah-repo",
+ "ah-rest-client",
  "ah-rest-server",
  "ah-starting-point",
  "anyhow",

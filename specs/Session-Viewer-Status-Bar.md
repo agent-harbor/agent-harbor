@@ -337,7 +337,8 @@ Label details:
   rotation point; `⟳ resets <duration>` when the window resets first. The
   viewer renders what the hub serves of the session's account
   ([Account-Limits-Dashboard.md § Runway](Account-Limits-Dashboard.md#al-areq13))
-  and works out no rate or runway itself. `[status:proposed]` The session's account is the one that
+  and works out no rate or runway itself (approved by the operator on
+  2026-11-20). The session's account is the one that
   served its latest request (the usage record's `account`), looked up in
   `GET /api/v1/account-limits`, which the viewer reads again every 30 seconds
   and when the account popup opens. `<duration>` is the served `exhausts_at`
@@ -832,8 +833,8 @@ Serves: SVSB-AREQ7.
 Title `Account`.
 
 The runway segment's click, the leader followed by `a`
-(`keys:show-account-popup`) and the command palette open it. `[status:proposed]`
-The popup is
+(`keys:show-account-popup`) and the command palette open it (approved by the
+operator on 2026-11-20). The popup is
 **offered** while a hub serves the session's account (a remote-proxy launch):
 only then does the leader-mode row list `a Account`, the palette list "Show
 the session's account", and the follower act. It is not offered in the `.ahr`
@@ -849,7 +850,7 @@ the account's limits and for the alternates.
   and, for the 5-hour and weekly windows, the fleet's `Burn rate` and `Runway`
   as served (`unknown` where the hub states no figure).
 - The alternates the proxy would pick next, with their headroom.
-  `[status:proposed]` The accounts
+  (Approved by the operator on 2026-11-20.) The accounts
   `GET /api/v1/account-picker?sessionId=…` serves as selectable (not the
   session's own, not limited, not denied by policy, not unavailable), in the
   order it serves them, each with its plan, the remaining share of its
@@ -886,8 +887,8 @@ with `target_account` for an account, or `strategy` for an Auto entry
 A refusal (`pinned`, `no_alternate`, `target_not_permitted`) is shown in words
 in the popup, and the session stays on its account.
 
-**As implemented (M7b).** `[status:proposed]` The spec above leaves these
-details open; the implementation takes them, and the operator decides.
+**Details of the Switch Account button (M7b).** Approved by the operator on
+2026-11-20.
 
 - The **Switch Account** button is the popup's first row, so it is in view
   when the popup opens: `[ Switch Account ]` at the left. A click on it, or

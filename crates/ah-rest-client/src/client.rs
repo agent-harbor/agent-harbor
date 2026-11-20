@@ -472,9 +472,9 @@ impl RestClient {
 
     /// The HTTP client settings every [`RestClient`] shares.
     fn http_client_builder(anchors: &[reqwest::Certificate]) -> reqwest::ClientBuilder {
-        anchors.iter().cloned().fold(
+        crate::trust::with_anchors(
             HttpClient::builder().user_agent("ah-tui/1.0"),
-            reqwest::ClientBuilder::add_root_certificate,
+            anchors.iter().cloned(),
         )
     }
 

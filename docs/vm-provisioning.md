@@ -341,7 +341,7 @@ cat /var/log/cloud-init-output.log
 
 ## References
 
-- [Install script source](../scripts/install.sh)
+- [Install script source](../install/) (bundled by [scripts/bundle-install-script.sh](../scripts/bundle-install-script.sh))
 - [Cloud-config samples](../infra/vm/cloud-config/)
 - [VmOrchestrator trait](../crates/ah-vm/src/orchestrator.rs)
 - [Provisioning module](../crates/ah-vm/src/provision.rs)

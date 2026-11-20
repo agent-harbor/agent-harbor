@@ -1017,7 +1017,7 @@ pub async fn launch_vm_session_via_rest(
         "{}/api/v1/vm-sessions/launch",
         base_url.trim_end_matches('/')
     );
-    let client = reqwest::Client::builder()
+    let client = ah_rest_client::trust::client_builder(base_url)
         .build()
         .map_err(|e| anyhow!("build REST client: {e}"))?;
     let http = client
