@@ -49,6 +49,35 @@ fn is_terminal_status_event(event: &SessionEvent) -> bool {
     }
 }
 
+/// [`write_event_to_ahr`] on the blocking pool, for the async store paths: a
+/// write takes the session's events lock, which can wait for another holder,
+/// and can reopen the session's writer, which reads its whole recording
+/// (Auto-Daemonization.md § "Event writer lifetime"); on an async worker
+/// either stops every request that worker would serve. A sub-agent's upload
+/// projects each of its events into its parent's recording this way.
+async fn write_event_to_ahr_off_worker(
+    writers: Option<&Arc<AhrEventWriterRegistry>>,
+    session_id: &str,
+    event: &SessionEvent,
+    event_idx: u32,
+) -> bool {
+    let Some(writers) = writers.cloned() else {
+        return write_event_to_ahr(None, session_id, event, event_idx);
+    };
+    let (session_id, event) = (session_id.to_string(), event.clone());
+    match tokio::task::spawn_blocking(move || {
+        write_event_to_ahr(Some(&writers), &session_id, &event, event_idx)
+    })
+    .await
+    {
+        Ok(written) => written,
+        Err(error) => {
+            warn!(error = %error, "writing an event to AHR did not finish");
+            false
+        }
+    }
+}
+
 fn write_event_to_ahr(
     writers: Option<&Arc<AhrEventWriterRegistry>>,
     session_id: &str,
@@ -1813,12 +1842,13 @@ impl SessionStore for InMemorySessionStore {
                 let (tx, _) = broadcast::channel(128);
                 tx.send(SessionEvent::status(SessionStatus::Queued, now_ms)).ok();
                 self.broadcasters.write().await.insert(session_id.clone(), tx);
-                write_event_to_ahr(
+                write_event_to_ahr_off_worker(
                     self.ahr_event_writers.as_ref(),
                     &session_id,
                     &status_event,
                     0,
-                );
+                )
+                .await;
 
                 session_ids.push(session_id.clone());
             }
@@ -1842,12 +1872,13 @@ impl SessionStore for InMemorySessionStore {
         let (tx, _) = broadcast::channel(128);
         for (idx, event) in session.events.iter().enumerate() {
             let _ = tx.send(event.clone());
-            write_event_to_ahr(
+            write_event_to_ahr_off_worker(
                 self.ahr_event_writers.as_ref(),
                 &session_id,
                 event,
                 idx as u32,
-            );
+            )
+            .await;
         }
         self.broadcasters.write().await.insert(session_id, tx);
         Ok(())
@@ -2116,12 +2147,13 @@ impl SessionStore for InMemorySessionStore {
                     }
                     drop(sessions);
                     if let Some(idx) = parent_event_idx {
-                        write_event_to_ahr(
+                        write_event_to_ahr_off_worker(
                             self.ahr_event_writers.as_ref(),
                             &parent_id,
                             &wrapped,
                             idx,
-                        );
+                        )
+                        .await;
                     }
                     if let Some(tx) = self.broadcasters.read().await.get(&parent_id).cloned() {
                         let _ = tx.send(wrapped);
@@ -2204,12 +2236,13 @@ impl InMemorySessionStore {
         };
         drop(sessions);
 
-        write_event_to_ahr(
+        write_event_to_ahr_off_worker(
             self.ahr_event_writers.as_ref(),
             session_id,
             &event,
             event_idx,
-        );
+        )
+        .await;
 
         // Broadcast to child session subscribers
         if let Some(tx) = self.broadcasters.try_read().ok().and_then(|m| m.get(session_id).cloned())
@@ -2248,12 +2281,13 @@ impl InMemorySessionStore {
                     }
                     drop(sessions);
                     if let Some(idx) = parent_event_idx {
-                        write_event_to_ahr(
+                        write_event_to_ahr_off_worker(
                             self.ahr_event_writers.as_ref(),
                             &parent_id,
                             &wrapped,
                             idx,
-                        );
+                        )
+                        .await;
                     }
                     // Broadcast to parent's subscribers
                     if let Some(tx) =
@@ -4042,7 +4076,7 @@ impl DatabaseSessionStore {
             return;
         };
 
-        if !write_event_to_ahr(Some(writers), session_id, event, event_idx) {
+        if !write_event_to_ahr_off_worker(Some(writers), session_id, event, event_idx).await {
             return;
         }
 
@@ -4090,13 +4124,29 @@ impl DatabaseSessionStore {
             .map_err(|_| {
                 anyhow::anyhow!("durable session event sequence {sequence} exceeds AHR")
             })?;
-        let (_, ahr_event_idx) = writers.write_delivery_event_once(
-            session_id,
-            event,
-            operation_id,
-            operation_event_index,
-            event_idx,
-        )?;
+        // The write takes the session's events lock, may reopen its writer
+        // (reading the whole recording) and scans the file for the delivery's
+        // index: on the blocking pool, never on an async worker
+        // (Auto-Daemonization.md § "Event writer lifetime").
+        let (_, ahr_event_idx) = {
+            let (writers, session_id, event, operation_id) = (
+                Arc::clone(writers),
+                session_id.to_string(),
+                event.clone(),
+                operation_id.to_string(),
+            );
+            tokio::task::spawn_blocking(move || {
+                writers.write_delivery_event_once(
+                    &session_id,
+                    &event,
+                    &operation_id,
+                    operation_event_index,
+                    event_idx,
+                )
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("writing a delivery event to AHR did not finish: {e}"))??
+        };
 
         let events_path = crate::ahr_events::events_ahr_path(writers.recordings_dir(), session_id)
             .to_string_lossy()
