@@ -76,7 +76,8 @@ import {
 import { timelineMomentsToSessionEvents } from '../../lib/session-timeline-events';
 import {
   createKeyframeClient,
-  restKeyframes,
+  keyframesUrlFromEventsUrl,
+  restKeyframesAt,
   type FetchKeyframes,
 } from '@agent-harbor/webui-shared/lib/terminal-keyframes';
 import {
@@ -1187,14 +1188,15 @@ export function createTaskDetailsPageVM(
     if (!sessionId) return undefined;
     const standIn = services.terminal?.keyframes?.(sessionId);
     // The REST route's URL is built when the first seek asks, from the
-    // session's events URL.
+    // session's events URL: its base, its session path and its query (the
+    // active team's scoping) all carry over.
     const fetchKeyframes: FetchKeyframes =
       standIn ??
       ((atMs, have) =>
-        restKeyframes(
-          services.api.getSessionEventsUrl(sessionId).replace(/\/sessions\/[^/]+\/events.*$/, ''),
-          sessionId,
-        )(atMs, have));
+        restKeyframesAt(keyframesUrlFromEventsUrl(services.api.getSessionEventsUrl(sessionId)))(
+          atMs,
+          have,
+        ));
     return createKeyframeClient(fetchKeyframes);
   });
   // RAW LLM: a seek selects the exchange of that moment (LTV-AREQ7).

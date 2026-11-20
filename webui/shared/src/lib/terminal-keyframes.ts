@@ -64,13 +64,35 @@ export function restKeyframes(
   fetchFn: typeof fetch = (...args) => fetch(...args),
 ): FetchKeyframes {
   const base = baseUrl.replace(/\/$/, '');
+  return restKeyframesAt(
+    `${base}/sessions/${encodeURIComponent(sessionId)}/recording/keyframes`,
+    fetchFn,
+  );
+}
+
+/**
+ * The keyframes route of a session from its `/events` URL: the same base,
+ * session path and query (the active team's scoping, `?team=…`), so the
+ * request reaches the session the events stream does.
+ */
+export function keyframesUrlFromEventsUrl(eventsUrl: string): string {
+  return eventsUrl.replace(/\/events(?=$|[?#])/, '/recording/keyframes');
+}
+
+/** `fetch` against a keyframes route URL, which may carry a query of its own. */
+export function restKeyframesAt(
+  url: string,
+  fetchFn: typeof fetch = (...args) => fetch(...args),
+): FetchKeyframes {
+  const hashAt = url.indexOf('#');
+  const endpoint = hashAt >= 0 ? url.slice(0, hashAt) : url;
   return async (atMs, have) => {
     const query = new URLSearchParams();
     if (atMs !== undefined) query.set('at', String(Math.round(atMs)));
     if (have.length) query.set('have', have.join(','));
-    const response = await fetchFn(
-      `${base}/sessions/${encodeURIComponent(sessionId)}/recording/keyframes?${query}`,
-    );
+    const params = query.toString();
+    const separator = endpoint.includes('?') ? '&' : '?';
+    const response = await fetchFn(params ? `${endpoint}${separator}${params}` : endpoint);
     if (!response.ok) throw new Error(`recording/keyframes: ${response.status}`);
     return (await response.json()) as KeyframesResponse;
   };

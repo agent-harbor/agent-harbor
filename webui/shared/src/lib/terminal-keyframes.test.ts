@@ -14,6 +14,8 @@ import {
   keyframesFromFrames,
   type RecordedFrame,
   type RecordedKeyframes,
+  keyframesUrlFromEventsUrl,
+  restKeyframesAt,
 } from './terminal-keyframes.js';
 
 const frames: RecordedFrame[] = [
@@ -57,5 +59,34 @@ describe('tdp_areq7 terminal keyframes', () => {
     expect(route.mock.calls[1]![1]).toEqual([1]);
     expect(again?.screen).toBe('\x1bcone\r\ntwo\r\n');
     expect(client.cached()).toBe(1);
+  });
+});
+
+describe('tdp_areq7 the keyframes route keeps the session URL', () => {
+  it("carries the events URL's base and team scoping", async () => {
+    const url = keyframesUrlFromEventsUrl('/api/v1/sessions/s%2F1/events?team=acme');
+    expect(url).toBe('/api/v1/sessions/s%2F1/recording/keyframes?team=acme');
+    const fetchFn = vi.fn(
+      async () =>
+        new Response(
+          JSON.stringify({
+            sessionId: 's',
+            intervalMs: 2000,
+            intervalBytes: 1,
+            count: 0,
+            timesMs: [],
+            output: [],
+          }),
+        ),
+    );
+    await restKeyframesAt(url, fetchFn as unknown as typeof fetch)(1500.4, [2, 3]);
+    expect(fetchFn).toHaveBeenCalledWith(
+      '/api/v1/sessions/s%2F1/recording/keyframes?team=acme&at=1500&have=2%2C3',
+    );
+    await restKeyframesAt(
+      '/api/v1/sessions/s/recording/keyframes',
+      fetchFn as unknown as typeof fetch,
+    )(undefined, []);
+    expect(fetchFn).toHaveBeenLastCalledWith('/api/v1/sessions/s/recording/keyframes');
   });
 });
