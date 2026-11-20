@@ -1295,7 +1295,17 @@ thousands of sessions:
   the session — a post-completion status transition, a recorder reconnecting
   (§ Foreground reconnection), an upload after an eviction — reopens
   `events.ahr` in append mode, which recovers the block tail and appends
-  after the records already there.
+  after the records already there. Recovering the tail reads the whole
+  recording, minutes for one of hundreds of MB, so it runs outside the
+  registry's lock, under its session's events lock alone: a reopen delays
+  only its own session's writes. An upload's writes, the events-lock wait
+  included, run on the blocking pool, never on the server's async workers.
+
+  Why: on the fleet hub a reopen of a 480 MB recording ran under the
+  registry's one lock on an async worker, every other upload then blocked
+  another worker on that lock, and with all four workers blocked the hub
+  answered nothing, registration and authentication included, for 85-98 s
+  every few minutes (2026-11-20).
 
 ### Terminal backlog
 
