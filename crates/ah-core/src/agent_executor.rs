@@ -2805,24 +2805,14 @@ else:
             .await
             .expect("spawn fake agent process");
 
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
-        while !child_pid_file.exists() {
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "fake agent did not report its grandchild pid"
-            );
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-        let child_pid: i32 = std::fs::read_to_string(&child_pid_file)
-            .expect("read grandchild pid")
-            .trim()
-            .parse()
-            .expect("parse grandchild pid");
+        let child_pid = pid_written_to(&child_pid_file)
+            .await
+            .expect("fake agent reports its grandchild pid");
 
         handle.abort();
         let _ = handle.await;
 
-        let killed = wait_until_process_exits(child_pid, std::time::Duration::from_secs(2)).await;
+        let killed = wait_until_process_exits(child_pid, std::time::Duration::from_secs(30)).await;
         if !killed {
             // SAFETY: this is test cleanup for a known child PID written by the
             // fake launcher.
@@ -2909,30 +2899,23 @@ else:
             .await
             .expect("spawn fake agent process");
 
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
-        while !parent_pid_file.exists() || !child_pid_file.exists() {
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "fake agent did not report its process ids; log={}",
+        let parent_pid = pid_written_to(&parent_pid_file).await.unwrap_or_else(|| {
+            panic!(
+                "fake agent did not report its launcher pid; log={}",
                 log_path.display()
-            );
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-        let parent_pid: i32 = std::fs::read_to_string(&parent_pid_file)
-            .expect("read launcher pid")
-            .trim()
-            .parse()
-            .expect("parse launcher pid");
-        let child_pid: i32 = std::fs::read_to_string(&child_pid_file)
-            .expect("read grandchild pid")
-            .trim()
-            .parse()
-            .expect("parse grandchild pid");
+            )
+        });
+        let child_pid = pid_written_to(&child_pid_file).await.unwrap_or_else(|| {
+            panic!(
+                "fake agent did not report its grandchild pid; log={}",
+                log_path.display()
+            )
+        });
 
         // The owner retains the exited root's PID until retirement so group
         // signalling cannot target a recycled PID. Observe root exit, not reap:
         // kill(pid, 0) only becomes false after the drain timeout has finished.
-        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        tokio::time::timeout(std::time::Duration::from_secs(60), async {
             while handle.phase() != 2 {
                 tokio::time::sleep(std::time::Duration::from_millis(1)).await;
             }
@@ -2953,7 +2936,7 @@ else:
         handle.abort();
         let _ = handle.await;
 
-        let killed = wait_until_process_exits(child_pid, std::time::Duration::from_secs(2)).await;
+        let killed = wait_until_process_exits(child_pid, std::time::Duration::from_secs(30)).await;
         if !killed {
             // SAFETY: this is test cleanup for the dedicated process group whose
             // leader PID was written by the fake launcher.
@@ -2974,6 +2957,33 @@ else:
             "aborting output drain must kill the launched process group; log={}",
             log_path.display()
         );
+    }
+
+    /// The pid a fake launcher writes to `path`, or `None` if it never does.
+    ///
+    /// The bound is on "did the launcher run at all", not on how fast it ran:
+    /// `/bin/sh` starting, writing a file and forking can take seconds on a
+    /// host running the whole suite in parallel, and a darwin CI draw reached
+    /// a two-second deadline with nothing written at all. A bound this
+    /// generous costs nothing whenever the launcher does start.
+    ///
+    /// `echo $$ > file` creates the file before it writes it, so wait for a
+    /// pid that parses rather than for a path that exists.
+    #[cfg(unix)]
+    async fn pid_written_to(path: &std::path::Path) -> Option<i32> {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+            let pid = std::fs::read_to_string(path)
+                .ok()
+                .and_then(|text| text.trim().parse::<i32>().ok());
+            if pid.is_some() {
+                return pid;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return None;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
     }
 
     #[cfg(unix)]

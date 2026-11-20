@@ -2434,6 +2434,71 @@
   This is the end of the repository's levers, by measurement rather than by
   assertion: the build is already as small as this workspace can make it.
 
+* Draw 18 (=c9b042188a=): 9 of 10, and the tenth is two single tests
+
+  Nine required contexts green: both =Build devshell= legs, both =Build
+  package= legs (x86_64-linux for the *fourth* draw running), all three
+  deploy sites, =lint= and =webui=. =Rust tests= is red, and each of its two
+  cells failed on exactly one test:
+
+  | cell | tests run | the one failure |
+  |------+-----------+-----------------|
+  | aarch64-darwin | 21194 | =ah-core agent_executor::tests::aborting_output_drain_after_launcher_exit_kills_grandchildren= |
+  | x86_64-linux | 22142 | =ah-plugin-host process::reaper::tests::kill_is_acknowledged_kills_the_tree_and_reports_the_root_exit= |
+
+** The logs were in the run's artifacts all along
+
+   Both failing tests follow the AGENTS.md convention: the console gets the
+   log's path and size, the detail goes to the file. On a CI runner that file
+   looked unreachable -- =/var/lib/github-runner-work/...= is wiped by the
+   next job and owned by =github-runners=, and =/Users/Shared/.aht-<id>/= is
+   owned by the runner user -- and I went looking on both hosts before
+   noticing the run uploads =test-logs-x86_64-linux-1= and
+   =test-logs-aarch64-darwin-1=. Download the artifact; do not chase a
+   runner's disk. The convention is not the problem, and nothing about it
+   needed changing.
+
+** Both failures are a clock, and both logs say so
+
+   The darwin test gives a =/bin/sh= launcher two seconds to start, write a
+   pid file, fork, and write a second one -- on a 16-core host running 21,194
+   tests. Its log holds only its own first line, so the launcher had not
+   started. The wait is now 60 s and it waits for a pid that *parses* rather
+   than for a path that exists: =echo $$ > file= creates the file before it
+   writes it, so the old wait could also have read an empty file and panicked
+   in the parse. The same two-second wait and the same =exists()= race were in
+   the sibling =aborting_spawned_agent_handle_kills_grandchildren=, which did
+   not fail this draw; both now share one waiter.
+
+   The linux test asserts that the kill acknowledgement arrives within a flat
+   1.5 s. Its log:
+
+   #+begin_example
+   remember true, kill Confirmed; tree dead true; reaper alive true
+   ok remembered && killed == provable(): commands not confirmed (a provable /proc: true)
+   kill acknowledged after 1.988946143s
+   FAIL took < bound: the acknowledgement waited 1.988946143s (bound 1.5s) for already exited processes
+   #+end_example
+
+   The kill was confirmed, the tree was dead, the reaper was alive: every
+   claim about the behaviour held, and only the clock failed. The bound is now
+   =SETTLE=, which is the statement the test actually makes -- "the
+   acknowledgement does not wait out the settle bound", =SETTLE= being
+   =kill_and_confirm='s own deadline -- so a reaper that hangs, or that
+   settles more than once, still fails here, while a slow host does not.
+
+** A doc in this repository was wrong about =/proc= on the linux runners
+
+   =reaper/tests.rs= said "the Linux CI runners mount =/proc= with
+   =hidepid=invisible=", which is why =provable()= exists. That log line above
+   is from =gpu-server-001-agent-harbor-001= and reads =a provable /proc:
+   true=. So =nixos-ci-bare-001= restricts =/proc= and the =gpu-server=
+   runners do not: both answers are reachable on one required check with one
+   label set, and the branch is what makes the test portable rather than a
+   concession to one host. Comment corrected. This is the same lesson as the
+   12 GiB cgroup cap on =nixos-ci-bare-001= -- *the bare pool is
+   heterogeneous, and a job can only find out at run time.*
+
 * The open questions of this campaign, and who can answer each
 
   Everything below needs a decision or an action *outside* this repository.
@@ -2448,13 +2513,15 @@
   | (3) | the areq3 trade-off, which has a veto point | spec | open |
   | (4) | whether commitlint should be enforced | operator | open |
   | (5) | relax =dev='s protection once, as was done for #662 | operator | *blocking* |
-  | (6)/(13) | memory for the incus runners, or fewer concurrent heavy builds | operator | *blocking*, now measured: 8 GiB per compiler |
+  | (6)/(13) | memory for the incus runners, or fewer concurrent heavy builds | operator | answered and no longer blocking: pinned to =bare-metal=, 3072 MiB per compiler, green since draw 15 |
   | (9) | the unbound =migration-promotion-gate= and its 17 statements | operator | open, characterised above |
   | (10) | the 18 h timeout on a scarce gpu-server slot | operator | open |
   | (11) | the platform sha1 control, which cannot land in this promotion | next promotion | patch kept above |
   | (12) | the windows shard's verdict-less four-hour cancellations | operator | open |
-  | (14) | m3's disk, largely answered by (18) | operator | mostly answered |
-  | (15) | the incus pool guard's 16 GiB floor, now on two hosts | operator | open |
+  | (14) | m3's disk, largely answered by (18) | operator | recurring: four authorised cargo-target sweeps so far, 22 GiB on 20 Nov |
+  | (15) | the incus pool guard's 16 GiB floor, now on three hosts with three floors | operator | open |
+  | (20) | the fleet-wide Attic cache timeout that dominated draw 17 | operator | open |
+  | (21) | =/proc= and the memory cap differ between the two bare linux pools | operator | recorded, not blocking |
   | (16) | the cold-store deploy shell (a flake-rate item) | operator | open |
   | (17) | m3's stuck =spindump=, and =sample(1)= never returning | operator | open, needs sudo |
   | (18) | m3's Nix auto-GC contention (=min-free= 64 GiB) | operator | explained |
@@ -2467,7 +2534,9 @@
   =stop_daemon()= waits in the areq2 viewer tests, which turn a hang into
   nextest's kill rather than a message.
 
-  *What blocks the merge is (5) or (6).* The other nine required contexts are
-  reachable -- every one of them has been green in some draw of this branch --
-  and =Build package | x86_64-linux= is not, having failed ten draws here
-  across three host classes and every draw on =dev= since 11 October.
+  *What blocks the merge is (5).* (6) is answered: =Build package |
+  x86_64-linux=, which had failed ten draws here across three host classes and
+  every draw on =dev= since 11 October, has been green on every draw since the
+  runner pin and the per-compiler bound landed. All ten required contexts have
+  now been green in some draw of this branch, and nine of the ten in draw 18
+  together.

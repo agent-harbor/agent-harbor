@@ -104,11 +104,17 @@ fn spawn(exec: &Exec) -> Result<(Reaper, Started, [OwnedFd; 3]), String> {
 /// specs/Plugin-Framework.md makes a `hidepid` `/proc` decisive: the listing
 /// is always partial, "and a partial walk proves nothing, so ... behind a
 /// restricted `/proc`, a kill is never confirmed and a retirement is reported
-/// clean only by the subreaper's 'no child left' proof". The Linux CI runners
-/// mount `/proc` with `hidepid=invisible`, so the confirmed answers below are
+/// clean only by the subreaper's 'no child left' proof". Some Linux CI
+/// runners mount `/proc` that way, so the confirmed answers below are
 /// unreachable there and the degraded ones are the contract. Assert whichever
 /// the host can give, the way the containment tests branch on
 /// `TreeContainment` rather than assuming one platform.
+///
+/// The x86_64-linux pool is mixed, not uniform: `nixos-ci-bare-001`
+/// restricts `/proc`, while the bare-metal `gpu-server-001` runners prove a
+/// tree dead (`a provable /proc: true` in their own logs). Both answers are
+/// therefore reachable under one label set, and this branch is what makes the
+/// assertions portable rather than a concession to one host.
 fn provable() -> bool {
     #[cfg(target_os = "linux")]
     {
@@ -304,21 +310,26 @@ fn kill_is_acknowledged_kills_the_tree_and_reports_the_root_exit() {
             );
             // A killed process that is still an unreaped zombie of the reaper
             // (the root) has exited: the acknowledgement does not wait out
-            // the reaper's settle bound for it. (Generous for a loaded
-            // machine: `sh` and `sleep` exit within milliseconds.)
+            // the reaper's settle bound for it. `SETTLE` is therefore the
+            // bound, and the assertion says exactly what the shortcut claims
+            // -- the confirmation beat the deadline it would otherwise have
+            // run to. It is not a claim about how fast this host is: the
+            // walk's own confirmation measured 1.988 s on a 24-core Linux
+            // runner carrying the whole suite, against a flat 1.5 s bound
+            // that had nothing to do with the behaviour under test.
             //
             // That shortcut is the provable host's. Behind a restricted
             // `/proc` there is none: `kill_and_confirm` loops until its
             // deadline because `verify_dead` can never succeed there --
             // "the walk's listing is never complete, so the answer is always
             // 'unconfirmed', even when every member is in fact killed" -- so
-            // the acknowledgement necessarily costs the whole settle bound.
-            // Measured on the Linux runners at 2.004 s against a 1.5 s bound.
-            // Budget that case from SETTLE itself rather than dropping the
-            // assertion, so a reaper that hangs, or that settles more than
-            // once, still fails here.
+            // the acknowledgement necessarily costs the whole settle bound
+            // (measured at 2.004 s when SETTLE was 1.5 s). Budget that case
+            // from SETTLE plus slack rather than dropping the assertion, so a
+            // reaper that hangs, or that settles more than once, still fails
+            // here.
             let bound = if provable() {
-                Duration::from_millis(1500)
+                SETTLE
             } else {
                 SETTLE + Duration::from_millis(1500)
             };
@@ -749,8 +760,11 @@ fn an_abandoned_reaper_that_exits_late_is_still_reaped() {
     logged(
         "an_abandoned_reaper_that_exits_late_is_still_reaped",
         |log| {
+            // Ten seconds, not one: the assertion below distinguishes "the
+            // bounded wait gave up" from "it waited the child out", and both
+            // sides of that distinction need slack on a loaded host.
             let slow = std::process::Command::new("/bin/sh")
-                .args(["-c", "sleep 1"])
+                .args(["-c", "sleep 10"])
                 .spawn()
                 .map_err(|e| e.to_string())?;
             let pid = libc::pid_t::try_from(slow.id()).map_err(|e| e.to_string())?;
@@ -767,7 +781,7 @@ fn an_abandoned_reaper_that_exits_late_is_still_reaped() {
             ));
             ensure!(
                 log,
-                pending && gave_up_after < Duration::from_millis(900),
+                pending && gave_up_after < Duration::from_secs(5),
                 "the bounded wait did not give up on a reaper still running"
             );
             let deadline = Instant::now() + Duration::from_secs(30);
@@ -1047,7 +1061,9 @@ fn exited_adopted_orphans_are_reaped_while_the_tree_lives() {
             })?;
             log.line(format!("children of the reaper: {children:?}"));
             // An exited orphan is a zombie until reaped; the reaper reaps every
-            // 20 ms, so allow a few seconds and require none to be left.
+            // 20 ms. The wait is for "did it reap at all", not for how soon, so
+            // it is generous: a host carrying the whole suite can leave a
+            // 20 ms ticker unscheduled for seconds at a time.
             let zombie_children = || -> usize {
                 std::fs::read_dir("/proc")
                     .map(|entries| {
@@ -1062,7 +1078,7 @@ fn exited_adopted_orphans_are_reaped_while_the_tree_lives() {
                     })
                     .unwrap_or(usize::MAX)
             };
-            let deadline = Instant::now() + Duration::from_secs(3);
+            let deadline = Instant::now() + Duration::from_secs(30);
             let mut zombies = zombie_children();
             while zombies != 0 && Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(20));
