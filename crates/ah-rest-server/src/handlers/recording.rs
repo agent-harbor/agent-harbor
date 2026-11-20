@@ -41,11 +41,10 @@
 //! Both routes feed the session index (Fleet-Session-Archive.md §4) when the
 //! server indexes uploads (`ServerConfig::index_recordings_on_upload`): a live
 //! session's append adds the frames it wrote to the session's entry, and
-//! every finalize rebuilds the entry from the whole recording, a session
-//! under recording generations under the events lock its finalize already
-//! holds
-//! ([`crate::session_index`]). Indexing never fails an upload: an entry left
-//! stale is rebuilt by the next search.
+//! a finalize that finalizes the recording schedules a rebuild of the entry
+//! from the whole recording in the background, answering without waiting for
+//! it ([`crate::session_index::schedule_rebuild`]). Indexing never fails an
+//! upload: an entry left stale is rebuilt by the next search.
 //!
 //! Both routes also write the public telemetry badge's deduplication ledger
 //! (`specs/Public-Telemetry-Badges.md` §2, "Ledger timing";
@@ -61,7 +60,7 @@
 //! id event in two appends).
 
 use crate::ServerResult;
-use crate::ahr_events::{AhrEventWriterRegistry, events_ahr_path};
+use crate::ahr_events::{AhrEventWriterRegistry, SessionEventsGuard, events_ahr_path};
 use crate::config::DeploymentMode;
 use crate::error::ServerError;
 use crate::recording_upload_auth::{RecordingUploadAuthorization, authorize_recording_upload};
@@ -255,13 +254,13 @@ async fn append_live(
         .await
         .map_err(IntoResponse::into_response)?;
     let hwm = refuse_finalized(&row).map_err(|r| append_refused(session_id, "finalized", r))?;
-    let persisted = persist_frames(
+    let (persisted, _) = persist_frames(
         state,
         session_id,
         hwm,
         request,
         batch,
-        |record| registry.write_raw_record(session_id, record),
+        FrameSink::Live(Arc::clone(registry)),
         Publish::Inline,
     )
     .await?;
@@ -319,18 +318,18 @@ async fn append_under_generation(
             ServerError::Internal("recordings_index row vanished".to_string()).into_response()
         })?;
     let hwm = refuse_finalized(&row).map_err(|r| append_refused(session_id, "finalized", r))?;
-    let persisted = persist_frames(
+    let (persisted, sink) = persist_frames(
         state,
         session_id,
         hwm,
         request,
         batch,
-        |record| guard.write_raw_record(record),
+        FrameSink::Held(guard),
         Publish::Deferred,
     )
     .await?;
     let response = commit_acknowledged_seq(state, session_id, hwm, &persisted).await;
-    drop(guard);
+    drop(sink);
     // Published after the lock is released: a subscriber's projection may
     // write other sessions' recordings (a sub-agent's parent), and no events
     // lock is ever held while another is taken.
@@ -505,20 +504,68 @@ struct PersistedFrames {
     attribution: Vec<SessionEvent>,
 }
 
+/// Where an append's frames are written. The writes run on the blocking pool
+/// ([`persist_frames`]), so the sink moves there and back.
+enum FrameSink {
+    /// A live session: the batch under one acquisition of the session's
+    /// events lock ([`AhrEventWriterRegistry::write_raw_records`]), so it
+    /// lands contiguously even beside a retransmission of it.
+    Live(Arc<AhrEventWriterRegistry>),
+    /// A session under recording generations: under the events lock the
+    /// caller holds from its generation check to its high-water-mark update.
+    Held(SessionEventsGuard),
+}
+
+impl FrameSink {
+    /// Write `records` in order; how many were written and, if one failed,
+    /// why. Blocking.
+    fn write_all(&self, session_id: &str, records: Vec<Record>) -> (usize, Option<anyhow::Error>) {
+        match self {
+            Self::Live(registry) => registry.write_raw_records(session_id, records),
+            Self::Held(guard) => {
+                let mut written = 0;
+                for record in records {
+                    if let Err(error) = guard.write_raw_record(record) {
+                        return (written, Some(error));
+                    }
+                    written += 1;
+                }
+                (written, None)
+            }
+        }
+    }
+}
+
+/// What persisting one frame that passed the high-water-mark filter yields,
+/// once it is written.
+struct PlannedFrame {
+    seq: Option<u64>,
+    event: Option<SessionEvent>,
+    indexed: Option<session_index::IndexedFrame>,
+}
+
 /// Gap 1 — server-side HWM filter.  Drop any record whose
-/// `event_idx <= acknowledged_seq`; persist the survivors through `write`.
+/// `event_idx <= acknowledged_seq`; persist the survivors through `sink`.
 /// Non-AgentEvent records (e.g. PTY data, manifests) carry no event_idx so
 /// they always go through — but the daemon should not be re-streaming
 /// those, the diff-recovery suffix is the AgentEvent stream.
+///
+/// The writes, the wait for the session's events lock included, run on the
+/// blocking pool: a write can wait for another holder of that lock, or reopen
+/// the session's writer, which reads the whole recording
+/// (Auto-Daemonization.md § "Event writer lifetime"), and on an async worker
+/// either stops every request that worker would serve. The written frames'
+/// events are published once the batch is written (or up to a failed write),
+/// and the sink is handed back.
 async fn persist_frames(
     state: &AppState,
     session_id: &str,
     hwm: u64,
     request: &AppendRequest,
     batch: ValidatedFrameBatch,
-    write: impl Fn(Record) -> anyhow::Result<()>,
+    sink: FrameSink,
     publish: Publish,
-) -> Result<PersistedFrames, Response> {
+) -> Result<(PersistedFrames, FrameSink), Response> {
     let inferred_first_seq =
         inferred_first_frame_seq(request.expected_last_event_seq, batch.frame_count)
             .map_err(IntoResponse::into_response)?;
@@ -531,6 +578,8 @@ async fn persist_frames(
         attribution: Vec::new(),
     };
     let collect_for_index = publish == Publish::Inline && state.config.index_recordings_on_upload;
+    let mut records = Vec::with_capacity(batch.records.len());
+    let mut planned = Vec::with_capacity(batch.records.len());
     for (index, record) in batch.records.into_iter().enumerate() {
         let fallback_seq = if let Record::AgentEvent(ref ev) = record {
             Some(ev.event_idx as u64)
@@ -552,10 +601,8 @@ async fn persist_frames(
                 trace_skip(session_id, seq, hwm);
                 continue;
             }
-            persisted.max_written_seq = persisted.max_written_seq.max(seq);
         }
-        let decoded_session_event = session_event_from_record(&record);
-        let indexed_frame = match (&record, collect_for_index) {
+        let indexed = match (&record, collect_for_index) {
             (Record::AgentEvent(event), true) => Some(session_index::IndexedFrame {
                 event_idx: event.event_idx,
                 ts_ns: event.header.ts_ns,
@@ -563,20 +610,32 @@ async fn persist_frames(
             }),
             _ => None,
         };
-        write(record).map_err(|e| {
-            // `{:#}` keeps the cause chain: the outermost context alone
-            // ("Failed to open events AHR writer at ...") does not say why.
-            warn!(
-                session_id = %session_id,
-                error = %format_args!("{e:#}"),
-                "recording append: failed to persist frame"
-            );
-            ServerError::Internal(format!("persisting AHR frame failed: {e:#}")).into_response()
-        })?;
-        if let Some(frame) = indexed_frame {
-            persisted.indexed.push(frame);
+        planned.push(PlannedFrame {
+            seq: frame_seq,
+            event: session_event_from_record(&record),
+            indexed,
+        });
+        records.push(record);
+    }
+
+    let owned_session_id = session_id.to_string();
+    let (sink, written, failure) = tokio::task::spawn_blocking(move || {
+        let (written, failure) = sink.write_all(&owned_session_id, records);
+        (sink, written, failure)
+    })
+    .await
+    .map_err(|e| {
+        ServerError::Internal(format!("persisting AHR frames did not finish: {e}")).into_response()
+    })?;
+
+    for frame in planned.into_iter().take(written) {
+        if let Some(seq) = frame.seq {
+            persisted.max_written_seq = persisted.max_written_seq.max(seq);
         }
-        if let Some(event) = decoded_session_event {
+        if let Some(indexed) = frame.indexed {
+            persisted.indexed.push(indexed);
+        }
+        if let Some(event) = frame.event {
             match publish {
                 Publish::Inline => publish_events(state, session_id, vec![event]).await,
                 Publish::Deferred => persisted.deferred.push(event),
@@ -584,7 +643,19 @@ async fn persist_frames(
         }
         persisted.written += 1;
     }
-    Ok(persisted)
+    if let Some(e) = failure {
+        // `{:#}` keeps the cause chain: the outermost context alone
+        // ("Failed to open events AHR writer at ...") does not say why.
+        warn!(
+            session_id = %session_id,
+            error = %format_args!("{e:#}"),
+            "recording append: failed to persist frame"
+        );
+        return Err(
+            ServerError::Internal(format!("persisting AHR frame failed: {e:#}")).into_response(),
+        );
+    }
+    Ok((persisted, sink))
 }
 
 /// Hand uploaded events to the session's live subscribers.
@@ -809,16 +880,15 @@ pub async fn finalize_recording(
                 ServerError::Internal(format!("locking the recording failed: {e}")).into_response()
             })?;
             require_current_generation(&state, &tenant_ctx, &session_id, presented).await?;
-            let response =
-                finalize_checked(&state, &tenant_ctx, &session_id, &body, || guard.finalize())
-                    .await?;
-            session_index::index_finalized_recording(
-                &state,
-                tenant_ctx.org_id().as_str(),
-                &session_id,
-                session_index::EventsLock::Held(&guard),
-            )
-            .await;
+            let (response, finalized_now) =
+                finalize_checked(&state, &tenant_ctx, &session_id, &body, async {
+                    guard.finalize()
+                })
+                .await?;
+            drop(guard);
+            if finalized_now {
+                session_index::schedule_rebuild(&state, tenant_ctx.org_id().as_str(), &session_id);
+            }
             Ok(response)
         }
         (Some(_), None) => {
@@ -827,30 +897,36 @@ pub async fn finalize_recording(
             let presented =
                 required_recording_generation(&headers).map_err(IntoResponse::into_response)?;
             require_current_generation(&state, &tenant_ctx, &session_id, presented).await?;
-            let response = finalize_checked(&state, &tenant_ctx, &session_id, &body, || {}).await?;
-            session_index::index_finalized_recording(
-                &state,
-                tenant_ctx.org_id().as_str(),
-                &session_id,
-                session_index::EventsLock::Take,
-            )
-            .await;
+            let (response, finalized_now) =
+                finalize_checked(&state, &tenant_ctx, &session_id, &body, async {}).await?;
+            if finalized_now {
+                session_index::schedule_rebuild(&state, tenant_ctx.org_id().as_str(), &session_id);
+            }
             Ok(response)
         }
         (None, _) => {
-            let response = finalize_checked(&state, &tenant_ctx, &session_id, &body, || {
-                if let Some(registry) = registry {
-                    registry.finalize_session(&session_id);
+            // Closing the writer takes the session's events lock, which can
+            // wait for another holder: on the blocking pool.
+            let close = {
+                let registry = registry.cloned();
+                let session_id = session_id.clone();
+                async move {
+                    if let Some(registry) = registry {
+                        let closed = tokio::task::spawn_blocking(move || {
+                            registry.finalize_session(&session_id)
+                        })
+                        .await;
+                        if let Err(error) = closed {
+                            warn!(error = %error, "recording finalize: closing the writer did not finish");
+                        }
+                    }
                 }
-            })
-            .await?;
-            session_index::index_finalized_recording(
-                &state,
-                tenant_ctx.org_id().as_str(),
-                &session_id,
-                session_index::EventsLock::Take,
-            )
-            .await;
+            };
+            let (response, finalized_now) =
+                finalize_checked(&state, &tenant_ctx, &session_id, &body, close).await?;
+            if finalized_now {
+                session_index::schedule_rebuild(&state, tenant_ctx.org_id().as_str(), &session_id);
+            }
             Ok(response)
         }
     }
@@ -863,13 +939,17 @@ pub async fn finalize_recording(
 /// recording's badge attribution is then written to the badge ledger, before
 /// the finalization is recorded, so a ledger failure leaves the finalize to
 /// be retried.
+///
+/// Also answers whether this call finalized the recording: `false` for the
+/// idempotent answer to a recording already finalized (a retry), which
+/// schedules no index rebuild (Fleet-Session-Archive.md §4 "When").
 async fn finalize_checked(
     state: &AppState,
     tenant_ctx: &TenantContext,
     session_id: &str,
     body: &RecordingFinalizeRequest,
-    close: impl FnOnce(),
-) -> Result<Json<RecordingFinalizeResponse>, Response> {
+    close: impl std::future::Future<Output = ()>,
+) -> Result<(Json<RecordingFinalizeResponse>, bool), Response> {
     let (events_path, row) = ensure_recordings_index_row(state, session_id)
         .await
         .map_err(IntoResponse::into_response)?;
@@ -880,9 +960,12 @@ async fn finalize_checked(
     if row.finalized {
         let existing_final = row.final_event_seq.unwrap_or(0) as u64;
         if existing_final == body.final_event_seq {
-            return Ok(Json(RecordingFinalizeResponse {
-                finalized_at: row.finalized_at.clone().unwrap_or_default(),
-            }));
+            return Ok((
+                Json(RecordingFinalizeResponse {
+                    finalized_at: row.finalized_at.clone().unwrap_or_default(),
+                }),
+                false,
+            ));
         }
         let problem = json!({
             "error": "session already finalized",
@@ -906,7 +989,7 @@ async fn finalize_checked(
     // Flush any buffered events to disk and close the writer before
     // recording the finalization timestamp; readers that hit the index row
     // should see a fully-flushed file.
-    close();
+    close.await;
 
     let attribution = tokio::task::spawn_blocking(move || recorded_badge_attribution(&events_path))
         .await
@@ -931,7 +1014,7 @@ async fn finalize_checked(
             ServerError::Internal(format!("recordings_index mark_finalized: {e}")).into_response()
         })?;
 
-    Ok(Json(RecordingFinalizeResponse { finalized_at: now }))
+    Ok((Json(RecordingFinalizeResponse { finalized_at: now }), true))
 }
 
 struct AppendRequest {

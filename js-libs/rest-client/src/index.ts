@@ -54,6 +54,7 @@ export {
   TimeoutError,
   NetworkError,
   isNonJsonResponseError,
+  readAccountSwitchFailure,
   readContextBreakdownRefusal,
   readSpendApprovalRefusal,
 } from './errors.js';
@@ -813,6 +814,14 @@ export type {
   AccountPickerDisabled,
   AccountPickerAccount,
   AccountPickerItems,
+  // Switch Session Account (specs/REST-Service/API.md § Switch Session Account)
+  AccountRunway,
+  AccountRunways,
+  AccountSwitchRefusalReason,
+  AccountSwitchRequest,
+  AccountSwitchResponse,
+  AccountSwitchRefusal,
+  AccountSwitchFailure,
   // Session usage summary (specs/REST-Service/API.md § Session Usage Summary)
   SessionUsageSummary,
   SessionUsageCost,

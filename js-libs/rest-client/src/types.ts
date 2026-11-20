@@ -1923,6 +1923,14 @@ export interface LlmUsageEvent {
   };
   estimated?: boolean;
   source?: string;
+  /**
+   * The credentials account that served the request, when known (the registry
+   * name): the status row's runway chip follows the account of the latest
+   * request (specs/Session-Viewer-Status-Bar.md § Runway).
+   */
+  account?: string;
+  /** When the request completed (Unix milliseconds); orders the records. */
+  completedAtMs?: number;
   sessionId?: string;
   /** Epoch milliseconds. */
   timestamp: number;
@@ -8816,6 +8824,58 @@ export interface AccountPickerItems {
 }
 
 // =============================================================================
+// Switch Session Account (specs/REST-Service/API.md § Switch Session Account;
+// milestone M12c of the status-row plan). Mirrors `AccountSwitch*` of
+// crates/ah-rest-api-contract and public-repo/api/openapi.json (snake_case wire
+// form; tests/account-switch.test.ts fails when a field is added to or removed
+// from one side only).
+// =============================================================================
+
+/** Why a switch is refused with `409`. */
+export type AccountSwitchRefusalReason = 'pinned' | 'no_alternate' | 'target_not_permitted';
+
+/**
+ * The body of `POST /api/v1/sessions/{id}/account-switch`: the account to
+ * switch to, or the automatic strategy that chooses it; never both, and
+ * neither means the default strategy `balanced`.
+ */
+export interface AccountSwitchRequest {
+  /** `balanced` (the default), `highest-limit` or `round-robin`; `auto` is an alias of `balanced`. */
+  strategy?: string | null;
+  /** The account to move the session to (a bare registry name). */
+  target_account?: string | null;
+}
+
+/** The `200` answer of a switch. */
+export interface AccountSwitchResponse {
+  /** The account the session was on. */
+  previous_account: string;
+  /** The account the session's next request uses. */
+  account: string;
+  /** The strategy that chose `account`, when the choice was automatic. */
+  strategy?: string | null;
+}
+
+/** The `409` body of a refused switch. */
+export interface AccountSwitchRefusal {
+  reason: AccountSwitchRefusalReason;
+  /** The reason in words, for a person (the session stays on its account). */
+  message: string;
+}
+
+/**
+ * A refused or failed switch as the client reads it: the HTTP status (`0` when
+ * the request got no answer), the `409` body's `reason` and the body's `error`
+ * code of the `400`, `429`, `503` and `504` answers (`unknown_strategy`,
+ * `target_and_strategy`, `holder_unreachable`, `holder_timeout`, ...).
+ */
+export interface AccountSwitchFailure {
+  status: number;
+  reason?: AccountSwitchRefusalReason;
+  code?: string;
+}
+
+// =============================================================================
 // Account limits dashboard (specs/Account-Limits-Dashboard.md § REST API)
 // Mirrors crates/ah-rest-api-contract/src/account_limits.rs (snake_case wire
 // form). The enumerated values are strings in the store's spellings, so a
@@ -9061,6 +9121,35 @@ export interface AccountLimits {
   vault_credentials?: AccountVaultCredential[];
   /** Where the one-account answer comes from (AL40); set on `GET /account-limits/{account_id}` only. */
   view?: AccountLimitsView;
+  /**
+   * How long until the account's windows need rotating at the rate the whole
+   * fleet is using them now (AL-AREQ13, milestone M7 of the status-row plan):
+   * computed by the server, so the status row's runway chip and the account
+   * popup render it and hold no rate rule of their own. Absent from a server
+   * that predates it, and for an account with neither window.
+   */
+  runway?: AccountRunways | null;
+}
+
+/**
+ * One window's runway to rotation (AL-AREQ13): where the window stands if the
+ * fleet keeps using the account at the rate of the last 30 minutes.
+ */
+export interface AccountRunway {
+  /** `exhausts_at`, `not_before_reset`, `limited`, `idle` or `unknown`; a client reads another as `unknown`. */
+  state: string;
+  /** For `exhausts_at`, the projected exhaustion; for `limited`, the reset the limit holds until (Unix ms). */
+  at_ms?: number | null;
+  /** The fleet's burn rate of the window in percentage points per hour; `null` while it is not known. */
+  rate_pct_per_hour?: number | null;
+}
+
+/** The runways of an account's account-wide 5-hour and weekly windows and the one that binds. */
+export interface AccountRunways {
+  /** `rolling_5h` or `weekly`: the window with the earliest `exhausts_at`; `null` when none exhausts before it resets. */
+  binding?: string | null;
+  rolling_5h?: AccountRunway | null;
+  weekly?: AccountRunway | null;
 }
 
 /**
@@ -10182,7 +10271,9 @@ export type ApprovalStepKind =
   | 'payment'
   | 'contract'
   | 'captcha'
-  | 'site_pack';
+  | 'site_pack'
+  | 'site_pack_promotion'
+  | 'site_pack_publication';
 
 /** One labelled fact the person needs to judge the step. */
 export interface ApprovalDetail {

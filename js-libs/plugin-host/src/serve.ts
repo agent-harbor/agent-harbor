@@ -25,8 +25,13 @@
  *         enabled, so the core knows each plugin's declared slots, and
  *   - applies inbound `contribution/event` envelopes read from **stdin**,
  *     forwarding each to the still-live consumer worker (the LiveView round-trip),
- *     and inbound `plugin/options` (protocol 1.2), handing a plugin's changed
- *     option values to its running workers for that tenant without a restart.
+ *     inbound `plugin/options` (protocol 1.2), handing a plugin's changed
+ *     option values to its running workers for that tenant without a restart,
+ *     and inbound `contribution/resize` (a TUI contribution's real box,
+ *     PF-AREQ3): the last box per tenant and contribution is kept and delivered
+ *     to the plugin's worker as a `resize` contribution event, and a worker that
+ *     activates after its box arrived (the server replays the kept boxes right
+ *     after `hello`) is told it once it has activated.
  *
  * **Plugin options (protocol 1.2).** The enablement file carries, beside
  * `tenants`, an optional `options: { <tenant>: { <plugin>: { <key>: <value> } } }`
@@ -62,12 +67,26 @@ import type { PluginManifest } from './host.js';
 import { LiveServiceHost, type CollectedFrame, type FrameOrigin } from './live-services.js';
 import type { ContributionEvent } from './plugin-api.js';
 import { formatOptionDiagnostic } from './plugin-options.js';
+import {
+  BoxMemory,
+  type KeptBox,
+  parseBox,
+  pluginOfContribution,
+  resizeEvent,
+} from './box-memory.js';
 import { scopedUnits } from './scope.js';
 import { PROTOCOL_MAJOR, PROTOCOL_MINOR } from './protocol.js';
 import { parseConsumes, parseProvides } from './services.js';
 
 /** The default tenant a single-tenant (pre-X9b) deployment runs under. */
 const DEFAULT_TENANT = 't1';
+
+/** One NDJSON line the parent writes to this host's stdin. */
+interface InboundMessage {
+  method?: string;
+  params?: Record<string, unknown>;
+  tenant?: string;
+}
 
 /** Routing metadata attached to each emitted envelope (X9b-2). */
 type Routing = { scope: 'tenant'; tenant: string } | { scope: 'shared'; tenants: string[] };
@@ -359,6 +378,80 @@ async function main(): Promise<void> {
     }
   }
 
+  // TUI boxes (PF-AREQ3, specs/Plugin-Framework.md § Box size): the last box per
+  // `(tenant, contribution)`, delivered to a consumer worker as a `resize`
+  // contribution event once that worker has activated. The server replays the
+  // boxes it kept right after this host's `hello`, so stdin is read from before
+  // the handshake: a box that arrives while the workers start is kept and
+  // delivered to each worker after its `activate`.
+  const boxes = new BoxMemory();
+  const consumerPlugins = new Set(admitted.filter(d => !d.provides).map(d => d.id));
+  /** The consumer workers that have activated, as `${tenant ?? ''}\0${pluginId}`. */
+  const activated = new Set<string>();
+  const workerKey = (pluginId: string, tenant: string | undefined): string =>
+    `${tenant ?? ''}\u0000${pluginId}`;
+  const hasActivated = (pluginId: string, tenant: string | undefined): boolean =>
+    tenant !== undefined
+      ? activated.has(workerKey(pluginId, tenant))
+      : [...activated].some(k => k.endsWith(`\u0000${pluginId}`));
+  const deliverBox = (kept: KeptBox, tenant: string | undefined): void => {
+    const pluginId = pluginOfContribution(kept.contributionId);
+    try {
+      host.sendConsumerEvent(pluginId, resizeEvent(kept), tenant);
+    } catch (err) {
+      logErr(`box delivery to ${pluginId} failed: ${String(err)}`);
+    }
+  };
+  /** A consumer worker activated: tell it the boxes kept for it. */
+  const onConsumerActivated = (pluginId: string, tenant: string | undefined): void => {
+    activated.add(workerKey(pluginId, tenant));
+    for (const kept of boxes.forWorker(pluginId, tenant)) deliverBox(kept, tenant);
+  };
+
+  /** Keep a reported box and deliver it to its worker if that has activated. */
+  const applyResize = (msg: InboundMessage): void => {
+    const p = msg.params;
+    const contributionId =
+      p && typeof p['contributionId'] === 'string' ? p['contributionId'] : undefined;
+    if (!p || !contributionId) return;
+    const pluginId = pluginOfContribution(contributionId);
+    if (!consumerPlugins.has(pluginId)) return;
+    const box = parseBox(p['box']);
+    if (!box) {
+      logErr(`contribution/resize for ${contributionId}: not a box; dropped`);
+      return;
+    }
+    const tenant = typeof msg.tenant === 'string' ? msg.tenant : undefined;
+    const surface = typeof p['surface'] === 'string' && p['surface'] === 'web' ? 'web' : 'tui';
+    const kept: KeptBox = { tenant, contributionId, surface, box };
+    boxes.record(kept);
+    if (hasActivated(pluginId, tenant)) deliverBox(kept, tenant);
+  };
+
+  // Inbound lines from the parent. A `contribution/resize` is applied as it
+  // arrives (kept, and delivered once its worker has activated); every other
+  // line waits until the host is ready, as it always has.
+  let ready = false;
+  const held: InboundMessage[] = [];
+  const rl = createInterface({ input: process.stdin });
+  rl.on('line', (line: string) => {
+    const trimmed = line.trim();
+    if (!trimmed) return;
+    let msg: InboundMessage;
+    try {
+      msg = JSON.parse(trimmed) as InboundMessage;
+    } catch {
+      return;
+    }
+    if (msg.method === 'contribution/resize') {
+      applyResize(msg);
+    } else if (ready) {
+      applyMessage(msg);
+    } else {
+      held.push(msg);
+    }
+  });
+
   // The `hello` handshake (protocol 1.1), one per tenant with the manifests of
   // the plugins that tenant has enabled, before any plugin runs: the core
   // learns each plugin's declared slots (`contributes.slots[]`) before the
@@ -402,6 +495,7 @@ async function main(): Promise<void> {
       try {
         await host.startConsumer(c.dir, undefined, 'shared');
         consumerIds.push(c.id);
+        onConsumerActivated(c.id, undefined);
       } catch (err) {
         logErr(`shared consumer ${c.id} failed to start: ${String(err)}`);
       }
@@ -411,6 +505,7 @@ async function main(): Promise<void> {
         try {
           await host.startConsumer(c.dir, tenant, 'tenant');
           if (!consumerIds.includes(c.id)) consumerIds.push(c.id);
+          onConsumerActivated(c.id, tenant);
         } catch (err) {
           logErr(`consumer ${c.id} failed to start for tenant ${tenant}: ${String(err)}`);
         }
@@ -429,20 +524,7 @@ async function main(): Promise<void> {
   // Inbound `contribution/event`s from the parent (the LiveView round-trip): route
   // each to the consumer named by the contribution id's `{pluginId}:...` prefix,
   // for the tenant the parent tagged it with (X9b-2).
-  const rl = createInterface({ input: process.stdin });
-  rl.on('line', (line: string) => {
-    const trimmed = line.trim();
-    if (!trimmed) return;
-    let msg: { method?: string; params?: Record<string, unknown>; tenant?: string };
-    try {
-      msg = JSON.parse(trimmed) as {
-        method?: string;
-        params?: Record<string, unknown>;
-        tenant?: string;
-      };
-    } catch {
-      return;
-    }
+  const applyMessage = (msg: InboundMessage): void => {
     // Protocol 1.2: a configuration reload changed a plugin's option values for
     // one tenant. Re-resolve them for that tenant's running workers and tell each
     // plugin through `onOptionsChanged`, without restarting anything. Only a
@@ -483,49 +565,35 @@ async function main(): Promise<void> {
       }
       return;
     }
-    if (
-      (msg.method !== 'contribution/event' && msg.method !== 'contribution/resize') ||
-      !msg.params
-    ) {
+    if (msg.method !== 'contribution/event' || !msg.params) {
       return;
     }
     const p = msg.params;
     const contributionId =
       typeof p['contributionId'] === 'string' ? p['contributionId'] : undefined;
     if (!contributionId) return;
-    const pluginId = contributionId.includes(':')
-      ? contributionId.slice(0, contributionId.indexOf(':'))
-      : contributionId;
+    const pluginId = pluginOfContribution(contributionId);
     if (!consumerIds.includes(pluginId)) return;
     const tenant = typeof msg.tenant === 'string' ? msg.tenant : undefined;
     const surface = typeof p['surface'] === 'string' && p['surface'] === 'tui' ? 'tui' : 'web';
-    let event: ContributionEvent;
-    if (msg.method === 'contribution/resize') {
-      // The X8b TUI resize round-trip: the plugin's panel box changed size. Deliver
-      // it to the still-live consumer worker as a typed `resize` contribution event
-      // carrying the new box so the plugin can re-render.
-      event = {
-        contributionId,
-        surface,
-        type: 'resize',
-        value: p['box'],
-      };
-    } else {
-      const ev = (p['event'] as Record<string, unknown> | undefined) ?? p;
-      event = {
-        contributionId,
-        surface,
-        type: typeof ev['type'] === 'string' ? (ev['type'] as string) : 'action',
-        ...(typeof ev['name'] === 'string' ? { name: ev['name'] as string } : {}),
-        ...(ev['value'] !== undefined ? { value: ev['value'] } : {}),
-      };
-    }
+    const ev = (p['event'] as Record<string, unknown> | undefined) ?? p;
+    const event: ContributionEvent = {
+      contributionId,
+      surface,
+      type: typeof ev['type'] === 'string' ? (ev['type'] as string) : 'action',
+      ...(typeof ev['name'] === 'string' ? { name: ev['name'] as string } : {}),
+      ...(ev['value'] !== undefined ? { value: ev['value'] } : {}),
+    };
     try {
       host.sendConsumerEvent(pluginId, event, tenant);
     } catch (err) {
       logErr(`event routing to ${pluginId} failed: ${String(err)}`);
     }
-  });
+  };
+
+  // The lines that arrived while the workers started, in order.
+  ready = true;
+  for (const msg of held.splice(0)) applyMessage(msg);
 
   const shutdown = async (): Promise<void> => {
     rl.close();

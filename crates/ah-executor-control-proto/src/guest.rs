@@ -88,6 +88,18 @@ pub enum GuestRequest {
     /// Stop the runner (the host is tearing the guest down). Answered by
     /// [`GuestReply::Ack`].
     Shutdown,
+    /// Apply the session's starting-point delta inside the guest (D10, Batch
+    /// K2c-2): `delta` is an `ah_workspace_delta::WorkspaceDelta` (VCS-tracked
+    /// files only), applied through `ah-repo` to the repository at
+    /// `workspace_path`, which the guest's image holds at the delta's
+    /// ancestor. Sent by the provisioner once the guest answers, before the
+    /// bundle; answered by the guest's `call` itself (no runner needed) with
+    /// [`GuestReply::Ack`], or [`GuestReply::Refused`] when it does not apply
+    /// cleanly. Nothing is mounted from the host.
+    ApplyStartingPoint {
+        workspace_path: String,
+        delta: serde_json::Value,
+    },
 }
 
 impl GuestRequest {
@@ -99,6 +111,7 @@ impl GuestRequest {
             GuestRequest::RefreshRecordingToken(_) => "refresh_recording_token",
             GuestRequest::Status => "status",
             GuestRequest::Shutdown => "shutdown",
+            GuestRequest::ApplyStartingPoint { .. } => "apply_starting_point",
         }
     }
 }

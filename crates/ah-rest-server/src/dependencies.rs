@@ -112,9 +112,8 @@ type RequestDefinerPosture = (bool, bool, bool, bool, bool, bool, bool, bool);
 /// Session prompt snapshots (Enabled-Practices EP2) are recorded once and read
 /// back by the dispatch of a session placed on an organization's executor,
 /// signed for the session's organization: SELECT and INSERT only, no
-/// sequence. The session index's entries are written, read and deleted (a
-/// re-import) and their blind-index tokens inserted, read and deleted, never
-/// updated (Fleet-Session-Archive.md §4; no sequence). The chat-platform
+/// sequence. The session index's entries are the tenant's rows of
+/// `conversations` (below; Fleet-Session-Archive.md §4). The chat-platform
 /// installs are created by the install callbacks, read by the install routes
 /// and the chat-install placement info, and given new metadata or revoked
 /// (an UPDATE), in their organization's signed transaction; nothing deletes
@@ -128,8 +127,13 @@ type RequestDefinerPosture = (bool, bool, bool, bool, bool, bool, bool, bool);
 /// is read, written, rewritten and removed by its member alone, in a
 /// transaction signed for the organization and the member: all four
 /// privileges, no sequence, and the RESTRICTIVE owner policy
-/// ([`RelationAccess::member_owner`]).
-const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 28] = [
+/// ([`RelationAccess::member_owner`]). So is the history's content store
+/// ([`ah_local_db::HISTORY_CONTENT_TABLES`], FSA12 after SDS3):
+/// `history_sync_cursors` with the same owner policy, `conversations` with
+/// the owner policy that also admits the tenant's coding sessions
+/// (`owner_user_id = '' OR owner_user_id = current_user_id()`,
+/// [`ah_local_db::hosted_history_owner_predicate_of`]).
+const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 30] = [
     ("binding_budgets", "DELETE,INSERT,SELECT,UPDATE", ""),
     ("chat_accounts", "DELETE,INSERT,SELECT,UPDATE", ""),
     ("chat_backfill_cursors", "DELETE,INSERT,SELECT,UPDATE", ""),
@@ -147,6 +151,7 @@ const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 28] = [
     ("chat_sync_listings", "DELETE,INSERT,SELECT,UPDATE", ""),
     ("cloud_image_intents", "SELECT", ""),
     ("conversation_dispatches", "INSERT,SELECT,UPDATE", ""),
+    ("conversations", "DELETE,INSERT,SELECT,UPDATE", ""),
     ("drafts", "DELETE,INSERT,SELECT,UPDATE", ""),
     ("events", "SELECT", ""),
     ("execution_contracts", "INSERT,SELECT", ""),
@@ -154,6 +159,7 @@ const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 28] = [
     ("execution_profile_bindings", "INSERT,SELECT", ""),
     ("execution_profile_revisions", "INSERT,SELECT", ""),
     ("fs_snapshots", "DELETE,INSERT,SELECT", "USAGE"),
+    ("history_sync_cursors", "DELETE,INSERT,SELECT,UPDATE", ""),
     ("image_gc_reconciliation_runs", "SELECT", ""),
     ("imported_sessions", "INSERT,SELECT,UPDATE", ""),
     (
@@ -2286,7 +2292,7 @@ async fn validate_real_hosted_session_delivery_posture(
                 worker: None,
                 member_owner: false,
             }
-        } else if ah_local_db::SYNC_STATE_TABLES.contains(&tenant_table) {
+        } else if ah_local_db::is_hosted_history_owner_relation(tenant_table) {
             RelationAccess {
                 member_owner: true,
                 ..RelationAccess::default()
@@ -3591,8 +3597,11 @@ struct RelationAccess<'a> {
     /// The relation's rows each belong to one member: it carries, besides the
     /// tenant floor, exactly the RESTRICTIVE
     /// [`ah_local_db::HOSTED_HISTORY_OWNER_POLICY`] for every command, scoped
-    /// to the request role alone, `owner_user_id = current_user_id()` as both
-    /// `USING` and `WITH CHECK` (the chat history's sync state, FSA12).
+    /// to the request role alone, with the relation's owner predicate
+    /// ([`ah_local_db::hosted_history_owner_predicate_of`]) as both `USING`
+    /// and `WITH CHECK`: `owner_user_id = current_user_id()`, and on
+    /// `conversations` also `owner_user_id = ''` (the chat history's sync
+    /// state and content store, FSA12).
     member_owner: bool,
 }
 
@@ -3714,8 +3723,10 @@ const LOGIN_REQUESTS_OWNER_ACCESS: OwnerAccess<'static> = OwnerAccess {
 ///
 /// With `access.member_owner`, the relation carries exactly one more policy:
 /// the RESTRICTIVE [`ah_local_db::HOSTED_HISTORY_OWNER_POLICY`] for every
-/// command, scoped to the request role alone, with
-/// `owner_user_id = current_user_id()` as both `USING` and `WITH CHECK`.
+/// command, scoped to the request role alone, with the relation's owner
+/// predicate ([`ah_local_db::hosted_history_owner_predicate_deparsed`]:
+/// `owner_user_id = current_user_id()`, on `conversations` OR-ed with
+/// `owner_user_id = ''`) as both `USING` and `WITH CHECK`.
 /// Dropped, widened to PERMISSIVE (which would OR it into the floor), scoped
 /// to another role or given another predicate, it refuses the boot: the
 /// relation's rows would be readable across the members of an organization.
@@ -3812,9 +3823,9 @@ async fn validate_real_hosted_signed_request_tenant_relation(
                  AND policy.polcmd = '*' AND NOT policy.polpermissive \
                  AND policy.polroles = ARRAY[($2::name)::regrole::oid] \
                  AND translate(pg_get_expr(policy.polqual, policy.polrelid), ' ()', '') \
-                     = format('owner_user_id=%s.current_user_id', $4) \
+                     = $25 \
                  AND translate(pg_get_expr(policy.polwithcheck, policy.polrelid), ' ()', '') \
-                     = format('owner_user_id=%s.current_user_id', $4))), \
+                     = $25)), \
            (SELECT COUNT(*) = 2 + CASE WHEN $8 THEN 1 ELSE 0 END \
                                 + CASE WHEN $21 THEN 1 ELSE 0 END \
                                 + CASE WHEN $17 THEN 1 ELSE 0 END \
@@ -3942,6 +3953,10 @@ async fn validate_real_hosted_signed_request_tenant_relation(
     .bind(owner.and_then(|owner| owner.update_policy).unwrap_or(""))
     .bind(member_owner)
     .bind(ah_local_db::HOSTED_HISTORY_OWNER_POLICY)
+    .bind(
+        ah_local_db::hosted_history_owner_predicate_deparsed(tenant_table, &names.sec_schema)
+            .unwrap_or_default(),
+    )
     .fetch_optional(pool)
     .await
     .with_context(|| format!("inspect {relation_kind} posture for {tenant_table}"))?;

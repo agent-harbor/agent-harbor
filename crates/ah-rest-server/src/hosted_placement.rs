@@ -869,6 +869,7 @@ pub fn execute_agent_request(
         // Filled in at dispatch (`placed_prompt_snapshot`), from the
         // snapshot `place_session` recorded.
         prompt_snapshot: None,
+        session_deadline_unix: None,
     }
 }
 
@@ -1289,15 +1290,28 @@ async fn dispatch_request(
         resume.prompt_snapshot = placed_prompt_snapshot(state, tenant, &job.session_id).await?;
         return Ok(request);
     }
+    // Only an agent launch carries the session's deadline; nothing else
+    // reads the placement here.
+    let deadline = if matches!(request, PullRpcRequest::ExecuteAgent { .. }) {
+        hosted_session_deadline_unix(state, tenant, &job.session_id).await?
+    } else {
+        None
+    };
     let PullRpcRequest::ExecuteAgent {
         agent,
         credential_env,
         prompt_snapshot,
+        session_deadline_unix,
         ..
     } = &mut request
     else {
         return Ok(request);
     };
+    // The session's hard deadline (D5), which a guest-mode host never lets
+    // the session's guest outlive (Batch K2c-2). Computed from the placement
+    // at every dispatch, so a dispatch recovered after a restart carries the
+    // same deadline as the first.
+    *session_deadline_unix = deadline;
     if agent.as_str() != ah_executor_control_proto::MANAGER_HARNESS_AGENT {
         *prompt_snapshot = placed_prompt_snapshot(state, tenant, &job.session_id).await?;
         return Ok(request);
@@ -1326,6 +1340,28 @@ async fn dispatch_request(
         },
     );
     Ok(request)
+}
+
+/// A placed session's hard deadline in Unix seconds
+/// ([`ah_local_db::hosted_session_deadline`]: when it was placed plus the
+/// server's maximum session lifetime, `max_session_lifetime_secs`), or `None`
+/// when the session has no placement or its placement time does not parse.
+async fn hosted_session_deadline_unix(
+    state: &AppState,
+    tenant: &TenantContext,
+    session_id: &str,
+) -> anyhow::Result<Option<i64>> {
+    let assignment = HostedExecutorAssignmentStore::for_database(state.db.as_ref(), tenant)
+        .get(session_id)
+        .await
+        .map_err(|err| anyhow::anyhow!("read the session's placement: {err}"))?;
+    Ok(assignment.and_then(|assignment| {
+        ah_local_db::hosted_session_deadline(
+            &assignment.assigned_at,
+            state.config.platform.max_session_lifetime_secs(),
+        )
+        .map(|deadline| deadline.timestamp())
+    }))
 }
 
 /// What [`placement_prompt`] reads of a session about to be placed.

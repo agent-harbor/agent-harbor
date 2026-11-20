@@ -59,6 +59,7 @@ pub mod role;
 pub mod runtime_grant_projection;
 pub mod schema;
 pub mod site_pack;
+pub mod site_pack_promotion;
 pub mod slots;
 pub mod store;
 #[cfg(any(test, feature = "test-support"))]
