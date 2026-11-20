@@ -485,7 +485,7 @@ impl SessionForkScope {
 }
 
 /// Whether the server at `base_url` holds `session_id` yet.
-enum SessionReadiness {
+pub(crate) enum SessionReadiness {
     /// It serves the session.
     Ready,
     /// Not yet: the server is not listening, or does not know the session.
@@ -497,7 +497,7 @@ enum SessionReadiness {
 
 /// Ask the server at `base_url` for `session_id`, the way `ah session show`
 /// does, to learn whether a fork of it can be taken there yet.
-async fn session_readiness(
+pub(crate) async fn session_readiness(
     base_url: &str,
     auth: &ah_rest_client::AuthConfig,
     session_id: &str,
@@ -509,7 +509,7 @@ async fn session_readiness(
     let Ok(headers) = auth.headers() else {
         return SessionReadiness::Unknown;
     };
-    let Ok(client) = reqwest::Client::builder()
+    let Ok(client) = ah_rest_client::trust::client_builder(base_url)
         .no_proxy()
         .timeout(std::time::Duration::from_secs(5))
         .build()

@@ -1992,7 +1992,7 @@ fn an_unreadable_state_is_an_exit_only_when_the_pid_is_gone() {
 
 /// The members `remember` / `remember_tree` proved, as a sorted PID list
 /// (only those still the live process they were proven as).
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn survivors_sorted(guard: &Guard) -> Vec<i32> {
     let mut survivors = guard.survivors();
     survivors.sort_unstable();
@@ -2002,17 +2002,21 @@ fn survivors_sorted(guard: &Guard) -> Vec<i32> {
 /// `remember_tree` proves exactly what a complete table listing proves —
 /// nested children, a `setsid()` leader and its child — and makes no listing
 /// of the process table (`specs/Agent-Anti-Halting.md` § "Membership refresh
-/// cost"). Exclusive: the listing counter is process-wide.
-#[cfg(target_os = "linux")]
+/// cost"). Exclusive: the listing counter is process-wide. On macOS, which has
+/// no `setsid` command, `python3` makes the session leader.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 #[serial_test::serial(process_state)]
 fn remember_tree_proves_what_the_table_walk_proves_without_listing_it() {
     logged(
         "remember_tree_proves_what_the_table_walk_proves_without_listing_it",
         |log| {
-            let tree = Tree::spawn(
-                "sleep 600 & sh -c 'sleep 600 & wait' & setsid sh -c 'sleep 600 & wait' & wait",
-            )?;
+            let tree = Tree::spawn(if cfg!(target_os = "linux") {
+                "sleep 600 & sh -c 'sleep 600 & wait' & setsid sh -c 'sleep 600 & wait' & wait"
+            } else {
+                "sleep 600 & sh -c 'sleep 600 & wait' & python3 -c 'import os; os.setsid(); \
+                 os.execvp(\"sh\", [\"sh\", \"-c\", \"sleep 600 & wait\"])' & wait"
+            })?;
             // sleep, sh, its sleep, the setsid sh, its sleep.
             let listed = tree.descendants(5)?;
             let mut by_table = armed(&tree)?;

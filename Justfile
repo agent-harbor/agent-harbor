@@ -928,6 +928,16 @@ check-darwin-user-activation:
 check-static-shim:
     ./scripts/check-static-shim-invariants.sh
 
+# The one-click cloud launcher templates under packaging/cloud-launchers/, run
+# through the real offline validators (tofu validate on every Terraform module
+# and the OCI stack, cfn-lint, bicep build == azuredeploy.json, packer
+# validate) and then the crate's test, which feeds every rendered first-boot
+# document to `cloud-init schema`. Nothing touches a cloud; `tofu init` and
+# `packer init` download provider plugins from the public registries.
+validate-cloud-launchers:
+    "{{root-dir}}/packaging/cloud-launchers/validate-offline.sh"
+    AH_REQUIRE_CLOUD_VALIDATORS=1 just test-rust-package-focused ah-cloud-bootstrap
+
 # Build the mock-agent ACP example client.
 #
 # Separate from `build-rust-test-binaries` on purpose: `--example` is a GLOBAL
@@ -4878,6 +4888,14 @@ test-build-oq-from-cargo-lock:
 # package, and the deb and rpm do not (real nfpm packages).
 test-nfpm-oq-conflict:
     @python3 "{{root-dir}}/tests/nfpm_oq_conflict_test.py"
+
+# Validate that the .apk of agent-harbor and agent-harbor-cli, and no other
+# package, installs the snapshot daemon's OpenRC service, and that the
+# maintainer scripts give the OpenRC steps (real nfpm packages, IS-M6).
+# AH_OPENRC_CONTAINER_TEST=1 also loads the script with openrc-run in an
+# alpine container (needs docker).
+test-nfpm-openrc-service:
+    @python3 "{{root-dir}}/tests/nfpm_openrc_service_test.py"
 
 # Validate that the Nix-bundler agent-harbor-fs .deb and .rpm link the same
 # executables beside the bundler's own link, and that the whole agent-harbor

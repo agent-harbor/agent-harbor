@@ -2,7 +2,12 @@
   "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#",
   "contentVersion": "1.0.0.0",
   "metadata": {
-    "description": "Agent Harbor OSS fleet hub on Azure. Generated from main.bicep (bicep build main.bicep --outfile azuredeploy.json); hand-compiled equivalent when the Bicep CLI was unavailable."
+    "_generator": {
+      "name": "bicep",
+      "version": "0.36",
+      "templateHash": "17505191615858460473"
+    },
+    "description": "Agent Harbor OSS fleet hub on Azure: one VM from the Community Gallery image, a static public IP, a network security group (TCP 22 from sshCidr, TCP 80 and 443, UDP 9443) and a retained data disk mounted at /var/lib/ah."
   },
   "parameters": {
     "location": {
@@ -42,12 +47,21 @@
         "description": "Community Gallery image version. Use the AgentHarborOssHub-arm64 definition with an Ampere (ps) size."
       }
     },
+    "adminUser": {
+      "type": "string",
+      "defaultValue": "azureuser",
+      "minLength": 1,
+      "maxLength": 32,
+      "metadata": {
+        "description": "OS account the SSH key is installed for (password login is off). Not \"admin\" or another name Azure reserves."
+      }
+    },
     "adminSshPublicKey": {
       "type": "string",
       "minLength": 20,
       "maxLength": 1024,
       "metadata": {
-        "description": "OpenSSH public key for break-glass access (user azureuser; password login is off)."
+        "description": "OpenSSH public key for break-glass access (account adminUser; password login is off)."
       }
     },
     "sshCidr": {
@@ -166,7 +180,7 @@
     "safeExtraSans": "[if(equals(length(split(parameters('tlsExtraSans'), variables('unsafeCharsWithSpace'))), 1), parameters('tlsExtraSans'), string(int('launcher-input-rejected')))]",
     "safeCertFile": "[if(equals(length(split(parameters('customCertificateFile'), variables('unsafeCharsWithSpace'))), 1), parameters('customCertificateFile'), string(int('launcher-input-rejected')))]",
     "safeKeyFile": "[if(equals(length(split(parameters('customKeyFile'), variables('unsafeCharsWithSpace'))), 1), parameters('customKeyFile'), string(int('launcher-input-rejected')))]",
-    "tlsCoherent": "[and(or(empty(parameters('publicDomain')), not(empty(parameters('acmeEmail'))), equals(parameters('tlsMode'), 'custom'), equals(parameters('tlsMode'), 'internal-ca')), equals(empty(parameters('customCertificateFile')), empty(parameters('customKeyFile'))))]",
+    "tlsCoherent": "[and(or(or(or(empty(parameters('publicDomain')), not(empty(parameters('acmeEmail')))), equals(parameters('tlsMode'), 'custom')), equals(parameters('tlsMode'), 'internal-ca')), equals(empty(parameters('customCertificateFile')), empty(parameters('customKeyFile'))))]",
     "checkedTlsMode": "[if(variables('tlsCoherent'), parameters('tlsMode'), string(int('launcher-input-rejected')))]",
     "publicIpName": "[format('{0}-ip', parameters('vmName'))]",
     "nsgName": "[format('{0}-nsg', parameters('vmName'))]",
@@ -363,15 +377,15 @@
         },
         "osProfile": {
           "computerName": "[take(parameters('vmName'), 15)]",
-          "adminUsername": "azureuser",
-          "customData": "[base64(replace(replace(replace(replace(replace(replace(replace(replace(replace(variables('cloudConfigTemplate'), '@@VM_ID@@', variables('safeVmName')), '@@SSH_KEY@@', variables('safeSshKey')), '@@SSH_CIDR@@', variables('safeSshCidr')), '@@TLS_SANS@@', if(empty(parameters('tlsExtraSans')), reference(resourceId('Microsoft.Network/publicIPAddresses', variables('publicIpName'))).ipAddress, format('{0},{1}', reference(resourceId('Microsoft.Network/publicIPAddresses', variables('publicIpName'))).ipAddress, variables('safeExtraSans')))), '@@TLS_MODE@@', variables('checkedTlsMode')), '@@PUBLIC_DOMAIN@@', variables('safePublicDomain')), '@@ACME_EMAIL@@', variables('safeAcmeEmail')), '@@CUSTOM_CERT_FILE@@', variables('safeCertFile')), '@@CUSTOM_KEY_FILE@@', variables('safeKeyFile')))]",
+          "adminUsername": "[parameters('adminUser')]",
+          "customData": "[base64(replace(replace(replace(replace(replace(replace(replace(replace(replace(variables('cloudConfigTemplate'), '@@VM_ID@@', variables('safeVmName')), '@@SSH_KEY@@', variables('safeSshKey')), '@@SSH_CIDR@@', variables('safeSshCidr')), '@@TLS_SANS@@', if(empty(parameters('tlsExtraSans')), reference(resourceId('Microsoft.Network/publicIPAddresses', variables('publicIpName')), '2023-11-01').ipAddress, format('{0},{1}', reference(resourceId('Microsoft.Network/publicIPAddresses', variables('publicIpName')), '2023-11-01').ipAddress, variables('safeExtraSans')))), '@@TLS_MODE@@', variables('checkedTlsMode')), '@@PUBLIC_DOMAIN@@', variables('safePublicDomain')), '@@ACME_EMAIL@@', variables('safeAcmeEmail')), '@@CUSTOM_CERT_FILE@@', variables('safeCertFile')), '@@CUSTOM_KEY_FILE@@', variables('safeKeyFile')))]",
           "linuxConfiguration": {
             "disablePasswordAuthentication": true,
             "provisionVMAgent": true,
             "ssh": {
               "publicKeys": [
                 {
-                  "path": "/home/azureuser/.ssh/authorized_keys",
+                  "path": "[format('/home/{0}/.ssh/authorized_keys', parameters('adminUser'))]",
                   "keyData": "[variables('safeSshKey')]"
                 }
               ]
@@ -399,15 +413,15 @@
   "outputs": {
     "publicIpAddress": {
       "type": "string",
-      "value": "[reference(resourceId('Microsoft.Network/publicIPAddresses', variables('publicIpName'))).ipAddress]"
+      "value": "[reference(resourceId('Microsoft.Network/publicIPAddresses', variables('publicIpName')), '2023-11-01').ipAddress]"
     },
     "hubUrl": {
       "type": "string",
-      "value": "[format('https://{0}', reference(resourceId('Microsoft.Network/publicIPAddresses', variables('publicIpName'))).ipAddress)]"
+      "value": "[format('https://{0}', reference(resourceId('Microsoft.Network/publicIPAddresses', variables('publicIpName')), '2023-11-01').ipAddress)]"
     },
     "fqdn": {
       "type": "string",
-      "value": "[if(empty(parameters('dnsLabel')), '', reference(resourceId('Microsoft.Network/publicIPAddresses', variables('publicIpName'))).dnsSettings.fqdn)]"
+      "value": "[if(empty(parameters('dnsLabel')), '', reference(resourceId('Microsoft.Network/publicIPAddresses', variables('publicIpName')), '2023-11-01').dnsSettings.fqdn)]"
     },
     "dataDiskId": {
       "type": "string",

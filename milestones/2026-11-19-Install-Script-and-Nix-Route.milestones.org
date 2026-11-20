@@ -381,10 +381,10 @@
 
 ** IS-M6: Alpine runs the snapshot daemon under OpenRC, and the completion step matches the init system
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :complexity: medium
    :requires: linux, docker
-   :next_steps: Draft the spec text for the OpenRC service and the completion step (S4 step 7) for approval; write the .apk contents test first.
+   :next_steps: Operator approval of the spec draft (D1 to D3: S4 steps 5 and 7, Linux Hot-Upgrade Requirements), then land the spec text; the code is on agents. Run the Alpine end-to-end case once the release .apk exists.
    :END:
 
    Operator answer of 2026-11-20, item 7 (Q3/Q11). Closes
@@ -393,13 +393,41 @@
    it out on Alpine.
 
 *** Deliverables
-    - [ ] The .apk ships an OpenRC service for ah-fs-snapshots-daemon.
-    - [ ] The completion message gives the step for the host's init system (systemd, or rc-update/rc-service on Alpine), and S4 step 7 says so once approved.
+    - [X] The .apk ships an OpenRC service for ah-fs-snapshots-daemon: packaging/openrc/ah-fs-snapshots-daemon (openrc-run, supervise-daemon, `need localmount`; before start it creates /run/agentharborfsd 0750 root:agent-harbor, the socket unit's DirectoryMode and SocketGroup, and the daemon binds the socket 0660 with its directory's owner and group), installed as /etc/init.d/ah-fs-snapshots-daemon, mode 0755, by an nFPM `packager: apk` entry in agent-harbor.yaml and agent-harbor-cli.yaml only (not agent-harbor-fs). ${OPENRC_DIR} is expanded by scripts/build-lightweight-packages.sh and the 24 package-upgrade test scripts. Landed on agents, 2026-11-20.
+    - [X] The package's maintainer scripts: postinstall.sh prints the OpenRC steps when the init script is installed (the same addgroup, rc-update and rc-service lines as install.sh), and does not add the service to a runlevel or start it, as deb/rpm do not enable the systemd socket; preremove.sh stops the service and removes it from every runlevel on final removal only. Landed on agents, 2026-11-20.
+    - [X] The completion message gives the step for the host's init system: install/install.sh prints `sudo addgroup "$USER" agent-harbor`, `sudo rc-update add ah-fs-snapshots-daemon default` and `sudo rc-service ah-fs-snapshots-daemon start` on Alpine, the systemd step elsewhere. Landed on agents, 2026-11-20.
+    - [ ] S4 step 7 (and step 5, and Linux Hot-Upgrade Requirements) say so once approved: draft D1 to D3 written 2026-11-20 for approval, not applied.
+
+*** Spec Changes
+    - spec: specs/Packaging.md
+      sections: Native Installation Flow (Linux) steps 5 and 7; Linux Hot-Upgrade Requirements
+      summary: The .apk installs the OpenRC service instead of the systemd units; the completion step on Alpine is addgroup, rc-update add and rc-service start; the OpenRC service's rendezvous, and that on Alpine the daemon is not replaced without the operator's restart.
+      approval: pending (IS-M6 draft D1 to D3)
 
 *** Verification
     - test_name: just test-install-script-native-routes (completion step)
-      description: Written first: on a faked Alpine the completion message names the OpenRC commands; elsewhere the systemd ones.
-      status: pending (not written)
+      file: tests/install-script-native-routes-test
+      description: Written first: on a faked Alpine the completion message for agent-harbor and agent-harbor-cli names `sudo addgroup "$USER" agent-harbor`, the rc-update and rc-service commands and neither systemctl nor gpasswd; agent-harbor-fs names no service step; on faked Fedora and Arch, and on the faked Ubuntu completion case, the systemd step and no OpenRC command.
+      status: passing (6 of 284 checks failed with install/install.sh at HEAD, reproduced 2026-11-20 by restoring HEAD's install.sh: the three OpenRC lines missing for agent-harbor and agent-harbor-cli; all 284 pass in the working tree)
+      allowed_mocks: As the posix-entry test (tests/lib/install-script-harness.sh).
+    - test_name: just test-nfpm-openrc-service
+      file: tests/nfpm_openrc_service_test.py
+      description: Real nfpm packages from the real configs. The agent-harbor and agent-harbor-cli .apk carry etc/init.d/ah-fs-snapshots-daemon, -rwxr-xr-x, starting with #!/sbin/openrc-run and equal to the repository file; their .deb, .rpm and Arch packages do not (and carry the systemd socket: vacuity guard); the agent-harbor-fs .apk does not. The script passes `sh -n` and matches the systemd units (socket path from ListenStream and ExecStart, checkpath mode and owner from DirectoryMode, SocketUser and SocketGroup, `need localmount`). postinstall.sh prints the OpenRC steps with the init script installed and only the systemd step with the systemd units; preremove.sh calls `rc-service ... stop` and `rc-update --all del` on final removal and nothing on upgrade. Every script that expands ${SYSTEMD_DIR} also expands ${OPENRC_DIR}.
+      status: passing (written first: 27 subtest failures and 2 errors on the tree before the init script, the config entries and the expanders; the postinstall and preremove cases each failed alone with HEAD's hook restored; all 7 cases pass in the working tree, with the container case below; tests/nfpm_oq_conflict_test.py also passes); CI's lint job runs it and just test-nfpm-oq-conflict, which tests/install-script-ci-contract-test requires
+      falsifying_mutation: Dropping `packager: apk` from agent-harbor.yaml puts the script in its deb, rpm and Arch packages (3 subtest failures), and mode 0644 gives -rw-r--r-- (1 failure); both run 2026-11-20 and reverted. A missing expander line or a socket directory mode other than the socket unit's also fails it.
+      allowed_mocks: Stand-in payload binaries (tests/nfpm_oq_conflict_test.py); the hooks run against test-only service-file paths and fake rc-service/rc-update that record their arguments, since the real ones would change the host's /etc and runlevels.
+    - test_name: AH_OPENRC_CONTAINER_TEST=1 just test-nfpm-openrc-service (container case)
+      file: tests/nfpm_openrc_service_test.py (OpenRcServiceContainerTest)
+      description: In an alpine:3.19 container it creates and removes by ID, with openrc installed: `describe`, `rc-update add` and `rc-update -u` (dependencies resolve), `rc-service start` with a stand-in daemon creates /run/agentharborfsd as 750 root:agent-harbor and the stand-in's socket file, `stop` removes it, and `rc-update --all del` leaves no runlevel link.
+      status: passing (2026-11-20, docker on the development host). Separately checked by hand the same day: without the agent-harbor group, `rc-service start` fails ("checkpath: owner `root:agent-harbor' not found") and creates no directory.
+      allowed_mocks: The stand-in daemon is a shell loop; the real daemon needs root ZFS/Btrfs access, and the property is OpenRC's handling of the script.
+    - test_name: Alpine end-to-end (ci.yml verify-install-script alpine:latest, or a real Alpine host)
+      description: The real .apk installed on Alpine, the service started with the real daemon, and `ah` reaching it as a member of agent-harbor.
+      status: pending (not run: needs the release packages and IS-M4's signed Alpine repository, or a local unsigned repository)
+
+*** Outstanding Tasks
+    - [ ] Operator approval of the spec draft D1 to D3 (S4 steps 5 and 7, Linux Hot-Upgrade Requirements).
+    - [ ] D3 records that on Alpine the privileged daemon is replaced only by the operator's restart (no socket activation, so no --idle-exit-after); decide whether that is accepted or needs a deliverable against specs/Daemon-Hot-Upgrades.md.
 
 ** IS-M7: The macOS launcher matches the activation design
    :PROPERTIES:

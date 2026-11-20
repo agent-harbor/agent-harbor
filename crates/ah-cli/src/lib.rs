@@ -1196,6 +1196,9 @@ pub fn runs_the_daemon(command: &Option<Commands>) -> bool {
 pub use clap::Parser;
 
 #[cfg(test)]
+mod ca_trust_tests;
+
+#[cfg(test)]
 mod daemon_entry_point_tests {
     /// Every command line that starts the daemon is recognised as one, so it
     /// drops the telemetry table it inherited and exports the host's own

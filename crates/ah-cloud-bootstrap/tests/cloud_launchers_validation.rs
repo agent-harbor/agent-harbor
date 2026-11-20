@@ -20,10 +20,19 @@
 //! to the constructs the templates use and fails loudly on any other. For Azure
 //! the ARM expressions are not evaluated: the test checks that the `customData`
 //! expression substitutes each placeholder of the embedded document with the
-//! expected parameter and then performs that substitution itself. Whether a
-//! cloud accepts a template (`terraform validate` needs provider plugins,
-//! `cfn-lint` and the Bicep CLI are not part of the dev shell) is NOT
-//! established by this file.
+//! expected parameter and then performs that substitution itself.
+//!
+//! Two real validators run from here when they are installed (the dev shell
+//! provides them, `nix/package-sets/tools.nix` `cloudLauncherValidators`):
+//! `cloud-init schema` on every first-boot document a template
+//! renders and the crate renders, and `bicep build` on `azure/main.bicep`
+//! (which must produce the committed `azuredeploy.json` byte for byte, without
+//! a diagnostic). A missing tool is skipped with a note, unless
+//! `AH_REQUIRE_CLOUD_VALIDATORS` is set (`just validate-cloud-launchers` sets
+//! it), when it fails the test. `tofu validate`, `cfn-lint` and `packer
+//! validate` need the network or a provider plugin and run from
+//! `packaging/cloud-launchers/validate-offline.sh`, not from here. Whether a
+//! cloud accepts a template is NOT established by this file.
 //!
 //! M6 (the release pipeline and the documentation buttons) is checked the same
 //! way: the release scripts under `packaging/cloud-launchers/release/` are run
@@ -100,6 +109,11 @@ type Rule = (String, u16, String);
 /// variables, the same file system for the data volume.
 fn assert_same_cloud_config(platform: Platform, template_text: &str, params: &LauncherParams) {
     let rendered = render_launcher_cloud_config(platform, params).expect("crate renders");
+    assert_cloud_init_schema(template_text, &format!("a {} template", platform.id()));
+    assert_cloud_init_schema(
+        &rendered,
+        &format!("the crate's {} document", platform.id()),
+    );
     let (t, r) = (parse_cc(template_text), parse_cc(&rendered));
     assert_eq!(
         t.files.keys().collect::<Vec<_>>(),
@@ -129,6 +143,62 @@ fn assert_same_cloud_config(platform: Platform, template_text: &str, params: &La
     assert_eq!(t.runcmd, r.runcmd, "commands run at first boot");
     assert!(t.files.contains_key(HUB_TLS_ENV_PATH) && t.files.contains_key(HUB_LAUNCHER_ENV_PATH));
 }
+
+/// The directory entry of `tool` on `PATH`, if any.
+#[cfg(unix)]
+fn find_on_path(tool: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path).map(|d| d.join(tool)).find(|c| c.is_file())
+}
+
+/// `tool` for a real-validator check. A tool that is not installed is skipped
+/// with a note, unless `AH_REQUIRE_CLOUD_VALIDATORS` is set: then a missing
+/// tool is a failure, so a skip cannot pass for a validation
+/// (`just validate-cloud-launchers`, the dev shell, always has them).
+// The skip note is test-harness output that must reach the test log: this
+// file installs no tracing subscriber, so eprintln! is allowed here on purpose.
+#[cfg(unix)]
+#[allow(clippy::disallowed_methods)]
+fn validator(tool: &str) -> Option<PathBuf> {
+    let found = find_on_path(tool);
+    if found.is_none() {
+        assert!(
+            std::env::var_os("AH_REQUIRE_CLOUD_VALIDATORS").is_none(),
+            "{tool} is required (AH_REQUIRE_CLOUD_VALIDATORS) but is not on PATH"
+        );
+        eprintln!("SKIPPED: {tool} is not on PATH (it is in the dev shell)");
+    }
+    found
+}
+
+/// `cloud-init schema` (25.2 has no `--strict`; an unknown key or a wrong type
+/// is already an error, a deprecated spelling only a warning) accepts `text`
+/// as a `#cloud-config` document. `label` names it in the failure message.
+#[cfg(unix)]
+fn assert_cloud_init_schema(text: &str, label: &str) {
+    let Some(tool) = validator("cloud-init") else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("user-data.yaml");
+    std::fs::write(&file, text).unwrap();
+    let (code, out, err) = run_tool(
+        tool.to_str().unwrap(),
+        &[
+            "schema".as_ref(),
+            "--config-file".as_ref(),
+            file.as_os_str(),
+        ],
+    );
+    assert_eq!(
+        code,
+        Some(0),
+        "cloud-init schema rejects {label}:\n{out}\n{err}"
+    );
+}
+
+#[cfg(not(unix))]
+fn assert_cloud_init_schema(_text: &str, _label: &str) {}
 
 struct CloudConfig {
     /// path -> (permissions, owner, content)
@@ -1190,7 +1260,9 @@ fn arm_user_data(t: &serde_json::Value, vm: &serde_json::Value, p: &LauncherPara
         AZURE_PLACEHOLDERS.iter().map(|(ph, ..)| ph.to_string()).collect(),
         "every placeholder of the document is substituted, and no other"
     );
-    let ip_ref = "reference(resourceId('Microsoft.Network/publicIPAddresses', variables('publicIpName'))).ipAddress";
+    // The compiler pins the API version of the `reference()` call; a
+    // hand-written template omitted it.
+    let ip_ref = "reference(resourceId('Microsoft.Network/publicIPAddresses', variables('publicIpName')), '2023-11-01').ipAddress";
     let g = |o: &Option<String>| o.clone().unwrap_or_default();
     let mut text = template.to_string();
     for (ph, var, param) in AZURE_PLACEHOLDERS {
@@ -1253,6 +1325,53 @@ fn bicep_rules(src: &str) -> BTreeSet<Rule> {
     out
 }
 
+/// `azure/azuredeploy.json` is what `bicep build azure/main.bicep` writes, byte
+/// for byte, and that build emits no diagnostic (the Bicep linter's warnings,
+/// such as a literal admin user name, are findings, not noise). The generator
+/// marker is asserted without the CLI too, so a hand-written copy cannot pass
+/// on a machine that lacks it.
+#[cfg(unix)]
+fn check_bicep_compiles_to_committed_arm() {
+    let committed = json("azure/azuredeploy.json");
+    assert_eq!(
+        committed["metadata"]["_generator"]["name"], "bicep",
+        "azuredeploy.json carries the Bicep compiler's generator marker (is it hand-written?)"
+    );
+    assert!(
+        !read("azure/main.bicep").contains("adminUsername: '"),
+        "the VM admin user name is a variable, not a literal (Bicep linter adminusername-should-not-be-literal)"
+    );
+    let Some(bicep) = validator("bicep") else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("azuredeploy.json");
+    let output = std::process::Command::new(bicep)
+        .args(["build", "main.bicep", "--outfile"])
+        .arg(&out)
+        .current_dir(root().join("azure"))
+        // The self-contained .NET compiler stalls loading LTTng tracing on a
+        // host with the library but no session daemon; tracing is not needed.
+        .env("DOTNET_LTTng", "0")
+        .env("DOTNET_CLI_TELEMETRY_OPTOUT", "1")
+        .reliable_output()
+        .expect("run bicep");
+    let diagnostics = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success() && diagnostics.trim().is_empty(),
+        "bicep build main.bicep: {:?}\n{diagnostics}",
+        output.status.code()
+    );
+    assert_eq!(
+        std::fs::read_to_string(&out).unwrap(),
+        read("azure/azuredeploy.json"),
+        "azuredeploy.json is not the output of `bicep build main.bicep --outfile azuredeploy.json`"
+    );
+}
+
+#[cfg(not(unix))]
+fn check_bicep_compiles_to_committed_arm() {}
+
 fn check_azure_arm() {
     let t = json("azure/azuredeploy.json");
     let bicep = read("azure/main.bicep");
@@ -1261,9 +1380,12 @@ fn check_azure_arm() {
             && t["contentVersion"].is_string()
     );
 
+    // azuredeploy.json is the compiler's output, not a hand-written copy.
+    check_bicep_compiles_to_committed_arm();
+
     // The compiled template and its source carry the same parameters and the
-    // same first-boot document (the Bicep CLI is not part of the dev shell, so
-    // the equivalence is checked here, not by recompiling).
+    // same first-boot document (also checked structurally here, so the
+    // equivalence holds on a machine without the Bicep CLI).
     for name in t["parameters"].as_object().unwrap().keys() {
         assert!(
             bicep.contains(&format!("param {name} ")),
@@ -2173,6 +2295,14 @@ fn check_terraform_hetzner() {
     let main = tf::parse(&format!("{dir}/main.tf"));
     let vars = tf::parse(&format!("{dir}/variables.tf"));
     tf::parse(&format!("{dir}/versions.tf"));
+    // `tofu validate` against single hcloud releases: hcloud_primary_ip.location
+    // exists from 1.58, and assignee_type is required until 1.61 and optional
+    // from 1.62, so 1.62.0 is the oldest provider the module (which omits
+    // assignee_type) validates against; 1.54 to 1.61 refuse it.
+    assert!(
+        read(&format!("{dir}/versions.tf")).contains("version = \">= 1.62.0\""),
+        "hcloud provider minimum is the oldest release the module validates against"
+    );
     tf::parse(&format!("{dir}/outputs.tf"));
     let def = |v: &str| {
         tf::text(tf::attr(
@@ -2229,6 +2359,14 @@ fn check_terraform_hetzner() {
     assert_tls_preconditions(inst);
     let ip = tf::labeled(&main, "resource", &["hcloud_primary_ip", "hub"]);
     assert_eq!(tf::text(tf::attr(ip.body(), "auto_delete")), "false");
+    // `tofu validate` with the current hcloud provider warns that
+    // assignee_type is unused: it is only meaningful together with
+    // assignee_id, which this module never sets (the server takes the address
+    // through public_net).
+    assert!(
+        !tf::has_attr(ip.body(), "assignee_type"),
+        "hcloud_primary_ip must not set the unused assignee_type"
+    );
 
     // Retained Volume, attached without automount, and not formatted by
     // Hetzner (the guest service formats it only when blank).
