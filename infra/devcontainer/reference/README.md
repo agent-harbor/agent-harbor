@@ -182,14 +182,14 @@ The default `postCreateCommand` installs the full Agent Harbor suite. To
 customize, pass options to the install script:
 
 ```jsonc
-// CLI tools only (smallest footprint)
-"postCreateCommand": "curl -fsSL https://install.agent-harbor.com | sh -s -- --cli-only"
+// No prompts (what a container needs)
+"postCreateCommand": "curl -fsSL https://install.agent-harbor.com | sh -s -- --yes"
 
-// Full suite with GUI
-"postCreateCommand": "curl -fsSL https://install.agent-harbor.com | sh -s -- --with-gui"
+// The CLI without the desktop app
+"postCreateCommand": "curl -fsSL https://install.agent-harbor.com | sh -s -- --variant agent-harbor-cli --yes"
 
-// Full suite without AI tools
-"postCreateCommand": "curl -fsSL https://install.agent-harbor.com | sh -s -- --no-ai-tools"
+// The AgentHarborFS filesystem only
+"postCreateCommand": "curl -fsSL https://install.agent-harbor.com | sh -s -- --variant agent-harbor-fs --yes"
 ```
 
-See `scripts/install.sh` in the repository root for all available options.
+`curl -fsSL https://install.agent-harbor.com | sh -s -- --help` lists all options.

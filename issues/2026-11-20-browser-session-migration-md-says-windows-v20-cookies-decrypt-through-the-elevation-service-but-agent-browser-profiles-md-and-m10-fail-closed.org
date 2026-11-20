@@ -1,0 +1,67 @@
+#+TITLE: Browser-Session-Migration.md says Windows =v20= cookies are decrypted through the elevation service, but Agent-Browser-Profiles.md and M10 say import fails closed on them
+
+* Issue
+  :PROPERTIES:
+  :status: open (the correction is in the draft Windows import spec, awaiting approval)
+  :recorded: 2026-11-20
+  :observed_in: agent-harbor origin/agents @ 0ab06ee601d
+  :area: specs/Browser-Session-Migration.md (§ Per-Browser Support Matrix; Collector B, Path B2); specs/Agent-Browsers/Agent-Browser-Profiles.md (§ Login Acquisition Workflow)
+  :END:
+
+* Observed
+
+  - =specs/Browser-Session-Migration.md:219=, the Per-Browser Support
+    Matrix, Chromium row, Path B1 cell: "✓ (macOS Keychain, Linux v10/v11,
+    Win DPAPI/COM v20)". "COM v20" is Chrome's elevation service, the COM
+    server that unwraps the App-Bound key. The cell states that Agent
+    Harbor decrypts App-Bound (=v20=) cookies directly from the store
+    through it.
+  - =specs/Agent-Browsers/Agent-Browser-Profiles.md:330-334= (step 3 of the
+    Login Acquisition Workflow): import "fails closed for
+    App-Bound-Encrypted Chrome, Device-Bound sessions, or sandboxed Safari
+    stores".
+  - =milestones/Browser-Automation/Session-Acquisition.milestones.org:260=
+    (M10): "Detect Chrome App-Bound Encryption (~Chrome 127+) and *fail
+    closed* to interactive login (extraction by another process is
+    intentionally defeated)". Its open decision at =:310= is to "confirm
+    App-Bound-Encryption is always fail-closed (no attempt to invoke the
+    elevation service)".
+  - =specs/Browser-Automation/README.md:104-106= gives the reason: App-Bound
+    Encryption is deployed "specifically to defeat cookie extraction".
+
+  The elevation service decrypts only for a caller running from the
+  browser's own install directory, so the matrix cell describes either
+  something no unprivileged importer can do, or the SYSTEM impersonation
+  and code injection that the fail-closed rule rules out (rookie's
+  =appbound= feature, see Related).
+
+  A second, smaller inconsistency in the same file:
+  =Browser-Session-Migration.md:207-212= offers Path B2 (launch the user's
+  installed Chrome headless over a copied profile and read cookies over
+  CDP) "when Windows App-Bound Encryption (=v20=) prevents direct SQLite
+  decryption", while =specs/Browser-Automation/README.md:92= says "Session
+  acquisition MUST NOT depend on automating the user's browser". Whether
+  that path is allowed is the operator's open "browser-assisted export"
+  question of 2026-11-20.
+
+* Expected
+
+  One statement of what Windows import does with =v20= values, consistent
+  across the three documents. The governing statements are
+  =Agent-Browser-Profiles.md:333= and M10 (fail closed), so the matrix cell
+  is the one to correct.
+
+  The draft Windows import spec (awaiting approval) changes
+  =Browser-Session-Migration.md:219='s Path B1 cell to "Win DPAPI (=v10=);
+  =v20= fail-closed", keeps Path B2 for =v20= only if the operator approves
+  a browser-assisted path, and records the decision at
+  =Session-Acquisition.milestones.org:310=. That spec change needs a
+  human's approval.
+
+* Related
+
+  - issues/2026-11-20-the-workspace-links-rookie-with-its-default-appbound-feature-and-rookie-force-closes-a-windows-browser-that-holds-its-cookie-store.org:
+    the dependency that does implement "COM v20"-class decryption, by
+    impersonating SYSTEM.
+  - issues/2026-11-20-on-windows-ah-credentials-import-from-browser-decrypts-chromium-cookies-with-the-macos-and-linux-keys.org.
+  - Milestone =milestones/Browser-Automation/Session-Acquisition.milestones.org=, M10.

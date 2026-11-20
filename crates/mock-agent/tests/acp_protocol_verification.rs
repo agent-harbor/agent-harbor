@@ -74,6 +74,7 @@ fn scenario_with_acp_caps(
             mcp_servers: None,
             unstable: None,
             models: None,
+            real_time: None,
         }),
         rules: None,
         fleet: None,
@@ -1014,6 +1015,7 @@ fn test_session_mcp_server_integration() {
             mcp_servers: Some(mcp_servers.clone()),
             unstable: None,
             models: None,
+            real_time: None,
         }),
         rules: None,
         fleet: None,
@@ -1270,6 +1272,7 @@ fn test_acp_session_model_switching() {
             mcp_servers: None,
             unstable: Some(true), // Required for setModel
             models: None,
+            real_time: None,
         }),
         rules: None,
         fleet: None,

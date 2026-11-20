@@ -1,0 +1,67 @@
+#+TITLE: Four gaps in the persisted wait-state reads, found by the third M16 review
+
+* Issue
+  :PROPERTIES:
+  :status: open (2026-11-20)
+  :recorded: 2026-11-20
+  :observed_in: branch inbox-wait-state-m1 at 165534f6fa (Inbox-Prioritization M16), before it landed on agents
+  :area: crates/ah-rest-server/src/inbox.rs, crates/ah-rest-server/src/wait_state.rs, crates/ah-rest-server/src/recording_summaries.rs, crates/ah-rest-server/src/handlers/sessions.rs
+  :evidence: four probe tests written by the third adversarial review of M16, run against 165534f6fa (66 of the 70 tests in the run passed; the four probes failed): inbox::tests::review3_probe_list_and_detail_agree_on_the_wait_source, recording_summaries::tests::review3_probe_text_naming_the_delivery_field_is_not_a_delivery, inbox::tests::review3_probe_restart_with_status_drift_answers_in_100ms, wait_state_ingest review3_probe_a_delivered_answer_waits_for_the_backfill
+  :END:
+
+* Expected
+
+  =specs/Session-Activity-States.md= § "The wait state is kept per session"
+  says the session list, the session detail and the inbox read one persisted
+  row per session. So they agree, and the inbox answers from the rows without
+  replaying history. Inbox-Prioritization M16 sets a bound of 100 ms for 5k
+  sessions after a restart. An answered question leaves the inbox once its
+  answer is recorded.
+
+* Observed
+
+  These were M16's third adversarial review, run on the branch before it
+  landed. Each probe is a test against a real SQLite store or a real
+  single-user server.
+
+  1. *The list and the detail disagree on the wait's source.* A
+     login-required wait recorded by the store shows
+     =awaiting_input_source= =Some("login-req-1")= on the detail and =None=
+     on the list. The row does not store =awaiting_input_source=, so the
+     two readers fill it in differently. The agreement test
+     (=test_list_detail_and_inbox_agree_on_every_wait_fixture=) does not
+     compare that field.
+  2. *A user input whose text names the delivery journal's reserved field is
+     taken for a delivery.* The recording-summary maintainer skips records it
+     takes for projected deliveries, because a delivery marks its row
+     =partial= and the backfill rebuilds it. An ordinary =user_input= whose
+     text merely contains the field's name is skipped too, so it does not
+     release a legacy park. The row stays =needs_input= until a backfill.
+  3. *The first inbox read after a restart with status drift takes seconds.*
+     At start-up the daemon writes =interrupted= into =sessions= for the
+     sessions it ran, outside the store, so their rows drift. The first read
+     catches each drifted row up (=catch_up_statuses=) in its own write
+     transaction before it answers. With 5,000 drifted sessions it took
+     6.4 s against the 100 ms bound. =test_restart_reads_rows_with_zero_replay_for_5k_sessions=
+     has no drift, so it does not see this.
+  4. *An answer delivered through the delivery journal stays in the inbox
+     until the backfill runs.* The delivery marks the row =partial=, and the
+     maintainer no longer applies the projected record, so the question
+     stays an item after the maintainer has folded the recording. How long it
+     stays depends on the backfill's queue.
+
+* Notes
+
+  - M16 landed with these open, at the manager's direction. The milestone
+    stays =in_progress=.
+  - Smallest fixes to consider:
+    1. Store or derive =awaiting_input_source= in the row, and add it to the
+       agreement test's comparison.
+    2. Recognise a delivery by a key the journal sets, not by text.
+    3. Catch up drifted rows in one batch write, or in the background, after
+       the answer.
+    4. Let the backfill take a delivered session's row first, or have the
+       maintainer apply the delivery when its record is the last one in the
+       file.
+  - The probe sources are saved outside the repository with the M16 work
+    notes. Add them to the suite with the fixes, as regression tests.

@@ -32,6 +32,7 @@
 #![deny(missing_docs)]
 
 pub mod active_proxy;
+pub mod approved_call;
 pub mod audit;
 pub mod builtin;
 pub mod capability;
@@ -58,6 +59,7 @@ pub mod role;
 pub mod runtime_grant_projection;
 pub mod schema;
 pub mod site_pack;
+pub mod site_pack_promotion;
 pub mod slots;
 pub mod store;
 #[cfg(any(test, feature = "test-support"))]

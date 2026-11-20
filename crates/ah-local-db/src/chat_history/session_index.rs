@@ -1070,35 +1070,33 @@ const ENTRY_COLUMNS: &str = "session_id, session_kind, provider, profile_name, a
      encrypted_payload_blob, content_hash";
 
 impl EncryptedChatHistoryStore {
-    /// Open the store for the session index over a migrated database.
+    /// Open the store for the session index over a migrated SQLite
+    /// database: [`Self::open_with_key_source`], whose schema steps are
+    /// no-ops on a migrated database and still serve an unmigrated one.
     ///
-    /// On SQLite this is [`Self::open_with_key_source`]: its schema steps are
-    /// no-ops on a migrated database and still serve an unmigrated one. On
-    /// PostgreSQL the migrations alone create the index's tables
-    /// (`20261028000100_chat_history_session_index`), the daemon-only tables
-    /// do not exist, and `ensure_schema` (SQLite DDL) is never run; only the
-    /// salt is read, or created once.
+    /// Over PostgreSQL the session index is the history content store's
+    /// (`crate::history::PgSessionIndex`, FSA12): since migration
+    /// `20261120000100_history_content_store` this build no longer uses this
+    /// store's sealed tables there (they stay only for earlier releases), so
+    /// it is refused.
     ///
     /// # Errors
     ///
-    /// [`ChatHistoryError::KeyUnavailable`] without a master key, or the
-    /// database error.
+    /// [`ChatHistoryError::KeyUnavailable`] without a master key,
+    /// [`ChatHistoryError::DatabaseOpen`] over PostgreSQL, or the database
+    /// error.
     pub async fn open_for_session_index(
         pool: AnyPool,
         keys: std::sync::Arc<dyn ChatHistoryKeySource>,
     ) -> ChatHistoryResult<Self> {
-        if !crate::db_time::backend_is_postgres(&pool).await? {
-            return Self::open_with_key_source(pool, keys).await;
+        if crate::db_time::backend_is_postgres(&pool).await? {
+            return Err(ChatHistoryError::DatabaseOpen(
+                "the session index over PostgreSQL is the history content store's \
+                 (ah_local_db::history::PgSessionIndex); the sealed index is SQLite's"
+                    .to_string(),
+            ));
         }
-        let master_key = Self::load_master_key_off_runtime(keys).await?;
-        let db_salt = load_or_create_db_salt_portable(&pool).await?;
-        Ok(Self {
-            pool,
-            keys: ChatHistoryKeyHierarchy::from_master_key(master_key, db_salt),
-            _db_keeper: None,
-            open_report: std::sync::Arc::new(OpenMaintenanceReport::default()),
-            scope: super::HistoryScope::single_user(),
-        })
+        Self::open_with_key_source(pool, keys).await
     }
 
     /// Render, seal and tokenize the entry `doc` describes, without touching
@@ -2498,43 +2496,6 @@ async fn recent_entries(
         .bind(i64::try_from(limit).unwrap_or(i64::MAX))
         .fetch_all(&mut *conn)
         .await?)
-}
-
-/// Read the store's salt, or create it once, in either dialect.
-async fn load_or_create_db_salt_portable(pool: &AnyPool) -> ChatHistoryResult<[u8; KEY_LEN]> {
-    let select = crate::dialect::portable(
-        pool,
-        "SELECT value_blob FROM chat_history_meta WHERE key = ?",
-    )
-    .await?;
-    if let Some(row) = sqlx::query(&select).bind("db_salt").fetch_optional(pool).await? {
-        return salt_from(row.try_get("value_blob")?);
-    }
-    let generated = SymmetricKey::generate();
-    let insert = crate::dialect::portable(
-        pool,
-        "INSERT INTO chat_history_meta (key, value_blob, updated_at) VALUES (?, ?, ?) \
-         ON CONFLICT (key) DO NOTHING",
-    )
-    .await?;
-    sqlx::query(&insert)
-        .bind("db_salt")
-        .bind(generated.as_bytes().to_vec())
-        .bind(Utc::now().to_rfc3339())
-        .execute(pool)
-        .await?;
-    // Another server may have created it first; its salt wins.
-    let row = sqlx::query(&select).bind("db_salt").fetch_one(pool).await?;
-    salt_from(row.try_get("value_blob")?)
-}
-
-fn salt_from(bytes: Vec<u8>) -> ChatHistoryResult<[u8; KEY_LEN]> {
-    <[u8; KEY_LEN]>::try_from(bytes.as_slice()).map_err(|_| {
-        ChatHistoryError::InvalidFraming(format!(
-            "persisted db_salt length {}, expected {KEY_LEN}",
-            bytes.len()
-        ))
-    })
 }
 
 #[cfg(test)]

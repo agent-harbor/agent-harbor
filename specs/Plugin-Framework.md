@@ -1007,7 +1007,12 @@ from one representation.
 
 ### Box size
 
-☐ Specified 2026-11-11 (operator decision; serves [PF-AREQ3](#pf-areq3)).
+✓ Implemented 2026-11-18 (PMON-M2; specified 2026-11-11, operator decision;
+serves [PF-AREQ3](#pf-areq3)). Code: `ah-tui`'s
+`LivePluginPanels::take_box_reports` (`crates/ah-tui/src/view/plugin_panel.rs`),
+called by the dashboard loop after each frame; the server's kept boxes and
+replay (`PluginFrameHub::last_boxes`, `plugin_host_supervisor.rs`); the host's
+`BoxMemory` (`js-libs/plugin-host/src/box-memory.ts`, used by `serve.ts`).
 
 - **What the size is.** A TUI contribution's box is the content `Rect` the
   compositor draws its frame into: on the Analytics screen, the plugin band's

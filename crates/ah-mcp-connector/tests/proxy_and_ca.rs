@@ -250,9 +250,11 @@ async fn the_replay_server_answers_fixtures_records_requests_and_redirects_are_n
     .expect("build the client");
     let connector = FixtureConnector::new(AccessMode::WriteGated, client);
 
-    let call = |path: &str| ToolCall {
-        name: "fixture.http_get".into(),
-        arguments: json!({"path": path}).as_object().cloned().unwrap_or_default(),
+    let call = |path: &str| {
+        ToolCall::new(
+            "fixture.http_get",
+            json!({"path": path}).as_object().cloned().unwrap_or_default(),
+        )
     };
     let balance = connector.call_tool(call("/v1/balance")).await.expect("balance");
     assert_eq!(

@@ -2328,20 +2328,11 @@ Users who install via `curl | bash` already provide `sudo` access. The install s
 
 ### Linux: Systemd Service
 
-**Function:** `setup_snapshot_daemon_systemd_unit_for_nix_profile()`
-
-**Location:** `install/lib/common.sh`
-
-**Behavior:**
-
-1. Detect OS (early return if not Linux)
-2. Locate daemon binary (`$store_path/bin/ah-fs-snapshots-daemon` or `which ah-fs-snapshots-daemon`)
-3. Generate systemd unit file
-4. Copy to `/etc/systemd/system/ah-fs-snapshots-daemon.service`
-5. Run `systemctl daemon-reload`
-6. Print instructions: `systemctl enable --now ah-fs-snapshots-daemon`
-
-**Result:** Daemon ready for use, user can enable/start with systemctl.
+The native packages install the socket-activated `ah-fs-snapshots-daemon` units and create the
+`agent-harbor` group; on NixOS the fork's `services.agent-harbor` module does
+([Packaging.md § NixOS and Hosts with Nix](Packaging.md#nixos-and-hosts-with-nix)). The install
+script writes no unit. Its completion message tells the user to join the group and enable
+`ah-fs-snapshots-daemon.socket`.
 
 ### macOS: LaunchDaemon
 

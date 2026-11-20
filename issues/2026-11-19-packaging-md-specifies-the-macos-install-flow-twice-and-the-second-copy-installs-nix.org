@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open (IS-M2 deliverable "Specs and docs as approved", draft S6, pending approval)
+  :status: resolved (2026-11-20) by 14a3d1c2fd8 (IS-M2, draft S6, approved by Zahary Karadjov 2026-11-20)
   :recorded: 2026-11-19
   :observed_in: agent-harbor @ d9b57eca664 (bg-packaging, equal to origin/agents)
   :area: =specs/Packaging.md= § "Native Installation Flow (Option 2)" → "macOS (DMG/App Bundle)", and § "macOS Installation Flow"
@@ -40,6 +40,15 @@
   operator's approval. The launcher step of the first copy is a separate
   question; see
   =2026-11-19-packaging-md-says-usr-local-bin-ah-is-not-a-symlink-but-the-macos-installer-symlinks-it.org=.
+
+* Resolution
+
+  14a3d1c2fd8 lands the approved text (Zahary Karadjov, 2026-11-20). S6
+  deletes § "macOS Installation Flow", so the only macOS route in
+  =specs/Packaging.md= is the DMG flow that =install_macos= follows. At
+  0ab06ee601d the spec no longer mentions
+  =setup_snapshot_daemon_launchd_for_macos=. The launcher-symlink question
+  stays with its own issue (see Plan).
 
 * Related
 

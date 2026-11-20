@@ -320,6 +320,12 @@ pub fn session_event_to_notification(
             evt.pr_number,
             evt.evidence.as_str()
         )),
+        // The branch name is private badge data; the text leaves it out.
+        ApiSessionEvent::SessionPullRequestBaseBranch(evt) => agent_chunk(&format!(
+            "[pull request base branch recorded] {} #{}",
+            evt.forge_kind.as_str(),
+            evt.pr_number
+        )),
         ApiSessionEvent::SessionRepoInventorySample(evt) => agent_chunk(&format!(
             "[repository inventory] {} code lines, {} doc lines, {}",
             evt.tracked_code_loc,
@@ -1546,6 +1552,13 @@ fn session_event_meta(event: &ApiSessionEvent) -> Value {
             "forge_kind": evt.forge_kind,
             "pr_number": evt.pr_number,
             "evidence": evt.evidence,
+            "timestamp": evt.timestamp,
+        }),
+        ApiSessionEvent::SessionPullRequestBaseBranch(evt) => json!({
+            "type": "session_pull_request_base_branch",
+            "repo_fingerprint": bytes_to_string(&evt.repo_fingerprint),
+            "forge_kind": evt.forge_kind,
+            "pr_number": evt.pr_number,
             "timestamp": evt.timestamp,
         }),
         ApiSessionEvent::SessionRepoInventorySample(evt) => json!({

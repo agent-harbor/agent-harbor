@@ -351,7 +351,7 @@ async fn write_http_response(
 }
 
 /// Exchange the authorization code + PKCE verifier for the JWT token pair.
-async fn exchange_code(
+pub(crate) async fn exchange_code(
     base_url: &str,
     code: &str,
     verifier: &str,
@@ -365,7 +365,10 @@ async fn exchange_code(
         redirect_uri: redirect_uri.to_string(),
         client_id: CLI_CLIENT_ID,
     };
-    let resp = reqwest::Client::new()
+    // Trusts the CA the server's catalog entry names (`ca_cert_file`).
+    let resp = ah_rest_client::trust::client_builder(base_url)
+        .build()
+        .context("build the token-exchange HTTP client")?
         .post(&url)
         .json(&req)
         .send()

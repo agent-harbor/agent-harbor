@@ -33,6 +33,10 @@ import { sessionHandleDisplay } from '@agent-harbor/webui-shared/lib/session-han
 import { StatusChipsVM } from '@agent-harbor/webui-shared/viewmodel/status-chips-vm';
 import { ContextBreakdownVM } from '@agent-harbor/webui-shared/viewmodel/context-breakdown-vm';
 import {
+  ACCOUNT_REFRESH_INTERVAL_MS,
+  AccountPopupVM,
+} from '@agent-harbor/webui-shared/viewmodel/account-popup-vm';
+import {
   SPAN_TERMINAL,
   type LinkSpan,
   type LinkTarget,
@@ -942,6 +946,77 @@ export function createTaskDetailsPageVM(
     open: () => contextBreakdownVm.open(),
     refresh: () => contextBreakdownVm.refresh(),
     tick: () => contextBreakdownVm.tick(),
+  };
+
+  // WPAR-AREQ3, WPAR-AREQ4: the runway chip, the account popup and Switch Account. The session's
+  // account is the one its latest `llm_usage` record names (the page's own event subscription,
+  // below); the chip and the popup show what `GET /api/v1/account-limits` and
+  // `GET /api/v1/account-picker` serve for it, read when the account is known, when the popup
+  // opens, after a switch, and every ACCOUNT_REFRESH_INTERVAL_MS (SVSB § Runway) while the page is
+  // on screen: the page holds no runway or rate rule of its own. Without the `account` service
+  // there is no chip.
+  const accountPopupVm = services.account
+    ? new AccountPopupVM(services.account, {
+        // The confirmation states the breakdown's cost if cold: opening the picker asks for it
+        // (a breakdown already held is not asked again).
+        coldCost: () => contextBreakdownVm.coldCost(),
+        ask: () => contextBreakdownVm.open(),
+      })
+    : null;
+  const [accountVersion, setAccountVersion] = createSignal(0);
+  if (accountPopupVm) {
+    const unsubscribeAccount = accountPopupVm.subscribe(() => setAccountVersion(v => v + 1));
+    onCleanup(unsubscribeAccount);
+    createEffect(() => {
+      accountPopupVm.setSession(focusedSessionId() ?? null);
+    });
+    // The confirmation's cost line follows the breakdown as it is counted.
+    createEffect(() => {
+      contextBreakdownView();
+      accountPopupVm.costChanged();
+    });
+    // The account of the session's latest request: from the same multiplexed event subscription
+    // the activity timeline uses, so it adds no connection.
+    createEffect(() => {
+      if (isServer) return;
+      const sessionId = liveFocusedSessionId();
+      if (!sessionId) return;
+      // The recent events are replayed to a subscriber that joins a connection the activity
+      // timeline already holds, so the account is known whichever subscribed first.
+      const unsubscribe = services.events(
+        sessionId,
+        event => {
+          if (event.type === 'llm_usage') accountPopupVm.observe(event);
+        },
+        { replayRecentEvents: true },
+      );
+      onCleanup(unsubscribe);
+    });
+    // The limits are read again at the interval the status row states, while this page is the
+    // one on screen; the chip's countdown is redrawn from the viewer's clock at each tick.
+    createEffect(() => {
+      if (isServer || !active() || !liveFocusedSessionId()) return;
+      const timer = setInterval(() => accountPopupVm.refresh(), ACCOUNT_REFRESH_INTERVAL_MS);
+      onCleanup(() => clearInterval(timer));
+    });
+  }
+  /** Reads `read` so that the caller re-runs when the account VM's state changes. */
+  const trackAccount =
+    <T>(read: (vm: AccountPopupVM) => T): (() => T | undefined) =>
+    () => {
+      accountVersion();
+      return accountPopupVm ? read(accountPopupVm) : undefined;
+    };
+  const accountPopup = {
+    /** Whether the page has the account service at all. */
+    available: accountPopupVm !== null,
+    segment: trackAccount(vm => vm.segment()),
+    rows: trackAccount(vm => vm.rows()),
+    button: trackAccount(vm => vm.switchButton()),
+    notes: trackAccount(vm => vm.notes()),
+    picker: trackAccount(vm => vm.switchPicker),
+    open: () => accountPopupVm?.open(),
+    beginSwitch: () => void accountPopupVm?.beginSwitch(),
   };
 
   // The LLM traffic: the view switch's availability check and the RAW LLM view
@@ -2513,6 +2588,7 @@ export function createTaskDetailsPageVM(
     showSnapshotBrowser,
     statusChips,
     contextBreakdown,
+    accountPopup,
     statusFilter,
     sudoApprovals,
     suggestions,

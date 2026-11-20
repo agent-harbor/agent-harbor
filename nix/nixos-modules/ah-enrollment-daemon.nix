@@ -48,6 +48,11 @@ let
     in
     if lib.hasPrefix "/var/lib/" path then lib.removePrefix "/var/lib/" path else null;
 
+  # Batch K2c-2: a guest-mode executor boots each session's guest with
+  # QEMU/KVM inside a `pasta` network namespace and seeds it with a
+  # cloud-init ISO, so its unit needs those tools, `/dev/kvm` and netlink.
+  guestMode = cfg.sessionRuntime == "guest";
+
   # The served workspace directories, as the daemon reads them from
   # AH_EXECUTOR_WORKSPACE_ROOTS (an OS path list).
   workspaceRoots = map toString cfg.workspaceRoots;
@@ -182,10 +187,14 @@ in
         the host itself, as before; `"guest"` runs each in a guest VM of its
         own and forwards every session-scoped request into it. A guest-mode
         host whose guest runtime is not usable refuses every session and
-        never runs one on the host (the QEMU/KVM runtime arrives with Batch
-        K2c-2). `null` (the default) leaves the `enrollment.session-runtime`
-        configuration key, unset meaning `"host"`. When set, it is passed to
-        the daemon as `AH_EXECUTOR_SESSION_RUNTIME`.
+        never runs one on the host. The guest runtime is QEMU/KVM (Batch
+        K2c-2): `"guest"` puts QEMU, `pasta` and a cloud-init seed tool on
+        the unit's `PATH`, adds it to the `kvm` group and gives it
+        `/dev/kvm` and netlink; the guest image is
+        `[enrollment.guest] image` in the host configuration. `null` (the
+        default) leaves the `enrollment.session-runtime` configuration key,
+        unset meaning `"host"`. When set, it is passed to the daemon as
+        `AH_EXECUTOR_SESSION_RUNTIME`.
       '';
     };
 
@@ -399,7 +408,8 @@ in
       # Prepend runtime user/profile locations to the NixOS-generated service
       # PATH. Defining `environment.PATH` directly conflicts with the systemd
       # module's derived PATH when the default service path is enabled.
-      path = lib.mkBefore [
+      path = lib.mkBefore (
+        [
         "/usr/local"
         "/home/agent/.nix-profile"
         "/home/agent/.local"
@@ -408,7 +418,14 @@ in
         "/run/current-system/sw"
         "/"
         "/usr"
-      ];
+      ]
+      ++ lib.optionals guestMode [
+        pkgs.qemu_kvm
+        pkgs.passt
+        pkgs.cdrkit
+        pkgs.openssh
+      ]
+      );
 
       serviceConfig = {
         Type = "simple";
@@ -429,7 +446,8 @@ in
         SupplementaryGroups = [
           cfg.adminGroup
           cfg.clientGroup
-        ];
+        ]
+        ++ lib.optional guestMode "kvm";
 
         # Systemd-managed runtime tree. `RuntimeDirectory=agent-harbor`
         # creates `/run/agent-harbor` on start and removes it on stop.
@@ -460,7 +478,8 @@ in
         # make VM sessions fail before the agent starts.
         NoNewPrivileges = false;
         PrivateTmp = true;
-        PrivateDevices = true;
+        # A guest-mode host needs `/dev/kvm` (and `pasta` `/dev/net/tun`).
+        PrivateDevices = !guestMode;
         ProtectSystem = "strict";
         # `ExecuteAgent` runs through this service and must be able to
         # install scoped credentials, prompt files, and agent state under the
@@ -489,13 +508,20 @@ in
           "AF_INET"
           "AF_INET6"
           "AF_UNIX"
-        ];
+        ]
+        # `pasta --config-net` configures the guest's namespace over netlink.
+        ++ lib.optional guestMode "AF_NETLINK";
 
         SystemCallFilter = [
           "@system-service"
           "@chown"
           "~@resources"
-        ];
+        ]
+        # `pasta` sandboxes itself in a mount namespace of its own (it
+        # remounts `/` and pivots into an empty tmpfs) and refuses to run
+        # without it: under `@system-service` alone it exits with "Failed to
+        # remount /: Operation not permitted". Only a guest-mode unit runs it.
+        ++ lib.optional guestMode "@mount";
         SystemCallErrorNumber = "EPERM";
 
         # The daemon applies the M11 socket/state ownership plan itself:

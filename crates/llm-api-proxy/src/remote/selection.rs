@@ -760,6 +760,38 @@ impl BindingDecision {
     }
 }
 
+/// The pool's admission hook (VAR-AREQ3, milestone M27.2; Q120, Q121, Q86):
+/// the [`OrderInputs::limited`] set of a selection whose held accounts are
+/// `holds`, each with its cause.
+///
+/// Without `pool` (no claim owner's view of the members in use: the pool is
+/// disabled) the set is every held account, as before the pool, and no
+/// verdict is returned. With it, an account held only for its tried
+/// member's own fault leaves the set while its pool has an unused, usable
+/// member ([`ah_credentials::pool_admission::apply_pool_admission`]); an
+/// account held for its shared limit never does. Either way only the set
+/// changes: the ranking that consumes it is the same (no second
+/// dispatcher, Q121).
+pub fn held_after_pool(
+    accounts: &[Account],
+    holds: &std::collections::BTreeMap<String, ah_credentials::pool_admission::HoldCause>,
+    pool: Option<&dyn ah_credentials::pool_admission::PoolMemberUse>,
+) -> (
+    HashSet<String>,
+    Option<ah_credentials::pool_admission::PoolAdmission>,
+) {
+    match pool {
+        None => (holds.keys().cloned().collect(), None),
+        Some(in_use) => {
+            let pooled =
+                ah_credentials::pool_admission::apply_pool_admission(accounts, holds, &|name| {
+                    in_use.members_in_use(name)
+                });
+            (pooled.held.clone(), Some(pooled))
+        }
+    }
+}
+
 /// The accounts to try for a capture session, in order, each with why.
 ///
 /// Empty when the agent has no active account outside `exclude`. A

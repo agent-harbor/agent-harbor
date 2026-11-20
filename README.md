@@ -104,31 +104,27 @@ irm https://install.agent-harbor.com/windows | iex
 ```
 
 <details>
-<summary><strong>Alternative Installation Channels (Homebrew, Nix, APT, DNF, Scoop, Docker)</strong></summary>
+<summary><strong>Alternative Installation Channels (Homebrew, NixOS, APT, DNF/YUM, Arch, Alpine, Docker)</strong></summary>
 
 ```bash
-# macOS / Linux (Homebrew)
-brew install metacraft-labs/metacraft/agent-harbor
+# macOS on Apple Silicon (Homebrew): the CLI formula, or the desktop app cask
+brew install agent-harbor/tap/agent-harbor
+brew install --cask agent-harbor/tap/agent-harbor
 
-# Nix / NixOS (with flake support enabled)
-nix profile install github:agent-harbor/agent-harbor
+# NixOS: the services.agent-harbor module of github:agent-harbor/nixpkgs
+# (see https://github.com/agent-harbor/nixpkgs#installing)
 
-# Debian / Ubuntu (APT)
-curl -fsSL https://get.agent-harbor.com/sh | sh
-
-# Fedora / RHEL (DNF)
-sudo dnf install agent-harbor
-
-# Windows Scoop
-scoop bucket add metacraft https://github.com/metacraft-labs/metacraft-desktop-packages
-scoop install metacraft/agent-harbor
+# Debian / Ubuntu (APT), Fedora / RHEL (DNF/YUM), Arch (pacman), Alpine (apk):
+# the install script adds the repository (apt, yum, arch or apk.agent-harbor.com)
+# and installs the package. --dry-run prints the commands without running them.
+curl -fsSL https://install.agent-harbor.com | sh -s -- --dry-run
 
 # Docker (supports amd64 and arm64)
 docker pull ghcr.io/agent-harbor/agent-harbor:latest
 docker run -d -p 3000:3000 ghcr.io/agent-harbor/agent-harbor webui --host 0.0.0.0
 ```
 
-For Home Manager upgrades, docker-compose (`packaging/docker/docker-compose.yml`), and installed-version activation notes, see [Installing and Upgrading](https://docs.agent-harbor.com/getting-started/installation).
+To upgrade, run the install script again (it offers the upgrade when Agent Harbor is already installed), or use your package manager (`apt upgrade`, `dnf upgrade`, `pacman -Syu`, `apk upgrade`, `brew upgrade`). See [Installation](https://docs.agent-harbor.com/getting-started/installation) for the manual repository setup and the signing key.
 
 </details>
 

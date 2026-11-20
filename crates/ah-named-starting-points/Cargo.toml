@@ -17,6 +17,8 @@ ah-config-types = { workspace = true }
 ah-domain-types = { workspace = true }
 ah-process-output = { workspace = true }
 ah-project-materializer = { workspace = true }
+# NSP4: the contraction record sealed into a session's admitted contract.
+ah-rest-api-contract = { workspace = true }
 # NSP3: preparation publishes WA3 baselines and uses its abort points.
 ah-session-view = { workspace = true }
 hex = { workspace = true }

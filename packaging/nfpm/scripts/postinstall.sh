@@ -9,6 +9,7 @@
 # remain side-by-side with the version that live sandboxed processes loaded.
 #
 # M21: This script now handles systemd service setup for ah-fs-snapshots-daemon.
+# IS-M6: on Alpine it names the OpenRC steps for the same daemon instead.
 
 set -eu
 
@@ -180,6 +181,27 @@ if command -v systemctl >/dev/null 2>&1; then
     echo "(see the comments in that unit); the daemon refuses all others."
     echo ""
   fi
+fi
+
+# OpenRC (IS-M6): only the .apk installs this init script, since Alpine runs
+# OpenRC rather than systemd. Like the systemd branch above, the service is
+# not added to a runlevel or started here: which users may reach the root
+# daemon, and which datasets it may touch, are the operator's decisions, and
+# until both are made the daemon would serve no one. busybox addgroup joins
+# the group because Alpine has no gpasswd unless shadow is installed.
+# install/install.sh prints the same steps on Alpine. The variable is a
+# test-only seam (tests/nfpm_openrc_service_test.py).
+openrc_service_file="${AH_NFPM_OPENRC_SERVICE_FILE:-/etc/init.d/ah-fs-snapshots-daemon}"
+if [ -f "$openrc_service_file" ]; then
+  echo ""
+  echo "The ah-fs-snapshots-daemon OpenRC service has been installed."
+  echo "Allow trusted users to use it, and start it now and at boot, with:"
+  echo "  sudo addgroup <user> agent-harbor"
+  echo "  sudo rc-update add ah-fs-snapshots-daemon default"
+  echo "  sudo rc-service ah-fs-snapshots-daemon start"
+  echo "Allow datasets in /etc/conf.d/ah-fs-snapshots-daemon (see the comments"
+  echo "in /etc/init.d/ah-fs-snapshots-daemon); the daemon refuses all others."
+  echo ""
 fi
 
 exit 0

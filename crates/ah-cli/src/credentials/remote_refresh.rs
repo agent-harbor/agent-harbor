@@ -174,9 +174,13 @@ impl HttpExecutorEndpoint {
         base_url: impl Into<String>,
         bearer: Option<String>,
     ) -> Self {
+        let base_url = base_url.into();
         Self {
-            http: reqwest::Client::new(),
-            base_url: base_url.into(),
+            // Trusts the CA the executor's catalog entry names, if any.
+            http: ah_rest_client::trust::client_builder(&base_url)
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new()),
+            base_url,
             executor: executor.into(),
             bearer,
         }

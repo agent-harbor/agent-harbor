@@ -43,6 +43,8 @@ zeroize = { version = "1.8.2", features = ["zeroize_derive", "serde"] }
 
 [dev-dependencies]
 ah-approval-surface = { path = ".", features = ["test-support"] }
+# `reliable_output` for the preload tests' inspectors and children (#681).
+ah-process-output = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 

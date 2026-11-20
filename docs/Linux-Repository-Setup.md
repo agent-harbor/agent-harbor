@@ -37,10 +37,12 @@ curl -fsSL https://install.agent-harbor.com | sh -s -- --help
 
 The install script shows a confirmation prompt before making system-level changes:
 
-1. **Nix installation**: Shows the Nix installer command and explains what Nix is
-2. **Package manager setup**: Shows the exact commands for adding repositories and installing
+1. **Package manager setup**: Shows the exact commands for adding repositories and installing
+2. **Upgrade**: When Agent Harbor is already installed, asks before upgrading it
 
-In non-interactive mode (piped via curl), confirmations default to "yes" for convenience.
+Piped via curl from a terminal, the script still asks on the terminal. With no terminal at all,
+the package-manager step proceeds and an upgrade does not. `--dry-run` prints the commands and
+changes nothing.
 Use `--yes` or `NO_CONFIRM=true` to explicitly skip all prompts.
 
 **Supported distributions:**

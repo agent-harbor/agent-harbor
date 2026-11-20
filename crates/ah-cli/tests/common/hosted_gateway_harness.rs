@@ -1,0 +1,1164 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+// The hosted executor-gateway harness: a served, real-hosted, BYO-gated
+// server (forced-RLS PostgreSQL migrated by `ah-migrate`, the restricted
+// request / maintenance / worker / gateway logins) and an in-process executor
+// gateway (the production access-point connection handler on the restricted
+// gateway login, and the production command-dispatch pass), which mTLS QUIC
+// executors presenting SVIDs chained to the deployment's executor CA connect
+// to.
+//
+// Shared, textually (`include!`), by `hosted_executor_identity.rs` (Batch K1)
+// and `guest_session_kvm_e2e.rs` (Batch K2c-2: a session's credential grant is
+// redeemed by the host, once, and never by a guest). It needs `DATABASE_URL`
+// naming the ephemeral PostgreSQL of `scripts/with-ephemeral-postgres.sh`.
+
+use std::fs::File;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use ah_cli::agent::access_point::{
+    ExecutorConnectionContext, ExecutorRegistry, gateway_node_id, handle_executor_connection,
+};
+use ah_cli::agent::command_dispatch_worker;
+use ah_connectivity::control_messages::{AuthzContext, ControlMessage, Hello, RedeemCredentials};
+use ah_connectivity::install_default_crypto_provider;
+use ah_executor_control_proto::FencedPullRpcRequest;
+use ah_identity_provider::PeerPolicy;
+use ah_local_db::{
+    AnyPool, CommandState, CommandStore, DEFAULT_CELL_ID, Database, EnqueueCommand,
+    ExecutorCredentialKey, ExecutorGatewayStore, GrantBinding, NewCredentialGrant, PoolConfig,
+    ServerNodeStore, shard_id_for,
+};
+use ah_migrate::{MigrationConfig, MigrationPhase, run_migration};
+use ah_platform_api::schema::PgNames;
+use ah_platform_api::test_support::{self, HostedFixture};
+use ah_rest_server::config::PlatformConfig;
+use ah_rest_server::dependencies::DefaultServerDependencies;
+use ah_rest_server::enrollment::EnrollmentService;
+use ah_rest_server::executor_presence::{ExecutorPresenceRegistry, PresenceConfig};
+use ah_rest_server::executor_routing::StaticExecutorRouter;
+use ah_rest_server::{DeploymentMode, Server, ServerConfig};
+use quinn::{ClientConfig, Endpoint};
+use rcgen::{
+    BasicConstraints, Certificate, CertificateParams, DistinguishedName, DnType,
+    ExtendedKeyUsagePurpose, IsCa, KeyPair, KeyUsagePurpose, SanType, SerialNumber,
+};
+use reqwest::StatusCode;
+use rustls::RootCertStore;
+use rustls::SignatureScheme;
+use rustls::client::danger::HandshakeSignatureValid;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, UnixTime};
+use rustls::server::WebPkiClientVerifier;
+use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
+use rustls::{DigitallySignedStruct, DistinguishedName as RustlsDn, Error as RustlsError};
+use serde_json::{Value, json};
+use sqlx::any::{AnyPoolOptions, install_default_drivers};
+use tokio::sync::Mutex;
+use tokio::time::timeout;
+
+const STEP_TIMEOUT: Duration = Duration::from_secs(60);
+/// Longer than the gateway's periodic identity re-check (its lease renewal
+/// interval, five seconds) plus scheduling slack.
+const PAST_ONE_RECHECK: Duration = Duration::from_secs(8);
+const TRUST_DOMAIN: &str = "executors.agentharbor.test";
+const JWT_SECRET: &str = "hosted-executor-identity-test-secret-long-enough-for-hmac";
+const JWT_ISSUER: &str = "https://platform.agentharbor.test";
+const JWT_AUDIENCE: &str = "agent-harbor-rest";
+const WORKER_PASSWORD: &str = "ah_k1_worker_pw";
+const GATEWAY_PASSWORD: &str = "ah_k1_gateway_pw";
+/// The deployment's executor credential key, shared by the served server and
+/// the gateway (`AH_EXECUTOR_CREDENTIAL_KEY`).
+const CREDENTIAL_KEY: [u8; 32] = [0x6e; 32];
+/// The hub's session signing secret, from which the gateway derives the key it
+/// signs recording-upload tokens with.
+const RECORDING_SECRET: &str = "hosted-executor-identity-recording-secret";
+
+// ---------------------------------------------------------------------------
+// Logging (one log file per test; its path is printed only on failure)
+// ---------------------------------------------------------------------------
+
+struct TestLog {
+    path: PathBuf,
+    file: File,
+}
+
+impl TestLog {
+    fn new(name: &str) -> Self {
+        let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-logs/cli");
+        std::fs::create_dir_all(&directory).expect("create the test log directory");
+        let path = directory.join(format!(
+            "hosted-executor-identity-{name}-{}.log",
+            uuid::Uuid::new_v4()
+        ));
+        let file = File::create(&path).expect("create the test log");
+        Self { path, file }
+    }
+
+    fn record(&mut self, message: impl AsRef<str>) {
+        writeln!(self.file, "{}", message.as_ref()).expect("write the test log");
+        self.file.flush().expect("flush the test log");
+    }
+}
+
+impl Drop for TestLog {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let size = std::fs::metadata(&self.path).map(|meta| meta.len()).unwrap_or(0);
+            let mut stderr = std::io::stderr().lock();
+            let _ = writeln!(stderr, "test log: {} ({size} bytes)", self.path.display());
+        }
+    }
+}
+
+fn uniq() -> String {
+    static N: AtomicU64 = AtomicU64::new(0);
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+    format!("{nanos}_{}", N.fetch_add(1, Ordering::Relaxed))
+}
+
+// ---------------------------------------------------------------------------
+// The executor CA, SVIDs and the mTLS QUIC configs
+// ---------------------------------------------------------------------------
+
+struct TestCa {
+    cert: Certificate,
+    key: KeyPair,
+}
+
+fn generate_test_ca() -> TestCa {
+    let mut params = CertificateParams::new(Vec::<String>::new()).expect("CA params");
+    params.distinguished_name = DistinguishedName::new();
+    params.distinguished_name.push(DnType::CommonName, "AH K1 Identity Test CA");
+    params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    params.key_usages = vec![
+        KeyUsagePurpose::KeyCertSign,
+        KeyUsagePurpose::CrlSign,
+        KeyUsagePurpose::DigitalSignature,
+    ];
+    let key = KeyPair::generate().expect("CA key");
+    let cert = params.self_signed(&key).expect("self-sign CA");
+    TestCa { cert, key }
+}
+
+fn executor_spiffe_id(executor_id: &str) -> String {
+    format!("spiffe://{TRUST_DOMAIN}/ah/executor/{executor_id}")
+}
+
+/// An executor identity: its certificate, private key and serial.
+#[derive(Clone)]
+struct Svid {
+    cert_der: Vec<u8>,
+    key_der: Vec<u8>,
+    serial_hex: String,
+}
+
+fn issue_leaf(ca: &TestCa, spiffe_id: &str, dns_names: &[&str], client: bool) -> Svid {
+    let mut params =
+        CertificateParams::new(dns_names.iter().map(|d| d.to_string()).collect::<Vec<_>>())
+            .expect("leaf params");
+    params.is_ca = IsCa::ExplicitNoCa;
+    params.key_usages = vec![
+        KeyUsagePurpose::DigitalSignature,
+        KeyUsagePurpose::KeyEncipherment,
+    ];
+    params.extended_key_usages = vec![if client {
+        ExtendedKeyUsagePurpose::ClientAuth
+    } else {
+        ExtendedKeyUsagePurpose::ServerAuth
+    }];
+    params.subject_alt_names.push(SanType::URI(
+        spiffe_id.to_string().try_into().expect("SPIFFE URI SAN"),
+    ));
+    let mut serial = uuid::Uuid::new_v4().as_bytes().to_vec();
+    serial[0] = 0x10 | (serial[0] & 0x0f);
+    params.serial_number = Some(SerialNumber::from_slice(&serial));
+    let serial_hex = serial.iter().map(|byte| format!("{byte:02x}")).collect();
+    let key = KeyPair::generate().expect("leaf key");
+    let cert = params.signed_by(&key, &ca.cert, &ca.key).expect("sign leaf");
+    Svid {
+        cert_der: cert.der().to_vec(),
+        key_der: key.serialize_der(),
+        serial_hex,
+    }
+}
+
+/// The SVID the served server's `POST /api/v1/executors/enroll` answered with.
+fn svid_from_enroll_response(body: &Value) -> Svid {
+    let cert_pem = body["cert_pem"].as_str().expect("cert_pem");
+    let key_pem = body["key_pem"].as_str().expect("key_pem");
+    let cert_der = rustls_pemfile::certs(&mut cert_pem.as_bytes())
+        .next()
+        .expect("a certificate")
+        .expect("decode the certificate")
+        .as_ref()
+        .to_vec();
+    let key_der = rustls_pemfile::private_key(&mut key_pem.as_bytes())
+        .expect("decode the key")
+        .expect("a private key")
+        .secret_der()
+        .to_vec();
+    Svid {
+        cert_der,
+        key_der,
+        serial_hex: body["serial_hex"].as_str().expect("serial_hex").to_string(),
+    }
+}
+
+#[derive(Debug)]
+struct ExecutorCertVerifier {
+    inner: Arc<dyn ClientCertVerifier>,
+    policy: PeerPolicy,
+}
+
+impl ClientCertVerifier for ExecutorCertVerifier {
+    fn offer_client_auth(&self) -> bool {
+        self.inner.offer_client_auth()
+    }
+    fn client_auth_mandatory(&self) -> bool {
+        true
+    }
+    fn root_hint_subjects(&self) -> &[RustlsDn] {
+        self.inner.root_hint_subjects()
+    }
+    fn verify_client_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        now: UnixTime,
+    ) -> Result<ClientCertVerified, RustlsError> {
+        self.inner.verify_client_cert(end_entity, intermediates, now)?;
+        self.policy
+            .validate_peer_cert(end_entity.as_ref())
+            .map_err(|err| RustlsError::General(err.to_string()))?;
+        Ok(ClientCertVerified::assertion())
+    }
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, RustlsError> {
+        self.inner.verify_tls12_signature(message, cert, dss)
+    }
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, RustlsError> {
+        self.inner.verify_tls13_signature(message, cert, dss)
+    }
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.inner.supported_verify_schemes()
+    }
+}
+
+fn gateway_server_config(ca: &TestCa) -> quinn::ServerConfig {
+    install_default_crypto_provider();
+    let server = issue_leaf(
+        ca,
+        &format!("spiffe://{TRUST_DOMAIN}/ah/access-point"),
+        &["localhost"],
+        false,
+    );
+    let mut roots = RootCertStore::empty();
+    roots.add(ca.cert.der().clone()).expect("add CA to server roots");
+    let verifier = Arc::new(ExecutorCertVerifier {
+        inner: WebPkiClientVerifier::builder(Arc::new(roots)).build().expect("client verifier"),
+        policy: PeerPolicy::SanAllowlist {
+            allowed_dns: Vec::new(),
+            allowed_uris: vec![format!("spiffe://{TRUST_DOMAIN}/ah/executor/*")],
+        },
+    });
+    let mut crypto = rustls::ServerConfig::builder()
+        .with_client_cert_verifier(verifier)
+        .with_single_cert(
+            vec![CertificateDer::from(server.cert_der)],
+            PrivateKeyDer::try_from(server.key_der).expect("server key"),
+        )
+        .expect("server TLS config");
+    crypto.alpn_protocols = vec![b"hq-29".to_vec()];
+    quinn::ServerConfig::with_crypto(Arc::new(
+        quinn::crypto::rustls::QuicServerConfig::try_from(crypto).expect("QUIC server config"),
+    ))
+}
+
+fn executor_client_config(ca: &TestCa, svid: &Svid) -> ClientConfig {
+    install_default_crypto_provider();
+    let mut roots = RootCertStore::empty();
+    roots.add(ca.cert.der().clone()).expect("add CA to client roots");
+    let mut crypto = rustls::ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_client_auth_cert(
+            vec![CertificateDer::from(svid.cert_der.clone())],
+            PrivateKeyDer::try_from(svid.key_der.clone()).expect("client key"),
+        )
+        .expect("client TLS config");
+    crypto.alpn_protocols = vec![b"hq-29".to_vec()];
+    ClientConfig::new(Arc::new(
+        quinn::crypto::rustls::QuicClientConfig::try_from(crypto).expect("QUIC client config"),
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// The executor side: a connection that records every request it is sent
+// ---------------------------------------------------------------------------
+
+/// One request the gateway delivered to an executor: the RPC verb, the session
+/// it names (if any) and its command id (the fencing operation id).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Delivered {
+    verb: String,
+    session_id: Option<String>,
+    command_id: String,
+}
+
+/// A connected executor. It records every request the gateway opens a stream
+/// for. It never answers an agent run, so a delivered `ExecuteAgent` stays
+/// `sent` (in flight) for as long as the test needs it to, and answers
+/// anything else at once with `not_implemented`.
+struct Link {
+    connection: quinn::Connection,
+    delivered: Arc<Mutex<Vec<Delivered>>>,
+    _endpoint: Endpoint,
+    _serving: tokio::task::JoinHandle<()>,
+}
+
+impl Link {
+    async fn delivered(&self) -> Vec<Delivered> {
+        self.delivered.lock().await.clone()
+    }
+
+    async fn wait_delivered(&self, command_id: &str) -> Delivered {
+        timeout(STEP_TIMEOUT, async {
+            loop {
+                if let Some(found) =
+                    self.delivered().await.into_iter().find(|d| d.command_id == command_id)
+                {
+                    return found;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("command {command_id} was never delivered"))
+    }
+
+    /// Send one control message on a stream of its own and read the answer.
+    async fn ask(&self, message: &ControlMessage) -> Result<Option<ControlMessage>, String> {
+        let (mut send, mut recv) =
+            self.connection.open_bi().await.map_err(|error| format!("open: {error}"))?;
+        send.write_all(&serde_json::to_vec(message).expect("encode a control message"))
+            .await
+            .map_err(|error| format!("write: {error}"))?;
+        send.finish().map_err(|error| format!("finish: {error}"))?;
+        let bytes = timeout(STEP_TIMEOUT, recv.read_to_end(1024 * 1024))
+            .await
+            .map_err(|_| "no answer in time".to_string())?
+            .map_err(|error| format!("read: {error}"))?;
+        if bytes.is_empty() {
+            return Ok(None);
+        }
+        serde_json::from_slice(&bytes)
+            .map(Some)
+            .map_err(|error| format!("decode the answer: {error}"))
+    }
+
+    /// Whether the gateway closed this connection within `within`.
+    async fn closed_within(&self, within: Duration) -> bool {
+        timeout(within, self.connection.closed()).await.is_ok()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The hosted deployment
+// ---------------------------------------------------------------------------
+
+struct Member {
+    user_id: String,
+    bearer: String,
+}
+
+struct Org {
+    org_id: String,
+    team_id: String,
+    owner: Member,
+}
+
+fn bearer(user_id: &str, email: &str, org_id: &str) -> String {
+    let now = chrono::Utc::now().timestamp();
+    let claims = json!({
+        "sub": user_id,
+        "email": email,
+        "org_id": org_id,
+        "tenant_id": null,
+        "role": null,
+        "iss": JWT_ISSUER,
+        "aud": JWT_AUDIENCE,
+        "exp": now + 3_600,
+        "iat": now,
+    });
+    let token = jsonwebtoken::encode(
+        &jsonwebtoken::Header::default(),
+        &claims,
+        &jsonwebtoken::EncodingKey::from_secret(JWT_SECRET.as_bytes()),
+    )
+    .expect("sign a test access token");
+    format!("Bearer {token}")
+}
+
+fn postgres_url() -> String {
+    let url = std::env::var("DATABASE_URL").unwrap_or_default();
+    assert!(
+        url.starts_with("postgres:") || url.starts_with("postgresql:"),
+        "DATABASE_URL must name the real ephemeral PostgreSQL \
+         (scripts/with-ephemeral-postgres.sh); refusing a vacuous pass"
+    );
+    url
+}
+
+fn url_with_database(admin_url: &str, dbname: &str) -> String {
+    let (scheme, rest) = admin_url.split_once("://").expect("url has a scheme");
+    let (authority_and_path, query) = match rest.split_once('?') {
+        Some((head, query)) => (head, Some(query)),
+        None => (rest, None),
+    };
+    let authority = authority_and_path
+        .rsplit_once('/')
+        .map(|(authority, _)| authority)
+        .unwrap_or(authority_and_path);
+    match query {
+        Some(query) => format!("{scheme}://{authority}/{dbname}?{query}"),
+        None => format!("{scheme}://{authority}/{dbname}"),
+    }
+}
+
+fn url_with_login(url: &str, role: &str, password: &str) -> String {
+    let (scheme, rest) = url.split_once("://").expect("url has a scheme");
+    let host_and_db = rest.split_once('@').map_or(rest, |(_, tail)| tail);
+    format!("{scheme}://{role}:{password}@{host_and_db}")
+}
+
+async fn any_pool(url: &str) -> AnyPool {
+    install_default_drivers();
+    AnyPoolOptions::new()
+        .max_connections(5)
+        .connect(url)
+        .await
+        .unwrap_or_else(|error| panic!("connect to {url}: {error}"))
+}
+
+struct Response {
+    status: StatusCode,
+    body: Value,
+    text: String,
+}
+
+/// A served real-hosted BYO deployment and its executor gateway.
+struct Hosted {
+    log: std::sync::Mutex<TestLog>,
+    admin: AnyPool,
+    names: PgNames,
+    fixture: HostedFixture,
+    gateway_db: Arc<Database>,
+    ca: TestCa,
+    gateway_addr: std::net::SocketAddr,
+    /// The served server's enrollment service: what `/vm-sessions/launch`
+    /// mints its per-VM bootstrap tokens with.
+    enrollment: EnrollmentService,
+    /// The delivery worker's login, which enqueues the raw commands.
+    worker_url: String,
+    /// What the gateway signs recording-upload tokens with.
+    recording_tokens: ah_rest_server::recording_upload_auth::RecordingUploadTokens,
+    base: String,
+    client: reqwest::Client,
+    shutdown: Option<tokio::sync::oneshot::Sender<()>>,
+    server: Option<tokio::task::JoinHandle<Result<(), ah_rest_server::error::ServerError>>>,
+    background: Vec<tokio::task::AbortHandle>,
+    _server_dir: tempfile::TempDir,
+    _ca_files: tempfile::TempDir,
+}
+
+impl Hosted {
+    async fn new(name: &str) -> Self {
+        let log = TestLog::new(name);
+        let ca = generate_test_ca();
+        let admin_url = postgres_url();
+        let dbname = format!("k1id_{}", uniq());
+        let admin_server = any_pool(&admin_url).await;
+        sqlx::raw_sql(&format!("CREATE DATABASE {dbname}"))
+            .execute(&admin_server)
+            .await
+            .expect("create the fixture database");
+        admin_server.close().await;
+        let url = url_with_database(&admin_url, &dbname);
+        let mut names = PgNames::with_suffix(&uniq());
+        names.schema = "public".to_string();
+        let log_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-logs/cli");
+        let fixture = HostedFixture::with_database(&log_dir, &admin_url, &dbname, &names);
+        run_migration(MigrationConfig {
+            migration_database_url: url.clone(),
+            org_context_key: test_support::org_context_key_for_tests(),
+            hosted_migrator: test_support::hosted_migrator_for_tests(),
+            phase: MigrationPhase::FullCurrent,
+            platform_names: Some(names.clone()),
+        })
+        .await
+        .expect("migrate and converge the hosted catalog");
+        let admin = any_pool(&url).await;
+        let request_url = test_support::prepare_request_login(&admin, &url, &names).await;
+        let maintenance_url = test_support::prepare_maintenance_login(&admin, &url, &names).await;
+        let worker_role = ah_local_db::hosted_session_delivery_worker_role(&names.worker)
+            .expect("delivery worker role");
+        let gateway_role =
+            ah_local_db::hosted_executor_gateway_role(&names.worker).expect("gateway role");
+        sqlx::raw_sql(&format!(
+            "ALTER ROLE {worker_role} LOGIN PASSWORD '{WORKER_PASSWORD}'; \
+             ALTER ROLE {worker_role} SET search_path = public; \
+             ALTER ROLE {gateway_role} PASSWORD '{GATEWAY_PASSWORD}'; \
+             ALTER ROLE {gateway_role} SET search_path = public;"
+        ))
+        .execute(&admin)
+        .await
+        .expect("give the restricted logins credentials");
+        let worker_url = url_with_login(&url, &worker_role, WORKER_PASSWORD);
+        let gateway_db = Arc::new(
+            Database::connect_existing_postgres(
+                &url_with_login(&url, &gateway_role, GATEWAY_PASSWORD),
+                &PoolConfig::default(),
+            )
+            .await
+            .expect("connect as the executor-gateway login"),
+        );
+        ah_local_db::verify_executor_gateway_database(&gateway_db)
+            .await
+            .expect("the gateway login passes the gateway's startup probe");
+
+        // The gateway: the production connection handler behind one endpoint,
+        // and the production concurrent dispatch pass.
+        let endpoint = Endpoint::server(gateway_server_config(&ca), "127.0.0.1:0".parse().unwrap())
+            .expect("bind the gateway endpoint");
+        let gateway_addr = endpoint.local_addr().expect("gateway address");
+        ServerNodeStore::new(gateway_db.pool())
+            .register(
+                &gateway_node_id(),
+                env!("CARGO_PKG_VERSION"),
+                &gateway_addr.to_string(),
+            )
+            .await
+            .expect("register the gateway node");
+        let presence = Arc::new(ExecutorPresenceRegistry::new(PresenceConfig::production()));
+        let recording_tokens =
+            ah_rest_server::recording_upload_auth::RecordingUploadTokens::from_session_secret(
+                RECORDING_SECRET,
+            );
+        let mut background = Vec::new();
+        {
+            let context = ExecutorConnectionContext {
+                registry: ExecutorRegistry::new(),
+                presence: Some(presence.clone()),
+                expected_tenant_id: "unused-on-postgres".to_string(),
+                database: Some(gateway_db.clone()),
+                executor_router: Some(Arc::new(StaticExecutorRouter::new())),
+                host_registry: None,
+                credential_key: ExecutorCredentialKey::from_bytes(&CREDENTIAL_KEY),
+                recording_upload_tokens: Some(recording_tokens.clone()),
+            };
+            background.push(
+                tokio::spawn(async move {
+                    while let Some(incoming) = endpoint.accept().await {
+                        let Ok(connection) = incoming.await else {
+                            continue;
+                        };
+                        let context = context.clone();
+                        tokio::spawn(async move {
+                            let _ = handle_executor_connection(connection, context).await;
+                        });
+                    }
+                })
+                .abort_handle(),
+            );
+            let pool = gateway_db.pool().clone();
+            let presence = presence.clone();
+            background.push(
+                tokio::spawn(async move {
+                    loop {
+                        command_dispatch_worker::drain_once_concurrent(
+                            &pool,
+                            &presence,
+                            &gateway_node_id(),
+                            None,
+                        )
+                        .await;
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                    }
+                })
+                .abort_handle(),
+            );
+        }
+
+        // The served hosted server.
+        let ca_files = tempfile::tempdir().expect("CA files");
+        let ca_cert = ca_files.path().join("executor-ca.pem");
+        let ca_key = ca_files.path().join("executor-ca-key.pem");
+        std::fs::write(&ca_cert, ca.cert.pem()).expect("write the executor CA");
+        std::fs::write(&ca_key, ca.key.serialize_pem()).expect("write the executor CA key");
+        let server_dir = tempfile::tempdir().expect("the server's data directory");
+        let config = ServerConfig {
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            database_path: request_url.clone(),
+            deployment_mode: DeploymentMode::MultiTenant,
+            jwt_secret: Some(JWT_SECRET.to_string()),
+            jwt_issuers: Some(vec![JWT_ISSUER.to_string()]),
+            jwt_audiences: Some(vec![JWT_AUDIENCE.to_string()]),
+            recordings_dir: Some(server_dir.path().to_path_buf()),
+            platform: PlatformConfig {
+                enabled: true,
+                local_identity_fixtures_enabled: false,
+                billing_service_url: None,
+                serving_database_url: Some(request_url),
+                worker_database_url: Some(worker_url.clone()),
+                maintenance_database_url: Some(maintenance_url),
+                org_context_signer: Some(test_support::org_context_signer_for_tests()),
+                sso_secrets_kek: Some((vec![0x11u8; 32], "k1-test-kek".to_string())),
+                canonical_origin: None,
+                front_door_origin_hosts: Vec::new(),
+                marketing_root: None,
+                executor_svid_ca_cert_path: Some(ca_cert),
+                executor_svid_ca_key_path: Some(ca_key),
+                executor_trust_domain: Some(TRUST_DOMAIN.to_string()),
+                executor_gateway_url: Some("https://gateway.agentharbor.test".to_string()),
+                byo_executor_enabled: true,
+                managed_executor_enabled: false,
+                self_enroll_mints_per_minute: None,
+                sdk_token_key: ah_rest_server::sdk_auth::SdkTokenKey::from_bytes(&[0x5du8; 32]),
+                executor_credential_key: ExecutorCredentialKey::from_bytes(&CREDENTIAL_KEY),
+                max_session_lifetime_secs: None,
+                executor_svid_lifetime_secs: None,
+            },
+            hosted_pg_names: Some(names.clone()),
+            ..Default::default()
+        };
+        let dependencies = Box::pin(DefaultServerDependencies::new(config.clone()))
+            .await
+            .expect("hosted dependencies");
+        let (state, server_background) = dependencies.into_state_with_abort_handles();
+        let enrollment =
+            state.enrollment_service.clone().expect("the hosted server runs enrollment");
+        let server = Box::pin(Server::with_state(config, state))
+            .await
+            .expect("the production hosted server accepts the restricted principals");
+        let bound = server.bind().await.expect("bind the hosted server");
+        let base = format!("http://{}", bound.local_addr());
+        let (shutdown, shutdown_rx) = tokio::sync::oneshot::channel();
+        let handle = tokio::spawn(async move {
+            bound
+                .serve_with_shutdown(async move {
+                    let _ = shutdown_rx.await;
+                })
+                .await
+        });
+        background.extend(server_background);
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .expect("HTTP client");
+        Self {
+            log: std::sync::Mutex::new(log),
+            admin,
+            names,
+            fixture,
+            gateway_db,
+            ca,
+            gateway_addr,
+            enrollment,
+            worker_url,
+            recording_tokens,
+            base,
+            client,
+            shutdown: Some(shutdown),
+            server: Some(handle),
+            background,
+            _server_dir: server_dir,
+            _ca_files: ca_files,
+        }
+    }
+
+    fn record(&self, message: impl AsRef<str>) {
+        self.log.lock().unwrap_or_else(|poison| poison.into_inner()).record(message);
+    }
+
+    async fn seed_user(&self, org_id: &str, team_id: &str, role: &str) -> Member {
+        let email = format!("k1-{}@example.test", uniq());
+        let user_id = uuid::Uuid::new_v4().to_string();
+        sqlx::query(
+            "INSERT INTO users (id, email, name, email_verified) VALUES ($1, $2, 'K1 user', 1)",
+        )
+        .bind(&user_id)
+        .bind(&email)
+        .execute(&self.admin)
+        .await
+        .expect("seed a user");
+        sqlx::query(
+            "INSERT INTO org_members (id, org_id, user_id, role) VALUES ($1, $2::uuid, $3, $4)",
+        )
+        .bind(uuid::Uuid::new_v4().to_string())
+        .bind(org_id)
+        .bind(&user_id)
+        .bind(role)
+        .execute(&self.admin)
+        .await
+        .expect("make the user an organization member");
+        sqlx::query(
+            "INSERT INTO team_members (id, team_id, org_id, user_id, role, status) \
+             VALUES ($1, $2, $3::uuid, $4, 'member', 'active')",
+        )
+        .bind(format!("membership-{}", uniq()))
+        .bind(team_id)
+        .bind(org_id)
+        .bind(&user_id)
+        .execute(&self.admin)
+        .await
+        .expect("make the user a team member");
+        Member {
+            bearer: bearer(&user_id, &email, org_id),
+            user_id,
+        }
+    }
+
+    async fn seed_org(&self) -> Org {
+        let org_id = uuid::Uuid::new_v4().to_string();
+        sqlx::query(
+            "INSERT INTO orgs (id, name, slug, status, plan) \
+             VALUES ($1::uuid, 'K1 Org', $2, 'active', 'team')",
+        )
+        .bind(&org_id)
+        .bind(format!("k1-{}", uniq()))
+        .execute(&self.admin)
+        .await
+        .expect("seed an organization");
+        let team_id = uuid::Uuid::new_v4().to_string();
+        sqlx::query(
+            "INSERT INTO teams (id, org_id, name, slug, status) \
+             VALUES ($1, $2::uuid, 'K1 team', $3, 'active')",
+        )
+        .bind(&team_id)
+        .bind(&org_id)
+        .bind(format!("k1-team-{}", uniq()))
+        .execute(&self.admin)
+        .await
+        .expect("seed a team");
+        let owner = self.seed_user(&org_id, &team_id, "owner").await;
+        Org {
+            org_id,
+            team_id,
+            owner,
+        }
+    }
+
+    /// An operator-enrolled pool executor of `org`: its SVID, signed by the
+    /// deployment's executor CA and recorded as the enrollment service records
+    /// one.
+    async fn seed_pool_executor(&self, org: &Org, label: &str) -> (String, Svid) {
+        let executor_id = format!("k1-{label}-executor-{}", uniq());
+        let svid = issue_leaf(&self.ca, &executor_spiffe_id(&executor_id), &[], true);
+        let now = chrono::Utc::now().timestamp();
+        ah_local_db::IssuedSvidStore::new(&self.admin)
+            .record_issued(&ah_local_db::IssuedSvidRow {
+                serial_hex: svid.serial_hex.clone(),
+                tenant: org.org_id.clone(),
+                team_id: Some(org.team_id.clone()),
+                owner_user_id: None,
+                project: None,
+                vm_id: executor_id.clone(),
+                spiffe_id: executor_spiffe_id(&executor_id),
+                issued_at: now - 1,
+                expires_at: now + 3_600,
+                revoked_at: None,
+                session: None,
+                managed: None,
+            })
+            .await
+            .expect("record the executor's SVID");
+        (executor_id, svid)
+    }
+
+    /// Connect an executor presenting `svid` as `executor_id` of `org_id`, and
+    /// wait until its lease is live.
+    async fn connect(&self, executor_id: &str, org_id: &str, svid: &Svid) -> Link {
+        let mut endpoint =
+            Endpoint::client("127.0.0.1:0".parse().unwrap()).expect("client endpoint");
+        endpoint.set_default_client_config(executor_client_config(&self.ca, svid));
+        let connection = endpoint
+            .connect(self.gateway_addr, "localhost")
+            .expect("start the QUIC handshake")
+            .await
+            .expect("complete the mTLS handshake");
+        let (mut send, mut recv) = connection.open_bi().await.expect("open the control stream");
+        let hello = Hello::new(executor_id, AuthzContext::new(org_id.to_string()));
+        send.write_all(&serde_json::to_vec(&ControlMessage::Hello(hello)).unwrap())
+            .await
+            .expect("send Hello");
+        send.finish().expect("finish the Hello stream");
+        let ack = timeout(STEP_TIMEOUT, recv.read_to_end(1024 * 1024))
+            .await
+            .expect("HelloAck in time")
+            .expect("read HelloAck");
+        match serde_json::from_slice::<ControlMessage>(&ack).expect("decode HelloAck") {
+            ControlMessage::HelloAck(ack) if ack.authorized => {}
+            other => panic!("executor {executor_id} was not admitted: {other:?}"),
+        }
+        let delivered = Arc::new(Mutex::new(Vec::new()));
+        let serving = {
+            let connection = connection.clone();
+            let delivered = delivered.clone();
+            tokio::spawn(async move {
+                let mut held = Vec::new();
+                while let Ok((mut send, mut recv)) = connection.accept_bi().await {
+                    let Ok(fenced) = ah_executor_control_proto::read_message::<
+                        _,
+                        FencedPullRpcRequest,
+                    >(&mut recv)
+                    .await
+                    else {
+                        continue;
+                    };
+                    delivered.lock().await.push(Delivered {
+                        verb: fenced.request.method_name().to_string(),
+                        session_id: fenced.request.session_id().map(str::to_string),
+                        command_id: fenced.fencing.operation_id.clone(),
+                    });
+                    if fenced.request.method_name() == "execute_agent" {
+                        // An agent run is never answered: the command stays in
+                        // flight, holding its credential grant redeemable.
+                        held.push(send);
+                    } else {
+                        // Anything else is answered at once, so the gateway's
+                        // in-turn delivery moves on to the next command.
+                        let _ = ah_executor_control_proto::write_message(
+                            &mut send,
+                            &ah_executor_control_proto::PullRpcResponse::Error(
+                                ah_executor_control_proto::PullRpcError::not_implemented(
+                                    "k1 test executor",
+                                ),
+                            ),
+                        )
+                        .await;
+                        let _ = send.finish();
+                    }
+                }
+            })
+        };
+        self.wait_lease(executor_id, org_id, true).await;
+        self.record(format!("executor {executor_id} of {org_id} connected"));
+        Link {
+            connection,
+            delivered,
+            _endpoint: endpoint,
+            _serving: serving,
+        }
+    }
+
+    /// Wait until `executor_id`'s lease for `org_id` is held (or released).
+    /// Read from the lease row itself rather than through the placement
+    /// queries, which a session-scoped identity never satisfies.
+    async fn wait_lease(&self, executor_id: &str, org_id: &str, live: bool) {
+        timeout(STEP_TIMEOUT, async {
+            loop {
+                let active = ExecutorGatewayStore::new(&self.admin)
+                    .get(DEFAULT_CELL_ID, executor_id, org_id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some_and(|lease| lease.owner_node.is_some() && lease.svid_serial.is_some());
+                if active == live {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("executor {executor_id}'s lease never became live={live}"));
+    }
+
+    async fn send(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        auth: Option<(&Member, &Org)>,
+        body: Option<Value>,
+    ) -> Response {
+        let mut request = self
+            .client
+            .request(method.clone(), format!("{}{path}", self.base))
+            .header("host", "agent-harbor.com");
+        if let Some((member, org)) = auth {
+            request = request
+                .header(reqwest::header::AUTHORIZATION, &member.bearer)
+                .header("X-AH-Tenant", &org.org_id)
+                .header("X-AH-Team", &org.team_id);
+        }
+        if let Some(body) = body {
+            request = request.json(&body);
+        }
+        let response = timeout(STEP_TIMEOUT, request.send())
+            .await
+            .unwrap_or_else(|_| panic!("{method} {path} did not answer in time"))
+            .expect("send the hosted request");
+        let status = response.status();
+        let text = response.text().await.expect("read the hosted response");
+        self.record(format!("{method} {path} -> {status} {text}"));
+        let body = serde_json::from_str(&text).unwrap_or(Value::Null);
+        Response { status, body, text }
+    }
+
+    async fn post(&self, path: &str, auth: Option<(&Member, &Org)>, body: Value) -> Response {
+        self.send(reqwest::Method::POST, path, auth, Some(body)).await
+    }
+
+    /// Enqueue a command for `executor_id` through the delivery worker's
+    /// login, as a dispatching replica does; `grant` installs a credential
+    /// grant with it.
+    async fn enqueue(
+        &self,
+        org_id: &str,
+        executor_id: &str,
+        session_id: &str,
+        verb: &str,
+        payload: Value,
+        grant: Option<NewCredentialGrant<'_>>,
+    ) -> String {
+        let command_id = uuid::Uuid::new_v4().to_string();
+        let command = EnqueueCommand {
+            command_id: command_id.clone(),
+            executor_id: executor_id.to_string(),
+            cell_id: DEFAULT_CELL_ID.to_string(),
+            shard_id: shard_id_for(org_id, "session", session_id),
+            org_id: org_id.to_string(),
+            shard_epoch: 1,
+            verb: verb.to_string(),
+            payload: Some(payload.to_string()),
+            idempotent: false,
+            priority: 0,
+            expires_in_secs: Some(600),
+        };
+        let worker = any_pool(&self.worker_url).await;
+        let store = CommandStore::new(&worker);
+        match grant {
+            Some(grant) => {
+                store
+                    .enqueue_with_credential_grant(&command, &grant)
+                    .await
+                    .expect("enqueue a credentialed command");
+            }
+            None => {
+                store.enqueue(&command).await.expect("enqueue a command");
+            }
+        }
+        worker.close().await;
+        self.record(format!("enqueued {verb} {command_id} for {executor_id}"));
+        command_id
+    }
+
+    /// `POST /api/v1/executors/enroll` with `method = "svid_renewal"` for
+    /// `svid`, with a fresh proof of possession signed by its key
+    /// ([`ah_executor_control_proto::svid_renewal::sign`]).
+    async fn renew_with_proof(&self, org: &Org, svid: &Svid) -> Response {
+        let body = renewal_body(org, svid, chrono::Utc::now().timestamp());
+        self.post("/api/v1/executors/enroll", None, body).await
+    }
+
+    async fn command_state(&self, command_id: &str) -> Option<CommandState> {
+        CommandStore::new(&self.admin)
+            .state_of(command_id)
+            .await
+            .expect("command state")
+    }
+
+    async fn finish(mut self) {
+        if let Some(shutdown) = self.shutdown.take() {
+            let _ = shutdown.send(());
+        }
+        if let Some(server) = self.server.take() {
+            let _ = timeout(STEP_TIMEOUT, server).await;
+        }
+        for handle in self.background.drain(..) {
+            handle.abort();
+        }
+        self.gateway_db.pool().close().await;
+        sqlx::raw_sql(&format!(
+            "DROP SCHEMA IF EXISTS {} CASCADE; DROP SCHEMA IF EXISTS {} CASCADE;",
+            self.names.schema, self.names.sec_schema
+        ))
+        .execute(&self.admin)
+        .await
+        .expect("drop the fixture schemas");
+        self.admin.close().await;
+        self.fixture.release().await;
+    }
+}
+
+/// A sealed credential grant for one `ExecuteAgent` of `executor_id`, and the
+/// reference its command carries.
+fn credential_grant(
+    org_id: &str,
+    executor_id: &str,
+    command_id: &str,
+) -> ah_local_db::SealedCredentialGrant {
+    credential_grant_with(org_id, executor_id, command_id, k1_credential_env())
+}
+
+/// The credential the K1 tests' grants carry.
+fn k1_credential_env() -> Vec<ah_executor_control_proto::AgentCredentialEnv> {
+    vec![ah_executor_control_proto::AgentCredentialEnv {
+        name: "K1_SECRET".to_string(),
+        value: "k1-secret-value".to_string(),
+    }]
+}
+
+/// Enqueue a credentialed agent run for `executor_id`, wait until it is
+/// delivered (it stays in flight: the test executor never answers an agent
+/// run), and return its command id and the single-use reference it carries.
+async fn deliver_credentialed_run(
+    hosted: &Hosted,
+    org: &Org,
+    executor_id: &str,
+    session_id: &str,
+    link: &Link,
+) -> (String, String) {
+    deliver_credentialed_run_with(
+        hosted,
+        org,
+        executor_id,
+        session_id,
+        link,
+        k1_credential_env(),
+    )
+    .await
+}
+
+/// A sealed credential grant for one `ExecuteAgent` of `executor_id` whose
+/// bundle carries `credential_env`, and the reference its command carries.
+fn credential_grant_with(
+    org_id: &str,
+    executor_id: &str,
+    command_id: &str,
+    credential_env: Vec<ah_executor_control_proto::AgentCredentialEnv>,
+) -> ah_local_db::SealedCredentialGrant {
+    let key = ExecutorCredentialKey::from_bytes(&CREDENTIAL_KEY).expect("credential key");
+    let bundle = ah_executor_control_proto::CredentialBundle {
+        credential_env,
+        credential_files: Vec::new(),
+    };
+    ah_local_db::seal_credential_grant(
+        &key,
+        &GrantBinding {
+            org_id,
+            executor_id,
+            command_id,
+        },
+        &serde_json::to_vec(&bundle).expect("encode the bundle"),
+    )
+    .expect("seal the grant")
+}
+
+/// Enqueue an agent run for `executor_id` with a credential grant of its own
+/// (whose bundle carries `credential_env`), wait until it is delivered, and
+/// return its command id and the single-use reference it carries.
+async fn deliver_credentialed_run_with(
+    hosted: &Hosted,
+    org: &Org,
+    executor_id: &str,
+    session_id: &str,
+    link: &Link,
+    credential_env: Vec<ah_executor_control_proto::AgentCredentialEnv>,
+) -> (String, String) {
+    let command_id = uuid::Uuid::new_v4().to_string();
+    let sealed = credential_grant_with(&org.org_id, executor_id, &command_id, credential_env);
+    let command = EnqueueCommand {
+        command_id: command_id.clone(),
+        executor_id: executor_id.to_string(),
+        cell_id: DEFAULT_CELL_ID.to_string(),
+        shard_id: shard_id_for(&org.org_id, "session", session_id),
+        org_id: org.org_id.clone(),
+        shard_epoch: 1,
+        verb: "execute_agent".to_string(),
+        payload: Some(
+            json!({
+                "session_id": session_id,
+                "agent": "codex",
+                "credential_reference": sealed.reference,
+            })
+            .to_string(),
+        ),
+        idempotent: false,
+        priority: 0,
+        expires_in_secs: Some(600),
+    };
+    let worker = any_pool(&hosted.worker_url).await;
+    CommandStore::new(&worker)
+        .enqueue_with_credential_grant(
+            &command,
+            &NewCredentialGrant {
+                secret_sha256: &sealed.secret_sha256,
+                sealed_bundle: &sealed.sealed_bundle,
+            },
+        )
+        .await
+        .expect("enqueue the credentialed run");
+    worker.close().await;
+    link.wait_delivered(&command_id).await;
+    (command_id, sealed.reference)
+}
+
+/// The PEM of a DER certificate.
+fn cert_pem(der: &[u8]) -> String {
+    use base64::Engine as _;
+    let body = base64::engine::general_purpose::STANDARD.encode(der);
+    let mut pem = String::from("-----BEGIN CERTIFICATE-----\n");
+    for line in body.as_bytes().chunks(64) {
+        pem.push_str(std::str::from_utf8(line).expect("base64 is ASCII"));
+        pem.push('\n');
+    }
+    pem.push_str("-----END CERTIFICATE-----\n");
+    pem
+}
+
+/// The PEM of a DER PKCS#8 private key.
+fn key_pem(der: &[u8]) -> String {
+    use base64::Engine as _;
+    let body = base64::engine::general_purpose::STANDARD.encode(der);
+    let mut pem = String::from("-----BEGIN PRIVATE KEY-----\n");
+    for line in body.as_bytes().chunks(64) {
+        pem.push_str(std::str::from_utf8(line).expect("base64 is ASCII"));
+        pem.push('\n');
+    }
+    pem.push_str("-----END PRIVATE KEY-----\n");
+    pem
+}
+
+/// A renewal request for `svid` of `org`, signed at `signed_at`.
+fn renewal_body(org: &Org, svid: &Svid, signed_at: i64) -> Value {
+    use base64::Engine as _;
+    let signature = ah_executor_control_proto::svid_renewal::sign(
+        &svid.key_der,
+        &svid.serial_hex,
+        &org.org_id,
+        signed_at,
+    )
+    .expect("sign the renewal");
+    json!({
+        "method": ah_executor_control_proto::svid_renewal::SVID_RENEWAL_METHOD,
+        "proof": {
+            "cert_pem": cert_pem(&svid.cert_der),
+            "org_id": org.org_id,
+            "signed_at": signed_at,
+            "signature": base64::engine::general_purpose::STANDARD.encode(signature),
+        },
+    })
+}
