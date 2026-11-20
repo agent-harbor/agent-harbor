@@ -17,11 +17,13 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import {
+  MissingToolError,
   RECORDING_FILES,
   ahRecordingPlugin,
   createRecordingCache,
   type RecordingCacheOptions,
 } from '../../../../../vite/ah-recording-plugin';
+import { recordScenarios } from '../../../../../vite/ah-recording-global-setup';
 
 const DRIVER_DIR = 'tests/e2e-tests/acp-client-runs-scenario/tests';
 const SCENARIO = 'tests/scenarios/webui-state/demo.yaml';
@@ -228,5 +230,30 @@ describe('the ah-recording plugin', () => {
     expect(module).toMatch(/^export default JSON\.parse\(/);
     expect(watched).toContain(join(root, SCENARIO));
     expect(spawn).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("Vitest's global setup", () => {
+  it('a scenario whose tool is missing is skipped, and the scenarios after it are recorded', async () => {
+    const ensured: string[] = [];
+    const recordings = {
+      isRecorded: (name: string) => name === 'recorded',
+      ensure: (name: string) => {
+        if (name === 'no-codex')
+          return Promise.reject(new MissingToolError('`codex` is not on PATH'));
+        ensured.push(name);
+        return Promise.resolve(name);
+      },
+    };
+    await recordScenarios(recordings, ['no-codex', 'recorded', 'claude']);
+    expect(ensured).toEqual(['claude']);
+  });
+
+  it('any other failure fails the run', async () => {
+    const recordings = {
+      isRecorded: () => false,
+      ensure: () => Promise.reject(new Error('the recorder exited 1')),
+    };
+    await expect(recordScenarios(recordings, ['claude'])).rejects.toThrow(/exited 1/);
   });
 });
