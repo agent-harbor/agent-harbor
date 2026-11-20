@@ -1525,7 +1525,9 @@ file names or working directories. Options:
 
 - `--agents`: only these formats (comma-separated or repeated); default all.
 - `--root <DIR>`: read the stores under `DIR`, laid out as a home directory
-  (`DIR/.claude/projects`, `DIR/.codex/sessions`, …), instead of the user's;
+  (`DIR/.claude/projects`, `DIR/.codex/sessions`, …), instead of the user's
+  (the native store home of `ah session import`, Fleet-Session-Archive.md §3
+  "Bulk import": on Windows `USERPROFILE`, not `HOME`; on unix `$HOME`);
   `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `COPILOT_HOME`, `GEMINI_DIR`,
   `XDG_DATA_HOME`, `LOCALAPPDATA` and Cursor's `CURSOR_CONFIG_DIR`,
   `XDG_CONFIG_HOME`, `CURSOR_DATA_DIR` and `APPDATA` (which also place the VS
