@@ -271,7 +271,10 @@ impl ConnectorHandler for QuickBooksConnector {
             "quickbooks.reports.trial_balance" => {
                 report(&self.api, arguments, "TrialBalance", true).await
             }
-            name if WRITE_TOOLS.contains(&name) => Err(write_tool_not_executed_here(name)),
+            name if WRITE_TOOLS.contains(&name) => match call.approved_execution.as_deref() {
+                Some(key) => write(&self.api, name, arguments, key).await,
+                None => Err(write_tool_not_executed_here(name)),
+            },
             other => Err(ToolError::failed(format!(
                 "the quickbooks connector has no tool {other}"
             ))),
@@ -667,4 +670,22 @@ pub async fn create_invoice(
         },
         "raw": created,
     })))
+}
+
+/// Run write tool `name` as an approved proposal's execution, under its
+/// idempotency key `key` (the proposal id, [`crate::approved`]). Only
+/// [`ConnectorHandler::call_tool`] calls this, and only for a call the server
+/// marked as the approved execution.
+async fn write(
+    api: &QuickBooksApi,
+    name: &str,
+    arguments: &Map<String, Value>,
+    key: &str,
+) -> Result<ToolOutput, ToolError> {
+    match name {
+        "quickbooks.journal_entries.create" => create_journal_entry(api, arguments, key).await,
+        "quickbooks.bills.categorize" => categorize_bill(api, arguments, key).await,
+        "quickbooks.invoices.create" => create_invoice(api, arguments, key).await,
+        other => Err(write_tool_not_executed_here(other)),
+    }
 }

@@ -39,10 +39,10 @@ When a `v*` tag is pushed to the repository, the release workflow
 2. **Build Docker images** for amd64 and arm64
 3. **Build macOS DMG** (signed and notarized)
 4. **Verify all packages** in containers
-5. **Build and upload APT/YUM repositories** to Cloudflare R2
+5. **Build and upload APT/YUM/Arch/Alpine repositories** to Cloudflare R2
 6. **Create multi-arch Docker manifest**
 7. **Publish GitHub Release** with all artifacts
-8. **Update Homebrew formula** SHA256 hashes
+8. **Stage the Homebrew tap release** (macOS CLI tarballs and the cask) in `agent-harbor/homebrew-tap`, whose own workflow publishes the release and updates the formula
 
 ## Pre-Release Checklist
 
@@ -213,14 +213,14 @@ package and the amd64 Docker image.
 
 ```bash
 # Verify multi-arch manifest exists
-docker manifest inspect ghcr.io/blocksense-network/agent-harbor:1.0.0
+docker manifest inspect ghcr.io/agent-harbor/agent-harbor:1.0.0
 
 # Test pulling on different architectures
-docker pull ghcr.io/blocksense-network/agent-harbor:1.0.0
-docker run --rm ghcr.io/blocksense-network/agent-harbor:1.0.0 ah --version
+docker pull ghcr.io/agent-harbor/agent-harbor:1.0.0
+docker run --rm ghcr.io/agent-harbor/agent-harbor:1.0.0 ah --version
 
 # Verify latest tag updated
-docker pull ghcr.io/blocksense-network/agent-harbor:latest
+docker pull ghcr.io/agent-harbor/agent-harbor:latest
 ```
 
 ### APT Repository
@@ -279,12 +279,13 @@ docker run --rm -it ubuntu:24.04 bash -c '
 ### Homebrew
 
 ```bash
-# Verify formula updated (may need to wait for PR merge)
+# Verify formula updated (may need to wait for the tap's publish workflow)
 brew update
-brew info blocksense-network/tap/agent-harbor
+brew info agent-harbor/tap/agent-harbor
+brew info --cask agent-harbor/tap/agent-harbor
 
 # Test installation
-brew install blocksense-network/tap/agent-harbor
+brew install agent-harbor/tap/agent-harbor
 ah --version
 ```
 
@@ -334,9 +335,9 @@ Previous image tags remain available. Update the `:latest` tag manually:
 
 ```bash
 # Re-tag a previous version as latest
-docker pull ghcr.io/blocksense-network/agent-harbor:0.9.0
-docker tag ghcr.io/blocksense-network/agent-harbor:0.9.0 ghcr.io/blocksense-network/agent-harbor:latest
-docker push ghcr.io/blocksense-network/agent-harbor:latest
+docker pull ghcr.io/agent-harbor/agent-harbor:0.9.0
+docker tag ghcr.io/agent-harbor/agent-harbor:0.9.0 ghcr.io/agent-harbor/agent-harbor:latest
+docker push ghcr.io/agent-harbor/agent-harbor:latest
 ```
 
 ## Dry-Run Mode

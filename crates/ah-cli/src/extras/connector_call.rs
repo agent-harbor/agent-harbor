@@ -26,7 +26,10 @@
 //! 4. it starts the planned command in a **new** Linux sandbox with the
 //!    session's profile, a private home and temporary directory in the run
 //!    directory, an environment built from nothing but the plan, the
-//!    credentials' placeholders and the broker's proxy and CA, and a network
+//!    credentials' placeholders, the broker's proxy and CA and the approved
+//!    call's key in `AH_CONNECTOR_APPROVED_CALL` (the only process that
+//!    sets it; a built-in connector executes a write only then,
+//!    [`ah_extensions::approved_call::APPROVED_CALL_ENV`]), and a network
 //!    that reaches the broker's port and nothing else (decision X);
 //! 5. the sandbox's standard streams are this process's, which are the
 //!    server's pipes: the server speaks MCP to the connector directly, and this
@@ -37,7 +40,7 @@
 
 use std::path::{Path, PathBuf};
 
-use ah_extensions::approved_call::ApprovedCallPlan;
+use ah_extensions::approved_call::{APPROVED_CALL_ENV, ApprovedCallPlan};
 use anyhow::{Context, Result};
 use clap::Args;
 
@@ -106,9 +109,11 @@ fn private_dir(dir: &Path) -> Result<()> {
 
 /// The connector server's environment: the plan's own server environment,
 /// then a private `HOME` and `TMPDIR`, the executor credentials'
-/// placeholders in their declared variables and, when there is a broker, its
-/// proxy and CA. Nothing of this process's environment is passed on but
-/// `PATH`, which an installed connector's bare command is looked up on.
+/// placeholders in their declared variables, the approved call's key
+/// ([`APPROVED_CALL_ENV`], from the plan's `idempotency_key`, which must be a
+/// proposal id) and, when there is a broker, its proxy and CA. Nothing of
+/// this process's environment is passed on but `PATH`, which an installed
+/// connector's bare command is looked up on.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn server_environment(
     plan: &ApprovedCallPlan,
@@ -141,6 +146,14 @@ fn server_environment(
                 })?;
         set(&binding.env, placeholder);
     }
+    // Set after everything a manifest could name, so nothing replaces it
+    // (validation refuses a manifest that names it anyway).
+    anyhow::ensure!(
+        ah_extensions::proposal::is_proposal_id(&plan.idempotency_key),
+        "the call's plan for connector '{}' is not keyed by a proposal id",
+        plan.connector
+    );
+    set(APPROVED_CALL_ENV, plan.idempotency_key.clone());
     if let Some(access) = broker {
         for (key, value) in access.server_env() {
             set(&key, value);
@@ -314,6 +327,7 @@ mod tests {
     fn plan() -> ApprovedCallPlan {
         ApprovedCallPlan {
             connector: "ledger".into(),
+            idempotency_key: "prop_01JD3Z5Q8R9T0V1W2X3Y4Z5A6B".into(),
             builtin: false,
             server: "ledger".into(),
             command: "ledger-server".into(),
@@ -353,6 +367,11 @@ mod tests {
         assert_eq!(get("HOME"), Some("/run/call/home"));
         assert_eq!(get("TMPDIR"), Some("/run/call/tmp"));
         assert_eq!(get("LEDGER_REGION"), Some("eu"));
+        assert_eq!(
+            get(APPROVED_CALL_ENV),
+            Some("prop_01JD3Z5Q8R9T0V1W2X3Y4Z5A6B"),
+            "the approved call's key, from the plan"
+        );
         let allowed = [
             "PATH",
             "LANG",
@@ -360,11 +379,26 @@ mod tests {
             "HOME",
             "TMPDIR",
             "LEDGER_API_KEY",
+            APPROVED_CALL_ENV,
         ];
         for (key, _) in &env {
             assert!(
                 allowed.contains(&key.as_str()),
                 "{key} leaked into the server"
+            );
+        }
+    }
+
+    /// A plan not keyed by a proposal id gives the server no approved call:
+    /// the command refuses it.
+    #[test]
+    fn a_plan_not_keyed_by_a_proposal_id_is_refused() {
+        for bad in ["", "prop_1", "x\ny"] {
+            let mut plan = plan();
+            plan.idempotency_key = bad.into();
+            assert!(
+                server_environment(&plan, Path::new("/h"), Path::new("/t"), None).is_err(),
+                "{bad:?}"
             );
         }
     }

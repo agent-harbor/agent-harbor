@@ -532,8 +532,10 @@ pub(crate) async fn send(
     }
 }
 
-/// The tool error a `tools/call` of a write tool over stdio is: the server
-/// lists write tools so the gateway can hold them, but executes none.
+/// The tool error a `tools/call` of a write tool is when it is not an
+/// approved execution ([`crate::approved`]): the server lists write tools so
+/// the gateway can hold them, and runs one only for the approved-call
+/// executor's call.
 pub(crate) fn write_tool_not_executed_here(tool: &str) -> ToolError {
     ToolError::Failed {
         message: format!(
