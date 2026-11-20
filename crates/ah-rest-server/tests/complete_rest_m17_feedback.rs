@@ -514,10 +514,8 @@ async fn test_feedback_content_serving_security() -> anyhow::Result<()> {
     assert_eq!(helper.status(), StatusCode::OK);
     assert_eq!(helper.headers()["x-ah-feedback-protocol"], "ah.feedback.v1");
     assert_eq!(helper.headers()["x-ah-feedback-client-version"], "1.0.0");
-    assert_eq!(
-        helper.headers()["cache-control"],
-        "public, max-age=31536000, immutable"
-    );
+    // Revalidated, never `immutable`: the URL is not versioned.
+    assert_eq!(helper.headers()["cache-control"], "public, no-cache");
     assert!(helper.text().await?.contains("ah.feedback.v1"));
 
     // The feedback kit beside the helper: its stylesheet and its reference.
@@ -532,6 +530,7 @@ async fn test_feedback_content_serving_security() -> anyhow::Result<()> {
         let kit = http.get(format!("{}/api/v1/{path}", server.base_url)).send().await?;
         assert_eq!(kit.status(), StatusCode::OK, "{path}");
         assert_eq!(kit.headers()["content-type"], content_type, "{path}");
+        assert_eq!(kit.headers()["cache-control"], "public, no-cache", "{path}");
         assert!(kit.text().await?.contains(needle), "{path}");
     }
 

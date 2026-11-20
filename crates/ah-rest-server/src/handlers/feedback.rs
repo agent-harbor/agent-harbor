@@ -61,7 +61,10 @@ const FEEDBACK_CONTENT_TOTAL_LIMIT_BYTES: u64 = 500 * 1024 * 1024;
 const FEEDBACK_CONTENT_MAX_PATH_BYTES: usize = 1024;
 const FEEDBACK_CONTENT_CSP: &str = "sandbox allow-scripts; default-src 'self' 'unsafe-inline' data: blob: https:; connect-src 'self'; frame-src 'self' https:; form-action 'none'; base-uri 'none'";
 const FEEDBACK_CONTENT_CACHE_CONTROL: &str = "private, no-store";
-const FEEDBACK_CLIENT_CACHE_CONTROL: &str = "public, max-age=31536000, immutable";
+/// The helper and the kit live at fixed, unversioned URLs and change with the
+/// server (the kit extended the 1.0.0 helper in place), so a browser
+/// revalidates them rather than keeping a year-old copy as `immutable`.
+const FEEDBACK_CLIENT_CACHE_CONTROL: &str = "public, no-cache";
 const FEEDBACK_CLIENT_VERSION: &str = "1.0.0";
 const FEEDBACK_PROTOCOL: &str = "ah.feedback.v1";
 
@@ -1878,6 +1881,7 @@ mod tests {
             assert_eq!(response.status(), StatusCode::OK);
             assert_eq!(response.headers()[CONTENT_TYPE], content_type);
             assert_eq!(response.headers()["x-content-type-options"], "nosniff");
+            assert_eq!(response.headers()[CACHE_CONTROL], "public, no-cache");
             let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.expect("body");
             assert_eq!(body, asset.as_bytes());
         }
