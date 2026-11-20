@@ -521,6 +521,12 @@
         # ah-cli's server installer embeds this launchd unit at compile time.
         # Select the file, not the entire packaging tree.
         ../packaging/macos/com.agent-harbor.server.plist
+        # ah-cloud-bootstrap embeds the hub volume mount script and its
+        # systemd unit with `include_str!` (crates/ah-cloud-bootstrap/src/
+        # launcher.rs). The directory holds only those two files.
+        # tests/rust_nix_source_includes_contract.py checks that every such
+        # embed is selected here.
+        ../packaging/cloud-launchers/common
         # ah-credentials embeds the credential-switching strategy table with
         # `include_str!` (crates/ah-credentials/src/switch_strategy.rs). Select
         # only the table: the per-agent measurement logs beside it are not

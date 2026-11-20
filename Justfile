@@ -5154,6 +5154,11 @@ test-nix-gc-roots:
 test-macos-server-plist-fileset-contract:
     @"{{root-dir}}/tests/macos-server-plist-fileset-contract-test"
 
+# Validate that every file a Rust crate embeds at compile time (include_str!,
+# include_bytes!, rust-embed's #[folder]) is in the Nix Rust source.
+test-rust-nix-source-includes:
+    @python3 -I "{{root-dir}}/tests/rust_nix_source_includes_contract.py"
+
 # Validate the shared crates.io CDN policy without evaluating the private root flake.
 test-cargo-registry-failure-artifact-contract:
     @"{{root-dir}}/tests/cargo-registry-failure-artifact-contract-test"
