@@ -115,11 +115,15 @@
         out[name] = checked ? typed(checked, checked.value) : null;
       } else if (type === 'checkbox') {
         if (els.length === 1 && !first.hasAttribute('data-ah-multiple')) {
-          out[name] = first.hasAttribute('data-ah-type')
-            ? first.checked
-              ? typed(first, first.value)
-              : null
-            : first.checked;
+          // A lone checkbox is a boolean (checked or not, whatever its value);
+          // another data-ah-type sends its typed value when checked, else null.
+          var as = first.getAttribute('data-ah-type');
+          out[name] =
+            as === null || as === 'boolean'
+              ? first.checked
+              : first.checked
+                ? typed(first, first.value)
+                : null;
         } else {
           out[name] = els
             .filter(function (el) {

@@ -126,6 +126,23 @@ describe('feedback-client.js: declarative fields', () => {
     });
   });
 
+  it('a lone checkbox typed boolean is false when unchecked; another type is null', async () => {
+    const page = open(
+      form(`<input name="offPeak" type="checkbox" data-ah-type="boolean" />
+        <input name="onPeak" type="checkbox" data-ah-type="boolean" checked />
+        <input name="replicas" type="checkbox" value="3" data-ah-type="number" />
+        <input name="shards" type="checkbox" value="4" data-ah-type="number" checked />
+        <button data-ah-submit>Send</button>`),
+    );
+    await page.click('[data-ah-submit]');
+    expect(page.submits()[0]!.payload!.response).toEqual({
+      offPeak: false,
+      onPeak: true,
+      replicas: null,
+      shards: 4,
+    });
+  });
+
   it('adds the pressed button’s own name and value, typed', async () => {
     const page = open(
       form(`<input name="note" value="ok" />
