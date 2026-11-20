@@ -36,20 +36,32 @@
 * Expected
 
   =ah.exe= builds for =x86_64-pc-windows-msvc= and =aarch64-pc-windows-msvc=
-  (=specs/Packaging.md=, the Windows installer). The snapshots daemon is
-  Unix-only, so on Windows there is no copy-on-write provider, and
-  preparation takes the fallback path that =specs/Workspace-Repositories.md=
-  § "Full workspace starting points and session views" defines for a
-  provider without same-filesystem copy-on-write clones.
+  (=specs/Packaging.md=, the Windows installer).
 
-* Fix (on =fm-campaign=, pending the Windows rerun)
+  The fix below only makes that build compile. It gates the ZFS
+  snapshots-daemon client; it does not decide which copy-on-write provider
+  a session view uses on Windows. That is set by the operator's statement
+  of 2026-11-20 (Zahary Karadjov): AgentHarborFS is a snapshot provider on
+  every operating system, through WinFsp on Windows; ZFS is Linux, with
+  hidden/experimental macOS support; Btrfs is Linux only; AgentHarborFS
+  also has an experimental interpose mode on every operating system. So
+  "Windows has no copy-on-write provider" is not the design. Until session
+  views are wired to those providers, a host without the ZFS daemon client
+  takes the fallback path of =specs/Workspace-Repositories.md= § "Full
+  workspace starting points and session views"; that gap is
+  [[file:2026-11-20-session-views-select-only-zfs-and-never-agentharborfs-or-btrfs.org][its own issue]].
+
+* Fix: a temporary gate (81b30c37563), pending the Windows rerun
 
   - =ah-session-view=: the ZFS provider moves to =provider/zfs.rs=, declared
     and re-exported only under =#[cfg(unix)]=; =CowProvider= and
-    =ClonedInstance= stay on every platform.
-  - =ah-rest-server=: =copy_on_write_provider= answers the ZFS provider on
-    Unix and =None= elsewhere, so a named starting point's preparation on
-    Windows takes the fallback path.
+    =ClonedInstance= stay on every platform. The commit that records this
+    paragraph narrows that gate, and the =ah-fs-snapshots-daemon=
+    dependency, to Linux and macOS, ZFS's platforms.
+  - =ah-rest-server=: =copy_on_write_provider= answers the ZFS provider
+    where the daemon client exists and =None= elsewhere, so a named
+    starting point's preparation on Windows takes the fallback path for
+    now. This is the temporary state, not the design (Expected).
   - Regression check: =just check-cli-windows-x64= type-checks the packages
     =build-cli-windows-x64= builds, with its features and C toolchain
     environment, and =ci.yml= =build-electron-windows= runs it before the JS
@@ -62,5 +74,9 @@
 
 * Related
 
+  - =2026-11-20-session-views-select-only-zfs-and-never-agentharborfs-or-btrfs.org=
+    (session views wired only to ZFS; the providers Windows should use)
+  - =2026-11-20-the-windows-release-build-stops-on-five-ungated-unix-only-items-in-ah-session-view-ah-rest-server-ah-tui-and-ah-cli.org=
+    (the same two rows, found by the release dry run)
   - =milestones/2026-10-28-Fleet-and-Campaign-Manager.milestones.org= (FM1)
   - =milestones/2026-10-06-Workspace-and-Execution-Profiles.milestones.org= (WA3)

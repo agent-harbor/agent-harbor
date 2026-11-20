@@ -15,7 +15,6 @@ ah-domain-types = { workspace = true }
 # Parking (`park_repository_at`, `.ah-parked`) is shared with the repository
 # LLM policy, which reads the parked set (RAR3).
 ah-execution-profiles = { workspace = true }
-ah-fs-snapshots-daemon = { workspace = true }
 ah-process-output = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -27,6 +26,13 @@ nix = { workspace = true, features = ["sched"] }
 proptest = "1.6"
 tempfile = { workspace = true }
 tokio = { workspace = true }
+
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+# The ZFS provider's snapshots-daemon client (`provider::ZfsDaemonProvider`):
+# ZFS is a Linux provider with experimental macOS support. The other
+# providers are not wired into session views yet; see
+# issues/2026-11-20-session-views-select-only-zfs-and-never-agentharborfs-or-btrfs.org.
+ah-fs-snapshots-daemon = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # The first sandboxed command of a published view runs in the Linux session
