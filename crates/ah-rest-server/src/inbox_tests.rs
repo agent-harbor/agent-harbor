@@ -1671,6 +1671,7 @@ async fn agreeing_views(state: &AppState, ids: &[&str]) -> (HashMap<String, View
         axum::Extension(ah_local_db::TeamContext::new(tenant.clone(), None)),
         axum::extract::State(state.clone()),
         axum::extract::Query(FilterQuery::default()),
+        axum::http::Extensions::new(),
     )
     .await
     .expect("the list")

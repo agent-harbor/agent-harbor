@@ -1,6 +1,6 @@
 # Agent Harbor Packaging
 
-<!-- cspell:words accesspointd espeak followerd GGML ggml HKLM Intune Kokoro lessac libclang libonnxruntime onnxruntime phonemize postupgrade preremove preun preupgrade soname -->
+<!-- cspell:words accesspointd dearmored espeak followerd GGML ggml gpasswd gpgcheck HKLM Intune Kokoro lessac libclang libonnxruntime onnxruntime phonemize postupgrade preremove preun preupgrade SLES soname Zorin -->
 
 ## Overview
 
@@ -1054,6 +1054,37 @@ An explicitly supplied `AH_LIB_DIR` is authoritative: if it is missing or
 incomplete, asset loading fails with that base path in the diagnostic rather
 than silently using executable-relative or embedded assets.
 
+#### Compiled workflows and the Node.js packages they load
+
+`ah exec <workflow>` and the review loops run ah-lib's compiled scripts,
+`ah-lib/dist/workflows/*.js` and `ah-lib/dist/loops/*.js`, with Node.js. Those
+scripts `require()` `@agent-harbor/workflow-sdk`, `@agent-harbor/sdk` and
+`@agent-harbor/milestones-file`, which in turn load registry packages
+(`commander`, `zod`). In a checkout, Node.js finds them in the workspace's
+`node_modules`; an installed copy of ah-lib has no such tree above it.
+
+The Electron bundles (the macOS DMG and pkg, the Windows installers and the
+Linux Electron packages) therefore ship `ah-lib/dist` compiled, and beside it
+`ah-lib/node_modules` holding exactly that closure. That is the first
+`node_modules` Node.js reaches from `ah-lib/dist/...`
+([Loading from node_modules folders](https://nodejs.org/api/modules.html#loading-from-node_modules-folders)).
+`just stage-ah-lib-runtime` compiles ah-lib (`build-loop-driver`) and stages
+the closure into `target/ah-lib-runtime/node_modules`
+(`scripts/stage-ah-lib-runtime.py`):
+
+- the packages ah-lib's compiled scripts name, and their `dependencies`;
+- the workspace packages as their `package.json` and built `dist/` only;
+- a flat tree, in which two versions of one package name are refused.
+
+Every `build-electron-*` recipe runs it. electron-builder's `beforePack` hook
+refuses to package without the compiled workflows and the staged packages
+(`electron-app/scripts/check-ah-lib-runtime.mjs`), because electron-builder
+skips a missing `extraResources` source silently.
+
+The other formats in the table above ship ah-lib's assets (`ah-lib/` as
+tracked), but not yet `ah-lib/dist` or these packages. On them, `ah exec`
+workflows need a checkout's ah-lib, given with `--ah-lib`.
+
 ### Customization
 
 Users can override the standard library for project-specific needs:
@@ -1384,7 +1415,8 @@ Agent Harbor.app/                    # Electron app bundle (one per architecture
         llm-api-proxy                # LLM API proxy (routing, metrics, translation)
         oq                           # Org query/schema CLI (named in AH_OQ_BIN by ah)
         ah-mcp-connector             # Built-in SaaS connector server (started only from beside ah)
-        codex                        # AI coding agent
+        codex                        # AI coding agent (upstream's executable, not the Nix wrapper; see below)
+        codex-code-mode-host         # Code Mode host codex spawns from beside itself
         codex-acp                    # AI coding agent (ACP variant)
         claude-code-acp              # AI coding agent (ACP variant)
         activate-system-extension    # FSKit extension activator utility
@@ -1398,6 +1430,23 @@ Agent Harbor.app/                    # Electron app bundle (one per architecture
     Info.plist
     embedded.provisionprofile        # Production only (Developer ID builds)
 ```
+
+**Bundled AI agents:** `build-ai-agents-darwin` stages the agents from
+`.#ai-coding-agents` through `scripts/stage-macos-ai-agents.sh`. In that Nix
+output `bin/codex` is a `makeBinaryWrapper` executable that execs an absolute
+`/nix/store` path, so the bundle ships the executable it wraps
+(`bin/.codex-wrapped`, upstream's prebuilt release binary) as `cli/codex`,
+with `cli/codex-code-mode-host` beside it: since 0.143.0 codex spawns Code
+Mode's host from the directory of its own executable. The wrapper's `PATH`
+prefix (the store's `ripgrep`) is not recreated; codex finds `rg` on the
+user's `PATH`, as upstream's standalone binary does. The staging script
+refuses a `codex` or `codex-code-mode-host` that contains any `/nix/store`
+string, and a `codex-acp` that is a Nix wrapper; `codex-acp`'s remaining store
+references are dylib load commands, which `scripts/fix-macos-nix-refs.sh`
+rewrites or refuses. `claude-code-acp` is still a Nix shell wrapper around a
+Node.js program and does not run without Nix (open issue
+`issues/2026-11-20-the-macos-app-bundles-a-claude-code-acp-shell-wrapper-that-needs-nix.org`);
+the staging script warns about it.
 
 **Background Process bundle:** The GUI starts the Tier-1 Background Process from
 `Contents/Library/LoginItems/Agent Harbor Background Process.app`

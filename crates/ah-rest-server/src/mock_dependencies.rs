@@ -365,6 +365,7 @@ impl MockServerDependencies {
             side_effects: Default::default(),
             cache_warmth: Default::default(),
             proxy_usage: Default::default(),
+            watch_limits: Default::default(),
             context_asks: Default::default(),
             account_switches: Default::default(),
             reconnect_window: Default::default(),
@@ -839,6 +840,7 @@ impl SessionStore for ScenarioSessionStore {
                 };
 
                 let session = Session {
+                    cost: None,
                     id: session_id.clone(),
                     org_id: request.org_id.clone(),
                     project_id: request.project_id.clone(),
@@ -2298,6 +2300,7 @@ impl RealAgentDependencies {
             side_effects: Default::default(),
             cache_warmth: Default::default(),
             proxy_usage: Default::default(),
+            watch_limits: Default::default(),
             context_asks: Default::default(),
             account_switches: Default::default(),
             reconnect_window: Default::default(),

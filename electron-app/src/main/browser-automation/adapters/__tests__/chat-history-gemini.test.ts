@@ -91,58 +91,52 @@ const citation = (text: string, start: number, url: string, title: string) => [
   'sp_1',
 ];
 
-// Page 1 (newest first): the canvas exchange, then the first exchange.
-const PAGE = [
-  [
-    exchange({
-      responseId: 'r_2',
-      prompt: 'Summarize the attached notes\nin a canvas.',
-      uploads: [['notes.txt', 'text/plain']],
-      candidateId: 'rc_2',
-      markdown:
-        'Here it is.\n\n\nhttp://googleusercontent.com/immersive_entry_chip/0\n\n[cite_start]The notes favour modes. [cite: 3, 4]\n\nhttp://googleusercontent.com/image_generation_content/1',
-      canvases: [
-        [
-          'c_fixture_summary.md',
-          'uuid',
-          'Notes Summary',
-          null,
-          '# Summary\n\nModes win.',
-          null,
-          null,
-          null,
-          null,
-          'summary.md',
-        ],
+// Page 1 (newest first): the canvas exchange, then the first exchange. The
+// exchanges are named apart from the page envelope, whose null slots would
+// otherwise make every indexed exchange possibly null to the type checker.
+const PAGE_EXCHANGES = [
+  exchange({
+    responseId: 'r_2',
+    prompt: 'Summarize the attached notes\nin a canvas.',
+    uploads: [['notes.txt', 'text/plain']],
+    candidateId: 'rc_2',
+    markdown:
+      'Here it is.\n\n\nhttp://googleusercontent.com/immersive_entry_chip/0\n\n[cite_start]The notes favour modes. [cite: 3, 4]\n\nhttp://googleusercontent.com/image_generation_content/1',
+    canvases: [
+      [
+        'c_fixture_summary.md',
+        'uuid',
+        'Notes Summary',
+        null,
+        '# Summary\n\nModes win.',
+        null,
+        null,
+        null,
+        null,
+        'summary.md',
       ],
-      seconds: 1790000100,
-    }),
-    exchange({
-      responseId: 'r_1',
-      prompt: 'Compare tmux and zellij.\nKeep it short.',
-      candidateId: 'rc_1',
-      markdown: REPLY_1,
-      citations: [
-        // Offsets drift from the Markdown source: the span is searched for.
-        citation(
-          'they differ in **how keys work**.',
-          20,
-          'https://example.org/keys',
-          'Key handling',
-        ),
-        citation(
-          'Modes are discoverable.',
-          3,
-          'https://example.org/modes?utm_source=chatgpt.com',
-          'Modes',
-        ),
-      ],
-      seconds: 1790000000,
-    }),
-  ],
-  null,
-  null,
+    ],
+    seconds: 1790000100,
+  }),
+  exchange({
+    responseId: 'r_1',
+    prompt: 'Compare tmux and zellij.\nKeep it short.',
+    candidateId: 'rc_1',
+    markdown: REPLY_1,
+    citations: [
+      // Offsets drift from the Markdown source: the span is searched for.
+      citation('they differ in **how keys work**.', 20, 'https://example.org/keys', 'Key handling'),
+      citation(
+        'Modes are discoverable.',
+        3,
+        'https://example.org/modes?utm_source=chatgpt.com',
+        'Modes',
+      ),
+    ],
+    seconds: 1790000000,
+  }),
 ];
+const PAGE = [PAGE_EXCHANGES, null, null];
 
 test.describe('parseGeminiConversationTurns', () => {
   test('decodes a batchexecute body into ordered Markdown turns', () => {
@@ -215,8 +209,8 @@ test.describe('parseGeminiConversationTurns', () => {
   });
 
   test('follows later pages (older exchanges) and tolerates junk', () => {
-    const newer = [[PAGE[0][0]], 'token', null];
-    const older = [[PAGE[0][1]], null, null];
+    const newer = [[PAGE_EXCHANGES[0]], 'token', null];
+    const older = [[PAGE_EXCHANGES[1]], null, null];
     const { turns } = parseGeminiConversationTurns([newer, older, 'junk', null, [[null, 'x', []]]]);
     expect(turns.map(t => t.turnId)).toEqual(['r_1', 'rc_1', 'r_2', 'rc_2']);
     expect(parseGeminiConversationTurns([]).turns).toEqual([]);
