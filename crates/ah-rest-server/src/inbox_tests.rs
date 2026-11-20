@@ -1360,7 +1360,7 @@ fn test_a_budget_pause_holds_until_an_approval_or_a_resume() {
             new_limit: 12_540_000,
             approved_by: b"zahary".to_vec(),
             reason: Vec::new(),
-            timestamp: at(20) / 1000,
+            timestamp: at(20),
         },
     );
     let mut released = events.clone();

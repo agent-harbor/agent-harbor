@@ -676,6 +676,46 @@ retries while it is paused write no further trip events. Round B keeps the
 round A behaviour (the process is kept) and wakes it as § "Authority Check
 and Audit Trail" describes.
 
+**M5 status (round E).** The `timestamp` of `BudgetCircuitBreakerTripped`, of
+`BudgetOverrideApproved` and of `SpendWarning` is in milliseconds since the
+Unix epoch, like that of the other session events (`Status`,
+`SessionResumed`). A trip's is its `tripped_at_ms`. An approval's is the time
+it was decided, which is also the `created_at_ms` of its
+`spend_budget_overrides` rows. A soft warning's is the time the proxy's
+signal recorded the crossing. Round A gave the trip and the approval whole
+seconds, and M3's recorder gave the warning whole seconds too. The server
+sorted a session's history by the raw `timestamp`, so every trip and approval
+went before every status and resume. A re-trip after an approval was then
+read before the approval's `SessionResumed`, which released it, and the
+session was never paused again. The order of a history
+is the order of its events' times. Events of the same millisecond keep the
+order the store wrote them in, so a trip stored after a resume of the same
+millisecond follows it. Events recorded before round E keep their seconds in
+the store and in AHR recordings, and nothing rewrites them. The history orders
+them by a millisecond time derived from what they carry:
+
+- A seconds-era trip, whose `timestamp` is its `tripped_at_ms / 1000`, is
+  ordered at its `tripped_at_ms`.
+- A seconds-era approval or soft warning, whose `timestamp` is below
+  `10_000_000_000`, has no millisecond time of its own. (The server already
+  reads an event time below that bound as seconds.) It is ordered at the time
+  of the event stored next after it, when that event falls in its second. For
+  an approval that event is normally its own `SessionResumed`. Otherwise it is
+  ordered at the last millisecond of its second, because nothing stored after
+  it shares that second. The start of the second would not work: it would
+  order an approval before a trip of the same second that the approval
+  released, and a warning before the events of its second that preceded it.
+
+Every other event is ordered by its `timestamp`, as before. The REST history,
+the task-scoped event stream and the timeline use this order. The paginated
+history's `before` cursor and `oldest_timestamp` are the millisecond time
+the history is ordered by, not the start of a seconds-era event's second,
+which would skip the events ordered between the two. A page never ends inside
+a run of events of the same time, because the next page's `before` would skip
+the rest of the run. It stops short of the run, or takes all of it when the
+run fills the page. Such runs are ordinary, since a seconds-era approval
+shares its resume's millisecond.
+
 **Proposed (awaiting operator approval of the exact rule and default; not
 implemented).** A `paused_by_budget` session's agent process is kept idle
 for a grace period, `[spend] paused_process_retire_after_secs` (default

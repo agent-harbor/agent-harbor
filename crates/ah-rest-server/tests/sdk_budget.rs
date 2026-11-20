@@ -4224,6 +4224,229 @@ async fn test_an_approval_charges_the_envelope_its_largest_top_up() -> anyhow::R
     Ok(())
 }
 
+/// An organization whose product owner, maria, holds `spend.approve` with a
+/// $500 monthly envelope and is its only approver, with the campaign's
+/// `$10.00` `per_campaign_usd` cap alone.
+fn retrip_org() -> Value {
+    json!({
+        "org": {
+            "roles": [{ "id": "product-owner", "grants": ["spend.approve", "task.create"] }],
+            "people": [
+                { "id": "maria", "roles": ["product-owner"], "ah-user-ids": [ENVELOPE_OWNER_ACCOUNT] }
+            ],
+            "escalation": { "spend.approve": ["product-owner"] },
+            "spend": { "product-owner": { "monthly-usd": 500 } }
+        },
+        "spend": { "per_campaign_usd": 10 },
+    })
+}
+
+/// Round E Verification `test_a_re_trip_after_an_approval_pauses_the_session_again`
+/// (`specs/Spend-Circuit-Breakers.md` § "`SessionStatus::PausedByBudget`":
+/// the server pauses the session unless a later approval or resume released
+/// the trip; § "Smart Inbox Escalation & Notification Routing" item 2: a
+/// re-trip after an approval pages again). The campaign trips its $10.00 cap
+/// and maria, its approver, is paged. She approves +$5.00 and the session
+/// resumes. It spends $5.00 more, and its recorder writes the trip of the
+/// raised $15.00 ceiling at the resume's own millisecond (or the next one,
+/// if the approval's audit row holds that millisecond): the same second as
+/// the resume, and a tie that only the store's order breaks. The session is
+/// `paused_by_budget` again, on the session row and in its timeline, and
+/// maria is paged again, for the raised ceiling. While the
+/// trip and the approval carried whole seconds, the re-trip sorted before
+/// the resume, which released it, and the session stayed `running`.
+#[tokio::test]
+async fn test_a_re_trip_after_an_approval_pauses_the_session_again() -> anyhow::Result<()> {
+    re_trip_after_an_approval(TripUnit::Milliseconds).await
+}
+
+/// The re-trip of [`test_a_re_trip_after_an_approval_pauses_the_session_again`]
+/// recorded by a recorder older than round E, whose trip `timestamp` is whole
+/// seconds (`tripped_at_ms / 1000`) while the server dates the approval and
+/// the resume in milliseconds: the history orders the trip by its own
+/// `tripped_at_ms` (`specs/Spend-Circuit-Breakers.md`
+/// § "`SessionStatus::PausedByBudget`", round E), so it still follows the
+/// resume and pauses the session.
+#[tokio::test]
+async fn test_a_seconds_era_re_trip_after_an_approval_pauses_the_session_again()
+-> anyhow::Result<()> {
+    re_trip_after_an_approval(TripUnit::LegacySeconds).await
+}
+
+/// The unit a re-trip's `timestamp` is recorded in.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum TripUnit {
+    /// Round E on: the trip's `tripped_at_ms`.
+    Milliseconds,
+    /// Before round E: `tripped_at_ms / 1000`.
+    LegacySeconds,
+}
+
+async fn re_trip_after_an_approval(unit: TripUnit) -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let SoloPausedCampaign {
+        server,
+        db,
+        db_path,
+        org_id,
+        task_id,
+        session_id,
+    } = paused_on(
+        temp.path(),
+        retrip_org(),
+        Some(HashMap::from([(
+            ENVELOPE_OWNER_KEY.to_string(),
+            ENVELOPE_OWNER_ACCOUNT.to_string(),
+        )])),
+        ("campaign", "per_campaign", 10_000_000),
+    )
+    .await?;
+    let maria = {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(
+            reqwest::header::AUTHORIZATION,
+            format!("ApiKey {ENVELOPE_OWNER_KEY}").parse()?,
+        );
+        Client::builder().default_headers(headers).no_proxy().build()?
+    };
+    let row_status = |client: Client| {
+        let url = server.api_url(&format!("/sessions/{session_id}"));
+        async move {
+            let session: Value = client.get(url).send().await?.json().await?;
+            anyhow::Ok(session["status"].as_str().unwrap_or_default().to_string())
+        }
+    };
+    let pages_after = |count: usize| {
+        let db_path = db_path.clone();
+        async move {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+            loop {
+                let pages = budget_pages(&db_path, ENVELOPE_OWNER_ACCOUNT).await?;
+                if pages.len() >= count || tokio::time::Instant::now() >= deadline {
+                    return anyhow::Ok(pages);
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+    };
+    assert_eq!(row_status(maria.clone()).await?, "paused_by_budget");
+    assert_eq!(pages_after(1).await?.len(), 1, "the first trip pages maria");
+
+    let (status, body) = approve_session(
+        &maria,
+        &server,
+        &session_id,
+        json!({ "unit": "usd", "mode": "add", "amount": 5_000_000 }),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["newLimit"], 15_000_000, "{body}");
+    assert_eq!(server.session_status(&session_id).await, "running");
+    assert_eq!(row_status(maria.clone()).await?, "running");
+
+    // The approval and its resume, as the server stored them.
+    let events = server.session_store.get_session_events(&session_id).await?;
+    let approved_at = events
+        .iter()
+        .find_map(|event| match event {
+            SessionEvent::BudgetOverrideApproved(approved) => Some(approved.timestamp),
+            _ => None,
+        })
+        .expect("the approval is in the timeline");
+    let resumed_at = events
+        .iter()
+        .rev()
+        .find_map(|event| match event {
+            SessionEvent::SessionResumed(resumed) => Some(resumed.timestamp),
+            _ => None,
+        })
+        .expect("the resume is in the timeline");
+    assert!(
+        approved_at > 10_000_000_000 && approved_at <= resumed_at,
+        "the approval is dated in milliseconds, at or before its resume: {approved_at} vs \
+         {resumed_at}"
+    );
+    let override_at: i64 = sqlx::query_scalar(
+        "SELECT MAX(created_at_ms) FROM spend_budget_overrides WHERE scope_kind = 'campaign'",
+    )
+    .fetch_one(db.pool())
+    .await?;
+    // A trip at or before the audit row's time was decided against the old
+    // ceiling (round B), so the re-trip is dated after it.
+    let retrip_at = resumed_at.max(u64::try_from(override_at)? + 1);
+
+    record_campaign_turn(
+        &db,
+        &org_id,
+        &task_id,
+        &session_id,
+        "turn-2",
+        "claude-sonnet-4-5",
+        ah_domain_types::spend::SpendTurnUsage {
+            uncached_input: 1_000,
+            output: 1_000,
+            ..Default::default()
+        },
+        5_000_000,
+    )
+    .await?;
+    let mut retrip = ah_rest_api_contract::SessionBudgetCircuitBreakerTrippedEvent::new(
+        "campaign",
+        "per_campaign",
+        "usd",
+        15_000_000,
+        BRANCH_SPENT + 5_000_000,
+        100,
+        retrip_at,
+    );
+    if unit == TripUnit::LegacySeconds {
+        retrip.timestamp = retrip_at / 1_000;
+    }
+    let retrip_timestamp = retrip.timestamp;
+    server
+        .session_store
+        .add_session_event(
+            &session_id,
+            SessionEvent::BudgetCircuitBreakerTripped(retrip),
+        )
+        .await?;
+    wait_timeline_paused(&server, &session_id).await?;
+    assert_eq!(row_status(maria.clone()).await?, "paused_by_budget");
+
+    let pages = pages_after(2).await?;
+    assert_eq!(pages.len(), 2, "the re-trip pages maria again: {pages:#?}");
+    assert!(
+        pages
+            .iter()
+            .any(|page| page.payload.extras["pause"]["limitValue"] == 15_000_000),
+        "the second page is the raised ceiling's: {pages:#?}"
+    );
+    let stored_retrip = server
+        .session_store
+        .get_session_events(&session_id)
+        .await?
+        .iter()
+        .rev()
+        .find_map(|event| match event {
+            SessionEvent::BudgetCircuitBreakerTripped(trip) => Some(trip.timestamp),
+            _ => None,
+        });
+    assert_eq!(
+        stored_retrip,
+        Some(retrip_timestamp),
+        "the re-trip is stored as recorded ({unit:?})"
+    );
+    if unit == TripUnit::Milliseconds {
+        assert_eq!(
+            retrip_timestamp, retrip_at,
+            "a trip is dated at its millisecond trip time"
+        );
+    }
+
+    stop(server).await;
+    Ok(())
+}
+
 /// The `spend_budget_overrides` rows: `(scope kind, window kind, delta
 /// microdollars, approval id)`, by scope and window kind.
 async fn override_windows(

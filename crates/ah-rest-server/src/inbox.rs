@@ -455,7 +455,10 @@ impl WaitFold {
                     unit: text(&approved.unit),
                     window_start_ms: window_start_of(
                         &text(&approved.window),
-                        i64::try_from(approved.timestamp.saturating_mul(1_000)).unwrap_or(i64::MAX),
+                        i64::try_from(crate::handlers::sessions::event_timestamp_to_ms(
+                            approved.timestamp,
+                        ))
+                        .unwrap_or(i64::MAX),
                     ),
                     new_limit: approved.new_limit,
                 };
@@ -532,9 +535,10 @@ impl WaitFold {
         event: &SessionEvent,
         trip: &ah_rest_api_contract::SessionBudgetCircuitBreakerTrippedEvent,
     ) {
-        // The trip's own millisecond time, not the event's whole seconds:
-        // the earliest paused session stands for a consolidated item, and
-        // siblings refused within one second must still be ordered.
+        // The trip's own millisecond time (which a trip recorded before M5
+        // round E, in whole seconds, carries too): the earliest paused
+        // session stands for a consolidated item, and siblings refused
+        // within one second must still be ordered.
         let at = i64::try_from(trip.tripped_at_ms)
             .ok()
             .and_then(DateTime::<Utc>::from_timestamp_millis)

@@ -21792,7 +21792,7 @@
           "timestamp": {
             "type": "integer",
             "format": "int64",
-            "description": "Unix timestamp (seconds).",
+            "description": "When the cap tripped: Unix timestamp in milliseconds, equal to\n`tripped_at_ms`, like the other session-lifecycle events. A trip\nrecorded by an older build carries whole seconds\n(`tripped_at_ms / 1000`).",
             "minimum": 0
           },
           "tripped_at_ms": {
@@ -21887,7 +21887,7 @@
           "timestamp": {
             "type": "integer",
             "format": "int64",
-            "description": "Unix timestamp (seconds).",
+            "description": "When the approval was decided: Unix timestamp in milliseconds, like the\nother session-lifecycle events. An approval recorded by an older build\ncarries whole seconds.",
             "minimum": 0
           },
           "unit": {
@@ -26891,7 +26891,7 @@
           "timestamp": {
             "type": "integer",
             "format": "int64",
-            "description": "Unix timestamp.",
+            "description": "When the threshold was crossed: Unix timestamp in milliseconds, like\nthe other session-lifecycle events. A warning recorded by an older\nbuild carries whole seconds.",
             "minimum": 0
           },
           "unit": {

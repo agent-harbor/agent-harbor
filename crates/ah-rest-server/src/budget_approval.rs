@@ -1281,7 +1281,7 @@ async fn approve(
             new_limit,
             approved_by: approver.label.clone().into_bytes(),
             reason: reason.clone().unwrap_or_default().into_bytes(),
-            timestamp: u64::try_from(now_ms / 1_000).unwrap_or_default(),
+            timestamp: u64::try_from(now_ms).unwrap_or_default(),
         },
         message: resume_message(
             &pause.scope,
@@ -1308,7 +1308,7 @@ async fn approve(
                 new_limit: ancestor.new_limit,
                 approved_by: approver.label.clone().into_bytes(),
                 reason: reason.clone().unwrap_or_default().into_bytes(),
-                timestamp: u64::try_from(now_ms / 1_000).unwrap_or_default(),
+                timestamp: u64::try_from(now_ms).unwrap_or_default(),
             },
             message: resume_message(
                 &scope,
