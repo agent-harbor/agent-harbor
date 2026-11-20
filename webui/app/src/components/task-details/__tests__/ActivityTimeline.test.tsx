@@ -958,7 +958,7 @@ describe('M0.6: ActivityTimeline Component Tests', () => {
       expect(screen.queryByTestId('jump-to-latest-button')).toBeFalsy();
     });
 
-    it('refreshes the virtual range after auto-follow scrolls a hydrated long timeline', async () => {
+    it('renders only the rows near the viewport of a hydrated long timeline', async () => {
       const originalRequestAnimationFrame = globalThis.requestAnimationFrame;
       const originalCancelAnimationFrame = globalThis.cancelAnimationFrame;
       globalThis.requestAnimationFrame = (callback: FrameRequestCallback): number => {
@@ -984,8 +984,12 @@ describe('M0.6: ActivityTimeline Component Tests', () => {
 
         render(() => <ActivityTimelineView {...props} />);
 
+        // The virtual list (createRowVirtualizer): a bounded window of the 60
+        // rows, between two spacers.
         await waitFor(() => {
-          expect(virtualScrollTestHooks.updateVisibleRange).toHaveBeenCalled();
+          const rendered = document.querySelectorAll('[role="article"]').length;
+          expect(rendered).toBeGreaterThan(0);
+          expect(rendered).toBeLessThan(60);
         });
       } finally {
         globalThis.requestAnimationFrame = originalRequestAnimationFrame;

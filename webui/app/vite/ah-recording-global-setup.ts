@@ -15,7 +15,12 @@ import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 /** The scenarios `stories/fixtures/recorded/index.ts` imports. */
-const IMPORTED_SCENARIOS = ['codex_all_events', 'claude_code_all_events', 'webui_feed_coverage'];
+const IMPORTED_SCENARIOS = [
+  'codex_all_events',
+  'claude_code_all_events',
+  'webui_feed_coverage',
+  'webui_feed_runs',
+];
 
 /**
  * Records each scenario not recorded yet. A scenario that cannot be recorded

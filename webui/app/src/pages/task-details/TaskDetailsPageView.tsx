@@ -17,6 +17,7 @@ import {
   Show,
   For,
   createEffect,
+  createSignal,
   getOwner,
   on,
   onCleanup,
@@ -72,6 +73,16 @@ import { ShareControl } from '../../components/task-details/ShareControl';
 import { PageWorkspaceSwitcher } from '../../components/layout/PageWorkspaceSwitcher';
 import { ManagerPopupHeader } from '../../components/task-details/ManagerPopupHeader';
 import { ActivityStrip } from '../../components/task-details/ActivityStrip';
+import {
+  VerbosityControl,
+  isVerbosityKey,
+  nextVerbosity,
+} from '../../components/task-details/VerbosityControl';
+import {
+  readVerbositySetting,
+  saveVerbositySetting,
+} from '@agent-harbor/webui-shared/lib/ui-settings';
+import type { Verbosity } from '@agent-harbor/webui-shared/lib/activity-presentation';
 import { OpenInIdeButton } from '../../components/task-details/OpenInIdeButton';
 import { SnapshotBrowser } from '../../components/task-details/SnapshotBrowser';
 import { TaskHealthChips } from '../../components/task-details/TaskHealthChips';
@@ -625,6 +636,23 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     ),
   );
 
+  // The activity feed's verbosity (AFP-AREQ4): the user's setting
+  // (`ui.activity.verbosity`); the knob's change holds for this session's view
+  // until another session is shown, unless it is saved.
+  const [savedVerbosity, setSavedVerbosity] = createSignal<Verbosity>(readVerbositySetting());
+  const [verbosity, setVerbosity] = createSignal<Verbosity>(savedVerbosity());
+  createEffect(on(focusedSessionId, () => setVerbosity(untrack(savedVerbosity)), { defer: true }));
+  createEffect(() => {
+    if (!active()) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (!isVerbosityKey(event) || centerView() !== 'activity') return;
+      event.preventDefault();
+      setVerbosity(level => nextVerbosity(level));
+    };
+    document.addEventListener('keydown', onKey);
+    onCleanup(() => document.removeEventListener('keydown', onKey));
+  });
+
   // The centre's view switch (Rich Text | Terminal | LLM Traffic; the operator
   // renamed Activity to Rich Text, 2026-11-18; the id stays `activity`): the left
   // end of the instructions card's bottom row (the operator, 2026-11-19).
@@ -680,6 +708,17 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
           </Present>
         </div>
       </div>
+      <Show when={centerView() === 'activity'}>
+        <VerbosityControl
+          level={verbosity()}
+          saved={savedVerbosity()}
+          onChange={setVerbosity}
+          onSave={() => {
+            saveVerbositySetting(verbosity());
+            setSavedVerbosity(verbosity());
+          }}
+        />
+      </Show>
     </div>
   );
   // Watch only, in the Terminal view: in the place of the composer's buttons
@@ -1406,9 +1445,8 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                           }
                           onBranch={handleTimelineBranch}
                           onOpenFileLink={handleOpenFileLink}
-                          {...(timelineFocusMoment() !== undefined
-                            ? { focusTimestampMs: timelineFocusMoment()! }
-                            : {})}
+                          verbosity={verbosity()}
+                          focusTimestampMs={timelineFocusMoment()}
                         />
                       )}
                     </Show>

@@ -970,3 +970,22 @@ export function rowIndexAtTime(
   }
   return found ?? (flat.length ? 0 : undefined);
 }
+
+/**
+ * The index of the first flat row starting at or after `ms`: where a seek to
+ * the moment lands (TDP-AREQ7), the last row when every row is earlier.
+ */
+export function rowIndexAtOrAfter(
+  flat: ReadonlyArray<{ row: ActivityRow }>,
+  ms: number,
+): number | undefined {
+  if (flat.length === 0) return undefined;
+  let lo = 0;
+  let hi = flat.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (flat[mid]!.row.startMs < ms) lo = mid + 1;
+    else hi = mid;
+  }
+  return Math.min(lo, flat.length - 1);
+}

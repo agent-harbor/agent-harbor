@@ -117,56 +117,40 @@ event     question ❯ /exit"
 `;
 
 exports[`afp_areq6 the presentation of the recorded sessions > claude_code_all_events at level 3 1`] = `
-"· technical rows ·
-event     question ▝▝   ▝▝   /workspace/claude_code_all_events
-· technical rows ·
+"event     question ▝▝   ▝▝   /workspace/claude_code_all_events
 event     user     Create a utils module for the project. Read the existing config, search for related patter
-· technical rows ·
 event     thought  Thinking · The user wants me to create a utils module. I should:
 event     message  I'll create a utils module for the project. Let me start by
 event     read     Read(/workspace/claude_code_all_events/project.toml) · Read 8 lines
-· technical rows ·
 event     message  Good, this is a Rust project using serde and tokio. Let me
 event     search   Grep(src/) · Error: No such tool available: Grep. Grep is not available in this ses [failed]
-· technical rows ·
 event     message  Found existing public functions. Let me check the full
 event     search   Glob(.) · Error: No such tool available: Glob. Glob is not available in this ses [failed]
-· technical rows ·
 event     thought  Thinking · The project has main.rs, lib.rs, and config.rs. I'll create
 event     message  The project has three source files. I'll create src/utils.rs
 event     edit     Write(/workspace/claude_code_all_events/src/utils.rs) · Updated utils.rs
-· technical rows ·
 event     message  Created src/utils.rs. I notice I forgot to add a module-level
 event     edit     Edit(/workspace/claude_code_all_events/src/utils.rs) · +20 −0
-· technical rows ·
 event     message  Added module documentation with an example. Let me run
 event     command  Bash(printf "Compiling example-project v0.1.0\\nFinished dev profile\\n") · Compiling example-project v0.1.0
-· technical rows ·
 event     thought  Thinking · Clippy passes. Now I need to dispatch a sub-agent to create
 event     message  Clippy reports no warnings. Now I'll dispatch a sub-agent
 event     subagent Task(Create unit tests for src/utils.rs) · Async agent launched successfully. (This tool result is internal metad
-· technical rows ·
 event     user     Create comprehensive unit tests for the utils module at src/utils.rs. The module has two p
-· technical rows ·
 event     thought  Thinking · I need to read src/utils.rs to understand the exact function
 event     message  I'll read the utils module first to understand the API,
 event     read     Read(/workspace/claude_code_all_events/src/utils.rs) · Read 21 lines
 event     message  I see both functions. Let me create comprehensive tests
 event     edit     Write(/workspace/claude_code_all_events/tests/test_utils.rs) · +31 −0
-· technical rows ·
 event     message  Created tests/test_utils.rs. I'll run the targeted unit tests
 event     command  Bash(printf "running 5 tests\\ntest result: ok. 5 passed; 0 failed; 0 ignored\\n") · running 5 tests
 event     message  The utils module is complete. Here is a summary of what was done:
 event     message  The targeted tests pass. I'll run the full verification now.
 event     command  Bash(printf "running 5 tests\\ntest result: ok. 5 passed; 0 failed; 0 ignored\\nDoc-tests ex · running 5 tests
-· technical rows ·
 event     message  Created tests/test_utils.rs with 5 unit tests covering both
-· technical rows ·
 event     user     <task-notification>
 event     user     [Your previous response had no visible output. Please continue and produce a user-visible 
-· technical rows ·
-event     question ❯ /exit
-· technical rows ·"
+event     question ❯ /exit"
 `;
 
 exports[`afp_areq6 the presentation of the recorded sessions > codex_all_events at level 0 1`] = `
@@ -186,7 +170,7 @@ summary   Worked · read 2 files · ran 2 commands · edited 2 files · 6 messag
   event     message  Clippy passes with no warnings. I'll run a quick format
   event     command  exec_command(printf "All files are formatted correctly.\\n") · All files are formatted correctly.
 event     message  Format check passes. Now I'll dispatch a sub-agent to
-event     subagent spawn_agent(validation_tests) · {"agent_id":"01a1f9b2-f1b0-7621-b6d9-72ff0a55e8b7","nickname":"Godel"}
+event     subagent spawn_agent(validation_tests) · {"agent_id":"<id>","nickname":"<name>"}
 event     user     You are a sub-agent. Create unit tests for src/validate.rs.
 summary   Worked · read 1 file · edited 1 file · used 1 tool · 3 messages
   event     message  I'll read the validation module source to understand the
@@ -196,7 +180,7 @@ summary   Worked · read 1 file · edited 1 file · used 1 tool · 3 messages
   event     message  I see all three functions and the error types. Let me
   event     edit     Edit(tests/test_validate.rs) · +22 −0
 event     message  The test-writing sub-agent completed successfully. I'll preserve
-event     subagent spawn_agent(cleanup_probe) · {"agent_id":"01a1f9b2-fdb7-7130-a5e3-b1b1ec4eb236","nickname":"Hilbert
+event     subagent spawn_agent(cleanup_probe) · {"agent_id":"<id>","nickname":"<name>"}
 event     user     You are a disposable sub-agent. Wait for cancellation.
 summary   Worked · ran 2 commands · used 2 tools · 7 messages · 2 failed
   event     command  exec_command(printf 'cleanup child armed; awaiting parent interrupt\\n') · cleanup child armed; awaiting parent interrupt
@@ -209,8 +193,8 @@ summary   Worked · ran 2 commands · used 2 tools · 7 messages · 2 failed
   event     message  The arm command completed successfully. I am ready for the
   event     message  Created tests/test_validate.rs with focused unit tests covering
   event     message  The data validation module is complete. Here is a summary:
-  event     message  Sub-agent 01a1f9b2-fdb7-7130-a5e3-b1b1ec4eb236 completed:
-event     message  Sub-agent 01a1f9b2-f1b0-7621-b6d9-72ff0a55e8b7 completed:"
+  event     message  Sub-agent <id> completed:
+event     message  Sub-agent <id> completed:"
 `;
 
 exports[`afp_areq6 the presentation of the recorded sessions > codex_all_events at level 1 1`] = `
@@ -229,7 +213,7 @@ event     command  exec_command(printf 'Checking data-pipeline v0.2.0\\nFinished
 event     message  Clippy passes with no warnings. I'll run a quick format
 event     command  exec_command(printf "All files are formatted correctly.\\n") · All files are formatted correctly.
 event     message  Format check passes. Now I'll dispatch a sub-agent to
-event     subagent spawn_agent(validation_tests) · {"agent_id":"01a1f9b2-f1b0-7621-b6d9-72ff0a55e8b7","nickname":"Godel"}
+event     subagent spawn_agent(validation_tests) · {"agent_id":"<id>","nickname":"<name>"}
 event     user     You are a sub-agent. Create unit tests for src/validate.rs.
 event     message  I'll read the validation module source to understand the
 event     read     exec_command(cat "src/validate.rs") · Read 52 lines
@@ -238,7 +222,7 @@ event     tool     wait_agent · agent ids must be non-empty
 event     message  I see all three functions and the error types. Let me
 event     edit     Edit(tests/test_validate.rs) · +22 −0
 event     message  The test-writing sub-agent completed successfully. I'll preserve
-event     subagent spawn_agent(cleanup_probe) · {"agent_id":"01a1f9b2-fdb7-7130-a5e3-b1b1ec4eb236","nickname":"Hilbert
+event     subagent spawn_agent(cleanup_probe) · {"agent_id":"<id>","nickname":"<name>"}
 event     user     You are a disposable sub-agent. Wait for cancellation.
 event     command  exec_command(printf 'cleanup child armed; awaiting parent interrupt\\n') · cleanup child armed; awaiting parent interrupt
 event     message  Test file created. Let me run the tests to verify they
@@ -250,8 +234,8 @@ event     tool     send_message · Error: unsupported call: send_message [failed
 event     message  The arm command completed successfully. I am ready for the
 event     message  Created tests/test_validate.rs with focused unit tests covering
 event     message  The data validation module is complete. Here is a summary:
-event     message  Sub-agent 01a1f9b2-fdb7-7130-a5e3-b1b1ec4eb236 completed:
-event     message  Sub-agent 01a1f9b2-f1b0-7621-b6d9-72ff0a55e8b7 completed:"
+event     message  Sub-agent <id> completed:
+event     message  Sub-agent <id> completed:"
 `;
 
 exports[`afp_areq6 the presentation of the recorded sessions > codex_all_events at level 2 1`] = `
@@ -270,7 +254,7 @@ event     command  exec_command(printf 'Checking data-pipeline v0.2.0\\nFinished
 event     message  Clippy passes with no warnings. I'll run a quick format
 event     command  exec_command(printf "All files are formatted correctly.\\n") · All files are formatted correctly.
 event     message  Format check passes. Now I'll dispatch a sub-agent to
-event     subagent spawn_agent(validation_tests) · {"agent_id":"01a1f9b2-f1b0-7621-b6d9-72ff0a55e8b7","nickname":"Godel"}
+event     subagent spawn_agent(validation_tests) · {"agent_id":"<id>","nickname":"<name>"}
 event     user     You are a sub-agent. Create unit tests for src/validate.rs.
 event     message  I'll read the validation module source to understand the
 event     read     exec_command(cat "src/validate.rs") · Read 52 lines
@@ -279,7 +263,7 @@ event     tool     wait_agent · agent ids must be non-empty
 event     message  I see all three functions and the error types. Let me
 event     edit     Edit(tests/test_validate.rs) · +22 −0
 event     message  The test-writing sub-agent completed successfully. I'll preserve
-event     subagent spawn_agent(cleanup_probe) · {"agent_id":"01a1f9b2-fdb7-7130-a5e3-b1b1ec4eb236","nickname":"Hilbert
+event     subagent spawn_agent(cleanup_probe) · {"agent_id":"<id>","nickname":"<name>"}
 event     user     You are a disposable sub-agent. Wait for cancellation.
 event     command  exec_command(printf 'cleanup child armed; awaiting parent interrupt\\n') · cleanup child armed; awaiting parent interrupt
 event     message  Test file created. Let me run the tests to verify they
@@ -291,64 +275,48 @@ event     tool     send_message · Error: unsupported call: send_message [failed
 event     message  The arm command completed successfully. I am ready for the
 event     message  Created tests/test_validate.rs with focused unit tests covering
 event     message  The data validation module is complete. Here is a summary:
-event     message  Sub-agent 01a1f9b2-fdb7-7130-a5e3-b1b1ec4eb236 completed:
-event     message  Sub-agent 01a1f9b2-f1b0-7621-b6d9-72ff0a55e8b7 completed:"
+event     message  Sub-agent <id> completed:
+event     message  Sub-agent <id> completed:"
 `;
 
 exports[`afp_areq6 the presentation of the recorded sessions > codex_all_events at level 3 1`] = `
-"· technical rows ·
-event     user     Create a data validation module for the project. Read the existing config, create the modu
-· technical rows ·
+"event     user     Create a data validation module for the project. Read the existing config, create the modu
 event     message  I'll create a data validation module for the project. Let me
 event     read     exec_command(cat "Cargo.toml") · Read 10 lines
-· technical rows ·
 event     message  The project uses serde for serialization and thiserror for
 event     read     exec_command(cat "src/lib.rs") · Read 6 lines
-· technical rows ·
 event     message  I see the project has config and transform modules. I'll
 event     edit     Edit(src/validate.rs) · +52 −0
-· technical rows ·
 event     message  Created the validation module. Now I need to register it
 event     edit     Edit(src/lib.rs) · +2 −0
-· technical rows ·
 event     message  Updated lib.rs to include the validate module and
 event     command  exec_command(printf 'Checking data-pipeline v0.2.0\\nFinished \`dev\` profile [unoptimized +  · Checking data-pipeline v0.2.0
-· technical rows ·
 event     message  Clippy passes with no warnings. I'll run a quick format
 event     command  exec_command(printf "All files are formatted correctly.\\n") · All files are formatted correctly.
-· technical rows ·
 event     message  Format check passes. Now I'll dispatch a sub-agent to
-event     subagent spawn_agent(validation_tests) · {"agent_id":"01a1f9b2-f1b0-7621-b6d9-72ff0a55e8b7","nickname":"Godel"}
+event     subagent spawn_agent(validation_tests) · {"agent_id":"<id>","nickname":"<name>"}
 event     user     You are a sub-agent. Create unit tests for src/validate.rs.
-· technical rows ·
 event     message  I'll read the validation module source to understand the
 event     read     exec_command(cat "src/validate.rs") · Read 52 lines
 event     message  The spawn result confirms that the validation sub-agent is
 event     tool     wait_agent · agent ids must be non-empty
-· technical rows ·
 event     message  I see all three functions and the error types. Let me
 event     edit     Edit(tests/test_validate.rs) · +22 −0
 event     message  The test-writing sub-agent completed successfully. I'll preserve
-event     subagent spawn_agent(cleanup_probe) · {"agent_id":"01a1f9b2-fdb7-7130-a5e3-b1b1ec4eb236","nickname":"Hilbert
+event     subagent spawn_agent(cleanup_probe) · {"agent_id":"<id>","nickname":"<name>"}
 event     user     You are a disposable sub-agent. Wait for cancellation.
 event     command  exec_command(printf 'cleanup child armed; awaiting parent interrupt\\n') · cleanup child armed; awaiting parent interrupt
 event     message  Test file created. Let me run the tests to verify they
 event     command  exec_command(cat <<'EOF' · running 3 tests
-· technical rows ·
 event     message  The disposable child is running. I'll interrupt it now.
 event     tool     interrupt_agent · Error: unsupported call: interrupt_agent [failed]
-· technical rows ·
 event     message  All validation tests pass. I'll notify the parent before returning
 event     tool     send_message · Error: unsupported call: send_message [failed]
-· technical rows ·
 event     message  The arm command completed successfully. I am ready for the
-· technical rows ·
 event     message  Created tests/test_validate.rs with focused unit tests covering
-· technical rows ·
 event     message  The data validation module is complete. Here is a summary:
-event     message  Sub-agent 01a1f9b2-fdb7-7130-a5e3-b1b1ec4eb236 completed:
-event     message  Sub-agent 01a1f9b2-f1b0-7621-b6d9-72ff0a55e8b7 completed:
-· technical rows ·"
+event     message  Sub-agent <id> completed:
+event     message  Sub-agent <id> completed:"
 `;
 
 exports[`afp_areq6 the presentation of the recorded sessions > webui_feed_coverage at level 0 1`] = `
@@ -360,16 +328,16 @@ summary   Worked · read 1 file · searched 3 times · ran 2 commands · edited 
   event     message  I'll start with a short plan, then look at the library before
   event     read     Read(/workspace/webui_feed_coverage/src/lib.rs) · Read 11 lines
   event     message  lib.rs declares config and utils. Let me check which public
-  group     search   Searched 2 times · ls src, grep -rn 'pub fn' src/
-    event     search   Bash(ls src) · config.rs
+  group     search   Searched 2 times · grep -rn 'pub fn' src/, ls src
     event     search   Bash(grep -rn 'pub fn' src/) · src/lib.rs:4:pub fn init() -> Result<(), Box<dyn std::error::Error>> {
+    event     search   Bash(ls src) · config.rs
   event     message  No slug helper yet. I'll add src/slug.rs.
-  group     edit     Edited 2 files · +25 −0 · slug.rs, lib.rs
-    event     edit     Write(/workspace/webui_feed_coverage/src/slug.rs) · +22 −0
+  group     edit     Edited 2 files · +25 −0 · lib.rs, slug.rs
     event     edit     Edit(/workspace/webui_feed_coverage/src/lib.rs) · +3 −0
+    event     edit     Write(/workspace/webui_feed_coverage/src/slug.rs) · +22 −0
   event     message  Registered the module. Let me count the public functions across
-  event     command  Bash(test -f CHANGELOG.md && cat CHANGELOG.md) · Error: Exit code 1 [failed]
   event     search   Bash(grep -rhn 'pub fn' src | sed 's/(.*//' | sort | uniq -c) · 1 11:pub fn version
+  event     command  Bash(test -f CHANGELOG.md && cat CHANGELOG.md) · Error: Exit code 1 [failed]
   event     message  There is no CHANGELOG.md. project.toml duplicates Cargo.toml and
   group     command  Used 2 tools · Bash, Edit
     event     command  Bash(rm project.toml && ls) · Cargo.toml
@@ -386,16 +354,16 @@ event     thought  Thinking · I need to: add src/slug.rs with a slugify() helpe
 event     message  I'll start with a short plan, then look at the library before
 event     read     Read(/workspace/webui_feed_coverage/src/lib.rs) · Read 11 lines
 event     message  lib.rs declares config and utils. Let me check which public
-group     search   Searched 2 times · ls src, grep -rn 'pub fn' src/
-  event     search   Bash(ls src) · config.rs
+group     search   Searched 2 times · grep -rn 'pub fn' src/, ls src
   event     search   Bash(grep -rn 'pub fn' src/) · src/lib.rs:4:pub fn init() -> Result<(), Box<dyn std::error::Error>> {
+  event     search   Bash(ls src) · config.rs
 event     message  No slug helper yet. I'll add src/slug.rs.
-group     edit     Edited 2 files · +25 −0 · slug.rs, lib.rs
-  event     edit     Write(/workspace/webui_feed_coverage/src/slug.rs) · +22 −0
+group     edit     Edited 2 files · +25 −0 · lib.rs, slug.rs
   event     edit     Edit(/workspace/webui_feed_coverage/src/lib.rs) · +3 −0
+  event     edit     Write(/workspace/webui_feed_coverage/src/slug.rs) · +22 −0
 event     message  Registered the module. Let me count the public functions across
-event     command  Bash(test -f CHANGELOG.md && cat CHANGELOG.md) · Error: Exit code 1 [failed]
 event     search   Bash(grep -rhn 'pub fn' src | sed 's/(.*//' | sort | uniq -c) · 1 11:pub fn version
+event     command  Bash(test -f CHANGELOG.md && cat CHANGELOG.md) · Error: Exit code 1 [failed]
 event     message  There is no CHANGELOG.md. project.toml duplicates Cargo.toml and
 group     command  Used 2 tools · Bash, Edit
   event     command  Bash(rm project.toml && ls) · Cargo.toml
@@ -412,14 +380,14 @@ event     thought  Thinking · I need to: add src/slug.rs with a slugify() helpe
 event     message  I'll start with a short plan, then look at the library before
 event     read     Read(/workspace/webui_feed_coverage/src/lib.rs) · Read 11 lines
 event     message  lib.rs declares config and utils. Let me check which public
-event     search   Bash(ls src) · config.rs
 event     search   Bash(grep -rn 'pub fn' src/) · src/lib.rs:4:pub fn init() -> Result<(), Box<dyn std::error::Error>> {
+event     search   Bash(ls src) · config.rs
 event     message  No slug helper yet. I'll add src/slug.rs.
-event     edit     Write(/workspace/webui_feed_coverage/src/slug.rs) · +22 −0
 event     edit     Edit(/workspace/webui_feed_coverage/src/lib.rs) · +3 −0
+event     edit     Write(/workspace/webui_feed_coverage/src/slug.rs) · +22 −0
 event     message  Registered the module. Let me count the public functions across
-event     command  Bash(test -f CHANGELOG.md && cat CHANGELOG.md) · Error: Exit code 1 [failed]
 event     search   Bash(grep -rhn 'pub fn' src | sed 's/(.*//' | sort | uniq -c) · 1 11:pub fn version
+event     command  Bash(test -f CHANGELOG.md && cat CHANGELOG.md) · Error: Exit code 1 [failed]
 event     message  There is no CHANGELOG.md. project.toml duplicates Cargo.toml and
 event     command  Bash(rm project.toml && ls) · Cargo.toml
 event     edit     Edit(project.toml) · +0 −7
@@ -428,37 +396,107 @@ event     question ❯ /exit"
 `;
 
 exports[`afp_areq6 the presentation of the recorded sessions > webui_feed_coverage at level 3 1`] = `
-"· technical rows ·
-event     question ▝▝   ▝▝   /workspace/webui_feed_coverage
-· technical rows ·
+"event     question ▝▝   ▝▝   /workspace/webui_feed_coverage
 event     user     Add a slugify helper to the project, wire it into the library, check the existing public A
-· technical rows ·
 event     thought  Thinking · I need to: add src/slug.rs with a slugify() helper, register it
 event     message  I'll start with a short plan, then look at the library before
-· technical rows ·
 event     read     Read(/workspace/webui_feed_coverage/src/lib.rs) · Read 11 lines
 event     message  lib.rs declares config and utils. Let me check which public
-· technical rows ·
-event     search   Bash(ls src) · config.rs
 event     search   Bash(grep -rn 'pub fn' src/) · src/lib.rs:4:pub fn init() -> Result<(), Box<dyn std::error::Error>> {
-· technical rows ·
+event     search   Bash(ls src) · config.rs
 event     message  No slug helper yet. I'll add src/slug.rs.
-· technical rows ·
-event     edit     Write(/workspace/webui_feed_coverage/src/slug.rs) · +22 −0
 event     edit     Edit(/workspace/webui_feed_coverage/src/lib.rs) · +3 −0
-· technical rows ·
+event     edit     Write(/workspace/webui_feed_coverage/src/slug.rs) · +22 −0
 event     message  Registered the module. Let me count the public functions across
-· technical rows ·
-event     command  Bash(test -f CHANGELOG.md && cat CHANGELOG.md) · Error: Exit code 1 [failed]
 event     search   Bash(grep -rhn 'pub fn' src | sed 's/(.*//' | sort | uniq -c) · 1 11:pub fn version
-· technical rows ·
+event     command  Bash(test -f CHANGELOG.md && cat CHANGELOG.md) · Error: Exit code 1 [failed]
 event     message  There is no CHANGELOG.md. project.toml duplicates Cargo.toml and
-· technical rows ·
 event     command  Bash(rm project.toml && ls) · Cargo.toml
 event     edit     Edit(project.toml) · +0 −7
-· technical rows ·
 event     message  Done:
-· technical rows ·
-event     question ❯ /exit
-· technical rows ·"
+event     question ❯ /exit"
+`;
+
+exports[`afp_areq6 the presentation of the recorded sessions > webui_feed_runs at level 0 1`] = `
+"· hidden ·
+event     user     Read the whole project, then run the checks one by one and tell me which one fails.
+summary   Worked · read 5 files · ran 6 commands · 2 messages · 1 failed
+  event     message  I'll read every file of the project first.
+  group     read     Read 5 files · Cargo.toml, config.rs, +3
+    event     read     Read(/workspace/webui_feed_runs/Cargo.toml) · Read 7 lines
+    event     read     Read(/workspace/webui_feed_runs/src/config.rs) · Read 4 lines
+    event     read     Read(/workspace/webui_feed_runs/src/main.rs) · Read 4 lines
+    event     read     Read(/workspace/webui_feed_runs/project.toml) · Read 8 lines
+    event     read     Read(/workspace/webui_feed_runs/src/lib.rs) · Read 11 lines
+  event     message  I have read the project. Now the checks, one at a time.
+  group     command  Ran 5 commands · printf 'build: ok\\n', +4
+    event     command  Bash(printf 'build: ok\\n') · build: ok
+    event     command  Bash(printf 'unit tests: 12 passed\\n') · unit tests: 12 passed
+    event     command  Bash(printf 'doc tests: 3 passed\\n') · doc tests: 3 passed
+    event     command  Bash(printf 'format: ok\\n') · format: ok
+    event     command  Bash(printf 'licenses: ok\\n') · licenses: ok
+  event     command  Bash(sh -c 'echo lint: 2 warnings treated as errors >&2; exit 1') · Error: Exit code 1 [failed]
+event     message  Five of the six checks pass. The lint check fails: two warnings
+event     question ❯ /exit"
+`;
+
+exports[`afp_areq6 the presentation of the recorded sessions > webui_feed_runs at level 1 1`] = `
+"· hidden ·
+event     user     Read the whole project, then run the checks one by one and tell me which one fails.
+event     message  I'll read every file of the project first.
+group     read     Read 5 files · Cargo.toml, config.rs, +3
+  event     read     Read(/workspace/webui_feed_runs/Cargo.toml) · Read 7 lines
+  event     read     Read(/workspace/webui_feed_runs/src/config.rs) · Read 4 lines
+  event     read     Read(/workspace/webui_feed_runs/src/main.rs) · Read 4 lines
+  event     read     Read(/workspace/webui_feed_runs/project.toml) · Read 8 lines
+  event     read     Read(/workspace/webui_feed_runs/src/lib.rs) · Read 11 lines
+event     message  I have read the project. Now the checks, one at a time.
+group     command  Ran 5 commands · printf 'build: ok\\n', +4
+  event     command  Bash(printf 'build: ok\\n') · build: ok
+  event     command  Bash(printf 'unit tests: 12 passed\\n') · unit tests: 12 passed
+  event     command  Bash(printf 'doc tests: 3 passed\\n') · doc tests: 3 passed
+  event     command  Bash(printf 'format: ok\\n') · format: ok
+  event     command  Bash(printf 'licenses: ok\\n') · licenses: ok
+event     command  Bash(sh -c 'echo lint: 2 warnings treated as errors >&2; exit 1') · Error: Exit code 1 [failed]
+event     message  Five of the six checks pass. The lint check fails: two warnings
+event     question ❯ /exit"
+`;
+
+exports[`afp_areq6 the presentation of the recorded sessions > webui_feed_runs at level 2 1`] = `
+"· hidden ·
+event     user     Read the whole project, then run the checks one by one and tell me which one fails.
+event     message  I'll read every file of the project first.
+event     read     Read(/workspace/webui_feed_runs/Cargo.toml) · Read 7 lines
+event     read     Read(/workspace/webui_feed_runs/src/config.rs) · Read 4 lines
+event     read     Read(/workspace/webui_feed_runs/src/main.rs) · Read 4 lines
+event     read     Read(/workspace/webui_feed_runs/project.toml) · Read 8 lines
+event     read     Read(/workspace/webui_feed_runs/src/lib.rs) · Read 11 lines
+event     message  I have read the project. Now the checks, one at a time.
+event     command  Bash(printf 'build: ok\\n') · build: ok
+event     command  Bash(printf 'unit tests: 12 passed\\n') · unit tests: 12 passed
+event     command  Bash(printf 'doc tests: 3 passed\\n') · doc tests: 3 passed
+event     command  Bash(printf 'format: ok\\n') · format: ok
+event     command  Bash(printf 'licenses: ok\\n') · licenses: ok
+event     command  Bash(sh -c 'echo lint: 2 warnings treated as errors >&2; exit 1') · Error: Exit code 1 [failed]
+event     message  Five of the six checks pass. The lint check fails: two warnings
+event     question ❯ /exit"
+`;
+
+exports[`afp_areq6 the presentation of the recorded sessions > webui_feed_runs at level 3 1`] = `
+"event     user     Read the whole project, then run the checks one by one and tell me which one fails.
+event     message  I'll read every file of the project first.
+event     read     Read(/workspace/webui_feed_runs/Cargo.toml) · Read 7 lines
+event     read     Read(/workspace/webui_feed_runs/src/config.rs) · Read 4 lines
+event     read     Read(/workspace/webui_feed_runs/src/main.rs) · Read 4 lines
+event     read     Read(/workspace/webui_feed_runs/project.toml) · Read 8 lines
+event     read     Read(/workspace/webui_feed_runs/src/lib.rs) · Read 11 lines
+event     message  I have read the project. Now the checks, one at a time.
+event     command  Bash(printf 'build: ok\\n') · build: ok
+event     command  Bash(printf 'unit tests: 12 passed\\n') · unit tests: 12 passed
+event     command  Bash(printf 'doc tests: 3 passed\\n') · doc tests: 3 passed
+event     command  Bash(printf 'format: ok\\n') · format: ok
+event     command  Bash(printf 'licenses: ok\\n') · licenses: ok
+event     command  Bash(sh -c 'echo lint: 2 warnings treated as errors >&2; exit 1') · Error: Exit code 1 [failed]
+event     message  Five of the six checks pass. The lint check fails: two warnings
+event     question ❯ /exit"
 `;

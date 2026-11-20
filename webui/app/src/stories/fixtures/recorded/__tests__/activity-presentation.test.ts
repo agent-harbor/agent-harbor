@@ -26,17 +26,22 @@ import { RECORDED_FIXTURES, recordedEventsWithFileEdits } from '../index';
 
 const LEVELS: Verbosity[] = [0, 1, 2, 3];
 
+/** Without the ids and names an agent makes up per run. */
+function stable(text: string): string {
+  return text
+    .replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/g, '<id>')
+    .replace(/"nickname":"[^"]*"/g, '"nickname":"<name>"');
+}
+
 function describeRows(rows: readonly ActivityRow[], depth = 0): string[] {
   const lines: string[] = [];
   rows.forEach((row, index) => {
     const pad = '  '.repeat(depth);
     // Where the recorder's own events fall varies between two recordings of
-    // one scenario: a run of technical rows is one line, and of the hidden
-    // runs only the session's first (the initial metadata) is listed.
-    if (row.kind === 'technical') {
-      if (rows[index - 1]?.kind !== 'technical') lines.push(`${pad}· technical rows ·`);
-      return;
-    }
+    // one scenario: the technical rows are left out (level 3 shows them; the
+    // completeness check below counts them), and of the hidden runs only the
+    // session's first (the initial metadata) is listed.
+    if (row.kind === 'technical') return;
     if (row.kind === 'hidden') {
       if (depth === 0 && index === 0) lines.push(`${pad}· hidden ·`);
       return;
@@ -45,8 +50,8 @@ function describeRows(rows: readonly ActivityRow[], depth = 0): string[] {
     if (row.kind === 'summary') line = `${pad}summary   Worked · ${row.detail}`;
     else {
       const state = row.state === 'ok' ? '' : ` [${row.state}]`;
-      const title = row.title.split('\n')[0]!.slice(0, 90);
-      const detail = row.detail ? ` · ${row.detail.slice(0, 70)}` : '';
+      const title = stable(row.title.split('\n')[0]!).slice(0, 90);
+      const detail = row.detail ? ` · ${stable(row.detail).slice(0, 70)}` : '';
       line = `${pad}${row.kind.padEnd(10)}${row.category.padEnd(9)}${title}${detail}${state}`;
     }
     lines.push(line, ...describeRows(row.members, depth + 1));

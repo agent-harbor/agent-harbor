@@ -12,6 +12,7 @@
 import codexAllEvents from 'ah-recording:codex_all_events';
 import claudeCodeAllEvents from 'ah-recording:claude_code_all_events';
 import webuiFeedCoverage from 'ah-recording:webui_feed_coverage';
+import webuiFeedRuns from 'ah-recording:webui_feed_runs';
 
 import type { Agent, SessionEvent } from '@agent-harbor/rest-client';
 
@@ -33,6 +34,9 @@ export const CLAUDE_CODE_ALL_EVENTS: RecordedFixture = claudeCodeAllEvents;
 /** The feed's card kinds the parity scenarios leave out: a new file, a deleted file, a failure. */
 export const WEBUI_FEED_COVERAGE: RecordedFixture = webuiFeedCoverage;
 
+/** The feed's coalescing rules: a long run of reads, a failure inside a run of commands. */
+export const WEBUI_FEED_RUNS: RecordedFixture = webuiFeedRuns;
+
 /** The scenario every story of a page with the GUI/TUI/RAW LLM switch serves unless it picks another. */
 export const DEFAULT_RECORDING = CODEX_ALL_EVENTS;
 
@@ -40,6 +44,7 @@ export const RECORDED_FIXTURES: readonly RecordedFixture[] = [
   CODEX_ALL_EVENTS,
   CLAUDE_CODE_ALL_EVENTS,
   WEBUI_FEED_COVERAGE,
+  WEBUI_FEED_RUNS,
 ];
 
 /**
