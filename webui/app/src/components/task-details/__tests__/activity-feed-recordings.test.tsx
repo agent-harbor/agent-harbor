@@ -146,3 +146,25 @@ describe('afp_areq3b a recorded sub-agent is one row', () => {
     });
   }
 });
+
+describe("a recorded call's output is shown without the agent's wrapper", () => {
+  afterEach(() => cleanup());
+
+  const cases: Array<[RecordedFixture, RegExp, RegExp]> = [
+    [CODEX_ALL_EVENTS, /^Chunk ID: /, /Chunk ID:|Wall time:|Original token count:/],
+    [CLAUDE_CODE_ALL_EVENTS, /^<tool_use_error>/, /<\/?tool_use_error>/],
+  ];
+  for (const [recording, wrapped, shown] of cases) {
+    for (const level of [1, 2, 3] as Verbosity[]) {
+      it(`${recording.meta.name} at level ${level}: no ${String(shown)}`, async () => {
+        const events = upTo(recording, event =>
+          wrapped.test(String((event as { tool_output?: unknown }).tool_output ?? '')),
+        );
+        const { container } = feed(recording, events, level);
+        await waitFor(() => expect(container.querySelector('[data-row-key]')).toBeTruthy());
+        await waitFor(() => expect(container.textContent).toMatch(/Error|\$|⎿|Read|lines/));
+        expect(container.textContent).not.toMatch(shown);
+      });
+    }
+  }
+});

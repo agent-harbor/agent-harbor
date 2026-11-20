@@ -71,6 +71,7 @@ import { ActivityTimelineVM, type ActivityCard } from '../viewmodel/activity-tim
 import { SubAgentCardVM } from '../viewmodel/sub-agent-card-vm.js';
 import { SPAN_ACTIVITY } from '../lib/hit-test.js';
 import { normalizeLinkSpans } from '../lib/linkify.js';
+import { cleanCallOutput } from '../lib/activity-presentation.js';
 
 // =============================================================================
 // Types
@@ -631,7 +632,8 @@ function convertWireToolResultEvent(event: WireToolResultEvent): ActivityCard {
     timestamp: eventDate(event),
     content: {
       command: event.tool_name,
-      output: event.tool_output ?? '',
+      // Without the agent's wrapper (Codex's chunk header, `<tool_use_error>`).
+      output: cleanCallOutput(event.tool_output ?? ''),
       exitCode: toolResultExitCode(event),
       duration: 0,
     },

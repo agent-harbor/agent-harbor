@@ -54,6 +54,7 @@ interface PresentationTable {
   subagents?: SubagentRules;
   commandPaths: Array<{ match: string; decode?: 'base64' }>;
   outputPreamble: string[];
+  outputWrappers?: string[];
   failure: { statuses: string[]; noExitCode: number; outputPatterns: string[] };
   runs: {
     gapMs: number;
@@ -96,6 +97,19 @@ for (const [category, names] of Object.entries(table.tools)) {
 const commandRules = table.commands.map(rule => ({ ...rule, re: new RegExp(rule.match) }));
 const commandPaths = table.commandPaths.map(rule => ({ ...rule, re: new RegExp(rule.match) }));
 const preambles = table.outputPreamble.map(source => new RegExp(source));
+const wrappers = (table.outputWrappers ?? []).map(source => new RegExp(source));
+
+/**
+ * A call's output without what the agent wraps around it: Codex's
+ * `Chunk ID: … Wall time: … Output:` preamble, Claude Code's
+ * `<tool_use_error>` tags. Every view of a call's output shows it so.
+ */
+export function cleanCallOutput(output: string): string {
+  let text = output;
+  for (const preamble of preambles) text = text.replace(preamble, '');
+  for (const wrapper of wrappers) text = text.replace(wrapper, '$1');
+  return text;
+}
 const failurePatterns = table.failure.outputPatterns.map(source => new RegExp(source, 'm'));
 const breakOn = new Set(table.runs.breakOn);
 const mergeRules = new Map(table.merge.map(rule => [rule.rule, rule]));
@@ -723,8 +737,7 @@ export function formatWorkDuration(ms: number): string {
 function outputOf(fact: Fact, events: readonly AnyEvent[]): string {
   for (const index of fact.events) {
     const event = events[index]!;
-    let output = str(event['tool_output']) || str(event['output']);
-    for (const preamble of preambles) output = output.replace(preamble, '');
+    const output = cleanCallOutput(str(event['tool_output']) || str(event['output']));
     if (output) return output;
   }
   return '';
@@ -764,7 +777,7 @@ function describeCall(fact: Fact, events: readonly AnyEvent[], failed: boolean, 
   let detail: string;
   if (running) detail = 'Running…';
   else if (failed) {
-    const line = firstLine(output.replace(/<\/?tool_use_error>/g, '')).replace(/^Error:\s*/, '');
+    const line = firstLine(output).replace(/^Error:\s*/, '');
     detail = `Error: ${line || 'failed'}`;
   } else if (fact.category === 'read') detail = `Read ${lineCountOf(output)} lines`;
   else if (fact.category === 'edit') {

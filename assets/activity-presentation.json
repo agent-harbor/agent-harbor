@@ -34,7 +34,8 @@
     "3. A tool call failed when its status is in `failure.statuses`, its exit code",
     "   is non-zero and not `failure.noExitCode`, or its output matches one of",
     "   `failure.outputPatterns`. A call's output is shown without the wrapper",
-    "   an agent adds around it (`outputPreamble`, removed from its start).",
+    "   an agent adds around it (`outputPreamble`, removed from its start, and",
+    "   `outputWrappers`, replaced by their first group), in every view of it.",
     "4. Coalesce (verbosity 1): consecutive tool rows form a run, broken by any",
     "   category in `runs.breakOn`, by a failure (the failed call is a row of its",
     "   own), and by a gap over `runs.gapMs`. A thought between two calls of a",
@@ -159,6 +160,7 @@
   "outputPreamble": [
     "^Chunk ID: [^\\n]*\\nWall time: [^\\n]*\\nProcess exited with code -?\\d+\\n(?:Original token count: \\d+\\n)?Output:\\n?"
   ],
+  "outputWrappers": ["^\\s*<tool_use_error>([\\s\\S]*?)</tool_use_error>\\s*$"],
   "failure": {
     "statuses": ["failed", "error", "errored"],
     "noExitCode": 4294967295,
