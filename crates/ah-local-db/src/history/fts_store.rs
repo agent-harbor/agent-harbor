@@ -272,7 +272,7 @@ const SCHEMA: &[&str] = &[
 
 /// `bytes` framed as `AHZ1` + little-endian uncompressed length + a `zstd`
 /// frame. Shared with the SDS8 store's envelope so a migration can read either.
-fn zstd_pack(bytes: &[u8]) -> HistoryResult<Vec<u8>> {
+pub(super) fn zstd_pack(bytes: &[u8]) -> HistoryResult<Vec<u8>> {
     let index_error = |error: std::io::Error| HistoryError::Index(error.to_string());
     let declared = u32::try_from(bytes.len())
         .map_err(|_| HistoryError::Index("a history payload is larger than 4 GiB".to_string()))?;
@@ -304,13 +304,13 @@ fn zstd_unpack(packed: &[u8]) -> HistoryResult<Vec<u8>> {
 }
 
 /// A stored payload as the transcript it frames.
-fn transcript_from_payload(payload: &[u8]) -> HistoryResult<ConversationTranscript> {
+pub(super) fn transcript_from_payload(payload: &[u8]) -> HistoryResult<ConversationTranscript> {
     serde_json::from_slice(&zstd_unpack(payload)?)
         .map_err(|error| HistoryError::Index(error.to_string()))
 }
 
 /// The wire spelling of a [`ConversationUnit`] stored in the `unit` column.
-fn unit_to_str(unit: ConversationUnit) -> &'static str {
+pub(super) fn unit_to_str(unit: ConversationUnit) -> &'static str {
     match unit {
         ConversationUnit::SlidingWindow => "sliding-window",
         ConversationUnit::BoundedThread => "bounded-thread",
@@ -320,7 +320,7 @@ fn unit_to_str(unit: ConversationUnit) -> &'static str {
 /// The searchable body of a transcript: every message's searchable text joined
 /// by blank lines, exactly as the SDS8 in-memory index builds it
 /// ([`super::rank_with_fts5`]).
-fn body_of(transcript: &ConversationTranscript) -> String {
+pub(super) fn body_of(transcript: &ConversationTranscript) -> String {
     transcript.messages.iter().map(searchable_text).collect::<Vec<_>>().join("\n\n")
 }
 

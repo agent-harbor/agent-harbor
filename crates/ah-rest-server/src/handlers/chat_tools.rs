@@ -211,10 +211,13 @@ pub async fn search_messages(
             let tenant_extension = Extension(tenant.clone());
             let searched = match ah_local_db::history::query::HistoryQuery::parse(&req.query) {
                 Ok(query) => {
+                    // The live chat tools carry no team context: on a
+                    // multi-tenant server they reach no coding session.
                     super::history::search_for(
                         &state,
                         principal.as_ref(),
                         Some(&tenant_extension),
+                        &super::history::HistoryAudience::default(),
                         &sources,
                         &query,
                         &super::history::HistoryFilterParams::default(),
@@ -555,6 +558,7 @@ async fn recent_history_of(
         state,
         principal,
         Some(&tenant),
+        &super::history::HistoryAudience::default(),
         &sources,
         room,
         usize::try_from(limit).unwrap_or(20),

@@ -15,8 +15,14 @@
 //!   upgrade the history still in `daemon.sqlite` is migrated into it first
 //!   (decision (4) of 2026-11-17: on the first history open, not at daemon
 //!   start, so a keychain prompt never blocks startup);
-//! - over PostgreSQL, whose content store is still SDS3's open item, and over
-//!   an in-memory SQLite database (tests), the SDS8 store itself, unchanged.
+//! - over an in-memory SQLite database (tests), the SDS8 store itself,
+//!   unchanged.
+//!
+//! Over PostgreSQL the history is the content store of FSA12
+//! ([`PgContentStore`], [`HistoryBackend::Content`]), which a server opens
+//! itself for the request's tenant and member: it needs the database handle
+//! that signs each transaction, and no SDS8 store opens over PostgreSQL
+//! (`EncryptedChatHistoryStore::open_for_session_index` refuses it).
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -26,6 +32,8 @@ use sqlx::Row as _;
 
 use super::fts_store::{Fts5HistoryStore, history_database_key, history_database_path_beside};
 use super::migration::{backup_before_migration, copy_conversations, drop_legacy_history_tables};
+use super::pg_session_index::PgSessionIndex;
+use super::pg_store::PgContentStore;
 use super::sessions::{ChatSessionStore, SessionIndexStore};
 use super::{EncryptedHistoryStore, HistoryStore};
 use crate::chat_history::{ChatHistoryError, ChatHistoryResult, EncryptedChatHistoryStore};
@@ -33,11 +41,13 @@ use crate::chat_history::{ChatHistoryError, ChatHistoryResult, EncryptedChatHist
 /// The store that serves the history (see the module documentation).
 #[derive(Clone)]
 pub enum HistoryBackend {
-    /// The SDS8 store: PostgreSQL, or an in-memory SQLite database.
+    /// The SDS8 store over an in-memory SQLite database.
     Sealed(EncryptedChatHistoryStore),
     /// The SDS3 store over `history.sqlite`, its sync state in
     /// `daemon.sqlite`.
     Paged(Fts5HistoryStore),
+    /// The PostgreSQL content store of one tenant and member (FSA12).
+    Content(PgContentStore),
 }
 
 impl std::fmt::Debug for HistoryBackend {
@@ -45,6 +55,7 @@ impl std::fmt::Debug for HistoryBackend {
         match self {
             Self::Sealed(_) => f.write_str("HistoryBackend::Sealed"),
             Self::Paged(_) => f.write_str("HistoryBackend::Paged"),
+            Self::Content(_) => f.write_str("HistoryBackend::Content"),
         }
     }
 }
@@ -55,6 +66,7 @@ impl HistoryBackend {
         match self {
             Self::Sealed(store) => store,
             Self::Paged(store) => store,
+            Self::Content(store) => store,
         }
     }
 
@@ -63,6 +75,7 @@ impl HistoryBackend {
         match self {
             Self::Sealed(store) => Box::new(store),
             Self::Paged(store) => Box::new(store),
+            Self::Content(store) => Box::new(store),
         }
     }
 
@@ -71,14 +84,17 @@ impl HistoryBackend {
         match self {
             Self::Sealed(store) => Box::new(EncryptedHistoryStore::new(store.clone())),
             Self::Paged(store) => Box::new(store.clone()),
+            Self::Content(store) => Box::new(store.clone()),
         }
     }
 
-    /// The coding-session index.
+    /// The coding-session index. Over PostgreSQL it lives on the content
+    /// store's relation ([`PgSessionIndex`]).
     pub fn into_index(self) -> Arc<dyn SessionIndexStore> {
         match self {
             Self::Sealed(store) => Arc::new(store),
             Self::Paged(store) => Arc::new(store),
+            Self::Content(_) => Arc::new(PgSessionIndex::new()),
         }
     }
 }
