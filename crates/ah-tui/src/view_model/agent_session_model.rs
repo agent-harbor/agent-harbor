@@ -286,6 +286,10 @@ pub struct AgentSessionViewModel {
     /// What the status row says about the last inbox step whose focus
     /// command failed (§ External focus commands).
     navigation_notice: Option<String>,
+    /// The presentation level (AFP-AREQ4): 0 Summary … 3 Everything.
+    verbosity: u8,
+    /// The groups the reader expanded, by their first member's index.
+    expanded_groups: std::collections::HashSet<usize>,
 }
 
 /// Mouse actions produced by hit testing in the Agent Activity view.
@@ -352,6 +356,7 @@ pub static ACTIVITY_NAV_MODE: crate::view_model::input::InputMinorMode =
         // the agent detail view. The footer already advertises "F1 Dashboard".
         KeyboardOperation::FocusDashboard,
         KeyboardOperation::ToggleContextSidebar,
+        KeyboardOperation::CycleVerbosity,
         // Runtime switch to the native SessionViewer TUI (M2).
         KeyboardOperation::ToggleAgentActivityUi,
         // Status-bar view switcher sub-menu + tool-execution follower pane
@@ -423,6 +428,8 @@ impl AgentSessionViewModel {
             show_shortcut_help: false,
             status_shortcuts: crate::view::status_bar::StatusShortcuts::without_leader(None),
             navigation_notice: None,
+            verbosity: initial_verbosity(),
+            expanded_groups: Default::default(),
         }
     }
 
@@ -867,11 +874,85 @@ impl AgentSessionViewModel {
     }
 
     pub fn visible_indices(&self) -> Vec<usize> {
+        // The rows the presentation shows (AFP): a collapsed group is its first
+        // member's index, which the view draws as the group's card.
+        let display = self.display_indices();
         // Defensively clamp scroll to avoid empty ranges when activity shrank.
-        let max_scroll = self.activity.len().saturating_sub(self.viewport_rows);
+        let max_scroll = display.len().saturating_sub(self.viewport_rows);
         let scroll = self.scroll.min(max_scroll);
-        let end = (scroll + self.viewport_rows).min(self.activity.len());
-        (scroll..end).collect()
+        let end = (scroll + self.viewport_rows).min(display.len());
+        display[scroll..end].to_vec()
+    }
+
+    /// The activity rows in display order: a collapsed group by its first
+    /// member, an expanded one by its members.
+    fn display_indices(&self) -> Vec<usize> {
+        use crate::view_model::activity_presentation::PresentedRow;
+        let mut out = Vec::new();
+        for row in self.presented_rows() {
+            match row {
+                PresentedRow::Row(index) => out.push(index),
+                PresentedRow::Group(group) if !group.expanded => out.push(group.first),
+                PresentedRow::Group(_) => {}
+            }
+        }
+        out
+    }
+
+    /// The presented rows (specs/Activity-Feed-Presentation.md).
+    pub fn presented_rows(&self) -> Vec<crate::view_model::activity_presentation::PresentedRow> {
+        crate::view_model::activity_presentation::present(
+            &self.activity,
+            self.verbosity,
+            &self.expanded_groups,
+        )
+    }
+
+    /// The group (collapsed or expanded) that holds the row `index`.
+    pub fn group_of(
+        &self,
+        index: usize,
+    ) -> Option<crate::view_model::activity_presentation::GroupRow> {
+        use crate::view_model::activity_presentation::PresentedRow;
+        self.presented_rows().into_iter().find_map(|row| match row {
+            PresentedRow::Group(group) if group.members.contains(&index) => Some(group),
+            _ => None,
+        })
+    }
+
+    /// The collapsed group whose card stands at row `index`, if any.
+    pub fn collapsed_group_at(
+        &self,
+        index: usize,
+    ) -> Option<crate::view_model::activity_presentation::GroupRow> {
+        self.group_of(index).filter(|group| !group.expanded && group.first == index)
+    }
+
+    /// The presentation level (AFP-AREQ4).
+    pub fn verbosity(&self) -> u8 {
+        self.verbosity
+    }
+
+    /// `keys:cycle-verbosity`: Summary, Default, Detailed, Everything, again.
+    pub fn cycle_verbosity(&mut self) {
+        let count = crate::view_model::activity_presentation::level_count().max(1);
+        self.verbosity = (self.verbosity + 1) % count;
+        self.expanded_groups.clear();
+        if self.auto_follow {
+            self.scroll_to_end();
+        }
+    }
+
+    /// Expands a collapsed group in place, or collapses an expanded one
+    /// (AFP-AREQ1). `index` is any of its rows. Returns whether one did.
+    pub fn toggle_group_of(&mut self, index: usize) -> bool {
+        let Some(group) = self.group_of(index) else {
+            return false;
+        };
+        if !self.expanded_groups.remove(&group.first) {
+            self.expanded_groups.insert(group.first);
+        }
+        true
     }
 
     pub fn visible_rows(&self) -> impl Iterator<Item = &AgentActivityRow> {
@@ -1970,6 +2051,12 @@ impl AgentSessionViewModel {
                     self.confirm_search_mode();
                     return Some(AgentSessionMsg::RedrawRequested);
                 }
+                // A group's row expands or collapses the group (AFP-AREQ1).
+                if let Some(idx) = self.selected {
+                    if self.toggle_group_of(idx) {
+                        return Some(AgentSessionMsg::RedrawRequested);
+                    }
+                }
                 // Activating a selected, unanswered AGENT QUESTION card starts
                 // answering it in place (Agent-Question-Automation M7).
                 if let Some(idx) = self.selected {
@@ -2039,6 +2126,10 @@ impl AgentSessionViewModel {
             }
             KeyboardOperation::ToggleContextSidebar => {
                 self.toggle_context_sidebar();
+                Some(AgentSessionMsg::RedrawRequested)
+            }
+            KeyboardOperation::CycleVerbosity => {
+                self.cycle_verbosity();
                 Some(AgentSessionMsg::RedrawRequested)
             }
             KeyboardOperation::ShareSession => {
@@ -2175,6 +2266,17 @@ fn build_task_entry(
     use crate::view_model::session_viewer_model::SessionViewerViewModel;
     let deps = autocomplete.unwrap_or_else(crate::viewer::default_autocomplete_dependencies);
     SessionViewerViewModel::build_task_entry_view_model(&deps, "agent-activity", None, theme)
+}
+
+/// The user's `ui.activity.verbosity` from the environment layer
+/// (`AH_UI_ACTIVITY_VERBOSITY`, 0–3), else the table's default (AFP-AREQ4).
+fn initial_verbosity() -> u8 {
+    let count = crate::view_model::activity_presentation::level_count();
+    std::env::var("AH_UI_ACTIVITY_VERBOSITY")
+        .ok()
+        .and_then(|value| value.trim().parse::<u8>().ok())
+        .filter(|level| *level < count)
+        .unwrap_or_else(crate::view_model::activity_presentation::default_verbosity)
 }
 
 #[cfg(test)]
