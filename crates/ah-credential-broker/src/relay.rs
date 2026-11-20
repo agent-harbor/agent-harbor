@@ -344,7 +344,7 @@ use crate::vault::REDACTED;
 
 /// The prefix of a broker placeholder. The only text the sandbox ever holds in
 /// place of a connector secret.
-pub const BROKER_REF_PREFIX: &str = "ah_broker_ref:";
+pub const BROKER_REF_PREFIX: &str = ah_domain_types::egress_host::BROKER_REF_PREFIX;
 
 /// The most placeholders one request may carry. Each distinct one can trigger a
 /// refresh, and the request comes from the sandbox.
@@ -1256,6 +1256,26 @@ mod tests {
 
     fn header(name: &str, value: &str) -> (String, String) {
         (name.to_string(), value.to_string())
+    }
+
+    /// The launch materializes placeholders with `ah-domain-types`'
+    /// `broker_placeholder` (it does not link this crate on every platform);
+    /// the broker parses them here. Both must spell the same text.
+    #[test]
+    fn the_launch_and_the_broker_spell_a_placeholder_alike() {
+        let reference = BrokerRef::new("stripe", "stripe-restricted-key").unwrap();
+        assert_eq!(
+            ah_domain_types::egress_host::broker_placeholder("stripe", "stripe-restricted-key")
+                .as_deref(),
+            Some(reference.placeholder().as_str())
+        );
+        let found = find_broker_refs(&reference.placeholder()).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].1, reference);
+        assert_eq!(
+            ah_domain_types::egress_host::broker_placeholder("a:b", "c"),
+            None
+        );
     }
 
     /// The happy path, driven all the way through [`dispatch`]: a relayed request

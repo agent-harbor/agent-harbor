@@ -54,7 +54,7 @@ use ah_extensions::builtin::BuiltinCatalog;
 use ah_extensions::schema::ExtraManifest;
 use ah_vault::{ServiceCredentialKind, Vault};
 use llm_api_proxy::connector_broker::{
-    BrokerUpstream, ConnectorBrokerConfig, ConnectorEgressBroker,
+    BrokerUpstream, ConnectorBrokerConfig, ConnectorEgressBroker, ProxySecret,
 };
 use llm_api_proxy::mitm::{GeneratedCa, generate_ca, issue_server_certificate};
 use serde_json::{Value, json};
@@ -283,6 +283,7 @@ async fn the_broker_refreshes_an_expired_oauth_token_and_reseals_it() {
     assert_eq!(
         connector_binding_specs([&manifest]).expect("specs"),
         vec![ConnectorBindingSpec {
+            connector: CONNECTOR.into(),
             service: SERVICE.into(),
             credential: CREDENTIAL.into(),
             manifest_hosts: Some(policy.allowed_egress_hosts.clone()),
@@ -303,6 +304,7 @@ async fn the_broker_refreshes_an_expired_oauth_token_and_reseals_it() {
             session_ca: session_ca.clone(),
             upstream: BrokerUpstream::with_roots_pem(test_root.cert_pem.clone())
                 .route(API_HOST, api.addr),
+            proxy_secret: ProxySecret::generate(),
         },
         relay,
         tokens,

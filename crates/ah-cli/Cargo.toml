@@ -903,6 +903,12 @@ hyper-util = { version = "0.1", features = [
 jsonwebtoken = { version = "10.0", default-features = false, features = [
   "rust_crypto",
 ] }
+# Department SaaS Connectors M7d: `connector_broker_launch` runs `ah` with the
+# session's egress broker pointed at loopback mock SaaS hosts and a test root
+# (`BrokerUpstream::for_launch`); only the `ah` cargo test builds honours them.
+llm-api-proxy = { workspace = true, features = [
+  "connector-broker-test-upstream",
+] }
 mailparse = "0.14"
 pbkdf2 = "0.12"
 # M13 access-point handshake test parses the SVID PEMs returned by
