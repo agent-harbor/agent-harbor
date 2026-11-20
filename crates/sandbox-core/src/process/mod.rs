@@ -3695,10 +3695,11 @@ impl ProcessManager {
     /// session rather than running with unrestricted network. Returning `Ok`
     /// means the deny-by-default ruleset is active.
     fn setup_egress_firewall(&self) -> Result<()> {
-        let ruleset = build_egress_nft_ruleset(&self.config.egress_allowlist_ips);
+        let admitted = self.egress_admitted_ips();
+        let ruleset = build_egress_nft_ruleset(&admitted);
         info!(
             "Installing per-host egress allowlist firewall ({} allowed IP(s))",
-            self.config.egress_allowlist_ips.len()
+            admitted.len()
         );
         debug!("nftables egress ruleset:\n{}", ruleset);
 
@@ -3775,7 +3776,7 @@ impl ProcessManager {
         let ruleset = dns_filter::build_dynamic_egress_nft_ruleset(
             upstream,
             dns_filter::RESOLVER_FW_MARK,
-            &self.config.egress_allowlist_ips,
+            &self.egress_admitted_ips(),
         );
         debug!("nftables dynamic egress ruleset:\n{}", ruleset);
         self.load_nft_ruleset(&ruleset)?;
@@ -3798,6 +3799,29 @@ impl ProcessManager {
 
         debug!("DNS-informed dynamic egress allowlist active");
         Ok(())
+    }
+
+    /// The addresses the deny-by-default egress chains (EX8 and EX8b) admit
+    /// whole: [`ProcessConfig::egress_allowlist_ips`], and [`SLIRP_HOST_ADDR`]
+    /// when the launch names host loopback ports.
+    ///
+    /// Every `output` base chain on the hook judges a packet, and an `accept`
+    /// in one does not stop another from dropping it: without the host
+    /// address here the allowlist's `policy drop` chain dropped every
+    /// connection to a named host loopback port, so the ports a launch names
+    /// (the daemon's session listener, the SDS10 endpoint brokers, a
+    /// session's connector egress broker) were unreachable from any sandbox
+    /// whose egress is restricted, which is the default posture. Admitting
+    /// the address whole here is narrowed by the host loopback chain
+    /// ([`build_host_loopback_nft_ruleset`]), which drops every other port of
+    /// it, so nothing but the named ports opens.
+    fn egress_admitted_ips(&self) -> Vec<std::net::IpAddr> {
+        let mut ips = self.config.egress_allowlist_ips.clone();
+        let host = std::net::IpAddr::V4(SLIRP_HOST_ADDR);
+        if !self.launch_options.host_loopback_ports.is_empty() && !ips.contains(&host) {
+            ips.push(host);
+        }
+        ips
     }
 
     /// Narrow the host loopback slirp4netns kept to

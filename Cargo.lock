@@ -1085,6 +1085,7 @@ name = "ah-approval-surface"
 version = "0.6.17"
 dependencies = [
  "ah-approval-surface",
+ "ah-process-output",
  "async-trait",
  "cc",
  "libc",

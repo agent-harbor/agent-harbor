@@ -5613,7 +5613,7 @@ pub fn recording_daemon_ensure_options() -> ah_server::client::EnsureDaemonOptio
         spawn_env,
         expected_version: None,
         version_match: ah_server::client::PayloadVersionMatch::Exact,
-        overall_timeout: ah_server::client::DEFAULT_DAEMON_DISCOVERY_TIMEOUT,
+        overall_timeout: ah_server::client::daemon_discovery_timeout(),
     }
 }
 

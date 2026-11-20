@@ -92,6 +92,9 @@ pub enum PopupAction {
     /// Toggle **Show real cost** (the cost popup's `Space`, `Enter` and its
     /// checkbox).
     ToggleRealCost,
+    /// Open the account picker to switch the session's account (the account
+    /// popup's **Switch Account** button, its `Enter` and its click target).
+    SwitchAccount,
 }
 
 /// A key a popup's content acts on besides the shared ones.

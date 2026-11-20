@@ -3074,6 +3074,10 @@
             ],
             "description": "How (`sign-in`, `device-code`, `import`, `adoption`, `migration`, ...)."
           },
+          "pool_member": {
+            "type": "boolean",
+            "description": "Whether it is a member of the account's pool (VAR-AREQ3; decisions\nQ124 and Q126 of `specs/Vault-Account-Credentials.md`): a\nnon-reusable credential, active and recorded in the vault. A reusable\ncredential (an API key, a setup token) never is. `false` from a\nserver that predates the pool."
+          },
           "secret_here": {
             "type": "boolean",
             "description": "Whether its secret is on the device that answers."
@@ -5420,7 +5424,9 @@
           "payment",
           "contract",
           "captcha",
-          "site_pack"
+          "site_pack",
+          "site_pack_promotion",
+          "site_pack_publication"
         ]
       },
       "ApprovalSurface": {

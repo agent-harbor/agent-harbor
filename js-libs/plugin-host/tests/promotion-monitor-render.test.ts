@@ -939,7 +939,8 @@ describe('promotion-monitor plugin frames', () => {
     await activate(ctx);
     const expected = panelState({ message: 'No repositories configured.' });
     expect(web).toEqual([renderWeb(expected)]);
-    expect(tui).toEqual([renderTui(expected)]);
+    // No box reported yet: laid out for the panel's minSize (PF-AREQ3).
+    expect(tui).toEqual([renderTui(expected, { cols: 40, rows: 3 })]);
 
     handler!({ type: 'action', name: 'filter:pr-red', surface: 'web' });
     expect(web).toHaveLength(2);

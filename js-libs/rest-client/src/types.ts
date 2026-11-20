@@ -9191,6 +9191,8 @@ export interface AccountVaultCredential {
   in_vault: boolean;
   /** `account_identity_mismatch` or `concurrent_creation` when the operator must act. */
   conflict?: string | null;
+  /** A member of the account's pool (VAR-AREQ3): active, non-reusable, recorded. Absent from an older server. */
+  pool_member?: boolean;
 }
 
 /** A refresh in flight (AL25; spec § "In-flight refreshes"). */
@@ -10180,7 +10182,9 @@ export type ApprovalStepKind =
   | 'payment'
   | 'contract'
   | 'captcha'
-  | 'site_pack';
+  | 'site_pack'
+  | 'site_pack_promotion'
+  | 'site_pack_publication';
 
 /** One labelled fact the person needs to judge the step. */
 export interface ApprovalDetail {

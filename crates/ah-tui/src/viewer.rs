@@ -477,6 +477,8 @@ impl ViewerContextBreakdown {
         match action {
             PopupAction::ToggleRealCost => self.toggle_real_cost(),
             PopupAction::RefreshContextBreakdown => {}
+            // The replay viewer opens no account popup (it has no hub).
+            PopupAction::SwitchAccount => {}
         }
     }
 

@@ -162,6 +162,7 @@ fn execute_agent(session: &str, script: &Path, cwd: &Path) -> PullRpcRequest {
         credential_projection: None,
         output_files: Vec::new(),
         prompt_snapshot: None,
+        session_deadline_unix: None,
     }
 }
 

@@ -191,9 +191,13 @@ DESCRIPTION
   context that routes it, from its own record of that session, never from the
   gateway. A gateway started without `--session` refuses every write-gated call
   with a tool error (nothing is held or run), and a launch that would start a
-  connector with write-gated tools without a session is refused. A connector
-  with write-gated tools that declares a credential is refused at launch until
-  credential brokering exists (`specs/Department-SaaS-Connectors.md`, "The
+  connector with write-gated tools without a session is refused. A connector's
+  credentials reach the session only as `ah_broker_ref:<svc>:<cred>`
+  placeholders, which the session's egress broker substitutes outside the
+  sandbox (Department SaaS Connectors M7d), so a connector with write-gated
+  tools that declares a credential launches on the local and REST launch
+  paths; a launch path that would put the credential into the sandbox in
+  cleartext refuses it (`specs/Department-SaaS-Connectors.md`, "The
   interceptor").
 
   In a `third-party-no-store` session a read-only or write-gated call whose
