@@ -34,10 +34,12 @@ fn serve() -> Result<(), CliError> {
         .map_err(|error| CliError::Serve(error.into()))?;
     runtime.block_on(async {
         let http = HttpClientConfig::from_env()?;
+        let approved = cli::approved_call_from_env()?;
         let stdin = tokio::io::BufReader::new(tokio::io::stdin());
         cli::run(
             std::env::args_os().skip(1),
             http,
+            approved,
             stdin,
             tokio::io::stdout(),
         )

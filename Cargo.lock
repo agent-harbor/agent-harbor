@@ -3240,6 +3240,7 @@ name = "ah-mcp-connector"
 version = "0.6.17"
 dependencies = [
  "ah-cli",
+ "ah-extensions",
  "ah-local-db",
  "ah-mcp-connector",
  "ah-rest-api-contract",
