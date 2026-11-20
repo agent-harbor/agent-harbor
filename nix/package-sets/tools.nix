@@ -1528,8 +1528,15 @@
           (pkgs.python3Packages.toPythonApplication pkgs.python3Packages.cfn-lint)
           pkgs.bicep
           pkgs.packer
-          pkgs.cloud-init
-        ];
+        ]
+        # cloud-init is Linux-only (its `meta.platforms` lists no Darwin system
+        # and it needs `dmidecode`). Listing it unconditionally made the default
+        # dev shell fail to evaluate on aarch64-darwin, so the macOS release job
+        # died in `Setup Nix` (release dry run 44821531150, "Refusing to
+        # evaluate package 'dmidecode-3.7' ... not available on the requested
+        # hostPlatform aarch64-darwin"). The cloud-init schema checks run only
+        # where the tool exists; see tests/darwin-devshell-eval-test.
+        ++ lib.optionals isLinux [ pkgs.cloud-init ];
 
         # Data processing and query tools
         # JSON, YAML, and other structured data manipulation utilities

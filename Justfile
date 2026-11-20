@@ -5028,6 +5028,11 @@ test-verify-fork-package-darwin-contract:
 test-portable-linux-aarch64-eval:
     @bash "{{root-dir}}/tests/portable-linux-aarch64-eval-test"
 
+# Evaluate the dev shells a macOS release job enters, on aarch64-darwin, so a
+# Linux-only package in them fails here and not in a release run.
+test-darwin-devshell-eval:
+    @bash "{{root-dir}}/tests/darwin-devshell-eval-test"
+
 # Pin the memory budget of the three Linux arm64 release jobs (one compiler at a time).
 test-arm64-release-parallelism-contract:
     @python3 "{{root-dir}}/tests/arm64_release_parallelism_contract.py"
