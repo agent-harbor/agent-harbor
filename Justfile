@@ -921,6 +921,16 @@ check-darwin-user-activation:
 check-static-shim:
     ./scripts/check-static-shim-invariants.sh
 
+# The one-click cloud launcher templates under packaging/cloud-launchers/, run
+# through the real offline validators (tofu validate on every Terraform module
+# and the OCI stack, cfn-lint, bicep build == azuredeploy.json, packer
+# validate) and then the crate's test, which feeds every rendered first-boot
+# document to `cloud-init schema`. Nothing touches a cloud; `tofu init` and
+# `packer init` download provider plugins from the public registries.
+validate-cloud-launchers:
+    "{{root-dir}}/packaging/cloud-launchers/validate-offline.sh"
+    AH_REQUIRE_CLOUD_VALIDATORS=1 just test-rust-package-focused ah-cloud-bootstrap
+
 # Build the mock-agent ACP example client.
 #
 # Separate from `build-rust-test-binaries` on purpose: `--example` is a GLOBAL
