@@ -265,6 +265,7 @@ fn test_conformance_suite_rejects_broken_backends() {
             .contract(ContractParams {
                 artifact: whole_good.identity.clone(),
                 excluded: vec!["r2".into()],
+                paths: None,
             })
             .expect("contract")
     };
@@ -273,6 +274,7 @@ fn test_conformance_suite_rejects_broken_backends() {
             .contract(ContractParams {
                 artifact: whole_good.identity.clone(),
                 excluded: vec![],
+                paths: None,
             })
             .expect("contract nothing")
     };

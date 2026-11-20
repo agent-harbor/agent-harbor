@@ -27,8 +27,13 @@ pub const SUPPORTED_PROTOCOL_VERSIONS: &[u32] = &[PROTOCOL_VERSION];
 /// The revision of the version-1 schema this crate speaks. `describe` reports
 /// it; later additive revisions bump it, as the materializer protocol's
 /// `schema_version` does (`specs/Workspace-Repositories.md` § "Path-prefix
-/// selections").
-pub const SCHEMA_VERSION: u32 = 1;
+/// selections"). Revision 2 adds `contract`'s `paths` (a monorepo path
+/// subset, `specs/Named-Starting-Points.md` § "Monorepo path subsets").
+pub const SCHEMA_VERSION: u32 = 2;
+
+/// The schema revision that introduced `contract`'s `paths`. Agent Harbor
+/// never sends `paths` to a backend reporting an earlier revision.
+pub const CONTRACT_PATHS_SCHEMA_VERSION: u32 = 2;
 
 /// The longest identity the protocol accepts.
 pub const MAX_IDENTITY_LEN: usize = 200;
@@ -262,8 +267,27 @@ pub struct ContractParams {
     pub artifact: String,
     /// The repositories to remove.
     pub excluded: Vec<String>,
+    /// Schema revision 2: keep, of one remaining repository, only what
+    /// derives from these directories (a monorepo path subset). Absent: the
+    /// remaining repositories are kept whole.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paths: Option<ContractPaths>,
 }
 
+/// The part of one repository a `contract` keeps (schema revision 2): the
+/// directories a sparse working tree of the subset holds in full (the
+/// selected prefixes and their build inputs). By Git's cone rule the files
+/// directly in the repository's root and in every directory leading to a
+/// kept directory are kept too
+/// (<https://git-scm.com/docs/git-sparse-checkout#_internalscone_pattern_set>).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContractPaths {
+    /// The repository (a member of the artifact, not excluded).
+    pub repository: String,
+    /// Directories relative to its root, `/`-separated, sorted and unique.
+    pub keep: Vec<String>,
+}
 /// What `contract` answers.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "outcome", rename_all = "kebab-case", deny_unknown_fields)]

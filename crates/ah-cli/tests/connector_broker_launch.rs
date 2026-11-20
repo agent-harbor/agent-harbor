@@ -730,8 +730,10 @@ fn the_sandbox_calling_the_saas_host_directly_gets_only_the_placeholder() {
 /// entry or MCP configuration of the session; the connector's variable holds
 /// the session credential's placeholder; and a request carrying the executor
 /// credential's placeholder through the session's broker is refused there and
-/// reaches the SaaS API with neither placeholder nor secret. (Every other test
-/// of this file also scans for the write key: it is in `EVERY_SECRET`.)
+/// reaches the SaaS API with neither placeholder nor secret. Nor does anything
+/// of the session carry `AH_CONNECTOR_APPROVED_CALL`, the variable only the
+/// approved-call executor sets (M4/M5). (Every other test of this file also
+/// scans for the write key: it is in `EVERY_SECRET`.)
 #[test]
 fn the_session_never_sees_the_executor_write_credential() {
     let launched = launch("the_session_never_sees_the_executor_write_credential");
@@ -758,6 +760,12 @@ fn the_session_never_sees_the_executor_write_credential() {
         assert!(
             !leaks(bytes, WRITE_KEY),
             "the write key leaked into {what}; log: {log}"
+        );
+        // M4/M5: only the approved-call executor marks a connector's process
+        // as an approved execution; a session's launch never does.
+        assert!(
+            !text.contains(ah_extensions::approved_call::APPROVED_CALL_ENV),
+            "the session's launch set the approved-call variable in {what}; log: {log}"
         );
     }
     let agent_env = launched.json("agent-env.json");

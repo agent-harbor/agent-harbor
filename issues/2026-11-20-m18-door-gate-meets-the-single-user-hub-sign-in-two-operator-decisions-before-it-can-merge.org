@@ -1,0 +1,76 @@
+#+TITLE: M18's door gate meets the single-user hub sign-in: two operator decisions before it can merge
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-20
+  :observed_in: agent-harbor =credential-acquisition= @ f70846236cf (M18 stage 1, unlanded) merged with =origin/agents= @ 5c94fbef951
+  :area: webui/app/src/lib/auth-redirect.ts, webui/app/src/contexts/PlatformContext.tsx, webui/app/src/routes/(app)/tasks/[id].tsx, webui/app/src/components/sidebar/WorkspaceSidebar.tsx
+  :milestone: milestones/Platform-Login-and-Credential-Sync.milestones.org, M18 (PLCS-AREQ1, PLCS-AREQ2)
+  :blocked_on: operator
+  :END:
+
+* Observed
+
+  M18 stage 1 ("gate the WebUI at the door for signed-out visitors",
+  =f70846236cf=) is held on the =credential-acquisition= branch and is not on
+  =agents=. Merging =origin/agents= (=5c94fbef951=, 2026-11-14) into it
+  conflicts in three WebUI files. The merge was abandoned on 2026-11-20 to
+  clean the checkout; this file keeps the decisions it surfaced. The
+  conflicted files as they stood are backed up outside the repository and
+  are not needed to make the decisions below.
+
+  Both sides changed what a 401 does in local mode, from the same base
+  (=e90f89660fa=, where only hosted auth had a sign-in page and a local 401
+  never navigated):
+
+  - *M18 (PLCS-AREQ1):* every local-mode server now has a sign-in page, the
+    daemon's =LOCAL_SIGN_IN_PATH=, which the door gate serves to every
+    signed-out viewer. So =PlatformProvider= turns the redirect on for all of
+    local mode: =setLoginRedirectEnabled(true, 'local')=, a destination
+    parameter on a renamed =setLoginRedirectEnabled=.
+  - *=agents= (WSIGN-AREQ1, =specs/WebUI-PRD.md=):* only a single-user hub
+    that reports =required: true= from =GET /api/v1/auth/webui/sign-in= has a
+    sign-in page (its password or passkey page,
+    =enableSingleUserLoginRedirect(route)=); every other local server
+    (=ah webui= on a workstation, the Electron app) has none, and a 401 there
+    still never navigates, because it would replace the page with a dead end.
+    =setHostedLoginRedirectEnabled= keeps its name.
+
+  Separately, M18 replaced the task page's in-page "Sign in to see your
+  history" notice (SDS5, =data-testid="history-sign-in-required"=) with a
+  redirect to sign-in. On =agents= the task page was split up (=[id].tsx= lost
+  about 3,200 lines), and that notice now lives in
+  =webui/app/src/components/sidebar/WorkspaceSidebar.tsx=, with a unit test
+  (=components/sidebar/__tests__/workspace-sidebar.test.tsx=) and an e2e test
+  (=e2e-tests/tests/history-sidebar-filters.spec.ts=) that both assert the
+  notice is shown.
+
+* Decisions needed (operator)
+
+  1. *The local-viewer 401 policy.* With the door gate, does every local
+     server have a sign-in page, so that any local 401 redirects to the
+     daemon's sign-in page (M18), or does only a single-user hub that reports
+     =required: true= redirect, with every other local 401 still not
+     navigating (WSIGN-AREQ1)? A combination is possible: the hub's own page
+     when the hub requires sign-in, and the daemon's door-gate page
+     otherwise. The answer also settles whether the redirect API is one
+     function with a destination (M18) or the two functions on =agents=.
+  2. *The =[id].tsx= port.* Should M18's "redirect, no in-page notice" rule
+     be carried to =WorkspaceSidebar.tsx=? That would remove the notice the
+     sidebar tests and =history-sidebar-filters.spec.ts= now assert. The
+     alternative is to keep the notice where no sign-in page exists, which
+     follows from decision 1.
+
+  Also still open before M18 lands (unchanged): the clean-HEAD attribution
+  of =acp_session_new_includes_model_catalog= and
+  =test_inbound_message_api_config_from_env= in =ah-rest-server=, which
+  could not be run because the host allocator aborted the baseline run.
+
+* Expected
+
+  PLCS-AREQ1 and WSIGN-AREQ1 both describe what a signed-out local viewer
+  sees, and they must agree before M18 can merge. Once the operator decides,
+  the merge is redone against current =origin/agents= rather than the
+  2026-11-14 base, and the chosen policy goes into the spec text of both
+  requirements.
