@@ -4825,6 +4825,12 @@ test-install-script-nix-route:
 test-install-script-release-contract:
     @"{{root-dir}}/tests/install-script-release-contract-test"
 
+# README.md, the docs site and docs/ name only install routes that exist: no
+# github:agent-harbor/agent-harbor flake, get.agent-harbor.com/sh, Cachix,
+# install-nix.sh, old Homebrew taps, Scoop or Winget (IS-M8). Reads the tree.
+test-public-pages-stale-routes:
+    @python3 -I "{{root-dir}}/tests/public_pages_stale_routes_test.py"
+
 # The distro harness's own logic (matrix, docker invocation, outcome
 # judgement) with a fake docker. No containers.
 test-install-script-distro-harness:

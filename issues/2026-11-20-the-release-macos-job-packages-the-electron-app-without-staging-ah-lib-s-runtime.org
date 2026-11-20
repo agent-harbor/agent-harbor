@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: fixed in working tree, pending review; confirm on the next macOS release job
+  :status: fixed; the fix landed on agents in c567aed1728. The issue closes once a macOS release job gets past beforePack
   :recorded: 2026-11-20
   :observed_in: agent-harbor @ 30f52b91565; release dry run 44756029326 (workflow_dispatch, 2026-11-20), job 136357125108 ("Build macOS app", runner m3-agent-harbor-002)
   :area: =Justfile= =build-macos-electron-app= (=scripts/build-macos-electron-app.sh=), =release.yml= job =build-macos= ("Build Electron App")
@@ -50,7 +50,7 @@
   stage-ah-lib-runtime=, and =beforePack= refuses a build without them. So
   every recipe the release uses to run electron-builder has to stage first.
 
-* Fix (in working tree, pending review)
+* Fix (landed on agents in c567aed1728)
 
   - =build-macos-electron-app= depends on =stage-ah-lib-runtime=, as the
     =build-electron-*= recipes do.
