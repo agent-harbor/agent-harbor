@@ -10,7 +10,7 @@
 
 import type { ModelEntry } from '@agent-harbor/webui-shared/components/common/ModelsDropdown';
 import { attachmentsNote, createComposerAttachments } from './composer-attachments';
-import { agentDisplayName } from '../../viewmodel/agent-display-name';
+import { agentDisplayName, agentModelId } from '../../viewmodel/agent-display-name';
 import type { StepUpRequirement } from '../../lib/data-access';
 import {
   createSignal,
@@ -78,6 +78,17 @@ import {
   sessionFilesErrorText,
 } from '../../lib/session-inspection-errors';
 import { timelineMomentsToSessionEvents } from '../../lib/session-timeline-events';
+import {
+  createKeyframeClient,
+  keyframesUrlFromEventsUrl,
+  restKeyframesAt,
+  type FetchKeyframes,
+} from '@agent-harbor/webui-shared/lib/terminal-keyframes';
+import {
+  readScrubSetting,
+  saveScrubSetting,
+  type ScrubMode,
+} from '@agent-harbor/webui-shared/lib/ui-settings';
 import { useSudoApprovals } from '../../hooks/useSudoApprovals';
 import { useDomainApprovals } from '../../hooks/useDomainApprovals';
 import { useSuggestions } from '../../hooks/useSuggestions';
@@ -1222,6 +1233,54 @@ export function createTaskDetailsPageVM(
     return Number.isFinite(moment) && moment > 0 ? moment : undefined;
   };
 
+  // The activity strip's scrub (TDP-AREQ7): a committed seek is the URL's
+  // `?at=` (so it survives a reload and can be shared); a hover preview is a
+  // moment of its own that leaving the strip clears. What each view shows is
+  // the preview, else the seek; neither: live.
+  const [scrubMode, setScrubModeSignal] = createSignal<ScrubMode>(readScrubSetting());
+  const setScrubMode = (mode: ScrubMode) => {
+    setScrubModeSignal(mode);
+    saveScrubSetting(mode);
+  };
+  const [previewMs, setPreviewMs] = createSignal<number | undefined>();
+  const viewMoment = () => previewMs() ?? timelineFocusMoment();
+  const commitSeek = (ms: number) => {
+    setPreviewMs(undefined);
+    services.router.setSearchParams({ at: String(Math.round(ms)) }, { replace: true });
+  };
+  const backToLive = () => {
+    setPreviewMs(undefined);
+    services.router.setSearchParams({ at: undefined }, { replace: true });
+  };
+  const scrub = (ms: number | undefined, phase: 'preview' | 'commit' | 'cancel') => {
+    if (phase === 'commit' && ms !== undefined) commitSeek(ms);
+    else if (phase === 'preview') setPreviewMs(ms);
+    else setPreviewMs(undefined);
+  };
+  /** The focused session's terminal keyframes (the TUI view's seek), one client per session. */
+  const terminalKeyframes = createMemo(() => {
+    const sessionId = focusedSessionId();
+    if (!sessionId) return undefined;
+    const standIn = services.terminal?.keyframes?.(sessionId);
+    // The REST route's URL is built when the first seek asks, from the
+    // session's events URL: its base, its session path and its query (the
+    // active team's scoping) all carry over.
+    const fetchKeyframes: FetchKeyframes =
+      standIn ??
+      ((atMs, have) =>
+        restKeyframesAt(keyframesUrlFromEventsUrl(services.api.getSessionEventsUrl(sessionId)))(
+          atMs,
+          have,
+        ));
+    return createKeyframeClient(fetchKeyframes);
+  });
+  // RAW LLM: a seek selects the exchange of that moment (LTV-AREQ7).
+  createEffect(
+    on([viewMoment, centerView] as const, ([moment, view]) => {
+      if (moment !== undefined && view === 'raw-llm') rawLlm.selectAt(moment);
+    }),
+  );
+
   /**
    * The strip's current-position marker: the moment the files show (a seek),
    * else the `?at=` moment the activity timeline focuses.
@@ -1385,6 +1444,8 @@ export function createTaskDetailsPageVM(
   );
   /** The activity feed's sender of the agent's rows ("Opus 4.7"), from the session's agent. */
   const agentName = createMemo(() => agentDisplayName(task()?.agent));
+  /** The session's model id: the tooltip of the sender when it names that model. */
+  const agentModel = createMemo(() => agentModelId(task()?.agent));
   // A session restored by prompt replay (`contextReconstruction: "replay"`,
   // specs/Agent-Time-Travel.md) is marked with the server's warning.
   const contextReconstructionHint = createMemo(() =>
@@ -2574,12 +2635,19 @@ export function createTaskDetailsPageVM(
     modelSwitch,
     usagePopup: options.usagePopup,
     agentName,
+    agentModel,
     breadcrumbProgress,
     progressMilestones,
     showTaskProgress,
     setShowTaskProgress,
     handleTerminalTextExport,
     stripViewingMs,
+    scrubMode,
+    setScrubMode,
+    scrub,
+    viewMoment,
+    backToLive,
+    terminalKeyframes,
   };
 }
 

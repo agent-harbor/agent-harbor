@@ -12,6 +12,7 @@
  */
 
 import type { SessionEvent } from '@agent-harbor/rest-client';
+import { modelLabel } from '../lib/model-display-name.js';
 
 // =============================================================================
 // Types
@@ -53,7 +54,7 @@ export function summarizeLatestActivity(events: SessionEvent[]): string {
     case 'status':
       return `Status: ${(last as any).status}`;
     case 'llm_request':
-      return `LLM: ${(last as any).model}`;
+      return `LLM: ${modelLabel((last as any).model) || 'model unknown'}`;
     default:
       return last.type.replace(/_/g, ' ');
   }

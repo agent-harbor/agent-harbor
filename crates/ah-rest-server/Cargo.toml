@@ -550,6 +550,8 @@ tempfile = "3"
 # when a test fails.
 tracing-subscriber = { workspace = true }
 tracing-test = "0.2"
+# TDP-AREQ7: the keyframe tests check the screen a seek renders.
+vt100 = { workspace = true }
 # Email-Channel M1: locate the `mailpit` binary on PATH for the
 # MailpitFixture test helper.  Fixture panics with an install hint
 # when the binary is missing — tests are NOT skipped.

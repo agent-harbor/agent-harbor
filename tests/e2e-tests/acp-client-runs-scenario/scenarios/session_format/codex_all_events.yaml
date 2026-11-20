@@ -301,7 +301,8 @@ timeline:
       toolName: runCmd
       toolCallId: codex-run-clippy
       args:
-        cmd: 'printf "Checking data-pipeline v0.2.0\nFinished `dev` profile [unoptimized + debuginfo] target(s) in 0.1s\n"'
+        # Single-quoted for the shell: in double quotes the backticks would run `dev`.
+        cmd: "printf 'Checking data-pipeline v0.2.0\\nFinished `dev` profile [unoptimized + debuginfo] target(s) in 0.1s\\n'"
       toolExecution:
         startTimeMs: 100
         events:
