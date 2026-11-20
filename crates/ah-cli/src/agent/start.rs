@@ -13835,66 +13835,11 @@ impl AgentStartArgs {
         ah_vault::Vault,
         crate::credentials::vault_unlock::UnlockedHow,
     )> {
-        let credentials_config = self.load_credentials_config()?;
-        let vault_dir = credentials_config
-            .storage_dir()
-            .map_err(|e| anyhow::anyhow!("resolve credentials storage dir: {e}"))?;
-        let mut vault = ah_vault::Vault::open(&vault_dir);
-        if !vault.is_initialized() {
-            anyhow::bail!(
-                "refusing to launch: the effective Extra set requires vault credentials but no \
-                 vault is enrolled on this device (run `ah login` first)"
-            );
-        }
-        // TPWI M23 (`local_native_operator_private`): this is the production path
-        // that unlocks the device vault in order to hand credential material to a
-        // LOCALLY LAUNCHED agent, so it is the path the native root of trust has
-        // to gate. Declaring the client root routes every unlock below through
-        // M9's `deliver_unlocked_key`, which refuses any root AH can replace;
-        // without it `post_unlock_root` is `None` and that gate never fires.
-        //
-        // Three outcomes, and the middle one is the honest default:
-        //   * a pin policy is installed and the running binary IS the pinned,
-        //     externally measured artifact -> the root is declared;
-        //   * no policy is installed -> no root is declared, and the
-        //     operator-non-exfiltration claim is *withheld* rather than granted
-        //     (`PrfUnlockDisposition::may_claim_operator_private()` is false);
-        //   * a policy is installed and the running binary is not authorized ->
-        //     the launch FAILS CLOSED here, before the vault is unlocked and so
-        //     before any credential is materialized.
-        match ah_native_root::launch::native_client_root() {
-            Ok(Some(root)) => {
-                tracing::info!(
-                    target: "ah::agent::extras",
-                    client_root = %root.describe(),
-                    "Native root of trust verified; credential unwrap is gated on the measured \
-                     artifact"
-                );
-                vault = vault.with_post_unlock_root(root);
-            }
-            Ok(None) => {
-                tracing::info!(
-                    target: "ah::agent::extras",
-                    policy_env = ah_native_root::launch::POLICY_PATH_ENV,
-                    "No native-root pin policy is installed; unlocking without a declared client \
-                     root, and the operator-non-exfiltration claim does NOT apply to this launch"
-                );
-            }
-            Err(refusal) => {
-                anyhow::bail!(
-                    "refusing to launch: a native-root pin policy is installed but this binary is \
-                     not authorized to unwrap credential material: {refusal}"
-                );
-            }
-        }
-        // A server's launch has no passphrase in its environment: it comes on the
-        // launch's descriptor when the effective set declares credentials
-        // (`ah_proc_contain::launch_secrets`). A person's run unlocks as ever.
-        let handed_over = explicit.or_else(|| {
-            ah_proc_contain::launch_secrets::held().and_then(|held| held.vault_passphrase.clone())
-        });
-        let how = crate::credentials::vault_unlock::unlock_vault(&mut vault, handed_over)?;
-        Ok((vault, how))
+        open_launch_vault_with(
+            &self.load_credentials_config()?,
+            explicit,
+            crate::credentials::vault_unlock::PromptPolicy::Always,
+        )
     }
 
     /// Directories searched for Extra source trees (`<root>/<name>/extra.toml`),
@@ -21340,3 +21285,79 @@ type PreparedAgentCommand = (
     bool,
     Option<crate::agent_launchers::ShieldSecretsFile>,
 );
+
+/// Open and unlock the device vault for a launch that hands credential
+/// material to a locally started process (an agent, a session's connector
+/// egress broker, or the broker of one approved call), gated on the native
+/// root of trust. `explicit` is a passphrase already in hand; `policy` says
+/// whether the unlock may prompt on stdin (never for a process whose stdin is
+/// another protocol's, such as `ah extensions connector-call`).
+pub(crate) fn open_launch_vault_with(
+    credentials_config: &ah_credentials::CredentialsConfig,
+    explicit: Option<String>,
+    policy: crate::credentials::vault_unlock::PromptPolicy,
+) -> anyhow::Result<(
+    ah_vault::Vault,
+    crate::credentials::vault_unlock::UnlockedHow,
+)> {
+    let vault_dir = credentials_config
+        .storage_dir()
+        .map_err(|e| anyhow::anyhow!("resolve credentials storage dir: {e}"))?;
+    let mut vault = ah_vault::Vault::open(&vault_dir);
+    if !vault.is_initialized() {
+        anyhow::bail!(
+            "refusing to launch: the effective Extra set requires vault credentials but no \
+             vault is enrolled on this device (run `ah login` first)"
+        );
+    }
+    // TPWI M23 (`local_native_operator_private`): this is the production path
+    // that unlocks the device vault in order to hand credential material to a
+    // LOCALLY LAUNCHED agent, so it is the path the native root of trust has
+    // to gate. Declaring the client root routes every unlock below through
+    // M9's `deliver_unlocked_key`, which refuses any root AH can replace;
+    // without it `post_unlock_root` is `None` and that gate never fires.
+    //
+    // Three outcomes, and the middle one is the honest default:
+    //   * a pin policy is installed and the running binary IS the pinned,
+    //     externally measured artifact -> the root is declared;
+    //   * no policy is installed -> no root is declared, and the
+    //     operator-non-exfiltration claim is *withheld* rather than granted
+    //     (`PrfUnlockDisposition::may_claim_operator_private()` is false);
+    //   * a policy is installed and the running binary is not authorized ->
+    //     the launch FAILS CLOSED here, before the vault is unlocked and so
+    //     before any credential is materialized.
+    match ah_native_root::launch::native_client_root() {
+        Ok(Some(root)) => {
+            tracing::info!(
+                target: "ah::agent::extras",
+                client_root = %root.describe(),
+                "Native root of trust verified; credential unwrap is gated on the measured \
+                 artifact"
+            );
+            vault = vault.with_post_unlock_root(root);
+        }
+        Ok(None) => {
+            tracing::info!(
+                target: "ah::agent::extras",
+                policy_env = ah_native_root::launch::POLICY_PATH_ENV,
+                "No native-root pin policy is installed; unlocking without a declared client \
+                 root, and the operator-non-exfiltration claim does NOT apply to this launch"
+            );
+        }
+        Err(refusal) => {
+            anyhow::bail!(
+                "refusing to launch: a native-root pin policy is installed but this binary is \
+                 not authorized to unwrap credential material: {refusal}"
+            );
+        }
+    }
+    // A server's launch has no passphrase in its environment: it comes on the
+    // launch's descriptor when the effective set declares credentials
+    // (`ah_proc_contain::launch_secrets`). A person's run unlocks as ever.
+    let handed_over = explicit.or_else(|| {
+        ah_proc_contain::launch_secrets::held().and_then(|held| held.vault_passphrase.clone())
+    });
+    let how = crate::credentials::vault_unlock::try_unlock_vault(&mut vault, handed_over, policy)?
+        .ok_or_else(|| anyhow::anyhow!("the vault is locked and no passphrase was handed over"))?;
+    Ok((vault, how))
+}
