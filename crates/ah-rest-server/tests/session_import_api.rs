@@ -2263,3 +2263,393 @@ fn empty_session() -> ah_local_db::SessionRecord {
         governing_data_sources: Vec::new(),
     }
 }
+
+// =============================================================================
+// The server keeps serving while uploads wait (hub freeze, 2026-11-20)
+// =============================================================================
+//
+// On the fleet hub an upload to a session whose cached writer had been evicted
+// reopened its 480 MB recording (reading and decoding every block) on an async
+// worker while holding the writer registry's one mutex, and every other upload
+// then blocked a further worker on that mutex; finalizes waited inline for the
+// server's one index-rebuild turn and their uploaders retried every 30 s. With
+// all four async workers blocked the hub answered nothing, registration and
+// authentication included, for 85-98 s every few minutes. These tests run the
+// server on a runtime of its own with two async workers, so a server that
+// blocks its workers cannot also stop the test's own timers: a regression is a
+// failed deadline, never a hung test.
+
+/// A fixed chat-history master key, so the server can open its session index
+/// (the tests above run without one, so they never index).
+#[derive(Debug)]
+struct FixedHistoryKey;
+
+impl ah_local_db::ChatHistoryKeySource for FixedHistoryKey {
+    fn load_master_key(
+        &self,
+    ) -> ah_local_db::chat_history::ChatHistoryResult<ah_local_db::SymmetricKey> {
+        Ok(ah_local_db::SymmetricKey::from_bytes([0x5a; 32]))
+    }
+}
+
+/// A server on its own runtime with `workers` async workers.
+struct OwnRuntimeServer {
+    base_url: String,
+    state: ah_rest_server::state::AppState,
+    client: Client,
+    stop: Option<tokio::sync::oneshot::Sender<()>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+    _tmp: TempDir,
+}
+
+impl Drop for OwnRuntimeServer {
+    fn drop(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// Start a single-user server with `workers` async workers on a runtime of its
+/// own; with `index` it indexes uploads (`index_recordings_on_upload`) under
+/// [`FixedHistoryKey`].
+async fn spawn_own_runtime_server(workers: usize, index: bool) -> OwnRuntimeServer {
+    let tmp = TempDir::new().expect("tempdir");
+    let recordings_dir = tmp.path().join("recordings");
+    std::fs::create_dir_all(&recordings_dir).expect("recordings dir");
+    let std_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    std_listener.set_nonblocking(true).expect("nonblocking");
+    let addr = std_listener.local_addr().expect("addr");
+    let config = ServerConfig {
+        bind_addr: addr,
+        recordings_dir: Some(recordings_dir),
+        deployment_mode: DeploymentMode::SingleUser,
+        jwt_secret: Some(TEST_JWT_SECRET.to_string()),
+        api_key: Some(OWNER_KEY.to_string()),
+        index_recordings_on_upload: index,
+        ..Default::default()
+    };
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let thread = std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(workers)
+            .enable_all()
+            .build()
+            .expect("server runtime");
+        runtime.block_on(async move {
+            let deps = DefaultServerDependencies::new_read_only(config.clone())
+                .await
+                .expect("server deps");
+            let (mut state, mut abort_handles) = deps.into_state_with_abort_handles();
+            state.chat_history_keys = Arc::new(FixedHistoryKey);
+            let server = Server::with_state(config, state.clone()).await.expect("server");
+            let listener = TcpListener::from_std(std_listener).expect("listener");
+            let server = server.bind_with_listener(listener).await.expect("bind");
+            let _ = ready_tx.send(state);
+            tokio::select! {
+                _ = server.serve() => {}
+                _ = stop_rx => {}
+            }
+            for abort in abort_handles.drain(..) {
+                abort.abort();
+            }
+        });
+        runtime.shutdown_background();
+    });
+    let state = ready_rx.await.expect("the server started");
+    let base_url = format!("http://{addr}");
+    let client = Client::builder().timeout(INTERLEAVING_DEADLINE).build().expect("client");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while client
+        .get(format!("{base_url}/api/v1/healthz"))
+        .send()
+        .await
+        .map(|r| !r.status().is_success())
+        .unwrap_or(true)
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "server never healthy"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    OwnRuntimeServer {
+        base_url,
+        state,
+        client,
+        stop: Some(stop_tx),
+        thread: Some(thread),
+        _tmp: tmp,
+    }
+}
+
+impl OwnRuntimeServer {
+    fn writers(&self) -> Arc<AhrEventWriterRegistry> {
+        self.state.ahr_event_writers.clone().expect("the server records AHR events")
+    }
+
+    /// `GET /api/v1/healthz` answers within `limit`.
+    async fn answers_within(&self, limit: Duration) -> bool {
+        tokio::time::timeout(
+            limit,
+            self.client.get(format!("{}/api/v1/healthz", self.base_url)).send(),
+        )
+        .await
+        .is_ok_and(|response| response.is_ok_and(|r| r.status().is_success()))
+    }
+
+    async fn append(
+        &self,
+        session_id: &str,
+        generation: Option<u64>,
+        from: u32,
+        to: u32,
+    ) -> (StatusCode, Value) {
+        let mut request = Auth::ApiKey(OWNER_KEY)
+            .apply(self.client.post(format!(
+                "{}/api/v1/sessions/{session_id}/recording/append",
+                self.base_url
+            )))
+            .header("Content-Type", AHR_FRAMES_CONTENT_TYPE);
+        if let Some(generation) = generation {
+            request = request.header(RECORDING_GENERATION_HEADER, generation.to_string());
+        }
+        let response = request
+            .header("X-AH-Last-Event-Seq", to.to_string())
+            .header("X-AH-Frame-Count", (to - from + 1).to_string())
+            .body(frames("freeze", from, to))
+            .send()
+            .await
+            .expect("append request");
+        let status = response.status();
+        (
+            status,
+            response.json::<Value>().await.unwrap_or(Value::Null),
+        )
+    }
+
+    async fn finalize(&self, session_id: &str, generation: Option<u64>, seq: u64) -> StatusCode {
+        let mut request = Auth::ApiKey(OWNER_KEY).apply(self.client.post(format!(
+            "{}/api/v1/sessions/{session_id}/recording/finalize",
+            self.base_url
+        )));
+        if let Some(generation) = generation {
+            request = request.header(RECORDING_GENERATION_HEADER, generation.to_string());
+        }
+        request
+            .json(&json!({"final_event_seq": seq}))
+            .send()
+            .await
+            .expect("finalize request")
+            .status()
+    }
+}
+
+/// Uploads that wait for their session's events lock wait off the async
+/// workers: while another holder keeps the locks of three live sessions, an
+/// append to each is in flight on a server with two async workers, and the
+/// server still answers. Before the fix each append blocked an async worker
+/// in `flock`, so two of them stopped the server; the 10 s deadline only
+/// detects that, it is not a latency bound. Once the locks are released the
+/// appends land.
+#[tokio::test(flavor = "multi_thread")]
+async fn appends_waiting_for_their_session_lock_leave_the_server_answering() {
+    let server = Arc::new(spawn_own_runtime_server(2, false).await);
+    let sessions = ["live-lock-held-1", "live-lock-held-2", "live-lock-held-3"];
+    for session_id in sessions {
+        ah_local_db::test_insert_minimal_session_row(
+            server.state.db.pool(),
+            session_id,
+            &default_org(),
+        )
+        .await
+        .expect("live session");
+        let (status, ack) = server.append(session_id, None, 1, 1).await;
+        assert_eq!(
+            (status, ack["acknowledged_seq"].clone()),
+            (StatusCode::OK, json!(1))
+        );
+    }
+
+    let mut waits = server.writers().observe_lock_waits();
+    let mut held = Vec::new();
+    for session_id in sessions {
+        held.push(server.writers().lock_session(session_id).await.expect("hold the events lock"));
+    }
+    let appends: Vec<_> = sessions
+        .iter()
+        .map(|session_id| {
+            let (server, session_id) = (Arc::clone(&server), session_id.to_string());
+            tokio::spawn(async move { server.append(&session_id, None, 2, 2).await })
+        })
+        .collect();
+    // As many appends waiting as the server has async workers: before the
+    // fix that is every worker blocked, and the third append is never even
+    // read off its connection.
+    let mut waiting = std::collections::HashSet::new();
+    within("two appends waiting for their held locks", async {
+        while waiting.len() < 2 {
+            waiting.insert(waits.recv().await.expect("the lock-wait observer is installed"));
+        }
+    })
+    .await;
+    let answered = server.answers_within(Duration::from_secs(10)).await;
+    drop(held);
+    for append in appends {
+        let (status, body) = within("an append after the locks were released", append)
+            .await
+            .expect("append task");
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    assert!(
+        answered,
+        "the server stopped answering while uploads waited for their sessions' events locks"
+    );
+}
+
+/// A finalize answers without waiting for its session's index rebuild, and a
+/// session gets one rebuild scheduled however often it is finalized meanwhile.
+///
+/// The test holds the server's one rebuild turn (as the background catch-up
+/// holds it for minutes on the fleet hub) and finalizes an imported recording
+/// three times, as its uploader did every 30 s: the retries of a finalized
+/// recording schedule nothing. The native file then grows, the recording
+/// reopens under generation 2 and is finalized again, a real finalize while
+/// the first rebuild is still pending: it schedules none either. Every
+/// finalize answers; once the turn is released the one rebuild runs. Before
+/// the fix the first finalize waited for the turn and never answered.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_finalize_answers_while_the_rebuild_turn_is_held_and_schedules_one_rebuild() {
+    let server = spawn_own_runtime_server(2, true).await;
+    let imp = Importer::single_user();
+    let register = |body: Value| {
+        let request = imp
+            .auth
+            .apply(server.client.post(format!("{}/api/v1/sessions/import", server.base_url)))
+            .json(&imp.body(body));
+        async move {
+            let response = request.send().await.expect("register");
+            let status = response.status();
+            let body: Value = response.json().await.unwrap_or(Value::Null);
+            assert_eq!(status, StatusCode::OK, "{body}");
+            body
+        }
+    };
+    let v1 = Native::lines(&[r#"{"type":"user"}"#]);
+    let created = register(v1.body("finalize-turn", 1)).await;
+    let session_id = str_of(&created, "session_id").to_string();
+    let (status, ack) = server.append(&session_id, Some(1), 1, 2).await;
+    assert_eq!(
+        (status, ack["acknowledged_seq"].clone()),
+        (StatusCode::OK, json!(2)),
+        "{ack}"
+    );
+
+    let index = Arc::clone(&server.state.session_index);
+    let turn = index.rebuild_turn().await.expect("rebuild turn");
+    let finalize = |generation: u64, seq: u64, what: &'static str| {
+        let finalized = server.finalize(&session_id, Some(generation), seq);
+        async move {
+            let status = tokio::time::timeout(Duration::from_secs(20), finalized)
+                .await
+                .unwrap_or_else(|_| panic!("{what} waited for the index rebuild turn"));
+            assert_eq!(status, StatusCode::OK, "{what}");
+        }
+    };
+    finalize(1, 2, "the finalize").await;
+    finalize(1, 2, "a retried finalize").await;
+    finalize(1, 2, "another retried finalize").await;
+    assert_eq!(
+        index.rebuilds_scheduled(&session_id),
+        1,
+        "retried finalizes of a finalized recording schedule no rebuild"
+    );
+
+    let v2 = Native::lines(&[r#"{"type":"user"}"#, r#"{"type":"assistant"}"#]);
+    let grown = register(v2.body_with_prefix("finalize-turn", 1, v1.bytes.len() as u64)).await;
+    assert_eq!(
+        (
+            grown["action"].clone(),
+            grown["recording_generation"].clone()
+        ),
+        (json!("append"), json!(2)),
+        "{grown}"
+    );
+    let (status, ack) = server.append(&session_id, Some(2), 3, 3).await;
+    assert_eq!(
+        (status, ack["acknowledged_seq"].clone()),
+        (StatusCode::OK, json!(3)),
+        "{ack}"
+    );
+    finalize(2, 3, "the finalize of the reopened recording").await;
+    assert_eq!(
+        index.rebuilds_scheduled(&session_id),
+        1,
+        "a finalize while the session's rebuild is pending schedules none"
+    );
+
+    drop(turn);
+    within("the scheduled rebuild", async {
+        while index.rebuilds_done(&session_id) < 1 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert_eq!(index.rebuilds_scheduled(&session_id), 1);
+}
+
+/// A rebuild waiting for the server's rebuild turn holds no events lock: the
+/// session's uploads go on meanwhile. Before the fix it took the session's
+/// lock first and kept it while it waited, so a rebuild queued behind a long
+/// catch-up held up its session's appends for as long.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rebuild_waiting_for_its_turn_holds_no_events_lock() {
+    let server = spawn_own_runtime_server(2, true).await;
+    let session_id = "live-rebuild-wait";
+    ah_local_db::test_insert_minimal_session_row(
+        server.state.db.pool(),
+        session_id,
+        &default_org(),
+    )
+    .await
+    .expect("live session");
+    let (status, _) = server.append(session_id, None, 1, 2).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let index = Arc::clone(&server.state.session_index);
+    let mut turn_waits = index.observe_turn_waits();
+    let turn = index.rebuild_turn().await.expect("rebuild turn");
+    let rebuild = tokio::spawn({
+        let state = server.state.clone();
+        async move {
+            let store =
+                ah_rest_server::session_index::index_store(&state).await.expect("index store");
+            ah_rest_server::session_index::index_session_full(
+                &state,
+                &store,
+                &default_org(),
+                session_id,
+                true,
+            )
+            .await
+        }
+    });
+    within("the rebuild waiting for its turn", async {
+        while turn_waits.recv().await.expect("turn-wait observer") != session_id {}
+    })
+    .await;
+    let lock = tokio::time::timeout(
+        Duration::from_secs(10),
+        server.writers().lock_session(session_id),
+    )
+    .await
+    .expect("a rebuild waiting for its turn held its session's events lock")
+    .expect("events lock");
+    drop(lock);
+    drop(turn);
+    within("the rebuild", rebuild).await.expect("join").expect("rebuild");
+}

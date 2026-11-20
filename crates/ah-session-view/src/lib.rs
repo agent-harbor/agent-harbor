@@ -9,7 +9,8 @@
 //!
 //! 1. A **baseline** is a prepared (materialized and built) workspace,
 //!    captured immutably by a copy-on-write provider
-//!    ([`provider::CowProvider`]) and recorded with its descriptor's cache key
+//!    ([`provider::CowProvider`]; so far only ZFS through the snapshots
+//!    daemon) and recorded with its descriptor's cache key
 //!    ([`ah_domain_types::workspace_starting_point`]).
 //! 2. A **session instance** is a copy-on-write clone of the baseline, so the
 //!    warm build outputs of every repository are present at their original
@@ -37,7 +38,9 @@ pub mod view;
 
 pub use isolation::{ExecutorPlacement, SelectionIsolation, decide_selection_isolation};
 pub use layout::{RepositoryLayout, TenantClonesCache, classify_repository};
-pub use provider::{ClonedInstance, CowProvider, ZfsDaemonProvider};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use provider::ZfsDaemonProvider;
+pub use provider::{ClonedInstance, CowProvider};
 pub use view::{
     BaselineRecord, BuiltBaseline, CleanupReport, ClosureMaterializer, InstancePhase,
     InstanceRecord, PreparationPath, PublishedSessionView, SessionViewRequest, SessionViewStore,

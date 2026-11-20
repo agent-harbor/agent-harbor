@@ -857,6 +857,7 @@ impl AgentSessionDispatcher for QuicExecuteAgentDispatcher {
             credential_projection: None,
             output_files: args.collect_output_files_as_wire_paths()?,
             prompt_snapshot: None,
+            session_deadline_unix: None,
         };
         tracing::info!(
             vm_id = %vm_id,

@@ -1,0 +1,189 @@
+#+TITLE: The release macOS job hits the six-hour default limit while it builds codex from source
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-20
+  :observed_in: release dry run 44565465437 (=agents= @ =d9b57eca6644=, dispatched 2026-11-19), job 135707443505 on =m3-agent-harbor-001=; compared with dry runs 44049785248 and 43882771512
+  :area: =.github/workflows/release.yml= =build-macos= (no =timeout-minutes=, so GitHub's 360-minute default); =Justfile= =build-ai-agents-darwin=; =nix/packages.nix= =ai-coding-agents= (=pkgs.codex=)
+  :END:
+
+* Observed
+
+  "Build macOS app" of dry run 44565465437 was cancelled with "The job has
+  exceeded the maximum execution time of 6h0m0s" (check-run annotation). It
+  ran on =m3-agent-harbor-001= (labels =self-hosted=, =nix-darwin=,
+  =aarch64-darwin=) from 16:25:25Z to 22:25:47Z. =build-macos= sets no
+  =timeout-minutes=, so the limit is GitHub's default of 360 minutes. The
+  Windows jobs in the same file set 1080.
+
+  The step that ran out of time was "Build Electron App"
+  (=just build-macos-electron-app=). It was building
+  =/nix/store/mc6h1cjbgkxv2sxbc779mjrd8n9ja2ia-codex-0.128.0.drv= from
+  source when the job was cancelled:
+
+  #+begin_example
+  18:13:07Z these 2 derivations will be built:
+  18:13:07Z   /nix/store/mc6h1cjbgkxv2sxbc779mjrd8n9ja2ia-codex-0.128.0.drv
+  18:13:07Z   /nix/store/llvvc1bx4gny7ap0m5bdd1ds061r20q2-ai-coding-agents.drv
+  18:16:23Z running auto-GC to free 20313477120 bytes
+  18:16:23Z waiting for the big garbage collector lock...
+  18:51:42Z finding garbage collector roots...
+  19:16:08Z building '/nix/store/mc6h1cjbgkxv2sxbc779mjrd8n9ja2ia-codex-0.128.0.drv'...
+  22:25:38Z ##[error]The operation was canceled.
+  #+end_example
+
+  Step timings (jobs API and job log):
+
+  | Step / phase                                         | Start     | Duration  |
+  |------------------------------------------------------+-----------+-----------|
+  | Checkout                                             | 16:25:39Z | 27 s      |
+  | Setup Nix                                            | 16:26:06Z | 61 min 46 s |
+  | - of which building the dev shell                    | 16:26:09Z | 44 min 27 s (=oq-0.1.0= alone 39 min 40 s) |
+  | - of which activating it (direnv)                    | 17:10:36Z | 17 min 16 s |
+  | Reclaim disk, signing, notarization key, yarn        | 17:27:52Z | 24 s      |
+  | Verify Xcode toolchain                               | 17:28:16Z | 3 min 35 s |
+  | Build Electron App (cancelled)                       | 17:31:51Z | 4 h 53 min 47 s |
+  | - first =cargo build --release=                      | ~17:32Z   | 24 min 01 s |
+  | - second =cargo build --release=                     | 17:56:40Z | 13 min 51 s |
+  | - bundled =oq=, staging of the CLI binaries          | 18:10:32Z | 39 s      |
+  | - evaluating =.#ai-coding-agents=, substitutions     | 18:11:12Z | 5 min 11 s |
+  | - auto-GC: waiting for the GC lock                   | 18:16:23Z | 35 min 19 s |
+  | - auto-GC: collecting                                | 18:51:42Z | 24 min 26 s |
+  | - building =codex-0.128.0= (no output, not finished) | 19:16:08Z | 3 h 09 min 30 s |
+
+  All later steps (signing, DMG, the CLI tarball, upload) were skipped, so
+  =stage-homebrew-tap-release-assets= was skipped as well.
+
+  The same derivation was built from source in both earlier dry runs, and
+  both macOS jobs passed only because it finished within the limit:
+
+  | Dry run (=agents= @)            | Job (runner)                          | Job total   | Setup Nix | Build Electron App | =codex-0.128.0= build | auto-GC runs |
+  |---------------------------------+---------------------------------------+-------------+-----------+--------------------+----------------------+--------------|
+  | 43882771512 (=ab21c834d42=)     | 133353794838 (=m3-agent-harbor-002=) | 3 h 35 min  | 34 s      | 3 h 10 min         | 2 h 27 min 35 s      | 9            |
+  | 44049785248 (=a01dcc6af699=)    | 133926127870 (=m3-agent-harbor-001=) | 1 h 59 min  | 2 min 22 s | 1 h 47 min        | 1 h 02 min 44 s      | 4            |
+  | 44565465437 (=d9b57eca6644=)    | 135707443505 (=m3-agent-harbor-001=) | 6 h (limit) | 61 min 46 s | cancelled        | > 3 h 09 min 30 s    | 1 (before the build started) |
+
+  The Rust release builds took about the same time in all three (24 + 14,
+  25 + 14 and 21 + 12 minutes). What differs is the dev-shell build in Setup
+  Nix (an hour here, under three minutes before), the GC wait before codex
+  started, and the codex build itself, whose duration ranges from one hour
+  to more than three.
+
+* Expected
+
+  [[file:../specs/Packaging.md::18][specs/Packaging.md:18]] lists macOS
+  (.dmg app bundle, Homebrew) as an active platform, and
+  [[file:../specs/Packaging.md::510][specs/Packaging.md:510]] bundles
+  =codex=, =codex-acp= and =claude-code-acp= in the macOS app bundle's
+  Resources. The header of =.github/workflows/release.yml= (line 11) says the
+  release builds "AgentHarbor.app signed with Developer ID, notarized,
+  packaged as DMG". A release run should produce the DMG and the macOS CLI
+  tarball, and the job that builds them should not depend on how long a
+  third-party agent takes to compile on a shared host.
+
+* Cause
+
+  Known:
+  - =build-ai-agents-darwin= (=Justfile= line 8706 onwards) builds
+    =.#ai-coding-agents=, whose =codex= is =pkgs.codex=
+    (=nix/packages.nix= line 1977), version 0.128.0 from the locked
+    nixpkgs (=NixOS/nixpkgs@549bd84d62=, unchanged across all four runs
+    named here).
+  - Its output is not substitutable: =cache.nixos.org= answers 404 for
+    =mc6h1cjbgkxv2sxbc779mjrd8n9ja2ia.narinfo=, and the job's private Attic
+    substituter did not supply it either (the log builds it). Release jobs
+    hold only the pull-only Attic token, and =nix-ci.yml= pushes only the
+    dev shell, so nothing ever uploads it.
+  - The output does not survive on the runners between releases: the
+    =m3= runners built it on 2026-11-16, 2026-11-17 and 2026-11-19, so each
+    release rebuilds it from source.
+  - The build overlaps with Nix's automatic GC. In this run the build waited
+    35 minutes for the GC lock and 24 more minutes for the collection
+    before it started. Earlier runs had four to nine auto-GC runs during the
+    build.
+  - The job has no =timeout-minutes=, so the 360-minute default applies.
+
+  Unknown:
+  - Why the codex 0.128.0 derivation hash is not on =cache.nixos.org=:
+    either something in this flake changes one of its inputs, or Hydra has no
+    =aarch64-darwin= build of it at that nixpkgs revision. This was not
+    traced.
+  - Why the codex build ran for more than three hours this time, against
+    one to two and a half hours before. The log prints nothing while it
+    builds. Contention on the shared host (the other runner's jobs, the GC
+    holder) is plausible but not measured.
+  - What held the GC lock for 35 minutes, and why the dev-shell build in
+    Setup Nix had to rebuild =oq= this time.
+
+* Suggested direction
+
+  - Stop building codex from source in the release. =nix/package-sets/tools.nix=
+    (=mkCodexVersionEntry=) already packages codex from upstream's prebuilt
+    release tarballs for every version other than =pkgs.codex.version=. The
+    bundled =ai-coding-agents= could take one of those, which also moves the
+    release off 0.128.0, far behind =codex-default= (0.154.0 in
+    =nix/agent-versions.nix=). Which codex the app bundles is a
+    packaging decision for the operator.
+  - Or make the source build substitutable: have a job that holds the Attic
+    push token (as =nix-ci.yml= does for the dev shell) build and push
+    =.#ai-coding-agents= for =aarch64-darwin=.
+  - Give =build-macos= an explicit =timeout-minutes= with stated headroom,
+    as the Windows jobs have. On its own this only postpones the failure.
+  - Do not disable Nix's automatic GC to get past the lock wait: these are
+    shared hosts (shared agent instructions § Shared Build Hosts).
+
+* Resolution
+
+  Operator decision C1 (a), Zahary Karadjov, 2026-11-20: the release's macOS
+  build bundles upstream's prebuilt codex at 0.154.0 through
+  =mkCodexVersionEntry=, and =build-macos= sets an explicit
+  =timeout-minutes=. Landed on =agents=:
+
+  - =ai-coding-agents= (=nix/packages.nix=) takes
+    =config.legacyPackages.codex-default-package=, the prebuilt entry at
+    =codex-default= (0.154.0), instead of =pkgs.codex=. =nix/package-sets/tools.nix=
+    now exports =codex-default-package= from =legacyPackages=. The
+    =aarch64-darwin= derivation closure no longer contains =codex-0.128.0=;
+    its codex is =codex-0.154.0= from
+    =codex-aarch64-apple-darwin.tar.gz=, and its only Rust build input is
+    =codex-acp-0.13.0=, whose output =cache.nixos.org= serves.
+  - The same derivation serves every system, so the Nix-built Linux
+    =agent-harbor-ai-tools= and the =ai-tools= component also move to the
+    prebuilt 0.154.0. =codex-portable= (the lightweight Linux packages) still
+    repackages =pkgs.codex=; it is outside this decision.
+  - =build-macos= sets =timeout-minutes: 480=: the slowest passing run, 3 h
+    35 min (43882771512), plus headroom for a dev-shell rebuild.
+  - =tests/macos_release_codex_contract.py= (=just
+    test-macos-release-codex-contract=, run in =ci.yml=) pins both, by parsing
+    the workflow and =nix/packages.nix= and by evaluating the
+    =aarch64-darwin= bundle. Following =codex-default= keeps the bundle and
+    the dev shell on one codex; the test also requires =codex-default= to be
+    the decided 0.154.0, so a bump of the default (which moves with the
+    Windows pin) fails it until the released version is decided again.
+
+  Close this once a macOS release job has passed with the change; until then
+  nothing has run the prebuilt codex on the =m3= runners.
+
+* The dry run in progress (44756029326)
+
+  Dry run 44756029326 (=agents= @ =30f52b915654=, created 2026-11-20
+  14:42Z) has its macOS job 136357125108 running on =m3-agent-harbor-002=
+  since 14:44:45Z. Between =d9b57eca6644= and =30f52b915654= the nixpkgs
+  lock is unchanged and no commit touches =pkgs.codex= or =ai-coding-agents=,
+  so it evaluates the same =codex-0.128.0= derivation. Unless the store on
+  that host still holds it, which the earlier runs suggest it does not, it
+  will build codex from source again. Whether it then finishes inside six
+  hours depends on the GC wait and the codex build time, which ranged from
+  1 h to more than 3 h; it is not a predictable pass or fail. This was not
+  waited for.
+
+* Related
+
+  - =2026-11-08-the-release-docker-amd64-job-is-killed-whenever-it-has-to-build-agent-harbor-cli.org=:
+    the same pattern on the Docker amd64 job, a release job that passes only
+    when a large derivation is substitutable; it records that release jobs
+    cannot push to the binary cache.
+  - =2026-11-20-the-macos-app-bundles-a-codex-wrapper-that-execs-a-nix-store-path.org=:
+    found while making this change; the bundled =codex= is a Nix wrapper and
+    the bundle lacks =codex-code-mode-host=, with either codex.

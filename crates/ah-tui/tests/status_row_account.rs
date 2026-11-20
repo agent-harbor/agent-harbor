@@ -48,6 +48,14 @@
 //! `src/live_keys.rs`'s unit tests and the `f10_closes_the_session...` test in
 //! `src/record.rs` build `LiveCommandAvailability`, which gained the
 //! `account_popup` field; they set it and assert no other thing differently.
+//!
+//! M7b gave the popup the Switch Account button as its first row, so this
+//! file's expectations of the popup's rows carry that row and nothing else
+//! changed: `binding_popup_rows` and the four-row expectation of the leader
+//! test start with `[ Switch Account ]`; the popup's height is 15 rows plus
+//! the border (was 14); the scroll test's last window starts at row 6 (was
+//! 5: one row more to scroll past); the failed-refresh test reads the
+//! account's name from the second row.
 
 #![cfg(unix)]
 
@@ -685,44 +693,122 @@ fn default_layout() -> StatusBarLayout {
 // The runway segment
 // ---------------------------------------------------------------------------
 
-/// The native live recorder's row, in the spec's default template:
-/// `{halts} {changes} {cost} {cost-rate} {runway}` left of the spacer,
-/// `{context} {leader}` right of it (the inbox and shared widgets have no
-/// source), laid out as § "When the row is too narrow" says: the widest forms
-/// that fit, taking steps 1, 3, 4 and 5 in order (the leader caption
-/// shortens, then the halts and changes labels take their compact forms, then
-/// the changes drop their disk size, then the caption is the leader alone).
-/// Every figure the row names is a literal here; a row that none of these
-/// states fits is not asked for (`the_row_drops_...` gives those).
-fn native_row(width: usize, runway: Option<&str>) -> String {
-    const CAPTION: &str = "Ctrl+6 to execute AH commands";
-    const CAPTION_SHORT: &str = "Ctrl+6 AH commands";
-    let states = [
-        (
-            "\u{26e8} 0 halts prevented",
-            "\u{25f3} 0 changes recorded \u{b7} 0 MB",
-            CAPTION,
-        ),
-        (
-            "\u{26e8} 0 halts prevented",
-            "\u{25f3} 0 changes recorded \u{b7} 0 MB",
-            CAPTION_SHORT,
-        ),
-        ("\u{26e8} 0", "\u{25f3} 0 \u{b7} 0 MB", CAPTION_SHORT),
-        ("\u{26e8} 0", "\u{25f3} 0", CAPTION_SHORT),
-        ("\u{26e8} 0", "\u{25f3} 0", "Ctrl+6"),
-    ];
-    for (halts, changes, leader) in states {
-        let mut left = vec![halts, changes, "$0.00", "$0.00/h"];
-        left.extend(runway);
-        let left = left.join(" \u{2022} ");
-        let right = format!("0% ctx  {leader}");
-        // The gutters, the groups and the spacer's two columns.
-        if 2 + left.chars().count() + right.chars().count() + 2 + 2 <= width {
-            return row_of(width, 2, &left, &right);
+/// The model the test session's usage ledger names.
+const MODEL: &str = "claude-opus-5-5";
+
+/// One state of the native live recorder's row: the left (global
+/// shortcuts), centre (indicators) and right (contextual shortcuts) groups,
+/// each widget written out.
+struct RowState {
+    left: Vec<&'static str>,
+    centre: Vec<String>,
+    right: Vec<&'static str>,
+}
+
+/// The states of the native live recorder's row in the spec's default
+/// template (`{inbox} {next} {new} {help} {spacer} {model} {cost}
+/// {cost-rate} {runway} {context} {halts} {changes} {shared} {spacer}
+/// {tools} {switch} {leader}`; the inbox, shared and tools widgets have no
+/// source), widest first, as § "When the row is too narrow" narrows it
+/// (SVSB-AREQ14): the leader caption, the switch, the halts and changes
+/// labels shorten (steps 1 to 4); then New conversation (global, tier 3),
+/// the switch (contextual, tier 2) and All shortcuts (global, tier 2) drop,
+/// the caption with the last leader command; then the indicators: the
+/// spending rate, the runway, the changes, the halts, the model, the cost.
+fn native_row_states(runway: Option<&str>) -> Vec<RowState> {
+    let mut states = Vec::new();
+    let (mut new, mut help, mut rate, mut model, mut cost) = (true, true, true, true, true);
+    let mut switch = Some("t Switch to AH TUI");
+    let mut caption = "Ctrl+6 then key";
+    let mut halts = Some("0 halts prevented");
+    let mut changes = Some("0 changes recorded \u{b7} 0 MB");
+    let mut runway = runway.map(str::to_string);
+    for step in 0..=13 {
+        match step {
+            0 => {}
+            1 => caption = "Ctrl+6 \u{2026}",
+            2 => switch = Some("AH TUI"),
+            3 => {
+                halts = Some("0 halts");
+                changes = Some("0 changes \u{b7} 0 MB");
+            }
+            4 => changes = Some("0 changes"),
+            5 => new = false,
+            6 => switch = None,
+            7 => help = false,
+            8 => rate = false,
+            9 => runway = None,
+            10 => changes = None,
+            11 => halts = None,
+            12 => model = false,
+            _ => cost = false,
         }
+        let mut left = Vec::new();
+        if new {
+            left.push("Ctrl+N New conversation");
+        }
+        if help {
+            left.push("? All shortcuts");
+        }
+        let mut centre: Vec<String> = Vec::new();
+        if model {
+            centre.push(MODEL.to_string());
+        }
+        if cost {
+            centre.push("$0.00".to_string());
+        }
+        if rate {
+            centre.push("$0.00/h".to_string());
+        }
+        centre.extend(runway.clone());
+        centre.push("0% ctx".to_string());
+        centre.extend(halts.map(str::to_string));
+        centre.extend(changes.map(str::to_string));
+        let mut right: Vec<&'static str> = switch.into_iter().collect();
+        // The caption is shown while a leader command is (all three are).
+        if new || help || switch.is_some() {
+            right.push(caption);
+        }
+        states.push(RowState {
+            left,
+            centre,
+            right,
+        });
     }
-    panic!("no state of the row fits {width} columns with {runway:?}");
+    states
+}
+
+/// The row `state` draws in `width` columns with the gutter of 2 (§ Layout,
+/// SVSB-AREQ14): the left group, the centre group centred in the free room,
+/// the right group right-aligned; `None` when it does not fit (each spacer
+/// is at least two columns).
+fn row_in_state(width: usize, state: &RowState) -> Option<String> {
+    let left = state.left.join(" \u{2022} ");
+    let centre = state.centre.join(" \u{2022} ");
+    let right = state.right.join("  ");
+    let groups = [&left, &centre, &right].iter().filter(|g| !g.is_empty()).count();
+    let count = |text: &str| text.chars().count();
+    let used = 2 + count(&left) + count(&centre) + count(&right) + 2;
+    if used + 2 * groups.saturating_sub(1) > width {
+        return None;
+    }
+    let free = width - used;
+    let before = free / 2;
+    Some(format!(
+        "  {left}{}{centre}{}{right}  ",
+        " ".repeat(before),
+        " ".repeat(free - before)
+    ))
+}
+
+/// The native live recorder's row at `width` columns: the widest state of
+/// [`native_row_states`] that fits. Every figure the row names is a literal
+/// here.
+fn native_row(width: usize, runway: Option<&str>) -> String {
+    native_row_states(runway)
+        .iter()
+        .find_map(|state| row_in_state(width, state))
+        .unwrap_or_else(|| panic!("no state of the row fits {width} columns with {runway:?}"))
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -826,36 +912,32 @@ async fn the_row_drops_the_runway_in_its_place_in_the_narrowing_order() {
     })
     .await;
 
-    // Everything shortened (§ "When the row is too narrow", steps 1 to 5):
-    // halts `⛨ 0`, changes `◳ 0`, the leader as `Ctrl+6`.
-    let narrow =
-        |left: &[&str], width: usize| row_of(width, 2, &left.join(" \u{2022} "), "0% ctx  Ctrl+6");
-    let cases: [(usize, Vec<&str>); 4] = [
-        // 57 columns: nothing is dropped yet.
-        (
-            57,
-            vec![
-                "\u{26e8} 0",
-                "\u{25f3} 0",
-                "$0.00",
-                "$0.00/h",
-                "\u{27f3} 1h40m",
-            ],
-        ),
-        // 50: the spending rate (step 7) goes first, the runway stays.
-        (
-            50,
-            vec!["\u{26e8} 0", "\u{25f3} 0", "$0.00", "\u{27f3} 1h40m"],
-        ),
-        // 45: the runway (step 8) goes next.
-        (45, vec!["\u{26e8} 0", "\u{25f3} 0", "$0.00"]),
-        // 36: the changes (step 10) go before the cost.
-        (36, vec!["\u{26e8} 0", "$0.00"]),
-    ];
-    for (width, left) in cases {
+    // From 120 columns down, every row is the widest state that fits
+    // (§ "When the row is too narrow", SVSB-AREQ14): the shortcuts first,
+    // then the spending rate, then the runway, then the changes.
+    let runway = "\u{27f3} 1h40m";
+    let mut runway_without_rate = false;
+    let mut changes_without_runway = false;
+    for width in (30..=120usize).rev() {
         let row = status_row(&mut session, width as u16, HEIGHT);
-        assert_eq!(row, narrow(&left, width), "{width} columns");
+        assert_eq!(row, native_row(width, Some(runway)), "{width} columns");
+        runway_without_rate |= row.contains(runway) && !row.contains("$0.00/h");
+        changes_without_runway |= row.contains("0 changes") && !row.contains(runway);
+        if row.contains(runway) {
+            assert!(
+                !row.contains("All shortcuts") || row.contains("$0.00/h"),
+                "the shortcuts drop before the indicators: {row:?}"
+            );
+        }
     }
+    assert!(
+        runway_without_rate,
+        "the spending rate drops before the runway"
+    );
+    assert!(
+        changes_without_runway,
+        "the runway drops before the changes"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -869,27 +951,19 @@ async fn a_relay_notice_narrows_the_row_at_80_columns_and_drops_the_runway() {
     })
     .await;
     // The relay notice takes the left edge (`⚠ <notice>`, after the gutter of
-    // 2) and the row is laid out in the rest: 2 + 2 + 31 = 35 columns, leaving
-    // 45, of which the row's own gutters take 4. In 45 columns the shortest
-    // forms with the runway need 47, so the runway (and the spending rate
-    // before it) is dropped.
+    // 2) and the row is laid out in the rest, where the shortcuts, the
+    // spending rate and the runway do not fit: they are dropped, the cost and
+    // `N% ctx` stay.
     let notice = "relay degraded: 120 chunks held";
-    assert_eq!(notice.chars().count(), 31);
     session.native_mut().relay_notice = Some(notice.to_string());
     let row = status_row(&mut session, 80, HEIGHT);
     let notice_part = format!("  \u{26a0} {notice}");
-    assert_eq!(notice_part.chars().count(), 35);
     assert!(row.starts_with(&notice_part), "{row:?}");
-    let rest: String = row.chars().skip(35).collect();
-    assert_eq!(
-        rest,
-        row_of(
-            45,
-            2,
-            "\u{26e8} 0 \u{2022} \u{25f3} 0 \u{2022} $0.00",
-            "0% ctx  Ctrl+6"
-        ),
-        "{row:?}"
+    let rest: String = row.chars().skip(notice_part.chars().count()).collect();
+    assert!(rest.contains("$0.00 \u{2022} 0% ctx"), "{row:?}");
+    assert!(
+        !row.contains("$0.00/h"),
+        "the spending rate is dropped: {row:?}"
     );
     assert!(!row.contains('\u{27f3}'), "the runway is dropped: {row:?}");
 }
@@ -989,6 +1063,8 @@ async fn row_until_popup(
 /// not alternates, and the session's own is not its own alternate.
 fn binding_popup_rows() -> Vec<String> {
     vec![
+        // The Switch Account button is the first row (M7b).
+        "[ Switch Account ]".to_string(),
         "work-api".to_string(),
         figure("Plan", "Claude Max 20x"),
         "5-hour window".to_string(),
@@ -1058,16 +1134,13 @@ async fn a_click_on_the_segment_opens_the_popup_above_it_with_the_served_rows() 
         let layout = session.status_popup().and_then(|p| p.layout()).expect("layout");
         // Placement (§ The shared status-row popup): its left edge at the
         // segment's, its bottom border on the row above the status row.
-        // The segment is near the row's right end, so the popup's right edge
-        // (64 columns on) would leave the screen: it moves left to stay on it.
-        assert!(
-            column + 64 > 120,
-            "the segment is near the right end: {column}"
-        );
+        // The segment is in the centred indicators (SVSB-AREQ14); when the
+        // popup's right edge (64 columns on) would leave the screen, it
+        // moves left to stay on it.
         assert_eq!(
             layout.rect.x,
-            120 - 64,
-            "activity={activity}: left edge, clamped"
+            column.min(120 - 64),
+            "activity={activity}: left edge at the segment's, clamped to the screen"
         );
         assert_eq!(layout.rect.width, 64);
         assert_eq!(
@@ -1075,7 +1148,7 @@ async fn a_click_on_the_segment_opens_the_popup_above_it_with_the_served_rows() 
             TALL - 1,
             "above the status row"
         );
-        assert_eq!(layout.rect.height, 14 + 2, "its 14 rows and the border");
+        assert_eq!(layout.rect.height, 15 + 2, "its 15 rows and the border");
         assert_eq!(
             body_lines(&session, &buffer),
             binding_popup_rows(),
@@ -1224,6 +1297,7 @@ async fn a_popup_whose_segment_is_not_drawn_opens_at_the_rows_right_end() {
     assert_eq!(
         body_lines(&session, &buffer),
         vec![
+            "[ Switch Account ]".to_string(),
             "work-api".to_string(),
             figure("Plan", "Claude Max 20x"),
             "Alternates".to_string(),
@@ -1239,7 +1313,7 @@ async fn a_popup_whose_segment_is_not_drawn_opens_at_the_rows_right_end() {
 async fn the_popup_scrolls_closes_and_takes_every_key() {
     let (_hub, mut session) = session_with_segment(default_layout()).await;
     let mut agent = Vec::new();
-    // A 12-row screen shows 9 of the 14 content rows (11 rows above the
+    // A 12-row screen shows 9 of the 15 content rows (11 rows above the
     // status row, less the two borders).
     let row = status_row(&mut session, 120, HEIGHT);
     let (column, _) = segment_cells(&row, "\u{27f3} 1h40m").expect("the segment");
@@ -1282,7 +1356,7 @@ async fn the_popup_scrolls_closes_and_takes_every_key() {
     assert_eq!(marks(&buffer), (true, true));
     press(&mut session, key(KeyCode::End), &mut agent);
     let buffer = draw(&mut session, 120, HEIGHT);
-    assert_eq!(body_lines(&session, &buffer), all[5..].to_vec());
+    assert_eq!(body_lines(&session, &buffer), all[6..].to_vec());
     assert_eq!(
         marks(&buffer),
         (true, false),
@@ -1293,7 +1367,7 @@ async fn the_popup_scrolls_closes_and_takes_every_key() {
     assert_eq!(body_lines(&session, &buffer), all[..9].to_vec());
     press(&mut session, key(KeyCode::PageDown), &mut agent);
     let buffer = draw(&mut session, 120, HEIGHT);
-    assert_eq!(body_lines(&session, &buffer), all[5..].to_vec());
+    assert_eq!(body_lines(&session, &buffer), all[6..].to_vec());
     // The popup takes every key: the leader enters no leader mode, a letter
     // reaches no agent.
     press(&mut session, leader(), &mut agent);
@@ -1434,7 +1508,7 @@ async fn a_hub_that_stops_answering_keeps_the_last_answer() {
     })
     .await;
     let lines = body_lines(&session, &buffer);
-    assert_eq!(lines[0], "work-api");
+    assert_eq!(lines[1], "work-api");
     assert!(lines.contains(&"the hub answered HTTP 503; showing the last answer".to_string()));
     assert!(lines.contains(&figure("Used", "62%")), "{lines:?}");
 }
@@ -1530,7 +1604,7 @@ async fn the_post_record_viewer_draws_the_runway_a_template_names_and_opens_the_
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_default_templates_place_the_runway_between_the_spending_rate_and_the_shared_badge() {
+async fn the_default_templates_place_the_runway_between_the_spending_rate_and_the_context() {
     use ah_tui::view::status_bar::{StatusTemplate, StatusView, TemplateEntry};
     for view in [StatusView::NativeLive, StatusView::Activity] {
         let names: Vec<String> = StatusTemplate::default_for(view)
@@ -1544,7 +1618,8 @@ async fn the_default_templates_place_the_runway_between_the_spending_rate_and_th
             .collect();
         let at = names.iter().position(|n| n == "runway").expect("runway is in the template");
         assert_eq!(names[at - 1], "cost-rate", "{view:?}");
-        assert_eq!(names[at + 1], "shared", "{view:?}");
+        // SVSB-AREQ14's centre group: model, cost, rate, runway, context.
+        assert_eq!(names[at + 1], "context", "{view:?}");
     }
     // A template that omits the widget omits the segment (SVSB-AREQ8).
     let (hub, addr) = start_hub().await;
@@ -1564,6 +1639,6 @@ async fn the_default_templates_place_the_runway_between_the_spending_rate_and_th
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(
         status_row(&mut session, 80, HEIGHT),
-        row_of(80, 2, "\u{26e8} 0 halts prevented", "0% ctx")
+        row_of(80, 2, "0 halts prevented", "0% ctx")
     );
 }

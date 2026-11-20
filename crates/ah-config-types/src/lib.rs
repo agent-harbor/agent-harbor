@@ -36,6 +36,7 @@ pub mod llm_proxy;
 pub mod manager;
 pub mod milestones;
 pub mod monitoring;
+pub mod multiplexer_navigation;
 pub mod network;
 pub mod org;
 pub mod plugin_host;

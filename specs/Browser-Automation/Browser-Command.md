@@ -438,6 +438,7 @@ Error semantics:
 
 - All `browser.*` methods reject with `Error` whose `code` field is one of `TIMEOUT`, `NAVIGATION_FAILED`, `SELECTOR_NOT_FOUND`, `EVAL_ERROR`, `PROFILE_NOT_READY`, `SITE_MODE_REFUSED`, `INTERNAL`. The original Playwright error message is preserved on `.cause`. `SITE_MODE_REFUSED` (see [Site modes](#site-modes)) also carries `.refusal`: `{ url, method, mode, site, host }`.
 - Page-level events that are useful for debugging — `console`, `pageerror`, `dialog`, `permissionrequest` — are tee'd into the run's manifest under `events[]` regardless of whether the script subscribes to them.
+- One script runs on an instance at a time: a run on an instance whose run is still in progress ends at once with `PROFILE_BUSY` and touches nothing of that run. The run's timeout (`timeoutMs`) counts from the run's start, its setup included (confining a site pack's run, installing the page event bridge), so a page that hangs before the script starts still ends the run with `TIMEOUT`, and what the run holds is released.
 
 ### The injected `ah` global: handing the page to a person
 
@@ -1552,14 +1553,23 @@ profile's pages; they do not restrict the person's own use of the profile
     reach with a request; only one such a request named moments before. The
     daemon's browser host applies the same tunnel check to its egress proxy.
     Pages keep `RTCPeerConnection`: it gathers host candidates only.
-  - _Limits._ A ticket belongs to the session, not to a page: while another
-    instance shares the profile's session, a host and port one of its
-    admitted requests named is open to a tunnel for two minutes, whatever
-    the modes of the page that opens it (such a tunnel carries no cookie of
-    the site). A connection Chromium opens for the session without a web
-    request (a speculative preconnect, or a background service routed
-    through the session) is refused at the proxy; agent-driven pages do not
-    depend on any.
+  - _A site pack's run._ A ticket belongs to the session, not to a page, so
+    while a pack's script runs the session belongs to the run alone: the
+    host refuses the run (`PROFILE_BUSY`) while another instance, agent- or
+    person-driven, is open on the profile's session, and refuses to open an
+    instance on it (`PROFILE_BUSY`) until the run ends. No request the pack
+    does not decide can then issue a ticket. The proxy also opens a tunnel
+    only to a host inside the pack's declared domains for the run, ticket or
+    not. So a pack's page reaches, by WebRTC as by a request, only its
+    declared domains.
+  - _Limits._ Outside a pack's run, a ticket belongs to the session, not to
+    a page: while another instance shares the profile's session, a host and
+    port one of its admitted requests named is open to a tunnel for two
+    minutes, whatever the modes of the page that opens it (such a tunnel
+    carries no cookie of the site). A connection Chromium opens for the
+    session without a web request (a speculative preconnect, or a background
+    service routed through the session) is refused at the proxy;
+    agent-driven pages do not depend on any.
   - _DNS prefetch._ The automation host runs Chromium with Blink's
     `dnsPrefetchingEnabled` setting off (`--blink-settings`), so neither
     `<link rel=dns-prefetch>` nor a link's implicit prefetch resolves a
@@ -1637,10 +1647,13 @@ script }` and an empty `script`).
   channel past it either ([Site modes › Side channels](#site-modes)): its
   WebRTC sends no UDP, and from the start of the run the session's HTTPS goes
   through the host's proxy, which forgets every tunnel admitted before the
-  run and opens none a web request of the run did not ask for, so a peer
-  connection's TCP reaches no host outside the pack's domains while the run
-  has the profile's session to itself. The policy is cleared
-  when the run ends, however it ends.
+  run, opens none a web request of the run did not ask for, and opens none
+  to a host outside the pack's domains, so a peer connection's TCP reaches
+  no host outside them. The run has the profile's session to itself: it is
+  refused (`PROFILE_BUSY`) while another instance is open on the session,
+  and no instance opens on the session (`PROFILE_BUSY`) until it ends. The
+  policy is cleared when the run ends, however it ends, and the run's timeout
+  covers its setup, so a hung page cannot keep the profile held.
 - **What else the run sees.** Before the script runs, a page or popup an
   earlier command left on a host outside the pack's domains is sent to
   `about:blank` (popups are closed). During the run `browser.cookies()` and

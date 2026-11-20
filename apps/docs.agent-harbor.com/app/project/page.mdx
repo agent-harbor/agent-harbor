@@ -91,11 +91,13 @@ tmux is the recommended multiplexer. Zellij and GNU Screen may have UI rendering
 
 ## Quick start
 
-### Install via Nix
+### Install
 
 ```bash
-nix profile install github:agent-harbor/agent-harbor
+curl -fsSL https://install.agent-harbor.com | sh
 ```
+
+On NixOS, enable the `services.agent-harbor` module of the agent-harbor/nixpkgs fork (see Installation).
 
 ### Verify installation
 

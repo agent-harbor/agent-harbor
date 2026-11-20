@@ -1987,7 +1987,7 @@ pub fn build_session_viewer_shortcuts(
     // Runtime view-switch controls.
     push(
         key_of(Op::ToggleAgentActivityUi),
-        "Switch native \u{21c4} Agent Activity UI",
+        "Switch between the agent's TUI and the AH TUI",
         "View",
     );
     push(

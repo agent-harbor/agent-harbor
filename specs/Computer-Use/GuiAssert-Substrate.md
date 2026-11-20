@@ -633,6 +633,18 @@ serialized by the binding; `vision-*` verbs run concurrently up to the daemon's
 
 The binding requires contract **`guiassert-desktop` major 1**, and any minor.
 
+**Window identity (M11, a contract minor).** The window listing carries `pid`
+(the owning process) and `windowId` (a stable id), and `ah desktop focus-window
+<WINDOW_ID>` raises a window by that id, routed through the daemon. Listings
+written before the minor still parse (`pid` and `windowId` default to absent).
+The daemon is to perform the raise with GuiAssert's `window-focus`; a GuiAssert
+build that lacks `window-focus` answers `unsupported`, which the daemon reports
+as a refused raise, not as a contract mismatch. That path is not built yet: the
+macOS daemon answers `backend-unavailable` for `focus-window` until the
+window-to-element mapping exists, and `windowId` is not yet filled. Upstream
+GuiAssert must ship this minor in the pinned revision; this binding does not yet
+check the minor.
+
 - On the CLI it passes `--contract 1` on every invocation. A binary that does
   not implement major 1 answers exit 2 / `contract-unsupported`, which the
   binding reports as a contract mismatch naming the binary's path.

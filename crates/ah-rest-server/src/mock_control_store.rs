@@ -269,6 +269,7 @@ impl SessionStore for MockControlSessionStore {
                 let now = chrono::Utc::now();
 
                 let session = Session {
+                    cost: None,
                     id: session_id.clone(),
                     org_id: request.org_id.clone(),
                     project_id: request.project_id.clone(),
@@ -771,6 +772,7 @@ mod tests {
             manager_request: None,
             provisioned_workspace_cleanup: None,
             session: Session {
+                cost: None,
                 id: session_id.to_string(),
                 org_id: Some(DEFAULT_TENANT_ID.to_string()),
                 project_id: None,

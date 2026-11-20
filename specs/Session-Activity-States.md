@@ -1132,6 +1132,152 @@ waiting_on_operator`); a consumer keys on `state` and falls back to
   (operator decision, 2026-11-12), since it worked for one agent only and
   left the recording that lost the lease without its ledger.
 
+### The wait state is kept per session
+
+**Serves:** NI-AREQ1. Operator decision NI-OD8 (2026-11-17), milestone M16
+(`milestones/2026-10-14-Inbox-Prioritization.milestones.org`). Amended
+2026-11-18 by the M16 implementation, as listed at the end of this section.
+
+A single-user server keeps one `session_wait_state` row per session: the
+fold over the session's events (`WaitFold`), its projection (`state`,
+`state_source`, `state_since`, `needs_input`, and for a wait its `kind`,
+`entered_at`, `question`, `request_id` and budget pause), and the session
+status it was projected with. A multi-tenant server keeps no rows yet: its
+request and delivery logins hold no authority on the table until its hosted
+grants are designed, and its reads stay as they were.
+
+- **One ordered stream per server.** Each row is advanced from one ordered
+  stream of the session's events, so no event is applied twice and none out
+  of order:
+  - on a server that keeps recordings (it has a recordings directory), the
+    stream is the session's `events.ahr`. The server mirrors the events its
+    store appends into that file, which also holds what only the recording
+    has (the daemon's local recorder, uploaded frames). Where the file
+    cannot be trusted for a session, the row is marked `partial` and the
+    backfill rebuilds it from the session's merged history (its
+    `session_events` and its recording, sorted by time, as every reader of
+    a history merges them):
+    - a delivery: the journal commits it in SQL first and projects it into
+      the file afterwards, possibly much later (a recovery after a
+      restart), so its place in the file is not its place in the session's
+      order. The row is marked in the transaction that commits the delivery,
+      and again when the maintainer meets the projected record, whose event
+      it does not apply;
+    - a store event whose mirror into the file fails (its lock, its writer
+      or its flush): the row is marked right after. A crash between the SQL
+      commit and the mirror leaves the event in SQL only, unmarked, until
+      the session's row is rebuilt for another reason (a known gap,
+      2026-11-18);
+    - a fold whose row write fails: the summary is written, and the row
+      marked, so the list does not wait on the row.
+
+    The recording-summary maintainer
+    ([§ Recording summaries are kept as recordings are written](#recording-summaries-are-kept-as-recordings-are-written))
+    advances the row as it folds the file, in the transaction that writes
+    the recording's summary, so the row trails the file by one fold, as
+    the summary does;
+
+  - on a server without recordings, the stream is `session_events`, and
+    the row is advanced in the transaction of each append.
+
+- **Positions and marks.** The row keeps a high-water mark per stream:
+  `store_seq` (`session_events.seq`) and `recording_seq` (the record's
+  ordinal among the file's agent events, from 1, not its `event_idx`, which
+  each writer chooses and which can repeat). An event at or below its
+  stream's mark is not applied again.
+- **What touches the row.** The events the fold reads: parks, questions,
+  logins, approvals, budget trips and approvals, resumes, published
+  `session.activity.state`, terminal statuses, and the `tool_use` and
+  `user_input` events that release a wait whose recorder publishes no state.
+  Once a session has published a state, its `tool_use` and `user_input`
+  events never change the fold and are not written.
+- **`origin`.** `live`: created with its session, before its first event,
+  so every event was applied. `backfill`: built from the whole history (a
+  replay, or a fold of the whole recording of a session with no
+  `session_events`). `partial`: started by an event of a session that had
+  no row, so earlier events are missing; or marked because its stream could
+  not be trusted (above); or folded from a recording while the session also
+  has `session_events`. The backfill rebuilds it, and it counts as
+  `unknown`. A recording that disappears takes the row with its summary: a
+  new file for the session is numbered from its start again.
+- **`fold_version`.** The version of the fold's rules that built the fold.
+  An event applied to an older fold keeps its version, so the backfill still
+  refolds it.
+- **`version`.** Raised by every write of the row, and higher after a
+  delete and re-create than before it. A writer that read the row, worked
+  from it and writes back (the backfill after its replay, the maintainer
+  after its fold) writes only if the version is still the one it read, and
+  only for a session that still exists; otherwise it tries again later. A
+  re-import forgets the row in its own transaction, so a fold of the old
+  recording cannot write it back.
+- **Status.** A status written by this server's store re-projects the row
+  as it is written. Other writers of `sessions.status` (the daemon's
+  recorder, its start-up interruption of the sessions it no longer runs,
+  the rate-limit wake, the delivery journal's resumes) do not; a reader
+  that finds a row's status different from the session's re-projects the
+  row through the same write first, with the status the `sessions` table
+  holds when the row is written (read in the writing transaction). So a
+  row is not read with a status the session had changed before the read
+  began; only the server's readers do this, and only where rows are kept.
+- **Reads.** The inbox, the session list and the session detail copy the
+  row's columns and never fold or re-apply a status, so they agree by
+  construction. The list and the detail copy `awaiting_input`, `state`,
+  `state_source`, `state_since` and the counts; the session's own status
+  is still reconciled with its recording as before, but the wait is the
+  row's, projected with the `sessions` status. A server whose session store
+  keeps no rows (a multi-tenant one, or one over the in-memory test store)
+  reads each session's wait as before the rows existed, from its history
+  (decision 2026-11-18). A connected server's session in a daemon's merged
+  list shows that server's own wait. A session without a row shows `state = "unknown"` and is no
+  inbox item; `GET /api/v1/inbox` says how many sessions are unknown
+  ([REST-Service/API.md § Inbox](REST-Service/API.md#inbox)). The inbox
+  reads no history: an item whose session's cache-warmth estimate has not
+  been hydrated is answered without one, and the hydration is queued in the
+  background.
+- **Backfill.** A background task builds the rows of sessions with no row,
+  a `partial` row or an older `fold_version`, newest first, eight at a
+  time, from the session's history (on a server with recordings, its
+  recording in file order), with the compare-and-set above.
+  `GET /api/v1/inbox`'s `backfill {done, total}` and `ah health` show its
+  progress. It runs at start-up, pass after pass until a pass finds nothing
+  to do, then looks again every 10 seconds (rows a live event started,
+  rows an upgrade left at an older fold version); a session whose history
+  cannot be read is passed over until then. `ah health` shows it as the
+  `info` finding `inbox.backfill-in-progress` of its `inbox` check
+  ("inbox backfill: 4380/4612 sessions indexed, 232 not yet indexed"),
+  and the WebUI's inbox line as "232 sessions not yet indexed
+  (4380/4612)"; while the line shows, the bell's empty list does not say
+  "Nothing waits for you".
+
+Amendments made by the M16 implementation (2026-11-18), against the design
+note and plan this section was written from:
+
+1. One mark per stream (`store_seq`, `recording_seq`) instead of one `seq`.
+2. `origin` (`live`, `backfill`, `partial`) instead of `source = backfill`.
+3. One ordered stream per server, instead of "in the event's transaction"
+   on every path: on a server with recordings the row is written in the
+   recording summary's transaction, a fold after the event (review finding
+   H1: two streams applied independently re-opened released waits).
+4. The recording position is the record's ordinal in the file, not
+   `event_idx` (review finding H2).
+5. `version` and the compare-and-set on it (review findings M6, M8).
+6. Status writes outside the server are caught up by the reader through
+   the write path, instead of each writer updating the row in its own
+   transaction (review finding H3).
+7. The inbox does not wait for a cache-warmth hydration.
+8. Readers copy the row and never re-apply a status: the row holds the
+   status it was projected with.
+9. The recording summary keeps no wait (fold version 3), and the
+   maintainer wakes the inbox's readers (the cache-expiry notifier, the
+   evaluation scheduler) when a fold changes what a session waits on.
+10. A server whose store keeps no rows reads as before (above), so the
+    inbox tracker keeps its per-session folds only there; on a single-user
+    server it keeps only its settings, its change signal and the budget
+    trips.
+11. The file is not the one stream for deliveries and failed mirrors: the
+    row is marked `partial` and rebuilt from the merged history (review of
+    commit `a57b201648`, findings 1, 2, 4, 5, 6).
+
 ### Recording summaries are kept as recordings are written
 
 **Serves:** NI-AREQ1. Operator decision, 2026-11-11 (agent-harbor#673).
@@ -1148,9 +1294,12 @@ fleet hub's four async workers spent their time on that alone.
   - the fold over its events, the one "The REST server keeps it" (above)
     describes and the list projects: its status and when it was set,
     the times of its first and latest event, its agent and model, its
-    workspace, its failure reason, its activity and wait state (the
-    `WaitFold` itself, so that folding resumes where it stopped), and
-    the count of its agent events;
+    workspace, its failure reason, its activity, and the count of its
+    agent events. Since fold version 3 (milestone M16) it keeps no wait:
+    a session's wait is its row of
+    [§ The wait state is kept per session](#the-wait-state-is-kept-per-session),
+    which the maintainer advances from the same blocks in the same
+    transaction;
   - where the fold stopped: the recording's file identity, the offset
     just past the last complete block folded, the recording's first 256
     bytes and the 256 bytes before that offset, and the recording's
@@ -1212,7 +1361,9 @@ fleet hub's four async workers spent their time on that alone.
   - the sessions it lists from their recording alone, and their order,
     newest recording first by the row's modification time, as before;
   - its active-status scan window;
-  - the inbox's candidates that have no store row.
+  - the inbox's candidates that have no store row (the inbox reads which
+    sessions wait from their wait-state rows, and a recording-only
+    session's other fields from its summary).
 
   A store session whose recording has no row yet is listed from its store
   row alone. A recording-only session without a row is not listed until
@@ -1460,8 +1611,10 @@ manager; design: `DESIGN-persisted-wait-state.md`, approved the same day, M1
   screen is reported as unrecognized, never guessed; each one is recorded
   with a text-free fingerprint for the verdict process.
 - **One persisted state** (☐ M1). The wait state is kept per session in the
-  server's database and updated at ingest, in the event's transaction. The
-  session list, the session detail and the inbox read that one row.
+  server's database and updated at ingest from one ordered stream of the
+  session's events (amended 2026-11-18:
+  [§ The wait state is kept per session](#the-wait-state-is-kept-per-session)).
+  The session list, the session detail and the inbox read that one row.
   - History replay is only a background backfill, with progress.
   - Today three copies disagree: the list's recording summary, the
     detail's per-request replay, and the inbox's in-memory fold

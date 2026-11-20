@@ -45,6 +45,7 @@ import {
 import {
   InboxNavigator,
   type InboxDegradedServer,
+  type InboxIndexing,
   type NavigatorPlace,
 } from '@agent-harbor/webui-shared/viewmodel/inbox-vm';
 import { getLiveClock } from '~/services/clock';
@@ -60,6 +61,11 @@ export interface InboxContextValue {
   current: () => InboxItem | null;
   /** The connected servers whose items are missing (DAPP-AREQ3 item 3). */
   degraded: () => readonly InboxDegradedServer[];
+  /**
+   * How complete the server's wait state is: sessions not indexed yet may
+   * wait without being listed (specs/REST-Service/API.md § Inbox).
+   */
+  completeness: () => InboxIndexing;
   /** The waiting item of `sessionId`, if it waits. */
   itemFor: (sessionId: string) => InboxItem | null;
   /** "2 of 5" for the item on screen. */
@@ -346,6 +352,7 @@ export function InboxProvider(props: { children: JSX.Element }) {
     items: () => read(() => navigator.items()),
     current: () => read(() => navigator.current()),
     degraded: () => read(() => navigator.degraded()),
+    completeness: () => read(() => navigator.completeness()),
     itemFor: sessionId =>
       read(() => navigator.items().find(item => item.session.id === sessionId) ?? null),
     position: () => read(() => navigator.position()),

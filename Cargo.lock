@@ -1083,6 +1083,7 @@ name = "ah-approval-surface"
 version = "0.6.17"
 dependencies = [
  "ah-approval-surface",
+ "ah-process-output",
  "async-trait",
  "cc",
  "libc",
@@ -2248,6 +2249,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-desktop-focus"
+version = "0.6.17"
+
+[[package]]
 name = "ah-desktop-guiassert"
 version = "0.6.17"
 dependencies = [
@@ -2981,6 +2986,13 @@ dependencies = [
  "tempfile",
  "thiserror 1.0.69",
  "tracing",
+]
+
+[[package]]
+name = "ah-link-surface"
+version = "0.6.17"
+dependencies = [
+ "serde_json",
 ]
 
 [[package]]

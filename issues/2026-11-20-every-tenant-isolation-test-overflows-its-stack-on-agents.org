@@ -1,0 +1,32 @@
+#+TITLE: Every tenant_isolation test overflows its stack on agents
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-20
+  :observed_in: agent-harbor origin/agents @ 2e4a700ea5 (unmodified), debug build, nixos-ci-bare-003
+  :area: =crates/ah-rest-server/tests/tenant_isolation.rs=
+  :END:
+
+* Observed
+
+  =cargo nextest run -p ah-rest-server --test tenant_isolation= through
+  =scripts/run-test-suite.sh=: all 33 tests abort with SIGABRT within about
+  2.5 s, each with "thread '<test>' has overflowed its stack / fatal runtime
+  error: stack overflow, aborting". Reproduced alone
+  (=test(test_jwt_tenant_extraction)=) at the unmodified base, with no other
+  change in the tree.
+
+* Expected
+
+  The suite runs; a debug build's deep server futures run on a stack large
+  enough for them (compare
+  =2026-10-18-debug-build-tokio-worker-threads-run-server-tasks-near-their-2-mib-stack.org=
+  and the test-stack overflow issues of 2026-10-22, 2026-11-07, 2026-11-17).
+
+* Plan
+
+  Find the frame that overflows (run one test under a debugger with a larger
+  =RUST_MIN_STACK= to see whether it passes), then box the oversized future
+  or run the test body on a thread with an explicit stack, as the earlier
+  overflow issues did.

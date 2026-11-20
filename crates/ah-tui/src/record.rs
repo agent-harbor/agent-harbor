@@ -4663,6 +4663,11 @@ fn build_live_switchable_session(
     // Name the leader the way this terminal lets the operator type it
     // (`specs/ah-agent-record.md` §6.0.5 LRK-AREQ2).
     session.set_leader_form(crate::live_keys::LeaderForm::detect());
+    // Next in inbox brings an item's own pane to the front before following
+    // it here: a marked pane of the enclosing multiplexer, else the user's
+    // focus command (`specs/Terminal-Multiplexers/TUI-Multiplexers-Overview.md`
+    // § External focus commands).
+    session.set_pane_navigator(Some(crate::external_focus::PaneNavigator::for_this_host()));
     session
 }
 
@@ -5608,7 +5613,7 @@ pub fn recording_daemon_ensure_options() -> ah_server::client::EnsureDaemonOptio
         spawn_env,
         expected_version: None,
         version_match: ah_server::client::PayloadVersionMatch::Exact,
-        overall_timeout: ah_server::client::DEFAULT_DAEMON_DISCOVERY_TIMEOUT,
+        overall_timeout: ah_server::client::daemon_discovery_timeout(),
     }
 }
 

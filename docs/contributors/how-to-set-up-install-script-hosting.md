@@ -10,12 +10,10 @@ For general release workflow information, see the
 
 ## Overview
 
-The install script (`scripts/install.sh`) is a shell script that:
-
-1. Detects the user's operating system and distribution
-2. Adds the appropriate package repository (APT or YUM)
-3. Installs the GPG signing key
-4. Installs Agent Harbor via the native package manager
+The install script is `install/` (the dispatcher `install.sh`, the native backend and `lib/common.sh`),
+bundled into one file by `scripts/bundle-install-script.sh`. `release.yml` job `generate-install-script`
+deploys the bundle with each release to the Cloudflare Pages project `agent-harbor-install`
+(`--branch=main`); `nix-ci.yml` deploys per-branch previews to the same project.
 
 ```
  User Installation Flow
@@ -29,7 +27,7 @@ The install script (`scripts/install.sh`) is a shell script that:
 │   │                 (install-agent-harbor-com)                            │   │
 │   │                         │                                           │   │
 │   │                         ▼                                           │   │
-│   │                  scripts/install.sh                                 │   │
+│   │                  bundled install.sh                                 │   │
 │   └─────────────────────────────────────────────────────────────────────┘   │
 │                         │                                                   │
 │                         ▼                                                   │
@@ -37,7 +35,8 @@ The install script (`scripts/install.sh`) is a shell script that:
 │   │  Script detects OS:                                                │    │
 │   │  • Debian/Ubuntu → apt.agent-harbor.com → apt install              │    │
 │   │  • RHEL/Fedora   → yum.agent-harbor.com → dnf install              │    │
-│   │  • macOS         → brew install (via tap)                          │    │
+│   │  • macOS         → DMG from downloads.agent-harbor.com             │    │
+│   │  • NixOS         → prints the NixOS module configuration           │    │
 │   └────────────────────────────────────────────────────────────────────┘    │
 │                                                                             │
 └─────────────────────────────────────────────────────────────────────────────┘
@@ -73,7 +72,7 @@ curl -fsSL https://install.agent-harbor.com | sh -s -- --help
 1. Log in to [Cloudflare Dashboard](https://dash.cloudflare.com)
 2. Navigate to **Workers & Pages** > **Pages**
 3. Click **Create application** > **Pages** > **Direct Upload**
-4. Enter project name: `install-agent-harbor-com`
+4. Enter project name: `agent-harbor-install`
 5. Click **Create project**
 
 ### Prepare the Deployment Files
@@ -86,7 +85,8 @@ mkdir -p deploy-install-script
 
 # Copy the install script as the index file
 # Cloudflare Pages serves index.html at the root path
-cp scripts/install.sh deploy-install-script/index.html
+scripts/bundle-install-script.sh deploy-install-script
+cp deploy-install-script/install.sh deploy-install-script/index.html
 
 # Create _headers file to set Content-Type
 cat > deploy-install-script/_headers << 'EOF'
@@ -98,7 +98,7 @@ EOF
 
 ### Upload to Cloudflare Pages
 
-1. Go to your Pages project (`install-agent-harbor-com`)
+1. Go to your Pages project (`agent-harbor-install`)
 2. Click **Upload assets**
 3. Upload the contents of `deploy-install-script/`:
    - `index.html` (the install script)
@@ -124,7 +124,7 @@ If your domain (`agent-harbor.com`) is managed by Cloudflare:
 If using external DNS, add this CNAME record:
 
 ```
-install.agent-harbor.com  CNAME  install-agent-harbor-com.pages.dev
+install.agent-harbor.com  CNAME  agent-harbor-install.pages.dev
 ```
 
 Then click **Check DNS** in Cloudflare and **Activate domain** once verified.
@@ -214,7 +214,8 @@ deploy-install-script:
     - name: Prepare deployment
       run: |
         mkdir -p deploy
-        cp scripts/install.sh deploy/index.html
+        scripts/bundle-install-script.sh deploy-install-script
+        cp deploy-install-script/install.sh deploy/index.html
         cat > deploy/_headers << 'EOF'
         /*
           Content-Type: text/plain; charset=utf-8
@@ -226,7 +227,7 @@ deploy-install-script:
       with:
         apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
         accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-        projectName: install-agent-harbor-com
+        projectName: agent-harbor-install
         directory: deploy
 ```
 
@@ -238,7 +239,7 @@ the install script there instead of Pages.
 ### Create R2 Bucket
 
 1. Go to **R2** > **Create bucket**
-2. Name: `install-agent-harbor-com`
+2. Name: `agent-harbor-install`
 3. Enable public access in Settings
 4. Add custom domain: `install.agent-harbor.com`
 
@@ -251,7 +252,8 @@ export R2_ACCESS_KEY_ID="your-access-key"
 export R2_SECRET_ACCESS_KEY="your-secret-key"
 
 # Upload with correct content-type
-rclone copyto scripts/install.sh r2:install-agent-harbor-com/index.html \
+scripts/bundle-install-script.sh deploy-install-script
+rclone copyto deploy-install-script/install.sh r2:install-agent-harbor-com/index.html \
   --header-upload "Content-Type: text/plain; charset=utf-8"
 ```
 
@@ -260,21 +262,11 @@ rclone copyto scripts/install.sh r2:install-agent-harbor-com/index.html \
 
 ## Updating the Install Script
 
-### Manual Update
-
-1. Edit `scripts/install.sh` in the repository
-2. Prepare deployment files:
-   ```bash
-   mkdir -p deploy-install-script
-   cp scripts/install.sh deploy-install-script/index.html
-   ```
-3. Upload via Cloudflare Pages dashboard
-
-### Automated Update (with CI)
-
-1. Edit `scripts/install.sh`
-2. Commit and push to `main` branch (or create a release tag)
-3. CI workflow automatically deploys to Cloudflare Pages
+1. Edit `install/` (never the generated bundle).
+2. Run the unit tests (`just test-install-script-posix-entry` and the other `test-install-script-*`
+   recipes) and the e2e (`just test-install-script-e2e ubuntu:24.04`).
+3. The next release deploys it (`release.yml` `generate-install-script`). A branch deploys a preview
+   (`nix-ci.yml` `build-install-script`).
 
 ## Troubleshooting
 
@@ -335,7 +327,7 @@ If showing `text/html`, redeploy with the `_headers` file.
 
 **Solutions:**
 
-1. Verify project name matches exactly: `install-agent-harbor-com`
+1. Verify project name matches exactly: `agent-harbor-install`
 2. Check API token has Pages edit permission
 3. Verify account ID is correct
 

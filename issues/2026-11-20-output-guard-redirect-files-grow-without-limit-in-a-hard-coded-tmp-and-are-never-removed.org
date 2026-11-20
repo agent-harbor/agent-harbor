@@ -1,0 +1,98 @@
+#+TITLE: Output-guard redirect files grow without limit in a hard-coded /tmp and are never removed
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-20
+  :observed_in: agent-harbor @ 5b9246cdf89 (origin/agents); arch Linux host, long-running =ah claude= sessions
+  :area: =crates/ah-output-guard/src/guard.rs= (=generate_temp_path=, =process_redirecting=);
+         =crates/ah-command-trace-server/src/anti_halting/config.rs= (=to_output_guard_config=)
+  :END:
+
+* Observed
+
+  On a Linux workstation whose =/tmp= is a 32 GB tmpfs with per-user quotas,
+  the output guard's redirect files filled the user's =/tmp= quota twice in one
+  evening. Every write to =/tmp= by any process of that user then failed with
+  =errno 122 Disk quota exceeded=, which broke an unrelated test run in another
+  session (its tests create their working directories under =/tmp=).
+
+  State on 2026-11-20, after an earlier manual cleanup had taken the logs down
+  to 433 MB:
+
+  #+begin_example
+  $ df -h /tmp
+  tmpfs            32G   26G  6.3G  80% /tmp
+  $ ls /tmp/output-guard-*.log | wc -l
+  115
+  $ ls -1 /tmp/output-guard-*.log | sed -E 's/.*guard-([0-9]+)-.*/\1/' | sort | uniq -c
+       65 1086618
+       21 1950490
+        4 218523
+       13 2739532
+       12 3010414
+  #+end_example
+
+  Each =<pid>= is a live =ah claude= process (two of them were 7 days and
+  1.6 days old). The largest single file was 4,312,088,270 bytes; several
+  others written within minutes of each other were 0.7-0.9 GB each, and the
+  set regrew from 433 MB to 8.7 GB within about 40 minutes.
+
+* Cause
+
+  Three things combine, all on =origin/agents= at 5b9246cdf89:
+
+  1. *Hard-coded location.* =generate_temp_path= returns
+     =/tmp/output-guard-{pid}-{ms}.log=. It ignores =TMPDIR= and the session's
+     own state directories, and on hosts whose =/tmp= is a tmpfs the files
+     consume RAM and the user's tmpfs quota.
+  2. *No size cap once redirecting.* After the threshold is crossed,
+     =process_redirecting= writes every further chunk to the file. Only the
+     in-memory head/tail buffers are bounded; the file is not.
+  3. *No cleanup.* Nothing deletes a redirect file: not =finish=, not the
+     session's exit, not a retention sweep. A session that keeps running a
+     noisy command leaves a new multi-GB file per invocation.
+
+  The monitor builds its guard config with =to_output_guard_config=, which
+  sets only =max_lines=, =max_bytes=, head/tail lines and the rate limit, so
+  =redirect_path= is always =None= and the =/tmp= default is always used.
+
+* Expected
+
+  =specs/Agent-Anti-Halting.md= ("Output Guard" configuration) specifies the
+  redirect files' home and retention:
+
+  #+begin_src toml
+  [anti_halting.output_guard]
+  output_dir = ".ah/output"
+  retention_hours = 24
+  max_total_size = "1GB"
+  #+end_src
+
+  The spec's own status note lists =output_dir=, =retention_hours= and
+  =max_total_size= as not yet implemented (milestone M23 of
+  =milestones/Agent-Anti-Halting.status.md=, still "Not Started" in its file
+  although the crate exists). Until they are, the guard should at least not
+  be able to exhaust a shared =/tmp=: write under the session's state
+  directory (or =TMPDIR=), cap each file, and remove files past retention.
+
+* Fix outline
+
+  - Wire =output_dir= through =to_output_guard_config= so =redirect_path= (or a
+    directory for it) is set from configuration; make the fallback the
+    session's directory, then =std::env::temp_dir()=, never a literal =/tmp=.
+  - Cap the redirect file (=max_total_size= per file, or a separate per-file
+    limit), keeping the tail ring buffer so the summary still shows the end.
+  - Enforce =retention_hours= and =max_total_size= across the directory, and
+    remove a session's files when it ends unless kept by configuration.
+  - Regression tests: a flood larger than the cap leaves a file no larger
+    than the cap; the default path honours =TMPDIR= / the configured
+    directory; files past retention are deleted, files of another live
+    session are not.
+
+* Workaround
+
+  None that is safe for a third party: the files belong to the session that
+  wrote them, and removing them while it runs can delete output its agent was
+  told to read. The owner of each session can delete its own
+  =/tmp/output-guard-<its pid>-*.log= files.
