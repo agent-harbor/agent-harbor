@@ -112,6 +112,15 @@ mac:
       to: ah-lib
       filter:
         - '**/*'
+    # The Node.js packages ah-lib/dist's workflows and loops load
+    # (@agent-harbor/workflow-sdk and its closure), staged by
+    # `just stage-ah-lib-runtime` (scripts/stage-ah-lib-runtime.py). Node finds
+    # them from ah-lib/dist through this node_modules; beforePack refuses a
+    # build without them.
+    - from: ../target/ah-lib-runtime/node_modules
+      to: ah-lib/node_modules
+      filter:
+        - '**/*'
     - from: ../target/aarch64-apple-darwin/release/ah
       to: cli/ah
       filter:
@@ -303,6 +312,15 @@ win:
       to: ah-lib
       filter:
         - '**/*'
+    # The Node.js packages ah-lib/dist's workflows and loops load
+    # (@agent-harbor/workflow-sdk and its closure), staged by
+    # `just stage-ah-lib-runtime` (scripts/stage-ah-lib-runtime.py). Node finds
+    # them from ah-lib/dist through this node_modules; beforePack refuses a
+    # build without them.
+    - from: ../target/ah-lib-runtime/node_modules
+      to: ah-lib/node_modules
+      filter:
+        - '**/*'
     - from: ../target/x86_64-pc-windows-msvc/release/ah.exe
       to: cli/ah.exe
       filter:
@@ -485,6 +503,15 @@ linux:
     # M3: ah-lib standard library (review agents, skills, agent prompts, workflows)
     - from: ../ah-lib
       to: ah-lib
+      filter:
+        - '**/*'
+    # The Node.js packages ah-lib/dist's workflows and loops load
+    # (@agent-harbor/workflow-sdk and its closure), staged by
+    # `just stage-ah-lib-runtime` (scripts/stage-ah-lib-runtime.py). Node finds
+    # them from ah-lib/dist through this node_modules; beforePack refuses a
+    # build without them.
+    - from: ../target/ah-lib-runtime/node_modules
+      to: ah-lib/node_modules
       filter:
         - '**/*'
     - from: ../target/x86_64-unknown-linux-gnu/release/ah

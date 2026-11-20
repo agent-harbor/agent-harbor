@@ -170,6 +170,9 @@ jobs:
       - name: Verify macOS server plist fileset
         run: just test-macos-server-plist-fileset-contract
 
+      - name: Verify compile-time embeds are in the Nix Rust source
+        run: just test-rust-nix-source-includes
+
       - name: Verify Linux packages reject /nix/store symlinks
         run: just test-package-store-symlinks
 

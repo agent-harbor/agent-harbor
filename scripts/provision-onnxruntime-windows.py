@@ -21,8 +21,9 @@ the version pinned below, checks its SHA-256, and writes into DEST:
 The package holds the DLL for every Windows architecture
 (runtimes/win-<arch>/native/onnxruntime.dll). It used to come from the
 microsoft/onnxruntime GitHub release archives, but that repository no longer
-resolves (issues/2026-11-20-onnxruntime-windows-provisioning-downloads-from-
-a-github-repository-that-no-longer-exists.org).
+resolves (resolved issue, in git history: issues/2026-11-20-onnxruntime-
+windows-provisioning-downloads-from-a-github-repository-that-no-longer-
+exists.org).
 
 Before writing anything it checks that the package is the release it claims:
 the nuspec's version is the pinned one, the DLL's version resource carries
