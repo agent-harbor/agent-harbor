@@ -19704,7 +19704,10 @@ where
 /// endpoint; the canonical record for them is the AHR file the host
 /// just ingested under `recordings_dir/<session_id>/events.ahr`,
 /// inspectable via `ah session show <id>` and `ah ahr`-style tools.
-async fn render_host_sse_session_events(base_url: &str, session_id: &str) -> anyhow::Result<()> {
+pub(crate) async fn render_host_sse_session_events(
+    base_url: &str,
+    session_id: &str,
+) -> anyhow::Result<()> {
     use anyhow::Context;
     use std::io::Write;
 
@@ -19718,7 +19721,10 @@ async fn render_host_sse_session_events(base_url: &str, session_id: &str) -> any
     // and the SSE endpoint runs on the same listener as
     // `vm-sessions/launch`, so reusing the toggle keeps the demo
     // ergonomic without leaking the option into production builds.
-    let mut builder = reqwest::Client::builder().connect_timeout(std::time::Duration::from_secs(5));
+    // Trusts the CA the server's catalog entry names (`ca_cert_file`); the
+    // toggle below stays for dev servers and is off in production.
+    let mut builder = ah_rest_client::trust::client_builder(base_url)
+        .connect_timeout(std::time::Duration::from_secs(5));
     if std::env::var_os("AH_INSECURE_TLS").is_some() {
         builder = builder.danger_accept_invalid_certs(true);
     }

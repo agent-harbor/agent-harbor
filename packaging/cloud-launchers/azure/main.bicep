@@ -17,6 +17,8 @@
 // VM (and its NIC and public IP) instead, and re-deploy with the disk's name to
 // attach the same disk to a new VM.
 
+metadata description = 'Agent Harbor OSS fleet hub on Azure: one VM from the Community Gallery image, a static public IP, a network security group (TCP 22 from sshCidr, TCP 80 and 443, UDP 9443) and a retained data disk mounted at /var/lib/ah.'
+
 @description('Region of every resource.')
 param location string = resourceGroup().location
 
@@ -38,7 +40,12 @@ param vmSize string = 'Standard_B2s_v2'
 @description('Community Gallery image version. Use the AgentHarborOssHub-arm64 definition with an Ampere (ps) size.')
 param imageId string = '/CommunityGalleries/agent-harbor-images/Images/AgentHarborOssHub/Versions/latest'
 
-@description('OpenSSH public key for break-glass access (user azureuser; password login is off).')
+@description('OS account the SSH key is installed for (password login is off). Not "admin" or another name Azure reserves.')
+@minLength(1)
+@maxLength(32)
+param adminUser string = 'azureuser'
+
+@description('OpenSSH public key for break-glass access (account adminUser; password login is off).')
 @minLength(20)
 @maxLength(1024)
 param adminSshPublicKey string
@@ -357,7 +364,7 @@ resource vm 'Microsoft.Compute/virtualMachines@2024-03-01' = {
       computerName: take(vmName, 15)
       // "admin" is reserved by Azure; the first-boot payload's break-glass
       // user (admin) is created in the guest by the bootstrap.
-      adminUsername: 'azureuser'
+      adminUsername: adminUser
       // customData: the cloud-config document, base64 (Azure's carrier).
       customData: base64(replace(replace(replace(replace(replace(replace(replace(replace(replace(cloudConfigTemplate, '@@VM_ID@@', safeVmName), '@@SSH_KEY@@', safeSshKey), '@@SSH_CIDR@@', safeSshCidr), '@@TLS_SANS@@', empty(tlsExtraSans) ? publicIp.properties.ipAddress : '${publicIp.properties.ipAddress},${safeExtraSans}'), '@@TLS_MODE@@', checkedTlsMode), '@@PUBLIC_DOMAIN@@', safePublicDomain), '@@ACME_EMAIL@@', safeAcmeEmail), '@@CUSTOM_CERT_FILE@@', safeCertFile), '@@CUSTOM_KEY_FILE@@', safeKeyFile))
       linuxConfiguration: {
@@ -366,7 +373,7 @@ resource vm 'Microsoft.Compute/virtualMachines@2024-03-01' = {
         ssh: {
           publicKeys: [
             {
-              path: '/home/azureuser/.ssh/authorized_keys'
+              path: '/home/${adminUser}/.ssh/authorized_keys'
               keyData: safeSshKey
             }
           ]
