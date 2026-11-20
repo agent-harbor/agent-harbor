@@ -226,6 +226,8 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
         // Loaded when the server starts.
         llm_proxy: None,
         fleet_server_leaf: Default::default(),
+        // No fleet listener in this process waits for the PID file.
+        pid_file_written: None,
     };
 
     run_unified_server(config).await
@@ -344,14 +346,25 @@ pub(super) fn configured_inbox_settings() -> ah_rest_server::inbox::InboxSetting
 /// Section), read from the host's own layers: the daemon serves every
 /// repository on the host, so the directory it was started in decides
 /// nothing ([`crate::config::load_host_config`]).
-pub(super) fn configured_manager() -> (
-    Result<
+/// The daemon's `[manager]` settings, as [`configured_manager`] read them.
+#[derive(Debug)]
+pub(super) struct HostManagerSettings {
+    /// `manager.agent` and `manager.model`, or why there is no Manager agent.
+    pub agent: Result<
         ah_core::agent_selection::ManagerAgentChoice,
         ah_rest_server::evaluation_scheduler::ManagerAgentUnresolved,
     >,
-    ah_rest_server::inbox_claims::InboxClaims,
-    Option<String>,
-) {
+    /// The claims, lasting `manager.claim-lifetime`.
+    pub claims: ah_rest_server::inbox_claims::InboxClaims,
+    /// `manager.account`.
+    pub account: Option<String>,
+    /// `manager.acp-command`.
+    pub acp_command: Option<String>,
+    /// `task.agent-ui-style`, which the Manager's sessions follow.
+    pub agent_ui_style: ah_domain_types::AgentUiStyle,
+}
+
+pub(super) fn configured_manager() -> HostManagerSettings {
     manager_from_host_config(
         crate::config::load_host_config(),
         &ah_core::agent_selection::agent_cli_is_installed,
@@ -374,17 +387,13 @@ pub(super) fn configured_manager() -> (
 /// - The account every Manager launch names (`manager.account`), or none. A
 ///   blank value is logged naming its layer and no account is named; a
 ///   configuration that did not load names none either.
+/// - The ACP agent command (`manager.acp-command`), read the same way.
+/// - The agent UI style (`task.agent-ui-style`), which picks the Manager's
+///   mode; a value that is not a style is logged and the native one used.
 fn manager_from_host_config(
     loaded: anyhow::Result<crate::config::ConfigResult>,
     is_available: &dyn Fn(ah_domain_types::AgentSoftware) -> bool,
-) -> (
-    Result<
-        ah_core::agent_selection::ManagerAgentChoice,
-        ah_rest_server::evaluation_scheduler::ManagerAgentUnresolved,
-    >,
-    ah_rest_server::inbox_claims::InboxClaims,
-    Option<String>,
-) {
+) -> HostManagerSettings {
     use ah_rest_server::evaluation_scheduler::ManagerAgentUnresolved;
     use ah_rest_server::inbox_claims::InboxClaims;
     let config = match loaded {
@@ -392,11 +401,13 @@ fn manager_from_host_config(
         Err(err) => {
             let error = format!("{err:#}");
             warn!(%error, "could not load configuration; manager.claim-lifetime uses its default");
-            return (
-                Err(ManagerAgentUnresolved::Unreadable(error)),
-                InboxClaims::default(),
-                None,
-            );
+            return HostManagerSettings {
+                agent: Err(ManagerAgentUnresolved::Unreadable(error)),
+                claims: InboxClaims::default(),
+                account: None,
+                acp_command: None,
+                agent_ui_style: Default::default(),
+            };
         }
     };
     let dropped = config
@@ -434,7 +445,25 @@ fn manager_from_host_config(
             warn!(error = %format!("{err:#}"), "manager.account: no account is named");
             None
         });
-    (agent, claims, account)
+    let acp_command = crate::manager_session_agent::layered_manager_acp_command(&config.provenance)
+        .unwrap_or_else(|err| {
+            warn!(error = %format!("{err:#}"), "manager.acp-command: no command is named");
+            None
+        });
+    let agent_ui_style = crate::manager_session_agent::layered_agent_ui_style(
+        &config.resolved_json,
+    )
+    .unwrap_or_else(|err| {
+        warn!(error = %format!("{err:#}"), "the Manager's sessions use the native UI style");
+        Default::default()
+    });
+    HostManagerSettings {
+        agent,
+        claims,
+        account,
+        acp_command,
+        agent_ui_style,
+    }
 }
 
 pub(super) fn load_daemon_rendezvous_url() -> Option<String> {
@@ -542,13 +571,7 @@ mod manager_config_tests {
     /// [`manager_from_host_config`] over the host's layers, with the user
     /// layer at a file holding `user` (`$AH_HOME/config.toml`, which outranks
     /// every other user location) and every agent installed. `#[serial]`: the loader reads the process environment.
-    fn from_user_file(
-        user: &str,
-    ) -> (
-        Result<ah_core::agent_selection::ManagerAgentChoice, ManagerAgentUnresolved>,
-        ah_rest_server::inbox_claims::InboxClaims,
-        Option<String>,
-    ) {
+    fn from_user_file(user: &str) -> HostManagerSettings {
         let _env = crate::test_env::EnvSnapshot::take();
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("config.toml");
@@ -558,6 +581,7 @@ mod manager_config_tests {
             crate::manager_session_agent::MANAGER_MODEL_ENV_VAR,
             crate::manager_session_agent::MANAGER_CLAIM_LIFETIME_ENV_VAR,
             crate::manager_session_agent::MANAGER_ACCOUNT_ENV_VAR,
+            crate::manager_session_agent::MANAGER_ACP_COMMAND_ENV_VAR,
         ] {
             unsafe { std::env::remove_var(var) };
         }
@@ -566,28 +590,40 @@ mod manager_config_tests {
     }
 
     /// The daemon reads `manager.agent`, `manager.model`,
-    /// `manager.claim-lifetime` and `manager.account` from the host's user
-    /// layer.
+    /// `manager.claim-lifetime`, `manager.account` and `manager.acp-command`
+    /// from the host's user layer.
     ///
     /// @tag inbox-prioritization
     /// @spec specs/Configuration.md#manager-section
     #[test]
     #[serial_test::serial(env)]
     fn test_the_daemon_reads_the_manager_from_the_host_layers() {
-        let (agent, claims, account) = from_user_file(
+        let HostManagerSettings {
+            agent,
+            claims,
+            account,
+            acp_command,
+            agent_ui_style,
+        } = from_user_file(
             "[manager]\nagent = \"codex\"\nmodel = \"m\"\nclaim-lifetime = \"5m\"\n\
-             account = \"work\"\n",
+             account = \"work\"\nacp-command = \"claude-code-acp\"\n\
+             [task]\nagent-ui-style = \"ah\"\n",
         );
         let agent = agent.expect("the agent resolves");
         assert_eq!(agent.agent, AgentSoftware::Codex);
         assert_eq!(agent.model.as_deref(), Some("m"));
         assert_eq!(claims.lifetime(), Duration::from_secs(5 * 60));
         assert_eq!(account.as_deref(), Some("work"));
+        assert_eq!(acp_command.as_deref(), Some("claude-code-acp"));
+        assert_eq!(agent_ui_style, ah_domain_types::AgentUiStyle::Ah);
 
-        // A blank account names none, and the server still starts.
-        let (agent, _, account) = from_user_file("[manager]\nagent = \"codex\"\naccount = \"\"\n");
-        assert!(agent.is_ok(), "{agent:?}");
-        assert_eq!(account, None);
+        // A blank account or ACP command names none, and the server still
+        // starts.
+        let settings =
+            from_user_file("[manager]\nagent = \"codex\"\naccount = \"\"\nacp-command = \"\"\n");
+        assert!(settings.agent.is_ok(), "{:?}", settings.agent);
+        assert_eq!(settings.account, None);
+        assert_eq!(settings.acp_command, None);
     }
 
     /// A user layer the loader drops leaves the Manager agent unreadable,
@@ -601,7 +637,7 @@ mod manager_config_tests {
     #[test]
     #[serial_test::serial(env)]
     fn test_a_dropped_layer_leaves_the_manager_agent_unreadable() {
-        let (agent, claims, _) = from_user_file(
+        let HostManagerSettings { agent, claims, .. } = from_user_file(
             "[manager]\nagent = \"codex\"\nclaim-lifetime = \"5m\"\nthis is not toml\n",
         );
         match agent {

@@ -45,7 +45,9 @@ OLD_ACTION_PREFIX = "metacraft-labs/nixos-modules/.github/"
 # `devshell`, which is not an attic input and which 17 reviewed calls already
 # pass -- neither `attic-cache` nor `attic-endpoint`, and no retired Cachix
 # marker.
-EXPECTED_SETUP_CALLS = 60
+# 59 since IS-M2: release.yml's generate-install-script only bundles install/
+# (bash and sed, no store paths to evaluate) and no longer sets up Nix.
+EXPECTED_SETUP_CALLS = 59
 
 # The runner housekeeping steps reclaim the store through
 # scripts/ci-reclaim-nix-store.sh, which calls `nix-collect-garbage` only when
@@ -67,10 +69,10 @@ GC_COMMAND = "nix-collect-garbage"
 GC_ALLOWED_FLAGS = frozenset(
     {"--delete-old", "-d", "--delete-older-than", "--max-freed", "--dry-run"}
 )
-EXPECTED_PLATFORM_REV = "8ec8983a66951a700a01875c6623fbb31356eee7"
+EXPECTED_PLATFORM_REV = "9f717241089453be65ad469a0fe6d0076e185c62"
 EXPECTED_PLATFORM_LOCKED_IDENTITY = {
-    "lastModified": 1794753098,
-    "narHash": "sha256-+JYENsN6J1pJLXk9+fm7NUuEJUyLNBSWsv2Y1Kne5cw=",
+    "lastModified": 1795118176,
+    "narHash": "sha256-wzoY2POPhPbBFosgHxk/wdOCFpJ/2AUUV/bcZ9sE5+4=",
     "owner": "agent-harbor",
     "repo": "platform",
     "rev": EXPECTED_PLATFORM_REV,

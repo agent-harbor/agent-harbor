@@ -1,6 +1,6 @@
 ---
 status: Draft
-last_updated: 2026-11-14
+last_updated: 2026-11-19
 ---
 
 # Fleet Balance
@@ -228,6 +228,12 @@ Document**.
 1. **Popup wakes the daemon.** [Fleet-Popup.md](Fleet-Popup.md#when-the-daemon-is-asleep)
    shows the last snapshot and does not start the daemon, consistent with the
    tray. Should explicitly opening the popup start it?
+   **Proposed answer (2026-11-19, awaiting the operator):** no. Opening the
+   popup does not start the daemon. The approved
+   [Fleet-Popup.md](Fleet-Popup.md#when-the-daemon-is-asleep) already gives the
+   explicit action, the **Wake Agent Harbor** button, so a glance at the popup
+   never costs a daemon start and waking stays one deliberate click. The
+   balance feed (FBAL-M3) adds no wake path of its own.
 2. **Who sees costs.** [Fleet-Economics.md → Visibility](Fleet-Economics.md#visibility)
    shows money to people who hold `spend.approve`. Should a wider role, such as
    every member of an org, see cost per session-hour without the absolute
@@ -243,3 +249,14 @@ Document**.
    are the limits, and CPU acts only through latency, which shows up as longer
    tasks and as cache losses. Until the measurements settle it, the design
    stays as written.
+   **Proposed deferral (2026-11-19, awaiting the operator):** the first
+   implementation (FBAL-M1) computes `spare_sessions` as written, by CPU,
+   memory and `free_slots`, inside one function of the model that takes the
+   executor's measures and footprints and returns its spare sessions. The
+   alternative replaces that function and nothing else: the snapshot reports
+   sessions, not which limit bound, so the change does not alter the
+   [snapshot shape](Balance-Model.md#interfaces). Storage already acts
+   through the host-room verdict, which is `full` under 50 GiB free. The
+   question is revisited when measurements of per-session storage and memory
+   by project class exist. Nothing records them today, and recording them
+   needs its own approved proposal.

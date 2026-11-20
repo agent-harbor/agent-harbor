@@ -125,6 +125,7 @@ fn account(id: &str, provider: &str, windows: Vec<AccountLimitWindow>) -> Accoun
         reset_credits: None,
         pacing: None,
         limit_eta: None,
+        runway: None,
         five_hour_limit: None,
         plan: None,
         created_at_ms: None,
@@ -939,6 +940,7 @@ fn seeded_list(now: i64, vectors: &[serde_json::Value]) -> AccountLimitsList {
         local_copy: Some(SECRETS[2].into()),
         in_vault: true,
         conflict: Some(SECRETS[3].into()),
+        pool_member: true,
     };
     for account in list.accounts.iter_mut().filter(|account| {
         account.account_id == "codex:banked" || account.account_id == "claude:v01"

@@ -261,7 +261,7 @@ Third paragraph after double line break.
 
 /**
  * With edit-to-branch enabled (M14).
- * Shows the "Edit & Branch" button on hover.
+ * Shows the "Edit & Fork" button on hover.
  */
 export const WithEditToBranch: Story = {
   args: {
@@ -269,7 +269,7 @@ export const WithEditToBranch: Story = {
     inputType: 'text',
     isConfirmed: true,
     timestamp: '10:23:15',
-    onEditToBranch: (content: string) => alert(`Edit & Branch clicked with content: "${content}"`),
+    onEditToBranch: (content: string) => alert(`Edit & Fork clicked with content: "${content}"`),
     editToBranchEnabled: true,
   },
 };

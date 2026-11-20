@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! The persisted per-session wait state (`session_wait_state`; migration
-//! `20261118000100_session_wait_state`, specs/Session-Activity-States.md,
+//! `20261120000200_session_wait_state`, specs/Session-Activity-States.md,
 //! milestone M1 of the persisted wait state).
 //!
 //! One row per session: the wait state the REST server projected from the

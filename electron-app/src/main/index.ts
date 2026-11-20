@@ -9,6 +9,7 @@ import { appendFileSync, lstatSync, mkdirSync, rmSync } from 'fs';
 import { fileURLToPath } from 'url';
 import Store from 'electron-store';
 import { automationShell } from './browser-automation/automation-shell';
+import { automationSideChannelSwitches } from './browser-automation/side-channels';
 import { resolveManagedAutomationUserDataDir, startAutomationRpcServer } from './automation-rpc';
 import { AutomationStdioLink, installAutomationCrashHandlers } from './automation-stdio';
 import {
@@ -244,6 +245,11 @@ if (isAutomationMode) {
 if (isAutomationMode) {
   app.commandLine.appendSwitch('remote-debugging-port', '0');
   app.commandLine.appendSwitch('remote-debugging-address', '127.0.0.1');
+  // No page of an agent-driven window resolves a name without a request
+  // (DNS prefetch); see browser-automation/side-channels.ts.
+  for (const [name, value] of automationSideChannelSwitches()) {
+    app.commandLine.appendSwitch(name, value);
+  }
 
   // Force the "basic" OSCrypt password store (Linux v10 / hardcoded "peanuts"
   // key) instead of letting Chromium auto-detect gnome-libsecret / kwallet.
@@ -347,6 +353,14 @@ const inboxNotifier = !isAutomationMode
 const APP_NAME = 'Agent Harbor';
 const WINDOW_WIDTH = 1200;
 const WINDOW_HEIGHT = 800;
+
+/** Log tags for the `level` of a WebContents `console-message` event. */
+const CONSOLE_MESSAGE_TAGS: Readonly<Record<string, string>> = {
+  debug: '[verbose]',
+  info: '[info]',
+  warning: '[warn]',
+  error: '[error]',
+};
 
 // Window state management
 interface WindowState {
@@ -688,8 +702,13 @@ function createMainWindow(): void {
   const rendererLogDir = join(app.getPath('userData'), 'logs');
   mkdirSync(rendererLogDir, { recursive: true });
   const rendererLogPath = join(rendererLogDir, 'renderer.log');
-  mainWindow.webContents.on('console-message', (_event, level, message, line, sourceId) => {
-    const tag = ['[verbose]', '[info]', '[warn]', '[error]'][level] ?? `[level=${level}]`;
+  // The details are read from the event object: Electron 35 deprecated the
+  // positional `level, message, line, sourceId` arguments (removed in 47) and
+  // made `level` a string ('debug' | 'info' | 'warning' | 'error').
+  // https://www.electronjs.org/docs/latest/breaking-changes#deprecated-level-message-line-and-sourceid-arguments-in-console-message-event-on-webcontents
+  mainWindow.webContents.on('console-message', event => {
+    const { level, message, lineNumber: line, sourceId } = event;
+    const tag = CONSOLE_MESSAGE_TAGS[level] ?? `[level=${level}]`;
     const entry = `${new Date().toISOString()} ${tag} ${message} (${sourceId}:${line})\n`;
     console.log(`[webui-renderer] ${tag} ${message} (${sourceId}:${line})`);
     try {

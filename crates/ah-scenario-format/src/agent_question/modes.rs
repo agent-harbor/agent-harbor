@@ -108,8 +108,9 @@ pub const MODES: &[AgentModeDescriptor] = &[
             // `goal`/`loop` are the Agent-Harbor loop-driver persistent-objective /
             // loop features (Long-Horizon-Task-Execution), available for agents the
             // AH engine can sustain in a loop (the resume-capable set — see
-            // AgentSoftware::supports_resume). They are AH-orchestrated, not native
-            // agent slash-commands, and drive over the active session transport.
+            // the recovery capability registry's `native_resume`). They are
+            // AH-orchestrated, not native agent slash-commands, and drive over
+            // the active session transport.
             tools: &["exec_command", "apply_patch", "goal", "loop"],
             approval: ApprovalBehavior::PromptsForApproval,
             transports: &[QuestionTransport::Native, QuestionTransport::Acp],

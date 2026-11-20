@@ -8,6 +8,7 @@ import { mkdirSync, statSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ApiClient, SELECTED_TEAM_QUERY_PARAM } from './client.js';
+import { readSpendApprovalRefusal } from './errors.js';
 import type {
   BranchMaintenanceStatusResponse,
   StartingPointImageGcStatusResponse,
@@ -1465,5 +1466,81 @@ describe('ApiClient account limits', () => {
         data: { refresh_id: 'r-1', account_id: 'codex:work-b', acked: true, now_ms: 8 },
       },
     ]);
+  });
+});
+
+// Spend-Circuit-Breakers M5 (specs/Spend-Circuit-Breakers.md § "Authority Check
+// and Audit Trail"): the two approve-budget routes, and the refusal body the
+// WebUI reads its message from. The fetch is a stub because these tests pin
+// the client's request shape and body parsing alone; the server side of both
+// routes runs for real in the ah-rest-server and WebUI e2e tests.
+describe('ApiClient budget approval', () => {
+  function client(response: { ok: boolean; status: number; body: unknown }) {
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: response.ok,
+      status: response.status,
+      headers: new Headers({ 'content-type': 'application/json' }),
+      text: async () => JSON.stringify(response.body),
+    });
+    return {
+      fetchMock,
+      api: new ApiClient({
+        baseUrl: 'http://example.test/api/v1',
+        fetch: fetchMock as unknown as typeof fetch,
+      }),
+    };
+  }
+
+  it('posts the top-up to the session and the task routes', async () => {
+    const answer = {
+      overrideId: 'o-1',
+      scope: 'campaign',
+      window: 'per_campaign',
+      unit: 'usd',
+      delta: 10_000_000,
+      newLimit: 20_000_000,
+      spent: 10_040_000,
+      approvedBy: 'owner',
+      resumed: [{ sessionId: 's/1', status: 'running', woken: true }],
+    };
+    const { fetchMock, api } = client({ ok: true, status: 200, body: answer });
+    const request = { unit: 'usd' as const, mode: 'add' as const, amount: 10_000_000 };
+    await expect(api.approveSessionBudget('s/1', request)).resolves.toEqual(answer);
+    await api.approveTaskBudget(
+      'task-1',
+      { ...request, reason: 'one more round' },
+      { tenantId: 'org-a', projectId: 'p-1' },
+    );
+    const [sessionUrl, sessionInit] = fetchMock.mock.calls[0] ?? [];
+    expect(sessionUrl).toBe('http://example.test/api/v1/sessions/s%2F1/approve-budget');
+    expect(sessionInit?.method).toBe('POST');
+    expect(JSON.parse(String(sessionInit?.body))).toEqual(request);
+    const [taskUrl, taskInit] = fetchMock.mock.calls[1] ?? [];
+    expect(taskUrl).toBe(
+      'http://example.test/api/v1/tasks/task-1/approve-budget?org_id=org-a&project_id=p-1',
+    );
+    expect(JSON.parse(String(taskInit?.body))).toEqual({ ...request, reason: 'one more round' });
+  });
+
+  it('reads the refusal code, detail and next approver', async () => {
+    const { api } = client({
+      ok: false,
+      status: 403,
+      body: {
+        error: 'spend_envelope_exceeded',
+        detail: 'lead approved $25.00 of a $30.00 monthly envelope',
+        nextApprover: { role: 'product-owner', people: ['maria', 7] },
+      },
+    });
+    const error = await api
+      .approveSessionBudget('s-1', { unit: 'usd', mode: 'add', amount: 50_000_000 })
+      .catch((caught: unknown) => caught);
+    expect(readSpendApprovalRefusal(error)).toEqual({
+      status: 403,
+      code: 'spend_envelope_exceeded',
+      detail: 'lead approved $25.00 of a $30.00 monthly envelope',
+      nextApprover: { role: 'product-owner', people: ['maria'] },
+    });
+    expect(readSpendApprovalRefusal(new Error('offline'))).toEqual({ status: 0 });
   });
 });

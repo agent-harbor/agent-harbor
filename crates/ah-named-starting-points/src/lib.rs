@@ -1,0 +1,48 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Named starting-point definitions (`specs/Named-Starting-Points.md`
+//! § "Definition"; campaign milestone NSP1).
+//!
+//! - [`definition`]: one `[starting-points.<name>]` table, validated, with a
+//!   refusal per fault that names its field and reason.
+//! - [`catalog`]: the definitions one workspace's configuration holds (the
+//!   workspace file and the DB workspace layer only).
+//! - [`resolve`]: a definition resolved to WA3's
+//!   `WorkspaceStartingPointDescriptor` through the materializer's
+//!   `describe` and `plan`.
+//! - [`stale`]: whether a prepared starting point is still current.
+//! - [`prepare`]: preparing a starting point end to end (materialize,
+//!   produce through the cache backend, record, publish a baseline) and
+//!   keeping it current, one updater per key (NSP3).
+//! - [`contraction`]: sessions that keep only some of a starting point's
+//!   repositories, with the caches that follow them and the contraction
+//!   record of their admitted contract (NSP4).
+
+#![deny(missing_docs)]
+
+pub mod catalog;
+pub mod contraction;
+pub mod definition;
+pub mod prepare;
+pub mod resolve;
+pub mod stale;
+
+pub use catalog::{CatalogEntry, DefinitionCatalog};
+pub use contraction::{
+    CachePath, ImageLayerSource, PreparedSession, SESSION_CACHE_DIR, SessionStart,
+    content_outside_repositories, plan_contraction,
+};
+pub use definition::{
+    CacheMode, DefinitionRefusal, RefusalReason, Selection, StartingPointDefinition,
+    parse_definition,
+};
+pub use prepare::{
+    PreparationOutcome, PreparationRequest, PreparationState, PrepareError, Preparer, Publication,
+    SessionCacheBackends, ShippedSessionBackends, UpdaterKey, WhenBusy,
+};
+pub use resolve::{NamedStartingPointResolution, PathFocus, ResolveError, resolve_definition};
+pub use stale::{
+    Freshness, GitLsRemote, PreparationStamp, RecordedRefHeads, StaleReason, StampStore,
+    TrackedRefHeads,
+};

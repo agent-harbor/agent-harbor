@@ -144,3 +144,29 @@ describe('a slow or failed inbox read is not an empty inbox', () => {
     );
   });
 });
+
+describe('Escape and the inbox list', () => {
+  it('closing the open list consumes Escape, so the page behind does not act on it', async () => {
+    mount();
+    fireEvent.click(await screen.findByTestId('input-required-trigger'));
+    await screen.findByTestId('inbox-list');
+    let seen: KeyboardEvent | undefined;
+    const behind = (e: KeyboardEvent) => (seen = e);
+    document.addEventListener('keydown', behind);
+    fireEvent.keyDown(document, { key: 'Escape' });
+    document.removeEventListener('keydown', behind);
+    await waitFor(() => expect(screen.queryByTestId('inbox-list')).toBeNull());
+    expect(seen?.defaultPrevented).toBe(true);
+  });
+
+  it('with the list closed, Escape is left alone', async () => {
+    mount();
+    await screen.findByTestId('input-required-trigger');
+    let seen: KeyboardEvent | undefined;
+    const behind = (e: KeyboardEvent) => (seen = e);
+    document.addEventListener('keydown', behind);
+    fireEvent.keyDown(document, { key: 'Escape' });
+    document.removeEventListener('keydown', behind);
+    expect(seen?.defaultPrevented).toBe(false);
+  });
+});

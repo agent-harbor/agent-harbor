@@ -54,6 +54,8 @@ use tempfile::TempDir;
 
 #[path = "common/failure_log.rs"]
 mod failure_log;
+#[path = "common/history_db.rs"]
+mod history_db;
 #[path = "common/isolated_keychain.rs"]
 mod isolated_keychain;
 #[path = "common/source_chrome.rs"]
@@ -128,6 +130,9 @@ impl Device {
             .env_remove("DBUS_SESSION_BUS_ADDRESS")
             .env("AGENT_BROWSER_PROFILES_DIR", self.profiles_dir())
             .env("AH_CHAT_HISTORY_KEY_FILE", self.key_file())
+            // The OS store is this test's own (`isolated_keychain`): a test
+            // run may use it only when the harness says so.
+            .env(ah_local_db::TEST_ISOLATED_OS_STORE_ENV, "1")
             .env("AH_VAULT_PASSPHRASE", PASSPHRASE)
             .env("NO_COLOR", "1")
             .env_remove("AGENT_BROWSER_PROFILE")
@@ -251,12 +256,11 @@ impl Device {
 
     /// Rows of the store, every column as text (`None` for NULL).
     fn rows(&self, sql: &str) -> Vec<Vec<Option<String>>> {
-        let db = rusqlite::Connection::open_with_flags(
-            self.db_path(),
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-        )
-        .expect("open the store");
-        let mut statement = db.prepare(sql).expect("prepare");
+        // The sessions are in `history.sqlite`, the sync state in
+        // `daemon.sqlite` (SDS3); the view sees both.
+        let db = history_db::open_history_view(&self.db_path(), &self.key_file(), true);
+        let sql = history_db::history_sql(&self.db_path(), sql);
+        let mut statement = db.prepare(&sql).expect("prepare");
         let columns = statement.column_count();
         statement
             .query_map([], |row| {
@@ -284,10 +288,7 @@ impl Device {
     }
 
     fn exec(&self, sql: &str) {
-        rusqlite::Connection::open(self.db_path())
-            .expect("open the store for writing")
-            .execute_batch(sql)
-            .expect("alter the store");
+        history_db::exec_on_store(&self.db_path(), &self.key_file(), sql);
     }
 
     /// One sync row's columns by name.
@@ -1562,6 +1563,13 @@ fn e2e_sync_state_import_skips_another_accounts_session() {
              hex(encrypted_source_blob) FROM chat_sessions WHERE session_id = 'chatgpt:profile-a:conv-shared'",
         )
     };
+    // The first open of the device's store moves it into `history.sqlite`
+    // (SDS3); the row is compared as that store keeps it.
+    device.run_json(
+        &mut log,
+        "status (first open)",
+        &["chat-history", "status", "--json"],
+    );
     let before = stored();
     assert_eq!(before.len(), 1);
 

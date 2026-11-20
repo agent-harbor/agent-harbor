@@ -111,6 +111,13 @@ pub enum SessionFileCommands {
     /// session content, file names or working directories
     /// (specs/Fleet-Session-Archive.md §6).
     Audit(crate::session_file_audit::SessionFileAuditArgs),
+    /// Run one goose or opencode session-writer operation that parses a
+    /// foreign SQLite database, reading the request as JSON on standard input
+    /// and printing the answer as JSON. The daemon runs this in a helper
+    /// process so that it never opens such a database itself
+    /// (`ah_agents::session_writer_helper`).
+    #[command(name = "writer-helper", hide = true)]
+    WriterHelper,
 }
 
 /// How a source reference is resolved; shared by `list`, `inspect`,
@@ -688,6 +695,15 @@ impl SessionFileArgs {
             SessionFileCommands::Convert(args) => args.run(json).await,
             SessionFileCommands::InspectAhr(args) => args.run(json).await,
             SessionFileCommands::Audit(args) => args.run(json).await,
+            SessionFileCommands::WriterHelper => {
+                // A local operation on the request it is handed: no daemon,
+                // no configuration.
+                ah_agents::session_writer_helper::serve_stream(
+                    std::io::stdin().lock(),
+                    std::io::stdout().lock(),
+                )
+                .map_err(Into::into)
+            }
         }
     }
 }
@@ -1753,6 +1769,8 @@ fn rest_session_event_to_observed_kind(event: SessionEvent) -> Option<ObservedEv
         | SessionEvent::SessionRepoInventorySample(_)
         | SessionEvent::SessionGitCommitPatchId(_)
         | SessionEvent::SessionGitCommitMessageDigest(_)
+        | SessionEvent::SessionPullRequestMergeObserved(_)
+        | SessionEvent::SessionPullRequestBaseBranch(_)
         | SessionEvent::LlmUsage(_)
         | SessionEvent::AgentSessionReport(_)
         | SessionEvent::LlmUsageTiming(_)
@@ -3287,6 +3305,32 @@ pub(crate) fn writer_for_agent(
         }
     };
     Ok(writer)
+}
+
+/// The agents [`writer_for_agent`] writes (given a target version), as
+/// production [`AgentType`]s, in [`SessionFileAgent`] declaration order.
+///
+/// `ah session-file convert` and AHR export build their writer here, while the
+/// forker registers its own list
+/// (`ah_agents::session_writer_registry::production_session_writer_agent_types`).
+/// The two maps are written by hand, so
+/// `test_session_supervision_registry_writer_maps_agree` (in
+/// `tests/session_supervision_registry_single_source.rs`) requires them to
+/// name the same agents, and those to be the recovery capability registry's
+/// AHR import targets plus the writers it names.
+pub fn session_file_writer_agent_types() -> Vec<AgentType> {
+    // A version for the writers that stamp one; no writer reads it here.
+    let version = TargetVersion {
+        version: "0.0.0".to_string(),
+        source: TargetVersionSource::Flag,
+        binary: None,
+    };
+    SessionFileAgent::value_variants()
+        .iter()
+        .copied()
+        .filter(|agent| writer_for_agent(*agent, Some(&version)).is_ok())
+        .map(SessionFileAgent::to_agent_type)
+        .collect()
 }
 
 pub(crate) fn write_session_content(

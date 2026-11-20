@@ -11,6 +11,11 @@ import type { TaskDetailsStartingPointImageGcVM } from '../../viewmodel/task-det
 export interface StartingPointImageGcStatusProps {
   status: TaskDetailsStartingPointImageGcVM | null | undefined;
   class?: string;
+  /**
+   * One short chip (the title and the state); the details stay in the
+   * tooltip. For the page status bar.
+   */
+  compact?: boolean;
 }
 
 function rootTone(status: TaskDetailsStartingPointImageGcVM): string {
@@ -55,6 +60,7 @@ export function StartingPointImageGcStatus(props: StartingPointImageGcStatusProp
             inline-flex max-w-full min-w-0 items-center gap-1.5 rounded border
             px-2 py-1 text-[11px] leading-none text-secondary
             ${rootTone(status())}
+            ${props.compact ? 'flex-none whitespace-nowrap [&>*:not(:first-child):not([data-keep])]:hidden' : ''}
             ${props.class ?? ''}
           `}
           title={title()}
@@ -64,6 +70,7 @@ export function StartingPointImageGcStatus(props: StartingPointImageGcStatusProp
           <span
             class={`flex-none font-medium ${stateTone(status())}`}
             data-testid="task-details-starting-point-image-gc-state"
+            data-keep
           >
             {status().stateLabel}
           </span>

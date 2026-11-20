@@ -19,9 +19,19 @@ use std::{ffi::OsString, io, os::unix::process::CommandExt, process::Command, ti
 /// Private re-exec mode, handled before the application's runtime starts.
 pub const ARGUMENT: &str = "__ah-supervise-command-tree";
 
-/// How long members get to act on the graceful signal, and how long the
-/// kernel then gets to finish them after `SIGKILL`.
-const GRACE: Duration = Duration::from_secs(2);
+/// How long the members of a retired tree get to act on the graceful signal
+/// before `SIGKILL` (`specs/CLI/server.md` § "Signals and exit status").
+///
+/// It must cover what a tree is specified to do after a stop: the agent's own
+/// clean-up, then the forwarding launch's settlement of its session row,
+/// which records the session's Git end (several `git` processes) before the
+/// row is written, and its exit with the agent's status. With 2 s, a
+/// recorder-wrapped `ah agent start` on a loaded macOS host (load 50 on 16
+/// cores) was still running those `git` processes when the `SIGKILL` came:
+/// the Git end was lost and the recorder reported 137 instead of the agent's
+/// own code. A tree that ends sooner is not held back by it.
+pub const GRACE: Duration = Duration::from_secs(5);
+/// How long the kernel then gets to finish the members after `SIGKILL`.
 const KILL_BUDGET: Duration = Duration::from_secs(2);
 
 /// The dispositions the supervisor changes for itself — `SIGINT` and

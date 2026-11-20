@@ -9,7 +9,7 @@
 # - eval:     Evaluate store paths for platforms (was: nix-eval-store-paths.sh)
 # - stats:    Fetch package statistics from narinfo (was: fetch-nix-pkg-stats.sh)
 # - metadata: Build + stats in one step, output JSON (for CI)
-# - comment:  Generate PR comment/summary markdown from metadata JSON
+# - comment:  Generate the install-script PR comment / workflow summary markdown
 #
 # Usage:
 #   nix-pkg-build.sh <command> [options] <args>
@@ -19,14 +19,14 @@
 #   eval      Evaluate store paths for platforms
 #   stats     Fetch package statistics from narinfo
 #   metadata  Build + stats in one step, output JSON
-#   comment   Generate PR comment/summary markdown from metadata JSON
+#   comment   Generate the install-script PR comment / workflow summary markdown
 #
 # Examples:
 #   nix-pkg-build.sh build .#packages.x86_64-linux.default
 #   nix-pkg-build.sh eval '.#packages.{system}.ah'
 #   nix-pkg-build.sh stats /nix/store/xxx-pkg x86_64_linux
 #   nix-pkg-build.sh metadata --output /tmp/meta.json .#packages.x86_64-linux.default
-#   nix-pkg-build.sh comment --format pr-comment /tmp/x86_64-linux.json /tmp/aarch64-darwin.json
+#   nix-pkg-build.sh comment --format pr-comment --deployment-url https://x.pages.dev
 
 set -euo pipefail
 
@@ -970,14 +970,13 @@ EOF
 
 # =============================================================================
 # Command: comment
-# Generate PR comment/summary markdown from metadata JSON
+# Generate the install-script PR comment / workflow summary markdown
 # =============================================================================
 cmd_comment() {
   local format="pr-comment"
   local deployment_url=""
   local job_status=""
   local github_output=false
-  local metadata_files=()
 
   # Parse arguments
   while [[ $# -gt 0 ]]; do
@@ -1000,58 +999,32 @@ cmd_comment() {
       ;;
     -h | --help)
       cat <<EOF
-Generate PR comment/summary markdown from metadata JSON
+Generate the install-script PR comment or the workflow summary (markdown)
 
-Usage: $0 comment [options] <metadata-file>...
+Usage: $0 comment [options]
 
 Options:
   -f, --format FORMAT         Output format: 'pr-comment' (default) or 'summary'
-  -d, --deployment-url URL    Deployment URL to include in output
+  -d, --deployment-url URL    Deployment URL of the install script preview
   -j, --job-status STATUS     Job status for summary (format: job1=status,job2=status)
   -g, --github-output         Output to GITHUB_OUTPUT as 'body' variable
   -h, --help                  Show this help message
 
-Input JSON structure (per metadata file):
-  {
-    "system": "x86_64-linux",
-    "store_path": "/nix/store/xxx-pkg",
-    "narinfo_url": "https://cache.metacraft-labs.com/my-cache/xxx.narinfo",
-    "nar_size": "40.2 MiB",
-    "file_size": "15.5 MiB",
-    "closure_size": "196.7 MiB",
-    "closure_count": "44"
-  }
+The install script embeds no Nix store paths (IS-M2), so the output carries
+no package statistics.
 
 Examples:
-  $0 comment --format pr-comment /tmp/x86_64-linux.json /tmp/aarch64-darwin.json
-  $0 comment --format summary --job-status "devshell=success,package=success" metadata/*.json
-  $0 comment --github-output --deployment-url "https://test.pages.dev" *.json
+  $0 comment --format pr-comment --deployment-url "https://test.pages.dev"
+  $0 comment --format summary --job-status "devshell=success,package=success"
+  $0 comment --github-output --deployment-url "https://test.pages.dev"
 EOF
       return 0
       ;;
-    -*)
-      error "Unknown option: $1"
-      return 1
-      ;;
     *)
-      metadata_files+=("$1")
-      shift
+      error "Unknown argument: $1"
+      return 1
       ;;
     esac
-  done
-
-  if [[ ${#metadata_files[@]} -eq 0 ]]; then
-    error "At least one metadata file is required"
-    echo "Usage: $0 comment [options] <metadata-file>..." >&2
-    return 1
-  fi
-
-  # Verify all files exist
-  for file in "${metadata_files[@]}"; do
-    if [[ ! -f "$file" ]]; then
-      error "Metadata file not found: $file"
-      return 1
-    fi
   done
 
   # Generate markdown based on format
@@ -1059,10 +1032,10 @@ EOF
 
   case "$format" in
   pr-comment)
-    markdown=$(generate_pr_comment "${metadata_files[@]}")
+    markdown=$(generate_pr_comment)
     ;;
   summary)
-    markdown=$(generate_summary "${metadata_files[@]}")
+    markdown=$(generate_summary)
     ;;
   *)
     error "Unknown format: $format"
@@ -1087,64 +1060,24 @@ EOF
   echo "$markdown"
 }
 
-# Generate PR comment markdown
+# Generate the PR comment markdown: how to run this branch's install script.
 generate_pr_comment() {
-  local files=("$@")
-
-  # Start building the comment
   local comment=""
 
   comment+="### 📦 Install Script Ready!\n\n"
 
   if [[ -n "$deployment_url" ]]; then
-    comment+="Test this PR by running:\n"
+    comment+="Test this PR's install script (it installs the released packages) by running:\n"
     comment+="\`\`\`bash\n"
-    comment+="curl -fsSL ${deployment_url} | bash\n"
+    comment+="curl -fsSL ${deployment_url} | sh\n"
     comment+="\`\`\`\n\n"
+    comment+="Show what it would do, changing nothing:\n"
+    comment+="\`\`\`bash\n"
+    comment+="curl -fsSL ${deployment_url} | sh -s -- --dry-run\n"
+    comment+="\`\`\`\n"
+  else
+    comment+="The install script preview was not deployed.\n"
   fi
-
-  comment+="<details>\n"
-  comment+="<summary>Alternative: Install directly via Nix</summary>\n\n"
-  comment+="If the store paths are already in Attic, you can install directly:\n"
-  comment+="\`\`\`bash\n"
-
-  # Add install commands for each platform
-  for file in "${files[@]}"; do
-    local system store_path
-    system=$(jq -r '.system' "$file")
-    store_path=$(jq -r '.store_path' "$file")
-    comment+="# ${system}\n"
-    comment+="nix profile install ${store_path}\n\n"
-  done
-
-  comment+="\`\`\`\n"
-  comment+="</details>\n\n"
-
-  comment+="<details>\n"
-  comment+="<summary>Build details</summary>\n\n"
-
-  # Build the stats table
-  comment+="| Platform | Store Path | NAR | Compressed | Closure | Deps |\n"
-  comment+="|----------|------------|-----|------------|---------|------|\n"
-
-  for file in "${files[@]}"; do
-    local system store_path narinfo_url nar_size file_size closure_size closure_count
-    system=$(jq -r '.system' "$file")
-    store_path=$(jq -r '.store_path' "$file")
-    narinfo_url=$(jq -r '.narinfo_url' "$file")
-    nar_size=$(jq -r '.nar_size' "$file")
-    file_size=$(jq -r '.file_size' "$file")
-    closure_size=$(jq -r '.closure_size' "$file")
-    closure_count=$(jq -r '.closure_count' "$file")
-
-    comment+="| ${system} | [\`${store_path}\`](${narinfo_url}) | ${nar_size} | ${file_size} | ${closure_size} | ${closure_count} |\n"
-  done
-
-  if [[ -n "$deployment_url" ]]; then
-    comment+="\n**Install script URL:** ${deployment_url}\n"
-  fi
-
-  comment+="</details>"
 
   # Use printf to properly interpret escape sequences
   printf '%b' "$comment"
@@ -1152,8 +1085,6 @@ generate_pr_comment() {
 
 # Generate workflow summary markdown
 generate_summary() {
-  local files=("$@")
-
   local summary=""
 
   summary+="## Nix CI Results\n\n"
@@ -1176,24 +1107,8 @@ generate_summary() {
   fi
 
   if [[ -n "$deployment_url" ]]; then
-    summary+="**Install Script URL:** ${deployment_url}\n\n"
+    summary+="**Install Script URL:** ${deployment_url}\n"
   fi
-
-  summary+="### Package Statistics\n\n"
-  summary+="| Platform | Store Path | NAR | Compressed | Closure |\n"
-  summary+="|----------|------------|-----|------------|---------|"
-
-  for file in "${files[@]}"; do
-    local system store_path narinfo_url nar_size file_size closure_size
-    system=$(jq -r '.system' "$file")
-    store_path=$(jq -r '.store_path' "$file")
-    narinfo_url=$(jq -r '.narinfo_url' "$file")
-    nar_size=$(jq -r '.nar_size' "$file")
-    file_size=$(jq -r '.file_size' "$file")
-    closure_size=$(jq -r '.closure_size' "$file")
-
-    summary+="\n| ${system} | [\`${store_path}\`](${narinfo_url}) | ${nar_size} | ${file_size} | ${closure_size} |"
-  done
 
   printf '%b' "$summary"
 }
@@ -1212,7 +1127,7 @@ Commands:
   eval      Evaluate store paths for platforms
   stats     Fetch package statistics from narinfo
   metadata  Build + stats in one step, output JSON
-  comment   Generate PR comment/summary markdown from metadata JSON
+  comment   Generate the install-script PR comment / workflow summary markdown
 
 Run '$0 <command> --help' for more information on a specific command.
 
@@ -1221,7 +1136,7 @@ Examples:
   $0 eval '.#packages.{system}.ah'
   $0 stats /nix/store/xxx-pkg x86_64_linux
   $0 metadata --output /tmp/meta.json .#packages.x86_64-linux.default
-  $0 comment --format pr-comment /tmp/x86_64-linux.json /tmp/aarch64-darwin.json
+  $0 comment --format pr-comment --deployment-url https://x.pages.dev
 EOF
 }
 

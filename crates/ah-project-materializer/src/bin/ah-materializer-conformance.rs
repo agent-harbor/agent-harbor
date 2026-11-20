@@ -9,6 +9,7 @@
 //!     [--repo <ID>...] [--unknown-project <NAME>] [--expect <ID>=<COMMIT>...] \
 //!     [--watch <DIR>...] [--work-dir <DIR>] [--config <JSON>] \
 //!     [--capability <NAME>...] [--isolation sandbox|unconfined] \
+//!     [--path <ID>:<PREFIX>] \
 //!     -- <materializer argv...>
 //! ```
 //!
@@ -57,6 +58,10 @@ struct Args {
     /// A capability the descriptor declares; repeatable.
     #[arg(long = "capability")]
     capabilities: Vec<String>,
+    /// A directory of a closure repository for the path-prefix check,
+    /// `ID:PREFIX` (default: the first directory of the materialized layout).
+    #[arg(long = "path")]
+    path: Option<String>,
     /// Isolation of describe and plan. `unconfined` runs the other checks
     /// where no sandbox exists; `plan-is-pure` then fails.
     #[arg(long, default_value = "sandbox")]
@@ -126,6 +131,15 @@ fn run(args: Args) -> Result<bool, String> {
         expected_closure: expected,
         watched_roots: args.watch,
         work_dir,
+        path_prefix: match args.path {
+            None => None,
+            Some(path) => match path.split_once(':') {
+                Some((id, prefix)) if !id.is_empty() && !prefix.is_empty() => {
+                    Some((id.to_string(), prefix.to_string()))
+                }
+                _ => return Err(format!("--path {path:?} is not ID:PREFIX")),
+            },
+        },
     };
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()

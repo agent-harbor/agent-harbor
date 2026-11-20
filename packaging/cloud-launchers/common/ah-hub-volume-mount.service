@@ -1,0 +1,23 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# Mounts the attached data volume at /var/lib/ah before any hub unit touches it
+# (specs/One-Click-Cloud-Launchers.md). @VOLUME_GLOB@ is replaced by the
+# provider's by-id glob when the launcher renders the unit
+# (render_launcher_cloud_config in crates/ah-cloud-bootstrap).
+[Unit]
+Description=Agent Harbor hub data volume (attach, format when blank, mount)
+Documentation=https://github.com/agent-harbor/agent-harbor
+After=cloud-init.service local-fs.target
+Before=ah-hub-first-boot.service ah-hub-tls-internal.service ah-fleet-hub.service ah-bootstrap.service nginx.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+Environment=AH_DATA_VOLUME_GLOB=@VOLUME_GLOB@
+ExecStart=/etc/ah/ah-hub-volume-mount.sh
+TimeoutStartSec=300
+
+[Install]
+WantedBy=multi-user.target
+RequiredBy=ah-hub-first-boot.service ah-fleet-hub.service

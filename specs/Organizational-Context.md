@@ -428,7 +428,11 @@ Security considerations:
 2. **Gated org changes.** `org.change` edits follow the same review
    discipline as authoritative-requirements changes: proposed in a
    commit, approved by a person who already holds `org.change`.
-   Agents never edit `.ah/org/` on instruction from chat alone.
+   Agents never edit `.ah/org/` on instruction from chat alone. Adding a
+   site pack to the organization's set (`.ah/org/extras`) is such a change,
+   decided as an approval request of the pack's exact version; publishing it
+   outward then needs `publication.approve` as well
+   ([Extensions → Promotion and publication](Extensions.md#promotion-and-publication-sp2)).
 3. **Bindings are the identity root.** Org context trusts the AMPA
    binding tables; binding creation/verification remains the
    user/admin flow defined in

@@ -35,7 +35,7 @@ DESCRIPTION: The balance of inference, compute and backlog per capacity pool:
              largest perishable surplus.
 
 OPTIONS:
-  --pool <POOL>           Only this pool (e.g. any, os=macos,arch=arm64)
+  --pool <POOL>           Only this pool (e.g. any, macos-arm64)
   --accounts              Add one row per account (its sustainable sessions)
   --executors             Add one row per executor (its sustainable sessions)
   --history <RANGE>       Samples and waste events over RANGE (e.g. 7d, 2026-10)
@@ -46,12 +46,14 @@ OPTIONS:
 Default output:
 
 ```text
-POOL                  INFERENCE  COMPUTE  BACKLOG  THROUGHPUT  STATE     DEFICIT  ON YOU
-any                          22       14        6           6  backlog         8  6
-os=macos,arch=arm64           4        2        5           2  compute         2  0
+POOL          INFERENCE  COMPUTE  BACKLOG  THROUGHPUT  STATE     DEFICIT  ON YOU
+any                  22       14        6           6  backlog         8  6
+macos-arm64          18        2        5           2  compute         3  0
 
 Perishable: 31.5 session-hours of quota on acc_01H… reset unused at 2026-11-10 07:00
 ```
+
+Sessions are shown rounded to whole numbers.
 
 ## `ah fleet remedy`
 

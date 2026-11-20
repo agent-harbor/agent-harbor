@@ -1,0 +1,13 @@
+{
+  "method": "plugin/options",
+  "params": {
+    "plugin": "promotion-monitor",
+    "tenant": "t1",
+    "options": {
+      "campaigns": {
+        "promote-gui-assert@promotions": ["metacraft-labs/GuiAssert", "metacraft-labs/TermAssert"]
+      },
+      "refresh-interval": "10m"
+    }
+  }
+}

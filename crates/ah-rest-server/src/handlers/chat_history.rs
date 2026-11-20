@@ -19,7 +19,8 @@
 //! - `GET /api/v1/chat-history/sessions/:id` — Fetch decrypted conversation turns
 //!   and metadata for a single session.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 mod filters;
 pub use filters::{ChatHistorySessionsParams, SessionsRequest, get_facets, sessions_response};
@@ -27,13 +28,18 @@ pub use filters::{ChatHistorySessionsParams, SessionsRequest, get_facets, sessio
 use crate::data_access::{ReadKind, ReadRequest, budget::Charge, masking};
 use crate::data_auth::DataPrincipal;
 use crate::error::{ServerError, ServerResult};
+use crate::middleware::tenant::AuthenticatedTenantPrincipal;
 use crate::state::AppState;
-use ah_local_db::TenantContext;
+use ah_local_db::history::{
+    ChatSessionStore, CodingSessionGate, HistoryBackend, NoCodingSessions, PgContentStore,
+    open_history_backend,
+};
 use ah_local_db::{
     BackfillCursor, ChatCitation, ChatHistoryError, ChatOrigin, ChatOriginFilter, ChatRole,
-    DecryptedChatSession, EncryptedChatHistoryStore, HistoryScope, SINGLE_USER_OWNER, SessionKind,
-    SessionKindFilter,
+    DatabaseBackend, DecryptedChatSession, EncryptedChatHistoryStore, HistoryScope,
+    SINGLE_USER_OWNER, SessionKind, SessionKindFilter,
 };
+use ah_local_db::{TeamContext, TenantContext};
 
 use axum::{
     Extension, Json,
@@ -201,18 +207,85 @@ pub(crate) fn request_history_scope(
     })
 }
 
-/// Open the history store of the request's tenant and member, under the
-/// master key from `state.chat_history_keys` (FSA12: this replaced
+/// Who a history request is, beyond its principal and its tenant: the
+/// authenticated caller the tenant middleware resolved (its platform user)
+/// and the team the request is scoped to. Both come from the request's
+/// credential, never from a parameter (FSA12, "The model").
+#[derive(Debug, Clone, Default)]
+pub struct HistoryAudience {
+    pub(crate) caller: Option<AuthenticatedTenantPrincipal>,
+    pub(crate) team: Option<TeamContext>,
+}
+
+impl HistoryAudience {
+    /// The audience of a request, from its extensions.
+    pub(crate) fn of(
+        caller: Option<Extension<AuthenticatedTenantPrincipal>>,
+        team: Option<Extension<TeamContext>>,
+    ) -> Self {
+        Self {
+            caller: caller.map(|Extension(caller)| caller),
+            team: team.map(|Extension(team)| team),
+        }
+    }
+}
+
+/// The principal a history read is attributed to: on a multi-tenant server
+/// the REST credential becomes the request's tenant and authenticated user
+/// (`DataPrincipal::attributed_to_tenant`), as session search attributes
+/// it, so the read is budgeted per (organization, user), audited under the
+/// user's pseudonym (FSA11) and scoped to that user's history
+/// ([`request_history_scope`]); every other principal, and every principal
+/// of a single-user server, is returned as it is.
+pub(crate) fn attributed_principal(
+    state: &AppState,
+    tenant: Option<&Extension<TenantContext>>,
+    principal: Option<&DataPrincipal>,
+    audience: &HistoryAudience,
+) -> Option<DataPrincipal> {
+    let principal = principal.cloned()?;
+    if matches!(
+        state.config.deployment_mode,
+        crate::config::DeploymentMode::MultiTenant
+    ) {
+        Some(principal.attributed_to_tenant(&audit_org(tenant), audience.caller.as_ref()))
+    } else {
+        Some(principal)
+    }
+}
+
+/// The team filter of a multi-tenant history read (FSA12, "Visibility"):
+/// the coding sessions the caller may see are those
+/// `GET /api/v1/search/sessions` would let it address, the sessions of its
+/// tenant and, where teams scope sessions, of its team
+/// (`existing_session_ids_for_team`).
+struct TeamSessionGate {
+    sessions: Arc<dyn crate::models::SessionStore>,
+    org_id: String,
+    team: Option<String>,
+}
+
+#[async_trait::async_trait]
+impl CodingSessionGate for TeamSessionGate {
+    async fn admitted(&self, session_ids: &[String]) -> Result<BTreeSet<String>, String> {
+        self.sessions
+            .existing_session_ids_for_team(session_ids, &self.org_id, self.team.as_deref(), false)
+            .await
+            .map(|ids| ids.into_iter().collect())
+            .map_err(|error| error.to_string())
+    }
+}
+
+/// Open the history store of the request's tenant and member over SQLite,
+/// under the master key from `state.chat_history_keys` (FSA12: this replaced
 /// `open_store_for_state`, which opened the one personal history).
 ///
 /// On a single-user server that is tenant zero's one member, and every
 /// route behaves as before. A store over SQLite refuses any other tenant or
-/// member (`403`, [`EncryptedChatHistoryStore::for_scope`]).
-///
-/// A multi-tenant server answers `501` until the PostgreSQL content store
-/// exists (SDS3): it serves its tenants' recorded sessions only through
-/// `GET /api/v1/search/sessions` (`specs/Fleet-Session-Archive.md` §4,
-/// "Tenancy and dialect").
+/// member (`403`, [`EncryptedChatHistoryStore::for_scope`]), which is what a
+/// member of a multi-tenant server over SQLite gets: such a database holds
+/// tenant zero's one member only. A server over PostgreSQL opens the content
+/// store instead ([`open_backend_for_tenant`]).
 ///
 /// There is no fallback key: when the key cannot be loaded every history
 /// endpoint answers `503 history-unavailable` with the reason
@@ -224,16 +297,6 @@ pub(crate) async fn open_store_for_tenant(
     tenant: Option<&Extension<TenantContext>>,
     principal: Option<&DataPrincipal>,
 ) -> ServerResult<EncryptedChatHistoryStore> {
-    if matches!(
-        state.config.deployment_mode,
-        crate::config::DeploymentMode::MultiTenant
-    ) {
-        return Err(ServerError::NotImplemented(
-            "the chat history is served only by a single-user server; search sessions with \
-             GET /api/v1/search/sessions"
-                .to_string(),
-        ));
-    }
     let scope = request_history_scope(tenant, principal)?;
     let pool = state.db.pool().clone();
     let store =
@@ -246,6 +309,71 @@ pub(crate) async fn open_store_for_tenant(
                 map_chat_history_err(err)
             })?;
     store.for_scope(scope).await.map_err(map_chat_history_err)
+}
+
+/// [`open_backend_for_tenant`] behind the chat-session seam
+/// (`ah_local_db::history::ChatSessionStore`, SDS3 cutover step 2): the
+/// readers that need only a session's record read through it, so they move
+/// to `history.sqlite` with the seam, and to the PostgreSQL content store
+/// on a server over PostgreSQL (`specs/Encrypted-Chat-History-Database.md`
+/// § "Page-level encryption of the history database (SDS2, SDS3)", "The
+/// chat-session records"; "The chat-session seam on PostgreSQL").
+pub(crate) async fn open_session_store_for_tenant(
+    state: &AppState,
+    tenant: Option<&Extension<TenantContext>>,
+    principal: Option<&DataPrincipal>,
+    audience: &HistoryAudience,
+) -> ServerResult<Box<dyn ChatSessionStore>> {
+    Ok(open_backend_for_tenant(state, tenant, principal, audience)
+        .await?
+        .into_sessions())
+}
+
+/// The store that serves the request's history:
+///
+/// - over PostgreSQL, the content store of the request's tenant and member
+///   (FSA12, `ah_local_db::history::PgContentStore`), every statement in a
+///   transaction signed for them; on a multi-tenant server its coding
+///   sessions are the ones the caller's team may see ([`TeamSessionGate`];
+///   a request without a team context sees none);
+/// - over a SQLite file, `history.sqlite` beside it (SDS3 cutover step 3,
+///   `ah_local_db::history::open_history_backend`), migrated on its first
+///   open, with the store of [`open_store_for_tenant`] as its sync state;
+///   over an in-memory SQLite database, that store itself.
+///
+/// `principal` must already be attributed ([`attributed_principal`]).
+pub(crate) async fn open_backend_for_tenant(
+    state: &AppState,
+    tenant: Option<&Extension<TenantContext>>,
+    principal: Option<&DataPrincipal>,
+    audience: &HistoryAudience,
+) -> ServerResult<HistoryBackend> {
+    if state.db.backend() != DatabaseBackend::Postgres {
+        let store = open_store_for_tenant(state, tenant, principal).await?;
+        return open_history_backend(store).await.map_err(map_chat_history_err);
+    }
+    // No master key: on PostgreSQL the history is protected at rest by the
+    // database's own encryption, and nothing in the content store is sealed
+    // (Encrypted-Chat-History-Database.md, "Keys").
+    let scope = request_history_scope(tenant, principal)?;
+    let org_id = scope.org_id().to_string();
+    let mut store =
+        PgContentStore::new((*state.db).clone(), scope).map_err(map_chat_history_err)?;
+    if matches!(
+        state.config.deployment_mode,
+        crate::config::DeploymentMode::MultiTenant
+    ) {
+        let gate: Arc<dyn CodingSessionGate> = match &audience.team {
+            Some(team) => Arc::new(TeamSessionGate {
+                sessions: state.session_store.clone(),
+                org_id,
+                team: team.team().map(|team| team.as_str().to_string()),
+            }),
+            None => Arc::new(NoCodingSessions),
+        };
+        store = store.with_coding_session_gate(gate);
+    }
+    Ok(HistoryBackend::Content(store))
 }
 
 /// Bring the coding sessions of the history up to date: index the recorded
@@ -373,13 +501,19 @@ pub async fn get_status(
     State(state): State<AppState>,
     principal: Option<Extension<DataPrincipal>>,
     tenant: Option<Extension<TenantContext>>,
+    caller: Option<Extension<AuthenticatedTenantPrincipal>>,
+    team: Option<Extension<TeamContext>>,
 ) -> ServerResult<Json<ChatHistoryStatusResponse>> {
-    let store = open_store_for_tenant(
+    let audience = HistoryAudience::of(caller, team);
+    let principal = attributed_principal(
         &state,
         tenant.as_ref(),
         principal.as_ref().map(|Extension(principal)| principal),
-    )
-    .await?;
+        &audience,
+    );
+    let store =
+        open_session_store_for_tenant(&state, tenant.as_ref(), principal.as_ref(), &audience)
+            .await?;
     let _ = index_recorded_sessions(&state, store.scope().org_id()).await;
 
     let all_sessions = store
@@ -398,7 +532,11 @@ pub async fn get_status(
 
     let mut cursors = Vec::new();
     for provider in ["chatgpt", "claude", "gemini", "grok"] {
-        if let Ok(Some(cursor)) = store.get_backfill_cursor(provider, "default").await {
+        let cursor = match store.sync_state() {
+            Ok(sync) => sync.get_backfill_cursor(provider, "default").await,
+            Err(error) => Err(error),
+        };
+        if let Ok(Some(cursor)) = cursor {
             cursors.push(cursor);
         }
     }
@@ -507,17 +645,26 @@ pub async fn list_or_search_sessions(
     State(state): State<AppState>,
     principal: Option<Extension<DataPrincipal>>,
     tenant: Option<Extension<TenantContext>>,
+    caller: Option<Extension<AuthenticatedTenantPrincipal>>,
+    team: Option<Extension<TeamContext>>,
     Query(params): Query<ChatHistorySessionsParams>,
 ) -> ServerResult<Json<ChatHistorySessionsResponse>> {
     let request = SessionsRequest::parse(&params)?;
     let metadata_only = wants_metadata_only(params.content.as_deref())?;
     let search = params.q.as_deref().is_some_and(|q| !q.trim().is_empty());
+    let audience = HistoryAudience::of(caller, team);
+    let principal = attributed_principal(
+        &state,
+        tenant.as_ref(),
+        principal.as_ref().map(|Extension(principal)| principal),
+        &audience,
+    );
     let read = state
         .data_access
         .begin_read(
             &state.db,
             &audit_org(tenant.as_ref()),
-            principal.as_ref().map(|Extension(principal)| principal),
+            principal.as_ref(),
             ReadRequest {
                 sources: history_sources(),
                 // SDS27: the metadata-only view carries no content, so it is a
@@ -533,16 +680,13 @@ pub async fn list_or_search_sessions(
             },
         )
         .await?;
-    let store = open_store_for_tenant(
-        &state,
-        tenant.as_ref(),
-        principal.as_ref().map(|Extension(principal)| principal),
-    )
-    .await?;
+    let store =
+        open_session_store_for_tenant(&state, tenant.as_ref(), principal.as_ref(), &audience)
+            .await?;
     if request.may_include_coding() {
         let _ = index_recorded_sessions(&state, store.scope().org_id()).await;
     }
-    let mut response = sessions_response(&store, &request, &store).await?;
+    let mut response = sessions_response(store.as_ref(), &request).await?;
     // A deleted session is in no channel; its entry is removed by the
     // deletion, and one a failed removal left behind is not served.
     let listed = response.items.len();
@@ -596,15 +740,24 @@ pub async fn get_session_detail(
     State(state): State<AppState>,
     principal: Option<Extension<DataPrincipal>>,
     tenant: Option<Extension<TenantContext>>,
+    caller: Option<Extension<AuthenticatedTenantPrincipal>>,
+    team: Option<Extension<TeamContext>>,
     Path(id): Path<String>,
 ) -> ServerResult<Json<ChatHistorySessionDetailResponse>> {
     let resource = format!("chat-history/sessions/{id}");
+    let audience = HistoryAudience::of(caller, team);
+    let principal = attributed_principal(
+        &state,
+        tenant.as_ref(),
+        principal.as_ref().map(|Extension(principal)| principal),
+        &audience,
+    );
     let read = state
         .data_access
         .begin_read(
             &state.db,
             &audit_org(tenant.as_ref()),
-            principal.as_ref().map(|Extension(principal)| principal),
+            principal.as_ref(),
             ReadRequest {
                 sources: history_sources(),
                 kind: ReadKind::Transcript,
@@ -613,13 +766,8 @@ pub async fn get_session_detail(
             },
         )
         .await?;
-    let mut detail = find_session_detail(
-        &state,
-        tenant.as_ref(),
-        principal.as_ref().map(|Extension(principal)| principal),
-        &id,
-    )
-    .await?;
+    let mut detail =
+        find_session_detail(&state, tenant.as_ref(), principal.as_ref(), &audience, &id).await?;
     let mut masked = 0usize;
     if read.masks() {
         mask_detail(&mut detail, &mut masked);
@@ -639,9 +787,10 @@ async fn find_session_detail(
     state: &AppState,
     tenant: Option<&Extension<TenantContext>>,
     principal: Option<&DataPrincipal>,
+    audience: &HistoryAudience,
     id: &str,
 ) -> ServerResult<ChatHistorySessionDetailResponse> {
-    let store = open_store_for_tenant(state, tenant, principal).await?;
+    let store = open_session_store_for_tenant(state, tenant, principal, audience).await?;
     let _ = index_recorded_sessions(state, store.scope().org_id()).await;
     if crate::session_deletion::deleted_on(state, id) {
         return Err(ServerError::SessionNotFound(id.to_string()));

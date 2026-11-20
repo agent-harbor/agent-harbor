@@ -51,6 +51,9 @@ pub struct RestHarness {
     /// The server's reconnect window (`specs/Live-Upgrades.md` OD-5), so a test
     /// can hand it to a recording aggregator as the daemon does.
     pub reconnect_window: crate::reconnect_window::ReconnectWindow,
+    /// The server's token issuer, so a test can mint a session capability
+    /// token for a session it created, as the executor does for a launch.
+    pub sdk_tokens: Arc<crate::sdk_auth::SdkTokenIssuer>,
     server_handle: JoinHandle<()>,
 }
 
@@ -251,6 +254,7 @@ impl RestHarness {
         if crate::wait_state::kept_on(&config) && observed_store.wait_state_stream().is_some() {
             inbox.read_rows();
         }
+        let sdk_tokens = Arc::new(crate::sdk_auth::SdkTokenIssuer::new_ephemeral());
         inbox.watch_store(&observed_store);
         let app_state = AppState {
             onboarding,
@@ -290,7 +294,7 @@ impl RestHarness {
             browser_hosts: None,
             direct_sessions: Default::default(),
             handoff_hosts: Default::default(),
-            sdk_tokens: Arc::new(crate::sdk_auth::SdkTokenIssuer::new_ephemeral()),
+            sdk_tokens: Arc::clone(&sdk_tokens),
             ui_auth: Arc::clone(&ui_auth),
             data_access: Default::default(),
             person_credentials: Default::default(),
@@ -301,6 +305,7 @@ impl RestHarness {
             cache_warmth: cache_warmth.clone(),
             proxy_usage: Default::default(),
             context_asks: Default::default(),
+            account_switches: Default::default(),
             inbox: inbox.clone(),
             reconnect_window: reconnect_window.clone(),
             upgrade_marks: Default::default(),
@@ -471,6 +476,7 @@ impl RestHarness {
             cache_warmth,
             inbox,
             reconnect_window,
+            sdk_tokens,
             server_handle,
         }
     }

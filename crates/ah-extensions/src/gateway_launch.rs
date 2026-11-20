@@ -13,14 +13,19 @@
 //! connector's declared MCP server with [`wrap_connector_servers`] before it is
 //! handed to the agent.
 //!
-//! What this binds is the agent's **MCP** route to the connector. Until the
-//! credential broker placeholders exist (`specs/Department-SaaS-Connectors.md`
-//! §"The interceptor", "What the gateway binds today"; M7), a launch resolves
-//! an Extension's credentials to their cleartext secrets in the sandbox, so a
-//! process that reads one could reach the SaaS API without this gateway. A
-//! connector with write-gated tools that declares a credential is therefore
-//! refused outright ([`refuse_cleartext_write_gated_credentials`]), and so is
-//! one launched without a session ([`require_session_for_write_gated`]).
+//! What this binds is the agent's **MCP** route to the connector. Its other
+//! route, the network, is closed by the credential: every connector credential
+//! is brokered (operator decision G; Department SaaS Connectors M7d), so the
+//! sandbox holds only `ah_broker_ref:<svc>:<cred>`
+//! ([`connector_credential_placeholder`]) and the session's egress broker,
+//! outside the sandbox, substitutes the secret towards the connector's allowed
+//! hosts alone. A launch path that cannot broker would put the secret into the
+//! sandbox in cleartext, and there a connector with write-gated tools that
+//! declares a credential is refused outright
+//! ([`refuse_cleartext_write_gated_credentials`] with
+//! [`ConnectorCredentialDelivery::Cleartext`]); a connector with write-gated
+//! tools launched without a session is refused on every path
+//! ([`require_session_for_write_gated`]).
 //!
 //! The wrapper fails closed: a connector server the proxy cannot sit in front of
 //! (an `http`/`sse` endpoint, or a stdio entry with no command) refuses the
@@ -37,6 +42,34 @@ use crate::schema::ExtraManifest;
 /// The environment variable that names the `ah` executable to run the gateway
 /// ([`gateway_executable`]).
 pub const GATEWAY_EXECUTABLE_ENV: &str = "AH_CONNECTOR_GATEWAY_EXE";
+
+/// The program every built-in connector manifest declares
+/// (`command = "ah-mcp-connector"`): the connector server that ships beside
+/// `ah` in every distribution (`specs/Department-SaaS-Connectors.md` § The
+/// connector server, operator decision S).
+pub const BUILTIN_CONNECTOR_SERVER: &str = "ah-mcp-connector";
+
+/// Where the connector Extension a gateway enforces was resolved from, which
+/// decides how its server's program is found ([`resolve_connector_server`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnectorOrigin {
+    /// A built-in Extension of the `ah-lib` that shipped with `ah`, not
+    /// shadowed by an installed one.
+    BuiltIn,
+    /// An installed Extension (a third-party one, or an installed copy that
+    /// shadows a built-in of the same name).
+    Installed,
+}
+
+/// The variable through which the REST server's task launch hands its
+/// credentialed connectors to the `ah agent start` it spawns (Department SaaS
+/// Connectors M7d): their Extension directories, as a platform path list
+/// (`std::env::join_paths`). The server resolves and materializes a task's
+/// Extensions itself and holds no vault; the launcher it spawns starts the
+/// session's egress broker for these connectors, materializes their
+/// credentials as broker placeholders and gives their servers (which reach
+/// it in its `--mcp-config`) the broker's proxy and CA.
+pub const HANDED_OFF_CONNECTORS_ENV: &str = "AH_BROKERED_CONNECTOR_EXTENSIONS";
 
 /// The subcommand words that reach the gateway: `ah extensions
 /// connector-gateway`.
@@ -64,17 +97,32 @@ pub enum GatewayLaunchError {
          Connector Tool Gateway ({0})"
     )]
     NoExecutable(String),
+    /// A built-in connector's server is not installed beside `ah`
+    /// ([`resolve_connector_server`]).
+    #[error(
+        "refusing to start the built-in connector '{extension}': its server `{BUILTIN_CONNECTOR_SERVER}` \
+         is not installed beside the `ah` executable (looked for {}). A built-in connector runs \
+         only the server that shipped with `ah`, never one found on PATH; reinstall Agent Harbor, \
+         or install a package that ships `{BUILTIN_CONNECTOR_SERVER}` beside `ah`",
+        .looked_for.iter().map(|path| path.display().to_string()).collect::<Vec<_>>().join(", ")
+    )]
+    BuiltinServerNotBesideAh {
+        /// The built-in connector Extension.
+        extension: String,
+        /// The paths that were checked, in order.
+        looked_for: Vec<PathBuf>,
+    },
     /// A connector with write-gated tools declares a credential that this
     /// launch would put into the sandbox in cleartext
     /// ([`refuse_cleartext_write_gated_credentials`]).
     #[error(
         "refusing to launch: connector '{extension}' has write-gated tools and declares the \
-         credential '{credential}', which a launch today injects into the agent's sandbox in \
-         cleartext. A process in the sandbox holding it could call the SaaS API directly and \
-         perform a write-gated effect without an approval. Write-gated connectors with \
-         credentials are refused until credential brokering (Department SaaS Connectors M7) \
-         keeps the secret out of the sandbox; launch the connector without its write-gated \
-         tools, or without the credential"
+         credential '{credential}', which this launch path cannot broker and would inject into \
+         the agent's sandbox in cleartext. A process in the sandbox holding it could call the \
+         SaaS API directly and perform a write-gated effect without an approval. A write-gated \
+         connector's credential reaches a session only through the session's egress broker \
+         (Department SaaS Connectors M7d); launch it where the broker runs (`ah <agent>` on the \
+         local executor), or without its write-gated tools or its credential"
     )]
     CleartextWriteGatedCredential {
         /// The connector Extension.
@@ -115,6 +163,58 @@ pub enum GatewayLaunchError {
         /// What routes the launch's LLM traffic around the shielding proxy.
         why: String,
     },
+    /// A `third_party_no_store` session enables connectors that declare
+    /// credentials ([`refuse_credentialed_connectors_in_third_party_session`]).
+    #[error(
+        "refusing to launch: this is a third_party_no_store session (a third-party grant is in \
+         force), and connector(s) {connectors:?} declare credentials. A connector credential \
+         reaches a session only through the egress broker, and the broker the launcher runs \
+         shares the launcher's uid, which a third-party session must not trust with the secret; \
+         connector credentials in such sessions wait for the out-of-uid credential broker to \
+         serve connector hosts (Department SaaS Connectors M8). Launch without these \
+         connectors, or in a trusted-local session"
+    )]
+    CredentialedConnectorInThirdPartySession {
+        /// The connector Extensions that declare at least one credential, in
+        /// launch order.
+        connectors: Vec<String>,
+    },
+}
+
+/// Refuse a `third_party_no_store` session that enables a connector declaring
+/// credentials, whatever its tool tiers (`specs/Department-SaaS-Connectors.md`
+/// § "Vault Sealing & OAuth2 Flows", item 3; operator decision F3).
+///
+/// Every connector credential is brokered (decision G), and the broker
+/// decision F chose runs beside the launcher under the launcher's uid. A
+/// session under a third-party grant must not have its credentials held at
+/// that uid, so until the out-of-uid broker serves connector hosts (M8) such
+/// a session cannot be given a connector credential at all: today's launch
+/// would put the secret into the sandbox in cleartext, and a brokered launch
+/// would trust the wrong process with it. Both launch paths call this before
+/// anything is translated, materialized or injected. Connectors without
+/// credentials, non-connector Extensions, and every connector in a
+/// trusted-local session are allowed.
+pub fn refuse_credentialed_connectors_in_third_party_session<'m>(
+    manifests: impl IntoIterator<Item = (&'m str, &'m ExtraManifest)>,
+    grant: ThirdPartyGrantPresence,
+) -> Result<(), GatewayLaunchError> {
+    if grant == ThirdPartyGrantPresence::Absent {
+        return Ok(());
+    }
+    let mut connectors: Vec<String> = Vec::new();
+    for (name, manifest) in manifests {
+        if manifest.connector_policy.is_some()
+            && !manifest.credentials.is_empty()
+            && !connectors.iter().any(|known| known == name)
+        {
+            connectors.push(name.to_string());
+        }
+    }
+    if connectors.is_empty() {
+        return Ok(());
+    }
+    Err(GatewayLaunchError::CredentialedConnectorInThirdPartySession { connectors })
 }
 
 /// Refuse a launch whose connectors declare `shield_patterns` when its LLM
@@ -161,6 +261,32 @@ pub fn refuse_shield_patterns_without_a_shielding_proxy<'m>(
     })
 }
 
+/// How a launch path delivers a connector's credentials to the session
+/// (operator decisions C and G).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnectorCredentialDelivery {
+    /// The session's egress broker holds the secrets; the sandbox is given
+    /// only `ah_broker_ref:<svc>:<cred>` (decision G). The local launch on
+    /// Linux and macOS, and the REST server's task launch, which hands its
+    /// connectors to that launch.
+    Brokered,
+    /// The secret would be materialized in the sandbox: a launch path with no
+    /// broker. Decision C refuses a write-gated connector's credential here.
+    Cleartext,
+}
+
+/// The broker placeholder a connector's `credential` is materialized as in
+/// the sandbox: `ah_broker_ref:<service>:<name>`, `<service>` being the vault
+/// service the credential declares (operator decision H). `None` for a
+/// credential that declares no service or whose names are not placeholder
+/// components, which manifest validation refuses for a connector.
+pub fn connector_credential_placeholder(credential: &crate::schema::Credential) -> Option<String> {
+    ah_domain_types::egress_host::broker_placeholder(
+        credential.service.as_deref()?,
+        &credential.name,
+    )
+}
+
 /// Whether `manifest` is a connector with at least one write-gated tool.
 fn has_write_gated_tools(manifest: &ExtraManifest) -> bool {
     manifest
@@ -196,21 +322,27 @@ pub fn require_session_for_write_gated<'m>(
 
 /// Refuse a launch that would put a write-gated connector's credential into
 /// the sandbox in cleartext (`specs/Department-SaaS-Connectors.md` §"The
-/// interceptor", "Write-gated connectors with credentials are refused").
+/// interceptor", "Write-gated connectors with credentials"; operator decision
+/// C).
 ///
-/// Until credential brokering exists (the milestone plan's M7), every
-/// `[[credentials]]` entry a launched Extension declares is resolved to its
-/// secret and handed to the sandbox (an environment variable, a file or a
-/// keychain entry). For a connector with `write_gated_tools` that would make
-/// the write gate decorative: the agent's MCP route goes through the gateway,
-/// but any process in the sandbox could read the secret and call the SaaS API
-/// itself. So such a connector is refused outright, on both launch paths,
-/// before anything is translated or materialized. A connector with only
-/// read-only and forbidden tools, or with write-gated tools and no declared
-/// credential, launches as before.
+/// A credential in the sandbox in cleartext would make the write gate
+/// decorative: the agent's MCP route goes through the gateway, but any process
+/// in the sandbox could read the secret and call the SaaS API itself. Every
+/// connector credential is brokered (decision G), so on a `delivery` of
+/// [`ConnectorCredentialDelivery::Brokered`] the sandbox holds only the
+/// placeholder and nothing is refused: decision C lifted with M7d. A launch
+/// path that would still materialize the secret
+/// ([`ConnectorCredentialDelivery::Cleartext`]) refuses such a connector
+/// outright, before anything is translated or materialized. A connector with
+/// only read-only and forbidden tools, or with write-gated tools and no
+/// declared credential, launches either way.
 pub fn refuse_cleartext_write_gated_credentials<'m>(
     manifests: impl IntoIterator<Item = (&'m str, &'m ExtraManifest)>,
+    delivery: ConnectorCredentialDelivery,
 ) -> Result<(), GatewayLaunchError> {
+    if delivery == ConnectorCredentialDelivery::Brokered {
+        return Ok(());
+    }
     for (name, manifest) in manifests {
         if !has_write_gated_tools(manifest) {
             continue;
@@ -257,6 +389,73 @@ pub fn gateway_executable() -> Result<PathBuf, GatewayLaunchError> {
         "{} is not `ah` and has no `ah` beside it",
         current.display()
     )))
+}
+
+/// The file name of the built-in connector server on this platform
+/// (`ah-mcp-connector`, `ah-mcp-connector.exe` on Windows).
+pub fn builtin_connector_server_file_name() -> String {
+    format!("{BUILTIN_CONNECTOR_SERVER}{}", std::env::consts::EXE_SUFFIX)
+}
+
+/// The program the Connector Tool Gateway starts for a connector's declared
+/// server command `program` (`specs/Department-SaaS-Connectors.md` § The
+/// connector server, "Where the server is found"; operator decision S).
+///
+/// A **built-in** connector's bare `ah-mcp-connector` is resolved only beside
+/// `ah_executable`, the gateway's own `ah`, in the directory of its canonical
+/// path: an `ah` reached through a symbolic link (Homebrew's `bin/ah` into
+/// `libexec/`) finds the server beside the real binary. It is never looked up
+/// on `PATH`. The server receives the connector's credential environment, so
+/// a `PATH` entry the workspace or the agent controls must not be able to
+/// stand in for it; when it is missing the launch is refused
+/// ([`GatewayLaunchError::BuiltinServerNotBesideAh`]) rather than falling back
+/// to `PATH`. Unlike the bundled `oq`, the directory of the link itself is
+/// not consulted: where the link lives is a `PATH` directory (Homebrew's
+/// shared `bin/`, which every formula writes, and macOS reports the invoked
+/// path as the executable's), so looking there first would be a `PATH`
+/// lookup again. A relative `ah_executable` is refused too, since it would be
+/// resolved against the working directory. There is deliberately no
+/// environment override: no variable may choose the program a built-in
+/// connector's credential is handed to.
+///
+/// Any other command, including a built-in's command that is not the bare
+/// `ah-mcp-connector` and every **installed** (third-party) Extension's
+/// command, keeps the ordinary resolution: it is returned unchanged, so the
+/// process spawn looks a bare name up on `PATH`.
+pub fn resolve_connector_server(
+    extension: &str,
+    origin: ConnectorOrigin,
+    program: &str,
+    ah_executable: &Path,
+) -> Result<PathBuf, GatewayLaunchError> {
+    if origin != ConnectorOrigin::BuiltIn || program != BUILTIN_CONNECTOR_SERVER {
+        return Ok(PathBuf::from(program));
+    }
+    let file_name = builtin_connector_server_file_name();
+    let refuse = |looked_for: Vec<PathBuf>| GatewayLaunchError::BuiltinServerNotBesideAh {
+        extension: extension.to_string(),
+        looked_for,
+    };
+    // A relative path would be resolved against the working directory, which
+    // the workspace controls; `current_exe` always names an absolute one.
+    if !ah_executable.is_absolute() {
+        return Err(refuse(vec![ah_executable.with_file_name(&file_name)]));
+    }
+    // Without a canonical path there is no real directory to look in, and the
+    // directory the (possibly linked) path names is not one we may use.
+    let Some(directory) = dunce::canonicalize(ah_executable)
+        .ok()
+        .and_then(|canonical| canonical.parent().map(Path::to_path_buf))
+    else {
+        return Err(refuse(
+            ah_executable.parent().map(|dir| dir.join(&file_name)).into_iter().collect(),
+        ));
+    };
+    let candidate = directory.join(&file_name);
+    if candidate.is_file() {
+        return Ok(candidate);
+    }
+    Err(refuse(vec![candidate]))
 }
 
 /// The connector Extensions among `manifests` (those declaring a
@@ -470,15 +669,26 @@ mod tests {
     /// `STRIPE_FINANCE_TOML` with a declared credential.
     fn with_credential(manifest: &str) -> String {
         format!(
-            "{manifest}\n[[credentials]]\nname = \"stripe-api-key\"\nkind = \"api_key\"\ninject_as = {{ env = \"STRIPE_API_KEY\" }}\n"
+            "{manifest}\n[[credentials]]\nname = \"stripe-api-key\"\nservice = \"stripe\"\nkind = \"api_key\"\ninject_as = {{ env = \"STRIPE_API_KEY\" }}\n"
         )
     }
 
+    /// Operator decision C as M7d leaves it: a write-gated connector's
+    /// credential is refused only where it would reach the sandbox in
+    /// cleartext; brokered (every connector credential, decision G) it
+    /// launches, and its placeholder names the declared service.
     #[test]
     fn a_write_gated_connector_with_a_credential_is_refused_until_brokering_exists() {
         use crate::test_support::MERCURY_TREASURY_TOML;
+        use ConnectorCredentialDelivery::{Brokered, Cleartext};
         let gated: ExtraManifest = toml::from_str(&with_credential(STRIPE_FINANCE_TOML)).unwrap();
-        let err = refuse_cleartext_write_gated_credentials([("stripe-finance", &gated)])
+        refuse_cleartext_write_gated_credentials([("stripe-finance", &gated)], Brokered)
+            .expect("a brokered write-gated connector launches (decision C lifted)");
+        assert_eq!(
+            connector_credential_placeholder(&gated.credentials[0]).as_deref(),
+            Some("ah_broker_ref:stripe:stripe-api-key")
+        );
+        let err = refuse_cleartext_write_gated_credentials([("stripe-finance", &gated)], Cleartext)
             .expect_err("a write-gated connector with a cleartext credential");
         assert_eq!(
             err,
@@ -490,26 +700,75 @@ mod tests {
         let message = err.to_string();
         assert!(message.contains("stripe-finance"), "{message}");
         assert!(message.contains("cleartext"), "{message}");
-        assert!(message.contains("M7"), "{message}");
+        assert!(message.contains("M7d"), "{message}");
 
         // Without a credential, or without write-gated tools, it launches.
         let no_credential: ExtraManifest = toml::from_str(STRIPE_FINANCE_TOML).unwrap();
         let read_only: ExtraManifest =
             toml::from_str(&with_credential(MERCURY_TREASURY_TOML)).unwrap();
-        refuse_cleartext_write_gated_credentials([
-            ("stripe-finance", &no_credential),
-            ("mercury-brex-treasury", &read_only),
-        ])
+        refuse_cleartext_write_gated_credentials(
+            [
+                ("stripe-finance", &no_credential),
+                ("mercury-brex-treasury", &read_only),
+            ],
+            Cleartext,
+        )
         .expect("nothing to refuse");
 
         // One refused connector refuses the whole launch, wherever it sits.
         assert!(
-            refuse_cleartext_write_gated_credentials([
-                ("mercury-brex-treasury", &read_only),
-                ("stripe-finance", &gated),
-            ])
+            refuse_cleartext_write_gated_credentials(
+                [
+                    ("mercury-brex-treasury", &read_only),
+                    ("stripe-finance", &gated),
+                ],
+                Cleartext,
+            )
             .is_err()
         );
+    }
+
+    /// Operator decision F3: under a third-party grant every connector that
+    /// declares a credential is refused, read-only or write-gated, all named;
+    /// a connector without one, and any connector without the grant, is not.
+    #[test]
+    fn a_credentialed_connector_is_refused_in_a_third_party_session() {
+        use crate::test_support::MERCURY_TREASURY_TOML;
+        let gated: ExtraManifest = toml::from_str(&with_credential(STRIPE_FINANCE_TOML)).unwrap();
+        let read_only: ExtraManifest =
+            toml::from_str(&with_credential(MERCURY_TREASURY_TOML)).unwrap();
+        let bare: ExtraManifest = toml::from_str(STRIPE_FINANCE_TOML).unwrap();
+        let set = [
+            ("mercury-brex-treasury", &read_only),
+            ("stripe-plain", &bare),
+            ("stripe-finance", &gated),
+        ];
+        let err = refuse_credentialed_connectors_in_third_party_session(
+            set,
+            ThirdPartyGrantPresence::Present,
+        )
+        .expect_err("credentialed connectors under a grant");
+        assert_eq!(
+            err,
+            GatewayLaunchError::CredentialedConnectorInThirdPartySession {
+                connectors: vec![
+                    "mercury-brex-treasury".to_string(),
+                    "stripe-finance".to_string()
+                ],
+            }
+        );
+        let message = err.to_string();
+        assert!(
+            message.contains("third_party_no_store") && message.contains("M8"),
+            "{message}"
+        );
+        refuse_credentialed_connectors_in_third_party_session(
+            [("stripe-plain", &bare)],
+            ThirdPartyGrantPresence::Present,
+        )
+        .expect("a connector without credentials launches under a grant");
+        refuse_credentialed_connectors_in_third_party_session(set, ThirdPartyGrantPresence::Absent)
+            .expect("a trusted-local session is not refused");
     }
 
     #[test]
@@ -603,5 +862,158 @@ mod tests {
             "capture is off",
         )
         .expect("connectors declaring no pattern are not refused");
+    }
+
+    /// A fake installation: an `ah` file, and the built-in connector server
+    /// beside it when `with_server`. Real files in a temporary directory.
+    fn install_dir(with_server: bool) -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let ah = dir.path().join(format!("ah{}", std::env::consts::EXE_SUFFIX));
+        std::fs::write(&ah, b"").unwrap();
+        if with_server {
+            std::fs::write(dir.path().join(builtin_connector_server_file_name()), b"").unwrap();
+        }
+        (dir, ah)
+    }
+
+    /// Decision S: a built-in connector's bare `ah-mcp-connector` is the file
+    /// beside `ah`, as an absolute path, so the spawn never searches `PATH`.
+    #[test]
+    fn a_builtin_connectors_server_resolves_beside_ah() {
+        let (dir, ah) = install_dir(true);
+        let resolved = resolve_connector_server(
+            "stripe-finance",
+            ConnectorOrigin::BuiltIn,
+            "ah-mcp-connector",
+            &ah,
+        )
+        .unwrap();
+        assert_eq!(
+            resolved,
+            std::fs::canonicalize(dir.path())
+                .unwrap()
+                .join(builtin_connector_server_file_name())
+        );
+        assert!(resolved.is_absolute());
+    }
+
+    /// Decision S: without the server beside `ah` the launch is refused,
+    /// naming the connector and where it looked; nothing falls back to `PATH`.
+    #[test]
+    fn a_builtin_connectors_server_missing_beside_ah_is_refused() {
+        let (dir, ah) = install_dir(false);
+        let err = resolve_connector_server(
+            "stripe-finance",
+            ConnectorOrigin::BuiltIn,
+            "ah-mcp-connector",
+            &ah,
+        )
+        .expect_err("no server beside ah");
+        // The directory of `ah`'s canonical path (a temporary directory may
+        // itself be reached through a link).
+        let expected = std::fs::canonicalize(dir.path())
+            .unwrap()
+            .join(builtin_connector_server_file_name());
+        match &err {
+            GatewayLaunchError::BuiltinServerNotBesideAh {
+                extension,
+                looked_for,
+            } => {
+                assert_eq!(extension, "stripe-finance");
+                assert!(looked_for.contains(&expected), "{looked_for:?}");
+            }
+            other => panic!("unexpected error {other:?}"),
+        }
+        let message = err.to_string();
+        assert!(message.contains("stripe-finance"), "{message}");
+        assert!(message.contains("never one found on PATH"), "{message}");
+        assert!(
+            message.contains(&expected.display().to_string()),
+            "{message}"
+        );
+
+        // A relative `ah` names no directory of its own to look in.
+        assert!(matches!(
+            resolve_connector_server(
+                "stripe-finance",
+                ConnectorOrigin::BuiltIn,
+                "ah-mcp-connector",
+                Path::new("ah")
+            ),
+            Err(GatewayLaunchError::BuiltinServerNotBesideAh { .. })
+        ));
+    }
+
+    /// An `ah` reached through a symbolic link (Homebrew's `bin/ah` into
+    /// `libexec/`) finds the server beside the real binary.
+    #[cfg(unix)]
+    #[test]
+    fn a_builtin_connectors_server_resolves_beside_the_target_of_a_linked_ah() {
+        let (real, real_ah) = install_dir(true);
+        let links = tempfile::tempdir().unwrap();
+        let linked_ah = links.path().join("ah");
+        std::os::unix::fs::symlink(&real_ah, &linked_ah).unwrap();
+        let resolved = resolve_connector_server(
+            "stripe-finance",
+            ConnectorOrigin::BuiltIn,
+            "ah-mcp-connector",
+            &linked_ah,
+        )
+        .unwrap();
+        assert_eq!(
+            resolved,
+            std::fs::canonicalize(real.path())
+                .unwrap()
+                .join(builtin_connector_server_file_name())
+        );
+    }
+
+    /// The directory a link to `ah` lives in is not consulted: it is a `PATH`
+    /// directory (Homebrew's shared `bin/`), so a server planted beside the
+    /// link but not beside the real binary is refused, not started.
+    #[cfg(unix)]
+    #[test]
+    fn a_server_beside_a_link_to_ah_but_not_beside_the_real_binary_is_refused() {
+        let (real, real_ah) = install_dir(false);
+        let links = tempfile::tempdir().unwrap();
+        let linked_ah = links.path().join("ah");
+        std::os::unix::fs::symlink(&real_ah, &linked_ah).unwrap();
+        std::fs::write(links.path().join(builtin_connector_server_file_name()), b"").unwrap();
+        let err = resolve_connector_server(
+            "stripe-finance",
+            ConnectorOrigin::BuiltIn,
+            "ah-mcp-connector",
+            &linked_ah,
+        )
+        .expect_err("only the real binary's directory counts");
+        match err {
+            GatewayLaunchError::BuiltinServerNotBesideAh { looked_for, .. } => assert_eq!(
+                looked_for,
+                [std::fs::canonicalize(real.path())
+                    .unwrap()
+                    .join(builtin_connector_server_file_name())]
+            ),
+            other => panic!("unexpected error {other:?}"),
+        }
+    }
+
+    /// An installed (third-party) Extension's command, and a built-in's
+    /// command that is not the bare server name, keep the ordinary resolution:
+    /// the program is returned as declared, even with a server beside `ah`.
+    #[test]
+    fn other_commands_keep_the_ordinary_resolution() {
+        let (_dir, ah) = install_dir(true);
+        for (origin, program) in [
+            (ConnectorOrigin::Installed, "ah-mcp-connector"),
+            (ConnectorOrigin::Installed, "acme-connector"),
+            (ConnectorOrigin::BuiltIn, "/opt/elsewhere/ah-mcp-connector"),
+            (ConnectorOrigin::BuiltIn, "ah-mcp-connector-x"),
+        ] {
+            assert_eq!(
+                resolve_connector_server("acme-ledger", origin, program, &ah).unwrap(),
+                PathBuf::from(program),
+                "{origin:?} {program}"
+            );
+        }
     }
 }

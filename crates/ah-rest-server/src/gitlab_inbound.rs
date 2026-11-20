@@ -3,7 +3,7 @@
 
 //! GitLab inbound-event dispatcher.
 //!
-//! The `/api/v1/chat/gitlab/webhook/{secret}` handler verifies the
+//! The `/api/v1/chat/gitlab/webhook/{install_id}/{secret}` handler verifies the
 //! HMAC signature (modern `webhook-signature` or legacy
 //! `X-Gitlab-Token`), dedups by `webhook-id`, parses the envelope
 //! into a [`ParsedGitLabEvent`], then calls

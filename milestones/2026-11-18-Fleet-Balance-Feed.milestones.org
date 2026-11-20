@@ -1,0 +1,246 @@
+#+TITLE: Fleet Balance Feed Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: OPERATOR PRIORITY (2026-11-19): this plan's driver runs on nixos-ci-bare-004 now, in parallel with STL-M12 to STL-M14 on m3. FBAL-M0 (the operator approves Balance-Model.md and Remedies.md, or names what changes; the driver prepares the schema and the open-question answers meanwhile), then FBAL-M1 to FBAL-M3, which STL-M14 waits on, then FBAL-M4 and FBAL-M5.
+  :last_updated: 2026-11-19
+  :current_milestone: FBAL-M0
+  :executive_summary: The daemon side of the Fleet popup: the balance model, its aggregation from the fleet, GET /api/v1/fleet/balance, the balance SSE event, and the remedy record the popup lists. No crate implements any of it today. STL-M14 (the popup's live feed) depends on FBAL-M3.
+  :status: planned
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: The daemon measures the balance of inference, compute and backlog per capacity pool, serves it over REST and SSE, and records remedies, so the tray's Fleet popup and the CLI show one set of numbers. Every requirement is held by a test that failed first.
+  :related_specs: [[file:../specs/Fleet-Balance/Fleet-Balance.md][Fleet-Balance.md]], [[file:../specs/Fleet-Balance/Balance-Model.md][Balance-Model.md]], [[file:../specs/Fleet-Balance/Remedies.md][Remedies.md]], [[file:../specs/Fleet-Balance/Fleet-Popup.md][Fleet-Popup.md]], [[file:../specs/Fleet-Capacity.md][Fleet-Capacity.md]], [[file:../specs/Fleet-Observability.md][Fleet-Observability.md]], [[file:../specs/CLI/fleet.md][CLI/fleet.md]]
+  :END:
+
+  Origin. The 2026-11-18 tray audit (=~/ah/tray-audit.md=) found that the
+  endpoint, the model and the remedies named in Fleet-Popup.md exist in no
+  crate and in no plan. The operator decided (2026-11-18, Q3) that this is a
+  separate plan, with its own executor, that the popup milestone STL-M14
+  depends on. The popup itself is built against fixtures first (STL-M12), so
+  the two plans proceed in parallel until STL-M14.
+
+  Scope. The three Balance-Model supplies, pools, state and hysteresis, the
+  perishable surplus, the REST snapshot and SSE event, and the remedy record
+  with its REST surface. The individual remedy kinds (Inference-Remedies.md,
+  Compute-Remedies.md, Backlog-Remedies.md), spend authority, economics and
+  the hunting campaigns are not in this plan; each needs its own plan once the
+  record exists. The history endpoint, the Prometheus metrics and
+  =ah fleet balance= are FBAL-M4 and may follow STL-M14.
+
+  Method for every milestone: the first deliverable is the failing test, shown
+  red before the fix. Real boundaries (database, sockets, the fleet listener)
+  are used wherever they are cheap; a test double is justified in the test
+  file's header.
+
+  Executors:
+  | Host              | Milestones                          | Why                                                                          |
+  |-------------------+-------------------------------------+------------------------------------------------------------------------------|
+  | m4                | FBAL-M0, plan upkeep, reviews       | spec and plan edits, =ah lint=; m4's disk is too full for Rust builds        |
+  | nixos-ci-bare-004 | FBAL-M1 to FBAL-M5 (own driver)     | operator priority 2026-11-19; daemon and hub crates, the Postgres-backed tests, the enrolled test executors |
+  | m3                | a macOS pass of FBAL-M3             | confirms the endpoint from the macOS daemon the tray talks to                |
+  | home-pc           | Linux host of last resort           | BPP-M2 is driven there; use it only when that campaign is idle              |
+
+  Rules for executors: run =just= recipes through the dev shell (unset
+  =IN_NIX_SHELL=: =env -u IN_NIX_SHELL ./scripts/nix-env.sh -c 'just <recipe>'=),
+  and run =git submodule update --init --reference ../platform platform= after
+  =repro branch=.
+
+* Milestones
+
+** FBAL-M0: Approve the balance specs
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :complexity: small
+   :requires: os.macos
+   :END:
+
+   Balance-Model.md and Remedies.md are Draft. The operator approved
+   Fleet-Popup.md on 2026-11-18 but no other file of the suite. An agent cannot
+   approve a spec.
+
+*** Deliverables
+    - [ ] The operator approves Balance-Model.md and Remedies.md, or lists the changes, and the outcome is recorded in each file's status with the date.
+    - [ ] The suite's open questions that block the model (Fleet-Balance.md Open Questions 1 and 4) are answered or deferred explicitly.
+    - [ ] The snapshot JSON in Balance-Model.md gains a JSON Schema under =specs/schemas= and the schema is linked from the spec.
+    - [ ] The snapshot shape in Balance-Model.md and the schema gain the fields the popup shows that it lacks today (Fleet-Popup.md, approved 2026-11-18): a =fleet= block with =machines= (executors by host-room verdict, offline count, names when six or fewer), =accounts= (in rotation, exhausted with the soonest reset, needing a login) and =work= (running, ready, waiting on the operator), plus =sample_interval_seconds=. The header numbers and the degraded suffix stay on the tray feed. The operator approves the additions with the rest.
+
+*** Verification
+    - test_name: ah lint milestones/2026-11-18-Fleet-Balance-Feed.milestones.org
+      description: This plan stays lint-clean as it is updated.
+      status: pending
+
+    - test_name: just lint-specs
+      file: Justfile
+      description: The spec edits and the schema pass the repository's spec checks.
+      status: pending
+
+*** Modules to Study & Entry Points
+    - =specs/Fleet-Balance/Balance-Model.md= Interfaces and Snapshot shape.
+
+** FBAL-M1: The balance model as a library
+   :PROPERTIES:
+   :status: planned
+   :depends_on: FBAL-M0
+   :complexity: large
+   :requires: os.linux
+   :END:
+
+   Pure computation first, so the model is tested without a daemon.
+
+*** Deliverables
+    - [ ] Finding recorded: which crate owns the model, chosen so the daemon and the CLI can both use it.
+    - [ ] Tests first, table-driven, for the compute, inference and backlog supplies over synthetic verdicts, footprints and windows: a window resetting inside the horizon, an exhausted account, an unknown executor, the footprint fallbacks.
+    - [ ] Capacity pools: an executor that satisfies two pools is split by ready work and never counted twice; a pool with ready work and no executor reports a compute deficit equal to its demand.
+    - [ ] The binding resource and the state, with every boundary of =tolerance=, the =window= hysteresis under a test clock, and =unknown-limit=.
+    - [ ] Perishable surplus.
+
+*** Verification
+    - test_name: test_supplies_over_synthetic_inputs
+      description: Table of compute, inference and backlog results for each edge case in the spec.
+      status: pending
+
+    - test_name: test_executor_in_two_pools_is_not_double_counted
+      description: Total counted compute equals the executor's capacity, split by ready work.
+      status: pending
+      falsifying_mutation: Counting the executor in each pool makes it fail.
+
+    - test_name: test_state_hysteresis_holds_the_previous_state_inside_the_window
+      description: A state change inside the hysteresis window is not reported; after it, it is.
+      status: pending
+
+    - test_name: test_pool_with_demand_and_no_executor_reports_compute_deficit
+      description: The deficit equals the pool's ready demand.
+      status: pending
+
+*** Modules to Study & Entry Points
+    - =specs/Fleet-Balance/Balance-Model.md= (every section above Interfaces).
+    - The fleet capacity and verdict code that Fleet-Capacity.md describes.
+
+** FBAL-M2: Aggregate the balance from the live fleet
+   :PROPERTIES:
+   :status: planned
+   :depends_on: FBAL-M1
+   :complexity: large
+   :requires: os.linux
+   :END:
+
+*** Deliverables
+    - [ ] Tests first with enrolled test executors, the LLM proxy scenario mock reporting limit headers, and a fixture milestones file.
+    - [ ] Inputs gathered from executors, account verdicts and window resets, and ready work; each missing input is reported under =unknown= rather than guessed.
+    - [ ] The =fleet= block (machines, accounts, work) and =sample_interval_seconds= are filled from the same inputs, with tests first for each count, including offline executors, an account needing a login and an empty fleet.
+    - [ ] Recomputed on a sample interval and on every relevant change; the snapshot is cached.
+    - [ ] Visibility follows Fleet-Capacity.md Surfaces.
+
+*** Verification
+    - test_name: e2e_each_scarce_resource_is_named_binding
+      description: Making inference, compute and backlog scarce in turn names each as the binding resource in the snapshot.
+      status: pending
+
+    - test_name: test_unknown_inputs_are_reported_not_guessed
+      description: An executor with unknown capacity and an account with an unknown limit appear under =unknown= and are not counted as zero.
+      status: pending
+
+*** Modules to Study & Entry Points
+    - =crates/ah-rest-server/src/tray_metrics.rs= (how the tray's feed is built today).
+    - The executor enrollment and fleet listener code under =crates/=, and =specs/Fleet-Capacity.md=.
+
+** FBAL-M3: REST snapshot and the balance SSE event
+   :PROPERTIES:
+   :status: planned
+   :depends_on: FBAL-M2
+   :complexity: medium
+   :requires: os.linux os.macos
+   :END:
+
+   This is the contract STL-M14 reads.
+
+*** Deliverables
+    - [ ] Tests first for the response shape against the JSON Schema from FBAL-M0.
+    - [ ] =GET /api/v1/fleet/balance= returns the current snapshot.
+    - [ ] A =balance= event on the fleet event stream fires on every state change and at most once per sample interval otherwise.
+    - [ ] Requests from the tray are tagged as tray traffic so they do not hold the daemon awake (STL-M3).
+    - [ ] The endpoint and event are added to the REST API spec index.
+    - [ ] With no server the snapshot is the local machine's alone (Fleet-Popup.md, Data feed): compute from this host, inference from the local account store, backlog from the local workspaces.
+
+*** Verification
+    - test_name: e2e_balance_endpoint_matches_the_schema
+      description: A running daemon with fixture executors answers the endpoint with a document that validates against the schema.
+      status: pending
+
+    - test_name: e2e_balance_event_fires_on_state_change_and_not_more_than_once_per_interval
+      description: Two state changes produce two events; unchanged state produces one per interval.
+      status: pending
+
+    - test_name: test_balance_endpoint_refuses_a_caller_without_visibility
+      description: A caller who may not see the fleet gets the documented refusal.
+      status: pending
+
+*** Modules to Study & Entry Points
+    - =crates/ah-rest-server= routes and its SSE streams.
+    - =specs/Fleet-Balance/Fleet-Popup.md= "Data feed".
+
+** FBAL-M4: Remedy record, history, metrics and the CLI
+   :PROPERTIES:
+   :status: planned
+   :depends_on: FBAL-M3
+   :complexity: large
+   :requires: os.linux
+   :END:
+
+   The popup lists up to two remedies; this milestone gives it a record to
+   read. It does not create remedies by itself: each remedy kind is a later plan.
+
+*** Deliverables
+    - [ ] Tests first for the remedy record and its lifecycle (Remedies.md), without any remedy kind.
+    - [ ] =GET= of the remedies for the popup, in the shape Fleet-Popup.md uses.
+    - [ ] =GET /api/v1/fleet/balance/history= with samples and waste events.
+    - [ ] The metrics listed in Balance-Model.md Interfaces.
+    - [ ] =ah fleet balance= against the endpoint.
+
+*** Verification
+    - test_name: test_remedy_lifecycle_transitions_follow_the_spec
+      description: Each allowed transition succeeds and each other one is refused.
+      status: pending
+
+    - test_name: test_window_rollover_records_a_quota_expired_event
+      description: A rollover with known unused quota records one event of the expected size.
+      status: pending
+
+    - test_name: e2e_ah_fleet_balance_prints_the_snapshot
+      description: The CLI output shows the same binding resource as the REST snapshot.
+      status: pending
+
+*** Modules to Study & Entry Points
+    - =specs/Fleet-Balance/Remedies.md=, =specs/CLI/fleet.md=, =specs/Fleet-Observability.md= section 5.
+
+** FBAL-M5: Remedy actions the popup can run
+   :PROPERTIES:
+   :status: planned
+   :depends_on: FBAL-M4
+   :complexity: medium
+   :requires: os.linux
+   :END:
+
+   Added 2026-11-19. Fleet-Popup.md lets an action that needs no money and no
+   decision run from the popup. The daemon needs an endpoint for it.
+
+*** Deliverables
+    - [ ] Tests first: an action endpoint under the remedies resource that runs only actions at =execute= autonomy that are free and need no decision, and refuses every other action with the documented error.
+    - [ ] The remedy record's lifecycle follows (offered to accepted to running).
+    - [ ] The endpoint is added to the REST API spec index.
+
+*** Verification
+    - test_name: test_popup_action_endpoint_refuses_costing_and_deciding_actions
+      description: A costing action and an action needing a decision are refused; a free automatic one starts and moves the remedy to accepted.
+      status: pending
+
+*** Modules to Study & Entry Points
+    - =specs/Fleet-Balance/Remedies.md= (Autonomy, Prices).
+
+* References
+  - =~/ah/tray-audit.md= and =~/ah/tray-decisions.md= (Q3).
+  - [[file:2026-11-18-Slint-Tray-and-Launcher.milestones.org][Slint Tray and Launcher]]: STL-M14 depends on FBAL-M3.

@@ -338,6 +338,7 @@ impl AgentStartArgs {
             extra_mcp_servers: vec![],
             monitor_bootstrap: None,
             manager_feed: None,
+            acp_stdio: false,
             prefix_normalization: None,
             launch_affinity: Default::default(),
             proxy_note: None,
@@ -856,6 +857,7 @@ impl AgentSessionDispatcher for QuicExecuteAgentDispatcher {
             credential_projection: None,
             output_files: args.collect_output_files_as_wire_paths()?,
             prompt_snapshot: None,
+            session_deadline_unix: None,
         };
         tracing::info!(
             vm_id = %vm_id,

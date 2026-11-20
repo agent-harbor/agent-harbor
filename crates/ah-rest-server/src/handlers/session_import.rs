@@ -747,7 +747,7 @@ async fn complete_reimport(
     // The session index's entry goes with the recording it was built from
     // (Fleet-Session-Archive.md §4): the new upload's finalize, or the next
     // search, indexes the new recording.
-    ah_local_db::EncryptedChatHistoryStore::delete_session_index(tx.as_mut(), org_id, session_id)
+    crate::session_index::delete_entry(state, tx.as_mut(), org_id, session_id)
         .await
         .map_err(|error| {
             internal_message(&format!("removing the session's index entry: {error}"))

@@ -1,0 +1,93 @@
+#+TITLE: The remote browser view has no browser chrome for the person who steers an ah browser session
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-18
+  :observed_in: agent-harbor @ b5e2eb4fc62 (origin/agents; the files cited are unchanged since 4af4d98a6a8)
+  :area: the =ah browser= handoff's remote view (=electron-app/src/main/browser-automation/remote-view.ts=) as the WebUI inbox opens it; the Electron automation host's windows; product work outside the Background Process Packaging milestones
+  :END:
+
+* Observed
+
+  Reported by the operator, Zahary Karadjov, on 2026-11-18, verbatim: "The
+  ability of the WebUI to show remote browsers that require a brief period of
+  human steering during an agent `ah browser` automation session suffer from
+  the lack of typical browser chrome (back/forward buttons, address bar, etc).
+  We can customize electron to make it usable more like a regular web browser,
+  so we don't rely on external browsers that might be missing or not
+  compatible with the Playwright version bundled with agent harbor".
+
+  The code agrees. The control page the remote view serves (the HTML string
+  under the comment "The control page: the live viewport in a canvas, plus
+  Done and Decline" in =remote-view.ts=) has a =<canvas>= and two buttons,
+  Done and Decline. The messages it accepts (=RemoteViewInput=) are =mouse=,
+  =text=, =key=, =done= and =decline=: there is no way to go back or forward,
+  reload, see the page's URL or origin, or enter one.
+
+* Expected
+
+  [[file:../specs/Browser-Automation/Browser-Command.md][Browser-Command.md]] BRW-AREQ2: a challenge "opens the live page for the
+  person through remote view ... the agent resumes on the same page once the
+  person is done", which "Handing the page to a person" implements with the
+  CDP screencast of [[file:../specs/Browser-Automation/README.md][README.md]] § "User Intervention — Remote Display".
+  That section names the gap itself ("CDP screencast shows only the page
+  viewport (*not* browser chrome like the address bar, back/forward, or
+  reload)") and judges viewport-only "fine for CAPTCHA / mid-run
+  intervention". The operator's report says it is not enough for that
+  steering either.
+
+  [[file:../specs/Credential-Automation.md][Credential-Automation.md]] § "Login-Browser Engine & Anti-Detection", item 4,
+  already specifies the remedy for a chromeless surface: "WebUI synthetic
+  navigation controls wired over CDP (=Page.navigate=,
+  =Page.goBack=/=goForward=, =Page.reload=) for any residual chromeless
+  surface", and CRED-AREQ5 requires "native or synthetic browser navigation
+  controls" for login. The remote view implements neither.
+
+  Not specified. Proposed, from the operator's words: the Electron host can
+  also be shown as a regular browser window (toolbar with back, forward,
+  reload and an address bar showing the origin) wherever a person steers an
+  automation page, so that Agent Harbor does not depend on an installed
+  external browser for it. This changes a decision in
+  [[file:../specs/Browser-Automation/README.md][README.md]] § "Session Acquisition and Browser Strategy", which requires a
+  real, non-Electron browser for interactive login with providers that block
+  embedded frameworks (Google), so the scope needs the operator's decision.
+
+* Evidence
+
+  - The operator's report above (=~/.local/state/voice-mgr/bpp-18h-options.md=,
+    "The operator's answer (Zahary Karadjov, 2026-11-18)").
+  - =electron-app/src/main/browser-automation/remote-view.ts= on origin/agents:
+    the control page and =RemoteViewInput=. Read, not run.
+
+* Suggested direction
+
+  Two steps of different size:
+  1. Navigation controls in the remote view, as Credential-Automation.md item
+     4 specifies: back, forward, reload and a read-only address bar showing
+     the current URL and origin, wired over CDP (or =webContents=
+     navigation), and an editable address bar if the operator wants the
+     person to be able to type a URL during a handoff. Small and contained.
+  2. A "regular browser" mode of the Electron host for headed and local
+     surfaces (=ah browser --headed=, the =LocalDesktop= login surface): a
+     window whose toolbar is our own UI and whose page is the automation
+     page, so Playwright keeps driving the same page. This is application
+     code on the prebuilt Electron; it does not need Electron to be built
+     from source (the release pipeline builds none today). Its Playwright
+     compatibility holds by construction, because Playwright drives the
+     Chromium the app ships. Trade-off: Google refuses OAuth sign-in in
+     embedded browsers by policy ([[file:../specs/Browser-Automation/README.md][README.md]] § "Rationale"), so the
+     external real browser stays necessary for those sign-ins unless the
+     operator decides otherwise.
+
+* Related
+
+  - =issues/2026-11-18-sites-detect-and-block-the-electron-automation-browser-under-playwright.org=
+    (the operator's first Electron request, same day).
+  - =issues/2026-11-17-browser-handoff-timeout-and-decline-are-recorded-fails-its-decline-under-load-and-passes-alone.org=
+    (the remote view's decline path).
+  - [[file:../specs/Credential-Automation.md][Credential-Automation.md]] § "Escalation Surfaces";
+    [[file:../specs/Agent-Browsers/Agent-Browser-Profiles.md][Agent-Browser-Profiles.md]] § "Login Acquisition Workflow".
+  - Not part of the Background Process Packaging milestones: the operator
+    raised it while deciding how the release builds the Electron Linux app
+    (BPP, 2026-11-18), and marked it as product work.

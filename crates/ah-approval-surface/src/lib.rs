@@ -15,6 +15,9 @@
 //!   the DevTools Protocol on the browser's debugging pipe;
 //! - [`browser`]: the surface browser's command line and its debugging pipe,
 //!   never a debugging port (APR-AREQ6);
+//! - [`nodump`]: the server and the surface browser are non-dumpable on Linux,
+//!   so another process of the user can neither attach to them nor read their
+//!   `/proc` entries (APR-AREQ6);
 //! - [`guard`]: [`guard::GuardedSurface`], the only way an agent's action
 //!   reaches the page. It never types into a sensitive field, and, given a
 //!   [`guard::PaymentAuthority`] (built after the session's payment grant was
@@ -27,8 +30,9 @@
 //! `ah-rest-server`; the window identity that keeps the surface out of every
 //! recording is in `ah-screen-activity`.
 
-// Unsafe code is refused everywhere but the two functions of [`browser`] that
-// place the debugging pipe on a child's file descriptors.
+// Unsafe code is refused everywhere but the functions of [`browser`] that
+// place the debugging pipe on a child's file descriptors and of [`nodump`] that
+// make a process non-dumpable and prepare the browser's preload.
 #![deny(unsafe_code)]
 #![warn(missing_docs)]
 
@@ -38,6 +42,7 @@ pub mod completion;
 pub mod driver;
 pub mod field;
 pub mod guard;
+pub mod nodump;
 pub mod payment;
 #[cfg(feature = "test-support")]
 pub mod testkit;

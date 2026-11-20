@@ -99,12 +99,7 @@ impl<'a> AdapterStore<'a> {
     }
 
     fn keyed(&self, label: &str, parts: &[&str]) -> [u8; 32] {
-        let mut message = label.as_bytes().to_vec();
-        for part in parts {
-            message.push(0);
-            message.extend_from_slice(part.as_bytes());
-        }
-        hmac_sha256(self.store.keys().blind_index_key().as_bytes(), &message)
+        keyed_mac(self.store.keys().blind_index_key().as_bytes(), label, parts)
     }
 
     /// The keyed tag of a partition: equal partitions have equal tags, and
@@ -122,15 +117,13 @@ impl<'a> AdapterStore<'a> {
         platform: &str,
         platform_conversation_id: &str,
     ) -> HistoryResult<String> {
-        let prefix = id_prefix(source)?;
-        let mac = self.keyed(
-            "AH/history/conversation-id/v1",
-            &[source, partition, platform, platform_conversation_id],
-        );
-        Ok(format!(
-            "{prefix}-{}",
-            hex::encode(&mac[..BLIND_TOKEN_HMAC_LEN])
-        ))
+        mint_conversation_id(
+            self.store.keys().blind_index_key().as_bytes(),
+            source,
+            partition,
+            platform,
+            platform_conversation_id,
+        )
     }
 
     fn payload_seal(&self, id: &str, source: &str) -> (crate::SymmetricKey, Vec<u8>) {
@@ -236,22 +229,7 @@ impl<'a> AdapterStore<'a> {
         transcript: &ConversationTranscript,
     ) -> HistoryResult<String> {
         let conversation = &transcript.conversation;
-        let partition = conversation.partition.as_deref().ok_or_else(|| {
-            HistoryError::InvalidPage(format!(
-                "a {} conversation needs its account partition",
-                conversation.source
-            ))
-        })?;
-        let platform_id = conversation
-            .platform_conversation_id
-            .as_deref()
-            .filter(|id| !id.is_empty())
-            .ok_or_else(|| {
-                HistoryError::InvalidPage(format!(
-                    "a {} conversation needs the platform's conversation id",
-                    conversation.source
-                ))
-            })?;
+        let (partition, platform_id) = adapter_identity(transcript)?;
         let source = conversation.source.clone();
         let id = self.conversation_id(&source, partition, &conversation.platform, platform_id)?;
         let tag = self.partition_tag(&source, partition);
@@ -303,9 +281,7 @@ impl<'a> AdapterStore<'a> {
         )?;
         let now = format_chat_timestamp(Utc::now());
         let first = canonical(merged.conversation.first_activity.as_deref());
-        let last = canonical(merged.conversation.last_activity.as_deref())
-            .or_else(|| first.clone())
-            .unwrap_or_else(|| format_chat_timestamp(DateTime::<Utc>::UNIX_EPOCH));
+        let last = activity_key(&merged);
         sqlx::query(
             "INSERT INTO history_conversations \
                (conversation_id, source, partition_tag, sealed_partition, first_activity, \
@@ -410,6 +386,77 @@ impl<'a> AdapterStore<'a> {
     }
 }
 
+/// `HMAC-SHA-256(key, label ‖ 0 ‖ part₁ ‖ 0 ‖ part₂ …)`, the keyed value the
+/// adapter store derives its ids and partition tags from.
+fn keyed_mac(key: &[u8], label: &str, parts: &[&str]) -> [u8; 32] {
+    let mut message = label.as_bytes().to_vec();
+    for part in parts {
+        message.push(0);
+        message.extend_from_slice(part.as_bytes());
+    }
+    hmac_sha256(key, &message)
+}
+
+/// The store id of an adapter source's platform conversation (`msg-…`,
+/// `mail-…`, `forum-…`): a keyed HMAC of the source, the partition, the
+/// platform and the platform's conversation id under `key`.
+///
+/// The SDS8 store keys it with its blind-index key; the SDS3 store
+/// (`super::fts_store`) keys it with the same key, carried over by the
+/// migration, so a conversation keeps its id across the move and a later sync
+/// of the same platform conversation merges into it.
+pub(super) fn mint_conversation_id(
+    key: &[u8],
+    source: &str,
+    partition: &str,
+    platform: &str,
+    platform_conversation_id: &str,
+) -> HistoryResult<String> {
+    let prefix = id_prefix(source)?;
+    let mac = keyed_mac(
+        key,
+        "AH/history/conversation-id/v1",
+        &[source, partition, platform, platform_conversation_id],
+    );
+    Ok(format!(
+        "{prefix}-{}",
+        hex::encode(&mac[..BLIND_TOKEN_HMAC_LEN])
+    ))
+}
+
+/// The partition and the platform's conversation id an adapter source's
+/// conversation must carry to be stored.
+pub(super) fn adapter_identity(transcript: &ConversationTranscript) -> HistoryResult<(&str, &str)> {
+    let conversation = &transcript.conversation;
+    let partition = conversation.partition.as_deref().ok_or_else(|| {
+        HistoryError::InvalidPage(format!(
+            "a {} conversation needs its account partition",
+            conversation.source
+        ))
+    })?;
+    let platform_id = conversation
+        .platform_conversation_id
+        .as_deref()
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| {
+            HistoryError::InvalidPage(format!(
+                "a {} conversation needs the platform's conversation id",
+                conversation.source
+            ))
+        })?;
+    Ok((partition, platform_id))
+}
+
+/// The canonical activity of an adapter conversation, by which listings order
+/// it: its last activity, else its first, else the epoch.
+pub(super) fn activity_key(transcript: &ConversationTranscript) -> String {
+    let conversation = &transcript.conversation;
+    let first = canonical(conversation.first_activity.as_deref());
+    canonical(conversation.last_activity.as_deref())
+        .or(first)
+        .unwrap_or_else(|| format_chat_timestamp(DateTime::<Utc>::UNIX_EPOCH))
+}
+
 /// A message's position in time, for ordering.
 fn message_time(message: &HistoryMessage) -> (i64, Option<DateTime<Utc>>) {
     (
@@ -421,7 +468,7 @@ fn message_time(message: &HistoryMessage) -> (i64, Option<DateTime<Utc>>) {
 /// Order messages by time (stably, so equal times keep the platform's order)
 /// and keep at most [`MAX_MESSAGES_PER_CONVERSATION`], the newest; set the
 /// count.
-fn normalize(mut transcript: ConversationTranscript) -> ConversationTranscript {
+pub(super) fn normalize(mut transcript: ConversationTranscript) -> ConversationTranscript {
     transcript.messages.sort_by_key(message_time);
     if transcript.messages.len() > MAX_MESSAGES_PER_CONVERSATION {
         let excess = transcript.messages.len() - MAX_MESSAGES_PER_CONVERSATION;
@@ -433,7 +480,7 @@ fn normalize(mut transcript: ConversationTranscript) -> ConversationTranscript {
 }
 
 /// `stored` and `incoming` united (see the module documentation).
-fn merge(
+pub(super) fn merge(
     stored: ConversationTranscript,
     incoming: ConversationTranscript,
 ) -> ConversationTranscript {

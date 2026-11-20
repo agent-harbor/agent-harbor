@@ -337,6 +337,8 @@ async fn test_apply_template_refuses_unknown_templates_and_bad_overrides_without
 // Path trust: traversal, symlinks, caller-supplied paths
 // ---------------------------------------------------------------------------
 
+// Unix symlinks.
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_apply_template_refuses_symlinks_leaving_the_workspace() {
     let cell = tempfile::tempdir().unwrap();
@@ -394,6 +396,8 @@ async fn test_apply_template_refuses_symlinks_leaving_the_workspace() {
     handle.abort();
 }
 
+// Unix symlinks.
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_apply_template_does_not_trust_a_marker_that_is_a_symlink_or_dangles() {
     let cell = tempfile::tempdir().unwrap();
@@ -435,6 +439,8 @@ async fn test_apply_template_does_not_trust_a_marker_that_is_a_symlink_or_dangle
     handle.abort();
 }
 
+// Unix symlinks.
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_apply_template_resolves_a_symlinked_hosted_root_to_its_real_directory() {
     let cell = tempfile::tempdir().unwrap();

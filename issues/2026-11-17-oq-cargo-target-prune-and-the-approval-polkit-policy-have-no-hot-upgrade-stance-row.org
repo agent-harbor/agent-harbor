@@ -1,0 +1,71 @@
+#+TITLE: oq, ah-cargo-target-prune and the approval polkit policy have no hot-upgrade stance row
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-17
+  :observed_in: agent-harbor @ 427543a65c
+  :area: specs/Packaging.md, crates/ah-cli/tests/milestone_lint_hot_upgrade_packaging_docs.rs
+  :END:
+
+* Observed
+
+  Linux x86_64, debug build, the tree at 427543a65c (=saas-connectors=, with
+  the uncommitted decision-S packaging change applied, which adds nothing to
+  the list below):
+
+  #+begin_example
+  thread 'verify_hot_upgrade_component_stance_is_complete' panicked at crates/ah-cli/tests/milestone_lint_hot_upgrade_packaging_docs.rs:103:5:
+  hot-upgrade packaging stance coverage failures:
+  Nix exposes `ah-cargo-target-prune` via nix/packages.nix, but the inventory test does not know which Packaging.md stance row owns it
+  Electron exposes `oq` via electron-app/electron-builder.yml, but the inventory test does not know which Packaging.md stance row owns it
+  Nix exposes `oq` via nix/packages.nix, but the inventory test does not know which Packaging.md stance row owns it
+  Portable exposes `oq` via nix/packages.nix, but the inventory test does not know which Packaging.md stance row owns it
+  Portable exposes `oq` via scripts/package-macos-cli-tarball.sh, but the inventory test does not know which Packaging.md stance row owns it
+  nFPM exposes `oq` via packaging/nfpm/agent-harbor-cli.yaml, but the inventory test does not know which Packaging.md stance row owns it
+  nFPM exposes `oq` via packaging/nfpm/agent-harbor.yaml, but the inventory test does not know which Packaging.md stance row owns it
+  Portable exposes `oq-portable` via nix/packages.nix, but the inventory test does not know which Packaging.md stance row owns it
+  Portable exposes `oq-portable` via scripts/build-lightweight-packages.sh, but the inventory test does not know which Packaging.md stance row owns it
+  Electron exposes `oq.exe` via electron-app/electron-builder.yml, but the inventory test does not know which Packaging.md stance row owns it
+  nFPM exposes `org.agentharbor.approval.policy` via packaging/nfpm/agent-harbor-cli.yaml, but the inventory test does not know which Packaging.md stance row owns it
+  nFPM exposes `org.agentharbor.approval.policy` via packaging/nfpm/agent-harbor.yaml, but the inventory test does not know which Packaging.md stance row owns it
+  #+end_example
+
+  Three packaged components reached the packages without a row in the
+  Packaged Component Upgrade Stance table, or a classification in the test:
+  =oq= (bundled beside =ah= by =93a7818fac=), =ah-cargo-target-prune= (added
+  by =9f9986d01a=) and the =org.agentharbor.approval.policy= polkit policy
+  (added by =1c07c98af0=). None of the three is touched by the decision-S
+  change being reviewed, which gives =ah-mcp-connector= its own row and
+  classification and is not in the list.
+
+* Expected
+
+  [[file:../specs/Packaging.md][specs/Packaging.md]] § "Packaged Component
+  Upgrade Stance":
+
+  #+begin_quote
+  Every packaged component must have an explicit upgrade policy.
+  #+end_quote
+
+  Each of the three has a stance row (or, for a data file such as the polkit
+  policy, an explicit stateless/out-of-scope classification in
+  =classify_component=), and the test passes.
+
+* Evidence
+
+  =just test-rust-package-focused ah-cli -E "test(/^extras::gateway::/) | binary(milestone_lint_hot_upgrade_packaging_docs) | binary(connector_gateway_cli)" --test-threads 4=:
+  29 run, 28 passed, this one failed. The test reads only checked-in files,
+  so the failure follows from the tree, not the host.
+
+* Suggested direction
+
+  Add a stance row for =oq= (a short-lived child that =ah= names in
+  =AH_OQ_BIN=; a new invocation uses the activated copy) and for
+  =ah-cargo-target-prune= (a scheduled one-shot), and classify the polkit
+  policy file as stateless in =classify_component=, then map the new names in
+  =requirement_for=.
+
+* Related
+
+  None.

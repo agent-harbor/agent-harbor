@@ -28,10 +28,6 @@ on:
         description: 'Distros to test (comma-separated, or "all")'
         required: true
         default: 'all'
-      cache_packages:
-        description: 'Enable package caching'
-        type: boolean
-        default: true
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.repository }}-${{ github.head_ref || github.ref_name }}
@@ -316,7 +312,7 @@ jobs:
 
       # Force Nix to use the authenticated checkout. The locked platform
       # archive is private and cannot be fetched by credential-free Nix.
-      - name: Build, push to Attic, and collect metadata
+      - name: Build and push package to Attic
         env:
           AH_PLATFORM_DIR: ${{ github.workspace }}/platform
           ATTIC_TOKEN: ${{ secrets.ATTIC_TOKEN }}
@@ -324,35 +320,18 @@ jobs:
           ATTIC_ENDPOINT: ${{ vars.ATTIC_ENDPOINT }}
           ATTIC_SUBSTITUTER: ${{ vars.ATTIC_SUBSTITUTER }}
         run: |
-          mkdir -p /tmp/build-metadata
-          # Build install-script payload package.
-          # Linux uses the unified agent-harbor package so installers include
-          # ah and ah-fs-snapshots-daemon (required for snapshot daemon unit setup).
+          # The package: on Linux the unified agent-harbor package (ah and
+          # ah-fs-snapshots-daemon). The install script no longer embeds its
+          # store path (IS-M2), so no install-payload metadata is collected.
           MAIN_PKG=".#packages.${{ matrix.system }}.default"
           if [[ "${{ matrix.system }}" == "x86_64-linux" ]]; then
             MAIN_PKG=".#packages.${{ matrix.system }}.agent-harbor"
           fi
-
-          ./scripts/nix-pkg-build.sh metadata \
-            --output /tmp/build-metadata/${{ matrix.system }}.json \
-            "$MAIN_PKG"
-          # Build ah-agents bundle (for --with-agents install option)
-          ./scripts/nix-pkg-build.sh metadata \
-            --output /tmp/build-metadata/${{ matrix.system }}-agents.json \
-            ".#packages.${{ matrix.system }}.ah-agents"
-
-      - name: Upload build metadata
-        uses: actions/upload-artifact@v4
-        with:
-          name: build-metadata-${{ matrix.system }}
-          path: |
-            /tmp/build-metadata/${{ matrix.system }}.json
-            /tmp/build-metadata/${{ matrix.system }}-agents.json
-          retention-days: 1
+          ./scripts/nix-pkg-build.sh build "$MAIN_PKG"
 
   # ============================================================================
   # Job 3: Build Install Script
-  # Downloads metadata artifacts from build-package, bundles install script, deploys
+  # Bundles this branch's install script and deploys it as a preview
   # ============================================================================
   build-install-script:
     name: Build install script
@@ -362,16 +341,6 @@ jobs:
     timeout-minutes: 10
     outputs:
       deployment-url: ${{ steps.deploy-site.outputs.deployment-url }}
-      store-path-x86-64-linux: ${{ steps.metadata.outputs.x86_64_linux_path }}
-      store-path-aarch64-darwin: ${{ steps.metadata.outputs.aarch64_darwin_path }}
-      x86-64-linux-narinfo-url: ${{ steps.metadata.outputs.x86_64_linux_narinfo_url }}
-      x86-64-linux-nar-size: ${{ steps.metadata.outputs.x86_64_linux_nar_size }}
-      x86-64-linux-compressed: ${{ steps.metadata.outputs.x86_64_linux_file_size }}
-      x86-64-linux-closure: ${{ steps.metadata.outputs.x86_64_linux_closure_size }}
-      aarch64-darwin-narinfo-url: ${{ steps.metadata.outputs.aarch64_darwin_narinfo_url }}
-      aarch64-darwin-nar-size: ${{ steps.metadata.outputs.aarch64_darwin_nar_size }}
-      aarch64-darwin-compressed: ${{ steps.metadata.outputs.aarch64_darwin_file_size }}
-      aarch64-darwin-closure: ${{ steps.metadata.outputs.aarch64_darwin_closure_size }}
     permissions:
       contents: read
       pull-requests: write
@@ -386,59 +355,12 @@ jobs:
           substituters: ${{ vars.ATTIC_SUBSTITUTER }}
           devshell: default
 
-      - name: Download all build metadata
-        uses: actions/download-artifact@v4
-        with:
-          pattern: build-metadata-*
-          path: ./build-metadata
-          merge-multiple: true
-
-      - name: Parse metadata from artifacts
-        id: metadata
-        run: |
-          # Parse x86_64-linux metadata
-          X86_JSON="./build-metadata/x86_64-linux.json"
-          if [[ -f "$X86_JSON" ]]; then
-            echo "x86_64_linux_path=$(jq -r '.store_path' "$X86_JSON")" >> "$GITHUB_OUTPUT"
-            echo "x86_64_linux_narinfo_url=$(jq -r '.narinfo_url' "$X86_JSON")" >> "$GITHUB_OUTPUT"
-            echo "x86_64_linux_nar_size=$(jq -r '.nar_size' "$X86_JSON")" >> "$GITHUB_OUTPUT"
-            echo "x86_64_linux_file_size=$(jq -r '.file_size' "$X86_JSON")" >> "$GITHUB_OUTPUT"
-            echo "x86_64_linux_closure_size=$(jq -r '.closure_size' "$X86_JSON")" >> "$GITHUB_OUTPUT"
-            echo "x86_64_linux_closure_count=$(jq -r '.closure_count' "$X86_JSON")" >> "$GITHUB_OUTPUT"
-          fi
-
-          # Parse x86_64-linux agents metadata
-          X86_AGENTS_JSON="./build-metadata/x86_64-linux-agents.json"
-          if [[ -f "$X86_AGENTS_JSON" ]]; then
-            echo "x86_64_linux_agents_path=$(jq -r '.store_path' "$X86_AGENTS_JSON")" >> "$GITHUB_OUTPUT"
-          fi
-
-          # Parse aarch64-darwin metadata
-          AARCH_JSON="./build-metadata/aarch64-darwin.json"
-          if [[ -f "$AARCH_JSON" ]]; then
-            echo "aarch64_darwin_path=$(jq -r '.store_path' "$AARCH_JSON")" >> "$GITHUB_OUTPUT"
-            echo "aarch64_darwin_narinfo_url=$(jq -r '.narinfo_url' "$AARCH_JSON")" >> "$GITHUB_OUTPUT"
-            echo "aarch64_darwin_nar_size=$(jq -r '.nar_size' "$AARCH_JSON")" >> "$GITHUB_OUTPUT"
-            echo "aarch64_darwin_file_size=$(jq -r '.file_size' "$AARCH_JSON")" >> "$GITHUB_OUTPUT"
-            echo "aarch64_darwin_closure_size=$(jq -r '.closure_size' "$AARCH_JSON")" >> "$GITHUB_OUTPUT"
-            echo "aarch64_darwin_closure_count=$(jq -r '.closure_count' "$AARCH_JSON")" >> "$GITHUB_OUTPUT"
-          fi
-
-          # Parse aarch64-darwin agents metadata
-          AARCH_AGENTS_JSON="./build-metadata/aarch64-darwin-agents.json"
-          if [[ -f "$AARCH_AGENTS_JSON" ]]; then
-            echo "aarch64_darwin_agents_path=$(jq -r '.store_path' "$AARCH_AGENTS_JSON")" >> "$GITHUB_OUTPUT"
-          fi
-
+      # The preview is the script under review; it installs the released
+      # packages and bakes in only its provenance (IS-M2: no store paths).
       - name: Generate install script
         env:
-          STORE_PATH_x86_64_linux: ${{ steps.metadata.outputs.x86_64_linux_path }}
-          STORE_PATH_aarch64_darwin: ${{ steps.metadata.outputs.aarch64_darwin_path }}
-          STORE_PATH_AGENTS_x86_64_linux: ${{ steps.metadata.outputs.x86_64_linux_agents_path }}
-          STORE_PATH_AGENTS_aarch64_darwin: ${{ steps.metadata.outputs.aarch64_darwin_agents_path }}
           GIT_COMMIT_SHA: ${{ github.sha }}
           GIT_PR_URL: ${{ github.event.pull_request.html_url }}
-          GIT_IS_PR_BUILD: ${{ github.event_name == 'pull_request' }}
         run: |
           mkdir -p apps/docs.agent-harbor.com/public
           scripts/bundle-install-script.sh apps/docs.agent-harbor.com/public
@@ -457,9 +379,7 @@ jobs:
           ./scripts/nix-pkg-build.sh comment \
             --format pr-comment \
             --deployment-url "${{ steps.deploy-site.outputs.deployment-url }}" \
-            --github-output \
-            ./build-metadata/x86_64-linux.json \
-            ./build-metadata/aarch64-darwin.json
+            --github-output
 
       - name: Comment install script info on PR
         if: github.event.pull_request.number
@@ -479,8 +399,6 @@ jobs:
   # preflight job, so a saturated fleet does not queue a job twice.
   generate-test-matrix:
     if: github.event_name != 'push'
-    needs:
-      - build-install-script
     runs-on: ${{ vars.CI_RUNNER_MODE == 'github-hosted' && 'ubuntu-latest' || fromJSON('["self-hosted","linux","x64"]') }}
     timeout-minutes: 10
     outputs:
@@ -490,94 +408,46 @@ jobs:
 
       - name: Generate test matrix
         id: generate
+        env:
+          DISTROS: ${{ github.event.inputs.distros || 'all' }}
         run: |
-          MATRIX=$(./tests/nix-install-test/docker-test.sh --ci-matrix ${{ github.event.inputs.distros }})
+          MATRIX=$(./tests/install-script-distro-test/distro-test.sh matrix "$DISTROS")
           # Output for debugging
           echo "Generated matrix:"
           echo "$MATRIX" | jq .
-          # Write to GITHUB_OUTPUT using delimiter syntax for multiline support
-          # coreutils only: the persistent NixOS runners carry no openssl.
-          delimiter="EOF_$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')"
-          echo "matrix<<${delimiter}" >> "$GITHUB_OUTPUT"
-          echo "$MATRIX" >> "$GITHUB_OUTPUT"
-          echo "${delimiter}" >> "$GITHUB_OUTPUT"
+          echo "matrix=${MATRIX}" >> "$GITHUB_OUTPUT"
 
   # ============================================================================
-  # Job 5: Test each distro in parallel using the matrix
+  # Job 5: The install script on each distribution (IS-M2)
   # ============================================================================
+  # This branch's bundle, piped into each distribution container's own sh with
+  # --yes --variant agent-harbor-fs, against the production repositories; the
+  # expected outcome per distribution is listed in the harness.
   test-distro:
     if: github.event_name != 'push'
     needs:
       - generate-test-matrix
-      - build-install-script
-    # docker-test.sh drives a Docker daemon; the generic ephemeral pools'
+    # The harness drives a Docker daemon; the generic ephemeral pools'
     # golden image carries one (probed 2026-10-23), so no `nixos` label.
     runs-on: ${{ vars.CI_RUNNER_MODE == 'github-hosted' && 'ubuntu-latest' || fromJSON('["self-hosted","linux","x64"]') }}
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix: ${{ fromJson(needs.generate-test-matrix.outputs.matrix) }}
     steps:
       - uses: actions/checkout@v4
 
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-
-      # Cache the base images with native dependencies
-      - name: Cache Docker layers
-        uses: actions/cache@v4
-        if: ${{ github.event.inputs.cache_packages != 'false' }}
-        with:
-          path: /tmp/.docker-cache
-          key: docker-cache-${{ matrix.safe_name }}-${{ github.sha }}
-          restore-keys: |
-            docker-cache-${{ matrix.safe_name }}-
-
-      - name: Load cached images
-        if: ${{ github.event.inputs.cache_packages != 'false' }}
-        run: ./scripts/ci-docker-cache.sh load -n "${{ matrix.safe_name }}" -v || true
-
-      - name: Pre-build cached base image
-        if: ${{ github.event.inputs.cache_packages != 'false' }}
-        run: |
-          # Build the cached base image for this distro
-          ./tests/nix-install-test/docker-test.sh --build-cache ${{ matrix.distro }}
-          # Diagnostic listing. --filter exits 0 on no match, so this reports
-          # without asserting; the assertion is the explicit check below.
-          echo "::group::After build-cache - Docker images"
-          docker images --filter 'reference=ah-test-base-*'
-          echo "::endgroup::"
-
-          # The next step saves ah-test-base-<safe_name> by name, so that exact
-          # image must exist. Listing any ah-test-base image is not sufficient:
-          # these runners are shared, so sibling matrix legs leave their own
-          # images behind and would mask a build that produced nothing.
-          if ! docker image inspect "ah-test-base-${{ matrix.safe_name }}" >/dev/null 2>&1; then
-            echo "ERROR: --build-cache did not produce ah-test-base-${{ matrix.safe_name }}"
-            exit 1
-          fi
-
-      - name: Save cached images
-        if: ${{ github.event.inputs.cache_packages != 'false' }}
-        run: ./scripts/ci-docker-cache.sh save -n "${{ matrix.safe_name }}" -i "ah-test-base-${{ matrix.safe_name }}" -v
-
-      - name: Test Nix installation
+      - name: Test the install script on ${{ matrix.distro }}
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          STORE_PATH_x86_64_linux: ${{ needs.build-install-script.outputs.store-path-x86-64-linux }}
-          STORE_PATH_aarch64_darwin: ${{ needs.build-install-script.outputs.store-path-aarch64-darwin }}
-        run: |
-          CACHE_FLAG=""
-          if [[ "${{ github.event.inputs.cache_packages }}" != "false" ]]; then
-            CACHE_FLAG="--cache-packages"
-          fi
-          ./tests/nix-install-test/docker-test.sh --ci $CACHE_FLAG ${{ matrix.distro }}
+          AH_TEST_LOG_DIR: ${{ runner.temp }}/install-script-distro-logs
+        run: ./tests/install-script-distro-test/distro-test.sh run "${{ matrix.distro }}"
 
       - name: Upload test logs
         if: failure()
         uses: actions/upload-artifact@v4
         with:
           name: test-logs-${{ matrix.safe_name }}
-          path: /tmp/tmp.*/test.log
+          path: ${{ runner.temp }}/install-script-distro-logs/*.log
           retention-days: 7
 
   # ============================================================================
@@ -603,19 +473,10 @@ jobs:
           substituters: ${{ vars.ATTIC_SUBSTITUTER }}
           devshell: default
 
-      - name: Download all build metadata
-        uses: actions/download-artifact@v4
-        with:
-          pattern: build-metadata-*
-          path: ./build-metadata
-          merge-multiple: true
-
       - name: Generate Summary
         run: |
           ./scripts/nix-pkg-build.sh comment \
             --format summary \
             --deployment-url "${{ needs.build-install-script.outputs.deployment-url }}" \
             --job-status "Build Devshells=${{ needs.build-devshell.result }},Build Packages=${{ needs.build-package.result }},Build Install Script=${{ needs.build-install-script.result }},Distro Tests=${{ needs.test-distro.result }}" \
-            ./build-metadata/x86_64-linux.json \
-            ./build-metadata/aarch64-darwin.json \
             >> "$GITHUB_STEP_SUMMARY"

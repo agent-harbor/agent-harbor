@@ -1739,6 +1739,78 @@ pub struct SessionListFilter {
     pub status: Option<String>,
     pub project_id: Option<String>,
     pub task_id: Option<String>,
+    /// Only the sessions shown with this handle: those whose latest binding
+    /// (`session_handles`, current or released, as the list shows it) has
+    /// this name, in the scope instance `qualifier` names when it is given.
+    pub handle: Option<SessionHandleFilter>,
+    /// Only the sessions whose shown handle's name ends in `@<manager>`.
+    /// The value is a name without `@` (the REST handler validates it).
+    pub manager: Option<String>,
+    /// Only the sessions naming this id among their `parent_session_ids`.
+    pub parent_session_id: Option<String>,
+}
+
+/// The handle a session list is narrowed to ([`SessionListFilter::handle`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionHandleFilter {
+    /// The scope instance (a full handle's `<qualifier>`); `None` matches the
+    /// name in every scope.
+    pub qualifier: Option<String>,
+    pub name: String,
+}
+
+/// `text` as a literal inside a `LIKE … ESCAPE '!'` pattern.
+fn like_literal(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if matches!(c, '%' | '_' | '!') {
+            out.push('!');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// The `parent_session_ids` text that names `parent` as an element: the
+/// column is a JSON array of strings ([`crate::SpawnParentage::encode`]), so
+/// the id's own JSON string, quotes included, occurs in it exactly when the
+/// array holds that id.
+fn parent_element_needle(parent: &str) -> String {
+    serde_json::to_string(parent).unwrap_or_else(|_| format!("\"{parent}\""))
+}
+
+/// The values [`push_session_list_filters`] binds, in the order it appends
+/// their placeholders (`postgres` as given to it).
+fn session_list_filter_binds(
+    filter: &SessionListFilter,
+    org_id: &str,
+    postgres: bool,
+) -> Vec<String> {
+    let mut binds = Vec::new();
+    if let Some(status) = filter.status.as_ref() {
+        binds.push(status.to_ascii_lowercase());
+    }
+    if let Some(project_id) = filter.project_id.as_ref() {
+        binds.push(project_id.clone());
+    }
+    if let Some(task_id) = filter.task_id.as_ref() {
+        binds.push(task_id.clone());
+    }
+    if let Some(handle) = filter.handle.as_ref().filter(|_| !postgres) {
+        binds.push(org_id.to_string());
+        binds.push(handle.name.clone());
+        if let Some(qualifier) = handle.qualifier.as_ref() {
+            binds.push(qualifier.clone());
+        }
+    }
+    if let Some(manager) = filter.manager.as_ref().filter(|_| !postgres) {
+        binds.push(org_id.to_string());
+        binds.push(format!("%@{}", like_literal(manager)));
+    }
+    if let Some(parent) = filter.parent_session_id.as_ref() {
+        binds.push(parent_element_needle(parent));
+    }
+    binds
 }
 
 /// A newest-first prefix of matching session rows and the full filtered count.
@@ -1748,7 +1820,19 @@ pub struct SessionListPage {
     pub total: usize,
 }
 
-fn push_session_list_filters(sql: &mut String, filter: &SessionListFilter) {
+/// The sessions whose shown handle is a binding row matching the condition
+/// appended after it: the session's latest binding, current or released,
+/// which is the one the list shows (`ah_rest_server::session_handles`
+/// reads the same row). The latest bindings are one uncorrelated
+/// `GROUP BY`, computed once per statement, rather than a `MAX` per row.
+const SHOWN_HANDLE_SUBQUERY_HEAD: &str = " AND id IN (SELECT h.session_id FROM session_handles h \
+     WHERE CAST(h.org_id AS TEXT) = ? \
+       AND h.id IN (SELECT MAX(h2.id) FROM session_handles h2 GROUP BY h2.session_id) \
+       AND ";
+
+/// Append `filter`'s conditions; [`session_list_filter_binds`] gives their
+/// values in the same order. `postgres` selects the substring function.
+fn push_session_list_filters(sql: &mut String, filter: &SessionListFilter, postgres: bool) {
     if filter.status.is_some() {
         sql.push_str(" AND status = ?");
     }
@@ -1757,6 +1841,36 @@ fn push_session_list_filters(sql: &mut String, filter: &SessionListFilter) {
     }
     if filter.task_id.is_some() {
         sql.push_str(" AND task_id = ?");
+    }
+    // A PostgreSQL store claims no handles yet (Session-Handles.md
+    // § Implementation status, milestone M7) and its serving roles hold no
+    // grant on `session_handles`, so a handle or manager filter matches
+    // nothing there, without reading the table.
+    if postgres && (filter.handle.is_some() || filter.manager.is_some()) {
+        sql.push_str(" AND 1 = 0");
+    } else if let Some(handle) = filter.handle.as_ref() {
+        sql.push_str(SHOWN_HANDLE_SUBQUERY_HEAD);
+        sql.push_str("h.name = ?");
+        if handle.qualifier.is_some() {
+            sql.push_str(" AND h.qualifier = ?");
+        }
+        sql.push(')');
+    }
+    if filter.manager.is_some() && !postgres {
+        // Names hold at most one `@` (Session-Handles.md SH-AREQ2) and are
+        // lowercase, as the validated manager is, so a suffix match is the
+        // manager part exactly, whatever the dialect's `LIKE` case rule.
+        sql.push_str(SHOWN_HANDLE_SUBQUERY_HEAD);
+        sql.push_str("h.name LIKE ? ESCAPE '!')");
+    }
+    if filter.parent_session_id.is_some() {
+        // A case-sensitive substring test: SQLite's `LIKE` folds ASCII case,
+        // and an id is matched exactly.
+        if postgres {
+            sql.push_str(" AND strpos(COALESCE(parent_session_ids, ''), ?) > 0");
+        } else {
+            sql.push_str(" AND instr(COALESCE(parent_session_ids, ''), ?) > 0");
+        }
     }
 }
 
@@ -1869,23 +1983,20 @@ impl SessionStore {
         // Any driver forwards them verbatim to PostgreSQL. Build the dynamic SQL
         // first, pass it through the repository's dialect adapter, and then bind
         // in the same condition order used to append clauses.
+        let postgres = crate::db_time::conn_is_postgres(tx.as_mut());
+        let filter_binds =
+            session_list_filter_binds(filter, self.tenant.org_id().as_str(), postgres);
         let mut count_sql = "SELECT COUNT(*) FROM sessions WHERE ".to_string();
         push_session_list_scope(&mut count_sql, self.team.as_ref());
-        push_session_list_filters(&mut count_sql, filter);
+        push_session_list_filters(&mut count_sql, filter, postgres);
         let count_sql = portable_conn(tx.as_mut(), &count_sql);
         let mut count_query =
             sqlx::query_scalar::<Any, i64>(&count_sql).bind(self.tenant.org_id().as_str());
         if let Some(team) = self.team.as_ref() {
             count_query = count_query.bind(team.as_str());
         }
-        if let Some(status) = filter.status.as_ref() {
-            count_query = count_query.bind(status.to_ascii_lowercase());
-        }
-        if let Some(project_id) = filter.project_id.as_ref() {
-            count_query = count_query.bind(project_id);
-        }
-        if let Some(task_id) = filter.task_id.as_ref() {
-            count_query = count_query.bind(task_id);
+        for value in &filter_binds {
+            count_query = count_query.bind(value.as_str());
         }
         let total_i64 = count_query.fetch_one(tx.as_mut()).await?;
         let total = usize::try_from(total_i64).map_err(|_| {
@@ -1894,7 +2005,7 @@ impl SessionStore {
 
         let mut rows_sql = format!("SELECT {SESSION_LIST_COLUMNS} FROM sessions WHERE ");
         push_session_list_scope(&mut rows_sql, self.team.as_ref());
-        push_session_list_filters(&mut rows_sql, filter);
+        push_session_list_filters(&mut rows_sql, filter, postgres);
         rows_sql.push_str(" ORDER BY started_at DESC, id DESC");
         let sql_limit = limit
             .map(|limit| {
@@ -1912,14 +2023,8 @@ impl SessionStore {
         if let Some(team) = self.team.as_ref() {
             rows_query = rows_query.bind(team.as_str());
         }
-        if let Some(status) = filter.status.as_ref() {
-            rows_query = rows_query.bind(status.to_ascii_lowercase());
-        }
-        if let Some(project_id) = filter.project_id.as_ref() {
-            rows_query = rows_query.bind(project_id);
-        }
-        if let Some(task_id) = filter.task_id.as_ref() {
-            rows_query = rows_query.bind(task_id);
+        for value in &filter_binds {
+            rows_query = rows_query.bind(value.as_str());
         }
         if let Some(limit) = sql_limit {
             rows_query = rows_query.bind(limit);
@@ -3721,6 +3826,19 @@ impl<'a> RecordingsIndexStore<'a> {
     }
 }
 
+/// The statement of [`TaskLaunchParamsStore::get_by_session`], with `?`
+/// placeholders (session id, then organization). Every session read runs it,
+/// so it must be an index search, never a scan of the table and its launch
+/// prompts: `idx_task_launch_params_session` (migration
+/// `20261118000200_task_launch_params_session_index`) serves the `session_id` term,
+/// since the `CAST` of `org_id` defeats the `(org_id, session_id)` index.
+/// Public so the query-plan test (`tests/session_lookup_plans.rs`) explains
+/// exactly this statement.
+pub const TASK_LAUNCH_PARAMS_BY_SESSION_SQL: &str = r#"
+            SELECT id, session_id, prompt, repo_url, branch, "commit", delivery, instances, labels, browser_automation, browser_profile, chatgpt_username, codex_workspace
+            FROM task_launch_params WHERE session_id = ? AND CAST(org_id AS TEXT) = ?
+            "#;
+
 /// Insert one launch-parameters row for `org_id` on `conn` (inside the
 /// caller's tenant transaction). Shared by [`TaskLaunchParamsStore::insert`]
 /// and [`SessionStore::insert_with_launch_params`].
@@ -3827,13 +3945,7 @@ impl<'a> TaskLaunchParamsStore<'a> {
         session_id: &str,
     ) -> crate::Result<Option<TaskLaunchParamsRecord>> {
         let mut tx = self.begin_operation().await?;
-        let sql = portable_conn(
-            tx.as_mut(),
-            r#"
-            SELECT id, session_id, prompt, repo_url, branch, "commit", delivery, instances, labels, browser_automation, browser_profile, chatgpt_username, codex_workspace
-            FROM task_launch_params WHERE session_id = ? AND CAST(org_id AS TEXT) = ?
-            "#,
-        );
+        let sql = portable_conn(tx.as_mut(), TASK_LAUNCH_PARAMS_BY_SESSION_SQL);
         let row = sqlx::query(&sql)
             .bind(session_id)
             .bind(self.tenant.org_id().as_str())
@@ -8816,6 +8928,7 @@ mod tests {
                     status: Some("completed".to_string()),
                     project_id: Some("project-bounded".to_string()),
                     task_id: None,
+                    ..SessionListFilter::default()
                 },
                 Some(3),
             )
@@ -8882,6 +8995,141 @@ mod tests {
             HashSet::from(["org-session".to_string(), "team-a-session".to_string()]),
             "bounded existence checks must not expose another team's rows"
         );
+    }
+
+    /// The list's identity filters in SQL (`specs/REST-Service/API.md`
+    /// § List Sessions): a handle matches the latest binding of a session,
+    /// current or released, so a superseded holder still matches and a
+    /// session that moved to another name does not; a manager is the exact
+    /// part after `@` (an `_` in it is not a wildcard); a parent is an exact,
+    /// case-sensitive element of `parent_session_ids`; a child with no
+    /// binding of its own matches no handle filter. Each case checks the
+    /// count and the rows, which bind the same values separately.
+    #[tokio::test]
+    async fn session_store_filtered_prefix_filters_by_handle_manager_and_parent() {
+        let mut log = TestLog::new("session-store-filtered-prefix-identity");
+        let db = setup_test_db().await;
+        let tenant = TenantContext::default();
+        let org = tenant.org_id().as_str().to_string();
+        for session_id in ["s-a", "s-b", "s-old", "s-moved", "s-x", "s-a.child", "s-up"] {
+            test_insert_minimal_session_row(db.pool(), session_id, &org)
+                .await
+                .expect("insert session");
+        }
+        // (session, qualifier, name, released): `s-old` held `term@mgr` on
+        // host-a before `s-a` took it; `s-moved` held it on host-c and was
+        // renamed; `s-x`'s manager differs from `mgr` only where `_` would
+        // match any character.
+        for (session_id, qualifier, name, released) in [
+            ("s-old", "host-a", "term@mgr", true),
+            ("s-a", "host-a", "term@mgr", false),
+            ("s-b", "host-b", "term@mgr", false),
+            ("s-moved", "host-c", "term@mgr", true),
+            ("s-moved", "host-c", "renamed@mgr", false),
+            ("s-x", "host-a", "other@mgrx", false),
+            ("s-up", "host-a", "up@m_r", false),
+        ] {
+            sqlx::query(
+                "INSERT INTO session_handles (org_id, session_id, scope_kind, qualifier, name, \
+                 origin, bound_at, released_at, release_reason) \
+                 VALUES (?, ?, 'host', ?, ?, 'requested', '2026-11-17T00:00:00Z', ?, ?)",
+            )
+            .bind(&org)
+            .bind(session_id)
+            .bind(qualifier)
+            .bind(name)
+            .bind(released.then_some("2026-11-17T00:00:01Z"))
+            .bind(released.then_some("renamed"))
+            .execute(db.pool())
+            .await
+            .expect("bind a handle");
+        }
+        sqlx::query("UPDATE sessions SET parent_session_ids = ? WHERE id = ?")
+            .bind(r#"["s-a"]"#)
+            .bind("s-a.child")
+            .execute(db.pool())
+            .await
+            .expect("parent the child");
+        sqlx::query("UPDATE sessions SET parent_session_ids = ? WHERE id = ?")
+            .bind(r#"["S-A","s-ab"]"#)
+            .bind("s-x")
+            .execute(db.pool())
+            .await
+            .expect("parent a session on near-miss ids");
+        log.record("seeded sessions, bindings and parents");
+
+        let store = SessionStore::new(db.pool(), &tenant);
+        let handle = |qualifier: Option<&str>, name: &str| SessionHandleFilter {
+            qualifier: qualifier.map(str::to_string),
+            name: name.to_string(),
+        };
+        let cases: Vec<(SessionListFilter, Vec<&str>)> = vec![
+            (
+                SessionListFilter {
+                    handle: Some(handle(Some("host-a"), "term@mgr")),
+                    ..SessionListFilter::default()
+                },
+                vec!["s-a", "s-old"],
+            ),
+            (
+                SessionListFilter {
+                    handle: Some(handle(None, "term@mgr")),
+                    ..SessionListFilter::default()
+                },
+                vec!["s-a", "s-b", "s-old"],
+            ),
+            (
+                SessionListFilter {
+                    manager: Some("mgr".to_string()),
+                    ..SessionListFilter::default()
+                },
+                vec!["s-a", "s-b", "s-moved", "s-old"],
+            ),
+            (
+                SessionListFilter {
+                    manager: Some("mgrx".to_string()),
+                    ..SessionListFilter::default()
+                },
+                vec!["s-x"],
+            ),
+            (
+                SessionListFilter {
+                    manager: Some("m_r".to_string()),
+                    ..SessionListFilter::default()
+                },
+                vec!["s-up"],
+            ),
+            (
+                SessionListFilter {
+                    manager: Some("mxr".to_string()),
+                    ..SessionListFilter::default()
+                },
+                vec![],
+            ),
+            (
+                SessionListFilter {
+                    parent_session_id: Some("s-a".to_string()),
+                    ..SessionListFilter::default()
+                },
+                vec!["s-a.child"],
+            ),
+            (
+                SessionListFilter {
+                    parent_session_id: Some("s-a".to_string()),
+                    handle: Some(handle(None, "term@mgr")),
+                    ..SessionListFilter::default()
+                },
+                vec![],
+            ),
+        ];
+        for (filter, expected) in cases {
+            let page = store.list_filtered_prefix(&filter, None).await.expect("filtered list");
+            let mut ids: Vec<&str> = page.records.iter().map(|record| record.id.as_str()).collect();
+            ids.sort_unstable();
+            log.record(format!("{filter:?} -> {ids:?} (total {})", page.total));
+            assert_eq!(ids, expected, "{filter:?}");
+            assert_eq!(page.total, expected.len(), "{filter:?}");
+        }
     }
 
     #[tokio::test]

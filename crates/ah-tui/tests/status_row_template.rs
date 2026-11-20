@@ -49,16 +49,16 @@ use unicode_width::UnicodeWidthStr;
 const MIB: u64 = 1024 * 1024;
 const HEIGHT: u16 = 12;
 
-const HALTS: &str = "\u{26E8} 3 halts prevented";
-const HALTS_SHORT: &str = "\u{26E8} 3";
-const CHANGES: &str = "\u{25F3} 5 changes recorded \u{00B7} 412 MB";
-const CHANGES_SHORTEST: &str = "\u{25F3} 5";
+const HALTS: &str = "3 halts prevented";
+const HALTS_SHORT: &str = "3 halts";
+const CHANGES: &str = "5 changes recorded \u{00B7} 412 MB";
+const CHANGES_SHORTEST: &str = "5 changes";
 const COST: &str = "$3.12";
 const RATE: &str = "$4.20/h";
 const CONTEXT: &str = "45% ctx";
 const SWITCH: &str = "F4 Switch to AH TUI";
 const SWITCH_SHORT: &str = "AH TUI";
-const CAPTION: &str = "Ctrl+6 to execute AH commands";
+const CAPTION: &str = "Ctrl+6 then key";
 const DOT: &str = " \u{2022} ";
 
 /// The `[tui.status-bar]` table of a user file, read as the viewer reads it.
@@ -120,12 +120,17 @@ fn native(mode: SessionViewerMode, width: u16, layout: StatusBarLayout) -> Sessi
     vm.set_footer_context_percent(Some(45));
     vm.set_status_row_gutter_setting(GutterSetting::Fixed(Gutter::both(1)));
     if live {
-        vm.live_status = Some(LiveStatusRow {
-            leader_caption: Some(CAPTION.to_string()),
-            leader_caption_short: Some("Ctrl+6 AH commands".to_string()),
-            leader_key: Some("Ctrl+6".to_string()),
-            ..LiveStatusRow::default()
-        });
+        // The live recorder's switch, by its post-leader key (SVSB-AREQ1).
+        vm.show_switch_affordance = true;
+        vm.switch_affordance_label = LIVE_SWITCH.to_string();
+        vm.switch_affordance_short = SWITCH_SHORT.to_string();
+        vm.switch_after_leader = true;
+        vm.live_status = Some(LiveStatusRow::default());
+        vm.status_shortcuts = ah_tui::live_keys::live_status_shortcuts(
+            &ah_tui::settings::Settings::default().keymap(),
+            ah_tui::live_keys::LeaderForm::Plain,
+            None,
+        );
     } else {
         vm.show_switch_affordance = true;
         vm.switch_affordance_label = SWITCH.to_string();
@@ -166,6 +171,26 @@ fn laid_out(width: u16, left: &str, right: &str) -> String {
     format!(" {left}{}{right} ", " ".repeat(fill))
 }
 
+/// A row of `width` columns in three groups (SVSB-AREQ14): `left` after the
+/// gutter, `right` before it, `centre` centred in the free room between them.
+fn laid_out3(width: u16, left: &str, centre: &str, right: &str) -> String {
+    let free = usize::from(width) - 2 - left.width() - centre.width() - right.width();
+    let before = free / 2;
+    format!(
+        " {left}{}{centre}{}{right} ",
+        " ".repeat(before),
+        " ".repeat(free - before)
+    )
+}
+
+/// `? All shortcuts`, the post-record viewer's global shortcut, and the live
+/// recorder's New conversation and All shortcuts by their post-leader keys
+/// (SVSB-AREQ14).
+const HELP: &str = "? All shortcuts";
+const LIVE_SHORTCUTS: &str = "Ctrl+N New conversation \u{2022} ? All shortcuts";
+/// The live recorder's switch affordance by its post-leader key (SVSB-AREQ1).
+const LIVE_SWITCH: &str = "t Switch to AH TUI";
+
 fn post_record_row(table: &str, width: u16) -> String {
     row(
         &mut native(SessionViewerMode::SessionReview, width, layout(table)),
@@ -174,24 +199,31 @@ fn post_record_row(table: &str, width: u16) -> String {
     .0
 }
 
-/// The default templates render exactly the rows of the views before
-/// templates existed: every built-in segment in its place, at 120 columns
-/// in the post-record viewer and the live recorder.
+/// The default templates render the three groups of SVSB-AREQ14: the
+/// global shortcuts left, every built-in indicator centred in the WebUI's
+/// order (spend, context, halts prevented, changes recorded), the
+/// contextual shortcuts right, in the post-record viewer at 120 columns and
+/// the live recorder at 140.
 #[test]
 fn the_default_templates_render_the_rows_they_always_did() {
-    let left = [HALTS, CHANGES, COST, RATE].join(DOT);
+    let centre = [COST, RATE, CONTEXT, HALTS, CHANGES].join(DOT);
     assert_eq!(
         post_record_row("", 120),
-        laid_out(120, &left, &format!("{CONTEXT}  {SWITCH}"))
+        laid_out3(120, HELP, &centre, SWITCH)
     );
     let mut live = native(
         SessionViewerMode::LiveRecording,
-        140,
+        160,
         StatusBarLayout::default(),
     );
     assert_eq!(
-        row(&mut live, 140).0,
-        laid_out(140, &left, &format!("{CONTEXT}  {CAPTION}"))
+        row(&mut live, 160).0,
+        laid_out3(
+            160,
+            LIVE_SHORTCUTS,
+            &centre,
+            &format!("{LIVE_SWITCH}  {CAPTION}")
+        )
     );
 }
 
@@ -289,12 +321,10 @@ fn an_unknown_widget_rejects_the_template_and_names_it() {
         // The rest of the row is the default template's, laid out in the
         // room the notice leaves (each side keeps its gutter).
         let rest = &row[prefix.len()..];
-        let left = [HALTS, CHANGES, COST, RATE].join(DOT);
-        let right = format!("{CONTEXT}  {SWITCH}");
-        let fill = rest.width() - 2 - left.width() - right.width();
+        let centre = [COST, RATE, CONTEXT, HALTS, CHANGES].join(DOT);
         assert_eq!(
             rest,
-            format!(" {left}{}{right} ", " ".repeat(fill)),
+            laid_out3(rest.width() as u16, HELP, &centre, SWITCH),
             "{row:?}"
         );
     }
@@ -414,11 +444,12 @@ fn deploy_row(table: &str, width: u16) -> String {
 /// Without a drop order, at 120 columns the row first takes steps 1 to 5
 /// (the switch's short form, the compact halts and changes, the changes
 /// without their size), then the contributed widget its shorter form
-/// (step 6); at 80 the same row fits. With `drop-order = ["cost-rate",
+/// (step 6); at 82 the same row fits. With `drop-order = ["cost-rate",
 /// "ops.deploy", "cost"]` the widgets it does not list go first, in the
-/// default order: at 120 the changes, the halts and `N% ctx` drop and the
-/// widget keeps its full form; at 80 the spending rate (the first listed)
-/// drops too, then the widget shortens.
+/// default order (SVSB-AREQ14: the shortcuts by tier, then the indicators):
+/// at 120 the switch affordance, the changes and the halts drop and the
+/// widget keeps its full form; at 80 `N% ctx` and the spending rate (the
+/// first listed) drop too, then the widget shortens.
 #[test]
 fn a_drop_order_override_at_80_and_120_columns() {
     let default_row = |width| {
@@ -429,19 +460,19 @@ fn a_drop_order_override_at_80_and_120_columns() {
         )
     };
     assert_eq!(deploy_row(DEPLOY_TEMPLATE, 120), default_row(120));
-    assert_eq!(deploy_row(DEPLOY_TEMPLATE, 80), default_row(80));
+    assert_eq!(deploy_row(DEPLOY_TEMPLATE, 82), default_row(82));
 
     let table =
         format!("{DEPLOY_TEMPLATE}\ndrop-order = [\"cost-rate\", \"ops.deploy\", \"cost\"]");
     assert_eq!(
         deploy_row(&table, 120),
-        laid_out(120, &[COST, RATE, &deploy_long()].join(DOT), SWITCH_SHORT),
-        "the changes, the halts and `N% ctx`, unlisted, drop first; the widget keeps its form"
+        laid_out(120, &[COST, RATE, &deploy_long()].join(DOT), CONTEXT),
+        "the switch, the changes and the halts, unlisted, drop first; the widget keeps its form"
     );
     assert_eq!(
         deploy_row(&table, 80),
-        laid_out(80, &[COST, DEPLOY_SHORT].join(DOT), SWITCH_SHORT),
-        "then the spending rate, the first listed; then the widget shortens"
+        laid_out(80, &[COST, DEPLOY_SHORT].join(DOT), ""),
+        "then `N% ctx` and the spending rate, the first listed; then the widget shortens"
     );
     // At the full width nothing gives up its space, with or without it.
     let full = laid_out(
@@ -451,4 +482,126 @@ fn a_drop_order_override_at_80_and_120_columns() {
     );
     assert_eq!(deploy_row(DEPLOY_TEMPLATE, 200), full);
     assert_eq!(deploy_row(&table, 200), full);
+}
+
+// ---------------------------------------------------------------------------
+// The tiers (SVSB-AREQ14, `tui.status-bar.tiers`)
+// ---------------------------------------------------------------------------
+
+const BELL: &str = "\u{1f514} 3";
+const NEXT: &str = "Alt+] Next in inbox";
+const NEW: &str = "Ctrl+N New conversation";
+const CAPTION_SHORT: &str = "Ctrl+6 \u{2026}";
+const CHANGES_COMPACT_NO_DISK: &str = "5 changes";
+
+/// The live recorder's row at `width` with an inbox of 3 and `table`, as the
+/// cells show it: the bell's second cell is a blank.
+fn live_row_with_inbox(table: &str, width: u16) -> String {
+    let mut vm = native(SessionViewerMode::LiveRecording, width, layout(table));
+    vm.status_shortcuts = ah_tui::live_keys::live_status_shortcuts(
+        &ah_tui::settings::Settings::default().keymap(),
+        ah_tui::live_keys::LeaderForm::Plain,
+        Some(3),
+    );
+    row(&mut vm, width).0
+}
+
+/// [`laid_out3`] as the cells show it: the bell is two columns wide, its
+/// second cell a blank symbol of its own.
+fn cells3(width: u16, left: &[&str], centre: &[&str], right: &str) -> String {
+    laid_out3(width, &left.join(DOT), &centre.join(DOT), right).replace('\u{1f514}', "\u{1f514} ")
+}
+
+/// Each tier in its turn, the default tiers (SVSB-AREQ14): at 200 columns
+/// the three groups are whole; at 120 the labels have shortened and New
+/// conversation (tier 3) has dropped; at 80 the switch and All shortcuts
+/// (tier 2, contextual first) have dropped too, and the caption with them,
+/// the last leader command gone. The
+/// tier-1 shortcuts (the bell, Next in inbox) and every indicator stay; the
+/// indicators are centred in the free room at each width.
+#[test]
+fn each_tier_drops_in_its_turn_at_80_120_and_200_columns() {
+    let centre_full = [COST, RATE, CONTEXT, HALTS, CHANGES];
+    let centre_compact = [COST, RATE, CONTEXT, HALTS_SHORT, CHANGES_COMPACT_NO_DISK];
+    assert_eq!(
+        live_row_with_inbox("", 200),
+        cells3(
+            200,
+            &[BELL, NEXT, NEW, HELP],
+            &centre_full,
+            &format!("{LIVE_SWITCH}  {CAPTION}")
+        ),
+        "tiers 1, 2 and 3"
+    );
+    assert_eq!(
+        live_row_with_inbox("", 120),
+        cells3(
+            120,
+            &[BELL, NEXT, HELP],
+            &centre_compact,
+            &format!("AH TUI  {CAPTION_SHORT}")
+        ),
+        "tier 3 dropped"
+    );
+    assert_eq!(
+        live_row_with_inbox("", 80),
+        cells3(80, &[BELL, NEXT], &centre_compact, ""),
+        "tiers 3 and 2 dropped, the caption with the last leader command"
+    );
+}
+
+/// `tiers = { help = 3, new = 2 }` swaps the two: at 120 All shortcuts
+/// drops (then the switch, tier 2 contextual) and New conversation stays; at
+/// 80 both are gone as by default, and at 200 nothing drops.
+#[test]
+fn a_tier_override_changes_which_shortcut_drops_first() {
+    let table = "tiers = { help = 3, new = 2 }";
+    let centre_compact = [COST, RATE, CONTEXT, HALTS_SHORT, CHANGES_COMPACT_NO_DISK];
+    assert_eq!(
+        live_row_with_inbox(table, 200),
+        cells3(
+            200,
+            &[BELL, NEXT, NEW, HELP],
+            &[COST, RATE, CONTEXT, HALTS, CHANGES],
+            &format!("{LIVE_SWITCH}  {CAPTION}")
+        )
+    );
+    assert_eq!(
+        live_row_with_inbox(table, 120),
+        cells3(120, &[BELL, NEXT, NEW], &centre_compact, CAPTION_SHORT),
+        "All shortcuts, now tier 3, drops before New conversation"
+    );
+    assert_eq!(
+        live_row_with_inbox(table, 80),
+        cells3(80, &[BELL, NEXT], &centre_compact, "")
+    );
+}
+
+/// `drop-order` wins over the tiers for the widgets it lists: with
+/// `drop-order = ["help"]` All shortcuts drops after every unlisted widget,
+/// so at 80 columns the spending rate, the changes and the halts go before
+/// it, and the caption stays with it.
+#[test]
+fn the_drop_order_wins_over_the_tiers() {
+    let table = "tiers = { help = 3 }\ndrop-order = [\"help\"]";
+    assert_eq!(
+        live_row_with_inbox(table, 80),
+        cells3(80, &[BELL, NEXT, HELP], &[COST, CONTEXT], CAPTION_SHORT)
+    );
+}
+
+/// The tiers are read from the user file; an entry that names no shortcut
+/// widget or is not 1 to 3 is left out (`ah config` reports it).
+#[test]
+fn the_tiers_are_read_from_the_user_file() {
+    let layout = layout("tiers = { tools = 2, help = 3, cost = 1, next = 7, \"ops.deploy\" = 3 }");
+    let tiers = layout.tiers.expect("tiers");
+    assert_eq!(
+        tiers.into_iter().collect::<Vec<_>>(),
+        [
+            ("help".to_string(), 3),
+            ("ops.deploy".to_string(), 3),
+            ("tools".to_string(), 2)
+        ]
+    );
 }

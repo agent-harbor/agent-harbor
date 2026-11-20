@@ -1,0 +1,75 @@
+#+TITLE: The non-dumpable preload links against libc and cannot be linked by the static musl toolchain
+
+* Issue
+  :PROPERTIES:
+  :status: resolved (2026-11-19) by d1d04535640; live with the next release
+  :recorded: 2026-11-19
+  :observed_in: agent-harbor @ d9b57eca664 (release dry run 44565465437)
+  :area: =crates/ah-approval-surface/build.rs=, =crates/ah-approval-surface/preload/nodump_preload.c=
+  :END:
+
+* Observed
+
+  Release dry run 44565465437, job "Build Electron Linux (x64)", failed in
+  the static musl =ah= build (=ah-musl-static-x86_64-unknown-linux-musl=,
+  behind =ah-portable-release=). The =ah-approval-surface= build script
+  compiles the AQ10 non-dumpable preload with =-shared=. For the
+  =+crt-static= musl target the =cc= crate adds =-static=, and the static
+  musl gcc then links =crtbeginT.o= into the shared object.
+
+  Reproduced with the pkgsStatic wrapper
+  (=x86_64-unknown-linux-musl-gcc-wrapper-15.2.0=, musl-static 1.2.5),
+  the =cc= crate's flags and those of =build.rs= at d9b57eca664:
+
+  #+begin_example
+  ld.bfd: .../crtbeginT.o: relocation R_X86_64_32 against hidden symbol `__TMC_END__' can not be used when making a shared object
+  ld.bfd: failed to set dynamic section sizes: bad value
+  collect2: error: ld returned 1 exit status
+  #+end_example
+
+  A second defect sat behind the first: the object called =prctl=, =write=
+  and =_exit= from libc, so wherever it linked it carried a =DT_NEEDED= on
+  the libc of the toolchain that built =ah=. A musl-built =ah= would
+  =LD_PRELOAD= a musl-linked object into a glibc Chromium.
+
+* Expected
+
+  [[file:../specs/Interactive-Login-Requests.md][Interactive-Login-Requests.md]]
+  APR-AREQ6, as delivered by AQ10
+  (=milestones/2026-11-12-Agent-Driven-Acquisition-Gaps.milestones.org=):
+  the surface browser is made non-dumpable by a preloaded constructor.
+  [[file:../specs/Packaging.md][Packaging.md]] ships the musl-static
+  tarball, so the crate must build for that target, and the object must
+  load into the browser whatever C library the browser uses.
+
+* Evidence
+
+  #+begin_example
+  CC=.../x86_64-unknown-linux-musl-gcc-wrapper-15.2.0/bin/x86_64-unknown-linux-musl-gcc
+  $CC -O2 -ffunction-sections -fdata-sections -fPIC -m64 -static \
+      -shared -fPIC -O2 -Wall -Wextra -Werror -o head.so nodump_preload.c   # fails as above
+  #+end_example
+
+* Resolution
+
+  d1d04535640 makes the preload libc-free. =nodump_preload.c= makes raw
+  system calls through inline assembly on x86_64 and aarch64 (and refuses
+  to compile elsewhere). =build.rs= links it with =-nostdlib
+  -ffreestanding -fno-stack-protector -Wl,-z,defs=. The exit status 125 and
+  the APR-AREQ6 message are unchanged.
+
+  With the fix, the same pkgsStatic musl command links. The object has no
+  =NEEDED= entry and no undefined symbol, and it carries =.init_array=. It
+  loads into the glibc =sleep= of the dev shell. The aarch64 musl build
+  links too. Its disassembly shows prctl 167, write 64 and exit_group 94.
+
+  Regression tests in =crates/ah-approval-surface/src/nodump.rs=:
+  - =the_preload_object_needs_nothing_from_any_libc=;
+  - =a_glibc_process_preloaded_with_the_object_is_non_dumpable=;
+  - =a_process_that_cannot_become_non_dumpable_exits_125_with_the_message=,
+    which uses a seccomp filter on its own child.
+
+* Related
+
+  - =2026-10-17-musl-static-remote-session-daemon-fails-to-link-no-libseccomp.org=
+    (another static musl link failure; unrelated cause).

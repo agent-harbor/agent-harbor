@@ -263,6 +263,14 @@
           inputs'.guiassert.packages.guiassert
           inputs'.guiassert.packages.guiassert-fixture
 
+          # `repro` — Reprobuild, at the revision the `repro-pin` flake input
+          # pins (see the comment there). The Reprobuild project materializer
+          # (`crates/ah-reprobuild-materializer`, WA2b) runs it, and its tests
+          # use this one: `ws projects resolve --at`, `ws restore` and the
+          # clone-object policies need 0.2.13 or newer, and the `repro` on a
+          # developer's PATH is whatever they installed.
+          inputs.repro-pin.inputs.reprobuild.packages.${system}.default
+
           # Server management utilities for test orchestration
           pkgs.netcat # For port checking (nc command)
           pkgs.procps # For process management (pgrep, kill, etc.)
@@ -349,7 +357,7 @@
           # (`js-libs/milestones-file`) and the Manager Journal helpers
           # (`packages/workflow-sdk/src/manager-journal.ts`) run it as a
           # subprocess and resolve it from PATH (or `AH_OQ_BIN`); built from
-          # the revision Cargo.lock pins for `oq-core` (nix/packages.nix).
+          # the revision Cargo.lock pins for `org-query` (nix/packages.nix).
           self'.packages.oq
 
           # libclang for whisper-rs-sys (ah-voice local-whisper feature)
@@ -425,11 +433,17 @@
           # Only expose the static multi-call binary for empty-root tests.
           # BusyBox's applet links must not shadow real dpkg-deb/coreutils in
           # the build environment (notably electron-builder's package tools).
+          # dash: Debian's and Ubuntu's /bin/sh, under which the served install
+          # script must run (`curl ... | sh`, tests/install-script-*-test).
+          pkgs.dash
           (pkgs.runCommand "ah-background-test-shell" { } ''
             mkdir -p "$out/bin"
             ln -s ${pkgs.pkgsStatic.busybox}/bin/busybox "$out/bin/busybox"
           '')
           pkgs.qemu # qemu-system-*, qemu-img
+          # The guest-session runtime (Batch K2c-2) runs each guest's QEMU in
+          # a network namespace of its own made by `pasta`.
+          pkgs.passt
           pkgs.openssh # ssh, scp, ssh-keygen
           # System monitoring tools for performance tests
           pkgs.procps # ps, top, etc. for memory monitoring

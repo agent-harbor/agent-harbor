@@ -267,7 +267,7 @@ let
       env.AH_HUB_STATE_DIR == "/var/lib/ah" && env.AH_BOOTSTRAP_RUNTIME_DIR == "/run/ah-bootstrap"
     )
     ++ check "hub: cannot unlink the plaintext token (its directory is read-only)" (
-      lib.elem "/run/ah-bootstrap" (hub sqliteConfig).serviceConfig.ReadWritePaths
+      lib.elem "-/run/ah-bootstrap" (hub sqliteConfig).serviceConfig.ReadWritePaths
     )
     ++
       check

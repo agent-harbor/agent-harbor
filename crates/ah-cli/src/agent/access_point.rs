@@ -383,6 +383,11 @@ struct PoolShared {
     /// The executable that serves the adapters' group watchdogs (this
     /// process's own; `None` starts none).
     group_watchdog: Option<PathBuf>,
+
+    /// The operator's account pin (`--account`): every session's adapter
+    /// runs on this account or the session is not started (`specs/ACP.md`
+    /// § "An operator's account pin"). `None` selects per session.
+    account_pin: Option<String>,
 }
 
 impl PoolShared {
@@ -428,7 +433,11 @@ impl PoolShared {
 }
 
 impl AgentProcessPool {
-    fn new(idle_timeout: Duration, group_watchdog: Option<PathBuf>) -> Self {
+    fn new(
+        idle_timeout: Duration,
+        group_watchdog: Option<PathBuf>,
+        account_pin: Option<String>,
+    ) -> Self {
         Self {
             shared: Arc::new(PoolShared {
                 processes: RwLock::new(HashMap::new()),
@@ -438,6 +447,7 @@ impl AgentProcessPool {
                 retiring: tokio::sync::Mutex::new(()),
                 retirements: tokio::sync::RwLock::new(()),
                 group_watchdog,
+                account_pin,
             }),
         }
     }
@@ -446,10 +456,12 @@ impl AgentProcessPool {
     /// the session among its sessions.
     ///
     /// The session's account is selected first, in every case
-    /// ([`crate::agent::launch_credentials::select_for_adapter`]): an adapter
+    /// ([`crate::agent::launch_credentials::select_for_adapter`]), on the
+    /// operator's pinned account when there is one: an adapter
     /// already carrying that account is reused; otherwise a new one is
     /// started with that account's credentials. A selection that fails fails
-    /// the session and starts nothing. The session_registry is used for
+    /// the session and starts nothing; a pin is never replaced by another
+    /// account. The session_registry is used for
     /// message routing.
     async fn get_or_spawn(
         &self,
@@ -471,6 +483,7 @@ impl AgentProcessPool {
                 adapter: &agent.cmd,
                 cwd,
                 session_id,
+                account: pool.account_pin.as_deref(),
             },
         )
         .await?;
@@ -2284,6 +2297,12 @@ pub struct AccessPointArgs {
     )]
     pub acp_standard_agents: bool,
 
+    /// The operator's account pin. Only `ah agent access-point` sets it
+    /// ([`AgentAccessPointArgs::account`]); `ah server` has no `--account`
+    /// (`specs/ACP.md` § "An operator's account pin").
+    #[arg(skip)]
+    pub account: Option<String>,
+
     // --- Fleet service flags (M11.1) ---
     /// Address to listen for fleet executor connections (e.g., "0.0.0.0:4433").
     /// When provided, enables fleet services alongside ACP.
@@ -2504,6 +2523,40 @@ pub struct AccessPointArgs {
     pub server_llm_proxy: Option<ah_rest_server::config::TomlLlmProxyConfig>,
 }
 
+/// `ah agent access-point`: the access point's flags, and the operator's
+/// account pin, which only this command takes (`specs/ACP.md` § "An
+/// operator's account pin", approved 2026-11-17). `ah server` and
+/// `ah server start` take [`AccessPointArgs`] alone and so have no
+/// `--account`: a server may start many sessions on different accounts.
+#[derive(Debug, Clone, Args)]
+pub struct AgentAccessPointArgs {
+    /// The access point's own flags, shared with `ah server`.
+    #[command(flatten)]
+    pub access_point: AccessPointArgs,
+
+    /// Pin every session's adapter to this stored account: its name or
+    /// alias, or the `<agent>:<name>` label `ah accounts list` prints, as
+    /// `ah agent start --account` takes it. Never falls back: a session whose
+    /// adapter cannot run on it fails, and no other account is tried
+    /// (`specs/ACP.md` § "An operator's account pin"). Default: the account is
+    /// selected per session.
+    #[arg(
+        long = "account",
+        value_name = "NAME",
+        conflicts_with = "no_access_point_loop"
+    )]
+    pub account: Option<String>,
+}
+
+impl AgentAccessPointArgs {
+    /// Run the access point with the pin, if one was given.
+    pub async fn run(self) -> Result<()> {
+        let mut access_point = self.access_point;
+        access_point.account = self.account;
+        access_point.run().await
+    }
+}
+
 impl AccessPointArgs {
     fn executor_peer_policy(&self) -> PeerPolicy {
         let default_uri = self.fleet_identity.default_executor_spiffe_pattern();
@@ -2690,6 +2743,14 @@ impl AccessPointArgs {
             let _ = std::fs::remove_file(&uds);
         }
 
+        // A malformed pin stops the server before it listens; whether the
+        // account exists and serves the adapter's agent is decided by each
+        // session's selection (`specs/ACP.md` § "An operator's account pin").
+        if let Some(account) = &self.account {
+            crate::agent::account_resolution::LaunchAccount::parse(account)
+                .context("the access point's --account pin")?;
+            info!(account = %account, "every access-point session is pinned to this account");
+        }
         let commands = build_agent_commands(&self)?;
         let agents = build_agent_descriptors(commands).await?;
 
@@ -2729,7 +2790,8 @@ impl AccessPointArgs {
         );
         #[cfg(not(unix))]
         let group_watchdog = None;
-        let agent_pool = AgentProcessPool::new(adapter_idle_timeout, group_watchdog);
+        let agent_pool =
+            AgentProcessPool::new(adapter_idle_timeout, group_watchdog, self.account.clone());
         info!(
             idle_timeout_secs = adapter_idle_timeout.as_secs(),
             "Agent process pool initialized"
@@ -2873,6 +2935,10 @@ impl AccessPointArgs {
                 .await?;
             unified_config.fleet_server_leaf = server_tls.leaf.clone();
             let pid_file_path = unified_config.pid_file_path.clone();
+            // The fleet listener adds its endpoint to the PID file the unified
+            // server writes at the end of its startup; it waits for this notice.
+            let (pid_file_written_tx, pid_file_written) = tokio::sync::watch::channel(false);
+            unified_config.pid_file_written = Some(pid_file_written_tx);
             let unified_future = crate::daemon::runtime::run_unified_server(unified_config);
 
             // Open either the local SQLite developer store or the shared
@@ -2891,6 +2957,7 @@ impl AccessPointArgs {
                 Some(shared_executor_router.clone()),
                 Some(shared_host_registry.clone()),
                 pid_file_path,
+                pid_file_written,
                 fleet_endpoint.clone(),
             );
 
@@ -3055,6 +3122,8 @@ impl AccessPointArgs {
             llm_proxy: self.server_llm_proxy.clone(),
             // Set by the caller once the fleet listener's TLS is built.
             fleet_server_leaf: Default::default(),
+            // Set by the caller that runs a fleet listener beside it.
+            pid_file_written: None,
         })
     }
 
@@ -3178,6 +3247,8 @@ impl AccessPointArgs {
             llm_proxy: self.server_llm_proxy.clone(),
             // Set by the caller once the fleet listener's TLS is built.
             fleet_server_leaf: Default::default(),
+            // Set by the caller that runs a fleet listener beside it.
+            pid_file_written: None,
         })
     }
 
@@ -3249,6 +3320,9 @@ impl AccessPointArgs {
             .await?;
         unified_config.fleet_server_leaf = server_tls.leaf.clone();
         let pid_file_path = unified_config.pid_file_path.clone();
+        // See `run`: the fleet listener waits for the PID-file notice.
+        let (pid_file_written_tx, pid_file_written) = tokio::sync::watch::channel(false);
+        unified_config.pid_file_written = Some(pid_file_written_tx);
         let unified_future = crate::daemon::runtime::run_unified_server(unified_config);
 
         let database = self.open_fleet_database().await?;
@@ -3265,6 +3339,7 @@ impl AccessPointArgs {
             Some(shared_executor_router),
             Some(shared_host_registry),
             pid_file_path,
+            pid_file_written,
             fleet_endpoint.clone(),
         );
 
@@ -3401,6 +3476,9 @@ impl AccessPointArgs {
         // stack (tests, legacy wiring).
         host_registry: Option<Arc<ah_rest_server::fleet_assignment::DynamicHostRegistry>>,
         pid_file_path: PathBuf,
+        // Turns `true` once the unified server of this process has written the
+        // PID file this listener adds its endpoint to.
+        pid_file_written: tokio::sync::watch::Receiver<bool>,
         // Receives the bound endpoint so an orderly shutdown can close the
         // executors' connections ([`FleetEndpointHandle`]).
         endpoint_handle: FleetEndpointHandle,
@@ -3467,7 +3545,12 @@ impl AccessPointArgs {
             listen_addr = %local_addr,
             "Fleet QUIC service listening"
         );
-        Self::publish_fleet_endpoint_to_pid_file_with_retry(&pid_file_path, local_addr).await?;
+        Self::publish_fleet_endpoint_once_pid_file_written(
+            &pid_file_path,
+            local_addr,
+            pid_file_written,
+        )
+        .await?;
 
         // Every gateway runs the leaderless durable command worker. It only
         // claims commands for executor connections present in this replica's
@@ -3548,41 +3631,52 @@ impl AccessPointArgs {
         bail!("QUIC endpoint closed unexpectedly")
     }
 
-    async fn publish_fleet_endpoint_to_pid_file_with_retry(
+    /// Add this process's fleet QUIC endpoint to its daemon PID file once the
+    /// unified server running beside the listener has written that file.
+    ///
+    /// The PID file is written by the same process, at the end of the unified
+    /// server's startup (database migrations, the REST stack, the IPC
+    /// sockets). That is an in-process event, not a peer becoming reachable, so
+    /// it gets no wall-clock deadline: this waits for `pid_file_written` for as
+    /// long as the startup takes. It used to poll the file under the
+    /// cross-process discovery timeout (120 s) and ended the hub with "PID file
+    /// is not ready" whenever startup ran longer, which it does by an order of
+    /// magnitude under a recorder (`specs/Auto-Daemonization.md` § "Startup:
+    /// what the PID file waits for").
+    ///
+    /// When the notice is dropped unset, the unified server ended before it
+    /// wrote the PID file, and its own result is what ends the hub (the
+    /// caller selects over both). This then never returns, so a second
+    /// "fleet service terminated" error cannot race the real one.
+    async fn publish_fleet_endpoint_once_pid_file_written(
         pid_file_path: &Path,
         local_addr: SocketAddr,
+        mut pid_file_written: tokio::sync::watch::Receiver<bool>,
     ) -> Result<()> {
         let endpoint = Self::fleet_endpoint_from_socket_addr(local_addr);
-        let deadline = Instant::now() + ah_server::client::DEFAULT_DAEMON_DISCOVERY_TIMEOUT;
-        let mut attempts: u64 = 0;
-        loop {
-            attempts += 1;
-            match Self::publish_fleet_endpoint_to_pid_file(pid_file_path, &endpoint) {
-                Ok(()) => {
-                    info!(
-                        pid_file = %pid_file_path.display(),
-                        fleet_host = %endpoint.host,
-                        fleet_port = endpoint.port,
-                        attempts,
-                        "published fleet QUIC endpoint in daemon PID file"
-                    );
-                    return Ok(());
-                }
-                Err(err) => {
-                    if Instant::now() >= deadline {
-                        bail!(
-                            "failed to publish fleet QUIC endpoint {}:{} in daemon PID file {} within {:?}: {}",
-                            endpoint.host,
-                            endpoint.port,
-                            pid_file_path.display(),
-                            ah_server::client::DEFAULT_DAEMON_DISCOVERY_TIMEOUT,
-                            err
-                        );
-                    }
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                }
-            }
+        if !*pid_file_written.borrow() {
+            info!(
+                pid_file = %pid_file_path.display(),
+                fleet_host = %endpoint.host,
+                fleet_port = endpoint.port,
+                "waiting for the daemon PID file before publishing the fleet QUIC endpoint"
+            );
         }
+        if pid_file_written.wait_for(|written| *written).await.is_err() {
+            debug!(
+                pid_file = %pid_file_path.display(),
+                "the unified server ended before writing its PID file; not publishing the fleet endpoint"
+            );
+            return std::future::pending().await;
+        }
+        Self::publish_fleet_endpoint_to_pid_file(pid_file_path, &endpoint)?;
+        info!(
+            pid_file = %pid_file_path.display(),
+            fleet_host = %endpoint.host,
+            fleet_port = endpoint.port,
+            "published fleet QUIC endpoint in daemon PID file"
+        );
+        Ok(())
     }
 
     fn publish_fleet_endpoint_to_pid_file(
@@ -7682,6 +7776,37 @@ mod tests {
         args: AccessPointArgs,
     }
 
+    /// `ah agent access-point`'s arguments, parsed as clap parses them.
+    #[derive(Parser, Debug)]
+    struct AgentAccessPointCli {
+        #[command(flatten)]
+        args: AgentAccessPointArgs,
+    }
+
+    /// The operator's account pin (`specs/ACP.md` § "An operator's account
+    /// pin"): `ah agent access-point --account` is taken as given, absent by
+    /// default, and refused with `--no-access-point-loop`, which starts no
+    /// adapter; the server's own arguments have no `--account`.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn only_the_agent_access_point_takes_an_account_pin() {
+        let pinned = AgentAccessPointCli::try_parse_from(["ah", "--account", "claude:pinned"])
+            .expect("--account parses");
+        assert_eq!(pinned.args.account.as_deref(), Some("claude:pinned"));
+        let unpinned = AgentAccessPointCli::try_parse_from(["ah"]).expect("no flags parse");
+        assert_eq!(
+            unpinned.args.account, None,
+            "the default selects per session"
+        );
+        let error =
+            AgentAccessPointCli::try_parse_from(["ah", "--account", "x", "--no-access-point-loop"])
+                .expect_err("a pin needs the access-point loop");
+        assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
+        let error = TestCli::try_parse_from(["ah", "--account", "x"])
+            .expect_err("the server's arguments take no pin");
+        assert_eq!(error.kind(), clap::error::ErrorKind::UnknownArgument);
+    }
+
     // Self-Hosted-Fleet M3: a hub listening on 0.0.0.0 must present a fleet
     // certificate valid for the address it advertises in
     // AH_EXECUTOR_GATEWAY_URL, or executors enrolling by IP fail TLS.
@@ -7969,7 +8094,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_stale_idle_timer_does_not_retire_the_adapter() {
         const IDLE: Duration = Duration::from_secs(2);
-        let pool = AgentProcessPool::new(IDLE, None);
+        let pool = AgentProcessPool::new(IDLE, None, None);
         let adapter = pooled_test_adapter(&pool).await;
 
         join_test_adapter(&pool, &adapter, "first").await;
@@ -8031,7 +8156,7 @@ mod tests {
     /// adapter had already left the pool when the stop drained it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_stop_waits_for_retirements_in_flight() {
-        let pool = AgentProcessPool::new(Duration::from_secs(600), None);
+        let pool = AgentProcessPool::new(Duration::from_secs(600), None, None);
         let adapter = pooled_test_adapter(&pool).await;
         // An idle timer's retirement, held in flight after it took the
         // adapter out of the pool.
@@ -8496,14 +8621,7 @@ mod tests {
             version: "test".to_string(),
             started_at: "2026-06-22T00:00:00Z".to_string(),
             control_sock: dir.path().join("daemon.sock"),
-            rest: None,
-            fleet: None,
-            acp_sock: None,
-            task_manager_sock: None,
-            database: None,
-            build: None,
-            commit: None,
-            log_file: None,
+            ..Default::default()
         };
         crate::daemon::write_pid_file_atomic(&pid_file, &contents).unwrap();
         let endpoint = crate::daemon::RestEndpoint {
@@ -8533,14 +8651,7 @@ mod tests {
             version: "test".to_string(),
             started_at: "2026-06-22T00:00:00Z".to_string(),
             control_sock: dir.path().join("daemon.sock"),
-            rest: None,
-            fleet: None,
-            acp_sock: None,
-            task_manager_sock: None,
-            database: None,
-            build: None,
-            commit: None,
-            log_file: None,
+            ..Default::default()
         };
         crate::daemon::write_pid_file_atomic(&pid_file, &contents).unwrap();
         let endpoint = crate::daemon::RestEndpoint {
@@ -8558,6 +8669,116 @@ mod tests {
         let parsed = crate::daemon::read_pid_file(&pid_file).unwrap();
         assert!(parsed.fleet.is_none());
         write_test_log(&log, "foreign PID file left unchanged");
+    }
+
+    fn own_pid_file_contents(dir: &Path) -> crate::daemon::DaemonPidFile {
+        crate::daemon::DaemonPidFile {
+            pid: std::process::id(),
+            version: "test".to_string(),
+            started_at: "2026-06-22T00:00:00Z".to_string(),
+            control_sock: dir.join("daemon.sock"),
+            rest: None,
+            ..Default::default()
+        }
+    }
+
+    /// Regression: `ah server start` recorded under a CodeTracer recorder
+    /// died with "failed to publish fleet QUIC endpoint ... within 120s: PID
+    /// file is not ready". The fleet listener and the unified server run in
+    /// the same process; the unified server writes the PID file at the end
+    /// of its startup, which a recorder slows past any fixed budget (a hub
+    /// recorded under MCR took 1,175 s to listen). The publisher must wait
+    /// for that in-process event however long startup takes, then publish.
+    ///
+    /// Virtual time: the startup "takes" an hour without the test waiting it.
+    #[tokio::test(start_paused = true)]
+    #[serial_test::parallel(env)]
+    async fn fleet_endpoint_publisher_waits_for_a_pid_file_written_after_a_slow_startup() {
+        let log = create_test_log(
+            "fleet_endpoint_publisher_waits_for_a_pid_file_written_after_a_slow_startup",
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("server.pid");
+        let (pid_file_written_tx, pid_file_written_rx) = tokio::sync::watch::channel(false);
+
+        let publisher = tokio::spawn({
+            let pid_file = pid_file.clone();
+            async move {
+                AccessPointArgs::publish_fleet_endpoint_once_pid_file_written(
+                    &pid_file,
+                    "0.0.0.0:39543".parse().unwrap(),
+                    pid_file_written_rx,
+                )
+                .await
+            }
+        });
+
+        // A startup far slower than the cross-process discovery budget.
+        let slow_startup = ah_server::client::DEFAULT_DAEMON_DISCOVERY_TIMEOUT * 30;
+        tokio::time::sleep(slow_startup).await;
+        if publisher.is_finished() {
+            let outcome = publisher.await.unwrap();
+            write_test_log(&log, &format!("publisher finished early: {outcome:?}"));
+            panic!(
+                "the publisher stopped waiting for its own PID file after {slow_startup:?}: \
+                 {outcome:?} (log: {})",
+                log.display()
+            );
+        }
+
+        // The unified server writes the PID file, then announces it.
+        crate::daemon::write_pid_file_atomic(&pid_file, &own_pid_file_contents(dir.path()))
+            .unwrap();
+        pid_file_written_tx.send_replace(true);
+
+        tokio::time::timeout(Duration::from_secs(5), publisher)
+            .await
+            .expect("the publisher should publish once the PID file is written")
+            .unwrap()
+            .expect("publishing the fleet endpoint should succeed");
+        let parsed = crate::daemon::read_pid_file(&pid_file).unwrap();
+        assert_eq!(
+            parsed.fleet,
+            Some(crate::daemon::RestEndpoint {
+                host: "127.0.0.1".to_string(),
+                port: 39543,
+            })
+        );
+        write_test_log(&log, "fleet endpoint published after a one-hour startup");
+    }
+
+    /// A unified server that ends before it writes the PID file (a startup
+    /// error, or a stop request during startup) drops the notice. The
+    /// publisher then reports nothing of its own: the unified server's result
+    /// is what ends the hub, and a second, misleading "fleet service
+    /// terminated" error must not race it.
+    #[tokio::test(start_paused = true)]
+    #[serial_test::parallel(env)]
+    async fn fleet_endpoint_publisher_stays_quiet_when_the_server_ends_before_its_pid_file() {
+        let log = create_test_log(
+            "fleet_endpoint_publisher_stays_quiet_when_the_server_ends_before_its_pid_file",
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("server.pid");
+        let (pid_file_written_tx, pid_file_written_rx) = tokio::sync::watch::channel(false);
+        drop(pid_file_written_tx);
+
+        let outcome = tokio::time::timeout(
+            ah_server::client::DEFAULT_DAEMON_DISCOVERY_TIMEOUT * 2,
+            AccessPointArgs::publish_fleet_endpoint_once_pid_file_written(
+                &pid_file,
+                "127.0.0.1:39543".parse().unwrap(),
+                pid_file_written_rx,
+            ),
+        )
+        .await;
+
+        assert!(
+            outcome.is_err(),
+            "the publisher should keep waiting, got {outcome:?}"
+        );
+        assert!(!pid_file.exists());
+        write_test_log(&log, "publisher kept waiting after the notice was dropped");
     }
 
     #[test]
@@ -8799,6 +9020,7 @@ mod tests {
             acp_uds: None,
             acp_agent_cmd: vec![],
             acp_standard_agents: true,
+            account: None,
             fleet_listen: None,
             fleet_name: None,
             fleet_config: None,
@@ -8857,6 +9079,7 @@ mod tests {
             acp_uds: None,
             acp_agent_cmd: vec![],
             acp_standard_agents: true,
+            account: None,
             fleet_listen: None,
             fleet_name: None,
             fleet_config: Some(PathBuf::from("/nonexistent/config.yaml")),

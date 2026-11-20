@@ -1,0 +1,40 @@
+{
+  "protocol_version": 1,
+  "operation": "produce",
+  "result": {
+    "identity": "cac1-cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+    "members": {
+      "app": {
+        "revision": "1111111111111111111111111111111111111111",
+        "path": "app"
+      },
+      "lib": {
+        "revision": "2222222222222222222222222222222222222222",
+        "path": "libs/lib"
+      }
+    },
+    "content_digest": "sha256:3333333333333333333333333333333333333333333333333333333333333333",
+    "parents": [
+      {
+        "identity": "cae1-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "members": {
+          "app": {
+            "revision": "1111111111111111111111111111111111111111",
+            "path": "app"
+          }
+        },
+        "content_digest": "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+      },
+      {
+        "identity": "cae1-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "members": {
+          "lib": {
+            "revision": "2222222222222222222222222222222222222222",
+            "path": "libs/lib"
+          }
+        },
+        "content_digest": "sha256:2222222222222222222222222222222222222222222222222222222222222222"
+      }
+    ]
+  }
+}

@@ -17,6 +17,7 @@ pub mod cache_gap_samples;
 pub mod chat_history;
 pub mod chat_history_keys;
 pub mod chat_history_lock;
+pub mod chat_install_resolvers;
 pub mod command_journal;
 pub mod commands;
 pub mod compaction_events;
@@ -26,6 +27,8 @@ pub mod connection;
 pub mod connector_proposals;
 pub mod conversation_dispatches;
 pub mod crash_recovery;
+pub mod credential_pool_claims;
+pub mod daemon_db_key;
 pub mod db_time;
 pub mod delegated_agents;
 pub mod dialect;
@@ -55,12 +58,14 @@ pub mod inbound_login_mailbox_owners;
 pub mod inbound_login_mailboxes;
 pub mod instance_leases;
 pub mod llm_proxy;
+pub mod llm_proxy_usage_bindings;
 pub mod manager_item_evaluations;
 pub mod migrations;
 pub mod models;
 pub mod operations;
 pub mod org_cell_directory;
 pub mod pending_drafts;
+pub mod person_passkeys;
 pub mod placement;
 pub mod policy_decision_log;
 pub mod prompt_snapshots;
@@ -136,12 +141,43 @@ pub enum Error {
     /// write changed nothing; callers map it to a conflict, not a failure.
     #[error("Conflict: {0}")]
     Conflict(String),
+    /// A member transaction was refused because the user no longer holds an
+    /// active membership of an active organization (FSA12, manager decision
+    /// 2026-11-17: the member transaction re-checks membership as the vault's
+    /// transaction does).
+    #[error("tenant membership is no longer active")]
+    MembershipInactive,
 
     /// SDS7: the session's data-source governing set refuses the write (a
     /// data-source read or an account binding outside a source's allowed
     /// set; `disjoint-data-source-policy`). Nothing was written.
     #[error("{0}")]
     DataSourcePolicy(ah_domain_types::DisjointDataSourcePolicy),
+
+    /// SDS3: the SQLite file is not plaintext (it is a SQLCipher file, the
+    /// daemon's encrypted `daemon.sqlite`) and the open carries no key.
+    /// Nothing was opened, created or changed. Only the daemon holds the
+    /// daemon key (decision 3c): a process that meets this reaches the
+    /// database through the daemon, or is handed the key by it.
+    #[error(
+        "{} is encrypted and this process has no key for it; only the Agent Harbor daemon \
+         opens it (reach it through the daemon)",
+        path.display()
+    )]
+    EncryptedWithoutKey {
+        /// The file the open refused.
+        path: std::path::PathBuf,
+    },
+
+    /// SDS3 decision 3b: a plaintext SQLite file was not converted to an
+    /// encrypted one because another connection has it open. Nothing changed.
+    #[error("{} is open elsewhere, so it was not encrypted: {reason}", path.display())]
+    DatabaseInUse {
+        /// The file left plaintext.
+        path: std::path::PathBuf,
+        /// What SQLite reported.
+        reason: String,
+    },
 
     /// Session-Handles.md SH-AREQ5: the name is held by another live session
     /// of the same scope, and the claim did not ask to take it over. Nothing
@@ -173,9 +209,10 @@ impl Error {
 
 /// Database connection and management.
 pub use connection::{
-    Database, DatabaseBackend, HealthCheckResult, MigrationLockWait, PoolConfig, PoolStats,
-    PostgresConfig, ReadConsistency, RoutedReads, SingleOwnerTenantContext, SslMode,
-    TenantTransactionContext, is_lock_timeout_message, migrate_postgres_to_current,
+    DaemonDatabaseKeying, Database, DatabaseBackend, HealthCheckResult, MigrationLockWait,
+    PoolConfig, PoolStats, PostgresConfig, ReadConsistency, RoutedReads, SingleOwnerTenantContext,
+    SslMode, TenantTransactionContext, is_lock_timeout_message, migrate_postgres_to_current,
+    sqlite_file_is_plaintext, sqlite_file_of_url,
 };
 
 /// Re-export of the sqlx connection-pool type the [`LeaseStore`] (and
@@ -247,12 +284,20 @@ pub use account_standings::AccountStandingStore;
 /// which the cache-warmth estimate fits a surface's lifetime
 /// (specs/Inbox-Prioritization.md).
 pub use cache_gap_samples::{CacheGapSampleRow, CacheGapSampleStore};
+pub use credential_pool_claims::{
+    CredentialPoolClaimStore, NewPoolClaim, PoolClaim, PoolClaimRelease, PoolClaimState,
+    ReserveOutcome,
+};
+/// The remote proxy's stored usage bindings (LRC-AREQ1, "A binding outlasts a
+/// hub restart").
+pub use llm_proxy_usage_bindings::{ProxyUsageBinding, ProxyUsageBindingStore};
 /// The spend ledger: per-turn spend entries and the window rollups of every
 /// scope a turn falls under, written in one transaction
 /// (specs/Spend-Circuit-Breakers.md).
 pub use spend_ledger::{
-    BudgetApproval, BudgetApprovalOutcome, SpendApprovalUnit, SpendLedgerEntry, SpendLedgerStore,
-    SpendRecordOutcome, SpendRollupKey, SpendTurn, SpendTurnScopes, SpendWindowRollup,
+    BudgetApproval, BudgetApprovalOutcome, BudgetCeilingBase, SpendApprovalUnit, SpendLedgerEntry,
+    SpendLedgerStore, SpendRecordOutcome, SpendRollupKey, SpendTurn, SpendTurnScopes,
+    SpendWindowRollup, SpendWindowShare,
 };
 
 /// Per-session prompt snapshots (specs/Enabled-Practices.md "Prompt assembly").
@@ -263,7 +308,8 @@ pub use prompt_snapshots::{PromptSnapshotStore, StoredPromptSnapshot};
 pub use llm_proxy::{
     ACCOUNT_LIMITS_WRITE_SCOPE, DeviceTokenRefusal, LLM_USAGE_WRITE_SCOPE, LlmProxyStore,
     NewProxyToken, ProxyRegistrationRow, ProxyTokenFilter, ProxyTokenKind, ProxyTokenRow,
-    RevokedDeviceRow, SERVICE_TOKEN_SCOPES,
+    RevokedDeviceRow, SERVICE_TOKEN_SCOPES, SESSION_LAUNCHERS_CHUNK, session_launchers_on,
+    session_launchers_sql,
 };
 
 /// Delegated Agent audit-log row (re-exported from the domain-types
@@ -277,6 +323,10 @@ pub use pending_drafts::{
     DRAFTS_DEFAULT_LIMIT, DRAFTS_MAX_LIMIT, DraftAttachment, DraftDecision, DraftStatus,
     ListDraftsFilter, NewPendingDraft, PendingDraft,
 };
+
+/// The passkeys people register to confirm themselves on a hosted deployment
+/// (APR-AREQ6).
+pub use person_passkeys::{MAX_CREDENTIAL_ID_LEN, PersonPasskey, PersonPasskeys, Registered};
 
 /// Scheduled Tasks persistence (Phase S.1).
 pub use scheduled_tasks::{
@@ -324,6 +374,14 @@ pub use binding_budgets::{BUDGET_UNITS, BindingBudgets, StoredBindingBudget};
 /// against. It is a locator only — cleanup authority stays in
 /// `resource_intents`.
 pub use branch_workspaces::{BranchWorkspace, BranchWorkspaceStore, NewBranchWorkspace};
+pub use chat_install_resolvers::{
+    HOSTED_CHAT_INSTALL_RESOLVER_POLICY, HOSTED_CHAT_INSTALL_RESOLVER_RESULT,
+    HOSTED_CHAT_INSTALL_RESOLVER_SEARCH_PATH, HOSTED_GITHUB_INSTALL_RESOLVER_ARGUMENT_TYPES,
+    HOSTED_GITHUB_INSTALL_RESOLVER_ARGUMENTS, HOSTED_GITHUB_INSTALL_RESOLVER_BODY,
+    HOSTED_GITHUB_INSTALL_RESOLVER_FUNCTION, HOSTED_GITLAB_INSTALL_RESOLVER_ARGUMENT_TYPES,
+    HOSTED_GITLAB_INSTALL_RESOLVER_ARGUMENTS, HOSTED_GITLAB_INSTALL_RESOLVER_BODY,
+    HOSTED_GITLAB_INSTALL_RESOLVER_FUNCTION,
+};
 /// CFG7 database virtual-files source: named-file store keyed by
 /// `(org_id, scope, scope_key, name)` that holds the content an `ah-db://`
 /// file-reference points at (a reviewer prompt, an org constraints spec, a
@@ -478,11 +536,12 @@ pub use session_workspace_cleanups::{
 /// settings, the per-user deduplicated commit / request ledger, and the
 /// materialized per-user rollup.
 pub use telemetry_badges::{
-    BadgeLedgerStore, BadgeObserver, BadgeOrgSettingsStore, BadgeOwnedSession,
-    BadgeOwnedSessionRow, BadgeSessionOwnership, BadgeUserRollupStore, CommitLedgerOutcome,
-    HOSTED_BADGE_RELATIONS, HOSTED_BADGE_SERVICE_POLICY, HostedBadgeRelation, HostedBadgeScope,
-    MaterializedBadgeRollup, PullRequestLedgerOutcome, StoredTelemetryBadgeConfig,
-    TelemetryBadgeConfigStore, connect_badge_service_pool, hosted_badge_service_role,
+    BADGE_REQUEST_EVENT_KINDS, BadgeLedgerStore, BadgeObserver, BadgeOrgSettingsStore,
+    BadgeOwnedSession, BadgeOwnedSessionRow, BadgeRequestEventPayload, BadgeSessionOwnership,
+    BadgeUserRollupStore, CommitLedgerOutcome, HOSTED_BADGE_RELATIONS, HOSTED_BADGE_SERVICE_POLICY,
+    HostedBadgeRelation, HostedBadgeScope, MaterializedBadgeRollup, PullRequestLedgerOutcome,
+    StoredTelemetryBadgeConfig, TelemetryBadgeConfigStore, badge_owned_request_events_sql,
+    connect_badge_service_pool, hosted_badge_service_role,
 };
 
 /// Admission control + per-workload connection budgets (Durable-Execution-
@@ -624,7 +683,7 @@ pub use executor_credential_grants::{
 };
 pub use hosted_executor_assignments::{
     END_SESSION_COMMAND_TTL_SECS, HostedExecutorAssignment, HostedExecutorAssignmentStore,
-    NewHostedExecutorAssignment, end_session_command_id,
+    NewHostedExecutorAssignment, end_session_command_id, hosted_session_deadline,
 };
 
 /// Durable startup image-GC reconciliation status, and the read side of the
@@ -792,6 +851,7 @@ pub use models::{
     RequestKind,
     RuntimeRecord,
     RuntimeStore,
+    SessionHandleFilter,
     SessionListFilter,
     SessionListPage,
     SessionRecord,
@@ -799,6 +859,7 @@ pub use models::{
     StartingPointFilter,
     StartingPointRecord,
     StartingPointStore,
+    TASK_LAUNCH_PARAMS_BY_SESSION_SQL,
     TaskFilter,
     TaskId,
     TaskLaunchParamsRecord,
@@ -868,8 +929,10 @@ pub use chat_history::{
 /// owner policy (FSA12, `specs/Encrypted-Chat-History-Database.md`
 /// "Tenant-scoped history"; `specs/Hosted-Tenant-Isolation.md`).
 pub use chat_history::{
-    HOSTED_HISTORY_OWNER_POLICY, HistoryScope, SINGLE_USER_OWNER, SYNC_STATE_TABLES,
-    hosted_history_owner_predicate,
+    HISTORY_CONTENT_TABLES, HOSTED_HISTORY_OWNER_POLICY, HistoryScope, SINGLE_OWNER_PRINCIPAL,
+    SINGLE_USER_OWNER, SYNC_STATE_TABLES, TENANT_WIDE_OWNER, history_relation_holds_tenant_rows,
+    hosted_history_owner_predicate, hosted_history_owner_predicate_deparsed,
+    hosted_history_owner_predicate_of, is_hosted_history_owner_relation,
 };
 
 /// Where the chat history master key lives and how it is loaded (OS store
@@ -877,7 +940,8 @@ pub use chat_history::{
 /// § "Key storage").
 pub use chat_history_keys::{
     ChatHistoryKeySource, ChatHistoryKeyStorage, ChatHistoryMasterKeyLoader, KeyStorePlatform,
-    KeyStoreSource, KeystoreInteraction, UnavailableKeySource,
+    KeyStoreSource, KeystoreInteraction, TEST_INJECTED_KEYS_DIR_ENV, TEST_ISOLATED_OS_STORE_ENV,
+    TEST_RUN_MARKER_ENVS, TestKeyCustody, UnavailableKeySource,
 };
 
 #[cfg(test)]

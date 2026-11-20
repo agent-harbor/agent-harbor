@@ -1,0 +1,20 @@
+{
+  "protocol_version": 1,
+  "operation": "combine",
+  "error": {
+    "code": "incompatible",
+    "message": "the artifacts are not compatible: configuration.features of lib",
+    "explanation": [
+      {
+        "input": "configuration.features",
+        "repository": "lib",
+        "left": [
+          "fast"
+        ],
+        "right": [
+          "verbose"
+        ]
+      }
+    ]
+  }
+}

@@ -63,10 +63,35 @@ if not defined AH_CARGO_HOME_BIN_ON_PATH set "PATH=%PATH%;%AH_CARGO_HOME_BIN%"
 set "AH_CARGO_HOME_BIN_ON_PATH="
 set "AH_CARGO_HOME_BIN="
 
-REM Intercept `cargo test` (and `cargo t` shorthand).
-if /I "%~1"=="test" goto :block
-if /I "%~1"=="t"    goto :block
+REM Intercept `cargo test` (and `cargo t` shorthand), wherever the subcommand
+REM stands: after a `+toolchain` selector and after cargo's global options
+REM (`cargo +nightly test`, `cargo -q test`), as in the bash twin. cmd.exe also
+REM splits `--color=always` at the `=`; the value then follows as the next
+REM word, which the value-skip below consumes.
+call :ah_subcommand %*
+if /I "%AH_CARGO_SUBCOMMAND%"=="test" goto :block
+if /I "%AH_CARGO_SUBCOMMAND%"=="t"    goto :block
 goto :forward
+
+:ah_subcommand
+set "AH_CARGO_SUBCOMMAND="
+:ah_subcommand_next
+if "%~1"=="" exit /b 0
+set "AH_CARGO_WORD=%~1"
+if "%AH_CARGO_WORD%"=="--color"   goto :ah_subcommand_skip_value
+if "%AH_CARGO_WORD%"=="--config"  goto :ah_subcommand_skip_value
+if "%AH_CARGO_WORD%"=="-C"        goto :ah_subcommand_skip_value
+if "%AH_CARGO_WORD%"=="-Z"        goto :ah_subcommand_skip_value
+if "%AH_CARGO_WORD%"=="--explain" goto :ah_subcommand_skip_value
+if "%AH_CARGO_WORD:~0,1%"=="+" goto :ah_subcommand_skip
+if "%AH_CARGO_WORD:~0,1%"=="-" goto :ah_subcommand_skip
+set "AH_CARGO_SUBCOMMAND=%AH_CARGO_WORD%"
+exit /b 0
+:ah_subcommand_skip_value
+shift
+:ah_subcommand_skip
+shift
+goto :ah_subcommand_next
 
 :block
 REM A test run selects the checkout's test snapshots daemon itself; the dev

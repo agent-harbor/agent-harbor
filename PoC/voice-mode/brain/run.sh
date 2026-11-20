@@ -25,7 +25,9 @@
 # brain's receiver) and passes it to the adapter it spawns; it ends with the
 # brain, and the bench stops the whole process group.
 # AH_BIN names the `ah` to use (default: `ah` on PATH); AH_ACP_ADAPTER the
-# adapter the server runs (default: claude-code-acp, the brain's own).
+# adapter the server runs (default: claude-code-acp, the brain's own);
+# AH_ACP_ACCOUNT, when set, pins the server to that stored account
+# (ah-acp-agent.sh passes it as `--account`).
 # The environment is ../flake.nix layered on the repository's shell (the ACP
 # adapters), entered through ../dev-shell.sh (direnv).
 set -euo pipefail

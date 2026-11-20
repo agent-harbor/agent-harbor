@@ -1,0 +1,37 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "ah-named-starting-points"
+description = "Named starting-point definitions: schema, workspace catalog, resolution to the workspace starting-point descriptor, staleness"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+ah-cache-algebra = { workspace = true }
+ah-config-types = { workspace = true }
+ah-domain-types = { workspace = true }
+ah-process-output = { workspace = true }
+ah-project-materializer = { workspace = true }
+# NSP4: the contraction record sealed into a session's admitted contract.
+ah-rest-api-contract = { workspace = true }
+# NSP3: preparation publishes WA3 baselines and uses its abort points.
+ah-session-view = { workspace = true }
+hex = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+tempfile = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+jsonschema = { version = "0.29", default-features = false }
+
+[target.'cfg(unix)'.dependencies]
+# The tracked-ref head reader kills a stalled `git ls-remote` with its whole
+# process group (Git's remote helpers inherit its pipes).
+nix = { workspace = true, features = ["signal", "process"] }

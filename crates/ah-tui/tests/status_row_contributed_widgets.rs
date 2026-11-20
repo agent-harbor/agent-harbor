@@ -62,8 +62,8 @@ use tokio::net::{TcpListener, TcpStream};
 use unicode_width::UnicodeWidthStr;
 
 const HEIGHT: u16 = 40;
-const HALTS: &str = "\u{26E8} 0 halts prevented";
-const HALTS_SHORT: &str = "\u{26E8} 0";
+const HALTS: &str = "0 halts prevented";
+const HALTS_SHORT: &str = "0 halts";
 const DOT: &str = " \u{2022} ";
 /// The widget's forms as the plugin sends them, after the host strips the
 /// widest one's escape sequence and bell.
@@ -300,7 +300,9 @@ async fn an_extension_widget_renders_updates_shortens_drops_and_opens_its_panel(
 
     // --- Shortens, then drops (§ "When the row is too narrow"): the switch
     // shortens and the halts compact first (steps 2 and 3), then the widget
-    // takes its shorter forms (step 6), then it drops.
+    // takes its shorter forms (step 6); then the switch, a shortcut, drops
+    // before any indicator (SVSB-AREQ14), and the widget, the first
+    // indicator to go (step 11), drops before the halts.
     let fits = |left: &[&str], right: &str| 2 + left.join(DOT).width() + 2 + right.width();
     let w_short = fits(&[HALTS_SHORT, SHORT], &switch_short) as u16;
     let w_shortest = fits(&[HALTS_SHORT, SHORTEST], &switch_short) as u16;
@@ -318,7 +320,13 @@ async fn an_extension_widget_renders_updates_shortens_drops_and_opens_its_panel(
     );
     assert_eq!(
         status_row(&mut viewer, w_shortest - 1),
-        laid_out(w_shortest - 1, HALTS_SHORT, &switch_short),
+        laid_out(w_shortest - 1, &[HALTS_SHORT, SHORTEST].join(DOT), ""),
+        "the switch drops before the indicators"
+    );
+    let w_left = (2 + [HALTS_SHORT, SHORTEST].join(DOT).width()) as u16;
+    assert_eq!(
+        status_row(&mut viewer, w_left - 1),
+        laid_out(w_left - 1, HALTS_SHORT, ""),
         "the widget drops before the halts"
     );
 

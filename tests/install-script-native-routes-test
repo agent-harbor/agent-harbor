@@ -1,0 +1,370 @@
+#!/usr/bin/env bash
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+# cspell:words gpasswd onboard linuxmint raspbian endeavouros manjaro rocky amzn dearmor opensuse tumbleweed
+#
+# The native route of the one installer, install/ (IS-M1,
+# milestones/2026-11-19-Install-Script-and-Nix-Route): what it keeps from the
+# retired scripts/install.sh, and what it fixes on the way.
+#
+# scripts/install.sh had behaviour install/ lacked; IS-M1 deletes it, so
+# install/ carries each of these over:
+#   - --dry-run: every command that would change the system is printed, in
+#     order, and none is run (also no download);
+#   - derivative distributions: ID, then each word of ID_LIKE, then the package
+#     manager on PATH (Linux Mint, Pop!_OS, Kali, Raspberry Pi OS, Rocky,
+#     Oracle Linux, Amazon Linux, Manjaro, EndeavourOS);
+#   - RHEL-family hosts use dnf when present, else yum;
+#   - prerequisites: gnupg (APT), curl when neither curl nor wget exists, and
+#     ca-certificates, installed in the same confirmed plan;
+#   - the Arch `Server = .../$arch` line and the Alpine RSA key, where install/
+#     wrote `$arch/$repo`, a `/@agent-harbor` repository line and a GPG key in
+#     /etc/apk/keys;
+#   - openSUSE/SLES refused (the .rpm packages need Fedora package names),
+#     where install/ had an unreachable zypper branch;
+#   - unsupported hosts get the routes that exist, never an internal repository;
+#   - verification per variant (`ah --version` and `oq --version`, or
+#     `agentharborfs-fuse --help`), failing the install, with --skip-verify;
+#   - --fs-only / --cli-only / --full as variant aliases, --no-color.
+# It also checks tmux is installed by every Linux backend (formerly
+# tests/nix-install-test/test-native-installer-tmux.sh, which grepped the
+# source), and that a host with no controlling terminal is non-interactive.
+#
+# Both entry points are run: install/install.sh with bash, and the bundle on
+# stdin under dash. The host is faked; the mock justification is in
+# tests/lib/install-script-harness.sh.
+
+set -uo pipefail
+
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+log_dir="${AH_TEST_LOG_DIR:-${root}/.result/test-logs}"
+mkdir -p "$log_dir"
+log="$(mktemp "${log_dir}/install-script-native-routes.XXXXXX.log")"
+work="$(mktemp -d)"
+trap 'rm -rf "${work:?}"' EXIT
+mkdir -p "${work}/home"
+
+# shellcheck source=lib/install-script-harness.sh
+source "${root}/tests/lib/install-script-harness.sh"
+ish_need_shells
+
+bundle_dir="${work}/bundle"
+if ! ish_bundle "$bundle_dir"; then
+  printf 'FAIL bundle-install-script.sh failed (log: %s)\n' "$log" >&2
+  exit 1
+fi
+bundle="${bundle_dir}/install.sh"
+dev="${root}/install/install.sh"
+
+# The faked hosts' package managers: an Ubuntu has apt-get and no dnf, etc.
+# (detection by PATH is a fallback, and a real host has only its own).
+all_pms="apt-get dpkg-query dnf yum rpm pacman apk"
+bin_for() { # bin_for NAME KEEP...: a closed PATH with only the package-manager fakes in KEEP
+  local name="$1" omit="" pm
+  shift
+  for pm in $all_pms; do
+    case " $* " in *" $pm "*) ;; *) omit="$omit $pm" ;; esac
+  done
+  # shellcheck disable=SC2086 # the omitted tools are separate words
+  ish_make_bin "${work}/bin-${name}" $omit
+  printf '%s' "${work}/bin-${name}"
+}
+osr() { # osr NAME KEY=VALUE...: an os-release fixture
+  local f="${work}/os-release-$1"
+  shift
+  ish_os_release "$f" "$@"
+  printf '%s' "$f"
+}
+
+apt_bin="$(bin_for apt apt-get dpkg-query)"
+dnf_bin="$(bin_for dnf dnf rpm)"
+yum_bin="$(bin_for yum yum rpm)"
+pacman_bin="$(bin_for pacman pacman)"
+apk_bin="$(bin_for apk apk)"
+
+# dry_both WHAT BIN OSR ARGS...: --dry-run --yes --native through both entry
+# points; leaves the bundle run's out/rc/calls, and checks both made no change
+# and printed the same plan.
+dry_both() {
+  local what="$1" bin="$2" osr_file="$3" dev_out
+  shift 3
+  ish_run "$bin" "$osr_file" "file:bash" "$dev" --native --dry-run --yes "$@"
+  expect_no_changes "${what} (install/install.sh)"
+  dev_out="$(printf '%s\n' "$out" | grep -v '^\[INFO\]')"
+  ish_run "$bin" "$osr_file" "stdin:dash" "$bundle" --native --dry-run --yes "$@"
+  expect_no_changes "${what} (bundle)"
+  if [ "$dev_out" = "$(printf '%s\n' "$out" | grep -v '^\[INFO\]')" ]; then
+    pass
+  else
+    fail "[${what}] install/install.sh and the bundle print different plans"
+  fi
+}
+
+# --- the Debian family, derivatives included ---------------------------------
+for fixture in "ubuntu ID=ubuntu ID_LIKE=debian" "debian ID=debian" \
+  "linuxmint ID=linuxmint ID_LIKE=ubuntu debian" "pop ID=pop ID_LIKE=ubuntu debian" \
+  "kali ID=kali ID_LIKE=debian" "raspbian ID=raspbian ID_LIKE=debian"; do
+  name="${fixture%% *}"
+  rest="${fixture#* }"
+  id="${rest%% *}"
+  like="${rest#"$id"}"
+  like="${like# }"
+  if [ -n "$like" ]; then f="$(osr "$name" "$id" "$like")"; else f="$(osr "$name" "$id")"; fi
+  dry_both "apt ${name}" "$apt_bin" "$f"
+  expect_rc "apt ${name}" 0
+  expect_contains "apt ${name}" "$out" "sudo mkdir -p /etc/apt/keyrings"
+  expect_contains "apt ${name}" "$out" "curl -fsSL https://apt.agent-harbor.com/gpg-key.asc | sudo gpg --dearmor --yes -o /etc/apt/keyrings/agent-harbor.gpg"
+  expect_contains "apt ${name}" "$out" "deb [signed-by=/etc/apt/keyrings/agent-harbor.gpg] https://apt.agent-harbor.com stable main"
+  expect_contains "apt ${name}" "$out" "sudo apt-get update"
+  expect_contains "apt ${name}" "$out" "sudo apt-get install -y agent-harbor tmux"
+  expect_lacks "apt ${name}" "$out" "Unsupported distribution"
+done
+
+# Detection by os-release alone: no package manager on PATH, so the PATH
+# fallback cannot mask a derivative that ID and ID_LIKE fail to place.
+bare_bin="$(bin_for bare)"
+detect_probe="${work}/detect-os-probe.sh"
+printf 'source "%s/install/lib/common.sh"\ndetect_os\n' "$root" >"$detect_probe"
+for fixture in "debian linuxmint ubuntu debian" "debian pop ubuntu debian" "debian kali debian" \
+  "debian raspbian debian" "debian elementary ubuntu" "rhel rocky rhel centos fedora" "rhel ol fedora" \
+  "rhel amzn centos rhel fedora" "rhel somerhel rhel" "fedora nobara fedora" "arch manjaro arch" \
+  "arch endeavouros arch" "arch garuda arch" "alpine postmarketos alpine" "suse opensuse-leap suse opensuse"; do
+  read -r want id like <<<"$fixture"
+  f="$(osr "detect-${id}" "ID=${id}" "ID_LIKE=${like}")"
+  ish_run "$bare_bin" "$f" "file:bash" "$detect_probe"
+  if [ "$out" = "$want" ]; then pass; else fail "[detect ${id} (ID_LIKE ${like})] detected '${out}', want '${want}'"; fi
+done
+
+# An unknown ID with apt-get on PATH is treated as Debian (the last fallback).
+f="$(osr unknown-apt ID=somethingelse)"
+dry_both "apt by PATH" "$apt_bin" "$f"
+expect_contains "apt by PATH" "$out" "sudo apt-get install -y agent-harbor tmux"
+
+# --- prerequisites on a minimal Debian ---------------------------------------
+min_bin="$(bin_for apt-min apt-get dpkg-query)"
+rm -f "${min_bin:?}/gpg" "${min_bin:?}/curl" "${min_bin:?}/wget"
+f="$(osr debian-min ID=debian)"
+ISH_ENV=(FAKE_MISSING=ca-certificates)
+dry_both "apt prerequisites" "$min_bin" "$f"
+ISH_ENV=()
+expect_contains "apt prerequisites" "$out" "sudo apt-get install -y curl gnupg ca-certificates"
+# The prerequisites come before the key is fetched.
+pre_line="$(printf '%s\n' "$out" | grep -n 'install -y curl gnupg ca-certificates' | head -n 1 | cut -d: -f1)"
+key_line="$(printf '%s\n' "$out" | grep -n 'gpg-key.asc' | head -n 1 | cut -d: -f1)"
+if [ -n "$pre_line" ] && [ -n "$key_line" ] && [ "$pre_line" -lt "$key_line" ]; then pass; else fail "[apt prerequisites] not installed before the key fetch (lines ${pre_line:-none} and ${key_line:-none})"; fi
+# A real (faked) run records them in that order: the prerequisites, then the
+# key, then the repository. (curl stays: the fake apt-get installs nothing the
+# key download could then use.)
+nogpg_bin="$(bin_for apt-nogpg apt-get dpkg-query)"
+rm -f "${nogpg_bin:?}/gpg"
+ISH_ENV=(FAKE_MISSING=ca-certificates)
+ish_run "$nogpg_bin" "$f" "stdin:dash" "$bundle" --native --yes
+ISH_ENV=()
+expect_rc "apt prerequisites run" 0
+prereq_changes="$(printf '%s\n' "$calls" | grep -E '^MUT sudo ' | grep -v '^MUT sudo -v$' | sed 's/^MUT //')"
+want_prefix="sudo apt-get update
+sudo apt-get install -y gnupg ca-certificates
+sudo mkdir -p /etc/apt/keyrings
+sudo gpg --dearmor --yes -o /etc/apt/keyrings/agent-harbor.gpg
+sudo tee /etc/apt/sources.list.d/agent-harbor.list"
+case "$prereq_changes" in
+"$want_prefix"*) pass ;;
+*) fail "[apt prerequisites run] the changes were: $(printf '%s' "$prereq_changes" | tr '\n' ';')" ;;
+esac
+# A complete Debian installs none.
+f="$(osr debian-full ID=debian)"
+dry_both "apt no prerequisites" "$apt_bin" "$f"
+expect_lacks "apt no prerequisites" "$out" "gnupg"
+
+# --- the RPM family ----------------------------------------------------------
+for fixture in "fedora ID=fedora" "rocky ID=rocky ID_LIKE=rhel centos fedora" \
+  "ol ID=ol ID_LIKE=fedora" "amzn ID=amzn ID_LIKE=centos rhel fedora" "almalinux ID=almalinux ID_LIKE=rhel centos fedora"; do
+  name="${fixture%% *}"
+  rest="${fixture#* }"
+  id="${rest%% *}"
+  like="${rest#"$id"}"
+  like="${like# }"
+  if [ -n "$like" ]; then f="$(osr "$name" "$id" "$like")"; else f="$(osr "$name" "$id")"; fi
+  dry_both "rpm ${name}" "$dnf_bin" "$f"
+  expect_rc "rpm ${name}" 0
+  expect_contains "rpm ${name}" "$out" "sudo tee /etc/yum.repos.d/agent-harbor.repo"
+  expect_contains "rpm ${name}" "$out" "baseurl=https://yum.agent-harbor.com"
+  expect_contains "rpm ${name}" "$out" "sudo rpm --import https://yum.agent-harbor.com/gpg-key.asc"
+  expect_contains "rpm ${name}" "$out" "sudo dnf install -y agent-harbor tmux"
+  # Install, then upgrade: an installed package is brought to the current
+  # release (S4 step 5).
+  expect_contains "rpm ${name}" "$out" "sudo dnf upgrade -y agent-harbor"
+  # The key is imported before the repository that names it (S4 step 4).
+  imp="$(printf '%s\n' "$out" | grep -n 'rpm --import' | head -n 1 | cut -d: -f1)"
+  repo="$(printf '%s\n' "$out" | grep -n 'tee /etc/yum.repos.d/agent-harbor.repo' | head -n 1 | cut -d: -f1)"
+  if [ -n "$imp" ] && [ -n "$repo" ] && [ "$imp" -lt "$repo" ]; then pass; else fail "[rpm ${name}] rpm --import (line ${imp:-none}) must come before the repository file (line ${repo:-none})"; fi
+done
+# Without dnf (an older RHEL), yum.
+f="$(osr centos7 ID=centos ID_LIKE="rhel fedora")"
+dry_both "rpm yum" "$yum_bin" "$f"
+expect_contains "rpm yum" "$out" "sudo yum install -y agent-harbor tmux"
+
+# --- Arch ----------------------------------------------------------------------
+for fixture in "arch ID=arch" "manjaro ID=manjaro ID_LIKE=arch" "endeavouros ID=endeavouros ID_LIKE=arch"; do
+  name="${fixture%% *}"
+  rest="${fixture#* }"
+  id="${rest%% *}"
+  like="${rest#"$id"}"
+  like="${like# }"
+  if [ -n "$like" ]; then f="$(osr "$name" "$id" "$like")"; else f="$(osr "$name" "$id")"; fi
+  dry_both "pacman ${name}" "$pacman_bin" "$f"
+  expect_rc "pacman ${name}" 0
+  # shellcheck disable=SC2016 # literal $arch, as pacman.conf spells it
+  expect_contains "pacman ${name}" "$out" 'Server = https://arch.agent-harbor.com/$arch'
+  # shellcheck disable=SC2016
+  expect_lacks "pacman ${name}" "$out" '$arch/$repo'
+  # One full upgrade that installs the packages too: Arch does not support
+  # partial upgrades (S4 step 5).
+  expect_contains "pacman ${name}" "$out" "sudo pacman -Syu --needed --noconfirm agent-harbor tmux"
+  if [ "$(printf '%s\n' "$out" | grep -c '^sudo pacman ')" -eq 1 ]; then pass; else fail "[pacman ${name}] want one pacman command: $(printf '%s\n' "$out" | grep '^sudo pacman ' | tr '\n' ';')"; fi
+done
+# The unsigned test repositories (SKIP_GPG_CHECK=true, CI's end-to-end run).
+ISH_ENV=(SKIP_GPG_CHECK=true)
+dry_both "pacman unsigned" "$pacman_bin" "$(osr arch-unsigned ID=arch)"
+ISH_ENV=()
+expect_contains "pacman unsigned" "$out" "SigLevel = Never"
+
+# --- Alpine --------------------------------------------------------------------
+f="$(osr alpine ID=alpine)"
+dry_both "apk" "$apk_bin" "$f"
+expect_rc "apk" 0
+expect_contains "apk" "$out" "https://apk.agent-harbor.com/v3.19/main"
+expect_contains "apk" "$out" "curl -fsSL https://apk.agent-harbor.com/keys/agent-harbor.rsa.pub | sudo tee /etc/apk/keys/agent-harbor.rsa.pub"
+expect_lacks "apk" "$out" "@agent-harbor"
+expect_lacks "apk" "$out" "gpg-key.asc"
+expect_contains "apk" "$out" "sudo apk update"
+expect_contains "apk" "$out" "sudo apk add --upgrade agent-harbor tmux"
+# The unsigned test repositories (SKIP_GPG_CHECK=true, CI's end-to-end run).
+ISH_ENV=(SKIP_GPG_CHECK=true)
+dry_both "apk unsigned" "$apk_bin" "$f"
+ISH_ENV=()
+expect_contains "apk unsigned" "$out" "sudo apk add --upgrade --allow-untrusted agent-harbor tmux"
+expect_lacks "apk unsigned" "$out" "rsa.pub"
+
+# A real (faked) Alpine install: Alpine runs no systemd (its OpenRC services
+# wait on decision Q3), so the completion message names no systemctl.
+apk_full_bin="$(bin_for apk-full apk)"
+ish_run "$apk_full_bin" "$(osr alpine-run ID=alpine)" "stdin:dash" "$bundle" --native --yes
+expect_rc "apk install" 0
+expect_contains "apk install completion" "$out" "Agent Harbor installation complete!"
+expect_lacks "apk install completion" "$out" "systemctl"
+# A dry run prints no completion message.
+dry_both "dry-run completion" "$apt_bin" "$(osr ubuntu-c ID=ubuntu)"
+expect_lacks "dry-run completion" "$out" "installation complete"
+
+# --- refused and unsupported hosts -------------------------------------------
+for fixture in "opensuse ID=opensuse-tumbleweed ID_LIKE=opensuse suse" "sles ID=sles ID_LIKE=suse" "gentoo ID=gentoo"; do
+  name="${fixture%% *}"
+  rest="${fixture#* }"
+  id="${rest%% *}"
+  like="${rest#"$id"}"
+  like="${like# }"
+  if [ -n "$like" ]; then f="$(osr "$name" "$id" "$like")"; else f="$(osr "$name" "$id")"; fi
+  # The fake PATH has rpm (openSUSE has it) but no package manager the
+  # installer could fall back to.
+  ish_run "$(bin_for "none-${name}" rpm)" "$f" "stdin:dash" "$bundle" --native --yes
+  expect_rc "unsupported ${name}" 1
+  expect_no_changes "unsupported ${name}"
+  expect_contains "unsupported ${name}" "$out" "https://downloads.agent-harbor.com/linux/latest/agent-harbor-portable-latest-x86_64-linux.tar.gz"
+  expect_contains "unsupported ${name}" "$out" "ghcr.io/agent-harbor/agent-harbor"
+  expect_lacks "unsupported ${name}" "$out" "agent-harbor-public"
+  expect_lacks "unsupported ${name}" "$out" "github.com/agent-harbor/agent-harbor"
+  expect_lacks "unsupported ${name}" "$calls" "zypper"
+done
+ish_run "$(bin_for none-opensuse rpm)" "$(osr opensuse2 ID=opensuse-leap ID_LIKE="suse opensuse")" "stdin:dash" "$bundle" --native --yes
+expect_contains "opensuse reason" "$out" "Fedora package names"
+
+# --- variants: aliases, verification -----------------------------------------
+f="$(osr ubuntu-v ID=ubuntu ID_LIKE=debian)"
+dry_both "variant --fs-only" "$apt_bin" "$f" --fs-only
+expect_contains "variant --fs-only" "$out" "sudo apt-get install -y agent-harbor-fs tmux"
+expect_contains "variant --fs-only" "$out" "agentharborfs-fuse --help"
+expect_lacks "variant --fs-only" "$out" "ah --version"
+dry_both "variant --cli-only" "$apt_bin" "$f" --cli-only
+expect_contains "variant --cli-only" "$out" "sudo apt-get install -y agent-harbor-cli tmux"
+dry_both "variant default" "$apt_bin" "$f"
+expect_contains "variant default verify" "$out" "ah --version"
+expect_contains "variant default verify" "$out" "oq --version"
+ish_run "$apt_bin" "$f" "stdin:dash" "$bundle" --native --dry-run --yes --variant nonsense
+expect_rc "variant nonsense" 1
+expect_no_changes "variant nonsense"
+expect_contains "variant nonsense" "$out" "agent-harbor-fs"
+
+# A real (faked) install: the plan runs in the order --dry-run printed it, and
+# verification runs the variant's own commands.
+full_bin="$(bin_for full apt-get dpkg-query)"
+ish_run "$full_bin" "$f" "stdin:dash" "$bundle" --native --yes
+expect_rc "install default" 0
+changes="$(printf '%s\n' "$calls" | grep -E '^MUT sudo ' | grep -v '^MUT sudo -v$' | sed 's/^MUT //')"
+want="sudo mkdir -p /etc/apt/keyrings
+sudo gpg --dearmor --yes -o /etc/apt/keyrings/agent-harbor.gpg
+sudo tee /etc/apt/sources.list.d/agent-harbor.list
+sudo apt-get update
+sudo apt-get install -y agent-harbor tmux"
+if [ "$changes" = "$want" ]; then pass; else fail "[install default] the changes were: $(printf '%s' "$changes" | tr '\n' ';')"; fi
+expect_contains "install default" "$calls" "RUN ah --version"
+expect_contains "install default" "$calls" "RUN oq --version"
+# The completion message: what the package's postinstall says
+# (packaging/nfpm/scripts/postinstall.sh): join the agent-harbor group, enable
+# the daemon's socket, not its service (S4 step 7).
+expect_contains "completion" "$out" "Agent Harbor installation complete!"
+# shellcheck disable=SC2016 # $USER is for the user's shell, printed literally
+expect_contains "completion" "$out" 'sudo gpasswd -a "$USER" agent-harbor'
+expect_contains "completion" "$out" "sudo systemctl enable --now ah-fs-snapshots-daemon.socket"
+if printf '%s\n' "$out" | grep -qE 'enable --now ah-fs-snapshots-daemon *$'; then fail "[completion] enables the service instead of the socket"; else pass; fi
+expect_contains "completion" "$out" "ah onboard"
+expect_contains "completion" "$out" "ah tui"
+
+rm -f "${full_bin:?}/ah" "${full_bin:?}/oq" "${full_bin:?}/agentharborfs-fuse"
+ish_run "$full_bin" "$f" "stdin:dash" "$bundle" --native --yes --variant agent-harbor-fs
+expect_rc "install fs" 0
+expect_contains "install fs" "$calls" "RUN agentharborfs-fuse --help"
+expect_lacks "install fs" "$calls" "RUN ah "
+# agent-harbor-fs carries no snapshot daemon and no `ah`.
+expect_lacks "install fs completion" "$out" "ah-fs-snapshots-daemon.socket"
+expect_contains "install fs completion" "$out" "agentharborfs-fuse --help"
+
+# A verified command that reads its stdin does not swallow the rest of the
+# verification list (each runs with stdin from /dev/null).
+rm -f "${full_bin:?}/ah" "${full_bin:?}/oq" "${full_bin:?}/agentharborfs-fuse"
+ISH_ENV=(FAKE_READS_STDIN=1)
+ish_run "$full_bin" "$f" "stdin:dash" "$bundle" --native --yes
+ISH_ENV=()
+expect_rc "verify stdin" 0
+expect_contains "verify stdin" "$calls" "RUN ah --version"
+expect_contains "verify stdin" "$calls" "RUN oq --version"
+
+# Verification fails the install when the variant's command does not run.
+rm -f "${full_bin:?}/ah" "${full_bin:?}/oq" "${full_bin:?}/agentharborfs-fuse"
+ISH_ENV=(FAKE_INSTALLS=ah)
+ish_run "$full_bin" "$f" "stdin:dash" "$bundle" --native --yes
+expect_rc "verify fails without oq" 1
+expect_contains "verify fails without oq" "$out" "oq --version"
+rm -f "${full_bin:?}/ah" "${full_bin:?}/oq" "${full_bin:?}/agentharborfs-fuse"
+ISH_ENV=(FAKE_INSTALLS=)
+ish_run "$full_bin" "$f" "stdin:dash" "$bundle" --native --yes --skip-verify
+expect_rc "--skip-verify" 0
+expect_lacks "--skip-verify" "$calls" "RUN "
+ISH_ENV=()
+
+# --- no terminal means non-interactive ---------------------------------------
+# Every run of the harness has no controlling terminal (setsid): /dev/tty
+# exists but cannot be opened, as in CI or a detached session. The installer
+# must not ask; before, it took /dev/tty's mere presence for a terminal and
+# prompted. (IS-M2 removed the method prompt itself; the run proceeds to the
+# native route.)
+rm -f "${full_bin:?}/ah" "${full_bin:?}/oq" "${full_bin:?}/agentharborfs-fuse"
+probe="${work}/non-interactive-probe.sh"
+printf 'source "%s/install/lib/common.sh"\nif is_non_interactive; then echo NON-INTERACTIVE; else echo INTERACTIVE; fi\n' "$root" >"$probe"
+ish_run "$full_bin" "$f" "file:bash" "$probe"
+expect_contains "no tty: is_non_interactive" "$out" "NON-INTERACTIVE"
+ish_run "$full_bin" "$f" "file:bash" "$dev"
+expect_lacks "no tty" "$out" "Choose Installation Method"
+expect_contains "no tty" "$out" "Variant: agent-harbor"
+
+ish_finish install-script-native-routes "derivatives, prerequisites, repository lines, refusals, hints and verification of the native route, under --dry-run and with faked package managers"

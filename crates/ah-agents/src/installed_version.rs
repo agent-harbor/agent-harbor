@@ -120,9 +120,12 @@ pub fn launch_binary(
 /// counterpart is [`ah_proc_contain::bounded_output::output_within`]; this
 /// is [`ah_proc_contain::bounded_output::output_within_async`].
 pub(crate) async fn bounded_probe_output(
-    command: tokio::process::Command,
+    mut command: tokio::process::Command,
     timeout: Duration,
 ) -> Result<std::process::Output, BoundedOutputError> {
+    // Run under a server, the probe is the server's child: it gets none of the
+    // server's secrets (`ah_proc_contain::server_secrets`), and keeps the rest.
+    ah_proc_contain::server_secrets::scrub_tokio(&mut command);
     ah_proc_contain::bounded_output::output_within_async(command, timeout).await
 }
 
@@ -232,6 +235,59 @@ pub fn version_of_blocking(binary: &Path, timeout: Duration) -> Result<String, V
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    /// A version probe is the server's child when a server runs it: a real
+    /// `--version` stand-in that reports its environment inherits none of the
+    /// server's secrets planted here, through either probe path (an adapter's
+    /// and the binary resolver's), and keeps a name that is not one. Runs in a
+    /// process of its own (nextest), so the planted values reach no other test.
+    #[cfg(unix)]
+    #[serial_test::serial(env)]
+    #[test]
+    fn a_version_probe_inherits_no_server_secret() {
+        let dir = tempfile::tempdir().unwrap();
+        let report = dir.path().join("env.txt");
+        let binary = dir.path().join("reporting-agent");
+        ah_test_process_tree::write_executable(
+            &binary,
+            format!(
+                "#!/bin/sh\nenv >> '{}'\necho 'reporting-agent 1.2.3'\n",
+                report.display()
+            ),
+        )
+        .expect("write stand-in");
+        warm_up(&binary);
+        let _ = std::fs::remove_file(&report);
+        // SAFETY: serialized with the other tests that touch the environment.
+        unsafe {
+            std::env::set_var("AH_VAULT_PASSPHRASE", "planted-passphrase");
+            std::env::set_var("AH_SHIELD_SECRET", "planted-shield");
+            std::env::set_var("AH_SESSION_ID", "kept-session");
+        }
+        let mut command = tokio::process::Command::new(&binary);
+        command.arg("--version");
+        let output = block_on(detect_version_output(command, &binary.to_string_lossy())).unwrap();
+        assert!(output.status.success());
+        let adapters = std::fs::read_to_string(&report).unwrap();
+        std::fs::remove_file(&report).unwrap();
+        assert_eq!(
+            crate::binary_resolver::read_semver_triplet_within(&binary, Duration::from_secs(30)),
+            Some((1, 2, 3))
+        );
+        let resolver = std::fs::read_to_string(&report).unwrap();
+        unsafe {
+            std::env::remove_var("AH_VAULT_PASSPHRASE");
+            std::env::remove_var("AH_SHIELD_SECRET");
+            std::env::remove_var("AH_SESSION_ID");
+        }
+        for seen in [&adapters, &resolver] {
+            assert!(
+                seen.contains("AH_SESSION_ID=kept-session"),
+                "vacuity: {seen}"
+            );
+            assert!(!seen.contains("planted"), "{seen}");
+        }
+    }
 
     /// A `--version` stand-in that starts a payload, records its PID and
     /// waits on it forever — the shape of an npm shim whose payload hangs.

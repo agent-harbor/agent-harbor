@@ -1,0 +1,52 @@
+#+TITLE: The GitHub App settings of the REST server have no configuration surface
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-18
+  :observed_in: agent-harbor @ f85b3ff0db
+  :area: crates/ah-rest-server/src/config.rs, docs/operations/github-cutover.md
+  :END:
+
+* Observed
+
+  =ServerConfig= has =github_app_id=, =github_app_pem_path=,
+  =github_oauth_client_id=, =github_oauth_client_secret= and
+  =github_webhook_secret= fields, and =docs/operations/github-cutover.md=
+  §1 says the server "is configured with the five GitHub settings". Nothing
+  sets them: no CLI flag, environment variable or configuration file reads
+  them (=rg github_webhook_secret= finds only the struct, its =Default= and
+  tests), so every production server runs with =None=.
+
+  Since the 2026-11-18 webhook decision the GitHub webhook handler verifies
+  every delivery against =github_webhook_secret= before anything else, and
+  refuses every delivery with 401 when it is not set. Before it, the install
+  callback copied the value into each install's =signing_secret=, falling
+  back to a random value nothing could sign with. Either way no real GitHub
+  delivery can be verified until the setting can be configured.
+
+* Expected
+
+  The cutover runbook's §1 settings are configurable on a deployed server
+  (as the platform settings are, through the server's CLI and environment),
+  with the webhook secret loaded from the age-encrypted secret §3 stores.
+
+* Notes
+
+  Found by the Public-Telemetry-Badges M3 implementation of the 2026-11-18
+  webhook decision. Not fixed there: wiring the settings is outside that
+  milestone and needs the deployment's secret plumbing (infra).
+
+* Ownership (2026-11-19)
+
+  Moved out of Public-Telemetry-Badges M3 by the operator's decision of
+  2026-11-19 (relayed by fm-mgr): the badges move to git-primary merge
+  detection and forge webhooks become optional for them, so this surface
+  belongs to the chat-integration area
+  ([[file:../specs/External-Conversation-Routing.md][External-Conversation-Routing.md]]),
+  not to the badge milestone. Partial, unreviewed work (a =[github]= TOML
+  section, =AH_GITHUB_*= environment variables and =--github-*= flags of
+  =ah-rest-server=, the secrets from a private file or the environment only,
+  a draft =specs/Configuration.md= section and tests) is on the local branch
+  =badges-launchers-wip-github-app-config=; it is not landed and its spec
+  text is not approved.

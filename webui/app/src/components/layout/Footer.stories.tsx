@@ -14,11 +14,12 @@
  * real context objects (FocusContext, DraftContext) via .Provider. This is
  * the same approach used by StorybookProviders in MockProviders.tsx.
  *
- * Footer displays different keyboard shortcut hints depending on
- * focusState().focusedElement:
- * - 'none' (default): Shows Navigate (arrows) + Go (Enter) + Shortcut help
- * - 'session-card' (task-feed): Shows Navigate + View details
- * - 'draft-textarea' (draft-task): Shows Launch Agent(s) + Insert newline + Next field
+ * Footer shows the global shortcuts at the left (New conversation, All
+ * shortcuts) and, right-aligned, the hints of the focused element, which
+ * depend on focusState().focusedElement (every one a button):
+ * - 'none' (default): Navigate (arrows) + Go (Enter)
+ * - 'session-card' (task-feed): Navigate + View details
+ * - 'draft-textarea' (draft-task): Launch Agent(s) + Insert newline + Next field
  */
 
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
@@ -107,8 +108,8 @@ type Story = StoryObj<typeof Footer>;
 /**
  * Default footer with no specific element focused.
  *
- * Displays the "New Task" button on the left and
- * Navigate (arrows) + Go (Enter) + Shortcut help keyboard shortcuts.
+ * New conversation and All shortcuts at the left, and the
+ * Navigate (arrows) + Go (Enter) hints at the right.
  */
 export const DefaultFooter: Story = {
   decorators: [withFocusState('none')],

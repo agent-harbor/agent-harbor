@@ -104,8 +104,12 @@ test.describe('TDP-AREQ12, 13, 14: pressing Next again and again', () => {
   }) => {
     test.setTimeout(300_000);
     const { ids } = await openFirstItem(page, 'fifty-next');
-    const items = page.locator('[data-testid^="task-list-item-"]:visible');
-    await expect(items.first()).toBeVisible({ timeout: 30_000 });
+    // The left sidebar's session rows (the workspace tree, the home page's own).
+    const row = (id: string) =>
+      page.locator(`[data-testid="left-sidebar"] [data-node="session"][data-id="${id}"]:visible`);
+    const marked = (id: string) => row(id).locator('[aria-current="page"]');
+    const anyMarked = page.locator('[data-testid="left-sidebar"] [aria-current="page"]:visible');
+    await expect(row(ids[0]!)).toBeVisible({ timeout: 30_000 });
     for (let press = 1; press <= 50; press += 1) {
       await page.locator('[data-testid="inbox-next"]:visible').click();
       // No waiting between presses beyond the click itself: the presses are rapid.
@@ -115,15 +119,12 @@ test.describe('TDP-AREQ12, 13, 14: pressing Next again and again', () => {
         const current = sessionOf(page, ids);
         // The operator's symptom was a list that shrank to nothing (or to the one row
         // being viewed): every seeded session must still be listed.
-        await expect(items, `press ${press}: the sidebar still lists every session`).toHaveCount(
-          ids.length,
-          { timeout: 10_000 },
-        );
-        const marked = page.locator(
-          `[data-testid="task-list-item-${current}"][aria-current="page"]:visible`,
-        );
+        for (const id of ids)
+          await expect(row(id), `press ${press}: the sidebar still lists ${id}`).toHaveCount(1, {
+            timeout: 10_000,
+          });
         await expect(
-          marked,
+          marked(current),
           `press ${press}: the current item is the one the URL names`,
         ).toHaveCount(1, { timeout: 10_000 });
       }
@@ -131,12 +132,8 @@ test.describe('TDP-AREQ12, 13, 14: pressing Next again and again', () => {
     // After the last press, once settled: exactly one current item, the URL's.
     await page.waitForTimeout(500);
     const finalId = sessionOf(page, ids);
-    await expect(
-      page.locator('[data-testid^="task-list-item-"][aria-current="page"]:visible'),
-    ).toHaveCount(1);
-    await expect(
-      page.locator(`[data-testid="task-list-item-${finalId}"][aria-current="page"]:visible`),
-    ).toHaveCount(1);
+    await expect(anyMarked).toHaveCount(1);
+    await expect(marked(finalId)).toHaveCount(1);
     expect(
       await page.evaluate(() => (window as unknown as { __marker?: number }).__marker),
       'the document was never replaced',

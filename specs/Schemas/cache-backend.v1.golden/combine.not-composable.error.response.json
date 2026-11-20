@@ -1,0 +1,8 @@
+{
+  "protocol_version": 1,
+  "operation": "combine",
+  "error": {
+    "code": "not-composable",
+    "message": "a whole-workspace backend has no combine: produce over the exact selection"
+  }
+}

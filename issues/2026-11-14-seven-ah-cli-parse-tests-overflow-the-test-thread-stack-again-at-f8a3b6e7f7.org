@@ -33,6 +33,20 @@
   at its pin =1764ec4a88=: 7 run, 0 passed, 7 failed, each "has overflowed
   its stack".
 
+* Additional evidence, 2026-11-18 (=3206ad67a3d=, macOS)
+
+  Still failing on macOS (m3), debug test profile, in the dev shell. The five
+  =login::enrollment::tests::test_login_m6_*= tests named above abort with
+  "has overflowed its stack" (SIGABRT, about 0.1 s each); the sixth test of
+  that module, =test_login_m6_logout_enrollment_parses=, passes. Measured with
+  =just test-rust-package-focused ah-cli --lib login::enrollment::= on a clean
+  =origin/agents= at =3206ad67a3d=, and with =--lib login::= on =c64bd71fc01=
+  plus the uncommitted RMODE-AREQ1 change (=ah servers add --api-key= storing
+  the key in =keys/=, which adds no command-line option): the same five abort
+  in both, so that change neither causes nor worsens it. The RMODE-AREQ1
+  implementer saw the five pass with =RUST_MIN_STACK=8388608=, which only hides
+  the defect. The =enroll= and =session_cmd= tests of the list were not run.
+
 * Expected
 
   The parse tests pass in a debug build, as

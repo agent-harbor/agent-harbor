@@ -28,7 +28,11 @@
 //! * A re-import resets the session's index entry.
 //! * On a multi-tenant server, another tenant finds nothing of the session
 //!   and cannot excerpt it, and the personal chat history routes
-//!   (`/api/v1/chat-history/*`, `/api/v1/history/*`) answer `501`.
+//!   (`/api/v1/chat-history/*`, `/api/v1/history/*`) refuse a member of a
+//!   server over SQLite with `403` (FSA12: SQLite holds tenant zero's one
+//!   member only; a server over PostgreSQL serves members from its content
+//!   store, `ah-rest-server --test chat_history_tenant_scope_pg`), while
+//!   `POST /api/v1/history/sync` stays daemon-only (`501`).
 //! * The CLI (`ah search --sessions`, table and JSON, and
 //!   `ah session show --around`) prints what the server found, run as the
 //!   real `ah` binary in an isolated environment.
@@ -46,12 +50,13 @@
 //!   token over the daemon's real control socket, while a plain request to
 //!   the same daemon is refused.
 //!
-//! The last test runs the store's index operations on PostgreSQL
-//! (`DATABASE_URL`, the ephemeral cluster the test recipes provide; its
-//! absence fails the test rather than skipping it), so the PostgreSQL
+//! The last test runs the index operations on PostgreSQL (`DATABASE_URL`,
+//! the ephemeral cluster the test recipes provide; its absence fails the
+//! test rather than skipping it), through the index a PostgreSQL server
+//! uses, the history content store's (`PgSessionIndex`), so the PostgreSQL
 //! migration and SQL are exercised: tenant-scoped search, append without
-//! double indexing, the backlog query, the excerpt, and a rebuild that
-//! writes only the tokens that changed.
+//! double indexing, the backlog query, the excerpt, a rebuild in place, and
+//! the sealed index's tables gone.
 //!
 //! # Mocks
 //!
@@ -90,11 +95,12 @@ use ah_config_types::data_sources::{
     DataAccessPolicy, HumanAccess, LLM_CHAT_HISTORY_SOURCE, ReadBudget, SESSION_HISTORY_SOURCE,
     SourceAccessPolicy, SourceAgentPolicy,
 };
+use ah_local_db::history::SessionIndexStore;
 use ah_local_db::{
     ChatHistoryKeySource, ChatHistoryResult, Database, EncryptedChatHistoryStore, IndexedTurnKind,
     PoolConfig, PostgresConfig, SessionIndexAppend, SessionIndexAppendOutcome,
-    SessionIndexDocument, SessionIndexEntry, SessionIndexMetadata, SessionIndexQuery, SslMode,
-    SymmetricKey, TenantContext,
+    SessionIndexBacklogScope, SessionIndexDocument, SessionIndexEntry, SessionIndexMetadata,
+    SessionIndexQuery, SslMode, SymmetricKey, TenantContext,
 };
 use ah_recorder::format::{RecAgentEvent, Record};
 use ah_rest_api_contract::{
@@ -116,7 +122,6 @@ use reqwest::{Client, StatusCode};
 use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use sqlx::Row;
 use tempfile::TempDir;
 use tokio::{net::TcpListener, task::JoinHandle};
 
@@ -706,10 +711,16 @@ fn hit<'a>(body: &'a Value, session_id: &str) -> &'a Value {
 /// How often `marker` occurs in the session's index entry, read from the
 /// store with the server's key.
 async fn occurrences_in_entry(h: &Harness, org_id: &str, session_id: &str, marker: &str) -> usize {
-    let store =
+    // The server's index store: `history.sqlite` beside a SQLite
+    // `daemon.sqlite` (SDS3), the SDS8 store on PostgreSQL.
+    let store = ah_local_db::history::open_history_backend(
         EncryptedChatHistoryStore::open_for_session_index(h.db.pool().clone(), Arc::new(FixedKeys))
             .await
-            .expect("open the index");
+            .expect("open the index"),
+    )
+    .await
+    .expect("open the index store")
+    .into_index();
     let mut tx = h.db.begin_tenant_tx(org_id).await.expect("tx");
     let entry = store
         .session_index_entry(tx.as_mut(), org_id, session_id)
@@ -1262,7 +1273,9 @@ async fn a_reimport_resets_the_sessions_index_entry() {
 
 /// On a multi-tenant server a tenant finds only its own sessions: another
 /// tenant's search for the same text finds nothing, its excerpt request is
-/// refused, and the personal chat history routes answer `501`. Every admitted
+/// refused, and the personal chat history routes refuse a member `403` on
+/// this SQLite-backed server (no route answers `501` any more but the
+/// adapters' sync). Every admitted
 /// search and excerpt is audited in the caller's organization's chain under
 /// the JWT user's tenant-scoped pseudonym (FSA11), which proves the real
 /// middleware stack attributes the read to the authenticated user.
@@ -1368,11 +1381,15 @@ async fn search_is_scoped_to_the_callers_tenant() {
         .collect();
     assert_eq!(kinds, vec!["metadata", "user_message"], "{own}");
 
-    // The personal chat history routes are a single-user server's: a
-    // multi-tenant server answers every one of them `501`, so none of them
-    // can reach the index entries of any tenant (Fleet-Session-Archive.md §4,
-    // "Tenancy and dialect"). Asked as org A, about org A's own session and
-    // text, so a `501` is the refusal and not a tenant filter.
+    // FSA12 (Encrypted-Chat-History-Database.md "Tenant-scoped history",
+    // "Routes"): the personal chat history routes serve a multi-tenant
+    // server's members from the PostgreSQL content store; this server is
+    // over SQLite, which holds tenant zero's one member only, so every route
+    // refuses org A's member `403` (`EncryptedChatHistoryStore::for_scope`)
+    // and none reaches the index entries of any tenant. Asked as org A, about
+    // org A's own session and text, so the `403` is the scope refusal and not
+    // a tenant filter. The routes' tenant and member scoping on PostgreSQL is
+    // `ah-rest-server --test chat_history_tenant_scope_pg`.
     let id_a = in_a.session_id.as_str();
     for path in [
         "/api/v1/chat-history/status".to_string(),
@@ -1395,12 +1412,27 @@ async fn search_is_scoped_to_the_callers_tenant() {
         let status = response.status();
         let body = response.text().await.unwrap_or_default();
         log.note(&format!("GET {path}: {status} {body}"));
-        assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "GET {path}: {body}");
+        assert_eq!(status, StatusCode::FORBIDDEN, "GET {path}: {body}");
         assert!(
             !body.contains("CAPYBARA") && !body.contains("rotating"),
             "GET {path} leaks session text: {body}"
         );
     }
+    // The adapters' sync stays daemon-only: the route refuses a multi-tenant
+    // server itself (`501`), and a REST credential earlier still (`403`, the
+    // route's human-UI rule), so what is asserted is that nothing syncs.
+    let response = jwt(ORG_A)
+        .apply(h.client.post(format!("{}/api/v1/history/sync", h.base_url)))
+        .json(&json!({}))
+        .send()
+        .await
+        .expect("history sync request");
+    let status = response.status();
+    log.note(&format!("POST /api/v1/history/sync: {status}"));
+    assert!(
+        !status.is_success(),
+        "the history sync is never served on a multi-tenant server: {status}"
+    );
 
     // No unauthenticated search on a multi-tenant server.
     let response = h
@@ -1844,8 +1876,17 @@ async fn the_cli_reads_the_local_daemons_session_search_with_a_ui_token() {
     let mut log = FailureLog::new(SUITE, "cli-local-daemon");
     let env = CliEnv::in_short_dir();
     let daemon = private_daemon::PrivateDaemon::new(&env.ah_home);
-    let key_file = env.home.join("history.key");
-    // 32 raw bytes: a key file the loader reads as is.
+    // The namespace injects its keys (`PrivateDaemon::injected_keys_dir`);
+    // the history key is seeded there as 32 raw bytes, which the loader
+    // reads as is.
+    let key_file =
+        daemon
+            .injected_keys_dir()
+            .join(ah_local_db::chat_history_keys::injected_key_file_name(
+                "agent-harbor.chat-history",
+                "master-key-v1",
+            ));
+    std::fs::create_dir_all(daemon.injected_keys_dir()).expect("the key directory");
     std::fs::write(&key_file, [0x6b_u8; 32]).expect("write the history key");
 
     // The first search starts the daemon; nothing is recorded yet.
@@ -1855,7 +1896,6 @@ async fn the_cli_reads_the_local_daemons_session_search_with_a_ui_token() {
             "search-before",
             &["search", "--sessions", "--format", "json", WOMBAT_PHRASE],
             &daemon,
-            &key_file,
         )
         .await;
     assert!(output.status.success(), "{}", combined(&output));
@@ -1904,7 +1944,6 @@ async fn the_cli_reads_the_local_daemons_session_search_with_a_ui_token() {
             "search-json",
             &["search", "--sessions", "--format", "json", WOMBAT_PHRASE],
             &daemon,
-            &key_file,
         )
         .await;
     assert!(output.status.success(), "{}", combined(&output));
@@ -1919,7 +1958,6 @@ async fn the_cli_reads_the_local_daemons_session_search_with_a_ui_token() {
             "show-around",
             &["session", "show", recorded, "--around", WOMBAT_PHRASE],
             &daemon,
-            &key_file,
         )
         .await;
     assert!(output.status.success(), "{}", combined(&output));
@@ -1990,7 +2028,7 @@ impl CliEnv {
     }
 
     /// Run `ah args` against the daemon of `daemon`'s namespace, whose
-    /// history key is in `key_file`.
+    /// history key is injected in its key directory.
     #[cfg(target_os = "linux")]
     async fn ah_with_daemon(
         &self,
@@ -1998,11 +2036,9 @@ impl CliEnv {
         label: &str,
         args: &[&str],
         daemon: &private_daemon::PrivateDaemon,
-        key_file: &Path,
     ) -> Output {
         let mut command = self.command(args);
         daemon.configure(&mut command);
-        command.env("AH_CHAT_HISTORY_KEY_FILE", key_file);
         self.run(log, label, args, command).await
     }
 
@@ -2070,17 +2106,23 @@ fn entry(event_idx: u32, kind: IndexedTurnKind, text: &str) -> SessionIndexEntry
     }
 }
 
-/// The session index on PostgreSQL, through the store the server uses
-/// (connected as the cluster's migration identity; the request login under
+/// The session index on PostgreSQL, through the index the server uses
+/// (`PgSessionIndex`, the history content store's `conversations`;
+/// connected as the cluster's migration identity; the request login under
 /// forced row-level security is proven by
 /// `draft_store_request_role_pg::hosted_session_index_is_tenant_scoped_under_the_request_role`):
-/// the store opens without `ensure_schema`, an entry written in org A is
-/// found by org A only, ranked by tier, appended without indexing an event
-/// twice, excerpted, listed in the backlog while stale, and deleted.
+/// it needs no key, an entry written in org A is found by org A only,
+/// ranked by tier, appended without indexing an event twice, excerpted,
+/// listed in the backlog while stale, deleted, and rebuilt in place.
 #[tokio::test(flavor = "multi_thread")]
 async fn postgres_session_index_operations() {
     let mut log = FailureLog::new(SUITE, "postgres");
-    let db = open_postgres().await;
+    // The migration identity has no row security to sign for; the
+    // single-owner context lets the index open its own tenant transactions
+    // (an append) on it.
+    let db = open_postgres()
+        .await
+        .with_tenant_transaction_context(Arc::new(ah_local_db::SingleOwnerTenantContext));
     let (org_a, org_b) = (
         uuid::Uuid::new_v4().to_string(),
         uuid::Uuid::new_v4().to_string(),
@@ -2110,10 +2152,7 @@ async fn postgres_session_index_operations() {
         .await
         .expect("session row");
     }
-    let store =
-        EncryptedChatHistoryStore::open_for_session_index(db.pool().clone(), Arc::new(FixedKeys))
-            .await
-            .expect("the store opens on PostgreSQL");
+    let store = ah_local_db::history::PgSessionIndex::new();
 
     let metadata = |title: &str| SessionIndexMetadata {
         title: title.to_string(),
@@ -2180,10 +2219,9 @@ async fn postgres_session_index_operations() {
     tx.commit().await.expect("commit");
 
     // Append: event 2 again and a new event 3; only event 3 is added.
-    let mut tx = db.pool().begin().await.expect("tx");
     let outcome = store
-        .append_session_index(
-            tx.as_mut(),
+        .append_session_index_retrying(
+            &db,
             &SessionIndexAppend {
                 org_id: org_a.clone(),
                 session_id: lister.clone(),
@@ -2199,10 +2237,10 @@ async fn postgres_session_index_operations() {
                 urls: Vec::new(),
                 source_seq: 3,
             },
+            3,
         )
         .await
         .expect("append");
-    tx.commit().await.expect("commit");
     assert_eq!(outcome, SessionIndexAppendOutcome::Appended { added: 1 });
     let mut tx = db.pool().begin().await.expect("tx");
     let walrus = store
@@ -2269,7 +2307,14 @@ async fn postgres_session_index_operations() {
     .execute(&mut *tx)
     .await
     .expect("session row");
-    let backlog = EncryptedChatHistoryStore::session_index_backlog(tx.as_mut(), &org_a, false, 10)
+    let backlog = store
+        .session_index_backlog_scoped(
+            tx.as_mut(),
+            &org_a,
+            false,
+            SessionIndexBacklogScope::MissingOrStale,
+            10,
+        )
         .await
         .expect("backlog");
     let mut stale: Vec<&str> = backlog.iter().map(|item| item.session_id.as_str()).collect();
@@ -2281,9 +2326,7 @@ async fn postgres_session_index_operations() {
         "the stale and the unindexed session of org A"
     );
 
-    EncryptedChatHistoryStore::delete_session_index(tx.as_mut(), &org_a, &creator)
-        .await
-        .expect("delete");
+    store.delete_session_index(tx.as_mut(), &org_a, &creator).await.expect("delete");
     let gone = store.search_session_index(tx.as_mut(), &org_a, &query).await.expect("search");
     assert_eq!(
         gone.hits.iter().map(|hit| hit.session_id.as_str()).collect::<Vec<_>>(),
@@ -2291,13 +2334,12 @@ async fn postgres_session_index_operations() {
     );
     tx.commit().await.expect("commit");
 
-    // A rebuild (every finalize) writes only the tokens that changed (#676):
-    // the lister's entry, holding events 1-3, is rebuilt without the walrus
-    // and with a heron, and ends with exactly the tokens of the same events
-    // indexed fresh under another session.
-    let rebuilt = |session: &str| SessionIndexDocument {
+    // A rebuild (every finalize) replaces the entry in place: the lister's
+    // entry, holding events 1-3, is rebuilt without the walrus and with a
+    // heron, and is then found by the heron and no longer by the walrus.
+    let rebuilt = SessionIndexDocument {
         org_id: org_a.clone(),
-        session_id: session.to_string(),
+        session_id: lister.clone(),
         metadata: metadata("pg session"),
         entries: vec![
             entry(
@@ -2310,55 +2352,49 @@ async fn postgres_session_index_operations() {
         urls: Vec::new(),
         source_seq: 4,
     };
-    let reference = uuid::Uuid::new_v4().to_string();
-    sqlx::query(
-        "INSERT INTO sessions (id, org_id, status, started_at) \
-         VALUES ($1, CAST($2 AS uuid), 'completed', '2026-10-03T10:00:00Z')",
-    )
-    .bind(&reference)
-    .bind(&org_a)
-    .execute(db.pool())
-    .await
-    .expect("session row");
     let mut tx = db.pool().begin().await.expect("tx");
-    store
-        .replace_session_index(tx.as_mut(), &rebuilt(&lister))
+    store.replace_session_index(tx.as_mut(), &rebuilt).await.expect("rebuild");
+    let search = |query: &str| SessionIndexQuery {
+        query: query.to_string(),
+        agent: None,
+        limit: 10,
+    };
+    let heron = store
+        .search_session_index(tx.as_mut(), &org_a, &search("PG-REBUILT-HERON"))
         .await
-        .expect("rebuild");
-    store
-        .replace_session_index(tx.as_mut(), &rebuilt(&reference))
+        .expect("search");
+    let walrus = store
+        .search_session_index(tx.as_mut(), &org_a, &search("PG-APPENDED-WALRUS"))
         .await
-        .expect("reference");
-    let mut tokens = Vec::new();
-    for session in [&lister, &reference] {
-        let rows = sqlx::query(
-            "SELECT token_hmac, token_kind FROM chat_blind_index \
-             WHERE session_id = $1 ORDER BY token_kind, token_hmac",
-        )
-        .bind(session)
-        .fetch_all(&mut *tx)
+        .expect("search");
+    let seq = store
+        .session_index_source_seq(tx.as_mut(), &org_a, &lister)
         .await
-        .expect("tokens");
-        tokens.push(
-            rows.iter()
-                .map(|row| {
-                    (
-                        row.get::<Vec<u8>, _>("token_hmac"),
-                        row.get::<i64, _>("token_kind"),
-                    )
-                })
-                .collect::<Vec<_>>(),
-        );
-    }
+        .expect("source seq");
     log.note(&format!(
-        "rebuilt: {} tokens, fresh: {} tokens",
-        tokens[0].len(),
-        tokens[1].len()
+        "rebuilt: heron={} walrus={} seq={seq:?}",
+        heron.hits.len(),
+        walrus.hits.len()
     ));
-    assert!(!tokens[1].is_empty());
     assert_eq!(
-        tokens[0], tokens[1],
-        "the rebuilt entry holds exactly a fresh entry's tokens"
+        heron.hits.iter().map(|hit| hit.session_id.as_str()).collect::<Vec<_>>(),
+        vec![lister.as_str()]
     );
+    assert!(
+        walrus.hits.is_empty(),
+        "the rebuilt entry dropped the walrus"
+    );
+    assert_eq!(seq, Some(4), "the rebuilt entry covers the new sequence");
+    // The sealed index of migration 20261028000100 stays on PostgreSQL for
+    // earlier releases (docs/Database-Migrations.md rule 8), but this build
+    // writes no entry or token there: the rebuilt entry lives on
+    // `conversations` only.
+    for table in ["chat_sessions", "chat_blind_index"] {
+        let rows: i64 = sqlx::query_scalar(&format!("SELECT COUNT(*) FROM {table}"))
+            .fetch_one(&mut *tx)
+            .await
+            .expect("count the sealed index's rows");
+        assert_eq!(rows, 0, "this build wrote to {table}");
+    }
     tx.commit().await.expect("commit");
 }

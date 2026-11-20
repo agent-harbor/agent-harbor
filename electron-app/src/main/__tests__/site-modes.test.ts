@@ -20,6 +20,9 @@ import {
   describeSiteModeRefusal,
   isUnrestrictedSitePolicy,
   loadProfileSitePolicy,
+  MAX_PERSON_SIGN_IN_TIMEOUT_MS,
+  MAX_SCRIPT_TIMEOUT_MS,
+  maxScriptTimeoutMs,
   normalizedUrlHost,
   parsePersonSignInOption,
   parseSiteModesConfig,
@@ -28,8 +31,12 @@ import {
   requestSitePolicy,
   siteModeForUrl,
   siteModePermitsMethod,
+  SCRIPT_TIMEOUT_LIMIT_ENV,
   siteModeRefusal,
   SitePolicyError,
+  agentSitePolicy,
+  parseSitePackOption,
+  sitePackPolicy,
 } from '../browser-automation/site-modes';
 
 interface Vectors {
@@ -301,6 +308,24 @@ test.describe('site modes: the sign-in widening', () => {
     );
   });
 
+  test('only a sign-in run gets the longer limit, and the environment only lowers the general one', () => {
+    expect(MAX_SCRIPT_TIMEOUT_MS).toBe(300_000);
+    expect(MAX_PERSON_SIGN_IN_TIMEOUT_MS).toBe(3_600_000);
+    expect(maxScriptTimeoutMs(false, {})).toBe(MAX_SCRIPT_TIMEOUT_MS);
+    expect(maxScriptTimeoutMs(true, {})).toBe(MAX_PERSON_SIGN_IN_TIMEOUT_MS);
+    // A test lowers the general limit; the sign-in's stays.
+    const lowered = { [SCRIPT_TIMEOUT_LIMIT_ENV]: '20000' };
+    expect(maxScriptTimeoutMs(false, lowered)).toBe(20_000);
+    expect(maxScriptTimeoutMs(true, lowered)).toBe(MAX_PERSON_SIGN_IN_TIMEOUT_MS);
+    // It never raises a limit, and a value that is not a positive integer
+    // is ignored.
+    for (const raw of ['300000', '3600000', '999999999', '0', '-5', '1e3', ' 20000', 'abc', '']) {
+      expect(maxScriptTimeoutMs(false, { [SCRIPT_TIMEOUT_LIMIT_ENV]: raw }), raw).toBe(
+        MAX_SCRIPT_TIMEOUT_MS,
+      );
+    }
+  });
+
   test("only the instance's own windows get it, and only while it is set", () => {
     const instance = { sitePolicy: configured, personSignInPolicy: widened };
     expect(requestSitePolicy(instance, true)).toBe(widened);
@@ -309,4 +334,115 @@ test.describe('site modes: the sign-in widening', () => {
     // Before the handoff and after it settles.
     expect(requestSitePolicy({ sitePolicy: configured }, true)).toBe(configured);
   });
+});
+
+// ---------------------------------------------------------------------------
+// Site packs (specs/Extensions.md § "Site packs", SITE-AREQ3 and SITE-AREQ4)
+// ---------------------------------------------------------------------------
+
+test('a site pack confines a run to its declared domains', () => {
+  const policy = sitePackPolicy(undefined, {
+    name: 'shop-tools/shop',
+    domains: ['shop.example'],
+    defaultMode: 'agent',
+  });
+  expect(siteModeRefusal(policy, 'https://shop.example/', 'POST')).toBeNull();
+  expect(siteModeRefusal(policy, 'https://www.shop.example/', 'GET')).toBeNull();
+  const outside = siteModeRefusal(policy, 'https://other.example/', 'GET');
+  expect(outside).toMatchObject({
+    mode: 'operator-only',
+    reason: 'outside-pack-domains',
+    pack: 'shop-tools/shop',
+  });
+  expect(describeSiteModeRefusal(outside!)).toContain('outside the domains site pack');
+  // A look-alike host is outside; a host-less URL is not a network request.
+  expect(siteModeRefusal(policy, 'https://evilshop.example/', 'GET')?.reason).toBe(
+    'outside-pack-domains',
+  );
+  expect(siteModeRefusal(policy, 'about:blank', 'GET')).toBeNull();
+  // A WebSocket is a request like any other: confined to the same domains.
+  expect(siteModeRefusal(policy, 'wss://shop.example/live', 'GET')).toBeNull();
+  expect(siteModeRefusal(policy, 'ws://other.example/live', 'GET')?.reason).toBe(
+    'outside-pack-domains',
+  );
+  expect(siteModeRefusal(policy, 'https://shop..example/', 'GET')?.reason).toBe(
+    'outside-pack-domains',
+  );
+});
+
+test("a site pack never loosens the operator's modes, and its default mode is the starting point", () => {
+  const profile = parseSitePolicy({
+    default: 'agent',
+    sites: [
+      { site: 'shop.example', mode: 'read-only' },
+      { site: 'pay.bank.example', mode: 'operator-only' },
+    ],
+  });
+  // The operator's explicit rule wins over the pack's default.
+  const shop = sitePackPolicy(profile, {
+    name: 'p',
+    domains: ['shop.example'],
+    defaultMode: 'agent',
+  });
+  expect(siteModeRefusal(shop, 'https://shop.example/', 'POST')?.mode).toBe('read-only');
+  // Without an operator rule the pack's default mode applies (SITE-AREQ4)...
+  const bank = sitePackPolicy(profile, {
+    name: 'p',
+    domains: ['bank.example'],
+    defaultMode: 'read-only',
+  });
+  expect(siteModeRefusal(bank, 'https://bank.example/', 'POST')?.mode).toBe('read-only');
+  expect(siteModeRefusal(bank, 'https://bank.example/', 'GET')).toBeNull();
+  // ...and a stricter rule for a subdomain inside the pack's domain holds.
+  expect(siteModeRefusal(bank, 'https://pay.bank.example/', 'GET')?.mode).toBe('operator-only');
+  expect(siteModeRefusal(bank, 'https://pay.bank.example/', 'GET')?.reason).toBeUndefined();
+  // A restrictive profile default is not loosened by a permissive pack.
+  const strict = sitePackPolicy(parseSitePolicy({ default: 'read-only', sites: [] }), {
+    name: 'p',
+    domains: ['shop.example'],
+    defaultMode: 'agent',
+  });
+  expect(siteModeRefusal(strict, 'https://shop.example/', 'POST')?.mode).toBe('read-only');
+});
+
+test('a pack run decides every request of its instance', () => {
+  const profile = parseSitePolicy({ default: 'agent', sites: [] });
+  const pack = sitePackPolicy(profile, {
+    name: 'p',
+    domains: ['shop.example'],
+    defaultMode: 'agent',
+  });
+  const signIn = parseSitePolicy({ default: 'agent', sites: [] });
+  const instance = { sitePolicy: profile, personSignInPolicy: signIn, sitePackPolicy: pack };
+  expect(requestSitePolicy(instance, true)).toBe(pack);
+  expect(requestSitePolicy(instance, false)).toBe(pack);
+  expect(agentSitePolicy(instance)).toBe(pack);
+  expect(agentSitePolicy({ sitePolicy: profile })).toBe(profile);
+});
+
+test('options.sitePack is validated strictly', () => {
+  expect(parseSitePackOption(undefined, false)).toBeUndefined();
+  expect(
+    parseSitePackOption(
+      { name: 'x/y', domains: ['shop.example'], defaultMode: 'read-only' },
+      false,
+    ),
+  ).toEqual({ name: 'x/y', domains: ['shop.example'], defaultMode: 'read-only' });
+  const bad: unknown[] = [
+    null,
+    [],
+    { name: 'x', domains: [], defaultMode: 'agent' },
+    { name: 'x', domains: ['Shop.Example'], defaultMode: 'agent' },
+    { name: 'x', domains: ['shop.example', 'shop.example'], defaultMode: 'agent' },
+    { name: 'x', domains: ['https://shop.example/'], defaultMode: 'agent' },
+    { name: '', domains: ['shop.example'], defaultMode: 'agent' },
+    { name: 'x', domains: ['shop.example'], defaultMode: 'everything' },
+    { name: 'x', domains: ['shop.example'], defaultMode: 'agent', extra: true },
+  ];
+  for (const raw of bad) {
+    expect(() => parseSitePackOption(raw, false)).toThrow(SitePolicyError);
+  }
+  expect(() =>
+    parseSitePackOption({ name: 'x', domains: ['shop.example'], defaultMode: 'agent' }, true),
+  ).toThrow(SitePolicyError);
 });

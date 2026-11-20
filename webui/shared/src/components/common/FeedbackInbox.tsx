@@ -323,7 +323,7 @@ export function FeedbackInbox(props: FeedbackInboxProps): JSX.Element {
       <Show when={isOpen()}>
         <div class="fixed inset-0 z-40" onClick={() => setIsOpen(false)} />
         <div
-          class="absolute top-full right-0 mt-1 z-50 w-96 max-h-[500px] bg-surface-page border border-bdr rounded-lg shadow-lg shadow-black/50 overflow-hidden flex flex-col"
+          class="popup-surface absolute top-full right-0 mt-1 z-50 w-96 max-h-[500px] overflow-hidden flex flex-col"
           data-testid="feedback-inbox-panel"
         >
           {/* Header */}

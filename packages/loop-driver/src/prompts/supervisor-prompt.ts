@@ -13,6 +13,7 @@
  */
 
 import type { Milestone, StatusFile, SupervisorDecision } from '../types.js';
+import { ADDRESSED_LINE_RULE } from './deliverables.js';
 
 // =============================================================================
 // Types
@@ -108,6 +109,7 @@ The task cannot be completed and should be abandoned.
 
 Before making your decision, you should:
 - Mark completed deliverables as [x]
+- ${ADDRESSED_LINE_RULE}
 - Update milestone status if needed
 - Add any important notes to implementation details
 `;

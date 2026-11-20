@@ -14,6 +14,15 @@ use std::fmt;
 
 use crate::AgentSoftware;
 
+mod recovery_evidence;
+
+pub use recovery_evidence::{
+    AmbiguityKind, CrashEvidence, JobObjectMemoryLimit, OomAttributionError, OomEvidenceSource,
+    PanicEvidence, ProcessTermination, RecoveryEvidence, RecoveryEvidenceClass,
+    RecoveryEvidenceError, RecoveryEvidenceRecord, SYSTEMD_OOM_KILL_RESULT, TerminalObservation,
+    TerminationObservation, TerminationSignal, classify_termination,
+};
+
 /// Derive the stable, collision-resistant live-reference identity for one
 /// logical session obligation and activation payload. Execution epochs are
 /// deliberately excluded because recovery replaces an execution, not the

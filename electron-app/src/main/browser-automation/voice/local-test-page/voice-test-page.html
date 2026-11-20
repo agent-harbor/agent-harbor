@@ -12,12 +12,26 @@
 
   The reply is played the way providers play theirs (query `play`):
     webaudio  decodeAudioData + AudioBufferSourceNode -> destination
-    element   a detached `new Audio(url).play()`
+    element   a detached `new Audio(url).play()`, the element loaded when
+              voice mode starts (readyState HAVE_ENOUGH_DATA), so `reply_play`
+              is when playback was asked of a ready element, not when this
+              page's server got round to the request (the server shares the
+              test's Node process, which a loaded m4 stalls for up to 1-3 s)
     rtc       through a local RTCPeerConnection pair into <audio srcObject>,
               as WebRTC voice modes deliver their reply
     element-muted  like element, but the element is muted, so a user would
               hear nothing (a negative control: the tap must not record it)
     none      never replies (a negative control)
+
+  A typed message during voice mode (the brain side channel, ../side-channel.ts):
+  while voice mode is on the page shows a "Type a message" box, as grok.com's
+  and chatgpt.com's voice modes do. A message sent with Enter joins the
+  conversation as a user message (`typed_message`), and after
+  `note_reply_delay_ms` (default 300) the page answers it aloud with
+  /note-reply.wav (`note_reply_play`; the reply WAV when the server has no
+  note reply), the way it plays its spoken reply, and in text
+  (`note_reply_text`). Voice mode stays on. Every message is its own
+  transcript element, so the last one is the newest.
 
   Ground truth for tests: window.__voiceTestPage.events holds what the page
   itself detected and did, as epoch milliseconds (performance.timeOrigin +
@@ -33,8 +47,11 @@
     <button id="start" aria-label="Start voice mode">Start voice</button>
     <button id="stop" aria-label="End voice mode" hidden>End voice</button>
     <div data-role="status">idle</div>
-    <div data-role="user-transcript"></div>
-    <div data-role="assistant-transcript"></div>
+    <div id="messages">
+      <div data-role="user-transcript"></div>
+      <div data-role="assistant-transcript"></div>
+    </div>
+    <textarea aria-label="Type a message" hidden></textarea>
     <audio id="rtc-audio" hidden></audio>
     <script>
       'use strict';
@@ -52,6 +69,8 @@
           vadRms: num('vad_rms', 0.02),
           userText: q.get('user_text') || '',
           replyText: q.get('reply_text') || '',
+          noteReplyDelayMs: num('note_reply_delay_ms', 300),
+          noteReplyText: q.get('note_reply_text') || '',
         };
         const now = () => performance.timeOrigin + performance.now();
         const page = (window.__voiceTestPage = { cfg, events: [], errors: [] });
@@ -63,6 +82,9 @@
         let ctx = null;
         let stream = null;
         let replyBuffer = null;
+        let noteReplyBuffer = null;
+        let replyElement = null;
+        let noteReplyElement = null;
         let rtc = null;
         let timer = null;
 
@@ -93,27 +115,55 @@
           return { server, client, sendDest };
         }
 
-        function playReply() {
-          mark('reply_play');
-          $('[data-role="assistant-transcript"]').textContent = cfg.replyText;
+        // Play one of the page's answers (the spoken reply, or the answer to
+        // a typed message) the way `play` says, marking `name` and `name`'s end.
+        function play(name, buffer, element) {
+          mark(name + '_play');
           status('speaking');
           const done = () => {
-            mark('reply_ended');
+            mark(name + '_ended');
             status('listening');
           };
           if (cfg.play === 'element' || cfg.play === 'element-muted') {
-            const a = new Audio('/reply.wav');
-            a.muted = cfg.play === 'element-muted';
-            a.onended = done;
-            a.play().catch(err => page.errors.push(String(err)));
+            element.onended = done;
+            element.play().catch(err => page.errors.push(String(err)));
           } else if (cfg.play === 'webaudio' || cfg.play === 'rtc') {
             const src = ctx.createBufferSource();
-            src.buffer = replyBuffer;
+            src.buffer = buffer;
             src.connect(cfg.play === 'rtc' ? rtc.sendDest : ctx.destination);
             src.onended = done;
             src.start();
           }
         }
+
+        function playReply() {
+          $('[data-role="assistant-transcript"]').textContent = cfg.replyText;
+          play('reply', replyBuffer, replyElement);
+        }
+
+        // A message: its own transcript element, after the others.
+        function addMessage(role, text) {
+          const d = document.createElement('div');
+          d.setAttribute('data-role', role + '-transcript');
+          d.textContent = text;
+          $('#messages').appendChild(d);
+        }
+
+        $('textarea').addEventListener('keydown', e => {
+          if (e.key !== 'Enter') return;
+          e.preventDefault();
+          const box = $('textarea');
+          const text = box.value;
+          box.value = '';
+          mark('typed_message', { text });
+          addMessage('user', text);
+          status('thinking');
+          if (cfg.play === 'none') return;
+          setTimeout(() => {
+            addMessage('assistant', cfg.noteReplyText);
+            play('note_reply', noteReplyBuffer, noteReplyElement);
+          }, cfg.noteReplyDelayMs);
+        });
 
         function listen(analyser) {
           const buf = new Float32Array(analyser.fftSize);
@@ -158,6 +208,31 @@
             const wav = await (await fetch('/reply.wav')).arrayBuffer();
             replyBuffer = await ctx.decodeAudioData(wav);
             mark('reply_loaded', { duration_ms: replyBuffer.duration * 1000 });
+            const noteWav = await (await fetch('/note-reply.wav')).arrayBuffer();
+            noteReplyBuffer = await ctx.decodeAudioData(noteWav);
+            mark('note_reply_loaded', { duration_ms: noteReplyBuffer.duration * 1000 });
+            // A media element, loaded before it is needed (header comment).
+            const loadElement = async (url, what) => {
+              const el = new Audio();
+              el.preload = 'auto';
+              el.muted = cfg.play === 'element-muted';
+              const ready = new Promise((resolve, reject) => {
+                el.addEventListener('canplaythrough', resolve, { once: true });
+                el.addEventListener(
+                  'error',
+                  () => reject(new Error(what + ' element: ' + (el.error && el.error.message))),
+                  { once: true },
+                );
+              });
+              el.src = url;
+              await ready;
+              return el;
+            };
+            if (cfg.play === 'element' || cfg.play === 'element-muted') {
+              replyElement = await loadElement('/reply.wav', 'reply');
+              mark('reply_element_ready', { ready_state: replyElement.readyState });
+              noteReplyElement = await loadElement('/note-reply.wav', 'note reply');
+            }
             if (cfg.play === 'rtc') rtc = await setupRtc();
             stream = await navigator.mediaDevices.getUserMedia({ audio: true });
             mark('mic_opened', { label: stream.getAudioTracks()[0].label });
@@ -166,6 +241,7 @@
             ctx.createMediaStreamSource(stream).connect(analyser);
             $('#start').hidden = true;
             $('#stop').hidden = false;
+            $('textarea').hidden = false;
             status('listening');
             listen(analyser);
           } catch (err) {
@@ -184,6 +260,7 @@
           mark('stopped');
           status('idle');
           $('#stop').hidden = true;
+          $('textarea').hidden = true;
           $('#start').hidden = false;
         });
       })();

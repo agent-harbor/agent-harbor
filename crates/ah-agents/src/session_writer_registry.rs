@@ -319,7 +319,36 @@ fn production_session_writers() -> Vec<(AgentType, Arc<dyn AgentSessionWriter>)>
     ];
     #[cfg(feature = "grok-build")]
     writers.push((AgentType::Grok, Arc::new(GrokSessionWriter::new())));
+    route_foreign_sqlite_through_helper(writers, crate::session_writer_helper::process_helper())
+}
+
+/// In a process that installed a session writer helper (the daemon,
+/// [`crate::session_writer_helper::install_for_process`]), wrap the writers
+/// that parse foreign SQLite databases so that work runs in the helper
+/// process; elsewhere return `writers` unchanged.
+fn route_foreign_sqlite_through_helper(
+    writers: Vec<(AgentType, Arc<dyn AgentSessionWriter>)>,
+    helper: Option<&crate::session_writer_helper::SessionWriterHelper>,
+) -> Vec<(AgentType, Arc<dyn AgentSessionWriter>)> {
+    let Some(helper) = helper else {
+        return writers;
+    };
     writers
+        .into_iter()
+        .map(|(agent_type, writer)| {
+            if crate::session_writer_helper::writer_parses_foreign_sqlite(&agent_type) {
+                let routed: Arc<dyn AgentSessionWriter> = Arc::new(
+                    crate::session_writer_helper::HelperProcessSessionWriter::new(
+                        writer,
+                        helper.clone(),
+                    ),
+                );
+                (agent_type, routed)
+            } else {
+                (agent_type, writer)
+            }
+        })
+        .collect()
 }
 
 /// Register all production session writers on the given [`SessionForker`].
@@ -340,6 +369,19 @@ pub fn has_production_session_writer(agent_type: &AgentType) -> bool {
     production_session_writers()
         .iter()
         .any(|(registered, _)| registered == agent_type)
+}
+
+/// The agent types [`register_production_session_writers`] registers a
+/// writer for in this build, in registration order. `ah session-file
+/// convert`'s writer map (`ah-cli` `session_file_cmd::writer_for_agent`) must
+/// write exactly these agents; `ah-cli`'s
+/// `test_session_supervision_registry_writer_maps_agree` compares the two
+/// and the recovery capability registry's AHR import targets.
+pub fn production_session_writer_agent_types() -> Vec<AgentType> {
+    production_session_writers()
+        .into_iter()
+        .map(|(agent_type, _)| agent_type)
+        .collect()
 }
 
 /// Construct a production [`SessionForker`] with every supported writer registered.

@@ -549,6 +549,37 @@ pub struct AcpClientConfig {
     /// When specified, CoreSessionEvents will be forwarded to this socket for
     /// integration with LocalTaskManager or RestTaskManager.
     pub task_manager_socket: Option<PathBuf>,
+    /// Hand the agent this process's stdin and stdout instead of driving
+    /// it: the ACP stream then passes straight between this process's
+    /// parent and the agent (`ah agent start --acp-stdio`, the Manager's
+    /// long-lived ACP host). No prompt, viewer or command tracing.
+    pub stdio_bridge: bool,
+}
+
+/// `--stdio-bridge`: run the agent with this process's stdin and stdout, so
+/// this process's caller is its ACP client (`ah agent start --acp-stdio`).
+/// The agent gets the session home as `HOME`, as a driven agent does; the
+/// command-trace bridge and the viewer are for a driven session, so neither
+/// runs. Fails when the agent exits unsuccessfully, so the launch reports it.
+async fn run_stdio_bridge(config: &AcpClientConfig) -> anyhow::Result<()> {
+    if config.task_manager_socket.is_some() {
+        tracing::warn!(
+            "--stdio-bridge does not forward session events to the task manager socket: \
+             the caller records the session from the ACP stream"
+        );
+    }
+    let env_vars = agent_env_vars_with_session_home(Vec::new(), config.session_home.as_deref());
+    let mut init = ah_agents::agent_init::AgentInitConfig::new().env_vars(env_vars);
+    init.working_dir = Some(std::env::current_dir().context("read the working directory")?);
+    let status =
+        ah_agents::agent_init::run_agent_with_inherited_stdio(&config.acp_command, &init).await?;
+    if !status.success() {
+        anyhow::bail!(
+            "the ACP agent {} exited with {status}",
+            config.acp_command.to_command_string()
+        );
+    }
+    Ok(())
 }
 
 /// Derive a concise display name for the ACP agent bridged by `cmd`, for the
@@ -1991,30 +2022,49 @@ async fn spawn_task_event_forwarder(
         return spawn_direct_socket_forwarder(socket_path, session_id, wait).await.map(Some);
     }
 
-    let pid_file_path = ah_server::paths::pid_file_path_from_env_or_default();
+    let daemon = daemon_route_options();
     tracing::info!(
         %session_id,
-        pid_file = %pid_file_path.display(),
+        pid_file = %daemon.pid_file_path.display(),
         "ACP client task events take the daemon-client route"
     );
-    let control_sock_path = ah_server::paths::control_socket_path_from_env_or_default();
-    let spawn_args: Vec<std::ffi::OsString> = vec![
-        std::env::var_os("AH_BIN")
-            .map(PathBuf::from)
-            .or_else(|| std::env::current_exe().ok())
-            .unwrap_or_else(|| PathBuf::from("ah"))
-            .into(),
-    ];
-    let client = ah_server::recorder::DaemonSessionClient::open(
-        session_id.clone(),
-        pid_file_path,
-        control_sock_path,
-        spawn_args,
-        Vec::new(),
-    );
+    let client = open_daemon_route_client(&session_id, daemon);
     Ok(Some(spawn_task_event_forwarder_with_client(
         client, session_id,
     )))
+}
+
+/// The daemon an ACP client reports its session's events to when no direct
+/// task-manager socket was requested, and how it starts one it does not find:
+/// the recorder's own discovery
+/// ([`crate::record::recording_daemon_ensure_options`]), whose spawn runs the
+/// hidden `ah daemon serve --daemon-child` with the PID file, control socket
+/// and log it discovers (`specs/Auto-Daemonization.md` AD-AREQ7).
+///
+/// The task-event and command-trace forwarders used to pass the bare `ah`
+/// executable as the whole spawn argv. A client that found no daemon then
+/// started `ah` with no arguments: the interactive dashboard, which opens a
+/// tmux session of its own, outlives the agent session that started it, and
+/// auto-starts (and keeps restarting) a daemon itself. A real-agent test cell
+/// that removed its throwaway home found that daemon recreated there
+/// afterwards.
+fn daemon_route_options() -> ah_server::client::EnsureDaemonOptions {
+    crate::record::recording_daemon_ensure_options()
+}
+
+/// Open the daemon-client route's session client on `daemon`
+/// ([`daemon_route_options`]).
+fn open_daemon_route_client(
+    session_id: &str,
+    daemon: ah_server::client::EnsureDaemonOptions,
+) -> ah_server::recorder::DaemonSessionClient {
+    ah_server::recorder::DaemonSessionClient::open(
+        session_id.to_string(),
+        daemon.pid_file_path,
+        daemon.control_sock_path,
+        daemon.spawn_args,
+        daemon.spawn_env,
+    )
 }
 
 /// Who owns the direct route's task-manager socket. That decides how long a
@@ -2081,9 +2131,11 @@ const CALLER_SOCKET_CONNECT_BUDGET: Duration = Duration::from_secs(5);
 
 /// Longest a daemon-owned direct socket is waited for while the daemon is
 /// running or being started: the budget the recorder itself grants the same
-/// daemon to come up ([`ah_server::client::DEFAULT_DAEMON_DISCOVERY_TIMEOUT`]),
+/// daemon to come up ([`ah_server::client::daemon_discovery_timeout`]),
 /// since a cold start under load runs the full migration set before it binds.
-const DAEMON_SOCKET_CONNECT_BUDGET: Duration = ah_server::client::DEFAULT_DAEMON_DISCOVERY_TIMEOUT;
+fn daemon_socket_connect_budget() -> Duration {
+    ah_server::client::daemon_discovery_timeout()
+}
 
 /// How long no daemon may be running *or* being started before the wait for
 /// its socket gives up.
@@ -2161,7 +2213,7 @@ impl DirectSocketWait {
     fn new(owner: DirectSocketOwner, started: tokio::time::Instant) -> Self {
         let budget = match owner {
             DirectSocketOwner::Caller => CALLER_SOCKET_CONNECT_BUDGET,
-            DirectSocketOwner::Daemon { .. } => DAEMON_SOCKET_CONNECT_BUDGET,
+            DirectSocketOwner::Daemon { .. } => daemon_socket_connect_budget(),
         };
         Self {
             owner,
@@ -3104,22 +3156,7 @@ fn spawn_command_trace_forwarder_for_mode(
         ));
     }
 
-    let pid_file_path = ah_server::paths::pid_file_path_from_env_or_default();
-    let control_sock_path = ah_server::paths::control_socket_path_from_env_or_default();
-    let spawn_args: Vec<std::ffi::OsString> = vec![
-        std::env::var_os("AH_BIN")
-            .map(PathBuf::from)
-            .or_else(|| std::env::current_exe().ok())
-            .unwrap_or_else(|| PathBuf::from("ah"))
-            .into(),
-    ];
-    let client = ah_server::recorder::DaemonSessionClient::open(
-        session_id.clone(),
-        pid_file_path,
-        control_sock_path,
-        spawn_args,
-        Vec::new(),
-    );
+    let client = open_daemon_route_client(&session_id, daemon_route_options());
     Ok(spawn_command_trace_forwarder_with_client(
         client, event_rx, session_id,
     ))
@@ -3229,6 +3266,10 @@ pub async fn run_acp_client(config: AcpClientConfig) -> anyhow::Result<()> {
             %error,
             "Could not install ACP agent retirement on termination signals"
         );
+    }
+
+    if config.stdio_bridge {
+        return run_stdio_bridge(&config).await;
     }
 
     // Test/watchdog helper: when set, hard-exit after the given duration to
@@ -4377,14 +4418,8 @@ mod tests {
             version: env!("CARGO_PKG_VERSION").to_string(),
             started_at: Utc::now().to_rfc3339(),
             control_sock: control_sock.clone(),
-            rest: None,
-            fleet: None,
-            acp_sock: None,
             task_manager_sock: Some(task_manager_sock.clone()),
-            database: None,
-            build: None,
-            commit: None,
-            log_file: None,
+            ..Default::default()
         };
         write_pid_file_atomic(&pid_file, &pid_contents)?;
 
@@ -4752,7 +4787,10 @@ mod tests {
                 },
                 tokio::time::Instant::now(),
             )
-            .with_limits(super::DAEMON_SOCKET_CONNECT_BUDGET, Duration::from_secs(1)),
+            .with_limits(
+                super::daemon_socket_connect_budget(),
+                Duration::from_secs(1),
+            ),
         )
         .await;
         let took = started.elapsed();
@@ -4767,7 +4805,7 @@ mod tests {
         assert!(
             took < Duration::from_secs(20),
             "gave up promptly, not after the {:?} budget: took {took:?}; log: {}",
-            super::DAEMON_SOCKET_CONNECT_BUDGET,
+            super::daemon_socket_connect_budget(),
             log.path.display()
         );
         assert!(
@@ -4803,14 +4841,8 @@ mod tests {
             version: "test".into(),
             started_at: "now".into(),
             control_sock: PathBuf::from("/run/ah/control.sock"),
-            rest: None,
-            fleet: None,
-            acp_sock: None,
             task_manager_sock: served.map(PathBuf::from),
-            database: None,
-            build: None,
-            commit: None,
-            log_file: None,
+            ..Default::default()
         };
         let mut run =
             |owner: &DirectSocketOwner,
@@ -5687,6 +5719,7 @@ mod tests {
             output_format: ah_domain_types::OutputFormat::Text,
             session_home: None,
             task_manager_socket: None,
+            stdio_bridge: false,
         };
 
         start_session_and_send_initial_prompt(&mut session, &config, config.non_interactive)
@@ -5715,6 +5748,7 @@ mod tests {
             output_format: ah_domain_types::OutputFormat::Text,
             session_home: None,
             task_manager_socket: None,
+            stdio_bridge: false,
         };
 
         start_session_and_send_initial_prompt(&mut session, &config, config.non_interactive)
@@ -5753,6 +5787,7 @@ mod tests {
             output_format: ah_domain_types::OutputFormat::Text,
             session_home: Some(home.path().to_path_buf()),
             task_manager_socket: None,
+            stdio_bridge: false,
         };
 
         start_session_and_send_initial_prompt(&mut session, &config, config.non_interactive)
@@ -5789,6 +5824,7 @@ mod tests {
             output_format: ah_domain_types::OutputFormat::Text,
             session_home: None,
             task_manager_socket: None,
+            stdio_bridge: false,
         };
 
         start_session_and_send_initial_prompt(&mut session, &config, config.non_interactive)
@@ -5947,6 +5983,44 @@ mod tests {
                 "expected {key}={expected:?} to be forwarded, got env_vars={env_vars:?}"
             );
         }
+    }
+
+    /// The daemon-client route starts a daemon it does not find with the
+    /// hidden `ah daemon serve --daemon-child` (AD-AREQ7) on the PID file it
+    /// discovers. Regression: its spawn argv was the bare `ah` executable, so
+    /// a client that found no daemon started the interactive dashboard, which
+    /// outlived the session in a tmux server of its own and started daemons
+    /// itself.
+    #[test]
+    fn the_daemon_client_route_spawns_daemon_serve_not_a_bare_ah() {
+        let options = daemon_route_options();
+        let args: Vec<String> = options
+            .spawn_args
+            .iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            args.windows(3).any(|window| window == ["daemon", "serve", "--daemon-child"]),
+            "the spawn runs `ah daemon serve --daemon-child`: {args:?}"
+        );
+        let pid_file_at = args
+            .iter()
+            .position(|arg| arg == "--pid-file")
+            .unwrap_or_else(|| panic!("the spawn names its PID file: {args:?}"));
+        assert_eq!(
+            args.get(pid_file_at + 1).map(PathBuf::from),
+            Some(options.pid_file_path.clone()),
+            "the spawned daemon writes the PID file the client discovers: {args:?}"
+        );
+        let control_sock_at = args
+            .iter()
+            .position(|arg| arg == "--control-sock")
+            .unwrap_or_else(|| panic!("the spawn names its control socket: {args:?}"));
+        assert_eq!(
+            args.get(control_sock_at + 1).map(PathBuf::from),
+            Some(options.control_sock_path.clone()),
+            "the spawned daemon binds the control socket the client connects to: {args:?}"
+        );
     }
 
     /// The ACP agent runs outside the trusted recorder process. Daemon discovery

@@ -80,6 +80,14 @@ pub struct ManagerFeedSpec {
     /// conversations are registered ([`register_host_session`]).
     #[serde(default)]
     pub baseline_conversation: String,
+    /// A fork's own conversation `F`, when the Manager host named one
+    /// (`managerFeed.forkConversation`): the fork is started with
+    /// `--session-id F` beside `--fork-session`, and the launcher refuses a
+    /// fork whose Claude Code arguments do not. Only role `fork` names one;
+    /// absent for every other launch and for a host that names none, so a
+    /// spec without it reads as it did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fork_conversation: Option<String>,
     /// The directory holding the per-baseline cache record that the
     /// baseline's and its forks' proxies share (one file per baseline). The
     /// Manager host chooses it; both roles of one baseline name the same one.
@@ -127,6 +135,12 @@ pub enum InvalidManagerFeedSpec {
     /// A host spec names a conversation: its sessions are registered instead.
     #[error("a host feed spec names no baseline conversation; its sessions are registered")]
     HostConversation,
+    /// The fork's own conversation is not a UUID, is the baseline's, or is on
+    /// a spec whose role is not `fork`.
+    #[error(
+        "the fork conversation {0:?} must be a UUID other than the baseline's, on a fork spec only"
+    )]
+    ForkConversation(String),
     /// The state directory is not an absolute, normal path.
     #[error("the feed state directory {0:?} is not an absolute path without `.` or `..`")]
     StateDir(PathBuf),
@@ -147,9 +161,9 @@ impl ManagerFeedSpec {
         spec.validated().map_err(|error| error.to_string())
     }
 
-    /// Check the spec, and canonicalize the conversation to the lowercase
-    /// hyphenated spelling Claude Code sends in `X-Claude-Code-Session-Id`.
-    /// A host's spec names no conversation.
+    /// Check the spec, and canonicalize the conversation (and a fork's own
+    /// conversation) to the lowercase hyphenated spelling Claude Code sends in
+    /// `X-Claude-Code-Session-Id`. A host's spec names no conversation.
     pub fn validated(mut self) -> Result<Self, InvalidManagerFeedSpec> {
         if self.role == ManagerFeedRole::Host {
             if !self.baseline_conversation.trim().is_empty() {
@@ -161,6 +175,14 @@ impl ManagerFeedSpec {
                 .ok_or_else(|| {
                     InvalidManagerFeedSpec::Conversation(self.baseline_conversation.clone())
                 })?;
+        }
+        if let Some(fork) = self.fork_conversation.take() {
+            let canonical = canonical_conversation(&fork)
+                .filter(|id| {
+                    self.role == ManagerFeedRole::Fork && *id != self.baseline_conversation
+                })
+                .ok_or(InvalidManagerFeedSpec::ForkConversation(fork))?;
+            self.fork_conversation = Some(canonical);
         }
         if !is_normal_state_dir(&self.state_dir) {
             return Err(InvalidManagerFeedSpec::StateDir(self.state_dir));
@@ -352,6 +374,7 @@ mod tests {
         ManagerFeedSpec {
             role: ManagerFeedRole::Baseline,
             baseline_conversation: conversation.into(),
+            fork_conversation: None,
             state_dir: dir.into(),
             fork_margin_blocks: DEFAULT_FORK_MARGIN_BLOCKS,
             never_warm: false,
@@ -417,6 +440,51 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    /// A fork spec names its own conversation, canonical, and round-trips
+    /// through the JSON the launcher is handed; a spec without one has none
+    /// and serializes without the field. Another role, a non-UUID or the
+    /// baseline's own id is refused.
+    #[test]
+    fn a_fork_spec_may_name_its_own_conversation() {
+        let baseline = "6f9a1c2e-1111-4222-8333-944455556666";
+        let fork = "0e9d7c6b-5a49-4382-a170-ffeeddccbbaa";
+        let named = ManagerFeedSpec::from_json(&format!(
+            r#"{{"role":"fork","baseline_conversation":"{baseline}","fork_conversation":"{}","state_dir":"/tmp/feed"}}"#,
+            fork.to_uppercase()
+        ))
+        .expect("a fork spec naming F");
+        assert_eq!(named.fork_conversation.as_deref(), Some(fork));
+        let again = ManagerFeedSpec::from_json(&serde_json::to_string(&named).expect("serializes"))
+            .expect("round trip");
+        assert_eq!(again, named);
+
+        let unnamed = ManagerFeedSpec::from_json(&format!(
+            r#"{{"role":"fork","baseline_conversation":"{baseline}","state_dir":"/tmp/feed"}}"#
+        ))
+        .expect("a fork spec naming none");
+        assert_eq!(unnamed.fork_conversation, None);
+        assert!(
+            !serde_json::to_string(&unnamed).unwrap().contains("fork_conversation"),
+            "absent, not null"
+        );
+
+        for (role, id) in [
+            ("baseline", fork),
+            ("fork", baseline),
+            ("fork", "not-an-id"),
+        ] {
+            assert!(
+                matches!(
+                    ManagerFeedSpec::from_json(&format!(
+                        r#"{{"role":"{role}","baseline_conversation":"{baseline}","fork_conversation":"{id}","state_dir":"/tmp/feed"}}"#
+                    )),
+                    Err(error) if error.contains("fork conversation")
+                ),
+                "{role} {id}"
+            );
+        }
     }
 
     #[test]

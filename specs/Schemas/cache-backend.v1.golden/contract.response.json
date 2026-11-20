@@ -1,0 +1,18 @@
+{
+  "protocol_version": 1,
+  "operation": "contract",
+  "result": {
+    "outcome": "contracted",
+    "artifact": {
+      "identity": "cae1-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "members": {
+        "app": {
+          "revision": "1111111111111111111111111111111111111111",
+          "path": "app"
+        }
+      },
+      "content_digest": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+      "parents": []
+    }
+  }
+}

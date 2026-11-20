@@ -1,0 +1,52 @@
+#+TITLE: A merge commit runs no clippy, so a merge of two compiling branches can land a workspace that does not compile
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-18
+  :observed_in: agent-harbor =nsp1=, merge =1adec0a0fdd= of =agents= (NSP1 review)
+  :area: .pre-commit-config.yaml (the =clippy= hook and its package scope), git merge
+  :END:
+
+* Observed
+
+  =nsp1= (NSP1) added fields to =ah_project_materializer::protocol::DescribeResult=,
+  =Plan= and =conformance::ConformanceFixture=, and moved the conformance suite
+  from 12 to 13 checks. =agents= meanwhile gained a new crate,
+  =ah-reprobuild-materializer= (WA2b), that constructs all three and asserts
+  "all 12 checks passed". Each branch compiled and passed its hooks.
+  =git merge origin/agents= into =nsp1= (=1adec0a0fdd=) ran no pre-commit
+  hook, did not conflict, and produced a tree in which
+  =ah-reprobuild-materializer= (library and its WA2b test) and the
+  named-starting-point REST handler did not compile.
+
+  The next commit (=fd470012b47=, which fixed the handler) did run the
+  =clippy= hook, but that hook lints only the touched packages and their
+  reverse dependencies ("touched: ah-rest-server; with reverse dependencies:
+  31 of 290 members"). =ah-reprobuild-materializer= depends on
+  =ah-project-materializer=, not on =ah-rest-server=, so the hook passed the
+  commit while the workspace still did not compile. A =cargo check
+  --workspace --all-targets= found it.
+
+* Expected
+
+  A merge commit, or the first commit after one, cannot pass the hooks
+  while some workspace member fails to compile. Possible shapes: a
+  =pre-merge-commit= stage for the clippy hook, scoped to the packages the
+  merge changed on either side and their reverse dependencies; or the
+  scope of the next commit's clippy including every package changed since
+  the last merge base.
+
+* Evidence
+
+  - =cargo check -j 4 --workspace --all-targets= on =fd470012b47=:
+    =error[E0063]: missing field `schema_version` in initializer of
+    `DescribeResult`= and =missing field `path_selection`= in
+    =crates/ah-reprobuild-materializer/src/lib.rs=; =missing field
+    `path_prefix` in initializer of `ConformanceFixture`= in
+    =crates/ah-reprobuild-materializer/tests/wa2b_reprobuild_adapter_e2e.rs=.
+  - The =clippy= hook's output on =fd470012b47=: "Passed", scope 31 of 290
+    members.
+  - The same merge exposed a break already on =agents=: WA2b added
+    =WorkspaceSourceRef::materializer= without updating
+    =tests/e2e-tests/acp-client-runs-scenario= (fixed in =fd470012b47=).

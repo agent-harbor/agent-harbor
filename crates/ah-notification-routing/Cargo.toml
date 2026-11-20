@@ -19,16 +19,50 @@ ah-db-migrations = { workspace = true }
 # (`drain_endpoint`) carries the `AgentNotice` projection every queue reader
 # renders, which lives with the rest of the shared notice types.
 ah-domain-types = { workspace = true }
+
+# Agent Notification Channel M7 — class 1. The escalation ladder's vocabulary
+# (`LadderEvent`, `StallConclusion`) and the evidence bundle it references live
+# in `ah-hang-diag`, which both the Anti-Halting Monitor and this crate already
+# sit above, so the monitor and the channel meet there without either one
+# depending on the other.
+ah-hang-diag = { workspace = true }
+
+# Error handling.
+anyhow = { workspace = true }
+
+# Async trait for the `Sink` trait and `NotificationRouter` trait.
+async-trait = { workspace = true }
 # Async runtime + axum web framework for REST handlers.
 axum = { version = "0.7", features = ["macros", "tokio"] }
-tokio = { workspace = true }
 
-# Database backing store for notifications + deliveries + routes.
-sqlx = { version = "0.8", default-features = false, features = [
-  "runtime-tokio-rustls",
-  "sqlite",
-  "chrono",
-] }
+# A.7 sms sink (Twilio provider) — base64 encoding for HTTP Basic Auth
+# on the Twilio REST API.
+base64 = { workspace = true }
+
+# Timestamps for created_at / updated_at / delivered_at / responded_at /
+# expires_at columns.
+chrono = { workspace = true }
+
+# A.7 webhook sink — hex-encode the HMAC tag for the X-AH-Signature
+# header.
+hex = { workspace = true }
+
+# A.7 webhook sink — HMAC-SHA256 over the JSON body for the
+# `X-AH-Signature` header.  Matches the version used elsewhere in the
+# workspace (ah-bot-manager pulls hmac 0.12 + sha2 0.10 for the Slack
+# signing-secret check; we use the same algorithm for outbound
+# webhooks).
+hmac = "0.12"
+
+# JSON Schema validation for the typed `/respond` body when the
+# notification carries a `response_schema`.  0.29 matches the version
+# in use elsewhere in the workspace (ah-domain-types, ah-rest-api-contract).
+jsonschema = { version = "0.29", default-features = false }
+
+# A.7 webhook + sms sinks — HTTP client for the outbound POST (webhook)
+# and Twilio's REST API (sms).  reqwest 0.12 with rustls-tls + json is
+# the canonical workspace config.
+reqwest = { workspace = true }
 
 # Serialization.
 #
@@ -48,66 +82,33 @@ sqlx = { version = "0.8", default-features = false, features = [
 # few extra bytes.  See the module-level comment in `store.rs`.
 serde = { workspace = true }
 serde_json = { workspace = true }
-
-# UUIDv7 for notification + delivery + route ids (lexicographic
-# time-ordered; matches the database PK convention).
-uuid = { workspace = true }
-
-# Timestamps for created_at / updated_at / delivered_at / responded_at /
-# expires_at columns.
-chrono = { workspace = true }
-
-# Error handling.
-anyhow = { workspace = true }
-thiserror = { workspace = true }
-
-# Structured logging.
-tracing = { workspace = true }
-
-# Async trait for the `Sink` trait and `NotificationRouter` trait.
-async-trait = { workspace = true }
-
-# JSON Schema validation for the typed `/respond` body when the
-# notification carries a `response_schema`.  0.29 matches the version
-# in use elsewhere in the workspace (ah-domain-types, ah-rest-api-contract).
-jsonschema = { version = "0.29", default-features = false }
-
-# A.7 webhook sink — HMAC-SHA256 over the JSON body for the
-# `X-AH-Signature` header.  Matches the version used elsewhere in the
-# workspace (ah-bot-manager pulls hmac 0.12 + sha2 0.10 for the Slack
-# signing-secret check; we use the same algorithm for outbound
-# webhooks).
-hmac = "0.12"
 sha2 = { workspace = true }
-
-# A.7 webhook + sms sinks — HTTP client for the outbound POST (webhook)
-# and Twilio's REST API (sms).  reqwest 0.12 with rustls-tls + json is
-# the canonical workspace config.
-reqwest = { workspace = true }
-
-# Browser handoffs (`session_handoff`): a remote view's URL is parsed to
-# check it is one before the daemon's proxy forwards to it.
-url = { workspace = true }
-
-# A.7 webhook sink — hex-encode the HMAC tag for the X-AH-Signature
-# header.
-hex = { workspace = true }
-
-# A.7 sms sink (Twilio provider) — base64 encoding for HTTP Basic Auth
-# on the Twilio REST API.
-base64 = { workspace = true }
-
-# Agent Notification Channel M7 — class 1. The escalation ladder's vocabulary
-# (`LadderEvent`, `StallConclusion`) and the evidence bundle it references live
-# in `ah-hang-diag`, which both the Anti-Halting Monitor and this crate already
-# sit above, so the monitor and the channel meet there without either one
-# depending on the other.
-ah-hang-diag = { workspace = true }
 
 # Quoting the paths a `follow_up` command names (an evidence bundle, a
 # milestones file), so the command a reader copies runs whatever directory the
 # path lives in. 1.1 matches the version `ah-cli` already uses.
 shell-words = "1.1"
+
+# Database backing store for notifications + deliveries + routes.
+sqlx = { version = "0.8", default-features = false, features = [
+  "runtime-tokio-rustls",
+  "sqlite",
+  "postgres",
+  "chrono",
+] }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+
+# Structured logging.
+tracing = { workspace = true }
+
+# Browser handoffs (`session_handoff`): a remote view's URL is parsed to
+# check it is one before the daemon's proxy forwards to it.
+url = { workspace = true }
+
+# UUIDv7 for notification + delivery + route ids (lexicographic
+# time-ordered; matches the database PK convention).
+uuid = { workspace = true }
 
 # `build.rs` watches `migrations/` and compiles in its set digest
 # (specs/Database-Promotion-Gates.md § Rules, rule 4). Without the default

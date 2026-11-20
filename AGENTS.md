@@ -49,9 +49,11 @@ Git Bash must precede System32's WSL `bash` launcher on `PATH` so Repro's
 packages (`prek`, `jq`, `shfmt`, `taplo`, `wix`, `postgresql`,
 `neovim`, `mingw_gcc`, the `piper`/`whisper` voices, the `electron_builder_*`
 set and others — 22 in total) that 0.1.3 and earlier do not provide under
-those names. Nothing in this repo pins `repro`: it is whatever is on your
-`PATH`, so an older one fails at _parse_ time with a message that names only
-the first missing import and never mentions versions at all:
+those names. Native Windows recipes use whatever `repro` is on your `PATH`, so
+an older one fails at _parse_ time with a message that names only the first
+missing import and never mentions versions at all. (The Nix dev shell pins its
+own `repro` through the `repro-pin` flake input, which the Reprobuild project
+materializer's tests use; it needs 0.2.13 or newer.)
 
 ```text
 repro.nim(88, 33) Error: cannot open file: repro_dsl_stdlib/packages/prek
@@ -206,6 +208,18 @@ queue's own health first, from the lease it publishes in the record store: the
 gate host, the unit and the `systemctl` level that shows it, since when it
 runs, its last heartbeat (`STALE` when the queue may be down), its depth and
 the last landing.
+
+The queue is a pilot, running since 2026-11-17 (policy §8). Treat odd
+behaviour as a possible queue bug, not as noise. For example: a push that was
+neither landed nor bounced within about 45 min (the pilot's target median); a
+bounce whose reason does not match your change; `STALE` health; a landed
+`agents` tip that does not build; a landing notice that never arrived.
+Investigate read-only: `just land-status`, `just land-status --branch <b>`,
+the journal on the gate host (`journalctl --user -u
+agent-harbor-land-queue.service`) and `scripts/land_queue.py`. Never restart
+or signal the service. Record an issue under `issues/`
+(`issues/<date>-<slug>.org`, in the format of the others) with what you
+observed, the commits and the times, and tell your coordinator.
 
 ## 🧪 Testing Tips
 

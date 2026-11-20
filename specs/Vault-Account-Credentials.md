@@ -662,6 +662,146 @@ Q91 in [Vault-Account-Credentials-Migration.md](Vault-Account-Credentials-Migrat
 - **Q92. Claim, handover, adoption and holder tombstones act on
   credentials.** _Rationale:_ custody is a property of a token family, not
   of an account.
+- **Q120. The pool changes admissibility, not dispatch (VAR-AREQ3).**
+  _Approved 2026-11-16 by Zahary Karadjov._ An account whose tried credential
+  is exhausted or limited is admissible while the pool holds a currently unused,
+  usable member. The admission stage is the existing one (step 4 of the selection
+  order in [Remote-LLM-Proxy-Account-Selection.md](Remote-LLM-Proxy-Account-Selection.md)).
+  _Rationale:_ capacity exists on another credential, and admission is where that
+  capacity is counted.
+- **Q121. Dispatch is unchanged.** The selection order and routing of
+  [Remote-LLM-Proxy-Account-Selection.md](Remote-LLM-Proxy-Account-Selection.md)
+  and [Remote-LLM-Proxy.md](Remote-LLM-Proxy.md) choose among the admissible
+  accounts. This adds no dispatcher and no routing rule.
+- **Q122. Central assignment through the claim authority.** A pool member is
+  assigned by the reserve-to-consume claim path (MAS-INV24: one owner, one open
+  claim, one id; gap G1). The assignment is recorded before the member's
+  credential is presented, and it names one computer at a time. The assignment
+  state lives with the claim owner, not on each device.
+- **Q123. HA state is shared through the persistent HA database, with failover
+  to a standby.** In a redundant configuration the assignment state is held in
+  the team-sharded active-active lease layer of
+  [Durable-Execution-State-and-HA.md](Durable-Execution-State-and-HA.md). On owner
+  failure a standby replica claims the team's shard, adopts its claims, and
+  continues the assignments. The shard epoch fences the old owner, so it cannot
+  still assign after the takeover. The lease deadline and the salvage window use
+  the defaults that document already sets (`lease_deadline` in database time,
+  renewed by heartbeat; `salvage_window`, default `reattach_window`,
+  `AH_SALVAGE_WINDOW_SECS`), and this proposal adds no new value.
+- **Q124. A pool grows only by sign-in, and a member is refused when its refresh
+  token is a hash the account already records (Q85, Q81).** The pool never
+  derives a member by copying (the rule of Q85 and of `refresh_token_shared`).
+  When no admissible account has a usable member, the request fails with the
+  reason of each skipped member, and the record names the chosen member's id,
+  never a token.
+- **Q125. Members are interchangeable; selection is account-level only.**
+  Limits are per account, and the existing selection spec chooses the account
+  first. Within an account the rotatable members are interchangeable, so the
+  implementation may pick any usable member (for example least recently used, for
+  even wear), but no member ordering is a configurable setting.
+- **Q126. No transparent fallback to a reusable credential.** A reusable
+  credential (an API key or a setup token) is used only when a capability or
+  scope it uniquely provides is explicitly requested. When the rotatable pool is
+  empty and no such scope is requested, the account defers or is unavailable
+  until a new member is minted. This also prevents an accidental fall to a paid
+  API key.
+
+## Pooled credentials, admission and central assignment (VAR-AREQ3)
+
+_Approved 2026-11-16 by Zahary Karadjov, on the terms of Q120-Q126. Partly
+implemented (2026-11-19): membership (milestone M27.1), the reserve-to-consume
+claim (M27.3), the claim owner's authority (M27.4) and the admission hook
+(M27.2), see § Implementation notes (VAR-AREQ3). HA failover (M27.5) is not
+started. It serves
+[VAR-AREQ3](Credentials-Management.md#var-areq3-an-accounts-pool-of-credentials-decides-which-accounts-are-admissible)._
+
+Today a credential has one holder, and an account may list several credentials,
+but a device uses one at a time (§ Several credentials, one holder each, Q84).
+The approved design makes an account's unused members count toward admission,
+and assigns each member through one central authority.
+
+- **Membership.** The pool is the set of an account's non-reusable credentials.
+  A reusable credential (a setup token or an API key) is not a pool member; it
+  is used only as Q126 allows.
+- **Admission.** An account is admissible when its tried credential is usable,
+  or when the pool holds a currently unused, usable member. The admission stage
+  of the selection order keeps it, and the selection order then chooses among the
+  admissible accounts as before (Q120, Q121, Q125).
+- **Assignment.** The claim owner assigns a member through the reserve-to-consume
+  path, records the assignment before presenting the credential, and releases it
+  when the request ends (Q122).
+- **HA failover.** A standby adopts the team's claims through the HA lease layer,
+  epoch-fenced; assignments are preserved (Q123).
+- **Visibility.** `status` lists each member with its holder and state, and the
+  request record names the chosen member's id. Neither shows a token.
+- **Limits.** The account's limit is shared by its members (Q86), so a member
+  that exhausts the shared limit makes the account, not only that member,
+  inadmissible until the reset.
+
+**Resolved by the operator (2026-11-16).** The four questions raised at the
+2026-11-16 amendment are closed: the claim-owner location during an offline owner
+is the standby takeover of Q123; member order is not a decision (Q125); an empty
+pool has no reusable-credential fallback (Q126); and the lease and fencing values
+are the existing defaults of the HA spec (Q123).
+
+### Implementation notes (VAR-AREQ3)
+
+Recorded for review, 2026-11-19; each is an interpretation of the approved
+text, not a new decision:
+
+1. **A member is recorded in the vault.** The pool is the account's active
+   non-reusable credentials that the vault records
+   (`ah_credentials::vault_account::pool`). A login a device stores that the
+   vault has not recorded (not synced yet, or withheld by the publish) is
+   listed, but it is not a member: it has passed none of the vault's checks,
+   the copy check of Q84 included. `list --json` and the `status --json`
+   array mark members with `pool_member`.
+2. **Growth is the attach rule.** No separate pool admission exists: a
+   candidate becomes a member only by being recorded as a credential, and
+   recording one whose refresh token the account records is refused
+   (`refresh_token_shared`, Q84). A copied credential file is refused that
+   way on every import path, with or without a terminal: the copy check runs
+   before the terminal confirmation an import into an existing account needs.
+3. **The claim store.** The claim owner keeps one row per logical claim in
+   `credential_pool_claims` (SQLite and PostgreSQL), keyed by its
+   `redeem_request_id`, with states `open`, `unknown`, `assigned` and
+   `released`. MAS-INV24's "one open claim per account" and Q122's "names one
+   computer at a time" are two partial unique indexes, so the database, not a
+   check the claimant made first, decides a race: of any number of concurrent
+   claimants one reserves and the others are told `claim_already_open`.
+4. **The claim's request** is the claim owner's request to the member's holder
+   to serve the member for the computer (`ah_credentials::pool_claim`'s
+   `ClaimTransport`), idempotent on `redeem_request_id`. It is sent only after
+   the claim row is committed, with the same id on every retry. When every
+   attempt (three by default) goes unanswered the claim is `unknown` and
+   blocks its account until a reconcile asks the transport what became of the
+   id (accepted: the same claim is completed, nothing is re-sent; never
+   received or refused: released) or the operator clears it. A reconcile
+   settles only claims idle for a stated interval in database time, so it
+   never races a live claimant.
+5. **The claim owner** is passed to the claim authority as configuration
+   (`ClaimSite`). A site that is not the configured owner, or has none
+   configured, is refused `claim_authority_required` for every claim,
+   release, clear and reconcile, and stores nothing. No configuration key
+   names the owner yet.
+6. **The admission hook** (`ah_credentials::pool_admission`; at the proxy
+   host `held_after_pool`) acts on the accounts the selection holds back as
+   limited, before the 5-hour admission stage, and on nothing else (Q120,
+   Q121). The accounts it keeps then pass through that stage (`admit()`)
+   unchanged: its capacity is the account's 5-hour window, which every
+   member shares, so the pool never overrides an `admit()` refusal (Q86).
+   A usage limit holds the account for every member (Q86). An account
+   held only by account health (a `401` episode, Q95) is held for its tried
+   credential's own fault, and it stays a candidate while a pool member other
+   than its primary credential has a holder and no open or assigned claim
+   names it; that member's id is logged, and when none qualifies each
+   member's reason is (Q124). The hook needs the claim owner's view of the
+   members in use (`PoolMemberUse`, read by the claim owner alone with
+   `ClaimAuthority::members_in_use`: the members a live claim names); a
+   proxy host configured without one
+   holds back exactly as before. No host is configured with one yet: the
+   claim path is not yet called from the request path, so no request is
+   served by the kept member until that wiring exists.
 
 ## Open Questions
 

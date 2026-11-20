@@ -1,0 +1,8 @@
+{
+  "protocol_version": 1,
+  "operation": "compatible",
+  "params": {
+    "left": "cae1-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "right": "cae1-ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+  }
+}

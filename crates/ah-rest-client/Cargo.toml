@@ -20,6 +20,13 @@ base64 = "0.22"
 chrono = { workspace = true }
 eventsource-client = "0.13"
 futures = "0.3"
+# The session-event stream's TLS connector, built once per process and handed
+# to eventsource-client (`ClientBuilder::build_with_conn`). These are the
+# versions eventsource-client 0.13 builds its own connector from, so the
+# connector satisfies its `build_with_conn` bounds; the workspace's newer
+# `rustls` and `rustls-native-certs` are a different major version.
+hyper = { version = "0.14", features = ["client", "http1", "http2", "tcp"] }
+hyper-rustls = { version = "0.24", features = ["http2"] }
 reqwest = { version = "0.12", default-features = false, features = [
   "json",
   "stream",
@@ -30,6 +37,10 @@ reqwest = { version = "0.12", default-features = false, features = [
   # multiplexes its requests and event stream over one HTTP/2 connection.
   "http2",
 ] }
+# The rustls and root-certificate loader of eventsource-client 0.13's
+# hyper-rustls 0.24, for the session-event connector (see `hyper` above).
+rustls-021 = { package = "rustls", version = "0.21" }
+rustls-native-certs-06 = { package = "rustls-native-certs", version = "0.6" }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 thiserror = { workspace = true }

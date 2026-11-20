@@ -41,6 +41,8 @@ use tempfile::TempDir;
 
 #[path = "common/failure_log.rs"]
 mod failure_log;
+#[path = "common/history_db.rs"]
+mod history_db;
 #[path = "common/isolated_keychain.rs"]
 mod isolated_keychain;
 use failure_log::FailureLog;
@@ -116,6 +118,9 @@ impl Device {
                 self.root.path().join("profiles"),
             )
             .env("AH_CHAT_HISTORY_KEY_FILE", self.key_file())
+            // The OS store is this test's own (`isolated_keychain`): a test
+            // run may use it only when the harness says so.
+            .env(ah_local_db::TEST_ISOLATED_OS_STORE_ENV, "1")
             .env("AH_VAULT_PASSPHRASE", PASSPHRASE)
             .env("NO_COLOR", "1")
             .env_remove("AH_DAEMON_DB_PATH")
@@ -218,12 +223,18 @@ impl Device {
     fn seed(&self, entries: &[BundleEntry]) {
         block_on(async {
             let (db, store) = self.open_store().await;
+            // Through the store the CLI uses: `history.sqlite` (SDS3).
+            let backend = ah_local_db::history::open_history_backend(store)
+                .await
+                .expect("open the history store");
             for entry in entries {
-                store
+                backend
+                    .sessions()
                     .upsert_session(&entry.clone().into_upsert_request())
                     .await
                     .expect("seed a session");
             }
+            drop(backend);
             db.pool().close().await;
         });
     }
@@ -232,15 +243,23 @@ impl Device {
     fn entries(&self) -> BTreeMap<String, BundleEntry> {
         block_on(async {
             let (db, store) = self.open_store().await;
+            let backend = ah_local_db::history::open_history_backend(store)
+                .await
+                .expect("open the history store");
+            let sessions = backend.sessions();
             let mut out = BTreeMap::new();
-            for id in store
+            for id in sessions
                 .bundle_session_ids(&BundleExportFilter::default())
                 .await
                 .expect("list sessions")
             {
-                let entry = store.bundle_entry(&id).await.expect("read").expect("present");
+                let entry = ah_local_db::chat_history::bundle_entry_from(sessions, &id)
+                    .await
+                    .expect("read")
+                    .expect("present");
                 out.insert(id, entry);
             }
+            drop(backend);
             db.pool().close().await;
             out
         })
@@ -259,24 +278,37 @@ impl Device {
         (db, store)
     }
 
-    /// Every row of every table of `daemon.sqlite`, in a stable order.
+    /// Every row of every table of the store, `daemon.sqlite`'s and
+    /// `history.sqlite`'s (SDS3), in a stable order.
     fn dump(&self) -> BTreeMap<String, Vec<Vec<Option<Vec<u8>>>>> {
-        let db = rusqlite::Connection::open_with_flags(
-            self.db_path(),
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-        )
-        .expect("open daemon.sqlite read-only");
-        let tables: Vec<String> = db
-            .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
-            .expect("list tables")
-            .query_map([], |row| row.get(0))
-            .expect("query tables")
-            .map(|t| t.expect("table name"))
-            .collect();
+        let db = history_db::open_history_view(&self.db_path(), &self.key_file(), true);
+        // Each table under the file it is in, whichever schema name the
+        // connection gives that file.
+        let schemas: &[(&str, &str)] = if history_db::has_history(&self.db_path()) {
+            &[("main", "history"), ("daemon", "daemon")]
+        } else {
+            &[("main", "daemon")]
+        };
+        let mut tables: Vec<(String, String)> = Vec::new();
+        for (schema, file) in schemas {
+            let mut listed: Vec<(String, String)> = db
+                .prepare(&format!(
+                    "SELECT name FROM {schema}.sqlite_master WHERE type = 'table' ORDER BY name"
+                ))
+                .expect("list tables")
+                .query_map([], |row| row.get::<_, String>(0))
+                .expect("query tables")
+                .map(|t| {
+                    let t = t.expect("table name");
+                    (format!("{file}.{t}"), format!("{schema}.\"{t}\""))
+                })
+                .collect();
+            tables.append(&mut listed);
+        }
         let mut out = BTreeMap::new();
-        for table in tables {
+        for (label, table) in tables {
             let mut statement =
-                db.prepare(&format!("SELECT * FROM \"{table}\"")).expect("prepare dump");
+                db.prepare(&format!("SELECT * FROM {table}")).expect("prepare dump");
             let columns = statement.column_count();
             let mut rows: Vec<Vec<Option<Vec<u8>>>> = statement
                 .query_map([], |row| {
@@ -300,12 +332,17 @@ impl Device {
                 .map(|r| r.expect("row"))
                 .collect();
             rows.sort();
-            out.insert(table, rows);
+            // An empty table is left out: the first open of the store
+            // creates `history.sqlite`'s empty schema (SDS3), which is not a
+            // write of the import's.
+            if !rows.is_empty() {
+                out.insert(label, rows);
+            }
         }
         out
     }
 
-    /// One sealed column of one session, as stored.
+    /// One sealed column of one session, as stored (the SDS8 store's).
     fn stored_blob(&self, session_id: &str, column: &str) -> Vec<u8> {
         let db = rusqlite::Connection::open_with_flags(
             self.db_path(),
@@ -518,10 +555,26 @@ fn chat_history_bundle_round_trip() {
     // B decrypts, with its own key, exactly what A holds.
     assert_eq!(b.entries(), a_entries);
 
-    // Re-sealed, not copied: B's blobs differ from A's.
-    for id in a_entries.keys() {
-        for column in ["encrypted_payload_blob", "encrypted_summary_blob"] {
-            assert_ne!(a.stored_blob(id, column), b.stored_blob(id, column));
+    // Re-sealed, not copied: B keeps the sessions under its own key. With
+    // the SDS8 store each row's blobs are sealed under the device's key, so
+    // B's differ from A's; with `history.sqlite` (SDS3) every page of B's file
+    // is encrypted under B's key, which differs from A's, and no content is
+    // in the clear in it.
+    if history_db::has_history(&b.db_path()) {
+        assert_ne!(
+            history_db::history_key_hex(&a.key_file()),
+            history_db::history_key_hex(&b.key_file())
+        );
+        let file = std::fs::read(history_db::history_path(&b.db_path())).expect("read");
+        assert!(
+            !contains(&file, SENTINEL.as_bytes()),
+            "content in the clear on B"
+        );
+    } else {
+        for id in a_entries.keys() {
+            for column in ["encrypted_payload_blob", "encrypted_summary_blob"] {
+                assert_ne!(a.stored_blob(id, column), b.stored_blob(id, column));
+            }
         }
     }
 
