@@ -68,6 +68,7 @@ fn request<'a>(
         backend: SandboxKind::Local,
         host_os: "linux".to_string(),
         fallback: None,
+        focus: None,
     }
 }
 

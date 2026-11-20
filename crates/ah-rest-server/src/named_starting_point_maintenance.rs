@@ -861,6 +861,7 @@ mod tests {
             },
             snapshot_id: None,
             descriptor: None,
+            focus: None,
         }
     }
 
