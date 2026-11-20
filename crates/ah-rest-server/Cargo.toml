@@ -156,6 +156,7 @@ ah-notification-routing = { workspace = true }
 # Consumed by the server-side `GranteeResolver` that replaces the header seam.
 ah-org-context = { workspace = true }
 ah-otel = { workspace = true }
+ah-outbound-address = { workspace = true }
 # Experimental Plugin Framework: relay plugin WebUI frames over the SSE/WS
 # fan-out (behind experimental.plugins). See specs/Plugin-Framework.md.
 ah-passthrough-protocol = { workspace = true }
@@ -178,6 +179,7 @@ ah-prompt-assembly = { workspace = true }
 ah-recorder = { workspace = true }
 ah-recovery-capability = { workspace = true }
 ah-repo = { workspace = true }
+ah-repository-fetcher = { workspace = true }
 ah-rest-api-contract = { workspace = true }
 # NSP3: named starting-point maintenance publishes WA3 baselines through the
 # session-view store and the snapshots daemon's ZFS provider

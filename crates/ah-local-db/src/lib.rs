@@ -72,6 +72,7 @@ pub mod quarantine;
 pub mod rate_limit_parking;
 pub mod recording_generations;
 pub mod recording_summaries;
+pub mod repository_fetcher;
 pub mod resource_intents;
 pub mod safety_action_store;
 pub mod scheduled_tasks;
@@ -428,6 +429,11 @@ pub use manager_item_evaluations::{ManagerItemEvaluationRecord, ManagerItemEvalu
 pub use recording_generations::RecordingGenerations;
 pub use recording_summaries::{
     RecordingSummaries, RecordingSummaryPosition, RecordingSummaryRecord,
+};
+pub use repository_fetcher::{
+    BackoffSettings, BranchMove, CheckoutRemote, MirrorKind, RemoteRecord, RemoteRegistration,
+    RemoteState, RemoteTier, RepositoryFetcherStore, RepositoryFetcherStoreError,
+    RepositoryFetcherStoreResult, RoundOutcome, RoundRecorded, backoff_secs,
 };
 pub use session_delivery_operations::{
     NewSessionDelivery, SessionDeliveryAuditEvent, SessionDeliveryClaim, SessionDeliveryCompletion,
