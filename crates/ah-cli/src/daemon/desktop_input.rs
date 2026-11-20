@@ -255,6 +255,14 @@ mod native {
                 )
                 .await
                 .and_then(|manifest| with_data(op, &manifest)),
+                // Raising a window by its id needs the window-to-element mapping
+                // of the macOS substrate, which is NEEDS-LIVE (M11). Until it
+                // exists the daemon says so, and the link is still delivered.
+                DesktopOp::FocusWindow { window_id, .. } => {
+                    return Err(DesktopBackendError::Unavailable(format!(
+                        "raising window {window_id} is not implemented on macOS yet"
+                    )));
+                }
                 // No macOS OCR exists yet, so this is not a failure of the
                 // operation but a capability this daemon does not have.
                 DesktopOp::Ocr { .. } => {

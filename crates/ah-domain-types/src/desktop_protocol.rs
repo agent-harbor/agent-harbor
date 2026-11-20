@@ -741,4 +741,54 @@ pub struct WindowInfo {
     pub focused: bool,
     /// `[x, y, width, height]` in screen coordinates.
     pub bounds: Option<[f64; 4]>,
+    /// The process that owns the window (M11, a contract minor). Absent in
+    /// listings written before the minor, so it defaults to `None`.
+    #[serde(default)]
+    pub pid: Option<i64>,
+    /// A stable id of the window, for `focus-window` (M11, a contract minor).
+    /// Absent before the minor, so it defaults to `None`.
+    #[serde(default, rename = "windowId")]
+    pub window_id: Option<String>,
+}
+
+/// Tests of the window-identity minor of the desktop listing (M11): the
+/// listing names the owning process and a stable window id, and a listing
+/// written before the minor still parses.
+#[cfg(test)]
+mod window_identity_tests {
+    use super::WindowInfo;
+
+    fn window() -> WindowInfo {
+        WindowInfo {
+            app: "Terminal".to_string(),
+            title: "ah:d1 · work".to_string(),
+            document: None,
+            focused: true,
+            bounds: None,
+            pid: Some(4321),
+            window_id: Some("w-42".to_string()),
+        }
+    }
+
+    #[test]
+    fn the_listing_names_the_pid_and_the_window_id() {
+        let json = serde_json::to_value(window()).expect("serializes");
+        assert_eq!(json["pid"], 4321);
+        assert_eq!(json["windowId"], "w-42");
+    }
+
+    #[test]
+    fn a_listing_from_before_the_minor_still_parses_with_no_identity() {
+        let before =
+            r#"{"app":"Terminal","title":"zsh","document":null,"focused":false,"bounds":null}"#;
+        let parsed: WindowInfo = serde_json::from_str(before).expect("parses");
+        assert_eq!(parsed.pid, None);
+        assert_eq!(parsed.window_id, None);
+    }
+
+    #[test]
+    fn an_unknown_field_is_still_refused_at_the_boundary() {
+        let extra = r#"{"app":"Terminal","title":"zsh","document":null,"focused":false,"bounds":null,"surprise":1}"#;
+        assert!(serde_json::from_str::<WindowInfo>(extra).is_err());
+    }
 }
