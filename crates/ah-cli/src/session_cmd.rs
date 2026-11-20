@@ -7221,6 +7221,7 @@ pub(crate) mod tests {
 
     pub(crate) fn sample_session() -> Session {
         Session {
+            cost: None,
             id: "demo-repo/feature".to_string(),
             org_id: Some("tenant-alpha".to_string()),
             project_id: Some("proj-1".to_string()),

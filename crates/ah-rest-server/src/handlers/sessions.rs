@@ -361,7 +361,7 @@ const PROXY_USAGE_ROUTES: [&str; 5] = [
     CONTEXT_BREAKDOWN_ROUTE,
     "/sessions/:id/account-switch",
     "/sessions/:id/usage-summary",
-    "/sessions/:id/usage-summary/stream",
+    "/sessions/:id/watch",
 ];
 
 /// Whether `matched_path` is one of [`PROXY_USAGE_ROUTES`]. A function of its
@@ -3510,6 +3510,7 @@ fn legacy_internal_session_from_summary_and_recorders(
         manager_request: None,
         provisioned_workspace_cleanup: None,
         session: Session {
+            cost: None,
             id: session_id.to_string(),
             org_id: Some(tenant_id_string(tenant_ctx)),
             project_id: None,
@@ -3716,6 +3717,7 @@ async fn load_session_events_from(
     recordings_dir: Option<&FsPath>,
     session_id: &str,
 ) -> LoadedSessionEvents {
+    count_history_load();
     let sql_events = store.get_session_events(session_id).await.unwrap_or_default();
     let loaded_ahr = load_ahr_session_events(recordings_dir, session_id).await;
     let ahr_events = loaded_ahr.events;
@@ -3725,6 +3727,23 @@ async fn load_session_events_from(
         ahr_event_count,
         ahr_events_path: loaded_ahr.path,
     }
+}
+
+/// How many times this process read a session's whole history
+/// ([`load_session_events_from`], and the wait-state backfill's replay,
+/// [`crate::wait_state::rebuild_row`]). A test of a read path that must read
+/// no history (the inbox after a restart, milestone M16) compares it before
+/// and after.
+static HISTORY_LOADS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// [`HISTORY_LOADS`] so far.
+pub fn history_loads() -> u64 {
+    HISTORY_LOADS.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Count one read of a session's whole history ([`HISTORY_LOADS`]).
+pub(crate) fn count_history_load() {
+    HISTORY_LOADS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 }
 
 /// [`load_session_events_from`]'s events alone, for the cache-warmth
@@ -3807,7 +3826,7 @@ fn load_ahr_session_events_from_path(
     }
 }
 
-fn merge_session_event_sources(
+pub(crate) fn merge_session_event_sources(
     sql_events: Vec<SessionEvent>,
     ahr_events: Vec<SessionEvent>,
 ) -> Vec<SessionEvent> {
@@ -4753,6 +4772,7 @@ pub async fn create_session(
         manager_request: None,
         provisioned_workspace_cleanup: None,
         session: Session {
+            cost: None,
             id: session_id.clone(),
             org_id: Some(tenant_id_string(&tenant_ctx)),
             project_id: None,
@@ -4904,6 +4924,7 @@ pub async fn list_sessions(
     Extension(team_ctx): Extension<ah_local_db::TeamContext>,
     State(state): State<AppState>,
     Query(filters): Query<FilterQuery>,
+    extensions: axum::http::Extensions,
 ) -> ServerResult<Json<SessionListResponse>> {
     crate::session_list_filters::validate(&filters)?;
     let live_recorder_session_ids = live_agent_record_session_ids();
@@ -4996,6 +5017,13 @@ pub async fn list_sessions(
             .existing_session_ids_for_team(&fleet_candidates, &org_id, team, allow_unscoped)
             .await?
     };
+    // A connected server's session shows that server's wait state, not a
+    // row of this one's.
+    let fleet_only_ids = fleet_candidates
+        .iter()
+        .filter(|session_id| !local_fleet_ids.contains(*session_id))
+        .cloned()
+        .collect::<HashSet<_>>();
     let appended_fleet = crate::handlers::fleet_sessions::append_fleet_sessions(
         &state,
         &filters,
@@ -5028,6 +5056,19 @@ pub async fn list_sessions(
         .await;
         apply_recording_reconciled_filters(&mut filtered_sessions, &filters);
     }
+    // Each session's wait and state, copied from its persisted wait-state row
+    // as the inbox and the session detail copy it, so the three agree
+    // (`specs/Session-Activity-States.md` § The wait state is kept per
+    // session). Only the page being returned.
+    if crate::wait_state::rows_kept(&state) {
+        crate::wait_state::copy_rows_into(
+            &state,
+            filtered_sessions
+                .iter_mut()
+                .filter(|session| !fleet_only_ids.contains(&session.id)),
+        )
+        .await;
+    }
 
     // Triage without opening every report: the `outcome:` each settled
     // session's report states (`specs/Sub-Session-Reporting.md`). Only the
@@ -5055,6 +5096,15 @@ pub async fn list_sessions(
     // installed one, or with an agent upgrade pending
     // (`specs/Live-Upgrades.md` § Display).
     state.upgrade_marks.attach(&mut filtered_sessions).await;
+    // Each item's compact cost, for the page being returned only
+    // (`specs/REST-Service/API.md` § list sessions, `cost`).
+    crate::handlers::usage_summary::attach_list_costs(
+        &state,
+        &tenant_ctx,
+        &extensions,
+        &mut filtered_sessions,
+    )
+    .await;
 
     let response_total = session_list_response_total(total)?;
     Ok(Json(SessionListResponse {
@@ -5387,13 +5437,18 @@ fn recording_only_session(
 ///
 /// `listed` are the sessions the caller already has from the store; they are
 /// not repeated, and neither are the sessions the store holds; only sessions
-/// `candidate` accepts are kept. Each is read from its recording summary
+/// `candidate` accepts are kept, and only those `among` names when it is
+/// given (the inbox's waiting sessions, read from their persisted wait
+/// state). Each is read from its recording summary
 /// ([`crate::recording_summaries`]), never from its recording, so a read of
 /// the inbox (each park and release wakes the cache-expiry notifier into
 /// one) decodes nothing.
 ///
 /// See `specs/Inbox-Prioritization.md` § How the server serves it and
 /// `issues/2026-11-08-the-inbox-misses-sessions-that-exist-only-as-a-recording.org`.
+// The list's scope (organization, team, unscoped access, filters) plus the
+// inbox's two narrowings: grouping them would only rename the call site.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn recording_only_inbox_sessions(
     state: &AppState,
     org_id: &str,
@@ -5401,6 +5456,7 @@ pub(crate) async fn recording_only_inbox_sessions(
     allow_unscoped: bool,
     filters: &FilterQuery,
     listed: &[Session],
+    among: Option<&HashSet<&str>>,
     candidate: impl Fn(&SessionStatus) -> bool,
 ) -> anyhow::Result<Vec<Session>> {
     if !allow_unscoped
@@ -5420,6 +5476,7 @@ pub(crate) async fn recording_only_inbox_sessions(
     let unlisted = recorded_ids
         .into_iter()
         .filter(|session_id| !listed.contains(session_id.as_str()))
+        .filter(|session_id| among.is_none_or(|among| among.contains(session_id.as_str())))
         .collect::<Vec<_>>();
     if unlisted.is_empty() {
         return Ok(Vec::new());
@@ -5730,6 +5787,13 @@ pub async fn get_session(
         }
         Err(error) => return Err(error),
     };
+    // Its wait and state, copied from its persisted wait-state row as the
+    // session list and the inbox copy it (`specs/Session-Activity-States.md`
+    // § The wait state is kept per session).
+    if crate::wait_state::rows_kept(&state) {
+        crate::wait_state::copy_rows_into(&state, std::iter::once(&mut internal_session.session))
+            .await;
+    }
     if allow_unscoped_sessions(&state)
         && status_carries_failure_reason(&internal_session.session.status)
         && internal_session.session.activity.failure_reason.is_none()
@@ -6246,6 +6310,7 @@ async fn create_hosted_session_branch(
     };
 
     let child_session = Session {
+        cost: None,
         id: child_session_id.clone(),
         org_id: parent.session.org_id.clone(),
         project_id: parent.session.project_id.clone(),
@@ -6789,6 +6854,7 @@ async fn create_session_branch_from_request(
         };
 
     let child_session = Session {
+        cost: None,
         id: child_session_id.clone(),
         org_id: parent.session.org_id.clone(),
         project_id: parent.session.project_id.clone(),
@@ -17247,6 +17313,7 @@ mod tests {
 
     fn test_session(id: &str, status: SessionStatus, started_at: DateTime<Utc>) -> Session {
         Session {
+            cost: None,
             id: id.to_string(),
             org_id: Some("00000000-0000-0000-0000-000000000000".to_string()),
             project_id: Some("ah-local-default".to_string()),
@@ -18231,6 +18298,7 @@ mod tests {
             true,
             &FilterQuery::default(),
             &[],
+            None,
             |_| true,
         )
         .await
@@ -20176,6 +20244,7 @@ mod tests {
                 Extension(ah_local_db::TeamContext::new(self.tenant.clone(), None)),
                 State(self.state.clone()),
                 Query(FilterQuery::default()),
+                axum::http::Extensions::new(),
             )
             .await
             .expect("session list");
@@ -20271,6 +20340,7 @@ mod tests {
                 Extension(ah_local_db::TeamContext::new(self.tenant.clone(), None)),
                 State(self.state.clone()),
                 Query(FilterQuery::default()),
+                axum::http::Extensions::new(),
             )
             .await
             .expect("session list");

@@ -926,7 +926,7 @@ function createMockStatusChips(fixture: TaskDetailsFixture): StatusChipsServices
       const timer = setTimeout(() => {
         for (const summary of fixture.usageSummaries ?? []) {
           if (!active) return;
-          handlers.onSummary(summary);
+          handlers.onSnapshot(summary);
         }
       }, 0);
       return () => {

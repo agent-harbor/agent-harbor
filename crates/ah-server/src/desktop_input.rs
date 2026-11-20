@@ -394,6 +394,7 @@ pub fn fake_message(op: &DesktopOp) -> String {
             format!("read the accessibility tree for `{}`", verb.name())
         }
         DesktopOp::Windows { .. } => "listed windows".to_string(),
+        DesktopOp::FocusWindow { window_id, .. } => format!("raised window {window_id}"),
         DesktopOp::ListApps => "listed running applications".to_string(),
         DesktopOp::Screenshot { .. } => "captured the screen".to_string(),
         DesktopOp::Record { duration_secs, .. } => {
@@ -1184,7 +1185,7 @@ mod tests {
     //! only an in-process prompt can do.
 
     use super::*;
-    use ah_core::desktop_input::CAPABILITY_INPUT;
+    use ah_core::desktop_input::{CAPABILITY_INPUT, CODE_NOT_AUTHORIZED};
     use std::sync::Weak;
 
     /// A consent prompt that stops desktop automation while the question is
@@ -1264,5 +1265,104 @@ mod tests {
             backend.calls().is_empty(),
             "no input may be performed after the kill switch"
         );
+    }
+
+    fn user_facts() -> PeerFacts {
+        PeerFacts {
+            attested: true,
+            uid: Some(PeerProcess::effective_uid()),
+            own_uid: PeerProcess::effective_uid(),
+            sandbox: SandboxAttestation::Unsandboxed,
+            signature: CodeSignatureAttestation::NotApplicable,
+            pid: None,
+        }
+    }
+
+    fn focus_window() -> DesktopOp {
+        DesktopOp::FocusWindow {
+            window_id: "w-42".to_string(),
+            app: None,
+        }
+    }
+
+    /// The user's own client may ask the daemon to raise a window (M11); the
+    /// daemon performs it under its grant and records the call.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_user_focus_window_is_performed_by_the_daemon() {
+        let backend = FakeBackend::granted();
+        let service = DesktopService::new(
+            backend.clone(),
+            DesktopServiceOptions {
+                clock: Arc::new(SystemClock),
+                audit: Arc::new(RecordingAudit::default()),
+                consent: Arc::new(DenyConsent),
+                indicator: Arc::new(TracingIndicator),
+                rate: RateLimit::default(),
+            },
+        );
+        service
+            .handle(&user_facts(), "", "", focus_window())
+            .await
+            .expect("the user's focus is performed");
+        let calls = backend.calls();
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert_eq!(calls[0].op, focus_window());
+    }
+
+    /// An agent with only an observe capability cannot raise a window: focus
+    /// is input, and the backend is never reached.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_agent_without_input_cannot_raise_a_window() {
+        let backend = FakeBackend::granted();
+        let service = DesktopService::new(
+            backend.clone(),
+            DesktopServiceOptions {
+                clock: Arc::new(SystemClock),
+                audit: Arc::new(RecordingAudit::default()),
+                consent: Arc::new(DenyConsent),
+                indicator: Arc::new(TracingIndicator),
+                rate: RateLimit::default(),
+            },
+        );
+        let token = service
+            .mint_capability(CapabilitySpec {
+                session_id: "s-observe".to_string(),
+                agent: "agent".to_string(),
+                verbs: vec![ah_core::desktop_input::CAPABILITY_OBSERVE.to_string()],
+                apps: Vec::new(),
+                ttl: Duration::from_secs(60),
+            })
+            .expect("a capability is minted");
+        let refusal = service
+            .handle(&sandboxed_agent(), "s-observe", &token, focus_window())
+            .await
+            .expect_err("an observe capability does not admit focus");
+        assert_eq!(refusal.code, CODE_NOT_AUTHORIZED);
+        assert!(backend.calls().is_empty(), "no window may be raised");
+    }
+
+    /// Without the Accessibility grant the focus is refused with the grant
+    /// named, so the handler can say `no-permission` and the remedy.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_focus_without_the_accessibility_grant_names_the_grant() {
+        let backend = FakeBackend::granted();
+        backend.set_grant(Grant::Accessibility, GrantState::Denied);
+        let service = DesktopService::new(
+            backend.clone(),
+            DesktopServiceOptions {
+                clock: Arc::new(SystemClock),
+                audit: Arc::new(RecordingAudit::default()),
+                consent: Arc::new(DenyConsent),
+                indicator: Arc::new(TracingIndicator),
+                rate: RateLimit::default(),
+            },
+        );
+        let refusal = service
+            .handle(&user_facts(), "", "", focus_window())
+            .await
+            .expect_err("no grant, no raise");
+        assert_eq!(refusal.code, CODE_GRANT_MISSING);
+        assert_eq!(refusal.grant, Some(Grant::Accessibility));
+        assert!(backend.calls().is_empty());
     }
 }

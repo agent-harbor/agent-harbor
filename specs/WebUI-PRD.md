@@ -1361,14 +1361,16 @@ section describes; confirming sends
 shows the button disabled with its reason. _Observed_: choosing another account
 and confirming moves the session's next request to it.
 
-`[status:proposed]` How the task details page delivers it (M12c), which the
-operator decides: the session's account is the `account` of the latest
+How the task details page delivers it (M12c), approved by the operator on
+2026-11-20: the session's account is the `account` of the latest
 `llm_usage` record (by `completedAtMs`) of the session's event stream, as the
 TUI's is of its usage records, and the chip is shown once
 `GET /api/v1/account-limits` lists that account and a window of it has a reset
 ahead. The page reads the limits when the account becomes known, when the popup
 opens, after a switch and every 30 seconds (the interval SVSB § Runway states
-for the viewer; the page's other chips do not poll), keeps the last answer when
+for the viewer; the operator approved this as the one exception to the
+WebUI's no-polling rule, for the limits only, and the page's other chips do
+not poll), keeps the last answer when
 a read fails and says so in the popup, and counts the chip down against the
 browser's clock between reads. Opening the popup also reads
 `GET /api/v1/account-picker?agent=<the account's agent>&sessionId=<id>` for the
@@ -1422,7 +1424,7 @@ chip of item 3.
    [`SessionUsageSummary`](REST-Service/API.md#session-usage-summary): once at
    `GET /api/v1/sessions/{id}/usage-summary`, and as it changes over a
    dedicated Server-Sent Events stream,
-   [`GET /api/v1/sessions/{id}/usage-summary/stream`](REST-Service/API.md#session-usage-summary-stream).
+   the `detail` level of [`GET /api/v1/sessions/{id}/watch`](REST-Service/API.md#session-watch-streams).
    The chips and the popup's usage rows are drawn from that stream; the page
    does not poll. The stream is separate from the session event stream: its
    frames are never persisted, never enter the session's AHR recording or any

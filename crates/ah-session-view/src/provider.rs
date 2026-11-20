@@ -4,12 +4,20 @@
 //! Copy-on-write providers: how a baseline is captured immutably and how a
 //! session instance is cloned from it in time independent of its size.
 //!
-//! The production provider is ZFS through the snapshots daemon
-//! ([`ZfsDaemonProvider`]): the baseline is an owned snapshot of the dataset
-//! that holds the prepared directory, each instance an owned clone of that
-//! snapshot, mounted by the daemon; it exists only on Unix. A provider
-//! without same-filesystem copy-on-write clones has no [`CowProvider`];
-//! preparation then takes the fallback path (`crate::view`).
+//! The only provider implemented so far is ZFS through the snapshots daemon
+//! ([`ZfsDaemonProvider`], Linux, with experimental macOS support): the
+//! baseline is an owned snapshot of the dataset that holds the prepared
+//! directory, each instance an owned clone of that snapshot, mounted by the
+//! daemon. A store without a [`CowProvider`] takes the fallback path
+//! (`crate::view`).
+//!
+//! Known defect: session views are not yet wired to the platform's real
+//! providers, the `ah_fs_snapshots::provider_for` selection (AgentHarborFS
+//! on all three operating systems through FUSE, WinFsp or FSKit; Btrfs on
+//! Linux; ZFS on Linux with experimental macOS support). Until they are, a
+//! host without the ZFS daemon client, Windows included, takes the spec's
+//! fallback path. Tracked in
+//! `issues/2026-11-20-session-views-select-only-zfs-and-never-agentharborfs-or-btrfs.org`.
 
 use std::path::{Path, PathBuf};
 
@@ -18,14 +26,13 @@ use serde_json::Value;
 
 use crate::SessionViewError;
 
-// The ZFS provider talks to the snapshots daemon over its Unix socket, and
-// the daemon's client exists only on Unix (`ah_fs_snapshots_daemon::client`
-// is `#[cfg(unix)]`). Elsewhere there is no copy-on-write provider, so
-// preparation takes the fallback path (`specs/Workspace-Repositories.md`
-// § "Full workspace starting points and session views").
-#[cfg(unix)]
+// Only the ZFS snapshots-daemon client is gated: ZFS is a Linux provider
+// with experimental macOS support, and the client speaks to the daemon over
+// a Unix socket. This is not a statement that other hosts have no
+// copy-on-write provider; see the module documentation.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod zfs;
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use zfs::ZfsDaemonProvider;
 
 /// An instance cloned from a baseline.

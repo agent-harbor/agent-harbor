@@ -1010,6 +1010,11 @@ pub fn list_windows(app: Option<&str>) -> Result<Vec<WindowInfo>> {
                 document: window.document().ok().flatten(),
                 focused: window.bool_attribute("AXFocused").ok().flatten().unwrap_or(false),
                 bounds: window.bounds().ok().flatten(),
+                // The owning application's pid (M11). The window id needs the
+                // window-to-element mapping, which is NEEDS-LIVE, so it is not
+                // reported yet.
+                pid: Some(target.pid as i64),
+                window_id: None,
             });
         }
     }

@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  *
  * The usage summary calls (specs/REST-Service/API.md § Session Usage Summary,
- * § The usage-summary stream; milestone M12a of the status-row plan) and the
+ * § Session watch streams; milestone M12a of the status-row plan) and the
  * guard that keeps the client's hand-written `SessionUsage*` types equal to the
  * contract.
  *
@@ -79,47 +79,55 @@ describe('usage summary calls', () => {
     ]);
   });
 
-  it('names the stream route', () => {
+  it('names the watch route at each level', () => {
     const client = new ApiClient({ baseUrl: BASE });
-    expect(client.getSessionUsageSummaryStreamUrl('ses-1')).toBe(
-      `${BASE}/sessions/ses-1/usage-summary/stream`,
+    expect(client.getSessionWatchUrl('ses-1', 'card')).toBe(
+      `${BASE}/sessions/ses-1/watch?level=card`,
+    );
+    expect(client.getSessionWatchUrl('ses-1', 'detail')).toBe(
+      `${BASE}/sessions/ses-1/watch?level=detail`,
     );
   });
 
-  it('passes each summary frame whole, and an end frame closes the source', () => {
+  it('passes each snapshot and change frame whole, and closes nothing', () => {
     vi.stubGlobal('EventSource', FakeEventSource);
     const client = new ApiClient({ baseUrl: BASE });
-    const summaries: unknown[] = [];
-    const ends: unknown[] = [];
-    const source = client.subscribeToSessionUsageSummary('ses-1', {
-      onSummary: summary => summaries.push(summary),
-      onEnd: end => ends.push(end),
+    const snapshots: unknown[] = [];
+    const changes: unknown[] = [];
+    const source = client.subscribeToSessionWatch('ses-1', 'card', {
+      onSnapshot: frame => snapshots.push(frame),
+      onChange: frame => changes.push(frame),
     }) as unknown as FakeEventSource;
 
-    expect(source.url).toBe(`${BASE}/sessions/ses-1/usage-summary/stream`);
-    source.emit('summary', '{"sessionId":"ses-1","requests":1}');
-    source.emit('summary', '{"sessionId":"ses-1","requests":2}');
+    expect(source.url).toBe(`${BASE}/sessions/ses-1/watch?level=card`);
+    source.emit(
+      'snapshot',
+      '{"sessionId":"ses-1","level":"card","status":"running","awaitsInput":false}',
+    );
+    source.emit(
+      'change',
+      '{"sessionId":"ses-1","level":"card","status":"completed","awaitsInput":false}',
+    );
     // A frame that is not JSON is dropped without stopping the stream.
     const logged = vi.spyOn(console, 'error').mockImplementation(() => undefined);
-    source.emit('summary', 'not json');
+    source.emit('change', 'not json');
     logged.mockRestore();
-    expect(summaries).toEqual([
-      { sessionId: 'ses-1', requests: 1 },
-      { sessionId: 'ses-1', requests: 2 },
+    expect(snapshots).toEqual([
+      { sessionId: 'ses-1', level: 'card', status: 'running', awaitsInput: false },
+    ]);
+    expect(changes).toEqual([
+      { sessionId: 'ses-1', level: 'card', status: 'completed', awaitsInput: false },
     ]);
     expect(source.closed).toBe(false);
-
-    source.emit('end', '{"reason":"session_ended"}');
-    expect(ends).toEqual([{ reason: 'session_ended' }]);
-    expect(source.closed).toBe(true);
   });
 
   it('reports a broken connection and whether the browser gave up', () => {
     vi.stubGlobal('EventSource', FakeEventSource);
     const client = new ApiClient({ baseUrl: BASE });
     const errors: boolean[] = [];
-    const source = client.subscribeToSessionUsageSummary('ses-1', {
-      onSummary: () => undefined,
+    const source = client.subscribeToSessionWatch('ses-1', 'detail', {
+      onSnapshot: () => undefined,
+      onChange: () => undefined,
       onError: closed => errors.push(closed),
     }) as unknown as FakeEventSource;
 
@@ -182,7 +190,6 @@ const MIRRORED: Array<[string, string]> = [
   ['SessionUsageContext', 'SessionUsageContext'],
   ['SessionUsageContextWindow', 'SessionUsageContextWindow'],
   ['SessionUsageCompaction', 'SessionUsageCompaction'],
-  ['UsageSummaryEnd', 'UsageSummaryEnd'],
 ];
 
 describe('the client types equal ah-rest-api-contract (openapi.json)', () => {

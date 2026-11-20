@@ -38,6 +38,17 @@ import type {
 /** A connected server missing from a daemon's merged inbox, and why. */
 export type InboxDegradedServer = NonNullable<InboxResponse['degraded']>[number];
 
+/**
+ * How complete a server's persisted wait state is (`GET /api/v1/inbox`'s
+ * `backfill` and `unknown`; specs/REST-Service/API.md § Inbox).
+ */
+export interface InboxIndexing {
+  /** The backfill's progress while it runs; `null` once complete. */
+  backfill: { done: number; total: number } | null;
+  /** How many sessions' wait is not known yet. */
+  unknown: number;
+}
+
 /** A clock reading in milliseconds since the epoch. */
 export type NowFn = () => number;
 
@@ -184,6 +195,7 @@ export class InboxNavigator {
   private known = new Map<string, InboxItem>();
   private visited: string[] = [];
   private missing: InboxDegradedServer[] = [];
+  private indexing: InboxIndexing = { backfill: null, unknown: 0 };
 
   constructor(private readonly now: NowFn) {}
 
@@ -192,6 +204,7 @@ export class InboxNavigator {
     this.order = [...response.items].sort((a, b) => a.position - b.position);
     for (const item of this.order) this.known.set(item.session.id, item);
     this.missing = response.degraded ?? [];
+    this.indexing = { backfill: response.backfill ?? null, unknown: response.unknown ?? 0 };
     const generated = Date.parse(response.generatedAt);
     if (Number.isFinite(generated)) this.offsetMs = generated - this.now();
   }
@@ -207,6 +220,15 @@ export class InboxNavigator {
    */
   degraded(): readonly InboxDegradedServer[] {
     return this.missing;
+  }
+
+  /**
+   * How complete the server's wait state was at the last response: the
+   * backfill's progress and the sessions whose wait is not known yet, which
+   * the order may be missing.
+   */
+  completeness(): InboxIndexing {
+    return this.indexing;
   }
 
   /** The order as the server last sent it. */

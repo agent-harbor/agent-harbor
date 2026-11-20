@@ -1146,6 +1146,11 @@ export interface Session {
   /** Explicit turn-end/question state; source identifies heuristic estimates. */
   awaiting_input?: boolean | undefined;
   awaiting_input_source?: string | undefined;
+  /**
+   * The compact cost of a list item (REST-Service/API.md § List Sessions); absent
+   * when the caller may not read the usage records or there is no usage source.
+   */
+  cost?: SessionListCost | undefined;
   failure_reason?: string | undefined;
   /**
    * The `outcome:` the session's own report states once it has settled —
@@ -1338,6 +1343,18 @@ export interface InboxResponse {
    * inbox could not be read (their items are left out, not answered).
    */
   degraded?: { server: string; reason: string }[];
+  /**
+   * How far the server has come building the persisted wait state of the
+   * sessions it had before it kept one: the sessions whose wait is complete
+   * (`done`) of all it knows (`total`). Absent once complete, and on a server
+   * that keeps none (specs/REST-Service/API.md § Inbox).
+   */
+  backfill?: { done: number; total: number };
+  /**
+   * How many sessions' wait is not known yet: they may wait without being
+   * listed. Absent when zero.
+   */
+  unknown?: number;
 }
 
 /**
@@ -10617,11 +10634,17 @@ export interface ComputeOrder {
 // computes every figure; a client renders what the summary carries.
 // =============================================================================
 
-/** The SSE event name of a frame that carries a complete {@link SessionUsageSummary}. */
-export const USAGE_SUMMARY_SSE_EVENT = 'summary';
-
-/** The SSE event name of the frame that ends the stream of a finished session. */
-export const USAGE_SUMMARY_END_SSE_EVENT = 'end';
+/**
+ * The compact cost of a session list item (`cost` of each item of
+ * `GET /api/v1/sessions`; REST-Service/API.md § List Sessions, § Session watch
+ * streams). Mirrors `ah_rest_api_contract::SessionListCost`: the same three
+ * fields as the summary's `cost`, with their names, units and meaning.
+ */
+export interface SessionListCost {
+  apiEquivalentMicroUsd: number;
+  realMicroUsd: number;
+  realApproximate: boolean;
+}
 
 /** One row of a cost breakdown (by model, role or account). */
 export interface SessionUsageCostRow {
@@ -10751,17 +10774,62 @@ export interface SessionUsageSummary {
   context?: SessionUsageContext;
 }
 
-/** The data of the `end` frame of the usage-summary stream. */
-export interface UsageSummaryEnd {
-  reason: string;
+// =============================================================================
+// Session watch streams (specs/REST-Service/API.md § Session watch streams,
+// approved 2026-11-17; specs/WebUI-PRD.md WDASH-AREQ1, WPAR-AREQ1)
+// `GET /api/v1/sessions/{id}/watch?level=card|detail` (SSE). The frames are
+// `snapshot` (first, whole) and `change`; every frame carries `sessionId` and
+// `level`. No `id` and no `end`: a reconnect starts with a new snapshot.
+// =============================================================================
+
+/** The two levels a watch stream asks for. */
+export type SessionWatchLevel = 'card' | 'detail';
+
+/** The SSE event name of the first frame of a watch stream. */
+export const SESSION_WATCH_SNAPSHOT_EVENT = 'snapshot';
+
+/** The SSE event name of a later frame of a watch stream. */
+export const SESSION_WATCH_CHANGE_EVENT = 'change';
+
+/**
+ * The card object of a `card` frame: the status, the awaits-input state and the
+ * cost the card displays, the figures of the session's list item. `cost` is
+ * absent when the caller may not read the usage records or there is no usage
+ * source, and then the card shows no chip.
+ */
+export interface SessionWatchCard {
+  status: string;
+  awaitsInput: boolean;
+  cost?: SessionListCost;
 }
 
-/** What a usage-summary stream reports to its consumer. */
-export interface UsageSummaryStreamHandlers {
-  /** A `summary` frame: the whole state, replacing any earlier one. */
-  onSummary: (summary: SessionUsageSummary) => void;
-  /** The `end` frame: the session ended and the server closed the stream. */
-  onEnd?: (end: UsageSummaryEnd) => void;
+/**
+ * A `card` frame's `data`. A `change` is the complete card object (it replaces
+ * the state whole).
+ */
+export interface SessionWatchCardFrame extends SessionWatchCard {
+  sessionId: string;
+  level: 'card';
+}
+
+/**
+ * A `detail` frame's `data`: the card object and the session's summary. The
+ * snapshot carries `summary` whole. A `change` carries `summary` holding only
+ * the summary's top-level fields that changed (`asOfMs` always), each
+ * replacing that field whole, and the card fields when they changed.
+ */
+export interface SessionWatchDetailFrame extends Partial<SessionWatchCard> {
+  sessionId: string;
+  level: 'detail';
+  summary?: Partial<SessionUsageSummary>;
+}
+
+/** What a watch stream reports to its consumer. */
+export interface SessionWatchHandlers {
+  /** The `snapshot` frame: the complete state at the requested level. */
+  onSnapshot: (frame: SessionWatchCardFrame | SessionWatchDetailFrame) => void;
+  /** A `change` frame: the card object, or the changed summary fields. */
+  onChange: (frame: SessionWatchCardFrame | SessionWatchDetailFrame) => void;
   /** The connection broke; the browser reconnects by itself unless the stream is closed. */
   onError?: (closed: boolean) => void;
 }

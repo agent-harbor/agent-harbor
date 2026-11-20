@@ -1,8 +1,9 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! The ZFS copy-on-write provider, through the snapshots daemon. Unix only:
-//! the daemon's client speaks to it over a Unix socket.
+//! The ZFS copy-on-write provider, through the snapshots daemon. Linux, with
+//! experimental macOS support: the daemon's client speaks to it over a Unix
+//! socket.
 
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
