@@ -5006,6 +5006,12 @@ test-arm64-release-parallelism-contract:
 test-macos-release-codex-contract:
     @python3 "{{root-dir}}/tests/macos_release_codex_contract.py"
 
+# The same contract, plus: build this host's ai-coding-agents, stage it with
+# build-ai-agents-darwin's staging script and run the staged codex without Nix
+# (downloads upstream's codex; the wrapper shape is the same on every system).
+test-macos-release-codex-staging:
+    @python3 "{{root-dir}}/tests/macos_release_codex_contract.py" --stage-host
+
 # Report the version each public release channel serves (default: latest tag).
 # Probes the live channels anonymously; exits non-zero if any lags or is unreadable.
 [positional-arguments]
@@ -8685,14 +8691,17 @@ build-cli-darwin-x64:
 # host architecture only. To produce a true universal (fat) build you would need
 # to build on both arm64 and x64 hosts and combine the outputs.
 #
-# This target builds for the CURRENT architecture and copies the binaries into
-# the target/<triple>/release/ directory where electron-builder.yml expects them.
+# This target builds for the CURRENT architecture and stages the executables into
+# the target/<triple>/release/ directory where electron-builder.yml expects them,
+# through scripts/stage-macos-ai-agents.sh: `codex` is the executable the Nix
+# wrapper runs (the wrapper itself execs a /nix/store path), shipped with the
+# `codex-code-mode-host` Code Mode needs beside it.
 #
 # For CI universal builds:
 #   Run this target once on an arm64 host and once on an x64 host, or use
 #   cross-compilation support if available in the upstream flake inputs.
 #
-# Output: target/<current-triple>/release/{codex,codex-acp,claude-code-acp}
+# Output: target/<current-triple>/release/{codex,codex-code-mode-host,codex-acp,claude-code-acp}
 build-ai-agents-darwin:
     @if [ "$(uname -s)" != "Darwin" ]; then \
         echo "Error: build-ai-agents-darwin requires macOS"; \
@@ -8721,30 +8730,15 @@ build-ai-agents-darwin:
     fi; \
     echo "Nix output: $NIX_OUT"; \
     TARGET_DIR="target/$TRIPLE/release"; \
-    mkdir -p "$TARGET_DIR"; \
-    MISSING_BINS=""; \
-    for BIN in codex codex-acp claude-code-acp; do \
-        if [ -f "$NIX_OUT/bin/$BIN" ]; then \
-            cp -f "$NIX_OUT/bin/$BIN" "$TARGET_DIR/$BIN"; \
-            chmod +wx "$TARGET_DIR/$BIN"; \
-            echo "  Copied $BIN -> $TARGET_DIR/$BIN"; \
-        else \
-            echo "Error: required AI agent binary not found: $NIX_OUT/bin/$BIN"; \
-            MISSING_BINS="$MISSING_BINS $BIN"; \
-        fi; \
-    done; \
-    if [ -n "$MISSING_BINS" ]; then \
-        echo "Error: ai-coding-agents is missing required binaries:$MISSING_BINS"; \
-        exit 1; \
-    fi; \
+    ./scripts/stage-macos-ai-agents.sh "$NIX_OUT" "$TARGET_DIR" || exit 1; \
     echo "Fixing /nix/store dylib references..."; \
-    for BIN in codex codex-acp claude-code-acp; do \
+    for BIN in codex codex-code-mode-host codex-acp claude-code-acp; do \
         if [ -f "$TARGET_DIR/$BIN" ]; then \
             ./scripts/fix-macos-nix-refs.sh "$TARGET_DIR/$BIN"; \
         fi; \
     done; \
     echo "AI agent binaries for $TRIPLE:"; \
-    ls -lh "$TARGET_DIR/codex" "$TARGET_DIR/codex-acp" "$TARGET_DIR/claude-code-acp" 2>/dev/null || true
+    ls -lh "$TARGET_DIR/codex" "$TARGET_DIR/codex-code-mode-host" "$TARGET_DIR/codex-acp" "$TARGET_DIR/claude-code-acp" 2>/dev/null || true
 
 # Build CLI binaries for Linux (both architectures)
 # Note: Cross-compilation from macOS requires appropriate toolchains

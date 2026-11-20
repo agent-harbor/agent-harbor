@@ -1415,7 +1415,8 @@ Agent Harbor.app/                    # Electron app bundle (one per architecture
         llm-api-proxy                # LLM API proxy (routing, metrics, translation)
         oq                           # Org query/schema CLI (named in AH_OQ_BIN by ah)
         ah-mcp-connector             # Built-in SaaS connector server (started only from beside ah)
-        codex                        # AI coding agent
+        codex                        # AI coding agent (upstream's executable, not the Nix wrapper; see below)
+        codex-code-mode-host         # Code Mode host codex spawns from beside itself
         codex-acp                    # AI coding agent (ACP variant)
         claude-code-acp              # AI coding agent (ACP variant)
         activate-system-extension    # FSKit extension activator utility
@@ -1429,6 +1430,23 @@ Agent Harbor.app/                    # Electron app bundle (one per architecture
     Info.plist
     embedded.provisionprofile        # Production only (Developer ID builds)
 ```
+
+**Bundled AI agents:** `build-ai-agents-darwin` stages the agents from
+`.#ai-coding-agents` through `scripts/stage-macos-ai-agents.sh`. In that Nix
+output `bin/codex` is a `makeBinaryWrapper` executable that execs an absolute
+`/nix/store` path, so the bundle ships the executable it wraps
+(`bin/.codex-wrapped`, upstream's prebuilt release binary) as `cli/codex`,
+with `cli/codex-code-mode-host` beside it: since 0.143.0 codex spawns Code
+Mode's host from the directory of its own executable. The wrapper's `PATH`
+prefix (the store's `ripgrep`) is not recreated; codex finds `rg` on the
+user's `PATH`, as upstream's standalone binary does. The staging script
+refuses a `codex` or `codex-code-mode-host` that contains any `/nix/store`
+string, and a `codex-acp` that is a Nix wrapper; `codex-acp`'s remaining store
+references are dylib load commands, which `scripts/fix-macos-nix-refs.sh`
+rewrites or refuses. `claude-code-acp` is still a Nix shell wrapper around a
+Node.js program and does not run without Nix (open issue
+`issues/2026-11-20-the-macos-app-bundles-a-claude-code-acp-shell-wrapper-that-needs-nix.org`);
+the staging script warns about it.
 
 **Background Process bundle:** The GUI starts the Tier-1 Background Process from
 `Contents/Library/LoginItems/Agent Harbor Background Process.app`
