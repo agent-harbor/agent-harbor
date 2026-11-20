@@ -20,6 +20,11 @@
  * to each subscriber, as the SSE manager would deliver them.
  */
 
+import {
+  keyframesFromFrames,
+  type FetchKeyframes,
+  type RecordedKeyframes,
+} from '@agent-harbor/webui-shared/lib/terminal-keyframes';
 import type { AgentSoftware, SessionModelsService } from '../../pages/task-details/session-models';
 import { createFakeWorkspaceSwitcher } from '../fixtures/workspaces';
 import {
@@ -154,6 +159,8 @@ export interface TaskDetailsFixture {
    * `EventSource` (which a story has no server for).
    */
   ptyFrames?: RecordedPtyFrame[];
+  /** The terminal's keyframes over `ptyFrames`, built when it was recorded (the TUI's seek). */
+  keyframes?: RecordedKeyframes;
   /**
    * The session's LLM traffic (the RAW LLM view): `GET …/llm-traffic` and
    * each exchange's detail by id. Absent: no traffic recorded.
@@ -473,6 +480,7 @@ export function defaultTaskDetailsFixture(
     // session runs) and its LLM traffic (RAW LLM). No hand-written events.
     events: recordedEventsWithFileEdits(recording),
     ptyFrames: recording.ptyFrames,
+    keyframes: recording.keyframes,
     terminalLines: recordedTerminalLines(recording),
     llmTraffic: { list: recording.trafficList, exchanges: recording.trafficExchanges },
     // The OAuth2 branch's diffs (its review categories), and the recorded
@@ -1268,6 +1276,10 @@ export function createMockTaskDetailsServices(
           terminal: {
             createEventSource: () => createRecordedPtySource(fixture.ptyFrames ?? []),
             createSocket: () => createRecordedTerminalSocket(fixture.ptyFrames ?? []),
+            // The TUI's seek (TDP-AREQ7): the route over the recorded keyframes.
+            ...(fixture.keyframes
+              ? { keyframes: standInKeyframes(fixture.ptyFrames ?? [], fixture.keyframes) }
+              : {}),
           },
         }
       : {}),
@@ -1280,6 +1292,26 @@ export function createMockTaskDetailsServices(
         fixture.changes ??
         createBranchSessionFixture({ sessionId: fixture.session.id, fileDiffs: fixture.fileDiffs }),
     }),
+  };
+}
+
+/**
+ * `GET …/recording/keyframes` over a recording: the frames' byte offsets are
+ * counted once, here, and each request is a lookup (the plugin built the
+ * keyframes when it recorded; nothing is computed while a story renders).
+ */
+function standInKeyframes(
+  frames: RecordedPtyFrame[],
+  keyframes: RecordedKeyframes,
+): (sessionId: string) => FetchKeyframes {
+  const bySession = new Map<string, FetchKeyframes>();
+  return sessionId => {
+    let fetchKeyframes = bySession.get(sessionId);
+    if (!fetchKeyframes) {
+      fetchKeyframes = keyframesFromFrames(sessionId, frames, keyframes);
+      bySession.set(sessionId, fetchKeyframes);
+    }
+    return fetchKeyframes;
   };
 }
 

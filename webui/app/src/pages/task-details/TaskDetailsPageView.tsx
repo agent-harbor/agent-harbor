@@ -73,6 +73,7 @@ import { ShareControl } from '../../components/task-details/ShareControl';
 import { PageWorkspaceSwitcher } from '../../components/layout/PageWorkspaceSwitcher';
 import { ManagerPopupHeader } from '../../components/task-details/ManagerPopupHeader';
 import { ActivityStrip } from '../../components/task-details/ActivityStrip';
+import { TerminalSeekPreview } from '../../components/task-details/TerminalSeekPreview';
 import {
   VerbosityControl,
   isVerbosityKey,
@@ -460,6 +461,12 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     terminalWatchOnly,
     terminalWsUrl,
     timelineFocusMoment,
+    scrubMode,
+    setScrubMode,
+    scrub,
+    viewMoment,
+    backToLive,
+    terminalKeyframes,
     timelineSeek,
     upgradeState,
     workspaceName,
@@ -642,6 +649,18 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
   const [savedVerbosity, setSavedVerbosity] = createSignal<Verbosity>(readVerbositySetting());
   const [verbosity, setVerbosity] = createSignal<Verbosity>(savedVerbosity());
   createEffect(on(focusedSessionId, () => setVerbosity(untrack(savedVerbosity)), { defer: true }));
+  // A seek's way back (TDP-AREQ7): End returns to live, outside text fields.
+  createEffect(() => {
+    if (!active()) return;
+    const onEnd = (event: KeyboardEvent) => {
+      if (event.key !== 'End' || timelineFocusMoment() === undefined) return;
+      const target = event.target as HTMLElement | null;
+      if (target?.closest('input, textarea, [contenteditable="true"], .xterm')) return;
+      backToLive();
+    };
+    document.addEventListener('keydown', onEnd);
+    onCleanup(() => document.removeEventListener('keydown', onEnd));
+  });
   createEffect(() => {
     if (!active()) return;
     const onKey = (event: KeyboardEvent) => {
@@ -1296,7 +1315,14 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                     nowMs={Date.now()}
                     live={!focusedSessionIsTerminal()}
                     placement="below"
-                    {...(stripViewingMs() !== undefined ? { viewingMs: stripViewingMs()! } : {})}
+                    {...(viewMoment() !== undefined
+                      ? { viewingMs: viewMoment()! }
+                      : stripViewingMs() !== undefined
+                        ? { viewingMs: stripViewingMs()! }
+                        : {})}
+                    scrubMode={scrubMode()}
+                    onScrub={scrub}
+                    onScrubModeChange={setScrubMode}
                     onLink={followActivityLink}
                     onCreateBranch={event => {
                       if (event.momentId) handleScrubberBranch(event.momentId);
@@ -1446,7 +1472,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                           onBranch={handleTimelineBranch}
                           onOpenFileLink={handleOpenFileLink}
                           verbosity={verbosity()}
-                          focusTimestampMs={timelineFocusMoment()}
+                          focusTimestampMs={viewMoment()}
                         />
                       )}
                     </Show>
@@ -1466,7 +1492,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                   </Show>
                   <Show when={terminalOpened()}>
                     <div
-                      class="min-h-0 min-w-0 flex-1 overflow-auto"
+                      class="relative min-h-0 min-w-0 flex-1 overflow-auto"
                       classList={{ hidden: centerView() !== 'terminal' }}
                       ref={element => {
                         terminalHost = element;
@@ -1519,6 +1545,18 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                           onOpenSession={handleOpenTerminalSession}
                           onRecordingWithoutTerminal={() => setRecordingHadNoTerminal(true)}
                         />
+                      </Show>
+                      {/* TDP-AREQ7: the terminal at the strip's moment (a hover
+                          preview or a committed seek), over the live one. */}
+                      <Show when={viewMoment() !== undefined && terminalKeyframes()}>
+                        {client => (
+                          <TerminalSeekPreview
+                            atMs={viewMoment()!}
+                            load={ms => client().at(ms)}
+                            committed={timelineFocusMoment() !== undefined}
+                            onBackToLive={backToLive}
+                          />
+                        )}
                       </Show>
                     </div>
                   </Show>

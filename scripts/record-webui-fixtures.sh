@@ -373,6 +373,31 @@ export_one() {
     --agent-version "$("${X[@]}" "${agent_bin[$agent]}" --version 2>/dev/null | head -1)" \
     --ah-version "$("$AH" --version 2>/dev/null | head -1)" --scenario "${scen#"$ROOT"/}" \
     --name "$name" --agent "$agent" --workdir "$dir/work" --scratch "$SCRATCH" --out "$out"
+  # The terminal's keyframes over the exported frames, for the stand-in's
+  # scrub of the TUI view (TDP-AREQ7): built here, never when a story renders.
+  "$KEYFRAMES" "$out/pty-sse.json" "$out/keyframes.json"
+}
+
+# The keyframes builder (crates/ah-recorder/src/bin/ahr_keyframes.rs), the
+# server's own (ah_recorder::keyframes).
+build_keyframes_tool() {
+  local log="$SCRATCH/keyframes-build.log"
+  mkdir -p "$SCRATCH"
+  (cd "$ROOT" && cargo build -p ah-recorder --bin ahr_keyframes --message-format=json) \
+    >"$log" 2>"$log.stderr" || {
+    echo "building the keyframes tool failed (see $log.stderr)" >&2
+    exit 1
+  }
+  python3 -P -c '
+import json, sys
+for line in open(sys.argv[1], encoding="utf-8"):
+    try:
+        msg = json.loads(line)
+    except ValueError:
+        continue
+    if msg.get("reason") == "compiler-artifact" and msg.get("executable") and msg["target"]["name"] == "ahr_keyframes":
+        print(msg["executable"])
+' "$log" | tail -1
 }
 
 # The interactive driver: the native-TUI runner's `webui_recording` test,
@@ -405,6 +430,20 @@ if [[ -n ${WEBUI_RECORDING_OUT:-} && ${#names[@]} -ne 1 ]]; then
   exit 2
 fi
 echo "scratch: $SCRATCH"
+# The operator's rules for cargo on this machine: no incremental state, and
+# the shared target pruned to its cap after each build.
+export CARGO_INCREMENTAL=0
+prune_target() {
+  local target=${CARGO_TARGET_DIR:-}
+  [[ -n $target && -x $ROOT/scripts/prune-cargo-target-units.sh ]] || return 0
+  "$ROOT/scripts/prune-cargo-target-units.sh" --target="$target" --cap=30G \
+    >"$SCRATCH/prune.log" 2>&1 || true
+}
+KEYFRAMES=$(build_keyframes_tool)
+[[ -x $KEYFRAMES ]] || {
+  echo "the keyframes tool was not built (see $SCRATCH/keyframes-build.log.stderr)" >&2
+  exit 1
+}
 if [[ -z ${SKIP_RECORD:-} ]]; then
   DRIVER=$(build_driver)
   [[ -x $DRIVER ]] || {
@@ -412,6 +451,7 @@ if [[ -z ${SKIP_RECORD:-} ]]; then
     exit 1
   }
 fi
+prune_target
 for n in "${names[@]}"; do
   [[ -n ${SCENARIOS[$n]:-} ]] || {
     echo "unknown scenario $n (not recordable: see $0 --list)" >&2

@@ -131,6 +131,7 @@ function liveRecordedFixture(
     // TUI: the recorded terminal, over the live socket while the run goes on
     // and from `/pty` once it has ended.
     ptyFrames: recorded.ptyFrames,
+    keyframes: recorded.keyframes,
     terminalLines: recordedTerminalLines(recorded),
   };
 }

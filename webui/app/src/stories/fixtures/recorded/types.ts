@@ -6,6 +6,7 @@
  * (vite/ah-recording-plugin.ts; README.md in this directory).
  */
 
+import type { RecordedKeyframes } from '@agent-harbor/webui-shared/lib/terminal-keyframes';
 import type {
   LlmTrafficExchangeDetail,
   LlmTrafficList,
@@ -46,6 +47,8 @@ export interface RecordedFixture {
   trafficList: LlmTrafficList;
   /** `GET …/llm-traffic/exchanges/{id}`, by exchange id (RAW LLM). */
   trafficExchanges: Record<string, LlmTrafficExchangeDetail>;
+  /** The terminal's keyframes over `ptyFrames` (TDP-AREQ7), built when it was recorded. */
+  keyframes: RecordedKeyframes;
 }
 
 /** A scenario the recorder can play (`ah-recording:index`). */

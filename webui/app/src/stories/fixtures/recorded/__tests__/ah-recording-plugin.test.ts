@@ -50,6 +50,9 @@ beforeEach(() => {
   writeFileSync(join(root, DRIVER_DIR, 'webui_recording.rs'), '// driver v1\n');
   mkdirSync(join(root, 'tests/e2e-tests/acp-client-runs-scenario/src'), { recursive: true });
   writeFileSync(join(root, HARNESS), '// harness v1\n');
+  mkdirSync(join(root, 'crates/ah-recorder/src/bin'), { recursive: true });
+  writeFileSync(join(root, 'crates/ah-recorder/src/keyframes.rs'), '// keyframes v1\n');
+  writeFileSync(join(root, 'crates/ah-recorder/src/bin/ahr_keyframes.rs'), '// tool v1\n');
   writeFileSync(join(root, SCENARIO), 'name: demo\n');
   for (const name of ['ah', 'codex', 'cargo', 'curl', 'git', 'python3']) tool(name);
 });

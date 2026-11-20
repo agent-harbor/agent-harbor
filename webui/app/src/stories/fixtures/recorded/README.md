@@ -24,8 +24,8 @@ import { scenarios, loaders } from 'ah-recording:index'; // the scenario picker
 
 The Vite plugin `ah-recording` (`webui/app/vite/ah-recording-plugin.ts`, used by
 both Storybook and Vitest) resolves the import to the JSON bundle of the
-recording: `meta`, `wireEvents`, `feedEvents`, `ptyFrames`, `trafficList` and
-`trafficExchanges` (`types.ts`). On a cache miss it runs
+recording: `meta`, `wireEvents`, `feedEvents`, `ptyFrames`, `trafficList`,
+`trafficExchanges` and `keyframes` (`types.ts`). On a cache miss it runs
 `just record-webui-fixtures <name>` once, under a lock so parallel workers do
 not race, and keeps the result in `target/webui-recordings/<name>-<key>/`
 (gitignored, with the run's log beside it). The key hashes the scenario file,
@@ -117,6 +117,7 @@ that directory without recording again.
 | ---------------------------- | ------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `pty-sse.json`               | TUI     | Array of the `data` payloads of the `event: pty` frames that `GET /api/v1/sessions/{id}/pty` streams: `{type:"terminal",encoding:"base64",data,timestamp}` and `{type:"terminal_resize",cols,rows,timestamp}`. `TerminalPanel`'s `playRecording()` reads `type`, `data`, `cols` and `rows`. Records written within 50 ms are joined into one frame.               |
 | `terminal.cast`              | TUI     | The same bytes as asciicast v2, for asciinema-player or eyeballing.                                                                                                                                                                                                                                                                                               |
+| `keyframes.json`             | TUI     | The terminal's keyframes over `pty-sse.json` (a screen every 2 s or 64 KB, `crates/ah-recorder/src/bin/ahr_keyframes.rs`): the stand-in's `GET …/recording/keyframes` for the strip's scrub (TDP-AREQ7).                                                                                                                                                          |
 | `events.feed.json`           | GUI     | `SessionEvent[]` in the TypeScript union of `js-libs/rest-client/src/types.ts` (`thinking`, `tool_execution`, `file_edit`, `diff`, `file_read`, `user_input`, `llm_request`, `sub_agent`, `log`, `orchestration`, `turn_complete`, `status`). This is what `convertSessionEventToCard` renders today, and it is a drop-in for `TaskDetailsFixture.events`.        |
 | `events.wire.json`           | GUI     | The same session as the server publishes it on `GET /api/v1/sessions/{id}/events` (SSE `event: session`): the AHR session-event payloads, with `timestamp` in ms as `public_session_event_json` sets it. Its types are `thought`, `tool_use`, `tool_result`, `llm_request`, `llm_usage`, `user_input`, `log`, `orchestration` and `session_activity_observation`. |
 | `llm-traffic.list.json`      | RAW LLM | `LlmTrafficList`, the response of `GET …/llm-traffic`, produced by the production assembler (`ah session traffic --ahr --list`). It includes `availability` (`LlmTrafficAvailability`).                                                                                                                                                                           |

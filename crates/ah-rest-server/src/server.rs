@@ -2363,6 +2363,11 @@ impl Server {
                 "/sessions/:id/recording/history",
                 get(handlers::recording_rpc::recording_history),
             )
+            // TDP-AREQ7: the terminal at a moment, from the nearest keyframe.
+            .route(
+                "/sessions/:id/recording/keyframes",
+                get(handlers::recording_rpc::recording_keyframes),
+            )
             // Capability discovery
             .route("/agents", get(handlers::capabilities::list_agents))
             .route("/runtimes", get(handlers::capabilities::list_runtimes))

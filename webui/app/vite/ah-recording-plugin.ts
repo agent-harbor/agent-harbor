@@ -19,7 +19,8 @@
  * in `target/webui-recordings/<key>/` (gitignored). The key hashes the
  * scenario file, the exporter (scripts/ahr-to-webui-fixtures.py), the recorder
  * script, the interactive driver (the native-TUI runner's `webui_recording`
- * test, and the runner's `native_tui_harness.rs` it drives the PTY with) and the versions of `ah` and of the agent CLI, so editing any of them
+ * test, and the runner's `native_tui_harness.rs` it drives the PTY with), the
+ * terminal keyframes' builder (crates/ah-recorder/src/keyframes.rs) and the versions of `ah` and of the agent CLI, so editing any of them
  * records again; a recording made before the interactive driver is never
  * reused. A missing tool fails the import with a message naming the
  * recipe and the tool; nothing ever falls back to stale or hand-written data.
@@ -58,6 +59,11 @@ const EXPORTER = 'scripts/ahr-to-webui-fixtures.py';
 const DRIVER = 'tests/e2e-tests/acp-client-runs-scenario/tests/webui_recording.rs';
 /** The native-TUI runner the driver is built on (its PTY, input and quit handling). */
 const HARNESS = 'tests/e2e-tests/acp-client-runs-scenario/src/native_tui_harness.rs';
+/** The terminal keyframes' builder the recorder runs (TDP-AREQ7), and its tool. */
+const KEYFRAMES = [
+  'crates/ah-recorder/src/keyframes.rs',
+  'crates/ah-recorder/src/bin/ahr_keyframes.rs',
+];
 
 /** The files of a recording, by the bundle field each fills. */
 export const RECORDING_FILES = {
@@ -67,6 +73,7 @@ export const RECORDING_FILES = {
   ptyFrames: 'pty-sse.json',
   trafficList: 'llm-traffic.list.json',
   trafficExchanges: 'llm-traffic.exchanges.json',
+  keyframes: 'keyframes.json',
 } as const;
 
 /** Written last into a finished recording's directory. */
@@ -249,6 +256,7 @@ export function createRecordingCache(options: RecordingCacheOptions): RecordingC
     join(repoRoot, RECORDER),
     join(repoRoot, DRIVER),
     join(repoRoot, HARNESS),
+    ...KEYFRAMES.map(file => join(repoRoot, file)),
   ];
 
   const key = (name: string): string => {
@@ -396,6 +404,7 @@ export function createRecordingCache(options: RecordingCacheOptions): RecordingC
       ptyFrames: read(RECORDING_FILES.ptyFrames),
       trafficList: read(RECORDING_FILES.trafficList),
       trafficExchanges: read(RECORDING_FILES.trafficExchanges),
+      keyframes: read(RECORDING_FILES.keyframes),
     };
   };
 
