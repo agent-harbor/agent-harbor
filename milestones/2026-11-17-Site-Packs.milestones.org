@@ -113,11 +113,37 @@ Serves SITE-AREQ1 and SITE-AREQ3.
   iframe realm and see no datagram and no connection arrive; the probe
   first fetches the fixture's TCP port, so a refused request is shown to
   issue no tunnel ticket. Accepted limits (Browser-Command.md § Site modes,
-  "Side channels"): a ticket is per session and lasts two minutes, so a
-  peer connection can tunnel to a host and port an admitted request named
-  moments before; a profile that restricts nothing keeps direct TCP; a
-  connection Chromium opens for the session without a web request is
-  refused at the proxy.
+  "Side channels"): outside a pack's run a ticket is per session and lasts
+  two minutes, so a peer connection can tunnel to a host and port an
+  admitted request of another instance on the session named moments
+  before; a profile that restricts nothing keeps direct TCP; a connection
+  Chromium opens for the session without a web request is refused at the
+  proxy.
+- Closed 2026-11-20 (the shared-session ticket limit for a pack's run): a
+  pack's run now has the profile's Electron session to itself. The host
+  refuses the run (=PROFILE_BUSY=) while another instance is open on the
+  session, and refuses to open an instance on it (=PROFILE_BUSY=) until the
+  run ends (=refuseWhileSitePackRuns= in =electron-app/src/main/automation-rpc.ts=),
+  so no request the pack does not decide issues a ticket; and the proxy's
+  =CONNECT= gate refuses a tunnel to a host outside the pack's declared
+  domains for the run, ticket or not (=packTunnelRefusal= /
+  =sessionTunnelRefusal= in =browser-automation/side-channels.ts=). The
+  exclusion is what keeps the domain gate from breaking another instance's
+  HTTPS on the shared proxy. Regression test
+  =browser_site_packs::pack_run_has_the_profiles_session_to_itself=, plus
+  the unit tests in =side-channels.test.ts=, =egress-proxy.test.ts= and
+  =automation-rpc.test.ts=. The test drives the host's JSON-RPC through
+  =crates/ah-cli/tests/common/automation_host.rs=, shared with
+  =browser_site_modes=, which now starts the host exactly as =ah= does
+  (=ah_cli::cloud_coding::AutomationHostCommand=: its display session and
+  headless flags); with that, =agent_driven_host_paths_refuse_operator_only_site=
+  no longer dies in Chromium's zygote on this host.
+  Two run gaps closed with it: a run on an instance whose run is in
+  progress is refused (=PROFILE_BUSY=; a run's end clears per-instance state,
+  a pack's confinement among it), and the run's watchdog starts before its
+  setup awaits, so a renderer that hangs while the pack's run is confined or
+  the page event bridge installed ends the run with =TIMEOUT= and releases
+  the session (unit tests in =automation-rpc.test.ts=).
 - Runs at review: =ah-extensions= package 269/269; =ah-cli=
   =browser_site_packs= 3/3 and =browser_site_modes= 8/9 (the site-mode
   tests guard the navigation gate SP1 now installs on every window);
@@ -128,14 +154,14 @@ Serves SITE-AREQ1 and SITE-AREQ3.
   before any site-mode code runs;
   listed failing on a clean tree in
   issues/2026-11-17-140-ah-cli-tests-fail-on-a-clean-agents-tree-on-nixos-ci-bare-002.org.
-  =tsc --noEmit= in =electron-app=: two errors are
-  issues/2026-11-03-the-electron-type-check-fails-on-two-possibly-null-indexes-in-chat-history-gemini-test.org,
-  the third is
-  issues/2026-11-18-the-electron-type-check-fails-on-appimageextractbase-missing-from-the-background-process-tests-module-interface.org.
-  =automation-rpc.test.ts= 223/225 on Linux, the base included: two
-  cookie-priming tests see two cookie-store flushes where they expect one,
-  recorded in
-  issues/2026-11-19-two-automation-rpc-cookie-priming-tests-see-two-cookie-store-flushes-on-linux.org.
+  Fixed 2026-11-20 (the issue files are deleted): =tsc --noEmit= in
+  =electron-app= is clean (the background-process test's module interface
+  declares =appImageExtractBase=; =chat-history-gemini.test.ts= names the
+  fixture's exchanges apart from the page's null slots), and
+  =automation-rpc.test.ts= passes on Linux: =startSession= primed two
+  cookie stores and flushed the session's store after each, and now flushes
+  once after both (=primeLinuxChromiumCookiesIntoSession= takes the stores
+  in order).
 
 ** SP2: Promotion from a workspace to the organization and the marketplace
 :PROPERTIES:

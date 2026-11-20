@@ -15,9 +15,14 @@ Applies to commands that need to determine the snapshot provider for a path (e.g
 
 ### Providers (supported)
 
-- ZFS provider (feature: `zfs`)
-- Btrfs provider (feature: `btrfs`)
-- AgentHarborFS provider — production-ready on **Windows (WinFSP)** and **macOS 15.4+ (FSKit)**; experimental on Linux (FUSE) and earlier macOS (interpose / macFUSE). Wraps the cross-platform FsCore overlay with the appropriate per-OS kernel↔user dispatch — see [AgentHarborFS.md](AgentHarborFS/AgentHarborFS.md) § "Conceptual Model".
+- ZFS provider (feature `zfs`): Linux; macOS experimental and hidden.
+- Btrfs provider (feature `btrfs`): Linux.
+- AgentHarborFS provider: Linux (FUSE), macOS 15.4+ (FSKit; FUSE-T
+  fallback) and Windows (WinFsp). It wraps the cross-platform FsCore
+  overlay with each OS's kernel-to-user dispatch (see
+  [AgentHarborFS.md](AgentHarborFS/AgentHarborFS.md) § "Conceptual
+  Model"). Its interpose mode is experimental on all three platforms
+  (`agentharborfs-interpose`).
 - Git provider (shadow commits / in‑place capture semantics)
 
 ### Algorithm
@@ -41,12 +46,13 @@ Applies to commands that need to determine the snapshot provider for a path (e.g
 
   Per-platform default scoring (relevant when `--fs-snapshots auto`):
 
-  | Platform        | AgentHarborFS score                                       | Git score | `auto` picks                            |
-  | --------------- | --------------------------------------------------------- | --------- | --------------------------------------- |
-  | **Windows**     | 80 (WinFSP, host lazy-spawned on first use)               | 10        | **AgentHarborFS / WinFSP**              |
-  | **macOS 15.4+** | 80 (FSKit, native Apple framework)                        | 10        | **AgentHarborFS / FSKit**               |
-  | macOS (earlier) | 70 (interpose via DYLD_INSERT_LIBRARIES)                  | 10        | AgentHarborFS / interpose               |
-  | Linux           | 80 if AgentHarborFS FUSE mount already discovered, else 5 | 10        | AgentHarborFS if mount exists, else Git |
+  | Platform                             | AgentHarborFS score                                       | Git score | `auto` picks                             |
+  | ------------------------------------ | --------------------------------------------------------- | --------- | ---------------------------------------- |
+  | **Windows**                          | 80 (WinFSP, host lazy-spawned on first use)               | 10        | **AgentHarborFS / WinFSP**               |
+  | **macOS 15.4+**                      | 80 (FSKit, native Apple framework)                        | 10        | **AgentHarborFS / FSKit**                |
+  | macOS (no FSKit)                     | 70 (FUSE-T, otherwise interpose; experimental)            | 10        | AgentHarborFS                            |
+  | Linux                                | 80 if AgentHarborFS FUSE mount already discovered, else 5 | 10        | AgentHarborFS if mount exists, else Git  |
+  | any, `agentharborfs-interpose` named | not scored by `auto`; used only when named                | 10        | AgentHarborFS / interpose (experimental) |
 
   AgentHarborFS wins by default on Windows and macOS because the platform-native overlay path is production-ready and runs at parity with vanilla wall-clock on the bench-nim measurements (see `crates/agentharborfs-microbench` and the bench-nim cell results in `agent-dev`). On Linux the AgentHarborFS FUSE path still requires the daemon to be pre-mounted, so Git remains the auto-selected default there.
 
@@ -77,5 +83,5 @@ Applies to commands that need to determine the snapshot provider for a path (e.g
 
 ### References
 
-- See implementation in `crates/ah-fs-snapshots/` and provider crates (`ah-fs-snapshots-zfs`, `ah-fs-snapshots-btrfs`).
+- See implementation in `crates/ah-fs-snapshots/`; the providers are its modules `zfs.rs`, `btrfs.rs` and `agentharborfs.rs`.
 - See CLI behavior in `ah health` and `ah agent fs status` sections of [CLI.md](CLI.md).

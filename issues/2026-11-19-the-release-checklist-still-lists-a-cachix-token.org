@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open (IS-M2 deliverable "Specs and docs as approved", draft D7, pending approval)
+  :status: resolved (2026-11-20) by 14a3d1c2fd8 (IS-M2, draft D7, approved by Zahary Karadjov 2026-11-20)
   :recorded: 2026-11-19
   :observed_in: agent-harbor @ d9b57eca664 (bg-packaging, equal to origin/agents)
   :area: =docs/Release-Checklist.md=
@@ -29,6 +29,13 @@
   to D11". D7 replaces the row with =ATTIC_PULL_TOKEN= and the step with
   "Verify the Attic pull token is valid". The text awaits the operator's
   approval.
+
+* Resolution
+
+  14a3d1c2fd8 lands the approved text (Zahary Karadjov, 2026-11-20). D7
+  replaces the row with =ATTIC_PULL_TOKEN= ("Nix binary cache (Attic) pull
+  token") and the step with "Verify the Attic pull token is valid"
+  (=docs/Release-Checklist.md=).
 
 * Related
 

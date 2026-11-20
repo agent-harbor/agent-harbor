@@ -32,7 +32,12 @@
  *     (`egress-proxy.ts`) admits a tunnel only to a host and port that one of
  *     the session's own web requests, already admitted by the session's
  *     request gate, named shortly before ({@link TunnelTickets}). A peer
- *     connection opens no web request, so it gets no tunnel.
+ *     connection opens no web request, so it gets no tunnel. While a site
+ *     pack's script runs on the session, a tunnel must also go to a host
+ *     inside the pack's declared domains, ticket or not
+ *     ({@link packTunnelRefusal}), and the host lets no other instance share
+ *     the session for the run (`automation-rpc.ts`), so no request the pack
+ *     does not govern can issue a ticket the pack's page could use.
  * - **DNS prefetch.** `<link rel=dns-prefetch>` (and an anchor's implicit
  *   prefetch) resolves a name with no request: Blink's
  *   `DNSPrefetchingEnabled` setting is off in the automation host
@@ -45,6 +50,8 @@
  *
  * Pure: no Electron import, unit-tested in `__tests__/side-channels.test.ts`.
  */
+
+import { siteModeForUrl, type SitePolicy } from './site-modes';
 
 /**
  * The WebRTC IP handling policy of every webContents the automation host
@@ -171,4 +178,49 @@ export class TunnelTickets {
       : `no web request of the session opened it (a page's WebRTC or another connection ` +
           `the site modes never decided)`;
   }
+}
+
+/**
+ * The refusal of a tunnel to `host`:`port` while a site pack's script runs on
+ * the session, or `null`. `packPolicy` is the running pack's policy
+ * (`sitePackPolicy` in `site-modes.ts`; `undefined` when no pack runs, and
+ * then nothing is refused here). A host no declared domain covers is outside
+ * the pack, whatever ticket the session holds for it: a ticket says that one
+ * of the session's web requests named the host, not that the pack's
+ * confinement admitted that request. A declared domain the profile makes
+ * operator-only is inside the pack; its requests are refused by the request
+ * gate, so it gets no ticket either.
+ */
+export function packTunnelRefusal(
+  packPolicy: SitePolicy | undefined,
+  host: string,
+  port: number,
+): string | null {
+  if (packPolicy?.pack === undefined) return null;
+  const bare = host.replace(/^\[|\]$/g, '');
+  const authority = bare.includes(':') ? `[${bare}]` : bare;
+  const matched = siteModeForUrl(packPolicy, `https://${authority}:${port}/`);
+  // Every declared domain has a rule in a pack's policy, so a host no rule
+  // covers (or one the rules cannot be matched against) is outside the pack.
+  if (matched !== null && matched.site !== null) return null;
+  return (
+    `${bare} is outside the domains site pack ${packPolicy.pack.name} declares, and the ` +
+    `pack's script is running on the session (a page's WebRTC or another connection the ` +
+    `pack's confinement never decided)`
+  );
+}
+
+/**
+ * The tunnel decision of a session's egress proxy (`admitsTunnel` of
+ * `EgressProxyOptions`): refused outside a running site pack's domains
+ * ({@link packTunnelRefusal}), then refused without a ticket
+ * ({@link TunnelTickets.tunnelRefusal}); `null` admits it.
+ */
+export function sessionTunnelRefusal(
+  tickets: TunnelTickets,
+  packPolicy: SitePolicy | undefined,
+  host: string,
+  port: number,
+): string | null {
+  return packTunnelRefusal(packPolicy, host, port) ?? tickets.tunnelRefusal(host, port);
 }

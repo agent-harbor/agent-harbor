@@ -1,0 +1,86 @@
+#+TITLE: The DMG ships ah-lib workflows without their Node.js dependencies
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-20
+  :observed_in: agent-harbor =agents= @ =2e4a700ea55a= (m1, =just build-electron-macos-dmg=, 2026-11-20)
+  :area: =electron-app/electron-builder.yml= (=extraResources=, =ah-lib=); =Justfile= =build-electron-*=
+  :END:
+
+* Observed
+
+  In the DMG built at =2e4a700ea55a=, running the FM1 plan check with the
+  app's =ah= failed before any agent started:
+
+  #+begin_example
+  ah exec --no-daemon implement --file milestones/2026-10-28-Fleet-and-Campaign-Manager.milestones.org --milestones FM1 --agent claude --dry-run
+  Error: Cannot find module '@agent-harbor/workflow-sdk'
+    (required from .../Agent Harbor.app/Contents/Resources/ah-lib/dist/workflows/implement.js)
+  #+end_example
+
+  =ah exec= runs =node <ah-lib>/dist/workflows/<name>.js=. The compiled
+  workflows and loops =require()= =@agent-harbor/workflow-sdk=,
+  =@agent-harbor/sdk= and =@agent-harbor/milestones-file=, which load
+  =commander= and =zod=. =electron-builder.yml= copies =../ah-lib= to
+  =ah-lib= for macOS, Windows and Linux, and nothing ships those
+  packages. In a checkout, Node.js finds them in the workspace
+  =node_modules=; the app has none.
+
+  =ah-lib/dist= is a build output, not a tracked file, and no packaging
+  recipe built it. The DMG on m1 had it only because =just
+  build-loop-driver= had been run in that checkout for the tarball check.
+  A clean build would have shipped no workflows at all. Found by the FM1
+  macOS packaging check
+  (=milestones/2026-10-28-Fleet-and-Campaign-Manager.milestones.org=, FM1,
+  "Ship oq with the packaged ah runtime").
+
+* Expected
+
+  An installed app runs =ah exec= workflows on its own runtime
+  (=specs/Packaging.md= PKG-AREQ5 and "macOS App Bundle Structure"). That
+  needs the compiled workflows and the packages they load.
+
+* Fix (on =fm-campaign=, pending the m1 and eli-pc reruns)
+
+  - =scripts/stage-ah-lib-runtime.py= stages the runtime closure of
+    =ah-lib/dist= into =target/ah-lib-runtime/node_modules=:
+    - the packages its compiled scripts name, then their =dependencies=,
+      resolved the way Node.js resolves them;
+    - workspace packages as =package.json= and =dist/= only;
+    - a flat tree, which refuses two versions of one name.
+    Today that is five packages, 7.2 MB. =just stage-ah-lib-runtime= runs
+    =build-loop-driver= first, and every =build-electron-*= recipe runs it.
+  - =electron-builder.yml= ships the staged tree as =ah-lib/node_modules=
+    for macOS, Windows and Linux.
+  - =beforePack.cjs= runs =electron-app/scripts/check-ah-lib-runtime.mjs=,
+    which refuses a build without =ah-lib/dist/workflows/implement.js= or
+    any staged package. electron-builder skips a missing =extraResources=
+    source silently.
+  - =tests/stage_ah_lib_runtime_test.py= (=just test-stage-ah-lib-runtime=)
+    covers:
+    - the closure and its refusals: an unbuilt workspace package, a missing
+      dependency, two versions, an unbuilt ah-lib;
+    - the real =implement= workflow, run with =--help= from a copy of
+      =ah-lib/dist= with only the staged =node_modules= beside it;
+    - the electron-builder, =beforePack= and recipe wiring.
+  - =tests/electron_build_outputs_test.py= runs the hook in a repository
+    layout. It now copies the hook's =appimage-toolset.cjs=, whose absence
+    had failed it since =57fcf2dfbc3=, and covers the new refusal.
+  - =specs/Packaging.md= § "Compiled workflows and the Node.js packages they
+    load" records this.
+
+  Close this issue when the FM1 plan check runs from the DMG on m1 at the
+  fix.
+
+* Still open
+
+  The Nix package, the .deb/.rpm/.apk packages, the portable tarballs and
+  the Docker image ship ah-lib without =ah-lib/dist= or these packages, so
+  =ah exec= workflows there need a checkout's ah-lib (=--ah-lib=).
+  =specs/Packaging.md= now says so.
+
+* Related
+
+  - =issues/2026-11-20-nix-rust-source-omits-packaging-cloud-launchers-common-so-the-macos-app-does-not-build.org=
+  - =milestones/2026-10-28-Fleet-and-Campaign-Manager.milestones.org= (FM1)

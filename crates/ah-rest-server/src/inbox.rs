@@ -401,6 +401,20 @@ impl WaitFold {
         }
     }
 
+    /// Whether a tool call or user input can still release this fold's
+    /// wait: only while the recorder has published no state (module docs).
+    /// Once one is published it never resets, so those events never change
+    /// the fold again.
+    pub fn input_releases(&self) -> bool {
+        !self.state_published
+    }
+
+    /// Whether `event` is one that changes a fold only through
+    /// [`Self::input_releases`]: a tool call or a user input.
+    pub fn releases_on_input_only(event: &SessionEvent) -> bool {
+        matches!(event, SessionEvent::UserInput(_) | SessionEvent::ToolUse(_))
+    }
+
     /// Whether `event` parks a session (starts or refines a wait).
     pub fn parks(event: &SessionEvent) -> bool {
         matches!(
@@ -755,6 +769,11 @@ pub struct InboxTracker {
     /// Every `BudgetCircuitBreakerTripped` the store publishes, for the
     /// budget-pause coordinator ([`crate::budget_pause`]).
     budget_trips: BudgetTrips,
+    /// Whether the server reads each session's wait from its persisted row
+    /// ([`crate::wait_state`], [`Self::read_rows`]): the tracker then keeps
+    /// no fold and hydrates nothing, and only forwards budget trips and
+    /// wakes [`Self::changed`].
+    rows: Arc<std::sync::atomic::AtomicBool>,
     /// One gate per session whose hydration is under way, so concurrent
     /// reads (the start-up warm-up, the WebUI, the CLI) load a session's
     /// history once between them ([`Self::waiting`]). An entry is removed
@@ -808,6 +827,19 @@ impl SessionEventObserver for InboxTracker {
         if !WaitFold::is_relevant(event) {
             return;
         }
+        // Where the server reads each session's wait from its row
+        // (`Self::read_rows`), the row's writers wake the readers: they commit
+        // before the store reports the event, except on a server that keeps
+        // recordings, where the recording-summary maintainer advances the row
+        // a fold later and wakes them itself (`crate::recording_summaries`).
+        // A tool call wakes nobody: it releases only a legacy park, which
+        // the maintainer's wake covers. The folds below still follow the
+        // sessions this tracker hydrated: a server whose store is wrapped by
+        // one that keeps no rows reads the history path, and its tracker must
+        // not freeze at its first read. A server that reads the rows hydrates
+        // nothing here, so it keeps nothing.
+        let rows = self.rows.load(std::sync::atomic::Ordering::SeqCst)
+            && !matches!(event, SessionEvent::ToolUse(_));
         let mut sessions = self.sessions.lock().unwrap_or_else(|poison| poison.into_inner());
         let changed = match sessions.get_mut(session_id) {
             Some(tracked) if tracked.hydrated => {
@@ -831,7 +863,7 @@ impl SessionEventObserver for InboxTracker {
         drop(sessions);
         // Only a change of what some session waits on wakes the notifier, not
         // every tool call of every session.
-        if changed {
+        if changed || rows {
             self.changed.notify_waiters();
         }
     }
@@ -871,6 +903,24 @@ impl InboxTracker {
     /// Resolves at the next event that can change what a session waits on.
     pub fn changed(&self) -> tokio::sync::futures::Notified<'_> {
         self.changed.notified()
+    }
+
+    /// The signal [`Self::changed`] waits on, for a writer of the persisted
+    /// wait state outside the session store's event reports (the
+    /// recording-summary maintainer, the backfill) to wake the inbox's
+    /// readers when it changes what a session waits on.
+    pub fn change_signal(&self) -> Arc<tokio::sync::Notify> {
+        Arc::clone(&self.changed)
+    }
+
+    /// Read each session's wait from its persisted row from now on
+    /// ([`crate::wait_state`]): every wait-relevant event but a tool call
+    /// wakes [`Self::changed`], and the tracker hydrates no session for the
+    /// inbox, so it keeps no fold (milestone M16). Set on a single-user server whose store keeps
+    /// the rows ([`crate::wait_state::rows_kept`]); a multi-tenant server
+    /// keeps the folds, as before the rows existed.
+    pub fn read_rows(&self) {
+        self.rows.store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Whether `session_id` still has to be hydrated from its history.
@@ -1042,6 +1092,9 @@ struct RankedInbox {
     items: Vec<(RankedItem, ItemContext)>,
     now: DateTime<Utc>,
     next_change_at: Option<DateTime<Utc>>,
+    /// How complete the persisted wait state is (`GET /api/v1/inbox`'s
+    /// `backfill` and `unknown`); `None` on a server that keeps none.
+    completeness: Option<ah_local_db::WaitStateProgress>,
 }
 
 /// The inbox of the sessions `org_id` (and `team`) may see, narrowed by
@@ -1055,6 +1108,16 @@ pub async fn inbox_for(
     allow_unscoped: bool,
 ) -> anyhow::Result<InboxResponse> {
     let ranked = ranked_inbox(state, filters, org_id, team, allow_unscoped).await?;
+    let (backfill, unknown) = match ranked.completeness {
+        Some(progress) => (
+            (progress.done < progress.total).then_some(ah_rest_api_contract::InboxBackfill {
+                done: progress.done,
+                total: progress.total,
+            }),
+            progress.unknown,
+        ),
+        None => (None, 0),
+    };
     Ok(InboxResponse {
         items: ranked
             .items
@@ -1064,9 +1127,22 @@ pub async fn inbox_for(
         generated_at: ranked.now,
         next_change_at: ranked.next_change_at,
         degraded: Vec::new(),
+        backfill,
+        unknown,
     })
 }
 
+/// One session that waits, with what the ranking needs of it.
+struct WaitingSession {
+    session: Session,
+    waiting: Waiting,
+    cache_warmth: Option<SessionCacheWarmth>,
+}
+
+/// The inbox's sessions, each with what it waits on, ranked. A single-user
+/// server that keeps each session's wait state reads the rows
+/// ([`waiting_sessions_from_rows`]); any other folds each session's history
+/// through the tracker ([`waiting_sessions_from_history`]).
 async fn ranked_inbox(
     state: &AppState,
     filters: &FilterQuery,
@@ -1074,6 +1150,120 @@ async fn ranked_inbox(
     team: Option<&str>,
     allow_unscoped: bool,
 ) -> anyhow::Result<RankedInbox> {
+    if crate::wait_state::rows_kept(state) {
+        // The completeness count and the rows are read side by side.
+        let (waiting, progress) = tokio::join!(
+            waiting_sessions_from_rows(state, filters, org_id, team, allow_unscoped),
+            ah_local_db::SessionWaitStateStore::progress(
+                state.db.pool(),
+                crate::wait_state::WAIT_FOLD_VERSION,
+            )
+        );
+        let (waiting, cold) = waiting?;
+        let progress = match progress {
+            Ok(progress) => Some(progress),
+            Err(error) => {
+                // The items stand without it: they are what the rows say.
+                tracing::warn!("inbox: could not count the sessions' wait states: {error:#}");
+                None
+            }
+        };
+        let mut ranked = rank_waiting_sessions(state, waiting).await;
+        ranked.completeness = progress;
+        // The sessions whose cache-warmth estimate is not hydrated are
+        // hydrated in the background, queued once the answer is ranked so
+        // their history reads do not compete with this read.
+        for session_id in cold {
+            state.cache_warmth.warmth_or_queue_hydration(&session_id);
+        }
+        return Ok(ranked);
+    }
+    let waiting =
+        waiting_sessions_from_history(state, filters, org_id, team, allow_unscoped).await?;
+    Ok(rank_waiting_sessions(state, waiting).await)
+}
+
+/// The sessions that wait, from their persisted wait-state rows
+/// (`specs/Session-Activity-States.md` § The wait state is kept per session):
+/// the rows that need input, after any row whose status the `sessions` table
+/// has since changed is caught up ([`crate::wait_state::catch_up_statuses`]),
+/// and of their sessions only those the session list would list for the
+/// caller under `filters`. No history is read and no status is applied here:
+/// the row's wait is the item. The cache-warmth estimate of a session the
+/// tracker has not hydrated is left out, and the session is returned among
+/// the cold ones for the caller to queue its hydration
+/// ([`crate::cache_warmth::CacheWarmthTracker::warmth_or_queue_hydration`]).
+async fn waiting_sessions_from_rows(
+    state: &AppState,
+    filters: &FilterQuery,
+    org_id: &str,
+    team: Option<&str>,
+    allow_unscoped: bool,
+) -> anyhow::Result<(Vec<WaitingSession>, Vec<String>)> {
+    let pool = state.db.pool();
+    crate::wait_state::catch_up_statuses(pool, None).await?;
+    let mut waits = HashMap::new();
+    for record in ah_local_db::SessionWaitStateStore::waiting(pool, None).await? {
+        if let Some(waiting) = crate::wait_state::waiting_of(&record) {
+            waits.insert(record.session_id.clone(), waiting);
+        }
+    }
+    if waits.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let ids = waits.keys().cloned().collect::<Vec<_>>();
+    let mut sessions = state
+        .session_store
+        .sessions_by_ids_for_team(&ids, filters, org_id, team, allow_unscoped)
+        .await?;
+    // The waiting sessions that exist only as a recording, under the list's
+    // tenant and filter rules.
+    let among = ids.iter().map(String::as_str).collect::<std::collections::HashSet<_>>();
+    let recorded = crate::handlers::sessions::recording_only_inbox_sessions(
+        state,
+        org_id,
+        team,
+        allow_unscoped,
+        filters,
+        &sessions,
+        Some(&among),
+        |_| true,
+    )
+    .await?;
+    sessions.extend(recorded);
+    let mut cold = Vec::new();
+    let waiting = sessions
+        .into_iter()
+        .filter(|session| !crate::manager_session::is_feed_session(&session.task.labels))
+        .filter_map(|session| {
+            let waiting = waits.remove(&session.id)?;
+            let cache_warmth = match state.cache_warmth.hydrated_warmth(&session.id) {
+                Some(cache_warmth) => cache_warmth,
+                None => {
+                    cold.push(session.id.clone());
+                    None
+                }
+            };
+            Some(WaitingSession {
+                session,
+                waiting,
+                cache_warmth,
+            })
+        })
+        .collect();
+    Ok((waiting, cold))
+}
+
+/// The sessions that wait, each folded from its history by the inbox
+/// tracker ([`InboxTracker::waiting`]): the inbox of a server that keeps no
+/// wait-state rows (a multi-tenant one, or one over an in-memory store).
+async fn waiting_sessions_from_history(
+    state: &AppState,
+    filters: &FilterQuery,
+    org_id: &str,
+    team: Option<&str>,
+    allow_unscoped: bool,
+) -> anyhow::Result<Vec<WaitingSession>> {
     let mut sessions = state
         .session_store
         .list_sessions_for_team(filters, org_id, team, allow_unscoped)
@@ -1089,15 +1279,12 @@ async fn ranked_inbox(
         allow_unscoped,
         filters,
         &sessions,
+        None,
         |status| !dismisses(status),
     )
     .await?;
     sessions.extend(recorded);
-    let mut candidates = Vec::new();
-    let mut contexts = HashMap::new();
-    // The sessions paused on each tripped cap (`budget_pause::pause_key`),
-    // ordered by key so the items come out in one order on every read.
-    let mut budget_groups = std::collections::BTreeMap::<String, Vec<BudgetMember>>::new();
+    let mut waiting_sessions = Vec::new();
     // A Manager baseline's own sessions (its start and its feeds) are the
     // Manager's machinery, answered by the proxy and ended by their host:
     // never inbox items (`specs/Manager-Agent.md` § the proxy-fed baseline
@@ -1131,6 +1318,29 @@ async fn ranked_inbox(
             continue;
         };
         let cache_warmth = state.cache_warmth.session_warmth(&session, load).await;
+        waiting_sessions.push(WaitingSession {
+            session,
+            waiting,
+            cache_warmth,
+        });
+    }
+    Ok(waiting_sessions)
+}
+
+/// Rank `waiting` at the server clock's now: one item per session, the
+/// sessions paused on one tripped cap folded into one item.
+async fn rank_waiting_sessions(state: &AppState, waiting: Vec<WaitingSession>) -> RankedInbox {
+    let mut candidates = Vec::new();
+    let mut contexts = HashMap::new();
+    // The sessions paused on each tripped cap (`budget_pause::pause_key`),
+    // ordered by key so the items come out in one order on every read.
+    let mut budget_groups = std::collections::BTreeMap::<String, Vec<BudgetMember>>::new();
+    for WaitingSession {
+        session,
+        waiting,
+        cache_warmth,
+    } in waiting
+    {
         if let Some(pause) = waiting.budget.clone() {
             // Folded with the other sessions paused on the same cap below.
             let campaign = crate::budget_pause::session_campaign(state, &session).await;
@@ -1194,11 +1404,12 @@ async fn ranked_inbox(
             Some((item, context))
         })
         .collect();
-    Ok(RankedInbox {
+    RankedInbox {
         items,
         now,
         next_change_at,
-    })
+        completeness: None,
+    }
 }
 
 /// The one item of the sessions paused on one tripped cap
@@ -1781,6 +1992,10 @@ pub(crate) fn merge_fleet_inboxes(
         generated_at: local.generated_at,
         next_change_at,
         degraded,
+        // How complete this server's own wait state is: a connected server's
+        // is its own, and its items are listed as it serves them.
+        backfill: local.backfill,
+        unknown: local.unknown,
     }
 }
 

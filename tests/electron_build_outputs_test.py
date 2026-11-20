@@ -35,6 +35,9 @@ ROOT = Path(__file__).resolve().parents[1]
 APP = ROOT / "electron-app"
 CHECK = APP / "scripts/check-build-outputs.mjs"
 HOOK = APP / "build-resources/beforePack.cjs"
+AH_LIB_CHECK = APP / "scripts/check-ah-lib-runtime.mjs"
+# Modules beforePack.cjs requires beside itself.
+HOOK_HELPERS = (APP / "build-resources/appimage-toolset.cjs",)
 RELEASE_WORKFLOW = ROOT / ".github/workflows/release.yml"
 # The release recipes that are a thin call into a script; the build step is there.
 RECIPE_SCRIPTS = {"build-macos-electron-app": ROOT / "scripts/build-macos-electron-app.sh"}
@@ -101,16 +104,37 @@ def before_pack_hook_refuses_incomplete_build():
     )
     outputs = expected_outputs()
     with tempfile.TemporaryDirectory() as temporary:
-        # The hook resolves dist-electron beside itself, so run a copy of the
-        # real files in the same layout.
-        app = Path(temporary)
-        for source in (HOOK, CHECK):
+        # The hook resolves dist-electron beside itself and the repository
+        # (ah-lib/, target/) above electron-app/, so run a copy of the real
+        # files in the same layout: the hook, the helpers it requires and the
+        # checks it runs.
+        repo = Path(temporary)
+        app = repo / "electron-app"
+        for source in (HOOK, CHECK, AH_LIB_CHECK, *HOOK_HELPERS):
             destination = app / source.relative_to(APP)
             destination.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(source, destination)
-        call = f"require({json.dumps(str(app / HOOK.relative_to(APP)))}).default().catch(e => {{ console.error(e.message); process.exit(1); }})"
+        # A darwin context: the Linux-only AppImage toolset check is not under test here.
+        call = (
+            f"require({json.dumps(str(app / HOOK.relative_to(APP)))})"
+            ".default({electronPlatformName: 'darwin'})"
+            ".catch(e => { console.error(e.message); process.exit(1); })"
+        )
         populate(app / "dist-electron", outputs)
+        # What `just stage-ah-lib-runtime` leaves: compiled ah-lib and the staged packages.
+        workflow = repo / "ah-lib/dist/workflows/implement.js"
+        workflow.parent.mkdir(parents=True)
+        workflow.write_text("require('@agent-harbor/workflow-sdk');\n")
+        staged = repo / "target/ah-lib-runtime"
+        sdk = staged / "node_modules/@agent-harbor/workflow-sdk/package.json"
+        sdk.parent.mkdir(parents=True)
+        sdk.write_text("{}\n")
+        (staged / "manifest.json").write_text(json.dumps({"packages": ["@agent-harbor/workflow-sdk"]}))
         run(["node", "-e", call])
+        sdk.unlink()
+        refused = run(["node", "-e", call], expected=1)
+        assert "@agent-harbor/workflow-sdk/package.json" in refused.stderr, refused.stderr
+        sdk.write_text("{}\n")
         (app / "dist-electron/renderer/health-preload.mjs").unlink()
         refused = run(["node", "-e", call], expected=1)
         assert "renderer/health-preload.mjs" in refused.stderr, refused.stderr
