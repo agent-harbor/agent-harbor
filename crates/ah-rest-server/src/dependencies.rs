@@ -5869,6 +5869,7 @@ impl DefaultServerDependencies {
             side_effects,
             cache_warmth,
             proxy_usage: Default::default(),
+            watch_limits: Default::default(),
             context_asks: Default::default(),
             account_switches: Default::default(),
             inbox,
