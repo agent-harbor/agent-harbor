@@ -8762,7 +8762,7 @@ build-cli-linux-arm64:
 # Type-check, without codegen, the Windows x64 CLI packages build-cli-windows-x64
 # builds, with the same features and C toolchain environment. A crate that uses a
 # Unix-only API outside a `#[cfg(unix)]` item fails here in minutes instead of
-# after the WebUI and installer steps (issue
+# after the WebUI and installer steps (resolved issue, in git history:
 # issues/2026-11-20-ah-cli-does-not-compile-for-windows-ah-session-view-uses-the-unix-only-snapshots-daemon-client.org).
 # `--release` matches the build's profile, so the build scripts' outputs (the
 # vendored OpenSSL, whisper.cpp) are shared with the build that follows. Runs on
