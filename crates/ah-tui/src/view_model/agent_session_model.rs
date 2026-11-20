@@ -788,7 +788,7 @@ impl AgentSessionViewModel {
 
     pub fn scroll_down(&mut self, delta: usize) {
         self.clamp_scroll();
-        let max_scroll = self.activity.len().saturating_sub(self.viewport_rows);
+        let max_scroll = self.display_len().saturating_sub(self.viewport_rows);
         self.scroll = (self.scroll + delta).min(max_scroll);
         if self.scroll == max_scroll {
             self.auto_follow = true;
@@ -798,7 +798,9 @@ impl AgentSessionViewModel {
     }
 
     pub fn scroll_to_end(&mut self) {
-        self.scroll = self.activity.len().saturating_sub(self.viewport_rows);
+        // The scroll counts the rows the presentation shows (a collapsed
+        // group is one), as `visible_indices` does.
+        self.scroll = self.display_len().saturating_sub(self.viewport_rows);
         self.auto_follow = true;
         // Undock hero when at end of document
         self.is_hero_docked = false;
@@ -816,7 +818,8 @@ impl AgentSessionViewModel {
             return;
         }
 
-        let hero_idx = self.activity.len().saturating_sub(1);
+        // The hero's place among the shown rows (a collapsed group is one).
+        let hero_idx = self.display_len().saturating_sub(1);
         let viewport_end = self.scroll + self.viewport_rows;
 
         // Hero is out of view if its index is beyond the viewport
@@ -834,7 +837,7 @@ impl AgentSessionViewModel {
     /// returns an empty range, and the viewport goes blank (the "overscroll"
     /// bug observed in Codex sessions).
     fn clamp_scroll(&mut self) {
-        let max_scroll = self.activity.len().saturating_sub(self.viewport_rows);
+        let max_scroll = self.display_len().saturating_sub(self.viewport_rows);
         if self.scroll > max_scroll {
             self.scroll = max_scroll;
         }
@@ -882,6 +885,21 @@ impl AgentSessionViewModel {
         let scroll = self.scroll.min(max_scroll);
         let end = (scroll + self.viewport_rows).min(display.len());
         display[scroll..end].to_vec()
+    }
+
+    /// How many rows the presentation shows: what the scroll counts.
+    fn display_len(&self) -> usize {
+        self.display_indices().len()
+    }
+
+    /// The place among the shown rows of activity row `index`: its own, or
+    /// that of the collapsed group's card that holds it, else of the last
+    /// shown row before it.
+    fn display_position(display: &[usize], index: usize) -> usize {
+        match display.binary_search(&index) {
+            Ok(position) => position,
+            Err(insert) => insert.saturating_sub(1),
+        }
     }
 
     /// The activity rows in display order: a collapsed group by its first
@@ -1712,8 +1730,17 @@ impl AgentSessionViewModel {
             return;
         }
 
-        let current = self.selected.unwrap_or_else(|| self.activity.len().saturating_sub(1));
-        let viewport_bottom = (self.scroll + self.viewport_rows).min(self.activity.len());
+        // In the rows the presentation shows (AFP): a collapsed group is one
+        // stop, at its card; the scroll counts the same rows.
+        let display = self.display_indices();
+        if display.is_empty() {
+            return;
+        }
+        let current = match self.selected {
+            Some(selected) => Self::display_position(&display, selected),
+            None => display.len() - 1,
+        };
+        let viewport_bottom = (self.scroll + self.viewport_rows).min(display.len());
 
         // Off-screen re-entry: if selection is below viewport, jump to bottommost visible
         let new = if current >= viewport_bottom {
@@ -1724,7 +1751,7 @@ impl AgentSessionViewModel {
             current.saturating_sub(delta)
         };
 
-        self.selected = Some(new);
+        self.selected = Some(display[new]);
 
         // Adjust scroll if needed to keep selection visible
         if new < self.scroll {
@@ -1749,19 +1776,24 @@ impl AgentSessionViewModel {
             return;
         }
 
-        let max_idx = self.activity.len().saturating_sub(1);
-        let current = self.selected.unwrap_or(0);
+        let display = self.display_indices();
+        if display.is_empty() {
+            return;
+        }
+        let max_idx = display.len() - 1;
+        let current =
+            self.selected.map_or(0, |selected| Self::display_position(&display, selected));
 
         // Off-screen re-entry: if selection is above viewport, jump to topmost visible
         let new = if current < self.scroll {
             // Selection is above viewport - re-enter at top edge
-            self.scroll
+            self.scroll.min(max_idx)
         } else {
             // Normal navigation: move down by delta
             (current + delta).min(max_idx)
         };
 
-        self.selected = Some(new);
+        self.selected = Some(display[new]);
 
         // Adjust scroll if needed to keep selection visible
         let bottom = self.scroll + self.viewport_rows;
@@ -2485,5 +2517,81 @@ mod agent_question_tests {
             .filter(|r| matches!(r, AgentActivityRow::AgentQuestion(_)))
             .count();
         assert_eq!(count, 1, "duplicate park does not stack question cards");
+    }
+}
+
+#[cfg(test)]
+mod presentation_navigation_tests {
+    //! The scroll and the card selection count the rows the presentation shows
+    //! (specs/Activity-Feed-Presentation.md): a collapsed group is one row and
+    //! one stop, as `visible_indices` draws it.
+
+    use super::*;
+    use crate::view_model::task_execution::AgentActivityRow;
+
+    fn read(path: &str) -> AgentActivityRow {
+        AgentActivityRow::AgentRead {
+            file_path: path.into(),
+            range: None,
+        }
+    }
+
+    fn thought(text: &str) -> AgentActivityRow {
+        AgentActivityRow::AgentThought {
+            thought: text.into(),
+        }
+    }
+
+    /// A message, 20 reads, a message, 20 reads, a message: at the default
+    /// level five rows (the reads are two groups).
+    fn vm() -> AgentSessionViewModel {
+        let mut rows = vec![thought("start")];
+        rows.extend((0..20).map(|i| read(&format!("a{i}.rs"))));
+        rows.push(thought("middle"));
+        rows.extend((0..20).map(|i| read(&format!("b{i}.rs"))));
+        rows.push(thought("end"));
+        let mut model = AgentSessionViewModel::new(
+            "s".to_string(),
+            rows,
+            3,
+            Settings::default(),
+            None,
+            crate::theme::Theme::default(),
+        );
+        model.verbosity = 1;
+        model
+    }
+
+    #[test]
+    fn afp_the_scroll_counts_the_shown_rows() {
+        let mut model = vm();
+        assert_eq!(model.display_indices(), vec![0, 1, 21, 22, 42]);
+        model.scroll_to_end();
+        assert_eq!(model.visible_indices(), vec![21, 22, 42]);
+        // One step up moves the view at once: no dead keys for the folded rows.
+        model.scroll_up(1);
+        assert_eq!(model.visible_indices(), vec![1, 21, 22]);
+        model.scroll_down(1);
+        assert_eq!(model.visible_indices(), vec![21, 22, 42]);
+        assert!(model.auto_follow);
+    }
+
+    #[test]
+    fn afp_card_selection_steps_over_a_collapsed_group_as_one_card() {
+        let mut model = vm();
+        model.scroll_to_end();
+        model.select_card(42);
+        // The group of the second 20 reads is one stop, at its card.
+        model.move_selection_up(1);
+        assert_eq!(model.selected, Some(22));
+        model.move_selection_up(1);
+        assert_eq!(model.selected, Some(21));
+        // The first group's card, scrolled into view by one shown row.
+        model.move_selection_up(1);
+        assert_eq!(model.selected, Some(1));
+        assert_eq!(model.visible_indices(), vec![1, 21, 22]);
+        model.move_selection_down(3);
+        assert_eq!(model.selected, Some(42));
+        assert_eq!(model.visible_indices(), vec![21, 22, 42]);
     }
 }
