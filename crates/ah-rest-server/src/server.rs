@@ -1481,6 +1481,16 @@ impl Server {
                 "/feedback-client.js",
                 get(handlers::feedback::serve_feedback_client_js),
             )
+            // GET /feedback-kit.css, /feedback-kit.md - the feedback kit's
+            // stylesheet and its reference (Agent-Feedback.md § The feedback kit)
+            .route(
+                "/feedback-kit.css",
+                get(handlers::feedback::serve_feedback_kit_css),
+            )
+            .route(
+                "/feedback-kit.md",
+                get(handlers::feedback::serve_feedback_kit_md),
+            )
             // GET /feedback-deliveries?channel= - the feedback feed of one of
             // Agent Harbor's own surfaces (launcher, tray, WebUI, CLI)
             .route(

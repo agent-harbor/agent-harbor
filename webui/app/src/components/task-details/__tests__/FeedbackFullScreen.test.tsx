@@ -124,7 +124,7 @@ describe('full screen', () => {
     renderRequest(example('fb-release-demo'));
     fireEvent.click(screen.getByTestId('feedback-attachment-fullscreen'));
     expect(screen.getByTestId('feedback-fullscreen-video').getAttribute('src')).toBe(
-      '/feedback-content/fb-release-demo/assets/demo.webm',
+      '/api/v1/tasks/task-oauth2/feedback/fb-release-demo/content/assets/demo.webm',
     );
   });
 
@@ -166,7 +166,9 @@ describe('full screen', () => {
     const { onRespond, onCancel } = renderRequest(example('fb-memory-plot'));
     const inline = screen.getByTestId('feedback-form-frame') as HTMLIFrameElement;
     expect(inline.getAttribute('sandbox')).toBe('allow-scripts');
-    expect(inline.getAttribute('src')).toBe('/feedback-content/fb-memory-plot/');
+    expect(inline.getAttribute('src')).toBe(
+      '/api/v1/tasks/task-oauth2/feedback/fb-memory-plot/content/',
+    );
     fireEvent.click(screen.getByTestId('feedback-form-fullscreen'));
     const frame = screen
       .getByTestId('feedback-fullscreen-form')

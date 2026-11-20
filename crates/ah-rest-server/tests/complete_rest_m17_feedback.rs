@@ -520,6 +520,21 @@ async fn test_feedback_content_serving_security() -> anyhow::Result<()> {
     );
     assert!(helper.text().await?.contains("ah.feedback.v1"));
 
+    // The feedback kit beside the helper: its stylesheet and its reference.
+    for (path, content_type, needle) in [
+        ("feedback-kit.css", "text/css; charset=utf-8", ".ah-actions"),
+        (
+            "feedback-kit.md",
+            "text/markdown; charset=utf-8",
+            "data-ah-submit",
+        ),
+    ] {
+        let kit = http.get(format!("{}/api/v1/{path}", server.base_url)).send().await?;
+        assert_eq!(kit.status(), StatusCode::OK, "{path}");
+        assert_eq!(kit.headers()["content-type"], content_type, "{path}");
+        assert!(kit.text().await?.contains(needle), "{path}");
+    }
+
     let traversal_status = raw_http_get_status(
         &server.base_url,
         &format!(

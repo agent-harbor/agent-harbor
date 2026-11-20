@@ -16,6 +16,7 @@
 //! - GET /api/v1/tasks/{id}/feedback/{fid}/content - List feedback content
 //! - GET/PUT/DELETE /api/v1/tasks/{id}/feedback/{fid}/content/*path - Manage feedback content
 //! - GET /api/v1/feedback-client.js - Serve custom-form iframe helper
+//! - GET /api/v1/feedback-kit.css, /api/v1/feedback-kit.md - Serve the feedback kit
 //! - GET /api/v1/feedback-deliveries?channel= - A surface's feedback feed
 //!
 //! Every request is delivered on the channel its task arrived on, and its
@@ -64,62 +65,12 @@ const FEEDBACK_CLIENT_CACHE_CONTROL: &str = "public, max-age=31536000, immutable
 const FEEDBACK_CLIENT_VERSION: &str = "1.0.0";
 const FEEDBACK_PROTOCOL: &str = "ah.feedback.v1";
 
-const FEEDBACK_CLIENT_JS: &str = r#"(function () {
-  'use strict';
-  const protocol = 'ah.feedback.v1';
-  const version = '1.0.0';
-  const match = window.location.pathname.match(/\/tasks\/([^/]+)\/feedback\/([^/]+)\/content(?:\/|$)/);
-  const taskId = match ? decodeURIComponent(match[1]) : '';
-  const feedbackId = match ? decodeURIComponent(match[2]) : '';
-  const initHandlers = [];
-  let initialized = false;
-  function envelope(type, payload) {
-    const message = { protocol, version, type, feedbackId };
-    if (payload !== undefined) message.payload = payload;
-    return message;
-  }
-  function post(type, payload) {
-    window.parent.postMessage(envelope(type, payload), '*');
-  }
-  window.addEventListener('message', function (event) {
-    const data = event.data;
-    if (!data || data.protocol !== protocol || data.feedbackId !== feedbackId || data.type !== 'ah.feedback.init') return;
-    initialized = true;
-    initHandlers.forEach(function (handler) {
-      handler(data.payload || {}, event);
-    });
-  });
-  window.AhFeedback = {
-    protocol,
-    version,
-    taskId,
-    feedbackId,
-    ready: function () { post('ah.feedback.ready'); },
-    resize: function (payload) { post('ah.feedback.resize', payload || {}); },
-    submit: function (response, annotations) {
-      const payload = { response };
-      if (annotations !== undefined) payload.annotations = annotations;
-      post('ah.feedback.submit', payload);
-    },
-    cancel: function () { post('ah.feedback.cancel'); },
-    log: function (level, message) { post('ah.feedback.log', { level: level || 'info', message: String(message || '') }); },
-    onInit: function (handler) { if (typeof handler === 'function') initHandlers.push(handler); }
-  };
-  if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', function () { window.AhFeedback.ready(); }, { once: true });
-  } else {
-    window.AhFeedback.ready();
-  }
-  let readyAttempts = 0;
-  const readyTimer = window.setInterval(function () {
-    if (initialized || readyAttempts >= 20) {
-      window.clearInterval(readyTimer);
-      return;
-    }
-    readyAttempts += 1;
-    window.AhFeedback.ready();
-  }, 250);
-}());"#;
+/// The custom-form helper and the feedback kit (specs/Agent-Feedback.md § The
+/// feedback kit): one copy each, in assets/feedback-kit/, which the WebUI's
+/// mock server and Storybook stand-ins serve too.
+const FEEDBACK_CLIENT_JS: &str = include_str!("../../../../assets/feedback-kit/feedback-client.js");
+const FEEDBACK_KIT_CSS: &str = include_str!("../../../../assets/feedback-kit/feedback-kit.css");
+const FEEDBACK_KIT_MD: &str = include_str!("../../../../assets/feedback-kit/feedback-kit.md");
 
 // =============================================================================
 // Type conversions between ah_rest_api_contract and ah_local_db
@@ -390,12 +341,17 @@ fn response_with_feedback_content_headers(
     response
 }
 
-fn response_with_feedback_client_headers(mut response: Response) -> Response {
+fn response_with_feedback_client_headers(response: Response) -> Response {
+    response_with_feedback_kit_headers(response, "application/javascript; charset=utf-8")
+}
+
+/// The headers of the helper and of each file of the feedback kit.
+fn response_with_feedback_kit_headers(
+    mut response: Response,
+    content_type: &'static str,
+) -> Response {
     let headers = response.headers_mut();
-    headers.insert(
-        CONTENT_TYPE,
-        HeaderValue::from_static("application/javascript; charset=utf-8"),
-    );
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
     headers.insert(
         HeaderName::from_static("x-content-type-options"),
         HeaderValue::from_static("nosniff"),
@@ -1868,11 +1824,68 @@ pub async fn serve_feedback_client_js() -> Response<Body> {
     response_with_feedback_client_headers(response)
 }
 
+/// The feedback kit's stylesheet.
+///
+/// GET /api/v1/feedback-kit.css
+pub async fn serve_feedback_kit_css() -> Response<Body> {
+    let response = (
+        StatusCode::OK,
+        Body::from(FEEDBACK_KIT_CSS.as_bytes().to_vec()),
+    )
+        .into_response();
+    response_with_feedback_kit_headers(response, "text/css; charset=utf-8")
+}
+
+/// The feedback kit's reference, the instructions a form-authoring agent is given.
+///
+/// GET /api/v1/feedback-kit.md
+pub async fn serve_feedback_kit_md() -> Response<Body> {
+    let response = (
+        StatusCode::OK,
+        Body::from(FEEDBACK_KIT_MD.as_bytes().to_vec()),
+    )
+        .into_response();
+    response_with_feedback_kit_headers(response, "text/markdown; charset=utf-8")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use ah_local_db::{CreateTaskParams, TaskId, TaskStore};
     use ah_rest_api_contract::{ChannelOrigin, FeedbackDeliveryMode, builtin_channel};
+
+    /// The helper and the kit are served from the one copy in
+    /// assets/feedback-kit/, each with its content type.
+    #[tokio::test]
+    async fn serves_the_feedback_kit_files_with_their_content_types() {
+        for (response, content_type, asset) in [
+            (
+                serve_feedback_client_js().await,
+                "application/javascript; charset=utf-8",
+                FEEDBACK_CLIENT_JS,
+            ),
+            (
+                serve_feedback_kit_css().await,
+                "text/css; charset=utf-8",
+                FEEDBACK_KIT_CSS,
+            ),
+            (
+                serve_feedback_kit_md().await,
+                "text/markdown; charset=utf-8",
+                FEEDBACK_KIT_MD,
+            ),
+        ] {
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()[CONTENT_TYPE], content_type);
+            assert_eq!(response.headers()["x-content-type-options"], "nosniff");
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.expect("body");
+            assert_eq!(body, asset.as_bytes());
+        }
+        assert!(FEEDBACK_CLIENT_JS.contains("ah.feedback.v1"));
+        assert!(FEEDBACK_CLIENT_JS.contains("data-ah-submit"));
+        assert!(FEEDBACK_KIT_CSS.contains(".ah-compare"));
+        assert!(FEEDBACK_KIT_MD.contains("AhFeedback.chart"));
+    }
 
     /// A server state over an in-memory database with two tasks: one that
     /// recorded the launcher as its origin when it was created, and one

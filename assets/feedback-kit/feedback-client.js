@@ -1,0 +1,650 @@
+/*
+ * Copyright 2026 Schelling Point Labs Inc
+ * SPDX-License-Identifier: AGPL-3.0-only
+ *
+ * The custom-form helper (specs/Agent-Feedback.md § Helper library and § The
+ * feedback kit), served at GET /api/v1/feedback-client.js. It speaks the
+ * `ah.feedback.v1` postMessage protocol for the page, and adds the kit's
+ * declarative layer: the named fields are collected and typed, a
+ * <button data-ah-submit> submits them, data-ah-required blocks the submit
+ * until filled, the frame's height follows the page, and
+ * AhFeedback.chart(el, spec) draws line, bar and scatter charts as inline SVG.
+ * The reference is feedback-kit.md.
+ */
+(function () {
+  'use strict';
+  var protocol = 'ah.feedback.v1';
+  // The protocol's message version (the parent accepts 1.0.0 only).
+  var version = '1.0.0';
+  var kitVersion = '1.1.0';
+  var match = window.location.pathname.match(
+    /\/tasks\/([^/]+)\/feedback\/([^/]+)\/content(?:\/|$)/,
+  );
+  var taskId = match ? decodeURIComponent(match[1]) : '';
+  var feedbackId = match ? decodeURIComponent(match[2]) : '';
+  var initHandlers = [];
+  var initialized = false;
+  var context = null;
+  var SVG_NS = 'http://www.w3.org/2000/svg';
+
+  function envelope(type, payload) {
+    var message = { protocol: protocol, version: version, type: type, feedbackId: feedbackId };
+    if (payload !== undefined) message.payload = payload;
+    return message;
+  }
+  function post(type, payload) {
+    window.parent.postMessage(envelope(type, payload), '*');
+  }
+
+  window.addEventListener('message', function (event) {
+    var data = event.data;
+    if (
+      !data ||
+      data.protocol !== protocol ||
+      data.feedbackId !== feedbackId ||
+      data.type !== 'ah.feedback.init'
+    )
+      return;
+    initialized = true;
+    context = data.payload || {};
+    // The kit's tokens follow the theme the parent sends.
+    if (context.theme === 'dark' || context.theme === 'light') {
+      document.documentElement.setAttribute('data-theme', context.theme);
+    }
+    initHandlers.forEach(function (handler) {
+      handler(context, event);
+    });
+    redrawCharts();
+  });
+
+  // ------------------------------------------------------------ fields --
+
+  var FIELD_SELECTOR = 'input[name], select[name], textarea[name]';
+
+  function fieldsOf(root) {
+    return Array.prototype.filter.call(
+      (root || document).querySelectorAll(FIELD_SELECTOR),
+      function (el) {
+        return !el.disabled && !/^(button|submit|reset|image|file)$/i.test(el.type || '');
+      },
+    );
+  }
+
+  function typed(el, raw) {
+    var as = el.getAttribute('data-ah-type');
+    if (as === 'string') return raw;
+    if (as === 'number' || (!as && /^(number|range)$/i.test(el.type || ''))) {
+      return raw === '' || raw === null ? null : Number(raw);
+    }
+    if (as === 'boolean') return raw === true || raw === 'true' || raw === 'on' || raw === '1';
+    if (as === 'json') {
+      try {
+        return JSON.parse(raw);
+      } catch {
+        return raw;
+      }
+    }
+    return raw;
+  }
+
+  /**
+   * The values of every named control: numbers for number and range inputs,
+   * a boolean for a lone checkbox, an array for checkboxes sharing a name, a
+   * multi-select or any other repeated name, the checked value (or null) for
+   * radios. `data-ah-type="number|boolean|json|string"` overrides the type.
+   */
+  function values(root) {
+    var groups = {};
+    var order = [];
+    fieldsOf(root).forEach(function (el) {
+      if (!groups[el.name]) {
+        groups[el.name] = [];
+        order.push(el.name);
+      }
+      groups[el.name].push(el);
+    });
+    var out = {};
+    order.forEach(function (name) {
+      var els = groups[name];
+      var first = els[0];
+      var type = (first.type || '').toLowerCase();
+      if (type === 'radio') {
+        var checked = els.filter(function (el) {
+          return el.checked;
+        })[0];
+        out[name] = checked ? typed(checked, checked.value) : null;
+      } else if (type === 'checkbox') {
+        if (els.length === 1 && !first.hasAttribute('data-ah-multiple')) {
+          out[name] = first.hasAttribute('data-ah-type')
+            ? first.checked
+              ? typed(first, first.value)
+              : null
+            : first.checked;
+        } else {
+          out[name] = els
+            .filter(function (el) {
+              return el.checked;
+            })
+            .map(function (el) {
+              return typed(el, el.value);
+            });
+        }
+      } else if (first.tagName === 'SELECT' && first.multiple) {
+        out[name] = Array.prototype.filter
+          .call(first.options, function (o) {
+            return o.selected;
+          })
+          .map(function (o) {
+            return typed(first, o.value);
+          });
+      } else if (els.length > 1) {
+        out[name] = els.map(function (el) {
+          return typed(el, el.value);
+        });
+      } else {
+        out[name] = typed(first, first.value);
+      }
+    });
+    return out;
+  }
+
+  function filled(name, root) {
+    var els = fieldsOf(root).filter(function (el) {
+      return el.name === name;
+    });
+    if (!els.length) return true;
+    var type = (els[0].type || '').toLowerCase();
+    if (type === 'radio' || type === 'checkbox') {
+      return els.some(function (el) {
+        return el.checked;
+      });
+    }
+    if (els[0].tagName === 'SELECT' && els[0].multiple) {
+      return Array.prototype.some.call(els[0].options, function (o) {
+        return o.selected && o.value !== '';
+      });
+    }
+    return els.some(function (el) {
+      return String(el.value).trim() !== '';
+    });
+  }
+
+  /** The names of the required fields not filled yet (`data-ah-required` on a field or its fieldset). */
+  function missing(root) {
+    var names = [];
+    Array.prototype.forEach.call(
+      (root || document).querySelectorAll('[data-ah-required]'),
+      function (holder) {
+        var named = holder.matches(FIELD_SELECTOR) ? [holder] : fieldsOf(holder);
+        named.forEach(function (el) {
+          if (names.indexOf(el.name) < 0 && !filled(el.name, root)) names.push(el.name);
+        });
+      },
+    );
+    return names;
+  }
+
+  function markMissing(names) {
+    fieldsOf().forEach(function (el) {
+      if (names.indexOf(el.name) >= 0) el.setAttribute('aria-invalid', 'true');
+      else if (el.getAttribute('aria-invalid') === 'true') el.removeAttribute('aria-invalid');
+    });
+  }
+
+  function refreshSubmit() {
+    var blocked = missing().length > 0;
+    Array.prototype.forEach.call(document.querySelectorAll('[data-ah-submit]'), function (b) {
+      b.disabled = blocked;
+      if (blocked) b.setAttribute('aria-disabled', 'true');
+      else b.removeAttribute('aria-disabled');
+    });
+  }
+
+  function submitFrom(button) {
+    var names = missing();
+    markMissing(names);
+    if (names.length) {
+      var first = fieldsOf().filter(function (el) {
+        return el.name === names[0];
+      })[0];
+      if (first && first.focus) first.focus();
+      return false;
+    }
+    var response = values();
+    // The pressed button's own name and value, as an HTML form's submitter.
+    if (button && button.name) response[button.name] = typed(button, button.value);
+    window.AhFeedback.submit(response);
+    return true;
+  }
+
+  document.addEventListener('click', function (event) {
+    var target = event.target && event.target.closest ? event.target : null;
+    if (!target) return;
+    var submit = target.closest('[data-ah-submit]');
+    if (submit) {
+      event.preventDefault();
+      submitFrom(submit);
+      return;
+    }
+    if (target.closest('[data-ah-cancel]')) {
+      event.preventDefault();
+      window.AhFeedback.cancel();
+    }
+  });
+  // A <form> never navigates (the CSP forbids it): Enter submits through the kit.
+  document.addEventListener('submit', function (event) {
+    event.preventDefault();
+    var button = event.target.querySelector('[data-ah-submit]');
+    if (button) submitFrom(button);
+  });
+  ['input', 'change'].forEach(function (type) {
+    document.addEventListener(type, function () {
+      if (document.querySelector('[aria-invalid="true"]')) markMissing(missing());
+      refreshSubmit();
+    });
+  });
+
+  // ------------------------------------------------------------ resize --
+
+  var lastHeight = 0;
+  var resizeQueued = false;
+  function measuredHeight() {
+    var doc = document.documentElement;
+    var body = document.body;
+    return Math.ceil(
+      Math.max(
+        doc ? doc.scrollHeight : 0,
+        body ? body.scrollHeight : 0,
+        body ? body.getBoundingClientRect().bottom : 0,
+      ),
+    );
+  }
+  function autoResize() {
+    if (resizeQueued) return;
+    resizeQueued = true;
+    (window.requestAnimationFrame || window.setTimeout)(function () {
+      resizeQueued = false;
+      var height = measuredHeight();
+      if (height > 0 && Math.abs(height - lastHeight) > 1) {
+        lastHeight = height;
+        post('ah.feedback.resize', { height: height });
+      }
+    });
+  }
+
+  // ------------------------------------------------------------- chart --
+
+  var charts = [];
+
+  function niceStep(span, count) {
+    var raw = span / Math.max(1, count);
+    var power = Math.pow(10, Math.floor(Math.log10(raw || 1)));
+    var unit = raw / power;
+    return (unit <= 1 ? 1 : unit <= 2 ? 2 : unit <= 5 ? 5 : 10) * power;
+  }
+  function ticks(min, max, count) {
+    if (min === max) {
+      min -= 1;
+      max += 1;
+    }
+    var step = niceStep(max - min, count);
+    var start = Math.floor(min / step) * step;
+    var end = Math.ceil(max / step) * step;
+    var out = [];
+    for (var v = start; v <= end + step / 2; v += step) out.push(Number(v.toPrecision(12)));
+    return out;
+  }
+  function format(value) {
+    if (typeof value !== 'number') return String(value);
+    var abs = Math.abs(value);
+    if (abs >= 1e6) return Number((value / 1e6).toPrecision(3)) + 'M';
+    if (abs >= 1e4) return Number((value / 1e3).toPrecision(3)) + 'k';
+    return String(Number(value.toPrecision(4)));
+  }
+  function node(parent, name, attrs, text) {
+    var el = document.createElementNS(SVG_NS, name);
+    for (var key in attrs) if (attrs[key] !== undefined) el.setAttribute(key, attrs[key]);
+    if (text !== undefined) el.textContent = text;
+    parent.appendChild(el);
+    return el;
+  }
+  function color(index, series) {
+    return series && series.color ? series.color : 'var(--ah-chart-' + ((index % 6) + 1) + ')';
+  }
+
+  /**
+   * Draws `spec` into `el` as inline SVG in the kit's palette:
+   * `{type: 'line'|'bar'|'scatter', x: [...], series: [{name, values}],
+   *   xLabel?, yLabel?, height?, yMin?, yMax?, markers?: [{x, label?}]}`.
+   * A line or scatter chart with numeric x is drawn to scale; categories are
+   * spaced evenly; bars are grouped by series. Returns `{update(spec)}`.
+   */
+  function draw(el, spec) {
+    var type = spec.type || 'line';
+    var series = spec.series || [];
+    var xs =
+      spec.x ||
+      (series[0]
+        ? series[0].values.map(function (_, i) {
+            return i;
+          })
+        : []);
+    var numericX =
+      type !== 'bar' &&
+      xs.every(function (v) {
+        return typeof v === 'number' && isFinite(v);
+      });
+    var width = Math.max(240, Math.round(el.clientWidth || spec.width || 640));
+    var height = spec.height || Math.round(Math.min(320, Math.max(180, width * 0.42)));
+    var L = 52,
+      R = 16,
+      T = 12,
+      B = spec.xLabel ? 44 : 30;
+    var all = [];
+    series.forEach(function (s) {
+      s.values.forEach(function (v) {
+        if (typeof v === 'number' && isFinite(v)) all.push(v);
+      });
+    });
+    var yMin =
+      spec.yMin !== undefined
+        ? spec.yMin
+        : Math.min.apply(null, all.concat(type === 'bar' ? [0] : []));
+    var yMax = spec.yMax !== undefined ? spec.yMax : Math.max.apply(null, all);
+    if (!all.length) {
+      yMin = 0;
+      yMax = 1;
+    }
+    var yTicks = ticks(yMin, yMax, 4);
+    yMin = Math.min(yMin, yTicks[0]);
+    yMax = Math.max(yMax, yTicks[yTicks.length - 1]);
+    var plotW = width - L - R;
+    var plotH = height - T - B;
+    var y = function (v) {
+      return T + plotH - ((v - yMin) / (yMax - yMin || 1)) * plotH;
+    };
+    var xMin = numericX ? Math.min.apply(null, xs) : 0;
+    var xMax = numericX ? Math.max.apply(null, xs) : 0;
+    var band = plotW / Math.max(1, xs.length);
+    var x = function (v, i) {
+      if (numericX) return L + ((v - xMin) / (xMax - xMin || 1)) * plotW;
+      return L + band * (i + 0.5);
+    };
+
+    el.textContent = '';
+    el.classList.add('ah-chart');
+    var svg = node(el, 'svg', {
+      viewBox: '0 0 ' + width + ' ' + height,
+      role: 'img',
+      'aria-label':
+        spec.title || [spec.yLabel, spec.xLabel].filter(Boolean).join(' by ') || 'chart',
+      'font-family': 'inherit',
+      'font-size': 11,
+    });
+    yTicks.forEach(function (t) {
+      node(svg, 'line', {
+        x1: L,
+        x2: width - R,
+        y1: y(t),
+        y2: y(t),
+        style: 'stroke: var(--ah-chart-grid)',
+      });
+      node(
+        svg,
+        'text',
+        { x: L - 6, y: y(t) + 4, 'text-anchor': 'end', style: 'fill: var(--ah-chart-axis)' },
+        format(t),
+      );
+    });
+    var xTickValues = numericX ? ticks(xMin, xMax, Math.max(2, Math.floor(plotW / 80))) : xs;
+    var every = numericX
+      ? 1
+      : Math.max(1, Math.ceil(xs.length / Math.max(1, Math.floor(plotW / 60))));
+    xTickValues.forEach(function (v, i) {
+      if (numericX && (v < xMin || v > xMax)) return;
+      if (!numericX && i % every) return;
+      node(
+        svg,
+        'text',
+        {
+          x: x(v, i),
+          y: T + plotH + 16,
+          'text-anchor': 'middle',
+          style: 'fill: var(--ah-chart-axis)',
+        },
+        format(v),
+      );
+    });
+    node(svg, 'line', {
+      x1: L,
+      x2: width - R,
+      y1: T + plotH,
+      y2: T + plotH,
+      style: 'stroke: var(--ah-chart-axis)',
+    });
+    if (spec.xLabel) {
+      node(
+        svg,
+        'text',
+        {
+          x: L + plotW / 2,
+          y: height - 4,
+          'text-anchor': 'middle',
+          style: 'fill: var(--ah-text-secondary)',
+        },
+        spec.xLabel,
+      );
+    }
+    if (spec.yLabel) {
+      node(
+        svg,
+        'text',
+        {
+          x: 12,
+          y: T + plotH / 2,
+          'text-anchor': 'middle',
+          transform: 'rotate(-90 12 ' + (T + plotH / 2) + ')',
+          style: 'fill: var(--ah-text-secondary)',
+        },
+        spec.yLabel,
+      );
+    }
+
+    series.forEach(function (s, si) {
+      var stroke = color(si, s);
+      if (type === 'bar') {
+        var groupW = band * 0.72;
+        var barW = groupW / Math.max(1, series.length);
+        s.values.forEach(function (v, i) {
+          if (typeof v !== 'number') return;
+          var base = y(Math.min(Math.max(0, yMin), yMax));
+          var end = y(v);
+          node(svg, 'rect', {
+            x: L + band * i + (band - groupW) / 2 + barW * si,
+            y: Math.min(end, base),
+            width: Math.max(1, barW - 2),
+            height: Math.max(1, Math.abs(base - end)),
+            rx: 2,
+            style: 'fill: ' + stroke,
+            'data-series': s.name,
+          }).appendChild(document.createElementNS(SVG_NS, 'title')).textContent =
+            (s.name ? s.name + ': ' : '') + format(v);
+        });
+        return;
+      }
+      var points = [];
+      s.values.forEach(function (v, i) {
+        if (typeof v === 'number' && isFinite(v)) points.push([x(xs[i], i), y(v), v, xs[i]]);
+      });
+      if (type === 'line') {
+        node(svg, 'path', {
+          d: points
+            .map(function (p, i) {
+              return (i ? 'L' : 'M') + p[0].toFixed(1) + ' ' + p[1].toFixed(1);
+            })
+            .join(' '),
+          fill: 'none',
+          'stroke-width': 2.25,
+          'stroke-linejoin': 'round',
+          'stroke-dasharray': s.dashed ? '6 4' : undefined,
+          style: 'stroke: ' + stroke,
+          'data-series': s.name,
+        });
+      }
+      if (type === 'scatter' || points.length <= 24) {
+        points.forEach(function (p) {
+          node(svg, 'circle', {
+            cx: p[0].toFixed(1),
+            cy: p[1].toFixed(1),
+            r: type === 'scatter' ? 4 : 2.5,
+            style: 'fill: ' + stroke,
+            'data-series': s.name,
+          }).appendChild(document.createElementNS(SVG_NS, 'title')).textContent =
+            (s.name ? s.name + ': ' : '') + format(p[3]) + ', ' + format(p[2]);
+        });
+      }
+    });
+
+    (spec.markers || []).forEach(function (m) {
+      var index = xs.indexOf(m.x);
+      var mx = numericX ? x(m.x, 0) : x(m.x, index < 0 ? 0 : index);
+      node(svg, 'line', {
+        x1: mx,
+        x2: mx,
+        y1: T,
+        y2: T + plotH,
+        'stroke-dasharray': '3 3',
+        style: 'stroke: var(--ah-text-secondary)',
+        'data-marker': String(m.x),
+      });
+      if (m.label) {
+        node(
+          svg,
+          'text',
+          {
+            x: mx + 4,
+            y: T + 10,
+            style: 'fill: var(--ah-text-secondary)',
+          },
+          m.label,
+        );
+      }
+    });
+
+    if (series.length > 1 || (series[0] && series[0].name && spec.legend !== false)) {
+      var legend = document.createElement('div');
+      legend.className = 'ah-chart-legend';
+      series.forEach(function (s, si) {
+        var item = document.createElement('span');
+        var swatch = document.createElement('i');
+        swatch.style.background = color(si, s);
+        item.appendChild(swatch);
+        item.appendChild(document.createTextNode(s.name || 'Series ' + (si + 1)));
+        legend.appendChild(item);
+      });
+      el.appendChild(legend);
+    }
+    autoResize();
+    return svg;
+  }
+
+  function chart(el, spec) {
+    if (typeof el === 'string') el = document.querySelector(el);
+    if (!el) throw new Error('AhFeedback.chart: no element');
+    var entry = { el: el, spec: spec };
+    charts.push(entry);
+    draw(el, spec);
+    return {
+      element: el,
+      update: function (next) {
+        entry.spec = next;
+        draw(el, next);
+      },
+    };
+  }
+
+  function redrawCharts() {
+    charts.forEach(function (entry) {
+      draw(entry.el, entry.spec);
+    });
+  }
+
+  // --------------------------------------------------------------- API --
+
+  window.AhFeedback = {
+    protocol: protocol,
+    version: version,
+    kitVersion: kitVersion,
+    taskId: taskId,
+    feedbackId: feedbackId,
+    /** The context of `ah.feedback.init` (theme, locale, …), or null before it. */
+    context: function () {
+      return context;
+    },
+    ready: function () {
+      post('ah.feedback.ready');
+    },
+    /** With no argument, the page's own height (the kit does this by itself as the page changes). */
+    resize: function (payload) {
+      if (payload === undefined) {
+        lastHeight = measuredHeight();
+        post('ah.feedback.resize', { height: lastHeight });
+        return;
+      }
+      post('ah.feedback.resize', payload || {});
+    },
+    submit: function (response, annotations) {
+      var payload = { response: response };
+      if (annotations !== undefined) payload.annotations = annotations;
+      post('ah.feedback.submit', payload);
+    },
+    cancel: function () {
+      post('ah.feedback.cancel');
+    },
+    log: function (level, message) {
+      post('ah.feedback.log', { level: level || 'info', message: String(message || '') });
+    },
+    onInit: function (handler) {
+      if (typeof handler !== 'function') return;
+      initHandlers.push(handler);
+      if (initialized) handler(context);
+    },
+    /** The typed values of the named fields (what data-ah-submit sends). */
+    values: values,
+    /** The names of the required fields not filled yet. */
+    missing: missing,
+    chart: chart,
+  };
+
+  function start() {
+    refreshSubmit();
+    window.AhFeedback.ready();
+    autoResize();
+    if (typeof ResizeObserver === 'function') {
+      var observer = new ResizeObserver(autoResize);
+      observer.observe(document.documentElement);
+      if (document.body) observer.observe(document.body);
+    }
+    window.addEventListener('load', autoResize);
+    var width = window.innerWidth;
+    window.addEventListener('resize', function () {
+      if (window.innerWidth === width) return;
+      width = window.innerWidth;
+      redrawCharts();
+    });
+  }
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', start, { once: true });
+  } else {
+    start();
+  }
+  var readyAttempts = 0;
+  var readyTimer = window.setInterval(function () {
+    if (initialized || readyAttempts >= 20) {
+      window.clearInterval(readyTimer);
+      return;
+    }
+    readyAttempts += 1;
+    window.AhFeedback.ready();
+  }, 250);
+})();
