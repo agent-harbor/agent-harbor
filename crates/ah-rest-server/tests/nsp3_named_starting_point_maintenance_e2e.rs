@@ -510,6 +510,7 @@ async fn e2e_nsp3_tracked_ref_move_refreshes_without_operator_steps() {
             backend: SandboxKind::Local,
             host_os: "linux".to_string(),
             fallback: None,
+            focus: None,
         })
         .expect("a session view of the published starting point");
     let command = sandbox_core::SessionCommand::new([
