@@ -14,6 +14,7 @@ import { ActivityCard } from '@agent-harbor/webui-shared/components/task-details
 
 import { CitationChips } from '../markdown/CitationChips';
 import { Markdown } from '../markdown/Markdown';
+import { modelLabel, modelTooltip } from '@agent-harbor/webui-shared/lib/model-display-name';
 
 export interface ConversationTurnCardProps {
   /** Who spoke, as shown (`user`, `assistant`, `You`, `Manager`). */
@@ -47,7 +48,8 @@ export function ConversationTurnCard(props: ConversationTurnCardProps): JSX.Elem
         type={props.mine ? 'user' : 'thought'}
         title={props.speaker}
         senderName={props.speaker}
-        actionLabel={props.model ?? undefined}
+        actionLabel={modelLabel(props.model) || undefined}
+        actionTitle={modelTooltip(props.model)}
         timestamp={props.timestamp ?? ''}
         index={props.index}
         meta={props.meta}

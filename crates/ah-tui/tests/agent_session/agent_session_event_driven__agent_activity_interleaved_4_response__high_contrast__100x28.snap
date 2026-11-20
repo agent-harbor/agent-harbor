@@ -3,7 +3,7 @@ source: crates/ah-tui/tests/agent_session_event_driven.rs
 expression: snapshot
 ---
 ╔════════════════════════════════════════════════════════════════════════════════════════════════════╗
-║ Agent Activity  interleaved-session                                                                ║
+║ Agent Activity  interleaved-session  · Default                                                     ║
 ║                                                                                                    ║
 ║     ╭───────────╮                                                            ╭───┬───┬───────╮     ║
 ║   ╭─┤ YOU WROTE ├────────────────────────────────────────────────────────────┤ ❐ │ ▼ │ --:-- ├─╮   ║

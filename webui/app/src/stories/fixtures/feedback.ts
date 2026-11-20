@@ -12,6 +12,8 @@
 
 import type { FeedbackResponseItem } from '@agent-harbor/webui-shared/api';
 
+import { feedbackContentPath } from './feedback-templates';
+
 const svg = (body: string, width = 480, height = 300) =>
   `data:image/svg+xml;utf8,${encodeURIComponent(
     `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}" font-family="sans-serif">${body}</svg>`,
@@ -198,15 +200,10 @@ export function manyFeedbackRequests(
 }
 
 /**
- * Where the stand-in content directories are served (Storybook's static
- * `feedback-content/`, standing in for `GET …/feedback/{id}/content/{path}`).
- */
-const CONTENT_ROOT = '/feedback-content';
-
-/**
  * The richer agent-written questions (Agent-Feedback.md § WebUI presentation;
- * TDP-AREQ22 amended 2026-11-19, later), each backed by a real content
- * directory under `fixtures/feedback-content/<id>/` and rendered in the
+ * TDP-AREQ22 amended 2026-11-19, later), each backed by a feedback-kit
+ * template (assets/feedback-kit/templates/, `STAND_IN_FEEDBACK_TEMPLATES`),
+ * built on the kit's stylesheet and helper, and rendered in the
  * sandboxed iframe under the spec's CSP and postMessage protocol:
  * - an interactive `custom_form` that plots cost and throughput against a
  *   memory-budget slider and posts its JSON;
@@ -219,7 +216,8 @@ export function richQuestionExamples(
   taskId = 'task-oauth2',
 ): FeedbackResponseItem[] {
   const base = { taskId, sessionId, status: 'pending', createdAt: STAMP, updatedAt: STAMP };
-  const content = (id: string) => ({ self: '', content: `${CONTENT_ROOT}/${id}/` });
+  // Each content directory is a feedback-kit template, at the REST route's path.
+  const content = (id: string) => ({ self: '', content: feedbackContentPath(taskId, id) });
   const layout = (id: 'a' | 'b' | 'c', label: string, description: string) => ({
     id,
     label,

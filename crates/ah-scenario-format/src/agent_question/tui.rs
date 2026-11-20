@@ -675,6 +675,14 @@ fn recognize_claude(lines: &[String]) -> Option<RecognizedQuestion> {
         while end + 1 < lines.len() && is_option_row(&lines[end + 1]) {
             end += 1;
         }
+        // Claude Code's own composer is a `❯` row between two rules (its
+        // wrapped lines indented under it), and the slash-command menu it
+        // opens sits right under its lower rule. Neither is a question: a
+        // prompt typed into the composer, or `/exit` typed to quit, are the
+        // user's own keystrokes.
+        if is_claude_composer_or_its_menu(lines, start, end) {
+            continue;
+        }
 
         let mut options = Vec::new();
         for (row, line) in lines.iter().enumerate().take(end + 1).skip(start) {
@@ -710,6 +718,27 @@ fn recognize_claude(lines: &[String]) -> Option<RecognizedQuestion> {
     }
 
     None
+}
+
+/// Whether the rows `start..=end` are Claude Code's composer (ruled above and
+/// below, blank rows aside) or the menu under it (ruled above, with the
+/// composer's `❯` row right above that rule).
+fn is_claude_composer_or_its_menu(lines: &[String], start: usize, end: usize) -> bool {
+    let non_blank = |row: &usize| !lines[*row].trim().is_empty();
+    let Some(above) = (0..start).rev().find(non_blank) else {
+        return false;
+    };
+    if !is_horizontal_rule(lines[above].trim()) {
+        return false;
+    }
+    let ruled_below = (end + 1..lines.len())
+        .find(non_blank)
+        .is_some_and(|row| is_horizontal_rule(lines[row].trim()));
+    let under_composer = (0..above)
+        .rev()
+        .find(non_blank)
+        .is_some_and(|row| lines[row].trim_start().starts_with('❯'));
+    ruled_below || under_composer
 }
 
 /// Gemini CLI `ask_user`: a prompt line and a `●`/`○` (selected/unselected)
@@ -1976,6 +2005,39 @@ mod tests {
 
     fn frame(text: &str) -> vt100::Parser {
         parse_frame_bytes(text.as_bytes())
+    }
+
+    /// Claude Code's composer is not a question: neither a prompt typed into
+    /// it nor the slash-command menu `/exit` opens (the recorder took both
+    /// for `AskUserQuestion` pickers, and the WebUI's recordings showed them
+    /// as resolved agent questions). The genuine pickers still match.
+    #[test]
+    fn claude_composer_and_its_slash_menu_are_not_questions() {
+        for name in [
+            "claude_negative_composer_typed_prompt",
+            "claude_negative_composer_slash_menu",
+        ] {
+            let parser = golden(name);
+            assert_eq!(
+                recognize(QuestionAgent::Claude, parser.screen()),
+                None,
+                "{name}: the composer was recognized as a question. Frame:\n{}",
+                parser.screen().contents()
+            );
+        }
+        for name in ["claude_single_choice", "claude_multi_choice"] {
+            let parser = golden(name);
+            assert!(
+                recognize(QuestionAgent::Claude, parser.screen()).is_some(),
+                "{name}: the AskUserQuestion recognizer stopped matching"
+            );
+        }
+        // An older-layout picker whose header is ruled off still matches.
+        let parser = frame(&format!(
+            "Auth method\n{}\nWhich auth method?\n  ❯ JWT\n    Session cookies\n",
+            "─".repeat(40)
+        ));
+        assert!(recognize(QuestionAgent::Claude, parser.screen()).is_some());
     }
 
     /// Every golden safety-prompt screen, with the reason it records and the

@@ -634,6 +634,12 @@ pub fn write_claude_onboarding_skip(
         // native-TUI recognizer can even false-match as a question) and never
         // reaches the actual AskUserQuestion. Pin a theme to skip it.
         "theme": "dark",
+        // The LSP plugin recommendation ("Would you like to install this LSP
+        // plugin?") opens over the transcript as soon as a workspace has a
+        // language's files (Cargo.toml → rust-analyzer-lsp), a dialog the
+        // first turn then types into. It is a first-run prompt like the
+        // others: declined up front.
+        "lspRecommendationDisabled": true,
         "hasCompletedOnboarding": true,
         "lastOnboardingVersion": claude_version,
         "hasOpusPlanDefault": false,
@@ -1835,6 +1841,15 @@ pub struct NativeTuiHarness {
 
     /// Recorder PTY geometry (rows). See [`Self::rec_cols`].
     rec_rows: u16,
+    /// The LLM proxy's notification socket the recorder connects to, so the
+    /// session's LLM traffic lands in the `.ahr` (see
+    /// [`NativeTuiHarnessBuilder::recorder_llm_traffic`]).
+    recorder_notification_socket: Option<PathBuf>,
+    /// `ah agent record --session-id`.
+    recorder_session_id: Option<String>,
+    /// The model the native Codex / Claude launch asks for, instead of the
+    /// smoke constants (see [`NativeTuiHarnessBuilder::native_model`]).
+    native_model: Option<String>,
 
     /// Optional pinned agent LAUNCH (a specific installed version) resolved from
     /// `AH_INSTALLED_<AGENT>_VERSIONS` by
@@ -1976,6 +1991,9 @@ impl NativeTuiHarness {
             native_tui_question_flow: false,
             rec_cols: DEFAULT_COLS,
             rec_rows: DEFAULT_ROWS,
+            recorder_notification_socket: None,
+            recorder_session_id: None,
+            native_model: None,
             agent_launch_override: None,
             qwen_launch: Mutex::new(None),
             qwen_session_id: uuid::Uuid::new_v4().to_string(),
@@ -2108,6 +2126,83 @@ impl NativeTuiHarness {
     pub fn set_recorder_size(&mut self, cols: u16, rows: u16) {
         self.rec_cols = cols;
         self.rec_rows = rows;
+    }
+
+    /// Have the recorder keep the session's LLM traffic (the forwarding
+    /// proxy's `--notification-socket`) and record under `session_id`. Only
+    /// takes effect with `use_recorder`.
+    pub fn set_recorder_llm_traffic(
+        &mut self,
+        notification_socket: Option<PathBuf>,
+        session_id: Option<String>,
+    ) {
+        self.recorder_notification_socket = notification_socket;
+        self.recorder_session_id = session_id;
+    }
+
+    /// Ask the native Codex / Claude launch for `model` rather than the smoke
+    /// constants ([`CODEX_NATIVE_SMOKE_MODEL`], [`CLAUDE_NATIVE_SMOKE_MODEL`]).
+    pub fn set_native_model(&mut self, model: Option<String>) {
+        self.native_model = model;
+    }
+
+    fn codex_model(&self) -> &str {
+        self.native_model.as_deref().unwrap_or(CODEX_NATIVE_SMOKE_MODEL)
+    }
+
+    fn claude_model(&self) -> &str {
+        self.native_model.as_deref().unwrap_or(CLAUDE_NATIVE_SMOKE_MODEL)
+    }
+
+    /// End the session the way a person does: type the agent's own quit
+    /// command into its composer (`/quit` for Codex, `/exit` for Claude
+    /// Code; Ctrl+C twice if that has not ended it halfway through `wait`)
+    /// and wait, up to `wait`, for the recorder to exit with it, so the
+    /// recording ends on the agent's own goodbye rather than a kill. Needs
+    /// the recorder. Errors when the agent is still running at the deadline
+    /// (the caller's `cleanup` then stops it).
+    pub async fn quit_native_tui(&self, wait: Duration) -> Result<()> {
+        anyhow::ensure!(self.use_recorder, "quit_native_tui needs the recorder");
+        let command = match self.agent_type {
+            AgentType::Codex => "/quit",
+            AgentType::ClaudeCode => "/exit",
+            other => anyhow::bail!("no native quit command known for {other:?}"),
+        };
+        // After a turn the composer is idle but no longer the first-run
+        // screen the readiness gate recognizes: type the command as a person
+        // would (text, then Enter as its own key).
+        self.send_pty_input(command)?;
+        let deadline = Instant::now() + wait;
+        let mut interrupted = false;
+        loop {
+            let running = match self.recorder.lock().unwrap().as_mut() {
+                Some(recorder) => recorder.is_running(),
+                None => false,
+            };
+            if !running {
+                info!(
+                    "{:?} quit through {command}; the recorder exited",
+                    self.agent_type
+                );
+                return Ok(());
+            }
+            // A composer that kept the text without submitting it (a slash
+            // popup still open): the agent's own interrupt, twice, quits too.
+            if !interrupted && Instant::now() + wait / 2 >= deadline {
+                interrupted = true;
+                self.inject_bytes_via_recorder(vec![0x03])?;
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                self.inject_bytes_via_recorder(vec![0x03])?;
+            }
+            if Instant::now() >= deadline {
+                anyhow::bail!(
+                    "{:?} still running {}s after {command}",
+                    self.agent_type,
+                    wait.as_secs()
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
     }
 
     /// Check if terminal output capture is enabled.
@@ -2937,6 +3032,8 @@ impl NativeTuiHarness {
             native_tui_auto_answer: self.native_tui_auto_answer,
             no_monitoring,
             env_vars,
+            notification_socket: self.recorder_notification_socket.clone(),
+            session_id: self.recorder_session_id.clone(),
             ..Default::default()
         };
 
@@ -4286,7 +4383,7 @@ impl NativeTuiHarness {
         let arguments = vec![
             "--dangerously-skip-permissions".to_string(),
             "--model".to_string(),
-            CLAUDE_NATIVE_SMOKE_MODEL.to_string(),
+            self.claude_model().to_string(),
         ];
         Ok(NativeAgentLaunch {
             program,
@@ -4373,7 +4470,7 @@ impl NativeTuiHarness {
         }
         arguments.extend([
             "--model".to_string(),
-            CODEX_NATIVE_SMOKE_MODEL.to_string(),
+            self.codex_model().to_string(),
             "--ask-for-approval".to_string(),
             "never".to_string(),
             "--sandbox".to_string(),
@@ -6568,19 +6665,42 @@ impl NativeTuiHarness {
         self.submit_ink_prompt()
     }
 
-    fn codex_composer_ready_in_output(output: &str) -> bool {
+    fn codex_composer_ready_for_model(output: &str, model: &str) -> bool {
         output.contains("OpenAI Codex")
-            && output.contains(CODEX_NATIVE_SMOKE_MODEL)
+            && output.contains(model)
             && output.contains('›')
             && !output.contains("Do you trust the contents")
             && !output.contains("Shutting down...")
     }
 
-    fn claude_composer_ready_in_output(output: &str) -> bool {
+    /// The name Claude Code's banner shows for a model id it knows
+    /// (`claude-sonnet-4-5` → `Sonnet 4.5`); an id it does not know (the smoke
+    /// `test-model`) is shown as it is.
+    fn claude_banner_model_name(model: &str) -> Option<String> {
+        let rest = model.strip_prefix("claude-")?;
+        let mut parts = rest.split('-');
+        let family = parts.next()?;
+        if !matches!(family, "opus" | "sonnet" | "haiku") {
+            return None;
+        }
+        let major = parts.next().filter(|p| p.chars().all(|c| c.is_ascii_digit()))?;
+        let minor = parts.next().filter(|p| p.len() <= 2 && p.chars().all(|c| c.is_ascii_digit()));
+        let mut name = family[..1].to_ascii_uppercase() + &family[1..];
+        name.push(' ');
+        name.push_str(major);
+        if let Some(minor) = minor {
+            name.push('.');
+            name.push_str(minor);
+        }
+        Some(name)
+    }
+
+    fn claude_composer_ready_for_model(output: &str, model: &str) -> bool {
         let lower = output.to_ascii_lowercase();
         output.contains("Claude")
             && output.contains("Code")
-            && output.contains(CLAUDE_NATIVE_SMOKE_MODEL)
+            && (output.contains(model)
+                || Self::claude_banner_model_name(model).is_some_and(|name| output.contains(&name)))
             && output.contains('❯')
             && output.contains("bypass")
             && output.contains("permissions")
@@ -6681,8 +6801,10 @@ impl NativeTuiHarness {
         // once the launch has been resolved. An unresolved version is NOT ready.
         let copilot_version = self.copilot_version();
         let ready = |output: &str| match self.agent_type {
-            AgentType::Codex => Self::codex_composer_ready_in_output(output),
-            AgentType::ClaudeCode => Self::claude_composer_ready_in_output(output),
+            AgentType::Codex => Self::codex_composer_ready_for_model(output, self.codex_model()),
+            AgentType::ClaudeCode => {
+                Self::claude_composer_ready_for_model(output, self.claude_model())
+            }
             AgentType::Gemini => Self::gemini_composer_ready_on_screen(output),
             AgentType::Qwen => Self::qwen_composer_ready_on_screen(output),
             AgentType::Copilot => copilot_version
@@ -8338,6 +8460,12 @@ pub struct NativeTuiHarnessBuilder {
     /// Optional recorder PTY geometry (cols, rows). When set, overrides the
     /// default 120x40 recorder size. Only meaningful with `use_recorder`.
     recorder_size: Option<(u16, u16)>,
+    /// See [`Self::recorder_llm_traffic`].
+    recorder_notification_socket: Option<PathBuf>,
+    recorder_session_id: Option<String>,
+    /// The model the native Codex / Claude launch asks for, instead of the
+    /// smoke constants (see [`NativeTuiHarnessBuilder::native_model`]).
+    native_model: Option<String>,
 
     /// Optional pinned agent launch (a specific installed version). See
     /// [`NativeTuiHarness::agent_launch_override`]. Set via
@@ -8363,6 +8491,9 @@ impl NativeTuiHarnessBuilder {
             native_tui_auto_answer: false,
             native_tui_question_flow: false,
             recorder_size: None,
+            recorder_notification_socket: None,
+            recorder_session_id: None,
+            native_model: None,
             agent_launch_override: None,
         }
     }
@@ -8379,6 +8510,27 @@ impl NativeTuiHarnessBuilder {
     /// `use_recorder` (implied by `native_tui_auto_answer`).
     pub fn agent_launch_override(mut self, launch: ResolvedAgentLaunch) -> Self {
         self.agent_launch_override = Some(launch);
+        self
+    }
+
+    /// Keep the session's LLM traffic in the `.ahr`: the recorder connects to
+    /// the forwarding proxy's notification socket (the proxy runs with
+    /// `--record-llm-traffic-in-ahr`, typically as the
+    /// [`Self::with_external_proxy`]), and records under `session_id`.
+    pub fn recorder_llm_traffic(
+        mut self,
+        notification_socket: impl Into<PathBuf>,
+        session_id: impl Into<String>,
+    ) -> Self {
+        self.recorder_notification_socket = Some(notification_socket.into());
+        self.recorder_session_id = Some(session_id.into());
+        self
+    }
+
+    /// The model the native Codex / Claude launch asks for (e.g. the model a
+    /// scenario's mock serves), instead of the smoke constants.
+    pub fn native_model(mut self, model: impl Into<String>) -> Self {
+        self.native_model = Some(model.into());
         self
     }
 
@@ -8632,6 +8784,9 @@ impl NativeTuiHarnessBuilder {
         if let Some((cols, rows)) = self.recorder_size {
             harness.set_recorder_size(cols, rows);
         }
+        harness
+            .set_recorder_llm_traffic(self.recorder_notification_socket, self.recorder_session_id);
+        harness.set_native_model(self.native_model);
         Ok(harness)
     }
 }
@@ -9716,12 +9871,19 @@ mod tests {
              current_split_screen={current_split_screen:?}"
         ))?;
         anyhow::ensure!(
-            NativeTuiHarness::claude_composer_ready_in_output(&ready)
-                && rejected
-                    .iter()
-                    .all(|frame| !NativeTuiHarness::claude_composer_ready_in_output(frame))
-                && NativeTuiHarness::claude_composer_ready_in_output(&split_across_frames)
-                && !NativeTuiHarness::claude_composer_ready_in_output(&current_split_screen),
+            NativeTuiHarness::claude_composer_ready_for_model(&ready, CLAUDE_NATIVE_SMOKE_MODEL)
+                && rejected.iter().all(|frame| !NativeTuiHarness::claude_composer_ready_for_model(
+                    frame,
+                    CLAUDE_NATIVE_SMOKE_MODEL
+                ))
+                && NativeTuiHarness::claude_composer_ready_for_model(
+                    &split_across_frames,
+                    CLAUDE_NATIVE_SMOKE_MODEL
+                )
+                && !NativeTuiHarness::claude_composer_ready_for_model(
+                    &current_split_screen,
+                    CLAUDE_NATIVE_SMOKE_MODEL
+                ),
             "Claude readiness predicate accepted a bootstrap/incomplete frame; {}",
             log.failure_hint()
         );
@@ -11365,12 +11527,13 @@ mod tests {
             "ready={ready:?}\nprompt_screen={prompt_screen:?}\nrejected={rejected:?}"
         ))?;
         anyhow::ensure!(
-            NativeTuiHarness::codex_composer_ready_in_output(&ready)
+            NativeTuiHarness::codex_composer_ready_for_model(&ready, CODEX_NATIVE_SMOKE_MODEL)
                 && !NativeTuiHarness::rendered_prompt_visible(&ready, inserted_prompt)
                 && NativeTuiHarness::rendered_prompt_visible(&prompt_screen, inserted_prompt)
-                && rejected
-                    .iter()
-                    .all(|frame| !NativeTuiHarness::codex_composer_ready_in_output(frame)),
+                && rejected.iter().all(|frame| !NativeTuiHarness::codex_composer_ready_for_model(
+                    frame,
+                    CODEX_NATIVE_SMOKE_MODEL
+                )),
             "Codex readiness predicate accepted an incomplete/blocked frame; {}",
             log.failure_hint()
         );

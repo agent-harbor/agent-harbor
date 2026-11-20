@@ -200,7 +200,9 @@ function Rows(props: { rows: PopupRow[]; testId?: string }) {
       <Index each={props.rows}>
         {row => (
           <>
-            <dt class="min-w-0 truncate text-secondary">{row().label}</dt>
+            <dt class="min-w-0 truncate text-secondary" title={row().title}>
+              {row().label}
+            </dt>
             <dd class="text-right font-mono text-heading">{row().value}</dd>
           </>
         )}
@@ -419,7 +421,13 @@ function ContextPopupBody(props: {
             {props.popup.occupancy}
           </dd>
           <dt class="text-secondary">Model</dt>
-          <dd class="text-right font-mono text-heading">{props.popup.model}</dd>
+          <dd
+            class="text-right font-mono text-heading"
+            title={props.popup.modelId ?? undefined}
+            data-testid="context-popup-model"
+          >
+            {props.popup.model}
+          </dd>
           <Index each={props.popup.tokens}>
             {row => (
               <>
