@@ -110,8 +110,8 @@ irm https://install.agent-harbor.com/windows | iex
 # macOS / Linux (Homebrew)
 brew install metacraft-labs/metacraft/agent-harbor
 
-# Nix / NixOS (with flake support enabled)
-nix profile install github:agent-harbor/agent-harbor
+# NixOS: the services.agent-harbor module of github:agent-harbor/nixpkgs
+# (see https://github.com/agent-harbor/nixpkgs#installing)
 
 # Debian / Ubuntu (APT)
 curl -fsSL https://get.agent-harbor.com/sh | sh

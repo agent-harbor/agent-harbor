@@ -46,7 +46,7 @@ use crate::agent::extras_launch::{
     ConnectorBrokerAccess, ResolvedExtra, is_credentialed_connector,
 };
 use crate::credentials::service_credentials::broker_bridge::{
-    connector_binding_specs, load_connector_relay,
+    ConnectorBindingSpec, connector_binding_specs, load_connector_relay,
 };
 
 /// The directory under the session's isolated home that holds the broker's
@@ -141,15 +141,42 @@ pub async fn start_session_connector_broker(
     }
     let specs = connector_binding_specs(connectors.iter().map(|item| &item.extra.manifest))
         .context("refusing to launch: the connectors' credentials cannot be brokered")?;
+    let names: Vec<&str> = connectors.iter().map(|item| item.extra.name()).collect();
+    start_connector_broker(&specs, &names, open_vault, config, ca_dir, reach)
+        .await
+        .context("refusing to launch")
+        .map(Some)
+}
+
+/// Start an egress broker serving exactly `specs` (bound from the vault
+/// `open_vault` yields), for the connectors `connectors` (named in the log),
+/// with its CA certificate written to `ca_dir`. `reach` is the address its
+/// clients dial for the host's loopback, or `None` for the listener's own.
+///
+/// The shared core of the session's broker
+/// ([`start_session_connector_broker`]) and the broker the approved-call
+/// executor starts for one call (`crate::extras::connector_call`, Department
+/// SaaS Connectors M7e), which differ only in which credentials they bind: a
+/// session's `[[credentials]]`, or a connector's `[[executor_credentials]]`.
+/// A credential that cannot be bound, or a broker that cannot start, is an
+/// error naming the connector and credential.
+pub async fn start_connector_broker(
+    specs: &[ConnectorBindingSpec],
+    connectors: &[&str],
+    open_vault: impl FnOnce() -> Result<Vault>,
+    config: ConnectorBrokerConfig,
+    ca_dir: &Path,
+    reach: Option<IpAddr>,
+) -> Result<SessionConnectorBroker> {
     let vault = open_vault()?;
-    let (relay, tokens) = load_connector_relay(vault, &specs).context("refusing to launch")?;
+    let (relay, tokens) = load_connector_relay(vault, specs)?;
     let broker = ConnectorEgressBroker::bind(config, relay, tokens)
         .await
-        .context("refusing to launch: the session's connector egress broker could not start")?;
-    let addr = broker.local_addr().context("refusing to launch")?;
+        .context("the connector egress broker could not start")?;
+    let addr = broker.local_addr()?;
     let ca_file = broker.write_ca_cert(ca_dir).with_context(|| {
         format!(
-            "refusing to launch: the connector egress broker's CA could not be written under {}",
+            "the connector egress broker's CA could not be written under {}",
             ca_dir.display()
         )
     })?;
@@ -170,15 +197,15 @@ pub async fn start_session_connector_broker(
     tracing::info!(
         target: "ah::agent::extras",
         port = addr.port(),
-        connectors = ?connectors.iter().map(|item| item.extra.name()).collect::<Vec<_>>(),
+        connectors = ?connectors,
         bindings = specs.len(),
-        "Connector egress broker started for the session"
+        "Connector egress broker started"
     );
-    Ok(Some(SessionConnectorBroker {
+    Ok(SessionConnectorBroker {
         task,
         port: addr.port(),
         access,
         ca_dir: ca_dir.to_path_buf(),
         relay,
-    }))
+    })
 }

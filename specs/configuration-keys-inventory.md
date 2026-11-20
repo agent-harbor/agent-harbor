@@ -652,11 +652,11 @@ Configuration keys:
 
 **Subsystem Config Type**: `TomlLlmProxyConfig` → `ServerConfig::llm_proxy_allow_plain_http`
 
-- `usage-summary.keep-alive-millis` (integer, default `15000`, positive) - How often the
-  usage-summary stream sends a `: keep-alive` comment while it has nothing else to send.
-  `ah-rest-server` reads it from its `--config` TOML file
+- `usage-summary.keep-alive-millis` (integer, default `15000`, positive) - Retained for existing
+  configuration files; it has no effect since the usage-summary stream was removed.
+  `ah-rest-server` still reads it from its `--config` TOML file
   - **Sources**: Configuration.md §"`[usage-summary]` Section (server)", REST-Service/API.md
-    §"The usage-summary stream"
+    §"Session watch streams"
 
 **Subsystem Config Type**: `TomlUsageSummaryConfig` → `ServerConfig::usage_summary_keep_alive_millis`
 

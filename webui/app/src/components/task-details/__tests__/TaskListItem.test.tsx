@@ -40,6 +40,31 @@ describe('TaskListItem handle line', () => {
   });
 });
 
+/**
+ * M12a (WebUI-PRD.md § Where the figures come from; WUI-AREQ1 exception): the session
+ * row shows the compact cost chip alone, the figure the Show real cost choice selects,
+ * with no rate and no popup; a row without a chip shows no figure.
+ */
+describe('TaskListItem compact cost chip', () => {
+  const chip = { text: '$0.61', ariaLabel: 'Session cost $0.61' };
+
+  it('m12a_the_row_shows_the_compact_chip_text_and_its_accessible_name', () => {
+    render(() => (
+      <TaskListItem sessionId="s3" prompt="Costly" status="completed" costChip={chip} />
+    ));
+    const figure = screen.getByTestId('task-list-item-cost-s3');
+    expect(figure.textContent).toBe('$0.61');
+    expect(figure.getAttribute('aria-label')).toBe('Session cost $0.61');
+    // The row is still one button: the chip is a figure, not a second control.
+    expect(figure.closest('button')).not.toBeNull();
+  });
+
+  it('m12a_a_row_without_a_chip_shows_no_figure', () => {
+    render(() => <TaskListItem sessionId="s4" prompt="Free" status="completed" costChip={null} />);
+    expect(screen.queryByTestId('task-list-item-cost-s4')).toBeNull();
+  });
+});
+
 describe('TaskListItem progress', () => {
   it('draws milestone progress as a pie in the status dot, not as a bar under the label', () => {
     render(() => (

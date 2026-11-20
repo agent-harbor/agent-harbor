@@ -3291,6 +3291,26 @@ async fn budget_items(server: &RunningServer) -> anyhow::Result<Vec<Value>> {
         .collect())
 }
 
+/// The budget items once the server's inbox lists `count` of them, read
+/// again for up to 10 s: on a server that keeps recordings each session's
+/// wait state is advanced from its recording by the recording-summary
+/// maintainer, one fold after the event (specs/Session-Activity-States.md
+/// § The wait state is kept per session, milestone M16). The last read is
+/// returned whatever its count, for the caller's assertion to show.
+async fn budget_items_eventually(
+    server: &RunningServer,
+    count: usize,
+) -> anyhow::Result<Vec<Value>> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let items = budget_items(server).await?;
+        if items.len() == count || std::time::Instant::now() >= deadline {
+            return Ok(items);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
+
 /// A campaign cap trips while two sibling sub-sessions run. The one whose turn
 /// tripped it is paused, and so is the sibling once its next turn is refused;
 /// both are `paused_by_budget` with the pause metadata in their timelines.
@@ -3364,7 +3384,7 @@ async fn test_paused_by_budget_creates_smart_inbox_item_and_routes_escalation() 
     assert_eq!(pause.suggested_top_up, 40_000 + 2_500_000);
 
     // One item for the campaign, both sessions in it, high, cache-boosted.
-    let items = budget_items(&server).await?;
+    let items = budget_items_eventually(&server, 2).await?;
     assert_eq!(items.len(), 2, "one item per paused campaign: {items:#?}");
     let item = items
         .iter()

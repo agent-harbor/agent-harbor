@@ -190,6 +190,7 @@ pub(crate) fn hosted_task_session(
         manager_request: request.manager.clone(),
         provisioned_workspace_cleanup: None,
         session: Session {
+            cost: None,
             id: session_id.clone(),
             org_id: request.org_id.clone(),
             project_id: request.project_id.clone(),
@@ -578,6 +579,7 @@ async fn create_executor_startup_anchor_session(
         manager_request: request.manager.clone(),
         provisioned_workspace_cleanup: None,
         session: Session {
+            cost: None,
             id: session_id.clone(),
             org_id: request.org_id.clone(),
             project_id: request.project_id.clone(),

@@ -1775,6 +1775,7 @@ async fn record_vm_session_state(
                 manager_request: None,
                 provisioned_workspace_cleanup: None,
                 session: Session {
+                    cost: None,
                     id: session_id.to_string(),
                     org_id: tenant_id_for_session_metadata(org_id),
                     project_id: project_id.map(ToString::to_string),

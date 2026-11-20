@@ -1669,6 +1669,7 @@ mod finance_connector_tests {
                 approval_category: "spend.approve".into(),
                 amount_field: Some("$.amount_usd".into()),
                 artifact_dir: "departments/finance/outbox/transfers".into(),
+                idempotent: false,
             });
         let error = widened.validate().expect_err("a write tier beside the catch-all").to_string();
         assert!(error.contains("write_gated_tools must be empty"), "{error}");
@@ -2155,6 +2156,7 @@ mod marketing_connector_tests {
                 approval_category: "publication.approve".into(),
                 amount_field: None,
                 artifact_dir: "departments/marketing/outbox/sitemaps".into(),
+                idempotent: false,
             });
         let error = widened.validate().expect_err("a write tier beside the catch-all").to_string();
         assert!(error.contains("write_gated_tools must be empty"), "{error}");

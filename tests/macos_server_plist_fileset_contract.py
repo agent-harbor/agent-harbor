@@ -294,13 +294,26 @@ def check_source(packages: str, install: str) -> None:
 
     # The actual Rust builder must still copy that filtered source before
     # applying the separately locked platform and hermetic WebUI overlays.
-    builder_start = one_effective_binding(nix_code, "rustWorkspaceSource")
-    source_builder = re.match(
-        r'rustWorkspaceSource\s*=\s*pkgs\.runCommandLocal "ah-rust-workspace-src" \{ \} \'\'([\s\S]*?)\n      \'\';',
-        packages[builder_start:],
+    # It is two derivations: `rustWorkspaceSourceWithoutWebui` copies the
+    # filtered source and overlays the platform crates (`oq` builds from it,
+    # since it embeds no WebUI), and `rustWorkspaceSource` copies that and
+    # overlays the WebUI. Composed, they must run the reviewed program.
+    def builder_lines(name: str, derivation: str) -> list[str]:
+        start = one_effective_binding(nix_code, name)
+        builder = re.match(
+            rf'{name}\s*=\s*pkgs\.runCommandLocal "{derivation}" \{{ \}} \'\'([\s\S]*?)\n      \'\';',
+            packages[start:],
+        )
+        require(builder is not None, "effective Rust builder must use the filtered source command")
+        return active_shell_lines(builder.group(1))
+
+    filtered = builder_lines("rustWorkspaceSourceWithoutWebui", "ah-rust-workspace-src-no-webui")
+    full = builder_lines("rustWorkspaceSource", "ah-rust-workspace-src")
+    require(
+        full[:2] == ['cp -a ${rustWorkspaceSourceWithoutWebui} "$out"', 'chmod -R u+w "$out"'],
+        "effective Rust builder shell program differs from exact reviewed filtered/platform/WebUI policy",
     )
-    require(source_builder is not None, "effective Rust builder must use the filtered source command")
-    lines = active_shell_lines(source_builder.group(1))
+    lines = filtered + full[2:]
     require(
         lines == list(EXPECTED_ACTIVE_BUILDER),
         "effective Rust builder shell program differs from exact reviewed filtered/platform/WebUI policy",
@@ -416,9 +429,9 @@ def main() -> None:
     )
     check_source(benign_indented, install)
     benign_shell_comments = packages.replace(
-        '              cp -a ${webuiClientDir}/. "$out/webui/app/dist/client/"',
-        '              # The CSR overlay stays active.\n'
-        '              cp -a ${webuiClientDir}/. "$out/webui/app/dist/client/" # complete client tree',
+        '        cp -a ${webuiClientDir}/. "$out/webui/app/dist/client/"',
+        '        # The CSR overlay stays active.\n'
+        '        cp -a ${webuiClientDir}/. "$out/webui/app/dist/client/" # complete client tree',
         1,
     )
     check_source(benign_shell_comments, install)
@@ -465,8 +478,13 @@ def main() -> None:
     source("wrong fileset root", packages.replace("root = ../.;", "root = ../packaging;", 1))
     source("source path expression", packages.replace(FILESET_ENTRY, "../packaging/macos + /com.agent-harbor.server.plist", 1))
     source("builder ignores fileset", packages.replace(
-        'rustWorkspaceSource = pkgs.runCommandLocal "ah-rust-workspace-src" { } \'\'\n              cp -a ${rustWorkspaceFilesetSource} "$out"',
-        'rustWorkspaceSource = pkgs.runCommandLocal "ah-rust-workspace-src" { } \'\'\n              cp -a ${../.} "$out"',
+        'rustWorkspaceSourceWithoutWebui = pkgs.runCommandLocal "ah-rust-workspace-src-no-webui" { } \'\'\n              cp -a ${rustWorkspaceFilesetSource} "$out"',
+        'rustWorkspaceSourceWithoutWebui = pkgs.runCommandLocal "ah-rust-workspace-src-no-webui" { } \'\'\n              cp -a ${../.} "$out"',
+        1,
+    ))
+    source("WebUI builder ignores the filtered source", packages.replace(
+        'rustWorkspaceSource = pkgs.runCommandLocal "ah-rust-workspace-src" { } \'\'\n        cp -a ${rustWorkspaceSourceWithoutWebui} "$out"',
+        'rustWorkspaceSource = pkgs.runCommandLocal "ah-rust-workspace-src" { } \'\'\n        cp -a ${../.} "$out"',
         1,
     ))
     source("builder drops WebUI overlay", packages.replace('cp -a ${webuiClientDir}/. "$out/webui/app/dist/client/"', ': # dropped CSR overlay', 1))
@@ -511,8 +529,8 @@ def main() -> None:
         1,
     ))
     syntax_valid_source("comment out active WebUI overlay", packages.replace(
-        '              cp -a ${webuiClientDir}/. "$out/webui/app/dist/client/"',
-        '              # cp -a ${webuiClientDir}/. "$out/webui/app/dist/client/"',
+        '        cp -a ${webuiClientDir}/. "$out/webui/app/dist/client/"',
+        '        # cp -a ${webuiClientDir}/. "$out/webui/app/dist/client/"',
         1,
     ))
     syntax_valid_source("comment out active platform loop", packages.replace(
@@ -520,14 +538,15 @@ def main() -> None:
         "              # for crate in ah-platform-api ah-auth ah-vault-sync ah-billing ah-platform-access-point ah-admin-api; do",
         1,
     ))
-    # Scoped to the rustWorkspaceSource block on purpose. An identical
+    # Scoped to the rustWorkspaceSourceWithoutWebui block, which holds the
+    # platform overlay, on purpose. An identical
     # `cp -a "${inputs.platform}/crates/$crate" ...` line exists EARLIER in
     # packages.nix, in the ah-migrate-hosted loop, so a positional
     # `.replace(..., 1)` mutates that one instead -- outside the region these
     # assertions cover, which makes the mutation land and the contract pass,
     # reporting "hostile mutation accepted" rather than catching anything.
     def in_builder(old, new):
-        at = packages.index('rustWorkspaceSource = pkgs.runCommandLocal')
+        at = packages.index('rustWorkspaceSourceWithoutWebui = pkgs.runCommandLocal')
         return packages[:at] + packages[at:].replace(old, new, 1)
 
     syntax_valid_source("platform copy changed to no-op comment", in_builder(
@@ -536,30 +555,30 @@ def main() -> None:
     ))
     builder_policy = "effective Rust builder shell program differs from exact reviewed filtered/platform/WebUI policy"
     syntax_valid_source("CSR copy guarded by false branch", packages.replace(
-        '              cp -a ${webuiClientDir}/. "$out/webui/app/dist/client/"',
-        '              if false; then\n'
-        '              cp -a ${webuiClientDir}/. "$out/webui/app/dist/client/"\n'
-        '              fi',
+        '        cp -a ${webuiClientDir}/. "$out/webui/app/dist/client/"',
+        '        if false; then\n'
+        '        cp -a ${webuiClientDir}/. "$out/webui/app/dist/client/"\n'
+        '        fi',
         1,
     ), builder_policy)
     syntax_valid_source("exit before filtered source copy", packages.replace(
-        'rustWorkspaceSource = pkgs.runCommandLocal "ah-rust-workspace-src" { } \'\'\n'
+        'rustWorkspaceSourceWithoutWebui = pkgs.runCommandLocal "ah-rust-workspace-src-no-webui" { } \'\'\n'
         '              cp -a ${rustWorkspaceFilesetSource} "$out"',
-        'rustWorkspaceSource = pkgs.runCommandLocal "ah-rust-workspace-src" { } \'\'\n'
+        'rustWorkspaceSourceWithoutWebui = pkgs.runCommandLocal "ah-rust-workspace-src-no-webui" { } \'\'\n'
         '              exit 0\n'
         '              cp -a ${rustWorkspaceFilesetSource} "$out"',
         1,
     ), builder_policy)
     syntax_valid_source("erase CSR after copy", packages.replace(
-        '              chmod -R u+w "$out/webui/app/dist/client"',
-        '              chmod -R u+w "$out/webui/app/dist/client"\n'
-        '              rm -rf "$out/webui/app/dist/client"',
+        '        chmod -R u+w "$out/webui/app/dist/client"',
+        '        chmod -R u+w "$out/webui/app/dist/client"\n'
+        '        rm -rf "$out/webui/app/dist/client"',
         1,
     ), builder_policy)
     syntax_valid_source("trap erases CSR on exit", packages.replace(
-        '              cp -a ${webuiClientDir}/. "$out/webui/app/dist/client/"',
-        '              trap "rm -rf \\"$out/webui/app/dist/client\\"" EXIT\n'
-        '              cp -a ${webuiClientDir}/. "$out/webui/app/dist/client/"',
+        '        cp -a ${webuiClientDir}/. "$out/webui/app/dist/client/"',
+        '        trap "rm -rf \\"$out/webui/app/dist/client\\"" EXIT\n'
+        '        cp -a ${webuiClientDir}/. "$out/webui/app/dist/client/"',
         1,
     ), builder_policy)
     source("divergent second fileset binding", packages.replace(

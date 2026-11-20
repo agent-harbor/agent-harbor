@@ -24,8 +24,10 @@
 #     where install/ had an unreachable zypper branch;
 #   - unsupported hosts get the routes that exist, never an internal repository;
 #   - verification per variant (`ah --version` and `oq --version`, or
-#     `agentharborfs-fuse --help`), failing the install, with --skip-verify;
-#   - --fs-only / --cli-only / --full as variant aliases, --no-color.
+#     `agentharborfs-fuse --help`), failing the install, and never skipped;
+#   - --variant selecting the package (the former aliases --fs-only,
+#     --cli-only and --full were dropped, Q8; their refusal is checked in
+#     tests/install-script-one-dispatcher-test).
 # It also checks tmux is installed by every Linux backend (formerly
 # tests/nix-install-test/test-native-installer-tmux.sh, which grepped the
 # source), and that a host with no controlling terminal is non-interactive.
@@ -279,14 +281,14 @@ done
 ish_run "$(bin_for none-opensuse rpm)" "$(osr opensuse2 ID=opensuse-leap ID_LIKE="suse opensuse")" "stdin:dash" "$bundle" --native --yes
 expect_contains "opensuse reason" "$out" "Fedora package names"
 
-# --- variants: aliases, verification -----------------------------------------
+# --- variants, verification ----------------------------------------------------
 f="$(osr ubuntu-v ID=ubuntu ID_LIKE=debian)"
-dry_both "variant --fs-only" "$apt_bin" "$f" --fs-only
-expect_contains "variant --fs-only" "$out" "sudo apt-get install -y agent-harbor-fs tmux"
-expect_contains "variant --fs-only" "$out" "agentharborfs-fuse --help"
-expect_lacks "variant --fs-only" "$out" "ah --version"
-dry_both "variant --cli-only" "$apt_bin" "$f" --cli-only
-expect_contains "variant --cli-only" "$out" "sudo apt-get install -y agent-harbor-cli tmux"
+dry_both "variant agent-harbor-fs" "$apt_bin" "$f" --variant agent-harbor-fs
+expect_contains "variant agent-harbor-fs" "$out" "sudo apt-get install -y agent-harbor-fs tmux"
+expect_contains "variant agent-harbor-fs" "$out" "agentharborfs-fuse --help"
+expect_lacks "variant agent-harbor-fs" "$out" "ah --version"
+dry_both "variant agent-harbor-cli" "$apt_bin" "$f" --variant agent-harbor-cli
+expect_contains "variant agent-harbor-cli" "$out" "sudo apt-get install -y agent-harbor-cli tmux"
 dry_both "variant default" "$apt_bin" "$f"
 expect_contains "variant default verify" "$out" "ah --version"
 expect_contains "variant default verify" "$out" "oq --version"
@@ -346,10 +348,14 @@ ish_run "$full_bin" "$f" "stdin:dash" "$bundle" --native --yes
 expect_rc "verify fails without oq" 1
 expect_contains "verify fails without oq" "$out" "oq --version"
 rm -f "${full_bin:?}/ah" "${full_bin:?}/oq" "${full_bin:?}/agentharborfs-fuse"
-ISH_ENV=(FAKE_INSTALLS=)
-ish_run "$full_bin" "$f" "stdin:dash" "$bundle" --native --yes --skip-verify
-expect_rc "--skip-verify" 0
-expect_lacks "--skip-verify" "$calls" "RUN "
+# Verification cannot be skipped: --skip-verify and its SKIP_VERIFY were
+# dropped (operator decision 2026-11-20, Q8), so SKIP_VERIFY=true changes
+# nothing and a variant whose commands do not run still fails the install.
+ISH_ENV=(FAKE_INSTALLS= SKIP_VERIFY=true)
+ish_run "$full_bin" "$f" "stdin:dash" "$bundle" --native --yes
+expect_rc "SKIP_VERIFY=true still verifies" 1
+expect_contains "SKIP_VERIFY=true still verifies" "$out" "ah --version"
+expect_lacks "SKIP_VERIFY=true still verifies" "$out" "Skipping verification"
 ISH_ENV=()
 
 # --- no terminal means non-interactive ---------------------------------------
