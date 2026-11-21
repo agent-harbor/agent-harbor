@@ -18990,7 +18990,7 @@
               "string",
               "null"
             ],
-            "description": "Which proof of the local owner decided: `approver_token` (the\n`X-AH-Proposal-Approver` header) or `gui_token` (`AhUiToken`). Absent\nfor a signed-in principal and for decisions recorded before it existed."
+            "description": "Which proof of the local owner decided: `approver_token` (the\n`X-AH-Proposal-Approver` header), `gui_token` (`AhUiToken`) or\n`webui_session` (the WebUI's `ah_ui_session` cookie, with\n`Sec-Fetch-Site: same-origin` and `X-AH-Requested-With: webui`). Absent\nfor a signed-in principal and for decisions recorded before it existed."
           },
           "note": {
             "type": [
