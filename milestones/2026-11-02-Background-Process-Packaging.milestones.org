@@ -1465,11 +1465,15 @@
 
 ** BPP-M2l: The Docker amd64 job reuses the CLI that Build Linux packages built
    :PROPERTIES:
-   :status: partially_completed
+   :status: superseded
    :depends_on: BPP-M2h
    :complexity: small
    :requires: linux
    :END:
+
+   *Superseded (2026-11-21) by BPP-M2o.* The end-user Docker image is
+   discontinued, so neither Docker job exists any more, and the dry run this
+   milestone waited for is not needed. The text below records what was built.
 
    Interim prerequisite of BPP-M2h, which waits for a release dry run in
    which "Build Docker image (amd64)" completes. In release run 42434308640
@@ -1767,6 +1771,89 @@
     - [ ] =scripts/install.sh --nix=: moved out of BPP-M2n pending the operator's decision on the install-script retirement draft (2026-11-19). Nothing of it is changed here (=scripts/install.sh= =--nix=, =docs/Migration-Guide-Lightweight-Packages.md= "For Nix bundler packages").
     - [x] Record as issues: Packaging.md's "~15-20 MB" lightweight sizes (issues/2026-11-19-packaging-md-gives-the-lightweight-linux-packages-15-20-mb-but-they-are-up-to-450-mb.org); the APT/YUM/Arch/Alpine repo scripts' "Nix Bundler Approach" header comments (issues/2026-11-19-the-package-repository-scripts-describe-a-nix-bundler-package-model-the-repositories-do-not-use.org); Packaging.md's Windows auto-update sentence against GUI fact A9 (issues/2026-11-19-packaging-md-promises-electron-builder-auto-update-that-the-gui-spec-says-agent-harbor-does-not-ship.org). The install.sh --nix defect is covered by the removal above.
     - [ ] The release dry run above; then mark BPP-M2n completed.
+
+** BPP-M2o: The end-user Docker image is discontinued
+   :PROPERTIES:
+   :status: in_progress
+   :depends_on: BPP-M2n
+   :complexity: small
+   :requires: linux
+   :END:
+
+   Operator decisions D1 to D4, approved by Zahary Karadjov, 2026-11-21, as
+   drafted in the G6 v3 draft ("Docker is for devcontainers only"). An agent
+   manager launches agents, their tools, their sandbox and the snapshot daemon
+   as processes on the user's computer; a process in a container cannot do
+   that outside the container, so a container image cannot distribute Agent
+   Harbor. The one case where it runs in a container is a devcontainer, which
+   has its own base images.
+
+   - D1: stop building and pushing =ghcr.io/agent-harbor/agent-harbor=, keep
+     the tags already pushed pullable, and remove it as an install route.
+   - D2 (a): mark =deploy/helm/agent-harbor= deprecated, unpublished and
+     broken (its README, =deprecated: true=, a NOTES.txt warning).
+   - D3: remove =packaging/docker/=.
+   - D4: amend Docs-Site-PRD § 2.2 Path 1; Path 3 is unchanged.
+
+   Kept: the devcontainer base images, the admin-API image
+   (=docker-image-admin-api=), =ghcr.io/agent-harbor/executor=, the SC27 base
+   images and the Docker-based test harnesses.
+
+*** Deliverables
+    - [X] =release.yml=: the jobs =build-docker-amd64=, =build-docker-arm64= and =create-docker-manifest=, build-linux's image build, staging and upload steps, their =needs= entries in =publish=, =dry-run-summary= and =public-channels-gate=, the dry-run summary's Docker push lines and the comments that named them.
+    - [X] =nix/packages.nix=: the =docker-image= output; =ah-binary= and the admin-API image stay.
+    - [X] =Justfile=: =build-docker=, =load-docker=, =verify-docker=, =push-docker=, =build-docker-image=, =release-docker-image=, =docker-load-and-tag= and =docker-push-ghcr=; the scripts behind them deleted.
+    - [X] =packaging/docker/= removed (D3).
+    - [X] The installer's unsupported-host message no longer offers the image (=install/lib/common.sh=).
+    - [X] The Helm chart marked deprecated, unpublished and broken (D2 (a)).
+    - [X] Docs: README.md, docs/Installing-And-Upgrading.md (the Docker section), docs/Release-Checklist.md, docs/Component-Architecture.md, the cross-repo GitHub App guide, the docs site's troubleshooting page, public-repo/, the SC27 NixOS README and the three llms.txt copies.
+    - [X] The package activation release gate drops the =docker-rolling-replacement= family and rejects evidence for it as unexpected.
+    - [X] Specs amended with the approved text: Packaging.md (new section "Discontinued: the Docker image"), Docs-Site-PRD.md, Daemon-Hot-Upgrade-Integration-Test-Design.md, Repository-Layout.md, Versioning-Strategy.md, Credentials-Integration-Guide.md.
+    - [X] Issues: the Docker amd64 issue (=issues/2026-11-08-the-release-docker-amd64-job-is-killed-whenever-it-has-to-build-agent-harbor-cli.org=) closed as obsolete; the arm64 Yarn and arm64 no-Docker issues updated, both stay open for the remaining arm64 jobs.
+    - [ ] GHCR: set the =agent-harbor= package description to "Discontinued. Install from https://docs.agent-harbor.com/getting-started/installation". An operator step; no tag is deleted.
+    - [ ] A release dry run that shows no Docker job and a passing =public-channels-gate=.
+
+*** Spec Changes
+    - spec: specs/Packaging.md
+      sections: Overview platform table; Public channels note; Public-channels gate (Position and scope); WebUI embedding and verification (first paragraph, Build contract); Canonical Locations; Cleanup table; Packaged Component Upgrade Stance; ah-lib locations; Native Installation Flow step 1; Installation Methods Summary; new section "Discontinued: the Docker image"
+      summary: The image is no channel, no build output and no install route; REQ-IM5 stays as a discontinued row so references resolve.
+      approval: approved 2026-11-21 by Zahary Karadjov (D1-D3, as drafted)
+    - spec: specs/Docs-Site-PRD.md
+      sections: § 2.2 Path 1
+      summary: Path 1 no longer lists the Docker image; Path 3 is unchanged.
+      approval: approved 2026-11-21 by Zahary Karadjov (D4, as drafted)
+    - spec: specs/Daemon-Hot-Upgrade-Integration-Test-Design.md, specs/Repository-Layout.md, specs/Versioning-Strategy.md, specs/Credentials-Integration-Guide.md
+      sections: the Docker hot-upgrade bullets and m5 test; the Deployment bullet; Derived Versions; § 4.2 Install via Helm
+      summary: The Docker test and stance removed; the layout names what deploy/ holds now; no Docker image tags; the Helm install is marked unpublished and not working.
+      approval: approved 2026-11-21 by Zahary Karadjov (D1-D3, as drafted)
+
+*** Verification
+    - test_name: just test-end-user-docker-image-discontinued
+      file: tests/end_user_docker_image_discontinued_test.py
+      description: Written first, failing on the tree before the change (6 of 8 cases failed, the first "release.yml still builds or publishes the image"). No release.yml line that runs builds, loads, pushes or names the image, and no job id names Docker; Chart.yaml has =deprecated: true=, README.md and NOTES.txt carry the warning; =packaging/docker/= is gone; no =docker-image= Nix output, no image recipe or script; the installer does not offer it; CI's lint job runs the check.
+      status: passing (2026-11-21; 8 of 8)
+      vacuity_guard: publish and public-channels-gate are found; the admin-API image and recipes, the devcontainer images and the Helm chart are still present.
+      falsifying_mutation: case_checks_catch_the_old_tree runs each checker on text shaped like the old jobs, recipes and Nix output, and each one flags it; a comment line is not flagged.
+    - test_name: just test-public-pages-stale-routes
+      file: tests/public_pages_stale_routes_test.py
+      description: The image name is a stale route on every public page; the pattern spares the devcontainer base images. Failed before the change on README.md and docs/Release-Checklist.md (9 lines).
+      status: passing (2026-11-21)
+    - test_name: install-script tests, release gate self-test and release.yml contracts
+      description: tests/install-script-distro-detection-test and tests/install-script-native-routes-test require the unsupported-host message not to name the image; the package activation release gate self-test failed first ("missing evidence for Docker rolling replacement") and passes with the family removed; tests/arm64_release_parallelism_contract.py, tests/arm64_yarn_failure_diagnostics_contract.py and tests/electron_linux_release_channels.py drop the Docker jobs.
+      status: passing (2026-11-21)
+    - test_name: milestone_lint_deployed_version_activation_docs, milestone_lint_hot_upgrade_packaging_docs, m5_platform_package_matrix
+      description: Flipped first; on the tree before the change 4 of the 7 deployed-version tests failed on Docker (first: "Packaging.md Canonical Locations still lists the discontinued `Docker image`"). The Canonical Locations and cleanup tables have no Docker image row, the guide has no Docker section, the gate design and script carry no Docker family; the hot-upgrade inventory has no Docker channel; the m5 Docker test is removed.
+      status: passing except two pre-existing checks (2026-11-21; m5_platform_package_matrix 8 of 8; ah-cli 11 of 13: verify_user_install_upgrade_docs_describe_installed_version_model fails only on the README.md pointer to docs/Installing-And-Upgrading.md, and verify_hot_upgrade_component_stance_is_complete only on components without a stance row (=oq=, =agentharborfs-fuse-host=, =ah-cargo-target-prune=, =codex-code-mode-host=), both failing the same way before this change)
+
+*** Key Source Files
+    - .github/workflows/release.yml - no Docker job or step.
+    - tests/end_user_docker_image_discontinued_test.py - the discontinuation contract.
+    - specs/Packaging.md - § Discontinued: the Docker image.
+    - deploy/helm/agent-harbor/README.md - the deprecation notice.
+
+*** Outstanding Tasks
+    - [ ] The GHCR package description (operator).
+    - [ ] The release dry run above; then mark BPP-M2o completed.
 
 ** BPP-M2: Linux packages ship it
    :PROPERTIES:

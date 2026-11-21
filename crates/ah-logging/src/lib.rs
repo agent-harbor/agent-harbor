@@ -140,6 +140,15 @@ impl StderrReservation {
     }
 }
 
+/// Write every record still queued for the background log writer before
+/// the process ends with [`std::process::exit`], which runs no destructors,
+/// so the [`LoggingGuard`] would never flush them: a record logged just
+/// before such an exit (a refusal to start, say) is otherwise lost. Bounded
+/// like the panic record's write. Never call it from a signal handler.
+pub fn flush_before_exit() {
+    flush_log_queue();
+}
+
 /// Write the notices kept while stderr is reserved to the log file now,
 /// whether or not a reservation is still held: for a process that a stop
 /// signal is about to end, whose reservation therefore never ends

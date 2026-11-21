@@ -364,11 +364,16 @@ mod tests {
     /// - Persistent: A persistent store served through the branch view, as a
     ///   sandbox session uses it (`specs/AgentHarborFS/AgentHarborFS-Persistence.md`
     ///   § The interpose transport). Needs FUSE for the branch view.
+    /// - PersistentWithoutView: the same store with no branch view and no
+    ///   sandbox: interpose as it runs where FUSE is missing
+    ///   (`AgentHarborFS-Persistence.md` § The interpose transport, item 2).
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum BackstoreMode {
         InMemory,
         HostFs,
         Persistent,
+        #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+        PersistentWithoutView,
     }
 
     impl std::fmt::Display for BackstoreMode {
@@ -377,6 +382,7 @@ mod tests {
                 BackstoreMode::InMemory => write!(f, "InMemory"),
                 BackstoreMode::HostFs => write!(f, "HostFs"),
                 BackstoreMode::Persistent => write!(f, "Persistent"),
+                BackstoreMode::PersistentWithoutView => write!(f, "PersistentWithoutView"),
             }
         }
     }
@@ -499,6 +505,35 @@ mod tests {
                     daemon,
                     socket_path,
                     branch_view: Some(view),
+                    temp_dir,
+                };
+            }
+            BackstoreMode::PersistentWithoutView => {
+                // A persistent store and no branch view: what the shim does
+                // not reach is refused, never served from a mount.
+                cmd.arg("--backstore-mode")
+                    .arg("Persistent")
+                    .arg("--backstore-root")
+                    .arg(temp_dir.path().join("store"))
+                    .arg("--lower-dir")
+                    .arg(test_dir)
+                    .arg(&socket_path);
+                let mut daemon = cmd.spawn().expect("failed to start daemon");
+                let deadline = std::time::Instant::now() + Duration::from_secs(60);
+                while !socket_path.exists() {
+                    if let Ok(Some(status)) = daemon.try_wait() {
+                        panic!("the daemon exited before serving its socket: {status}");
+                    }
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "the daemon did not start"
+                    );
+                    thread::sleep(Duration::from_millis(50));
+                }
+                return DaemonHandle {
+                    daemon,
+                    socket_path,
+                    branch_view: None,
                     temp_dir,
                 };
             }
@@ -762,11 +797,11 @@ mod tests {
             &[small_file.to_str().unwrap()],
         );
 
-        // The test should complete - file operations may fail but interposition should work
-        // We accept both success and failure with exit code 1 (from file access issues)
+        // The helper verifies every operation itself and exits 1 on the
+        // first that is wrong, so the session must succeed in every mode.
         assert!(
-            status.success() || status.code() == Some(1),
-            "File operations test should complete"
+            status.success(),
+            "File operations failed ({mode}): {status}"
         );
 
         // Verify daemon state - should have registered the test process
@@ -1005,12 +1040,9 @@ mod tests {
             &["/nonexistent-symlink.txt"],
         );
 
-        // The test should complete - readlink interposition may fail but shim should load
-        // We accept both success and failure with exit code 1 (from interposition issues)
-        assert!(
-            status.success() || status.code() == Some(1),
-            "Readlink test should complete"
-        );
+        // The helper exits 0 whether the missing link's readlink fails or
+        // not, and 1 only if the shim does not run it: it must succeed.
+        assert!(status.success(), "Readlink test failed ({mode}): {status}");
 
         // Verify daemon state - should have registered the test process
         let processes_response =
@@ -1369,6 +1401,282 @@ cat lower.txt
         stop(daemon);
     }
 
+    /// One entry of [`tree_manifest`]: kind, permission bits, content and
+    /// modification time (seconds, nanoseconds).
+    #[cfg(target_os = "linux")]
+    type ManifestEntry = (String, u32, Vec<u8>, (i64, i64));
+
+    /// Every entry under `root`, by path relative to it: its kind, its
+    /// permission bits, its content (a file's bytes, a link's target) and
+    /// its modification time (a `utimes` or an entry made in a directory
+    /// changes it). Two equal manifests are the same tree, byte for byte.
+    #[cfg(target_os = "linux")]
+    fn tree_manifest(root: &Path) -> std::collections::BTreeMap<PathBuf, ManifestEntry> {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::MetadataExt;
+        use std::os::unix::fs::PermissionsExt;
+        let mut manifest = std::collections::BTreeMap::new();
+        let mut pending = vec![root.to_path_buf()];
+        while let Some(dir) = pending.pop() {
+            for entry in fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                let meta = fs::symlink_metadata(&path).unwrap();
+                let mode = meta.permissions().mode() & 0o7777;
+                let mtime = (meta.mtime(), meta.mtime_nsec());
+                let (kind, content) = if meta.file_type().is_symlink() {
+                    (
+                        "link",
+                        fs::read_link(&path).unwrap().as_os_str().as_bytes().to_vec(),
+                    )
+                } else if meta.is_dir() {
+                    pending.push(path.clone());
+                    ("dir", Vec::new())
+                } else {
+                    ("file", fs::read(&path).unwrap())
+                };
+                manifest.insert(
+                    path.strip_prefix(root).unwrap().to_path_buf(),
+                    (kind.to_string(), mode, content, mtime),
+                );
+            }
+        }
+        manifest
+    }
+
+    /// The branch made of a baseline (a Git work tree), with `script` run
+    /// in it by a real `sh` and GNU coreutils, and no sandbox:
+    ///
+    /// - `InMemory`, `HostFs`, `PersistentWithoutView`: the daemon with no
+    ///   `--branch-view`, the shell under the interpose shim in the
+    ///   workspace (interpose where FUSE is missing, e.g. an unprivileged
+    ///   container);
+    /// - `Persistent`: the same store served through the FUSE branch view,
+    ///   the shell in the branch's directory on it with no shim, for the
+    ///   same semantics over the kernel transport.
+    ///
+    /// Returns the shell's output and every baseline entry the session
+    /// changed (kind, mode bits or content).
+    #[cfg(target_os = "linux")]
+    fn run_branch_session(
+        mode: BackstoreMode,
+        script: &str,
+    ) -> (std::process::Output, std::collections::BTreeSet<PathBuf>) {
+        use ah_process_output::ReliableOutput;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let workspace = root.join("workspace");
+        let home = root.join("home");
+        for d in ["", "sub", "dir2", "emptydir", "tree/a"] {
+            fs::create_dir_all(workspace.join(d)).unwrap();
+        }
+        fs::create_dir_all(&home).unwrap();
+        for (file, content) in [
+            ("base.txt", "base\n"),
+            ("del.txt", "del\n"),
+            ("sub/keep.txt", "keep\n"),
+            ("dir2/inner.txt", "inner\n"),
+            ("tree/a/b.txt", "b\n"),
+            ("tool.sh", "#!/bin/sh\necho tool\n"),
+        ] {
+            fs::write(workspace.join(file), content).unwrap();
+        }
+        fs::set_permissions(workspace.join("tool.sh"), fs::Permissions::from_mode(0o755)).unwrap();
+        for args in [
+            &["init", "-q"][..],
+            &["add", "-A"],
+            &["commit", "-qm", "baseline"],
+        ] {
+            let status = Command::new("git")
+                .args(["-c", "user.email=t@example.com", "-c", "user.name=t"])
+                .args(args)
+                .current_dir(&workspace)
+                .env("HOME", &home)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .status()
+                .expect("run git");
+            assert!(status.success(), "git {args:?} failed");
+        }
+        let before = tree_manifest(&workspace);
+
+        let socket = root.join("daemon.sock");
+        let log = root.join("daemon.log");
+        let upper = root.join("backstore");
+        let view = root.join("view");
+        let mut daemon_cmd = Command::new(find_daemon_path());
+        daemon_cmd.arg(&socket).arg("--lower-dir").arg(&workspace);
+        match mode {
+            BackstoreMode::InMemory => daemon_cmd.args(["--backstore-mode", "InMemory"]),
+            BackstoreMode::HostFs => {
+                daemon_cmd.args(["--backstore-mode", "HostFs", "--backstore-root"]).arg(&upper)
+            }
+            BackstoreMode::PersistentWithoutView => daemon_cmd
+                .args(["--backstore-mode", "Persistent", "--backstore-root"])
+                .arg(root.join("store")),
+            BackstoreMode::Persistent => {
+                fs::create_dir_all(&view).unwrap();
+                daemon_cmd
+                    .args(["--backstore-mode", "Persistent", "--backstore-root"])
+                    .arg(root.join("store"))
+                    .arg("--branch-view")
+                    .arg(&view)
+            }
+        };
+        let mut daemon = daemon_cmd
+            .stdout(std::process::Stdio::null())
+            .stderr(fs::File::create(&log).unwrap())
+            .spawn()
+            .expect("start the daemon");
+        let branch_dir = view.join("branches").join("0000000000000000");
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        while !(socket.exists() && (mode != BackstoreMode::Persistent || branch_dir.exists())) {
+            if let Ok(Some(status)) = daemon.try_wait() {
+                panic!(
+                    "the daemon exited: {status}: {}",
+                    fs::read_to_string(&log).unwrap_or_default()
+                );
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the daemon did not start"
+            );
+            thread::sleep(Duration::from_millis(50));
+        }
+
+        let mut shell = Command::new("sh");
+        shell
+            .arg("-c")
+            .arg(script)
+            .env("HOME", &home)
+            .env("TZ", "UTC")
+            .env("LC_ALL", "C")
+            .env_remove("AGENTHARBORFS_INTERPOSE_BRANCH_VIEW")
+            .env_remove("AGENTHARBORFS_INTERPOSE_BACKSTORE_ROOT");
+        if mode == BackstoreMode::Persistent {
+            shell.current_dir(&branch_dir).env("PWD", &branch_dir);
+        } else {
+            shell
+                .current_dir(&workspace)
+                // The shim takes the working directory from PWD, as the
+                // sandbox launcher sets it.
+                .env("PWD", &workspace)
+                .env(PRELOAD_ENV, find_shim_path())
+                .env("AGENTHARBORFS_INTERPOSE_SOCKET", &socket)
+                .env("AGENTHARBORFS_INTERPOSE_WORKSPACE_ROOT", &workspace)
+                .env("AGENTHARBORFS_INTERPOSE_ALLOWLIST", "*")
+                .env("AGENTHARBORFS_INTERPOSE_FAIL_FAST", "1");
+            if mode == BackstoreMode::HostFs {
+                shell.env("AGENTHARBORFS_INTERPOSE_BACKSTORE_ROOT", &upper);
+            }
+        }
+        let output = shell.reliable_output().expect("run a shell in the branch");
+        // Only the daemon this test started; SIGTERM unmounts a view.
+        unsafe { libc::kill(daemon.id() as i32, libc::SIGTERM) };
+        let _ = daemon.wait();
+
+        let after = tree_manifest(&workspace);
+        let changed = before
+            .keys()
+            .chain(after.keys())
+            .filter(|path| before.get(*path) != after.get(*path))
+            .cloned()
+            .collect();
+        (output, changed)
+    }
+
+    /// The mutation suite: edits, create, `rm`, `mv` (of a file and of a
+    /// directory), `mkdir`, `rmdir`, `rm -r`, hard and symbolic links,
+    /// `chmod`, `utimes` (`touch -d`), and `exec` of a branch-made script and
+    /// of a baseline one, on baseline and branch-made objects alike; then
+    /// what the branch shows, and a write through a new hard link to a
+    /// baseline file in a subdirectory.
+    #[cfg(target_os = "linux")]
+    const MUTATION_SCRIPT: &str = r#"set -e
+echo edited >> base.txt
+echo created > created.txt
+! (echo x > missing/f.txt) 2>/dev/null
+rm del.txt
+mv sub/keep.txt sub/moved.txt
+echo appended >> sub/moved.txt
+mv dir2 dir2-renamed
+mkdir newdir
+echo inner > newdir/f.txt
+ln base.txt hard.txt
+ln -s base.txt soft.txt
+rmdir emptydir
+rm -r tree
+chmod 600 sub/moved.txt
+chmod 640 base.txt
+touch -d '2001-01-01 00:00:00' created.txt
+touch -d '2002-02-02 00:00:00' dir2-renamed/inner.txt
+printf '#!/bin/sh\necho ran\n' > run.sh
+chmod +x run.sh
+./run.sh
+./tool.sh
+echo listing $(ls -A | sort | tr '\n' ' ')
+echo sub $(ls -A sub | tr '\n' ' ')
+echo newdir $(ls -A newdir | tr '\n' ' ')
+[ -L soft.txt ] && echo "soft.txt is a link"
+ln .git/description desc-link
+echo linked >> desc-link
+tail -n 1 desc-link
+cat base.txt hard.txt soft.txt sub/moved.txt dir2-renamed/inner.txt newdir/f.txt created.txt
+stat -c '%a %n' sub/moved.txt base.txt run.sh
+stat -c '%Y %n' created.txt dir2-renamed/inner.txt
+"#;
+
+    #[cfg(target_os = "linux")]
+    const MUTATION_SCRIPT_OUTPUT: &str = "ran\ntool\n\
+         listing .git base.txt created.txt dir2-renamed hard.txt newdir run.sh soft.txt sub tool.sh\n\
+         sub moved.txt\n\
+         newdir f.txt\n\
+         soft.txt is a link\n\
+         linked\n\
+         base\nedited\nbase\nedited\nbase\nedited\nkeep\nappended\ninner\ninner\ncreated\n\
+         600 sub/moved.txt\n640 base.txt\n755 run.sh\n\
+         978307200 created.txt\n1012608000 dir2-renamed/inner.txt\n";
+
+    /// Every mutation lands in the branch and none in the baseline, in
+    /// every backstore mode, over interpose with no branch view and no
+    /// sandbox (`InMemory`, `HostFs`, `PersistentWithoutView`) and over the
+    /// FUSE branch view (`Persistent`): the same semantics through the same
+    /// core whatever the transport (`AgentHarborFS.md` § Interpose Mode:
+    /// Critical Requirements, items 2 and 3, "Read-only baseline";
+    /// `AgentHarborFS-Persistence.md` § The interpose transport, item 2).
+    /// The baseline is compared byte for byte (kind, mode, content,
+    /// modification time). Real daemon, shim, `sh`, GNU coreutils and FUSE
+    /// mount; no mocks.
+    #[cfg(target_os = "linux")]
+    #[rstest]
+    #[case(BackstoreMode::InMemory)]
+    #[case(BackstoreMode::HostFs)]
+    #[case(BackstoreMode::PersistentWithoutView)]
+    #[case(BackstoreMode::Persistent)]
+    fn branch_mutations_never_reach_the_baseline(#[case] mode: BackstoreMode) {
+        let _lock = ENV_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if mode_unavailable(mode, "branch_mutations_never_reach_the_baseline") {
+            return;
+        }
+        let (output, changed) = run_branch_session(mode, MUTATION_SCRIPT);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            changed.is_empty(),
+            "the session changed the baseline ({mode}): {changed:?}\n\
+             shell: {}\nstdout: {stdout}\nstderr: {stderr}",
+            output.status
+        );
+        assert!(
+            output.status.success(),
+            "the session failed ({mode}): {}\nstdout: {stdout}\nstderr: {stderr}",
+            output.status
+        );
+        assert_eq!(
+            stdout, MUTATION_SCRIPT_OUTPUT,
+            "the branch, seen in it ({mode})"
+        );
+    }
+
     /// The persistent store an interpose session writes to survives the
     /// daemon being killed, and has one owner
     /// (`specs/AgentHarborFS/AgentHarborFS-Persistence.md` § Testing, items 1
@@ -1411,8 +1719,17 @@ cat lower.txt
                 fs::create_dir_all(view).unwrap();
                 cmd.arg("--branch-view").arg(view);
             }
+            // Each daemon logs to `<name>.log` in the test directory, as a
+            // log file and not stderr (the test runner sets AH_LOG_FILE,
+            // which would send it to a shared file): a refusal must be in
+            // its log when the daemon exits
+            // (`issues/2026-11-21-agentharborfs-daemon-loses-its-refusal-reason-when-it-exits-at-startup.org`).
+            cmd.arg("--log-dir")
+                .arg(dir.path())
+                .arg("--log-file")
+                .arg(format!("{name}.log"));
             cmd.stdout(std::process::Stdio::null())
-                .stderr(fs::File::create(dir.path().join(format!("{name}.log"))).unwrap());
+                .stderr(fs::File::create(dir.path().join(format!("{name}.stderr"))).unwrap());
             cmd.spawn().expect("start the daemon")
         };
         let wait_up = |name: &str, child: &mut std::process::Child, branch_dir: &Path| {

@@ -14,7 +14,7 @@ A clear and concise description of the bug.
 
 - **Agent Harbor version**: (output of `ah --version`)
 - **OS**: (e.g., macOS 15.1, Ubuntu 24.04)
-- **Installation method**: (Homebrew, Nix, Docker, portable tarball)
+- **Installation method**: (Homebrew, Nix, native package, portable tarball)
 - **Agent**: (e.g., Claude Code, Codex, Copilot)
 
 ## Steps to reproduce

@@ -21,6 +21,20 @@ job (`build-macos`, job "Build macOS app") stopped in beforePack because
 `build-electron-*` recipe depends on. `release_recipes_stage_the_ah_lib_runtime`
 pins that each release entry point stages ah-lib's runtime before it packages.
 
+The same dry run's Windows x64 job (`build-electron-windows-x64`, which runs
+`electron-builder --win --x64`) built an arm64 app and MSI as well, with every
+aarch64 CLI binary missing, and then failed on "Lock file is already being
+held" when the two architecture builds collided (issue 2026-11-12, "The
+Windows x64 release job also builds and publishes arm64 installers").
+`windows_recipes_build_only_their_own_arch` pins that each Windows recipe
+builds only the architecture whose CLI it depends on. It resolves the
+architectures from `electron-builder.yml` and the recipe's arguments with a
+model of electron-builder's own resolution, because running electron-builder
+for a Windows target on the Linux lint job would download a win32 Electron and
+needs the JS dependencies that job does not install. Where those dependencies
+are installed, `windows_target_model_matches_electron_builder` checks the
+model against electron-builder's real functions on the real config.
+
 `--contract-only` skips the real build, for CI jobs with no JS dependencies
 installed (`electron-tests.yml` runs the real build itself).
 """
@@ -47,6 +61,15 @@ HOOK_HELPERS = (APP / "build-resources/appimage-toolset.cjs",)
 RELEASE_WORKFLOW = ROOT / ".github/workflows/release.yml"
 # The release recipes that are a thin call into a script; the build step is there.
 RECIPE_SCRIPTS = {"build-macos-electron-app": ROOT / "scripts/build-macos-electron-app.sh"}
+BUILDER_CONFIG = APP / "electron-builder.yml"
+# Every Windows packaging recipe, and the architecture each one builds the CLI
+# for (its `build-cli-windows-<arch>` dependency).
+WINDOWS_RECIPES = ("build-electron-windows-x64", "build-electron-windows-arm64",
+                   "build-electron-windows-nsis", "build-electron-windows-nsis-arm64",
+                   "build-electron-windows-msi", "build-electron-windows-msi-arm64")
+# The electron-builder release whose target resolution `windows_targets`
+# models. A different pin must re-read the code cited there.
+MODELLED_ELECTRON_BUILDER = "26.18.1"
 
 
 def run(command, *, cwd=ROOT, expected=0):
@@ -238,12 +261,178 @@ def release_recipes_stage_the_ah_lib_runtime():
         )
 
 
+def config_windows_targets():
+    """`win.target` of electron-builder.yml, as [(name, [arch, ...] or None)].
+
+    A minimal reader for the one block this needs: the lint job has no YAML
+    library. It accepts the forms electron-builder documents for a target
+    (https://www.electron.build/configuration/win, `target`): a bare name, a
+    `name:arch` string, and a `{target, arch}` mapping whose arch is a scalar,
+    a flow list or a block list.
+    """
+    lines = BUILDER_CONFIG.read_text().splitlines()
+    start = lines.index("win:")
+    block = []
+    for line in lines[start + 1:]:
+        if line and not line[0].isspace() and not line.startswith("#"):
+            break
+        block.append(line)
+    entries, inside, arch_list = [], False, None
+    for line in block:
+        stripped = line.split(" #", 1)[0].rstrip()
+        if not stripped.strip() or stripped.strip().startswith("#"):
+            continue
+        indent = len(stripped) - len(stripped.lstrip())
+        text = stripped.strip()
+        if indent == 2:
+            inside = text == "target:"
+            assert not text.startswith("target:") or inside, f"win.target is not a list: {text}"
+            continue
+        if not inside:
+            continue
+        if indent == 4 and text.startswith("- "):
+            item = text[2:].strip()
+            if item.startswith("target:"):
+                entries.append([item.split(":", 1)[1].strip(), None])
+            else:
+                name, _, arch = item.partition(":")
+                entries.append([name, [arch] if arch else None])
+            arch_list = None
+        elif indent == 6 and text.startswith("arch:"):
+            value = text.split(":", 1)[1].strip()
+            if value.startswith("["):
+                entries[-1][1] = [a.strip() for a in value.strip("[]").split(",") if a.strip()]
+            elif value:
+                entries[-1][1] = [value]
+            else:
+                entries[-1][1] = arch_list = []
+        elif indent == 8 and text.startswith("- ") and arch_list is not None:
+            arch_list.append(text[2:].strip())
+        else:
+            raise AssertionError(f"win.target has a form this reader does not know: {line!r}")
+    assert entries, "electron-builder.yml has no win.target"
+    return [(name, archs) for name, archs in entries]
+
+
+def recipe_builder_args(justfile, recipe):
+    """The arguments after `yarn electron-builder` in `recipe`'s body."""
+    body = justfile_recipe(justfile, recipe)
+    calls = re.findall(r"yarn electron-builder ([^\n]*)", body)
+    assert len(calls) == 1, f"{recipe} runs electron-builder {len(calls)} times"
+    return calls[0].split()
+
+
+def windows_targets(args, config_targets, host_arch="x64"):
+    """{arch: {target, ...}} electron-builder 26.18.1 builds for `--win` `args`.
+
+    Models electron-builder/out/builder.js `normalizeOptions` (the CLI's arch
+    flags and `--win` target names) and app-builder-lib/out/targets/
+    targetFactory.js `computeArchToTargetNamesMap`. The second is the
+    precedence that matters: when the command line names a target, its names
+    and arch flags are used as given; when it names none, every `win.target`
+    entry that lists its own `arch` is built for exactly those archs, and the
+    command line's arch flags apply only to entries that list none. So an
+    `arch` list in the config overrides `--x64` (https://www.electron.build/cli
+    names the flags; https://www.electron.build/configuration/win the target
+    form).
+    """
+    flags = [a for a in ("x64", "armv7l", "arm64", "ia32", "universal") if f"--{a}" in args]
+    assert "--win" in args, f"not a Windows build: {args}"
+    names = []
+    for token in args[args.index("--win") + 1:]:
+        if token.startswith("-"):
+            break
+        names.append(token)
+    raw = {}
+    for name in names:
+        name, _, suffix = name.partition(":")
+        for arch in [suffix] if suffix else (flags or [host_arch]):
+            raw.setdefault(arch, set()).add(name)
+    if not names:
+        for arch in flags:
+            raw[arch] = set()
+    if any(raw.values()):
+        return raw
+    default = list(raw) or [host_arch]
+    result = {arch: set(targets) for arch, targets in raw.items()}
+    for name, archs in config_targets:
+        for arch in archs or default:
+            result.setdefault(arch, set()).add(name)
+    if not result:
+        result = {arch: {"nsis"} for arch in default}
+    return result
+
+
+def recipe_cli_arch(justfile, recipe):
+    built = {dep.rsplit("-", 1)[1] for dep in justfile_dependencies(justfile, recipe)
+             if dep.startswith("build-cli-windows-")}
+    assert len(built) == 1, f"{recipe} builds the Windows CLI for {sorted(built) or 'no architecture'}"
+    return built.pop()
+
+
+def windows_recipes_build_only_their_own_arch():
+    """Each Windows recipe builds installers only for the arch of its CLI.
+
+    `build-electron-windows-<arch>` builds both installers, NSIS and MSI;
+    the `-nsis`/`-msi` recipes build that one.
+    """
+    pin = json.loads((APP / "package.json").read_text())["devDependencies"]["electron-builder"]
+    assert pin == MODELLED_ELECTRON_BUILDER, (
+        f"electron-builder is pinned at {pin}; re-read its target resolution and update windows_targets"
+    )
+    justfile = (ROOT / "Justfile").read_text()
+    config = config_windows_targets()
+    for recipe in WINDOWS_RECIPES:
+        arch = recipe_cli_arch(justfile, recipe)
+        resolved = windows_targets(recipe_builder_args(justfile, recipe), config)
+        kind = next((k for k in ("nsis", "msi") if f"-{k}" in recipe), None)
+        expected = {arch: {kind} if kind else {"nsis", "msi"}}
+        assert resolved == expected, (
+            f"{recipe} builds {resolved}, expected {expected}: an `arch` list in win.target "
+            "overrides the recipe's arch flag"
+        )
+
+
+def windows_target_model_matches_electron_builder():
+    """`windows_targets` agrees with electron-builder's own code, where installed."""
+    modules = ROOT / "node_modules"
+    if not (modules / "app-builder-lib").is_dir() or not (modules / "js-yaml").is_dir():
+        print("SKIP windows_target_model_matches_electron_builder: JS dependencies not installed")
+        return
+    justfile = (ROOT / "Justfile").read_text()
+    config = config_windows_targets()
+    script = r"""
+const [config, ...args] = process.argv.slice(1);
+const yaml = require("js-yaml");
+const { normalizeOptions } = require("electron-builder/out/builder");
+const { computeArchToTargetNamesMap } = require("app-builder-lib/out/targets/targetFactory");
+const { Platform, Arch } = require("app-builder-lib");
+const win = yaml.load(require("fs").readFileSync(config, "utf8")).win;
+const cli = { win: [] };
+for (let i = args.indexOf("--win") + 1; i < args.length && !args[i].startsWith("-"); i++) cli.win.push(args[i]);
+for (const a of ["x64", "armv7l", "arm64", "ia32", "universal"]) if (args.includes("--" + a)) cli[a] = true;
+const raw = normalizeOptions(cli).targets.get(Platform.WINDOWS);
+const result = computeArchToTargetNamesMap(raw, { platformSpecificBuildOptions: win,
+  defaultTarget: ["nsis"] }, Platform.WINDOWS);
+const out = {};
+for (const [arch, names] of result) out[Arch[arch]] = [...new Set(names)].sort();
+console.log(JSON.stringify(out));
+"""
+    for recipe in WINDOWS_RECIPES:
+        args = recipe_builder_args(justfile, recipe)
+        real = json.loads(run(["node", "-e", script, str(BUILDER_CONFIG), *args], cwd=ROOT).stdout)
+        model = {arch: sorted(names) for arch, names in windows_targets(args, config).items()}
+        assert real == model, f"{recipe}: electron-builder resolves {real}, the model {model}"
+
+
 def main():
     cases = [check_refuses_each_missing_output, before_pack_hook_refuses_incomplete_build,
              expected_outputs_cover_what_the_main_process_loads, build_scripts_do_not_mask_failure,
-             release_recipes_run_the_complete_build, release_recipes_stage_the_ah_lib_runtime]
+             release_recipes_run_the_complete_build, release_recipes_stage_the_ah_lib_runtime,
+             windows_recipes_build_only_their_own_arch]
     if "--contract-only" not in sys.argv[1:]:
         cases.insert(0, real_build_produces_every_output)
+        cases.append(windows_target_model_matches_electron_builder)
     failed = 0
     for case in cases:
         try:

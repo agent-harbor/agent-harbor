@@ -7,7 +7,6 @@
 # - Linux: .deb, .rpm, .apk and Arch packages (nfpm; agent-harbor-fs also via Nix bundlers)
 # - Linux: Electron desktop app (AppImage, .deb, .rpm)
 # - Linux: Portable binaries tarball (ah, agentharborfs-fuse, ah-fs-snapshots-daemon)
-# - Linux: Docker image via Nix dockerTools
 # - macOS: AgentHarbor.app signed with Developer ID, notarized, packaged as DMG
 #
 # Release artifacts are uploaded to GitHub Releases. The standalone macOS CLI
@@ -342,7 +341,7 @@ jobs:
 
       # Build + git-add the WebUI CSR bundle for the dev-channel builds below:
       # the portable + musl tarballs, the Homebrew tarball that reuses the
-      # portable build, and the Docker image each embed
+      # portable build each embed
       # webui/app/dist/client/ at compile time via rust-embed. These Nix
       # builds use that directory when it exists and is git-tracked
       # (nix/packages.nix webuiCsrExists); the step self-verifies the bundle, so
@@ -373,43 +372,6 @@ jobs:
       # GitHub's 2 GiB asset limit, and the repositories exclude Nix-bundler
       # packages, so no channel ever carried them. specs/Packaging.md, "1. Nix
       # Bundler Packages".
-
-      # The amd64 Docker image is built here and handed to build-docker-amd64
-      # as an artifact (BPP-M2l). Its `ah` is `ah-binary` (nix/packages.nix
-      # `docker-image`), which this step compiles from this job's tree after
-      # its WebUI embed: the run's only build of `ah-binary`, now that the
-      # Nix-bundler `agent-harbor` packages that compiled it first are gone
-      # (BPP-M2n). The Docker job compiles nothing
-      # (tests/electron_linux_release_channels.py,
-      # `docker_amd64_reuses_build_linux_cli`). Built in the Docker job, the
-      # image needed its own WebUI embed, whose bundle is not byte-identical to
-      # this job's, so its `ah` was a different derivation that an ephemeral
-      # guest never finished compiling within that job's 180 minutes
-      # (v0.6.17, release run 42434308640). The release workflows hold only
-      # the pull-only Attic token, so the binary cache cannot carry it
-      # (tests/attic_workflow_contract.py).
-      - name: Build Docker image (amd64) from this job's CLI
-        run: just build-docker-image x86_64
-
-      # Its own artifact, never part of `linux-packages` (dist/), which the
-      # package verifiers and the publish job download whole. `result-docker`
-      # is a store symlink; the copy makes the artifact the gzip'd image
-      # tarball itself (not compressed a second time), under the name the
-      # Docker job's scripts read.
-      - name: Stage Docker image (amd64) for upload
-        run: |
-          mkdir -p "${RUNNER_TEMP}/docker-image-amd64"
-          cp --dereference result-docker "${RUNNER_TEMP}/docker-image-amd64/result-docker"
-          ls -l "${RUNNER_TEMP}/docker-image-amd64/result-docker"
-
-      - name: Upload Docker image (amd64)
-        uses: actions/upload-artifact@v4
-        with:
-          name: docker-image-amd64
-          path: ${{ runner.temp }}/docker-image-amd64/result-docker
-          if-no-files-found: error
-          compression-level: 0
-          retention-days: 7
 
       # Build portable binaries for distribution without package managers.
       # These are fully static musl builds with libseccomp and OpenSSL
@@ -636,9 +598,9 @@ jobs:
         id: arm64-yarn
         run: just build-webui-csr-embed
 
-      # TEMPORARY (BPP-M2j). The three Linux arm64 jobs (this one,
-      # build-electron-linux-arm64 and build-docker-arm64, which reuse this
-      # step through the anchor) end with a silent exit 1 in Yarn's fetch
+      # TEMPORARY (BPP-M2j). The Linux arm64 jobs (this one and
+      # build-electron-linux-arm64, which reuses this step through the
+      # anchor) end with a silent exit 1 in Yarn's fetch
       # step: the outer Yarn's answer when the inner Yarn dies of a signal.
       # issues/2026-10-08-linux-arm64-release-builds-fail-in-yarns-fetch-step.org
       # suspects the OOM killer on these 4-CPU guests but has not confirmed it.
@@ -893,7 +855,7 @@ jobs:
       # codegen-units = 1 the single rustc of ah_rest_server was killed (signal
       # 9) on the ~12 GiB guest (dry run 43873969697). Sixteen units shrink
       # each LLVM module; the Windows jobs build with 16 too. The Nix builds of
-      # the Docker and portable jobs get the same through
+      # the portable job gets the same through
       # nix/workspace-rust-platform.nix.
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
     steps:
@@ -1011,254 +973,6 @@ jobs:
         run: ./scripts/verify-electron-linux.sh --all --skip-launch dist/
 
   # --------------------------------------------------------------------------
-  # Docker Image (Multi-Architecture)
-  #
-  # Builds Docker images for both amd64 and arm64 architectures via Nix
-  # dockerTools. Each architecture is built separately on its respective
-  # runner, then pushed to GHCR with architecture-specific tags. A final
-  # multi-arch manifest is created to allow `docker pull` to automatically
-  # select the correct architecture.
-  #
-  # Image naming:
-  #   ghcr.io/agent-harbor/agent-harbor:<version>-amd64
-  #   ghcr.io/agent-harbor/agent-harbor:<version>-arm64
-  #   ghcr.io/agent-harbor/agent-harbor:<version>  (multi-arch manifest)
-  #   ghcr.io/agent-harbor/agent-harbor:latest     (multi-arch manifest)
-  # --------------------------------------------------------------------------
-  build-docker-amd64:
-    name: Build Docker image (amd64)
-    # The image is built by build-linux, from the CLI that job already
-    # compiled, and arrives here as the `docker-image-amd64` artifact
-    # (BPP-M2l; see the "Build Docker image (amd64) from this job's CLI" step
-    # there). This job builds nothing with Nix: it loads, tags, pushes and
-    # verifies that image, so it starts only when build-linux has finished.
-    # Pinned by tests/electron_linux_release_channels.py
-    # (`docker_amd64_reuses_build_linux_cli`).
-    needs: [release-ref-check, build-linux]
-    # Docker jobs run on the generic ephemeral pools: their golden image carries a
-    # Docker daemon (probed on a gpu-server-001 golden, 2026-10-23: pull/run,
-    # buildx build/save/load, --privileged --network host with /dev/fuse).
-    runs-on: [self-hosted, linux, x64]
-    timeout-minutes: 180
-    permissions:
-      contents: read
-      packages: write
-
-    # No AH_BUILD_CHANNEL: this job builds nothing (see release-ref-check).
-    steps:
-      # The `just` recipes below run in the flake's dev shell, whose
-      # evaluation reads the internal `platform` submodule; mint a CI Token
-      # Provider app token so checkout can clone it (default token cannot).
-      - name: Generate token for internal submodules
-        id: submodule-token
-        uses: actions/create-github-app-token@v1
-        with:
-          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
-          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
-          owner: agent-harbor
-
-      - uses: actions/checkout@v5
-        with:
-          submodules: recursive
-          token: ${{ steps.submodule-token.outputs.token }}
-
-      - name: Setup Nix
-        uses: metacraft-labs/devops-modules/.github/setup-nix@dev
-        with:
-          attic-token: ${{ secrets.ATTIC_PULL_TOKEN }}
-          trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
-          substituters: ${{ vars.ATTIC_SUBSTITUTER }}
-          devshell: release
-
-      - name: Reclaim runner disk space
-        run: |
-          echo "=== Disk space before reclamation ==="
-          df -h / /nix 2>/dev/null || df -h . || true
-          scripts/ci-reclaim-nix-store.sh --min-free-gib 60 --generations-older-than 6h
-          just sweep-cargo-target --max-age-hours=0 --orphans 2>/dev/null || true
-          echo "=== Disk space after reclamation ==="
-          df -h / /nix 2>/dev/null || df -h . || true
-
-      # build-linux built this image after its WebUI embed; it lands here as
-      # ./result-docker, the tarball the scripts below read.
-      - name: Download the Docker image built by build-linux
-        uses: actions/download-artifact@v4
-        with:
-          name: docker-image-amd64
-          path: .
-
-      - name: Load and tag Docker image
-        run: just docker-load-and-tag "${GITHUB_REF_NAME#v}" "${{ github.repository_owner }}"
-
-      - name: Push to GHCR
-        if: ${{ !inputs.dry_run }}
-        env:
-          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GHCR_ACTOR: ${{ github.actor }}
-        run: just docker-push-ghcr "${GITHUB_REF_NAME#v}" "${{ github.repository_owner }}"
-
-      # The public container image is the SAME package this job already pushed
-      # above (ghcr.io/<owner>/agent-harbor) with the ephemeral GITHUB_TOKEN — we
-      # do NOT maintain a separate agent-harbor-public image. GHCR package
-      # visibility is independent of repo visibility, so going public is a one-time
-      # visibility flip on that package at launch (Phase C), needing no stored or
-      # expiring credential. GitHub Apps cannot authenticate to ghcr.io at all, and
-      # a cross-repo GITHUB_TOKEN/PAT push would just reintroduce a long-lived
-      # secret — both avoided by publishing the existing package directly.
-      # See docs/contributors/how-to-set-up-cross-repo-github-app.md (Step 5).
-
-      - name: Verify Docker image
-        run: |
-          just verify-docker "ghcr.io/${{ github.repository_owner }}/agent-harbor:${GITHUB_REF_NAME#v}-amd64" \
-            || just verify-docker result-docker
-
-  build-docker-arm64:
-    name: Build Docker image (arm64)
-    needs: release-ref-check
-    # Runner-mode switch, inline form (metacraft-dev-guidelines
-    # ci-workflow-standards.md, "The CI_RUNNER_MODE runner-mode switch"): only
-    # CI_RUNNER_MODE == 'github-hosted' selects a hosted runner; anything else
-    # resolves to the self-hosted route. That route is still the m3 scale-set
-    # NAME, not the [self-hosted, linux, arm64] label array: a scale set is
-    # matched by its exact name only, and agent-harbor has no ARM capability
-    # pool (infra central-garm.nix serves m3's ARM pools to metacraft-labs
-    # alone), so the label array would match no runner and queue forever. Move
-    # to the array in the same change that gives agent-harbor an ARM pool.
-    runs-on: ${{ vars.CI_RUNNER_MODE == 'github-hosted' && 'ubuntu-24.04-arm' || 'eph-linux-arm64' }}
-    permissions:
-      contents: read
-      packages: write
-
-    # The release channel, only after release-ref-check passed (see there).
-    env:
-      AH_BUILD_CHANNEL: release
-      # One compiler at a time. The arm64 guests have 4 vCPUs and ~12 GiB of
-      # RAM; the release Rust build peaks at 15.7 GiB with four rustc at once
-      # (the ah-cli library alone needs 10.1 GiB), so the kernel OOM killer
-      # took `rustc` (signal 9) or `nix` (exit 137) in release dry run
-      # 43771904139. Serialised, the peak is ~10 GiB. Larger guests (infra#2349)
-      # would make this unnecessary; remove it when they are the norm.
-      CARGO_BUILD_JOBS: '1'
-      AH_NIX_ARGS: '--max-jobs 1 --cores 1'
-    steps:
-      - name: Disable IPv6 (Tart VM NAT workaround)
-        run: |
-          sudo sysctl -w net.ipv6.conf.all.disable_ipv6=1 || true
-          sudo sysctl -w net.ipv6.conf.default.disable_ipv6=1 || true
-          for f in /proc/sys/net/ipv6/conf/*/disable_ipv6; do
-            echo 1 | sudo tee "$f" >/dev/null || true
-          done
-          echo "precedence ::ffff:0:0/96  100" | sudo tee -a /etc/gai.conf || true
-          sudo ip -6 route flush default || true
-
-      # The WebUI build runs `yarn install`, which needs the internal `platform`
-      # submodule workspace; mint a CI Token Provider app token so checkout can
-      # clone it (default token cannot).
-      - name: Generate token for internal submodules
-        id: submodule-token
-        uses: actions/create-github-app-token@v1
-        with:
-          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
-          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
-          owner: agent-harbor
-
-      - uses: actions/checkout@v5
-        with:
-          submodules: recursive
-          token: ${{ steps.submodule-token.outputs.token }}
-
-      - name: Setup Nix
-        uses: metacraft-labs/devops-modules/.github/setup-nix@dev
-        with:
-          attic-token: ${{ secrets.ATTIC_PULL_TOKEN }}
-          trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
-          substituters: ${{ vars.ATTIC_SUBSTITUTER }}
-          devshell: release
-
-      - name: Check runner disk space
-        run: |
-          echo "=== Disk space before build ==="
-          df -h / /nix 2>/dev/null || df -h . || true
-
-      # Build the webui CSR static assets AND the Docker image as one ordered
-      # step. The Nix flake conditionally includes webui/app/dist/client/ in the
-      # Rust source when it exists; since flakes only see git-tracked files, the
-      # embed step `git add --force`s the build output (it's in .gitignore) and
-      # self-verifies the bundle. Using the combined `release-docker-image` target
-      # makes it impossible to build the image without first embedding the WebUI.
-      # Unlike amd64, this image is built here: no aarch64 job builds its `ah`
-      # (build-portable-linux-aarch64 builds the static portable binaries).
-      # `id: arm64-yarn` names this step for the temporary diagnostic below,
-      # which therefore also runs when the Docker build half of it fails.
-      - name: Build WebUI CSR assets + Docker image
-        id: arm64-yarn
-        run: just release-docker-image aarch64
-
-      # TEMPORARY (BPP-M2j): see the anchor in build-portable-linux-aarch64.
-      - *arm64-yarn-failure-diagnostics
-
-      - name: Load and tag Docker image
-        run: just docker-load-and-tag "${GITHUB_REF_NAME#v}" "${{ github.repository_owner }}" arm64
-
-      - name: Push to GHCR
-        if: ${{ !inputs.dry_run }}
-        env:
-          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GHCR_ACTOR: ${{ github.actor }}
-        run: just docker-push-ghcr "${GITHUB_REF_NAME#v}" "${{ github.repository_owner }}" arm64
-
-      - name: Verify Docker image
-        run: |
-          just verify-docker "ghcr.io/${{ github.repository_owner }}/agent-harbor:${GITHUB_REF_NAME#v}-arm64" \
-            || just verify-docker result-docker
-
-  # --------------------------------------------------------------------------
-  # Create Multi-Architecture Docker Manifest
-  #
-  # After both architecture-specific images are pushed, create a multi-arch
-  # manifest that allows users to pull the image without specifying architecture.
-  # Docker will automatically select the correct variant.
-  # --------------------------------------------------------------------------
-  create-docker-manifest:
-    name: Create Docker multi-arch manifest
-    needs: [build-docker-amd64, build-docker-arm64]
-    if: ${{ !inputs.dry_run }}
-    # Docker jobs run on the generic ephemeral pools: their golden image carries a
-    # Docker daemon (probed on a gpu-server-001 golden, 2026-10-23: pull/run,
-    # buildx build/save/load, --privileged --network host with /dev/fuse).
-    runs-on: [self-hosted, linux, x64]
-    timeout-minutes: 20
-    permissions:
-      contents: read
-      packages: write
-
-    steps:
-      - name: Login to GHCR
-        env:
-          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          echo "$GHCR_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
-
-      - name: Create and push friendly tags (:<version> and :latest)
-        run: |
-          VERSION="${GITHUB_REF_NAME#v}"
-          IMAGE_BASE="ghcr.io/${{ github.repository_owner }}/agent-harbor"
-
-          docker manifest rm "${IMAGE_BASE}:${VERSION}" 2>/dev/null || true
-          docker manifest create "${IMAGE_BASE}:${VERSION}" \
-            "${IMAGE_BASE}:${VERSION}-amd64" \
-            "${IMAGE_BASE}:${VERSION}-arm64"
-          docker manifest push "${IMAGE_BASE}:${VERSION}"
-
-          docker manifest rm "${IMAGE_BASE}:latest" 2>/dev/null || true
-          docker manifest create "${IMAGE_BASE}:latest" \
-            "${IMAGE_BASE}:${VERSION}-amd64" \
-            "${IMAGE_BASE}:${VERSION}-arm64"
-          docker manifest push "${IMAGE_BASE}:latest"
-
-          echo "Tagged ${IMAGE_BASE}:${VERSION} and :latest with amd64 and arm64 manifests"
-
-  # --------------------------------------------------------------------------
   # macOS Electron App Bundle (Agent Harbor.app)
   #
   # Build pipeline:
@@ -1279,12 +993,15 @@ jobs:
     runs-on: [self-hosted, nix-darwin, aarch64-darwin]
     # Without this the job gets GitHub's default 360 minutes, and dry run
     # 44565465437 was cancelled at that limit while it built codex 0.128.0 from
-    # source (issues/2026-11-20-the-release-macos-job-hits-the-six-hour-default-limit-while-it-builds-codex-from-source.org).
+    # source (resolved issue, in git history:
+    # issues/2026-11-20-the-release-macos-job-hits-the-six-hour-default-limit-while-it-builds-codex-from-source.org).
     # The bundle now takes upstream's prebuilt codex instead (operator decision
     # C1 (a), 2026-11-20; see `ai-coding-agents` in nix/packages.nix), which
     # removes that build. 480 is the slowest passing run seen, 3 h 35 min in
     # dry run 43882771512 (2 h 27 min of it the codex build), plus headroom for
     # a dev-shell rebuild in Setup Nix, which took an hour in 44565465437.
+    # The first pass with the prebuilt codex, dry run 44885723023, still took
+    # 6 h 0 min: Setup Nix rebuilt the dev shell for 2 h 3 min.
     # tests/macos_release_codex_contract.py requires at least 480.
     timeout-minutes: 480
 
@@ -2898,8 +2615,6 @@ jobs:
         build-electron-linux-x64,
         build-electron-linux-arm64,
         verify-electron-linux,
-        build-docker-amd64,
-        build-docker-arm64,
         build-macos,
         build-windows-x64,
         build-windows-arm64,
@@ -2916,7 +2631,7 @@ jobs:
     # individual job conclusions. Linux x64, macOS (incl. its Homebrew staging)
     # and Windows x64 are required.
     #
-    # The arm64 builds (Linux portable, Electron, Docker; Windows) are
+    # The arm64 builds (Linux portable, Electron; Windows) are
     # best-effort: every Linux arm64 job fails in Yarn's fetch step during the
     # WebUI build, silently and within seconds (the 0.6.1 run and the 0.6.2 dry
     # run 37703648951 alike), and arm64 runners come only from m3's legacy pool.
@@ -2983,10 +2698,11 @@ jobs:
           name: electron-windows-x64
           path: dist/
 
-      # Also apart from dist/, for channel 3: the arm64 job's artifact can
-      # carry an MSI of the same name as the x64 one (both jobs build both
-      # architectures, issue 2026-11-12), and it is downloaded into dist/
-      # after this one.
+      # Also apart from dist/, for channel 3, so that only the x64 job's
+      # signed output is published there. Before 2026-11-21 each Windows job
+      # built both architectures (issue 2026-11-12), so the arm64 job's
+      # artifact, downloaded into dist/ after this one, could carry an MSI of
+      # the same name as the x64 one.
       - name: Download Windows x64 installers for channel 3
         if: needs.build-windows-x64.outputs.signed == 'true'
         uses: actions/download-artifact@v4
@@ -3156,9 +2872,9 @@ jobs:
       # SHA256SUMS computed here from that file, and windows/latest/SHA256SUMS
       # last, which is what the Windows install script reads. Only signed and
       # verified MSIs are published there (build-windows-x64 output `signed`).
-      # arm64 is not uploaded (no --include-arm64) until a real arm64 build
-      # exists: its MSI carries x64 binaries today (issue 2026-11-12), and the
-      # arm64 job has not completed on the Windows-ARM pool.
+      # arm64 is not uploaded (no --include-arm64) until the arm64 job, the
+      # only one that builds the arm64 installers and their aarch64 binaries,
+      # completes on the Windows-ARM pool (issue 2026-11-12).
       - name: Upload signed Windows MSIs to Cloudflare R2
         if: needs.build-windows-x64.outputs.signed == 'true'
         env:
@@ -3241,7 +2957,6 @@ jobs:
         build-and-upload-repos,
         stage-homebrew-tap-release-assets,
         generate-install-script,
-        create-docker-manifest,
         nixpkgs-package-bump,
       ]
     if: >-
@@ -3258,7 +2973,7 @@ jobs:
   #
   # When the workflow is triggered via workflow_dispatch with dry_run=true,
   # this job collects all built artifacts and prints a summary of what
-  # would be published, without actually creating releases or pushing images.
+  # would be published, without actually creating releases.
   # --------------------------------------------------------------------------
   dry-run-summary:
     name: Dry-run release summary
@@ -3268,8 +2983,6 @@ jobs:
         build-portable-linux-aarch64,
         build-electron-linux-x64,
         build-electron-linux-arm64,
-        build-docker-amd64,
-        build-docker-arm64,
         build-macos,
         build-windows-x64,
         build-windows-arm64,
@@ -3339,10 +3052,8 @@ jobs:
           echo "- [x] GitHub Release on \`${{ github.repository }}\` (private)" >> "$GITHUB_STEP_SUMMARY"
           if [[ "${ENABLE_PUBLIC}" == "true" ]]; then
             echo "- [x] GitHub Release on \`${PUBLIC_REPO}\` (public)" >> "$GITHUB_STEP_SUMMARY"
-            echo "- [x] Docker push to \`ghcr.io/${PUBLIC_REPO%%/*}/agent-harbor\`" >> "$GITHUB_STEP_SUMMARY"
           else
             echo "- [ ] GitHub Release on \`${PUBLIC_REPO}\` (public) -- DISABLED" >> "$GITHUB_STEP_SUMMARY"
-            echo "- [ ] Docker push to \`ghcr.io/${PUBLIC_REPO%%/*}/agent-harbor\` -- DISABLED" >> "$GITHUB_STEP_SUMMARY"
           fi
           echo "- [x] APT/YUM/Alpine/Arch repos on Cloudflare R2" >> "$GITHUB_STEP_SUMMARY"
           echo "- [x] Homebrew tap staging" >> "$GITHUB_STEP_SUMMARY"

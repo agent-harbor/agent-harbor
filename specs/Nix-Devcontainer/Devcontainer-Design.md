@@ -106,27 +106,31 @@ This document describes requirements, rationale, and implementation details. Nix
 
 ### devcontainer.json (reference)
 
-Downstream projects consume the base like this (illustrative):
+Downstream projects consume the base like this (illustrative). The example
+follows § Requirements on a devcontainer definition: the user is `agent`, the
+image's entrypoint stays PID 1, the marker is set, and no `runArgs` are added.
+
+<!-- Amended by D11′; approved by Zahary Karadjov, 2026-11-21 (G6 v5). -->
 
 ```json
 {
   "name": "agent-harbor-dev",
   "image": "ghcr.io/blocksense/agent-harbor-agents-base:latest",
   "features": {},
-  "remoteUser": "vscode",
+  "remoteUser": "agent",
+  "overrideCommand": false,
   "updateRemoteUserUID": true,
   "containerEnv": {
-    "ZDOTDIR": "/home/vscode/.zsh",
+    "AH_EXECUTION_ENVIRONMENT": "devcontainer",
     "NIX_CONFIG": "experimental-features = nix-command flakes"
   },
   "mounts": [
     "source=ah-nix-store,target=/nix,type=volume",
-    "source=ah-cache-home,target=/home/vscode/.cache,type=volume",
-    "source=ah-cargo,target=/home/vscode/.cargo,type=volume",
-    "source=ah-go-cache,target=/home/vscode/.cache/go-build,type=volume",
-    "source=ah-go-mod,target=/home/vscode/go/pkg/mod,type=volume"
+    "source=ah-cache-home,target=/home/agent/.cache,type=volume",
+    "source=ah-cargo,target=/home/agent/.cargo,type=volume",
+    "source=ah-go-cache,target=/home/agent/.cache/go-build,type=volume",
+    "source=ah-go-mod,target=/home/agent/go/pkg/mod,type=volume"
   ],
-  "runArgs": ["--init"],
   "customizations": {
     "vscode": {
       "settings": {
@@ -169,6 +173,193 @@ Each agent’s exact mapping is captured in `docs/agents/<tool>.md` and validate
 - Use agent tool built‑in hooks (e.g., Claude Code hooks) to emit SessionMoment events at tool boundaries and important milestones. Shell‑level hooks are not used.
 - Projects may ship hook scripts under `.claude/hooks/` or equivalent per‑agent location. The devcontainer ensures these paths are available and executable.
 
+### Snapshot Providers in a Devcontainer
+
+<!-- provenance: developer -->
+
+Approved by Zahary Karadjov, 2026-11-21 (D7″ of the G6 v5 draft, as drafted).
+
+The container's filesystem already isolates the agent from the user's machine,
+so a session in a devcontainer prepares its workspace without a snapshot
+provider unless fs-snapshots are requested. It works in place in the
+container's checkout. Branching always works: every devcontainer runs
+AgentHarborFS over the interpose transport from container start, and
+`ah branch create` uses it. The rule, the detection and what "requested" means
+are in
+[CLI-FS-Snapshot-Provider-Selection.md § Inside a devcontainer](../CLI-FS-Snapshot-Provider-Selection.md#inside-a-devcontainer).
+What a definition must provide for this, and for running both under Agent
+Harbor and in VS Code, is in § Requirements on a devcontainer definition.
+`ah health` in a devcontainer reports:
+
+- the environment it detected and its source (marker or fallback);
+- that the session workspace uses no provider by default;
+- whether the AgentHarborFS daemon is running, its socket and its store;
+- when the daemon is not running, the reason the entrypoint recorded.
+
+### Requirements on a devcontainer definition
+
+<!-- provenance: developer -->
+
+Approved by Zahary Karadjov, 2026-11-21 (D11′ and P1 (no) of the G6 v5 draft;
+item 5 amended by P6: the daemon runs as `agent`, not root).
+
+A **devcontainer definition** is an image together with the start-up options
+that whoever starts it applies. Agent Harbor starts it when `--sandbox` selects
+a container (`--sandbox-type devcontainer`). It builds the image from the
+project's `.ah/devcontainer-recipe.toml` and applies its own `docker run`
+options. It reads no `devcontainer.json`. VS Code (and the Dev Containers CLI)
+start it from `.devcontainer/devcontainer.json`. One definition serves both
+when the image meets the requirements below and each tool's start-up options
+follow them. The Agent Harbor base images (Family A, Family B and the
+agents-base layer) meet the image requirements, so a project image built `FROM`
+them inherits that. A project that brings its own image meets them itself.
+
+1. **The checkout.**
+   - Under `--sandbox`, Agent Harbor puts a copy of the session's starting
+     point into the project image, at the recipe's
+     `[layer3_source].destination`. It bind-mounts nothing from the host. The
+     destination MUST be inside the session identity's home (`/home/agent`),
+     which is the directory the in-container executor serves
+     ([Executor-Enrollment.md § 6.9](../Executor-Enrollment.md#69-hosted-workspace-operations)).
+     The image MUST NOT declare a `VOLUME` at or above that path.
+   - In VS Code, `workspaceMount` and `workspaceFolder` provide the checkout.
+     By default that is a bind mount of the host folder at
+     `/workspaces/<folder>`. `workspaceFolder` MUST NOT be the recipe's
+     destination path.
+   - Nothing in the image (entrypoint, profile scripts, lifecycle commands)
+     may assume either path. A command that needs the checkout takes it from
+     its working directory or from `${containerWorkspaceFolder}`.
+2. **The execution-environment marker.**
+   - The image sets `AH_EXECUTION_ENVIRONMENT=devcontainer` in its `ENV`.
+   - The Agent Harbor launcher passes it again with `--env`.
+   - A `devcontainer.json` whose image does not inherit it from an Agent
+     Harbor base sets it in `containerEnv`.
+   - A definition MUST NOT set `host` there.
+3. **Requesting fs-snapshots for sessions.**
+   - `AH_FS_SNAPSHOTS` naming a provider in the container's environment
+     requests fs-snapshots for every session the container serves.
+   - The Agent Harbor launcher sets it to the launch's named provider, and
+     sets nothing for `auto` or `disable`.
+   - In VS Code, a definition that wants every session snapshotted sets it in
+     `containerEnv`.
+   - The request governs how sessions prepare their workspaces. It does not
+     start or stop the AgentHarborFS daemon, which runs in every container
+     (item 5).
+4. **The entrypoint.**
+   - The image's `ENTRYPOINT` is `tini --` followed by the image's
+     `ah-container-entrypoint`. A definition opened in VS Code sets
+     `"overrideCommand": false`, so that this entrypoint is PID 1 under both
+     tools.
+   - The entrypoint first starts the AgentHarborFS daemon (item 5), then
+     dispatches:
+     - given a command, it runs it. That covers the Agent Harbor launcher's
+       enrollment command, `docker exec`, and an interactive shell;
+     - given none, with `AH_BOOTSTRAP_PAYLOAD_BASE64` set, it runs the
+       enrollment agent;
+     - given none, otherwise, with stdin a terminal, it runs a login shell;
+     - given none, otherwise, it waits until it is signalled, so that a tool
+       which attaches later finds the container running.
+   - `postStartCommand` and `postCreateCommand` MUST NOT start the daemon and
+     MUST NOT be needed for an agent session, because Agent Harbor does not run
+     them. They may carry VS Code-only conveniences such as cache syncs. A
+     failing lifecycle command MUST NOT stop the container.
+5. **The branch provider.** Every container runs `agentharborfs-daemon`,
+   whether or not fs-snapshots were requested, so that `ah branch` works in it.
+   - The daemon runs as the `agent` user (item 6), never as root, and holds no
+     capability. The entrypoint starts it before dispatching. When the
+     entrypoint runs as root, as the Agent Harbor launcher starts it, it drops
+     to `agent` for the daemon alone and keeps root for the rest of its work.
+     When the entrypoint runs as `agent`, it starts the daemon directly. An
+     entrypoint that runs as any other user does not meet this definition.
+   - Its state directory is `AGENTHARBORFS_STATE_DIR` (default
+     `/tmp/agentharborfs-daemon`), and its persistent store is
+     `<state directory>/store`. It runs with
+     `--backstore-mode Persistent --backstore-root <state directory>/store`
+     and no `--branch-view`.
+   - The socket is `<state directory>/agentharborfs.sock`. The image sets
+     `AGENTHARBORFS_INTERPOSE_SOCKET` to it in its `ENV`, so that every process
+     in the container finds it, `docker exec` and VS Code terminals included.
+   - The state directory, the store and the socket are owned by `agent`, with
+     the group `ah-enroll-client`. The directory is mode `2750` and the socket
+     mode `0660`. `ah-enroll` is in that group, so the in-container executor
+     reaches the socket. Nothing under the state directory is owned by root.
+   - **At start**, if the state checks fail, the daemon exits, or the socket is
+     not usable within `AGENTHARBORFS_READY_TIMEOUT_SECONDS` (default 10), the
+     entrypoint reports why and exits non-zero. A container that cannot branch
+     does not meet this definition.
+   - **During the workload**, if the daemon exits, the entrypoint records why
+     and starts it again, as `agent`, on the same store. The store reopens at
+     its last committed transaction, so committed branches and snapshots
+     survive, but processes connected to the old daemon lose their connection.
+     - After three restarts within 60 s it stops trying.
+     - Then, if the container's sessions requested an `agentharborfs*`
+       provider, it ends the container with a non-zero status.
+     - Otherwise the workload keeps running, and `ah branch create` fails with
+       the recorded reason (§ Snapshot Providers in a Devcontainer).
+   - The daemon is stopped cleanly (`SIGTERM`, final commit) when the container
+     stops.
+6. **Users and UIDs.**
+   - The image provides `ah-enroll` (UID 602, the in-container executor's own
+     identity) and `agent` (UID 605, home `/home/agent`, the identity that
+     sessions and the VS Code user run as: `"remoteUser": "agent"`).
+   - It also provides the narrow sudoers rule that lets `ah-enroll` run the
+     internal privilege-drop helper as root.
+   - The Agent Harbor launcher starts the container as `root` (`--user root`).
+   - VS Code may rewrite `agent`'s UID and GID to the host user's
+     (`updateRemoteUserUID`, on by default on Linux). It does not when the
+     host UID already belongs to an image account.
+   - Nothing in the image may depend on `agent`'s numeric UID after the image
+     is built. Ownership checks compare against `id -u` at run time, and files
+     are owned by name.
+7. **Capabilities and devices.**
+   - A definition requests no added capability, device or relaxed confinement:
+     no `--privileged`, no `CAP_SYS_ADMIN`, no `/dev/fuse`, no
+     `apparmor=unconfined`. The branch provider of item 5 needs none of them.
+   - The only provider that needs them is a named `agentharborfs-fuse`. The
+     Agent Harbor launcher adds `--device /dev/fuse`, `--cap-add SYS_ADMIN` and
+     `--security-opt apparmor=unconfined` only to a launch that names it.
+   - A `devcontainer.json` does not request them for a provider. Btrfs and ZFS
+     need the host's block devices and snapshots daemon, which a container
+     does not have, so a launch that names them fails.
+   - `seccomp=unconfined` is not a snapshot capability. The launcher passes it
+     so that agents' own sandboxes (bubblewrap) can create user namespaces, and
+     a definition may request it for the same reason.
+8. **Required tools.** The image provides:
+   - `ah`, at or above the recipe's `min_ah_version`;
+   - `agentharborfs-daemon` and the AgentHarborFS interpose shim
+     (`libagentharborfs_interpose_shim.so`);
+   - `git`;
+   - a POSIX `sh`, `bash`, `env`, `sudo`, `tini` and CA certificates;
+   - the agent CLIs of the agents-base layer.
+
+   The FUSE userland (`fuse3`, `/etc/fuse.conf` with `user_allow_other`) is
+   needed only by a launch that names `agentharborfs-fuse`, and may be left
+   out.
+
+9. **Features.**
+   - Agent Harbor does not apply devcontainer Features. Everything an agent
+     session needs MUST be in the image: its Dockerfile, or the recipe's Layer-3
+     and Layer-4 stages. It must not come from `features`.
+   - A definition MAY list Features that only serve VS Code.
+   - A Feature that adds capabilities, devices, mounts or an entrypoint is held
+     to items 4 and 7.
+10. **What Agent Harbor ignores.** Under `--sandbox`, every start-up option in
+    `devcontainer.json` is ignored. That includes `workspaceMount`,
+    `workspaceFolder`, `mounts`, `runArgs`, `capAdd`, `privileged`,
+    `securityOpt`, `init`, `containerEnv`, `remoteEnv`, `remoteUser`,
+    `containerUser`, `updateRemoteUserUID`, `overrideCommand`, `forwardPorts`,
+    `portsAttributes`, `features`, `customizations`, `shutdownAction` and every
+    lifecycle command. Agent Harbor uses the image and its own options in their
+    place:
+    - no host mounts;
+    - its own environment (items 2 and 3);
+    - `root` as the start user, with sessions run as `agent`;
+    - no published ports;
+    - its own command.
+
+    A definition is correct for Agent Harbor when the image alone, started that
+    way, meets items 1 to 9.
+
 ### Caching and Host↔Guest Cache Sharing
 
 - Persistent volumes for: `/nix`, language caches (Cargo, Go, npm/pnpm/yarn, pip, maven/gradle), and compiler caches (sccache/ccache).
@@ -178,8 +369,9 @@ Each agent’s exact mapping is captured in `docs/agents/<tool>.md` and validate
 
 ### Implementation Details
 
-- User/UID: set `remoteUser` to a non‑root user matching host UID to simplify shared cache permissions.
-- Entrypoint: minimal init (tini), run `common-pre-setup`, source project hooks if present `.agents/*-setup`, then `common-post-setup`.
+- User/UID: see § Requirements on a devcontainer definition, item 6.
+- Entrypoint: see § Requirements on a devcontainer definition, items 4 and 5.
+  <!-- Both lines amended by D11′; approved by Zahary Karadjov, 2026-11-21 (G6 v5). -->
 - Health: ship `ah health` checks for snapshot providers, Nix, caches, gh/ssh/auth readiness.
 - Security: secrets via env or forwarded sockets; config mounts read‑only; no tokens written to image layers.
 

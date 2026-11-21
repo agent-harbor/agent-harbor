@@ -58,3 +58,40 @@
   it carries none of the other required phrases. BPP-M2n changes neither
   README.md nor this check, so =verify_user_install_upgrade_docs_describe_installed_version_model=
   keeps failing for this issue's reason only.
+
+* The lint now contradicts approved page text (2026-11-21)
+
+  Still failing on origin/agents (after 561d534fe43 and 19179fda70c3), on
+  the README group's first missing phrase. Neither of today's README edits
+  caused it: the six required README phrases (the
+  =[Installing and Upgrading](./docs/Installing-And-Upgrading.md)= link,
+  "smooth-upgrade path is the normal Nix flow", =nix flake update=, "source
+  checkout input", =home-manager switch=, "installed-version activation
+  model") have all been absent since baab9f4090 and 3c036ee7b40 (2026-10-21
+  and 2026-10-22).
+
+  Restoring them is no longer a factual fix. README.md is a public page
+  (=tests/public_pages_stale_routes_test.py= scans it), and two approved
+  decisions now say what its install and upgrade text is:
+
+  - IS-M2 D8 (Zahary Karadjov, 2026-11-20): Nix users install through the
+    =services.agent-harbor= module of =github:agent-harbor/nixpkgs=, not the
+    product flake, which is internal.
+  - IS-M8 Q5 (=milestones/2026-11-19-Install-Script-and-Nix-Route.milestones.org=):
+    "the upgrade pointer no longer names Home Manager or a docs page without
+    that content", and =docs/Installing-And-Upgrading.md= is one of the
+    "internal pages" whose product-flake commands need access to the internal
+    repository.
+
+  The required phrases describe a Home Manager flow over a flake or source
+  checkout of the product repository, linked to an internal page, which is
+  exactly what those decisions took out of the README. The README half of
+  =verify_user_install_upgrade_docs_describe_installed_version_model= is
+  therefore wrong about what the README should say. Its guide half (the
+  assertions on =docs/Installing-And-Upgrading.md=) is unaffected.
+
+  Not changed here: the test is a milestone lint of the Installed-Version
+  Activation milestone, and dropping or redirecting its README assertions
+  (to the public docs site's installation page, say, or to nothing) needs the
+  operator's decision on where the public upgrade text for the
+  installed-version model lives.
