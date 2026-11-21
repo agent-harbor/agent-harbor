@@ -115,7 +115,7 @@ pub mod core {
     /// Room the stdout/stderr descriptor table is created with. The `dup`
     /// family's hooks, which may run in a signal handler, add an entry only
     /// while that needs no allocation (specs/Command-Execution-Tracing.md
-    /// § "8. Signal-context safety").
+    /// § "9. Signal-context safety").
     pub const FD_TABLE_CAPACITY: usize = 64;
 
     /// Stream type for captured output
