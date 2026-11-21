@@ -1257,9 +1257,10 @@ impl SwitchableSession {
         // The post-record viewer's and the Activity view's affordances name
         // the bare key.
         let agent = self.agent_display_name.as_deref();
-        // The live recorder's native view shows the switch too (SVSB-AREQ1:
-        // both views show the same row), by its post-leader key: there every
-        // bare key is the agent's.
+        // The live recorder's native view names the switch by its
+        // post-leader key (every bare key is the agent's there), although its
+        // status row leaves the switch out (SVSB-AREQ4; operator,
+        // 2026-11-21): the leader and the palette reach it.
         let native_key = if self.live {
             crate::live_keys::command_key_label(
                 &self.settings.keymap(),
@@ -1268,7 +1269,7 @@ impl SwitchableSession {
         } else {
             key.clone()
         };
-        self.native.switch_after_leader = self.live;
+        self.native.switch_hidden_in_row = self.live;
         self.native.switch_affordance_label = switch_label_to_activity(native_key.as_deref());
         self.native.switch_affordance_short = switch_label_to_activity_short();
         self.activity

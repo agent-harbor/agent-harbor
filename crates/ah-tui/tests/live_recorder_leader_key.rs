@@ -462,10 +462,8 @@ fn lrk_status_row_names_the_leader_and_lists_followers_in_leader_mode() {
         idle.ends_with("Ctrl+6 then key"),
         "the native row ends with the leader caption: {idle:?}"
     );
-    assert!(
-        idle.ends_with("t Switch to AH TUI  Ctrl+6 then key"),
-        "{idle:?}"
-    );
+    // No switch in the row (SVSB-AREQ4); the leader-mode row names it.
+    assert!(!idle.contains("Switch to AH TUI"), "{idle:?}");
     assert!(!idle.contains("F10 Close session"), "{idle:?}");
 
     press(&mut log, &mut session, &mut sw, leader());

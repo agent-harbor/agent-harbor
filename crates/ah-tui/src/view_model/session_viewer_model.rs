@@ -682,10 +682,11 @@ pub struct SessionViewerViewModel {
     /// a step focuses a pane.
     pub navigation_notice: Option<String>,
 
-    /// Whether the switch affordance's key is typed after the leader: in the
-    /// live recorder's native view, where every bare key is the agent's
-    /// (SVSB-AREQ1, SVSB-AREQ14).
-    pub switch_after_leader: bool,
+    /// Whether the status row leaves the switch affordance out: in the live
+    /// recorder's native view (SVSB-AREQ4; operator, 2026-11-21), where the
+    /// switch is reached through the leader (`t`) and the command palette.
+    /// The Agent Activity view and the post-record viewer keep it.
+    pub switch_hidden_in_row: bool,
 
     /// The session's current model for the `model` widget (SVSB-AREQ14),
     /// set like [`Self::footer_cost`]; `None` hides it.
@@ -841,7 +842,7 @@ impl SessionViewerViewModel {
             footer_context_percent: None,
             footer_cost: None,
             footer_model: None,
-            switch_after_leader: false,
+            switch_hidden_in_row: false,
             navigation_notice: None,
             status_shortcuts: crate::view::status_bar::StatusShortcuts::without_leader(
                 crate::live_keys::primary_key_label(
