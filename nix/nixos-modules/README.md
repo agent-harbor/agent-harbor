@@ -105,6 +105,23 @@ Production-ready nginx reverse proxy with load balancing across multiple access 
 - Strong cipher suites with forward secrecy
 - Backend connection pooling and keepalive
 
+### OSS Hub appliance image
+
+`nix/ah-oss-hub-appliance.nix` composes `ah-fleet-hub` (with the load balancer
+and PostgreSQL it configures), cloud-init and sshd into the NixOS image the
+one-click cloud launchers boot (20 GiB root, `/var/lib/ah` from the volume
+labelled `ah-data`). `nix/ah-oss-hub-images.nix` exposes it:
+
+```bash
+# x86_64-linux host: the x86_64 UEFI qcow2 image; an aarch64-linux host builds the arm64 one
+nix build .#ah-oss-hub-image
+# the PostgreSQL profile, or another architecture given a builder for it
+nix build .#ah-oss-hub-image-postgresql
+nix build .#nixosConfigurations.ah-oss-hub-aarch64-linux.config.system.build.image
+# evaluation-only check of all four configurations
+nix eval --raw .#checks.x86_64-linux.ah-oss-hub-appliance-eval-test.EVAL_PROBLEMS
+```
+
 ## Quick Start
 
 ### 1. Add to your NixOS configuration
