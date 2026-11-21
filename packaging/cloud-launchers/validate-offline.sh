@@ -15,7 +15,8 @@
 #   * `bicep build` on azure/main.bicep, which must equal the committed
 #     azure/azuredeploy.json byte for byte (that file is compiler output).
 #   * `packer init` + `packer validate` on digitalocean/packer.pkr.hcl (plugin
-#     download is unpinned, see the comment at that step).
+#     pinned to one version and one binary checksum, see the comment at that
+#     step).
 #
 # `cloud-init schema` over the rendered user data is part of the Rust test
 # (crates/ah-cloud-bootstrap/tests/cloud_launchers_validation.rs), which
@@ -167,17 +168,67 @@ bicep_matches_committed() {
 }
 step "bicep build azure/main.bicep == azuredeploy.json" bicep_matches_committed
 
-# NOT reproducible: the plugin version is the template's unpinned `>= 1.4.0`
-# constraint and `packer init` verifies no checksum we control (it only trusts
-# the release's own SHA256SUMS), so the packer step can change result when a
-# new plugin ships. Everything else here is pinned by the dev shell.
+# The plugin is pinned twice. The template pins the version exactly
+# (`= 1.4.2`), and `packer init` verifies the downloaded zip against the
+# release's own SHA256SUMS file (Packer 1.15 has no lock file and no way to
+# state a checksum in the template). That file comes from the same release as
+# the zip, so on its own it does not stop a replaced release: this script
+# therefore also compares the SHA-256 of the installed plugin binary with the
+# value below, taken on 2026-11-21 from the v1.4.2 release zips (each zip first
+# verified against that release's SHA256SUMS). To move the pin: change the
+# version in packer.pkr.hcl and PACKER_PLUGIN_VERSION here, download the
+# release zips of the four platforms, verify them against SHA256SUMS, extract
+# the binaries and replace the four hashes; cloud_launchers_validation.rs
+# fails while the template, the version here and these hashes disagree.
+#
 # `packer init` asks the GitHub API for the plugin's releases, which rate-limits
 # anonymous callers (HTTP 403 with a reset time): export PACKER_GITHUB_API_TOKEN
-# (a GitHub token, not a cloud credential) to raise the limit. The Droplet
-# token below is a placeholder: the digitalocean builder refuses to validate
-# without one, and nothing is built.
+# (a GitHub token, not a cloud credential; `gh auth token` gives one) to raise
+# the limit. The Droplet token below is a placeholder: the digitalocean builder
+# refuses to validate without one, and nothing is built.
+PACKER_PLUGIN_VERSION=1.4.2
+packer_plugin_binary_sha256() {
+  case "$(uname -s)_$(uname -m)" in
+  Linux_x86_64) echo "linux_amd64 bcc5cf9909e1903a96e728ab62866c57b45d877e16712307b40c222b635b54a7" ;;
+  Linux_aarch64) echo "linux_arm64 532d8481df7629a48031bbef9480d6d5ab38ffed4ff0ee13297f19805c288695" ;;
+  Darwin_x86_64) echo "darwin_amd64 1f83c93c0f6f1b8d390effca3326e172e0478c3b417fe97269f009116edc4829" ;;
+  Darwin_arm64) echo "darwin_arm64 8438c12a8678988a08b2e46e5ed824e533b73df20a172b609dda8960862b0c79" ;;
+  *) return 1 ;;
+  esac
+}
+
+# The plugin binary Packer installed must be the pinned one.
+verify_packer_plugin() {
+  local platform want file got
+  read -r platform want < <(packer_plugin_binary_sha256) || {
+    echo "no pinned plugin checksum for $(uname -s) $(uname -m)" >&2
+    return 1
+  }
+  file="$PACKER_PLUGIN_PATH/github.com/digitalocean/digitalocean/packer-plugin-digitalocean_v${PACKER_PLUGIN_VERSION}_x5.0_${platform}"
+  [ -f "$file" ] || {
+    echo "plugin binary not installed at $file" >&2
+    return 1
+  }
+  got=$(python3 -I -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$file")
+  [ "$got" = "$want" ] || {
+    echo "plugin checksum mismatch: $file is $got, pinned $want" >&2
+    return 1
+  }
+  echo "plugin binary sha256 matches the pin ($platform $want)"
+}
+
 packer_validate() {
+  # A plugin directory of our own (not Packer's default one, so no plugin of
+  # another version can satisfy the pin), kept between runs: once the pinned
+  # plugin is installed `packer init` makes no GitHub API call, so the step is
+  # not at the mercy of the anonymous rate limit (60 requests an hour per
+  # address, shared by every run on the host). The checksum below is checked on
+  # every run, so a tampered cache fails. Set PACKER_PLUGIN_PATH to use another
+  # directory, for example an empty one to force a fresh download.
+  export PACKER_PLUGIN_PATH="${PACKER_PLUGIN_PATH:-${XDG_CACHE_HOME:-$HOME/.cache}/agent-harbor/packer-plugins}"
+  mkdir -p "$PACKER_PLUGIN_PATH"
   packer init "$copy/digitalocean" &&
+    verify_packer_plugin &&
     packer validate \
       -var do_token=validate-only \
       -var hub_package_url=https://example.invalid/agent-harbor.deb \

@@ -3086,6 +3086,90 @@ fn test_cloud_launcher_cli_spellings_match_the_real_clis() {
     assert!(publish.contains("Format=vmdk,UserBucket={S3Bucket="));
 }
 
+/// SHA-256 of the DigitalOcean Packer plugin binary, per platform, as pinned in
+/// `validate-offline.sh` (taken 2026-11-21 from the v1.4.2 release zips, each
+/// verified against that release's SHA256SUMS).
+const PACKER_PLUGIN_SHA256: &[(&str, &str)] = &[
+    (
+        "linux_amd64",
+        "bcc5cf9909e1903a96e728ab62866c57b45d877e16712307b40c222b635b54a7",
+    ),
+    (
+        "linux_arm64",
+        "532d8481df7629a48031bbef9480d6d5ab38ffed4ff0ee13297f19805c288695",
+    ),
+    (
+        "darwin_amd64",
+        "1f83c93c0f6f1b8d390effca3326e172e0478c3b417fe97269f009116edc4829",
+    ),
+    (
+        "darwin_arm64",
+        "8438c12a8678988a08b2e46e5ed824e533b73df20a172b609dda8960862b0c79",
+    ),
+];
+
+/// Every Packer plugin the template requires is pinned to one exact release
+/// (`= x.y.z`, never `>=`, `~>` or absent), and the checksum of the installed
+/// binary is pinned in `validate-offline.sh` (Packer 1.15 has no lock file and
+/// cannot state a checksum in the template; `packer init` only checks the zip
+/// against the release's own SHA256SUMS). The version in the template, the one
+/// the script names and its hashes must agree.
+#[test]
+fn test_cloud_launcher_packer_plugin_is_pinned_with_a_checksum() {
+    let body = tf::parse("digitalocean/packer.pkr.hcl");
+    let packer = tf::blocks(&body, "packer");
+    assert_eq!(packer.len(), 1);
+    let required = tf::blocks(packer[0].body(), "required_plugins");
+    assert_eq!(required.len(), 1);
+    let mut versions = BTreeMap::new();
+    for attr in required[0].body().attributes() {
+        let hcl::Expression::Object(fields) = attr.expr() else {
+            panic!("plugin {} is not an object", attr.key());
+        };
+        let version = fields
+            .iter()
+            .find(|(k, _)| tf::key_text(k) == "version")
+            .map(|(_, v)| tf::text(v))
+            .unwrap_or_else(|| panic!("plugin {} has no version", attr.key()));
+        let exact = version.strip_prefix("= ").unwrap_or("");
+        let parts: Vec<&str> = exact.split('.').collect();
+        assert!(
+            parts.len() == 3
+                && parts.iter().all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit())),
+            "plugin {} must be pinned to one exact release (`= x.y.z`), not {version:?}",
+            attr.key()
+        );
+        versions.insert(attr.key().to_string(), exact.to_string());
+    }
+    assert_eq!(
+        versions,
+        BTreeMap::from([("digitalocean".to_string(), "1.4.2".to_string())]),
+        "a plugin was added or re-pinned: update validate-offline.sh and PACKER_PLUGIN_SHA256"
+    );
+
+    let script = read("validate-offline.sh");
+    assert!(
+        script.contains("PACKER_PLUGIN_VERSION=1.4.2\n"),
+        "the script names the pinned version"
+    );
+    for (platform, hash) in PACKER_PLUGIN_SHA256 {
+        assert_eq!(hash.len(), 64);
+        assert!(
+            script.contains(&format!("echo \"{platform} {hash}\"")),
+            "validate-offline.sh does not pin {platform} {hash}"
+        );
+    }
+    assert_eq!(
+        script.matches("echo \"linux_").count() + script.matches("echo \"darwin_").count(),
+        PACKER_PLUGIN_SHA256.len(),
+        "a pinned platform is missing from the test table"
+    );
+    assert!(
+        script.contains("verify_packer_plugin &&"),
+        "the checksum is enforced before validate"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // M6: release pipeline and documentation launch buttons
 // ---------------------------------------------------------------------------
