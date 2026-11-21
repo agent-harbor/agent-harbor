@@ -22,7 +22,24 @@ The overlay-implementation and the worldview-swap mechanism are both OS-specific
 
 **Implication for callers and benchmarks:** the source repository being launched into AgentHarborFS does not need to "live inside" any platform's mount. The launcher applies the worldview-swap so the process sees the same path it would on the host, served by the branch overlay. See [AgentHarborFS-Per-process-FS-mounts.md](AgentHarborFS-Per-process-FS-mounts.md) for the per-platform mechanism details and [Auto-Daemonization.md](../Auto-Daemonization.md) for how the user-mode filesystem host (FUSE/FSKit/WinFsp) is launched on demand.
 
-**In-VM coverage (SC31, 2026-06-16).** The same conceptual model applies to agent processes that run inside a VM or devcontainer: the SC27/SC28 Layer-2 base images bake `agentharborfs-daemon` + the FUSE userland (`fuse3` on Linux, FSKit on the Tart macOS guest) and start the daemon at boot on `/var/lib/agentharborfs-daemon/agentharborfs.sock`. `InVmLocalServices::execute_agent` instantiates `AgentHarborFsProvider` per session (per the `ExecuteAgentRequest.fs_snapshots` value flowing from the host's `--fs-snapshots agentharborfs*` flag), pivots the agent's cwd to the resulting branch's `/branches/<id>/...` exec path, and threads an `AgentHarborFsSnapshotTrigger` into the SC17 command-trace shim path so each `FileWrite` event captures a CoW snapshot (the canonical post-mutation trigger per [`AHR-Event-Fusion.md`](../AHR-Event-Fusion.md) §Design). When the daemon socket isn't reachable the dispatcher logs a structured warn line and falls back to the raw-cwd path (preserving the lightest-weight code path for substrates without FUSE/FSKit).
+<!-- Replaced by G6 v5 N4 (D7″, D10, D11′); approved by Zahary Karadjov, 2026-11-21. -->
+
+**In-VM coverage.** The same conceptual model applies to agent processes in a
+VM guest or a devcontainer. Which transport serves them is set by
+[CLI-FS-Snapshot-Provider-Selection.md](../CLI-FS-Snapshot-Provider-Selection.md):
+
+- **In a devcontainer**, `agentharborfs-daemon` runs from container start on a
+  persistent store and serves the **interpose** transport without a branch
+  view. It backs the branch commands always, and a session's workspace when
+  fs-snapshots are requested.
+- **In a VM guest**, the image's configured provider serves: FUSE on Linux
+  (when AgentHarborFS is named; `auto` selects Btrfs or ZFS there), WinFsp on
+  Windows and FSKit on macOS. Interpose only when named.
+
+`InVmLocalServices::execute_agent` prepares the selected provider per session
+and pivots the agent's cwd to the branch. When a requested or `auto`-selected
+provider cannot be prepared, the launch fails with the provider's notes; the
+dispatcher never runs the agent on the unprepared checkout.
 
 An optional **Interpose Mode** replaces the kernel-level overlay with user-mode API hooking when the host system can't run a filesystem driver (e.g. WinFsp is uninstalled), and it is the instrument used to measure `FsCore`'s cost separately from a transport's. It is **not** the product path on Windows: the adapter-mounted (WinFsp) transport is what ships to end users there, and the CLI actively steers away from Windows interpose on per-syscall-cost grounds. See [Local-Sandboxing-on-Windows.md](../Sandboxing/Local-Sandboxing-on-Windows.md) § 1.1 for the two axes the word "interpose" spans, and note that "zero-overhead **data** path" below refers specifically to bulk read/write/mmap on an already-forwarded handle — interpose's _path-level_ operations are measurably more expensive than the adapter's. See [Interpose Mode: Critical Requirements](#interpose-mode-critical-requirements) and platform hook specs ([Windows-FS-Hooks.md](Windows-FS-Hooks.md), [macOS-FS-Hooks.md](macOS-FS-Hooks.md)). The conceptual model (overlay + worldview-swap) is unchanged; only the implementation mechanism differs.
 

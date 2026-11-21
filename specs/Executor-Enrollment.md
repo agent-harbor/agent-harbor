@@ -2588,6 +2588,13 @@ asks for `cow-overlay` is told which of `snapshot.zfs`, `snapshot.btrfs` and
 advertises, and — separately, because the remedy differs — which are present
 and `unavailable` with the reason the operator gave.
 
+An Agent Harbor VM guest advertises its configured provider as `Available`
+from its image manifest: `snapshot.btrfs` or `snapshot.zfs` on Linux, and
+`snapshot.agentharborfs` on Windows and macOS
+([Cloud-VM-Base-Images.md § 3.2](Cloud-VM-Base-Images.md#32-snapshot-provider-in-vm-guest-images)).
+
+<!-- Added by G6 v5 N5; approved by Zahary Karadjov, 2026-11-21. -->
+
 **`session.root_access` is a non-canonical convention in use today.** Every
 enrollment daemon advertises it (version `1.0.0`, `SystemWide`, `Available`)
 after its probes and the manifest merge, so a manifest cannot rewrite it. Its
