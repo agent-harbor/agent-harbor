@@ -680,6 +680,12 @@ slow-timeout = { period = "900s", terminate-after = 8, grace-period = "10s" }
 filter = 'package(=ah-reprobuild-cache) & binary(=nsp7_bundle_delivery)'
 slow-timeout = { period = "900s", terminate-after = 6, grace-period = "30s" }
 
+# NSP10's plain-AMI fallback exports one such bundle and boots one VM
+# (`nsp10_plain_ami_bundle_fallback.rs`, `just test-nsp10-plain-ami-bundle-fallback`).
+[[profile.default.overrides]]
+filter = 'package(=ah-reprobuild-cache) & binary(=nsp10_plain_ami_bundle_fallback)'
+slow-timeout = { period = "900s", terminate-after = 4, grace-period = "30s" }
+
 [[profile.default.overrides]]
 # Root and platform integration tests that install the signed-context
 # PostgreSQL layer all mutate the singleton `ah_crypto_executor` membership.
