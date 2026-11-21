@@ -1163,6 +1163,21 @@ impl AgentHarborFsProvider {
                         tracing::info!("FSKit available: auto-selecting FSKit mode");
                         AgentHarborFsMode::FSKit
                     } else {
+                        // FSKit was not auto-selected on a macOS host. The
+                        // fallback to interpose is otherwise silent and
+                        // indistinguishable from "interpose is the intended
+                        // default here" (issue 2026-11-17: silent FSKit
+                        // downgrade). Emit a warn that names which condition
+                        // failed (version gate vs extension-not-registered) and
+                        // its remedy.
+                        let reason = agentharborfs::modes::fskit_unavailable_reason()
+                            .unwrap_or_else(|| "FSKit is unavailable on this host".to_string());
+                        tracing::warn!(
+                            requested_mode = "Auto",
+                            chosen_mode = "Interpose",
+                            reason = %reason,
+                            "AgentHarborFS Auto downgraded from FSKit to interpose on macOS"
+                        );
                         AgentHarborFsMode::Interpose
                     }
                 }
@@ -1558,6 +1573,25 @@ impl FsSnapshotProvider for AgentHarborFsProvider {
                     {
                         let _ = repo;
                         score = 70;
+                        // Surface which AgentHarborFS transport this macOS host
+                        // resolves to, so `ah health` can distinguish a working
+                        // FSKit host from one silently downgraded to interpose
+                        // (issue 2026-11-17: silent FSKit downgrade). The spec
+                        // (CLI-FS-Snapshot-Provider-Selection.md) requires
+                        // reporting the notes of every probed provider, and a
+                        // detected-but-unusable FSKit is otherwise invisible.
+                        #[cfg(target_os = "macos")]
+                        match agentharborfs::modes::fskit_unavailable_reason() {
+                            None => notes.push(
+                                "FSKit available on macOS 15.4+ (native Apple framework); \
+                                 AgentHarborFS Auto selects FSKit"
+                                    .into(),
+                            ),
+                            Some(reason) => notes.push(format!(
+                                "FSKit unavailable: {reason}. AgentHarborFS Auto resolves \
+                                 to interpose on this host"
+                            )),
+                        }
                     }
                 } else {
                     // Even without the experimental flag, score FSKit on macOS —
