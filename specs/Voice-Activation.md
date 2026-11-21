@@ -253,7 +253,7 @@ recordings).
    most).
 3. **Name confirmation from the transcript.** The listener SHOULD confirm the
    name from the transcript the pipeline produces for the utterance anyway
-   (after [domain error correction](Voice-Channel.md#stage-2-domain-error-correction)), and drop
+   (after [domain error correction](Voice-Transcription.md#stage-2-domain-error-correction)), and drop
    the turn when its first word is clearly another word. This is today's
    transcript match (`ah task create --voice-required-leader`), now run only on
    the utterances stages 1 and 2 accepted. A small dedicated recogniser MUST
@@ -580,13 +580,13 @@ wake path has no recogniser or intent parser of its own, as
 [Desktop Global Audio Entry](#desktop-global-audio-entry) already requires.
 
 - Each of the user's Manager names is a term of the
-  [domain dictionary](Voice-Channel.md#building-the-domain-dictionary), and the mishearings the
+  [domain dictionary](Voice-Transcription.md#building-the-domain-dictionary), and the mishearings the
   say-it check observed are recorded as its variants, so that
-  [Stage 2](Voice-Channel.md#stage-2-domain-error-correction) turns that user's mishearing back
+  [Stage 2](Voice-Transcription.md#stage-2-domain-error-correction) turns that user's mishearing back
   into the name (for "Harbor" on the developer's voice, "hardware, run the
   tests" into "Harbor, run the tests").
 - The names SHOULD also be passed in the transcription `prompt`
-  ([`TranscriptionOptions`](Voice-Channel.md#abstract-transcriptionprovider-trait)). In the
+  ([`TranscriptionOptions`](Voice-Transcription.md#abstract-transcriptionprovider-trait)). In the
   prototypes (VMP-M6, `PoC/voice-mode/latency/README.md` → "STT prompt"), the
   identifiers on screen passed as the prompt also fixed ordinary mishearings of
   names, and a prompt of unrelated words changed nothing.

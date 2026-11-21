@@ -647,98 +647,8 @@ Parsed intent: {
 
 ## Transcription Pipeline
 
-### Stage 1: Automatic Speech Recognition (ASR)
-
-Raw audio to text. The ASR engine produces the best-effort transcription.
-When screen context is captured, the identifiers on screen are passed as the
-transcription `prompt` ([`TranscriptionOptions`](#abstract-transcriptionprovider-trait)),
-so that identifiers the user reads aloud come back as written. In the voice
-prototypes this cut the exact-identifier word error rate from 0.74 to 0.49 on
-40 identifier-heavy utterances, with no measurable latency (0.261 s without
-the prompt, 0.262 s with it); identifiers from another screen changed
-nothing. Recall of the identifiers was still 0.27, so Stage 2 remains needed.
-
-_From the voice prototypes' findings (SP5 in `PoC/voice-mode/findings-spec-proposals.md`); approved 2026-11-17 by Zahary Karadjov._
-
-### Stage 2: Domain Error Correction
-
-The key innovation. ASR engines fail on domain-specific terms because they are trained on general language. The correction stage uses the Semantic Index's vocabulary to fix these errors.
-
-#### How It Works
-
-```typescript
-interface DomainErrorCorrector {
-  /** Correct domain-specific errors in a transcript. */
-  correct(transcript: string): Promise<CorrectionResult>;
-}
-
-interface CorrectionResult {
-  original: string;
-  corrected: string;
-  corrections: Correction[];
-}
-
-interface Correction {
-  original_span: [number, number];
-  original_text: string;
-  corrected_text: string;
-  confidence: number;
-  source: 'vocabulary' | 'phonetic' | 'context';
-}
-```
-
-#### Correction Strategies
-
-**1. Vocabulary Matching**
-
-The Semantic Index maintains a vocabulary table of domain terms. The corrector checks each word/phrase against this vocabulary using:
-
-- Exact match (case-insensitive)
-- Edit distance (Levenshtein ≤ 2)
-- Phonetic similarity (Soundex/Metaphone)
-
-| ASR Output         | Domain Term     | Match Type            |
-| ------------------ | --------------- | --------------------- |
-| "agent office"     | "AgentHarborFS" | Phonetic              |
-| "a seep"           | "ACP"           | Phonetic              |
-| "fuse adapter"     | "FUSE adapter"  | Case correction       |
-| "bee and 25"       | "BM25"          | Phonetic + vocabulary |
-| "cube drant"       | "Qdrant"        | Phonetic              |
-| "sequel light"     | "SQLite"        | Vocabulary            |
-| "sequel light vec" | "sqlite-vec"    | Vocabulary            |
-
-**2. Context-Aware Correction**
-
-When vocabulary matching is ambiguous, the corrector uses the Semantic Index to disambiguate:
-
-```
-ASR: "check the snap shot provider"
-Candidates: "snapshot provider", "FS Snapshot Provider"
-
-Query Semantic Index for "snapshot provider" →
-  Top result: CLI-FS-Snapshot-Provider-Selection.md
-  → Correct to "FS Snapshot Provider"
-```
-
-**3. Compound Term Recognition**
-
-Domain terms are often multi-word. The corrector maintains n-gram patterns from the vocabulary:
-
-- "copy on write" → "Copy-on-Write"
-- "long horizon task" → "Long-Horizon Task"
-- "milestones dot org" → ".milestones.org"
-
-#### Building the Domain Dictionary
-
-The domain dictionary is rebuilt whenever the Semantic Index updates:
-
-```
-1. Extract all unique terms from the vocabulary table.
-2. Add known acronyms and their expansions (ACP, AgentHarborFS, FTS5, etc.).
-3. Generate phonetic representations for each term.
-4. Build n-gram index for multi-word terms.
-5. Cache the dictionary for fast lookup during correction.
-```
+Stages 1 and 2, speech recognition with a context prompt and domain error correction, are
+specified in [Voice Transcription](Voice-Transcription.md).
 
 ### Stage 3: Intent Parsing
 
@@ -785,71 +695,16 @@ Agent responses often contain code, tables, and technical content that does not 
 - URLs → "Link to the ACP spec" (not the raw URL).
 - Technical identifiers → Spelled out or phonetically pronounced based on vocabulary.
 
-## Abstract `TranscriptionProvider` Trait
-
-```typescript
-interface TranscriptionOptions {
-  language?: string; // BCP-47 language tag
-  prompt?: string; // context hint for the model
-  temperature?: number; // 0.0–1.0
-  word_timestamps?: boolean;
-}
-
-interface TranscriptionResult {
-  text: string;
-  segments: TranscriptionSegment[];
-  language: string;
-  duration_ms: number;
-}
-
-interface TranscriptionSegment {
-  text: string;
-  start_ms: number;
-  end_ms: number;
-  confidence: number;
-}
-
-interface TranscriptionProvider {
-  /** Transcribe audio to text. */
-  transcribe(audio: AudioBuffer, options?: TranscriptionOptions): Promise<TranscriptionResult>;
-
-  /** Check if the provider is available (model loaded, API reachable). */
-  is_available(): Promise<boolean>;
-}
-```
-
-### Built-in Providers
-
-Provider details are intentionally split out into
-[Voice Backend System](Voice-Backend-System.md). The important distinction is
-that browser-backed services can appear in two forms:
-
-- **Browser text chat**: Agent Harbor owns ASR/TTS locally and submits the
-  transcribed text to a provider web UI through the chat-service adapter layer.
-- **Browser voice dialogue**: the provider web UI owns the voice session, so ASR,
-  turn-taking, and TTS may be a single compound `DialogueBackend`.
-
 ## Configuration
 
 ```toml
 [voice]
 enabled = false
 
-[voice.transcription]
-provider = "whisper_local"     # "whisper_local" | "openai" | "deepgram" | "google"
-model = "large-v3"
-language = "en"
-
 [voice.tts]
 provider = "system"            # "system" | "openai" | "elevenlabs"
 voice = "default"
 speed = 1.0
-
-[voice.correction]
-enabled = true
-max_edit_distance = 2
-phonetic_matching = true
-context_disambiguation = true
 
 [voice.memo]
 max_duration_secs = 120
