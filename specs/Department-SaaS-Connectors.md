@@ -228,8 +228,9 @@ A connector's `[[credentials]]` entries carry `service`, the vault service
 the credential is sealed under: the `--service` of the `ah credentials add
 --service <service> --credential <name>` that seals it, and the `<svc>` of the
 placeholder `ah_broker_ref:<service>:<name>` the session is given in its place
-(operator decision H, option (a), approved 2026-11-19; this wording is
-agent-proposed, pending approval). The broker binds a placeholder to exactly
+(operator decision H, option (a), approved 2026-11-19; this wording
+approved 2026-11-21 by operator, relayed by fm-mgr). The broker binds a
+placeholder to exactly
 the vault entry `(name, service)`, the launch and the WebUI credential status
 look the credential up under it, and `ah workspace init --with` prints it in
 its setup hint. The Extension's own name (`stripe-finance`) is never a vault
@@ -243,8 +244,9 @@ READMEs seal under; the seven OAuth sign-in services of
 are among them, so a hinted `ah credentials add` starts the sign-in.
 
 **The executor's write credential** (the write-scopes decision, option (b),
-approved 2026-11-19 by operator, relayed by fm-mgr; this wording is
-agent-proposed, pending approval). A connector's `[[credentials]]` are the
+approved 2026-11-19 by operator, relayed by fm-mgr; this wording
+approved 2026-11-21 by operator, relayed by fm-mgr). A connector's
+`[[credentials]]` are the
 session's, and they request read scopes only (`stripe-restricted-key` above).
 The scopes an approved write-gated call needs belong to a second credential
 that only the approved-call executor receives, declared in
@@ -291,7 +293,9 @@ sends is QuickBooks' only barrier.
 
 ### The connector server (`ah-mcp-connector`)
 
-> **Status (M4, agent-proposed, pending human approval):** ✓ the framework;
+> **Status (M4; approved 2026-11-21 by operator, relayed by fm-mgr, except the
+> approved-execution sentence of "Command line", which is pending
+> approval):** ✓ the framework;
 > ✓ the four finance connectors (`stripe`, `quickbooks`, `xero`,
 > `mercury-brex`, § Finance connector handlers); ✓ the four marketing and
 > CRM connectors (`hubspot`, `salesforce`, `google-analytics`, `cms-social`,
@@ -299,7 +303,8 @@ sends is QuickBooks' only barrier.
 > knowledge connectors (`google-workspace`, `notion`, `docusign-pandadoc`,
 > M6, § Legal and knowledge connector handlers); ✓ shipped beside `ah` in
 > every distribution and started only from there (M4, operator decision S,
-> approved 2026-11-15; the text below is pending approval).
+> approved 2026-11-15; the text below approved 2026-11-21 by operator,
+> relayed by fm-mgr).
 
 Every built-in connector declares the same stdio MCP server,
 `ah-mcp-connector <connector> --mode <access_mode>`, as in the manifest above.
@@ -308,7 +313,8 @@ every built-in connector's handler and selects one by its first argument. Its
 behaviour is shared by every connector:
 
 - **Where it is found** _(operator decision S, approved 2026-11-15; this text
-  is pending approval)_. The binary ships in every Agent Harbor distribution
+  approved 2026-11-21 by operator, relayed by fm-mgr)_. The binary ships in
+  every Agent Harbor distribution
   in the directory of the `ah` executable: the Nix packages, the native Linux
   packages (in the versioned payload directory beside `ah`, with no `/usr/bin`
   launcher), the portable tarballs, Homebrew (`libexec/`), and the `cli/`
@@ -392,7 +398,10 @@ behaviour is shared by every connector:
 
 ### Finance connector handlers
 
-> **Status (M4, agent-proposed, pending human approval):** ✓ the read tools of
+> **Status (M4; approved 2026-11-21 by operator, relayed by fm-mgr, except the
+> approved-execution text, pending approval: "Approved execution" below and
+> the sentences of "Modes" and "Write functions" that rest on it):** ✓
+> the read tools of
 > the four finance connectors and their write functions; ✓ the stdio
 > executor that runs an approved call in a fresh sandbox (M7e, decision I);
 > ✓ the server running an approved write through its write functions
@@ -501,7 +510,9 @@ manifests are the reference for the lists. What every finance handler does:
 
 ### Marketing and CRM connector handlers
 
-> **Status (M5, agent-proposed, pending human approval):** ✓ the read tools
+> **Status (M5; approved 2026-11-21 by operator, relayed by fm-mgr, except the
+> approved-execution sentence of "Modes", pending approval):** ✓ the read
+> tools
 > of the four marketing and CRM connectors and their write functions; ☐ the
 > Salesforce connector reaching Salesforce (the per-tenant host template, §
 > Manifest Validation Rules); ✓ the stdio executor (M7e, decision I); ✓ the
@@ -828,7 +839,7 @@ tenant name can never become an unrelated host; and the broker compares the
 resolved host exactly.
 
 **`[[credentials]]` of a connector** (operator decision H, approved
-2026-11-19; this wording is agent-proposed, pending approval).
+2026-11-19; this wording approved 2026-11-21 by operator, relayed by fm-mgr).
 
 - Every entry of a `saas-connector` declares `service`. One without it is
   refused, naming the credential: nothing else could say which vault entry its
@@ -841,7 +852,7 @@ resolved host exactly.
   one function all three call).
 
 **`[[executor_credentials]]`** (the write-scopes decision, approved
-2026-11-19; this wording is agent-proposed, pending approval).
+2026-11-19; this wording approved 2026-11-21 by operator, relayed by fm-mgr).
 
 - Only a `saas-connector` with at least one write-gated tool declares them: on
   anything else no approved call could ever use one.
@@ -861,7 +872,8 @@ pending approval). No `[[mcp_servers]]` entry may set it in `env`, and no
 it, from its own plan (§ Finance connector handlers, "Approved execution").
 
 **`write_gated_tools` rules may declare `idempotent = true`** (M7e; this
-wording is agent-proposed, pending approval): the connector's server performs
+wording approved 2026-11-21 by operator, relayed by fm-mgr): the connector's
+server performs
 a repeated call with the same idempotency key only once, so the executor may
 send it again after a lost answer ([Approval Proposals](#approval-proposals),
 "Execution"). The default is `false`. The declaration is the connector's own
@@ -1098,7 +1110,8 @@ registry below (as the library `ah-active-proxy` exposes).
 and M7f); what each has delivered so far is stated in the item:
 
 1. _Launch materialization._ ✓ Built by M7d (decisions F, G and H; this
-   wording is agent-proposed, pending approval). Every credential of a
+   wording approved 2026-11-21 by operator, relayed by fm-mgr). Every
+   credential of a
    `saas-connector` is materialized as `ah_broker_ref:<service>:<name>` in its
    declared `inject_as` target, never as the sealed secret, and the vault is
    not read for it at injection (`extras_launch::inject_credentials_with`);
@@ -1149,7 +1162,8 @@ and M7f); what each has delivered so far is stated in the item:
 2. _The broker process._ Built by M7c as a component (operator decision F,
    2026-11-15: the launcher broker),
    `llm_api_proxy::connector_broker::ConnectorEgressBroker`. The launcher runs
-   one per session, outside the sandbox and under its own uid; the connector's
+   one per session, outside the sandbox and under the launcher's uid; the
+   connector's
    server reaches it through `HTTPS_PROXY` and trusts its per-session CA (the
    certificate only, written as `ca.pem`; the key stays in the broker). It reuses
    the LLM capture listener's CA generation, leaf certificate and `CONNECT`
@@ -1186,7 +1200,8 @@ and M7f); what each has delivered so far is stated in the item:
      owns the relay and its token service, so a rotated refresh token is used
      once.
    - **The bindings** (operator decision H, approved 2026-11-19; this wording
-     is agent-proposed, pending approval). `broker_bridge::load_connector_bindings`
+     approved 2026-11-21 by operator, relayed by fm-mgr).
+     `broker_bridge::load_connector_bindings`
      (`crates/ah-cli/src/credentials/service_credentials.rs`) takes the unlocked
      vault and the session's Extensions, and binds one placeholder per
      `[[credentials]]` entry of each `saas-connector`:
@@ -1201,7 +1216,8 @@ and M7f); what each has delivered so far is stated in the item:
      request is released, and later requests use the refreshed token from
      memory. The loader stays in `ah-cli`: the broker runs inside the
      `ah agent start` process (decision F3), which links both.
-   - **Listener access** (M7d; agent-proposed, pending approval). The
+   - **Listener access** (M7d; approved 2026-11-21 by operator, relayed by
+     fm-mgr). The
      listener is on the host's loopback, which every local process can
      reach, and a placeholder is not a secret, so two things keep the
      listener to its session. (1) A Linux sandbox reaches the host's loopback
@@ -1453,7 +1469,8 @@ gateway resolves a **built-in** connector's bare `ah-mcp-connector` only beside
 its own `ah` executable and never on `PATH`, and starts an installed
 Extension's command as declared ([The connector
 server](#the-connector-server-ah-mcp-connector), "Where it is found"; operator
-decision S, approved 2026-11-15; this text is pending approval). Whether the
+decision S, approved 2026-11-15; this text approved 2026-11-21 by operator,
+relayed by fm-mgr). Whether the
 connector is built-in is the gateway's own lookup of `--extension`: the
 Extension store with the built-ins beneath it, where an installed Extension
 shadows a built-in of the same name. A built-in connector whose server is not
@@ -1533,7 +1550,7 @@ function takes the launch path's delivery
 (`gateway_launch::ConnectorCredentialDelivery::{Brokered, Cleartext}`).
 _(Amended in M3; approved 2026-11-08 by operator, relayed by fm-mgr: decision
 C. Lifted for brokered launches by M7d per decision G, approved 2026-11-15;
-this wording is agent-proposed, pending approval.)_
+this wording approved 2026-11-21 by operator, relayed by fm-mgr.)_
 
 ### Approval Proposals
 
@@ -1836,7 +1853,9 @@ failure.
 
 **The stdio executor** (M7e; operator decision I, approved 2026-11-15 by
 operator, relayed by fm-mgr, and the write-scopes decision of 2026-11-19; this
-wording is agent-proposed, pending approval). With no action registered for
+wording approved 2026-11-21 by operator, relayed by fm-mgr, except the
+sentence on
+`AH_CONNECTOR_APPROVED_CALL`, marked below). With no action registered for
 the tool, the call runs against the connector's declared stdio MCP server, as
 a third dispatch of the shared operation executor beside `send` and `lookup`
 (`operation_effects::call_stdio_connector`), under the same claim, outcome
@@ -1922,7 +1941,8 @@ outcome is logged and kept, superseded, in its own effect-log row). _(Amended in
 `404`): the integration action is the operator's own, with the operator's
 credentials, and the stdio executor runs the operator's installed connector
 with the executor credentials sealed in the operator's vault (M7e; this
-sentence is agent-proposed, pending approval). The executor path is the
+sentence approved 2026-11-21 by operator, relayed by fm-mgr). The executor
+path is the
 shared executor's effect function (`send`, `lookup` and
 `call_stdio_connector`), not a task
 `integration` operation: a direct launch (`ah claude --with stripe-finance`) has
@@ -2416,7 +2436,8 @@ setup hints. A preset never names an Extension that is not packaged, because
 
 ✓ All three presets are packaged (`legal-suite` in M6; `finance-suite` and
 `marketing-suite` in M4 and M5 by operator decision K of 2026-11-15; the
-section's text is agent-proposed, pending human approval). With credential
+section's text approved 2026-11-21 by operator, relayed by fm-mgr). With
+credential
 brokering (M7d) a local or REST launch that enables `finance-suite` or
 `marketing-suite` is no longer refused under operator decision C; a launch
 path that cannot broker (§ The interceptor, "Write-gated connectors with

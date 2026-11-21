@@ -7196,7 +7196,9 @@ by an admin removal), surfaced here from the merged configuration.
     reason.
   - **Which vault entry.** A declared credential is matched as a launch
     matches it. When the manifest declares its `service` (operator decision
-    H, approved 2026-11-19; every `saas-connector` credential declares one),
+    H, approved 2026-11-19; every `saas-connector` credential declares one;
+    this bullet, Department SaaS Connectors M7c text, approved 2026-11-21 by
+    operator, relayed by fm-mgr),
     the match is the vault service credential whose sealed `name` and
     `service` both equal the declared ones; an entry of that name under
     another service is not a match. When it declares none, the match is

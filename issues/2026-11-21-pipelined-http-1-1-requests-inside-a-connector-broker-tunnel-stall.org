@@ -1,0 +1,51 @@
+#+TITLE: Pipelined HTTP/1.1 requests inside a connector broker tunnel stall
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-21
+  :observed_in: agent-harbor @ 4cd00e203e (`saas-connectors`), code and spec reading for the operator's approval of 2026-11-21 (nothing was run)
+  :area: crates/llm-api-proxy/src/connector_broker.rs (the tunnel's request loop); crates/llm-api-proxy/src/mitm.rs (the shared HTTP/1.1 request readers)
+  :owner: Department SaaS Connectors (M7c broker)
+  :END:
+
+  Filed as the condition of the operator's approval of 2026-11-21 (approved
+  2026-11-21 by operator, relayed by fm-mgr): the approval digest's group 4
+  was approved with its known gaps to be filed as issues. This is
+  "pipelining", which the approved spec text records as a known limitation.
+
+* What the spec says
+
+  specs/Department-SaaS-Connectors.md § "Delivered by M2, and what is not",
+  item 2, "Not built" (M7d, approved 2026-11-21): "Pipelined HTTP/1.1
+  requests inside a tunnel: the shared request readers drop bytes read past
+  one request, so a client that pipelines stalls (nothing unvalidated is ever
+  forwarded). No common HTTP client pipelines by default."
+
+* Observed
+
+  As the spec says (M7c review, recorded in the milestone's Implementation
+  Details): the broker reuses =mitm='s request readers, which read one
+  request head and body and discard whatever else was read from the socket.
+  A client that writes a second request before the first answer gets no
+  answer to the second and waits until its own timeout. Nothing is forwarded
+  unvalidated, so this is a liveness defect, not a leak. Not reproduced for
+  this filing; the evidence is the M7c review and the spec text.
+
+* Expected
+
+  RFC 9112 §9.3.2 (https://www.rfc-editor.org/rfc/rfc9112#section-9.3.2)
+  lets a client pipeline requests on a persistent connection and requires a
+  server to send the responses in the order the requests were received. Not
+  specified for the broker beyond the limitation above. Proposed: keep the
+  bytes read past one request as the start of the next one (the readers
+  already keep the bytes read past a request head as the start of its body,
+  =body_prefix= in =mitm.rs=), so each pipelined request is judged by the
+  tunnel lock and answered in order; or close the connection after one request when the
+  client has sent more, so a client retries on a new connection instead of
+  stalling. The first matters only if a connector's HTTP client pipelines.
+
+* Related
+
+  - milestones/2026-10-22-Department-SaaS-Connectors.milestones.org, M7c
+    (Implementation Details, review of 2026-11-19) and M7d (deliverable 6).
