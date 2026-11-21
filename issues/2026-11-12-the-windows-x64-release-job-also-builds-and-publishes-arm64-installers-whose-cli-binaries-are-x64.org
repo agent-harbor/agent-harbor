@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: open (fix landed on agents; close after the next release dry run's Windows x64 job builds only x64; the arm64 installer stays tied to the arm64 job)
   :recorded: 2026-11-12
   :observed_in: agent-harbor @ e02ab8096 (tag v0.6.17), release run 42434308640 attempt 2, job "Build Windows installers (x64)" 128700177585 (runner garm-r2fzpmax7lhq); the published release v0.6.17; code read at agents @ 1909ba6abc
   :area: electron-app/electron-builder.yml (=win.target=, =win.extraResources=); Justfile (=build-electron-windows-x64=); .github/workflows/release.yml (=build-windows-x64=, =build-windows-arm64=)
@@ -138,6 +138,57 @@
   asset unless the arm64 job succeeded. A packaging test could assert the PE
   machine type of every =resources/cli= binary against the installer's
   architecture.
+
+* Update 2026-11-21: confirmed again, and fixed
+
+  Release dry run 44756029326, at 30f52b91565, job "Build Windows
+  installers (x64)" on runner garm-evc3s4n7km4t, ran the same recipe:
+
+  #+begin_example
+  04:31:24Z ... yarn electron-builder --publish never --win --x64
+  04:44:47Z   • building        target=MSI arch=x64 file=release\0.6.17\Agent Harbor 0.6.17.msi
+  04:44:49Z   • executing @electron/rebuild  electronVersion=41.10.7 arch=arm64 ...
+  04:45:16Z   • packaging       platform=win32 arch=arm64 electron=41.10.7 appOutDir=release\0.6.17\win-arm64-unpacked
+  04:55:47Z   • building        target=MSI arch=arm64 file=release\0.6.17\Agent Harbor 0.6.17 arm64.msi
+  05:14:41Z   ⨯ Lock file is already being held  failedTask=build
+  #+end_example
+
+  The arm64 app again had every =target\aarch64-pc-windows-msvc= source
+  missing ("file source doesn't exist", 40 lines), and this time the two
+  architecture builds collided on a proper-lockfile lock and failed the job.
+
+  *Cause, now read in electron-builder 26.18.1's code.* =normalizeOptions=
+  (electron-builder/out/builder.js) turns =--win --x64= into ={x64: []}=: an
+  arch with no target name. =computeArchToTargetNamesMap=
+  (app-builder-lib/out/targets/targetFactory.js) then uses the command
+  line's archs only for a =win.target= entry that lists no =arch= of its own;
+  an entry with =arch: [x64, arm64]= is built for both. When the command line
+  names a target (=--win msi --x64=), its names and flags are used as given,
+  so =build-electron-windows-nsis=, =-nsis-arm64=, =-msi= and =-msi-arm64=
+  were already single-arch. =build-electron-windows-x64= and
+  =build-electron-windows-arm64= each built both architectures.
+
+  *Fix.* =win.target= names no =arch= now, so the recipe's =--x64= or
+  =--arm64= decides. =tests/electron_build_outputs_test.py=
+  (=windows_recipes_build_only_their_own_arch=, run by CI's lint job with
+  =--contract-only=) resolves each of the six Windows recipes' targets from
+  the config and the recipe's arguments and requires exactly the arch of
+  the recipe's =build-cli-windows-<arch>= dependency. Where the JS
+  dependencies are installed, =windows_target_model_matches_electron_builder=
+  checks that resolution against electron-builder's own two functions.
+  [[file:../specs/Packaging.md][Packaging.md]] § "Windows Packaging" now
+  says the NSIS installer is per-architecture as well.
+
+  *Closes when* the next release dry run's "Build Windows installers (x64)"
+  job builds only x64 (one MSI, one NSIS installer, no =win-arm64-unpacked=).
+
+  *Still open, and tied to the arm64 runner:* an arm64 installer is correct
+  only when built by =build-windows-arm64=, on a runner that built the
+  aarch64 binaries. =win.extraResources= still maps the x86_64 and the
+  aarch64 file of each binary to one =cli/= destination, so an arm64 build on
+  a tree holding only x86_64 binaries would still package them. That job has
+  not completed on the Windows-ARM pool; the publish job does not upload an
+  arm64 MSI (no =--include-arm64=) until it does.
 
 * Related
 

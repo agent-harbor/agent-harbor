@@ -11,7 +11,9 @@
 * Observed
 
   Found while fixing
-  [[file:2026-11-20-the-macos-app-bundles-a-codex-wrapper-that-execs-a-nix-store-path.org][the codex wrapper issue]].
+  the codex wrapper issue
+  (resolved, in git history:
+  =issues/2026-11-20-the-macos-app-bundles-a-codex-wrapper-that-execs-a-nix-store-path.org=).
   =build-ai-agents-darwin= copies =bin/claude-code-acp= from
   =.#ai-coding-agents= into the bundle as =Resources/cli/claude-code-acp=.
   That file is two nested Nix shell wrappers around a Node.js program. On
@@ -36,6 +38,11 @@
   =scripts/stage-macos-ai-agents.sh= now prints a warning naming this issue
   when it stages =claude-code-acp=; it does not fail, so the release keeps
   building as before.
+
+  Seen on =aarch64-darwin= too (2026-11-21): in release dry run 44885723023
+  (=agents= @ =cd3160e0325=), job "Build macOS app" (136790717179), the
+  staged =target/aarch64-apple-darwin/release/claude-code-acp= is a 280-byte
+  file and the script printed that warning.
 
 * Expected
 

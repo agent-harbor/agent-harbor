@@ -3899,6 +3899,7 @@ TOML keys (top‑level):
 ```toml
 fs-snapshots = "auto"        # auto|zfs|btrfs|agentharborfs|git|disable
 working-copy = "auto"        # auto|cow-overlay|worktree|in-place
+execution-environment = "auto" # auto|host|devcontainer|vm-guest
 
 # Provider‑specific (optional; may be organized under a [snapshots] section in the future)
 # git.includeUntracked = false
@@ -3909,7 +3910,7 @@ working-copy = "auto"        # auto|cow-overlay|worktree|in-place
 Flag and ENV mapping:
 
 - Flags: `--fs-snapshots`, `--working-copy`
-- ENV: `AH_FS_SNAPSHOTS`, `AH_WORKING_COPY`
+- ENV: `AH_FS_SNAPSHOTS`, `AH_WORKING_COPY`, `AH_EXECUTION_ENVIRONMENT`
 
 Behavior:
 
@@ -3917,6 +3918,8 @@ Behavior:
 - Continuous snapshots (one after every file-changing tool call, and the REST server's automatic per-event snapshots) are **off unless opted into**. Setting `fs-snapshots` to a provider name (`zfs`, `btrfs`, `agentharborfs…`, `git`) opts every launch in, unless the launch itself passes another `--fs-snapshots` value; `auto` (the default) selects a provider for workspace preparation only, and `disable` turns every kind of snapshot off. See [FS-Snapshots-Overview.md § Continuous snapshots are opt-in](FS-Snapshots/FS-Snapshots-Overview.md#continuous-snapshots-are-opt-in).
 - `cow-overlay` requests isolation at the original repo path (Linux: namespaces/binds; macOS/Windows: AgentHarborFS). When impossible, the system falls back to `worktree` with a diagnostic.
 - `in-place` runs the agent directly on the original working copy. Isolation is disabled, but FsSnapshots may still be taken when continuous snapshots are opted into and the chosen provider supports in‑place capture (e.g., Git shadow commits; ZFS/Btrfs only of a dataset the session owns). Use `fs-snapshots = "disable"` to turn snapshots off entirely.
+- `execution-environment` says where Agent Harbor runs, which changes what `auto` selects: `host` applies the host rules; `devcontainer` and `vm-guest` apply the rules of [CLI-FS-Snapshot-Provider-Selection.md § Inside a devcontainer](CLI-FS-Snapshot-Provider-Selection.md#inside-a-devcontainer) and [§ Inside a VM guest](CLI-FS-Snapshot-Provider-Selection.md#inside-a-vm-guest); `auto` detects a devcontainer as that section says and otherwise applies the host rules. Agent Harbor VM guest images set `vm-guest` at system scope and enforce it.
+  <!-- Key and bullet added by G6 v5 N8 (D7″, D10-e); approved by Zahary Karadjov, 2026-11-21. -->
 
 ### Static syscall interception
 
