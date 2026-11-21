@@ -217,7 +217,8 @@ A proposed AREQ card has no Reword button: its text is edited inline, saved on
 blur or Ctrl/⌘+Enter, and Escape reverts. **Approve** is one click; **Reject**
 takes an optional reason; **Comment** sends `Regarding "<selection>":
 <comment>` to the Manager conversation the AREQ came from (ux-home design,
-agreed with the operator, 2026-11-19). Approve records the approval at once,
+agreed with the operator, 2026-11-19). `[status:proposed]` A comment may be spoken: with the review sidebar open, the composer's voice input anchors each spoken item to the sidebar item, file, line range or hunk the user was looking at ([WebUI-Task-Details-Page.md](WebUI-Task-Details-Page.md), "Voice input and the read-back"; [Eye Tracking](Eye-Tracking.md)), and on OK each is sent as a Comment with that anchor as its selection. (Approved 2026-11-21 by
+Zahary Karadjov.) Approve records the approval at once,
 puts the AREQ in the undelivered inventory and writes its spec edit as edited;
 the effects, and how the edit lands, are specified in
 [Manager-Agent.md → Approving, rewording and rejecting](Manager-Agent.md#approving-rewording-and-rejecting).
