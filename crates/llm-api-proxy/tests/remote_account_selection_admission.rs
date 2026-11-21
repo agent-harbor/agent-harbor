@@ -26,7 +26,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use ah_credentials::admission::UnavailableReason;
+use ah_credentials::admission::{GatingWindow, UnavailableReason};
 use ah_credentials::{
     Account, AdmissionInputs, AdmittedSelection, LaunchClass, LiveSessionCounts,
     OverdueBoostSettings, PolicyWeights, RotationState, SlotAdmission, candidates_with_live_counts,
@@ -262,14 +262,21 @@ fn check_denied_boost_is_never_selected() {
         let proxy = fleet.proxy(&weights, &admission, None);
         assert_eq!(names(&proxy.ranked), ["fresh"], "w_overdue = {w_overdue}");
         assert_eq!(proxy.ranked[0].reason, SelectionReason::Policy);
-        let Some(SlotAdmission::Admitted { load: proxy_load }) = proxy.ranked[0].admission else {
+        let Some(SlotAdmission::Admitted {
+            load: proxy_load,
+            window: GatingWindow::FiveHour,
+        }) = proxy.ranked[0].admission
+        else {
             panic!("not admitted at the proxy: {:?}", proxy.ranked[0]);
         };
         let local = fleet.local(&weights, &admission, 1);
         assert_eq!(local.assignments[0].account_name, "fresh");
         assert_eq!(
             local.admissions,
-            [SlotAdmission::Admitted { load: proxy_load }],
+            [SlotAdmission::Admitted {
+                load: proxy_load,
+                window: GatingWindow::FiveHour
+            }],
             "site parity (SEL-P-S13)"
         );
         assert_eq!(local.denied.len(), 1);
@@ -315,6 +322,7 @@ fn check_cap_semantics() {
     let Some(
         unavailable @ SlotAdmission::Unavailable {
             why: UnavailableReason::StaleReading { .. },
+            window: GatingWindow::FiveHour,
         },
     ) = proxy.ranked[0].admission
     else {
@@ -913,10 +921,11 @@ fn record_weekly_only(book: &LimitBook, name: &str, weekly_reset_hours: i64, obs
 
 /// SEL-T-135 at both sites (`OD-40`, decided 2026-11-17;
 /// `#mas-admission` § Availability and the concurrency cap; MUT-115,
-/// MUT-116): `verified` reports only its weekly window, so it has no binding
-/// window and takes the configured cap of 25 at both sites, ranked by the
-/// proxy's step 4 with `Unavailable { NoBindingWindow }` recorded, and the
-/// local site places the same slot with the same outcome. `stale`, whose
+/// MUT-116; `MAS-AREQ9`): `verified` reports only its weekly window (5-hour
+/// state `unknown`), so the weekly gate decides it under the configured cap
+/// of 25 at both sites, ranked by the proxy's step 4 with `Admitted` on the
+/// weekly window recorded, and the local site places the same slot with the
+/// same outcome. `stale`, whose
 /// 5-hour reading is 20 minutes old, keeps the shipped cap of 2 with
 /// `Unavailable { StaleReading }` recorded, and `unread`, with no reading of
 /// any window, keeps 2 with `Unavailable { NoReading }`. The recorded reasons are the
@@ -952,9 +961,6 @@ fn check_no_binding_window_takes_the_configured_cap() {
     };
     let weights = fleet_weights(PolicyWeights::default().w_overdue);
     let scheduled = site_inputs(LaunchClass::Scheduled);
-    let no_window = SlotAdmission::Unavailable {
-        why: UnavailableReason::NoBindingWindow,
-    };
     let gated = |ranked: &RankedAccount| {
         !matches!(
             ranked.reason,
@@ -970,10 +976,20 @@ fn check_no_binding_window_takes_the_configured_cap() {
         let ranked: Vec<&RankedAccount> = proxy.ranked.iter().filter(|r| gated(r)).collect();
         assert_eq!(ranked.len(), 1, "{live} live: {:?}", proxy.ranked);
         assert_eq!(ranked[0].name, "verified");
-        assert_eq!(ranked[0].admission, Some(no_window), "{live} live");
+        let weekly = ranked[0].admission.expect("an admission outcome");
+        assert!(
+            matches!(
+                weekly,
+                SlotAdmission::Admitted {
+                    window: GatingWindow::Weekly,
+                    ..
+                }
+            ),
+            "{live} live: {weekly:?}"
+        );
         let local = fleet.local(&weights, &scheduled, 1);
         assert_eq!(local.assignments[0].account_name, "verified");
-        assert_eq!(local.admissions, [no_window], "site parity (SEL-P-S13)");
+        assert_eq!(local.admissions, [weekly], "site parity (SEL-P-S13)");
         assert!(proxy.deferred.is_none() && local.deferred.is_none());
     }
 
@@ -1001,6 +1017,7 @@ fn check_no_binding_window_takes_the_configured_cap() {
     let Some(
         stale @ SlotAdmission::Unavailable {
             why: UnavailableReason::StaleReading { .. },
+            window: GatingWindow::FiveHour,
         },
     ) = first.admission
     else {
@@ -1022,6 +1039,7 @@ fn check_no_binding_window_takes_the_configured_cap() {
     assert!(gated(first), "{first:?}");
     let no_reading = SlotAdmission::Unavailable {
         why: UnavailableReason::NoReading,
+        window: GatingWindow::FiveHour,
     };
     assert_eq!(first.admission, Some(no_reading), "{first:?}");
     assert_eq!(
