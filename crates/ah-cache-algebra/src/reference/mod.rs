@@ -28,10 +28,10 @@ pub use store::{ArtifactManifest, EntryManifest, Store};
 use crate::backend::CacheBackend;
 use crate::digest::{canonical_hex, safe_relative_path};
 use crate::protocol::{
-    Artifact, ArtifactPart, BackendDescription, CacheMode, CombineParams, Compatibility,
-    CompatibleParams, ContractOutcome, ContractParams, ContractPaths, Difference, ErrorCode,
-    ExportParams, ExportResult, ImportParams, ImportResult, Member, PROTOCOL_VERSION,
-    ProduceParams, ProtocolError, SCHEMA_VERSION,
+    Artifact, ArtifactPart, BackendDescription, BundleBackend, BundleManifest, CacheMode,
+    CombineParams, Compatibility, CompatibleParams, ContractOutcome, ContractParams, ContractPaths,
+    Difference, ErrorCode, ExportParams, ExportResult, ImportParams, ImportResult, InspectParams,
+    Member, PROTOCOL_VERSION, ProduceParams, ProtocolError, SCHEMA_VERSION,
 };
 use serde::Serialize;
 use serde_json::{Map, Value};
@@ -628,6 +628,56 @@ impl StoreBackend {
     }
 }
 
+impl StoreBackend {
+    /// The backend's own validity check of a bundle whose digest was
+    /// verified, before anything is unpacked: written by this backend, and
+    /// every identity recomputed from the inputs it claims.
+    fn check_bundle(&self, verified: &bundle::VerifiedBundle) -> Result<(), ProtocolError> {
+        let bundle_invalid =
+            |message: String| ProtocolError::new(ErrorCode::BundleInvalid, message);
+        if verified.index.backend != self.name() {
+            return Err(bundle_invalid(format!(
+                "the bundle was written by {}, not {}",
+                verified.index.backend,
+                self.name()
+            )));
+        }
+        // The backend's own validity check, before anything is unpacked:
+        // every identity is recomputed from the inputs it claims.
+        let mut entry_ids = BTreeSet::new();
+        for entry in &verified.index.entries {
+            let manifest = &entry.manifest;
+            if manifest.backend != self.name()
+                || self.entry_identity(manifest)? != manifest.identity
+            {
+                return Err(bundle_invalid(format!(
+                    "the entry {} does not have the identity of its inputs",
+                    manifest.identity
+                )));
+            }
+            if self.mode == CacheMode::Composable && manifest.members.len() != 1 {
+                return Err(bundle_invalid(format!(
+                    "the entry {} covers more than one repository",
+                    manifest.identity
+                )));
+            }
+            entry_ids.insert(manifest.identity.clone());
+        }
+        for artifact in &verified.index.artifacts {
+            if artifact.entries.is_empty()
+                || artifact.entries.iter().any(|entry| !entry_ids.contains(entry))
+                || self.artifact_identity(&artifact.entries)? != artifact.identity
+            {
+                return Err(bundle_invalid(format!(
+                    "the artifact {} does not have the identity of its entries",
+                    artifact.identity
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
 impl CacheBackend for StoreBackend {
     fn describe(&self) -> Result<BackendDescription, ProtocolError> {
         Ok(BackendDescription {
@@ -758,6 +808,19 @@ impl CacheBackend for StoreBackend {
     }
 
     fn export(&self, params: ExportParams) -> Result<ExportResult, ProtocolError> {
+        if params.delivery.is_some() {
+            // The shipped backends' bundles are imported by a backend; they
+            // carry no checkouts, no software and no restore entry, so a
+            // target without images cannot use one
+            // (`specs/Named-Starting-Points.md` § "Transport without images").
+            return Err(ProtocolError::new(
+                ErrorCode::DeliveryUnsupported,
+                format!(
+                    "the {} backend cannot write a delivery bundle for a target without images",
+                    self.name()
+                ),
+            ));
+        }
         let destination = PathBuf::from(&params.destination);
         if !destination.is_absolute() {
             return Err(invalid(format!(
@@ -782,7 +845,12 @@ impl CacheBackend for StoreBackend {
             .iter()
             .map(|identity| self.store.artifact(identity))
             .collect::<Result<Vec<_>, _>>()?;
-        let digest = bundle::write_bundle(&self.store, self.name(), manifests, &destination)?;
+        let writer = bundle::Writer {
+            name: self.name(),
+            version: env!("CARGO_PKG_VERSION"),
+            mode: self.mode,
+        };
+        let digest = bundle::write_bundle(&self.store, &writer, manifests, &destination)?;
         Ok(ExportResult {
             bundle: params.destination,
             digest,
@@ -792,47 +860,9 @@ impl CacheBackend for StoreBackend {
 
     fn import(&self, params: ImportParams) -> Result<ImportResult, ProtocolError> {
         let verified = bundle::read_bundle(Path::new(&params.bundle), &params.digest)?;
+        self.check_bundle(&verified)?;
         let bundle_invalid =
             |message: String| ProtocolError::new(ErrorCode::BundleInvalid, message);
-        if verified.index.backend != self.name() {
-            return Err(bundle_invalid(format!(
-                "the bundle was written by {}, not {}",
-                verified.index.backend,
-                self.name()
-            )));
-        }
-        // The backend's own validity check, before anything is unpacked:
-        // every identity is recomputed from the inputs it claims.
-        let mut entry_ids = BTreeSet::new();
-        for entry in &verified.index.entries {
-            let manifest = &entry.manifest;
-            if manifest.backend != self.name()
-                || self.entry_identity(manifest)? != manifest.identity
-            {
-                return Err(bundle_invalid(format!(
-                    "the entry {} does not have the identity of its inputs",
-                    manifest.identity
-                )));
-            }
-            if self.mode == CacheMode::Composable && manifest.members.len() != 1 {
-                return Err(bundle_invalid(format!(
-                    "the entry {} covers more than one repository",
-                    manifest.identity
-                )));
-            }
-            entry_ids.insert(manifest.identity.clone());
-        }
-        for artifact in &verified.index.artifacts {
-            if artifact.entries.is_empty()
-                || artifact.entries.iter().any(|entry| !entry_ids.contains(entry))
-                || self.artifact_identity(&artifact.entries)? != artifact.identity
-            {
-                return Err(bundle_invalid(format!(
-                    "the artifact {} does not have the identity of its entries",
-                    artifact.identity
-                )));
-            }
-        }
         let staging = self.store.scratch()?;
         let dirs = verified.unpack(staging.path())?;
         for (entry, dir) in verified.index.entries.iter().zip(dirs) {
@@ -853,6 +883,49 @@ impl CacheBackend for StoreBackend {
         }
         artifacts.sort_by(|a, b| a.identity.cmp(&b.identity));
         Ok(ImportResult { artifacts })
+    }
+
+    fn inspect(&self, params: InspectParams) -> Result<BundleManifest, ProtocolError> {
+        let verified = bundle::read_bundle(Path::new(&params.bundle), &params.digest)?;
+        self.check_bundle(&verified)?;
+        let index = &verified.index;
+        let (Some(version), Some(mode)) = (&index.backend_version, index.backend_mode) else {
+            return Err(ProtocolError::new(
+                ErrorCode::BundleInvalid,
+                "the bundle records no backend version or mode (written before cache backend schema revision 3)",
+            ));
+        };
+        let tenants: BTreeSet<&str> =
+            index.entries.iter().map(|entry| entry.manifest.tenant.as_str()).collect();
+        let tenant = match tenants.into_iter().collect::<Vec<_>>().as_slice() {
+            [one] => one.to_string(),
+            other => {
+                return Err(ProtocolError::new(
+                    ErrorCode::BundleInvalid,
+                    format!(
+                        "the bundle's entries are of {} tenants, not one",
+                        other.len()
+                    ),
+                ));
+            }
+        };
+        let mut artifacts: Vec<String> =
+            index.artifacts.iter().map(|artifact| artifact.identity.clone()).collect();
+        artifacts.sort();
+        Ok(BundleManifest {
+            backend: BundleBackend {
+                name: index.backend.clone(),
+                version: version.clone(),
+                mode,
+            },
+            tenant,
+            artifacts,
+            repositories: Vec::new(),
+            software: false,
+            roots: Vec::new(),
+            restore: None,
+            activate: None,
+        })
     }
 }
 

@@ -1,0 +1,8 @@
+{
+  "protocol_version": 1,
+  "operation": "inspect",
+  "params": {
+    "bundle": "/tmp/ah-bundles/app.bundle",
+    "digest": "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+  }
+}
