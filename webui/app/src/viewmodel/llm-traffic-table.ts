@@ -309,7 +309,7 @@ export const TRAFFIC_COLUMNS: readonly TrafficColumnSpec[] = [
   {
     id: 'prompt',
     label: 'prompt',
-    title: 'Prompt tokens; the bar is the cached share',
+    title: 'Prompt tokens; the bar: cache read, cache write, uncached',
     width: 70,
     priority: 7,
     align: 'right',
@@ -463,8 +463,12 @@ export interface TrafficTotals {
   of: number;
   prompt: number;
   cached: number;
+  /** Prompt tokens written to the provider's cache. */
+  written: number;
   out: number;
   cost: number;
+  /** What the priced exchanges would have cost without the prompt cache, less their cost. */
+  saved: number;
   /** Whether any shown exchange has no price. */
   unpriced: boolean;
   /** Time spent in calls (the union of the shown exchanges' intervals). */
@@ -474,6 +478,8 @@ export interface TrafficTotals {
 export function visibleTotals(rows: readonly TrafficRow[], of: number): TrafficTotals {
   let prompt = 0;
   let cached = 0;
+  let written = 0;
+  let saved = 0;
   let out = 0;
   let cost = 0;
   let unpriced = false;
@@ -481,6 +487,9 @@ export function visibleTotals(rows: readonly TrafficRow[], of: number): TrafficT
   for (const row of rows) {
     prompt += row.prompt?.total ?? 0;
     cached += row.prompt?.cached ?? 0;
+    written += row.prompt?.written ?? 0;
+    if (row.summary.costBreakdown && row.summary.costUsd !== undefined)
+      saved += row.summary.costBreakdown.withoutCacheUsd - row.summary.costUsd;
     out += row.summary.usage?.outputTokens ?? 0;
     if (row.summary.costUsd !== undefined) cost += row.summary.costUsd;
     else if (row.summary.inference && (row.prompt || row.summary.usage?.outputTokens))
@@ -501,7 +510,7 @@ export function visibleTotals(rows: readonly TrafficRow[], of: number): TrafficT
       end = e;
     }
   }
-  return { shown: rows.length, of, prompt, cached, out, cost, unpriced, callMs };
+  return { shown: rows.length, of, prompt, cached, written, out, cost, saved, unpriced, callMs };
 }
 
 /** The footer's line: `23 of 41 · 1.21M prompt (87% cached) · 18.4k out · $0.41 · 3m12s in calls`. */
@@ -509,7 +518,8 @@ export function totalsLine(totals: TrafficTotals): string {
   const parts = [`${totals.shown} of ${totals.of}`];
   if (totals.prompt > 0) {
     const share = Math.round((totals.cached / totals.prompt) * 100);
-    parts.push(`${compactNumber(totals.prompt)} prompt (${share}% cached)`);
+    const savedNote = totals.saved >= 0.0005 ? `, saved ${formatCost(totals.saved)}` : '';
+    parts.push(`${compactNumber(totals.prompt)} prompt (${share}% cached${savedNote})`);
   }
   if (totals.out > 0) parts.push(`${compactNumber(totals.out)} out`);
   if (totals.cost > 0) parts.push(`${formatCost(totals.cost)}${totals.unpriced ? '+' : ''}`);

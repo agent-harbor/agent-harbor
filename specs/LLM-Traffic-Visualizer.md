@@ -455,10 +455,24 @@ and the `/traffic/{id}` page, one component.
   - A header line shows the number, thread, model, status, duration and the
     wait before the first byte, prompt tokens with the cached share and Δ,
     output tokens and cost.
-  - The header's buttons: **GUI** (the feed at this moment), **TUI** (the
-    terminal seeked to this moment) and **Copy** (cURL with redacted
-    headers, request, response, id, link).
-  - `◀ ▶` step within the same thread.
+  - The header's button: **Copy** (cURL with redacted headers, request,
+    response, id, link). It has no GUI or TUI buttons (operator amendment,
+    2026-11-21: "There are two buttons for switching back to GUI and TUI
+    appearing within the header of the details view itself. I don't
+    understand their purpose. They seem redundant with the controls that
+    already appear at the bottom of the central column."). The feed or the
+    terminal at an exchange's moment is the row's context menu (right click,
+    or the menu key / `Shift+F10` on the selected row: **Show in GUI feed**,
+    **Show in TUI at this moment**) and the `g` / `T` keys (LTV-AREQ6).
+  - `◀ ▶` step within the same thread (as `K` / `J`); their tooltips name
+    the exchange they open. At the thread's first or last exchange the
+    arrow is disabled and looks it (faint, no hover). The operator,
+    2026-11-21: "The details view also have some buttons for prev/next which
+    doesn't seem to be working" — they must work wherever the view is shown
+    (the task page keeps the selection in its URL, LTV-AREQ7).
+  - Every cell of a row selects it on click, the lane gutter included; rows
+    show a pointer and a hover tint (the operator, 2026-11-21: "It's
+    surprising that I cannot click on the rows within the list").
   - The tabs, keyed `1`–`6`:
     1. **Turn** (the default) shows only what was added to the prompt
        since the previous request of the thread, then the response as
@@ -506,6 +520,7 @@ and the `/traffic/{id}` page, one component.
   - `e`, `a` and `t` toggle the quick filters;
   - `f` follows the live session;
   - `g` and `T` jump to the GUI and the TUI;
+  - the menu key or `Shift+F10` opens the selected row's context menu;
   - `c` opens the copy menu;
   - `z` maximizes the detail.
 
@@ -533,6 +548,39 @@ and the `/traffic/{id}` page, one component.
   checkboxes or underlined links. The tab strip is the page's own, every menu
   uses the shared popup surface, and the background is the one shared
   background.
+- **LTV-AREQ10: The provider's prompt cache is visible.** The operator,
+  2026-11-21: "It would be nice to visualize somehow what was cached and
+  what wasn't (I mean the caching used by the LLM providers which affects the
+  pricing)". Each place shows what the provider served from its prompt cache
+  (cache read), what it wrote to it (cache write) and what it billed
+  uncached:
+  - the list's prompt column draws the prompt as a stacked bar, cache read /
+    cache write / uncached, in theme colours that stay apart for colour-blind
+    viewers (read: the brand colour, solid; write: the active colour,
+    hatched; uncached: neutral, lighter); its tooltip gives each part's
+    tokens, share and cost;
+  - the footer's totals add the cached share as a bar and the money the
+    cache saved over the visible rows (their cost had nothing been cached,
+    less their cost);
+  - the detail's Timing tab has a **Cost** section: tokens × rate per
+    category (from the `ah_llm_cost` rates the cost uses), the total, the
+    cost without the cache and what the cache saved;
+  - the Conversation tab marks the cached prefix: the messages the cache
+    served ride a quiet rail, and a divider `— cached above (12.3k tokens)
+—` sits where the cache stopped matching. For Anthropic it is the
+    `cache_control` breakpoint whose prefix matches the cache read; for
+    OpenAI the leading `cached_tokens` of the prompt, estimated from the
+    messages' sizes (`≈`);
+  - the Turn tab's "prompt rewritten" banner says how many prompt tokens
+    were billed uncached (and their cost).
+
+  The server sends `costBreakdown` on each priced exchange summary:
+  `uncachedInput`, `cacheRead`, `cacheWrite` and `output`, each with its
+  tokens, its rate (USD per million tokens) and their cost, and
+  `withoutCacheUsd`. The recorded scenarios' mock
+  LLM reports no cached tokens; the stories `ProviderCacheAnthropic` and
+  `ProviderCacheOpenAI` give a recording realistic cache usage.
+
 - **Server support.** For the TUI to share the Turn view, `ah-llm-traffic`
   computes `promptDelta {addedFromMessage, changedPrefix}` and `costUsd`
   per exchange. The recorded Storybook fixtures carry the parsed
