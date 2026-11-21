@@ -653,6 +653,21 @@ test-devcontainer-agentharborfs-entrypoint:
     system=$({{nix}} eval --impure --expr 'builtins.currentSystem' --raw)
     {{nix}} build -L ".#checks.${system}.ah-devcontainer-agentharborfs-entrypoint-test"
 
+# The shared devcontainer entrypoint's policy, Docker-free, with a fake daemon.
+test-devcontainer-entrypoint-shell:
+    bash {{root-dir}}/packaging/devcontainers/tests/ah-container-entrypoint-test.sh
+
+# The devcontainer entrypoint with the real daemon in the smallest Family A
+# image (Linux, Docker): builds the image and the debug ah, daemon and shim.
+test-devcontainer-entrypoint-docker:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    image="$({{nix}} build --no-link --print-out-paths .#ah-devcontainer-entrypoint-test-image)"
+    cargo build -p ah-cli --bin ah -p agentharborfs-daemon -p agentharborfs-interpose-shim
+    target="${CARGO_TARGET_DIR:-{{root-dir}}/target}/debug"
+    bash {{root-dir}}/packaging/devcontainers/tests/ah-container-entrypoint-docker-test.sh \
+      --image-tar "$image" --bin-dir "$target"
+
 # Run the nix-darwin N -> N+1 switch-flow integration test on a prepared
 # macOS guest over SSH, or on an explicitly approved dedicated local Darwin host.
 test-nix-darwin-switch:

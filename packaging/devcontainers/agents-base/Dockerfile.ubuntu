@@ -109,6 +109,13 @@ COPY --chmod=755 --chown=agent:agent hooks/codex/on-thinking.sh \
 RUN mkdir -p /home/agent/.config/gh /home/agent/.ssh \
     && chown -R agent:agent /home/agent/.config /home/agent/.ssh
 
+# Devcontainer-Design.md § Requirements on a devcontainer definition, items
+# 2 and 5: the execution-environment marker and the branch provider's socket
+# (also set by the Layer-2 bases; restated so a rebuilt Layer-2 cannot drop
+# them for the agent layer).
+ENV AH_EXECUTION_ENVIRONMENT=devcontainer \
+    AGENTHARBORFS_INTERPOSE_SOCKET=/tmp/agentharborfs-daemon/agentharborfs.sock
+
 USER agent
 WORKDIR /home/agent
 

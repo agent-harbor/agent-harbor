@@ -1,0 +1,41 @@
+#+TITLE: enrollment_daemon_packaging_grants_daemon_supplementary_groups asserts text the enrollment-daemon module no longer has
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-21
+  :observed_in: agent-harbor =bg-packaging= @ =e8fce62a9003= (= origin/agents), found while running the test for WA3f
+  :area: =crates/ah-vm-recipe/tests/agent_harbor_recipe.rs= (=enrollment_daemon_packaging_grants_daemon_supplementary_groups=); =nix/nixos-modules/ah-enrollment-daemon.nix=
+  :END:
+
+* Observed
+
+  =scripts/run-test-suite.sh cargo nextest run -p ah-vm-recipe --test
+  agent_harbor_recipe enrollment_daemon_packaging_grants_daemon_supplementary_groups=
+  fails on the unmodified tree:
+
+  1. at =agent_harbor_recipe.rs:10321=: it expects =path = lib.mkBefore [=,
+     and the module has had =path = lib.mkBefore (= with a guest-mode list
+     appended (=lib.optionals guestMode [ ... ]=) since =7b6ff1af9fc8=
+     (2026-11-20);
+  2. with that one assertion relaxed, at =:10334=: "NixOS enrollment daemon
+     must keep unrelated homes hidden while exposing /home/agent ...", so the
+     module's sandboxing text changed too.
+
+  Re-checked at =origin/agents= =55d105819ed3= (2026-11-21): the module
+  still has =path = lib.mkBefore (= and the test still expects
+  =path = lib.mkBefore [=, so it fails there too, at the same line.
+
+  The test stops at the first failure, so its later assertions (the SC28
+  devcontainer image and entrypoint checks, which WA3f updated) do not run.
+
+* Expected
+
+  The test describes the module as it is, or the module meets what the
+  test states. Which one is right is for the owner of =7b6ff1af9fc8= (guest
+  sessions) to decide.
+
+* Fix plan
+
+  Compare each failing assertion with =ah-enrollment-daemon.nix= after
+  =7b6ff1af9fc8= and update the assertion or the module, then run the test.
