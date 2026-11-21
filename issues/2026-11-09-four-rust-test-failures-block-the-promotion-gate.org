@@ -2684,6 +2684,68 @@
    (34.481 s) and =ah-cli agent::limit_rollover::tests::..._limit_met_at_start=
    (30.425 s).
 
+* The macOS step of the disk policy does not work, and this host is the one that needs it
+
+Draw 21 could not be committed until 100 GiB was freed by hand. The sequence
+is worth recording because the tooling is this repository's own, the host is
+=m3= -- which runs both darwin required checks of this very PR -- and the one
+step aimed at where the space actually was is the step that failed.
+
+The pre-commit =clippy= hook refused to start:
+
+#+begin_example
+cargo disk guard: refusing to start a cargo build: 36 GiB free, at least 42 GiB required
+  target dir:  /Users/zahary/.cache/ah/cargo-target/f29b3676d3d00311
+  floor:       42 GiB (AH_HOOK_MIN_FREE_DISK_GB, default 42 GiB for this platform)
+#+end_example
+
+That refusal is right, and lowering the floor would have been the wrong move
+on this host: 36 GiB free is one build away from Nix's =min-free= of 32 GiB,
+below which every Nix operation on m3 stalls -- including the runners serving
+=Build devshell | aarch64-darwin= and =Build package | aarch64-darwin= for this
+PR. So the space had to be real.
+
+Walking =docs/contributors/Cargo-Target-Disk-Policy.md='s macOS order, on a
+target dir of 99 GiB of which =debug/deps= was 96:
+
+| step                                            | result                                      |
+|-------------------------------------------------+---------------------------------------------|
+| =sweep-cargo-target --owned-only --free-floor-gb=60= | 5 GiB reclaimed (173 incremental sessions)  |
+| =reap-orphan-test-binaries=                       | 0 processes from the root, 0 orphans        |
+| =sweep-cargo-deps --days=14=                      | *failed, swept nothing*                     |
+| =prune-cargo-target-units=                        | refuses on Darwin by design (no =/proc=)      |
+| =sweep-cargo-target-lru=                          | refuses on Darwin by design (no =/proc=)      |
+| =free-disk-space= (=cargo clean=)                   | 49483 files, 99.6 GiB, and a cold rebuild   |
+
+The third step is the defect:
+
+#+begin_example
+sweep-cargo-deps: reporting build units not read in 14d in .../f29b3676d3d00311 (pass --apply to remove)
+[ERROR] Failed to clean "/Users/zahary/.cache/ah/cargo-target/f29b3676d3d00311": No such file or directory (os error 2)
+#+end_example
+
+cargo-sweep 0.8.0, in report mode, with no build running. The directory
+exists and is the one the dev shell set; =.rustc_info.json= is present; and
+=find . -type l ! -exec test -e {} \;= over the whole 99 GiB reports no
+dangling symlink, so the obvious cause is ruled out. Not chased further
+here -- the disk was the blocker, not the tool -- but note what the
+combination means for a macOS host: of the five tools, two refuse by design,
+one found nothing, one reclaimed 5 % of the dir, and the only one that
+addresses =deps/= -- 97 % of the space -- errors out. What remains is
+=cargo clean=, which is indiscriminate by construction, and the Justfile says
+so: "the nuclear option ... costs a full rebuild. Reach for the two sweeps
+first". On this host there are no two sweeps to reach for.
+
+Worth knowing as well: a plain =cargo= invocation in this workspace rebuilds
+everything, because =scripts/run-test-suite.sh= exports =AH_TEST_HARNESS=1=,
+=AH_TEST_RESOURCE_GUARD=1= and friends, and the build scripts are sensitive to
+them. Running =cargo nextest list= directly to check a filterset -- which is
+how this disk pressure was reached -- re-ran build scripts for 315 binaries
+against a warm tree. The filterset was then verified from the sources instead
+(the test is in =src/account_limits/scheduler.rs=, hence =kind(lib)=), and the
+fact that three =nextest= runs started cleanly after the override was added is
+itself proof that the config parses and the filterset compiles.
+
 * The open questions of this campaign, and who can answer each
 
   Everything below needs a decision or an action *outside* this repository.
@@ -2703,7 +2765,7 @@
   | (10) | the 18 h timeout on a scarce gpu-server slot | operator | open |
   | (11) | the platform sha1 control, which cannot land in this promotion | next promotion | patch kept above |
   | (12) | the windows shard's verdict-less four-hour cancellations | operator | open |
-  | (14) | m3's disk, largely answered by (18) | operator | recurring: four authorised cargo-target sweeps so far, 22 GiB on 20 Nov |
+  | (14) | m3's disk, largely answered by (18) | operator | recurring: five authorised cargo-target sweeps so far; on 21 Nov the host was at 99 % and the commit for draw 21 was refused by the clippy hook's own 42 GiB guard, which took a 99.6 GiB =cargo clean= of this worktree's target dir to clear |
   | (15) | the incus pool guard's 16 GiB floor, now on three hosts with three floors | operator | open |
   | (20) | the fleet-wide Attic cache timeout that dominated draw 17 | operator | open |
   | (21) | =/proc= and the memory cap differ between the two bare linux pools | operator | recorded, not blocking |
@@ -2711,6 +2773,7 @@
   | (17) | m3's stuck =spindump=, and =sample(1)= never returning | operator | open, needs sudo |
   | (18) | m3's Nix auto-GC contention (=min-free= 64 GiB) | operator | explained |
   | (19) | two CI runners shut down mid-job, 35 minutes apart | operator | open |
+  | (23) | on macOS the disk policy has no working way to reclaim =deps/= | operator | new, characterised above: =sweep-cargo-deps= errors out, two tools refuse on Darwin by design, and =deps/= was 96 of 99 GiB |
 
   Two findings of this campaign are deliberately left for their own work,
   with their evidence above: the ~70 sites that write per-test logs to
