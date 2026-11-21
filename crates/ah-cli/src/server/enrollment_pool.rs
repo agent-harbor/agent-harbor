@@ -4061,19 +4061,18 @@ pub mod production_connector {
     /// endpoint with: the bootstrap redemption and the SVID renewal
     /// (`crate::server::svid_renewal`).
     ///
-    /// Dev-mode: the LR3 image dials a local server on the host which uses a
-    /// self-signed dev cert. Accept invalid TLS only when explicitly opted in
-    /// via `AH_INSECURE_TLS=1` (set by the build script / dev runner);
-    /// production should pin the CA.
+    /// It trusts the system roots plus the CA the server's catalog entry names
+    /// (`ca_cert_file`, see `ah_rest_client::trust`) and nothing else: there is
+    /// no switch that disables certificate verification (the former
+    /// `AH_INSECURE_TLS` toggle was removed, operator decision 2026-11-21). A
+    /// hub with an internal or self-signed certificate is trusted by
+    /// registering its CA file in the catalog entry.
     pub(crate) fn enrollment_http_client(server: &str) -> Result<reqwest::Client, anyhow::Error> {
-        // Trusts the CA the server's catalog entry names (`ca_cert_file`).
-        let mut builder = ah_rest_client::trust::client_builder(server)
+        ah_rest_client::trust::client_builder(server)
             .timeout(std::time::Duration::from_secs(30))
-            .connect_timeout(std::time::Duration::from_secs(10));
-        if std::env::var_os("AH_INSECURE_TLS").is_some() {
-            builder = builder.danger_accept_invalid_certs(true);
-        }
-        builder.build().context("build reqwest client")
+            .connect_timeout(std::time::Duration::from_secs(10))
+            .build()
+            .context("build reqwest client")
     }
 
     /// LR4 JWT redemption: read the BI2-staged bootstrap payload,

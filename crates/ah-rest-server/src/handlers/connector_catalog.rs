@@ -10,15 +10,17 @@
 //! store `--with` resolves through (`LayeredExtensionStore::list_by_category`:
 //! installed Extensions first, a built-in shadowed by an installed one of its
 //! name never appears) and projects each manifest onto the wire types of
-//! `ah_rest_api_contract::connector_catalog`. Values are the manifest's own;
-//! nothing is written, and nothing about credentials is read: whether a
-//! connector's credentials are sealed is not part of this listing.
+//! `ah_rest_api_contract::connector_catalog`. Values are the manifest's own,
+//! including the credentials a connector declares and the `ah credentials
+//! add` command that seals each (the Configure Credentials wizard's source);
+//! nothing is written, and the vault is not read: whether a connector's
+//! credentials are sealed is not part of this listing.
 
 use ah_extensions::builtin::{CategorizedExtension, ExtensionSource, InstalledWithBuiltins};
-use ah_extensions::schema::{ConnectorPolicy, ExtraManifest};
+use ah_extensions::schema::{ConnectorPolicy, Credential, ExtraManifest};
 use ah_rest_api_contract::connector_catalog::{
     ConnectorAccessModeNode, ConnectorCatalogExtension, ConnectorCatalogResponse,
-    ConnectorPolicyNode, ConnectorWriteGatedToolNode,
+    ConnectorDeclaredCredentialNode, ConnectorPolicyNode, ConnectorWriteGatedToolNode,
 };
 use ah_rest_api_contract::org::ExtensionCatalogSource;
 
@@ -100,6 +102,19 @@ fn policy_node(policy: &ConnectorPolicy) -> ConnectorPolicyNode {
     }
 }
 
+/// The wire form of one declared credential: the manifest's facts and the
+/// shared `ah credentials add` command ([`Credential::add_command`], the
+/// text the `ah workspace init --with` hint prints too).
+fn declared_credential_node(credential: &Credential) -> ConnectorDeclaredCredentialNode {
+    ConnectorDeclaredCredentialNode {
+        name: credential.name.clone(),
+        service: credential.service.clone(),
+        kind: credential.kind.as_str().to_string(),
+        scopes: credential.scopes.clone(),
+        add_command: credential.add_command(),
+    }
+}
+
 /// The wire entry of a connector or preset Extension.
 pub fn connector_extension(
     name: &str,
@@ -119,7 +134,23 @@ pub fn connector_extension(
         depends_on: manifest.depends_on.clone(),
         connector_policy: manifest.connector_policy.as_ref().map(policy_node),
         access_mode: manifest.connector_policy.as_ref().and_then(|_| access_mode(manifest)),
+        // Connectors only, as the policy: a preset's credentials are its
+        // members', each listed on its own card.
+        credentials: declared_credentials(manifest, &manifest.credentials),
+        executor_credentials: declared_credentials(manifest, &manifest.executor_credentials),
     }
+}
+
+/// `credentials` as wire nodes when `manifest` is a connector (it has a
+/// `[connector_policy]`), else none.
+fn declared_credentials(
+    manifest: &ExtraManifest,
+    credentials: &[Credential],
+) -> Vec<ConnectorDeclaredCredentialNode> {
+    if manifest.connector_policy.is_none() {
+        return Vec::new();
+    }
+    credentials.iter().map(declared_credential_node).collect()
 }
 
 /// The catalog of every Extension of `category` reachable from `store`.
@@ -160,6 +191,55 @@ version = "1.0.0"
 description = "d"
 categories = ["saas-connector"]
 "#;
+
+    /// A connector's session and executor credentials are listed as written,
+    /// each with the shared `ah credentials add` command; a manifest with no
+    /// `[connector_policy]` (a preset) lists none.
+    #[test]
+    fn declared_credentials_carry_the_shared_add_command() {
+        let connector = manifest(&format!(
+            "{HEADER}[[credentials]]\nname = \"read-key\"\nservice = \"acme\"\nkind = \"api_key\"\nscopes = [\"r\"]\ninject_as = {{ env = \"K\" }}\n\n\
+             [[executor_credentials]]\nname = \"write-oauth\"\nservice = \"acme\"\nkind = \"oauth_subscription\"\nscopes = [\"w\"]\ninject_as = {{ env = \"K\" }}\n\n\
+             [connector_policy]\ndepartment = \"ops\"\nallowed_egress_hosts = [\"api.acme.example\"]\nread_only_tools = [\"acme.read\"]\n"
+        ));
+        let entry = connector_extension(
+            "c",
+            &connector,
+            &ExtensionSource::Installed(std::path::PathBuf::from("/store/c")),
+        );
+        assert_eq!(
+            entry.credentials,
+            [ConnectorDeclaredCredentialNode {
+                name: "read-key".into(),
+                service: Some("acme".into()),
+                kind: "api_key".into(),
+                scopes: vec!["r".into()],
+                add_command:
+                    "ah credentials add --service acme --credential read-key --kind api_key".into(),
+            }]
+        );
+        assert_eq!(entry.executor_credentials.len(), 1);
+        assert_eq!(
+            entry.executor_credentials[0].add_command,
+            connector.executor_credentials[0].add_command(),
+            "the catalog prints exactly the workspace hint's command"
+        );
+        assert_eq!(
+            entry.executor_credentials[0].add_command,
+            "ah credentials add --service acme --credential write-oauth --kind \
+             oauth_subscription --client-id <ID>"
+        );
+
+        let preset = manifest(
+            "name = \"p\"\nversion = \"1.0.0\"\ndescription = \"d\"\ncategories = [\"department-preset\"]\n",
+        );
+        let entry = connector_extension(
+            "p",
+            &preset,
+            &ExtensionSource::Installed(std::path::PathBuf::from("/store/p")),
+        );
+        assert!(entry.credentials.is_empty() && entry.executor_credentials.is_empty());
+    }
 
     /// Both spellings of the server's `--mode` grammar are read; a server
     /// that is not `ah-mcp-connector` is not.

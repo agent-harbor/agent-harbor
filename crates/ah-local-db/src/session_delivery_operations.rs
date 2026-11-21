@@ -3946,8 +3946,8 @@ mod tests {
     /// write then fails at once with "database is locked" (`SQLITE_BUSY`, which
     /// `busy_timeout` cannot wait out:
     /// <https://www.sqlite.org/isolation.html>), so the finalization has to
-    /// take the write lock before it reads. Measured in the Homeostate
-    /// relaunch gate: a resumed session's inbox drain finalized its wake while
+    /// take the write lock before it reads. Measured in an end-to-end
+    /// relaunch test: a resumed session's inbox drain finalized its wake while
     /// the resumed runtime's own session events were being written, failed
     /// this way, and stopped the runtime it had just started.
     #[tokio::test]

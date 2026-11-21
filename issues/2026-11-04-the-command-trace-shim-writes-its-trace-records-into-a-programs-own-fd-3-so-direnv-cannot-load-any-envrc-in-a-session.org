@@ -95,8 +95,8 @@
   convention. Any program that closes descriptors and then reuses the
   numbers gets the shim's records in its own files.
 
-  The fixture is codetracer-native-recorder's
-  =tests/li0-fd-storm/fs01_recorder_files.c= (recorder =agents= 7d1bdf2f).
+  The fixture is a native-code recorder's file-descriptor stress test
+  (=fs01_recorder_files.c=).
   A thread of the program loops =close_range(3, 63)=, then
   =dup2(victim, 3..6)=. The victim is a file the program never writes. Run
   natively, with no recorder:
@@ -128,8 +128,7 @@
   repointed, and it closes a descriptor the program owns.
 
   In a fork child that reads a pipe, the bytes reach the program's own
-  input. codetracer-native-recorder's
-  =ct_cli/tests/test_li0_8d_fork_child_replay_linux= recorded a child whose
+  input. A native-code recorder's fork-child replay test recorded a child whose
   output, after its first line, was the shim's handshake
   (=handshake_version "1.0"=, =platform "linux"=, the program path and its
   argv offsets: =crates/ah-command-trace-client/src/lib.rs=) where it
@@ -160,10 +159,6 @@
     aborts. This failure is deterministic and involves no abort.
   - =2026-11-04-the-command-trace-shim-replaces-a-childs-ld-preload-dropping-every-other-preloaded-library.org=
     is a different way the shim changes what its host does.
-  - Found while fixing codetracer-pm
-    =issues/2026-11-04-declared-arms-loses-prototype-named-members-and-numeric-key-order.md=,
-    where =direnv exec . just build= in =codetracer-js-recorder= failed this way.
-  - codetracer-pm
-    =issues/2026-11-04-mcr-writes-recorder-bytes-into-a-forked-programs-files.md=
-    blamed these bytes on the CodeTracer recorder. It was closed as invalid
+  - Found while fixing an unrelated defect, where =direnv exec . just build= in =codetracer-js-recorder= failed this way.
+  - An earlier report blamed these bytes on the CodeTracer recorder. It was closed as invalid
     on 2026-11-05, and its evidence is the section above.

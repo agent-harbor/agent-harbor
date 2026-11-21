@@ -46,23 +46,36 @@ pub enum Fault {
     /// The identity of a combined artifact is taken over its entries in the
     /// order they were given instead of as a set.
     OrderDependentCombine,
-    /// `contract` returns the artifact unchanged, keeping the excluded
-    /// repositories' entries.
+    /// `contract` (without `paths`) returns the artifact unchanged, keeping
+    /// the excluded repositories' entries.
     ContractKeepsExcluded,
     /// Entry identities are computed as if the configuration were empty.
     IdentityOmitsConfiguration,
     /// `export` writes every artifact of the store into the bundle, not only
     /// the requested ones.
     ExportIncludesUnrequested,
+    /// `contract` with `paths` (schema revision 2) mints the cut entry's own
+    /// identity but copies the whole entry, every directory of the repository
+    /// with it.
+    PathsCutKeepsEverything,
+    /// `inspect` (schema revision 3) reads a bundle without comparing it
+    /// with the digest it is given.
+    InspectSkipsDigest,
+    /// `export` with `delivery` (schema revision 3) writes a plain bundle of
+    /// the artifacts instead of refusing with `delivery-unsupported`.
+    DeliveryAnswersPlainBundle,
 }
 
 impl Fault {
     /// Every fault.
-    pub const ALL: [Fault; 4] = [
+    pub const ALL: [Fault; 7] = [
         Fault::OrderDependentCombine,
         Fault::ContractKeepsExcluded,
         Fault::IdentityOmitsConfiguration,
         Fault::ExportIncludesUnrequested,
+        Fault::PathsCutKeepsEverything,
+        Fault::InspectSkipsDigest,
+        Fault::DeliveryAnswersPlainBundle,
     ];
 
     /// The command-line spelling.
@@ -72,6 +85,9 @@ impl Fault {
             Fault::ContractKeepsExcluded => "contract-keeps-excluded",
             Fault::IdentityOmitsConfiguration => "identity-omits-configuration",
             Fault::ExportIncludesUnrequested => "export-includes-unrequested",
+            Fault::PathsCutKeepsEverything => "paths-cut-keeps-everything",
+            Fault::InspectSkipsDigest => "inspect-skips-digest",
+            Fault::DeliveryAnswersPlainBundle => "delivery-answers-plain-bundle",
         }
     }
 
@@ -486,8 +502,12 @@ impl StoreBackend {
         if !self.store.has_entry(&manifest.identity) {
             let scratch = self.store.scratch()?;
             let outputs = scratch.path().join("outputs");
-            copy_cone(&self.store.entry_outputs(&source), &outputs, keep)
-                .map_err(|error| internal(format!("cut {source} to {keep:?}: {error}")))?;
+            let cut = if self.has(Fault::PathsCutKeepsEverything) {
+                crate::digest::copy_tree(&self.store.entry_outputs(&source), &outputs, &[])
+            } else {
+                copy_cone(&self.store.entry_outputs(&source), &outputs, keep)
+            };
+            cut.map_err(|error| internal(format!("cut {source} to {keep:?}: {error}")))?;
             self.store.put_entry(manifest.clone(), &outputs)?;
         }
         Ok(manifest.identity)
@@ -779,7 +799,7 @@ impl CacheBackend for StoreBackend {
             });
         }
         if (params.excluded.is_empty() && params.paths.is_none())
-            || self.has(Fault::ContractKeepsExcluded)
+            || (self.has(Fault::ContractKeepsExcluded) && params.paths.is_none())
         {
             return Ok(ContractOutcome::Contracted { artifact: wire });
         }
@@ -808,7 +828,7 @@ impl CacheBackend for StoreBackend {
     }
 
     fn export(&self, params: ExportParams) -> Result<ExportResult, ProtocolError> {
-        if params.delivery.is_some() {
+        if params.delivery.is_some() && !self.has(Fault::DeliveryAnswersPlainBundle) {
             // The shipped backends' bundles are imported by a backend; they
             // carry no checkouts, no software and no restore entry, so a
             // target without images cannot use one
@@ -886,7 +906,14 @@ impl CacheBackend for StoreBackend {
     }
 
     fn inspect(&self, params: InspectParams) -> Result<BundleManifest, ProtocolError> {
-        let verified = bundle::read_bundle(Path::new(&params.bundle), &params.digest)?;
+        let digest = if self.has(Fault::InspectSkipsDigest) {
+            // The bundle's own digest, whatever the caller was given.
+            crate::digest::file_address(Path::new(&params.bundle))
+                .map_err(|error| internal(format!("{}: {error}", params.bundle)))?
+        } else {
+            params.digest.clone()
+        };
+        let verified = bundle::read_bundle(Path::new(&params.bundle), &digest)?;
         self.check_bundle(&verified)?;
         let index = &verified.index;
         let (Some(version), Some(mode)) = (&index.backend_version, index.backend_mode) else {

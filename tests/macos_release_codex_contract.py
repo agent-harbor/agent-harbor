@@ -7,8 +7,8 @@
 Release dry run 44565465437 lost its macOS job to GitHub's default 360-minute
 limit while it built `codex-0.128.0` (nixpkgs' `pkgs.codex`) from source: that
 derivation is not on cache.nixos.org, release jobs cannot push to Attic, and
-the build took one to more than three hours
-(issues/2026-11-20-the-release-macos-job-hits-the-six-hour-default-limit-while-it-builds-codex-from-source.org).
+the build took one to more than three hours (resolved issue, in git history:
+issues/2026-11-20-the-release-macos-job-hits-the-six-hour-default-limit-while-it-builds-codex-from-source.org).
 The operator decided (C1 (a), Zahary Karadjov, 2026-11-20) that the bundle
 takes upstream's prebuilt codex at 0.154.0, today's `codex-default`, through
 `mkCodexVersionEntry` (nix/package-sets/tools.nix), and that `build-macos`
@@ -32,7 +32,8 @@ This contract checks:
    `--static-only` skips this part, for hosts without Nix.
 
 It also checks that the files the bundle ships run without Nix
-(issues/2026-11-20-the-macos-app-bundles-a-codex-wrapper-that-execs-a-nix-store-path.org).
+(resolved issue, in git history:
+issues/2026-11-20-the-macos-app-bundles-a-codex-wrapper-that-execs-a-nix-store-path.org).
 In the Nix package `bin/codex` is a `makeBinaryWrapper` wrapper that execs an
 absolute /nix/store path, and codex >= 0.143.0 needs `codex-code-mode-host`
 beside its real executable:

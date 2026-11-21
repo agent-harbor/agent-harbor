@@ -52,7 +52,6 @@ tart stop ah-macos-tahoe-agent-harbor  # we only needed the bridge
 # bridge IP added to the fleet-cert SAN list (so the in-VM client
 # trusts the cert when it dials by literal IP).
 mkdir -p /tmp/sc6
-AH_INSECURE_TLS=1 \
 AH_FLEET_SERVER_EXTRA_SANS="192.168.64.1" \
 AH_STATE_DIR=/tmp/sc6/state \
 AH_DATA_DIR=/tmp/sc6/data \
@@ -68,7 +67,6 @@ nohup ah server start \
 sleep 6 && curl -fsS http://127.0.0.1:4111/api/v1/healthz
 
 # Run codex against the in-VM checkout.
-AH_INSECURE_TLS=1 \
 AH_VM_SESSION_LAUNCH_URL=http://192.168.64.1:4111 \
 AH_FLEET_URL=https://192.168.64.1:4433 \
 AH_VM_SESSION_TENANT_ID=00000000-0000-0000-0000-000000000000 \
@@ -89,7 +87,6 @@ ah codex \
 | `AH_FLEET_URL`               | Sets `enrollment.fleet_url` so the in-VM daemon dials UDP/4433 for QUIC instead of the REST TCP port. The consolidated `ah server start` runs REST and fleet QUIC on separate ports; the legacy fallback assumes they are co-located.                                                 |
 | `AH_VM_SESSION_TENANT_ID`    | Forces the bootstrap JWT's `tenant_id` claim to match the fleet QUIC server's `expected_tenant_id`. In dev-identity mode the inventory's default tenant is the all-zero UUID. The launch handler stamps `ah-local` by default and the access-point rejects that as a tenant mismatch. |
 | `AH_FLEET_SERVER_EXTRA_SANS` | Adds the bridge IP to the fleet QUIC server cert's SAN list so the in-VM TLS verifier accepts the cert when dialing by IP.                                                                                                                                                            |
-| `AH_INSECURE_TLS=1`          | Dev-mode escape hatch on both sides — the dev-identity SVIDs aren't anchored at a system trust store.                                                                                                                                                                                 |
 
 ## Expected output
 
