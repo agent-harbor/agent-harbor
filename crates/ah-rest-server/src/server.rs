@@ -5783,11 +5783,14 @@ mod tests {
         };
         config.execution.project_materializer_dir = Some(materializer_dir.path().to_path_buf());
         let server = Server::new(config).await.expect("construct production dependencies");
-        // Dependency construction spawns two: the executor and the
-        // durable-delivery recovery.
+        // Dependency construction spawns three: the executor, the
+        // durable-delivery recovery and the wait-state backfill
+        // (`crate::wait_state::start_backfill`, which a single-user server
+        // over an in-memory database starts as well).
         assert_eq!(
             server.dependency_tasks.names(),
             expected_dependency_task_names(&[
+                task_names::DEPENDENCY_CONSTRUCTION,
                 task_names::DEPENDENCY_CONSTRUCTION,
                 task_names::DEPENDENCY_CONSTRUCTION,
                 task_names::GITHUB_PAUSE_SWEEPER,
