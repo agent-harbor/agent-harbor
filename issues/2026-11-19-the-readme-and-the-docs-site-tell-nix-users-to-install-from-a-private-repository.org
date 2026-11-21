@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open (IS-M2 deliverable "Specs and docs as approved", draft D8 to D11, pending approval)
+  :status: resolved (2026-11-20) by 14a3d1c2fd8 (IS-M2, draft D8 to D11, approved by Zahary Karadjov 2026-11-20)
   :recorded: 2026-11-19
   :observed_in: agent-harbor @ d9b57eca664 (bg-packaging, equal to origin/agents); github.com probed anonymously 2026-11-19
   :area: =README.md= § Installation; =apps/docs.agent-harbor.com/app/getting-started/installation/page.mdx=, =app/guides/troubleshooting/page.mdx=, =app/project/page.mdx=
@@ -42,6 +42,18 @@
   awaits the operator's approval. The draft's open question Q5 asks whether
   the same pages' other inaccuracies (the =metacraft-labs/metacraft= tap
   name, =get.agent-harbor.com/sh=, Scoop and Winget) are in scope too.
+
+* Resolution
+
+  14a3d1c2fd8 lands the approved text (Zahary Karadjov, 2026-11-20). D8
+  points =README.md='s NixOS line at the =services.agent-harbor= module of
+  =github:agent-harbor/nixpkgs=. D9, D10 and D11 replace the docs site's
+  installation, troubleshooting and project pages. At 0ab06ee601d none of
+  the four files names =github:agent-harbor/agent-harbor=.
+
+  Not part of this issue: the same pages' other stale facts (draft Q5: the
+  tap name, =get.agent-harbor.com/sh=, Scoop and Winget). They are planned
+  as IS-M8 in the same milestone file.
 
 * Related
 

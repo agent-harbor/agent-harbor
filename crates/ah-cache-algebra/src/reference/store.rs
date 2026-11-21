@@ -44,6 +44,14 @@ pub struct EntryManifest {
     pub toolchain: BTreeMap<String, String>,
     /// `sha256:<hex>` of its outputs ([`tree_digest`]).
     pub content_digest: String,
+    /// A path-contracted entry (schema revision 2): the entry it was cut
+    /// from. Absent for a built entry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub derived_from: Option<String>,
+    /// A path-contracted entry: the directories of its repository it keeps
+    /// ([`crate::protocol::ContractPaths::keep`]). Absent for a built entry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paths: Option<Vec<String>>,
 }
 
 /// An artifact: the entries it is made of.

@@ -2,11 +2,11 @@
 
 * Document
   :PROPERTIES:
-  :last_updated: 2026-11-19
+  :last_updated: 2026-11-20
   :current_milestone: IS-M3
   :executive_summary: install.agent-harbor.com serves a bash bundle of install/ that fails under `curl | sh` on Debian, Ubuntu and Alpine, installs nothing on Alpine, Arch, Fedora/RHEL or derivative distributions, and offers a Nix route that cannot install anything and never installed the system services Agent Harbor needs. A second installer, scripts/install.sh, is not served but is the only one CI's end-to-end test runs. IS-M1 makes install/ the one installer, with a POSIX sh entry and one dispatcher, and moves the tests onto it. IS-M2 retires the Nix route: NixOS hosts are pointed at the agent-harbor/nixpkgs fork's NixOS module, and every other Linux host gets the native packages. IS-M3 makes the native path work on every listed distribution, upgrade on re-run, verify each variant and print its commands with --dry-run.
   :status: active
-  :next_steps: The operator's approval of the S and D text and answers to Q1-Q13 (install-script-and-nix-route-draft.md); then IS-M3's Arch and Alpine signing (A9/Q1) and the DNF gpgcheck change (draft item 24) once decided; the fork-side oq and polkit work through agent-harbor/nixpkgs; the end-to-end runs on every listed distribution once build-linux-packages completes.
+  :next_steps: IS-M4 (Arch and Alpine signing, decided Q1 (a)) and the DNF gpgcheck change (draft item 24); IS-M5 to IS-M8 (aarch64 packages, OpenRC and the completion step, the macOS launcher, stale public pages and the Cloud-VM line), whose spec text comes back for approval; IS-M9 (G2 to G5, the file overlap and the dev-channel ah), test-first; the operator's approval of S12b, S13 and S14 and an answer to Q13; the fork-side oq and polkit work through agent-harbor/nixpkgs; the end-to-end runs on every listed distribution once build-linux-packages completes. IS-M10 tracks two open Windows items that await operator answers.
   :END:
 
 * Introduction
@@ -35,11 +35,36 @@
 
   Plan status: the operator approved this plan's placement (2026-11-19, Zahary
   Karadjov). The exact spec and doc text it cites (S1-S14, D1-D11, §0 decisions
-  A5-A15 and B1, questions Q1-Q9) is in the review copy
-  ~/.local/state/voice-mgr/install-script-and-nix-route-draft.md on home-pc and
-  is awaiting the operator's approval. Each "approval: pending" below lands
-  only once approved. Code and tests proceed test-first in the meantime, as
-  the operator allowed.
+  A5-A15 and B1, questions Q1-Q14) is in the review copy
+  ~/.local/state/voice-mgr/install-script-and-nix-route-draft.md on home-pc.
+
+  Operator answers of 2026-11-20 (Zahary Karadjov,
+  ~/.local/state/voice-mgr/bpp-answers-2026-11-20.md):
+  - Item 1: S1-S12a and D1-D11 approved as written. Approved by Zahary
+    Karadjov, 2026-11-20. They landed together on agents (see each milestone's
+    Spec Changes). S12b, S13 and S14 were not part of that approval and still
+    await it.
+  - Item 6, Q7: a retired option on NixOS prints the module configuration and
+    then exits 2, as the code already did. Approved by Zahary Karadjov,
+    2026-11-20. S2 and S3 item 4 now say exit 2 instead of the draft's 0.
+  - Item 6, Q8: the aliases --full, --cli-only, --fs-only, --skip-verify and
+    --no-color are dropped. Approved by Zahary Karadjov, 2026-11-20. Each is
+    refused with exit 2 before any change, naming what to use instead; S2 says
+    so, and SKIP_VERIFY went with --skip-verify.
+  - Item 6, Q12: the re-run prompt is "Agent Harbor <version> is installed.
+    Upgrade? [y/N]", with the spec updated (S4 step 2). Approved by Zahary
+    Karadjov, 2026-11-20. The code and tests already used it.
+  - Item 6, Q14: the --version format check (latest, or a release version such
+    as 0.6.17 or v0.6.17; anything else exits 2 before any command, on every
+    platform) is approved as part of A13. Approved by Zahary Karadjov,
+    2026-11-20. S2 now states it.
+  - Item 2, Q1: option (a), an RSA key for the Alpine index (IS-M4).
+  - Item 5, Q10: publish aarch64 Linux packages (IS-M5).
+  - Item 7, "Fix all in this plan": Q3/Q11 (IS-M6), Q2 (IS-M7), Q5 and Q9
+    (IS-M8). Spec text for any of them comes back for approval; doc fixes that
+    only correct facts may land.
+  - Item 8: G2, G3-G5, the file overlap of agent-harbor and agent-harbor-cli and
+    the dev-channel nFPM ah are filed and fixed in this plan, test-first (IS-M9).
 
   Order: after BPP-M2n is pushed. IS-M1 first, then IS-M2, then IS-M3; each
   edits install/lib/common.sh. The agent-harbor/nixpkgs fork recovery
@@ -50,7 +75,7 @@
 ** IS-M1: One installer: install/ is served, runs under any sh, has one dispatcher, and is what the tests run
    :PROPERTIES:
    :status: in_progress
-   :landed: agent-harbor agents 3ad08abc318 (commit c04e819ff2f, 2026-11-19); spec and doc text pending approval
+   :landed: agent-harbor agents 3ad08abc318 (commit c04e819ff2f, 2026-11-19); S1, S8 and D2 to D5 landed 2026-11-20; S12b, S13 and S14 await approval
    :complexity: medium
    :requires: linux, docker
    :END:
@@ -68,13 +93,13 @@
     - [X] scripts/install.sh, scripts/verify-install-script.sh and scripts/test-install.sh (unused, greps install-nix.sh) are deleted, with the Justfile recipes test-install-script-dry-run, verify-install-script, -syntax, -ubuntu, -fedora and -local.
     - [X] scripts/verify-install-script-e2e.sh bundles install/ itself when no --install-script is given, and pipes it into sh with `sh -s -- --yes < /install.sh`. scripts/build-test-repos.sh builds the production repository layout (apk v3.19/main) and copies no script. ci.yml verify-install-script is renamed to "Verify the install script" and adds debian:12 (dash, no gnupg) and rockylinux:9.
     - [X] A fast ci.yml step runs the IS-M1 unit tests, which need no packages. dash and busybox join the dev shell.
-    - [ ] Specs and docs as approved: S1, S8, S12b, S13, S14 and D2 to D5 (this draft's numbering).
+    - [ ] Specs and docs as approved: S1, S8, S12b, S13, S14 and D2 to D5 (this draft's numbering). S1, S8 and D2 to D5 landed 2026-11-20 (approved by Zahary Karadjov, 2026-11-20); S12b, S13 and S14 await approval.
 
 *** Spec Changes
     - spec: specs/Packaging.md
       sections: Install Script Specification (Canonical Script, intro); Testing
       summary: install/ is the only install script; the bundle has a POSIX sh entry and install/install.sh's own dispatcher; the tests that exist are listed.
-      approval: pending (install-script-and-nix-route-draft.md S1, S8)
+      approval: Approved by Zahary Karadjov, 2026-11-20 (install-script-and-nix-route-draft.md S1, S8)
     - spec: specs/User-Onboarding.md
       sections: Install Script Tests
       summary: Names the tests that exist instead of the nonexistent scripts/test-install-nix.sh.
@@ -114,20 +139,21 @@
       status: pending (not yet run: the harness now bundles install/ and pipes it into sh; fails first on ubuntu, debian and alpine at the sh parse. In CI it runs only once build-linux-packages completes (dormant since at least 2026-10-22); until then locally on home-pc.)
 
 *** Outstanding Tasks
-    - [ ] Operator approval of S1, S8, S12b, S13, S14 and D2 to D5 (install-script-and-nix-route-draft.md).
+    - [X] Operator approval of S1, S8 and D2 to D5: Approved by Zahary Karadjov, 2026-11-20.
+    - [ ] Operator approval of S12b, S13 and S14 (install-script-and-nix-route-draft.md): not part of the 2026-11-20 approval.
     - [X] Record each defect IS-M1 found and fixed as an issue (draft §5). Recorded 2026-11-19 in issues/:
       - 2026-11-19-the-served-install-script-fails-under-curl-pipe-sh-on-debian-ubuntu-and-alpine.org (resolved, c04e819ff2f)
       - 2026-11-19-ci-tests-scripts-install-sh-which-is-not-the-install-script-users-are-served.org (resolved, c04e819ff2f)
       - 2026-11-19-the-install-bundler-carries-its-own-dispatcher-which-disagrees-with-install-install-sh.org (resolved, c04e819ff2f)
       - 2026-11-19-the-install-script-test-repositories-use-an-alpine-layout-production-does-not-have.org (resolved, c04e819ff2f)
-      - 2026-11-19-packaging-md-and-user-onboarding-md-cite-a-nonexistent-scripts-test-install-nix-sh.org (open: S8, S12b)
-      - 2026-11-19-five-documents-point-at-the-retired-scripts-install-sh-and-options-the-served-installer-rejects.org (open: D2 to D5, S14)
+      - 2026-11-19-packaging-md-and-user-onboarding-md-cite-a-nonexistent-scripts-test-install-nix-sh.org (open: S8 landed 2026-11-20, S12b awaits approval)
+      - 2026-11-19-five-documents-point-at-the-retired-scripts-install-sh-and-options-the-served-installer-rejects.org (open: D2 to D5 landed 2026-11-20, S14 awaits approval)
 
 ** IS-M2: The Nix route is retired; NixOS hosts get the fork's NixOS module
    :PROPERTIES:
    :status: in_progress
    :landed: agent-harbor agents (commits 172e79376fc and c1998d979c2, 2026-11-19); fork changes and the spec and doc text outstanding
-   :note: code and tests written test-first on home-pc 2026-11-19; the NixOS --nix exit code (2 in code, 0 in S3 item 4) is open question Q7
+   :note: code and tests written test-first on home-pc 2026-11-19; Q7 decided 2026-11-20: a retired option on NixOS exits 2 after the module configuration, as the code does (Approved by Zahary Karadjov, 2026-11-20), and S2 and S3 item 4 say so
    :depends_on: IS-M1
    :complexity: medium
    :requires: linux
@@ -147,21 +173,21 @@
     - [X] On NixOS the installer installs nothing and prints the module configuration for the host's fork branch (nixos-<VERSION_ID>-agent-harbor when it exists, else nixos-unstable-agent-harbor), then exits 0.
     - [X] A non-NixOS Linux host with nix on PATH takes the native path. macOS takes the DMG.
     - [X] Deleted: install/install-nix.sh, install/lib/github-fallback.sh, and the Nix functions and CACHIX_*/STORE_PATH_* in install/lib/common.sh (§0 B1). scripts/generate-install-script.sh and the bundler bake nothing but provenance. release.yml generate-install-script no longer evaluates store paths, and nix-ci build-package no longer computes the install-payload metadata (the job itself stays, being a required check). nix-ci build-install-script passes no STORE_PATH_*.
-    - [X] nix-ci test-distro and tests/nix-install-test/docker-test.sh become tests/install-script-distro-test/: the branch's bundle, piped into sh with `--yes --variant agent-harbor-fs`, on its distribution list against the production repositories. Each distribution's expected outcome (installed, or refused with the route) is listed in the script. The test-nix-install-* recipes and scripts/test-nix-install-{update,reset}.sh go. The native-tmux and pr-build-context tests move with their names changed.
+    - [X] nix-ci test-distro and tests/nix-install-test/docker-test.sh become tests/install-script-distro-test/: the branch's bundle, piped into sh with `--yes --variant agent-harbor-fs`, on its distribution list against the production repositories. Each distribution's expected outcome (installed, or refused with the route) is listed in the script. The test-nix-install-* recipes and scripts/test-nix-install-{update,reset}.sh go. The native-tmux test moved, renamed, into tests/install-script-native-routes-test. The pr-build-context test (tests/nix-install-test/test-pr-build-context.sh) was deleted, not moved: it checked that only PR builds disabled the native route, a distinction IS-M2 removed (172e79376fc).
     - [X] scripts/lib/public-channels.sh probe_install_script no longer reads a baked store path.
     - [ ] Through agent-harbor/nixpkgs's own process: the fork package installs oq, ah-mcp-connector and llm-api-proxy beside its libexec ah, plus the approval polkit action, and nixosTests.agent-harbor checks both. On this repository's side, the portable tarball carries share/polkit-1/actions/org.agentharbor.approval.policy (scripts/package-portable-linux-tarballs.sh, checked by verify-portable-linux-tarballs).
       - The agent-harbor half landed in c1998d979c2 (2026-11-19): the portable tarball carries the polkit action (modes 0755/0644) and bin/llm-api-proxy, scripts/verify-portable-linux-tarball-contents.sh checks them on both architectures, and tests/portable-linux-tarball-contents-test runs in ci.yml. The fork half is committed on the fork's topic branch agent-harbor-oq-polkit (57035d15a0ce0, not on agent-harbor) and waits for the first release that contains c1998d979c2: it cannot build against v0.6.17, so it lands with that release's package bump.
-    - [ ] Specs and docs as approved: S2, S3, S5, S6, S7, S9, S10, S11, S12a, and D1 and D6 to D11.
+    - [X] Specs and docs as approved: S2, S3, S5, S6, S7, S9, S10, S11, S12a, and D1 and D6 to D11. Approved by Zahary Karadjov, 2026-11-20; landed 2026-11-20, with Q7 (S2, S3 item 4) and Q8 (S2).
 
 *** Spec Changes
     - spec: specs/Packaging.md
       sections: Install Script Specification (Design Principles; Installation Method Selection; Nix Installation Flow (Linux Only), replaced by NixOS and Hosts with Nix; the unheaded duplicate Nix flow; macOS Installation Flow; Error Handling); Public Release Channels row 9 and the channel-probe bullet; Installation Methods Summary; the key-files table
       summary: The installer has no Nix route. NixOS hosts are pointed at the fork's services.agent-harbor module, and every other Linux host gets the native packages, which bring the system services. Cachix, both copies of the Nix flow and the baked store paths go.
-      approval: pending (install-script-and-nix-route-draft.md S2, S3, S5, S6, S7, S9, S10, S11)
+      approval: Approved by Zahary Karadjov, 2026-11-20 (install-script-and-nix-route-draft.md S2, S3, S5, S6, S7, S9, S10, S11; Q7 and Q8 amend S2 and S3 item 4)
     - spec: specs/User-Onboarding.md
       sections: Install Script Automation (Linux: Systemd Service)
       summary: The units come from the native packages, not from the installer.
-      approval: pending (S12a)
+      approval: Approved by Zahary Karadjov, 2026-11-20 (S12a)
     - spec: specs/Packaging.md
       sections: Distribution Formats, "3. Portable Tarballs"
       summary: The layout lists share/ah-lib/ and share/polkit-1/actions/org.agentharbor.approval.policy (and marks bin/llm-api-proxy as the capture proxy beside ah). A new paragraph says what the release verifies (every listed entry except lib/libseccomp.so.2; the polkit action byte-identical to packaging/linux/polkit/ and readable by the polkit daemon) and that the agent-harbor/nixpkgs package installs oq, ah-mcp-connector, llm-api-proxy and the polkit action from the x86_64 tarball. An agent amendment recording what c1998d979c2 does, reported to the operator 2026-11-19 for review.
@@ -199,18 +225,19 @@
       allowed_mocks: Placeholder files in place of the portable binaries, which the packager only copies; building them is a multi-hour release build. verify-package-deps.sh keeps checking the real ELF files in the release.
 
 *** Outstanding Tasks
-    - [ ] Operator approval of S2, S3, S5, S6, S7, S9, S10, S11, S12a and D1, D6 to D11.
+    - [X] Operator approval of S2, S3, S5, S6, S7, S9, S10, S11, S12a and D1, D6 to D11: Approved by Zahary Karadjov, 2026-11-20.
+    - [X] Q7 (exit 2 for a retired option on NixOS) and Q8 (drop --full, --cli-only, --fs-only, --skip-verify and --no-color): Approved by Zahary Karadjov, 2026-11-20. Q8's refusal is checked by tests/install-script-one-dispatcher-test (check 4).
     - [ ] Fork changes (oq and polkit) through agent-harbor/nixpkgs's process. Re-check them against the live agent-harbor branch first: re-checked 2026-11-19 at 114b90db26c: the package still ships no oq, ah-mcp-connector, llm-api-proxy or polkit action. Written 2026-11-19 on the fork's topic branch agent-harbor-oq-polkit (57035d15a0ce0); it lands with the bump to the first release containing c1998d979c2.
     - [X] Record each defect IS-M2 found as an issue. Recorded 2026-11-19 in issues/ (877c335c63b):
       - 2026-11-19-the-installers-nix-route-installs-a-baked-store-path-no-public-cache-holds.org (resolved, 172e79376fc)
       - 2026-11-19-the-installers-nix-route-installs-none-of-the-system-services-agent-harbor-needs.org (resolved, 172e79376fc)
       - 2026-11-19-the-installers-auto-mode-installs-nix-when-the-native-path-fails.org (resolved, 172e79376fc)
       - 2026-11-19-the-installers-hints-for-unsupported-systems-name-repositories-users-cannot-reach.org (resolved, c04e819ff2f and 172e79376fc; also listed under IS-M3)
-      - 2026-11-19-packaging-md-specifies-the-linux-nix-install-flow-twice-and-both-copies-say-cachix.org (open: S2, S3, S5)
-      - 2026-11-19-packaging-md-specifies-the-macos-install-flow-twice-and-the-second-copy-installs-nix.org (open: S6)
-      - 2026-11-19-packaging-md-says-nix-ci-redeploys-the-production-installer-but-release-yml-does.org (open: S9, S11)
-      - 2026-11-19-the-readme-and-the-docs-site-tell-nix-users-to-install-from-a-private-repository.org (open: D8 to D11)
-      - 2026-11-19-the-release-checklist-still-lists-a-cachix-token.org (open: D7)
+      - 2026-11-19-packaging-md-specifies-the-linux-nix-install-flow-twice-and-both-copies-say-cachix.org (resolved 2026-11-20: S2, S3, S5, 14a3d1c2fd8)
+      - 2026-11-19-packaging-md-specifies-the-macos-install-flow-twice-and-the-second-copy-installs-nix.org (resolved 2026-11-20: S6, 14a3d1c2fd8)
+      - 2026-11-19-packaging-md-says-nix-ci-redeploys-the-production-installer-but-release-yml-does.org (resolved 2026-11-20: S9, S11, 14a3d1c2fd8)
+      - 2026-11-19-the-readme-and-the-docs-site-tell-nix-users-to-install-from-a-private-repository.org (resolved 2026-11-20: D8 to D11, 14a3d1c2fd8; the pages' other stale facts are IS-M8)
+      - 2026-11-19-the-release-checklist-still-lists-a-cachix-token.org (resolved 2026-11-20: D7, 14a3d1c2fd8)
       - 2026-11-19-the-nixpkgs-fork-package-ships-no-oq-ah-mcp-connector-or-llm-api-proxy-beside-ah.org (open: the fork changes)
       - 2026-11-19-the-nixos-route-installs-no-approval-polkit-action-and-the-portable-tarball-carries-none.org (open: the fork changes; the portable-tarball polkit file landed in c1998d979c2)
     - [X] Record the defects the IS-M2 tarball review found. Recorded 2026-11-19 in issues/:
@@ -247,13 +274,13 @@
     - [ ] The Arch repository database is signed with the release GPG key and the key is published at arch.agent-harbor.com/gpg-key.asc; the Alpine repository is signed per decision Q1. issues/2026-11-12-the-arch-and-alpine-repositories-… is closed by this deliverable.
     - [X] Re-run and upgrade per A11; --dry-run per A12; --version per A13; per-variant verification per A10.
     - [X] The completion message enables ah-fs-snapshots-daemon.socket and adds the user to the agent-harbor group, as the package's postinstall says.
-    - [ ] Specs and docs as approved: S4 (with S7's idempotency line) and the S10 row-6 cell.
+    - [X] Specs and docs as approved: S4 (with S7's idempotency line) and the S10 row-6 cell. Approved by Zahary Karadjov, 2026-11-20; landed 2026-11-20, with Q12 (S4 step 2) and Q14 (S2). Where the code still differs from S4 (A9: the Arch SigLevel, the Alpine key, the key-404 refusal and DNF gpgcheck; S4 step 7 on Alpine, Q11; the unit-test recipe names S8 lists) the work is IS-M4, IS-M6 and the Outstanding Tasks below.
 
 *** Spec Changes
     - spec: specs/Packaging.md
       sections: Native Installation Flow (Linux); Public Release Channels row 6
       summary: Detection by ID, ID_LIKE and package manager; prerequisites; the exact repository lines and keys; unsigned repositories refused unless opted in; upgrade on re-run; --version, --dry-run and per-variant verification; the probe reads agent-harbor.db.
-      approval: pending (install-script-and-nix-route-draft.md S4, S10 row 6)
+      approval: Approved by Zahary Karadjov, 2026-11-20 (install-script-and-nix-route-draft.md S4, S10 row 6; Q12, and Q14 under A13)
 
 *** Verification
     - test_name: just test-install-script-distro-detection
@@ -281,8 +308,12 @@
       status: pending (not run for IS-M3; Arch and Alpine still wait on A9/Q1 and on a release that publishes agent-harbor.db)
 
 *** Outstanding Tasks
-    - [ ] Operator approval of S4 and the row-6 change; decision Q1 (the Alpine key).
-    - [ ] Operator answers to Q10 to Q13 (draft, "IS-M3 implementation choices"), and a decision on the --version format check the review added (not in A13: any value but latest or a release version such as 0.6.17 exits 2 on every platform).
+    - [X] Operator approval of S4 and the row-6 change: Approved by Zahary Karadjov, 2026-11-20. Decision Q1: option (a), carried out in IS-M4.
+    - [X] Q12, the re-run prompt "Agent Harbor <version> is installed. Upgrade? [y/N]": Approved by Zahary Karadjov, 2026-11-20; the spec now says it, and install/ and tests/install-script-rerun-test already did.
+    - [X] Q14, the --version format check: Approved by Zahary Karadjov, 2026-11-20, as part of A13.
+    - [X] Q10 (publish aarch64 packages: IS-M5) and Q11 (the completion step follows the init system: IS-M6), answered 2026-11-20.
+    - [ ] Q13 (a non-latest --version also exits 2 on NixOS): no answer yet.
+    - [ ] S8 names unit-test recipes -repo-lines, -prerequisites and -dry-run, which IS-M3 asserted in tests/install-script-native-routes-test instead (see Verification). Either add the recipes or bring S8 back for approval with the names that exist.
     - [X] Marked resolved 2026-11-19 (IS-M3 on agents at ded2ad7cd54): the A11, A13 and A14 issues and the completion-text issue below.
     - [ ] Mark the Arch agent-harbor.db issue resolved once a release publishes the file.
     - [X] Record the issues listed for IS-M3 in the draft's §5. Recorded 2026-11-19 in issues/:
@@ -302,3 +333,173 @@
       - 2026-11-19-the-install-completion-text-enables-the-snapshot-daemons-service-instead-of-its-socket-and-omits-the-group.org (open)
       - 2026-11-19-the-alpine-package-installs-only-systemd-units-which-alpine-does-not-run.org (open: decision Q3)
       - 2026-11-19-packaging-md-says-usr-local-bin-ah-is-not-a-symlink-but-the-macos-installer-symlinks-it.org (open: decision Q2)
+
+** IS-M4: The Arch and Alpine repositories are signed, and the installer installs nothing unverified
+   :PROPERTIES:
+   :status: planned
+   :depends_on: IS-M3
+   :complexity: medium
+   :requires: linux
+   :next_steps: Generate the Alpine RSA key and store it in agenix in metacraft-labs/infra; then write the signing tests first.
+   :END:
+
+   Operator answer of 2026-11-20, item 2 (Q1: option (a)). Closes
+   issues/2026-11-12-the-arch-and-alpine-repositories-are-unsigned-x86-64-only-and-their-documented-key-urls-answer-404.org.
+
+*** Deliverables
+    - [ ] An RSA key for the Alpine index, stored like GPG_SIGNING_KEY: in agenix in metacraft-labs/infra, never in a file, the repository or a chat.
+    - [ ] build-and-upload-repos signs the APK index with it and publishes keys/agent-harbor.rsa.pub.
+    - [ ] The Arch repository database is signed with the existing release GPG key, and gpg-key.asc is published beside it.
+    - [ ] The installer drops SigLevel = Optional TrustAll and the unsigned paths: S4 step 4 as approved (pacman-key, the apk key, the key-404 refusal).
+    - [ ] The DNF repository file gets repo_gpgcheck=1 and gpgcheck=0 (draft item 24).
+
+*** Verification
+    - test_name: just test-install-script-native-routes (repository lines and keys)
+      description: Written first, failing on SigLevel = Optional TrustAll. Pacman gets the key through pacman-key and no TrustAll; apk gets keys/agent-harbor.rsa.pub; a key answering 404 exits 1 before any change and prints the manual unsigned configuration; DNF writes repo_gpgcheck=1 and gpgcheck=0.
+      status: pending (not written)
+
+** IS-M5: aarch64 Linux packages are published, and the installer supports arm64
+   :PROPERTIES:
+   :status: planned
+   :complexity: large
+   :requires: linux, aarch64
+   :next_steps: Draft the spec text (Packaging.md platform table, S4 step 1's architecture line, the channel rows 4 to 7) for approval; then the release job, test-first.
+   :END:
+
+   Operator answer of 2026-11-20, item 5 (Q10): publish the aarch64 Linux packages
+   so that the platform table's "Active" becomes true.
+
+*** Deliverables
+    - [ ] nFPM .deb, .rpm, .apk and Arch packages for arm64, built on the arm64 runners, published into channels 4 to 7.
+    - [ ] The installer accepts aarch64 Linux instead of refusing it (A14), once the repositories carry the packages.
+    - [ ] Spec text for approval: the architecture line of S4 step 1 and the channel rows.
+
+*** Verification
+    - test_name: just test-install-script-distro-detection (aarch64)
+      description: Written first: aarch64 on a faked Ubuntu takes the APT route instead of the unsupported-host refusal.
+      status: pending (not written)
+
+** IS-M6: Alpine runs the snapshot daemon under OpenRC, and the completion step matches the init system
+   :PROPERTIES:
+   :status: planned
+   :complexity: medium
+   :requires: linux, docker
+   :next_steps: Draft the spec text for the OpenRC service and the completion step (S4 step 7) for approval; write the .apk contents test first.
+   :END:
+
+   Operator answer of 2026-11-20, item 7 (Q3/Q11). Closes
+   issues/2026-11-19-the-alpine-package-installs-only-systemd-units-which-alpine-does-not-run.org.
+   Today S4 step 7 prints the systemd step for every family and the code leaves
+   it out on Alpine.
+
+*** Deliverables
+    - [ ] The .apk ships an OpenRC service for ah-fs-snapshots-daemon.
+    - [ ] The completion message gives the step for the host's init system (systemd, or rc-update/rc-service on Alpine), and S4 step 7 says so once approved.
+
+*** Verification
+    - test_name: just test-install-script-native-routes (completion step)
+      description: Written first: on a faked Alpine the completion message names the OpenRC commands; elsewhere the systemd ones.
+      status: pending (not written)
+
+** IS-M7: The macOS launcher matches the activation design
+   :PROPERTIES:
+   :status: planned
+   :complexity: small
+   :requires: macos
+   :next_steps: Read the installed-version activation spec and propose text for approval if Packaging.md step 9 must change.
+   :END:
+
+   Operator answer of 2026-11-20, item 7 (Q2). Packaging.md step 9 says
+   /usr/local/bin/ah is installed with install -m 0755 and is not a symlink;
+   install-native.sh symlinks the app's ah-launcher. Closes
+   issues/2026-11-19-packaging-md-says-usr-local-bin-ah-is-not-a-symlink-but-the-macos-installer-symlinks-it.org.
+
+*** Deliverables
+    - [ ] Decide the launcher against the spec's activation design; spec text for approval if it changes; the installer and its test follow.
+
+*** Verification
+    - test_name: just test-install-script-intel-macos (launcher)
+      description: Written first: on faked Apple Silicon the launcher is installed as the decided design says.
+      status: pending (not written)
+
+** IS-M8: Public pages and specs name only routes that exist
+   :PROPERTIES:
+   :status: in_progress
+   :complexity: small
+   :requires: linux
+   :note: Q5's page fixes written test-first on home-pc 2026-11-20, reviewed and landed on agents 2026-11-20; Q9's spec text is a draft awaiting approval
+   :next_steps: The operator's approval of the Q9 draft; a decision on the Windows install line (issue below).
+   :END:
+
+   Operator answer of 2026-11-20, item 7 (Q5, Q9). D8 and D11 landed
+   2026-11-20; these are the other stale pages.
+
+   What is published, read from release.yml, install/ and specs/Packaging.md
+   and probed anonymously on 2026-11-20: the install script at
+   https://install.agent-harbor.com; the APT, YUM, Arch and Alpine
+   repositories ({apt,yum,arch,apk}.agent-harbor.com); the Homebrew tap
+   agent-harbor/tap (formula and cask, Apple Silicon only); the
+   services.agent-harbor module of github:agent-harbor/nixpkgs; and the
+   ghcr.io/agent-harbor/agent-harbor image. Scoop and Winget are not
+   published: release.yml publishes to neither, the metacraft-labs Scoop
+   bucket (metacraft-desktop-packages) and Homebrew tap (homebrew-metacraft)
+   carry no Agent Harbor manifest or formula, and winget-pkgs has no
+   AgentHarbor entry. get.agent-harbor.com/sh answers 404.
+
+*** Deliverables
+    - [X] Q5: the Homebrew tap name, get.agent-harbor.com/sh, Scoop and Winget, the rest of README.md around line 114, the docs site's remaining `nix profile install github:agent-harbor/agent-harbor`, and Release-Checklist's remaining Cachix mentions. Fixes that only correct facts may land; spec text comes back for approval.
+      - Reviewed and landed on agents 2026-11-20. README.md: the tap is agent-harbor/tap (formula and cask), the APT/DNF lines (get.agent-harbor.com/sh, a bare `dnf install`) and the Scoop bucket give way to the install script, which adds the APT, YUM, Arch or Alpine repository; the upgrade pointer no longer names Home Manager or a docs page without that content. The docs site's installation page: Arch and Alpine added, the tap corrected, the Scoop and Winget section removed; the index and quickstart lists match. docs/Release-Checklist.md: the tap and the GHCR image under agent-harbor, not blocksense-network, and the Homebrew step as release.yml performs it. docs/Installing-And-Upgrading.md and docs/vm-setup-guide.md, internal pages, say that their product-flake commands need access to the internal repository.
+      - Already done before IS-M8: the docs site's `nix profile install github:agent-harbor/agent-harbor` (D9 to D11) and Release-Checklist's Cachix lines (D7), both in 14a3d1c2fd8.
+      - Found on the way and recorded, not changed: =issues/2026-11-20-install-agent-harbor-com-windows-serves-the-posix-install-script-so-the-documented-powershell-install-fails.org= (the `irm https://install.agent-harbor.com/windows | iex` line on four pages; needs a decision). specs/Docs-Site-PRD.md still lists `scoop`, `winget` and `nix` as install routes (spec text, for approval).
+    - [ ] Q9: replace the specs/Cloud-VM-Base-Images.md:177 line that names install-nix.sh as the route seeding the VM image's tool closure (spec text for approval).
+      - Drafted 2026-11-20, awaiting approval. Nothing seeds the closure today: `install-nix.sh` and `seed-tools-closure.sh` were steps proposed in ah-vm-image-templates docs/layered-image-architecture.md and never written (not the installer's install/install-nix.sh, which answers Q4), and the image templates install only `ah`. The draft gives exact old and new text for two options.
+
+*** Verification
+    - test_name: just test-public-pages-stale-routes
+      file: tests/public_pages_stale_routes_test.py
+      description: A search of README.md, llms.txt, llms-full.txt, apps/docs.agent-harbor.com and docs/ for the stale names. No page names github:agent-harbor/agent-harbor, get.agent-harbor.com/sh, Cachix, install-nix.sh, a Homebrew tap other than agent-harbor/tap, a Scoop bucket, a Winget package or ghcr.io/blocksense-network/agent-harbor. Five lines are allowed, each by file and exact line text with its reason: devenv's own `cachix.enable` option in a research note, and four product-flake commands on the internal pages docs/Installing-And-Upgrading.md (the Nix-built macOS app) and docs/vm-setup-guide.md. An allowance that matches no line fails. A fixture case shows every stale name is caught and an allowance excuses only its line. ci.yml's lint job runs it.
+      status: passing (written first: on 8aed4a97a69 it found 17 lines on README.md, the installation page and docs/Release-Checklist.md; on the pages before 14a3d1c2fd8 it found 24, including the product flake (5) and Cachix (2); all five cases pass on the staged tree, 2026-11-20)
+      falsifying_mutation: Restoring `curl -fsSL https://get.agent-harbor.com/sh | sh` or `brew install metacraft-labs/metacraft/agent-harbor` to README.md, or removing the lint step, fails the test.
+
+** IS-M9: Upgrades activate, the package formats agree, and the packages do not overlap
+   :PROPERTIES:
+   :status: planned
+   :complexity: medium
+   :requires: linux, docker
+   :next_steps: File one issue each for G2, G3 to G5, the file overlap and the dev-channel ah; then write each test first.
+   :END:
+
+   Operator answer of 2026-11-20, item 8: file each gap and fix it in this plan,
+   test-first.
+
+*** Deliverables
+    - [ ] G2: an upgrade through pacman or apk activates the new version, as APT and DNF upgrades do.
+    - [ ] G3 to G5: a test that the nFPM formats carry the same files (format parity), and the oq tests running in CI and at release.
+    - [ ] agent-harbor and agent-harbor-cli no longer own the same files.
+    - [ ] The nFPM ah is a release-channel build, not a dev-channel one.
+
+*** Verification
+    - test_name: one test per gap, named when its issue is filed
+      description: Each written first, failing on the current tree.
+      status: pending (not written)
+
+** IS-M10: Windows: two features behind a temporary build gate await operator answers
+   :PROPERTIES:
+   :status: planned
+   :complexity: small
+   :requires: windows
+   :next_steps: Wait for the operator's answers in ~/.local/state/voice-mgr/bpp-providers-by-platform-question.md and bpp-windows-browser-import-question.md; then apply the approved spec text and lift or keep each gate.
+   :END:
+
+   The Windows release build stopped on Unix-only code with no platform gate.
+   Two items now carry a temporary build gate on Windows, and both are open
+   work, not done:
+
+*** Deliverables
+    - [ ] Session views select only ZFS and never AgentHarborFS or Btrfs: issues/2026-11-20-session-views-select-only-zfs-and-never-agentharborfs-or-btrfs.org (may not be on agents yet). Awaits the answer in ~/.local/state/voice-mgr/bpp-providers-by-platform-question.md.
+    - [ ] Windows browser-session import: M10 of milestones/Browser-Automation/Session-Acquisition.milestones.org. The ah foreign helper's two browser-session import operations are built for Linux and macOS only meanwhile. Awaits the answer in ~/.local/state/voice-mgr/bpp-windows-browser-import-question.md.
+
+*** Verification
+    - test_name: the Windows release build
+      description: Builds with the gates; each gate is lifted only with the approved behaviour and its test.
+      status: pending

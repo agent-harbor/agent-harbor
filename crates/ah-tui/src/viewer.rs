@@ -316,6 +316,7 @@ impl ViewerContextBreakdown {
     pub fn apply_to(&self, view_model: &mut SessionViewerViewModel) {
         view_model.set_footer_context_percent(self.usage.context_percent());
         view_model.set_footer_cost(self.usage.cost_segment());
+        view_model.footer_model = self.usage.current_model();
         view_model.set_status_row_gutter_setting(self.gutter);
         view_model.set_status_bar_layout(self.layout.clone());
     }
@@ -476,6 +477,8 @@ impl ViewerContextBreakdown {
         match action {
             PopupAction::ToggleRealCost => self.toggle_real_cost(),
             PopupAction::RefreshContextBreakdown => {}
+            // The replay viewer opens no account popup (it has no hub).
+            PopupAction::SwitchAccount => {}
         }
     }
 
@@ -776,17 +779,10 @@ impl ReplayViewer {
     /// leader-mode row while leader mode is active, then the open popup.
     pub fn render(&mut self, frame: &mut Frame) {
         let keymap = self.settings.keymap();
-        let captions = [
-            crate::live_keys::leader_caption(&keymap, self.leader_form),
-            crate::live_keys::leader_caption_short(&keymap, self.leader_form),
-            crate::live_keys::leader_caption_key(&keymap, self.leader_form),
-        ]
-        .into_iter()
-        .flatten()
-        .collect();
+        self.view_model.status_shortcuts =
+            crate::live_keys::replay_status_shortcuts(&keymap, self.leader_form);
         self.view_model.replay_leader =
             Some(crate::view_model::session_viewer_model::ReplayLeaderRow {
-                captions,
                 leader_followers: self
                     .leader_pending
                     .then(|| crate::live_keys::replay_leader_followers(&keymap)),
@@ -995,6 +991,17 @@ impl ReplayViewer {
                     )
                 {
                     self.leader_pending = true;
+                    return;
+                }
+                // `? All shortcuts` opens the help modal, as `?` does
+                // (SVSB-AREQ14).
+                if !self.context.any_popup_open()
+                    && matches!(
+                        self.context.hit_at(mouse.column, mouse.row),
+                        Some(SessionViewerMouseAction::ShowAllShortcuts)
+                    )
+                {
+                    self.view_model.show_shortcut_help = true;
                     return;
                 }
                 self.context.handle_click(mouse.column, mouse.row);

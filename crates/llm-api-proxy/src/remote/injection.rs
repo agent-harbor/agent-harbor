@@ -113,6 +113,7 @@ use ah_credentials::held::{
     HeldFailure, HeldLoginShape, HeldLogins, RefreshEndpoints, accounts_serving,
 };
 use ah_credentials::held_placeholder::PlaceholderDescriptor;
+use ah_credentials::pool_admission::{HoldCause, PoolVerdict};
 use ah_credentials::provider_headers::{
     AuthMode, ProviderKind, credential_info_from_stored, opencode_provider_key_info,
     provider_headers,
@@ -1541,6 +1542,12 @@ pub struct RegistryCredentialSource {
     /// calibration exists, so such a window is gated in percentage points
     /// (capacity 100, the operator's ruling of 2026-11-15).
     five_hour_capacity: Arc<std::collections::HashMap<String, f64>>,
+    /// The claim owner's view of the pool members in use (VAR-AREQ3, Q120,
+    /// Q122): with it, an account held back only by its tried member's own
+    /// fault stays admissible while its pool has an unused, usable member
+    /// ([`ah_credentials::pool_admission`]). `None` (no claim owner is
+    /// configured on this host) is the selection without the pool.
+    pool: Option<Arc<dyn ah_credentials::pool_admission::PoolMemberUse>>,
 }
 
 impl RegistryCredentialSource {
@@ -1573,7 +1580,20 @@ impl RegistryCredentialSource {
             google,
             cursor,
             five_hour_capacity: Arc::default(),
+            pool: None,
         }
+    }
+
+    /// Enable the pool's admission hook (VAR-AREQ3, milestone M27.2) with
+    /// the claim owner's view of the members in use. The hook changes only
+    /// which accounts are held back before the scored selection; the
+    /// selection order is unchanged (Q121).
+    pub fn with_pool_admission(
+        mut self,
+        in_use: Arc<dyn ah_credentials::pool_admission::PoolMemberUse>,
+    ) -> Self {
+        self.pool = Some(in_use);
+        self
     }
 
     /// Admission reads `capacities` (account name to `C-hat`, in the
@@ -1866,15 +1886,43 @@ impl RegistryCredentialSource {
                 book.health().record_verified(account.agent, &account.name, at);
             }
         }
-        let limited: std::collections::HashSet<String> = agent_accounts
+        // Each held account with its cause: a usage limit is the account's,
+        // shared by every member (Q86); an unhealthy account without one is
+        // held for its tried credential's own authentication fault (Q95).
+        let holds: std::collections::BTreeMap<String, HoldCause> = agent_accounts
             .iter()
-            .filter(|account| {
-                book.is_unhealthy(account.agent, &account.name)
-                    || account_limited_until(view.as_ref(), book, account.agent, &account.name, now)
-                        .is_some()
+            .filter_map(|account| {
+                if account_limited_until(view.as_ref(), book, account.agent, &account.name, now)
+                    .is_some()
+                {
+                    Some((account.name.clone(), HoldCause::SharedLimit))
+                } else if book.is_unhealthy(account.agent, &account.name) {
+                    Some((account.name.clone(), HoldCause::TriedMember))
+                } else {
+                    None
+                }
             })
-            .map(|account| account.name.clone())
             .collect();
+        // The pool's admission hook (VAR-AREQ3, Q120; `held_after_pool`).
+        let (limited, pooled) =
+            super::selection::held_after_pool(&agent_accounts, &holds, self.pool.as_deref());
+        for (name, verdict) in pooled.iter().flat_map(|pooled| &pooled.verdicts) {
+            match verdict {
+                PoolVerdict::Kept { member_id } => tracing::info!(
+                    account = %name,
+                    member = %member_id,
+                    "remote proxy: the account's pool keeps it admissible"
+                ),
+                PoolVerdict::Held { skipped } => tracing::debug!(
+                    account = %name,
+                    skipped = ?skipped
+                        .iter()
+                        .map(|m| (m.member_id.as_str(), m.reason.as_str()))
+                        .collect::<Vec<_>>(),
+                    "remote proxy: no usable pool member keeps the account admissible"
+                ),
+            }
+        }
         // An account its organization refused (spec § The organization
         // refusal) is no last resort: unlike a limited one it never serves
         // again by itself, so neither the load fallback nor an affinity or

@@ -16,6 +16,18 @@
 //!
 //! # What one connection goes through, in order
 //!
+//! 0. **Listener access.** The listener is on the host's loopback, which every
+//!    local process (any uid) can reach, and a placeholder is not a secret. So
+//!    the first request on a connection must carry the session's proxy secret
+//!    ([`ProxySecret`]) as HTTP Basic `Proxy-Authorization` (RFC 9110
+//!    §11.7.2, <https://www.rfc-editor.org/rfc/rfc9110#section-11.7.2>); the
+//!    password is compared in constant time, and a missing, malformed or wrong
+//!    one is answered `407` before the target is even looked at. The connector
+//!    is given the secret as the userinfo of its `HTTPS_PROXY` URL
+//!    ([`ConnectorEgressBroker::proxy_url_via`]), which curl, Python, Node's
+//!    proxy agents and reqwest all turn into that header, so no connector
+//!    needs code for it. The secret is not the credential: it opens the
+//!    listener and releases nothing by itself.
 //! 1. **The tunnel gate.** Only `CONNECT <host>:443`, and only to a host some
 //!    bound connector allows ([`ConnectorRelay::allowed_hosts`]), is answered
 //!    `200`; every other `CONNECT` (an unlisted host, an IP literal, another
@@ -128,6 +140,9 @@ pub mod refusal {
     pub const MALFORMED_REQUEST: &str = "connector_broker_malformed_request";
     /// The upstream could not be reached, or its certificate was not trusted.
     pub const UPSTREAM_FAILED: &str = "connector_broker_upstream_failed";
+    /// The first request on a connection did not carry the session's proxy
+    /// secret (`Proxy-Authorization`), or carried a wrong one.
+    pub const PROXY_AUTHENTICATION: &str = "connector_broker_proxy_authentication_required";
     /// The upstream answer exceeded the body bound.
     pub const UPSTREAM_TOO_LARGE: &str = "connector_broker_upstream_body_too_large";
     /// A redirect with several `Location` headers, or one that is not text.
@@ -192,6 +207,44 @@ impl BrokerUpstream {
         self
     }
 
+    /// The upstream a launched session's broker uses: [`Self::system_roots`].
+    ///
+    /// A build with the `connector-broker-test-upstream` feature (enabled only
+    /// by `ah-cli`'s dev-dependencies, so only the `ah` that `cargo test`
+    /// builds has it; never a release or package build) instead honours two
+    /// variables, so an end-to-end test of `ah agent start` can serve its mock
+    /// SaaS hosts from loopback with a test root:
+    /// [`TEST_UPSTREAM_ROOTS_PEM_FILE_ENV`] (the only roots then trusted) and
+    /// [`TEST_UPSTREAM_ROUTES_ENV`] (`host=ip:port,…`, as [`Self::route`]).
+    pub fn for_launch() -> Result<Self> {
+        #[cfg(feature = "connector-broker-test-upstream")]
+        if let Some(path) = std::env::var_os(TEST_UPSTREAM_ROOTS_PEM_FILE_ENV) {
+            let pem = std::fs::read_to_string(&path).with_context(|| {
+                format!(
+                    "read {TEST_UPSTREAM_ROOTS_PEM_FILE_ENV} {}",
+                    path.to_string_lossy()
+                )
+            })?;
+            let mut upstream = Self::with_roots_pem(pem);
+            for route in std::env::var(TEST_UPSTREAM_ROUTES_ENV)
+                .unwrap_or_default()
+                .split(',')
+                .filter(|route| !route.trim().is_empty())
+            {
+                let (host, addr) = route.split_once('=').ok_or_else(|| {
+                    anyhow!("{TEST_UPSTREAM_ROUTES_ENV}: {route:?} is not host=addr")
+                })?;
+                let addr: SocketAddr = addr
+                    .trim()
+                    .parse()
+                    .with_context(|| format!("{TEST_UPSTREAM_ROUTES_ENV}: {route:?}"))?;
+                upstream = upstream.route(host.trim(), addr);
+            }
+            return Ok(upstream);
+        }
+        Ok(Self::system_roots())
+    }
+
     /// The upstream HTTP client.
     ///
     /// No proxy (the broker's own environment may carry `HTTPS_PROXY`, and
@@ -251,6 +304,16 @@ impl BrokerUpstream {
     }
 }
 
+/// With the `connector-broker-test-upstream` feature: a PEM file whose
+/// certificates replace the platform roots upstream ([`BrokerUpstream::for_launch`]).
+#[cfg(feature = "connector-broker-test-upstream")]
+pub const TEST_UPSTREAM_ROOTS_PEM_FILE_ENV: &str =
+    "AH_CONNECTOR_BROKER_TEST_UPSTREAM_ROOTS_PEM_FILE";
+/// With the `connector-broker-test-upstream` feature: `host=ip:port,…`
+/// address overrides for the upstream ([`BrokerUpstream::for_launch`]).
+#[cfg(feature = "connector-broker-test-upstream")]
+pub const TEST_UPSTREAM_ROUTES_ENV: &str = "AH_CONNECTOR_BROKER_TEST_UPSTREAM_ROUTES";
+
 /// How to start a [`ConnectorEgressBroker`].
 #[derive(Debug)]
 pub struct ConnectorBrokerConfig {
@@ -264,17 +327,86 @@ pub struct ConnectorBrokerConfig {
     pub session_ca: GeneratedCa,
     /// Upstream trust and resolution.
     pub upstream: BrokerUpstream,
+    /// The secret every connection must present (step 0).
+    pub proxy_secret: ProxySecret,
 }
 
 impl ConnectorBrokerConfig {
-    /// A broker on an ephemeral loopback port with a fresh per-session CA,
-    /// trusting the system roots upstream.
+    /// A broker on an ephemeral loopback port with a fresh per-session CA and
+    /// proxy secret, trusting the system roots upstream
+    /// ([`BrokerUpstream::for_launch`]).
     pub fn for_session() -> Result<Self> {
         Ok(Self {
             listen_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
             session_ca: crate::mitm::generate_ca("Agent Harbor connector egress broker")?,
-            upstream: BrokerUpstream::system_roots(),
+            upstream: BrokerUpstream::for_launch()?,
+            proxy_secret: ProxySecret::generate(),
         })
+    }
+}
+
+/// The username the broker's proxy URL carries. Any username is accepted: only
+/// the password is the secret, and a fixed name keeps the URL recognisable in
+/// a process listing without saying anything about the session.
+pub const PROXY_USERNAME: &str = "ah-session";
+
+/// The per-session secret that opens the broker's listener (step 0 above).
+///
+/// Generated from the operating system's CSPRNG (two version-4 UUIDs, which
+/// `uuid` draws from `getrandom`: 244 random bits), hex only, so it needs no
+/// escaping in a URL's userinfo. It lives in the broker's memory and in the
+/// connector's `HTTPS_PROXY`; never in a log line or a `Debug` rendering.
+#[derive(Clone)]
+pub struct ProxySecret(zeroize::Zeroizing<String>);
+
+impl ProxySecret {
+    /// A fresh secret.
+    pub fn generate() -> Self {
+        Self(zeroize::Zeroizing::new(format!(
+            "{}{}",
+            uuid::Uuid::new_v4().simple(),
+            uuid::Uuid::new_v4().simple()
+        )))
+    }
+
+    /// The secret's text, for the client's proxy URL.
+    pub fn expose(&self) -> &str {
+        self.0.as_str()
+    }
+
+    /// Whether `proxy_authorization`, the value of a request's
+    /// `Proxy-Authorization` header, is `Basic` credentials whose password is
+    /// this secret. The comparison of the password runs in time independent
+    /// of where it differs (only its length, which is public, short-cuts).
+    fn admits(&self, proxy_authorization: &str) -> bool {
+        use base64::Engine as _;
+        let mut parts = proxy_authorization.trim().splitn(2, ' ');
+        let (Some(scheme), Some(token)) = (parts.next(), parts.next()) else {
+            return false;
+        };
+        if !scheme.eq_ignore_ascii_case("basic") {
+            return false;
+        }
+        let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(token.trim()) else {
+            return false;
+        };
+        let decoded = zeroize::Zeroizing::new(decoded);
+        let Some(colon) = decoded.iter().position(|byte| *byte == b':') else {
+            return false;
+        };
+        let offered = &decoded[colon + 1..];
+        let expected = self.0.as_bytes();
+        if offered.len() != expected.len() {
+            return false;
+        }
+        let difference = offered.iter().zip(expected).fold(0u8, |acc, (a, b)| acc | (a ^ b));
+        std::hint::black_box(difference) == 0
+    }
+}
+
+impl std::fmt::Debug for ProxySecret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ProxySecret(<redacted>)")
     }
 }
 
@@ -395,6 +527,7 @@ struct BrokerShared {
     acceptor: TlsAcceptor,
     upstream: reqwest::Client,
     relay: RelayHandle,
+    proxy_secret: ProxySecret,
 }
 
 /// A bound, not yet running, SaaS connector egress broker.
@@ -458,6 +591,7 @@ impl ConnectorEgressBroker {
                 acceptor: TlsAcceptor::from(Arc::new(tls)),
                 upstream,
                 relay,
+                proxy_secret: config.proxy_secret,
             }),
         })
     }
@@ -467,9 +601,27 @@ impl ConnectorEgressBroker {
         self.listener.local_addr().context("read the broker's listen address")
     }
 
-    /// The value of `HTTPS_PROXY` for the connector's process.
+    /// The value of `HTTPS_PROXY` for a connector's process on this host's
+    /// loopback: the listener's address with the session's proxy secret as
+    /// the URL's password ([`PROXY_USERNAME`]).
     pub fn proxy_url(&self) -> Result<String> {
-        Ok(format!("http://{}", self.local_addr()?))
+        let addr = self.local_addr()?;
+        Ok(self.proxy_url_via(addr.ip(), addr.port()))
+    }
+
+    /// [`Self::proxy_url`] for a client that reaches the listener at `host`
+    /// and `port` instead (a sandbox reaches the host's loopback at its
+    /// network uplink's host address). Carries the proxy secret: hand it only
+    /// to the session's connector processes.
+    pub fn proxy_url_via(&self, host: std::net::IpAddr, port: u16) -> String {
+        let host = match host {
+            std::net::IpAddr::V4(v4) => v4.to_string(),
+            std::net::IpAddr::V6(v6) => format!("[{v6}]"),
+        };
+        format!(
+            "http://{PROXY_USERNAME}:{}@{host}:{port}",
+            self.shared.proxy_secret.expose()
+        )
     }
 
     /// The per-session CA certificate (PEM) the client must trust. The key is
@@ -550,13 +702,20 @@ where
     let reason = match refusal.status {
         400 => "Bad Request",
         403 => "Forbidden",
+        407 => "Proxy Authentication Required",
         502 => "Bad Gateway",
         _ => "Error",
     };
     let body = format!("{}\n", refusal.code);
+    // RFC 9110 §15.5.8: a 407 names the scheme the proxy accepts.
+    let challenge = if refusal.status == 407 {
+        "proxy-authenticate: Basic realm=\"ah-connector-broker\"\r\n"
+    } else {
+        ""
+    };
     let head = format!(
         "HTTP/1.1 {} {reason}\r\ncontent-type: text/plain; charset=utf-8\r\n{REFUSAL_HEADER}: {}\r\n\
-         content-length: {}\r\nconnection: close\r\n\r\n",
+         {challenge}content-length: {}\r\nconnection: close\r\n\r\n",
         refusal.status,
         refusal.code,
         body.len()
@@ -567,9 +726,34 @@ where
     Ok(())
 }
 
-/// Step 1: the tunnel gate, then step 2: interception.
+/// Step 0: listener access; step 1: the tunnel gate; then step 2:
+/// interception.
 async fn serve_connection(mut stream: TcpStream, shared: Arc<BrokerShared>) -> Result<()> {
     let head = read_http11_head(&mut stream).await.context("read the proxy request")?;
+    // Step 0, before anything about the request is acted on or answered
+    // differently: a process without the session's secret learns nothing,
+    // not even which hosts the session's connectors may reach.
+    let mut authorizations = head
+        .headers
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case("proxy-authorization"))
+        .map(|(_, value)| value.as_str());
+    let admitted = match (authorizations.next(), authorizations.next()) {
+        (Some(value), None) => shared.proxy_secret.admits(value),
+        _ => false,
+    };
+    if !admitted {
+        tracing::info!(
+            code = refusal::PROXY_AUTHENTICATION,
+            "connector broker refused a connection"
+        );
+        write_refusal(
+            &mut stream,
+            &Refusal::new(407, refusal::PROXY_AUTHENTICATION),
+        )
+        .await?;
+        return Ok(());
+    }
     if !head.method.eq_ignore_ascii_case("CONNECT") {
         write_refusal(&mut stream, &Refusal::forbidden(refusal::CONNECT_REQUIRED)).await?;
         return Ok(());

@@ -170,6 +170,9 @@ jobs:
       - name: Verify macOS server plist fileset
         run: just test-macos-server-plist-fileset-contract
 
+      - name: Verify compile-time embeds are in the Nix Rust source
+        run: just test-rust-nix-source-includes
+
       - name: Verify Linux packages reject /nix/store symlinks
         run: just test-package-store-symlinks
 
@@ -223,6 +226,9 @@ jobs:
       - name: Verify CI runs the served install script
         run: just test-install-script-ci-contract
 
+      - name: Verify the public pages name only install routes that exist
+        run: just test-public-pages-stale-routes
+
       - name: Verify the Homebrew cask is staged for Apple Silicon
         run: just test-stage-homebrew-cask
 
@@ -246,6 +252,9 @@ jobs:
 
       - name: Verify the aarch64 portable packages evaluate
         run: just test-portable-linux-aarch64-eval
+
+      - name: Verify the macOS release bundles the prebuilt codex and sets a time limit
+        run: just test-macos-release-codex-contract
 
       - name: Verify the release gate and daily check workflow structure
         run: just test-public-channels-workflow-contract
@@ -1916,6 +1925,14 @@ jobs:
       # fail with the remedy before the build does.
       - name: Install a native Windows perl for the vendored OpenSSL build
         uses: ./.github/actions/setup-strawberry-perl
+
+      # A Windows-only compile failure (a Unix-only API used outside a
+      # `#[cfg(unix)]` item) fails here, before the JS install and the WebUI
+      # build, instead of deep inside the installer build. The check shares the
+      # release profile's build-script outputs with that build.
+      - name: Type-check the Windows CLI crates
+        shell: bash
+        run: dev-exec just check-cli-windows-x64
 
       - name: Install JS dependencies
         shell: bash

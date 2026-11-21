@@ -29,7 +29,9 @@
 //!   derived from its credentials (Q83, Q89);
 //! - [`account_merge`]: the operator's merge of two accounts (Q82 rule 5);
 //! - [`handover`]: the journals of a handover (Q72, Q92);
-//! - [`on_demand`]: unattended minting by the daemon (Q85).
+//! - [`on_demand`]: unattended minting by the daemon (Q85);
+//! - [`pool`]: an account's pool of credentials, its members (VAR-AREQ3,
+//!   Q124, Q126).
 
 pub mod account_merge;
 pub mod attach;
@@ -39,6 +41,7 @@ pub mod identity;
 pub mod lifecycle;
 pub mod merge;
 pub mod on_demand;
+pub mod pool;
 pub mod selector;
 pub mod view;
 
@@ -73,6 +76,7 @@ pub use merge::{
     same_entry_meta, status_supersedes,
 };
 pub use on_demand::{MintingConfig, OnDemandDecision, OnDemandInput, on_demand_decision};
+pub use pool::{is_pool_member, pool_members};
 pub use selector::{Selector, SelectorError};
 pub use view::{
     AccountListFields, AccountVaultView, CredentialListEntry, HolderListView, HolderStateListView,

@@ -2719,7 +2719,10 @@ fn test_sandbox_hides_root_run_daemons_in_every_posture() {
 /// listed every session of the unauthenticated local Agent Harbor REST
 /// server. A launch reaches no host loopback port by default, and exactly the
 /// ports it names with `with_host_loopback_ports` otherwise (the control that
-/// the probe can reach the host at all).
+/// the probe can reach the host at all), also when its egress is restricted
+/// to an allowlist (Department SaaS Connectors M7d: the named ports were
+/// dropped by the allowlist's deny-by-default chain, which admitted no host
+/// address).
 #[test]
 fn test_sandbox_reaches_only_the_host_loopback_ports_it_names() {
     use std::net::TcpListener;
@@ -2732,7 +2735,28 @@ fn test_sandbox_reaches_only_the_host_loopback_ports_it_names() {
         .tempdir_in("/var/tmp")
         .expect("scratch dir");
 
-    for (label, ports) in [("default", vec![]), ("named", vec![allowed_port])] {
+    // `restricted` and `restricted-dynamic`: the same named port behind the
+    // deny-by-default egress allowlist (the EX8 static-IP chain and the EX8b
+    // dynamic one), the default posture of a launch; the allowlist names
+    // neither the host address nor anything reachable.
+    let restricted_ips = vec!["192.0.2.1".parse::<std::net::IpAddr>().unwrap()];
+    let restricted_hosts = vec!["llm.example.invalid".to_string()];
+    for (label, ports, allow_ips, allow_hosts) in [
+        ("default", vec![], vec![], vec![]),
+        ("named", vec![allowed_port], vec![], vec![]),
+        (
+            "restricted",
+            vec![allowed_port],
+            restricted_ips.clone(),
+            vec![],
+        ),
+        (
+            "restricted-dynamic",
+            vec![allowed_port],
+            vec![],
+            restricted_hosts.clone(),
+        ),
+    ] {
         let out = scratch.path().join(format!("out-{label}.txt"));
         let script = format!(
             r#"
@@ -2761,8 +2785,8 @@ except OSError:
             agentharborfs_interpose_runtime_dir: None,
             allow_containers: false,
             init_files: vec![],
-            egress_allowlist_ips: vec![],
-            egress_allowlist_hosts: vec![],
+            egress_allowlist_ips: allow_ips,
+            egress_allowlist_hosts: allow_hosts,
             dns_upstream: None,
             dns_min_ttl_secs: None,
             resolver_control_fd: None,
@@ -2806,7 +2830,7 @@ except OSError:
                 .find_map(|l| l.strip_prefix(&format!("{key}=")))
                 .map(str::to_string)
         };
-        let expected_allowed = if label == "named" { "ok" } else { "failed" };
+        let expected_allowed = if label == "default" { "failed" } else { "ok" };
         assert_eq!(
             value("allowed").as_deref(),
             Some(expected_allowed),

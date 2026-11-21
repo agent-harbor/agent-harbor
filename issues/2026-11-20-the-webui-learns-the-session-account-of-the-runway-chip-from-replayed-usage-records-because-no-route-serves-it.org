@@ -1,0 +1,57 @@
+#+TITLE: The WebUI learns the session's account (the runway chip's input) from replayed usage records, because no route serves "the account of the latest request"
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-20
+  :observed_in: agent-harbor @ 094976e9ee1 plus the M12c change
+  :area: specs/Session-Viewer-Status-Bar.md § Runway, specs/WebUI-PRD.md WPAR-AREQ3, specs/REST-Service/API.md § Session Usage Summary, webui/shared/src/viewmodel/account-popup-vm.ts
+  :END:
+
+* Observed
+
+  =specs/Session-Viewer-Status-Bar.md= § Segments, "Runway" says the session's
+  account is "the one that served its latest request (the usage record's
+  =account=)" (=[status:proposed]=). The TUI reads it from the usage records it
+  folds. The WebUI holds no usage record and the usage summary
+  (=GET /api/v1/sessions/{id}/usage-summary=) carries only =cost.byAccount=,
+  which is "in key order" and so says which accounts served the session, not
+  which served the latest request.
+
+  M12c reads the =account= and =completedAtMs= of the =llm_usage= events of the
+  session's event stream, which the task details page already subscribes to
+  (=replayRecentEvents=, so a subscriber joining the activity timeline's
+  connection sees the recent window). Two limits follow and nothing in the
+  specs decides them:
+
+  - The replay window is the manager's bounded buffer (256 events). A long
+    session whose last usage record is older than that shows no runway chip until
+    its next request names the account.
+  - The account is learned from a stream the usage summary's own spec says is
+    not the chips' source ("the session event stream's =llm_usage= frames are
+    not the chips' source", WebUI-PRD.md § Where the figures come from, item 1);
+    that sentence concerns the figures, not the account, but it is the only
+    statement about the two streams.
+
+* Expected
+
+  Not specified. Proposed: the usage summary carries the account of the latest
+  request (for example =context.account= or a top-level =account=, absent when no
+  record names one), computed by the server from the same records as the rest of
+  the summary, so the WebUI needs neither the replay window nor the event stream
+  for the runway chip; or the spec states that the event stream is the
+  account's source.
+
+* Evidence
+
+  - =webui/app/src/pages/task-details/task-details-page-vm.ts= (the =observe=
+    subscription), =webui/shared/src/viewmodel/account-popup-vm.ts=
+    (=AccountPopupVM.observe=).
+  - =crates/ah-tui/src/view_model/context_breakdown.rs= (=current_account=).
+  - =crates/ah-rest-api-contract/src/usage_summary.rs= (=by_account=).
+
+* Related
+
+  - Milestone M12c of
+    =milestones/2026-11-04-Status-Row-And-Cost-Meter.milestones.org=.
+  - issues/2026-11-19-the-account-popup-spec-does-not-say-when-it-is-offered-or-in-what-order-its-alternates-come.org

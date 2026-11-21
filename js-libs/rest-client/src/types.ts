@@ -1146,6 +1146,11 @@ export interface Session {
   /** Explicit turn-end/question state; source identifies heuristic estimates. */
   awaiting_input?: boolean | undefined;
   awaiting_input_source?: string | undefined;
+  /**
+   * The compact cost of a list item (REST-Service/API.md § List Sessions); absent
+   * when the caller may not read the usage records or there is no usage source.
+   */
+  cost?: SessionListCost | undefined;
   failure_reason?: string | undefined;
   /**
    * The `outcome:` the session's own report states once it has settled —
@@ -1338,6 +1343,18 @@ export interface InboxResponse {
    * inbox could not be read (their items are left out, not answered).
    */
   degraded?: { server: string; reason: string }[];
+  /**
+   * How far the server has come building the persisted wait state of the
+   * sessions it had before it kept one: the sessions whose wait is complete
+   * (`done`) of all it knows (`total`). Absent once complete, and on a server
+   * that keeps none (specs/REST-Service/API.md § Inbox).
+   */
+  backfill?: { done: number; total: number };
+  /**
+   * How many sessions' wait is not known yet: they may wait without being
+   * listed. Absent when zero.
+   */
+  unknown?: number;
 }
 
 /**
@@ -1923,6 +1940,14 @@ export interface LlmUsageEvent {
   };
   estimated?: boolean;
   source?: string;
+  /**
+   * The credentials account that served the request, when known (the registry
+   * name): the status row's runway chip follows the account of the latest
+   * request (specs/Session-Viewer-Status-Bar.md § Runway).
+   */
+  account?: string;
+  /** When the request completed (Unix milliseconds); orders the records. */
+  completedAtMs?: number;
   sessionId?: string;
   /** Epoch milliseconds. */
   timestamp: number;
@@ -3679,6 +3704,20 @@ export interface ContractContraction {
   rebuiltArtifacts?: string[];
   /** Why repositories were removed; present exactly when one is */
   reason?: string;
+  /** A monorepo path subset the session is focused on (NSP6); focus-only */
+  focus?: ContractPathFocus;
+}
+
+/**
+ * The path subset of one remaining repository a contracted session is
+ * focused on. Focus-only in version 1 (NSP-AREQ11): the whole repository is
+ * still present, so nothing is isolated.
+ */
+export interface ContractPathFocus {
+  repository: string;
+  /** Path prefixes relative to the repository root, sorted and unique */
+  prefixes: string[];
+  isolation: 'focus-only';
 }
 
 /** An admitted execution contract (`sha256:` content-addressed). */
@@ -8816,6 +8855,58 @@ export interface AccountPickerItems {
 }
 
 // =============================================================================
+// Switch Session Account (specs/REST-Service/API.md § Switch Session Account;
+// milestone M12c of the status-row plan). Mirrors `AccountSwitch*` of
+// crates/ah-rest-api-contract and public-repo/api/openapi.json (snake_case wire
+// form; tests/account-switch.test.ts fails when a field is added to or removed
+// from one side only).
+// =============================================================================
+
+/** Why a switch is refused with `409`. */
+export type AccountSwitchRefusalReason = 'pinned' | 'no_alternate' | 'target_not_permitted';
+
+/**
+ * The body of `POST /api/v1/sessions/{id}/account-switch`: the account to
+ * switch to, or the automatic strategy that chooses it; never both, and
+ * neither means the default strategy `balanced`.
+ */
+export interface AccountSwitchRequest {
+  /** `balanced` (the default), `highest-limit` or `round-robin`; `auto` is an alias of `balanced`. */
+  strategy?: string | null;
+  /** The account to move the session to (a bare registry name). */
+  target_account?: string | null;
+}
+
+/** The `200` answer of a switch. */
+export interface AccountSwitchResponse {
+  /** The account the session was on. */
+  previous_account: string;
+  /** The account the session's next request uses. */
+  account: string;
+  /** The strategy that chose `account`, when the choice was automatic. */
+  strategy?: string | null;
+}
+
+/** The `409` body of a refused switch. */
+export interface AccountSwitchRefusal {
+  reason: AccountSwitchRefusalReason;
+  /** The reason in words, for a person (the session stays on its account). */
+  message: string;
+}
+
+/**
+ * A refused or failed switch as the client reads it: the HTTP status (`0` when
+ * the request got no answer), the `409` body's `reason` and the body's `error`
+ * code of the `400`, `429`, `503` and `504` answers (`unknown_strategy`,
+ * `target_and_strategy`, `holder_unreachable`, `holder_timeout`, ...).
+ */
+export interface AccountSwitchFailure {
+  status: number;
+  reason?: AccountSwitchRefusalReason;
+  code?: string;
+}
+
+// =============================================================================
 // Account limits dashboard (specs/Account-Limits-Dashboard.md § REST API)
 // Mirrors crates/ah-rest-api-contract/src/account_limits.rs (snake_case wire
 // form). The enumerated values are strings in the store's spellings, so a
@@ -9061,6 +9152,35 @@ export interface AccountLimits {
   vault_credentials?: AccountVaultCredential[];
   /** Where the one-account answer comes from (AL40); set on `GET /account-limits/{account_id}` only. */
   view?: AccountLimitsView;
+  /**
+   * How long until the account's windows need rotating at the rate the whole
+   * fleet is using them now (AL-AREQ13, milestone M7 of the status-row plan):
+   * computed by the server, so the status row's runway chip and the account
+   * popup render it and hold no rate rule of their own. Absent from a server
+   * that predates it, and for an account with neither window.
+   */
+  runway?: AccountRunways | null;
+}
+
+/**
+ * One window's runway to rotation (AL-AREQ13): where the window stands if the
+ * fleet keeps using the account at the rate of the last 30 minutes.
+ */
+export interface AccountRunway {
+  /** `exhausts_at`, `not_before_reset`, `limited`, `idle` or `unknown`; a client reads another as `unknown`. */
+  state: string;
+  /** For `exhausts_at`, the projected exhaustion; for `limited`, the reset the limit holds until (Unix ms). */
+  at_ms?: number | null;
+  /** The fleet's burn rate of the window in percentage points per hour; `null` while it is not known. */
+  rate_pct_per_hour?: number | null;
+}
+
+/** The runways of an account's account-wide 5-hour and weekly windows and the one that binds. */
+export interface AccountRunways {
+  /** `rolling_5h` or `weekly`: the window with the earliest `exhausts_at`; `null` when none exhausts before it resets. */
+  binding?: string | null;
+  rolling_5h?: AccountRunway | null;
+  weekly?: AccountRunway | null;
 }
 
 /**
@@ -9191,6 +9311,8 @@ export interface AccountVaultCredential {
   in_vault: boolean;
   /** `account_identity_mismatch` or `concurrent_creation` when the operator must act. */
   conflict?: string | null;
+  /** A member of the account's pool (VAR-AREQ3): active, non-reusable, recorded. Absent from an older server. */
+  pool_member?: boolean;
 }
 
 /** A refresh in flight (AL25; spec § "In-flight refreshes"). */
@@ -10180,7 +10302,9 @@ export type ApprovalStepKind =
   | 'payment'
   | 'contract'
   | 'captcha'
-  | 'site_pack';
+  | 'site_pack'
+  | 'site_pack_promotion'
+  | 'site_pack_publication';
 
 /** One labelled fact the person needs to judge the step. */
 export interface ApprovalDetail {
@@ -10524,11 +10648,17 @@ export interface ComputeOrder {
 // computes every figure; a client renders what the summary carries.
 // =============================================================================
 
-/** The SSE event name of a frame that carries a complete {@link SessionUsageSummary}. */
-export const USAGE_SUMMARY_SSE_EVENT = 'summary';
-
-/** The SSE event name of the frame that ends the stream of a finished session. */
-export const USAGE_SUMMARY_END_SSE_EVENT = 'end';
+/**
+ * The compact cost of a session list item (`cost` of each item of
+ * `GET /api/v1/sessions`; REST-Service/API.md § List Sessions, § Session watch
+ * streams). Mirrors `ah_rest_api_contract::SessionListCost`: the same three
+ * fields as the summary's `cost`, with their names, units and meaning.
+ */
+export interface SessionListCost {
+  apiEquivalentMicroUsd: number;
+  realMicroUsd: number;
+  realApproximate: boolean;
+}
 
 /** One row of a cost breakdown (by model, role or account). */
 export interface SessionUsageCostRow {
@@ -10658,17 +10788,62 @@ export interface SessionUsageSummary {
   context?: SessionUsageContext;
 }
 
-/** The data of the `end` frame of the usage-summary stream. */
-export interface UsageSummaryEnd {
-  reason: string;
+// =============================================================================
+// Session watch streams (specs/REST-Service/API.md § Session watch streams,
+// approved 2026-11-17; specs/WebUI-PRD.md WDASH-AREQ1, WPAR-AREQ1)
+// `GET /api/v1/sessions/{id}/watch?level=card|detail` (SSE). The frames are
+// `snapshot` (first, whole) and `change`; every frame carries `sessionId` and
+// `level`. No `id` and no `end`: a reconnect starts with a new snapshot.
+// =============================================================================
+
+/** The two levels a watch stream asks for. */
+export type SessionWatchLevel = 'card' | 'detail';
+
+/** The SSE event name of the first frame of a watch stream. */
+export const SESSION_WATCH_SNAPSHOT_EVENT = 'snapshot';
+
+/** The SSE event name of a later frame of a watch stream. */
+export const SESSION_WATCH_CHANGE_EVENT = 'change';
+
+/**
+ * The card object of a `card` frame: the status, the awaits-input state and the
+ * cost the card displays, the figures of the session's list item. `cost` is
+ * absent when the caller may not read the usage records or there is no usage
+ * source, and then the card shows no chip.
+ */
+export interface SessionWatchCard {
+  status: string;
+  awaitsInput: boolean;
+  cost?: SessionListCost;
 }
 
-/** What a usage-summary stream reports to its consumer. */
-export interface UsageSummaryStreamHandlers {
-  /** A `summary` frame: the whole state, replacing any earlier one. */
-  onSummary: (summary: SessionUsageSummary) => void;
-  /** The `end` frame: the session ended and the server closed the stream. */
-  onEnd?: (end: UsageSummaryEnd) => void;
+/**
+ * A `card` frame's `data`. A `change` is the complete card object (it replaces
+ * the state whole).
+ */
+export interface SessionWatchCardFrame extends SessionWatchCard {
+  sessionId: string;
+  level: 'card';
+}
+
+/**
+ * A `detail` frame's `data`: the card object and the session's summary. The
+ * snapshot carries `summary` whole. A `change` carries `summary` holding only
+ * the summary's top-level fields that changed (`asOfMs` always), each
+ * replacing that field whole, and the card fields when they changed.
+ */
+export interface SessionWatchDetailFrame extends Partial<SessionWatchCard> {
+  sessionId: string;
+  level: 'detail';
+  summary?: Partial<SessionUsageSummary>;
+}
+
+/** What a watch stream reports to its consumer. */
+export interface SessionWatchHandlers {
+  /** The `snapshot` frame: the complete state at the requested level. */
+  onSnapshot: (frame: SessionWatchCardFrame | SessionWatchDetailFrame) => void;
+  /** A `change` frame: the card object, or the changed summary fields. */
+  onChange: (frame: SessionWatchCardFrame | SessionWatchDetailFrame) => void;
   /** The connection broke; the browser reconnects by itself unless the stream is closed. */
   onError?: (closed: boolean) => void;
 }

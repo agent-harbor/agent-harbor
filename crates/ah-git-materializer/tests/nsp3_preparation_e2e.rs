@@ -518,6 +518,7 @@ async fn start_session(
             backend: SandboxKind::Local,
             host_os: "linux".to_string(),
             fallback: None,
+            focus: None,
         })
         .expect("a session view of the published starting point");
     let path = std::env::var("PATH").unwrap_or_default();

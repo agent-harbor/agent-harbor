@@ -209,6 +209,18 @@ pub async fn run_dashboard(deps: TuiDependencies) -> Result<(), Box<dyn std::err
             break;
         }
 
+        // PF-AREQ3 (`specs/Plugin-Framework.md` § Box size): tell the host each
+        // plugin panel's real box, the content rect the last frame drew it into,
+        // once after its first frame and again whenever a frame changed it (a
+        // terminal resize included). It runs on every iteration, and the tick
+        // makes one every 16 ms, so a changed box is sent within a tick of the
+        // frame that changed it; an unchanged one is never resent.
+        if let Some(feed) = &plugin_feed {
+            if let Some(scr) = view_model.analytics_screen.as_mut() {
+                feed.report_boxes(scr);
+            }
+        }
+
         // Use biased select to prefer input events over ticks
         chan::select_biased! {
             recv(rx_ui) -> msg => {
@@ -550,19 +562,9 @@ pub async fn run_dashboard(deps: TuiDependencies) -> Result<(), Box<dyn std::err
                     }
                     Event::Resize(_width, _height) => {
                         let _ = terminal.autoresize();
-                        // X8b: route the panel resize back to the host (contribution/
-                        // resize) so the plugin re-renders to the new box.
-                        if let Some(feed) = &plugin_feed {
-                            if view_model.analytics_open() {
-                                let area = terminal
-                                    .size()
-                                    .map(|s| ratatui::layout::Rect::new(0, 0, s.width, s.height))
-                                    .unwrap_or_default();
-                                if let Some(scr) = view_model.analytics_screen.as_mut() {
-                                    feed.route_resize(scr, area);
-                                }
-                            }
-                        }
+                        // The plugin panels' new boxes are reported after the
+                        // frame drawn below (`report_boxes` at the top of the
+                        // loop), from the layout that frame actually used.
                         // Force full terminal clear on resize: layout changes can leave
                         // stale cells in regions no longer covered by any widget.
                         view_model.needs_full_clear = true;

@@ -38,6 +38,11 @@
 //!   read the broker's exact answer.
 //! - **The token service** refuses every refresh: these bindings are static
 //!   keys, so a refresh would be a defect (`NoRefresh`).
+//! - **The proxy secret** (M7d): the client is given the broker's proxy URL,
+//!   which carries the session's proxy secret as its password, exactly what a
+//!   connector's `HTTPS_PROXY` holds; the hand-written requests carry the
+//!   `Proxy-Authorization` header a client derives from it
+//!   (`Fixture::proxy_authorization`).
 //!
 //! Not covered here: the OAuth refresh-and-reseal test
 //! (`the_broker_refreshes_an_expired_oauth_token_and_reseals_it`), which needs
@@ -55,7 +60,8 @@ use ah_credential_broker::relay::{
     RefreshedTokens, TokenRefreshError,
 };
 use llm_api_proxy::connector_broker::{
-    BrokerUpstream, ConnectorBrokerConfig, ConnectorEgressBroker, REFUSAL_HEADER, RelayHandle,
+    BrokerUpstream, ConnectorBrokerConfig, ConnectorEgressBroker, PROXY_USERNAME, ProxySecret,
+    REFUSAL_HEADER, RelayHandle,
 };
 use llm_api_proxy::mitm::{GeneratedCa, generate_ca, issue_server_certificate};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -259,6 +265,7 @@ struct Fixture {
     unrelated: MockSaas,
     proxy: String,
     proxy_addr: SocketAddr,
+    proxy_secret: ProxySecret,
     relay: RelayHandle,
 }
 
@@ -294,11 +301,13 @@ impl Fixture {
             .route(UNTRUSTED_HOST, untrusted.addr)
             .route(SESSION_SIGNED_HOST, session_signed.addr)
             .route(UNRELATED_HOST, unrelated.addr);
+        let proxy_secret = ProxySecret::generate();
         let broker = ConnectorEgressBroker::bind(
             ConnectorBrokerConfig {
                 listen_addr: "127.0.0.1:0".parse().unwrap(),
                 session_ca: session_ca.clone(),
                 upstream,
+                proxy_secret: proxy_secret.clone(),
             },
             relay,
             NoRefresh,
@@ -318,8 +327,22 @@ impl Fixture {
             unrelated,
             proxy,
             proxy_addr,
+            proxy_secret,
             relay,
         }
+    }
+
+    /// The `Proxy-Authorization` header a client derives from the proxy URL
+    /// (`Basic`, RFC 7617), as one request line.
+    fn proxy_authorization(&self) -> String {
+        basic_proxy_authorization(PROXY_USERNAME, self.proxy_secret.expose())
+    }
+
+    /// `request` (a raw proxy request ending in a blank line) with this
+    /// session's `Proxy-Authorization` header after its request line.
+    fn authorized(&self, request: &str) -> String {
+        let (line, rest) = request.split_once("\r\n").expect("a request line");
+        format!("{line}\r\n{}{rest}", self.proxy_authorization())
     }
 
     /// A client that knows only the proxy, the per-session CA and the
@@ -601,6 +624,7 @@ async fn the_broker_verifies_the_upstream_certificate() {
             listen_addr: "127.0.0.1:0".parse().unwrap(),
             session_ca: fx.session_ca.clone(),
             upstream: BrokerUpstream::with_roots_pem(fx.session_ca.cert_pem.clone()),
+            proxy_secret: ProxySecret::generate(),
         },
         relay,
         NoRefresh,
@@ -610,6 +634,15 @@ async fn the_broker_verifies_the_upstream_certificate() {
         refused.is_err(),
         "a broker trusting its own CA upstream does not start"
     );
+}
+
+/// `Proxy-Authorization: Basic base64(user:password)`, CRLF-terminated.
+fn basic_proxy_authorization(user: &str, password: &str) -> String {
+    use base64::Engine as _;
+    format!(
+        "Proxy-Authorization: Basic {}\r\n",
+        base64::engine::general_purpose::STANDARD.encode(format!("{user}:{password}"))
+    )
 }
 
 /// Send `request` raw to the broker and return its status line and refusal id.
@@ -656,7 +689,7 @@ async fn a_connect_to_a_host_no_connector_allows_is_refused() {
         ),
     ];
     for (request, code) in &cases {
-        let (status, refused) = raw_proxy_request(fx.proxy_addr, request).await;
+        let (status, refused) = raw_proxy_request(fx.proxy_addr, &fx.authorized(request)).await;
         assert!(status.starts_with("HTTP/1.1 403"), "{request:?}: {status}");
         assert_eq!(refused, *code, "{request:?}");
     }
@@ -691,8 +724,10 @@ async fn open_tunnel(
     let mut stream = TcpStream::connect(fx.proxy_addr).await.expect("connect to the broker");
     stream
         .write_all(
-            format!("CONNECT {connect_host}:443 HTTP/1.1\r\nHost: {connect_host}:443\r\n\r\n")
-                .as_bytes(),
+            fx.authorized(&format!(
+                "CONNECT {connect_host}:443 HTTP/1.1\r\nHost: {connect_host}:443\r\n\r\n"
+            ))
+            .as_bytes(),
         )
         .await
         .expect("send CONNECT");
@@ -870,4 +905,134 @@ async fn a_tunnel_carries_requests_to_its_connect_host_only() {
         "the sibling host saw no request"
     );
     assert_eq!(fx.lends().await, 1);
+}
+
+/// Department SaaS Connectors M7d (the M7c open item "who may reach the
+/// listener"): the broker's loopback listener answers only a connection whose
+/// first request carries the session's proxy secret. Without it (no header, a
+/// wrong password, the right password under another scheme, malformed Basic,
+/// or the header twice) the broker answers `407` with its refusal id and a
+/// `Basic` challenge, before it even looks at the target, so an unlisted
+/// host gets the same answer as an allowed one; nothing is dialled and
+/// nothing is lent. With the secret the same `CONNECT` is answered `200`, and
+/// a real client given the proxy URL without its userinfo cannot use it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_broker_admits_only_a_client_holding_the_session_proxy_secret() {
+    use base64::Engine as _;
+    let fx = Fixture::start().await;
+    let connect = |host: &str, auth: &str| {
+        format!("CONNECT {host}:443 HTTP/1.1\r\nHost: {host}:443\r\n{auth}\r\n")
+    };
+    let secret = fx.proxy_secret.expose().to_string();
+    let wrong = format!("{}0", &secret[..secret.len() - 1]);
+    let cases = [
+        ("no Proxy-Authorization", connect(API_HOST, "")),
+        (
+            "a wrong secret",
+            connect(API_HOST, &basic_proxy_authorization(PROXY_USERNAME, &wrong)),
+        ),
+        (
+            "the secret as the username, no password",
+            connect(API_HOST, &basic_proxy_authorization(&secret, "")),
+        ),
+        (
+            "the secret under the Bearer scheme",
+            connect(
+                API_HOST,
+                &format!("Proxy-Authorization: Bearer {secret}\r\n"),
+            ),
+        ),
+        (
+            "the secret in Basic without base64",
+            connect(
+                API_HOST,
+                &format!("Proxy-Authorization: Basic {PROXY_USERNAME}:{secret}\r\n"),
+            ),
+        ),
+        (
+            "the right header twice",
+            connect(API_HOST, &format!("{0}{0}", fx.proxy_authorization())),
+        ),
+        (
+            "the right secret with a trailing byte",
+            connect(
+                API_HOST,
+                &format!(
+                    "Proxy-Authorization: Basic {}\r\n",
+                    base64::engine::general_purpose::STANDARD
+                        .encode(format!("{PROXY_USERNAME}:{secret}x"))
+                ),
+            ),
+        ),
+        ("an unlisted host, no secret", connect(UNRELATED_HOST, "")),
+    ];
+    for (label, request) in &cases {
+        let mut stream = TcpStream::connect(fx.proxy_addr).await.expect("connect to the broker");
+        stream.write_all(request.as_bytes()).await.expect("send");
+        // A refusal closes the connection; a broker that admitted the request
+        // would keep it open for the tunnel, so the read is bounded.
+        let mut answer = Vec::new();
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            stream.read_to_end(&mut answer),
+        )
+        .await;
+        let answer = String::from_utf8_lossy(&answer).to_string();
+        assert!(answer.starts_with("HTTP/1.1 407"), "{label}: {answer}");
+        assert!(
+            answer.contains(&format!(
+                "{REFUSAL_HEADER}: connector_broker_proxy_authentication_required"
+            )),
+            "{label}: {answer}"
+        );
+        assert!(
+            answer.to_ascii_lowercase().contains("proxy-authenticate: basic"),
+            "{label}: {answer}"
+        );
+        assert!(
+            !answer.contains(&secret),
+            "{label}: the answer echoes no secret"
+        );
+    }
+
+    // With the secret, the same CONNECT opens the tunnel.
+    let mut stream = TcpStream::connect(fx.proxy_addr).await.expect("connect to the broker");
+    stream
+        .write_all(connect(API_HOST, &fx.proxy_authorization()).as_bytes())
+        .await
+        .expect("send");
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        let mut byte = [0_u8; 1];
+        stream.read_exact(&mut byte).await.expect("read the CONNECT answer");
+        head.push(byte[0]);
+    }
+    assert!(
+        head.starts_with(b"HTTP/1.1 200"),
+        "{}",
+        String::from_utf8_lossy(&head)
+    );
+    drop(stream);
+
+    // A real client given the proxy without its userinfo cannot use it.
+    let bare = format!("http://{}", fx.proxy_addr);
+    let client = reqwest::Client::builder()
+        .use_rustls_tls()
+        .tls_built_in_root_certs(false)
+        .add_root_certificate(
+            reqwest::Certificate::from_pem(fx.session_ca.cert_pem.as_bytes()).expect("session CA"),
+        )
+        .proxy(reqwest::Proxy::https(bare.as_str()).expect("proxy"))
+        .build()
+        .expect("client");
+    let refused = client
+        .get(format!("https://{API_HOST}/v1/charges"))
+        .header("Authorization", format!("Bearer {}", placeholder()))
+        .send()
+        .await;
+    assert!(refused.is_err(), "the tunnel is not opened: {refused:?}");
+
+    assert_eq!(fx.api.connections(), 0, "nothing was dialled");
+    assert_eq!(fx.unrelated.connections(), 0);
+    assert_eq!(fx.lends().await, 0, "nothing was lent");
 }

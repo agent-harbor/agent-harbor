@@ -57,6 +57,8 @@ pub mod loss_backtest;
 pub mod onboarding;
 pub mod opencode_login;
 pub mod outbound_guard;
+pub mod pool_admission;
+pub mod pool_claim;
 pub mod profile_safe;
 pub mod projection;
 pub mod provider_headers;

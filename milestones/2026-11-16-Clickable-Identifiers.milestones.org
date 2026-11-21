@@ -160,16 +160,16 @@ Serves =CLK-AREQ1=, =CLK-AREQ2= (the mechanism), =CLK-AREQ5=, =CLK-AREQ9=.
 *** Verification
 - test_name: test_registry_lookup_zero_one_many
   description: Known token returns its targets; unknown returns none; a token with two candidates returns both in ranked order; updates and removals from a source are visible to the next lookup.
-  status: pending
+  status: passing
   file: crates/ah-identifiers/tests/registry.rs
   negative_control: A token of identifier shape that is not registered is never returned as a target.
 - test_name: test_annotation_stage_marks_grid_rows_and_event_text_identically
   description: The same text delivered once as PTY output and once as a thought event yields the same kind, target and relative span.
-  status: pending
+  status: passing
   file: crates/ah-recorder/tests/annotation_stage.rs
 - test_name: test_no_identifier_detection_outside_the_annotation_stage
   description: A source scan (the review check of CLK-AREQ9) finds no second path or identifier recognizer in ah-serve, ah-tui or webui.
-  status: pending
+  status: passing
   file: crates/ah-recorder/tests/single_recognition_point.rs
   falsifying_mutation: Reintroducing a per-seam resolver in handle_recorder_connection makes it fail.
 - test_name: e2e_file_path_click_still_opens_on_every_surface

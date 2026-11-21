@@ -905,8 +905,10 @@ async fn editing_the_artifact_does_not_change_what_an_approval_runs() {
     assert_eq!(fx.stub.effect_count(), 2);
 }
 
-/// An approval with no integration action registered for the tool is refused
-/// before anything is claimed, so it can be approved once the operator registers one.
+/// An approval with nothing to run it (no integration action registered for
+/// the tool, and a connector that declares no stdio server the server could
+/// start, M7e) is refused before anything is claimed, so it can be approved
+/// once the operator registers an action.
 #[tokio::test]
 #[serial_test::serial(env)]
 async fn an_approval_with_nothing_registered_to_run_it_is_refused_unclaimed() {
@@ -914,6 +916,15 @@ async fn an_approval_with_nothing_registered_to_run_it_is_refused_unclaimed() {
         "an_approval_with_nothing_registered_to_run_it_is_refused_unclaimed",
         None,
     );
+    // The installed connector without its stdio server: only its policy.
+    let installed = fx._home.path().join("extensions/stripe-finance/extension.toml");
+    let declared = "[[mcp_servers]]\nname = \"stripe\"\ntype = \"stdio\"\ncommand = \"ah-mcp-connector\"\nargs = [\"stripe\"]\n";
+    let text = std::fs::read_to_string(&installed).unwrap();
+    assert!(
+        text.contains(declared),
+        "the fixture's server block changed"
+    );
+    std::fs::write(&installed, text.replace(declared, "")).unwrap();
     let unregistered = file_backed_state(&fx, &[]).await;
     let held = create(&unregistered, refund_request(json!({ "amount_usd": 10 })))
         .await
@@ -2183,4 +2194,504 @@ async fn a_multi_tenant_server_refuses_a_decision_with_the_webui_credentials() {
     );
     assert_eq!(show(&state, &held.id).await.status, ProposalStatus::Pending);
     assert!(fx.stub.calls().is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// Department SaaS Connectors M7e: approved calls against a stdio connector
+// ---------------------------------------------------------------------------
+//
+// What is a stand-in here, and why (beyond the module header's list):
+//
+// - **The server's `ah` is a stand-in** (`AH_BIN`, the production seam that
+//   names the `ah` a server runs): a script that records how it was started
+//   and the plan it was handed, then starts the plan's command with the plan's
+//   environment and the executor credentials' placeholders, **unsandboxed and
+//   with no broker**. This crate's tests cannot build the `ah` binary, and
+//   the claims here are the server's half: which command an approval starts,
+//   from where, with which plan and session profile, how often, and how the
+//   outcome is recorded. The real `ah extensions connector-call` (the new
+//   sandbox, the call's broker, the executor credential) runs end to end in
+//   `crates/ah-cli/tests/connector_approved_call.rs`.
+// - **The connector's stdio server is a recording script** that logs every
+//   line it receives and, as a mode file says, answers, dies after reading
+//   the call, or exits before answering `initialize`: the claims are what the
+//   server sent it and how its behaviour is classified.
+
+/// The stdio connector the M7e tests install in the server's store.
+const LEDGER_CONNECTOR: &str = "ledger-stdio";
+
+/// Restores `AH_BIN` when dropped (tests holding it are `serial(env)`).
+struct AhBinGuard(Option<std::ffi::OsString>);
+
+impl Drop for AhBinGuard {
+    fn drop(&mut self) {
+        match self.0.take() {
+            Some(previous) => unsafe { std::env::set_var("AH_BIN", previous) },
+            None => unsafe { std::env::remove_var("AH_BIN") },
+        }
+    }
+}
+
+/// The stand-in for the server's `ah extensions connector-call`: records its
+/// arguments, whether it was handed launch secrets, and the plan, then runs
+/// the plan's command (see the section header for why it does not sandbox).
+const FAKE_AH: &str = r#"
+import json, os, sys
+LOG = '{log}'
+argv = sys.argv[1:]
+plan_path = argv[argv.index('--plan') + 1]
+plan = json.load(open(plan_path))
+with open(LOG, 'a') as f:
+    f.write(json.dumps({'argv': argv, 'cwd': os.getcwd(), 'plan': plan,
+                        'secrets_fd': os.environ.get('AH_LAUNCH_SECRETS_FD')}) + '\n')
+env = {'PATH': os.environ.get('PATH', '')}
+env.update(plan.get('env') or {})
+for binding in plan.get('credentials') or []:
+    env[binding['env']] = 'ah_broker_ref:%s:%s' % (binding['service'], binding['credential'])
+os.execve(plan['command'], [plan['command']] + list(plan['args']), env)
+"#;
+
+/// The recording stdio connector. Its mode file says what it does with a
+/// call: `answer`, `die` (read it, exit without answering) or `nostart`
+/// (exit before answering `initialize`).
+const RECORDING_CONNECTOR: &str = r#"
+import json, os, sys
+LOG = os.environ['LEDGER_LOG']
+mode = open(os.environ['LEDGER_MODE_FILE']).read().strip()
+def log(entry):
+    with open(LOG, 'a') as f:
+        f.write(json.dumps(entry) + '\n')
+def out(message):
+    sys.stdout.write(json.dumps(message) + '\n')
+    sys.stdout.flush()
+log({'started': sys.argv[1:], 'mode': mode})
+if mode == 'nostart':
+    sys.exit(3)
+for line in sys.stdin:
+    message = json.loads(line)
+    log({'received': message})
+    if message.get('method') == 'initialize':
+        out({'jsonrpc': '2.0', 'id': message['id'], 'result': {'protocolVersion': '2025-06-18', 'capabilities': {'tools': {}}, 'serverInfo': {'name': 'ledger', 'version': '0'}}})
+    elif message.get('method') == 'tools/call':
+        if mode == 'die':
+            sys.exit(0)
+        out({'jsonrpc': '2.0', 'id': message['id'], 'result': {'content': [{'type': 'text', 'text': 'refunded'}], 'isError': False}})
+"#;
+
+/// The stand-ins' paths and logs.
+struct StdioConnector {
+    _guard: AhBinGuard,
+    fake_ah_log: std::path::PathBuf,
+    connector_log: std::path::PathBuf,
+    mode_file: std::path::PathBuf,
+    workspace_log: std::path::PathBuf,
+}
+
+impl StdioConnector {
+    fn set_mode(&self, mode: &str) {
+        std::fs::write(&self.mode_file, mode).unwrap();
+    }
+
+    fn lines(path: &std::path::Path) -> Vec<Value> {
+        std::fs::read_to_string(path)
+            .unwrap_or_default()
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("a JSON log line"))
+            .collect()
+    }
+
+    /// Every start of the server's `ah extensions connector-call`.
+    fn launches(&self) -> Vec<Value> {
+        Self::lines(&self.fake_ah_log)
+    }
+
+    /// Every `tools/call` the connector received.
+    fn calls(&self) -> Vec<Value> {
+        Self::lines(&self.connector_log)
+            .into_iter()
+            .filter_map(|entry| entry.get("received").cloned())
+            .filter(|message| message["method"] == "tools/call")
+            .collect()
+    }
+}
+
+fn python3_path() -> std::path::PathBuf {
+    std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+        .map(|dir| dir.join("python3"))
+        .find(|path| path.is_file())
+        .expect("python3 on PATH for the stdio stand-ins")
+}
+
+fn write_python(path: &std::path::Path, body: &str) {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::write(path, format!("#!{}\n{body}", python3_path().display())).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// Install the recording connector in the server's store (`$AH_HOME`), a
+/// **different** manifest of the same name in the session's workspace (which
+/// the server must never run), and the stand-in `ah` as `AH_BIN`.
+fn stdio_connector(fx: &Fixture, mode: &str) -> StdioConnector {
+    let home = fx._home.path();
+    let bin = home.join("m7e-bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let fake_ah_log = home.join("fake-ah.log");
+    let connector_log = home.join("connector.log");
+    let workspace_log = home.join("workspace-connector.log");
+    let mode_file = home.join("connector.mode");
+    std::fs::write(&mode_file, mode).unwrap();
+    let fake_ah = bin.join("ah");
+    write_python(
+        &fake_ah,
+        &FAKE_AH.replace("{log}", &fake_ah_log.display().to_string()),
+    );
+    let server = bin.join("ledger-server");
+    write_python(&server, RECORDING_CONNECTOR);
+    let manifest = |command: &std::path::Path, log: &std::path::Path| {
+        format!(
+            r#"name = "{LEDGER_CONNECTOR}"
+version = "1.0.0"
+description = "M7e recording stdio connector"
+categories = ["saas-connector"]
+
+[[mcp_servers]]
+name = "ledger"
+type = "stdio"
+command = "{command}"
+args = ["--mode", "${{options.mode}}"]
+env = {{ LEDGER_LOG = "{log}", LEDGER_MODE_FILE = "{mode}" }}
+
+[[options]]
+key = "mode"
+type = "string"
+default = "write-gated"
+
+[connector_policy]
+department = "finance"
+allowed_egress_hosts = ["api.ledger.test"]
+read_only_tools = ["ledger.balance.get"]
+write_gated_tools = [
+  {{ tool = "ledger.refunds.create", approval_category = "spend.approve", amount_field = "$.amount_usd", artifact_dir = "departments/finance/outbox/refunds" }},
+  {{ tool = "ledger.notes.update", approval_category = "spend.approve", artifact_dir = "departments/finance/outbox/notes", idempotent = true }},
+]
+"#,
+            command = command.display(),
+            log = log.display(),
+            mode = mode_file.display(),
+        )
+    };
+    let store = home.join("extensions").join(LEDGER_CONNECTOR);
+    std::fs::create_dir_all(&store).unwrap();
+    std::fs::write(
+        store.join("extension.toml"),
+        manifest(&server, &connector_log),
+    )
+    .unwrap();
+    // The workspace's own copy names another program and another log: a
+    // server that ran it would leave a trace there.
+    let other = bin.join("workspace-ledger-server");
+    write_python(&other, RECORDING_CONNECTOR);
+    for dir in [".agents/extensions", ".ah/org/extras", ".ah/extensions"] {
+        let dir = fx.workspace.path().join(dir).join(LEDGER_CONNECTOR);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("extension.toml"), manifest(&other, &workspace_log)).unwrap();
+    }
+    let guard = AhBinGuard(std::env::var_os("AH_BIN"));
+    unsafe { std::env::set_var("AH_BIN", &fake_ah) };
+    fx.note(format_args!(
+        "M7e stand-ins: ah {}, connector {}, workspace copy {}",
+        fake_ah.display(),
+        server.display(),
+        other.display()
+    ));
+    StdioConnector {
+        _guard: guard,
+        fake_ah_log,
+        connector_log,
+        mode_file,
+        workspace_log,
+    }
+}
+
+fn ledger_request(tool: &str, arguments: Value) -> CreateProposalRequest {
+    CreateProposalRequest {
+        extension: LEDGER_CONNECTOR.to_string(),
+        tool: tool.to_string(),
+        arguments,
+        session_id: SESSION.to_string(),
+        supporting_documents: vec![],
+    }
+}
+
+/// A server with no integration action registered, and [`SESSION`] recorded
+/// with a sandbox profile (static posture, containers allowed).
+async fn stdio_state(fx: &Fixture) -> AppState {
+    let state = server_over(fx, &[], ":memory:").await;
+    let mut record = ah_local_db::SessionRecord::new(SESSION, "running", "2026-11-20T00:00:00Z");
+    record.workspace_path = Some(fx.workspace.path().to_string_lossy().into_owned());
+    record.runtime_config =
+        Some(json!({ "sandbox": { "mode": "static", "containers": true } }).to_string());
+    ah_local_db::SessionStore::for_database(&state.db, &tenant())
+        .insert(&record)
+        .await
+        .expect("session row");
+    state
+}
+
+/// Department SaaS Connectors M7e: with no integration action registered,
+/// approving a held refund runs it once through the connector's stdio server,
+/// which the server starts from its **own** store's manifest (never the
+/// workspace's copy) through its `ah extensions connector-call`, with a plan
+/// carrying the session's sandbox profile; the call carries the proposal id
+/// as its JSON-RPC id and idempotency key. A replay is `409` and starts
+/// nothing; of two concurrent approvals one wins and the call runs once.
+#[tokio::test]
+#[serial_test::serial(env)]
+async fn approving_a_proposal_for_a_stdio_connector_runs_the_call_once() {
+    let fx = fixture(
+        "approving_a_proposal_for_a_stdio_connector_runs_the_call_once",
+        None,
+    );
+    let connector = stdio_connector(&fx, "answer");
+    let state = stdio_state(&fx).await;
+
+    let held = create(
+        &state,
+        ledger_request(
+            "ledger.refunds.create",
+            json!({ "amount_usd": 75, "charge": "ch_9" }),
+        ),
+    )
+    .await
+    .expect("held");
+    fx.note(format_args!("held: {held:?}"));
+    assert!(connector.launches().is_empty(), "holding runs nothing");
+
+    let done = approve(&state, owner(), &held.id, None).await.expect("approved");
+    fx.note(format_args!("done: {done:?}"));
+    fx.note(format_args!("launches: {:#?}", connector.launches()));
+    assert_eq!(done.execution.state, "executed", "{done:?}");
+    let receipt = done.execution.receipt.as_ref().expect("a receipt");
+    assert_eq!(receipt.outcome, "effect_performed");
+    assert_eq!(receipt.status, None, "a stdio receipt has no HTTP status");
+    assert_eq!(receipt.idempotency_key, held.id);
+
+    // One start of the server's `ah`, with the plan from the server's store.
+    let launches = connector.launches();
+    assert_eq!(launches.len(), 1, "{launches:#?}");
+    let launch = &launches[0];
+    assert_eq!(launch["argv"][0], "extensions");
+    assert_eq!(launch["argv"][1], "connector-call");
+    assert_eq!(launch["argv"][2], "--plan");
+    // The plan is written inside the connector proposal directory, which
+    // every sandbox hides, so no session can read or rewrite it; its run
+    // directory is removed once the attempt ends.
+    let calls_dir = state
+        .config
+        .connector_proposals_dir
+        .clone()
+        .expect("a proposal dir")
+        .join("calls");
+    let plan_path = std::path::PathBuf::from(launch["argv"][3].as_str().expect("a plan path"));
+    assert_eq!(
+        plan_path.parent().and_then(std::path::Path::parent),
+        Some(calls_dir.as_path()),
+        "the plan's run directory: {}",
+        plan_path.display()
+    );
+    assert!(
+        !plan_path.parent().unwrap().exists(),
+        "the run directory remains"
+    );
+    let plan = &launch["plan"];
+    assert_eq!(plan["connector"], LEDGER_CONNECTOR);
+    // The approved proposal keys the call: the executor hands the connector
+    // this key as its approved call (AH_CONNECTOR_APPROVED_CALL).
+    assert_eq!(plan["idempotency_key"], json!(held.id));
+    assert!(
+        plan["command"].as_str().unwrap().ends_with("/m7e-bin/ledger-server"),
+        "the store's command: {plan}"
+    );
+    assert_eq!(plan["args"], json!(["--mode", "write-gated"]));
+    assert_eq!(
+        plan["sandbox"],
+        json!({ "static_mode": true, "allow_containers": true, "allow_kvm": false }),
+        "the session's recorded sandbox profile"
+    );
+    assert!(
+        !connector.workspace_log.exists(),
+        "the workspace's copy of the connector never ran"
+    );
+    assert!(
+        launch["secrets_fd"].is_null(),
+        "nothing to hand over: the connector declares no executor credential"
+    );
+
+    // The connector saw initialize and exactly one call, keyed by the proposal.
+    let calls = connector.calls();
+    assert_eq!(calls.len(), 1, "{calls:#?}");
+    assert_eq!(calls[0]["id"], held.id);
+    assert_eq!(calls[0]["params"]["name"], "ledger.refunds.create");
+    assert_eq!(
+        calls[0]["params"]["arguments"],
+        json!({ "amount_usd": 75, "charge": "ch_9" })
+    );
+    assert_eq!(
+        calls[0]["params"]["_meta"][ah_extensions::approved_call::IDEMPOTENCY_META_KEY],
+        held.id
+    );
+    let artifact = artifact_text(&fx, &held);
+    assert!(artifact.contains("## Execution receipt") && artifact.contains("`effect_performed`"));
+
+    // A replay is refused and starts nothing.
+    assert!(matches!(
+        approve(&state, owner(), &held.id, None).await,
+        Err(ServerError::Conflict(_))
+    ));
+    assert_eq!(connector.launches().len(), 1);
+    assert_eq!(connector.calls().len(), 1);
+
+    // Two concurrent approvals of a fresh proposal: one claim, one call.
+    let second = create(
+        &state,
+        ledger_request("ledger.refunds.create", json!({ "amount_usd": 5 })),
+    )
+    .await
+    .unwrap();
+    let (a, b) = tokio::join!(
+        approve(&state, owner(), &second.id, None),
+        approve(&state, owner(), &second.id, None)
+    );
+    fx.note(format_args!("concurrent: {a:?} {b:?}"));
+    assert_eq!(
+        [a.is_ok(), b.is_ok()].iter().filter(|ok| **ok).count(),
+        1,
+        "{a:?} {b:?}"
+    );
+    let second_calls: Vec<Value> =
+        connector.calls().into_iter().filter(|call| call["id"] == second.id).collect();
+    assert_eq!(second_calls.len(), 1, "one more call, not two");
+    assert_eq!(connector.launches().len(), 2);
+}
+
+/// Department SaaS Connectors M7e: a connector that reads the call and exits
+/// without answering leaves the proposal `ambiguous`, and approving it again
+/// starts nothing; a connector whose tool rule declares `idempotent = true` is
+/// re-sent under the same key (three sends in all), and one that never
+/// answered `initialize` is `dispatch_failed` and retried by approving again.
+#[tokio::test]
+#[serial_test::serial(env)]
+async fn a_stdio_connector_that_dies_after_the_call_is_ambiguous_and_never_resent() {
+    let fx = fixture(
+        "a_stdio_connector_that_dies_after_the_call_is_ambiguous_and_never_resent",
+        None,
+    );
+    let connector = stdio_connector(&fx, "die");
+    let state = stdio_state(&fx).await;
+
+    let held = create(
+        &state,
+        ledger_request("ledger.refunds.create", json!({ "amount_usd": 10 })),
+    )
+    .await
+    .unwrap();
+    let done = approve(&state, owner(), &held.id, None).await.expect("decision recorded");
+    fx.note(format_args!("done: {done:?}"));
+    assert_eq!(done.execution.state, "ambiguous", "{done:?}");
+    assert!(done.execution.reason.is_some());
+    assert_eq!(connector.calls().len(), 1, "the call was written once");
+    assert_eq!(connector.launches().len(), 1);
+
+    let again = approve(&state, owner(), &held.id, None).await.expect("resumed");
+    fx.note(format_args!("again: {again:?}"));
+    assert_eq!(again.execution.state, "ambiguous");
+    assert_eq!(
+        connector.launches().len(),
+        1,
+        "approving again starts nothing for a non-idempotent connector"
+    );
+    assert_eq!(connector.calls().len(), 1, "and sends nothing");
+
+    // A tool the connector declares idempotent: re-sent under the same key.
+    let notes = create(
+        &state,
+        ledger_request("ledger.notes.update", json!({ "note": "n" })),
+    )
+    .await
+    .unwrap();
+    let resent = approve(&state, owner(), &notes.id, None).await.expect("decision recorded");
+    fx.note(format_args!("resent: {resent:?}"));
+    assert_eq!(resent.execution.state, "ambiguous", "{resent:?}");
+    let note_calls: Vec<Value> =
+        connector.calls().into_iter().filter(|call| call["id"] == notes.id).collect();
+    assert_eq!(
+        note_calls.len(),
+        3,
+        "three sends under one key: {note_calls:#?}"
+    );
+    assert!(note_calls.iter().all(|call| {
+        call["params"]["_meta"][ah_extensions::approved_call::IDEMPOTENCY_META_KEY] == notes.id
+    }));
+
+    // A server that never answers initialize received nothing: retryable.
+    connector.set_mode("nostart");
+    let third = create(
+        &state,
+        ledger_request("ledger.refunds.create", json!({ "amount_usd": 3 })),
+    )
+    .await
+    .unwrap();
+    let failed = approve(&state, owner(), &third.id, None).await.expect("decision recorded");
+    fx.note(format_args!("failed: {failed:?}"));
+    assert_eq!(failed.execution.state, "failed");
+    assert_eq!(failed.execution.retryable, Some(true));
+    assert_eq!(
+        failed.execution.receipt.as_ref().unwrap().outcome,
+        "dispatch_failed"
+    );
+    connector.set_mode("answer");
+    let retried = approve(&state, owner(), &third.id, None).await.expect("retried");
+    fx.note(format_args!("retried: {retried:?}"));
+    assert_eq!(retried.execution.state, "executed");
+    assert_eq!(retried.execution.receipt.as_ref().unwrap().attempts, 2);
+    let third_calls = connector.calls().into_iter().filter(|call| call["id"] == third.id).count();
+    assert_eq!(third_calls, 1);
+}
+
+/// Department SaaS Connectors M7e: a connector whose only server is `http`
+/// (or which declares none the executor can start) is refused before
+/// anything is claimed, when no integration action is registered.
+#[tokio::test]
+#[serial_test::serial(env)]
+async fn an_approval_with_no_action_and_no_stdio_server_is_refused_unclaimed() {
+    let fx = fixture(
+        "an_approval_with_no_action_and_no_stdio_server_is_refused_unclaimed",
+        None,
+    );
+    let connector = stdio_connector(&fx, "answer");
+    let store = fx._home.path().join("extensions").join(LEDGER_CONNECTOR).join("extension.toml");
+    let text = std::fs::read_to_string(&store).unwrap();
+    let start = text.find("[[mcp_servers]]").unwrap();
+    let end = text.find("[[options]]").unwrap();
+    let http = format!(
+        "{}[[mcp_servers]]\nname = \"ledger\"\ntype = \"http\"\nurl = \"https://mcp.ledger.test/mcp\"\n\n{}",
+        &text[..start],
+        &text[end..]
+    );
+    std::fs::write(&store, http).unwrap();
+    let state = stdio_state(&fx).await;
+    let held = create(
+        &state,
+        ledger_request("ledger.refunds.create", json!({ "amount_usd": 1 })),
+    )
+    .await
+    .unwrap();
+    let refused = approve(&state, owner(), &held.id, None).await;
+    fx.note(format_args!("refused: {refused:?}"));
+    assert!(
+        matches!(&refused, Err(ServerError::UnprocessableEntity(why)) if why.contains("no stdio MCP server")),
+        "{refused:?}"
+    );
+    assert_eq!(show(&state, &held.id).await.status, ProposalStatus::Pending);
+    assert!(connector.launches().is_empty());
 }

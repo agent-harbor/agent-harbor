@@ -63,7 +63,7 @@ const LIVE_RECORDER_POLL_INTERVAL: Duration = Duration::from_secs(2);
 /// flush.
 ///
 /// This is deliberately NOT `overall_timeout`
-/// (= `client::DEFAULT_DAEMON_DISCOVERY_TIMEOUT`, 120 s). That budget belongs
+/// (= `client::daemon_discovery_timeout()`, 120 s by default). That budget belongs
 /// to daemon *discovery* at session START, where waiting two minutes for a
 /// cold daemon to become ready is the right trade because the session cannot
 /// proceed without it. `close` is the opposite situation on all three counts:
@@ -2697,7 +2697,7 @@ impl DaemonSessionClient {
             // `ensure_daemon_running`). The previous 5s budget was the
             // documented cause of per-command recording failing to reach its
             // own healthy daemon under concurrent load.
-            overall_timeout: crate::client::DEFAULT_DAEMON_DISCOVERY_TIMEOUT,
+            overall_timeout: crate::client::daemon_discovery_timeout(),
             runner_protocol_version: runner_protocol_version_from_env(),
         }
     }
@@ -3109,10 +3109,10 @@ pub async fn connect_recorder_to_daemon(
         spawn_env,
         expected_version: None,
         version_match: crate::client::PayloadVersionMatch::Exact,
-        // Generous cold-start budget (see DEFAULT_DAEMON_DISCOVERY_TIMEOUT): a
+        // Generous cold-start budget (see `daemon_discovery_timeout`): a
         // busy host starves the daemon's init, and a transient init crash is
         // respawned inside `ensure_daemon_running`. 5s was too short under load.
-        overall_timeout: crate::client::DEFAULT_DAEMON_DISCOVERY_TIMEOUT,
+        overall_timeout: crate::client::daemon_discovery_timeout(),
     };
     let control = crate::client::ensure_daemon_running(opts).await?;
     drop(control);

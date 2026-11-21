@@ -322,6 +322,15 @@ impl AhrEventWriterRegistry {
     /// replaced (another process truncated the recording for a re-import), the
     /// cached writer is dropped and a fresh one opens the current file, so no
     /// record is appended to an unlinked inode.
+    ///
+    /// Opening a writer recovers the recording's block tail, which reads the
+    /// whole recording (`AhrWriter::open_append`): minutes for one of hundreds
+    /// of MB. It runs without the registry mutex, under the session's events
+    /// lock alone, so a reopen holds up only its own session's writes
+    /// (Auto-Daemonization.md § "Event writer lifetime", "Reopened on
+    /// demand"). The mutex is taken to look the writer up and again to cache
+    /// the one opened; the events lock keeps any other writer of the session
+    /// from opening it meanwhile.
     fn get_or_create_writer(&self, session_id: &str) -> Result<Arc<Mutex<AhrWriter>>> {
         // Defense-in-depth: refuse session_ids that would let an attacker
         // escape `recordings_dir` and create/append files outside the
@@ -335,36 +344,30 @@ impl AhrEventWriterRegistry {
             );
         }
 
-        let mut writers = self
-            .writers
-            .lock()
-            .map_err(|e| anyhow::anyhow!("AHR writer registry lock poisoned: {}", e))?;
-
         let events_path = self.recordings_dir.join(session_id).join("events.ahr");
-
-        let now = writers.tick();
-        if let Some(cached) = writers.map.get_mut(session_id) {
-            // Any failure to identify the current file (it is gone, or cannot
-            // be opened) counts as a replacement: the reopen below then either
-            // succeeds on the current file or reports why it cannot.
-            let current = FileIdentity::of(&events_path).ok();
-            if current.as_ref() == Some(&cached.file) {
-                cached.last_used = now;
-                return Ok(Arc::clone(&cached.writer));
+        {
+            let mut writers = self.lock_writers()?;
+            let now = writers.tick();
+            if let Some(cached) = writers.map.get_mut(session_id) {
+                // Any failure to identify the current file (it is gone, or
+                // cannot be opened) counts as a replacement: the reopen below
+                // then either succeeds on the current file or reports why it
+                // cannot.
+                let current = FileIdentity::of(&events_path).ok();
+                if current.as_ref() == Some(&cached.file) {
+                    cached.last_used = now;
+                    return Ok(Arc::clone(&cached.writer));
+                }
+                debug!(
+                    session_id = %session_id,
+                    path = %events_path.display(),
+                    "AHR events file was removed or replaced; reopening its writer"
+                );
+                // Dropping the stale writer flushes its buffered records into
+                // the file it opened, never into the current one.
+                writers.map.remove(session_id);
             }
-            debug!(
-                session_id = %session_id,
-                path = %events_path.display(),
-                "AHR events file was removed or replaced; reopening its writer"
-            );
-            // Dropping the stale writer flushes its buffered records into the
-            // file it opened, never into the current one.
-            writers.map.remove(session_id);
         }
-
-        // Make room before opening, so the cache never holds more than the
-        // cap (Auto-Daemonization.md § "Event writer lifetime").
-        self.evict_least_recently_used(&mut writers);
 
         debug!(
             session_id = %session_id,
@@ -376,6 +379,8 @@ impl AhrEventWriterRegistry {
         // an existing `events.ahr` (left behind by a prior daemon
         // process) without truncating the partial recording. Blocks are
         // independent in the AHR format, so appending is safe.
+        #[cfg(feature = "test-support")]
+        self.pause_before_open(session_id);
         let config = WriterConfig::default();
         let writer = AhrWriter::open_append(&events_path, config).with_context(|| {
             format!(
@@ -391,9 +396,14 @@ impl AhrEventWriterRegistry {
                 events_path.display()
             )
         })?;
-
         let writer = Arc::new(Mutex::new(writer));
-        writers.map.insert(
+
+        let mut writers = self.lock_writers()?;
+        let now = writers.tick();
+        // Make room before caching, so the cache never holds more than the
+        // cap (Auto-Daemonization.md § "Event writer lifetime").
+        self.evict_least_recently_used(&mut writers);
+        let previous = writers.map.insert(
             session_id.to_string(),
             CachedWriter {
                 writer: Arc::clone(&writer),
@@ -401,7 +411,19 @@ impl AhrEventWriterRegistry {
                 last_used: now,
             },
         );
+        if let Some(previous) = previous {
+            // Only a caller that did not hold the events lock could have
+            // cached one meanwhile; flush it rather than lose its records.
+            close_cached_writer(session_id, previous);
+        }
         Ok(writer)
+    }
+
+    /// The writer cache, or an error if a panic poisoned its mutex.
+    fn lock_writers(&self) -> Result<std::sync::MutexGuard<'_, WriterCache>> {
+        self.writers
+            .lock()
+            .map_err(|e| anyhow::anyhow!("AHR writer registry lock poisoned: {}", e))
     }
 
     /// Serialize AHR block writes and idempotence scans across registry and
@@ -627,29 +649,16 @@ impl AhrEventWriterRegistry {
             return Ok(());
         }
 
-        let _file_lock = match self.lock_session_events(session_id) {
-            Ok(lock) => lock,
-            Err(error) => {
-                warn!(
-                    session_id = %session_id,
-                    error = %error,
-                    "Failed to lock AHR events, skipping AHR write"
-                );
-                return Ok(());
-            }
-        };
-
-        let writer = match self.get_or_create_writer(session_id) {
-            Ok(w) => w,
-            Err(e) => {
-                warn!(
-                    session_id = %session_id,
-                    error = %e,
-                    "Failed to get AHR events writer, skipping AHR write"
-                );
-                return Ok(());
-            }
-        };
+        // A write that cannot be made is reported, not skipped quietly: the
+        // caller's event is then in SQL only, and the session's persisted
+        // wait state, advanced from this file, must be rebuilt from the
+        // merged history (review of milestone M16, finding 2).
+        let _file_lock = self
+            .lock_session_events(session_id)
+            .with_context(|| format!("Failed to lock the AHR events of session {session_id}"))?;
+        let writer = self.get_or_create_writer(session_id).with_context(|| {
+            format!("Failed to open the AHR events writer of session {session_id}")
+        })?;
 
         let record = session_event_to_record(event, event_idx, session_id);
 
@@ -667,8 +676,12 @@ impl AhrEventWriterRegistry {
         // Flush immediately after each event write. Event AHR files have very few
         // records (tens to hundreds vs millions for PTY output), so the cost of
         // per-event flushing is negligible and ensures no events are lost if the
-        // server crashes or is stopped abruptly.
-        writer_guard.flush_current_block().ok();
+        // server crashes or is stopped abruptly. A flush that fails leaves the
+        // record to reach the file later, after other writers' blocks: out of
+        // the session's order, so it is reported too.
+        writer_guard.flush_current_block().with_context(|| {
+            format!("Failed to flush event {event_idx} to AHR for session {session_id}")
+        })?;
 
         trace!(
             session_id = %session_id,
@@ -905,6 +918,29 @@ impl AhrEventWriterRegistry {
         self.write_raw_record_locked(session_id, record)
     }
 
+    /// Write `records` in order under one acquisition of the session's events
+    /// lock, for an upload's batch: the batch lands contiguously even when a
+    /// retransmission of it runs at the same time. Blocking. Returns how many
+    /// were written and, if one failed, why (the rest are not written).
+    pub fn write_raw_records(
+        &self,
+        session_id: &str,
+        records: Vec<Record>,
+    ) -> (usize, Option<anyhow::Error>) {
+        let _file_lock = match self.lock_session_events(session_id) {
+            Ok(lock) => lock,
+            Err(error) => return (0, Some(error)),
+        };
+        let mut written = 0;
+        for record in records {
+            if let Err(error) = self.write_raw_record_locked(session_id, record) {
+                return (written, Some(error));
+            }
+            written += 1;
+        }
+        (written, None)
+    }
+
     /// [`Self::write_raw_record`] for a caller that holds the events lock.
     fn write_raw_record_locked(&self, session_id: &str, record: Record) -> Result<()> {
         let writer = self.get_or_create_writer(session_id)?;
@@ -1087,7 +1123,7 @@ impl AhrEventWriterRegistry {
     /// more under [`MAX_CACHED_WRITERS`].
     ///
     /// The caller holds the registry mutex and the events lock of the session
-    /// it is about to open, never of the ones evicted here. A writer is
+    /// whose writer it is about to cache, never of the ones evicted here. A writer is
     /// evicted only while its own session's events lock can be taken without
     /// waiting: it is flushed and closed under that lock, so no record is
     /// lost and no block lands in the middle of another writer's append (in
@@ -1216,6 +1252,48 @@ pub mod test_hooks {
     pub(super) struct Hooks {
         pub(super) lock_waits: Option<mpsc::UnboundedSender<String>>,
         pub(super) pauses: Vec<(String, Arc<LockPause>)>,
+        pub(super) open_pauses: Vec<(String, Arc<OpenPause>)>,
+    }
+
+    /// Holds the next opening of a session's writer just before it opens
+    /// `events.ahr` (see
+    /// [`super::AhrEventWriterRegistry::pause_next_writer_open`]): the
+    /// stand-in for a reopen that reads a large recording. Blocking, as the
+    /// open is.
+    #[derive(Default)]
+    pub struct OpenPause {
+        state: std::sync::Mutex<(bool, bool)>,
+        changed: std::sync::Condvar,
+    }
+
+    impl OpenPause {
+        /// Block until the paused opener has reached the open, or `limit`
+        /// passed; whether it did.
+        pub fn wait_held(&self, limit: std::time::Duration) -> bool {
+            let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let (guard, _) = self
+                .changed
+                .wait_timeout_while(guard, limit, |(held, _)| !*held)
+                .unwrap_or_else(|p| p.into_inner());
+            guard.0
+        }
+
+        /// Let the paused opener continue.
+        pub fn release(&self) {
+            let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            guard.1 = true;
+            self.changed.notify_all();
+        }
+
+        pub(super) fn pause(&self) {
+            let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            guard.0 = true;
+            self.changed.notify_all();
+            let _released = self
+                .changed
+                .wait_while(guard, |(_, released)| !*released)
+                .unwrap_or_else(|p| p.into_inner());
+        }
     }
 
     /// Holds the next holder of a session's events lock right after it
@@ -1265,6 +1343,26 @@ impl AhrEventWriterRegistry {
             hooks.pauses.push((session_id.to_string(), Arc::clone(&pause)));
         }
         pause
+    }
+
+    /// Hold the next opening of `session_id`'s writer just before it opens
+    /// `events.ahr`, until the returned pause is released.
+    pub fn pause_next_writer_open(&self, session_id: &str) -> Arc<test_hooks::OpenPause> {
+        let pause = Arc::new(test_hooks::OpenPause::default());
+        if let Ok(mut hooks) = self.hooks.lock() {
+            hooks.open_pauses.push((session_id.to_string(), Arc::clone(&pause)));
+        }
+        pause
+    }
+
+    fn pause_before_open(&self, session_id: &str) {
+        let pause = self.hooks.lock().ok().and_then(|mut hooks| {
+            let index = hooks.open_pauses.iter().position(|(id, _)| id == session_id)?;
+            Some(hooks.open_pauses.remove(index).1)
+        });
+        if let Some(pause) = pause {
+            pause.pause();
+        }
     }
 
     fn observe_lock_wait(&self, session_id: &str) {
@@ -2062,12 +2160,69 @@ pub fn visit_session_info_events(
 
 /// [`visit_session_info_events`] over the records of one block, as
 /// [`SessionEventsTail::read_new_blocks`] hands them: the session-info and
-/// `error` events among them are visited. Returns the number of agent events
-/// in the block, of every kind.
+/// `error` events among them are visited, each with its AHR event index.
+/// Returns the number of agent events in the block, of every kind.
 pub fn visit_block_session_info_events(
     events_ahr_path: &Path,
     block_events: Vec<ah_recorder::ahr_events::AhrEvent>,
-    mut visit: impl FnMut(SessionEvent),
+    mut visit: impl FnMut(u32, SessionEvent),
+) -> usize {
+    #[cfg(test)]
+    session_info_decodes::observe(events_ahr_path);
+    let mut agent_event_count = 0;
+    for ahr_event in block_events {
+        let ah_recorder::ahr_events::AhrEvent::AgentEvent {
+            event_idx,
+            event_kind_tag,
+            payload,
+            ..
+        } = ahr_event
+        else {
+            continue;
+        };
+        agent_event_count += 1;
+        if !is_session_info_record(event_kind_tag, &payload) {
+            continue;
+        }
+        match serde_json::from_slice::<SessionEvent>(&payload) {
+            Ok(event) => visit(event_idx, event),
+            Err(e) => {
+                warn!(
+                    error = %e,
+                    path = %events_ahr_path.display(),
+                    "Failed to deserialize session-info SessionEvent from AHR payload, skipping"
+                );
+            }
+        }
+    }
+    agent_event_count
+}
+
+/// One block's records for the recording-summary maintainer, which keeps both
+/// a recording's summary and its session's wait-state row: each agent event
+/// of the block is numbered with its ordinal among the agent events of the
+/// whole file (`first_ordinal` for the block's first one), and these are
+/// decoded and visited:
+///
+/// * the session-info and `error` events, with `summary = true`: what the
+///   summary folds ([`visit_block_session_info_events`]);
+/// * the `tool_use` and `user_input` events, with `summary = false`: they
+///   release a wait whose recorder publishes no state
+///   (`crate::inbox::WaitFold`), and the summary does not fold them. They are
+///   picked out by their tag and the start of their payload, so tool results
+///   and other tool records are not decoded.
+///
+/// The ordinal, not the record's `event_idx`, is the wait state's recording
+/// position (`crate::wait_state::Stream::Recording`): every writer of the
+/// file appends under its events lock, so file order is the one order of the
+/// session's events, while `event_idx` is chosen by each writer and can
+/// repeat (a REST push numbers it from its in-memory event list). Returns
+/// the number of agent events in the block, of every kind.
+pub fn visit_block_summary_and_wait_events(
+    events_ahr_path: &Path,
+    block_events: Vec<ah_recorder::ahr_events::AhrEvent>,
+    first_ordinal: u64,
+    mut visit: impl FnMut(u64, SessionEvent, bool, bool),
 ) -> usize {
     #[cfg(test)]
     session_info_decodes::observe(events_ahr_path);
@@ -2081,22 +2236,72 @@ pub fn visit_block_session_info_events(
         else {
             continue;
         };
+        let ordinal =
+            first_ordinal.saturating_add(u64::try_from(agent_event_count).unwrap_or(u64::MAX));
         agent_event_count += 1;
-        if !is_session_info_record(event_kind_tag, &payload) {
+        let summary = is_session_info_record(event_kind_tag, &payload);
+        if !summary && !is_wait_release_record(event_kind_tag, &payload) {
             continue;
         }
+        // A delivery's record carries the journal's reserved fields
+        // ([`delivery_event_payload`]): its place in the file is where the
+        // journal projected it, not where the session's order puts it.
+        let delivered = payload
+            .windows(DELIVERY_OPERATION_ID_FIELD.len())
+            .any(|window| window == DELIVERY_OPERATION_ID_FIELD.as_bytes());
         match serde_json::from_slice::<SessionEvent>(&payload) {
-            Ok(event) => visit(event),
+            Ok(event) => visit(ordinal, event, summary, delivered),
             Err(e) => {
                 warn!(
                     error = %e,
                     path = %events_ahr_path.display(),
-                    "Failed to deserialize session-info SessionEvent from AHR payload, skipping"
+                    "Failed to deserialize a SessionEvent from AHR payload, skipping"
                 );
             }
         }
     }
     agent_event_count
+}
+
+/// Whether an AHR record is a `tool_use` or `user_input` event, by its tag
+/// and its payload's `type`, read without decoding the rest of the record (a
+/// tool record can carry a large output).
+///
+/// A record the server writes from a `SessionEvent` starts with its `type`:
+/// the event is internally tagged and its derived serialization writes the
+/// tag first. A delivery's record does not always: its payload goes through
+/// a `serde_json::Value` to gain the two reserved `_ah_delivery_*` fields
+/// ([`delivery_event_payload`]), and a `Value` object keeps its keys in
+/// insertion order only when `serde_json`'s `preserve_order` feature reaches
+/// this build through some other crate; without it the keys are sorted and
+/// `_ah_delivery_event_index` comes first. Such a record is recognised by that
+/// prefix and its `type` read alone, so the release rule does not depend on a
+/// feature another crate happens to enable (review of milestone M16, finding
+/// 8).
+fn is_wait_release_record(event_kind_tag: u8, payload: &[u8]) -> bool {
+    use ah_recorder::format::{EVENT_TAG_TOOL_EXECUTION, EVENT_TAG_USER_MESSAGE};
+    let expected = match event_kind_tag {
+        EVENT_TAG_TOOL_EXECUTION => "tool_use",
+        EVENT_TAG_USER_MESSAGE => "user_input",
+        _ => return false,
+    };
+    let tagged_first = format!(r#"{{"type":"{expected}","#);
+    if payload.starts_with(tagged_first.as_bytes()) {
+        return true;
+    }
+    payload.starts_with(format!(r#"{{"{DELIVERY_EVENT_INDEX_FIELD}""#).as_bytes())
+        && payload_type(payload).as_deref() == Some(expected)
+}
+
+/// The top-level `type` of a JSON object payload, every other field skipped
+/// unread; `None` when the payload is no such object.
+fn payload_type(payload: &[u8]) -> Option<String> {
+    #[derive(serde::Deserialize)]
+    struct TypeOnly {
+        #[serde(rename = "type")]
+        kind: String,
+    }
+    serde_json::from_slice::<TypeOnly>(payload).ok().map(|tagged| tagged.kind)
 }
 
 /// What tests observe of the session-info decoders, per recording: how many
@@ -2287,6 +2492,41 @@ pub fn is_safe_session_id_component(session_id: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+
+    /// M16 review finding 8: a delivered `user_input` record is a release
+    /// record whatever order its payload's keys come in. Without
+    /// `serde_json/preserve_order` the delivery's reserved fields sort before
+    /// `type`; the record must still be recognised, and a record of another
+    /// type with the same prefix must not.
+    #[test]
+    fn a_delivered_release_record_is_recognised_whatever_its_key_order() {
+        use ah_recorder::format::{EVENT_TAG_TOOL_EXECUTION, EVENT_TAG_USER_MESSAGE};
+        let sorted = br#"{"_ah_delivery_event_index":0,"_ah_delivery_operation_id":"op-1","content":"go on","type":"user_input"}"#;
+        assert!(super::is_wait_release_record(
+            EVENT_TAG_USER_MESSAGE,
+            sorted
+        ));
+        let tagged_first =
+            br#"{"type":"user_input","content":"go on","_ah_delivery_event_index":0}"#;
+        assert!(super::is_wait_release_record(
+            EVENT_TAG_USER_MESSAGE,
+            tagged_first
+        ));
+        let error = br#"{"_ah_delivery_event_index":0,"message":"x","type":"error"}"#;
+        assert!(!super::is_wait_release_record(
+            EVENT_TAG_USER_MESSAGE,
+            error
+        ));
+        let tool = br#"{"_ah_delivery_event_index":3,"output":"...","type":"tool_use"}"#;
+        assert!(super::is_wait_release_record(
+            EVENT_TAG_TOOL_EXECUTION,
+            tool
+        ));
+        assert!(!super::is_wait_release_record(
+            EVENT_TAG_TOOL_EXECUTION,
+            sorted
+        ));
+    }
     use std::io::Write;
 
     use super::*;
@@ -2931,6 +3171,62 @@ mod tests {
                 "{session_id} lost or duplicated a record"
             );
         }
+    }
+
+    /// Opening one session's writer does not hold up another session's
+    /// write (Auto-Daemonization.md § "Event writer lifetime", "Reopened on
+    /// demand"). A reopen reads the recording to recover its block tail,
+    /// which takes minutes for a recording of hundreds of MB; on the fleet
+    /// hub it ran under the registry's one mutex, so every other session's
+    /// upload waited for it (2026-11-20). The open of `slow` is held just
+    /// before it opens its file, standing in for that read, and a write to
+    /// `other` must complete meanwhile. The deadline only detects a write
+    /// that waits for the held open; it is not a latency bound.
+    #[cfg(feature = "test-support")]
+    #[test]
+    #[serial_test::parallel(env)]
+    fn opening_one_sessions_writer_does_not_hold_up_another_sessions_write() {
+        let tmp = TempDir::new().expect("create AHR tempdir");
+        let registry = Arc::new(AhrEventWriterRegistry::new(
+            tmp.path().to_path_buf(),
+            EventStoragePolicy::AhrOnly,
+        ));
+        let pause = registry.pause_next_writer_open("slow");
+        let slow = std::thread::spawn({
+            let registry = Arc::clone(&registry);
+            move || registry.write_event("slow", &log_event("slow first", 1), 0)
+        });
+        assert!(
+            pause.wait_held(std::time::Duration::from_secs(60)),
+            "the slow open never started"
+        );
+        let (done, finished) = std::sync::mpsc::channel();
+        let other = std::thread::spawn({
+            let registry = Arc::clone(&registry);
+            move || {
+                let written = registry.write_event("other", &log_event("other first", 1), 0);
+                let _ = done.send(());
+                written
+            }
+        });
+        let other_finished = finished.recv_timeout(std::time::Duration::from_secs(10)).is_ok();
+        pause.release();
+        slow.join().expect("slow writer").expect("slow write");
+        other.join().expect("other writer").expect("other write");
+        assert!(
+            other_finished,
+            "a write to another session waited for a writer being opened"
+        );
+        registry.finalize_session("slow");
+        registry.finalize_session("other");
+        assert_eq!(
+            log_messages(&events_ahr_path(tmp.path(), "slow")),
+            vec!["slow first".to_string()]
+        );
+        assert_eq!(
+            log_messages(&events_ahr_path(tmp.path(), "other")),
+            vec!["other first".to_string()]
+        );
     }
 
     /// Auto-Daemonization.md § "Event writer lifetime": finalizing a

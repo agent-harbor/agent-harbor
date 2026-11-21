@@ -1085,6 +1085,7 @@ name = "ah-approval-surface"
 version = "0.6.17"
 dependencies = [
  "ah-approval-surface",
+ "ah-process-output",
  "async-trait",
  "cc",
  "libc",
@@ -2250,6 +2251,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-desktop-focus"
+version = "0.6.17"
+
+[[package]]
 name = "ah-desktop-guiassert"
 version = "0.6.17"
 dependencies = [
@@ -2988,6 +2993,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-link-surface"
+version = "0.6.17"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
 name = "ah-llm-cost"
 version = "0.6.17"
 dependencies = [
@@ -3243,6 +3255,7 @@ name = "ah-mcp-connector"
 version = "0.6.17"
 dependencies = [
  "ah-cli",
+ "ah-extensions",
  "ah-local-db",
  "ah-mcp-connector",
  "ah-rest-api-contract",

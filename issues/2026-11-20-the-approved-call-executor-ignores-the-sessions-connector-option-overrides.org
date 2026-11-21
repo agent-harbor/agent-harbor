@@ -1,0 +1,38 @@
+#+TITLE: The approved-call executor ignores the session's connector option overrides
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-20
+  :observed_in: agent-harbor @ 91aec6d34d + the M7e working tree (`saas-connectors`), reviewing Department SaaS Connectors M7e (code reading)
+  :area: crates/ah-extensions/src/approved_call.rs (=plan_approved_call=); crates/ah-rest-server/src/handlers/proposals.rs (=stdio_target=)
+  :owner: Department SaaS Connectors (M7e)
+  :END:
+
+* Observed (by reading the code)
+
+  =plan_approved_call= resolves the connector server's =${options.…}=
+  references with =manifest.resolve_options(&BTreeMap::new())=: always the
+  manifest's declared defaults. A session launched with an option override
+  (=--with <connector>= and an option such as a region, an account or a
+  site) proposes a write-gated call under that override, and the approved
+  call then runs against the connector configured with the defaults. For an
+  option that selects the account, site or region the call acts on, the
+  approved write lands somewhere other than where the agent and the approver
+  saw it proposed. The proposal record does not carry the session's option
+  values, so the server could not apply them today.
+
+* Expected
+
+  specs/Department-SaaS-Connectors.md § "Approval Proposals", "The stdio
+  executor" (M7e, agent-proposed, approval pending) says the command is the
+  store's, "with =${options.…}= resolved to the declared defaults". Operator
+  decision I (approved 2026-11-15) asks for the session's sandbox profile but
+  says nothing about its options.
+
+  Not specified. Proposed: record the session's option values for the
+  connector with the proposal (server-side, from the session's launch
+  configuration, never from the request body), show them to the approver, and
+  have the executor resolve the store's command with them; options whose
+  values select a command or a credential stay at the store's values. Until
+  then, the spec text should say that an override is not applied.

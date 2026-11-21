@@ -2,9 +2,9 @@
 
 * Document
 :PROPERTIES:
-:next_steps: SP1 is done (2026-11-18); SP2 runs on home-pc next; SP3 runs on m3 after AQ7 (it needs the real-site suite and a Mac with a browser); SP4 after SP1-SP3.
-:last_updated: 2026-11-18
-:current_milestone: SP2
+:next_steps: SP1 (2026-11-18) and SP2 (2026-11-19) are done; SP3 runs on m3 next, after AQ7 (it needs the real-site suite and a Mac with a browser); SP4 follows SP3.
+:last_updated: 2026-11-19
+:current_milestone: SP3
 :executive_summary: Package site knowledge (run-scripts, domains, login method, terms posture, health check) as site packs inside Extensions, ship global sites bundled and regional ones through the marketplace, and keep them working with scheduled health checks.
 :manager: @ah-acq-gaps-mgr
 :END:
@@ -113,11 +113,37 @@ Serves SITE-AREQ1 and SITE-AREQ3.
   iframe realm and see no datagram and no connection arrive; the probe
   first fetches the fixture's TCP port, so a refused request is shown to
   issue no tunnel ticket. Accepted limits (Browser-Command.md § Site modes,
-  "Side channels"): a ticket is per session and lasts two minutes, so a
-  peer connection can tunnel to a host and port an admitted request named
-  moments before; a profile that restricts nothing keeps direct TCP; a
-  connection Chromium opens for the session without a web request is
-  refused at the proxy.
+  "Side channels"): outside a pack's run a ticket is per session and lasts
+  two minutes, so a peer connection can tunnel to a host and port an
+  admitted request of another instance on the session named moments
+  before; a profile that restricts nothing keeps direct TCP; a connection
+  Chromium opens for the session without a web request is refused at the
+  proxy.
+- Closed 2026-11-20 (the shared-session ticket limit for a pack's run): a
+  pack's run now has the profile's Electron session to itself. The host
+  refuses the run (=PROFILE_BUSY=) while another instance is open on the
+  session, and refuses to open an instance on it (=PROFILE_BUSY=) until the
+  run ends (=refuseWhileSitePackRuns= in =electron-app/src/main/automation-rpc.ts=),
+  so no request the pack does not decide issues a ticket; and the proxy's
+  =CONNECT= gate refuses a tunnel to a host outside the pack's declared
+  domains for the run, ticket or not (=packTunnelRefusal= /
+  =sessionTunnelRefusal= in =browser-automation/side-channels.ts=). The
+  exclusion is what keeps the domain gate from breaking another instance's
+  HTTPS on the shared proxy. Regression test
+  =browser_site_packs::pack_run_has_the_profiles_session_to_itself=, plus
+  the unit tests in =side-channels.test.ts=, =egress-proxy.test.ts= and
+  =automation-rpc.test.ts=. The test drives the host's JSON-RPC through
+  =crates/ah-cli/tests/common/automation_host.rs=, shared with
+  =browser_site_modes=, which now starts the host exactly as =ah= does
+  (=ah_cli::cloud_coding::AutomationHostCommand=: its display session and
+  headless flags); with that, =agent_driven_host_paths_refuse_operator_only_site=
+  no longer dies in Chromium's zygote on this host.
+  Two run gaps closed with it: a run on an instance whose run is in
+  progress is refused (=PROFILE_BUSY=; a run's end clears per-instance state,
+  a pack's confinement among it), and the run's watchdog starts before its
+  setup awaits, so a renderer that hangs while the pack's run is confined or
+  the page event bridge installed ends the run with =TIMEOUT= and releases
+  the session (unit tests in =automation-rpc.test.ts=).
 - Runs at review: =ah-extensions= package 269/269; =ah-cli=
   =browser_site_packs= 3/3 and =browser_site_modes= 8/9 (the site-mode
   tests guard the navigation gate SP1 now installs on every window);
@@ -128,18 +154,18 @@ Serves SITE-AREQ1 and SITE-AREQ3.
   before any site-mode code runs;
   listed failing on a clean tree in
   issues/2026-11-17-140-ah-cli-tests-fail-on-a-clean-agents-tree-on-nixos-ci-bare-002.org.
-  =tsc --noEmit= in =electron-app=: two errors are
-  issues/2026-11-03-the-electron-type-check-fails-on-two-possibly-null-indexes-in-chat-history-gemini-test.org,
-  the third is
-  issues/2026-11-18-the-electron-type-check-fails-on-appimageextractbase-missing-from-the-background-process-tests-module-interface.org.
-  =automation-rpc.test.ts= 223/225 on Linux, the base included: two
-  cookie-priming tests see two cookie-store flushes where they expect one,
-  recorded in
-  issues/2026-11-19-two-automation-rpc-cookie-priming-tests-see-two-cookie-store-flushes-on-linux.org.
+  Fixed 2026-11-20 (the issue files are deleted): =tsc --noEmit= in
+  =electron-app= is clean (the background-process test's module interface
+  declares =appImageExtractBase=; =chat-history-gemini.test.ts= names the
+  fixture's exchanges apart from the page's null slots), and
+  =automation-rpc.test.ts= passes on Linux: =startSession= primed two
+  cookie stores and flushed the session's store after each, and now flushes
+  once after both (=primeLinuxChromiumCookiesIntoSession= takes the stores
+  in order).
 
 ** SP2: Promotion from a workspace to the organization and the marketplace
 :PROPERTIES:
-:status: planned
+:status: done
 :depends_on: SP1
 :complexity: medium
 :END:
@@ -147,16 +173,101 @@ Serves SITE-AREQ1 and SITE-AREQ3.
 Serves SITE-AREQ2.
 
 *** Deliverables
-- [ ] Promote a workspace pack to the organization's set after a person's
-  review; publish to the marketplace behind =publication.approve=.
+- [X] Promote a workspace pack to the organization's set after a person's
+  review: approval request step kind =site_pack_promotion=, category
+  =org.change=, bound to the pack hash, the Extension's version identity and
+  the set; the set is the signed registry =.ah/org/extras= (immutable
+  versions) plus =<extension>/site-pack-history.jsonl= (hash, request,
+  approver per promoted version). A run approval (=site_pack=) does not
+  count as the review (specs/Extensions.md "Promotion and publication (SP2)").
+  =ah extensions site-pack promote|history=; =POST /api/v1/extras/publish=
+  with =orgInternal= routes a site-pack Extension through the gate
+  (=crates/ah-extensions/src/site_pack_promotion.rs=,
+  =crates/ah-rest-server/src/handlers/site_pack_approvals.rs=,
+  =crates/ah-cli/src/extras/site_pack.rs=).
+- [X] Publish to the marketplace behind =publication.approve=: only a version
+  in the set with an approved promotion, and only after a person holding
+  =publication.approve= approved it for that target (step kind
+  =site_pack_publication=); the target is the pluggable =SitePackPublisher=
+  (=RegistryPublisher= for a registry directory; no network client; what a
+  hosted Marketplace upload needs is in the spec). The REST create refuses
+  both new kinds; the generic =ah extensions publish= refuses site packs.
 
 *** Verification
 - test_name: workspace_pack_promotion_needs_review
   description: Promotion of an unreviewed pack is refused; after approval it appears in the organization's set with its version history.
-  status: pending
+  status: passing
+  file: crates/ah-rest-server/tests/approval_requests.rs
+  evidence: 2026-11-19 on home-pc: =just test-rust-package-focused ah-rest-server -E 'binary(approval_requests) | test(site_pack)'= 20/20 passed (the six SP2 tests among them). Revert check (implementer, repeated at review): =approvals_for= in =promote_site_packs= treating every pack as approved makes it fail ("expected a refusal, got SitePackPromotion"); mapping =site_pack_promotion= to =publication.approve= makes =site_pack_promotion_and_publication_need_a_person_with_their_own_grant= fail (a =publication.approve= holder approved a promotion). Also: =just test-rust-package ah-extensions= 271/271; =ah-cli= =site_pack_promotion_cli= 1/1. Clippy =-p ah-extensions -p ah-rest-api-contract -p ah-rest-server -p ah-cli --all-targets -D warnings= clean; =prek run --files <changed>= clean (prettier and rustfmt reformatted on the first pass); regenerated OpenAPI (=dump_openapi=) byte-identical to =public-repo/api/openapi.json=; rest-client =approval-requests.test.ts= 5/5 and =tsc --noEmit= clean.
 - test_name: pack_publish_needs_publication_approve
   description: Publishing a pack outward raises an approval request needing publication.approve and does nothing until it is approved.
-  status: pending
+  status: passing
+  file: crates/ah-rest-server/tests/approval_requests.rs
+  evidence: 2026-11-19 on home-pc: =just test-rust-package-focused ah-rest-server -E 'binary(approval_requests) | test(site_pack)'= 20/20 passed (the six SP2 tests among them). Revert check (implementer, repeated at review): =approvals_for= in =publish_site_packs= treating every pack as approved makes it fail ("expected a refusal, got SitePackPublication": the fake target received the bytes).
+
+*** Review notes (2026-11-19, review agent, home-pc)
+- Paths into =.ah/org/extras= and outward: production writers of a signed
+  registry are =manage::publish_extra= (now refuses an Extension declaring
+  site packs, both targets) and the two gates; the REST
+  =POST /api/v1/extras/publish= routes a site-pack Extension to the gates;
+  =POST /api/v1/approval-requests= refuses both new kinds. =ah extensions
+  install= and config reload only read the set. A hand-written commit to
+  =.ah/org/extras= (or an org sync pulling one) is an =org.change= edit of
+  the repository, reviewed as a commit (Organizational-Context, "Gated org
+  changes"), not by these approval requests; it has no history line naming
+  an approval. Documented in specs/Extensions.md "What the gates do not
+  cover".
+- Approval binding and TOCTOU: the approval binds pack, pack hash, version
+  identity and set/target; =Registry::publish= re-captures the source and
+  refuses a content address other than the captured one. No test showed it,
+  so added =site_pack_promotion::tests::a_source_changed_after_the_capture_is_never_written=
+  (promotion and =RegistryPublisher= both refuse; nothing reaches the set,
+  the history or the target).
+- Fixed at review: concurrent promotions of one version. The presence check
+  and =Registry::publish= were not serialized, so a second promotion racing
+  the first lost the version reservation half-way and failed with an
+  internal error. The history file's exclusive lock is now held from the
+  presence check to the history line (=OrgSitePackSet::lock_history=); test
+  =site_pack_promotion::tests::concurrent_promotions_of_one_version_write_it_once=
+  (6 promoters, 10 rounds: one writes, the rest find it, one history line).
+- Fixed at review: =RegistryPublisher::target_for= labelled the registry by
+  its path as spelled, so an approval for a relative =--marketplace m= from
+  one working directory also covered =m= under another. It now uses the
+  set's absolute, symlink-resolved label (=stable_path_label=); test
+  =site_pack_promotion::tests::a_target_label_names_the_directory_not_its_spelling=.
+- History: appended under the lock, never rewritten, deduplicated per
+  identity, pack and hash; earlier versions' artifacts are immutable registry
+  versions (=org_set_history_keeps_earlier_versions=).
+- Person-only and grants: both kinds have no session capability, the decision
+  needs exactly the kind's category, agent credentials and agent-role JWTs are
+  refused (=site_pack_promotion_and_publication_need_a_person_with_their_own_grant=).
+- Publication requiring a prior promotion is kept: SITE-AREQ2 asks for a
+  person's review before a pack leaves the workspace in either direction and
+  =publication.approve= on top for outward; the review is the =org.change=
+  decision, so =publication.approve= alone never admits code. Documented in
+  the spec ("Why publishing requires the promotion"), including that the
+  review is looked up on the server that gates the publication.
+- Fixtures are generic (=shop-tools=, =shop.example=, =market.example=).
+- No leftover of the implementer's revert checks: the backups of the two
+  edited files differ from the tree only in rustfmt's formatting.
+- Runs at review (2026-11-19, home-pc): =just test-rust-package-focused
+  ah-rest-server -E 'binary(approval_requests) | test(site_pack)'= 20/20;
+  =just test-rust-package ah-extensions= 274/274 (three new tests);
+  =just test-rust-package-focused ah-cli -E 'binary(site_pack_promotion_cli)'= 1/1;
+  =cargo clippy -p ah-extensions -p ah-rest-api-contract -p ah-rest-server
+  -p ah-cli --all-targets -- -D warnings= clean; rest-client
+  =approval-requests.test.ts= 5/5 and =tsc --noEmit= clean; =prek run
+  --files <changed>= clean.
+- Revert checks at review, each restored after: faking =approvals_for= in
+  =promote_site_packs= fails =workspace_pack_promotion_needs_review=
+  ("expected a refusal, got SitePackPromotion"); faking it in
+  =publish_site_packs= fails =pack_publish_needs_publication_approve=
+  ("expected a refusal, got SitePackPublication"); dropping the history lock
+  fails =concurrent_promotions_of_one_version_write_it_once= ("immutable
+  Extra version already exists or cannot be reserved"); labelling the target
+  by its spelling fails =a_target_label_names_the_directory_not_its_spelling=;
+  removing =Registry::publish='s capture comparison fails
+  =a_source_changed_after_the_capture_is_never_written=.
 
 ** SP3: Scheduled health checks and repair tasks
 :PROPERTIES:
