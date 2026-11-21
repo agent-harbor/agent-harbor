@@ -408,10 +408,15 @@ RSB [right-sidebar.md](right-sidebar.md), LSB
 - **TOP-29, TOP-30.** **Requires:** the strip drawn 1–2 px at rest. **Spec:**
   TDP-AREQ7 Design — contradicts: "6 px strip". **Proposed:** "drawn 1–2 px at
   rest, up to 4 px on hover, in a 10 px edge with a ≥ 16 px hit area".
-- **TOP-29.** **Requires:** the live "now" marker never animates infinitely.
-  **Spec:** TDP-AREQ15 covers infinite animation only "while the terminal is
-  shown"; the strip's `animate-ping` runs on every view. **Proposed:** "The
-  strip's live marker is static (a filled dot), on every view."
+- **TOP-29.** **Requires:** the live "now" marker never animates infinitely
+  (the brief asks for a static marker). **Spec:** TDP-AREQ15 covers infinite
+  animation only "while the terminal is shown", and
+  [PLB-AREQ9](../../WebUI-Task-Page-Load-Budget.md#plb-areq9-no-infinite-animation-runs-on-an-idle-page)
+  already caps `.animate-pulse`/`.animate-ping` at three cycles, so a pulse of
+  up to three cycles is allowed by the spec: the brief is **stricter** than
+  the spec. **Proposed:** either keep PLB-AREQ9's three-cycle pulse for the
+  marker (align the brief), or amend TDP-AREQ7: "The strip's live marker is
+  static (a filled dot), on every view." Operator to decide.
 - **TOP-31.** **Requires:** the strip popup opens downward, 256 px wide.
   **Spec:** TDP-AREQ7 says "anchored at the pointer" only. **Proposed:** add
   direction and width.
@@ -468,6 +473,16 @@ RSB [right-sidebar.md](right-sidebar.md), LSB
   from one glyph set keyed by the model family of the shared name mapping, with
   a neutral monogram for an unknown family; one optical size and stroke, legible
   at 16 px in both themes; the model chip carries the same mark."
+- **FEED-11, VIEW-22 (provider logos).** **Requires:** a provider/model mark
+  that works whether or not brand artwork is allowed. **Spec:** TDP-AREQ23
+  asks for "the logo of its model's family", while
+  [Account-Limits-Dashboard.md § WebUI dashboard](../../Account-Limits-Dashboard.md#webui-dashboard)
+  (AL44) forbids "a provider's logo or other brand artwork" and uses monogram
+  badges — the two specs contradict each other. **Proposed:** decide logos vs
+  glyphs/monograms once for every surface (open question for the operator);
+  until then the feed's model mark is designed with two interchangeable
+  variants, a plain glyph/monogram (default, AL44-safe) and a logo slot
+  ([feed-styles.md](feed-styles.md) FST-7).
 - **FEED-1..FEED-9.** **Requires:** author roles with colour coding, always
   paired with a non-colour cue, distinct from status hues. **Spec:** TDP-AREQ23
   and [Multi-Participant-Sessions.md](../../Multi-Participant-Sessions.md) have
@@ -932,7 +947,7 @@ not for the spec update.
 | Spec file                             | Items   | Contradictions |
 | ------------------------------------- | ------- | -------------- |
 | WebUI-PRD.md                          | 65      | 11             |
-| WebUI-Task-Details-Page.md            | 40      | 4              |
+| WebUI-Task-Details-Page.md            | 41      | 5              |
 | Activity-Feed-Presentation.md         | 3       | 0              |
 | Agent-Feedback.md                     | 3       | 0              |
 | Task-Details-Review-Sidebar.md        | 5       | 1              |
@@ -954,4 +969,4 @@ not for the spec update.
 | Platform-Login-and-Credential-Sync.md | 1       | 0              |
 | No spec owns this                     | 5       | 0              |
 | Implementation gaps (no spec change)  | 7       | n/a            |
-| **Total (spec items)**                | **161** | **20**         |
+| **Total (spec items)**                | **162** | **21**         |
