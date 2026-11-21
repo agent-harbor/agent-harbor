@@ -20993,7 +20993,7 @@
             "items": {
               "type": "string"
             },
-            "description": "List of blocked/hidden paths (for static mode).\n\nIn static mode, these paths are inaccessible from within the sandbox.\nTypically used for sensitive directories like `.ssh`, `.gnupg`, etc.\n\nCLI: `--blacklist <PATH>` (repeatable)\nEnv: `AH_SANDBOX_BLACKLIST_PATHS` (colon-separated)\n\nDefault: [~/.ssh, ~/.gnupg, cloud credential directories]"
+            "description": "List of blocked/hidden paths (for static mode).\n\nIn static mode, these paths are inaccessible from within the sandbox:\na directory is covered by an empty one and a file by an empty file, so\nnothing under it can be read. A sandbox mount inside a hidden path\nkeeps its class: an `rw-paths` entry, an `ro-paths` entry or the\nworkspace below a hidden directory stays reachable, readable and (for\n`rw-paths`) writable, while everything else under it is hidden\n(`specs/Sandboxing/Local-Sandboxing-on-Linux.md`, \"Path classes nested\nin a hidden path\"). Typically used for sensitive directories like\n`.ssh`, `.gnupg`, etc.\n\nCLI: `--blacklist <PATH>` (repeatable; `ah sandbox` and `ah agent start`)\nEnv: `AH_SANDBOX_BLACKLIST_PATHS` (colon-separated)\n\nA REST task's entries must be absolute and need `mode: static`; the\ndynamic posture hides nothing it names, so such a task is refused.\n\nDefault: [~/.ssh, ~/.gnupg, cloud credential directories]"
           },
           "containers": {
             "type": [
@@ -21069,6 +21069,13 @@
               "null"
             ],
             "description": "Mount the session's workspace read-only inside the sandbox.\n\nThe workspace is bound read-only onto itself after the writable areas\nare opened (`readonly-bind-mounts`), so nothing the agent runs can\nchange it; `rw-paths` outside it stay writable, which is where an\nagent that only reports writes its report. Meant for a session that\nreads a repository and changes nothing in it (an investigation). With\n`mode: static` (default-deny for writes) the agent then writes only to\nits `rw-paths`, the private `/tmp` and its own managed home.\n\nCLI: `--read-only-workspace`\n\nDefault: false"
+          },
+          "ro-paths": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "List of read-only path carve-outs.\n\nEach path is bound read-only onto itself, sealed after the writable\nareas are opened, so nothing the sandboxed process runs can change it\neven where a writable area contains it. Below a `blacklist-paths`\nentry it stays readable while its siblings are hidden, which is how a\nsession is shown one directory of a root that holds other sessions'\ndata.\n\nCLI: `--mount-ro <PATH>` (repeatable; `ah agent start`)\n\nA REST task's entries must be absolute. Linux sandbox only.\n\nA per-launch setting, not a configuration-file key: below a hidden path\na read-only carve-out re-exposes what the hiding covered, so a lower\nscope adding one would weaken a higher scope's `blacklist-paths`, which\nthe monotonic policy lattice (`specs/Configuration.md`, security-critical\nkeys) does not model. Left out of the configuration schema, a\nconfiguration file that sets it fails validation as an unknown key\nrather than being applied or silently ignored; REST bodies, decoded by\nserde, carry it.\n\nDefault: []"
           },
           "rw-paths": {
             "type": "array",
@@ -28505,9 +28512,19 @@
           "cacheWrite1hTokens",
           "cacheWriteDefaultTokens",
           "outputTokens",
+          "cacheReadPercent",
+          "cacheWritePercent",
+          "uncachedInputPercent",
+          "outputPercent",
           "compactions"
         ],
         "properties": {
+          "cacheReadPercent": {
+            "type": "integer",
+            "format": "int32",
+            "description": "The cache-read share of `tokens`, whole percent (the TUI's `Cached` row).",
+            "minimum": 0
+          },
           "cacheReadTokens": {
             "type": "integer",
             "format": "int64",
@@ -28532,6 +28549,12 @@
             "description": "Input tokens written at the provider's single default lifetime.",
             "minimum": 0
           },
+          "cacheWritePercent": {
+            "type": "integer",
+            "format": "int32",
+            "description": "The cache-write share of `tokens` over all three lifetimes, whole percent\n(the TUI's `Written` row).",
+            "minimum": 0
+          },
           "compactions": {
             "type": "array",
             "items": {
@@ -28546,6 +28569,12 @@
           "model": {
             "type": "string",
             "description": "The model that served it."
+          },
+          "outputPercent": {
+            "type": "integer",
+            "format": "int32",
+            "description": "The output share of `tokens`, whole percent (the TUI's `Output` row). Each\nshare is rounded alone, so the four need not sum to 100.",
+            "minimum": 0
           },
           "outputTokens": {
             "type": "integer",
@@ -28567,6 +28596,12 @@
             "type": "integer",
             "format": "int64",
             "description": "`input + cache read + cache write + output`.",
+            "minimum": 0
+          },
+          "uncachedInputPercent": {
+            "type": "integer",
+            "format": "int32",
+            "description": "The uncached input share of `tokens`, whole percent (the TUI's `Uncached` row).",
             "minimum": 0
           },
           "uncachedInputTokens": {

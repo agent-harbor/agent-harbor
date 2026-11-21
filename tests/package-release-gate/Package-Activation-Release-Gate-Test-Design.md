@@ -12,11 +12,10 @@ cspell:words AppImage Homebrew NixOS nixpkgs
 This gate is the top-level package activation release policy layer. It does not
 produce activation evidence and does not replace the package-family test
 harnesses. It consumes machine-readable evidence summaries from those
-producers and fails closed unless every standard non-Docker release package
+producers and fails closed unless every standard release package
 family/channel has fresh passing activation, upgrade, rollback,
 post-takeover publication-failure rollback, and cleanup coverage backed by a
-container, VM, or disposable host, while Docker has fresh passing
-rolling-replacement boundary coverage.
+container, VM, or disposable host.
 
 The checker exists so release orchestration can reject incomplete evidence
 bundles before any operator-facing claim is made. Local self-tests are
@@ -44,7 +43,6 @@ Release mode requires evidence for every canonical package family/channel:
   `macos-dmg-cask`)
 - Windows NSIS (`windows-nsis` / `windows-nsis`)
 - Windows MSI (`windows-msi` / `windows-msi`)
-- Docker rolling replacement (`docker-rolling-replacement` / `docker-image`)
 
 The Linux portable family was `linux-portable-tarball-appimage` /
 `portable-appimage` (producer `linux-portable-appimage-gate`) until
@@ -54,10 +52,11 @@ The Linux portable family was `linux-portable-tarball-appimage` /
 longer exists. Evidence bundles under `target/test-logs/` are local and are
 regenerated with the new IDs.
 
-The Docker image family is explicitly outside the in-place hot-upgrade
-guarantee. Its evidence must prove the documented rolling-replacement boundary:
-new container health, old container drain/removal policy, cleanup behavior, and
-that no side-by-side daemon handoff or in-place hot upgrade is being claimed.
+The end-user Docker image is discontinued (specs/Packaging.md, "Discontinued:
+the Docker image"; approved by Zahary Karadjov, 2026-11-21), and with it the
+`docker-rolling-replacement` / `docker-image` family that proved its
+rolling-replacement boundary. Evidence for that family is now unexpected and
+fails the gate, like any family/channel the gate does not require.
 
 ## Evidence Summary Contract
 
@@ -66,7 +65,7 @@ Each producer supplies a JSON summary using schema
 summaries directly with `--evidence-summary FILE` or scans directories supplied
 with `--evidence-dir DIR` for `package-activation-evidence.json` files.
 
-For non-Docker families, each summary must include:
+Each summary must include:
 
 - exact `family` and `channel` identity for one required release family;
 - the expected package-family `producer`;
@@ -78,15 +77,6 @@ For non-Docker families, each summary must include:
   `coverage.post_takeover_rollback`, and `coverage.cleanup` all set to
   `passed`. The `post_takeover_rollback` key is the stable summary key for
   post-takeover publication-failure rollback coverage.
-
-Docker summaries use the same identity, producer, freshness, release, and
-backing-environment checks, then validate
-`boundary.type: "rolling-replacement"`, `boundary.status: "passed"`,
-`boundary.in_place_hot_upgrade: false`, `boundary.documented_boundary: true`,
-`boundary.new_container_healthy: true`, `boundary.old_container_drained: true`,
-and `coverage.cleanup: "passed"`. Docker rolling-replacement evidence remains
-boundary-only and is not required to provide in-place package rollback or
-post-takeover package rollback coverage.
 
 ## Fail-Closed Rules
 
@@ -103,8 +93,8 @@ Release mode fails for:
 - summaries whose family/channel identity does not match a required family;
 - summaries from the wrong producer;
 - duplicate evidence for the same required family/channel;
-- Docker evidence that claims in-place hot upgrade rather than the documented
-  rolling-replacement boundary.
+- evidence for a family/channel the gate does not require, the retired
+  `docker-rolling-replacement` / `docker-image` family included.
 
 The checker does not skip macOS, Windows, VM, or disposable-host families when
 the current Linux machine cannot run those producers. Release orchestration
@@ -141,12 +131,10 @@ fixtures. It proves:
 - a Linux-only evidence bundle is insufficient for full release coverage;
 - malformed, failing, stale, and non-release evidence fails;
 - wrong family or producer evidence cannot satisfy another family;
-- missing or failing rollback coverage fails for standard non-Docker families;
+- missing or failing rollback coverage fails for every family;
 - missing or failing post-takeover publication-failure rollback coverage fails
-  for standard non-Docker families;
-- Docker is accepted only with rolling-replacement boundary proof and rejects
-  in-place hot-upgrade claims. Docker summaries do not need the standard
-  in-place package rollback coverage keys.
+  for every family;
+- evidence for the retired Docker family is rejected as unexpected.
 
 These self-tests are Linux-verifiable and fast because they use fixtures. They
 are policy tests for the release-gate checker, not production evidence that any

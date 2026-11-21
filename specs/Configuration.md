@@ -3707,6 +3707,8 @@ Catalog keys are written in `snake_case` (`auth_mode`, `api_key`, `api_key_file`
 
 `enroll = true` declares that this host's per-user daemon keeps the host signed in to the server and enrolled in its fleet, with no `ah login` (Self-Hosted-Fleet.md §3.2.1, _Headless enrollment through the per-user daemon_). It is valid only together with `auth_mode = "api_key"` and `api_key_file`: an entry that sets it beside an inline `api_key`, without `api_key_file`, with another `auth_mode`, or with a non-boolean value is reported by name (in the daemon log and as the `last_error` of the server's enrollment row in `ah login status`) and not honoured; the message never quotes a value. `enroll = false`, an absent key, and `enabled = false` declare nothing. A declaration is read from the system, managed and user layers only, never from a repository, workspace or environment layer, because it names a key file and a server to send the key to.
 
+`join_vault = true` declares that this host's per-user daemon makes the host a device of the vault the operator's other machines share, through this server's enrollment relay, with no `ah credentials device enroll` run on it (Self-Hosted-Fleet.md §3.2.2, _Declared vault-device enrollment through the per-user daemon_); the approval on a trusted device (`ah credentials device approve <FP>`) stays manual, and `ah login status` shows the fingerprint to approve. At most one entry may set it. It needs a session for the server: an `auth_mode = "api_key"` entry authenticates with its `api_key_file` (an inline `api_key` is refused), any other with the session stored for its `url`. The daemon protects its copy of the vault with its vault passphrase (`AH_VAULT_PASSPHRASE` or `AH_VAULT_PASSPHRASE_FILE`). Two optional keys go with it: `vault_fingerprint`, the vault fingerprint (at least 16 hex digits, as `ah credentials device list` shows it) a grant must carry, and `device_name`, the name the request is posted with (non-empty, at most 64 characters, no control characters; the host name otherwise). Either without `join_vault = true`, a non-boolean `join_vault`, and a malformed pin are reported by name, in the daemon log and in `ah login status`, never quoting a value. Read from the system, managed and user layers only, like `enroll`. `daemon.accept-remote-tasks` does not govern it.
+
 ```toml
 # /etc/agent-harbor/users/<account>.toml, written by a NixOS or Home Manager module
 [daemon]
@@ -3897,6 +3899,7 @@ TOML keys (top‑level):
 ```toml
 fs-snapshots = "auto"        # auto|zfs|btrfs|agentharborfs|git|disable
 working-copy = "auto"        # auto|cow-overlay|worktree|in-place
+execution-environment = "auto" # auto|host|devcontainer|vm-guest
 
 # Provider‑specific (optional; may be organized under a [snapshots] section in the future)
 # git.includeUntracked = false
@@ -3907,7 +3910,7 @@ working-copy = "auto"        # auto|cow-overlay|worktree|in-place
 Flag and ENV mapping:
 
 - Flags: `--fs-snapshots`, `--working-copy`
-- ENV: `AH_FS_SNAPSHOTS`, `AH_WORKING_COPY`
+- ENV: `AH_FS_SNAPSHOTS`, `AH_WORKING_COPY`, `AH_EXECUTION_ENVIRONMENT`
 
 Behavior:
 
@@ -3915,6 +3918,8 @@ Behavior:
 - Continuous snapshots (one after every file-changing tool call, and the REST server's automatic per-event snapshots) are **off unless opted into**. Setting `fs-snapshots` to a provider name (`zfs`, `btrfs`, `agentharborfs…`, `git`) opts every launch in, unless the launch itself passes another `--fs-snapshots` value; `auto` (the default) selects a provider for workspace preparation only, and `disable` turns every kind of snapshot off. See [FS-Snapshots-Overview.md § Continuous snapshots are opt-in](FS-Snapshots/FS-Snapshots-Overview.md#continuous-snapshots-are-opt-in).
 - `cow-overlay` requests isolation at the original repo path (Linux: namespaces/binds; macOS/Windows: AgentHarborFS). When impossible, the system falls back to `worktree` with a diagnostic.
 - `in-place` runs the agent directly on the original working copy. Isolation is disabled, but FsSnapshots may still be taken when continuous snapshots are opted into and the chosen provider supports in‑place capture (e.g., Git shadow commits; ZFS/Btrfs only of a dataset the session owns). Use `fs-snapshots = "disable"` to turn snapshots off entirely.
+- `execution-environment` says where Agent Harbor runs, which changes what `auto` selects: `host` applies the host rules; `devcontainer` and `vm-guest` apply the rules of [CLI-FS-Snapshot-Provider-Selection.md § Inside a devcontainer](CLI-FS-Snapshot-Provider-Selection.md#inside-a-devcontainer) and [§ Inside a VM guest](CLI-FS-Snapshot-Provider-Selection.md#inside-a-vm-guest); `auto` detects a devcontainer as that section says and otherwise applies the host rules. Agent Harbor VM guest images set `vm-guest` at system scope and enforce it.
+  <!-- Key and bullet added by G6 v5 N8 (D7″, D10-e); approved by Zahary Karadjov, 2026-11-21. -->
 
 ### Static syscall interception
 

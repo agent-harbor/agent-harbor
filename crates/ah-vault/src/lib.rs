@@ -61,6 +61,7 @@ pub use device::{
 };
 pub use environment::{
     VAULT_PASSPHRASE_ENV, VAULT_PASSPHRASE_FILE_ENV, passphrase_from_environment,
+    passphrase_or_reason, require_passphrase_from_environment,
 };
 pub use error::{Result, VaultError};
 pub use object::{

@@ -223,6 +223,16 @@ pub struct SessionUsageContext {
     pub cache_write_default_tokens: u64,
     /// Output tokens.
     pub output_tokens: u64,
+    /// The cache-read share of `tokens`, whole percent (the TUI's `Cached` row).
+    pub cache_read_percent: u8,
+    /// The cache-write share of `tokens` over all three lifetimes, whole percent
+    /// (the TUI's `Written` row).
+    pub cache_write_percent: u8,
+    /// The uncached input share of `tokens`, whole percent (the TUI's `Uncached` row).
+    pub uncached_input_percent: u8,
+    /// The output share of `tokens`, whole percent (the TUI's `Output` row). Each
+    /// share is rounded alone, so the four need not sum to 100.
+    pub output_percent: u8,
     /// The session's compactions in the order they completed.
     pub compactions: Vec<SessionUsageCompaction>,
 }
@@ -326,7 +336,8 @@ mod tests {
             "window": {"tokens": 3, "source": "catalog"}, "estimated": false,
             "uncachedInputTokens": 0, "cacheReadTokens": 0, "cacheWrite5mTokens": 4,
             "cacheWrite1hTokens": 5, "cacheWriteDefaultTokens": 0, "outputTokens": 0,
-            "compactions": [],
+            "cacheReadPercent": 0, "cacheWritePercent": 0, "uncachedInputPercent": 0,
+            "outputPercent": 0, "compactions": [],
         });
         let parsed: SessionUsageContext = serde_json::from_value(context.clone()).unwrap();
         assert_eq!(

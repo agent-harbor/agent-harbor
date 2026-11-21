@@ -285,12 +285,15 @@ fn parse_decl(
                 let (plugin, key) = err_key();
                 return Err(OptionDeclError::SchemaOnNonJson { plugin, key });
             }
-            if let Err(error) = jsonschema::draft202012::new(schema) {
+            if let Err(reason) = jsonschema::draft202012::new(schema)
+                .map_err(|error| error.to_string())
+                .and_then(|_| check_schema_patterns(schema))
+            {
                 let (plugin, key) = err_key();
                 return Err(OptionDeclError::InvalidSchema {
                     plugin,
                     key,
-                    reason: error.to_string(),
+                    reason,
                 });
             }
             Some(schema.clone())
@@ -368,6 +371,10 @@ pub fn check_option_value(decl: &PluginOptionDecl, value: &Value) -> Result<Valu
             let Some(schema) = &decl.schema else {
                 return Ok(value.clone());
             };
+            // A hand-built declaration may not have passed `declared_options`;
+            // a pattern that would backtrack is refused before any value meets it.
+            check_schema_patterns(schema)
+                .map_err(|e| format!("the option's schema does not compile: {e}"))?;
             let validator = jsonschema::draft202012::new(schema)
                 .map_err(|e| format!("the option's schema does not compile: {e}"))?;
             if validator.is_valid(value) {
@@ -383,6 +390,77 @@ pub fn check_option_value(decl: &PluginOptionDecl, value: &Value) -> Result<Valu
             Err("does not satisfy the option's schema".to_string())
         }
     }
+}
+
+/// The most compiled program a schema pattern may need, in bytes (the `regex`
+/// crate's limit on one compiled pattern; its default is 10 MiB).
+const MAX_PATTERN_PROGRAM_BYTES: usize = 1 << 20;
+
+/// Check that every regular expression in a `json` option's schema runs in
+/// linear time: each `pattern` and each `patternProperties` key must compile
+/// with the `regex` crate, which has no backreferences or lookaround and
+/// matches in time linear in the input (https://docs.rs/regex/1/regex/#untrusted-input).
+///
+/// Why: the schema is the plugin author's, the values it checks are a tenant's
+/// (`extensions.<name>.options.<key>`). `jsonschema` runs a pattern on
+/// `fancy-regex`, which hands a pattern without backreferences or lookaround to
+/// `regex` whole and backtracks only for the others, so refusing those at
+/// install leaves only linear-time matching. The plugin host's TypeScript twin
+/// (`js-libs/plugin-host/src/plugin-options.ts`, `linearRegExp`) runs patterns
+/// on RE2JS, which refuses the same constructs, so both sides install the same
+/// manifests. A pattern is checked here as written (ECMA-262 syntax); RE2 and
+/// `regex` read the common subset JSON Schema recommends
+/// (https://json-schema.org/understanding-json-schema/reference/regular_expressions)
+/// alike.
+///
+/// The walk follows the schema keywords: the values of `properties`, `$defs`,
+/// `definitions`, `dependentSchemas` and `patternProperties` are subschemas
+/// (their keys are names, `patternProperties`' keys are patterns), and `const`,
+/// `enum`, `examples` and `default` hold instance data, not schemas.
+pub fn check_schema_patterns(schema: &Value) -> Result<(), String> {
+    fn compile(pattern: &str) -> Result<(), String> {
+        regex::RegexBuilder::new(pattern)
+            .size_limit(MAX_PATTERN_PROGRAM_BYTES)
+            .build()
+            .map(|_| ())
+            .map_err(|e| {
+                format!(
+                    "pattern `{pattern}` is not a linear-time regular expression \
+                     (no backreferences, lookaround or oversized repetition): {e}"
+                )
+            })
+    }
+    fn walk(schema: &Value) -> Result<(), String> {
+        match schema {
+            Value::Object(map) => {
+                for (keyword, value) in map {
+                    match (keyword.as_str(), value) {
+                        ("pattern", Value::String(pattern)) => compile(pattern)?,
+                        ("patternProperties", Value::Object(by_pattern)) => {
+                            for (pattern, sub) in by_pattern {
+                                compile(pattern)?;
+                                walk(sub)?;
+                            }
+                        }
+                        (
+                            "properties" | "$defs" | "definitions" | "dependentSchemas",
+                            Value::Object(by_name),
+                        ) => {
+                            for sub in by_name.values() {
+                                walk(sub)?;
+                            }
+                        }
+                        ("const" | "enum" | "examples" | "default", _) => {}
+                        (_, sub) => walk(sub)?,
+                    }
+                }
+                Ok(())
+            }
+            Value::Array(items) => items.iter().try_for_each(walk),
+            _ => Ok(()),
+        }
+    }
+    walk(schema)
 }
 
 #[cfg(test)]
@@ -423,5 +501,63 @@ mod tests {
         assert_eq!(check_option_value(d, &json!("10m")), Ok(json!("10m")));
         assert!(check_option_value(d, &json!("1h30m")).is_err());
         assert!(check_option_value(d, &json!(600)).is_err());
+    }
+
+    #[test]
+    fn a_pattern_only_a_backtracking_engine_runs_is_refused_at_install() {
+        for pattern in ["^(a)\\1$", "^(?=a)a$", "^(?!b)a$", "(?<=a)b"] {
+            let err = decls(json!([{
+                "key": "k", "type": "json",
+                "schema": { "type": "string", "pattern": pattern }
+            }]))
+            .expect_err(pattern);
+            assert!(
+                matches!(&err, OptionDeclError::InvalidSchema { key, reason, .. }
+                    if key == "k" && reason.contains("linear-time")),
+                "{pattern}: {err:?}"
+            );
+        }
+        // patternProperties keys and nested subschemas are patterns too.
+        assert!(
+            decls(json!([{
+                "key": "k", "type": "json",
+                "schema": { "type": "object", "patternProperties": { "^(x)\\1": {} } }
+            }]))
+            .is_err()
+        );
+        assert!(decls(json!([{
+            "key": "k", "type": "json",
+            "schema": { "$defs": { "n": { "pattern": "(?=x)" } }, "items": { "$ref": "#/$defs/n" } }
+        }]))
+        .is_err());
+        // Instance data is not a pattern, and a property may be named `pattern`.
+        assert!(decls(json!([{
+            "key": "k", "type": "json",
+            "schema": {
+                "const": { "pattern": "(?=x)" },
+                "properties": { "pattern": { "type": "string", "pattern": "^[a-z]+\\/\\d{2,4}$" } }
+            }
+        }]))
+        .is_ok());
+    }
+
+    #[test]
+    fn a_catastrophic_pattern_runs_in_linear_time_over_a_value() {
+        // `^(a+)+$` has no backreference or lookaround, so it installs, and
+        // matching it is linear: no exponential blow-up on "aaa…a!".
+        let decl = &decls(json!([{
+            "key": "names", "type": "json",
+            "schema": { "type": "array", "items": { "type": "string", "pattern": "^(a+)+$" } }
+        }]))
+        .unwrap()[0];
+        assert!(check_option_value(decl, &json!(["aaaa"])).is_ok());
+        let evil = format!("{}!", "a".repeat(100_000));
+        let started = std::time::Instant::now();
+        assert!(check_option_value(decl, &json!([evil])).is_err());
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "took {:?}",
+            started.elapsed()
+        );
     }
 }

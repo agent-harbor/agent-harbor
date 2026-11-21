@@ -406,11 +406,24 @@ export function contextUsagePopup(summary: SessionUsageSummary): ContextUsagePop
     occupancy: `${context.percent}% of ${windowText(context)} (${formatTokenCount(context.tokens)} tokens)`,
     model: context.model ? modelLabel(context.model) : context.model,
     modelId: context.model,
+    // Each part's count and its share of the occupied tokens, as the TUI shows them.
     tokens: [
-      { label: 'Cached', value: formatTokenCount(context.cacheReadTokens) },
-      { label: 'Written', value: formatTokenCount(written) },
-      { label: 'Uncached', value: formatTokenCount(context.uncachedInputTokens) },
-      { label: 'Output', value: formatTokenCount(context.outputTokens) },
+      {
+        label: 'Cached',
+        value: `${formatTokenCount(context.cacheReadTokens)} (${context.cacheReadPercent}%)`,
+      },
+      {
+        label: 'Written',
+        value: `${formatTokenCount(written)} (${context.cacheWritePercent}%)`,
+      },
+      {
+        label: 'Uncached',
+        value: `${formatTokenCount(context.uncachedInputTokens)} (${context.uncachedInputPercent}%)`,
+      },
+      {
+        label: 'Output',
+        value: `${formatTokenCount(context.outputTokens)} (${context.outputPercent}%)`,
+      },
     ],
     compactions,
     notes,

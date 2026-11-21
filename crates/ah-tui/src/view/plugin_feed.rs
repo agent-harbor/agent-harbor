@@ -70,7 +70,17 @@ enum FeedMsg {
     /// The plugin host's state: up with its plugins' declared widgets, or
     /// down.
     HostState(HostStatePayload),
+    /// The frame stream (re)connected: the server answered the SSE request
+    /// with `200`. Sent before the connection's first event.
+    Connected,
 }
+
+/// The first wait before the dashboard's feed reconnects after its stream
+/// ended or failed; each failed attempt doubles it up to
+/// [`RECONNECT_MAX_DELAY`], and a successful connection resets it.
+const RECONNECT_MIN_DELAY: std::time::Duration = std::time::Duration::from_millis(250);
+/// The longest wait between reconnection attempts.
+const RECONNECT_MAX_DELAY: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// The live plugin surface feed. Owns the background SSE subscription task and the
 /// server address it POSTs key/resize round-trips back to.
@@ -82,7 +92,7 @@ pub struct PluginSurfaceFeed {
     /// to the right tenant channel. `None` on the single-tenant/default path, in
     /// which case the header is omitted entirely (byte-identical to before).
     tenant: Option<String>,
-    _task: tokio::task::JoinHandle<()>,
+    task: tokio::task::JoinHandle<()>,
 }
 
 impl PluginSurfaceFeed {
@@ -91,19 +101,40 @@ impl PluginSurfaceFeed {
     /// task that demuxes the SSE stream into this feed's queue. `tenant` scopes the
     /// subscription to the viewer's tenant (omitted when `None`). The caller only
     /// ever constructs this behind `experimental.plugins`.
+    ///
+    /// The subscription reconnects whenever its stream ends or fails (an
+    /// `ah-rest-server` restart, a dropped connection), with a backoff from
+    /// [`RECONNECT_MIN_DELAY`] to [`RECONNECT_MAX_DELAY`]; each new connection
+    /// makes the dashboard report every panel's box again (see
+    /// [`apply_pending`](Self::apply_pending)).
     pub fn connect(addr: SocketAddr, tenant: Option<String>) -> Self {
         let (tx, rx) = chan::unbounded::<FeedMsg>();
         let stream_tenant = tenant.clone();
         let task = tokio::spawn(async move {
-            if let Err(err) = stream_tui_frames(addr, stream_tenant, tx).await {
-                tracing::debug!(target: "plugin_feed", "tui-frames stream ended: {err}");
+            let mut delay = RECONNECT_MIN_DELAY;
+            loop {
+                let mut connected = false;
+                if let Err(err) =
+                    stream_tui_frames_once(addr, stream_tenant.as_deref(), &tx, &mut connected)
+                        .await
+                {
+                    tracing::debug!(target: "plugin_feed", "tui-frames stream failed: {err}");
+                } else {
+                    tracing::debug!(target: "plugin_feed", "tui-frames stream ended");
+                }
+                delay = if connected {
+                    RECONNECT_MIN_DELAY
+                } else {
+                    (delay * 2).min(RECONNECT_MAX_DELAY)
+                };
+                tokio::time::sleep(delay).await;
             }
         });
         Self {
             rx,
             addr,
             tenant,
-            _task: task,
+            task,
         }
     }
 
@@ -138,6 +169,15 @@ impl PluginSurfaceFeed {
                         let surface = ensure_surface(vm);
                         surface.status_slot = Some(placed);
                         changed = true;
+                    }
+                }
+                // A new connection may be to a new server process, which
+                // holds no box for this dashboard's panels: report each box
+                // again (deduplicated again from here on). Before the first
+                // frame there is no surface and nothing to report.
+                FeedMsg::Connected => {
+                    if let Some(surface) = vm.plugin_surface_mut() {
+                        surface.panels.forget_box_reports();
                     }
                 }
                 // The session viewer's status row widgets are not the
@@ -208,6 +248,13 @@ impl PluginSurfaceFeed {
     }
 }
 
+impl Drop for PluginSurfaceFeed {
+    /// Stop the subscription: it reconnects forever otherwise.
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
 /// Attach an empty [`AnalyticsPluginSurface`] if none is present yet, returning a
 /// mutable handle to it. Called only from the feed (which exists only behind the
 /// flag), so this never runs on the default product.
@@ -237,14 +284,28 @@ fn tenant_header_line(tenant: Option<&str>) -> String {
 }
 
 /// Open the SSE connection and demux `panel/tui/frame` + `slot/frame` events into
-/// `tx` until the stream ends.
+/// `tx` until the stream ends (one connection; the session viewer's
+/// [`StatusWidgetFeed`] uses it as is).
 async fn stream_tui_frames(
     addr: SocketAddr,
     tenant: Option<String>,
     tx: chan::Sender<FeedMsg>,
 ) -> std::io::Result<()> {
+    let mut connected = false;
+    stream_tui_frames_once(addr, tenant.as_deref(), &tx, &mut connected).await
+}
+
+/// One SSE connection: send the request, and once the server answers `200`
+/// set `connected` and enqueue [`FeedMsg::Connected`], then demux events into
+/// `tx` until the stream ends. A non-`200` answer ends it without either.
+async fn stream_tui_frames_once(
+    addr: SocketAddr,
+    tenant: Option<&str>,
+    tx: &chan::Sender<FeedMsg>,
+    connected: &mut bool,
+) -> std::io::Result<()> {
     let mut stream = TcpStream::connect(addr).await?;
-    let tenant_line = tenant_header_line(tenant.as_deref());
+    let tenant_line = tenant_header_line(tenant);
     let req = format!(
         "GET {TUI_FRAMES_PATH} HTTP/1.1\r\nHost: {addr}\r\nAccept: text/event-stream\r\n{tenant_line}\r\n"
     );
@@ -263,11 +324,19 @@ async fn stream_tui_frames(
         }
         acc.push_str(&String::from_utf8_lossy(&buf[..n]));
 
-        // Skip the HTTP response headers exactly once.
+        // Skip the HTTP response headers exactly once; a status other than
+        // `200` (the framework off: `404`) ends this connection.
         if !headers_done {
             if let Some(idx) = acc.find("\r\n\r\n") {
+                let status_ok = acc.lines().next().and_then(|line| line.split_whitespace().nth(1))
+                    == Some("200");
+                if !status_ok {
+                    return Ok(());
+                }
                 acc = acc[idx + 4..].to_string();
                 headers_done = true;
+                *connected = true;
+                let _ = tx.send(FeedMsg::Connected);
             } else {
                 continue;
             }
@@ -280,7 +349,7 @@ async fn stream_tui_frames(
             if line.is_empty() {
                 // End of one event: dispatch what we accumulated.
                 if let Some(name) = event_name.take() {
-                    dispatch_event(&name, &data, &tx);
+                    dispatch_event(&name, &data, tx);
                 }
                 data.clear();
             } else if let Some(rest) = line.strip_prefix("event:") {
@@ -416,7 +485,7 @@ impl StatusWidgetFeed {
                 },
                 FeedMsg::SlotUpsert(params) => StatusFeedEvent::SlotUpsert(Box::new(params)),
                 FeedMsg::HostState(state) => StatusFeedEvent::HostState(state),
-                FeedMsg::Slot(_) => continue,
+                FeedMsg::Slot(_) | FeedMsg::Connected => continue,
             });
         }
         events
@@ -576,5 +645,154 @@ mod tests {
             !req.contains("X-AH-Tenant"),
             "no tenant header on the default POST path, got: {req:?}"
         );
+    }
+
+    /// Read one HTTP request off `sock` (headers plus a `Content-Length` body).
+    async fn read_request(sock: &mut tokio::net::TcpStream) -> String {
+        let mut acc = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            let n = sock.read(&mut buf).await.expect("read request");
+            if n == 0 {
+                break;
+            }
+            acc.extend_from_slice(&buf[..n]);
+            let text = String::from_utf8_lossy(&acc).into_owned();
+            if let Some(end) = text.find("\r\n\r\n") {
+                let len = text[..end]
+                    .lines()
+                    .find_map(|l| l.strip_prefix("Content-Length: "))
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                if acc.len() >= end + 4 + len {
+                    return text;
+                }
+            }
+        }
+        String::from_utf8_lossy(&acc).into_owned()
+    }
+
+    /// Accept connections until one is a request for `path`, answering every
+    /// other one `202`; returns the matching socket and its request.
+    async fn accept_request(listener: &TcpListener, path: &str) -> (tokio::net::TcpStream, String) {
+        loop {
+            let (mut sock, _) =
+                tokio::time::timeout(std::time::Duration::from_secs(20), listener.accept())
+                    .await
+                    .unwrap_or_else(|_| panic!("timed out waiting for a request for {path}"))
+                    .expect("accept");
+            let req = read_request(&mut sock).await;
+            if req.contains(&format!(" {path} ")) {
+                return (sock, req);
+            }
+            let _ = sock.write_all(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\n\r\n").await;
+        }
+    }
+
+    /// Answer an SSE request `200` and send one `panel/tui/frame` for `id`.
+    async fn serve_frame(sock: &mut tokio::net::TcpStream, id: &str) {
+        let data = serde_json::json!({ "contributionId": id, "ansi": "frame" });
+        let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n";
+        let event = format!("event: {TUI_FRAME_EVENT}\ndata: {data}\n\n");
+        sock.write_all(head.as_bytes()).await.expect("sse head");
+        sock.write_all(event.as_bytes()).await.expect("sse event");
+    }
+
+    /// Drive the dashboard's half for `ticks` ticks: apply what the feed
+    /// received, lay the panels out over a 118 x 7 band (so the content box is
+    /// 118 x 6) and report the boxes, as `dashboard_loop.rs` does each tick.
+    async fn tick(feed: &PluginSurfaceFeed, vm: &mut AnalyticsViewModel, ticks: usize) {
+        for _ in 0..ticks {
+            feed.apply_pending(vm);
+            if let Some(surface) = vm.plugin_surface_mut() {
+                surface.panels.place(Rect::new(1, 1, 118, 7));
+            }
+            feed.report_boxes(vm);
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+
+    /// After the server restarts (its frame stream ends and a new process
+    /// answers the reconnection), the dashboard tells it each panel's box
+    /// again; within one connection an unchanged box is sent once.
+    #[tokio::test]
+    async fn the_box_is_resent_when_the_frame_feed_reconnects() {
+        const ID: &str = "p:panel";
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let feed = PluginSurfaceFeed::connect(addr, None);
+        let mut vm = AnalyticsViewModel::from_rollup(
+            &ah_analytics::AnalyticsStore::new(),
+            None,
+            None,
+            ah_analytics::SnapshotFootprintInput::default(),
+        );
+
+        // Connection 1: the panel's first frame, then its box, once.
+        let (mut sse, _) = accept_request(&listener, TUI_FRAMES_PATH).await;
+        serve_frame(&mut sse, ID).await;
+        let report = tokio::spawn(async move {
+            let (mut sock, req) = accept_request(&listener, RESIZE_PATH).await;
+            let _ = sock.write_all(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\n\r\n").await;
+            (listener, req)
+        });
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !report.is_finished() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "no box was reported"
+            );
+            tick(&feed, &mut vm, 1).await;
+        }
+        let (listener, first) = report.await.unwrap();
+        assert!(
+            first.contains(r#""boxW":118"#) && first.contains(r#""boxH":6"#),
+            "{first:?}"
+        );
+
+        // Same connection, many ticks: nothing more (the reported box is
+        // deduplicated), and no reconnection either.
+        tick(&feed, &mut vm, 15).await;
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(200), listener.accept())
+                .await
+                .is_err(),
+            "an unchanged box is not resent on the same connection"
+        );
+
+        // The server restarts: its stream ends, and the reconnection reaches
+        // a server that never saw the box. It sends no new frame; the box is
+        // reported again from the frame the dashboard still shows.
+        drop(sse);
+        let (mut sse2, _) = accept_request(&listener, TUI_FRAMES_PATH).await;
+        sse2.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n")
+            .await
+            .unwrap();
+        let report = tokio::spawn(async move {
+            let (mut sock, req) = accept_request(&listener, RESIZE_PATH).await;
+            let _ = sock.write_all(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\n\r\n").await;
+            (listener, req)
+        });
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !report.is_finished() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the box was not resent after the feed reconnected"
+            );
+            tick(&feed, &mut vm, 1).await;
+        }
+        let (listener, again) = report.await.unwrap();
+        assert!(
+            again.contains(r#""boxW":118"#) && again.contains(r#""boxH":6"#),
+            "{again:?}"
+        );
+        tick(&feed, &mut vm, 15).await;
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(200), listener.accept())
+                .await
+                .is_err(),
+            "once per connection"
+        );
+        drop(sse2);
     }
 }

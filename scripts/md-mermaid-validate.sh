@@ -33,6 +33,18 @@ fi
 TMPDIR_ROOT="${TMPDIR:-/tmp}"
 FAILED=0
 
+# mmdc renders each block in headless Chromium through Puppeteer. Chromium's
+# own sandbox needs unprivileged user namespaces or a setuid chrome-sandbox
+# helper, and where neither is available (some Linux hosts and containers) it
+# aborts at launch ("zygote_host_impl_linux.cc ... Check failed"), which this
+# script used to report as a syntax error in the first block it tried. The
+# input is this repository's own Markdown, rendered locally and discarded, so
+# the browser sandbox protects nothing here; run Chromium without it.
+# https://pptr.dev/troubleshooting#setting-up-chrome-linux-sandbox
+PUPPETEER_CONFIG="$(mktemp "$TMPDIR_ROOT/mmdc-puppeteer.$$.XXXX")"
+trap 'rm -f "$PUPPETEER_CONFIG"' EXIT
+printf '{"args":["--no-sandbox"]}\n' >"$PUPPETEER_CONFIG"
+
 validate_file() {
   local file="$1"
   local tmpdir
@@ -59,8 +71,12 @@ validate_file() {
         # validate the block by attempting render
         local in_file="$tmpdir/block_${block_no}.mmd"
         local out_file="$tmpdir/block_${block_no}.svg"
-        if ! $MMDC_CMD -i "$in_file" -o "$out_file" --quiet >/dev/null 2>&1; then
-          echo "Mermaid error: $file: block $block_no (see $in_file)" >&2
+        local log_file="$tmpdir/block_${block_no}.log"
+        if ! $MMDC_CMD -p "$PUPPETEER_CONFIG" -i "$in_file" -o "$out_file" --quiet >"$log_file" 2>&1; then
+          # Show mmdc's own message: a parse error names the line, and a
+          # browser that fails to launch is not mistaken for a syntax error.
+          echo "Mermaid error: $file: block $block_no" >&2
+          sed 's/^/  /' "$log_file" >&2
           FAILED=1
         fi
         continue
@@ -74,11 +90,20 @@ validate_file() {
 }
 
 if [[ $# -eq 0 ]]; then
-  set -- specs/*.md specs/**/*.md 2>/dev/null || true
+  # Every Markdown file under specs/, at any depth. `find` does not follow
+  # symbolic links to directories, so the `specs/Public -> .` link is not
+  # walked again (a `specs/**/*.md` glob either loops through it under
+  # globstar or, without globstar, matches one level only and lists every
+  # file twice).
+  while IFS= read -r f; do
+    set -- "$@" "$f"
+  done < <(find specs -name '*.md' | LC_ALL=C sort)
 fi
 
-shopt -s nullglob
 for f in "$@"; do
+  # A symbolic link to a document is checked as its target; one to a
+  # directory (the `specs/Public` loop, if passed explicitly) is skipped.
+  [[ -f "$f" ]] || continue
   validate_file "$f"
 done
 

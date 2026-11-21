@@ -17,8 +17,9 @@
 # `makeBinaryWrapper` executable. It is a tiny C program that prefixes PATH
 # with the store's ripgrep and then execv()s an absolute
 # /nix/store/...-codex-<v>/bin/.codex-wrapped, so a copy of it cannot run on a
-# Mac without Nix (issues/2026-11-20-the-macos-app-bundles-a-codex-wrapper-
-# that-execs-a-nix-store-path.org). `.codex-wrapped` is the executable it
+# Mac without Nix (resolved issue, in git history: issues/2026-11-20-the-
+# macos-app-bundles-a-codex-wrapper-that-execs-a-nix-store-path.org).
+# `.codex-wrapped` is the executable it
 # wraps: for the prebuilt entry (`mkCodexVersionEntry`,
 # nix/package-sets/tools.nix) it is upstream's release binary, byte for byte,
 # and it needs no store path. The bundle therefore ships `.codex-wrapped` as
