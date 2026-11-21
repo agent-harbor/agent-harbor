@@ -1,0 +1,88 @@
+#+TITLE: REST task harness tests overflow their stack while the server's router is layered
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-21
+  :observed_in: agent-harbor =inbox6-acp-stdio= at =671b2ee052= (a merge of =origin/agents= =5d6820d065= whose only other changes are a new test), debug build, Linux x86_64 (nixos-ci-bare-003)
+  :area: =crates/ah-rest-server/src/server.rs= (=Server::build_app=); the =#[tokio::test]= tests of =tests/e2e-tests/acp-client-runs-scenario= that start the in-process server through =RestTaskHarness=
+  :END:
+
+* Expected
+
+  A test that starts the in-process REST server through
+  =RestTaskHarness::start_server_only= (or =ensure_server_started=) passes in a
+  debug build on the default test-thread stack. Before the merge,
+  =manager_full_loop_e2e= passed this way (44.8 s, at =5030f2661f=).
+
+* Observed
+
+  After the merge, both tests of =rest_cache_warmth= abort within 19 s:
+
+  #+begin_example
+  thread 'e2e_rest_cache_warmth_activity_only_fallback' has overflowed its stack
+  fatal runtime error: stack overflow, aborting
+  thread 'e2e_rest_cache_warmth_follows_captured_turns' has overflowed its stack
+  fatal runtime error: stack overflow, aborting
+  #+end_example
+
+  (=just test-rust-package acp-client-runs-scenario --test rest_cache_warmth=.)
+  =manager_full_loop_e2e= aborted the same way on that tree, and it still did
+  with its whole body boxed (=Box::pin=).
+
+  Under gdb, the overflowing thread is the test's own. The stack is 58 frames,
+  not a recursion:
+
+  #+begin_example
+  #0  <tower_http::request_id::SetRequestIdLayer<M> as Layer<S>>::layer
+  #1-#10  <tower_layer::stack::Stack<Inner,Outer> as Layer<S>>::layer
+  #11 <tower::builder::ServiceBuilder<L> as Layer<S>>::layer
+  #12-#14 the tuple Layer impls
+  #15 axum::routing::route::Route<E>::layer
+  #16-#21 MethodRouter / Endpoint / PathRouter::layer
+  #22-#29 the collect of PathRouter::layer's routes into a HashMap
+  #31 axum::routing::Router<S>::layer
+  #32 ah_rest_server::server::Server::build_app
+  #33 Server::with_state_and_dependency_tasks::{{closure}}
+  #35 RestTaskHarness::ensure_server_started::{{closure}}
+  #36 RestTaskHarness::start_server_only::{{closure}}
+  #37 the test body
+  #+end_example
+
+  =build_app= applies one =ServiceBuilder= of about ten layers to every
+  route. In an unoptimized build, each =Layer::layer= frame holds the
+  layered service by value, so the frames' total grows with the service's
+  size and the layer count. The merge (703 commits) grew one or both. The
+  commit that pushed it over 2 MiB was not bisected.
+
+  Every test in the crate that starts the server under =#[tokio::test]= is
+  exposed: =codetracer_contract_m0=, =rest_harness_real_agent=,
+  =rest_sandbox_properties=, =matrix_harness_parity=,
+  =rest_task_harness_tests=, =scenario_session_through_the_real_relay_m29=,
+  =rest_api_sandbox_matrix=, =scenario_task_only_llm_mocked_m29=,
+  =rest_cache_warmth=, =rest_task_tool_execution= and =rest_workspace_modes=.
+  Only =rest_cache_warmth= was run.
+
+* Related
+
+  The same class as
+  =2026-10-18-debug-build-tokio-worker-threads-run-server-tasks-near-their-2-mib-stack.org=,
+  =2026-11-18-twenty-nine-more-ah-rest-server-tests-overflow-their-test-thread-stack.org=,
+  =2026-11-20-every-tenant-isolation-test-overflows-its-stack-on-agents.org= and
+  =2026-11-21-the-credential-status-locked-vault-test-overflows-its-stack-on-agents.org=.
+  None of them names the frames. This one does: the router's layering in
+  =build_app=, which every in-process server start goes through, so it may
+  also be what those tests hit.
+
+* Plan
+
+  Fix it where every caller benefits, in the harness or the server:
+  - =RestTaskHarness= builds and serves the server on a thread with
+    =ah_core::async_entrypoint::ENTRYPOINT_STACK_BYTES=; or
+  - =build_app= boxes the service between layers (=BoxCloneService= /
+    =Router::layer= over a boxed route), so a frame's size stops tracking the
+    whole service.
+
+  =manager_full_loop_e2e= works around it for now at =966902b116=: it runs its
+  body on =run_on_entrypoint_stack=, with a runtime whose workers get the same
+  stack.
