@@ -34,6 +34,7 @@ import { ChangesSidebar } from '../../components/changes-sidebar/ChangesSidebar'
 import { ChangedFilesPanel } from '../../components/changes-sidebar/ChangedFilesPanel';
 import { ActivityTimeline } from '../../components/task-details/ActivityTimeline';
 import { StartingPointCard } from '../../components/task-details/cards/StartingPointCard';
+import { ContractionPanel } from '../../components/task-details/cards/ContractionPanel';
 import { TerminalPanel } from '../../components/task-details/TerminalPanel';
 import { LlmTrafficPanel } from '../../components/llm-traffic/LlmTrafficPanel';
 import { withoutByModel } from '@agent-harbor/webui-shared/viewmodel/status-chips-vm';
@@ -347,6 +348,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     contextFilesTotalCount,
     contextReconstructionHint,
     startingPointEvent,
+    contractionPanel,
     domainApprovals,
     exportError,
     exportingFormat,
@@ -1372,9 +1374,14 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                           initialEvents={initialActivityEvents}
                           initialEventsOwnerSessionId={initialActivityEventsOwnerSessionId}
                           leading={
-                            <Present when={startingPointEvent()}>
-                              {event => <StartingPointCard event={event()} />}
-                            </Present>
+                            <>
+                              <Present when={startingPointEvent()}>
+                                {event => <StartingPointCard event={event()} />}
+                              </Present>
+                              <Present when={contractionPanel()}>
+                                {panel => <ContractionPanel panel={panel()} />}
+                              </Present>
+                            </>
                           }
                           class="min-h-0 flex-1"
                           onAnswerQuestion={answerOwnedQuestion(
