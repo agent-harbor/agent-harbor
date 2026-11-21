@@ -1055,7 +1055,9 @@ detours-rs = { git = "https://github.com/blocksense-network/detours-rs.git", rev
 # (fork or vendor — its whole rusqlite surface is `Connection`, `OpenFlags`,
 # `open_with_flags`), then bump both patches and both lockfiles together.
 # `just check-workspace-dep-alignment` is the guard against drifting apart again.
-sqlx-core = { git = "https://github.com/agent-harbor/sqlx", branch = "v0.8.0-numidle-fix-3645" }
+# Diagnostic (hub trial 2 only, never landed): the fork plus holdtrace,
+# which reports each connection held past AH_DEADLOCK_TRACE_SECS.
+sqlx-core = { git = "https://github.com/agent-harbor/sqlx", branch = "diag/holdtrace" }
 
 # openssl-src 300.6.1+3.6.3 + a Windows fix: drop the `$` from --openssldir.
 #

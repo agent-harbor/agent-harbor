@@ -18552,7 +18552,7 @@ dependencies = [
 [[package]]
 name = "sqlx-core"
 version = "0.8.0"
-source = "git+https://github.com/agent-harbor/sqlx?branch=v0.8.0-numidle-fix-3645#9227e4d9665a4975121b578a5ed4cb981a1e2c04"
+source = "git+https://github.com/agent-harbor/sqlx?branch=diag/holdtrace#4dc83eaa382cb8cc03d8997396a977b1866f108a"
 dependencies = [
  "atoi",
  "byteorder",

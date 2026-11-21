@@ -123,8 +123,8 @@
           hash = "sha256-q3imMpjXKVRw17mzYB4s0lBtZpFwfoU5GobQdGNZJRs=";
         };
         "sqlx-core-0.8.0" = {
-          rev = "9227e4d9665a4975121b578a5ed4cb981a1e2c04";
-          hash = "sha256-DmsUTGfKKF4rSQEJwfGQriKRT+0Lh8vlS6w/hGBJlcM=";
+          rev = "4dc83eaa382cb8cc03d8997396a977b1866f108a";
+          hash = "sha256-U2a4W86cqO0NvCI1rUpwlupM2hOL65hxHf0aY0I9Abk=";
         };
         "openssl-src-300.6.1+3.6.3" = {
           rev = "9c8c9216e3341085a5337b6faea4e960ff4af9ca";
