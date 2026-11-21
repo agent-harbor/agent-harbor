@@ -17,8 +17,21 @@ use std::time::Duration;
 use ah_hang_diag_fixtures::{FixtureCommand, FixtureProcess, FixtureStdin};
 
 /// How long a fixture may take to reach its stuck state.
+///
+/// This bounds "did it start at all": a fixture that never reaches its stuck
+/// state fails the test either way, so the only thing a generous value costs
+/// is the time a genuinely broken fixture takes to be reported. 15 s of it was
+/// not enough to start one on m3 on 2026-11-21 at `load average: 73.67` --
+/// three `Virtualization.framework` guests, `fseventsd` at 178 %, and a cargo
+/// build -- where `hang_busyloop_cpu` did not print `READY` and the test
+/// failed before reaching any assertion. That is the same host, and the same
+/// kind of load, that ran the aarch64-darwin shard beside a 4.5 h nix build in
+/// run 44844931917. Precautionary rather than diagnosed: this timeout has not
+/// failed in CI, and the value stays inside nextest's own 60 s kill so a
+/// fixture that never arrives is still reported here, by name, rather than
+/// terminated mid-wait.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-pub(crate) const READY_TIMEOUT: Duration = Duration::from_secs(15);
+pub(crate) const READY_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// How long a `sample(1)` run may take in a test, where production's L2
 /// allows it 3 s.

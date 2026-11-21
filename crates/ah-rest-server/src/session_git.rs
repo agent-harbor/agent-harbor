@@ -1990,8 +1990,31 @@ mod tests {
             record_start(&self.store, self.directory.path(), &self.session).await.unwrap();
         }
         async fn diff(&self, terminal: bool) -> Diff {
-            let inspection = load(&self.store, &self.session).await.unwrap().unwrap();
-            let diff = inspection.diff(self.directory.path(), terminal).unwrap();
+            // `diff` answers `CaptureInProgress` instead of waiting when a
+            // capture is still running at its deadline, and the contract at
+            // `live_diff` says the next request is answered from that same
+            // capture "once it finishes, however long after". The tests that
+            // assert the refusal itself call `live_diff` with their own
+            // deadline; every caller of this helper wants the answer, so it
+            // asks again until it has one. One attempt read the refusal on the
+            // aarch64-darwin shard of 18a942fc43, where this suite ran beside
+            // a 4.5 h nix build of this same PR on the same host (run
+            // 44844931917, job 136662967465). What each test then asserts
+            // about the diff is untouched.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            let diff = loop {
+                let inspection = load(&self.store, &self.session).await.unwrap().unwrap();
+                match inspection.diff(self.directory.path(), terminal) {
+                    Ok(diff) => break diff,
+                    Err(error)
+                        if error.downcast_ref::<CaptureInProgress>().is_some()
+                            && std::time::Instant::now() < deadline =>
+                    {
+                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    }
+                    Err(error) => panic!("{error:#}"),
+                }
+            };
             fs::write(&self.log, &diff.diff).unwrap();
             diff
         }
@@ -2879,7 +2902,13 @@ mod tests {
             let diff = tokio::runtime::Runtime::new().unwrap().block_on(second.diff(false));
             send.send(diff.files.len()).unwrap();
         });
-        let completed = receive.recv_timeout(std::time::Duration::from_secs(5));
+        // The lock is held for this whole window and released only below, so
+        // what the assertion reads is "it answered while the lock was held",
+        // never "it answered quickly": a longer window cannot weaken it, and
+        // five seconds of it was not enough for an unrelated session's git
+        // work on the aarch64-darwin shard of 18a942fc43, which ran beside a
+        // 4.5 h nix build of this same PR (run 44844931917, job 136662967465).
+        let completed = receive.recv_timeout(std::time::Duration::from_secs(60));
         drop(held);
         worker.join().unwrap();
         assert_eq!(

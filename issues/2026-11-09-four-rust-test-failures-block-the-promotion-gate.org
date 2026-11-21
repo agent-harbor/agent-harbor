@@ -2746,6 +2746,128 @@ against a warm tree. The filterset was then verified from the sources instead
 fact that three =nextest= runs started cleanly after the override was added is
 itself proof that the config parses and the filterset compiles.
 
+* Draw 21 (=18a942fc43=): the starvation crossed to darwin, and this PR is its own neighbour
+
+  Eight of the ten required contexts went green. =lint= and =Rust tests= did
+  not, and neither of them failed on anything this repository asserts.
+
+** =lint= was not cancelled; it expired
+
+   | job | runner | started | ended | verdict |
+   |-----+--------+---------+-------+---------|
+   | =lint= | gpu-server-001-agent-harbor-001 | 03:25:35Z | 07:26:17Z | =cancelled= after *4 h 00 min 42 s* |
+
+   A job that exceeds its =timeout-minutes= is reported as =cancelled=, which is
+   why the rollup shows a cancellation nobody requested. =lint= is a clippy
+   pass that takes about twenty minutes. Seven seconds after it expired, the
+   same runner started =Rust tests | x86_64-linux= -- which had by then been
+   queued for *six hours fifty minutes*. One runner, two four-hour jobs, and a
+   required context lost to a queue rather than to a defect.
+
+** The windows shard was cancelled without a verdict, again
+
+   =Rust tests | windows-x64= started 05:24:29Z on =garm-zbl5bgqwoiyy= and was
+   cancelled around 11:27 with no conclusion -- the pattern already recorded
+   as item (12). The required rollup =Rust tests= therefore cannot conclude
+   from its shards at all.
+
+** The darwin shard failed, and the host was starved by this same PR
+
+   | job | runner | window |
+   |-----+--------+--------|
+   | =Build package \vert{} aarch64-darwin= | m3-agent-harbor-001 | 00:36:24Z - *05:05:37Z* |
+   | =Rust tests \vert{} aarch64-darwin=    | m3-agent-harbor-002 | 01:05:55Z - 02:23:27Z |
+
+   The test shard ran *entirely inside* the 4 h 29 min window of the nix
+   build, on the same host, and both jobs belong to this pull request. This is
+   not another tenant's traffic: it is the promotion starving itself. The
+   symptoms in the shard's own log are unambiguous -- postgres checkpoints
+   writing for =53.112 s= and =81.869 s=, =SLOW= markers on 24 tests, and
+   =a_crafted_lmdb_file_never_panics_the_reader= past 120 s.
+
+   21194 tests, 1330.999 s, 5 failed and 1 timed out. Every one of the six is
+   a timing assumption, and the two that are in a file this promotion edited
+   *passed every assertion this promotion touched*:
+
+   #+begin_example
+   test: retirement_filtered_stopped_child_receives_term_then_cont
+   ok ready == "ready\n": child ready
+   ok libc::waitpid(...) WIFSTOPPED: child stopped
+   ok state == RetirementState::Pending: first step: Pending
+   ok Instant::now() < deadline: the TERM handler must run after CONT
+   ok status.code() == Some(17): TERM handler ran: exit status: 17
+   FAIL neighbor.0.try_wait()?.is_none(): excluded neighbor alive
+   #+end_example
+
+   The bystander both filtered tests spawn is =sleep 30=, and the tests ran
+   44.330 s and 45.189 s. It had exited on its own. =OwnedChild::drop= kills and
+   reaps it, so its lifetime was never load-bearing -- it is now =sleep 600=
+   behind a documented =bystander()= helper. Note that
+   =retirement_filtered_force_kills_only_selected_descendants= carries *none* of
+   this promotion's edits and failed identically, so the phenomenon is the
+   host; but widening the TERM/CONT wait from 1 s to 30 s did let the first
+   test run past the bystander's lifetime instead of ending earlier, so that
+   one is partly this promotion's doing.
+
+   The other four, and what each now does instead:
+
+   | test | was | now |
+   |------+-----+-----|
+   | =ah-hang-diag macos::tests::test_macos_thread_state= | flat 300 ms, then read a decayed CPU figure once; read < 500 permille | polls for the figure to climb, same =Running= + =>= 500 permille condition |
+   | =ah-rest-server session_git_new_nested_repository_is_all_added= | one =diff=, unwrapped; got =CaptureInProgress= | asks again while the answer is =CaptureInProgress=, which is that path's documented contract |
+   | =ah-rest-server session_git_live_capture_lock_is_scoped_to_session= | =recv_timeout(5 s)= inside the held lock | 60 s; the lock is held for the whole window, so "answered while held" is unchanged |
+   | =ah-vm-recipe cache::tests::dependency_boundary_separates_source_and_warmup_invalidation= | =TIMEOUT [60.032s]= | inherits the family's 720 s budget |
+
+   The last one is worth stating plainly, because the fault is in this
+   repository's own bookkeeping rather than in the host. The =nextest.toml=
+   block for that family lists this very test in its measurement table --
+   =dependency_boundary_separates_source_and_warmup_invalidation 58.61s (5)= --
+   and names it one of "the two with the most captures". Its selector is a
+   name pattern, deliberately, so "a new sibling authored into this family
+   inherits the budget instead of timing out once and being rediscovered". But
+   the pattern is =/(layer3|carrier|frozen_source_plan|checkout_materialization)/=
+   and this test's name matches none of the four, so it was the one member of
+   the family that never inherited it. Its sibling
+   =frozen_source_plan_cache_key_ignores_live_mutation_and_fails_closed= -- 51.82 s
+   in the same table -- also went past 60 s on this host and survived, because
+   it matches. The alternation now also carries =dependency_=.
+
+** What this host looks like from the inside
+
+   While verifying these fixes on m3 on 21 November at 12:45 EET, the host
+   reported =load average: 73.67= with three =Virtualization.framework= guests at
+   99 %, 99 % and 63 %, =fseventsd= at 178 %, and clang compiling. At that load
+   the =ah-hang-diag= fixture could not print =READY= within its flat 15 s
+   =READY_TIMEOUT= and the test failed before reaching any assertion. It has
+   never failed in CI, but it is the same class as everything above, the
+   measurement comes from the host that runs the darwin shard, and draw 21
+   proved that CI makes that load itself -- so it is raised to 30 s as a
+   precaution, labelled as such in the source, and kept inside nextest's 60 s
+   kill. It bounds "did the fixture start at all", so a generous value costs
+   only the time a genuinely broken fixture takes to be reported.
+
+   The four verifiable fixes were run on m3 itself, the host that failed them:
+   =retirement_filtered_*= 2 passed, both =session_git= tests 2 passed in 29.952 s.
+   The =ah-hang-diag= poll is compile-verified only, for the reason just given:
+   m3 did not drop below =load average: 15= once in the two hours a waiter
+   sampled it every two minutes (35 to 74 throughout), so the fixture could not
+   be started here at all.
+
+   The four draw-21 linux fixes were verified on real linux instead of by
+   analogy, in a detached worktree of =18a942fc43= on home-pc with this diff
+   applied: =cargo clippy -p ah-agents -p ah-mux -p ah-plugin-host
+   -p ah-proc-contain -p ah-recorder -p ah-rest-server --lib --tests= reported
+   *zero errors and zero warnings* in those six crates (12 m 39 s from cold),
+   and the two tests that only exist on linux were run there --
+   =exited_adopted_orphans_are_reaped_while_the_tree_lives= in *0.205 s* where it
+   had failed at 60.096 s, and
+   =normal_completion_terminates_residual_pty_process_group= in 0.234 s. This
+   matters because =--target aarch64-unknown-linux-gnu= cannot type-check these
+   two crates from m3 the way it did =ah-proc-contain= in draw 21: both pull in
+   =openssl-sys=, which vendors and builds OpenSSL from C source, and that build
+   is what fails. The worktree was removed afterwards and the host's own
+   checkout left on =agents=, untouched.
+
 * The open questions of this campaign, and who can answer each
 
   Everything below needs a decision or an action *outside* this repository.
@@ -2774,6 +2896,8 @@ itself proof that the config parses and the filterset compiles.
   | (18) | m3's Nix auto-GC contention (=min-free= 64 GiB) | operator | explained |
   | (19) | two CI runners shut down mid-job, 35 minutes apart | operator | open |
   | (23) | on macOS the disk policy has no working way to reclaim =deps/= | operator | new, characterised above: =sweep-cargo-deps= errors out, two tools refuse on Darwin by design, and =deps/= was 96 of 99 GiB |
+  | (24) | this PR's own =Build package \vert{} aarch64-darwin= and =Rust tests \vert{} aarch64-darwin= share m3, the build spanning the whole shard | operator | new, measured in draw 21: a 4 h 29 min nix build beside the 21194-test shard, and six timing failures in it |
+  | (25) | =lint= expired at its 4 h =timeout-minutes= after queueing behind itself on gpu-server-001, and the linux shard queued 6 h 50 min | operator | new, draw 21: a required context lost to a queue, not a defect |
 
   Two findings of this campaign are deliberately left for their own work,
   with their evidence above: the ~70 sites that write per-test logs to

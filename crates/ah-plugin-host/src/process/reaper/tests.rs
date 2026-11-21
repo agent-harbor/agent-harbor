@@ -1026,9 +1026,25 @@ fn exited_adopted_orphans_are_reaped_while_the_tree_lives() {
     logged(
         "exited_adopted_orphans_are_reaped_while_the_tree_lives",
         |log| {
-            // Five double-forked, short-lived orphans, then a long-lived root.
-            let script = "for i in 1 2 3 4 5; do (sleep 0.3 &); done; exec sleep 600";
-            let (_image, exec) = exec_of(Path::new("/bin/sh"), &["-c", script])?;
+            // Five double-forked orphans, then a long-lived root. The orphans
+            // wait for a file this test creates rather than for a fixed
+            // 0.3 s, because the first wait below has to SEE them alive: with
+            // `(sleep 0.3 &)` they were gone before the first pass on the
+            // x86_64-linux shard of 18a942fc43 and the test died at its own
+            // 60 s on `the orphans were adopted` with nothing to observe
+            // (run 44844931917, job 136662967469). A longer wait cannot help
+            // a fixture that has already exited, so the release is ordered
+            // instead: adoption is observed first, then `release` appears,
+            // then they exit and the reaper gets its work.
+            let scratch = tempfile::tempdir().map_err(|e| e.to_string())?;
+            let release = scratch.path().join("release");
+            let script = format!(
+                "for i in 1 2 3 4 5; do \
+                   ( while [ ! -e {release} ]; do sleep 0.01; done & ); \
+                 done; exec sleep 600",
+                release = release.display()
+            );
+            let (_image, exec) = exec_of(Path::new("/bin/sh"), &["-c", &script])?;
             let (reaper, started, _owner) = spawn(&exec)?;
             ensure!(
                 log,
@@ -1047,7 +1063,9 @@ fn exited_adopted_orphans_are_reaped_while_the_tree_lives() {
             wait_until("the orphans were adopted", log, || {
                 walker.descendants(parent).len() > 1
             })?;
-            // ...then they have come and gone: only the root is left.
+            // ...then they are released, and have come and gone: only the
+            // root is left.
+            std::fs::write(&release, b"go").map_err(|e| e.to_string())?;
             let mut children = Vec::new();
             wait_until("only the root is left below the reaper", log, || {
                 children = walker

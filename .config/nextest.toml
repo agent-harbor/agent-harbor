@@ -954,9 +954,26 @@ slow-timeout = { period = "60s", terminate-after = 3, grace-period = "10s" }
 # `carrier_classifies_core_symlinks_false_entries_as_symlinks`,
 # `schema::tests::test_recipe_ir_separates_layer3_and_layer4_stages`, …) which
 # finish in milliseconds and gain nothing from the longer wall except a later
-# hang report. 16 tests match today; verify with
+# hang report. Verify the current match with
 # `cargo nextest list -p ah-vm-recipe --lib -E '<this filter>'`.
-filter = 'package(=ah-vm-recipe) & kind(lib) & test(/(layer3|carrier|frozen_source_plan|checkout_materialization)/)'
+#
+# `dependency_` was added to the alternation on 2026-11-21, because the pattern
+# did not do what the paragraph above says it does. The table of measurements
+# in this very block ends with
+# `dependency_boundary_separates_source_and_warmup_invalidation  58.61s (5)`
+# and calls it one of "the two with the most captures" -- yet its name carries
+# none of the four alternatives, so it was the one member of this family that
+# never inherited the budget. It was killed at `TIMEOUT [ 60.032s]` on the
+# aarch64-darwin shard of 18a942fc43 (run 44844931917, job 136662967465),
+# while `frozen_source_plan_cache_key_ignores_live_mutation_and_fails_closed`
+# -- 51.82s in the same table, and matching -- went past 60 s on that host and
+# survived, which is the whole difference between them. The naming covers the
+# siblings on the dependency-first side of the same fixture family
+# (`cloud_plan_preserves_dependency_first_source_boundary`,
+# `dependency_first_schema_validates_boundary_and_portable_paths`,
+# `dependency_first_vm_driver_*`, …) rather than one test, so the next one
+# authored there does not have to be rediscovered by a kill either.
+filter = 'package(=ah-vm-recipe) & kind(lib) & test(/(layer3|carrier|frozen_source_plan|checkout_materialization|dependency_)/)'
 slow-timeout = { period = "60s", terminate-after = 12, grace-period = "10s" }
 
 [[profile.default.overrides]]

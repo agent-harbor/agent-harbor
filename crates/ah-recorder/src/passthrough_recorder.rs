@@ -4454,15 +4454,27 @@ mod tests {
         let mut recorder =
             PassthroughRecorder::start(config).await.expect("start residual PTY recorder");
 
-        let readiness_deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while !descendant_pid_file.is_file() && std::time::Instant::now() < readiness_deadline {
+        // The file appears when it is created and the PID arrives when it is
+        // written, so waiting for `is_file` and then parsing read an empty
+        // file on the x86_64-linux shard of 18a942fc43 -- `parse residual PTY
+        // descendant PID: ParseIntError { kind: Empty }` after 0.133 s (run
+        // 44844931917, job 136662967469). The readiness condition is the PID
+        // itself.
+        let readiness_deadline = std::time::Instant::now() + Duration::from_secs(30);
+        let descendant_pid = loop {
+            let reported = std::fs::read_to_string(&descendant_pid_file)
+                .ok()
+                .and_then(|text| text.trim().parse::<i32>().ok());
+            if let Some(pid) = reported {
+                break pid;
+            }
+            assert!(
+                std::time::Instant::now() < readiness_deadline,
+                "PTY child did not report its workspace-holding descendant: {}",
+                descendant_pid_file.display()
+            );
             std::thread::sleep(Duration::from_millis(5));
-        }
-        let descendant_pid = std::fs::read_to_string(&descendant_pid_file)
-            .expect("PTY child did not report its workspace-holding descendant")
-            .trim()
-            .parse::<i32>()
-            .expect("parse residual PTY descendant PID");
+        };
         // SAFETY: signal zero probes the fixture PID without changing it.
         let alive_before_leader_exit = unsafe { libc::kill(descendant_pid, 0) == 0 };
 

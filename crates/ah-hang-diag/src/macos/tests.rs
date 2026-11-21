@@ -30,10 +30,25 @@ fn test_macos_thread_state() {
     let mut log = TestLog::new("test_macos_thread_state");
     let spinner = fixture("hang_busyloop_cpu", FixtureStdin::Null);
     let blocked = fixture("hang_stdin_block", FixtureStdin::Pty);
-    // The scheduler's usage is decayed; give the spinner a moment to climb.
-    std::thread::sleep(Duration::from_millis(300));
-
-    let hot = ProcessSnapshot::capture(spinner.pid()).expect("snapshot spinner");
+    // The scheduler's usage is decayed, so the spinner's figure climbs rather
+    // than arriving: this waits for it instead of sleeping a flat 300 ms,
+    // which read a thread below 500 permille on the aarch64-darwin shard of
+    // 18a942fc43 -- a host then running a 4.5 h nix build of this same PR
+    // beside the suite (run 44844931917, job 136662967465). The condition
+    // below is unchanged and is still what decides the test; this only stops
+    // reading the figure before it has had the chance to rise.
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let hot = loop {
+        let snapshot = ProcessSnapshot::capture(spinner.pid()).expect("snapshot spinner");
+        let climbed = snapshot
+            .threads
+            .iter()
+            .any(|t| t.run_state == ThreadRunState::Running && t.cpu_usage_permille >= 500);
+        if climbed || std::time::Instant::now() >= deadline {
+            break snapshot;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
     let idle = ProcessSnapshot::capture(blocked.pid()).expect("snapshot blocked");
     log.line(format!(
         "spinner: {:#?}\nblocked: {:#?}",
