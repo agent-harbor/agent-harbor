@@ -27,7 +27,12 @@
 #   6. the firewall opens 22/tcp, 80/tcp, 443/tcp and 9443/udp and nothing
 #      else, sshd refuses passwords, and the boot loader is systemd-boot;
 #   7. the public address the launcher writes to /etc/ah/hub-tls.env reaches
-#      the hub as its executor gateway URL.
+#      the hub as its executor gateway URL;
+#   8. the first-boot access and payload settings the boot test proves on a
+#      booted system (nix/nixos-modules/tests/ah-oss-hub-appliance-boot-test.nix):
+#      no root login, the `admin` account, the payload consumer, a dormant
+#      enrollment daemon, the discovery unit ordered after cloud-init's config
+#      stage and cloud-init leaving the ssh host keys alone.
 #
 # No stub: the configurations under test are the real ones, with the flake's
 # real `ah` package (an evaluation reads its derivation path and builds none of
@@ -167,6 +172,37 @@ let
       ++ check (p "the firewall UDP ports are not 9443") (ports.allowedUDPPorts == [ 9443 ])
       ++ check (p "sshd allows passwords") (
         config.services.openssh.enable && config.services.openssh.settings.PasswordAuthentication == false
+      )
+      # -- 8: first-boot access and payload (milestone M6, "Known limits of the
+      # image"): the break-glass account, no root login, the payload consumer,
+      # and the dormant enrollment daemon the import of its module must leave
+      # dormant.
+      ++ check (p "sshd permits root login") (config.services.openssh.settings.PermitRootLogin == "no")
+      ++ check (p "the admin account is not a key-only wheel user with passwordless sudo") (
+        config.users.users.admin.isNormalUser
+        && config.users.users.admin.hashedPassword == "!"
+        && lib.elem "wheel" config.users.users.admin.extraGroups
+        && !config.security.sudo.wheelNeedsPassword
+      )
+      ++
+        check (p "the payload consumer ah-bootstrap-from-carrier is missing or does not require the mount")
+          (
+            services ? ah-bootstrap-from-carrier
+            && mountsData services.ah-bootstrap-from-carrier
+            && lib.elem "ah-fleet-hub.service" services.ah-bootstrap-from-carrier.before
+          )
+      ++ check (p "the enrollment daemon is not dormant (imported only for its account)") (
+        !config.services.agent-harbor.enrollment-daemon.enable
+        && (services.ah-enrollment-daemon.wantedBy or [ ]) == [ ]
+        && (services.ah-enrollment-daemon.unitConfig.RefuseManualStart or false) == true
+        && config.users.users ? ah-enroll
+      )
+      ++ check (p "the discovery unit does not wait for the config stage (disk_setup)") (
+        lib.elem "cloud-config.service" services.ah-hub-volume-mount.after
+      )
+      ++ check (p "cloud-init regenerates the ssh host keys") (
+        config.services.cloud-init.settings.ssh_deletekeys == false
+        && config.services.cloud-init.settings.ssh_genkeytypes == [ ]
       )
       # -- 7: the public address reaches the hub
       ++ check (p "the hub does not read the generated gateway environment") (
