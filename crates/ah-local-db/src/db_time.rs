@@ -23,12 +23,26 @@
 
 use sqlx::AnyPool;
 
-/// Returns `true` when the pool's backend is PostgreSQL. Detected from a live
-/// connection's `backend_name()` (sqlx reports `"PostgreSQL"` / `"SQLite"`),
-/// which works regardless of which `sqlx` cargo features the facade re-exports.
+/// Returns `true` when the pool's backend is PostgreSQL, read from the URL the
+/// pool connects with ([`options_are_postgres`]); it takes no connection.
+///
+/// Every store routes its SQL through [`crate::dialect::portable`], which
+/// asks this, including store calls made inside a caller's open transaction.
+/// Until 2026-11-20 it asked a live connection's `backend_name()`, acquiring
+/// a second pooled connection for it: on SQLite a transaction that had taken
+/// the one writer then waited for a connection that every other connection's
+/// holder could only give back once it got the writer, and the fleet hub's
+/// pool stayed empty until a restart. Infallible now; the `Result` is kept
+/// for its callers.
 pub async fn backend_is_postgres(pool: &AnyPool) -> Result<bool, sqlx::Error> {
-    let mut conn = pool.acquire().await?;
-    Ok(conn.as_mut().backend_name().eq_ignore_ascii_case("PostgreSQL"))
+    Ok(options_are_postgres(&pool.connect_options()))
+}
+
+/// Whether connect options name a PostgreSQL server: the scheme of their URL,
+/// `postgres` or `postgresql` (<https://www.postgresql.org/docs/current/libpq-connect.html#LIBPQ-CONNSTRING-URIS>).
+pub fn options_are_postgres(options: &sqlx::any::AnyConnectOptions) -> bool {
+    let scheme = options.database_url.scheme();
+    scheme.eq_ignore_ascii_case("postgres") || scheme.eq_ignore_ascii_case("postgresql")
 }
 
 /// Like [`backend_is_postgres`] but reads the backend directly from a live
@@ -122,5 +136,64 @@ mod tests {
         // Byte-lexical comparison is chronological for this format.
         assert!(past < now, "past < now ({past} < {now})");
         assert!(now < future, "now < future ({now} < {future})");
+    }
+
+    /// Telling the backend apart takes no connection from the pool: a store
+    /// method called inside a caller's open transaction runs its SQL through
+    /// [`crate::dialect::portable`], which asks [`backend_is_postgres`].
+    ///
+    /// On the fleet hub (2026-11-20) a request's transaction took SQLite's
+    /// one writer, then such a call waited for a second pooled connection;
+    /// every other connection was checked out by a writer waiting for that
+    /// lock, so the pool never gave one, and the hub answered nothing
+    /// authenticated until a restart. Here the pool has one connection and a
+    /// transaction holds it, having written; both questions must answer at
+    /// once. The deadline only detects a wait for a connection (the pool's
+    /// own acquire timeout is longer); it is not a latency bound.
+    #[tokio::test]
+    async fn the_backend_is_known_while_a_transaction_holds_the_only_connection() {
+        sqlx::any::install_default_drivers();
+        let pool = sqlx::any::AnyPoolOptions::new()
+            .max_connections(1)
+            .acquire_timeout(std::time::Duration::from_secs(30))
+            .connect("sqlite::memory:")
+            .await
+            .expect("pool");
+        let mut tx = pool.begin().await.expect("transaction");
+        sqlx::query("CREATE TABLE written (x INTEGER)")
+            .execute(&mut *tx)
+            .await
+            .expect("write in the transaction");
+
+        let answered = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let postgres = backend_is_postgres(&pool).await.expect("backend");
+            let sql = crate::dialect::portable(&pool, "SELECT x FROM written WHERE x = ?")
+                .await
+                .expect("portable");
+            (postgres, sql)
+        })
+        .await
+        .expect("asking for the backend waited for a pooled connection");
+        assert_eq!(
+            answered,
+            (false, "SELECT x FROM written WHERE x = ?".to_string())
+        );
+        tx.rollback().await.expect("rollback");
+    }
+
+    /// The scheme of a PostgreSQL URL, in either spelling, is PostgreSQL;
+    /// a SQLite one is not.
+    #[test]
+    fn the_backend_follows_the_connect_url_scheme() {
+        for (url, postgres) in [
+            ("postgres://u@h/db", true),
+            ("postgresql://u@h/db", true),
+            ("POSTGRES://u@h/db", true),
+            ("sqlite::memory:", false),
+            ("sqlite:///var/lib/x/daemon.sqlite?mode=rwc", false),
+        ] {
+            let options: sqlx::any::AnyConnectOptions = url.parse().expect("url");
+            assert_eq!(options_are_postgres(&options), postgres, "{url}");
+        }
     }
 }

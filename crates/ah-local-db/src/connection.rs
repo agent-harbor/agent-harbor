@@ -1455,6 +1455,10 @@ pub struct Database {
     /// Change notification for the account limits tables, shared by the
     /// clones of this handle (`crate::account_limit_changes`).
     account_limit_changes: Arc<crate::account_limit_changes::AccountLimitChanges>,
+    /// Where the connections of `pool` checked out now were taken
+    /// ([`Database::checkouts`]); `None` for a pool opened without the
+    /// ledger's hooks.
+    checkouts: Option<Arc<crate::pool_watch::CheckoutLedger>>,
 }
 
 impl Database {
@@ -1823,15 +1827,19 @@ impl Database {
             // Disable statement logging for better performance
             connect_options = connect_options.disable_statement_logging();
 
-            // Configure pool
-            let mut pool_options = AnyPoolOptions::new()
-                .min_connections(config.min_connections)
-                .max_connections(config.max_connections)
-                .acquire_timeout(Duration::from_secs(config.connect_timeout));
-
-            if let Some(max_lifetime) = config.max_lifetime {
-                pool_options = pool_options.max_lifetime(Duration::from_secs(max_lifetime));
-            }
+            // Configure pool. The checkout ledger names the connections a
+            // saturated pool's holders took and where
+            // (`crate::pool_watch::CheckoutLedger`); its hooks apply the
+            // connection lifetime.
+            let checkouts = Arc::new(crate::pool_watch::CheckoutLedger::default());
+            let mut pool_options = crate::pool_watch::with_checkout_hooks(
+                AnyPoolOptions::new()
+                    .min_connections(config.min_connections)
+                    .max_connections(config.max_connections)
+                    .acquire_timeout(Duration::from_secs(config.connect_timeout)),
+                checkouts.clone(),
+                config.max_lifetime.map(Duration::from_secs),
+            );
 
             if let Some(idle_timeout) = config.idle_timeout {
                 pool_options = pool_options.idle_timeout(Duration::from_secs(idle_timeout));
@@ -1868,9 +1876,11 @@ impl Database {
                 use sqlx::Executor;
                 let busy_override = write_wait.map(sqlite_busy_timeout_statement);
                 let hook_key = key.clone();
+                let opened = checkouts.clone();
                 pool_options = pool_options.after_connect(move |conn, _meta| {
                     let busy_override = busy_override.clone();
                     let hook_key = hook_key.clone();
+                    let opened = opened.clone();
                     Box::pin(async move {
                         // `PRAGMA key` must be the first statement on the file
                         // (SDS3; `crate::sqlcipher`).
@@ -1895,6 +1905,20 @@ impl Database {
                                 ))
                             })?;
                         }
+                        // Last, so the ledger's clock reading is the one sqlx
+                        // takes as the connection's creation right after.
+                        opened.opened(std::time::Instant::now());
+                        Ok(())
+                    })
+                });
+            }
+
+            if backend != DatabaseBackend::Sqlite {
+                let opened = checkouts.clone();
+                pool_options = pool_options.after_connect(move |_conn, _meta| {
+                    let opened = opened.clone();
+                    Box::pin(async move {
+                        opened.opened(std::time::Instant::now());
                         Ok(())
                     })
                 });
@@ -1923,6 +1947,7 @@ impl Database {
                 single_owner_postgres: false,
                 _sqlite_pool_keeper: sqlite_pool_keeper,
                 account_limit_changes: Default::default(),
+                checkouts: Some(checkouts),
             })
         })
     }
@@ -2001,6 +2026,7 @@ impl Database {
             single_owner_postgres: false,
             _sqlite_pool_keeper: None,
             account_limit_changes: Default::default(),
+            checkouts: None,
         })
     }
 
@@ -2036,6 +2062,12 @@ impl Database {
     /// configured.
     pub fn pool(&self) -> &AnyPool {
         &self.pool
+    }
+
+    /// The checkout ledger of [`Self::pool`], when it was opened with one
+    /// (`crate::pool_watch::CheckoutLedger`).
+    pub fn checkouts(&self) -> Option<Arc<crate::pool_watch::CheckoutLedger>> {
+        self.checkouts.clone()
     }
 
     /// The pool for short reads that must answer while the database is busy
@@ -2489,6 +2521,7 @@ impl Database {
             single_owner_postgres: false,
             _sqlite_pool_keeper: None,
             account_limit_changes: Default::default(),
+            checkouts: None,
         })
     }
 

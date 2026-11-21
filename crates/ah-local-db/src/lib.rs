@@ -66,6 +66,7 @@ pub mod pending_drafts;
 pub mod person_passkeys;
 pub mod placement;
 pub mod policy_decision_log;
+pub mod pool_watch;
 pub mod prompt_snapshots;
 pub mod quarantine;
 pub mod rate_limit_parking;

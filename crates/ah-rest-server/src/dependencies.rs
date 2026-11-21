@@ -4977,6 +4977,18 @@ impl DefaultServerDependencies {
             None
         };
         let mut background_abort_handles = Vec::new();
+        if start_executor {
+            // An error in the log, with the pool's numbers and the longest
+            // held connections' acquiring stacks, when the shared pool stays
+            // without a free connection (`ah_local_db::pool_watch`).
+            let watch = ah_local_db::pool_watch::spawn_saturation_watch(
+                background_db.pool().clone(),
+                "shared",
+                ah_local_db::pool_watch::DEFAULT_SATURATION_THRESHOLD,
+                background_db.checkouts(),
+            );
+            background_abort_handles.push(watch.abort_handle());
+        }
         if let Some(recordings_dir) = config.recordings_dir.clone() {
             if start_executor {
                 let handle =
