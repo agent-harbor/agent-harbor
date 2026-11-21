@@ -73,7 +73,10 @@ gcp)
   family=agent-harbor-oss-hub
   [ "$arch" = arm64 ] && family=agent-harbor-oss-hub-arm64
   echo "gcloud storage cp ah-oss-hub-$arch.tar.gz gs://\$AH_IMAGE_BUCKET/$tag/"
-  echo "gcloud compute images create ah-oss-hub-${arch//_/-}-${version//./-} --project=agent-harbor-images --family=$family --source-uri=gs://\$AH_IMAGE_BUCKET/$tag/ah-oss-hub-$arch.tar.gz --guest-os-features=UEFI_COMPATIBLE"
+  # `--architecture` takes ARM64 or X86_64 (gcloud compute images create --help).
+  gcp_arch=X86_64
+  [ "$arch" = arm64 ] && gcp_arch=ARM64
+  echo "gcloud compute images create ah-oss-hub-${arch//_/-}-${version//./-} --project=agent-harbor-images --family=$family --source-uri=gs://\$AH_IMAGE_BUCKET/$tag/ah-oss-hub-$arch.tar.gz --architecture=$gcp_arch --guest-os-features=UEFI_COMPATIBLE"
   echo "gcloud compute images add-iam-policy-binding ah-oss-hub-${arch//_/-}-${version//./-} --project=agent-harbor-images --member=allAuthenticatedUsers --role=roles/compute.imageUser"
   ;;
 azure)
@@ -83,10 +86,14 @@ azure)
   ;;
 oci)
   echo "oci os object put --bucket-name \$AH_IMAGE_BUCKET --file ah-oss-hub-$arch.qcow2 --name $tag/ah-oss-hub-$arch.qcow2"
-  echo "oci compute image import from-object --compartment-id \$AH_COMPARTMENT --bucket-name \$AH_IMAGE_BUCKET --name $tag/ah-oss-hub-$arch.qcow2 --display-name agent-harbor-oss-hub-$arch --source-image-type QCOW2 --launch-mode PARAVIRTUALIZED"
+  echo "oci compute image import from-object --compartment-id \$AH_COMPARTMENT --namespace \$AH_IMAGE_NAMESPACE --bucket-name \$AH_IMAGE_BUCKET --name $tag/ah-oss-hub-$arch.qcow2 --display-name agent-harbor-oss-hub-$arch --source-image-type QCOW2 --launch-mode PARAVIRTUALIZED"
   ;;
 hetzner)
-  echo "hcloud-upload-image upload --image-path ah-oss-hub-$arch.raw.xz --architecture ${arch/x86_64/x86} --labels agent-harbor-image=oss-hub-$arch,agent-harbor-release=$tag"
+  # `--architecture` takes x86 or arm, and `--compression` is not detected from the
+  # file name (hcloud-upload-image upload --help).
+  hc_arch=x86
+  [ "$arch" = arm64 ] && hc_arch=arm
+  echo "hcloud-upload-image upload --image-path ah-oss-hub-$arch.raw.xz --compression xz --architecture $hc_arch --labels agent-harbor-image=oss-hub-$arch,agent-harbor-release=$tag"
   ;;
 digitalocean)
   echo "packer build -var image_version=$version -var hub_package_url=\$HUB_DEB_URL -var hub_package_sha256=\$HUB_DEB_SHA256 packaging/cloud-launchers/digitalocean/packer.pkr.hcl"

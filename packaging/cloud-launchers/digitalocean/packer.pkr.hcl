@@ -20,7 +20,12 @@ packer {
   required_plugins {
     digitalocean = {
       source  = "github.com/digitalocean/digitalocean"
-      version = ">= 1.4.0"
+      # Exactly one release (pinned 2026-11-21: v1.4.2, the newest, the one
+      # `packer validate` accepted). `packer init` checks the downloaded zip
+      # against the release's SHA256SUMS; validate-offline.sh additionally pins
+      # the SHA-256 of the installed plugin binary. Moving this pin means
+      # updating both, see the comment above packer_validate in that script.
+      version = "= 1.4.2"
     }
   }
 }

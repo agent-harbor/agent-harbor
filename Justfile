@@ -642,6 +642,11 @@ test-nixos-fleet-hub:
 test-nixos-fleet-hub-volume:
     {{root-dir}}/tests/nix-nixos-fleet-hub/run-fleet-hub-test.sh volume
 
+# The OSS Hub appliance configuration booted in a NixOS VM on a launcher's
+# cloud-init document and a blank data volume, against the local `ah` (M6).
+test-nixos-oss-hub-appliance:
+    {{root-dir}}/tests/nix-nixos-fleet-hub/run-fleet-hub-test.sh appliance
+
 # Exercise the exact SC28 devcontainer entrypoint in a NixOS VM, including
 # AgentHarborFS socket permissions, readiness failures, and process cleanup.
 test-devcontainer-agentharborfs-entrypoint:
