@@ -3642,6 +3642,7 @@ dependencies = [
  "hmac",
  "jsonschema 0.29.1",
  "ratatui 0.29.0",
+ "regex",
  "serde",
  "serde_json",
  "sha2 0.10.9",
