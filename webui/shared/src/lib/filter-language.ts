@@ -192,6 +192,90 @@ export interface FilterLanguageSpec {
   describe?: Readonly<Record<string, string>>;
   /** The values each key accepts, when it is an enumeration (lower case). */
   enumerations?: Readonly<Record<string, readonly string[]>>;
+  /**
+   * The keys whose value is a numeric comparison, by unit: `prompt:>100k`,
+   * `dur:>10s`, `cost:>0.05`, `size:<2mb` ({@link parseNumericComparison}).
+   */
+  numeric?: Readonly<Record<string, NumericUnit>>;
+}
+
+// =============================================================================
+// Numeric comparisons (an extension of the language, 2026-11-19: the RAW LLM
+// view's `prompt:`, `dur:`, `cost:` and `size:` keys)
+// =============================================================================
+
+/** What a numeric key counts: tokens, milliseconds, US dollars or bytes. */
+export type NumericUnit = 'count' | 'duration' | 'usd' | 'bytes';
+
+export type NumericOperator = '>' | '>=' | '<' | '<=' | '=';
+
+/** A numeric key's value: an operator and a number in the key's base unit. */
+export interface NumericComparison {
+  op: NumericOperator;
+  /** Tokens, milliseconds, dollars or bytes. */
+  value: number;
+}
+
+const SUFFIXES: Record<NumericUnit, Record<string, number>> = {
+  count: { '': 1, k: 1e3, m: 1e6 },
+  duration: { '': 1, ms: 1, s: 1000, m: 60_000, min: 60_000, h: 3_600_000 },
+  usd: { '': 1 },
+  bytes: {
+    '': 1,
+    b: 1,
+    k: 1024,
+    kb: 1024,
+    m: 1024 ** 2,
+    mb: 1024 ** 2,
+    g: 1024 ** 3,
+    gb: 1024 ** 3,
+  },
+};
+
+const NUMERIC_VALUE = /^(>=|<=|>|<|=)?\$?(\d+(?:\.\d+)?|\.\d+)([a-z]*)$/i;
+
+/**
+ * Parses a numeric key's value: an optional operator (`>`, `>=`, `<`, `<=`,
+ * `=`; none is `>=`, "at least"), a number, and a unit suffix of the key's
+ * kind (`100k` tokens; `10s`, `250ms`, `2m` of time, a bare number being
+ * milliseconds; `$0.05` or `0.05` dollars; `2mb` of size).
+ */
+export function parseNumericComparison(
+  key: string,
+  text: string,
+  unit: NumericUnit,
+): { ok: true; comparison: NumericComparison } | ({ ok: false } & TermFailure) {
+  const match = NUMERIC_VALUE.exec(text.trim());
+  const scale = match ? SUFFIXES[unit][(match[3] ?? '').toLowerCase()] : undefined;
+  if (!match || scale === undefined) {
+    const example = { count: '>100k', duration: '>10s', usd: '>0.05', bytes: '>1mb' }[unit];
+    return {
+      ok: false,
+      code: 'invalid_value',
+      message: `${key}: takes a comparison such as ${key}:${example}`,
+    };
+  }
+  return {
+    ok: true,
+    comparison: { op: (match[1] as NumericOperator) || '>=', value: Number(match[2]) * scale },
+  };
+}
+
+/** Whether `actual` satisfies the comparison (an unknown value never does). */
+export function compareNumeric(comparison: NumericComparison, actual: number | undefined): boolean {
+  if (actual === undefined || Number.isNaN(actual)) return false;
+  switch (comparison.op) {
+    case '>':
+      return actual > comparison.value;
+    case '>=':
+      return actual >= comparison.value;
+    case '<':
+      return actual < comparison.value;
+    case '<=':
+      return actual <= comparison.value;
+    default:
+      return actual === comparison.value;
+  }
 }
 
 export interface FilterTextTerm extends FilterQuerySpan {
@@ -209,6 +293,8 @@ export interface FilterFilterTerm<K extends string = string> extends FilterQuery
   canonical: string;
   /** The shortcut it was typed with, if any. */
   sigil?: FilterSigil;
+  /** A numeric key's comparison. */
+  comparison?: NumericComparison;
 }
 export interface FilterInvalidTerm extends FilterQuerySpan {
   type: 'invalid';
@@ -235,6 +321,8 @@ export interface FilterClause {
   key: string;
   negated: boolean;
   values: string[];
+  /** A numeric key's comparison (its `values` hold the text as typed). */
+  comparison?: NumericComparison;
 }
 
 export interface ParsedFilterQuery {
@@ -285,6 +373,25 @@ export function parseFilterQuery(input: string, spec: FilterLanguageSpec): Parse
     const valueText = term.text.slice(match[0].length);
     if (valueText === '') {
       invalid(raw, { code: 'missing_value', message: `${key}: needs a value` });
+      continue;
+    }
+    const unit = spec.numeric?.[key];
+    if (unit) {
+      const numeric = parseNumericComparison(key, valueText, unit);
+      if (!numeric.ok) {
+        invalid(raw, numeric);
+        continue;
+      }
+      clauses.push({ key, negated, values: [valueText], comparison: numeric.comparison });
+      terms.push({
+        type: 'filter',
+        ...raw,
+        key,
+        negated,
+        values: [valueText],
+        canonical: `${negated ? '-' : ''}${key}:${valueText}`,
+        comparison: numeric.comparison,
+      });
       continue;
     }
     const parsed = parseValues(key, valueText);

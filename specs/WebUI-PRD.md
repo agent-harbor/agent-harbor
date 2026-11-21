@@ -268,7 +268,7 @@ a simple, task-focused design with two main areas:
     - **Click to talk**: Press a microphone button to start recording, press again to stop and send
     - **Hold to talk**: Press and hold the microphone button to record, release to stop and send
     - **Always on**: Microphone continuously listens while the modal is open; silence detection auto-segments utterances
-    - The voice mode selector is shown in the modal header. Spoken input is transcribed and sent to the active task as text. The audio goes through the domain error correction pipeline described in [Voice-Channel.md](Voice-Channel.md) — which uses the Semantic Index and the currently visible screen context to improve speech-to-text accuracy.
+    - The voice mode selector is shown in the modal header. Spoken input is transcribed and sent to the active task as text. The audio goes through the domain error correction pipeline described in [Voice Transcription](Voice-Transcription.md) — which uses the Semantic Index and the currently visible screen context to improve speech-to-text accuracy. On the task-details page, which carries this voice input now, it is read back for confirmation before it is sent ([WebUI-Task-Details-Page.md](WebUI-Task-Details-Page.md)).
   - **Level-triggered**: Feedback requests persist until answered or dismissed. They are not transient notifications — they remain visible across page loads and browser sessions.
 
   ##### Task Card Input States

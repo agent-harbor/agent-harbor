@@ -677,9 +677,9 @@ pub struct RankedAccount {
     /// reset ([`ah_credentials::weekly_expiry`]). `None` without a weekly
     /// reading (neutral, `MAS-INV4`).
     pub weekly_expiry: Option<ah_account_limits::WeeklyExpiry>,
-    /// How a scored account passed the five-hour admission stage
+    /// How a scored account passed the admission stage, five-hour or weekly
     /// ([`candidate_order_admitted`]): `Admitted`, `Unavailable` (the shipped
-    /// cap applied, or the configured one for `NoBindingWindow`) or
+    /// cap applied) or
     /// `Overridden` (with its warning). `None` for an account
     /// the stage did not rank (a named, affinity or hint binding, the load
     /// fallback) and for every account of [`candidate_order_explained`].

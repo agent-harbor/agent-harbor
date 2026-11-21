@@ -1828,7 +1828,7 @@ drafter = "campaign-manager"       # campaign-manager | fresh-agent
 
 ☐ Planned (approved 2026-11-03 by Zahary Karadjov, Manager naming decisions
 MN-Q1, MN-Q8 and MN-Q10;
-[Voice-Channel.md → Configuration](Voice-Channel.md#manager-name-configuration)).
+[Voice-Activation.md → Configuration](Voice-Activation.md#manager-name-configuration)).
 This section defines the value names only. Like every other setting, each can
 be stored in any writable scope, and the scope is the user's choice: the user
 scope names the Manager of every workspace that does not set its own, and the
@@ -1858,7 +1858,7 @@ leader_suffix = ""      # optional word required after the name; default empty
   is only a starting point in the picker, written only when the user confirms
   the step. Two workspaces
   may not resolve to the same name
-  ([Voice-Channel.md → How the listener learns every name](Voice-Channel.md#how-the-listener-learns-every-name)).
+  ([Voice-Activation.md → How the listener learns every name](Voice-Activation.md#how-the-listener-learns-every-name)).
 - `voice.desktop.leader_suffix`: string, default empty — a word the listener
   requires after the name (`please` makes the phrase `Vega, please …`).
 - `background.always-on-voice`: boolean, default `false` — always-on listening.

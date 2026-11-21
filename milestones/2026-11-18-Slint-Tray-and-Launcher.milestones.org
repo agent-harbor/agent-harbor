@@ -500,7 +500,7 @@
    :depends_on: STL-M0
    :complexity: medium
    :requires: os.macos os.linux
-   :external_prereqs: Voice-Channel.md
+   :external_prereqs: Voice-Activation.md
    :END:
 
    Rows PRD-09, PRD-10, PRD-07. Decided (Q12, A): add the gate now and also find out why a default launch started the listener. The interim guard from the approved
@@ -534,7 +534,7 @@
 
 *** Modules to Study & Entry Points
     - =crates/ah-background/src/always_on.rs=, =audio.rs= (=AlwaysOnAudioConfig=, the leader default at line 65), =tray.rs= =ListeningMenu=.
-    - =specs/Voice-Channel.md= "Before a name is chosen".
+    - =specs/Voice-Activation.md= "Before a name is chosen".
 
 ** STL-M10: A keyword spotter and the voice-profile cue
    :PROPERTIES:
@@ -542,7 +542,7 @@
    :depends_on: STL-M9
    :complexity: large
    :requires: os.macos os.linux
-   :external_prereqs: Voice-Channel.md
+   :external_prereqs: Voice-Activation.md
    :END:
 
    Rows PRD-11 to PRD-14. It follows =milestones/2026-11-02-Voice-Mode-Prototypes.milestones.org=,
