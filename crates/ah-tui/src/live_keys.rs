@@ -36,6 +36,17 @@ impl InboxStep {
     }
 }
 
+/// One item of the inbox list the bell opens (operator decision of
+/// 2026-11-21: "TUI inbox bell opens an inbox list"): what waits on the
+/// operator, in the source's order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InboxListItem {
+    /// What the item asks for: `Question`, `Approval`, `Feedback`, …
+    pub kind: String,
+    /// The waiting session's title (or its name, or its id).
+    pub title: String,
+}
+
 /// The inbox order the viewer navigates (the server's inbox of
 /// `specs/Inbox-Prioritization.md`). While one is attached to the live
 /// recorder `Alt+]`/`Alt+[` need no leader and the status row shows the
@@ -60,6 +71,28 @@ pub trait InboxSource: Send {
     /// window keeps its session).
     fn advance(&mut self, step: InboxStep) {
         let _ = step;
+    }
+    /// The items of the inbox, in its order: the rows of the list the bell
+    /// opens (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ14, operator
+    /// decision Q1 of 2026-11-21). The default lists none.
+    fn items(&self) -> Vec<InboxListItem> {
+        Vec::new()
+    }
+    /// Show the `index`-th item's session in this window (Enter on the
+    /// list's row); the next step continues from it.
+    fn show(&mut self, index: usize) {
+        let _ = index;
+    }
+    /// The session of the `index`-th item, with where its own pane is, so
+    /// that a pane showing it can be brought to the front instead; `None`
+    /// when the source cannot say.
+    fn item_target(&self, _index: usize) -> Option<crate::external_focus::NavigationTarget> {
+        None
+    }
+    /// Make the `index`-th item the current one without showing it here: its
+    /// own pane was brought to the front.
+    fn select(&mut self, index: usize) {
+        let _ = index;
     }
 }
 

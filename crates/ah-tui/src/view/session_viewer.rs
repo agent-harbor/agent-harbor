@@ -990,7 +990,7 @@ fn native_status_row(
         &view_model.status_shortcuts,
         theme,
         ShortcutHits {
-            inbox: SessionViewerMouseAction::InboxNext,
+            inbox: SessionViewerMouseAction::OpenInbox,
             next: SessionViewerMouseAction::InboxNext,
             new: SessionViewerMouseAction::NewConversation,
             help: SessionViewerMouseAction::ShowAllShortcuts,

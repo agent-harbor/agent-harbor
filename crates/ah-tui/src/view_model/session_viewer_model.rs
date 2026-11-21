@@ -261,9 +261,11 @@ pub enum SessionViewerMouseAction {
     /// The previous inbox item (LRK-AREQ7); no widget of the row runs it
     /// (Prev stays a key, SVSB-AREQ14).
     InboxPrev,
-    /// Click on the bell or on `Alt+] Next in inbox` (SVSB-AREQ14): the next
-    /// inbox item.
+    /// Click on `Alt+] Next in inbox` (SVSB-AREQ14): the next inbox item.
     InboxNext,
+    /// Click on the bell (SVSB-AREQ14, operator decision Q1 of 2026-11-21):
+    /// the inbox list.
+    OpenInbox,
     /// Click on `<key> New conversation` (SVSB-AREQ14): what
     /// `keys:draft-new-task` does, without the leader.
     NewConversation,
