@@ -68,3 +68,5 @@
   not to be closed by scoping MACSB-AREQ3 to =ah <agent>= and approach 2
   ("by design"); it is resolved by making the chroot root the
   whole-filesystem overlay.
+
+  Decided 2026-11-21: MACSB-AREQ4 in specs/Sandboxing/Local-Sandboxing-on-macOS.md.
