@@ -850,7 +850,7 @@
     - spec: specs/Spend-Circuit-Breakers.md
       sections: § "SessionStatus::PausedByBudget" (round E paragraph, new bullet on "stored next after it")
       summary: Round E2, this campaign's fix of a residual the round E reviewer found (not an operator decision). Round E orders a seconds-era approval or soft warning at the time of the event stored next after it when that falls in its second. The server applied it to the concatenation of the session's session_events rows and the recording-only AHR events, so an approval that was the last row took the first recording-only event for its successor, whatever its time; that event can be earlier in the second than the trip the approval released, which then sorted after the approval and stayed unreleased. The spec now says "stored next after it" is within the event's own store: the rows by their row order, the recording-only events by their recording order, each keyed on its own before the two are interleaved by time; the timeline's live native log lines are a third source keyed the same way (added in review). An approval that is the last row is ordered at its second's last millisecond. Grounds: the round E rule's own wording ("the event stored next after it") and § "SessionStatus::PausedByBudget" (a trip a later approval released does not pause the session).
-      commits: (set by reviewer)
+      commits: 6fbea122dc8
       approval: pending
 
 *** Outstanding Tasks
