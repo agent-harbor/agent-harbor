@@ -1,0 +1,23 @@
+-- Copyright 2026 Schelling Point Labs Inc
+-- SPDX-License-Identifier: AGPL-3.0-only
+
+-- The approval each budget top-up belongs to (specs/Spend-Circuit-Breakers.md
+-- § "Authority Check and Audit Trail"; milestone M5 round D of
+-- milestones/2026-10-22-Spend-Circuit-Breakers.milestones.org).
+--
+-- One approval may raise several ceilings: the tripped one and each ancestor
+-- ceiling (campaign, role, department, org) that would otherwise trip again
+-- on the resumed session's next turn, each with its own explicit top-up and
+-- its own `spend_budget_overrides` row. `approval_id` names the approval the
+-- row belongs to: the `override_id` of the tripped ceiling's row, which
+-- every row of the approval carries, that row included.
+--
+-- The approver's monthly envelope is charged once per approval, the largest
+-- USD top-up among its rows, so it is summed per `approval_id`. NULL is a row
+-- written before this column (or by a build that predates it): an approval
+-- of one row, its own `override_id`.
+--
+-- Backward compatible within the lineage (docs/Database-Migrations.md
+-- rule 8): one nullable column. A build before this migration writes
+-- one-row approvals without it, which read as their own approval.
+ALTER TABLE spend_budget_overrides ADD COLUMN approval_id TEXT;

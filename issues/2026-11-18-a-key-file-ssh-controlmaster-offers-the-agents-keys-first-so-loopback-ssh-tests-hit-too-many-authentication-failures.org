@@ -1,0 +1,67 @@
+#+TITLE: A key-file SSH ControlMaster also offers the ssh-agent's keys, so the loopback ssh tests fail with "Too many authentication failures"
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-18
+  :observed_in: agent-harbor spend-otel @ 748910747c6
+  :area: crates/ah-remote-exec/src/control_master.rs (AuthMethod::KeyFile options), crates/ah-remote-exec/src/ssh.rs, crates/ah-cli/tests/ah_task_remote_m4.rs, crates/ah-cli/tests/remote_agent_matrix.rs
+  :END:
+
+* Observed
+
+  Eight =ah-cli= tests fail opening a session to the loopback =sshd= fixture
+  (=ah_remote_exec::test_support::LocalSshd=), on the tree at =748910747c6=
+  with nothing uncommitted and with the uncommitted Spend-Circuit-Breakers M5
+  round D change alike: =ah_task_remote_m4= =ah_task_remote_auth_methods= and
+  =ah_task_remote_end_to_end_linux=; =remote_agent_matrix=
+  =remote_agent_matrix_acp_fs_write_lands_on_real_remote_fs=,
+  =..._acp_terminal_command_lands_on_real_remote_fs=,
+  =..._all_agents_ssh_localhost=, =..._command_io_is_remote_local=,
+  =..._native_tui_command_lands_on_real_remote_fs=,
+  =..._native_tui_routing_is_decisive=.
+
+  The fixture's server rejects the client after too many offered keys. For
+  =AuthMethod::KeyFile= the ControlMaster command adds =-i <key>= and
+  =PasswordAuthentication=no= but neither =IdentitiesOnly=yes= nor
+  =IdentityAgent=none=, so =ssh= offers every key the user's agent and
+  =~/.ssh= hold before (or besides) the fixture's key, and =sshd='s
+  =MaxAuthTries= ends the connection. The pinned guest transport
+  (=crates/ah-remote-exec/src/pinned.rs=) already sets both options.
+
+* Expected
+
+  A connection that names a key file authenticates with that key. The
+  loopback tests are meant to be hermetic (=LocalSshd= mints the only key it
+  accepts) and must not depend on how many keys the developer's agent holds.
+  A real remote host with the same =MaxAuthTries= would refuse a user the
+  same way.
+
+* Evidence
+
+  =just test-rust-package ah-cli --test-threads 8 --no-fail-fast=, Linux
+  x86_64 (nixos-ci-bare-001), debug build, 2026-11-18:
+
+  #+begin_example
+  panicked at crates/ah-cli/tests/ah_task_remote_m4.rs:114:6:
+  open remote session over loopback ssh: ControlMasterError { message: "ControlMaster failed to start:
+    Warning: Permanently added '[127.0.0.1]:38229' (ED25519) to the list of known hosts.
+    Received disconnect from 127.0.0.1 port 38229:2: Too many authentication failures
+    Disconnected from 127.0.0.1 port 38229" }
+  #+end_example
+
+  The =remote_agent_matrix= cells fail the same way at
+  =remote_agent_matrix.rs:1058=, =:4959=, =:5120= and =:5652=.
+  =issues/2026-11-13-ah-cli-tests-fail-on-a-clean-origin-agents-and-nothing-records-which.org=
+  recorded the same eight tests as "loopback ssh reset", cause not
+  determined; this run names the cause.
+
+* Suggested direction
+
+  Add =IdentitiesOnly=yes= (and =IdentityAgent=none= when a key file is
+  given) to the key-file options in =control_master.rs= and =ssh.rs=, as
+  =pinned.rs= does.
+
+* Related
+
+  - =issues/2026-11-13-ah-cli-tests-fail-on-a-clean-origin-agents-and-nothing-records-which.org= ("loopback ssh reset")
