@@ -1040,9 +1040,7 @@ describe('the RAW LLM view (TDP-AREQ24)', () => {
     expect(tab.getAttribute('aria-selected')).toBe('true');
     // The recorded exchanges, listed by the shared traffic view.
     await waitFor(() =>
-      expect(
-        within(center).getByLabelText('Exchanges').querySelectorAll('li').length,
-      ).toBeGreaterThan(1),
+      expect(within(center).queryAllByTestId('llm-traffic-row').length).toBeGreaterThan(1),
     );
     expect(within(center).queryByTestId('llm-traffic-empty')).toBeNull();
     expect(screen.getByTestId('center-view-activity-host').hasAttribute('inert')).toBe(true);

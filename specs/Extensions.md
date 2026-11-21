@@ -116,7 +116,8 @@ sku = "extension-figma-pro"        # platform price-catalog SKU; gates install/l
   are never materialized into a session: only the server's executor of an
   approved call receives them (§ Credential Integration;
   [Department-SaaS-Connectors](Department-SaaS-Connectors.md) § "Extension
-  Manifest Schema"; this item is agent-proposed, pending approval).
+  Manifest Schema"; this item approved 2026-11-21 by operator, relayed by
+  fm-mgr).
 
 - **Resolution** produces an _effective Extension set_ for a task (see
   Layering). **Translation** (per agent) emits the native artifacts.
@@ -690,7 +691,8 @@ Extension declares (`inject_as = { env = … }`, a keychain entry, or a config
 file), never persisted in the repo.
 
 **Which vault entry** (operator decision H, approved 2026-11-19; this wording
-is agent-proposed, pending approval). The vault keys a service credential by
+approved 2026-11-21 by operator, relayed by fm-mgr). The vault keys a service
+credential by
 `(name, service)`, the `--credential` and `--service` of `ah credentials add`.
 A `[[credentials]]` entry may declare `service`, 1 to 64 ASCII letters,
 digits, `_` or `-`; the launch then opens exactly the entry `(name, service)`,
@@ -715,8 +717,9 @@ egress broker, outside the sandbox, substitutes the secret only on requests to
 the connector's allowed hosts. There is no per-connector switch: the
 `broker_only` field once proposed for `[connector_policy]` does not exist, and
 the table refuses it as an unknown key. ✓ The brokered launch is built
-(Department SaaS Connectors M7d; this wording is agent-proposed, pending
-approval): the launch starts the session's egress broker with the connectors'
+(Department SaaS Connectors M7d; this wording approved 2026-11-21 by
+operator, relayed by fm-mgr): the launch starts the session's egress broker
+with the connectors'
 credentials bound from the vault before anything is materialized (a
 credential it cannot bind refuses the launch), writes the placeholder into
 each declared target without reading the vault for it, and gives the
@@ -730,8 +733,9 @@ path (operator decision F3), until the out-of-uid broker serves connector
 hosts.
 
 **Executor credentials are never a session's** (the write-scopes decision,
-option (b), approved 2026-11-19 by operator, relayed by fm-mgr; this wording is
-agent-proposed, pending approval). A `saas-connector`'s `[[credentials]]` are
+option (b), approved 2026-11-19 by operator, relayed by fm-mgr; this wording
+approved 2026-11-21 by operator, relayed by fm-mgr). A `saas-connector`'s
+`[[credentials]]` are
 the session's, with read scopes; the write scopes of its approved calls are in
 `[[executor_credentials]]`, the same shape, following decision L's rule for a
 server-only credential. No launch path materializes an executor credential:

@@ -45,6 +45,20 @@ describe('M0.6: RanCard Component Tests', () => {
       expect(successElement?.textContent).toBe('npm');
     });
 
+    it('shows the command once: in the body, not again in the header (AFP-AREQ3b)', () => {
+      render(() => <RanCard command="printf 'build: ok'" timestamp="10:30:00" />);
+      expect(screen.queryByTestId('card-title')).toBeNull();
+      const card = screen.getByTestId('activity-card');
+      expect(card.textContent!.split('printf').length - 1).toBe(1);
+      expect(card.getAttribute('aria-label')).toContain("printf 'build: ok'");
+    });
+
+    it('a sender header does not repeat the command either', () => {
+      render(() => <RanCard command="cargo test" senderName="Opus 4.7" timestamp="10:30:00" />);
+      const card = screen.getByTestId('activity-card');
+      expect(card.textContent!.split('cargo').length - 1).toBe(1);
+    });
+
     it('applies dimmed styling when isDimmed is true', () => {
       render(() => <RanCard command="npm test" timestamp="10:30:00" isDimmed={true} />);
 

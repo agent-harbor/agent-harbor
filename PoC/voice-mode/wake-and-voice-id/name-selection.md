@@ -10,7 +10,7 @@ per-setting detail of the Harby run. The names admitted to the
 onboarding suggestion pool are under
 [Admitted suggestion pool](#admitted-suggestion-pool), and
 `check_name_pool.py` checks that pool against these tables and against
-`specs/Voice-Channel.md` ("The suggestion pool").
+`specs/Voice-Activation.md` ("The suggestion pool").
 
 ## How names are measured
 
@@ -310,7 +310,7 @@ Harby measures worse than Vega in the same run (both 21/24 detected; heard
 4/16 against 16/16; 6 alarms against none) and worse than Harbor on
 recognition (4/16 against 6/16). It is therefore neither added to the
 suggestion pool nor put forward as a candidate default
-(`specs/Voice-Channel.md` → "The suggestion pool", names kept out).
+(`specs/Voice-Activation.md` → "The suggestion pool", names kept out).
 
 Harbor's second run detects better than its first (23/24) but is heard as the
 name in only 6/16 ("Haber" 4, "Habba" 1, the name dropped 5 times), so it
@@ -357,7 +357,7 @@ itself.
 ## Admitted suggestion pool
 
 The names onboarding suggests
-(`specs/Voice-Channel.md` → "The suggestion pool"), each under the category
+(`specs/Voice-Activation.md` → "The suggestion pool"), each under the category
 onboarding's Category dropdown shows it in (MN-Q18,
 `specs/User-Onboarding.md` → "Manager Name and Voice Setup"). The spec's
 table lists the same names, categories and runs; `check_name_pool.py` checks
@@ -407,7 +407,7 @@ that run Hermes, Onyx and Marbles fell below the bar and left the pool
 Onboarding suggests all 17 names now, gaps included (MN-Q17, decided
 2026-11-04 by Zahary Karadjov, when the pool held 20). The spec requires the
 pool to be grown and that whole-pool run with real recordings to be made before onboarding ships
-(`specs/Voice-Channel.md` → "What is suggested now, and what must happen
+(`specs/Voice-Activation.md` → "What is suggested now, and what must happen
 before onboarding ships").
 
 This is more than the handful of names first recommended, but it is not yet
@@ -455,7 +455,7 @@ In order:
    ```
 
    Every name that meets the bar is added here, to the batch's table and to
-   the pool, and the pool size in `specs/Voice-Channel.md` is changed to
+   the pool, and the pool size in `specs/Voice-Activation.md` is changed to
    match; `check_name_pool.py` fails until both agree.
 
 ## What makes a good name

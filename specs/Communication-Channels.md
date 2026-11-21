@@ -858,7 +858,59 @@ the usage pattern this replaces.
 
 ### Voice Channel
 
-See [Voice Channel](Voice-Channel.md) for the full specification. Voice is a `CommunicationChannel` implementation that supports real-time conversation and async voice memos.
+Voice serves channels in two ways. **Prepared calls** — an agent calls the user about a specific situation — are the [Voice Channel](Voice-Channel.md). **Voice memos and voice messages** are voice input on a channel, below.
+
+#### Voice Memos and Voice Messages
+
+<a id="async-voice-memos"></a>
+
+_Moved here from [Voice Channel](Voice-Channel.md) § Async Voice Memos on 2026-11-21 (approved 2026-11-21 by Zahary Karadjov), with step 5 changed._
+
+Record-and-send workflow for hands-free task submission. Suited for:
+
+- Submitting tasks while away from keyboard (commuting, walking)
+- Recording thoughts and decisions for memory storage
+- Dictating feedback responses to agent requests
+
+**Flow:**
+
+1. User records a voice memo (`ah voice memo` or mobile app).
+2. Recording is transcribed and domain-corrected.
+3. Intent is parsed: task submission, feedback response, memory note, or question.
+4. Parsed content is routed to the Manager Agent as a standard message.
+5. A read-back is sent back through the same channel: the corrected text and, on an audio-only
+   channel, a spoken one-sentence summary of what will be done
+   ([Voice Read-Back](Voice-Read-Back.md)). The user's OK, a correction or cancel answers it;
+   with `auto_submit = false` nothing is submitted before the OK.
+
+```
+User speaks: "Create a new task to add rate limiting to the ACP bridge.
+              Use the token bucket algorithm. Look at how we did it
+              for the REST API proxy last month."
+
+Raw ASR:     "Create a new task to add rate limiting to the a seep bridge.
+              Use the token bucket algorithm. Look at how we did it
+              for the rest API proxy last month."
+
+Corrected:   "Create a new task to add rate limiting to the ACP bridge.
+              Use the token bucket algorithm. Look at how we did it
+              for the REST API proxy last month."
+
+Parsed intent: {
+  type: "task_submission",
+  prompt: "Add rate limiting to the ACP bridge using token bucket algorithm.
+           Reference: REST API proxy rate limiting implementation.",
+  references: ["ACP bridge", "REST API proxy"]
+}
+```
+
+```toml
+[voice.memo]
+max_duration_secs = 120
+auto_submit = false            # if true, parsed intent is submitted without confirmation
+save_audio = true              # keep original audio files
+audio_path = ".ah/voice-memos/"
+```
 
 ### Channel Registration
 
@@ -1111,7 +1163,7 @@ pub mod email;      // feature = "email"
 pub mod voice;      // delegates to ah-audio, feature = "voice"
 ```
 
-The voice channel implementation in `ah-core` is a thin adapter that delegates audio processing to `ah-audio` (see [Voice Channel](Voice-Channel.md)). This keeps audio DSP dependencies out of `ah-core` unless the `voice` feature is enabled.
+The voice channel implementation in `ah-core` is a thin adapter that delegates audio processing to `ah-audio` (see [Voice Backend System → Crate Architecture](Voice-Backend-System.md#crate-architecture)). This keeps audio DSP dependencies out of `ah-core` unless the `voice` feature is enabled.
 
 ### CLI Integration (`ah-cli`)
 

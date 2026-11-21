@@ -183,6 +183,18 @@ let
     # present means `build-csr.sh` stays identical inside and outside Nix.
     mkdir -p "$out/scripts"
     cp ${../scripts/webui-build-lock.sh} "$out/scripts/webui-build-lock.sh"
+    # Repo-root data files the shared WebUI library imports as `?raw` text
+    # (`../../../../assets/<name>.json` from webui/shared/src/lib). They live
+    # outside every workspace member, so `copyMemberSources` does not bring
+    # them in, and without them the SSR router build fails with `Could not
+    # resolve "../../../../assets/model-names.json?raw"` (release dry run
+    # 44838349318, Electron Linux x64). Copied file by file, like the mutex
+    # above, so unrelated edits under assets/ do not invalidate this
+    # derivation. tests/webui-csr-assets-contract keeps this list in step with
+    # the imports.
+    mkdir -p "$out/assets"
+    cp ${../assets/activity-presentation.json} "$out/assets/activity-presentation.json"
+    cp ${../assets/model-names.json} "$out/assets/model-names.json"
     # platform submodule workspace member (full source)
     cp -a ${inputs.platform} "$out/platform"
     chmod -R u+w "$out"

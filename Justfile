@@ -4788,6 +4788,26 @@ test-nix-bundler-release-outputs:
 test-appimage-activation-channel-retired:
     @python3 -I "{{root-dir}}/tests/appimage_activation_channel_retired_test.py"
 
+# The Windows install script, install/install.ps1 (IS-M11): Pester 5 under pwsh
+# on Linux, with the Windows-only commands mocked behind the script's seams.
+# Needs the dev shell (pwsh, and AH_PESTER_MODULE from nix/pester.nix).
+test-install-script-windows-unit:
+    @pwsh -NoProfile -NonInteractive -File "{{root-dir}}/tests/install-script-windows/run-tests.ps1"
+
+# /windows of the bundle is the PowerShell script (IS-M11): the bundler's
+# install.ps1 and _redirects, or, with --base-url URL [--dist DIR], a live
+# deployment. Needs pwsh (the dev shell).
+#   just test-install-script-windows-served
+#   just test-install-script-windows-served --base-url https://install.agent-harbor.com
+test-install-script-windows-served *ARGS:
+    @python3 -I "{{root-dir}}/tests/install_script_windows_served_test.py" {{ARGS}}
+
+# The release's Windows signing gate and the channel 3 upload of the signed
+# MSIs (IS-M11): scripts/windows-signing-gate.sh and
+# scripts/upload-windows-cloudflare.sh, with a fake rclone. No network.
+test-windows-release-publishing:
+    @"{{root-dir}}/tests/windows-release-publishing-test"
+
 # Validate that the install script refuses an Intel Mac and requests the arm64 DMG on Apple Silicon.
 test-install-script-intel-macos:
     @"{{root-dir}}/tests/install-script-intel-macos-test"
@@ -4842,9 +4862,10 @@ test-install-script-nix-route:
 test-install-script-release-contract:
     @"{{root-dir}}/tests/install-script-release-contract-test"
 
-# README.md, the docs site and docs/ name only install routes that exist: no
-# github:agent-harbor/agent-harbor flake, get.agent-harbor.com/sh, Cachix,
-# install-nix.sh, old Homebrew taps, Scoop or Winget (IS-M8). Reads the tree.
+# README.md, llms.txt, llms-full.txt, every public site under apps/ and docs/
+# name only install routes that exist: no github:agent-harbor/agent-harbor
+# flake, get.agent-harbor.com/sh, Cachix, install-nix.sh, old Homebrew taps,
+# Scoop, Winget or the irm line (IS-M8). Reads the tree.
 test-public-pages-stale-routes:
     @python3 -I "{{root-dir}}/tests/public_pages_stale_routes_test.py"
 
@@ -4896,6 +4917,46 @@ test-nfpm-oq-conflict:
 # alpine container (needs docker).
 test-nfpm-openrc-service:
     @python3 "{{root-dir}}/tests/nfpm_openrc_service_test.py"
+
+# Validate that every nFPM package with an install hook runs the same hook on
+# a pacman or apk upgrade (Arch post_upgrade(), apk .post-upgrade; IS-M9 G2).
+# AH_NFPM_UPGRADE_CONTAINER_TEST=1 also upgrades agent-harbor and
+# agent-harbor-cli with the real pacman and apk in containers (needs docker).
+test-nfpm-upgrade-hooks:
+    @python3 "{{root-dir}}/tests/nfpm_upgrade_hooks_test.py"
+
+# Validate that the .deb, .rpm, .apk and Arch package of each nFPM config
+# install the same files with the same modes, and the same /usr/bin
+# launchers with their payloads (IS-M9 G3; real nfpm packages).
+test-nfpm-format-parity:
+    @python3 "{{root-dir}}/tests/nfpm_format_parity_test.py"
+
+# Validate that agent-harbor and agent-harbor-cli declare each other a
+# conflict in every format, with the file takeover from agent-harbor-fs
+# (IS-M9). AH_NFPM_RELATIONS_CONTAINER_TEST=1 also switches variant with the
+# real apt, dnf, pacman and apk in containers (needs docker).
+test-nfpm-package-relations:
+    @python3 "{{root-dir}}/tests/nfpm_package_relations_test.py"
+
+# Validate that the nFPM packages' channel-bearing payloads follow
+# AH_BUILD_CHANNEL and that release.yml builds them before the WebUI embed
+# (IS-M9; no Nix build).
+test-lightweight-packages-release-channel:
+    @python3 "{{root-dir}}/tests/lightweight_packages_release_channel_test.py"
+
+# Refuse the nFPM packages in <dist> unless each is there in all four formats
+# with identical files, agent-harbor and agent-harbor-cli put ah and oq on
+# PATH, pacman and apk upgrades run the activation, and (with
+# --ah-channel=<channel>) the ah payload reports that build channel. release.yml
+# runs it on the packages it built (IS-M9).
+[positional-arguments]
+check-nfpm-packages dist="dist" *options:
+    python3 -I "{{root-dir}}/scripts/check_nfpm_packages.py" "${@:2}" "$1"
+
+# The release check above, on real nfpm packages of the real configs, with
+# each defect it exists for put into the directory (IS-M9).
+test-check-nfpm-packages:
+    @python3 "{{root-dir}}/tests/check_nfpm_packages_test.py"
 
 # Validate that the Nix-bundler agent-harbor-fs .deb and .rpm link the same
 # executables beside the bundler's own link, and that the whole agent-harbor
@@ -5027,6 +5088,22 @@ test-verify-fork-package-darwin-contract:
 # musl package's Rust target to its own architecture (evaluation only).
 test-portable-linux-aarch64-eval:
     @bash "{{root-dir}}/tests/portable-linux-aarch64-eval-test"
+
+# Evaluate the dev shells a macOS release job enters, on aarch64-darwin, so a
+# Linux-only package in them fails here and not in a release run.
+test-darwin-devshell-eval:
+    @bash "{{root-dir}}/tests/darwin-devshell-eval-test"
+
+# Every repo-root assets/ file the WebUI imports must be copied into the hermetic
+# Nix WebUI build source (nix/webui-csr.nix), or the Nix build fails where the
+# ordinary one passes.
+test-webui-csr-assets-contract:
+    @bash "{{root-dir}}/tests/webui-csr-assets-contract"
+
+# notify must not resolve with macos_kqueue for macOS: ah-agents names
+# notify::FsEventWatcher, which kqueue removes (checked from Linux).
+test-notify-macos-backend-contract:
+    @bash "{{root-dir}}/tests/notify-macos-backend-contract"
 
 # Pin the memory budget of the three Linux arm64 release jobs (one compiler at a time).
 test-arm64-release-parallelism-contract:

@@ -396,20 +396,24 @@ async fn an_extension_widget_renders_updates_shortens_drops_and_opens_its_panel(
     let baseline_row = status_row(&mut baseline, width);
     assert_eq!(baseline_row, laid_out(width, HALTS, &switch));
     assert_ne!(status_row(&mut viewer, width), baseline_row);
-    let pid = supervisor.child_pid().expect("the host is running");
-    // SAFETY: the host is its own process group leader; SIGKILL to the group
-    // kills the `tsx` launcher and its `node` host, as a crash would.
-    unsafe {
-        libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+    // The host's crash is a `SIGKILL` to its process group: Unix only.
+    #[cfg(unix)]
+    {
+        let pid = supervisor.child_pid().expect("the host is running");
+        // SAFETY: the host is its own process group leader; SIGKILL to the group
+        // kills the `tsx` launcher and its `node` host, as a crash would.
+        unsafe {
+            libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+        }
+        until(&mut viewer, width, "the widget leaving the row", |rows| {
+            rows.last().unwrap() == &baseline_row
+        })
+        .await;
+        // It stays gone: the host is down for its backoff.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(status_row(&mut viewer, width), baseline_row);
+        assert!(supervisor.child_pid().is_none(), "the host is down");
     }
-    until(&mut viewer, width, "the widget leaving the row", |rows| {
-        rows.last().unwrap() == &baseline_row
-    })
-    .await;
-    // It stays gone: the host is down for its backoff.
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    assert_eq!(status_row(&mut viewer, width), baseline_row);
-    assert!(supervisor.child_pid().is_none(), "the host is down");
 
     supervisor.shutdown().await;
 }

@@ -5,6 +5,9 @@
 //! server asks before it hands a launch anything (`ah_proc_contain::launch_secrets`).
 //! Uses no mock: a real `AH_HOME` and Extensions installed by `ah extras install`.
 
+#[path = "common/user_profile.rs"]
+mod user_profile;
+
 use ah_process_output::ReliableOutput as _;
 use std::path::Path;
 use std::process::Command;
@@ -15,6 +18,9 @@ fn ah(home: &Path) -> Command {
         .env("AH_HOME", home)
         .env("HOME", home)
         .env("XDG_CONFIG_HOME", home.join(".config"))
+        // Its log and the rest of its per-user state: without these, `ah`
+        // logged to the developer's `%APPDATA%\agent-harbor` on Windows.
+        .envs(user_profile::user_profile_env(&home.join("profile")))
         .env("AH_DISABLE_KEYCHAIN_FALLBACK", "1")
         .env_remove("AH_PLATFORM_ORG")
         .env_remove("AH_PLATFORM_TOKEN")

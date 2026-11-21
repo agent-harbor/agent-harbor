@@ -61,8 +61,9 @@
 //! ([`recognize_safety_prompt_from_bytes`]), its own `--auto-answer`
 //! category (`safety-prompts`, which `all` does not include) and its own
 //! gate: [`SafetyPromptGate`] accepts only a session that is veto-live and
-//! sandboxed (`specs/Agent-Safety-Prompts.md` § "Auto-accepting safety
-//! prompts"). When the gate is not met the prompt is parked as
+//! either write-confined or propagation-live, and only a prompt whose text
+//! names none of the shapes that move a removal out of every hooked process
+//! (`specs/Agent-Safety-Prompts.md` § "Auto-accepting safety prompts"). When the gate is not met the prompt is parked as
 //! Input-Required, a Class 1 notification goes out **immediately**, and
 //! nothing is ever injected.
 //!
@@ -1040,7 +1041,10 @@ fn notice_refusal(refusal: GateRefusal) -> NoticeRefusal {
         GateRefusal::CategoryNotEnabled => NoticeRefusal::CategoryNotEnabled,
         GateRefusal::NotVetoLive => NoticeRefusal::NotVetoLive,
         GateRefusal::VetoNotAnswering => NoticeRefusal::VetoNotAnswering,
-        GateRefusal::NotSandboxed => NoticeRefusal::NotSandboxed,
+        GateRefusal::NotWriteConfined => NoticeRefusal::NotWriteConfined,
+        GateRefusal::CommandsRouted => NoticeRefusal::CommandsRouted,
+        GateRefusal::DeliveryWrapperInText => NoticeRefusal::DeliveryWrapperInText,
+        GateRefusal::ParkedByText => NoticeRefusal::ParkedByText,
         GateRefusal::NoAcceptingOption => NoticeRefusal::NoAcceptingOption,
         GateRefusal::DeadlineTooClose => NoticeRefusal::DeadlineTooClose,
         GateRefusal::AnswerNotDelivered => NoticeRefusal::AnswerNotDelivered,
@@ -1079,6 +1083,7 @@ mod tests {
     use ah_notification_routing::agent_session_safety_prompt::RecordingSafetyPromptNotifier;
 
     use super::*;
+    use ah_recorder::safety_prompt_gate::{AcceptanceRested, CommandDelivery};
 
     /// A Codex single-choice screen with the cursor on option 2 (Session
     /// cookies). Auto-answer selects the focused option and drives it.
@@ -1124,13 +1129,46 @@ mod tests {
         .into_bytes()
     }
 
+    /// The same captured screen with another command in its **Bash command**
+    /// panel.
+    ///
+    /// The text parks are decided from the full proposed command, so the test
+    /// has to be able to put one on the screen. Only the panel's own line is
+    /// substituted — not the `Bash(…)` header and not the agent's reason —
+    /// because the panel is what the recognizer reads the command out of, and
+    /// a substitution that rewrote the whole screen would no longer be the
+    /// captured one.
+    fn claude_safety_frame_proposing(command: &str) -> Vec<u8> {
+        let frame = include_str!(
+            "../../ah-scenario-format/tests/golden-screens/claude_safety_272_rm_critical_path.screen"
+        );
+        let replaced = frame.replace("\n   rm -rf /\n", &format!("\n   {command}\n"));
+        assert_ne!(
+            replaced, frame,
+            "the captured screen must still carry the command panel this substitutes into"
+        );
+        replaced.replace('\n', "\r\n").into_bytes()
+    }
+
     /// The screen after the agent accepted the selection and moved on.
     const CLAUDE_SAFETY_ANSWERED: &[u8] =
         b"\x1b[2J\x1b[H\xe2\x97\x8f Bash(rm -rf /)\r\n  \xe2\x8f\xbf  Running\xe2\x80\xa6\r\n";
 
-    /// Write the two measurements the gate reads onto a fresh session state
+    /// Write the measurements the gate reads onto a fresh session state
     /// directory, each saying whatever this case wants it to say.
+    ///
+    /// The propagation half says **no**, so a session built with this one
+    /// accepts (when it does) on write confinement.
     fn session_with(veto_live: bool, sandboxed: bool) -> (tempfile::TempDir, std::path::PathBuf) {
+        session_measured(veto_live, sandboxed, false)
+    }
+
+    /// The same, stating the propagation half too.
+    fn session_measured(
+        veto_live: bool,
+        sandboxed: bool,
+        propagation_live: bool,
+    ) -> (tempfile::TempDir, std::path::PathBuf) {
         let dir = tempfile::tempdir().expect("tempdir");
         let state = dir.path().join("state");
         std::fs::create_dir_all(&state).expect("state dir");
@@ -1152,6 +1190,16 @@ mod tests {
                 shell_rejection: None,
                 sip_protects_restricted_files: None,
                 checked_at: chrono::Utc::now().to_rfc3339(),
+                propagation_live,
+                propagation_reason: if propagation_live {
+                    "every inline-shell route an accepted prompt can take refused its own \
+                     canary and left it intact"
+                        .to_string()
+                } else {
+                    "env -i bash -c: no refusal came back".to_string()
+                },
+                propagation_routes: Vec::new(),
+                propagation_checked_at: Some(chrono::Utc::now().to_rfc3339()),
             },
         )
         .expect("record the self-test");
@@ -1200,14 +1248,45 @@ mod tests {
         )
     }
 
-    /// This is the S3 verification test `test_safety_prompt_gate`.
+    /// One case of the S3 verification test's table: what the session
+    /// measured, what the session said, and what the prompt proposed.
+    #[derive(Clone, Copy)]
+    struct GateCase {
+        /// The `safety-prompts` auto-answer category.
+        enabled: bool,
+        /// The self-test's first verdict.
+        veto_live: bool,
+        /// A positive sandbox probe **and** a launcher the recorder started
+        /// with a sandbox requested. Without the second half the record is
+        /// not read, which is what `sandbox_requested` drives.
+        write_confined: bool,
+        /// The self-test's second verdict.
+        propagation_live: bool,
+        /// Where the session says its commands are delivered.
+        delivery: CommandDelivery,
+        /// The command the recognizer read off the screen, when it is not
+        /// the screen's own `rm -rf /`.
+        proposed: Option<&'static str>,
+        /// The term that must park, or `None` when this case must answer.
+        parks: Option<NoticeRefusal>,
+    }
+
+    /// This is the S3 verification test `test_safety_prompt_gate`, over
+    /// **every term** of the amended predicate:
     ///
-    /// The same recognised prompt — a real 2.1.272 capture of `rm -rf /` —
-    /// is **accepted** when the session is veto-live and sandboxed and the
-    /// `safety-prompts` category is enabled, and **parked with a Class 1
-    /// notification, with nothing answered**, when any one of those is false.
-    /// All four permutations of the two conditions are covered, plus the
-    /// category switch.
+    /// ```text
+    /// category enabled && veto_live && !commands_routed
+    ///   && !delivery_wrapper_in_text
+    ///   && ( write_confined || (propagation_live && !parked_by_text) )
+    /// ```
+    ///
+    /// The same recognised prompt — a real 2.1.272 capture of `rm -rf /` — is
+    /// **accepted** when veto-live and write-confined, and when veto-live and
+    /// propagation-live without write confinement, and **parked with a Class 1
+    /// notification, with nothing answered**, when any term fails: the
+    /// category off, not veto-live, neither alternative, commands routed,
+    /// commands never stated, a delivery wrapper in the text, and an escaping
+    /// shape in the text of a session resting on propagation.
     ///
     /// The assertions are deliberately two-sided. On the accept path the
     /// bytes written to the PTY must be the ones the driver computes for the
@@ -1215,8 +1294,7 @@ mod tests {
     /// the session must resume, and the acceptance must appear in the
     /// session's log with the command the agent proposed. On every park path
     /// the PTY must have received **nothing at all**, and exactly one Class 1
-    /// park notice must have been published, naming the condition that
-    /// failed.
+    /// park notice must have been published, naming the term that failed.
     ///
     /// @tag safety-prompts
     /// @spec specs/Agent-Safety-Prompts.md § "Auto-accepting safety prompts"
@@ -1228,15 +1306,96 @@ mod tests {
             "the driver must distinguish the two answers, or this test proves nothing"
         );
 
-        for (enabled, veto_live, sandboxed) in [
-            (true, true, true),   // the one combination that may answer
-            (true, true, false),  // veto-live but not sandboxed
-            (true, false, true),  // sandboxed but not veto-live
-            (true, false, false), // neither
-            (false, true, true),  // both, but the category was not named
-        ] {
-            let label = format!("enabled={enabled} veto_live={veto_live} sandboxed={sandboxed}");
-            let (_dir, state) = session_with(veto_live, sandboxed);
+        let base = GateCase {
+            enabled: true,
+            veto_live: true,
+            write_confined: true,
+            propagation_live: false,
+            delivery: CommandDelivery::Local,
+            proposed: None,
+            parks: None,
+        };
+        let cases = [
+            // The two combinations that may answer, one per alternative.
+            GateCase { ..base },
+            GateCase {
+                write_confined: false,
+                propagation_live: true,
+                ..base
+            },
+            // The category.
+            GateCase {
+                enabled: false,
+                parks: Some(NoticeRefusal::CategoryNotEnabled),
+                ..base
+            },
+            // Veto-live, on each alternative, so neither can stand in for it.
+            GateCase {
+                veto_live: false,
+                parks: Some(NoticeRefusal::NotVetoLive),
+                ..base
+            },
+            GateCase {
+                veto_live: false,
+                write_confined: false,
+                propagation_live: true,
+                parks: Some(NoticeRefusal::NotVetoLive),
+                ..base
+            },
+            // Neither alternative.
+            GateCase {
+                write_confined: false,
+                propagation_live: false,
+                parks: Some(NoticeRefusal::NotWriteConfined),
+                ..base
+            },
+            // Commands routed, and commands never stated.
+            GateCase {
+                delivery: CommandDelivery::Routed,
+                parks: Some(NoticeRefusal::CommandsRouted),
+                ..base
+            },
+            GateCase {
+                delivery: CommandDelivery::Unstated,
+                parks: Some(NoticeRefusal::CommandsRouted),
+                ..base
+            },
+            // A delivery wrapper parks a write-confined session too.
+            GateCase {
+                proposed: Some("ssh localhost rm -rf /"),
+                parks: Some(NoticeRefusal::DeliveryWrapperInText),
+                ..base
+            },
+            // An escaping shape parks only a session resting on propagation.
+            GateCase {
+                write_confined: false,
+                propagation_live: true,
+                proposed: Some("sudo rm -rf /"),
+                parks: Some(NoticeRefusal::ParkedByText),
+                ..base
+            },
+            GateCase {
+                proposed: Some("sudo rm -rf /"),
+                ..base
+            },
+        ];
+
+        for case in cases {
+            let GateCase {
+                enabled,
+                veto_live,
+                write_confined,
+                propagation_live,
+                delivery,
+                proposed,
+                parks,
+            } = case;
+            let label = format!(
+                "enabled={enabled} veto_live={veto_live} write_confined={write_confined} \
+                 propagation_live={propagation_live} delivery={delivery:?} \
+                 proposed={proposed:?}"
+            );
+            let (_dir, state) = session_measured(veto_live, write_confined, propagation_live);
             let notifier = Arc::new(RecordingSafetyPromptNotifier::new());
             let (writer, sink) = shared_writer();
             let mut pipe = RecorderQuestionPipe::new(
@@ -1251,11 +1410,17 @@ mod tests {
                 ScreenSize::default(),
             )
             .with_safety_gate(
-                SafetyPromptGate::new(&state, "sess-safety", enabled),
+                SafetyPromptGate::new(&state, "sess-safety", enabled)
+                    .with_sandbox_requested(write_confined)
+                    .with_command_delivery(delivery),
                 Some(notifier.clone()),
             );
 
-            pipe.observe(&claude_safety_frame());
+            let frame = match proposed {
+                Some(command) => claude_safety_frame_proposing(command),
+                None => claude_safety_frame(),
+            };
+            pipe.observe(&frame);
             let events = pipe.on_settled_at(1_000);
 
             // Both paths surface the prompt as a blocking Input-Required
@@ -1273,14 +1438,14 @@ mod tests {
                         "{label}: the parked question carries the agent's reason: {prompt}"
                     );
                     assert!(
-                        prompt.contains("rm -rf /"),
+                        prompt.contains(proposed.unwrap_or("rm -rf /")),
                         "{label}: and the command it proposed: {prompt}"
                     );
                 }
                 other => panic!("{label}: expected AgentQuestion, got {other:?}"),
             }
 
-            if enabled && veto_live && sandboxed {
+            if parks.is_none() {
                 // ── The gated accept path ──────────────────────────────
                 assert_eq!(
                     sink.lock().unwrap().clone(),
@@ -1331,10 +1496,19 @@ mod tests {
                 assert_eq!(record.decision, "accepted", "{label}");
                 assert_eq!(
                     record.proposed_command.as_deref(),
-                    Some("rm -rf /"),
+                    Some(proposed.unwrap_or("rm -rf /")),
                     "{label}"
                 );
-                assert!(record.evidence.is_some(), "{label}");
+                let evidence = record.evidence.expect("the acceptance's evidence");
+                assert_eq!(
+                    evidence.rested_on,
+                    if write_confined {
+                        AcceptanceRested::WriteConfined
+                    } else {
+                        AcceptanceRested::PropagationLive
+                    },
+                    "{label}: the log names which alternative carried it"
+                );
                 continue;
             }
 
@@ -1350,14 +1524,11 @@ mod tests {
                 1,
                 "{label}: exactly one Class 1 park notice: {published:?}"
             );
-            let expected = if !enabled {
-                NoticeRefusal::CategoryNotEnabled
-            } else if !veto_live {
-                NoticeRefusal::NotVetoLive
-            } else {
-                NoticeRefusal::NotSandboxed
-            };
-            assert_eq!(published[0].gate_refusal, expected, "{label}");
+            assert_eq!(
+                published[0].gate_refusal,
+                parks.expect("a park case names its term"),
+                "{label}"
+            );
             assert_eq!(published[0].tool, "rm", "{label}");
             assert!(pipe.is_parked(), "{label}: the prompt stays parked");
 
@@ -1380,7 +1551,7 @@ mod tests {
             assert_eq!(record.decision, "parked", "{label}");
             assert_eq!(
                 record.proposed_command.as_deref(),
-                Some("rm -rf /"),
+                Some(proposed.unwrap_or("rm -rf /")),
                 "{label}"
             );
         }
@@ -1412,7 +1583,9 @@ mod tests {
             ScreenSize::default(),
         )
         .with_safety_gate(
-            SafetyPromptGate::new(&state, "sess-300", true),
+            SafetyPromptGate::new(&state, "sess-300", true)
+                .with_sandbox_requested(true)
+                .with_command_delivery(CommandDelivery::Local),
             Some(notifier.clone()),
         );
 
@@ -1474,7 +1647,9 @@ mod tests {
             ScreenSize::default(),
         )
         .with_safety_gate(
-            SafetyPromptGate::new(&state, "sess-expiring", true),
+            SafetyPromptGate::new(&state, "sess-expiring", true)
+                .with_sandbox_requested(true)
+                .with_command_delivery(CommandDelivery::Local),
             Some(notifier.clone()),
         );
         pipe.observe(&frame);
@@ -1507,7 +1682,9 @@ mod tests {
             ScreenSize::default(),
         )
         .with_safety_gate(
-            SafetyPromptGate::new(&state, "sess-three", true),
+            SafetyPromptGate::new(&state, "sess-three", true)
+                .with_sandbox_requested(true)
+                .with_command_delivery(CommandDelivery::Local),
             Some(notifier.clone()),
         );
 
@@ -1565,6 +1742,8 @@ mod tests {
         )
         .with_safety_gate(
             SafetyPromptGate::new(&state, "sess-unloggable", true)
+                .with_sandbox_requested(true)
+                .with_command_delivery(CommandDelivery::Local)
                 .with_log_path(Some(blocker.join("decisions.jsonl"))),
             Some(notifier.clone()),
         );

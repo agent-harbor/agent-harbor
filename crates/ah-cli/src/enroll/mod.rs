@@ -1693,12 +1693,13 @@ mod tests {
     }
 
     /// Parse `ah login <argv>` through the real command tree (`crate::Cli`),
-    /// so what is pinned is what a user's argv reaches.
+    /// so what is pinned is what a user's argv reaches. It parses on `ah`'s
+    /// own parse stack: the whole command tree overflows a test thread's on
+    /// Windows ([`crate::on_ah_main_stack`]).
     fn parse_login(argv: &[&str]) -> Result<crate::login::LoginArgs, clap::Error> {
-        use clap::Parser as _;
         let mut full = vec!["ah", "login"];
         full.extend_from_slice(argv);
-        match crate::Cli::try_parse_from(full)?.command {
+        match crate::try_parse_on_ah_main_stack(full)?.command {
             Some(crate::Commands::Login(args)) => Ok(args),
             _ => panic!("`ah login` parsed as another command"),
         }

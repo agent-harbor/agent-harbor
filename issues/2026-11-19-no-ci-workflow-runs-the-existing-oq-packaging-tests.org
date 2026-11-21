@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: open (fix landed on agents (IS-M9); close after the next release dry run's Linux jobs pass)
   :recorded: 2026-11-19
   :observed_in: agent-harbor @ 3e4f6aad817 (bg-packaging, which contains origin/agents 9abc4915f75; =ci.yml= differs between them only by two unrelated contract steps)
   :area: =.github/workflows/ci.yml=; =Justfile= (=test-nfpm-oq-conflict=, =test-rust-unit-shard=); =tests/nfpm_oq_conflict_test.py=; =crates/ah-activation-store/tests/m5_platform_package_matrix.rs=
@@ -68,6 +68,33 @@
       checks.
     - The Rust binary needs a Unix leg that builds integration tests.
   - Which job hosts each step is a CI-capacity choice for whoever lands it.
+
+
+* Fix (IS-M9 G4)
+
+  - *Test:* =tests/install-script-ci-contract-test= (=just
+    test-install-script-ci-contract=, in =ci.yml='s =lint= job) now requires
+    =ci.yml= to run, and the Justfile to define, =test-nfpm-upgrade-hooks=,
+    =test-nfpm-format-parity=, =test-nfpm-package-relations=,
+    =test-lightweight-packages-release-channel= and =test-check-nfpm-packages=
+    beside the existing =test-nfpm-oq-conflict= and =test-nfpm-openrc-service=,
+    and to run =just test-rust-package-focused ah-activation-store --test
+    m5_platform_package_matrix=. Fail first: "install-script-ci-contract: 8 of
+    54 checks failed" (the four first recipes, missing from ci.yml and the
+    Justfile), then "FAIL [ci rust step] missing: just
+    test-rust-package-focused ah-activation-store --test
+    m5_platform_package_matrix"; pass: "ok: 57 checks".
+  - *Fix:* =.github/workflows/ci.yml:189-202=, five =lint= steps next to the
+    IS-M6 ones (real nfpm builds with stand-in payloads, no containers, about
+    a second each); =ci.yml:855=, the =m5_platform_package_matrix= binary in
+    the Linux unit-test job's shard 1, next to the other focused integration
+    test there (it reads =packaging/nfpm= and runs the launcher with a POSIX
+    shell; locally "9 tests run: 9 passed"). The Justfile recipes are at
+    =Justfile:4894-4927=.
+  - *At release:* the tests above check the configs. What the release built
+    is checked by =scripts/check_nfpm_packages.py= in =build-linux=
+    (=.github/workflows/release.yml:340=), and the installed =oq= by the
+    repository installs of the G5 issue.
 
 * Related
 

@@ -1,0 +1,83 @@
+#+TITLE: Linux static-sandbox containment tests see writes outside the workspace allowed
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-18
+  :observed_in: agent-harbor spend-otel @ 748910747c6
+  :area: crates/ah-cli/tests/sandbox_isolation_linux.rs, crates/ah-cli/tests/sandbox_jobs_rest.rs, crates/ah-cli/tests/sandbox_repository_boundary.rs, crates/ah-cli/tests/notification_drain_endpoint.rs; the Linux static sandbox (crates/ah-cli/src/sandbox.rs and its sandbox crates)
+  :END:
+
+* Observed
+
+  On the tree at =748910747c6= with nothing uncommitted, and with the
+  uncommitted Spend-Circuit-Breakers M5 round D change alike, eight =ah-cli=
+  tests that assert static-mode containment on Linux find paths outside the
+  workspace writable:
+
+  - =sandbox_isolation_linux static_mode_filesystem_default_deny=: the probe
+    prints =home=allowed parent=allowed sibling=allowed tmp=allowed
+    dev_shm=allowed cache=allowed= (only =var_tmp= and =etc= denied);
+    "static home: want denied, got Some(\"allowed\")".
+  - =sandbox_isolation_linux static_mode_nested_userns_cannot_unseal=:
+    =nested_userns=ok nested_write=allowed=.
+  - =sandbox_jobs_rest t_ah_rest_direct_launch_isolation=: "fs probe lacks
+    host-tmp-denied" (the probe printed =host-tmp-allowed=).
+  - =sandbox_repository_boundary an_in_place_launch_does_not_bind_a_retargeted_object_store_or_git_directory=
+    (".../home/secret/planted must be sealed"),
+    =sds7_a_sandboxed_agent_cannot_plant_step_up_factors= and
+    =sds7_a_sandboxed_agent_cannot_write_the_user_configuration= ("the control
+    lacks \"sealed ...\""; the write succeeded).
+  - =sandbox_repository_boundary an_in_place_linked_worktree_leaves_external_git_metadata_unbound=:
+    "sandbox failed" (a different symptom, same suite; log not read).
+  - =notification_drain_endpoint test_statically_sandboxed_hook_delivers_through_the_drain_endpoint=:
+    its control fails, "in the static posture the hook's direct database
+    drain must be denied, or this cell proves nothing about the endpoint";
+    the hook delivered the event directly.
+
+  The cause is *not determined*. One hypothesis, not checked: the tests make
+  their scratch trees under =CARGO_TARGET_TMPDIR=, which in this checkout
+  is =target-spend-m1/tmp= inside the git checkout, so the "outside"
+  paths may fall inside what the sandbox treats as the workspace. If that
+  is it, the tests depend on where the target directory lives, which they
+  must not. Otherwise the static posture on Linux does not seal.
+
+* Expected
+
+  In static mode on Linux, writes outside the workspace are denied
+  (=specs/Sandboxing/Local-Sandboxing-on-Linux.md= § 5.4 / 5.4.1, default
+  deny), and a nested user namespace cannot undo that. Each of these tests
+  asserts part of that.
+
+* Evidence
+
+  =just test-rust-package ah-cli --test-threads 8 --no-fail-fast=, Linux
+  x86_64 (nixos-ci-bare-001), debug build, 2026-11-18.
+  =target/test-logs/sandbox_isolation_linux/static_mode_filesystem_default_deny-2330047.log=:
+
+  #+begin_example
+  == sandbox [static] status=ExitStatus(unix_wait_status(0))
+  home=allowed
+  parent=allowed
+  sibling=allowed
+  var_tmp=denied
+  workspace=allowed
+  tmp=allowed
+  dev_shm=allowed
+  cache=allowed
+  etc=denied
+  FAILED: static home: want denied, got Some("allowed")
+  #+end_example
+
+* Suggested direction
+
+  First rule the hypothesis in or out: run =static_mode_filesystem_default_deny=
+  with =CARGO_TARGET_DIR= outside the checkout. If it passes there, make the
+  tests independent of the target location; if not, the containment
+  regressed and is a security defect to fix before anything else here.
+
+* Related
+
+  - =issues/2026-11-16-ah-sandbox-on-linux-does-not-enforce-the-path-classes-sandbox-path-classes-tests.org= (non-static path classes; also covers =sandbox_path_classes test_parked_directory_is_hidden_on_every_platform= in this run)
+  - =issues/2026-11-04-the-linux-sandbox-isolation-suites-run-three-to-five-times-longer-than-when-they-were-green.org=
+  - =issues/2026-10-23-a-sandboxed-agent-may-write-agent-harbor-configuration-on-macos-and-windows.org= (the =sds7= tests on other platforms)

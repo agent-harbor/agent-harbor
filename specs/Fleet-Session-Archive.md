@@ -834,7 +834,8 @@ for each session file:
     up. For a SQLite store, a write to its write-ahead log counts.
   - Paths listed in `[import] exclude` (Configuration.md): a path and
     everything under it, or a glob pattern over the whole path. An excluded
-    file is never read.
+    file is never read. A leading `~` is the native store home (Bulk import
+    below), the directory the run discovers the stores under.
   - Sessions with nothing to import: every record is the agent's own
     non-conversational one, or the store holds no record of the session
     (an _empty session_, Native-Session-Migration.md R2). A Codex session
@@ -857,9 +858,9 @@ for each session file:
   - **Steps.** One run:
     1. resolves the server and its credential (Authentication above);
     2. discovers the native stores as the audit does (§6; Federated-Session-Search.md §4),
-       applying the exclusions above that need no conversion: the quiet
-       period, Agent Harbor's agent homes, `[import] exclude`, and a file the
-       ledger lists by path;
+       under the same native store home, and applies the exclusions above
+       that need no conversion: the quiet period, Agent Harbor's agent
+       homes, `[import] exclude`, and a file the ledger lists by path;
     3. skips without a request a session whose per-file state says the server
        holds it as it is now (Native-file check above);
     4. converts every other session, and leaves out empty sessions (as
@@ -878,6 +879,18 @@ for each session file:
        stored values decide; a `409` of a lost compare-and-set is registered
        again too; an older converter's `409` is final. At most eight
        registrations per session.
+  - **Native store home.** The `~` the stores are found under (unless an
+    agent's own variable, such as `CLAUDE_CONFIG_DIR` or `CODEX_HOME`,
+    relocates its store) and that `[import] exclude` expands. It is where a
+    user's own agents write. On Windows it is `USERPROFILE`, else the
+    profile's known folder (`FOLDERID_Profile`), whatever `HOME` says. Node
+    agents (Claude Code, Gemini CLI, Qwen Code, Copilot) and `agy` take
+    `USERPROFILE`, Codex the known folder, and none of them reads the `HOME`
+    that MSYS2, Cygwin or Git Bash may set. On unix it is `$HOME`, else the
+    passwd entry. `ah session-file audit` without `--root` uses the same home
+    (`ah_core::user_home::resolve_native_agent_store_home`; the internal
+    `_AH_TEST_HOME` test hook overrides it). It is not the home Agent Harbor
+    writes its own state under, which prefers `HOME` on Windows.
   - **Scope.** By default, the sessions whose file changed since the last
     run that completed without an upload failure started, less two
     minutes (the quiet period and clock slack); every session when there

@@ -2,7 +2,9 @@
 
 This guide explains how to host the Agent Harbor install script at
 `install.agent-harbor.com` using Cloudflare Pages. The install script provides
-a one-liner for users to install Agent Harbor on Linux and macOS.
+a one-liner for users to install Agent Harbor on Linux and macOS, and, at
+`https://install.agent-harbor.com/windows`, a PowerShell one-liner for Windows
+(`irm https://install.agent-harbor.com/windows | iex`).
 
 **Audience:** Team admins and release engineers setting up the CI/CD pipeline.
 For general release workflow information, see the
@@ -14,6 +16,15 @@ The install script is `install/` (the dispatcher `install.sh`, the native backen
 bundled into one file by `scripts/bundle-install-script.sh`. `release.yml` job `generate-install-script`
 deploys the bundle with each release to the Cloudflare Pages project `agent-harbor-install`
 (`--branch=main`); `nix-ci.yml` deploys per-branch previews to the same project.
+
+The Windows install script is `install/install.ps1`, a separate PowerShell script. The bundler copies
+it to `install.ps1` beside `install.sh`, substituting only its provenance lines, checks that it is
+ASCII and parses, and adds two rewrites to `_redirects`: `/windows /install.ps1 200` and
+`/windows/ /install.ps1 200`. A `200` rule is a rewrite, not a redirect, so `irm` gets the script in
+one response. Previews always carry it. Production carries it only once a signed Windows release is on
+`downloads.agent-harbor.com/windows/latest/` and the script knows the publisher's identity EKU: until
+then `generate-install-script` bundles `--without-windows`. See
+[How to Add the Windows Signing Secrets](how-to-add-windows-signing-secrets.md).
 
 ```
  User Installation Flow
@@ -159,6 +170,16 @@ curl -I https://install.agent-harbor.com 2>&1 | grep -i content-type
 ```
 
 Expected: `content-type: text/plain; charset=utf-8`
+
+### Test the Windows Script
+
+Once `/windows` is live:
+
+```bash
+curl -sI https://install.agent-harbor.com/windows | grep -i content-type   # text/plain; charset=utf-8
+curl -s https://install.agent-harbor.com/windows | head -1                 # the PowerShell header, not #!/bin/sh
+just test-install-script-windows-served --base-url https://install.agent-harbor.com
+```
 
 ### Test Non-Interactive Mode
 
