@@ -1177,6 +1177,25 @@ test-nsp7-bundle-delivery *args:
       bash -c '. "$0"; unset LD_PRELOAD; export AH_NSP7_VM_GATE=1; exec just test-rust-package-focused ah-reprobuild-cache -j 1 --test nsp7_bundle_delivery "${@:1}"' \
       "$env_file" "$@"
 
+# NSP10: the AWS launcher's fallback for an account without the session base
+# image (crates/ah-reprobuild-cache/tests/nsp10_plain_ami_bundle_fallback.rs):
+# against a recording EC2 endpoint, the launcher requests Canonical's plain
+# Ubuntu 24.04 image and delivers the starting point as a bundle over pinned
+# SSH to a local QEMU/KVM VM booted from the launch's user data, which then
+# builds without recompiling; with a tagged image it takes the image path.
+# Needs what test-nsp7-bundle-delivery needs, and runs the same way (a
+# transient user service, the VM gate on).
+[positional-arguments]
+test-nsp10-plain-ami-bundle-fallback *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    env_file="$(mktemp)"
+    trap 'rm -f "$env_file"' EXIT
+    export -p | grep -v -e ' LD_PRELOAD=' >"$env_file"
+    systemd-run --user --pipe --wait --quiet --collect --working-directory="{{root-dir}}" \
+      bash -c '. "$0"; unset LD_PRELOAD; export AH_NSP7_VM_GATE=1; exec just test-rust-package-focused ah-reprobuild-cache -j 1 --test nsp10_plain_ami_bundle_fallback "${@:1}"' \
+      "$env_file" "$@"
+
 # Fleet-Connect M13: the two-machine acceptance gate.
 #
 # Runs the whole story on real components — a real server, two real per-user
@@ -5295,7 +5314,8 @@ test-electron-linux-release-channels:
 
 # Every release recipe builds, and refuses to package without, the preloads and
 # renderers the Electron windows load, and stages ah-lib's runtime before
-# electron-builder. `--contract-only` skips the real build.
+# electron-builder; each Windows recipe builds only its own architecture.
+# `--contract-only` skips the real build.
 [positional-arguments]
 test-electron-build-outputs *args:
     @python3 "{{root-dir}}/tests/electron_build_outputs_test.py" "$@"

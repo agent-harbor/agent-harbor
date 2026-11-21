@@ -3461,11 +3461,14 @@ switches on with the secrets: the first step of each Windows release job
 `SHA256SUMS` is computed from the signed files, in the publish job
 (`scripts/upload-windows-cloudflare.sh`), never from build output. The publish
 job uploads only the x64 MSI. **arm64 release dependency:** the arm64 MSI is
-published only from a real arm64 build: today the x64 job's arm64 MSI carries
-x64 CLI binaries
-(`issues/2026-11-12-the-windows-x64-release-job-also-builds-and-publishes-arm64-installers-whose-cli-binaries-are-x64.org`),
-and `build-windows-arm64` has not completed on the Windows-ARM runner pool,
-whose guest sizing is an open infrastructure change. Once both are fixed, the
+published only from a real arm64 build. Each Windows recipe builds the
+installers of one architecture, the one whose CLI it built: `win.target` in
+`electron-builder.yml` names no `arch`, so the recipe's `--x64` or `--arm64`
+decides. Until 2026-11-21 it listed both, which made the x64 job build an
+arm64 MSI carrying x64 CLI binaries
+(`issues/2026-11-12-the-windows-x64-release-job-also-builds-and-publishes-arm64-installers-whose-cli-binaries-are-x64.org`).
+`build-windows-arm64` has not completed on the Windows-ARM runner pool,
+whose guest sizing is an open infrastructure change. Once it does, the
 publish job passes `--include-arm64` and the install script installs it.
 
 ### Distribution Formats
@@ -3476,9 +3479,9 @@ publish job passes `--include-arm64` and the install script installs it.
 | MSI    | IT-managed deployments, MDM/Intune push | `just build-electron-windows-msi`  |
 
 The [Windows Install Script](#windows-install-script) installs the MSI, the
-per-architecture, per-user installer. The NSIS installer holds both
-architectures in one file and installs per machine, and stays the manual,
-interactive choice.
+per-architecture, per-user installer. The NSIS installer is per-architecture
+too (`Agent Harbor Setup <ver>.exe` for x64, `Agent Harbor Setup <ver>-arm64.exe`
+for arm64), installs per machine, and stays the manual, interactive choice.
 
 Auto-updates use electron-builder's GitHub provider (configured in the
 top-level `publish:` block). The same release asset stream serves macOS,

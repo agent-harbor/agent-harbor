@@ -330,6 +330,14 @@ pub struct TargetOutput {
 pub trait TargetChannel {
     /// What the target declares.
     fn declaration(&self) -> &TargetDeclaration;
+    /// The account that runs the session's builds on the target, when it is
+    /// not the administrator the scripts run as. [`deliver`] then gives it the
+    /// roots it prepares and runs the restore as it, so the session's builds
+    /// own what they write to. `None` (the default): the roots and the
+    /// restore are the administrator's.
+    fn session_account(&self) -> Option<&str> {
+        None
+    }
     /// Run a bash script as the target's administrator (the restore writes
     /// software and roots outside any user's home) and return its output.
     /// `Err` only when the target could not be reached.
@@ -341,6 +349,12 @@ pub trait TargetChannel {
 
 /// A target reached over SSH: the user logs in with a key and has
 /// passwordless `sudo` (a cloud image's default user, a VM's build user).
+///
+/// With a known-hosts file the host key is pinned: `ssh` reads no
+/// configuration file (`-F /dev/null`), checks the key strictly against
+/// that file alone (no global file, no host-key updates), under
+/// `host_key_alias` when one is given (so the pin names the instance, not
+/// whatever address it has), and offers only `key`.
 #[derive(Clone, Debug)]
 pub struct SshTarget {
     /// What the target declares.
@@ -357,11 +371,23 @@ pub struct SshTarget {
     /// key it is offered (a VM this program just booted on a loopback
     /// port).
     pub known_hosts: Option<PathBuf>,
+    /// The name the pinned host key is recorded under in `known_hosts`
+    /// (`HostKeyAlias`); `None` looks it up by host and port.
+    pub host_key_alias: Option<String>,
+    /// The account that runs the session's builds
+    /// ([`TargetChannel::session_account`]); `None` keeps the roots the
+    /// administrator's.
+    pub session_account: Option<String>,
 }
 
 impl SshTarget {
     fn ssh(&self) -> Command {
         let mut command = Command::new("ssh");
+        if self.known_hosts.is_some() {
+            // Pinned: no configuration file can add a host, an identity or a
+            // proxy (as `ah_remote_exec::pinned` does for a session's guest).
+            command.args(["-F", "/dev/null"]);
+        }
         command.args(["-i"]).arg(&self.key).args([
             "-p",
             &self.port.to_string(),
@@ -376,7 +402,20 @@ impl SshTarget {
             Some(file) => {
                 command
                     .args(["-o", "StrictHostKeyChecking=yes", "-o"])
-                    .arg(format!("UserKnownHostsFile={}", file.display()));
+                    .arg(format!("UserKnownHostsFile={}", file.display()))
+                    .args([
+                        "-o",
+                        "GlobalKnownHostsFile=/dev/null",
+                        "-o",
+                        "UpdateHostKeys=no",
+                        "-o",
+                        "IdentitiesOnly=yes",
+                        "-o",
+                        "IdentityAgent=none",
+                    ]);
+                if let Some(alias) = &self.host_key_alias {
+                    command.arg("-o").arg(format!("HostKeyAlias={alias}"));
+                }
             }
             None => {
                 command.args([
@@ -402,6 +441,10 @@ impl SshTarget {
 impl TargetChannel for SshTarget {
     fn declaration(&self) -> &TargetDeclaration {
         &self.declaration
+    }
+
+    fn session_account(&self) -> Option<&str> {
+        self.session_account.as_deref()
     }
 
     fn run(&mut self, script: &str) -> Result<TargetOutput, DeliveryError> {
@@ -512,6 +555,9 @@ pub struct DeliveryReport {
     pub prepared_roots: Vec<BundleRoot>,
     /// The restore entry's output (its last lines).
     pub restore_output: String,
+    /// The account that owns the roots and ran the restore
+    /// ([`TargetChannel::session_account`]), if any.
+    pub owner: Option<String>,
 }
 
 /// Deliver `bundle` (written by [`export_delivery`] for `delivery`) to
@@ -522,6 +568,8 @@ pub struct DeliveryReport {
 /// executor, the tenant, backend and artifact checks, the target's commands
 /// and roots, the digest of the copy on the target; the restore entry then
 /// verifies the contents (the backend's own check) before it restores.
+/// When the target names a session account, the prepared roots are its and
+/// the restore runs as it, so the session's builds own what was restored.
 pub fn deliver(
     backend: &dyn CacheBackend,
     delivery: &SessionDelivery,
@@ -530,6 +578,13 @@ pub fn deliver(
     staging: &str,
 ) -> Result<DeliveryReport, DeliveryError> {
     let target_name = target.declaration().name.clone();
+    let owner = target.session_account().map(str::to_string);
+    if let Some(account) = owner.as_deref().filter(|a| !plain_account(a)) {
+        return Err(DeliveryError::TargetRefused {
+            target: target_name,
+            reason: format!("the session account {account:?} is not a plain account name"),
+        });
+    }
     match choose_delivery(target.declaration())? {
         DeliveryPath::Bundle => {}
         DeliveryPath::Image => {
@@ -596,7 +651,12 @@ pub fn deliver(
     // Target preparation: the commands the restore needs, and every root
     // the manifest records, created before the restore (the bundle may be
     // path-locked: these exact directories or nothing).
-    let prepared = target.run(&preparation_script(&manifest, &restore, staging))?;
+    let prepared = target.run(&preparation_script(
+        &manifest,
+        &restore,
+        staging,
+        owner.as_deref(),
+    ))?;
     if prepared.status != 0 {
         return Err(DeliveryError::TargetRefused {
             target: target_name,
@@ -625,7 +685,12 @@ pub fn deliver(
         });
     }
 
-    let restored = target.run(&restore_script(staging, &staged, &restore))?;
+    let restored = target.run(&restore_script(
+        staging,
+        &staged,
+        &restore,
+        owner.as_deref(),
+    ))?;
     let output = last_lines(&format!("{}{}", restored.stdout, restored.stderr), 40);
     let _ = target.run(&cleanup_script(staging));
     if restored.status != 0 {
@@ -639,6 +704,7 @@ pub fn deliver(
         prepared_roots: manifest.roots.clone(),
         manifest,
         restore_output: output,
+        owner,
     })
 }
 
@@ -697,6 +763,17 @@ fn normal_absolute(path: &str) -> bool {
 /// restore entry needs besides.
 const DELIVERY_COMMANDS: [&str; 7] = ["bash", "sh", "tar", "sha256sum", "cut", "mkdir", "ls"];
 
+/// The commands a delivery to a session account adds.
+const SESSION_ACCOUNT_COMMANDS: [&str; 4] = ["chown", "id", "runuser", "stat"];
+
+/// Whether `account` is a plain POSIX account name (it is passed to `id`
+/// and `chown`): letters, digits, `_`, `-` and `.`, not starting with `-`.
+fn plain_account(account: &str) -> bool {
+    !account.is_empty()
+        && !account.starts_with('-')
+        && account.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b))
+}
+
 /// Whether `path` is `root` or below it.
 fn path_within(path: &str, root: &str) -> bool {
     let root = root.trim_end_matches('/');
@@ -706,10 +783,32 @@ fn path_within(path: &str, root: &str) -> bool {
 /// The script that checks the target's commands, refuses a root that holds
 /// anything (the restore would mix with it) or cannot be created, creates
 /// the roots and the staging directory. It writes nothing when it refuses.
-fn preparation_script(manifest: &BundleManifest, restore: &RestoreEntry, staging: &str) -> String {
+///
+/// With a session `owner`, the account must exist and its commands be
+/// present, and a software root that exists already must be the account's
+/// (a restore as the account can add only to a store it owns; another
+/// account's store is never taken over). Everything the preparation creates
+/// is then the account's: each root from the topmost directory created for
+/// it (so a store's state directory beside the store root can be created as
+/// well), an existing empty root, and the staging directory. The restore then
+/// runs as the account ([`restore_script`]), so every file it writes is
+/// owned by the account that runs the session's builds, as it was recorded:
+/// changing a restored output's ownership afterwards would change its
+/// metadata, and a build cache that checks recorded outputs by metadata would
+/// no longer trust them.
+fn preparation_script(
+    manifest: &BundleManifest,
+    restore: &RestoreEntry,
+    staging: &str,
+    owner: Option<&str>,
+) -> String {
     let mut script = String::from("set -uo pipefail\nfail() { echo \"$*\" >&2; exit 3; }\n");
     let own = DELIVERY_COMMANDS.iter().map(|command| command.to_string());
-    let mut commands: Vec<String> = own.chain(restore.requires.iter().cloned()).collect();
+    let account_commands = owner
+        .into_iter()
+        .flat_map(|_| SESSION_ACCOUNT_COMMANDS.iter().map(|command| command.to_string()));
+    let mut commands: Vec<String> =
+        own.chain(account_commands).chain(restore.requires.iter().cloned()).collect();
     commands.sort();
     commands.dedup();
     for command in &commands {
@@ -720,13 +819,30 @@ fn preparation_script(manifest: &BundleManifest, restore: &RestoreEntry, staging
             c = command.replace('\'', "")
         );
     }
+    if let Some(account) = owner {
+        let _ = writeln!(
+            script,
+            "id -u {q} >/dev/null 2>&1 || fail 'the session account {a} does not exist'",
+            q = shell_quote(account),
+            a = account.replace('\'', "")
+        );
+    }
     // First every check, then every creation, so a refusal creates nothing.
     // A software root (`/nix/store`) may hold software already: a restore
     // adds to it. Every other root must be absent or empty.
     for root in &manifest.roots {
         let q = shell_quote(&root.path);
         let must_be_empty = if root.role == RootRole::Software {
-            String::new()
+            match owner {
+                Some(account) => format!(
+                    "[ \"$(stat -c %U {q})\" = {a} ] || fail 'the software root {p} exists and \
+                     belongs to another account than {u}'; ",
+                    a = shell_quote(account),
+                    u = account.replace('\'', ""),
+                    p = root.path.replace('\'', "")
+                ),
+                None => String::new(),
+            }
         } else {
             format!(
                 "[ -z \"$(ls -A {q})\" ] || fail 'the {role} root {p} is not empty'; ",
@@ -749,12 +865,24 @@ fn preparation_script(manifest: &BundleManifest, restore: &RestoreEntry, staging
         );
     }
     for root in &manifest.roots {
-        let _ = writeln!(
-            script,
-            "mkdir -p {q} || fail 'creating {p} failed'",
-            q = shell_quote(&root.path),
-            p = root.path.replace('\'', "")
-        );
+        let q = shell_quote(&root.path);
+        let p = root.path.replace('\'', "");
+        match owner {
+            None => {
+                let _ = writeln!(script, "mkdir -p {q} || fail 'creating {p} failed'");
+            }
+            Some(account) => {
+                let _ = writeln!(
+                    script,
+                    "t=''; c={q}; while [ ! -e \"$c\" ]; do t=\"$c\"; c=$(dirname \"$c\"); done; \
+                     mkdir -p {q} || fail 'creating {p} failed'; \
+                     if [ -n \"$t\" ]; then chown -R -P {a}: \"$t\"; else chown -P {a}: {q}; fi \
+                     || fail 'handing {p} to {u} failed'",
+                    a = shell_quote(account),
+                    u = account.replace('\'', "")
+                );
+            }
+        }
     }
     let _ = writeln!(
         script,
@@ -762,6 +890,15 @@ fn preparation_script(manifest: &BundleManifest, restore: &RestoreEntry, staging
         s = shell_quote(staging),
         p = staging.replace('\'', "")
     );
+    if let Some(account) = owner {
+        let _ = writeln!(
+            script,
+            "chown {a}: {s} || fail 'handing the staging directory to {u} failed'",
+            a = shell_quote(account),
+            s = shell_quote(staging),
+            u = account.replace('\'', "")
+        );
+    }
     script
 }
 
@@ -775,8 +912,16 @@ fn role_name(role: RootRole) -> &'static str {
     }
 }
 
-fn restore_script(staging: &str, staged: &str, restore: &RestoreEntry) -> String {
-    format!(
+/// Unpack the staged bundle and run its restore entry, as the session
+/// `owner` when there is one (`runuser`: the staging directory and the roots
+/// are the owner's, [`preparation_script`]), else as the administrator.
+fn restore_script(
+    staging: &str,
+    staged: &str,
+    restore: &RestoreEntry,
+    owner: Option<&str>,
+) -> String {
+    let steps = format!(
         "set -euo pipefail\n\
          mkdir -p {u}\n\
          tar -xf {b} -C {u}\n\
@@ -786,7 +931,23 @@ fn restore_script(staging: &str, staged: &str, restore: &RestoreEntry) -> String
         u = shell_quote(&format!("{staging}/unpacked")),
         b = shell_quote(staged),
         e = shell_quote(&format!("./{}", restore.entry))
-    )
+    );
+    match owner {
+        None => steps,
+        // The steps are one single-quoted word given to `bash -c`: nothing in
+        // them is expanded by this shell, and unlike a here-document there is
+        // no delimiter line a path could contain. Stdin is `/dev/null`: this
+        // shell reads its own script from stdin (`sudo -n bash -s`), and the
+        // restore must not consume it.
+        Some(account) => format!(
+            "set -euo pipefail\n\
+             chown {a}: {b}\n\
+             exec runuser -u {a} -- bash -c {s} </dev/null\n",
+            a = shell_quote(account),
+            b = shell_quote(staged),
+            s = shell_quote(&steps),
+        ),
+    }
 }
 
 fn cleanup_script(staging: &str) -> String {
@@ -851,6 +1012,7 @@ mod tests {
             &good,
             &restore(&good),
             &format!("{base}/stage"),
+            None,
         ));
         assert_eq!(out.status, 0, "{out:?}");
         assert!(dir.path().join("a/b/workspace").is_dir());
@@ -869,6 +1031,7 @@ mod tests {
                 &m,
                 &restore(&m),
                 &format!("{base}/stage2"),
+                None,
             ));
             assert_eq!(out.status, 3, "{out:?}");
             assert!(out.stderr.contains(says), "{says}: {out:?}");
@@ -887,6 +1050,7 @@ mod tests {
             &missing,
             &restore(&missing),
             &format!("{base}/stage3"),
+            None,
         ));
         assert_eq!(out.status, 3);
         assert!(
@@ -894,6 +1058,141 @@ mod tests {
             "{out:?}"
         );
         assert!(!dir.path().join("fresh").exists());
+    }
+
+    /// NSP10: with a session account, the preparation refuses (creating
+    /// nothing) an account the target does not have and an existing software
+    /// root of another account; otherwise everything it creates (each root
+    /// from its topmost created directory, and the staging directory) is the
+    /// account's, and the restore runs as the account.
+    #[test]
+    fn a_session_account_must_exist_and_owns_what_is_prepared() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let base = dir.path().display().to_string();
+        let m = manifest(vec![
+            BundleRoot {
+                role: RootRole::Workspace,
+                path: format!("{base}/top/ws"),
+            },
+            BundleRoot {
+                role: RootRole::Software,
+                path: format!("{base}/sw/store"),
+            },
+        ]);
+        let restore = m.restore.clone().expect("restore");
+        let out = run(&preparation_script(
+            &m,
+            &restore,
+            &format!("{base}/stage"),
+            Some("no-such-account-nsp10"),
+        ));
+        assert_eq!(out.status, 3, "{out:?}");
+        assert!(
+            out.stderr.contains("session account no-such-account-nsp10 does not exist"),
+            "{out:?}"
+        );
+        assert!(!dir.path().join("top").exists(), "a refusal created a root");
+
+        // An existing software root of another account (this host's own
+        // store, or `/` itself when it has none: both root's) is refused.
+        let me = run("id -un").stdout.trim().to_string();
+        let foreign = if Path::new("/nix/store").is_dir() {
+            "/nix/store"
+        } else {
+            "/"
+        };
+        if run(&format!("stat -c %U {foreign}")).stdout.trim() != me {
+            let mut theirs = m.clone();
+            theirs.roots[1].path = foreign.to_string();
+            let out = run(&preparation_script(
+                &theirs,
+                &restore,
+                &format!("{base}/stage"),
+                Some(&me),
+            ));
+            assert_eq!(out.status, 3, "{out:?}");
+            assert!(out.stderr.contains("belongs to another account"), "{out:?}");
+            assert!(!dir.path().join("top").exists(), "a refusal created a root");
+        }
+
+        // The account running this test exists; giving it what is prepared
+        // succeeds (a chown to another account needs root, which the VM test
+        // exercises).
+        let out = run(&preparation_script(
+            &m,
+            &restore,
+            &format!("{base}/stage"),
+            Some(&me),
+        ));
+        assert_eq!(out.status, 0, "{out:?}");
+        for created in ["top", "top/ws", "sw", "sw/store", "stage"] {
+            let owner = run(&format!("stat -c %U '{base}/{created}'"));
+            assert_eq!(owner.stdout.trim(), me, "{created}: {owner:?}");
+        }
+
+        let script = restore_script(
+            &format!("{base}/stage"),
+            &format!("{base}/stage/bundle"),
+            &restore,
+            Some(&me),
+        );
+        let runas = format!("runuser -u '{me}' -- ");
+        assert!(
+            script.contains(&format!("exec {runas}bash -c '")),
+            "{script}"
+        );
+        assert!(script.trim_end().ends_with("</dev/null"), "{script}");
+
+        // The steps survive as one word whatever the paths hold: run the
+        // script (without `runuser`, which needs root) against a staging
+        // directory whose name holds a newline, a quote and a line that a
+        // here-document would have taken as its delimiter.
+        let odd = dir.path().join("st'age\nAH_DELIVERY_RESTORE\n$(touch pwned)");
+        std::fs::create_dir_all(odd.join("src")).expect("staging");
+        std::fs::write(odd.join("src/restore.sh"), "pwd > \"$RESTORED_AT\"\n").expect("entry");
+        let staged = odd.join("bundle.tar");
+        let tar = Command::new("tar")
+            .arg("-cf")
+            .arg(&staged)
+            .arg("-C")
+            .arg(odd.join("src"))
+            .arg("restore.sh")
+            .status()
+            .expect("tar");
+        assert!(tar.success());
+        let restored_at = dir.path().join("restored-at");
+        let odd_script = restore_script(
+            &odd.display().to_string(),
+            &staged.display().to_string(),
+            &restore,
+            Some(&me),
+        );
+        assert!(odd_script.contains(&runas), "{odd_script}");
+        let out = run(&format!(
+            "cd {}\nexport RESTORED_AT={}\n{}",
+            shell_quote(&base),
+            shell_quote(&restored_at.display().to_string()),
+            odd_script.replace(&runas, "")
+        ));
+        assert_eq!(out.status, 0, "{out:?}");
+        assert_eq!(
+            std::fs::read_to_string(&restored_at).expect("the entry ran").trim_end(),
+            odd.join("unpacked").display().to_string()
+        );
+        assert!(!staged.exists(), "the staged bundle is removed");
+        assert!(!dir.path().join("pwned").exists());
+        let plain = restore_script(
+            &format!("{base}/stage"),
+            &format!("{base}/stage/bundle"),
+            &restore,
+            None,
+        );
+        assert!(!plain.contains("runuser"), "{plain}");
+
+        assert!(plain_account("ubuntu") && plain_account("build_user-1.x"));
+        for bad in ["", "-R", "a b", "a;b", "a'b", "root:root"] {
+            assert!(!plain_account(bad), "{bad}");
+        }
     }
 
     #[test]

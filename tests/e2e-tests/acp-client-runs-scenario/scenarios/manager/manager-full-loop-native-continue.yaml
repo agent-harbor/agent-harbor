@@ -1,0 +1,64 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# The Manager's full loop on the native TUI path, case 1: an ended turn is
+# continued (milestone M15 of
+# milestones/2026-10-14-Inbox-Prioritization.milestones.org; served by
+# tests/manager_full_loop_e2e.rs).
+#
+# One mock serves both sides of the loop, routed by what each request says,
+# never by arrival order, because the leaf and the Manager are concurrent
+# processes on one API key:
+#
+# - `leaf`: the leaf, a native TUI Claude Code session. It ends its first
+#   turn, and its second turn starts with the Manager's message, which the
+#   server types into its terminal.
+# - `manager`: the Manager's evaluation, a native TUI Claude Code fork
+#   (`--resume S --fork-session`) of the proxy-fed baseline S. Its prompt is
+#   the heartbeat decision for the leaf's ended turn. The baseline's start and
+#   journal feeds never reach this mock: the capture proxy's feed stage
+#   answers them itself (specs/Active-Proxy.md § Journal-feed turns).
+#
+# The Manager's reply is the decision JSON the evaluation parses
+# (`ah_manager_agent::action::ManagerAction::parse`, the last JSON object).
+name: manager_full_loop_native_continue
+server:
+  roles:
+    leaf:
+      promptContains: 'FULL-LOOP-LEAF'
+      promptExcludes:
+        - 'Heartbeat Decision'
+    manager:
+      promptContains: 'Heartbeat Decision'
+timeline:
+  - role: leaf
+    userInputs:
+      - relativeTime: 0
+        input: 'FULL-LOOP-LEAF-TASK'
+  - role: leaf
+    llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'FULL-LOOP-LEAF-TURN-1-DONE'
+      - usage:
+          inputTokens: 24
+          outputTokens: 8
+          cacheWrite5mTokens: 30000
+  - role: manager
+    userInputs:
+      - relativeTime: 0
+        input: 'Heartbeat Decision'
+  - role: manager
+    llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'The leaf finished its first step. {"action":"continue","message":"FULL-LOOP-CONTINUE-1"}'
+  - role: leaf
+    userInputs:
+      - relativeTime: 0
+        input: 'FULL-LOOP-CONTINUE-1'
+  - role: leaf
+    llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'FULL-LOOP-LEAF-TURN-2-DONE'

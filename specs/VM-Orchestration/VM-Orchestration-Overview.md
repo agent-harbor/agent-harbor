@@ -399,6 +399,15 @@ These images provide:
 Build infrastructure uses Packer with templates for each orchestrator format.
 Images are rebuilt on each AH release.
 
+Every Agent Harbor guest image now ships its OS's snapshot provider: Btrfs
+(default) or ZFS at `/home/agent` on Linux, AgentHarborFS over WinFsp on
+Windows, and AgentHarborFS over FSKit on macOS
+([Cloud-VM-Base-Images.md § 3.2](../Cloud-VM-Base-Images.md#32-snapshot-provider-in-vm-guest-images)).
+The ZFS images listed here are the Linux ZFS variant of that requirement; the
+pool is `ahpool`.
+
+<!-- Added by G6 v5 N6 (D12, D13); approved by Zahary Karadjov, 2026-11-21. -->
+
 ## Directory Structure
 
 ```
