@@ -138,6 +138,15 @@ start page (decided 2026-11-19). The new-conversation page is served at
 `/home` until the operator switches `/` to it; until then `/` is the old route
 (☐ Open: when to switch).
 
+Operator decision (2026-11-21, Q7): "`/dashboard` uses the new one-line status
+bar (TDP-AREQ21: New Conversation left, contextual shortcuts middle, inbox
+group right), replacing its old app footer. Reuse the component the home/task
+pages use." The dashboard renders the home and task pages' page status bar,
+so the app frame's footer is the same one row there: the inbox's bell and
+Next in inbox with New conversation and All shortcuts, then the focused
+element's hints
+([WebUI-Task-Details-Page.md → TDP-AREQ21](WebUI-Task-Details-Page.md#tdp-areq21-the-status-bar-is-one-line-shortcuts-in-three-groups-and-the-inbox)).
+
 <a id="whome-areq2-the-left-sidebar-is-a-tree-conversations-then-initiatives"></a>
 
 ### WHOME-AREQ2: The left sidebar is a tree: conversations, then Active Branches
@@ -387,6 +396,25 @@ sessions acts as a collapse/expand button for the entire sub-tree."
 - _Observed by:_ a component test of a row (three items only, the count hidden
   at one session, a click on the count toggling every level of the sub-tree);
   Storybook stories of the pie in each state and progress.
+
+Operator decisions (2026-11-21):
+
+- **Q4, History rows end with a relative date.** "History rows (home tree's
+  collapsed History group, WebUI and TUI if the TUI has it): the usual pie,
+  title and sub-session count, plus a short relative date at the row's end
+  (\"3d\", \"2w\"), from the conversation's last activity. Use the existing
+  relative-time helper." A History row is the three items above and then its
+  last activity as `now`, `5m`, `3h`, `3d`, `2w`, `4mo` or `1y`, the full time
+  in its tooltip; rows outside History have no date. The TUI has no History
+  group yet.
+- **Q5, a fork's name is part of its title.** "Fork name is part of the
+  title. No separate slot. [...] If a fork's title does not already carry the
+  fork name, make the displayed title include it (e.g. \"<title> · <fork
+  name>\") — only for a fork, never for the original." A forked session's
+  record carries its parent's prompt (or the message injected at the fork),
+  and the name given at the fork is the name of the AgentHarborFS branch that
+  backs it, so the task page's header and its Files view title read
+  `<title> · <fork name>` when the title does not already contain the name.
 
 ### WHOME-AREQ9: The sidebar filter box speaks the filter language and says how to get help
 

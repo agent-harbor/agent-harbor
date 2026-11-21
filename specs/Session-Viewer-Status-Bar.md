@@ -152,6 +152,11 @@ Activity view and the post-record viewer keep their affordance. _Why_: the
 leader already reaches it, and the row needs the width. _Observed_: the
 native live row contains no `Switch to AH TUI`.
 
+Operator decision (2026-11-21, Q2): "\"Switch to AH TUI\" is hidden in the
+native live recorder (SVSB-AREQ4 stands). Remove the affordance from the
+recorder's status row only; the Agent Activity view and the post-record viewer
+keep it. It stays reachable through the leader key and the command palette."
+
 <a id="svsb-areq5"></a>
 
 ### SVSB-AREQ5: The row's gutter matches the agent's
@@ -404,6 +409,25 @@ mirrors the WebUI's status bar
   group's midpoint at the free room's midpoint within one column; a drop-order
   test for each tier; a click test on each shortcut widget.
 
+Operator decisions (2026-11-21):
+
+- **Q1, the bell opens the inbox list.** "Today the bell in the TUI status
+  row jumps to the next item. Make it open a list of the inbox items (what
+  needs the operator: questions, approvals, feedback requests), as the WebUI
+  bell popup does: navigate with arrows, Enter goes to the item, Esc closes.
+  Prev/Next (`⌥[` / `⌥]` equivalents) keep jumping item by item." The list is
+  the [shared popup](#the-shared-status-row-popup) anchored to the bell, its
+  rows the attached inbox source's items in the server's order, one row per
+  item with its kind and its session's title; `Up`/`Down` move the
+  highlight, `Enter` (or a click on a row) goes to the item as Next does
+  (its own pane first under a navigator), `Esc` closes.
+- **Q3, New conversation is `n`.** "New conversation key in the TUI is `n`
+  only. Replace `Ctrl+N` with `n` where the spec says `n` (no text field
+  focused)." `keys:new-conversation` defaults to `n`: bare in the post-record
+  viewer and the Agent Activity view, after the leader in the live recorder,
+  where every bare key is the agent's. `Ctrl+N` stays the dashboard's
+  `keys:draft-new-task` (New task).
+
 ## Segments
 
 | Segment           | Full label                          | Compact label                        | Shown when                                                                                            | Click / key                                                                                                                                                                | Meaning                                                                                                       |
@@ -411,7 +435,7 @@ mirrors the WebUI's status bar
 | Relay notice      | `⚠ <notice>`                       | clipped at its end                   | the relay is degraded, or a moment jump lands past the scrollback                                     | none                                                                                                                                                                       | [ah-agent-record.md § Relay guarantees](ah-agent-record.md)                                                   |
 | Inbox             | `🔔 N`                              | same                                 | an inbox source is attached (LRK-AREQ7)                                                               | opens the inbox list in the [shared popup](#the-shared-status-row-popup), as the WebUI bell does (default); Prev is `keys:inbox-prev` (`Alt+[`), no leader, with no button | [Agent-Activity-TUI-PRD.md § Inbox](Agent-Activity-TUI-PRD.md#inbox-and-progress-in-the-status-line)          |
 | Next in inbox     | `Alt+] Next in inbox`               | same                                 | an inbox source is attached (LRK-AREQ7)                                                               | goes to the next waiting item; `keys:inbox-next`, no leader                                                                                                                | [Agent-Activity-TUI-PRD.md § Inbox](Agent-Activity-TUI-PRD.md#inbox-and-progress-in-the-status-line)          |
-| New conversation  | `<key> New conversation`            | same                                 | always                                                                                                | `keys:new-conversation` (default: the leader, then `n`); does what its key does                                                                                            | [SVSB-AREQ14](#svsb-areq14)                                                                                   |
+| New conversation  | `<key> New conversation`            | same                                 | always                                                                                                | `keys:new-conversation` (default `n`; after the leader in the live recorder); does what its key does                                                                       | [SVSB-AREQ14](#svsb-areq14)                                                                                   |
 | All shortcuts     | `<key> All shortcuts`               | same                                 | always                                                                                                | opens the list of every shortcut; `keys:show-help`                                                                                                                         | [Agent-Activity-TUI-PRD.md § Footer Shortcuts](Agent-Activity-TUI-PRD.md#footer-shortcuts--help-modal)        |
 | Model             | `<model>`                           | same                                 | a usage source is attached                                                                            | opens the [cost popup](#cost-popup) at its per-model spend, with the model switch of Agent-Session-Supervision.md §7.5 where the agent supports it (default)               | [SVSB-AREQ14](#svsb-areq14)                                                                                   |
 | Cost              | `$12.34` / `~$12.34`                | same                                 | a usage source is attached                                                                            | opens the [cost popup](#cost-popup)                                                                                                                                        | [LLM-Request-Capture.md](LLM-Request-Capture.md#lrc-areq2)                                                    |
