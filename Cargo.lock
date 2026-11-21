@@ -4621,6 +4621,7 @@ dependencies = [
  "ah-config-types",
  "ah-connectivity",
  "ah-core",
+ "ah-desktop-focus",
  "ah-device-id",
  "ah-domain-types",
  "ah-ipc",
