@@ -15,7 +15,10 @@
 //!
 //! Real: the vault (a temporary one, created with a passphrase and written by
 //! `ah credentials import`'s own sealing function), the built-in
-//! `quickbooks-accounting` manifest, the binding loader, the broker with its
+//! `xero-accounting` manifest (its session `xero-oauth` sign-in; until
+//! operator option 4 of 2026-11-21 this was QuickBooks' `qbo-oauth`, which no
+//! longer exists: the QuickBooks session holds no credential), the binding
+//! loader, the broker with its
 //! per-session CA, its destination lock and its relay-owner thread, the
 //! OAuth refresh client and the re-seal.
 //!
@@ -27,7 +30,7 @@
 //!   and the mock records exactly that. A debug build accepts a loopback
 //!   `http` token endpoint for this purpose (§ Destination lock rule 5); a
 //!   release build never does.
-//! - **The SaaS API** (`quickbooks.api.intuit.com`) is a loopback TLS server
+//! - **The SaaS API** (`api.xero.com`) is a loopback TLS server
 //!   that records every request it decodes and answers a fixed `200`, with a
 //!   certificate from a per-test root the broker is told to trust instead of
 //!   the platform store (`BrokerUpstream::with_roots_pem`), and its address
@@ -68,16 +71,23 @@ use wiremock::matchers::{body_string_contains, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const PASSPHRASE: &str = "m7c-broker-vault-passphrase";
-const CONNECTOR: &str = "quickbooks-accounting";
-/// The service `quickbooks-accounting` declares for `qbo-oauth`.
-const SERVICE: &str = "quickbooks";
-const CREDENTIAL: &str = "qbo-oauth";
-const API_HOST: &str = "quickbooks.api.intuit.com";
+const CONNECTOR: &str = "xero-accounting";
+/// The service `xero-accounting` declares for `xero-oauth`.
+const SERVICE: &str = "xero";
+const CREDENTIAL: &str = "xero-oauth";
+const API_HOST: &str = "api.xero.com";
+/// The scopes the packaged `xero-oauth` requests.
+const SCOPES: [&str; 4] = [
+    "accounting.transactions.read",
+    "accounting.reports.read",
+    "accounting.contacts.read",
+    "accounting.settings.read",
+];
 const ACCESS_1: &str = "M7C-ACCESS-TOKEN-1-EXPIRED";
 const REFRESH_1: &str = "M7C-REFRESH-TOKEN-1";
 const ACCESS_2: &str = "M7C-ACCESS-TOKEN-2-FRESH";
 const REFRESH_2: &str = "M7C-REFRESH-TOKEN-2-ROTATED";
-/// Sealed as `qbo-oauth` under the Extension's name, which is not the service
+/// Sealed as `xero-oauth` under the Extension's name, which is not the service
 /// the manifest declares: a loader keyed on the Extension's name would bind it.
 const DECOY: &str = "M7C-DECOY-SECRET-UNDER-THE-EXTENSION-NAME";
 const EVERY_TOKEN: [&str; 5] = [ACCESS_1, REFRESH_1, ACCESS_2, REFRESH_2, DECOY];
@@ -244,7 +254,7 @@ async fn the_broker_refreshes_an_expired_oauth_token_and_reseals_it() {
         .await;
 
     // Seal a bundle whose access token expired ten minutes ago, as
-    // `ah credentials import --service quickbooks --credential qbo-oauth` does.
+    // `ah credentials import --service xero --credential xero-oauth` does.
     let expired_at = now_unix() - 600;
     let bundle = json!({
         "schema": "ah.service_credential.oauth.v1",
@@ -256,8 +266,7 @@ async fn the_broker_refreshes_an_expired_oauth_token_and_reseals_it() {
         "client_id": "m7c-client-id",
         "client_secret": null,
         "client_auth": "body",
-        "scopes": ["com.intuit.quickbooks.accounting"],
-        "realm_id": "9130",
+        "scopes": SCOPES,
     });
     let input = ServiceCredentialInput::new(
         CREDENTIAL.into(),
@@ -333,11 +342,11 @@ async fn the_broker_refreshes_an_expired_oauth_token_and_reseals_it() {
 
     // 1. The first request finds the access token expired: one refresh, and
     //    the API receives the new access token.
-    let first = returned_to_client(call("/v3/company/9130/query").await.expect("first call")).await;
+    let first = returned_to_client(call("/api.xro/2.0/Invoices").await.expect("first call")).await;
     assert_eq!(first.0, 200, "{}", first.1);
     let received = api.requests();
     assert_eq!(received.len(), 1, "the API saw one request");
-    assert_eq!(received[0].target, "/v3/company/9130/query");
+    assert_eq!(received[0].target, "/api.xro/2.0/Invoices");
     assert_eq!(
         received[0].authorization.as_deref(),
         Some(format!("Bearer {ACCESS_2}").as_str()),
@@ -358,14 +367,13 @@ async fn the_broker_refreshes_an_expired_oauth_token_and_reseals_it() {
     assert_eq!(resealed["secret"], ACCESS_2);
     assert_eq!(resealed["oauth"]["refresh_token"], REFRESH_2);
     assert!(resealed["oauth"]["expires_at"].as_u64().expect("expires_at") > now_unix() + 3000);
-    assert_eq!(resealed["oauth"]["realm_id"], "9130");
+    assert_eq!(resealed["oauth"]["scopes"], json!(SCOPES));
     assert_eq!(resealed["oauth"]["allowed_egress_hosts"], json!([API_HOST]));
 
     // 3. A second request uses the refreshed token held by the relay owner:
     //    no second refresh, so the rotated refresh token is not spent again.
     let second =
-        returned_to_client(call("/v3/company/9130/companyinfo/9130").await.expect("second call"))
-            .await;
+        returned_to_client(call("/api.xro/2.0/Organisation").await.expect("second call")).await;
     assert_eq!(second.0, 200, "{}", second.1);
     let received = api.requests();
     assert_eq!(received.len(), 2);

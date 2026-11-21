@@ -1091,13 +1091,14 @@ fn sandbox_extra_cli_args_for_session(session: &Session) -> Vec<String> {
 }
 
 /// The sandbox posture a session's task asked for, as launcher flags: the
-/// mode (`--sandbox-mode static`), each `rw-paths` entry (`--mount-rw`) and a
-/// read-only workspace (`--read-only-workspace`).
+/// mode (`--sandbox-mode static`), each `rw-paths` entry (`--mount-rw`), a
+/// read-only workspace (`--read-only-workspace`), each `blacklist-paths` entry
+/// (`--blacklist`) and each `ro-paths` entry (`--mount-ro`).
 ///
 /// `ah agent start` and the direct launchers (`ah claude`, …) accept them;
 /// `ah acp client` does not, so an ACP session gets none, as before (the
-/// server refuses `read-only-workspace` for one at task creation,
-/// `handlers::tasks::validate_sandbox_posture`). Before these were emitted a
+/// server refuses `read-only-workspace`, `blacklist-paths` and `ro-paths` for
+/// one at task creation, `handlers::tasks::validate_sandbox_posture`). Before these were emitted a
 /// task's `mode` and `rw-paths` were stored on the session and never reached
 /// the sandbox, so every launcher session ran in the dynamic posture whatever
 /// the task said (`specs/REST-Service/API.md` documents both keys).
@@ -1119,6 +1120,18 @@ fn sandbox_posture_cli_args(
     }
     if config.read_only_workspace == Some(true) {
         args.push("--read-only-workspace".to_string());
+    }
+    // Before these two were passed, a task's `blacklist-paths` was kept on the
+    // session and never reached the sandbox, so nothing it named was hidden.
+    // The task route has checked them (`handlers::tasks::validate_sandbox_posture`),
+    // and the launcher refuses a launch that could not enforce them.
+    for path in &config.blacklist_paths {
+        args.push("--blacklist".to_string());
+        args.push(path.clone());
+    }
+    for path in &config.ro_paths {
+        args.push("--mount-ro".to_string());
+        args.push(path.clone());
     }
     args
 }

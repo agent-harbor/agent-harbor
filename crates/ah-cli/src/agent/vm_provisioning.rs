@@ -306,6 +306,8 @@ impl AgentStartArgs {
             allow_web_search: false,
             allowed_tools: None,
             read_only_workspace: false,
+            blacklist: Vec::new(),
+            mount_ro: Vec::new(),
             model: None,
             codex_model: None,
             copilot_model: None,

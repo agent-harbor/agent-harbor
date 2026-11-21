@@ -1526,6 +1526,16 @@ mod finance_connector_tests {
         ("mercury-brex-treasury", "mercury-brex"),
     ];
 
+    /// QuickBooks' six read tools, which are write-gated (operator option 4).
+    const QUICKBOOKS_READS: [&str; 6] = [
+        "quickbooks.accounts.list",
+        "quickbooks.bills.list",
+        "quickbooks.reports.balance_sheet",
+        "quickbooks.reports.profit_and_loss",
+        "quickbooks.reports.general_ledger",
+        "quickbooks.reports.trial_balance",
+    ];
+
     fn catalog() -> (BuiltinCatalog, tempfile::TempDir) {
         let cache = tempfile::tempdir().unwrap();
         let catalog = BuiltinCatalog::discover(&AhLib::embedded())
@@ -1586,11 +1596,13 @@ mod finance_connector_tests {
                 "{name}: the command line is exactly the closed grammar"
             );
 
+            // QuickBooks gives the session no credential (operator option
+            // 4): its one credential is the executor's.
             assert!(
-                !manifest.credentials.is_empty(),
+                !manifest.credentials.is_empty() || name == "quickbooks-accounting",
                 "{name} declares its credential"
             );
-            for credential in &manifest.credentials {
+            for credential in manifest.credentials.iter().chain(&manifest.executor_credentials) {
                 assert!(
                     matches!(credential.inject_as, crate::schema::InjectTarget::Env(_)),
                     "{name}: {} is injected as the environment variable the handler reads",
@@ -1617,6 +1629,94 @@ mod finance_connector_tests {
                     .unwrap_or_else(|e| panic!("{name}: {}: {e}", skill.path));
             }
         }
+    }
+
+    /// Operator option 4 (2026-11-21; `specs/Department-SaaS-Connectors.md` §
+    /// "QuickBooks gives the session no credential"): `quickbooks-accounting`
+    /// declares no session `[[credentials]]`, so a launch has nothing to
+    /// materialize or broker for it; its only credential is the executor's
+    /// `qbo-write-oauth` (service `quickbooks`, Intuit's one accounting scope,
+    /// in `QUICKBOOKS_ACCESS_TOKEN`). It has no read tier: each read is a
+    /// `spend.approve` rule with no amount, its proposal under
+    /// `departments/finance/inbox/quickbooks/reads`, declared `idempotent`
+    /// (a read sent again changes nothing), and the gateway's decision for
+    /// each is "hold". The server is started `write-gated`, with no mode
+    /// option (`read-only` would serve nothing).
+    #[test]
+    fn test_quickbooks_gives_the_session_no_credential_and_holds_every_read() {
+        let (catalog, _cache) = catalog();
+        let manifest = &catalog.get("quickbooks-accounting").unwrap().manifest;
+        assert!(
+            manifest.credentials.is_empty(),
+            "the session gets no QuickBooks credential: {:?}",
+            manifest.credentials
+        );
+        let executor: Vec<(&str, Option<&str>, &[String])> = manifest
+            .executor_credentials
+            .iter()
+            .map(|c| (c.name.as_str(), c.service.as_deref(), c.scopes.as_slice()))
+            .collect();
+        assert_eq!(
+            executor,
+            [(
+                "qbo-write-oauth",
+                Some("quickbooks"),
+                &["com.intuit.quickbooks.accounting".to_string()][..]
+            )]
+        );
+        assert_eq!(
+            manifest.executor_credentials[0].inject_as,
+            crate::schema::InjectTarget::Env("QUICKBOOKS_ACCESS_TOKEN".into())
+        );
+        assert!(
+            !manifest.requires.credentials,
+            "nothing is injected into a session"
+        );
+
+        let policy = policy(&catalog, "quickbooks-accounting");
+        assert!(
+            policy.read_only_tools.is_empty(),
+            "{:?}",
+            policy.read_only_tools
+        );
+        for tool in QUICKBOOKS_READS {
+            let rule = policy
+                .write_gated_tools
+                .iter()
+                .find(|rule| rule.tool == tool)
+                .unwrap_or_else(|| panic!("{tool} is write-gated"));
+            assert_eq!(rule.approval_category, "spend.approve", "{tool}");
+            assert_eq!(rule.amount_field, None, "{tool}");
+            assert_eq!(
+                rule.artifact_dir, "departments/finance/inbox/quickbooks/reads",
+                "{tool}"
+            );
+            assert!(rule.idempotent, "{tool}");
+            assert_eq!(
+                crate::capability::evaluate_connector_tool(policy, tool),
+                crate::capability::ConnectorToolDecision::WriteGated(rule),
+                "{tool}"
+            );
+        }
+        // The writes keep their own rules and are not declared idempotent.
+        assert!(
+            policy
+                .write_gated_tools
+                .iter()
+                .filter(|rule| !QUICKBOOKS_READS.contains(&rule.tool.as_str()))
+                .all(|rule| !rule.idempotent)
+        );
+        assert_eq!(
+            manifest.mcp_servers[0].args.as_deref(),
+            Some(
+                &[
+                    "quickbooks".to_string(),
+                    "--mode".into(),
+                    "write-gated".into()
+                ][..]
+            )
+        );
+        assert!(manifest.option("access_mode").is_none());
     }
 
     /// `mercury-brex-treasury` is read-only at the protocol floor: it forbids
@@ -1679,6 +1779,9 @@ mod finance_connector_tests {
     /// `spend.approve`; the ones that move money name the amount the spend
     /// envelope is checked against; each writes its proposal under the finance
     /// outbox; and the gateway decision for each is "hold", under that rule.
+    /// QuickBooks' reads are write-gated too (operator option 4), under
+    /// `spend.approve` with no amount, their proposals in the QuickBooks
+    /// inbox.
     #[test]
     fn test_finance_write_tools_route_to_spend_approve_with_amount_fields() {
         let (catalog, _cache) = catalog();
@@ -1696,6 +1799,12 @@ mod finance_connector_tests {
             (
                 "quickbooks-accounting",
                 &[
+                    ("quickbooks.accounts.list", None),
+                    ("quickbooks.bills.list", None),
+                    ("quickbooks.reports.balance_sheet", None),
+                    ("quickbooks.reports.profit_and_loss", None),
+                    ("quickbooks.reports.general_ledger", None),
+                    ("quickbooks.reports.trial_balance", None),
                     ("quickbooks.journal_entries.create", Some("$.total_usd")),
                     ("quickbooks.bills.categorize", None),
                     ("quickbooks.invoices.create", None),
@@ -1723,9 +1832,15 @@ mod finance_connector_tests {
                     "{name}: {}",
                     rule.tool
                 );
+                let expected_dir = if QUICKBOOKS_READS.contains(&rule.tool.as_str()) {
+                    "departments/finance/inbox/quickbooks/reads"
+                } else {
+                    "departments/finance/outbox/"
+                };
                 assert!(
-                    rule.artifact_dir.starts_with("departments/finance/outbox/"),
-                    "{name}: {}",
+                    rule.artifact_dir.starts_with(expected_dir),
+                    "{name}: {}: {}",
+                    rule.tool,
                     rule.artifact_dir
                 );
                 match crate::capability::evaluate_connector_tool(policy, &rule.tool) {
@@ -1870,12 +1985,13 @@ mod finance_connector_tests {
     /// cleartext, naming the connector and its credential, while the
     /// read-only treasury connector launches. The refusal does not depend on
     /// the access mode option: it is about the declared write tier.
+    /// QuickBooks, which gives the session no credential (operator option 4),
+    /// has nothing to refuse and launches.
     #[test]
     fn test_decision_c_refuses_each_credentialed_write_gated_finance_connector() {
         let (catalog, _cache) = catalog();
         for (name, credential) in [
             ("stripe-finance", "stripe-restricted-key"),
-            ("quickbooks-accounting", "qbo-oauth"),
             ("xero-accounting", "xero-oauth"),
         ] {
             let manifest = &catalog.get(name).unwrap().manifest;
@@ -1891,14 +2007,18 @@ mod finance_connector_tests {
                 "{name}"
             );
         }
+        for name in ["mercury-brex-treasury", "quickbooks-accounting"] {
+            let manifest = &catalog.get(name).unwrap().manifest;
+            assert_eq!(
+                refuse_cleartext_write_gated_credentials(
+                    [(name, manifest)],
+                    ConnectorCredentialDelivery::Cleartext
+                ),
+                Ok(()),
+                "{name}"
+            );
+        }
         let treasury = &catalog.get("mercury-brex-treasury").unwrap().manifest;
-        assert_eq!(
-            refuse_cleartext_write_gated_credentials(
-                [("mercury-brex-treasury", treasury)],
-                ConnectorCredentialDelivery::Cleartext
-            ),
-            Ok(())
-        );
         // In one launch with the treasury connector, the first write-gated one
         // is what refuses it.
         let stripe = &catalog.get("stripe-finance").unwrap().manifest;
