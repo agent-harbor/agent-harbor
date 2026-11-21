@@ -1293,12 +1293,24 @@ in parts M12a to M12d).
 
 The WebUI offers the features of the TUI session viewer's status row
 ([Session-Viewer-Status-Bar.md](Session-Viewer-Status-Bar.md), SVSB) with
-similar interaction. They are chips in the task details page's info row
-([Header model](WebUI-Task-Details-Page.md#header-model-shared-by-tdp-areq2-5-6-8-9)),
-in the status row's order after the halts and changes chips (cost, spending
-rate, runway, then context); a chip opens a popup anchored to it, which closes
-on `Esc` or a click outside and is operable from the keyboard; the chips wrap
-with the rest of the info row and never overlap (TDP-AREQ9). A requirement here
+similar interaction. They are chips in the centre group of the instructions card's bottom row, in
+the order the group draws them: the model segment, then the cost, the spending
+rate, the runway (when the account service runs) and the context, then the halts
+and changes chips. A chip opens a popup anchored to it, which closes on `Esc` or
+a click outside and is operable from the keyboard. The group is laid out by
+container queries on the card, so the chips give way as the card narrows
+(measured from `InstructionsCard.tsx` and `StatusRowChips.tsx`; the card's width
+is the container's, not the window's):
+
+- **Below 540 px** the whole centre group is not drawn: no cost, rate, runway,
+  context, halts or changes chip shows in the card.
+- **From 540 px** the group is drawn; the spending-rate chip is drawn only from
+  600 px, so between 540 and 599 px the cost, runway and context chips show
+  without it.
+- **From 740 px** the halts chip is drawn, and **from 960 px** the changes chip.
+
+Within the drawn group the chips sit in one row that does not wrap, and no two
+drawn chips overlap where the card is at least 540 px wide. A requirement here
 **references** the SVSB and
 [LLM-Request-Capture.md](LLM-Request-Capture.md) (LRC) requirements for what is
 shown and defines no figure: labels, the `~` mark, thresholds and colors,
