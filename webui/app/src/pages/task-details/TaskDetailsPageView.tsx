@@ -76,7 +76,7 @@ import { ActivityStrip } from '../../components/task-details/ActivityStrip';
 import { TerminalSeekPreview } from '../../components/task-details/TerminalSeekPreview';
 import { LATEST_MOMENT_MS } from '@agent-harbor/webui-shared/lib/terminal-keyframes';
 import {
-  VerbosityControl,
+  VerbosityMenuButton,
   isVerbosityKey,
   nextVerbosity,
 } from '../../components/task-details/VerbosityControl';
@@ -693,19 +693,38 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
           aria-label="Center panel view"
           data-testid="center-view-tabs"
         >
-          <button
-            type="button"
-            role="tab"
-            aria-selected={centerView() === 'activity'}
-            data-testid="center-view-tab-activity"
-            title="GUI: the conversation and the agent's activity, rendered"
-            onClick={() => switchCenterView('activity')}
-            class={`${CENTER_TAB_CLASS} ${
-              centerView() === 'activity' ? CENTER_TAB_SELECTED : CENTER_TAB_IDLE
-            }`}
+          {/* GUI and its verbosity menu (AFP-AREQ4, the operator 2026-11-21): the
+              glyph beside "GUI" opens the menu; "GUI" itself switches views. */}
+          <span
+            class={`flex items-center rounded ${centerView() === 'activity' ? CENTER_TAB_SELECTED : ''}`}
+            role="presentation"
           >
-            GUI
-          </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={centerView() === 'activity'}
+              data-testid="center-view-tab-activity"
+              title="GUI: the conversation and the agent's activity, rendered"
+              onClick={() => switchCenterView('activity')}
+              class={`${CENTER_TAB_CLASS} pr-1 ${
+                centerView() === 'activity' ? '' : CENTER_TAB_IDLE
+              }`}
+            >
+              GUI
+            </button>
+            <VerbosityMenuButton
+              level={verbosity()}
+              saved={savedVerbosity()}
+              onChange={setVerbosity}
+              onSave={() => {
+                saveVerbositySetting(verbosity());
+                setSavedVerbosity(verbosity());
+              }}
+              guiShown={centerView() === 'activity'}
+              onShowGui={() => switchCenterView('activity')}
+              class={centerView() === 'activity' ? '' : CENTER_TAB_IDLE}
+            />
+          </span>
           <button
             type="button"
             role="tab"
@@ -736,17 +755,6 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
           </Present>
         </div>
       </div>
-      <Show when={centerView() === 'activity'}>
-        <VerbosityControl
-          level={verbosity()}
-          saved={savedVerbosity()}
-          onChange={setVerbosity}
-          onSave={() => {
-            saveVerbositySetting(verbosity());
-            setSavedVerbosity(verbosity());
-          }}
-        />
-      </Show>
     </div>
   );
   // Watch only, in the Terminal view: in the place of the composer's buttons
