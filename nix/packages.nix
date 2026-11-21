@@ -2769,77 +2769,13 @@
           };
         };
 
-      # Docker image for server deployments and CI pipelines.
-      # Contains the `ah` CLI and `ah-fs-snapshots-daemon` binaries.
-      # Built with `dockerTools.buildImage` which produces a tarball that can
-      # be loaded with `docker load`. The image targets Linux regardless of
-      # the build host. Multi-arch support (amd64/arm64) is provided by the
-      # flake's `systems` list — each system produces its own image tarball.
-      #
-      # Note: sandbox-tools are intentionally excluded because they are
-      # macOS-specific; Docker containers run on Linux.
-      #
-      # M3: Includes ah-lib standard library at /usr/share/agent-harbor/ah-lib/
-      #
-      # See: https://nixos.org/manual/nixpkgs/stable/#sec-pkgs-dockerTools
-      docker-image =
-        let
-          ah-lib-docker = pkgs.runCommand "ah-lib-docker" { } ''
-            mkdir -p $out/usr/share/agent-harbor
-            cp -r ${../ah-lib} $out/usr/share/agent-harbor/ah-lib
-          '';
-        in
-        pkgs.dockerTools.buildImage {
-          name = "ghcr.io/agent-harbor/agent-harbor";
-          tag = "latest";
-
-          extraCommands = ''
-            mkdir -m 1777 -p tmp
-            chmod 1777 tmp
-          '';
-
-          copyToRoot = pkgs.buildEnv {
-            name = "image-root";
-            paths = [
-              ah-binary
-              ah-fs-snapshot-daemon-binary
-              # Provide TLS/SSL certificate authority bundle so that outbound
-              # HTTPS connections (e.g. to cloud APIs) work out of the box.
-              pkgs.cacert
-              # M3: ah-lib standard library
-              ah-lib-docker
-            ];
-            pathsToLink = [
-              "/bin"
-              "/etc"
-              "/usr"
-            ];
-          };
-
-          config = {
-            # Use Entrypoint (not Cmd) so that `docker run <image> --version`
-            # appends --version as an argument to /bin/ah rather than replacing
-            # the entire command. With Cmd, Docker would try to execute
-            # "--version" as the command itself, producing "executable not found".
-            Entrypoint = [ "/bin/ah" ];
-            ExposedPorts = {
-              "3000/tcp" = { };
-            };
-            Env = [
-              "PATH=/bin"
-              "AH_LIB_DIR=/usr/share/agent-harbor/ah-lib"
-              # Standard location for the CA bundle provided by pkgs.cacert
-              "SSL_CERT_FILE=/etc/ssl/certs/ca-bundle.crt"
-            ];
-          };
-        };
-
       # Docker image for the Admin API server.
       # Contains the ah-admin-api binary for tenant management, quotas, API keys,
       # usage statistics, and audit logs in multi-tenant deployments.
       #
-      # This image is typically deployed alongside the main agent-harbor image
-      # but can run on a separate host (doesn't require Kubernetes autoscaling).
+      # It was deployed alongside the end-user agent-harbor image, which is
+      # discontinued (specs/Packaging.md, "Discontinued: the Docker image"); it
+      # can run on a separate host (doesn't require Kubernetes autoscaling).
       #
       # Build: nix build .#docker-image-admin-api
       # Load: docker load < result-docker-image-admin-api
@@ -3554,7 +3490,6 @@
         agent-harbor-ai-tools = agent-harbor-ai-tools; # M20: Standalone AI tools package
         agent-harbor = agent-harbor;
         inherit agent-harbor-release;
-        docker-image = docker-image;
         # M18: Admin API Docker image for multi-tenant deployments
         docker-image-admin-api = docker-image-admin-api;
         # M17: Portable AI tool binaries for lightweight packaging

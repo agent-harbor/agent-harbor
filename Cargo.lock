@@ -3414,12 +3414,15 @@ name = "ah-named-starting-points"
 version = "0.6.17"
 dependencies = [
  "ah-cache-algebra",
+ "ah-cloud-bootstrap",
+ "ah-cloud-vm",
  "ah-config-types",
  "ah-domain-types",
  "ah-process-output",
  "ah-project-materializer",
  "ah-rest-api-contract",
  "ah-session-view",
+ "ah-vm",
  "hex",
  "jsonschema 0.29.1",
  "nix 0.30.1",
@@ -4001,14 +4004,20 @@ name = "ah-reprobuild-cache"
 version = "0.6.17"
 dependencies = [
  "ah-cache-algebra",
+ "ah-cloud-bootstrap",
+ "ah-cloud-vm",
  "ah-domain-types",
  "ah-named-starting-points",
  "ah-process-output",
  "ah-reprobuild-materializer",
+ "ah-vm",
+ "base64 0.22.1",
+ "chrono",
  "clap",
  "serde",
  "serde_json",
  "tempfile",
+ "url",
 ]
 
 [[package]]
