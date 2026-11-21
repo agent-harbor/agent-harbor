@@ -1038,6 +1038,25 @@ pub(crate) fn agent_choice_from_config(config: Option<&str>) -> ah_domain_types:
 
 #[async_trait::async_trait]
 pub trait SessionStore: Send + Sync + ah_local_db::session_git_state::Store {
+    /// Bind the repository state fetcher's finalization nudge
+    /// (`specs/Repository-State-Fetcher.md` § "Nudges"): from now on a
+    /// session's end on this store nudges the remotes of its repositories.
+    /// Answers whether this store took the binding; a store that records no
+    /// session end on this machine takes none.
+    fn bind_repository_nudge(
+        &self,
+        _nudge: Arc<dyn crate::repository_fetcher::SessionRepositoryNudge>,
+    ) -> bool {
+        false
+    }
+
+    /// The bound finalization nudge ([`Self::bind_repository_nudge`]).
+    fn repository_nudge(
+        &self,
+    ) -> Option<Arc<dyn crate::repository_fetcher::SessionRepositoryNudge>> {
+        None
+    }
+
     /// Direct pool for explicitly broad local/background-worker code and test
     /// fault injection. Hosted request stores return `None` so callers cannot
     /// accidentally bypass signed tenant transactions.
@@ -2478,6 +2497,10 @@ pub struct DatabaseSessionStore {
     /// [`Self::with_badge_deployment_mode`]). Single-user by default, the
     /// configuration's default.
     badge_deployment_mode: crate::DeploymentMode,
+    /// The repository state fetcher's finalization nudge, bound when the
+    /// fetcher starts ([`SessionStore::bind_repository_nudge`]): a session's
+    /// end nudges its repositories' remotes. Shared by this store's clones.
+    repository_nudge: crate::repository_fetcher::SessionNudgeSlot,
     /// The agent notification channel's class-3 publisher, over the queue the
     /// recipient's `ah agent monitor` reads, when this server has one
     /// ([`Self::with_inbound_message_publisher`]). `None` disables the pointer
@@ -2783,6 +2806,7 @@ impl DatabaseSessionStore {
             server_workspace_inspection: true,
             wait_state_hook: Some(crate::wait_state::WaitStateHook::shared()),
             badge_deployment_mode: crate::DeploymentMode::default(),
+            repository_nudge: Default::default(),
             inbound_messages: None,
             session_credentials: None,
             #[cfg(feature = "test-support")]
@@ -2843,6 +2867,7 @@ impl DatabaseSessionStore {
             server_workspace_inspection: true,
             wait_state_hook: Some(crate::wait_state::WaitStateHook::shared()),
             badge_deployment_mode: crate::DeploymentMode::default(),
+            repository_nudge: Default::default(),
             inbound_messages: None,
             session_credentials: None,
             #[cfg(feature = "test-support")]
@@ -2880,6 +2905,7 @@ impl DatabaseSessionStore {
             server_workspace_inspection: self.server_workspace_inspection,
             wait_state_hook: self.wait_state_hook.clone(),
             badge_deployment_mode: self.badge_deployment_mode,
+            repository_nudge: self.repository_nudge.clone(),
             inbound_messages: self.inbound_messages.clone(),
             session_credentials: self.session_credentials.clone(),
             #[cfg(feature = "test-support")]
@@ -4840,6 +4866,19 @@ impl DatabaseSessionStore {
 
 #[async_trait::async_trait]
 impl SessionStore for DatabaseSessionStore {
+    fn bind_repository_nudge(
+        &self,
+        nudge: Arc<dyn crate::repository_fetcher::SessionRepositoryNudge>,
+    ) -> bool {
+        self.repository_nudge.bind(nudge)
+    }
+
+    fn repository_nudge(
+        &self,
+    ) -> Option<Arc<dyn crate::repository_fetcher::SessionRepositoryNudge>> {
+        self.repository_nudge.get().cloned()
+    }
+
     fn add_event_observer(&self, observer: Arc<dyn SessionEventObserver>) -> bool {
         self.event_observers.add(observer);
         true

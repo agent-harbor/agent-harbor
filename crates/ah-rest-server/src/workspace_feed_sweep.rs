@@ -172,12 +172,16 @@ impl CatalogTrackedRepositories {
             .map_err(|error| anyhow::anyhow!("cannot read the recorded snapshots: {error}"))
     }
 
-    /// The tracked repositories of one workspace, planned from `snapshot`.
+    /// The tracked repositories of one workspace, planned from `snapshot`;
+    /// with `whole_closure`, every repository of the closure, tracked or not
+    /// (the repository state fetcher fetches every branch of each,
+    /// `specs/Repository-State-Fetcher.md` § "Which repositories").
     async fn workspace_repositories(
         preparer: &ProjectMaterializerPreparer,
         org_id: &str,
         workspace_uid: &str,
         snapshot: &ResolutionSnapshot,
+        whole_closure: bool,
     ) -> anyhow::Result<Vec<TrackedRepository>> {
         // The catalog lists the projects; the plan of no project carries it.
         let catalog = preparer
@@ -195,6 +199,16 @@ impl CatalogTrackedRepositories {
             .map_err(|error| anyhow::anyhow!("cannot plan the workspace's projects: {error}"))?;
         let mut repositories = Vec::new();
         for repository in planned.plan.repositories {
+            if whole_closure {
+                repositories.push(TrackedRepository {
+                    org_id: org_id.to_string(),
+                    workspace_uid: workspace_uid.to_string(),
+                    repository: repository.id,
+                    url: repository.url,
+                    branches: repository.track,
+                });
+                continue;
+            }
             if repository.track.is_empty() {
                 continue;
             }
@@ -225,6 +239,7 @@ impl CatalogTrackedRepositories {
         workspace: &CatalogWorkspace,
         commit: &str,
         named: Option<&str>,
+        whole_closure: bool,
     ) -> Result<Vec<TrackedRepository>, String> {
         let (registry, configuration_problem) = self.registry_for(workspace, named).await;
         let descriptor =
@@ -251,19 +266,29 @@ impl CatalogTrackedRepositories {
             }
             Err(error) => return Err(format!("{error:#}")),
         };
-        Self::workspace_repositories(&preparer, &workspace.org_id, &workspace.uid, &snapshot)
-            .await
-            .map_err(|error| format!("{error:#}"))
+        Self::workspace_repositories(
+            &preparer,
+            &workspace.org_id,
+            &workspace.uid,
+            &snapshot,
+            whole_closure,
+        )
+        .await
+        .map_err(|error| format!("{error:#}"))
     }
-}
 
-#[async_trait]
-impl TrackedRepositorySource for CatalogTrackedRepositories {
-    async fn tracked_repositories(&self) -> anyhow::Result<Vec<TrackedRepository>> {
-        Ok(self.declarations().await?.repositories)
+    /// Every repository of every enrolled workspace's closure, tracked or
+    /// not: what the repository state fetcher fetches for enrolled
+    /// workspaces (`specs/Repository-State-Fetcher.md` § "Which
+    /// repositories", item 1). A workspace that cannot be planned is logged
+    /// and contributes nothing.
+    pub async fn closure_repositories(&self) -> anyhow::Result<Vec<TrackedRepository>> {
+        Ok(self.collect(true).await?.repositories)
     }
 
-    async fn declarations(&self) -> anyhow::Result<TrackedDeclarations> {
+    /// The repositories of every enrolled workspace: the tracked ones, or
+    /// with `whole_closure` all of them.
+    async fn collect(&self, whole_closure: bool) -> anyhow::Result<TrackedDeclarations> {
         let workspaces = {
             let mut conn = self.db.pool().acquire().await?;
             WorkspaceCatalog::list_enrolled_with_revision(&mut conn).await?
@@ -281,7 +306,7 @@ impl TrackedRepositorySource for CatalogTrackedRepositories {
             let named = source.materializer.clone();
             // One workspace that cannot be planned does not stop the others
             // from being swept, and is reported rather than skipped.
-            match self.plan_workspace(&workspace, &commit, named.as_deref()).await {
+            match self.plan_workspace(&workspace, &commit, named.as_deref(), whole_closure).await {
                 Ok(repositories) => declarations.repositories.extend(repositories),
                 Err(reason) => {
                     warn!(
@@ -300,6 +325,17 @@ impl TrackedRepositorySource for CatalogTrackedRepositories {
             }
         }
         Ok(declarations)
+    }
+}
+
+#[async_trait]
+impl TrackedRepositorySource for CatalogTrackedRepositories {
+    async fn tracked_repositories(&self) -> anyhow::Result<Vec<TrackedRepository>> {
+        Ok(self.declarations().await?.repositories)
+    }
+
+    async fn declarations(&self) -> anyhow::Result<TrackedDeclarations> {
+        self.collect(false).await
     }
 }
 

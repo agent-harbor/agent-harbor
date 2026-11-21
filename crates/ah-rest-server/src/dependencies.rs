@@ -1684,17 +1684,23 @@ const REAL_HOSTED_WORKSPACE_FEED_SWEEP_TABLES: [(&str, &str); 2] = [
     ("workspace_feed_refs", "DELETE,INSERT,SELECT,UPDATE"),
 ];
 
-/// The repository state fetcher's model tables (RSF-M1, migration
-/// `20261120000400_repository_fetcher`) and the exact effective privileges
+/// The repository state fetcher's model tables (RSF-M1, migrations
+/// `20261120000400_repository_fetcher` and
+/// `20261121000100_repository_fetcher_interests_keeps`) and the exact effective privileges
 /// the product background login holds on each
 /// (`REPOSITORY_FETCHER_PRIVILEGES` in `crates/ah-migrate/src/lib.rs`). They
 /// take the same posture as the commit sweep's tables, checked by the same
 /// function: the fetcher is background work, and no request path reads or
 /// writes its model.
-const REAL_HOSTED_REPOSITORY_FETCHER_TABLES: [(&str, &str); 3] = [
+const REAL_HOSTED_REPOSITORY_FETCHER_TABLES: [(&str, &str); 5] = [
     ("repository_remotes", "DELETE,INSERT,SELECT,UPDATE"),
     ("repository_remote_branches", "DELETE,INSERT,SELECT,UPDATE"),
     ("repository_checkout_remotes", "DELETE,INSERT,SELECT,UPDATE"),
+    (
+        "repository_fetcher_interests",
+        "DELETE,INSERT,SELECT,UPDATE",
+    ),
+    ("repository_fetcher_keeps", "DELETE,INSERT,SELECT,UPDATE"),
 ];
 
 /// Assert the workspace feed's commit-sweep tables (EP17;

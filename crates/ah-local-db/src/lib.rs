@@ -438,9 +438,10 @@ pub use recording_summaries::{
     RecordingSummaries, RecordingSummaryPosition, RecordingSummaryRecord,
 };
 pub use repository_fetcher::{
-    BackoffSettings, BranchMove, CheckoutRemote, MirrorKind, RemoteRecord, RemoteRegistration,
-    RemoteState, RemoteTier, RepositoryFetcherStore, RepositoryFetcherStoreError,
-    RepositoryFetcherStoreResult, RoundOutcome, RoundRecorded, backoff_secs,
+    BackoffSettings, BranchMove, CheckoutActivity, CheckoutRemote, InterestRecord, KeepRecord,
+    MirrorKind, RemoteRecord, RemoteRegistration, RemoteState, RemoteTier, RepositoryFetcherStore,
+    RepositoryFetcherStoreError, RepositoryFetcherStoreResult, RoundOutcome, RoundRecorded,
+    backoff_secs,
 };
 pub use session_delivery_operations::{
     NewSessionDelivery, SessionDeliveryAuditEvent, SessionDeliveryClaim, SessionDeliveryCompletion,
