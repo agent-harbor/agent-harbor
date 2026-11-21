@@ -2445,6 +2445,18 @@ test-group = 'acp-spawn-heavy'
 slow-timeout = { period = "120s", terminate-after = 5, grace-period = "20s" }
 
 [[profile.default.overrides]]
+# M15 (Inbox Prioritization): `manager_full_loop_e2e` runs a real Claude Code
+# leaf and the server's real Manager through the LLM API Proxy. The Manager is
+# Claude Code on the proxy-fed baseline: a start, the journal feeds and a fork,
+# each a Claude Code start-up. The test bounds the leaf's turn (5 min) and the
+# loop (15 min) itself; this limit is above both, so the test reports which one
+# failed rather than being killed. Serialized under acp-spawn-heavy, as it
+# starts several agent processes and capture proxies.
+filter = 'package(acp-client-runs-scenario) & binary(manager_full_loop_e2e)'
+test-group = 'acp-spawn-heavy'
+slow-timeout = { period = "300s", terminate-after = 5, grace-period = "20s" }
+
+[[profile.default.overrides]]
 # EP16: `agent_compaction` drives real Claude Code, Codex and Gemini CLI TUIs
 # in PTYs (and Codex app-servers) through the LLM API Proxy: per agent, a
 # conversation of three or four turns with a triggered compaction, and with
