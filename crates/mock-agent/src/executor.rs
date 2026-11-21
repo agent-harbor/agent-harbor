@@ -925,12 +925,7 @@ impl ScenarioExecutor {
             historical: historical_res.notifications,
             live: live_res.notifications,
             live_at_ms: live_res.notification_at_ms,
-            real_time: self
-                .scenario
-                .acp
-                .as_ref()
-                .and_then(|acp| acp.real_time)
-                .unwrap_or(false),
+            real_time: self.scenario.acp.as_ref().and_then(|acp| acp.real_time).unwrap_or(false),
             cancel_requested: historical_res.cancel || live_res.cancel,
             permission_requests: [
                 historical_res.permission_requests,

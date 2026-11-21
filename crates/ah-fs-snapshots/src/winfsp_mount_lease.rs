@@ -61,14 +61,6 @@
 //! a handle-lifetime property rather than a `Drop` property is both correct and
 //! strictly more robust.
 //!
-//! ## Opting out: the permanent test daemon
-//!
-//! `WinFspHost::spawn_detached_for_tests_at_default` deliberately wants a host
-//! that outlives every process in a test run. It calls
-//! [`SharedMountJob::make_host_permanent`], which clears the kill-on-close
-//! limit on the shared job, so no departing `ah.exe` can take the test daemon
-//! down with it.
-//!
 //! ## Known limitation: multiple logon sessions
 //!
 //! The job lives in the caller's session namespace (`Local\…`). The `Global\`
@@ -251,35 +243,6 @@ impl SharedMountJob {
     /// while the child is still suspended.
     pub(crate) fn raw(&self) -> HANDLE {
         self.job as HANDLE
-    }
-
-    /// Clear the kill-on-close limit so the host serving `mount_point` becomes
-    /// permanent.
-    ///
-    /// This is the escape hatch for the long-lived test daemon: it must survive
-    /// nextest's per-test process churn, so no departing `ah.exe` may be
-    /// allowed to reap it.
-    pub fn make_host_permanent(mount_point: &Path) -> Result<()> {
-        let job = Self::open(mount_point)?;
-        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
-        info.BasicLimitInformation.LimitFlags = 0;
-        // SAFETY: as in `open`.
-        let ok = unsafe {
-            SetInformationJobObject(
-                job.raw(),
-                JobObjectExtendedLimitInformation,
-                &info as *const _ as _,
-                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-            )
-        };
-        if ok == 0 {
-            let err = std::io::Error::last_os_error();
-            anyhow::bail!(
-                "clearing KILL_ON_JOB_CLOSE on the shared AgentHarborFS mount job for {}: {err}",
-                mount_point.display()
-            );
-        }
-        Ok(())
     }
 
     /// The mount this job governs.
@@ -512,16 +475,6 @@ mod tests {
             !other.joined_existing(),
             "a distinct mount must not share the first mount's job"
         );
-    }
-
-    /// Clearing the limit must succeed on a job this process already holds —
-    /// that is the permanent-test-daemon escape hatch.
-    #[test]
-    fn a_host_can_be_made_permanent() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let mount = dir.path().join("agentharborfs");
-        let _held = SharedMountJob::open(&mount).expect("open");
-        SharedMountJob::make_host_permanent(&mount).expect("clearing kill-on-close must succeed");
     }
 
     /// The spawn lock is exclusive and, unlike the `fslock` call it replaces,

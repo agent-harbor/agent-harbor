@@ -494,12 +494,15 @@ enum SocketOccupant {
     /// A listener accepted a connection (its pid, when the kernel says), or
     /// could not be told apart from one: a connection still pending after
     /// [`SOCKET_PROBE_TIMEOUT`] (a full accept queue) or refused for another
-    /// reason (such as permissions).
+    /// reason (such as permissions). Matched everywhere, but only the Unix
+    /// probe finds one (elsewhere [`socket_occupant`] answers `Stale`).
+    #[cfg_attr(not(unix), allow(dead_code))]
     Live { pid: Option<i32> },
 }
 
 /// How long [`socket_occupant`] waits for a connection: a listener with a
 /// full accept queue keeps a blocking connect waiting indefinitely on Linux.
+#[cfg(unix)]
 const SOCKET_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[cfg(unix)]

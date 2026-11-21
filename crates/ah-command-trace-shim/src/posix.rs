@@ -202,14 +202,14 @@ impl Drop for TraceGuard {
 /// Lock-free and fixed-size (see [`ChildTable`]): the wait hooks run inside
 /// `SIGCHLD` handlers, where neither a lock nor an allocation is allowed, and
 /// the `fork` hook's child must not inherit a lock in a locked state.
-/// @spec specs/Command-Execution-Tracing.md § "8. Signal-context safety"
+/// @spec specs/Command-Execution-Tracing.md § "9. Signal-context safety"
 static SPAWNED_CHILDREN: ChildTable = ChildTable::new();
 
 /// `CommandEnd`s produced where they could not be sent: a wait hook on a
 /// thread with no connection of its own, or one that interrupted this
 /// thread's own trace traffic. Drained by the next hook that holds a usable
 /// connection (see [`drain_pending_ends`]).
-/// @spec specs/Command-Execution-Tracing.md § "8. Signal-context safety"
+/// @spec specs/Command-Execution-Tracing.md § "9. Signal-context safety"
 static PENDING_ENDS: PendingEnds = PendingEnds::new();
 
 /// The recorder's socket path, or `None` if the shim is not Ready. Takes no
@@ -413,7 +413,7 @@ fn drain_pending_ends(tc: &mut ThreadClient, me: u32) {
 /// never inside a trace operation on this thread. The signal-context
 /// counterpart of [`with_client`]: it never connects, allocates, locks or
 /// reads the environment. `f` gets the calling process's pid too.
-/// @spec specs/Command-Execution-Tracing.md § "8. Signal-context safety"
+/// @spec specs/Command-Execution-Tracing.md § "9. Signal-context safety"
 fn with_client_signal_safe(f: impl FnOnce(&mut ThreadClient, u32)) {
     // Never the first access to `CLIENT` on this thread (it would register
     // the slot's destructor, which allocates).
@@ -440,7 +440,7 @@ fn with_client_signal_safe(f: impl FnOnce(&mut ThreadClient, u32)) {
 /// async-signal-safe functions (the wait family, `_exit`) may call it from a
 /// signal handler. Ends it cannot send stay queued for the next
 /// [`with_client`] on any thread of this process.
-/// @spec specs/Command-Execution-Tracing.md § "8. Signal-context safety"
+/// @spec specs/Command-Execution-Tracing.md § "9. Signal-context safety"
 fn flush_pending_ends_signal_safe() {
     if !PENDING_ENDS.any() {
         return;
@@ -612,7 +612,7 @@ pub fn send_command_end(pid: libc::pid_t, status: libc::c_int) {
 /// same bound `my_fork` uses: `close`, `dup2` and `fcntl` are
 /// async-signal-safe, so this may run in a signal handler that interrupted a
 /// holder on its own thread, and a blocking `lock` would never return there.
-/// @spec specs/Command-Execution-Tracing.md § "8. Signal-context safety"
+/// @spec specs/Command-Execution-Tracing.md § "9. Signal-context safety"
 fn lock_shim_state_for_update() -> Option<std::sync::MutexGuard<'static, ShimState>> {
     let state = crate::core::get_or_initialize_shim_state()?;
     let patient =
@@ -626,7 +626,7 @@ fn lock_shim_state_for_update() -> Option<std::sync::MutexGuard<'static, ShimSta
 /// insertion that would grow the table either (the table is created with
 /// spare capacity, `core::FD_TABLE_CAPACITY`). A mapping skipped either way
 /// only leaves a duplicated stdout/stderr descriptor untraced.
-/// @spec specs/Command-Execution-Tracing.md § "8. Signal-context safety"
+/// @spec specs/Command-Execution-Tracing.md § "9. Signal-context safety"
 fn update_fd_mapping(oldfd: i32, newfd: i32) {
     if let Some(ref mut state_guard) = lock_shim_state_for_update() {
         if let ShimState::Ready { fd_table, .. } = &mut **state_guard {
@@ -1815,7 +1815,7 @@ stackable_hooks::hook! {
 /// frame is built on the stack, and it goes out only over a connection this
 /// thread already has ([`queue_command_end`]). It never connects, allocates,
 /// locks or reads the environment.
-/// @spec specs/Command-Execution-Tracing.md § "8. Signal-context safety"
+/// @spec specs/Command-Execution-Tracing.md § "9. Signal-context safety"
 fn process_wait_result(pid: libc::pid_t, status: libc::c_int) {
     // Only actual terminations: a stopped child is still running and stays
     // tracked.
@@ -1972,7 +1972,7 @@ fn send_self_command_end(exit_code: i32) {
 /// drain it, and in a `vfork` child (CPython's `subprocess` calls `_exit` there
 /// when `exec` fails) the queue is the parent's memory, where an entry owned
 /// by the child would hold a slot for good.
-/// @spec specs/Command-Execution-Tracing.md § "8. Signal-context safety"
+/// @spec specs/Command-Execution-Tracing.md § "9. Signal-context safety"
 fn send_self_end_signal_safe(exit_code: libc::c_int) {
     let _errno = signal_safe::ErrnoGuard::save();
     let pid = unsafe { libc::getpid() };
@@ -2025,7 +2025,7 @@ stackable_hooks::hook! {
 // reports do (see `send_self_end_signal_safe`). A process with none (a forked
 // child that never traced anything) is reported by its parent's wait hook
 // instead.
-// @spec specs/Command-Execution-Tracing.md § "8. Signal-context safety"
+// @spec specs/Command-Execution-Tracing.md § "9. Signal-context safety"
 stackable_hooks::hook! {
     unsafe fn _exit(status: libc::c_int) -> ! => my_underscore_exit {
         send_self_end_signal_safe(status);
