@@ -122,7 +122,7 @@ pub fn probe_output(command: Command, timeout: Duration) -> Result<Output, Probe
 ///
 /// `command`'s stdio and, on Unix, process group are overridden.
 pub fn output_within(command: Command, timeout: Duration) -> Result<Output, BoundedOutputError> {
-    run_bounded(command, timeout, Isolation::OwnGroup)
+    run_bounded(command, timeout, Isolation::OwnGroup, Priority::Inherited)
 }
 
 /// [`output_within`] for a command that must not reach a terminal: on Unix
@@ -142,7 +142,69 @@ pub fn output_within_detached(
     command: Command,
     timeout: Duration,
 ) -> Result<Output, BoundedOutputError> {
-    run_bounded(command, timeout, Isolation::NewSession)
+    run_bounded(command, timeout, Isolation::NewSession, Priority::Inherited)
+}
+
+/// [`output_within_detached`] at reduced CPU and I/O priority, for background
+/// work that must not compete with the user's own (the repository state
+/// fetcher's rounds, `specs/Repository-State-Fetcher.md` § "Scheduling,
+/// limits, failure and offline", "Priority"):
+///
+/// * Linux: the niceness is raised by 10 (`nice(2)`) and the I/O scheduling
+///   class is set to idle (`ioprio_set(2)` with `IOPRIO_CLASS_IDLE`;
+///   <https://man7.org/linux/man-pages/man2/ioprio_set.2.html>);
+/// * macOS: the process is put in the background band
+///   (`setpriority(PRIO_DARWIN_PROCESS, 0, PRIO_DARWIN_BG)`, what
+///   `taskpolicy -b` does), which lowers CPU, I/O and network priority;
+/// * other Unix: the niceness is raised by 10;
+/// * Windows: `BELOW_NORMAL_PRIORITY_CLASS`
+///   (<https://learn.microsoft.com/windows/win32/procthread/scheduling-priorities>).
+///
+/// Lowering a priority is best effort: a platform that refuses it still runs
+/// the command, at the priority it would otherwise have had.
+pub fn output_within_detached_at_low_priority(
+    command: Command,
+    timeout: Duration,
+) -> Result<Output, BoundedOutputError> {
+    run_bounded(command, timeout, Isolation::NewSession, Priority::Low)
+}
+
+/// The scheduling priority of a bounded command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Priority {
+    /// The parent's.
+    Inherited,
+    /// Reduced CPU and I/O priority ([`output_within_detached_at_low_priority`]).
+    Low,
+}
+
+/// Lower the calling process's CPU and I/O priority. Runs in the forked child
+/// before `exec`, so it calls only system calls (async-signal-safe), and
+/// ignores their failure: a priority that cannot be lowered is kept.
+#[cfg(unix)]
+fn lower_own_priority() {
+    #[cfg(target_os = "macos")]
+    // SAFETY: a plain system call on the calling process.
+    unsafe {
+        libc::setpriority(libc::PRIO_DARWIN_PROCESS, 0, libc::PRIO_DARWIN_BG);
+    }
+    #[cfg(not(target_os = "macos"))]
+    // SAFETY: `nice(2)` adjusts the calling process only.
+    unsafe {
+        libc::nice(10);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        /// `IOPRIO_WHO_PROCESS` (`linux/ioprio.h`).
+        const IOPRIO_WHO_PROCESS: libc::c_long = 1;
+        /// `IOPRIO_CLASS_IDLE << IOPRIO_CLASS_SHIFT` (`linux/ioprio.h`).
+        const IOPRIO_IDLE: libc::c_long = 3 << 13;
+        // SAFETY: `ioprio_set(IOPRIO_WHO_PROCESS, 0, …)` changes the calling
+        // process's I/O priority only.
+        unsafe {
+            libc::syscall(libc::SYS_ioprio_set, IOPRIO_WHO_PROCESS, 0, IOPRIO_IDLE);
+        }
+    }
 }
 
 /// How a bounded command is separated from its parent.
@@ -158,11 +220,22 @@ fn run_bounded(
     mut command: Command,
     timeout: Duration,
     isolation: Isolation,
+    priority: Priority,
 ) -> Result<Output, BoundedOutputError> {
     command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt as _;
+        if priority == Priority::Low {
+            // SAFETY: the closure runs in the forked child before exec and
+            // makes only system calls (`lower_own_priority`).
+            unsafe {
+                command.pre_exec(|| {
+                    lower_own_priority();
+                    Ok(())
+                });
+            }
+        }
         match isolation {
             Isolation::OwnGroup => {
                 command.process_group(0);
@@ -185,14 +258,24 @@ fn run_bounded(
         }
     }
     #[cfg(windows)]
-    if isolation == Isolation::NewSession {
+    {
         use std::os::windows::process::CommandExt as _;
         const DETACHED_PROCESS: u32 = 0x0000_0008;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        command.creation_flags(DETACHED_PROCESS | CREATE_NO_WINDOW);
+        const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
+        let mut flags = 0;
+        if isolation == Isolation::NewSession {
+            flags |= DETACHED_PROCESS | CREATE_NO_WINDOW;
+        }
+        if priority == Priority::Low {
+            flags |= BELOW_NORMAL_PRIORITY_CLASS;
+        }
+        if flags != 0 {
+            command.creation_flags(flags);
+        }
     }
     #[cfg(not(any(unix, windows)))]
-    let _ = isolation;
+    let _ = (isolation, priority);
     let deadline = Instant::now() + timeout;
     let mut child = command.spawn().map_err(BoundedOutputError::Spawn)?;
 
@@ -438,6 +521,52 @@ mod tests {
         let error = output_within_detached(shell("sleep 30"), Duration::from_millis(200))
             .expect_err("a hung detached command is killed");
         assert!(matches!(error, BoundedOutputError::TimedOut(_)), "{error}");
+    }
+
+    /// A low-priority detached command runs 10 niceness steps below its
+    /// parent (field 19 of `/proc/<pid>/stat`) in the idle I/O class (read
+    /// back with `ioprio_get(2)` while it runs), and still answers.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[serial_test::parallel(process_state)]
+    fn a_low_priority_command_runs_niced_in_the_idle_io_class() {
+        fn niceness(stat: &str) -> i64 {
+            // The comm field (2) may hold spaces; the fields after its `)` do not.
+            let after = stat.rsplit_once(')').map(|(_, rest)| rest).unwrap_or_default();
+            // Field 19 is the 17th after the comm.
+            after
+                .split_whitespace()
+                .nth(16)
+                .and_then(|n| n.parse().ok())
+                .expect("nice field")
+        }
+        let parent = niceness(&std::fs::read_to_string("/proc/self/stat").expect("own stat"));
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pid_file = dir.path().join("pid");
+        let script = format!(
+            "echo $$ > '{}'; cat /proc/$$/stat; sleep 1",
+            pid_file.display()
+        );
+        let runner = std::thread::spawn(move || {
+            output_within_detached_at_low_priority(shell(&script), Duration::from_secs(30))
+        });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let pid: libc::c_long = loop {
+            if let Some(pid) = std::fs::read_to_string(&pid_file)
+                .ok()
+                .and_then(|text| text.trim().parse().ok())
+            {
+                break pid;
+            }
+            assert!(Instant::now() < deadline, "the command never started");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        // SAFETY: `ioprio_get(IOPRIO_WHO_PROCESS, pid)` reads a priority.
+        let ioprio = unsafe { libc::syscall(libc::SYS_ioprio_get, 1 as libc::c_long, pid) };
+        let output = runner.join().expect("runner").expect("the command answers");
+        let child = niceness(&String::from_utf8_lossy(&output.stdout));
+        assert_eq!(child, (parent + 10).min(19), "parent niceness {parent}");
+        assert_eq!(ioprio >> 13, 3, "the idle I/O class (ioprio {ioprio})");
     }
 
     #[test]

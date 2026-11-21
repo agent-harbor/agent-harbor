@@ -474,6 +474,7 @@ impl<'a> Suite<'a> {
             .export(ExportParams {
                 artifacts: identities.clone(),
                 destination: destination.display().to_string(),
+                delivery: None,
             })
             .map_err(|error| describe_error(&format!("export {identities:?}"), &error))?;
         let bytes = std::fs::read(&destination)

@@ -577,6 +577,7 @@ mod tests {
 
     /// Answers `initialize`, then the call (a notification and a stray line
     /// first, which are skipped).
+    #[cfg(unix)]
     const ANSWERING: &str = r#"read init
 printf '%s\n' '{"jsonrpc":"2.0","id":"ah-approved-call-initialize","result":{}}'
 read note; read call

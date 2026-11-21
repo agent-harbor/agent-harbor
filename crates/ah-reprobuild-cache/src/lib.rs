@@ -17,6 +17,9 @@
 //!   the store backend runs, including `compatible`'s explanation from
 //!   `repro cache explain`.
 //! - [`declaration`]: which projects may declare themselves composable.
+//! - [`delivery`]: [`delivery::ReprobuildBackend`], the backend itself, with
+//!   the delivery bundles `repro bundle` writes for targets without images
+//!   (NSP7).
 //!
 //! Nothing in Agent Harbor's own crates depends on this one: the backend is
 //! selected by a declaration and found through the backend registry, and the
@@ -24,12 +27,14 @@
 
 pub mod builder;
 pub mod declaration;
+pub mod delivery;
 pub mod keys;
 pub mod repro;
 
 use ah_cache_algebra::protocol::{CacheMode, ProtocolError};
 use ah_cache_algebra::reference::StoreBackend;
 use builder::{NAME, ReproBuilder};
+use delivery::{DeliveryConfig, ReprobuildBackend};
 use repro::ReproCli;
 use std::path::{Path, PathBuf};
 
@@ -46,6 +51,8 @@ pub struct BackendConfig {
     /// `--tool-provisioning` for every graph command (default: each
     /// project's own).
     pub tool_provisioning: Option<String>,
+    /// How delivery bundles for targets without images are written.
+    pub delivery: DeliveryConfig,
 }
 
 impl Default for BackendConfig {
@@ -54,6 +61,7 @@ impl Default for BackendConfig {
             repro: "repro".to_string(),
             repro_store_root: None,
             tool_provisioning: None,
+            delivery: DeliveryConfig::default(),
         }
     }
 }
@@ -68,7 +76,7 @@ pub fn open(
     config: &BackendConfig,
     store: &Path,
     mode: CacheMode,
-) -> Result<StoreBackend, ProtocolError> {
+) -> Result<ReprobuildBackend, ProtocolError> {
     let invalid = |message: String| {
         ProtocolError::new(
             ah_cache_algebra::protocol::ErrorCode::InvalidRequest,
@@ -85,16 +93,24 @@ pub fn open(
     let repro = ReproCli::new(&config.repro, &repro_store_root)
         .map_err(invalid)?
         .with_tool_provisioning(config.tool_provisioning.clone());
+    let action_cache = store.join("action-cache");
     let builder = Box::new(ReproBuilder::new(
-        repro,
+        repro.clone(),
         store.join("work"),
-        store.join("action-cache"),
+        action_cache.clone(),
     ));
     let backend = match mode {
         CacheMode::Composable => StoreBackend::composable(&store, builder),
         CacheMode::WholeWorkspace => StoreBackend::whole_workspace(&store, builder),
     }?;
-    Ok(backend.with_name(NAME))
+    Ok(ReprobuildBackend::new(
+        backend.with_name(NAME),
+        repro,
+        store,
+        action_cache,
+        config.tool_provisioning.clone(),
+        config.delivery.clone(),
+    ))
 }
 
 /// The Reprobuild backend as a registrable factory: a definition that

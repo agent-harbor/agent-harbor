@@ -116,7 +116,9 @@ fn script(body: &str, argument: &Value) -> String {
 
 /// The largest message accepted from the browser. A reply of the page scripts
 /// is a few KiB; anything near this bound is a browser gone wrong, and the
-/// connection is closed rather than buffering without end.
+/// connection is closed rather than buffering without end. Read only by the
+/// pipe reader, which is Unix-only.
+#[cfg(unix)]
 const MAX_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
 
 /// What the reader task and the senders share.
@@ -128,6 +130,8 @@ struct Pending {
     closed: AtomicBool,
 }
 
+// Both are the pipe reader's, which is Unix-only (`CdpConnection::open`).
+#[cfg(unix)]
 impl Pending {
     fn close(&self) {
         self.closed.store(true, Ordering::SeqCst);
@@ -152,9 +156,12 @@ impl Pending {
     }
 }
 
-/// Aborts the reader task when the connection is dropped.
+/// Aborts the reader task when the connection is dropped (the reader is
+/// Unix-only).
+#[cfg(unix)]
 struct AbortOnDrop(tokio::task::JoinHandle<()>);
 
+#[cfg(unix)]
 impl Drop for AbortOnDrop {
     fn drop(&mut self) {
         self.0.abort();

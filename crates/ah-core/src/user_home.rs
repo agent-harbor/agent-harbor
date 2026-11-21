@@ -124,6 +124,43 @@ pub fn resolve_effective_user_home() -> Option<PathBuf> {
     dirs::home_dir()
 }
 
+/// Resolve the home directory third-party agents keep their native session
+/// stores under (`~/.claude`, `~/.codex`, `~/.gemini`, ...): the `~` of
+/// `ah session import` and `ah session-file audit` discovery, and of their
+/// `~`-relative settings such as `[import] exclude`
+/// (`specs/Fleet-Session-Archive.md` §3 "Bulk import").
+///
+/// Precedence:
+///
+/// 1. [`AH_TEST_HOME_ENV`] — the test hook, on every platform.
+/// 2. On Windows only: `USERPROFILE`.
+/// 3. [`dirs::home_dir()`]: on unix `$HOME`, then the passwd database; on
+///    Windows the profile's known folder (`FOLDERID_Profile`).
+///
+/// This is not [`resolve_effective_user_home`], which prefers `HOME` on
+/// Windows. That is where Agent Harbor writes, and where it points the agents
+/// it launches itself. A user's own agents on Windows never look at `HOME`:
+/// Node agents (Claude Code, Gemini CLI, Qwen, Copilot) take `os.homedir()`,
+/// which is `USERPROFILE`; Go agents (`agy`) take `os.UserHomeDir()`, also
+/// `USERPROFILE`; Rust agents (Codex) take the known folder, which is what
+/// `USERPROFILE` names unless something redirected it. An MSYS2, Cygwin or
+/// Git Bash `HOME` that is not the profile would otherwise send discovery to a
+/// directory holding no store, and expand an `[import] exclude` of
+/// `~/.claude/projects/...` to a path no discovered session is under, so the
+/// exclude would silently stop applying.
+///
+/// Returns `None` only when every source failed.
+pub fn resolve_native_agent_store_home() -> Option<PathBuf> {
+    if let Some(test_home) = non_empty_env(AH_TEST_HOME_ENV) {
+        return Some(test_home);
+    }
+    #[cfg(windows)]
+    if let Some(profile) = non_empty_env("USERPROFILE") {
+        return Some(profile);
+    }
+    dirs::home_dir()
+}
+
 /// Resolve the per-user local application-data directory, honoring isolation.
 ///
 /// [`dirs::data_local_dir`] is the right primary source — unlike
@@ -641,6 +678,62 @@ mod tests {
             resolve_effective_user_home(),
             Some(home.path().to_path_buf()),
             "HOME must outrank USERPROFILE, matching the recorder's derivation"
+        );
+    }
+
+    /// The native agent store home is where a user's own agents write: on
+    /// Windows `USERPROFILE` even when `HOME` names another directory (MSYS2,
+    /// Cygwin, Git Bash), on unix `$HOME`. The write-side resolver keeps its
+    /// `HOME`-first order for its own callers.
+    #[test]
+    #[serial_test::serial(env)]
+    fn native_agent_store_home_follows_the_profile_not_home_on_windows() {
+        let _env = crate::test_env::EnvRestore::home();
+        let home = tempfile::TempDir::new().expect("HOME");
+        let profile = tempfile::TempDir::new().expect("USERPROFILE");
+
+        std::env::remove_var(AH_TEST_HOME_ENV);
+        std::env::set_var("HOME", home.path());
+        std::env::set_var("USERPROFILE", profile.path());
+
+        let expected = if cfg!(windows) {
+            profile.path()
+        } else {
+            home.path()
+        };
+        assert_eq!(
+            resolve_native_agent_store_home(),
+            Some(expected.to_path_buf()),
+            "the agents' stores are under USERPROFILE on Windows and $HOME on unix"
+        );
+        assert_eq!(
+            resolve_effective_user_home(),
+            Some(home.path().to_path_buf()),
+            "the write-side resolver still prefers HOME"
+        );
+    }
+
+    /// `_AH_TEST_HOME` redirects the native agent store home too, on every
+    /// platform, and an empty one is unset.
+    #[test]
+    #[serial_test::serial(env)]
+    fn native_agent_store_home_honors_the_test_override() {
+        let _env = crate::test_env::EnvRestore::home();
+        let isolated = tempfile::TempDir::new().expect("create isolated home");
+        let decoy = tempfile::TempDir::new().expect("create decoy home");
+        point_ambient_home_env_at(decoy.path());
+
+        std::env::set_var(AH_TEST_HOME_ENV, isolated.path());
+        assert_eq!(
+            resolve_native_agent_store_home(),
+            Some(isolated.path().to_path_buf())
+        );
+
+        std::env::set_var(AH_TEST_HOME_ENV, "");
+        assert_eq!(
+            resolve_native_agent_store_home(),
+            Some(decoy.path().to_path_buf()),
+            "an empty {AH_TEST_HOME_ENV} must be treated as unset"
         );
     }
 

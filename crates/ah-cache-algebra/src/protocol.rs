@@ -29,11 +29,19 @@ pub const SUPPORTED_PROTOCOL_VERSIONS: &[u32] = &[PROTOCOL_VERSION];
 /// `schema_version` does (`specs/Workspace-Repositories.md` § "Path-prefix
 /// selections"). Revision 2 adds `contract`'s `paths` (a monorepo path
 /// subset, `specs/Named-Starting-Points.md` § "Monorepo path subsets").
-pub const SCHEMA_VERSION: u32 = 2;
+/// Revision 3 adds `export`'s `delivery` and the `inspect` operation (a
+/// bundle for a target without images, `specs/Named-Starting-Points.md`
+/// § "Transport without images").
+pub const SCHEMA_VERSION: u32 = 3;
 
 /// The schema revision that introduced `contract`'s `paths`. Agent Harbor
 /// never sends `paths` to a backend reporting an earlier revision.
 pub const CONTRACT_PATHS_SCHEMA_VERSION: u32 = 2;
+
+/// The schema revision that introduced `export`'s `delivery` and `inspect`.
+/// Agent Harbor never sends either to a backend reporting an earlier
+/// revision.
+pub const DELIVERY_SCHEMA_VERSION: u32 = 3;
 
 /// The longest identity the protocol accepts.
 pub const MAX_IDENTITY_LEN: usize = 200;
@@ -86,11 +94,14 @@ pub enum Operation {
     Export,
     /// Verify and unpack a bundle.
     Import,
+    /// Verify a bundle and read its manifest, writing nothing (schema
+    /// revision 3).
+    Inspect,
 }
 
 impl Operation {
     /// Every operation, in protocol order.
-    pub const ALL: [Operation; 7] = [
+    pub const ALL: [Operation; 8] = [
         Operation::Describe,
         Operation::Produce,
         Operation::Combine,
@@ -98,6 +109,7 @@ impl Operation {
         Operation::Contract,
         Operation::Export,
         Operation::Import,
+        Operation::Inspect,
     ];
 
     /// The operation's wire name.
@@ -110,6 +122,7 @@ impl Operation {
             Operation::Contract => "contract",
             Operation::Export => "export",
             Operation::Import => "import",
+            Operation::Inspect => "inspect",
         }
     }
 
@@ -312,6 +325,119 @@ pub struct ExportParams {
     pub artifacts: Vec<String>,
     /// Absolute path of the bundle file to create; it must not exist.
     pub destination: String,
+    /// Schema revision 3: make the bundle a **delivery** for a target that
+    /// offers no reusable images. Absent: a bundle of the artifacts alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery: Option<DeliveryParams>,
+}
+
+/// What a delivery bundle carries besides the artifacts (schema revision 3,
+/// `specs/Named-Starting-Points.md` § "Transport without images").
+///
+/// The bundle holds, for a target with no backend, the artifacts in the form
+/// a build there uses them, the checkouts of the artifacts' repositories as
+/// the layout at `workspace_root` holds them (at the artifacts' revisions),
+/// and the software their build needs, with an entry that verifies and
+/// restores it all on the target. It holds nothing of any other repository
+/// of the layout.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeliveryParams {
+    /// Absolute path of the layout (the session's working tree) whose
+    /// checkouts are delivered.
+    pub workspace_root: String,
+}
+
+/// `inspect` parameters (schema revision 3).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InspectParams {
+    /// Absolute path of the bundle file.
+    pub bundle: String,
+    /// The digest `export` reported.
+    pub digest: String,
+}
+
+/// The backend that wrote a bundle: what `describe` reported when it did.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BundleBackend {
+    /// The implementation's name.
+    pub name: String,
+    /// Its version.
+    pub version: String,
+    /// Its mode.
+    pub mode: CacheMode,
+}
+
+/// What a directory a delivery needs on its target is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RootRole {
+    /// Where the delivered checkouts are restored.
+    Workspace,
+    /// The backend's store on the target.
+    Store,
+    /// The backend's action cache on the target.
+    ActionCache,
+    /// Where the delivered software is restored.
+    Software,
+    /// The home directory builds on the target run with.
+    Home,
+}
+
+/// An absolute directory a delivery restores into on its target. Bundles of
+/// some backends are path-locked: the target must provide exactly this path.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BundleRoot {
+    /// What it is for.
+    pub role: RootRole,
+    /// The absolute path.
+    pub path: String,
+}
+
+/// How a target with no backend verifies and restores a delivery bundle.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RestoreEntry {
+    /// The program, relative to the root of the unpacked bundle, run with no
+    /// arguments as the target's administrator. It verifies what it restores
+    /// (the backend's validity check, on the target) before it writes into
+    /// any root, and exits non-zero on any refusal.
+    pub entry: String,
+    /// The commands the target must already have for it to run.
+    pub requires: Vec<String>,
+}
+
+/// What `inspect` answers: a bundle's manifest, read without importing it
+/// (schema revision 3).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BundleManifest {
+    /// The backend that wrote it.
+    pub backend: BundleBackend,
+    /// The tenant its artifacts were built for.
+    pub tenant: String,
+    /// The artifacts it holds, by identity, sorted.
+    pub artifacts: Vec<String>,
+    /// The repositories whose checkouts it holds, sorted; empty for a bundle
+    /// that is not a delivery.
+    pub repositories: Vec<String>,
+    /// Whether it holds the software the repositories' build needs.
+    pub software: bool,
+    /// The directories it restores into on a target, sorted; empty for a
+    /// bundle that is not a delivery.
+    pub roots: Vec<BundleRoot>,
+    /// How a target restores it; absent for a bundle that is not a delivery
+    /// (it is imported by a backend instead).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restore: Option<RestoreEntry>,
+    /// After a restore: an absolute path on the target of a shell script that,
+    /// sourced, sets the environment a build in the delivered workspace runs
+    /// in (the software on `PATH`, the backend's roots).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activate: Option<String>,
 }
 
 /// What `export` answers.
@@ -364,6 +490,9 @@ pub enum ErrorCode {
     Incompatible,
     /// A bundle that fails its digest or the backend's validity check.
     BundleInvalid,
+    /// `export`'s `delivery` asked of a backend that cannot write a bundle a
+    /// target without the backend restores (schema revision 3).
+    DeliveryUnsupported,
     /// An identity the store holds with other contents.
     IdentityConflict,
     /// The build failed.
@@ -384,6 +513,7 @@ impl ErrorCode {
             ErrorCode::NotComposable => "not-composable",
             ErrorCode::Incompatible => "incompatible",
             ErrorCode::BundleInvalid => "bundle-invalid",
+            ErrorCode::DeliveryUnsupported => "delivery-unsupported",
             ErrorCode::IdentityConflict => "identity-conflict",
             ErrorCode::BuildFailed => "build-failed",
             ErrorCode::Internal => "internal",

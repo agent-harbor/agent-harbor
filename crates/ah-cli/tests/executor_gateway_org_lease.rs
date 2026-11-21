@@ -2419,8 +2419,20 @@ async fn a_daemons_hello_reports_whether_its_session_account_can_become_root_bod
 /// did. Once the hub takes dials again, the production enrollment pool renews
 /// the expired, unrevoked SVID over REST before it reconnects, and the gateway
 /// admits it as the same executor under the renewed serial.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_local_daemon_kept_away_past_its_svid_lifetime_renews_and_reconnects_as_itself() {
+///
+/// A [`LocalDaemon`] test, so `serial(env)` through [`run_local_daemon_test`]:
+/// run beside another, the other's restored environment took
+/// `AH_DAEMON_DB_PATH` from under this one's reconnecting pool, which then
+/// opened `%APPDATA%\agent-harbor\daemon.sqlite`.
+#[test]
+#[serial_test::serial(env)]
+fn a_local_daemon_kept_away_past_its_svid_lifetime_renews_and_reconnects_as_itself() {
+    run_local_daemon_test(
+        a_local_daemon_kept_away_past_its_svid_lifetime_renews_and_reconnects_as_itself_body(),
+    );
+}
+
+async fn a_local_daemon_kept_away_past_its_svid_lifetime_renews_and_reconnects_as_itself_body() {
     const SVID_LIFETIME_SECS: i64 = 3;
     /// Past the pool's reconnect backoff at the time the hub reopens.
     const RECONNECT_WITHIN: Duration = Duration::from_secs(90);

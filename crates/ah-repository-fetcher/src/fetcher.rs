@@ -21,7 +21,9 @@ use tracing::warn;
 use crate::egress::{Egress, remote_target};
 use crate::git::{GitRunner, RepositoryUrlPolicy};
 use crate::mirror::{LockOutcome, Mirror, MirrorLocation, transport_settings};
-use crate::remote::{RemoteKey, is_ssh_url, read_checkout_remote, without_password};
+use crate::remote::{
+    CheckoutRemoteUrl, RemoteKey, is_ssh_url, read_checkout_remote, without_password,
+};
 use crate::round::{Probe, classify, mirror_tips, missing_agent_reason, parse_probe};
 
 /// How the fetcher runs its rounds. [`FetcherSettings::daemon`] has the
@@ -43,6 +45,8 @@ pub struct FetcherSettings {
     pub scratch_root: PathBuf,
     /// An active remote's interval (`interval`).
     pub interval: Duration,
+    /// A dormant remote's interval (`dormant-interval`).
+    pub dormant_interval: Duration,
     /// The longest backoff (`max-backoff`).
     pub max_backoff: Duration,
     /// The probe's limit (`probe-timeout`); also the longest wait for a
@@ -50,11 +54,16 @@ pub struct FetcherSettings {
     pub probe_timeout: Duration,
     /// The fetch's limit (`fetch-timeout`).
     pub fetch_timeout: Duration,
+    /// Run every Git process of a round at reduced CPU and I/O priority
+    /// (§ "Scheduling, limits, failure and offline", "Priority").
+    pub low_priority: bool,
 }
 
 impl FetcherSettings {
-    /// A user's machine: the user's own credentials, 5 minutes, 1 hour
-    /// maximum backoff, a 60 s probe and a 10 min fetch limit.
+    /// A user's machine: the user's own credentials, 5 minutes (1 hour when
+    /// dormant), 1 hour maximum backoff, a 60 s probe and a 10 min fetch
+    /// limit, at reduced priority. [`crate::FetcherConfig::round_settings`]
+    /// makes them from the configuration.
     pub fn daemon(scratch_root: impl Into<PathBuf>) -> Self {
         Self {
             git_program: PathBuf::from("git"),
@@ -63,9 +72,19 @@ impl FetcherSettings {
             base_environment: None,
             scratch_root: scratch_root.into(),
             interval: Duration::from_secs(5 * 60),
+            dormant_interval: Duration::from_secs(60 * 60),
             max_backoff: Duration::from_secs(60 * 60),
             probe_timeout: Duration::from_secs(60),
             fetch_timeout: Duration::from_secs(10 * 60),
+            low_priority: true,
+        }
+    }
+
+    /// The interval of a remote of `tier`.
+    pub fn interval_of(&self, tier: RemoteTier) -> Duration {
+        match tier {
+            RemoteTier::Active => self.interval,
+            RemoteTier::Dormant => self.dormant_interval,
         }
     }
 }
@@ -167,7 +186,8 @@ pub enum RoundReport {
 }
 
 /// What the blocking half of a round observed.
-enum Observed {
+#[derive(Debug)]
+pub(crate) enum Observed {
     Success {
         probe: Probe,
         tips: BTreeMap<String, String>,
@@ -181,13 +201,51 @@ enum Observed {
     Deferred(String),
 }
 
+/// What one round observed, before it is recorded: the scheduler decides
+/// whether a failure to connect is the machine being offline before it is
+/// recorded (§ "Offline").
+#[derive(Debug)]
+pub(crate) struct RoundObservation {
+    pub(crate) org_id: String,
+    pub(crate) remote_id: String,
+    pub(crate) tier: RemoteTier,
+    pub(crate) observed: Observed,
+}
+
+impl RoundObservation {
+    /// The round could not connect (name resolution, connection refused or
+    /// reset): what an offline machine's rounds answer.
+    pub(crate) fn is_connectivity_failure(&self) -> bool {
+        matches!(
+            self.observed,
+            Observed::Failure {
+                state: RemoteState::Unreachable,
+                ..
+            }
+        )
+    }
+
+    /// The round reached the remote: it succeeded, or the remote itself
+    /// refused it (`auth_required`, `not_found`). Evidence that the machine
+    /// is online.
+    pub(crate) fn reached_remote(&self) -> bool {
+        match &self.observed {
+            Observed::Success { .. } => true,
+            Observed::Failure { state, .. } => {
+                matches!(state, RemoteState::AuthRequired | RemoteState::NotFound)
+            }
+            Observed::Deferred(_) => false,
+        }
+    }
+}
+
 /// The repository state fetcher (one per daemon or server).
 pub struct RepositoryFetcher {
-    db: Arc<Database>,
-    location: Arc<dyn MirrorLocation>,
-    settings: FetcherSettings,
-    events: broadcast::Sender<RepositoryEvent>,
-    known: Mutex<BTreeMap<(String, String), RemoteSpec>>,
+    pub(crate) db: Arc<Database>,
+    pub(crate) location: Arc<dyn MirrorLocation>,
+    pub(crate) settings: FetcherSettings,
+    pub(crate) events: broadcast::Sender<RepositoryEvent>,
+    pub(crate) known: Mutex<BTreeMap<(String, String), RemoteSpec>>,
 }
 
 impl std::fmt::Debug for RepositoryFetcher {
@@ -243,13 +301,25 @@ impl RepositoryFetcher {
     }
 
     /// The single-tenant runner every round starts from: the daemon's
-    /// environment, no prompt.
-    fn base_runner(&self) -> GitRunner {
+    /// environment, no prompt, at reduced priority unless turned off.
+    pub(crate) fn base_runner(&self) -> GitRunner {
         let mut runner = GitRunner::inherited(&self.settings.git_program).without_prompts();
         if let Some(environment) = &self.settings.base_environment {
             runner = runner.with_base_environment(environment.clone());
         }
+        if self.settings.low_priority {
+            runner = runner.at_low_priority();
+        }
         runner
+    }
+
+    /// The registered spec of a remote, when this fetcher knows it.
+    pub(crate) fn spec(&self, org_id: &str, remote_id: &str) -> Option<RemoteSpec> {
+        self.known
+            .lock()
+            .ok()?
+            .get(&(org_id.to_string(), remote_id.to_string()))
+            .cloned()
     }
 
     /// Read `checkout`'s remote `remote_name`, register its remote and map
@@ -268,6 +338,17 @@ impl RepositoryFetcher {
         let read = tokio::task::spawn_blocking(move || read_checkout_remote(&runner, &path, &name))
             .await
             .map_err(|error| anyhow::anyhow!("git worker failed: {error}"))??;
+        self.register_checkout_read(org_id, read, workspace_root, workspace_id).await
+    }
+
+    /// Register the remote `read` from a checkout and map the checkout to it.
+    pub(crate) async fn register_checkout_read(
+        &self,
+        org_id: &str,
+        read: CheckoutRemoteUrl,
+        workspace_root: Option<&Path>,
+        workspace_id: Option<&str>,
+    ) -> anyhow::Result<RemoteSpec> {
         let remote_id = read.key.remote_id();
         let spec = {
             let mut known = self.known.lock().map_err(|_| anyhow::anyhow!("poisoned"))?;
@@ -294,8 +375,8 @@ impl RepositoryFetcher {
             .map_checkout_remote(
                 org_id,
                 &CheckoutRemote {
-                    checkout_path: checkout.to_string_lossy().into_owned(),
-                    remote_name: remote_name.to_string(),
+                    checkout_path: read.checkout.to_string_lossy().into_owned(),
+                    remote_name: read.remote_name.clone(),
                     remote_id,
                     workspace_root: workspace_root.map(|root| root.to_string_lossy().into_owned()),
                     workspace_id: workspace_id.map(str::to_string),
@@ -378,6 +459,16 @@ impl RepositoryFetcher {
     /// differs from the mirror, read back, commit the model in one
     /// transaction, then notify.
     pub async fn run_round(&self, org_id: &str, remote_id: &str) -> anyhow::Result<RoundReport> {
+        let observation = self.observe_round(org_id, remote_id).await?;
+        self.record_observation(observation).await
+    }
+
+    /// The Git half of a round ([`Self::run_round`]), recording nothing.
+    pub(crate) async fn observe_round(
+        &self,
+        org_id: &str,
+        remote_id: &str,
+    ) -> anyhow::Result<RoundObservation> {
         let spec = self
             .known
             .lock()
@@ -386,7 +477,9 @@ impl RepositoryFetcher {
             .cloned()
             .ok_or_else(|| anyhow::anyhow!("remote {remote_id} is not registered"))?;
         let store = RepositoryFetcherStore::new(self.db.pool());
-        let last_url = store.remote(org_id, remote_id).await?.and_then(|r| r.last_fetch_url);
+        let record = store.remote(org_id, remote_id).await?;
+        let tier = record.as_ref().map_or(RemoteTier::Active, |record| record.tier);
+        let last_url = record.and_then(|record| record.last_fetch_url);
         let location = self.location.clone();
         let settings = self.settings.clone();
         let base = self.base_runner();
@@ -402,8 +495,33 @@ impl RepositoryFetcher {
         })
         .await
         .map_err(|error| anyhow::anyhow!("git worker failed: {error}"))??;
+        Ok(RoundObservation {
+            org_id: org_id.to_string(),
+            remote_id: remote_id.to_string(),
+            tier,
+            observed,
+        })
+    }
+
+    /// Record what a round observed ([`Self::observe_round`]) in one
+    /// transaction, then notify. A success is next due one interval of the
+    /// remote's tier from now, with ±10 % jitter so remotes do not
+    /// synchronize; a failure backs off from that interval.
+    pub(crate) async fn record_observation(
+        &self,
+        observation: RoundObservation,
+    ) -> anyhow::Result<RoundReport> {
+        let RoundObservation {
+            org_id,
+            remote_id,
+            tier,
+            observed,
+        } = observation;
+        let (org_id, remote_id) = (org_id.as_str(), remote_id.as_str());
+        let store = RepositoryFetcherStore::new(self.db.pool());
+        let interval = self.settings.interval_of(tier);
         let backoff = |state: RemoteState| BackoffSettings {
-            interval_secs: secs(self.settings.interval),
+            interval_secs: secs(interval),
             max_backoff_secs: secs(self.settings.max_backoff),
             straight_to_max: matches!(state, RemoteState::AuthRequired | RemoteState::NotFound),
         };
@@ -419,7 +537,7 @@ impl RepositoryFetcher {
                     default_branch: probe.default_branch,
                     tips,
                     fetch_url: Some(ah_git_remote_identity::redact_user_info(&url)),
-                    next_due_in_secs: secs(self.settings.interval),
+                    next_due_in_secs: jittered_secs(interval, remote_id),
                 },
                 fetched,
             ),
@@ -443,8 +561,28 @@ impl RepositoryFetcher {
         })
     }
 
+    /// Record a failure the scheduler attributes to the machine being
+    /// offline: state `offline`, no failure counted, the model kept
+    /// (§ "Offline"). Anything but a failure is recorded as usual.
+    pub(crate) async fn record_offline(
+        &self,
+        observation: RoundObservation,
+    ) -> anyhow::Result<RoundReport> {
+        let Observed::Failure { reason, .. } = &observation.observed else {
+            return self.record_observation(observation).await;
+        };
+        let recorded = RepositoryFetcherStore::new(self.db.pool())
+            .record_offline(&observation.org_id, &observation.remote_id, reason)
+            .await?;
+        self.notify(&recorded);
+        Ok(RoundReport::Recorded {
+            fetched: false,
+            recorded: Box::new(recorded),
+        })
+    }
+
     /// Send the round's notification, after its commit.
-    fn notify(&self, recorded: &RoundRecorded) {
+    pub(crate) fn notify(&self, recorded: &RoundRecorded) {
         let record = &recorded.record;
         let event = if recorded.model_changed() {
             let (old_branch, new_branch) = recorded
@@ -569,8 +707,38 @@ impl RepositoryFetcher {
 }
 
 /// Whole seconds of `duration`, saturated into the store's range.
-fn secs(duration: Duration) -> i64 {
+pub(crate) fn secs(duration: Duration) -> i64 {
     i64::try_from(duration.as_secs()).unwrap_or(i64::MAX)
+}
+
+/// `interval` in whole seconds (at least one), moved by up to ±10 % so that
+/// remotes registered together do not stay synchronized (§ "Scheduling,
+/// limits, failure and offline"). The offset is drawn from a digest of the
+/// remote and the current time, which needs no random-number generator and
+/// differs between remotes and rounds.
+fn jittered_secs(interval: Duration, remote_id: &str) -> i64 {
+    use sha2::{Digest, Sha256};
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos())
+        .unwrap_or(0);
+    let mut digest = Sha256::new();
+    digest.update(remote_id.as_bytes());
+    digest.update(nanos.to_le_bytes());
+    let bytes = digest.finalize();
+    let mut word = [0_u8; 8];
+    word.copy_from_slice(&bytes[..8]);
+    // A uniform value in [-0.1, 0.1].
+    let unit = u64::from_le_bytes(word) as f64 / u64::MAX as f64;
+    let factor = 1.0 + (unit * 0.2 - 0.1);
+    let jittered = (interval.as_secs_f64() * factor).round();
+    if jittered < 1.0 {
+        1
+    } else if jittered >= i64::MAX as f64 {
+        i64::MAX
+    } else {
+        jittered as i64
+    }
 }
 
 /// The effective SSH command of the mirror's Git: `GIT_SSH_COMMAND` of the
@@ -578,7 +746,7 @@ fn secs(duration: Duration) -> i64 {
 /// configuration, the copied transport settings and the user's global
 /// configuration), else `GIT_SSH`, else `ssh` — Git's own order
 /// (<https://git-scm.com/docs/git#Documentation/git.txt-GITSSHCOMMAND>).
-fn effective_ssh_command(git: &GitRunner, mirror: &Path) -> String {
+pub(crate) fn effective_ssh_command(git: &GitRunner, mirror: &Path) -> String {
     if let Some(command) = git.base_var("GIT_SSH_COMMAND").filter(|c| !c.is_empty()) {
         return command.to_string_lossy().into_owned();
     }

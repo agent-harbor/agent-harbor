@@ -302,6 +302,9 @@ pub struct GitRunner {
     timeout: Option<Duration>,
     /// Variables set on every process, last.
     extra_env: Vec<(OsString, OsString)>,
+    /// Run every process at reduced CPU and I/O priority (no-prompt runners
+    /// only; [`Self::at_low_priority`]).
+    low_priority: bool,
 }
 
 /// Why a Git process failed.
@@ -349,6 +352,7 @@ impl GitRunner {
             ssh_command: None,
             timeout: None,
             extra_env: Vec::new(),
+            low_priority: false,
         }
     }
 
@@ -414,6 +418,19 @@ impl GitRunner {
     /// command.
     pub fn with_ssh_command(mut self, ssh_command: &str) -> Self {
         self.ssh_command = Some(format!("{} {SSH_BATCH_MODE}", ssh_command.trim()));
+        self
+    }
+
+    /// The same runner, running every process at reduced CPU and I/O
+    /// priority (`nice` and the idle I/O class on Linux, the background band
+    /// on macOS, `BELOW_NORMAL_PRIORITY_CLASS` on Windows;
+    /// [`ah_proc_contain::bounded_output::output_within_detached_at_low_priority`]).
+    /// Applies to a no-prompt runner, whose processes are detached and
+    /// bounded: the repository state fetcher's rounds
+    /// (`specs/Repository-State-Fetcher.md` § "Scheduling, limits, failure and
+    /// offline", "Priority").
+    pub fn at_low_priority(mut self) -> Self {
+        self.low_priority = true;
         self
     }
 
@@ -516,7 +533,11 @@ impl GitRunner {
             (false, None) => run_git(command, args)?.into(),
             (no_prompt, limit) => {
                 let limit = limit.unwrap_or(DETACHED_DEFAULT_LIMIT);
-                let bounded = if no_prompt {
+                let bounded = if no_prompt && self.low_priority {
+                    ah_proc_contain::bounded_output::output_within_detached_at_low_priority(
+                        command, limit,
+                    )
+                } else if no_prompt {
                     ah_proc_contain::bounded_output::output_within_detached(command, limit)
                 } else {
                     ah_proc_contain::bounded_output::output_within(command, limit)
