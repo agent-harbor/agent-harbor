@@ -17,6 +17,13 @@
 //! § Finance connector handlers, "Approved execution"; § Approval Proposals,
 //! "The stdio executor").
 //!
+//! QuickBooks' reads take the same path (operator option 4, 2026-11-21: the
+//! session holds no QuickBooks credential, § Finance connector handlers,
+//! "QuickBooks: every call is an approved call"): an approved read runs once
+//! with the executor's `qbo-write-oauth`, and its records reach the session
+//! through the receipt, in the proposal artifact in its workspace and in the
+//! REST `Proposal` (§ Approval Proposals, "What the session receives").
+//!
 //! What is real: the REST handlers over a real (in-memory) database, the
 //! server's Extension store with its built-in catalog, the proposal store and
 //! approver credential, the `ah` this crate builds (`AH_BIN`) running the
@@ -56,7 +63,7 @@ use ah_rest_api_contract::{CreateProposalRequest, DecideProposalRequest, Proposa
 use ah_rest_server::ServerConfig;
 use ah_rest_server::dependencies::DefaultServerDependencies;
 use ah_rest_server::handlers::proposals::{
-    APPROVER_HEADER, approve_proposal, create_proposal, read_approver_token,
+    APPROVER_HEADER, approve_proposal, create_proposal, get_proposal, read_approver_token,
 };
 use ah_rest_server::middleware::tenant::RequestPrincipal;
 use ah_rest_server::state::AppState;
@@ -118,7 +125,7 @@ impl Drop for EnvGuard {
 }
 
 struct Fixture {
-    _tmp: tempfile::TempDir,
+    tmp: tempfile::TempDir,
     mock: MockSaas,
     log: PathBuf,
     state: AppState,
@@ -132,6 +139,11 @@ impl Fixture {
         {
             let _ = writeln!(file, "{text}");
         }
+    }
+
+    /// The session's workspace, which the proposal artifacts are written in.
+    fn workspace(&self) -> PathBuf {
+        self.tmp.path().join("workspace")
     }
 
     /// The requests the mock received for `method target`.
@@ -282,7 +294,7 @@ async fn fixture(name: &str, sealed: &[Sealed], hosts: &[&str], responder: Respo
         .expect("session row");
 
     let fx = Fixture {
-        _tmp: tmp,
+        tmp,
         mock,
         log,
         state,
@@ -479,6 +491,126 @@ async fn approving_a_held_quickbooks_journal_entry_runs_the_write_function_once(
         "nothing else was sent, and the proposal id is the requestid: {:#?}; log: {log}",
         fx.mock.requests()
     );
+}
+
+/// M4, operator option 4: approving a held `quickbooks.accounts.list` of the
+/// built-in `quickbooks-accounting` (a read: the session holds no QuickBooks
+/// credential, so every QuickBooks call is an approved call) runs it once
+/// through the real executor and the production `ah-mcp-connector`: Intuit
+/// receives one `GET` of the query endpoint with the executor's
+/// `qbo-write-oauth` sign-in and nothing else, the proposal is executed, and
+/// the normalised records reach the session through the receipt: whole in
+/// the REST `Proposal` (`execution.receipt.response`, what `ah proposals
+/// show --json` prints) and in the `## Execution receipt` of the artifact in
+/// the session's workspace. No token is in either.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(env)]
+async fn approving_a_held_quickbooks_read_runs_it_once_and_returns_the_records() {
+    let query_path = format!("/v3/company/{REALM}/query");
+    let responder: Responder = {
+        let query_path = query_path.clone();
+        Arc::new(move |method: &str, target: &str| {
+            let path = target.split('?').next().unwrap_or_default();
+            if method == "GET" && path == query_path {
+                (
+                    200,
+                    json!({"QueryResponse": {"Account": [
+                        {"Id": "35", "SyncToken": "0", "Name": "Checking", "FullyQualifiedName": "Checking",
+                         "AcctNum": "1010", "Active": true, "Classification": "Asset", "AccountType": "Bank",
+                         "AccountSubType": "Checking", "CurrentBalance": 1201.0,
+                         "CurrencyRef": {"value": "USD", "name": "United States Dollar"}}
+                    ], "startPosition": 1, "maxResults": 1}, "time": "2026-11-21T09:00:00.000-07:00"})
+                    .to_string(),
+                )
+            } else {
+                (
+                    404,
+                    json!({"Fault": {"type": "ValidationFault"}}).to_string(),
+                )
+            }
+        })
+    };
+    let fx = fixture(
+        "approving_a_held_quickbooks_read_runs_it_once_and_returns_the_records",
+        &[Sealed {
+            name: "qbo-write-oauth",
+            service: "quickbooks",
+            kind: ServiceCredentialKind::OauthSubscription,
+            secret: QUICKBOOKS_WRITE_TOKEN,
+            host: "quickbooks.api.intuit.com",
+        }],
+        &["quickbooks.api.intuit.com"],
+        responder,
+    )
+    .await;
+    let log = fx.log.display().to_string();
+    let done = hold_and_approve(
+        &fx,
+        "quickbooks-accounting",
+        "quickbooks.accounts.list",
+        json!({"realm_id": REALM, "max_results": 1}),
+    )
+    .await;
+    assert_eq!(done.execution.state, "executed", "{done:#?}; log: {log}");
+
+    let target = format!(
+        "{query_path}?query=select%20%2A%20from%20Account%20STARTPOSITION%201%20MAXRESULTS%201&minorversion=75"
+    );
+    let read = fx.requests("GET", &target);
+    assert_one_write_with(&fx, &read, QUICKBOOKS_WRITE_TOKEN);
+    assert_eq!(
+        fx.mock.requests().len(),
+        1,
+        "one read and nothing else: {:#?}; log: {log}",
+        fx.mock.requests()
+    );
+
+    // The REST `Proposal` (`ah proposals show --json`) carries the whole
+    // answer.
+    let Json(shown) = get_proposal(
+        Extension(ah_local_db::TenantContext::default()),
+        State(fx.state.clone()),
+        AxumPath(done.id.clone()),
+    )
+    .await
+    .expect("the proposal");
+    let receipt = shown.execution.receipt.as_ref().expect("an executed proposal's receipt");
+    assert_eq!(receipt.outcome, "effect_performed", "log: {log}");
+    let records = &receipt.response["result"]["structuredContent"]["records"];
+    assert_eq!(
+        records,
+        &json!([{"source": "quickbooks", "kind": "account", "source_id": "35", "name": "Checking",
+                 "fully_qualified_name": "Checking", "number": "1010", "classification": "Asset",
+                 "type": "Bank", "subtype": "Checking", "currency": "USD", "balance": "1201",
+                 "active": true}]),
+        "the normalised records are in the receipt; log: {log}"
+    );
+
+    // The artifact in the session's workspace carries them too.
+    let artifact = std::fs::read_to_string(fx.workspace().join(&shown.artifact_path))
+        .expect("the proposal artifact in the session's workspace");
+    assert!(
+        shown.artifact_path.starts_with("departments/finance/inbox/quickbooks/reads/"),
+        "{}",
+        shown.artifact_path
+    );
+    let receipt_section = artifact
+        .split("## Execution receipt")
+        .nth(1)
+        .unwrap_or_else(|| panic!("an execution receipt in the artifact: {artifact}"));
+    assert!(
+        receipt_section.contains("\"source_id\": \"35\"")
+            && receipt_section.contains("\"balance\": \"1201\""),
+        "{receipt_section}"
+    );
+
+    let shown_text = serde_json::to_string(&shown).unwrap();
+    for text in [&shown_text, &artifact] {
+        assert!(
+            !leaks(text.as_bytes(), QUICKBOOKS_WRITE_TOKEN),
+            "the executor's token is in what the session can read; log: {log}"
+        );
+    }
 }
 
 /// M4: approving a held `xero.bills.create_draft` of the built-in
