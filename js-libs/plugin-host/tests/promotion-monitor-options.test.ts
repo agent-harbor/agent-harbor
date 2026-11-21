@@ -204,3 +204,87 @@ describe('the promotion monitor takes its settings from options', () => {
     expect(timers.delays()).toEqual([]);
   });
 });
+
+describe('the live panel shows its last refresh and its next read', () => {
+  const NOW = Date.parse('2026-11-20T08:30:00Z');
+  const at = (ms: number) => new Date(ms).toISOString();
+  const next = (html: string) =>
+    /data-ah-next-refresh>next <time datetime="([^"]+)">/.exec(html)?.[1];
+  const refreshed = (html: string) => /refreshed <time datetime="([^"]+)">/.exec(html)?.[1];
+
+  it('shows the refresh time and the next read, and moves the next read when the interval changes', async () => {
+    const timers = fakeTimers();
+    const { reader } = fakeReader();
+    const { ctx, web, change } = fakeCtx(
+      resolved({ repos: ['metacraft-labs/a'], 'refresh-interval': '10m' }),
+    );
+    const frames = () => web.length;
+    await activate(ctx, {
+      reader,
+      setTimer: timers.setTimer,
+      clearTimer: timers.clearTimer,
+      now: () => NOW,
+    });
+    expect(web[0]).toContain('data-ah-status="loading"');
+    expect(refreshed(web.at(-1)!)).toBe(at(NOW));
+    expect(next(web.at(-1)!)).toBe(at(NOW + 600_000));
+    // The run's own arming matches the frame: no extra frame for it.
+    expect(frames()).toBe(2);
+
+    change(resolved({ repos: ['metacraft-labs/a'], 'refresh-interval': '1m' }));
+    expect(frames()).toBe(3);
+    expect(next(web.at(-1)!)).toBe(at(NOW + 60_000));
+    expect(refreshed(web.at(-1)!), 'no new read').toBe(at(NOW));
+  });
+
+  it('a failed refresh keeps the last rows and their refresh time', async () => {
+    const timers = fakeTimers();
+    let fail = false;
+    let clock = NOW;
+    const reader = {
+      fetchRepos: async (repos: string[]) => {
+        if (fail) throw new Error('HTTP 502');
+        return new Map(repos.map(r => [r, { facts: null, errors: ['not found'] }]));
+      },
+    };
+    const { ctx, web } = fakeCtx(
+      resolved({ repos: ['metacraft-labs/a'], 'refresh-interval': '5m' }),
+    );
+    await activate(ctx, {
+      reader,
+      setTimer: timers.setTimer,
+      clearTimer: timers.clearTimer,
+      now: () => clock,
+    });
+    expect(web.at(-1)).toContain('data-repo="metacraft-labs/a"');
+    fail = true;
+    clock = NOW + 300_000;
+    timers.fireOnly();
+    await flush();
+    const last = web.at(-1)!;
+    expect(last).toContain('data-ah-status="forge-error"');
+    expect(last).toContain('Reading GitHub failed: HTTP 502. Showing the last refresh.');
+    expect(last, 'the rows of the last refresh that worked').toContain(
+      'data-repo="metacraft-labs/a"',
+    );
+    expect(refreshed(last), 'and its time').toBe(at(NOW));
+    expect(next(last)).toBe(at(clock + 300_000));
+    expect(timers.delays(), 'polling goes on').toEqual([300_000]);
+  });
+
+  it('shows the owning session as unknown until sessions are read', async () => {
+    const timers = fakeTimers();
+    const reader = {
+      fetchRepos: async (repos: string[]) =>
+        new Map(repos.map(r => [r, { facts: null, errors: ['not found'] }])),
+    };
+    const { ctx, web } = fakeCtx(resolved({ repos: ['metacraft-labs/a'] }));
+    await activate(ctx, { reader, setTimer: timers.setTimer, clearTimer: timers.clearTimer });
+    const row = /<tr data-repo="metacraft-labs\/a"[^>]*>(.*?)<\/tr>/s.exec(web.at(-1)!)?.[1];
+    expect(row).toBeDefined();
+    expect(row).toContain(
+      '<span class="ahpm-muted" title="Owning sessions are not read yet">—</span>',
+    );
+    expect(row).not.toContain('no session');
+  });
+});

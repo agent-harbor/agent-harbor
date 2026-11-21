@@ -116,10 +116,6 @@ brew install --cask agent-harbor/tap/agent-harbor
 # the install script adds the repository (apt, yum, arch or apk.agent-harbor.com)
 # and installs the package. --dry-run prints the commands without running them.
 curl -fsSL https://install.agent-harbor.com | sh -s -- --dry-run
-
-# Docker (supports amd64 and arm64)
-docker pull ghcr.io/agent-harbor/agent-harbor:latest
-docker run -d -p 3000:3000 ghcr.io/agent-harbor/agent-harbor webui --host 0.0.0.0
 ```
 
 To upgrade, run the install script again (it offers the upgrade when Agent Harbor is already installed), or use your package manager (`apt upgrade`, `dnf upgrade`, `pacman -Syu`, `apk upgrade`, `brew upgrade`). See [Installation](https://docs.agent-harbor.com/getting-started/installation) for the manual repository setup and the signing key.

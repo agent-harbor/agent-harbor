@@ -690,6 +690,13 @@ name = "manager_fork"
 path = "tests/manager_fork.rs"
 harness = true
 
+# M15 (Inbox Prioritization): the Manager's full loop, a real leaf and a real
+# Manager, on the native TUI path.
+[[test]]
+name = "manager_full_loop_e2e"
+path = "tests/manager_full_loop_e2e.rs"
+harness = true
+
 # EP16 (Enabled Practices): triggering and observing compaction in real agents
 # (Claude Code, Codex, Gemini CLI) against the scenario LLM mock, and the
 # per-agent, per-provider compaction capability matrix.

@@ -69,3 +69,15 @@ promotion-status's 0.1 h rounding.
 `panel-state.mjs` `fromPromotionStatus` turns it into a panel state; the
 renderer tests (`tests/promotion-monitor-render.test.ts`) and the WebUI
 stories (`webui/app/src/stories/promotion-monitor/`) use it.
+
+## `live/`: the recording the live tests replay
+
+`live/promotion-monitor.json` is what the plugin reads instead of GitHub when
+the plugin host's environment sets `AH_PLUGIN_HTTP_FIXTURES` to `live/`
+(`plugins/promotion-monitor/fixture-reader.mjs`). It holds no response of its
+own: it names the capture above (`captured-2026-11-04/index.json`), whose
+batches the replay answers each query from, repository by repository, and the
+clock the phases are computed at, the last batch's capture time
+(`2026-11-04T13:07:16Z`). Used by `tests/promotion-monitor-live.test.ts`,
+`crates/ah-tui/tests/tui_dashboard_pty_promotion_monitor.rs` and
+`webui/e2e-tests/tests/plugin-promotion-monitor.spec.ts` (PMON-M2).

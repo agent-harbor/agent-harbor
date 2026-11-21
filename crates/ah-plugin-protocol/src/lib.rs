@@ -81,7 +81,8 @@ pub use messages::{
 };
 pub use plugin_options::{
     OptionDeclError, PLUGIN_OPTION_INVALID, PLUGIN_OPTION_MISSING, PLUGIN_OPTIONS_METHOD,
-    PluginOptionDecl, PluginOptionType, check_option_value, declared_options,
+    PluginOptionDecl, PluginOptionType, check_option_value, check_schema_patterns,
+    declared_options,
 };
 pub use poll::{CursorStore, InMemoryCursorStore, PollCursor, PollItem, PollScheduler};
 pub use providers::{

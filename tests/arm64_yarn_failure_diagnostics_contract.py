@@ -4,15 +4,14 @@
 
 """BPP-M2j: the arm64 Yarn failure diagnostic is present, failure-only and inert.
 
-The three Linux arm64 release jobs end with a silent exit 1 in Yarn's fetch
+The Linux arm64 release jobs end with a silent exit 1 in Yarn's fetch
 step (issues/2026-10-08-linux-arm64-release-builds-fail-in-yarns-fetch-step.org).
 Until the cause is known, `.github/workflows/release.yml` runs a temporary
 diagnostic step after the step that runs their Yarn install. This contract
 pins that the step:
 
-* is in exactly the three jobs build-portable-linux-aarch64,
-  build-electron-linux-arm64 and build-docker-arm64, once each, in no other
-  job of any workflow, and directly after that job's Yarn step, which carries
+* is in exactly the two jobs build-portable-linux-aarch64 and
+  build-electron-linux-arm64, once each, in no other job of any workflow, and directly after that job's Yarn step, which carries
   `id: arm64-yarn` and keeps its own command, with no `if:` and no
   `continue-on-error`;
 * runs only when that step failed
@@ -65,10 +64,6 @@ ARM64_JOBS = {
     "build-electron-linux-arm64": (
         "Install dependencies",
         "yarn install --inline-builds",
-    ),
-    "build-docker-arm64": (
-        "Build WebUI CSR assets + Docker image",
-        "just release-docker-image aarch64",
     ),
 }
 # Identifies a copy of the diagnostic even under another step name.
@@ -250,7 +245,7 @@ def validate(workflows: dict[str, str]) -> int:
             )
             if script is None:
                 script = run
-            require(run == script, f"{where}: the three diagnostics must be the same step")
+            require(run == script, f"{where}: every diagnostic must be the same step")
     require(
         set(seen) == set(ARM64_JOBS),
         f"the diagnostic is missing from {sorted(set(ARM64_JOBS) - set(seen))}",
@@ -294,7 +289,7 @@ def mutation_suite(workflows: dict[str, str]) -> int:
             "          set +e\n",
             "          set +e\n          echo \"${{ secrets.ATTIC_PULL_TOKEN }}\"\n",
         ),
-        "Yarn step id dropped": mutate("        id: arm64-yarn\n        run: just release-docker-image", "        run: just release-docker-image"),
+        "Yarn step id dropped": mutate("        id: arm64-yarn\n        run: just build-webui-csr-embed", "        run: just build-webui-csr-embed"),
         "Yarn step made to tolerate failure": mutate(
             "        id: arm64-yarn\n        run: just build-webui-csr-embed\n",
             "        id: arm64-yarn\n        continue-on-error: true\n        run: just build-webui-csr-embed\n",
@@ -307,8 +302,8 @@ def mutation_suite(workflows: dict[str, str]) -> int:
             "            dmesg -T 2>/dev/null && return 0\n", ""
         ),
         "job tolerates failure": mutate(
-            "  build-docker-arm64:\n    name: Build Docker image (arm64)\n",
-            "  build-docker-arm64:\n    name: Build Docker image (arm64)\n    continue-on-error: true\n",
+            "  build-electron-linux-arm64:\n    name: Build Electron Linux (arm64)\n",
+            "  build-electron-linux-arm64:\n    name: Build Electron Linux (arm64)\n    continue-on-error: true\n",
         ),
     }
     for name, mutated in mutations.items():
