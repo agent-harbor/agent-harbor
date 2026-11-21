@@ -8,10 +8,13 @@
 # a full Nix build of the package. The flake check `ah-fleet-hub-test` runs the
 # same test against the packaged `ah`.
 
-# Usage: run-fleet-hub-test.sh [enrollment|volume]
+# Usage: run-fleet-hub-test.sh [enrollment|volume|appliance]
 #   enrollment (default)  ah-fleet-hub-test.nix: hub + declarative enrollment
 #   volume                ah-fleet-hub-volume-test.nix: the appliance mode on a
 #                         separate data volume (One-Click-Cloud-Launchers M1)
+#   appliance             ah-oss-hub-appliance-boot-test.nix: boots the OSS Hub
+#                         appliance configuration on a launcher's cloud-init
+#                         document and a blank data volume (M6)
 
 set -euo pipefail
 
@@ -28,8 +31,12 @@ volume)
   TEST_NIX=ah-fleet-hub-volume-test.nix
   TEST_LABEL=nixos_test_fleet_hub_appliance_volume
   ;;
+appliance)
+  TEST_NIX=ah-oss-hub-appliance-boot-test.nix
+  TEST_LABEL=nixos_test_oss_hub_appliance_boot
+  ;;
 *)
-  printf 'usage: %s [enrollment|volume]\n' "$0" >&2
+  printf 'usage: %s [enrollment|volume|appliance]\n' "$0" >&2
   exit 2
   ;;
 esac

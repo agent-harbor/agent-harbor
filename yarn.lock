@@ -169,6 +169,7 @@ __metadata:
     "@types/node": "npm:^24.10.1"
     ajv: "npm:^8.17.1"
     jsdom: "npm:^27.0.0"
+    re2js: "npm:2.9.1"
     typescript: "npm:5.9.3"
     vitest: "npm:^3.1.4"
   languageName: unknown
@@ -25428,6 +25429,13 @@ __metadata:
   bin:
     rc: ./cli.js
   checksum: 10c0/24a07653150f0d9ac7168e52943cc3cb4b7a22c0e43c7dff3219977c2fdca5a2760a304a029c20811a0e79d351f57d46c9bde216193a0f73978496afc2b85b15
+  languageName: node
+  linkType: hard
+
+"re2js@npm:2.9.1":
+  version: 2.9.1
+  resolution: "re2js@npm:2.9.1"
+  checksum: 10c0/799c179ab563b8c16422b80cbcccdfdc0e940c50999930c1aa91bd5fe54e08a00a50abcf5510ab1bb3d881c90235c6fb177ed9d710cf3e5b4e843f026407ba9b
   languageName: node
   linkType: hard
 

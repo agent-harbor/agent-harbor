@@ -18,6 +18,11 @@
 //!   `workspace.mountPath = "/tmp/workspace"` regardless of the
 //!   reviewer's actual cwd. The launcher now puts `workspace_path` in the
 //!   `session_metadata` payload and the consumer reads it.
+//!
+//! Spend-Circuit-Breakers M5 round E2 — a budget approval stored in whole
+//! seconds (before round E) as the last `session_events` row of a session
+//! whose recording holds events of its own: `/events/history` orders it by
+//! its own store's next event, not by the first recording-only event.
 
 #![cfg(unix)]
 
@@ -33,8 +38,8 @@ use std::{
 use ah_core::EventStoragePolicy;
 use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
 use ah_local_db::{
-    CreateTaskParams, Database, PoolConfig, SessionRecord, SessionStore as DbSessionStore, TaskId,
-    TaskStore, TenantContext, UpdateTaskParams,
+    CreateTaskParams, Database, PoolConfig, SessionEventStore, SessionRecord,
+    SessionStore as DbSessionStore, TaskId, TaskStore, TenantContext, UpdateTaskParams,
 };
 use ah_recorder::{
     format::{EVENT_TAG_SESSION_INFO, EVENT_TAG_TOOL_EXECUTION, RecAgentEvent, Record},
@@ -1265,4 +1270,158 @@ async fn rest_list_sessions_per_page_one_skips_off_page_persisted_recordings() {
         Some(visible_session),
         "first page should return the newest persisted session without walking older recordings; got {body}"
     );
+}
+
+/// The label a history test identifies a served event by: its `type`, and
+/// its `status` or `message` when it has one.
+fn history_label(event: &Value) -> String {
+    let detail = event["status"]
+        .as_str()
+        .or_else(|| event["message"].as_str())
+        .unwrap_or_default();
+    format!("{}:{detail}", event["type"].as_str().unwrap_or_default())
+}
+
+/// M5 round E2 (`specs/Spend-Circuit-Breakers.md`
+/// § "`SessionStatus::PausedByBudget`": a seconds-era approval is ordered by
+/// the next stored event of its own store). The session's `session_events`
+/// rows are a status, a trip and an approval stored in whole seconds by a
+/// build older than round E, and the `paused_by_budget` status between them;
+/// the approval is the last row (the dormant resume path stores no
+/// `SessionResumed`). Its recording holds two log lines of its own: one in
+/// the approval's second before the trip, one in the next second. Paged with
+/// every page size, `/events/history` serves the approval after the trip it
+/// released, at the end of its second, and every event exactly once. Keyed
+/// by the first recording-only event, the approval sorted before the trip.
+#[tokio::test(flavor = "multi_thread")]
+async fn history_orders_a_seconds_era_approval_by_its_own_stores_next_event() {
+    let mut log = TestLog::new("seconds-era-approval-own-store-next-event");
+    let tmp = TempDir::new().expect("tempdir");
+    let recordings_dir = tmp.path().join("recordings");
+    std::fs::create_dir_all(&recordings_dir).expect("recordings dir");
+    let session_id = "00000000-0000-4000-8000-000000e2a001";
+
+    let early_output = "agent output in the approval's second";
+    let late_output = "agent output in the next second";
+    let registry =
+        AhrEventWriterRegistry::new(recordings_dir.to_path_buf(), EventStoragePolicy::AhrOnly);
+    for (index, (message, timestamp)) in [
+        (early_output, 1_794_968_486_200_u64),
+        (late_output, 1_794_968_487_100),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let event = SessionEvent::log(SessionLogLevel::Info, message.to_string(), None, timestamp);
+        registry
+            .write_event(session_id, &event, index as u32)
+            .expect("write recording event");
+    }
+    registry.flush_session(session_id);
+
+    let server = spawn_server(&recordings_dir).await;
+    let db_url = format!("sqlite:{}", server.db_path.display());
+    let db = Database::open(&db_url, &PoolConfig::default()).await.expect("open server db");
+    DbSessionStore::new(db.pool(), &TenantContext::default())
+        .insert(&test_session_record(
+            session_id,
+            "seconds-era-approval",
+            "running",
+            1_794_968_485_000,
+        ))
+        .await
+        .expect("insert session row");
+
+    let mut trip = ah_rest_api_contract::SessionBudgetCircuitBreakerTrippedEvent::new(
+        "campaign",
+        "per_campaign",
+        "usd",
+        10_000_000,
+        10_040_000,
+        100,
+        1_794_968_486_500,
+    );
+    trip.timestamp = 1_794_968_486;
+    let approval = SessionEvent::BudgetOverrideApproved(
+        ah_rest_api_contract::SessionBudgetOverrideApprovedEvent {
+            override_id: b"ovr-1".to_vec(),
+            scope: b"campaign".to_vec(),
+            window: b"per_campaign".to_vec(),
+            unit: b"usd".to_vec(),
+            delta: 2_540_000,
+            new_limit: 12_540_000,
+            approved_by: b"zahary".to_vec(),
+            reason: Vec::new(),
+            timestamp: 1_794_968_486,
+        },
+    );
+    let rows = [
+        (
+            "status",
+            SessionEvent::status(SessionStatus::Running, 1_794_968_485_100),
+        ),
+        (
+            "budget_circuit_breaker_tripped",
+            SessionEvent::BudgetCircuitBreakerTripped(trip),
+        ),
+        (
+            "status",
+            SessionEvent::status(SessionStatus::PausedByBudget, 1_794_968_486_520),
+        ),
+        ("budget_override_approved", approval),
+    ];
+    let store = SessionEventStore::new(db.pool());
+    for (kind, event) in rows {
+        let payload = serde_json::to_string(&event).expect("serialize session event");
+        store
+            .append(session_id, kind, Some(&payload))
+            .await
+            .expect("append session event");
+    }
+
+    let expected = vec![
+        "status:running".to_string(),
+        format!("log:{early_output}"),
+        "budget_circuit_breaker_tripped:".to_string(),
+        "status:paused_by_budget".to_string(),
+        "budget_override_approved:".to_string(),
+        format!("log:{late_output}"),
+    ];
+    let client = Client::new();
+    for limit in 1..=expected.len() + 1 {
+        let mut seen: Vec<String> = Vec::new();
+        let mut before: Option<u64> = None;
+        for _ in 0..=expected.len() {
+            let mut url = format!(
+                "{}/api/v1/sessions/{session_id}/events/history?limit={limit}",
+                server.base_url
+            );
+            if let Some(before) = before {
+                url.push_str(&format!("&before={before}"));
+            }
+            let response = client.get(&url).send().await.expect("history send");
+            assert_eq!(response.status(), StatusCode::OK, "{url}");
+            let body: Value = response.json().await.expect("history json");
+            log.record(format!("{url}: {body}"));
+            let page = body["events"].as_array().expect("events array");
+            assert!(
+                !page.is_empty(),
+                "limit {limit}: an empty page before {before:?}: {body}"
+            );
+            // Each page is newest first; `seen` is kept oldest first.
+            let mut older_first: Vec<String> = page.iter().rev().map(history_label).collect();
+            older_first.append(&mut seen);
+            seen = older_first;
+            if body["has_more"] != Value::Bool(true) {
+                before = None;
+                break;
+            }
+            before = Some(body["oldest_timestamp"].as_u64().expect("oldest_timestamp"));
+        }
+        assert!(before.is_none(), "limit {limit}: the history did not end");
+        assert_eq!(
+            seen, expected,
+            "limit {limit}: every event exactly once, the approval after the trip it released"
+        );
+    }
 }

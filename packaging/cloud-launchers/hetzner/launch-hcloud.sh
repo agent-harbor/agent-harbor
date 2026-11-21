@@ -257,7 +257,11 @@ RULES
 
 hcloud firewall create --name "$name" --rules-file "$rules" --label agent-harbor=hub
 # Not auto-deleted: the address is the hub's identity (certificate, DNS).
-hcloud primary-ip create --name "$name-ipv4" --type ipv4 --assignee-type server \
+# Unassigned in --location until `server create --primary-ipv4` takes it. No
+# --assignee-type: it is only read together with --assignee-id, the flag does not
+# exist before hcloud 1.62 and passing it is deprecated from 1.64. --location
+# needs hcloud >= 1.59 (1.50 refuses it as an unknown flag).
+hcloud primary-ip create --name "$name-ipv4" --type ipv4 \
   --location "$location" --auto-delete=false --label agent-harbor=hub
 public_ip=$(hcloud primary-ip describe "$name-ipv4" --output format='{{.IP}}')
 check "primary IPv4" "$public_ip" '^[0-9.]+$'

@@ -40,6 +40,7 @@
 //! disk.
 
 pub mod declared;
+pub mod vault_join;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -1374,6 +1375,25 @@ pub async fn reconcile_and_apply(
 /// background task and the `ReconcileFleet` RPC both use, so there is exactly
 /// one place where that promise is kept.
 pub async fn reconcile_never_failing(
+    ctx: &FleetContext,
+    pool: Option<&Arc<EnrollmentPool>>,
+) -> ReconcileSummary {
+    // Self-Hosted-Fleet.md §3.2.2: every pass of the daemon also runs the
+    // declared vault join, after the sign-in above has had its chance to
+    // store a session. On a task of its own, so that a poke from an `ah`
+    // command is not held up by the relay or the pull; its passes serialize
+    // on their own lock, and a host that settled as a device skips it.
+    let summary = reconcile_never_failing_inner(ctx, pool).await;
+    if ctx.declared.exchanges() && ctx.declared.declares_vault_join() {
+        let declared = ctx.declared.clone();
+        tokio::spawn(async move {
+            declared.run_vault_join(true).await;
+        });
+    }
+    summary
+}
+
+async fn reconcile_never_failing_inner(
     ctx: &FleetContext,
     pool: Option<&Arc<EnrollmentPool>>,
 ) -> ReconcileSummary {

@@ -642,6 +642,11 @@ test-nixos-fleet-hub:
 test-nixos-fleet-hub-volume:
     {{root-dir}}/tests/nix-nixos-fleet-hub/run-fleet-hub-test.sh volume
 
+# The OSS Hub appliance configuration booted in a NixOS VM on a launcher's
+# cloud-init document and a blank data volume, against the local `ah` (M6).
+test-nixos-oss-hub-appliance:
+    {{root-dir}}/tests/nix-nixos-fleet-hub/run-fleet-hub-test.sh appliance
+
 # Exercise the exact SC28 devcontainer entrypoint in a NixOS VM, including
 # AgentHarborFS socket permissions, readiness failures, and process cleanup.
 test-devcontainer-agentharborfs-entrypoint:
@@ -3098,15 +3103,17 @@ conf-schema-docs:
 
 # Validate Mermaid diagrams in Markdown with mermaid-cli (mmdc)
 md-mermaid-check:
-    bash scripts/md-mermaid-validate.sh specs/**/*.md
+    bash scripts/md-mermaid-validate.sh
 
 # Lint Markdown structure/style in specs with markdownlint-cli2
 md-lint:
     markdownlint-cli2 "specs/**/*.md"
 
-# Check external links in Markdown with lychee
+# Check external links in Markdown with lychee. `specs/Public` is a symlink
+# to `specs/` itself, so the glob would walk it about 40 levels deep (until
+# ELOOP) and check every document again at each level; skip it.
 md-links:
-    lychee --config .lychee.toml --accept "200..=299,403" --no-progress --require-https --max-concurrency 8 "specs/**/*.md"
+    lychee --config .lychee.toml --accept "200..=299,403" --no-progress --require-https --max-concurrency 8 --exclude-path 'specs/Public/' "specs/**/*.md"
 
 # Seed the lychee cache with known-good URLs (run once after cloning)
 # This adds manually verified URLs that may fail automated checks (bot detection, etc.)
