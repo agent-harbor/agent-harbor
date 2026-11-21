@@ -1151,6 +1151,27 @@ test-nsp10-session-guest:
     cargo build -p ah-cli --bin ah
     AH_BIN="${CARGO_TARGET_DIR:-target}/debug/ah" ./tests/nsp10-session-guest/run.sh
 
+# NSP7: a prepared starting point delivered as a bundle to a plain local VM
+# (Ubuntu 24.04 cloud image under QEMU/KVM, nothing of Agent Harbor in it):
+# the Reprobuild backend's delivery bundles, built with the dev shell's
+# packaged `repro` (crates/ah-reprobuild-cache/tests/nsp7_bundle_delivery.rs).
+# Needs /dev/kvm, Nix and the cloud image (~600 MB, cached under the
+# target directory's tmp/nsp7, or AH_NSP7_BASE_IMAGE). The tests run in a
+# transient user service, not under this shell: a build under a preload shim
+# (Agent Harbor's command trace shim re-adds itself to every child) records
+# the shim as an input, and no record made there matches anywhere else.
+# Pass a test name to run one; the tests run one at a time (one VM each).
+[positional-arguments]
+test-nsp7-bundle-delivery *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    env_file="$(mktemp)"
+    trap 'rm -f "$env_file"' EXIT
+    export -p | grep -v -e ' LD_PRELOAD=' >"$env_file"
+    systemd-run --user --pipe --wait --quiet --collect --working-directory="{{root-dir}}" \
+      bash -c '. "$0"; unset LD_PRELOAD; export AH_NSP7_VM_GATE=1; exec just test-rust-package-focused ah-reprobuild-cache -j 1 --test nsp7_bundle_delivery "${@:1}"' \
+      "$env_file" "$@"
+
 # Fleet-Connect M13: the two-machine acceptance gate.
 #
 # Runs the whole story on real components — a real server, two real per-user

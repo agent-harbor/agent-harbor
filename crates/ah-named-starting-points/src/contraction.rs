@@ -964,6 +964,7 @@ impl Preparer {
         let exported = self.backend.export(ExportParams {
             artifacts: vec![artifact.identity.clone()],
             destination: bundle.to_string_lossy().into_owned(),
+            delivery: None,
         })?;
         if exported.artifacts != [artifact.identity.clone()] {
             return Err(PrepareError::Backend(format!(

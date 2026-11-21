@@ -69,6 +69,7 @@ pub fn handle_value(backend: &dyn CacheBackend, document: &Value) -> (Value, boo
         Operation::Contract => dispatch(operation, params, |p| backend.contract(p)),
         Operation::Export => dispatch(operation, params, |p| backend.export(p)),
         Operation::Import => dispatch(operation, params, |p| backend.import(p)),
+        Operation::Inspect => dispatch(operation, params, |p| backend.inspect(p)),
     }
 }
 
