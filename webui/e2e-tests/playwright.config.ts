@@ -239,6 +239,9 @@ export default defineConfig({
         // renders the repo-stats plugin panel with live streamed content + a
         // data-ah-action round-trip; absent + unchanged when the flag is off.
         '**/plugin-panel-live.spec.ts',
+        // PMON-M2: the live promotion monitor panel spans the plugin grid's row
+        // (span "row") at 1280 px while another plugin's panel keeps one column.
+        '**/plugin-promotion-monitor.spec.ts',
         // Plugin-Framework X7b: the dashboard renders plugin inbox-item cards
         // (source-attributed, distinct from agent task cards, action round-trip)
         // behind `experimental.plugins`, and the Analytics screen renders a
