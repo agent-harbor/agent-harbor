@@ -2695,10 +2695,11 @@ jobs:
           name: electron-windows-x64
           path: dist/
 
-      # Also apart from dist/, for channel 3: the arm64 job's artifact can
-      # carry an MSI of the same name as the x64 one (both jobs build both
-      # architectures, issue 2026-11-12), and it is downloaded into dist/
-      # after this one.
+      # Also apart from dist/, for channel 3, so that only the x64 job's
+      # signed output is published there. Before 2026-11-21 each Windows job
+      # built both architectures (issue 2026-11-12), so the arm64 job's
+      # artifact, downloaded into dist/ after this one, could carry an MSI of
+      # the same name as the x64 one.
       - name: Download Windows x64 installers for channel 3
         if: needs.build-windows-x64.outputs.signed == 'true'
         uses: actions/download-artifact@v4
@@ -2868,9 +2869,9 @@ jobs:
       # SHA256SUMS computed here from that file, and windows/latest/SHA256SUMS
       # last, which is what the Windows install script reads. Only signed and
       # verified MSIs are published there (build-windows-x64 output `signed`).
-      # arm64 is not uploaded (no --include-arm64) until a real arm64 build
-      # exists: its MSI carries x64 binaries today (issue 2026-11-12), and the
-      # arm64 job has not completed on the Windows-ARM pool.
+      # arm64 is not uploaded (no --include-arm64) until the arm64 job, the
+      # only one that builds the arm64 installers and their aarch64 binaries,
+      # completes on the Windows-ARM pool (issue 2026-11-12).
       - name: Upload signed Windows MSIs to Cloudflare R2
         if: needs.build-windows-x64.outputs.signed == 'true'
         env:

@@ -1,0 +1,159 @@
+#+TITLE: macOS guest FSKit and SIP prerequisites are misdescribed in four places
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-21
+  :observed_in: source read at agent-harbor @ origin/agents 93045e0f10b0 and ah-vm-image-templates @ origin/main 51182cd, during the P8 investigation (unattended FSKit activation on a SIP-enabled Tart macOS guest); nothing was run on a Mac or a VM
+  :area: ah-lib/skills/Onboard-Project-VM.md; scripts/dev-vm/build-tart-image.sh; scripts/dev-vm/m7-dogfood.sh; specs/Dev-VM-Sessions.smoke-procedure.md; ah-vm-image-templates docs/layered-image-architecture.md
+  :END:
+
+* Observed
+
+  Four documents describe the macOS guest's FSKit prerequisites in a way
+  that the repo's own evidence and Apple's documentation contradict. Each is
+  a doc/behaviour mismatch; the code paths that actually activate FSKit are
+  not affected.
+
+** 1. "SIP is disabled in cirruslabs base images"
+
+   =ah-lib/skills/Onboard-Project-VM.md:133= says, in gotcha 3:
+
+   #+begin_quote
+   FSKit/System Extensions: when SIP is disabled in the VM (it is in
+   cirruslabs base images), the =pluginkit= registration ... is enough
+   #+end_quote
+
+   The cirruslabs base that both our macOS templates start from
+   (=ghcr.io/cirruslabs/macos-tahoe-base:latest=:
+   =scripts/dev-vm/build-tart-image.sh:44=; ah-vm-image-templates
+   =templates/ah-macos-tahoe.pkr.hcl:49=) has SIP *enabled*:
+
+   - =milestones/macOS-SIP-Off-VM-Automation.milestones.org= M4 is blocked
+     on exactly this. It needs a one-time recovery-mode =csrutil disable=
+     bake of a SIP-off base, which has never been done (=:9=).
+   - The same file records the live output of =systemextensionsctl
+     developer= on a SIP-on system: "...cannot be used if System Integrity
+     Protection is enabled." (=:78-81=).
+
+   Neither template runs =csrutil=.
+
+** 2. "The Tart base already has the FSKit extension installed"
+
+   =scripts/dev-vm/build-tart-image.sh:397-399= (comment on the SC31 step)
+   says:
+
+   #+begin_quote
+   The Tart base already has the FSKit extension installed for host-side
+   AgentHarborFS use
+   #+end_quote
+
+   The base is the cirruslabs image (=:44=). Nothing in
+   =build-tart-image.sh= installs =Agent Harbor.app=, runs =lsregister= or
+   enables an FSKit module: the only other FSKit mention is the prerequisites
+   comment at =:33=. ah-vm-image-templates' =ah-macos-tahoe.pkr.hcl= installs
+   =ah= and OpenZFS only, and does not mention FSKit. An image built by this
+   script has no FSKit extension.
+
+** 3. =systemextensionsctl developer on= listed as an FSKit prerequisite
+
+   ah-vm-image-templates =docs/layered-image-architecture.md= (origin/main
+   51182cd):
+
+   - the Layer 2 box lists "systemextensionsctl developer on (macOS)" as
+     something the AH base image adds (=:102-103=);
+   - § "What Layer 2 must add for macOS", step 3, "Enable systemextensions
+     developer mode" (=:160-163=), is presented as one of three steps without
+     which the FSKit mount fails;
+   - § "Headless dev-mode activation" (=:172-197=) plans how to automate that
+     step;
+   - the Layer 3 section relies on it ("the AH base image already activated
+     FSKit + enabled dev mode", =:250=) and the action list plans an
+     =enable-systemext-developer-mode.sh= (=:280=).
+
+   An FSKit module is an *app extension* (an =.appex= of type
+   =com.apple.fskit.fsmodule=), not a system extension, so
+   =systemextensionsctl= does not govern it. Apple's System Extensions
+   payload lists only =DriverExtension=, =NetworkExtension= and
+   =EndpointSecurityExtension= as system-extension types
+   (https://github.com/apple/device-management/blob/release/mdm/profiles/com.apple.system-extension-policy.yaml).
+   On the SIP-on cirruslabs base the command is refused outright (item 1), so
+   step 3 cannot be performed there at all, scripted or by hand. The real
+   preconditions are signing (a Developer ID build has no device binding)
+   and the per-user enablement of step 2.
+
+** 4. "The Tart guest inherits the host's developer mode"
+
+   =scripts/dev-vm/m7-dogfood.sh:191-197= probes =systemextensionsctl
+   developer= on the *host* and dies with:
+
+   #+begin_quote
+   FSKit dev-mode is OFF on the host. The Tart guest inherits this; the
+   agentharborfs tests will not run. Enable per
+   specs/Dev-VM-Sessions.smoke-procedure.md §Prerequisites (requires csrutil
+   + reboot).
+   #+end_quote
+
+   Its comment says the flag "lives in the host's SIP-protected NVRAM; if
+   it's off, the in-VM AgentHarborFSKit extension will refuse to load".
+
+   =specs/Dev-VM-Sessions.smoke-procedure.md:45-51= (§Prerequisites, item 2)
+   says the same thing in prose: "macOS gates loading unsigned FSKit
+   extensions behind =csrutil= + a reboot", and points at the layered-image
+   doc's dev-mode section. The troubleshooting row at =:207= maps "failed to
+   start VM" to "FSKit dev-mode not on".
+
+   A Virtualization.framework guest has its own NVRAM, its own SIP state and
+   its own =systemextensionsctl= state; nothing in our sources or Apple's
+   documentation says a guest inherits the host's. And per item 3,
+   developer mode is not what loads an FSKit module in the first place. The
+   probe therefore fails a dogfood run on a host that is otherwise fine (the
+   dev host is SIP-on, so the probe is refused and never prints "developer
+   mode is on"), and passes nothing that matters to the guest.
+
+* Expected
+
+  - FSKit enablement is per user. Apple DTS, asked whether an FSKit module
+    can be enabled globally: "No ... FSKit is based on app extensions, and
+    app extensions are fundamentally scoped to a given user"
+    (https://developer.apple.com/forums/thread/808594). The documented path
+    is System Settings > General > Login Items & Extensions > File System
+    Extensions, which =FSClient.openFileSystemExtensionsSettings()= opens
+    (https://developer.apple.com/documentation/fskit/fsclient/openfilesystemextensionssettings()).
+    The repo's headless equivalent writes the bundle ID into
+    =~/Library/Group Containers/group.com.apple.fskit.settings/enabledModules.plist=
+    and signals =fskit_agent=
+    (=crates/agentharborfs/src/modes/fskit.rs:328-405=,
+    =docs/research/FsKitExtensions/activation-investigation-log.md:62-70=).
+    Neither needs SIP off or system-extension developer mode.
+  - The operator's approved VM-guest decisions of 2026-11-21 (G6 v5, D10-a
+    and D10-b) make FSKit the only snapshot provider on a macOS guest, with
+    no fallback to interpose. A macOS guest without a working FSKit module
+    therefore has no snapshot provider and every launch fails. Documentation
+    that sends the reader after SIP or developer mode, or tells them the base
+    already has FSKit, sends them after the wrong precondition for a hard
+    requirement.
+  - So the four documents should say:
+    1. the cirruslabs base images have SIP *enabled*;
+    2. the Tart base does *not* have the FSKit extension; something
+       (=stage2-project.sh=, or the future Layer 2 template) must install
+       and enable it;
+    3. =systemextensionsctl developer on= is not an FSKit prerequisite and
+       is refused on a SIP-on guest; it belongs only to system-extension work
+       such as the Endpoint Security observer (SIP-Off M3/M4);
+    4. a guest does not inherit the host's developer mode, and the dogfood
+       prerequisite is the guest's own FSKit installation and per-user
+       enablement, checked inside the guest.
+
+* Suggested direction
+
+  Correct the four texts as listed under Expected, and replace the host-side
+  =systemextensionsctl= probe in =m7-dogfood.sh= with an in-guest check of
+  the module (=pluginkit -m -p com.apple.fskit.fsmodule= lists it, the
+  =agent= user's enabled-modules entry is present, and ideally a real
+  =mount -F -t AgentHarborFS= succeeds). The layered-image doc's Layer 2
+  step list should become "install the app, register it, enable it per user,
+  prove a mount", which is the gate the P8 investigation recommends. How the
+  per-user consent is obtained unattended (scripted plist write versus a
+  scripted System Settings click) is the open P8 decision and is not settled
+  by this issue.
