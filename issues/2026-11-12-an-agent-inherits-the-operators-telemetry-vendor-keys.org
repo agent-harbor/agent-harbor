@@ -6,7 +6,7 @@
   :recorded: 2026-11-12
   :observed_in: agent-harbor @ 327b7acf21 (read in the code and the spec, not run)
   :area: =crates/ah-otel= (vendor presets), the agent's launch in =ah agent start=, =llm-api-proxy raw-tls-mitm-launch= and the recorder
-  :owner: HS-M4 unit U7 (codetracer-pm =milestones/Self-Healing-Pipeline.milestones.org=), delivered as OpenTelemetry Observability Export M8 (=milestones/2026-10-22-OpenTelemetry-Observability-Export.milestones.org=)
+  :owner: agent-harbor, delivered as OpenTelemetry Observability Export M8 (=milestones/2026-10-22-OpenTelemetry-Observability-Export.milestones.org=)
   :END:
 
 * Observed
@@ -20,12 +20,12 @@ specs/OpenTelemetry-Observability-Export.md § "Exporter Lifecycle" has every pr
 so the agent and every command it runs can read the operator's telemetry keys,
 though the agent exports nothing and needs none of them.
 
-A server-launched session (Homeostate's autopsy among them) is the case that
-matters most: its agent is code the server does not trust, the class of leak
-codetracer-pm Threat-Model.md C-AH-12 is about. The server cannot remove the keys
+A server-launched session is the case that
+matters most: its agent is code the server does not trust, a leak of the
+operator's credentials to untrusted code. The server cannot remove the keys
 from what it launches, because the session's own exporters (its =ah=, recorder and
 proxies) need them; =ah_proc_contain::server_secrets= therefore lists them as needed
-by the launch (HS-M4 unit U4).
+by the launch.
 
 * Expected
 The keys reach the processes that export and stop there: the agent's environment
