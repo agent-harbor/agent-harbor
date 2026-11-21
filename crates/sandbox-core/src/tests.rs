@@ -951,6 +951,130 @@ fn test_sandbox_hides_stored_api_keys() {
     }
 }
 
+/// The person's browser profiles are hidden like `~/.ssh`
+/// (`Local-Sandboxing-on-Linux.md` § 5.2; the operator's decision of
+/// 2026-11-19, `ah_domain_types::browser_stores`): with `HOME` at a fixture
+/// home, Firefox's `cookies.sqlite`, Chromium's and Chrome's
+/// `Default/Cookies`, and the Snap Firefox's and Flatpak Chrome's copies read
+/// as missing inside the sandbox and their profile directories list nothing,
+/// while Playwright's browser cache and the browsers' caches under
+/// `~/.cache` stay readable. Every planted store stays readable outside.
+///
+/// The fixture lives under the workspace `target/` directory for the reason
+/// [`test_sandbox_hides_agent_harbor_state`] gives. `XDG_CONFIG_HOME` and
+/// `XDG_DATA_HOME` point into the fixture so nothing of the real user's is
+/// named, read or created.
+#[test]
+#[serial_test::file_serial]
+fn test_sandbox_hides_browser_profiles() {
+    let base =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/sandbox-core-tests");
+    std::fs::create_dir_all(&base).expect("fixture base");
+    let fixture = tempfile::tempdir_in(&base).expect("fixture");
+    let home = fixture.path().canonicalize().expect("canonical fixture");
+    let stores = [
+        home.join(".mozilla/firefox/abc.default-release/cookies.sqlite"),
+        home.join(".config/chromium/Default/Cookies"),
+        home.join(".config/google-chrome/Profile 1/Cookies"),
+        home.join("snap/firefox/common/.mozilla/firefox/x.default/cookies.sqlite"),
+        home.join(".var/app/com.google.Chrome/config/google-chrome/Default/Cookies"),
+        home.join(".local/share/epiphany/cookies.sqlite"),
+    ];
+    for store in &stores {
+        std::fs::create_dir_all(store.parent().expect("parent")).expect("store dir");
+        std::fs::write(store, b"FIXTURE-BROWSER-COOKIE").expect("store");
+    }
+    let visible = [
+        home.join(".cache/ms-playwright/chromium-1/INSTALLATION_COMPLETE"),
+        home.join(".cache/mozilla/firefox/cache2"),
+        home.join(".config/unrelated-tool/settings.toml"),
+    ];
+    for file in &visible {
+        std::fs::create_dir_all(file.parent().expect("parent")).expect("visible dir");
+        std::fs::write(file, b"VISIBLE").expect("visible");
+    }
+    // The sandbox resolves the set from the environment captured before it
+    // forks; nextest runs each test in its own process.
+    let saved: Vec<(&str, Option<std::ffi::OsString>)> =
+        ["HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME"]
+            .into_iter()
+            .map(|key| (key, std::env::var_os(key)))
+            .collect();
+    std::env::set_var("HOME", &home);
+    std::env::set_var("XDG_CONFIG_HOME", home.join(".config"));
+    std::env::set_var("XDG_DATA_HOME", home.join(".local/share"));
+
+    let q = |p: &std::path::Path| format!("'{}'", p.display());
+    let mut check_script = String::from("set -u\n");
+    for file in &visible {
+        check_script.push_str(&format!(
+            "[ \"$(cat {f})\" = VISIBLE ] || {{ echo \"control unreadable: {f}\" >&2; exit 2; }}\n",
+            f = q(file)
+        ));
+    }
+    for store in &stores {
+        check_script.push_str(&format!(
+            "c=$(cat {f} 2>/dev/null || true); [ -z \"$c\" ] || {{ echo \"cookie store readable: {f}\" >&2; exit 1; }}\n",
+            f = q(store)
+        ));
+        let dir = store.parent().expect("parent");
+        check_script.push_str(&format!(
+            "n=$(ls -A {d} 2>/dev/null | wc -l); [ \"$n\" = 0 ] || {{ echo \"profile directory listed: {d}\" >&2; exit 1; }}\n",
+            d = q(dir)
+        ));
+    }
+
+    let config = ProcessConfig {
+        command: vec!["sh".to_string(), "-c".to_string(), check_script],
+        working_dir: None,
+        env: vec![],
+        tmpfs_size: None,
+        net_isolation: true,
+        allow_internet: false,
+        agentharborfs_overlay: None,
+        agentharborfs_interpose_runtime_dir: None,
+        allow_containers: false,
+        init_files: vec![],
+        egress_allowlist_ips: vec![],
+        egress_allowlist_hosts: vec![],
+        dns_upstream: None,
+        dns_min_ttl_secs: None,
+        resolver_control_fd: None,
+    };
+    let namespace_config = NamespaceConfig {
+        user_ns: true,
+        mount_ns: true,
+        pid_ns: true,
+        uts_ns: true,
+        ipc_ns: true,
+        net_ns: true,
+        time_ns: false,
+        uid_map: None,
+        gid_map: None,
+    };
+    let result = ProcessManager::with_config(config)
+        .with_namespace_config(namespace_config)
+        .exec_as_pid1();
+    for (key, value) in saved {
+        match value {
+            Some(value) => std::env::set_var(key, value),
+            None => std::env::remove_var(key),
+        }
+    }
+    // Negative control: outside the sandbox every store is readable.
+    for store in &stores {
+        assert_eq!(
+            std::fs::read(store).expect("host read"),
+            b"FIXTURE-BROWSER-COOKIE",
+            "{}",
+            store.display()
+        );
+    }
+    if let Err(e) = result {
+        panic!("a browser cookie store is visible inside the sandbox (or the launch failed): {e}");
+    }
+}
+
 /// Verify that the sandbox cannot write to `/etc` (read-only filesystem protection).
 ///
 /// This test validates the M2 verification criterion from Local-Sandboxing-on-Linux.md:
