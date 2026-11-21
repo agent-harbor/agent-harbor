@@ -3019,6 +3019,7 @@ name = "ah-llm-traffic"
 version = "0.6.17"
 dependencies = [
  "ah-credentials",
+ "ah-llm-cost",
  "ah-rest-api-contract",
  "chrono",
  "serde",
