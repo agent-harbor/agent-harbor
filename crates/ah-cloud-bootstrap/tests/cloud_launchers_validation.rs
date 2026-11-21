@@ -2840,6 +2840,252 @@ fn test_cloud_launcher_provider_minimums_are_the_validated_ones() {
     }
 }
 
+/// The command lines of a file as logical lines (backslash continuations
+/// joined). Comment lines are skipped unless `comments`, in which case their
+/// leading `#` is dropped (a command quoted in a YAML header comment).
+fn logical_lines(text: &str, comments: bool) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    for raw in text.lines() {
+        let mut line = raw.trim();
+        if line.starts_with('#') {
+            if !comments {
+                continue;
+            }
+            line = line.trim_start_matches('#').trim();
+        }
+        match line.strip_suffix('\\') {
+            Some(head) => {
+                cur.push_str(head);
+                cur.push(' ');
+            }
+            None => {
+                cur.push_str(line);
+                out.push(std::mem::take(&mut cur));
+            }
+        }
+    }
+    out
+}
+
+/// The `--flag` names (without `=value`) used on a command line.
+fn flag_names(line: &str) -> BTreeSet<String> {
+    line.split_whitespace()
+        .filter_map(|w| w.strip_prefix("--"))
+        .map(|f| f.split('=').next().unwrap().trim_end_matches(['"', '\'', ')']).to_string())
+        .collect()
+}
+
+/// Every provider-CLI command line of the launcher files, with the exact set of
+/// flags it passes. Each was checked on 2026-11-21 against the real CLI's
+/// `--help` AND by running the command with a closed endpoint or no credentials
+/// (the CLI parses and validates its arguments first; a bad flag fails at that
+/// stage, a good command reaches the network or the login), with these builds:
+/// hcloud 1.70.2, hcloud-upload-image 1.5.0, doctl 1.125.1, aws-cli 2.27.2 and
+/// 1.44.21, Google Cloud SDK 565.0.0, azure-cli 2.72.0, oci-cli 3.55.0. A later
+/// edit that renames, drops or adds a flag fails here until it is re-checked.
+/// (file, quoted in comments?, command prefix, flags)
+const CLI_COMMANDS: &[(&str, bool, &str, &[&str])] = &[
+    (
+        "hetzner/launch-hcloud.sh",
+        false,
+        "hcloud firewall create",
+        &["name", "rules-file", "label"],
+    ),
+    // No assignee-type: the flag is absent before hcloud 1.62, ignored with
+    // --location, and its default is deprecated from 1.64.
+    (
+        "hetzner/launch-hcloud.sh",
+        false,
+        "hcloud primary-ip create",
+        &["name", "type", "location", "auto-delete", "label"],
+    ),
+    (
+        "hetzner/launch-hcloud.sh",
+        false,
+        "hcloud primary-ip describe",
+        &["output"],
+    ),
+    (
+        "hetzner/launch-hcloud.sh",
+        false,
+        "hcloud image list",
+        &["type", "selector", "architecture", "sort", "output"],
+    ),
+    (
+        "hetzner/launch-hcloud.sh",
+        false,
+        "hcloud volume create",
+        &["name", "size", "location", "label"],
+    ),
+    (
+        "hetzner/launch-hcloud.sh",
+        false,
+        "hcloud server create",
+        &[
+            "name",
+            "type",
+            "image",
+            "location",
+            "firewall",
+            "primary-ipv4",
+            "volume",
+            "user-data-from-file",
+            "label",
+        ],
+    ),
+    (
+        "hetzner/launch-hcloud.sh",
+        false,
+        "hcloud volume delete",
+        &[],
+    ),
+    ("release/publish-images.sh", false, "aws s3 cp", &[]),
+    (
+        "release/publish-images.sh",
+        false,
+        "aws ec2 import-image",
+        &["disk-containers", "boot-mode"],
+    ),
+    (
+        "release/publish-images.sh",
+        false,
+        "aws ssm put-parameter",
+        &["name", "type", "data-type", "overwrite", "value"],
+    ),
+    (
+        "release/build_release_artifacts.py",
+        false,
+        "aws ssm put-parameter",
+        &["name", "type", "data-type", "overwrite", "value"],
+    ),
+    ("release/publish-images.sh", false, "gcloud storage cp", &[]),
+    (
+        "release/publish-images.sh",
+        false,
+        "gcloud compute images create",
+        &[
+            "project",
+            "family",
+            "source-uri",
+            "architecture",
+            "guest-os-features",
+        ],
+    ),
+    (
+        "release/publish-images.sh",
+        false,
+        "gcloud compute images add-iam-policy-binding",
+        &["project", "member", "role"],
+    ),
+    (
+        "gcp/deployment.yaml",
+        true,
+        "gcloud deployment-manager deployments create",
+        &["config"],
+    ),
+    (
+        "release/publish-images.sh",
+        false,
+        "az sig image-version create",
+        &[
+            "gallery-name",
+            "gallery-image-definition",
+            "gallery-image-version",
+            "resource-group",
+            "os-vhd-uri",
+            "os-vhd-storage-account",
+        ],
+    ),
+    (
+        "release/publish-images.sh",
+        false,
+        "oci os object put",
+        &["bucket-name", "file", "name"],
+    ),
+    // `--namespace` is required by `oci compute image import from-object`.
+    (
+        "release/publish-images.sh",
+        false,
+        "oci compute image import from-object",
+        &[
+            "compartment-id",
+            "namespace",
+            "bucket-name",
+            "name",
+            "display-name",
+            "source-image-type",
+            "launch-mode",
+        ],
+    ),
+    // A separate tool (apricote/hcloud-upload-image): architecture is x86|arm,
+    // and the compression is not detected from the file name.
+    (
+        "release/publish-images.sh",
+        false,
+        "hcloud-upload-image upload",
+        &["image-path", "compression", "architecture", "labels"],
+    ),
+    (
+        "digitalocean/README.md",
+        false,
+        "doctl compute volume create",
+        &["region", "size"],
+    ),
+    (
+        "digitalocean/README.md",
+        false,
+        "doctl compute droplet create",
+        &[
+            "image",
+            "size",
+            "region",
+            "volumes",
+            "user-data-file",
+            "ssh-keys",
+        ],
+    ),
+];
+
+#[test]
+fn test_cloud_launcher_cli_spellings_match_the_real_clis() {
+    for (file, comments, prefix, flags) in CLI_COMMANDS {
+        let text = read(file);
+        let uses: Vec<String> = logical_lines(&text, *comments)
+            .into_iter()
+            .filter_map(|l| l.find(prefix).map(|i| l[i..].to_string()))
+            .collect();
+        assert!(!uses.is_empty(), "{file} no longer contains `{prefix}`");
+        let want: BTreeSet<String> = flags.iter().map(|f| f.to_string()).collect();
+        for line in uses {
+            assert_eq!(
+                flag_names(&line),
+                want,
+                "{file}: `{prefix}` flags differ from the checked set: {line}"
+            );
+        }
+    }
+    // Value syntax the CLI help shows, which a flag-name table cannot pin.
+    let hcloud = read("hetzner/launch-hcloud.sh");
+    assert!(
+        hcloud.contains("--auto-delete=false"),
+        "boolean flag spelled with =false"
+    );
+    assert!(
+        hcloud.contains("hcloud primary-ip describe \"$name-ipv4\" --output format='{{.IP}}'"),
+        "describe -o format= template over the API schema's IP field"
+    );
+    assert!(hcloud.contains("--architecture \"$hc_arch\""));
+    assert!(
+        hcloud.contains("hc_arch=x86") && hcloud.contains("hc_arch=arm\n"),
+        "hcloud architectures are x86|arm"
+    );
+    let publish = read("release/publish-images.sh");
+    assert!(publish.contains("gcp_arch=X86_64") && publish.contains("gcp_arch=ARM64"));
+    assert!(publish.contains("hc_arch=x86") && publish.contains("hc_arch=arm\n"));
+    assert!(publish.contains("Format=vmdk,UserBucket={S3Bucket="));
+}
+
 // ---------------------------------------------------------------------------
 // M6: release pipeline and documentation launch buttons
 // ---------------------------------------------------------------------------
@@ -3217,6 +3463,30 @@ fn check_publish_plans() {
             "oci" => Some(row.image_ref),
             _ => None,
         };
+        // Spellings the real CLIs demand (see test_cloud_launcher_cli_spellings_match_the_real_clis):
+        // gcloud names the image architecture, `oci ... import from-object`
+        // requires the namespace, and hcloud-upload-image takes x86|arm and does
+        // not detect the compression from the file name.
+        match provider {
+            "gcp" => {
+                let want = if arch == "arm64" {
+                    "--architecture=ARM64"
+                } else {
+                    "--architecture=X86_64"
+                };
+                assert!(out.contains(want), "{provider}/{arch}: {out}");
+            }
+            "oci" => assert!(out.contains("--namespace $AH_IMAGE_NAMESPACE"), "{out}"),
+            "hetzner" => {
+                let want = if arch == "arm64" {
+                    "--compression xz --architecture arm --labels"
+                } else {
+                    "--compression xz --architecture x86 --labels"
+                };
+                assert!(out.contains(want), "{provider}/{arch}: {out}");
+            }
+            _ => {}
+        }
         if let Some(n) = needle {
             let n = if provider == "hetzner" {
                 n.rsplit('=').next().unwrap()
@@ -3381,12 +3651,26 @@ fn check_doc_links(doc_rel: &str) -> BTreeSet<String> {
     targets
 }
 
-/// The browser-button URLs of the docs name only artifacts the release builds.
+/// The browser-button URLs of the docs name only artifacts the release builds,
+/// and each follows the console format the provider documents (retrieved
+/// 2026-11-21; none of them was followed, see the milestone's Verification):
+/// - AWS: <https://docs.aws.amazon.com/AWSCloudFormation/latest/UserGuide/cfn-console-create-stacks-quick-create-links.html>
+///   (`#/stacks/create/review?templateURL=<S3 URL>&stackName=`; the template
+///   must be in S3, so it is NOT a GitHub release URL).
+/// - Google: <https://docs.cloud.google.com/shell/docs/open-in-cloud-shell>
+///   (`shell.cloud.google.com/cloudshell/editor?cloudshell_git_repo=`,
+///   `cloudshell_git_branch` (default master), `cloudshell_workspace`).
+/// - Azure: <https://learn.microsoft.com/en-us/azure/azure-resource-manager/templates/deploy-to-azure-button>
+///   (`portal.azure.com/#create/Microsoft.Template/uri/<URL-encoded ARM JSON>`).
+/// - Oracle: <https://docs.oracle.com/en-us/iaas/Content/ResourceManager/Tasks/deploybutton.htm>
+///   (`cloud.oracle.com/resourcemanager/stacks/create?zipUrl=<zip URL>`).
 #[cfg(unix)]
 fn check_button_urls(doc_rel: &str) {
-    let text = std::fs::read_to_string(repo_root().join(doc_rel)).unwrap();
+    let original = std::fs::read_to_string(repo_root().join(doc_rel)).unwrap();
+    // Percent-encoded and plain spellings of the same URL are scanned alike.
+    let text = original.replace("%2F", "/");
     let mut seen = BTreeSet::new();
-    for part in text.split("releases%2Flatest%2Fdownload%2F").skip(1) {
+    for part in text.split("releases/latest/download/").skip(1) {
         let name: String =
             part.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '.').collect();
         assert!(
@@ -3395,12 +3679,29 @@ fn check_button_urls(doc_rel: &str) {
         );
         seen.insert(name);
     }
-    // AWS, Azure and OCI have a button that loads a release artifact.
+    // Azure and OCI load a GitHub release artifact; AWS loads an S3 mirror of
+    // cloudformation.yaml (the pipeline does not publish that mirror yet).
     assert_eq!(
         seen,
-        BTreeSet::from(["cloudformation.yaml", "azuredeploy.json", "stack.zip"].map(String::from)),
+        BTreeSet::from(["azuredeploy.json", "stack.zip"].map(String::from)),
         "{doc_rel}"
     );
+    for expected in [
+        "https://us-east-1.console.aws.amazon.com/cloudformation/home?region=us-east-1#/stacks/create/review?templateURL=https%3A%2F%2Fagent-harbor-releases.s3.us-east-1.amazonaws.com%2Flatest%2Fcloudformation.yaml&stackName=agent-harbor-hub",
+        "https://shell.cloud.google.com/cloudshell/editor?cloudshell_git_repo=https://github.com/agent-harbor/agent-harbor&cloudshell_git_branch=stable&cloudshell_workspace=packaging/cloud-launchers/terraform/gcp",
+        "https://portal.azure.com/#create/Microsoft.Template/uri/https%3A%2F%2Fgithub.com%2Fagent-harbor%2Fagent-harbor%2Freleases%2Flatest%2Fdownload%2Fazuredeploy.json",
+        "https://cloud.oracle.com/resourcemanager/stacks/create?zipUrl=https://github.com/agent-harbor/agent-harbor/releases/latest/download/stack.zip",
+    ] {
+        assert!(
+            original.contains(expected),
+            "{doc_rel} lacks the documented link {expected}"
+        );
+    }
+    assert!(
+        !original.contains("#/stacks/quickcreate"),
+        "{doc_rel}: the pre-2025 quick-create fragment is not the documented one"
+    );
+    assert!(repo_root().join("packaging/cloud-launchers/terraform/gcp").is_dir());
     // The links that cannot work before the first release say so.
     assert!(
         text.contains("provisional"),
