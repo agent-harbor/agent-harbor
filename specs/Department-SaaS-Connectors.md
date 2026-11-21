@@ -1741,7 +1741,8 @@ it, and it needs no CSRF proof on top.
 
 The decider is the local owner, unrestricted as with the approver credential,
 and the decision records which proof was presented (`credential`:
-`approver_token` or `gui_token`; absent for a signed-in principal). An invalid
+`approver_token`, `gui_token` or `webui_session`; absent for a signed-in
+principal). An invalid
 or expired token is not a credential and changes nothing: without the approver
 credential the decision is `403`, as before. A multi-tenant server still
 answers `404` for every proposal route, whatever credential is presented. The
@@ -1752,23 +1753,38 @@ no file, and the server keeps only its digest, in memory
 `e2e_webui_decision_credentials_are_not_reachable_from_a_sandbox` keeps
 proving that an agent in a real sandbox cannot mint one.
 
-**The WebUI's session cookie does not decide, pending the operator's ruling.**
-Decision Q also accepted the signed-in WebUI's `ah_ui_session` cookie, on the
-condition that no sandbox can reach it. That condition does not hold: the
-person's browser keeps the cookie in its cookie store, and the Linux sandbox
-does not hide browser profiles, so a sandboxed agent can read a live cookie and
-replay it with whatever headers it likes
-([issue](../issues/2026-11-18-the-linux-sandbox-does-not-hide-browser-cookie-stores.org)).
-So a decision whose only UI credential is the cookie is refused with `403`,
-with or without the CSRF headers of the SDS5 rule, and nothing changes; the
-reason says the cookie is not accepted for decisions. In a plain browser the
-WebUI's actions show that refusal; the Electron app decides with its token.
-The remedy (hide browser profiles from the sandbox, bind the session to the
-browser, or withdraw the cookie from decisions for good) awaits the operator's
-ruling.
+**The WebUI's session cookie decides from the WebUI's own page.** On a
+single-user server the signed-in WebUI's `ah_ui_session` cookie is a third
+proof of the local owner, for a decision whose only UI credential is the
+cookie: a live web session, under the SDS5 CSRF rule for a state-changing
+cookie request, `Sec-Fetch-Site: same-origin` (required, not tolerated when
+absent) and `X-AH-Requested-With: webui`, a custom header that forces a CORS
+preflight the daemon grants to no other origin. A cross-site page can make
+the browser attach the cookie but cannot send that header, and a fetch from
+another loopback port is `same-site`, not `same-origin`. The decision records
+`credential: webui_session`. The cookie without both headers, or an expired
+or forged one, is no credential: without the approver credential the
+decision is `403`, the reason naming the cookie and the rule, and nothing
+changes. The REST client adds the header to both decision `POST`s, so the
+WebUI decides in a plain browser as the Electron app does with its token.
+
+The cookie is the person's and not an agent's for the reason the GUI token
+is, plus one: the login code it is exchanged for is minted only for an
+unsandboxed peer, and the copy the person's browser keeps in its cookie
+store is out of a sandbox's reach, because the Linux sandbox hides the
+browsers' profile directories, Firefox's `cookies.sqlite` and Chromium's and
+Chrome's `Default/Cookies` among them, as it hides `~/.ssh`
+([Local-Sandboxing-on-Linux.md § 5.2](Sandboxing/Local-Sandboxing-on-Linux.md)).
+`e2e_webui_decision_credentials_are_not_reachable_from_a_sandbox` plants a
+live cookie in those stores of a fixture home and proves that a process in a
+real `ah sandbox` cannot read it, while it can outside. The masking is Linux
+only, as decided; the macOS and Windows sandboxes do not hide browser
+profiles yet, which matters only where a single-user server runs there with a
+signed-in plain-browser WebUI.
 _(Operator decision Q, approved 2026-11-15 by operator, relayed by fm-mgr:
-option (a); the cookie part is held back by the finding above. This wording is
-agent-proposed, approval pending.)_
+option (a); its cookie half rests on the cookie-store masking, approved
+2026-11-19 by operator, relayed by fm-mgr. This wording is agent-proposed,
+approval pending.)_
 
 **Escalation, not approval.** An approval over the caller's envelope is refused
 (`403`), recorded on the proposal (`escalations[]` and an `## Escalation`
@@ -2584,11 +2600,12 @@ decision Q (approved 2026-11-15: option (a); this wording agent-proposed,
 pending human approval). A **pending** proposal's card offers both actions,
 which call `POST /api/v1/proposals/{id}/approve` and `…/reject`
 ([REST: Proposals](REST-Service/API.md#proposals-write-gated-connector-tool-calls))
-with the WebUI's own credential: the GUI token the Electron app adds. In a
-plain browser the request carries only the session cookie, which the server
-does not accept for decisions pending the operator's ruling, so the card shows
-that refusal; see [Approval Proposals](#approval-proposals), "The WebUI
-decides as the local owner". A decided card offers neither.
+with the WebUI's own credential: the GUI token the Electron app adds, or in
+a plain browser the session cookie with `Sec-Fetch-Site: same-origin`, which
+the browser adds, and `X-AH-Requested-With: webui`, which the REST client
+sends; see [Approval Proposals](#approval-proposals), "The WebUI decides as
+the local owner" and "The WebUI's session cookie decides from the WebUI's own
+page". A decided card offers neither.
 
 - **Approve & Execute** asks for confirmation first, naming the tool and the
   amount, because the held call runs as soon as it is approved. An optional
@@ -2604,9 +2621,9 @@ decides as the local owner". A decided card offers neither.
   with its receipt, a failed or ambiguous execution included. The queue is
   reloaded, so a proposal that left the current filter leaves the list.
 - A refusal is shown on the card, beside the actions, with the server's
-  reason: `403` (no credential the server accepts, the session cookie
-  included, or an approval over the approver's spend envelope, which the
-  server escalated), `409` (another
+  reason: `403` (no credential the server accepts, such as an expired
+  session's cookie, or an approval over the approver's spend envelope, which
+  the server escalated), `409` (another
   decision came first: the queue is reloaded), `422` (no integration action
   is registered for the tool) and `400`. The card stays pending and can be
   decided again.

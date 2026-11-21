@@ -63,13 +63,13 @@
 //! requesting agent from performing the effect itself, and the agent reaches
 //! this API unauthenticated, so deciding as the local owner needs a secret in the
 //! sandbox-hidden connector proposal directory that the agent does not hold.
-//! On a single-user server the person's GUI token is a second proof
-//! (operator decision Q; [`crate::data_auth::proposal_decision_gui_token`]),
-//! which the daemon mints only for an unsandboxed peer. The WebUI's
-//! `ah_ui_session` cookie is refused for decisions while a sandboxed agent can
-//! read it from the browser's cookie store, pending the operator's ruling
-//! (`issues/2026-11-18-the-linux-sandbox-does-not-hide-browser-cookie-stores.org`).
-//! The decision records which proof was presented (`credential`). An
+//! On a single-user server the person's UI credentials are further proofs
+//! (operator decision Q; [`crate::data_auth::proposal_decision_ui_credential`]):
+//! the GUI token, which the daemon mints only for an unsandboxed peer, and the
+//! signed-in WebUI's `ah_ui_session` cookie from the WebUI's own page (the
+//! SDS5 CSRF rule), which no sandbox can read because the Linux sandbox hides
+//! the browsers' profile directories. The decision records which proof was
+//! presented (`credential`). An
 //! approval over the caller's envelope is refused (`403`) and escalated: the
 //! next chain level that covers the amount is notified and the attempt is
 //! recorded on the proposal.
@@ -98,7 +98,7 @@ use serde_json::{Value, json};
 
 use crate::ServerResult;
 use crate::config::DeploymentMode;
-use crate::data_auth::UiCredentialId;
+use crate::data_auth::ProposalDecisionUiCredential;
 use crate::error::ServerError;
 use crate::middleware::tenant::RequestPrincipal;
 use crate::operation_effects::{self, LookupOutcome, SendOutcome, StdioCallOutcome};
@@ -343,17 +343,20 @@ async fn org_context(
 }
 
 /// The proof of the local owner a decision carried, if any: the approver
-/// credential, or (operator decision Q) the person's GUI token
-/// ([`crate::data_auth::proposal_decision_gui_token`]). The value is what the
-/// decision records as its `credential`.
+/// credential, or (operator decision Q) the person's GUI token or WebUI
+/// session cookie ([`crate::data_auth::proposal_decision_ui_credential`]). The
+/// value is what the decision records as its `credential`.
 fn owner_credential(
     holds_approver_token: bool,
-    gui_token: Option<UiCredentialId>,
+    ui_credential: Option<&ProposalDecisionUiCredential>,
 ) -> Option<&'static str> {
     if holds_approver_token {
         return Some(proposal::OWNER_CREDENTIAL_APPROVER_TOKEN);
     }
-    gui_token.map(|_| proposal::OWNER_CREDENTIAL_GUI_TOKEN)
+    ui_credential.map(|credential| match credential {
+        ProposalDecisionUiCredential::GuiToken(_) => proposal::OWNER_CREDENTIAL_GUI_TOKEN,
+        ProposalDecisionUiCredential::WebuiSession(_) => proposal::OWNER_CREDENTIAL_WEBUI_SESSION,
+    })
 }
 
 /// Who is calling, and the org context their decision is checked against.
@@ -364,8 +367,8 @@ fn owner_credential(
 /// the context is the unrestricted one, **when it proves it**
 /// (`owner_credential`, from [`owner_credential`]); the third value is that
 /// proof, which the decision records. `presents_webui_cookie` only changes the
-/// refusal's reason, for a caller whose sole UI credential is the WebUI's
-/// cookie.
+/// refusal's reason, for a caller whose sole UI credential is a WebUI cookie
+/// the server did not accept.
 fn approver_for(
     principal: &RequestPrincipal,
     tenant: &TenantContext,
@@ -389,29 +392,28 @@ fn approver_for(
             // The requesting agent reaches this API unauthenticated too, so
             // being unauthenticated is not enough to be the owner: a
             // credential only the owner's own tools hold is (the approver
-            // credential, or the person's GUI token, which the daemon mints
-            // only for an unsandboxed peer).
+            // credential, the person's GUI token, which the daemon mints only
+            // for an unsandboxed peer, or the WebUI's session cookie, which
+            // the sandbox hides with the browser's profile).
             let Some(credential) = owner_credential else {
                 if presents_webui_cookie {
-                    // Operator decision Q accepted the WebUI's cookie on the
-                    // condition that no sandbox can reach it; a sandboxed
-                    // agent can read it from the browser's cookie store, so it
-                    // decides nothing until the operator rules
-                    // (issues/2026-11-18-the-linux-sandbox-does-not-hide-browser-cookie-stores.org).
+                    // A cookie the server did not accept: expired, or sent
+                    // without the WebUI's proof of its own page, as a
+                    // cross-site page's request would be (the SDS5 CSRF rule).
                     return Err(ServerError::Forbidden(
-                        "the WebUI session cookie (`ah_ui_session`) is not accepted for proposal \
-                         decisions: a sandboxed agent can read it from the browser's cookie store, \
-                         and deciding with it awaits the operator's ruling on that finding; \
-                         decide from the Agent Harbor desktop app, or with `ah proposals approve|reject`"
+                        "the WebUI session cookie (`ah_ui_session`) decides a proposal only when \
+                         the session is live and the request comes from the WebUI's own page \
+                         (Sec-Fetch-Site: same-origin and X-AH-Requested-With: webui); sign in \
+                         again with `ah webui --open`, or decide with `ah proposals approve|reject`"
                             .to_string(),
                     ));
                 }
                 return Err(ServerError::Forbidden(format!(
                     "deciding a proposal without signing in needs the local approver credential \
                      (the `{APPROVER_HEADER}` header, which `ah proposals approve|reject` reads \
-                     from {APPROVER_TOKEN_FILE} in the connector proposal directory) or the \
-                     Electron GUI's token; a sandboxed agent holds neither, so it cannot approve \
-                     its own proposal"
+                     from {APPROVER_TOKEN_FILE} in the connector proposal directory), the \
+                     Electron GUI's token or the signed-in WebUI's session; a sandboxed agent \
+                     holds none of them, so it cannot approve its own proposal"
                 )));
             };
             (
@@ -1485,11 +1487,11 @@ async fn decide(
     // The record names the workspace whose org context decides who may act.
     let known = store.get(&id).await.map_err(store_error)?;
     let org = org_context(&state, &tenant, &known.workspace_root).await?;
-    // Operator decision Q: the person's GUI token also proves the local owner
-    // (checked here, not only by the data-auth middleware, so that a handler
-    // called without it still refuses a forged token). The WebUI's cookie
-    // does not, pending the operator's ruling (`approver_for`).
-    let gui_token = crate::data_auth::proposal_decision_gui_token(&state, &headers);
+    // Operator decision Q: the person's GUI token, or the WebUI's cookie from
+    // the WebUI's own page, also proves the local owner (checked here, not
+    // only by the data-auth middleware, so that a handler called without it
+    // still refuses a forged credential).
+    let ui_credential = crate::data_auth::proposal_decision_ui_credential(&state, &headers);
     let presents_webui_cookie = crate::data_auth::presents_only_webui_session_cookie(&headers);
     let holds_approver_token =
         blocking(move || presents_approver_token(&headers, &credential_dir)).await?;
@@ -1497,7 +1499,7 @@ async fn decide(
         &principal,
         &tenant,
         org,
-        owner_credential(holds_approver_token, gui_token),
+        owner_credential(holds_approver_token, ui_credential.as_ref()),
         presents_webui_cookie,
     )?;
 
