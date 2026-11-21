@@ -714,7 +714,10 @@ Vec<BranchChange { branch, old, new }> }` is sent after the transaction
   channel of every organization's events, filtered by `org_id`;
   `MirrorReader` runs only a fixed list of reading commands (`cat-file`,
   `diff`, `diff-tree`, `log`, `merge-base`, `rev-list`, `rev-parse`, `show`,
-  …), with `GIT_NO_LAZY_FETCH=1` unless the consumer asks it to fetch missing
+  …), refusing the options that would make one of them write a file or read
+  outside the mirror (`--output`, `--no-index`, in full or abbreviated; added
+  by the stage 2 review, pending operator review), with
+  `GIT_NO_LAZY_FETCH=1` unless the consumer asks it to fetch missing
   objects, in which case each command holds the mirror's write lock; the
   checkout's object directory (`rev-parse --git-common-dir`) is passed as
   `GIT_ALTERNATE_OBJECT_DIRECTORIES` to each process and written nowhere.

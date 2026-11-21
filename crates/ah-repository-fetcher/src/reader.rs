@@ -125,6 +125,28 @@ const READ_ONLY_COMMANDS: &[&str] = &[
     "show-ref",
 ];
 
+/// Options of the [`READ_ONLY_COMMANDS`] that would make one write a file or
+/// read outside the mirror, which a [`MirrorReader`] refuses wherever they
+/// appear: `--output=<file>` makes the diff and log family write their
+/// output to a file
+/// (<https://git-scm.com/docs/git-diff#Documentation/git-diff.txt---outputltfilegt>),
+/// and `--no-index` makes `diff` compare two arbitrary paths instead of
+/// objects (<https://git-scm.com/docs/git-diff#Documentation/git-diff.txt-gitdiffoptions--no-index--ltpathgtltpathgt>).
+/// A consumer passing a ref or path it did not validate cannot turn a read
+/// into a write this way.
+const REFUSED_OPTIONS: &[&str] = &["--output", "--no-index"];
+
+/// Whether `arg` names one of the [`REFUSED_OPTIONS`], alone or as
+/// `<option>=<value>`, in full or abbreviated: Git's option parser accepts
+/// any unambiguous prefix of a long option (`--outp=<file>`;
+/// <https://git-scm.com/docs/gitcli#_enhanced_option_parser>).
+fn refused_option(arg: &str) -> bool {
+    let name = arg.split_once('=').map_or(arg, |(name, _)| name);
+    name.len() > 2
+        && name.starts_with("--")
+        && REFUSED_OPTIONS.iter().any(|option| option.starts_with(name))
+}
+
 /// Lazy fetching of missing objects for one reader.
 #[derive(Debug, Clone)]
 struct LazyFetch {
@@ -186,12 +208,15 @@ impl MirrorReader {
         self.alternate.as_deref()
     }
 
-    /// Run `args` (a read-only Git command, `READ_ONLY_COMMANDS`) in the
-    /// mirror and answer its stdout.
+    /// Run `args` (a read-only Git command, `READ_ONLY_COMMANDS`, without any
+    /// of the `REFUSED_OPTIONS`) in the mirror and answer its stdout.
     pub fn bytes(&self, args: &[&str]) -> anyhow::Result<Vec<u8>> {
         let command = args.first().copied().unwrap_or_default();
         if !READ_ONLY_COMMANDS.contains(&command) {
             anyhow::bail!("{command:?} is not a read-only Git command a mirror reader runs");
+        }
+        if let Some(option) = args.iter().skip(1).find(|arg| refused_option(arg)) {
+            anyhow::bail!("a mirror reader does not run Git with {option:?}");
         }
         if !self.lazy_enabled {
             return self.runner.bytes(Some(&self.mirror.path), args);
@@ -268,5 +293,34 @@ impl RepositoryFetcher {
             lazy_enabled: false,
             alternate: None,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn options_that_write_files_or_read_paths_are_refused() {
+        for refused in [
+            "--output",
+            "--output=/tmp/x",
+            "--outp=/tmp/x",
+            "--no-index",
+            "--no-inde",
+        ] {
+            assert!(refused_option(refused), "{refused}");
+        }
+        for allowed in [
+            "--outputs",
+            "--output-indicator-new=+",
+            "--oneline",
+            "--no-indent-heuristic",
+            "--",
+            "refs/rsf/heads/main",
+            "-o",
+        ] {
+            assert!(!refused_option(allowed), "{allowed}");
+        }
     }
 }

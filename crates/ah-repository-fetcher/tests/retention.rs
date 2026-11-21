@@ -197,6 +197,12 @@ async fn exercise(log: &mut TestLog, filter: MirrorFilter) {
         reader.bytes(&["update-ref", "refs/x", &local]).is_err(),
         "readers only read"
     );
+    let written = dir.path().join("written-by-a-reader");
+    let output = format!("--output={}", written.display());
+    assert!(
+        reader.bytes(&["log", "-p", &output, &local]).is_err() && !written.exists(),
+        "a read-only command cannot be made to write a file"
+    );
 
     // Maintenance with the copied commit pinned. In the blob-less mirror its
     // parents are promisor objects, outside the pack Git's repack writes, so
