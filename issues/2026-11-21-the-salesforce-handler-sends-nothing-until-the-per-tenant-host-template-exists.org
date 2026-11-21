@@ -1,0 +1,62 @@
+#+TITLE: The salesforce handler sends nothing until the per-tenant host template exists
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-21
+  :observed_in: agent-harbor @ 4cd00e203e (`saas-connectors`), code and spec reading for the operator's approval of 2026-11-21 (nothing was run)
+  :area: crates/ah-mcp-connector/src/connectors/salesforce.rs; ah-lib/extensions/salesforce-crm/extension.toml (=allowed_egress_hosts=)
+  :owner: Department SaaS Connectors (M5)
+  :END:
+
+  Filed as the condition of the operator's approval of 2026-11-21 (approved
+  2026-11-21 by operator, relayed by fm-mgr): the scope cuts of the approval
+  digest's group 9 were approved as the current scope on condition that each
+  gap is filed as an issue. This is the "Salesforce sending nothing until the
+  template exists" cut.
+
+* What the spec says
+
+  specs/Department-SaaS-Connectors.md § "Catalog of Built-In Department SaaS
+  Connectors", 2. Marketing, Growth & CRM: =salesforce-crm= offers bounded
+  SOQL reads, pipeline hygiene audits and renewal risk summaries, and
+  opportunity stage and call-prep note writes.
+
+  § "Marketing and CRM connector handlers", "Salesforce" (M5, approved
+  2026-11-21): Salesforce serves an org's REST API only from its My Domain
+  host and a connector's API base is a compile-time constant (§ The
+  connector server), so "until the per-tenant host template of § Manifest
+  Validation Rules is approved and implemented, =salesforce-crm= declares
+  only =login.salesforce.com=, and the =salesforce= handler has no client";
+  every call other than an argument check is a tool error stating that
+  nothing was sent. The template itself is agent-proposed, pending human
+  approval (§ Manifest Validation Rules).
+
+* Observed
+
+  The =salesforce= handler lists its tools and validates their arguments
+  (=build_soql= and the write argument checks), and answers every call with
+  the "nothing was sent" tool error. Its read and write functions
+  (=soql_query=, the hygiene audit, =update_opportunity_stage=,
+  =create_note=) exist and are tested in process against a supplied
+  =JsonApi=, but nothing in the shipped binary constructs one. The connector
+  ships in the catalog and can be enabled with =--with salesforce-crm=, and
+  it does nothing for the operator who enables it; =marketing-suite= leaves
+  it out (M5 Outstanding Tasks).
+
+* Expected
+
+  The catalog row works against an org's My Domain host: the per-tenant
+  host template approved and implemented (validation, broker resolution),
+  and a handler-side rule for a tenant API base (options listed in M5's
+  Outstanding Tasks). Until then the README, the skill and § "Catalog" should
+  tell an operator plainly that the connector is not functional, so enabling
+  it is not mistaken for a working integration.
+
+* Related
+
+  - issues/2026-11-21-cms-social-publisher-does-not-serve-ghost-or-self-hosted-wordpress-until-the-per-tenant-host-template-exists.org
+    (the same template).
+  - issues/2026-11-21-salesforce-soql-reads-only-four-objects-and-at-most-2000-rows-with-no-paging.org
+  - milestones/2026-10-22-Department-SaaS-Connectors.milestones.org, M5
+    (the per-tenant host template deliverable and Outstanding Task).
