@@ -70,7 +70,10 @@ keeps with an API key, with no `ah login` and no service of its own
 ([Self-Hosted-Fleet.md §3.2.1](../../specs/Self-Hosted-Fleet.md#321-headless-enrollment-through-the-per-user-daemon)):
 the module writes `/etc/agent-harbor/users/<account>.toml` (paths only), turns
 on lingering, and hands the daemon the vault passphrase file through
-`/etc/agent-harbor/users/<account>.env`.
+`/etc/agent-harbor/users/<account>.env`. A server with `joinVault = true` also
+makes the daemon join the account's vault as a new device, waiting only for
+`ah credentials device approve <FP>` on a trusted device
+([§3.2.2](../../specs/Self-Hosted-Fleet.md#322-declared-vault-device-enrollment-through-the-per-user-daemon)).
 
 ```nix
 services.agent-harbor.user-daemon = {
@@ -79,6 +82,7 @@ services.agent-harbor.user-daemon = {
     servers.hub = {
       url = "https://hub.example.com";
       apiKeyFile = "/run/secrets/agent-harbor-hub.key"; # outside the store
+      joinVault = true; # optional: join the vault; needs vaultPassphraseFile
     };
     vaultPassphraseFile = "/run/secrets/agent-harbor-vault-passphrase";
   };

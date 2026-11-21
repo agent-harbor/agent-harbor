@@ -18,12 +18,16 @@
 //! - [`contraction`]: sessions that keep only some of a starting point's
 //!   repositories, with the caches that follow them and the contraction
 //!   record of their admitted contract (NSP4).
+//! - [`delivery`]: a target's declaration of whether it offers reusable
+//!   images, the delivery path that follows, and delivering a session's
+//!   starting point as a bundle to a target that offers none (NSP7).
 
 #![deny(missing_docs)]
 
 pub mod catalog;
 pub mod contraction;
 pub mod definition;
+pub mod delivery;
 pub mod prepare;
 pub mod resolve;
 pub mod stale;
@@ -37,6 +41,11 @@ pub use contraction::{
 pub use definition::{
     CacheMode, DefinitionRefusal, RefusalReason, Selection, StartingPointDefinition,
     parse_definition,
+};
+pub use delivery::{
+    DeliveryBundle, DeliveryError, DeliveryPath, DeliveryReport, LocalTarget, SessionDelivery,
+    SshTarget, TargetChannel, TargetDeclaration, TargetOutput, choose_delivery, deliver,
+    export_delivery,
 };
 pub use prepare::{
     PreparationOutcome, PreparationRequest, PreparationState, PrepareError, Preparer, Publication,
