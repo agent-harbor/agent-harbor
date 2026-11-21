@@ -426,9 +426,17 @@ impl Fixture {
 /// cloud image, no Agent Harbor and no starting-point layer, reached over
 /// SSH on a loopback port forwarded by QEMU's user-mode network.
 pub struct PlainVm {
+    pub process: VmProcess,
+    pub target: SshTarget,
+}
+
+/// The QEMU process of a plain VM and its directory (overlay disk, seed,
+/// serial log); killed when dropped.
+pub struct VmProcess {
     pub dir: tempfile::TempDir,
     child: Child,
-    pub target: SshTarget,
+    /// The loopback port forwarded to the guest's port 22.
+    pub port: u16,
 }
 
 fn base_image() -> PathBuf {
@@ -464,16 +472,19 @@ fn check_base_image(path: &Path) {
     );
 }
 
-fn free_port() -> u16 {
+/// A loopback port nothing listens on now.
+pub fn free_port() -> u16 {
     std::net::TcpListener::bind("127.0.0.1:0")
         .and_then(|l| l.local_addr())
         .expect("port")
         .port()
 }
 
-impl PlainVm {
-    /// Boot a fresh VM named `name` and wait for SSH and cloud-init.
-    pub fn boot(name: &str) -> Self {
+impl VmProcess {
+    /// Start a fresh VM named `name` from the pinned base image, whose
+    /// cloud-init reads `user_data` (NoCloud), with the guest's SSH port
+    /// forwarded to `127.0.0.1:port`. Does not wait for it.
+    pub fn start(name: &str, user_data: &str, port: u16) -> Self {
         assert!(
             std::fs::metadata("/dev/kvm").is_ok(),
             "/dev/kvm is not usable on this host"
@@ -483,19 +494,7 @@ impl PlainVm {
             .prefix(&format!("nsp7-vm-{name}-"))
             .tempdir()
             .expect("vm dir");
-        let key = dir.path().join("key");
-        run(
-            Command::new("ssh-keygen")
-                .args(["-q", "-t", "ed25519", "-N", "", "-f"])
-                .arg(&key),
-            "ssh-keygen",
-        );
-        let public = std::fs::read_to_string(key.with_extension("pub")).expect("pub");
-        std::fs::write(
-            dir.path().join("user-data"),
-            format!("#cloud-config\nssh_authorized_keys:\n  - {}\npackage_update: false\npackage_upgrade: false\n", public.trim()),
-        )
-        .expect("user-data");
+        std::fs::write(dir.path().join("user-data"), user_data).expect("user-data");
         std::fs::write(
             dir.path().join("meta-data"),
             format!("instance-id: nsp7-{name}\nlocal-hostname: nsp7-{name}\n"),
@@ -517,7 +516,6 @@ impl PlainVm {
                 .arg("20G"),
             "qemu-img create",
         );
-        let port = free_port();
         let child = Command::new("qemu-system-x86_64")
             .args([
                 "-enable-kvm",
@@ -544,17 +542,67 @@ impl PlainVm {
             .stderr(Stdio::null())
             .spawn()
             .expect("qemu-system-x86_64");
+        Self { dir, child, port }
+    }
+
+    /// The exit status, when QEMU has exited.
+    pub fn exited(&mut self) -> Option<std::process::ExitStatus> {
+        self.child.try_wait().ok().flatten()
+    }
+
+    /// The serial log, for a failure's diagnostic.
+    pub fn serial_log(&self) -> PathBuf {
+        self.dir.path().join("serial.log")
+    }
+}
+
+impl Drop for VmProcess {
+    fn drop(&mut self) {
+        // Our own child: QEMU started above.
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl PlainVm {
+    /// Boot a fresh VM named `name` and wait for SSH and cloud-init.
+    pub fn boot(name: &str) -> Self {
+        let key_dir = tempfile::Builder::new()
+            .prefix(&format!("nsp7-key-{name}-"))
+            .tempdir()
+            .expect("key dir");
+        let key = key_dir.path().join("key");
+        run(
+            Command::new("ssh-keygen")
+                .args(["-q", "-t", "ed25519", "-N", "", "-f"])
+                .arg(&key),
+            "ssh-keygen",
+        );
+        let public = std::fs::read_to_string(key.with_extension("pub")).expect("pub");
+        let port = free_port();
+        let process = VmProcess::start(
+            name,
+            &format!(
+                "#cloud-config\nssh_authorized_keys:\n  - {}\npackage_update: false\npackage_upgrade: false\n",
+                public.trim()
+            ),
+            port,
+        );
+        // The key lives beside the VM's own files.
+        let kept = process.dir.path().join("key");
+        std::fs::rename(&key, &kept).expect("keep the key");
         let mut vm = Self {
             target: SshTarget {
                 declaration: TargetDeclaration::without_images(format!("local-vm/{name}")),
                 host: "127.0.0.1".to_string(),
                 port,
                 user: "ubuntu".to_string(),
-                key,
+                key: kept,
                 known_hosts: None,
+                host_key_alias: None,
+                session_account: None,
             },
-            dir,
-            child,
+            process,
         };
         let deadline = Instant::now() + Duration::from_secs(600);
         loop {
@@ -563,10 +611,10 @@ impl PlainVm {
                     break;
                 }
             }
-            if let Ok(Some(status)) = vm.child.try_wait() {
+            if let Some(status) = vm.process.exited() {
                 panic!(
                     "the VM exited before SSH came up ({status}); serial: {}",
-                    vm.dir.path().join("serial.log").display()
+                    vm.process.serial_log().display()
                 );
             }
             assert!(
@@ -636,10 +684,23 @@ impl PlainVm {
         workspace: &Path,
         repo: &str,
     ) -> (i32, String, Option<Value>) {
+        self.build_as(activate, workspace, repo, None)
+    }
+
+    /// [`Self::build`] as `user` (`runuser`), or as root with `None`. The
+    /// report and the log are written where the user can.
+    pub fn build_as(
+        &mut self,
+        activate: &str,
+        workspace: &Path,
+        repo: &str,
+        user: Option<&str>,
+    ) -> (i32, String, Option<Value>) {
         let report = format!("/var/tmp/nsp7-report-{repo}.json");
+        let runas = user.map(|u| format!("runuser -u '{u}' -- ")).unwrap_or_default();
         let script = format!(
-            "rm -f '{report}'\n\
-             env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin bash -c \
+            "rm -f '{report}' /var/tmp/nsp7-build-{repo}.log\n\
+             {runas}env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin bash -c \
              '. \"$0\" && cd \"$1\" && exec repro build --measure=trace,cache-evidence --write-report=\"$2\"' \
              '{activate}' '{dir}' '{report}' > /var/tmp/nsp7-build-{repo}.log 2>&1\n\
              echo \"status=$?\"\ncat /var/tmp/nsp7-build-{repo}.log\necho '-----REPORT-----'\ncat '{report}' 2>/dev/null || true\n",
@@ -654,14 +715,6 @@ impl PlainVm {
             .unwrap_or(-1);
         let report = serde_json::from_str(report.trim()).ok();
         (status, head.to_string(), report)
-    }
-}
-
-impl Drop for PlainVm {
-    fn drop(&mut self) {
-        // Our own child: QEMU started above.
-        let _ = self.child.kill();
-        let _ = self.child.wait();
     }
 }
 

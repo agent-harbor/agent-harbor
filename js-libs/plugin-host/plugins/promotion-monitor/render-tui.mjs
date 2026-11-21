@@ -43,9 +43,11 @@ import {
 export const WIDE_MIN_COLS = 60;
 
 /**
- * The box assumed until the host tells the worker its size: the Analytics band
- * of an 80-column terminal (the screen's border takes 2 columns, the tab strip
- * 1 of the band's 7 rows).
+ * The box {@link renderTui} lays out for when its caller passes none: the
+ * Analytics band of an 80-column terminal (the screen's border takes 2
+ * columns, the tab strip 1 of the band's 7 rows). The plugin itself always
+ * passes a box: the one the host last reported (PF-AREQ3), else its `minSize`
+ * (`index.mjs`); the StoryBook stories pass the band sizes they show.
  */
 export const DEFAULT_TUI_BOX = Object.freeze({ cols: 78, rows: 6 });
 
@@ -113,15 +115,42 @@ export function fitLine(segments, cols) {
   return out;
 }
 
-/** @param {PanelState} state */
-function titleLine(state) {
+/**
+ * The title line: the repository count, the last refresh and the filter. The
+ * last refresh must stay readable in a narrow box (PMON-M2: "the last refresh
+ * time shown"), so the line takes the first of these forms that fits `cols`,
+ * shortening the words around the time before the time itself: the full
+ * `refreshed YYYY-MM-DD HH:MM UTC` followed by the next read's
+ * `next HH:MM UTC` when the panel polls, the same without the next read, then `refreshed HH:MM UTC`, then
+ * `HH:MM UTC` with the count as a bare number; the last form is cut if even it
+ * does not fit.
+ *
+ * @param {PanelState} state
+ * @param {number} cols
+ * @returns {Segment[]}
+ */
+function titleLine(state, cols) {
   const at = formatUtc(state.refreshedAt);
-  const meta = [`${state.rows.length} repos`, at ? `refreshed ${at}` : 'not refreshed yet'];
-  if (state.filter !== null) meta.push(`filter ${state.filter}`);
-  return [
+  const next = formatUtc(state.nextRefreshAt);
+  const n = state.rows.length;
+  const filter = state.filter !== null ? [`filter ${state.filter}`] : [];
+  /** @type {string[][]} */
+  const forms = at
+    ? [
+        ...(next ? [[`${n} repos`, `refreshed ${at}`, `next ${next.slice(11)}`, ...filter]] : []),
+        [`${n} repos`, `refreshed ${at}`, ...filter],
+        [`${n} repos`, `refreshed ${at.slice(11)}`, ...filter],
+        [`${n} repos`, at.slice(11), ...filter],
+        [String(n), at.slice(11), ...filter],
+      ]
+    : [[`${n} repos`, 'not refreshed yet', ...filter]];
+  const line = (/** @type {string[]} */ meta) => [
     { text: 'Promotions', sgr: '1' },
     { text: `  ${meta.join(' · ')}`, sgr: '90' },
   ];
+  const width = (/** @type {Segment[]} */ segs) => segs.reduce((w, x) => w + [...x.text].length, 0);
+  const fitting = forms.map(line).find(segs => width(segs) <= cols);
+  return fitting ?? line(/** @type {string[]} */ (forms[forms.length - 1]));
 }
 
 /**
@@ -249,7 +278,7 @@ export function renderTui(state, box = DEFAULT_TUI_BOX) {
   const cols = Math.max(1, Math.floor(box.cols));
   const height = Math.max(1, Math.floor(box.rows));
   /** @type {Segment[][]} */
-  const lines = [titleLine(state), ...bannerLines(state)].slice(0, height);
+  const lines = [titleLine(state, cols), ...bannerLines(state)].slice(0, height);
 
   const left = () => height - lines.length;
   const groups = countGroups(state);

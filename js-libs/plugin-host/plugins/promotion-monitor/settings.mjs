@@ -119,10 +119,13 @@ export class Poller {
    *   run: () => Promise<void>,
    *   setTimer?: (fn: () => void, ms: number) => unknown,
    *   clearTimer?: (handle: unknown) => void,
-   * }} deps
+   *   onSchedule?: (ms: number) => void,
+   * }} deps `onSchedule` is told the delay of each poll it arms (after a run,
+   *   and when the interval changes), so the panel can show its next read
    */
-  constructor({ run, setTimer, clearTimer }) {
+  constructor({ run, setTimer, clearTimer, onSchedule }) {
     this.run = run;
+    this.onSchedule = onSchedule ?? (() => {});
     this.setTimer = setTimer ?? ((fn, ms) => setTimeout(fn, ms));
     this.clearTimer =
       clearTimer ?? (handle => clearTimeout(/** @type {ReturnType<typeof setTimeout>} */ (handle)));
@@ -204,6 +207,7 @@ export class Poller {
       this.scheduledMs = null;
       void this.fire();
     }, this.intervalMs);
+    this.onSchedule(this.intervalMs);
   }
 
   /** @private */

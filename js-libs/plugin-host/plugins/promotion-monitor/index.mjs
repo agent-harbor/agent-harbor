@@ -11,8 +11,15 @@
  * (`render-web.mjs`) and the TUI frame (`render-tui.mjs`). PMON-P1 shows those
  * renderers as StoryBook prototypes. Its settings are plugin options the host
  * passes (`settings.mjs`); it polls at the `refresh-interval` option and applies
- * a changed option without a restart (PMON-M2). Owning sessions and the inbox
- * items (`inbox-items.mjs`) are wired in PMON-M3.
+ * a changed option without a restart (PMON-M2), and both frames show the last
+ * refresh and the next read. The TUI frame is laid out for the box the host
+ * reports (PF-AREQ3): the wide layout from 60 columns, the counts per phase
+ * below. Owning sessions and the inbox items (`inbox-items.mjs`) are wired in
+ * PMON-M3; until then the Session column shows "—".
+ *
+ * For the live tests the host's environment may name recorded GitHub
+ * responses (`AH_PLUGIN_HTTP_FIXTURES`, `fixture-reader.mjs`), read instead of
+ * the network.
  *
  * Like every plugin it runs only when the server enables `experimental.plugins`
  * and the plugin is installed with its capabilities granted.
@@ -26,6 +33,7 @@ import { panelState, reduceEvent } from './panel-state.mjs';
 import { PANEL_ID, renderWeb } from './render-web.mjs';
 import { renderTui } from './render-tui.mjs';
 import { Poller, monitorSettings, sameRepos } from './settings.mjs';
+import { recordingFromEnv, replayFetch } from './fixture-reader.mjs';
 
 /**
  * Read and classify every repository.
@@ -96,6 +104,9 @@ export function boxOfResize(event) {
  * @property {(fn: () => void, ms: number) => unknown} [setTimer]
  * @property {(handle: unknown) => void} [clearTimer]
  * @property {() => number} [now]
+ * @property {Record<string, string | undefined>} [env] the host's environment
+ *   (default `process.env`), read for `AH_PLUGIN_HTTP_FIXTURES` only (see
+ *   `fixture-reader.mjs`)
  */
 
 /**
@@ -116,9 +127,16 @@ export async function activate(ctx, deps = {}) {
     title: 'Promotions',
     minSize: { w: PANEL_MIN_SIZE.w, h: PANEL_MIN_SIZE.h },
   });
-  const now = deps.now ?? (() => Date.now());
+  // A recording the host's environment selects (the live tests; never set in
+  // production) replaces GitHub, and its capture clock replaces the wall clock,
+  // so the phases are the ones the capture had.
+  const recording = deps.reader ? null : recordingFromEnv(deps.env ?? process.env);
+  const now = deps.now ?? (recording ? () => recording.clockMs : () => Date.now());
 
-  let state = panelState();
+  // Owning sessions are not read before PMON-M3, so every state says they are
+  // unknown and the Session column shows "—".
+  const sessionsKnown = false;
+  let state = panelState({ sessionsKnown });
   // The TUI box the host last reported; until then the panel's minSize.
   let tuiBox = MIN_SIZE_TUI_BOX;
   const show = (/** @type {typeof state} */ next) => {
@@ -148,28 +166,56 @@ export async function activate(ctx, deps = {}) {
 
   const refresh = async () => {
     const repos = settings.repos;
+    if (!reader && recording) {
+      reader = createGithubReader({ token: 'recorded', fetch: replayFetch(recording) });
+    }
     if (!reader) {
       const token = ctx.secret('github_token');
       if (!token) {
         poller.stop();
         show(
-          panelState({ status: 'forge-error', message: 'The github_token secret is not granted.' }),
+          panelState({
+            status: 'forge-error',
+            message: 'The github_token secret is not granted.',
+            sessionsKnown,
+          }),
         );
         return;
       }
       reader = createGithubReader({ token });
     }
     // Only the first read shows the loading state; a refresh keeps the rows.
-    if (state.rows.length === 0) show(panelState({ status: 'loading', filter: state.filter }));
+    if (state.rows.length === 0) {
+      show(panelState({ status: 'loading', filter: state.filter, sessionsKnown }));
+    }
     try {
       const rows = await collectRows(reader, repos, now());
-      show(panelState({ rows, refreshedAt: new Date(now()).toISOString(), filter: state.filter }));
+      show(
+        panelState({
+          rows,
+          refreshedAt: new Date(now()).toISOString(),
+          // The poller arms the next read at its interval once this run ends.
+          nextRefreshAt: new Date(now() + poller.intervalMs).toISOString(),
+          filter: state.filter,
+          sessionsKnown,
+        }),
+      );
     } catch (err) {
+      // A failed refresh keeps the rows of the last one that worked and its
+      // time, so the panel still says how fresh what it shows is.
+      const why = err instanceof Error ? err.message : String(err);
       show(
         panelState({
           status: 'forge-error',
-          message: `Reading GitHub failed: ${err instanceof Error ? err.message : String(err)}`,
+          message:
+            state.rows.length > 0
+              ? `Reading GitHub failed: ${why}. Showing the last refresh.`
+              : `Reading GitHub failed: ${why}`,
+          rows: state.rows,
+          refreshedAt: state.refreshedAt,
+          nextRefreshAt: new Date(now() + poller.intervalMs).toISOString(),
           filter: state.filter,
+          sessionsKnown,
         }),
       );
     }
@@ -179,11 +225,20 @@ export async function activate(ctx, deps = {}) {
     run: refresh,
     ...(deps.setTimer ? { setTimer: deps.setTimer } : {}),
     ...(deps.clearTimer ? { clearTimer: deps.clearTimer } : {}),
+    // A poll armed for another time than the frame shows (the interval
+    // changed): show the new next read. A run's own arming matches the time
+    // its frame already shows, so it pushes nothing more.
+    onSchedule: (/** @type {number} */ ms) => {
+      const next = now() + ms;
+      const shown = state.nextRefreshAt === null ? NaN : Date.parse(state.nextRefreshAt);
+      if (state.status === 'loading' || Math.abs(next - shown) < 1000) return;
+      show({ ...state, nextRefreshAt: new Date(next).toISOString() });
+    },
   });
 
   const unconfigured = () => {
     poller.stop();
-    show(panelState({ message: 'No repositories configured.', filter: state.filter }));
+    show(panelState({ message: 'No repositories configured.', filter: state.filter, sessionsKnown }));
   };
 
   if (typeof ctx.onOptionsChanged === 'function') {

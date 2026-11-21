@@ -245,3 +245,298 @@ fn a_projection_opens_only_on_its_device_and_only_for_its_launch() {
         Err(VaultError::DeviceNotFound(_))
     ));
 }
+
+// -----------------------------------------------------------------------------
+// Moving a held vault aside (Self-Hosted-Fleet.md §3.2.2)
+// -----------------------------------------------------------------------------
+
+/// A per-test log file (AGENTS.md: each test writes its own; it is kept only
+/// when the test fails, and its path is in the failure message).
+struct TestLog(std::path::PathBuf);
+
+impl TestLog {
+    fn new(name: &str) -> Self {
+        let path = std::env::temp_dir().join(format!(
+            "ah-vault-move-aside-{name}-{}.log",
+            std::process::id()
+        ));
+        std::fs::write(&path, format!("{name}\n")).unwrap();
+        Self(path)
+    }
+
+    fn record(&self, line: impl AsRef<str>) {
+        use std::io::Write as _;
+        let mut file = std::fs::OpenOptions::new().append(true).open(&self.0).unwrap();
+        writeln!(file, "{}", line.as_ref()).unwrap();
+    }
+
+    fn context(&self) -> String {
+        let size = std::fs::metadata(&self.0).map(|m| m.len()).unwrap_or(0);
+        format!("log: {} ({size} bytes)", self.0.display())
+    }
+}
+
+impl Drop for TestLog {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+}
+
+/// A grant from `approver` for a fresh keypair, with that keypair.
+fn grant_from(approver: &mut Vault) -> (ah_vault::GeneratedDevice, EnrollmentGrant) {
+    let generated = generate_device();
+    let request = new_enrollment_request(&generated, "device-b");
+    let grant = approver
+        .approve_enrollment_grant(&request, &request.computed_fingerprint())
+        .unwrap();
+    (generated, grant)
+}
+
+/// A host whose `umk.json` is a symlink into a secrets mount holding a copy of
+/// device A's: the join moves the **link** aside (its target is untouched and
+/// still a copy of A's), writes this device's own `umk.json` as a regular file,
+/// keeps the sealed objects, and leaves a device whose vault its own
+/// passphrase opens.
+#[cfg(unix)]
+#[test]
+fn a_symlinked_copy_is_moved_aside_and_its_target_is_untouched() {
+    let log = TestLog::new("symlinked-copy");
+    let dir_a = tempfile::tempdir().unwrap();
+    let mut a = Vault::open(dir_a.path().join("credentials"));
+    a.create_first_device(PASS_A, "device-a").unwrap();
+    a.seal_registry_credential("work", "claude", br#"{"token":"invented-secret-value"}"#)
+        .unwrap();
+
+    let dir_b = tempfile::tempdir().unwrap();
+    let secrets = dir_b.path().join("secrets");
+    std::fs::create_dir_all(&secrets).unwrap();
+    let target = secrets.join("umk.json");
+    std::fs::copy(a.paths().umk_file(), &target).unwrap();
+    let target_before = std::fs::read(&target).unwrap();
+    let b_vault = dir_b.path().join("credentials").join("vault");
+    std::fs::create_dir_all(b_vault.join("objects")).unwrap();
+    std::os::unix::fs::symlink(&target, b_vault.join("umk.json")).unwrap();
+    let object = format!("{}.json", object_id("work", "claude"));
+    std::fs::copy(
+        a.paths().objects_dir().join(&object),
+        b_vault.join("objects").join(&object),
+    )
+    .unwrap();
+
+    let mut b = Vault::open(dir_b.path().join("credentials"));
+    assert!(b.is_initialized() && !b.is_device(), "{}", log.context());
+    assert!(
+        !b.opens_as_this_device(PASS_A).unwrap(),
+        "a copy is not a device"
+    );
+    let (generated, grant) = grant_from(&mut a);
+    let moved = b
+        .join_with_grant_moving_aside(generated, &grant, PASS_B)
+        .unwrap()
+        .expect("the copy was moved aside");
+    log.record(format!("moved aside to {}", moved.display()));
+
+    assert!(
+        moved.starts_with(b_vault.join("displaced")),
+        "{}",
+        log.context()
+    );
+    let moved_link = moved.join("umk.json");
+    assert!(
+        std::fs::symlink_metadata(&moved_link).unwrap().file_type().is_symlink(),
+        "the link itself was moved: {}",
+        log.context()
+    );
+    assert_eq!(std::fs::read_link(&moved_link).unwrap(), target);
+    assert_eq!(
+        std::fs::read(&target).unwrap(),
+        target_before,
+        "target untouched"
+    );
+    let own = std::fs::symlink_metadata(b_vault.join("umk.json")).unwrap();
+    assert!(own.file_type().is_file(), "own umk.json is a regular file");
+    assert!(b.is_device());
+    assert!(b.opens_as_this_device(PASS_B).unwrap());
+    assert!(
+        !b.opens_as_this_device(PASS_A).unwrap(),
+        "only B's passphrase opens it"
+    );
+    assert!(
+        b_vault.join("objects").join(&object).is_file(),
+        "objects stay"
+    );
+    b.lock();
+    b.unlock(PASS_B).unwrap();
+    let sealed = b.read_sealed_object(&object_id("work", "claude")).unwrap().unwrap();
+    assert!(contains(
+        &b.open_sealed_object(&sealed).unwrap(),
+        b"invented-secret-value"
+    ));
+}
+
+/// A whole vault directory of another device placed on this host (its
+/// `this-device.json` included) does not open under this host's passphrase as
+/// its own; the join moves every membership file aside, together, into one
+/// directory, and a second join moves this device's into another.
+#[test]
+fn a_foreign_device_vault_is_moved_aside_whole() {
+    let log = TestLog::new("foreign-device-vault");
+    let dir_a = tempfile::tempdir().unwrap();
+    let mut a = Vault::open(dir_a.path().join("credentials"));
+    a.create_first_device(PASS_A, "device-a").unwrap();
+
+    let dir_b = tempfile::tempdir().unwrap();
+    let b_vault = dir_b.path().join("credentials").join("vault");
+    std::fs::create_dir_all(&b_vault).unwrap();
+    for name in ["umk.json", "this-device.json", "devices.json"] {
+        std::fs::copy(a.paths().vault_dir().join(name), b_vault.join(name)).unwrap();
+    }
+    let mut b = Vault::open(dir_b.path().join("credentials"));
+    assert!(b.is_device());
+    assert!(
+        !b.opens_as_this_device(PASS_B).unwrap(),
+        "{}",
+        log.context()
+    );
+    assert!(
+        matches!(
+            b.join_with_grant(generate_device(), &grant_from(&mut a).1, PASS_B),
+            Err(VaultError::AlreadyExists)
+        ),
+        "the plain join still refuses a device"
+    );
+
+    let (generated, grant) = grant_from(&mut a);
+    let moved = b.join_with_grant_moving_aside(generated, &grant, PASS_B).unwrap().unwrap();
+    log.record(format!("moved aside to {}", moved.display()));
+    for name in ["umk.json", "this-device.json", "devices.json"] {
+        assert!(
+            moved.join(name).is_file(),
+            "{name} moved: {}",
+            log.context()
+        );
+    }
+    assert!(b.opens_as_this_device(PASS_B).unwrap());
+
+    // A further move gets a directory of its own, never the first one.
+    let again = b.move_membership_aside().unwrap().unwrap();
+    assert_ne!(again, moved);
+    assert!(moved.join("umk.json").is_file(), "the first backup is kept");
+    assert!(!b.has_membership_files());
+}
+
+/// A grant from another vault than the one a host holds is refused before
+/// anything moves: the copy stays where it was, and no backup is made.
+#[test]
+fn a_grant_from_another_vault_moves_nothing() {
+    let log = TestLog::new("another-vault");
+    let dir_a = tempfile::tempdir().unwrap();
+    let mut a = Vault::open(dir_a.path().join("credentials"));
+    a.create_first_device(PASS_A, "device-a").unwrap();
+    let dir_other = tempfile::tempdir().unwrap();
+    let mut other = Vault::open(dir_other.path().join("credentials"));
+    other.create_first_device("another-vault-passphrase", "other").unwrap();
+
+    let dir_b = tempfile::tempdir().unwrap();
+    let b_vault = dir_b.path().join("credentials").join("vault");
+    std::fs::create_dir_all(&b_vault).unwrap();
+    std::fs::copy(a.paths().umk_file(), b_vault.join("umk.json")).unwrap();
+    let before = std::fs::read(b_vault.join("umk.json")).unwrap();
+
+    let (generated, grant) = grant_from(&mut other);
+    let mut b = Vault::open(dir_b.path().join("credentials"));
+    let refused = b.join_with_grant_moving_aside(generated, &grant, PASS_B);
+    log.record(format!("{refused:?}"));
+    assert!(
+        matches!(&refused, Err(VaultError::Malformed(reason)) if reason.contains("another vault")),
+        "{}",
+        log.context()
+    );
+    assert_eq!(std::fs::read(b_vault.join("umk.json")).unwrap(), before);
+    assert!(!b_vault.join("displaced").exists(), "nothing was moved");
+}
+
+/// A host whose whole `vault/` directory is a symlink into a shared mount
+/// holding a copy of A's vault: the join refuses to move anything, since every
+/// rename and write would land in the shared copy. The target is untouched and
+/// no backup directory is made in it.
+#[cfg(unix)]
+#[test]
+fn a_symlinked_vault_directory_is_never_written_through() {
+    let log = TestLog::new("symlinked-vault-dir");
+    let dir_a = tempfile::tempdir().unwrap();
+    let mut a = Vault::open(dir_a.path().join("credentials"));
+    a.create_first_device(PASS_A, "device-a").unwrap();
+
+    let dir_b = tempfile::tempdir().unwrap();
+    let shared = dir_b.path().join("shared-vault");
+    std::fs::create_dir_all(&shared).unwrap();
+    std::fs::copy(a.paths().umk_file(), shared.join("umk.json")).unwrap();
+    let before = std::fs::read(shared.join("umk.json")).unwrap();
+    let credentials = dir_b.path().join("credentials");
+    std::fs::create_dir_all(&credentials).unwrap();
+    std::os::unix::fs::symlink(&shared, credentials.join("vault")).unwrap();
+
+    let mut b = Vault::open(&credentials);
+    assert!(b.vault_dir_is_symlink(), "{}", log.context());
+    let (generated, grant) = grant_from(&mut a);
+    let refused = b.join_with_grant_moving_aside(generated, &grant, PASS_B);
+    log.record(format!("{refused:?}"));
+    assert!(
+        matches!(&refused, Err(VaultError::Malformed(reason)) if reason.contains("symlink")),
+        "{}",
+        log.context()
+    );
+    assert_eq!(std::fs::read(shared.join("umk.json")).unwrap(), before);
+    assert!(!shared.join("displaced").exists(), "nothing was moved");
+    assert!(
+        !shared.join("this-device.json").exists(),
+        "nothing was written"
+    );
+}
+
+/// A pending request can be saved beside a foreign device vault (one the
+/// caller found is not this device's own), while the plain save still refuses
+/// a host that has a `this-device.json`.
+#[test]
+fn a_pending_request_is_saved_beside_a_foreign_device_vault() {
+    let dir_a = tempfile::tempdir().unwrap();
+    let mut a = Vault::open(dir_a.path().join("credentials"));
+    a.create_first_device(PASS_A, "device-a").unwrap();
+    let dir_b = tempfile::tempdir().unwrap();
+    let b_vault = dir_b.path().join("credentials").join("vault");
+    std::fs::create_dir_all(&b_vault).unwrap();
+    for name in ["umk.json", "this-device.json", "devices.json"] {
+        std::fs::copy(a.paths().vault_dir().join(name), b_vault.join(name)).unwrap();
+    }
+    let b = Vault::open(dir_b.path().join("credentials"));
+    assert!(!b.opens_as_this_device(PASS_B).unwrap());
+
+    let generated = generate_device();
+    let request = new_enrollment_request(&generated, "device-b");
+    let pending = ah_vault::PendingDeviceEnrollment::seal(
+        &generated,
+        &request,
+        "https://hub.example",
+        None,
+        0,
+        PASS_B,
+    )
+    .unwrap();
+    assert!(matches!(
+        b.save_pending_enrollment(&pending),
+        Err(VaultError::AlreadyExists)
+    ));
+    b.save_pending_enrollment_beside_foreign_vault(&pending).unwrap();
+    assert_eq!(
+        b.pending_enrollment().unwrap().map(|saved| saved.request.id),
+        Some(request.id)
+    );
+    // The foreign vault itself is untouched.
+    assert_eq!(
+        std::fs::read(b_vault.join("this-device.json")).unwrap(),
+        std::fs::read(a.paths().this_device_file()).unwrap()
+    );
+}

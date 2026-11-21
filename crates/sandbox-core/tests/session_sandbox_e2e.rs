@@ -2003,3 +2003,183 @@ async fn launcher_points_pwd_at_the_directory_it_entered() {
         "PWD must name the workspace the command started in, not {pwd:?}"
     );
 }
+
+/// Launch `sh -c script root rw ro other` in the static posture with
+/// `hidden` blacklisted (or nothing, for a control), `rw` bound read-write and
+/// `ro` bound read-only onto itself, the way `ah agent start --blacklist
+/// --mount-rw --mount-ro` configures it (`readonly_bind_mounts`, `bind_mounts`).
+async fn path_class_launch(
+    log: &mut TestLog,
+    hidden: Option<&Path>,
+    workspace: &Path,
+    rw: &Path,
+    ro: &Path,
+    script: &str,
+    args: &[&Path],
+) -> SandboxOutput {
+    use sandbox_core::{FilesystemConfig, NamespaceConfig, ProcessConfig, ProcessManager};
+
+    let string = |p: &Path| p.to_str().expect("UTF-8 test path").to_string();
+    let sh = host_tool("sh").expect("sh is required on PATH");
+    let mut command = vec![
+        string(&sh),
+        "-c".to_string(),
+        script.to_string(),
+        "probe".to_string(),
+    ];
+    command.extend(args.iter().map(|p| string(p)));
+    let process_config = ProcessConfig {
+        command,
+        working_dir: Some(string(workspace)),
+        env: vec![("PATH".to_string(), host_path())],
+        net_isolation: true,
+        ..ProcessConfig::default()
+    };
+    let uid = nix::unistd::getuid().as_raw();
+    let gid = nix::unistd::getgid().as_raw();
+    let namespace_config = NamespaceConfig {
+        user_ns: true,
+        mount_ns: true,
+        pid_ns: true,
+        uts_ns: true,
+        ipc_ns: true,
+        net_ns: true,
+        time_ns: false,
+        uid_map: Some(format!("{uid} {uid} 1")),
+        gid_map: Some(format!("{gid} {gid} 1")),
+    };
+    let filesystem_config = FilesystemConfig {
+        readonly_paths: Vec::new(),
+        bind_mounts: vec![
+            (string(workspace), string(workspace)),
+            (string(rw), string(rw)),
+        ],
+        working_dir: Some(string(workspace)),
+        overlay_paths: Vec::new(),
+        blacklist_paths: hidden.map(|h| vec![string(h)]).unwrap_or_default(),
+        session_state_dir: None,
+        static_mode: true,
+        ipc_endpoint_dirs: Vec::new(),
+        readonly_bind_mounts: vec![(string(ro), string(ro))],
+        hidden_paths: Vec::new(),
+    };
+    log.note(format!(
+        "hidden={hidden:?} rw={rw:?} ro={ro:?} args={args:?}"
+    ));
+    let output = ProcessManager::with_config(process_config)
+        .with_namespace_config(namespace_config)
+        .with_filesystem_config(filesystem_config)
+        .with_environment_policy(sandbox_core::ProcessEnvironmentPolicy::Inherit)
+        .spawn_captured()
+        .await
+        .expect("launch")
+        .wait_with_output_timeout(Duration::from_secs(60))
+        .await
+        .expect("wait");
+    log.record("path-class launch", &output);
+    output
+}
+
+/// Path-class precedence below a hidden root (`ah agent start --blacklist
+/// ROOT --mount-rw ROOT/own-report --mount-ro ROOT/own-trace`; a REST task's
+/// `blacklist-paths`, `rw-paths` and `ro-paths`): the read-write carve-out is
+/// readable and writable, the read-only one readable and not writable, and the
+/// root shows nothing else: a sibling's file is not readable and its bytes
+/// appear nowhere in the output. Control: the same launch with nothing hidden
+/// reads the sibling's file, so the probe can see a leak.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn carve_outs_under_a_hidden_root_keep_their_class_and_hide_their_siblings() {
+    let mut log =
+        TestLog::new("carve_outs_under_a_hidden_root_keep_their_class_and_hide_their_siblings");
+    if !host_supports_unprivileged_sandboxes(&mut log) {
+        return;
+    }
+    // Not under /tmp, which the sandbox replaces with a private tmpfs.
+    let base = tempfile::Builder::new()
+        .prefix("path-classes-")
+        .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
+        .expect("base");
+    let base = std::fs::canonicalize(base.path()).unwrap();
+    let workspace = base.join("workspace");
+    let root = base.join("root");
+    let (rw, ro, other) = (
+        root.join("own-report"),
+        root.join("own-trace"),
+        root.join("other-task"),
+    );
+    for dir in [&workspace, &rw, &ro, &other] {
+        std::fs::create_dir_all(dir).expect("directory");
+    }
+    std::fs::write(ro.join("trace.ct"), "OWN-TRACE-BYTES").expect("own trace");
+    std::fs::write(rw.join("in"), "OWN-REPORT-INPUT").expect("own report input");
+    let secret = format!("OTHER-TASK-SECRET-{}", std::process::id());
+    std::fs::write(other.join("secret"), &secret).expect("sibling's file");
+
+    let script = r#"
+root=$1 rw=$2 ro=$3 other=$4
+cat "$ro/trace.ct"; s=$?; echo; echo "ro-read=$s"
+( echo x > "$ro/new" ) 2>/dev/null; echo "ro-write=$?"
+echo written > "$rw/out"; echo "rw-write=$?"
+cat "$rw/in"; s=$?; echo; echo "rw-read=$s"
+cat "$other/secret" 2>/dev/null; s=$?; echo; echo "other-read=$s"
+echo "root-lists=$(ls -A "$root" | sort | tr '\n' ' ')"
+"#;
+    let args = [root.as_path(), rw.as_path(), ro.as_path(), other.as_path()];
+    let hidden_run =
+        path_class_launch(&mut log, Some(&root), &workspace, &rw, &ro, script, &args).await;
+    let out = hidden_run.stdout_lossy().to_string();
+    let err = hidden_run.stderr_lossy().to_string();
+    check!(log, hidden_run.success(), "the probe must run");
+    check!(
+        log,
+        out.contains("OWN-TRACE-BYTES") && out.contains("ro-read=0"),
+        "the read-only carve-out is readable"
+    );
+    check!(
+        log,
+        !out.contains("ro-write=0") && !ro.join("new").exists(),
+        "the read-only carve-out is not writable"
+    );
+    check!(
+        log,
+        out.contains("rw-write=0")
+            && std::fs::read_to_string(rw.join("out")).ok().as_deref() == Some("written\n"),
+        "the read-write carve-out is writable, and the write reaches the host"
+    );
+    check!(
+        log,
+        out.contains("OWN-REPORT-INPUT") && out.contains("rw-read=0"),
+        "the read-write carve-out is readable"
+    );
+    check!(
+        log,
+        !out.contains("other-read=0"),
+        "a sibling under the hidden root is not readable"
+    );
+    check!(
+        log,
+        !out.contains(&secret) && !err.contains(&secret),
+        "the sibling's bytes appear nowhere in the output"
+    );
+    check!(
+        log,
+        out.contains("root-lists=own-report own-trace \n")
+            || out.contains("root-lists=own-report own-trace "),
+        "the hidden root shows only the carve-outs: {out}"
+    );
+    check!(
+        log,
+        std::fs::read_to_string(other.join("secret")).ok().as_deref() == Some(secret.as_str()),
+        "the sibling's file is untouched on the host"
+    );
+
+    // The control: nothing hidden, the sibling is read, so the probe can see a leak.
+    let control = path_class_launch(&mut log, None, &workspace, &rw, &ro, script, &args).await;
+    let control_out = control.stdout_lossy().to_string();
+    check!(log, control.success(), "the control must run");
+    check!(
+        log,
+        control_out.contains(&secret) && control_out.contains("other-read=0"),
+        "the control reads the sibling's file: {control_out}"
+    );
+}

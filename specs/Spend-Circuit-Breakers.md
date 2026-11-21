@@ -705,6 +705,18 @@ them by a millisecond time derived from what they carry:
   it shares that second. The start of the second would not work: it would
   order an approval before a trip of the same second that the approval
   released, and a warning before the events of its second that preceded it.
+- "Stored next after it" means in the store the event came from (round E2).
+  A session's history merges its `session_events` rows with the events of
+  its AHR recording that no row already holds. Each source's times are
+  derived on its own first: the rows by their row order, the recording-only
+  events by their recording order (a recording event that a row already
+  holds is not the next event of anything). Only then are the two
+  interleaved by time. The timeline adds the lines of the agent's live
+  native log to that history as a third source, its times derived the same
+  way. An approval that is the last of the rows is ordered at the last
+  millisecond of its second, even when a recording-only event or a live log
+  line follows it in the merge. That event can be earlier in the second than
+  the trip the approval released.
 
 Every other event is ordered by its `timestamp`, as before. The REST history,
 the task-scoped event stream and the timeline use this order. The paginated

@@ -1,6 +1,6 @@
 ---
 name: quickbooks-bookkeeping
-description: Read the QuickBooks Online chart of accounts, vendor bills and financial reports through the quickbooks-accounting connector, reconcile them into the department ledgers, and propose journal entries, bill categorizations and invoices for human approval. Use when a finance task needs QuickBooks data or a QuickBooks-side correction.
+description: Request the QuickBooks Online chart of accounts, vendor bills and financial reports through the quickbooks-accounting connector (each read is approved by a person), reconcile them into the department ledgers, and propose journal entries, bill categorizations and invoices for human approval. Use when a finance task needs QuickBooks data or a QuickBooks-side correction.
 ---
 
 # QuickBooks bookkeeping
@@ -8,6 +8,12 @@ description: Read the QuickBooks Online chart of accounts, vendor bills and fina
 This skill is the QuickBooks Online step of the `accounting-operations` loop
 (acquire → reconcile → report → approve → file → learn). The connector's MCP
 server is `quickbooks`; every call goes through the Connector Tool Gateway.
+
+**Every QuickBooks call is a proposal, reads included.** Intuit has no
+read-only scope, so your session holds no QuickBooks credential: each call
+is held as a `spend.approve` proposal and the server runs it only after a
+person approves it. Ask for exactly what the task needs, in as few calls as
+you can, and say in your reply which approvals you are waiting on.
 
 Every tool takes `realm_id`, the QuickBooks company id. Use the one the
 workspace's books configuration or the task names, or ask the operator;
@@ -24,12 +30,21 @@ never guess one.
 | General ledger for a period    | `quickbooks.reports.general_ledger`  |
 | Trial balance for a period     | `quickbooks.reports.trial_balance`   |
 
+A read answers `{"status": "proposal_queued", "proposal_id": ..., "artifact_path": ...}`
+at once. Once it is approved and run, its result is in the proposal's
+execution receipt: `ah proposals show <proposal_id> --json` prints it whole
+(`execution.receipt.response.result.structuredContent`, while
+`execution.state` is `executed`), and the `## Execution receipt` section of
+the file at `artifact_path` (under `departments/finance/inbox/quickbooks/reads/`)
+carries it too, cut at 16 KiB. A proposal still `pending` has not run; a
+`rejected` one never will.
+
 Lists page with `start_position` and `max_results`; continue from
 `page.next_start_position` while `page.has_more` is true. Reports come back
 flattened: `columns`, and `rows` that each carry their `section` path, a
 `type` (`data` or `summary`) and `cells` (an account cell carries its `id`).
 
-Save what you ingest as JSON under `${options.artifact_inbox_dir}/` (one file
+Save what you ingest (the `structuredContent` of each executed read) as JSON under `${options.artifact_inbox_dir}/` (one file
 per pull, named by report and period, for example
 `balance-sheet-2026-10-31.json`) exactly as returned, and post the reconciled
 figures to `departments/finance/ledgers/`, each citing its `source_id` or

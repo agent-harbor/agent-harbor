@@ -642,6 +642,11 @@ test-nixos-fleet-hub:
 test-nixos-fleet-hub-volume:
     {{root-dir}}/tests/nix-nixos-fleet-hub/run-fleet-hub-test.sh volume
 
+# The OSS Hub appliance configuration booted in a NixOS VM on a launcher's
+# cloud-init document and a blank data volume, against the local `ah` (M6).
+test-nixos-oss-hub-appliance:
+    {{root-dir}}/tests/nix-nixos-fleet-hub/run-fleet-hub-test.sh appliance
+
 # Exercise the exact SC28 devcontainer entrypoint in a NixOS VM, including
 # AgentHarborFS socket permissions, readiness failures, and process cleanup.
 test-devcontainer-agentharborfs-entrypoint:
@@ -1170,6 +1175,25 @@ test-nsp7-bundle-delivery *args:
     export -p | grep -v -e ' LD_PRELOAD=' >"$env_file"
     systemd-run --user --pipe --wait --quiet --collect --working-directory="{{root-dir}}" \
       bash -c '. "$0"; unset LD_PRELOAD; export AH_NSP7_VM_GATE=1; exec just test-rust-package-focused ah-reprobuild-cache -j 1 --test nsp7_bundle_delivery "${@:1}"' \
+      "$env_file" "$@"
+
+# NSP10: the AWS launcher's fallback for an account without the session base
+# image (crates/ah-reprobuild-cache/tests/nsp10_plain_ami_bundle_fallback.rs):
+# against a recording EC2 endpoint, the launcher requests Canonical's plain
+# Ubuntu 24.04 image and delivers the starting point as a bundle over pinned
+# SSH to a local QEMU/KVM VM booted from the launch's user data, which then
+# builds without recompiling; with a tagged image it takes the image path.
+# Needs what test-nsp7-bundle-delivery needs, and runs the same way (a
+# transient user service, the VM gate on).
+[positional-arguments]
+test-nsp10-plain-ami-bundle-fallback *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    env_file="$(mktemp)"
+    trap 'rm -f "$env_file"' EXIT
+    export -p | grep -v -e ' LD_PRELOAD=' >"$env_file"
+    systemd-run --user --pipe --wait --quiet --collect --working-directory="{{root-dir}}" \
+      bash -c '. "$0"; unset LD_PRELOAD; export AH_NSP7_VM_GATE=1; exec just test-rust-package-focused ah-reprobuild-cache -j 1 --test nsp10_plain_ami_bundle_fallback "${@:1}"' \
       "$env_file" "$@"
 
 # Fleet-Connect M13: the two-machine acceptance gate.
@@ -3079,15 +3103,17 @@ conf-schema-docs:
 
 # Validate Mermaid diagrams in Markdown with mermaid-cli (mmdc)
 md-mermaid-check:
-    bash scripts/md-mermaid-validate.sh specs/**/*.md
+    bash scripts/md-mermaid-validate.sh
 
 # Lint Markdown structure/style in specs with markdownlint-cli2
 md-lint:
     markdownlint-cli2 "specs/**/*.md"
 
-# Check external links in Markdown with lychee
+# Check external links in Markdown with lychee. `specs/Public` is a symlink
+# to `specs/` itself, so the glob would walk it about 40 levels deep (until
+# ELOOP) and check every document again at each level; skip it.
 md-links:
-    lychee --config .lychee.toml --accept "200..=299,403" --no-progress --require-https --max-concurrency 8 "specs/**/*.md"
+    lychee --config .lychee.toml --accept "200..=299,403" --no-progress --require-https --max-concurrency 8 --exclude-path 'specs/Public/' "specs/**/*.md"
 
 # Seed the lychee cache with known-good URLs (run once after cloning)
 # This adds manually verified URLs that may fail automated checks (bot detection, etc.)
@@ -4889,6 +4915,13 @@ test-install-script-release-contract:
 # Scoop, Winget or the irm line (IS-M8). Reads the tree.
 test-public-pages-stale-routes:
     @python3 -I "{{root-dir}}/tests/public_pages_stale_routes_test.py"
+
+# The end-user Docker image is discontinued: no release job builds or pushes
+# it, no Nix output or recipe builds it, the installer does not offer it,
+# packaging/docker/ is gone and the Helm chart is marked deprecated. Reads the
+# tree.
+test-end-user-docker-image-discontinued:
+    @python3 -I "{{root-dir}}/tests/end_user_docker_image_discontinued_test.py"
 
 # The distro harness's own logic (matrix, docker invocation, outcome
 # judgement) with a fake docker. No containers.
@@ -8160,37 +8193,10 @@ test-install-script-e2e distro="ubuntu:24.04":
     ./scripts/test-install-script-e2e.sh "{{distro}}"
 
 # ============================================================================
-# Docker Image (requires Nix; Linux builder needed for full build)
+# Admin API Docker image (requires Nix; Linux builder needed for full build)
 # ============================================================================
-# Build a Docker image containing the `ah` CLI and `ah-fs-snapshots-daemon`.
-# The image is built via Nix's dockerTools.buildImage and output as a tarball.
-# On macOS, a remote Linux builder is required to produce the image.
-# Load the resulting tarball with: docker load < result-docker
-
-# Build Docker image via Nix (outputs a tarball)
-build-docker:
-    {{nix}} build .#docker-image -o result-docker
-    @echo "Docker image built: result-docker"
-    @echo "Load with: docker load < result-docker"
-
-# Build and load the Docker image into the local Docker daemon
-load-docker: build-docker
-    docker load < result-docker
-    @echo "Docker image loaded. Run with: docker run --rm ghcr.io/agent-harbor/agent-harbor:latest --version"
-
-# Verify Docker image works correctly (requires Docker daemon)
-# Usage: just verify-docker [image-name]
-# If no image is provided, uses result-docker tarball
-verify-docker image="result-docker":
-    ./scripts/verify-docker.sh "{{image}}"
-
-# Push Docker image to GHCR (requires authentication)
-# Usage: just push-docker <version>
-# Example: just push-docker 1.0.0
-# Note: You must be logged in to ghcr.io first:
-#   echo $GITHUB_TOKEN | docker login ghcr.io -u USERNAME --password-stdin
-push-docker version:
-    ./scripts/push-docker.sh "{{version}}"
+# The end-user image ghcr.io/agent-harbor/agent-harbor is discontinued, and its
+# recipes are gone (specs/Packaging.md, "Discontinued: the Docker image").
 
 # Build Admin API Docker image via Nix (outputs a tarball)
 build-docker-admin-api:
@@ -8198,7 +8204,7 @@ build-docker-admin-api:
     @echo "Admin API Docker image built: result-docker-admin-api"
     @echo "Load with: docker load < result-docker-admin-api"
 
-# --- Release Docker pipeline (delegates to scripts/) -----------------------
+# --- WebUI embed (delegates to scripts/) ------------------------------------
 
 # Build the WebUI CSR client bundle and git-add it so the Nix flake embeds it.
 build-webui-csr-embed:
@@ -8221,30 +8227,6 @@ verify-webui-embed:
 # proof used across packaging channels. Pass the path to the binary to check.
 verify-webui-served binary="result-ah-portable/bin/ah":
     ./scripts/assert-ah-webui-embedded.sh "{{binary}}"
-
-# Build the release Docker image for a specific arch (x86_64 / aarch64).
-# Prefer `release-docker-image` for release prep: this target alone does NOT
-# build the embedded WebUI, so calling it directly on a tree without a prior
-# `build-webui-csr-embed` ships an image whose `ah` serves a "WebUI not
-# available" page.
-build-docker-image arch="x86_64":
-    {{nix}} build .#packages.{{arch}}-linux.docker-image -o result-docker
-
-# Release-prep one-shot: build+embed the WebUI CSR bundle, then build the Docker
-# image. Use this (not the two steps separately) when preparing a release so the
-# embed can never be skipped or run out of order. `build-webui-csr-embed`
-# self-verifies its output, so a missing/partial bundle fails before the image
-# build instead of silently producing a WebUI-less image.
-release-docker-image arch="x86_64": build-webui-csr-embed
-    just build-docker-image {{arch}}
-
-# Load result-docker and tag ghcr.io/<owner>/agent-harbor:<version>-<arch>.
-docker-load-and-tag version owner arch="amd64":
-    ./scripts/docker-load-and-tag.sh {{version}} {{owner}} {{arch}}
-
-# Push the arch-tagged image to the source GHCR (GHCR_TOKEN/GHCR_ACTOR via env).
-docker-push-ghcr version owner arch="amd64":
-    ./scripts/docker-push-ghcr.sh {{version}} {{owner}} {{arch}}
 
 # Build and load the Admin API Docker image into the local Docker daemon
 load-docker-admin-api: build-docker-admin-api

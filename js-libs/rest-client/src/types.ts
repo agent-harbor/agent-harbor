@@ -10826,6 +10826,14 @@ export interface SessionUsageContext {
   cacheWrite1hTokens: number;
   cacheWriteDefaultTokens: number;
   outputTokens: number;
+  /** The cache-read share of `tokens`, whole percent (the TUI's `Cached` row). */
+  cacheReadPercent: number;
+  /** The cache-write share over all three lifetimes, whole percent (the TUI's `Written` row). */
+  cacheWritePercent: number;
+  /** The uncached input share of `tokens`, whole percent (the TUI's `Uncached` row). */
+  uncachedInputPercent: number;
+  /** The output share of `tokens`, whole percent (the TUI's `Output` row). */
+  outputPercent: number;
   compactions: SessionUsageCompaction[];
 }
 
