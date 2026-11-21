@@ -645,27 +645,6 @@ Parsed intent: {
 }
 ```
 
-## Transcription Pipeline
-
-Stages 1 and 2, speech recognition with a context prompt and domain error correction, are
-specified in [Voice Transcription](Voice-Transcription.md).
-
-### Stage 3: Intent Parsing
-
-After correction, the transcript is parsed into a structured intent:
-
-```typescript
-type VoiceIntent =
-  | { type: 'task_submission'; prompt: string; references: string[] }
-  | { type: 'feedback_response'; task_id: string; response: string }
-  | { type: 'question'; query: string }
-  | { type: 'memory_note'; content: string; memory_type: MemoryType }
-  | { type: 'command'; action: string; args: Record<string, string> }
-  | { type: 'conversation'; text: string }; // fallback for real-time mode
-```
-
-Intent parsing can use a lightweight LLM call or rule-based patterns for common intents.
-
 ## Text-to-Speech (TTS)
 
 For voice output, the system synthesizes agent responses into speech:

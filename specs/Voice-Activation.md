@@ -575,7 +575,7 @@ _Written 2026-11-04 to carry out MN-Q8; approved 2026-11-15 by Zahary Karadjov._
 ### The name in the correction and intent pass
 
 An utterance that opens with the Manager's name goes through the same
-[Transcription Pipeline](Voice-Channel.md#transcription-pipeline) as every other utterance; the
+[Transcription Pipeline](Voice-Transcription.md#transcription-pipeline) as every other utterance; the
 wake path has no recogniser or intent parser of its own, as
 [Desktop Global Audio Entry](#desktop-global-audio-entry) already requires.
 
@@ -592,7 +592,7 @@ wake path has no recogniser or intent parser of its own, as
   names, and a prompt of unrelated words changed nothing.
 - Name confirmation ([stage 3](#wake-detection-stages)) reads the corrected
   transcript. The name is stripped before
-  [Stage 3: Intent Parsing](Voice-Channel.md#stage-3-intent-parsing), so the intent is parsed
+  [Stage 3: Intent Parsing](Voice-Dictation-Intents.md#stage-3-intent-parsing), so the intent is parsed
   from the request alone.
 
 Routing stays as specified above: the intent pass does not answer requests

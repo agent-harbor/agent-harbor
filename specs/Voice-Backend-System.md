@@ -466,23 +466,9 @@ The Linux PipeWire path above remains the production target; this mode is
 for automated comparison on macOS and for tests against a local voice-mode
 test page.
 
-## Manager Audio Call Flow
-
-The pre-task audio call is a conversation controller layered above the backend
-registry.
-
-1. User starts "Audio Call With Manager".
-2. Controller selects a `DialogueBackend` based on the user's profile:
-   `local-manager`, `browser-chat`, `browser-voice`, or `api-realtime`.
-3. The call collects requirements, constraints, repository target, branch target,
-   desired agents, model preferences, and risk notes.
-4. The manager creates a structured `TaskDraft`.
-5. The user confirms, edits, or cancels the draft.
-6. On confirmation, Agent Harbor launches the normal task path.
-
-The launch operation must stay inside Agent Harbor. Web providers may help draft,
-clarify, research, or summarize, but they should not directly execute local shell
-commands or launch agents without Agent Harbor's confirmation gate.
+Dictating a task is specified in
+[Voice Dictation Intents → Spoken Task Specification Flow](Voice-Dictation-Intents.md#spoken-task-specification-flow);
+it uses the `DialogueBackend` registry above only when a dictation is structured.
 
 ## Benchmark Harness
 
