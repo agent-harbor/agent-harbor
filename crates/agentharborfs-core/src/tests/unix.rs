@@ -2373,10 +2373,13 @@ fn test_readlink_on_non_symlink_returns_einval_not_enoent() {
 /// `mkdir -p` chain.
 ///
 /// The fix: mkdir for workspace paths in interpose mode now
-/// synchronously persists the dir to the host fs and chowns it to
-/// the caller's uid (so sandboxed processes can write into it).
-/// This test exercises that path and asserts the dir is visible on
-/// disk *immediately* after the FsCore::mkdir call returns.
+/// synchronously persists the dir to disk and chowns it to the caller's
+/// uid (so sandboxed processes can write into it). This test exercises
+/// that path and asserts the dir is visible on disk *immediately* after
+/// the FsCore::mkdir call returns — in the session's upper (the HostFs
+/// backstore), never in the workspace on the host, which is the baseline
+/// (`AgentHarborFS.md` § Interpose Mode: Critical Requirements,
+/// "Read-only baseline").
 #[test]
 fn test_mkdir_workspace_persists_to_disk_in_interpose() {
     use std::os::unix::fs::MetadataExt;
@@ -2392,13 +2395,19 @@ fn test_mkdir_workspace_persists_to_disk_in_interpose() {
     let pid = PID::new(4242);
 
     let new_dir = lower_dir.join("freshly-created");
+    let upper_dir = temp_dir.path().join("agentharborfs-backstore").join("freshly-created");
     core.mkdir(&pid, &new_dir, 0o755).expect("mkdir workspace dir");
 
-    // The directory MUST be observable on the real host fs without any
+    // The directory MUST be observable in the upper on disk without any
     // backstore-flush latency — the very next syscall might be a kernel
-    // chdir/open that bypasses our shim.
-    let meta =
-        std::fs::symlink_metadata(&new_dir).expect("mkdir must persist to host fs synchronously");
+    // chdir/open that bypasses our shim (through the sandbox's bind of
+    // the upper over the workspace) — and never in the baseline.
+    assert!(
+        std::fs::symlink_metadata(&new_dir).is_err(),
+        "mkdir reached the baseline"
+    );
+    let meta = std::fs::symlink_metadata(&upper_dir)
+        .expect("mkdir must persist to the upper synchronously");
     assert!(meta.is_dir(), "host entry must be a directory");
     assert_eq!(
         meta.uid(),
@@ -2418,7 +2427,11 @@ fn test_mkdir_workspace_persists_to_disk_in_interpose() {
     // already on disk, child needs to land there immediately).
     let nested = new_dir.join("nested");
     core.mkdir(&pid, &nested, 0o755).expect("nested mkdir");
-    assert!(std::fs::symlink_metadata(&nested).unwrap().is_dir());
+    assert!(std::fs::symlink_metadata(upper_dir.join("nested")).unwrap().is_dir());
+    assert!(
+        std::fs::symlink_metadata(&nested).is_err(),
+        "nested mkdir reached the baseline"
+    );
 }
 
 /// Closing an interpose session must drop both the in-memory branch and the
@@ -2534,7 +2547,9 @@ fn test_drop_branch_with_hook_removes_exclusive_interpose_backstore_entries() {
 /// Regression test for bench-nim's `mkdir -p csources_v3` followed by
 /// `cd csources_v3`. The mkdir request can arrive as a relative path;
 /// the VFS update worked, but the synchronous host mkdir used the raw
-/// relative path instead of resolving it under the workspace lower root.
+/// relative path instead of resolving it under the workspace. It is
+/// resolved under the session's upper, never the lower root (the
+/// baseline).
 #[test]
 fn test_mkdir_relative_workspace_path_persists_under_lower_root() {
     let temp_dir = tempfile::TempDir::new().unwrap();
@@ -2550,10 +2565,14 @@ fn test_mkdir_relative_workspace_path_persists_under_lower_root() {
     core.mkdir(&pid, Path::new("csources_v3"), 0o755)
         .expect("relative mkdir workspace dir");
 
-    let created = lower_dir.join("csources_v3");
+    let created = temp_dir.path().join("agentharborfs-backstore").join("csources_v3");
     assert!(
         std::fs::symlink_metadata(&created).unwrap().is_dir(),
-        "relative mkdir must persist under lower root"
+        "relative mkdir must persist under the upper"
+    );
+    assert!(
+        std::fs::symlink_metadata(lower_dir.join("csources_v3")).is_err(),
+        "relative mkdir reached the baseline"
     );
 }
 
@@ -2571,6 +2590,10 @@ fn test_mkdir_relative_workspace_path_persists_under_lower_root() {
 /// fd_open tries backstore first and propagates ENOENT, and git
 /// clone's `mkdir(dest)` + open(dest, O_DIRECTORY) fails the same
 /// way.
+///
+/// mkdir now persists the dir to the upper, not lower_dir (the baseline),
+/// so this open is served from the upper; the test keeps the
+/// open-after-mkdir guarantee and that the baseline is untouched.
 #[test]
 fn test_fd_open_falls_back_to_lower_when_backstore_misses() {
     let temp_dir = tempfile::TempDir::new().unwrap();
@@ -2583,16 +2606,14 @@ fn test_fd_open_falls_back_to_lower_when_backstore_misses() {
     core.register_process(4242, 0, my_uid, my_gid);
     let pid = PID::new(4242);
 
-    // Create a dir via mkdir — it lands on lower_dir, NOT in the
-    // backstore (mkdir-to-disk + VFS node, no backstore copy).
+    // Create a dir via mkdir — it lands in the upper (mkdir-to-disk + VFS
+    // node), never on lower_dir, which is the baseline.
     let new_dir = lower_dir.join("created-by-mkdir");
     core.mkdir(&pid, &new_dir, 0o755).expect("mkdir");
-
-    // Sanity: the dir is on lower_dir but NOT on backstore upper.
-    assert!(std::fs::symlink_metadata(&new_dir).unwrap().is_dir());
-    // (Backstore presence verified by the test runner indirectly via
-    // fd_open below — if the backstore had it, the fallback path
-    // wouldn't be exercised.)
+    assert!(
+        std::fs::symlink_metadata(&new_dir).is_err(),
+        "mkdir reached the baseline"
+    );
 
     // fd_open with O_DIRECTORY on the just-created dir must succeed
     // even though the backstore upper layer doesn't have it.
@@ -2604,7 +2625,7 @@ fn test_fd_open_falls_back_to_lower_when_backstore_misses() {
     };
     let fd = core
         .fd_open(4242, &new_dir, flags, 0)
-        .expect("fd_open of mkdir-created dir must succeed via lower fallback");
+        .expect("fd_open of mkdir-created dir must succeed");
     assert!(fd >= 0, "fd_open must return a valid fd, got {}", fd);
     // Clean up: close the fd so the test doesn't leak.
     unsafe {
