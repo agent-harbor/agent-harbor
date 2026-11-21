@@ -1,0 +1,178 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Scenario: webui_feed_runs
+#
+# Purpose: the activity feed's coalescing rules over one real recorded session
+# (specs/Activity-Feed-Presentation.md, AFP-AREQ3 and AFP-AREQ6): a long run of
+# reads with no message between them (one row, "Read 5 files", at the default
+# verbosity) and a run of commands with a failure inside it (the failed command
+# breaks the run and has a row of its own, between two "Ran N commands"
+# groups). Recorded by `just record-webui-fixtures webui_feed_runs` (Claude
+# Code against the mock LLM, interactive), as webui_feed_coverage is; the
+# WebUI imports it as `ah-recording:webui_feed_runs`.
+#
+# Workspace: the claude agreement workspace (project.toml, Cargo.toml,
+# src/{main,lib,config}.rs) that scripts/record-webui-fixtures.sh creates.
+
+name: webui_feed_runs
+description: 'A long run of reads and a failure inside a run of commands'
+tags: [webui, fixtures, claude-code, activity-feed, recorded]
+
+server:
+  mode: mock
+  llmApiStyle: anthropic
+
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: >
+          Read the whole project, then run the checks one by one and tell me
+          which one fails.
+
+  - llmResponse:
+      - assistant:
+          - relativeTime: 50
+            content: |
+              I'll read every file of the project first.
+
+  - agentToolUse:
+      toolName: readFile
+      toolCallId: runs-read-1
+      args:
+        path: 'Cargo.toml'
+      result: |
+        [package]
+        name = "example-project"
+        version = "0.1.0"
+        edition = "2021"
+
+        [dependencies]
+      status: ok
+
+  - agentToolUse:
+      toolName: readFile
+      toolCallId: runs-read-2
+      args:
+        path: 'project.toml'
+      result: |
+        [project]
+        name = "example-project"
+        version = "0.1.0"
+
+        [dependencies]
+        serde = "1.0"
+        tokio = { version = "1", features = ["full"] }
+      status: ok
+
+  - agentToolUse:
+      toolName: readFile
+      toolCallId: runs-read-3
+      args:
+        path: 'src/main.rs'
+      result: |
+        pub fn main() {
+            println!("example project");
+        }
+      status: ok
+
+  - agentToolUse:
+      toolName: readFile
+      toolCallId: runs-read-4
+      args:
+        path: 'src/lib.rs'
+      result: |
+        pub mod config;
+        pub mod utils;
+
+        pub fn init() -> Result<(), Box<dyn std::error::Error>> {
+            Ok(())
+        }
+
+        pub fn version() -> &'static str {
+            env!("CARGO_PKG_VERSION")
+        }
+      status: ok
+
+  - agentToolUse:
+      toolName: readFile
+      toolCallId: runs-read-5
+      args:
+        path: 'src/config.rs'
+      result: |
+        pub struct Config {
+            pub name: String,
+        }
+      status: ok
+
+  - llmResponse:
+      - assistant:
+          - relativeTime: 50
+            content: |
+              I have read the project. Now the checks, one at a time.
+
+  - agentToolUse:
+      toolName: runCmd
+      toolCallId: runs-check-build
+      args:
+        cmd: "printf 'build: ok\\n'"
+        description: 'Run one check'
+      result: 'build: ok'
+      status: ok
+
+  - agentToolUse:
+      toolName: runCmd
+      toolCallId: runs-check-unit
+      args:
+        cmd: "printf 'unit tests: 12 passed\\n'"
+        description: 'Run one check'
+      result: 'unit tests: 12 passed'
+      status: ok
+
+  - agentToolUse:
+      toolName: runCmd
+      toolCallId: runs-check-doc
+      args:
+        cmd: "printf 'doc tests: 3 passed\\n'"
+        description: 'Run one check'
+      result: 'doc tests: 3 passed'
+      status: ok
+
+  - agentToolUse:
+      toolName: runCmd
+      toolCallId: runs-check-lint
+      args:
+        cmd: "sh -c 'echo lint: 2 warnings treated as errors >&2; exit 1'"
+        description: 'Run one check'
+      result: 'Error: Exit code 1'
+      status: error
+
+  - agentToolUse:
+      toolName: runCmd
+      toolCallId: runs-check-fmt
+      args:
+        cmd: "printf 'format: ok\\n'"
+        description: 'Run one check'
+      result: 'format: ok'
+      status: ok
+
+  - agentToolUse:
+      toolName: runCmd
+      toolCallId: runs-check-deny
+      args:
+        cmd: "printf 'licenses: ok\\n'"
+        description: 'Run one check'
+      result: 'licenses: ok'
+      status: ok
+
+  - llmResponse:
+      - assistant:
+          - relativeTime: 50
+            content: |
+              Five of the six checks pass. The lint check fails: two warnings
+              are treated as errors.
+
+  - complete: true
+
+expect:
+  exitCode: 0

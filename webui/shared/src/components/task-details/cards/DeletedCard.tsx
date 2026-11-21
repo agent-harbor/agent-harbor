@@ -38,6 +38,8 @@ export interface DeletedCardProps {
   index?: number | undefined;
   /** Who acted (the agent's name), the chat-style header's sender. */
   senderName?: string | undefined;
+  /** The sender's tooltip: the full model id behind a model's name. */
+  senderTitle?: string | undefined;
   /** List of file paths that were deleted */
   files: string[];
   /** Timestamp string for display */
@@ -163,6 +165,7 @@ export function DeletedCard(props: DeletedCardProps): JSX.Element {
     <ActivityCard
       index={props.index}
       senderName={props.senderName}
+      senderTitle={props.senderTitle}
       actionLabel={`deleted ${props.files.length} file${props.files.length !== 1 ? 's' : ''}`}
       type="deleted"
       title={title()}

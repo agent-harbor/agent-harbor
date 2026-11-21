@@ -59,6 +59,8 @@ export interface EditedCardProps {
   isDimmed?: boolean;
   /** Sender name for the activity card header */
   senderName?: string;
+  /** The sender's tooltip: the full model id behind a model's name. */
+  senderTitle?: string | undefined;
 }
 
 // =============================================================================
@@ -326,6 +328,7 @@ export function EditedCard(props: EditedCardProps): JSX.Element {
       type="edited"
       title={title()}
       senderName={props.senderName}
+      senderTitle={props.senderTitle}
       actionLabel={`edited ${props.files.length} file${props.files.length !== 1 ? 's' : ''}`}
       timestamp={props.timestamp}
       isDimmed={props.isDimmed ?? false}

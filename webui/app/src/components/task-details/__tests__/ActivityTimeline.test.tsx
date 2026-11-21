@@ -715,6 +715,35 @@ describe('M0.6: ActivityTimeline Component Tests', () => {
       );
     });
 
+    it('names an LLM request by its model, not its id, to a screen reader', async () => {
+      const timeline = new ActivityTimelineVM({});
+      const [updateTrigger, setUpdateTrigger] = createSignal(0);
+      const props = createViewProps({ timeline });
+
+      render(() => <ActivityTimelineView {...props} updateTrigger={updateTrigger()} />);
+
+      timeline.addCard(
+        createTestCard({
+          id: 'card-llm',
+          type: 'llm-request',
+          content: { model: 'claude-sonnet-4-5-20250929', inputTokens: 1200, outputTokens: 34 },
+        }),
+      );
+      setUpdateTrigger(1);
+
+      await waitFor(() => {
+        expect(screen.getByTestId('activity-timeline-announcer').textContent).toContain(
+          'Sonnet 4.5 (1,234 tokens)',
+        );
+      });
+      const label = document.querySelector('[data-card-id="card-llm"]')?.getAttribute('aria-label');
+      expect(label).toContain('Sonnet 4.5 (1,234 tokens)');
+      expect(label).not.toContain('claude-');
+      expect(screen.getByTestId('activity-timeline-announcer').textContent).not.toContain(
+        'claude-',
+      );
+    });
+
     it('test_error_display_has_alert_role', () => {
       // Verifies error messages use role="alert"
       const timeline = new ActivityTimelineVM({});
@@ -929,7 +958,7 @@ describe('M0.6: ActivityTimeline Component Tests', () => {
       expect(screen.queryByTestId('jump-to-latest-button')).toBeFalsy();
     });
 
-    it('refreshes the virtual range after auto-follow scrolls a hydrated long timeline', async () => {
+    it('renders only the rows near the viewport of a hydrated long timeline', async () => {
       const originalRequestAnimationFrame = globalThis.requestAnimationFrame;
       const originalCancelAnimationFrame = globalThis.cancelAnimationFrame;
       globalThis.requestAnimationFrame = (callback: FrameRequestCallback): number => {
@@ -955,8 +984,12 @@ describe('M0.6: ActivityTimeline Component Tests', () => {
 
         render(() => <ActivityTimelineView {...props} />);
 
+        // The virtual list (createRowVirtualizer): a bounded window of the 60
+        // rows, between two spacers.
         await waitFor(() => {
-          expect(virtualScrollTestHooks.updateVisibleRange).toHaveBeenCalled();
+          const rendered = document.querySelectorAll('[role="article"]').length;
+          expect(rendered).toBeGreaterThan(0);
+          expect(rendered).toBeLessThan(60);
         });
       } finally {
         globalThis.requestAnimationFrame = originalRequestAnimationFrame;

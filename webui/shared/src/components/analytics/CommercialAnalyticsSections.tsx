@@ -17,6 +17,7 @@
  * is absent in open-source deployments.
  */
 
+import { modelLabel } from '../../lib/model-display-name.js';
 import { For, Show, createMemo, createSignal } from 'solid-js';
 
 import {
@@ -163,7 +164,7 @@ export const CommercialAnalyticsSections = (props: CommercialAnalyticsSectionsPr
                     <For each={sub.models}>
                       {m => (
                         <tr data-testid="commercial-model-row" data-model={m.model}>
-                          <td class="font-mono">{m.model}</td>
+                          <td title={m.model}>{modelLabel(m.model)}</td>
                           <td class="text-right font-mono">{m.tokens.input}</td>
                           <td class="text-right font-mono">{m.tokens.output}</td>
                           <td class="text-right font-mono">{m.tokens.cached}</td>

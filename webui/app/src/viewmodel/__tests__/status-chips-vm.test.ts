@@ -431,9 +431,9 @@ describe('the cost popup (SVSB-AREQ6, SVSB-AREQ10, § Cost popup)', () => {
     const [byModel, byRole, byKind, byAccount] = popup.breakdowns;
     expect(byModel!.heading).toBe('By model');
     expect(byModel!.rows).toEqual([
-      { label: 'claude-haiku-4-5', value: '$0.00' },
-      { label: 'claude-opus-5-5', value: '$0.56' },
-      { label: 'claude-sonnet-5-5', value: '$0.05' },
+      { label: 'Haiku 4.5', title: 'claude-haiku-4-5', value: '$0.00' },
+      { label: 'Opus 5.5', title: 'claude-opus-5-5', value: '$0.56' },
+      { label: 'Sonnet 5.5', title: 'claude-sonnet-5-5', value: '$0.05' },
     ]);
     expect(byRole!.rows).toEqual([
       { label: 'Auxiliary calls', value: '$0.00' },
@@ -498,7 +498,8 @@ describe('the context popup usage rows (SVSB-AREQ3, § Context breakdown)', () =
   it('shows the occupancy against the window, the cached, written and uncached tokens and the compactions', () => {
     const popup = contextUsagePopup(replayedSessionSummary());
     expect(popup.occupancy).toBe('3% of 1M (33,400 tokens)');
-    expect(popup.model).toBe('claude-opus-5-5');
+    expect(popup.model).toBe('Opus 5.5');
+    expect(popup.modelId).toBe('claude-opus-5-5');
     expect(popup.tokens).toEqual([
       { label: 'Cached', value: '30,000' },
       { label: 'Written', value: '2,000' },

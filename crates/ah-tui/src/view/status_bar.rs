@@ -18,7 +18,7 @@
 //! ever cut mid-word. Native live recorder of a Claude Code session:
 //!
 //! ```text
-//!   🔔 3 • Alt+] Next in inbox • n New conversation • ? All shortcuts      opus-4 • $3.12 • 34% ctx • 0 halts prevented      Ctrl+6 then key
+//!   🔔 3 • Alt+] Next in inbox • n New conversation • ? All shortcuts      Opus 4.7 • $3.12 • 34% ctx • 0 halts prevented      Ctrl+6 then key
 //! ```
 //!
 //! Each shortcut widget shows the keys that run its command from the user's
@@ -827,10 +827,11 @@ impl<K> StatusWidget<K> {
         }
     }
 
-    /// The session's current model (SVSB-AREQ14) in the text color; a click
-    /// on it opens the cost popup. `None` for an empty name.
+    /// The session's current model (SVSB-AREQ14) in the text color, by its
+    /// name (`assets/model-names.json`: `claude-opus-4-7` is "Opus 4.7"); a
+    /// click on it opens the cost popup. `None` for an empty name.
     pub fn model(model: &str, theme: &Theme, hit: K) -> Option<Self> {
-        let model = model.trim();
+        let model = crate::model_names::model_label(model);
         (!model.is_empty()).then(|| {
             Self::built_in(
                 WidgetKind::Model,
@@ -2101,7 +2102,7 @@ mod tests {
                 "help",
             ))],
             [
-                StatusWidget::model("opus-4", &theme, "cost"),
+                StatusWidget::model("claude-opus-4-7", &theme, "cost"),
                 Some(StatusWidget::cost(&segment, &theme, "cost")),
                 Some(StatusWidget::cost_rate(&segment, &theme, "cost")),
                 Some(StatusWidget::context(45, &theme, "context")),
@@ -2125,7 +2126,7 @@ mod tests {
     #[test]
     fn the_cost_segments_render_and_drop_in_their_order() {
         let row = cost_row(false);
-        let full = "opus-4 \u{2022} $3.12 \u{2022} $4.20/h \u{2022} 45% ctx \u{2022} 3 halts prevented \
+        let full = "Opus 4.7 \u{2022} $3.12 \u{2022} $4.20/h \u{2022} 45% ctx \u{2022} 3 halts prevented \
                     \u{2022} 5 changes recorded \u{00B7} 412 MB";
         let (cells, hits) = render(202, &row);
         assert_eq!(words(&cells), format!("{HELP} {full} {CAPTION}"));
@@ -2136,13 +2137,13 @@ mod tests {
             .filter(|(hit, _)| *hit == "cost")
             .map(|(_, rect)| text_at(&cells, *rect))
             .collect();
-        assert_eq!(zones, ["opus-4", "$3.12", "$4.20/h"]);
+        assert_eq!(zones, ["Opus 4.7", "$3.12", "$4.20/h"]);
         let order = [
             gone_below(&row, "All shortcuts"),
             gone_below(&row, "$4.20/h"),
             gone_below(&row, "changes"),
             gone_below(&row, "halts"),
-            gone_below(&row, "opus-4"),
+            gone_below(&row, "Opus 4.7"),
             gone_below(&row, "$3.12"),
             gone_below(&row, "45% ctx"),
         ];
@@ -2175,7 +2176,7 @@ mod tests {
             .filter(|(hit, _)| *hit == "cost")
             .map(|(_, rect)| text_at(&cells, *rect))
             .collect();
-        assert_eq!(zones, ["opus-4", "~", "$3.12", "~", "$4.20/h"]);
+        assert_eq!(zones, ["Opus 4.7", "~", "$3.12", "~", "$4.20/h"]);
     }
 
     /// § Colors: a shortcut's keys are accented and its label in the text

@@ -75,3 +75,14 @@ of kilobytes, so none of these is expensive.
   answer, so you return to the decision it unblocks instead of noting the reply
   and moving on. Every kind, and what to do with each, is in the Notifications
   guide: `ah-lib/skills/agentic-development/Notifications.md`.
+- **A custom form is authored by a fork, not by you.** When asking the user
+  needs a `custom_form` (or rich attachments on a structured request), run
+  `ah agent command fork --message "<what to ask, and why>"`; the fork inherits
+  what you know. Give it the feedback kit's reference (`feedback-kit.md`,
+  served at `/api/v1/feedback-kit.md`; `assets/feedback-kit/` in a checkout)
+  and its templates (`assets/feedback-kit/templates/`). The fork writes the
+  content directory, renders it in a headless browser and reviews the
+  screenshots (`ah-lib/guides/Visual-Design-Iteration.md`), creates the
+  request and returns only its id; you wait for the answer as usual, your
+  context free of HTML. A plain-text `question`, `options`, `confirmation` or
+  `information` request needs no fork.

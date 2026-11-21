@@ -22,7 +22,7 @@ pub mod builder;
 pub mod bundle;
 pub mod store;
 
-pub use builder::{BuildOutcome, BuildRequest, Builder, RecipeBuilder, SyntheticBuilder};
+pub use builder::{BuildOutcome, BuildRequest, Builder, EntryRef, RecipeBuilder, SyntheticBuilder};
 pub use store::{ArtifactManifest, EntryManifest, Store};
 
 use crate::backend::CacheBackend;
@@ -106,6 +106,8 @@ pub struct StoreBackend {
     store: Store,
     builder: Box<dyn Builder>,
     fault: Option<Fault>,
+    /// The name `describe` reports and every entry key carries.
+    name: String,
 }
 
 /// The name a whole-workspace store backend reports.
@@ -132,6 +134,7 @@ impl StoreBackend {
             store: Store::open(store)?,
             builder,
             fault: None,
+            name: WHOLE_WORKSPACE_NAME.to_string(),
         })
     }
 
@@ -151,12 +154,23 @@ impl StoreBackend {
             store: Store::open(store)?,
             builder,
             fault: None,
+            name: COMPOSABLE_NAME.to_string(),
         })
     }
 
     /// The same backend with `fault` (see [`Fault`]).
     pub fn with_fault(mut self, fault: Option<Fault>) -> Self {
         self.fault = fault;
+        self
+    }
+
+    /// The same backend under another name: a backend of another project
+    /// (the Reprobuild backend) reuses the store, the identities and the
+    /// laws and brings its own [`Builder`], and reports and keys itself by
+    /// its own name. A bundle written under one name is refused by a backend
+    /// of another (`bundle-invalid`).
+    pub fn with_name(mut self, name: impl Into<String>) -> Self {
+        self.name = name.into();
         self
     }
 
@@ -170,11 +184,8 @@ impl StoreBackend {
         self.mode
     }
 
-    fn name(&self) -> &'static str {
-        match self.mode {
-            CacheMode::WholeWorkspace => WHOLE_WORKSPACE_NAME,
-            CacheMode::Composable => COMPOSABLE_NAME,
-        }
+    fn name(&self) -> &str {
+        &self.name
     }
 
     fn has(&self, fault: Fault) -> bool {
@@ -426,6 +437,24 @@ impl StoreBackend {
         self.publish_artifact(entries)
     }
 
+    /// The builder's own account of why two entries differ. A builder that
+    /// cannot give one (its tools are gone, its evidence is missing) adds
+    /// nothing: the backend's own differences stand, and this is only ever
+    /// additional detail, never the decision.
+    fn builder_explanation(&self, left: &EntryManifest, right: &EntryManifest) -> Vec<Difference> {
+        let refs = (
+            EntryRef {
+                manifest: left,
+                outputs: self.store.entry_outputs(&left.identity),
+            },
+            EntryRef {
+                manifest: right,
+                outputs: self.store.entry_outputs(&right.identity),
+            },
+        );
+        self.builder.explain(&refs.0, &refs.1).unwrap_or_default()
+    }
+
     /// The entry of `entry` cut to the directories `keep` of its one
     /// repository (and, by Git's cone rule, the files directly in the
     /// repository's root and in each directory leading to a kept one): a new
@@ -552,7 +581,7 @@ impl StoreBackend {
     /// Why the entries of `left` and `right` cannot be one composable
     /// artifact: a repository built two ways, or inputs every entry of one
     /// artifact must share (tenant, builder, toolchain).
-    fn conflicts(entries: &[EntryManifest]) -> Vec<Difference> {
+    fn conflicts(&self, entries: &[EntryManifest]) -> Vec<Difference> {
         let mut out: Vec<Difference> = Vec::new();
         let Some(first) = entries.first() else {
             return out;
@@ -580,6 +609,10 @@ impl StoreBackend {
                             if difference.input == "selection" {
                                 continue;
                             }
+                            difference.repository.get_or_insert_with(|| id.clone());
+                            add(difference);
+                        }
+                        for mut difference in self.builder_explanation(other, entry) {
                             difference.repository.get_or_insert_with(|| id.clone());
                             add(difference);
                         }
@@ -632,7 +665,7 @@ impl CacheBackend for StoreBackend {
                 entries.push(entry.clone());
             }
         }
-        let conflicts = Self::conflicts(&manifests);
+        let conflicts = self.conflicts(&manifests);
         if !conflicts.is_empty() {
             return Err(ProtocolError::incompatible(conflicts));
         }
@@ -646,13 +679,17 @@ impl CacheBackend for StoreBackend {
             CacheMode::Composable => {
                 let mut manifests = self.entries_of(&left)?;
                 manifests.extend(self.entries_of(&right)?);
-                Self::conflicts(&manifests)
+                self.conflicts(&manifests)
             }
             CacheMode::WholeWorkspace if left.identity == right.identity => Vec::new(),
             CacheMode::WholeWorkspace => {
                 let (l, r) = (self.entries_of(&left)?, self.entries_of(&right)?);
                 let mut explanation = match (l.as_slice(), r.as_slice()) {
-                    ([l], [r]) => Self::differences(l, r),
+                    ([l], [r]) => {
+                        let mut differences = Self::differences(l, r);
+                        differences.extend(self.builder_explanation(l, r));
+                        differences
+                    }
                     _ => Vec::new(),
                 };
                 if explanation.is_empty() {

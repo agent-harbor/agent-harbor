@@ -213,6 +213,11 @@
             "composable",
             "whole-workspace"
           ]
+        },
+        "backend": {
+          "description": "The id of the registered cache backend that implements the cache algebra for this starting point. Absent: the backend Agent Harbor ships for the mode.",
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9._-]{0,63}$"
         }
       },
       "additionalProperties": false

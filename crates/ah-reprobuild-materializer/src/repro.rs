@@ -39,7 +39,7 @@ pub const LIST_SCHEMA: &str = "reprobuild.workspace-sets-list.v1";
 pub const MINIMUM_REPRO: &str = "0.2.13";
 
 /// Variables that point Git at a repository other than the one named.
-const REDIRECTING_VARIABLES: &[&str] = &[
+pub const REDIRECTING_VARIABLES: &[&str] = &[
     "GIT_DIR",
     "GIT_WORK_TREE",
     "GIT_INDEX_FILE",

@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open (needs an operator decision)
+  :status: open (the documented line was removed 2026-11-21; IS-M11 tracks the PowerShell installer)
   :recorded: 2026-11-20
   :observed_in: agent-harbor @ 8aed4a97a69 (agents); https://install.agent-harbor.com/windows fetched anonymously 2026-11-20
   :area: =README.md= (Install Agent Harbor, Windows); =apps/docs.agent-harbor.com/app/page.mdx=, =app/getting-started/quickstart/page.mdx=, =app/getting-started/installation/page.mdx=; =release.yml= job =generate-install-script=; =specs/Docs-Site-PRD.md=
@@ -40,7 +40,16 @@
 
 * Suggested direction
 
-  A human decision, so IS-M8 did not change the pages:
+  Decided by Zahary Karadjov, 2026-11-21 (IS-M8 W1 (b)): both, in order.
+  The =irm https://install.agent-harbor.com/windows | iex= line was removed
+  from README.md, the three docs-site pages and the published =llms.txt= and
+  =llms-full.txt= copies, which now say that a PowerShell installer for
+  Windows is coming; =specs/Docs-Site-PRD.md= says the same, and
+  =tests/public_pages_stale_routes_test.py= rejects the line until the
+  installer ships. A PowerShell installer served at =/windows= is IS-M11 of
+  the plan below, an operator priority. The issue stays open until it ships.
+
+  The options as recorded on 2026-11-20:
 
   1. Remove the PowerShell line from the four pages and say that Windows has
      no public installer yet, until the Windows installers are published
@@ -54,5 +63,5 @@
 
 * Related
 
-  - Milestone =milestones/2026-11-19-Install-Script-and-Nix-Route.milestones.org=, IS-M8 (found while correcting the stale public pages).
+  - Milestone =milestones/2026-11-19-Install-Script-and-Nix-Route.milestones.org=, IS-M8 (found while correcting the stale public pages; the line removed) and IS-M11 (the PowerShell installer).
   - =2026-11-13-the-github-release-repository-is-internal-so-channel-2-and-the-windows-installers-have-no-anonymous-source.org=.

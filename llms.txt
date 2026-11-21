@@ -8,7 +8,7 @@ Agent Harbor supports **three ways to get started**:
 
 1. **Install, Log In, and Launch Across Your Fleet**:
    - macOS / Linux: `curl -fsSL https://install.agent-harbor.com | sh`
-   - Windows (PowerShell): `irm https://install.agent-harbor.com/windows | iex`
+   - Windows: A PowerShell installer for Windows is coming; it is not published yet.
    - Authenticate and join your fleet: `ah login`
    - Launch and supervise tasks across all enlisted machines via `https://agent-harbor.com`, the native Agent Harbor Desktop App, or `ah tui`.
 2. **Change Nothing About Your Workflow — Prepend `ah` (`ah <agent>` Minimal-Impact Mode)**:

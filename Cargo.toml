@@ -171,6 +171,7 @@ members = [
   # Plain Git project materializer: the reference adapter of the project
   # materializer protocol
   "crates/ah-git-materializer",
+  "crates/ah-git-remote-identity",
   # Hang diagnosis for anti-halting system
   "crates/ah-hang-diag",
   # Test fixtures for hang diagnosis calibration
@@ -264,6 +265,7 @@ members = [
   "crates/ah-org-context",
   # OpenTelemetry export foundation: W3C trace context, OTLP exporter, telemetry scrubber
   "crates/ah-otel",
+  "crates/ah-outbound-address",
   # Output guard for anti-halting system (context overflow prevention)
   "crates/ah-output-guard",
   # Transport-agnostic session-socket protocol (M13e1)
@@ -308,6 +310,10 @@ members = [
   "crates/ah-remote-session-daemon",
   "crates/ah-repo",
   "crates/ah-repo-providers",
+  "crates/ah-repository-fetcher",
+  # The Reprobuild cache backend: the cache algebra contract over repro's
+  # cache keys (Named Starting Points, NSP8)
+  "crates/ah-reprobuild-cache",
   # Reprobuild project materializer: maps Reprobuild projects, repo-sets,
   # repo fragments and lock records onto the project materializer protocol
   "crates/ah-reprobuild-materializer",
@@ -615,6 +621,7 @@ ah-fs-snapshots = { path = "./crates/ah-fs-snapshots", default-features = false 
 ah-fs-snapshots-daemon = { path = "./crates/ah-fs-snapshots-daemon" }
 ah-fs-snapshots-traits = { path = "./crates/ah-fs-snapshots-traits" }
 ah-git-materializer = { path = "./crates/ah-git-materializer" }
+ah-git-remote-identity = { path = "./crates/ah-git-remote-identity" }
 ah-hang-diag = { path = "./crates/ah-hang-diag" }
 ah-hang-diag-fixtures = { path = "./crates/ah-hang-diag-fixtures" }
 ah-harness-local = { path = "./tests/fleet-connectivity-harness-local" }
@@ -649,6 +656,7 @@ ah-native-root = { path = "./crates/ah-native-root" }
 ah-notification-routing = { path = "./crates/ah-notification-routing" }
 ah-org-context = { path = "./crates/ah-org-context" }
 ah-otel = { path = "./crates/ah-otel" }
+ah-outbound-address = { path = "./crates/ah-outbound-address" }
 ah-output-guard = { path = "./crates/ah-output-guard" }
 ah-passthrough-protocol = { path = "./crates/ah-passthrough-protocol" }
 ah-plugin-host = { path = "./crates/ah-plugin-host" }
@@ -669,6 +677,8 @@ ah-remote-session = { path = "./crates/ah-remote-session" }
 ah-remote-session-daemon = { path = "./crates/ah-remote-session-daemon" }
 ah-repo = { path = "./crates/ah-repo" }
 ah-repo-providers = { path = "./crates/ah-repo-providers" }
+ah-repository-fetcher = { path = "./crates/ah-repository-fetcher" }
+ah-reprobuild-cache = { path = "./crates/ah-reprobuild-cache" }
 ah-reprobuild-materializer = { path = "./crates/ah-reprobuild-materializer" }
 ah-rest-api-contract = { path = "./crates/ah-rest-api-contract" }
 ah-rest-client = { path = "./crates/ah-rest-client" }
