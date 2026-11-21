@@ -177,8 +177,10 @@ outside `UsageBreakdown` and outside this spec.
 
 ### RUM-AREQ5: The labels are bounded `[status:proposed]`
 
-- _Outcome_: `account` is produced by the function every other `ah_llm_proxy_` family uses, so
-  `hash_account_names` is honored the same way. `model` is the served model id from a closed allow-list built from
+- _Outcome_: `account` is the raw account name, written with the same label value the existing
+  `ah_llm_proxy_account_*` families use, so the usage series join to them on `account`. (`hash_account_names` is only
+  the OTel `[telemetry.otel]` switch, one span attribute; `serve-remote` has no metrics hash setting, and this spec
+  adds none.) `model` is the served model id from a closed allow-list built from
   the price and dialect tables, with `other` for every other string, because a client chooses its model string
   (the price lookup uses the real id; only the label is bucketed). `agent` and `provider` are closed sets. No
   session, request, device, campaign or token is a label (LOSS-INV3 and the rule of
@@ -192,7 +194,8 @@ outside `UsageBreakdown` and outside this spec.
   increment is added. The token and exchange counters are not pre-created: one lost exchange per new label set
   is negligible against their volume.
 - _Measure_: [RUM-T-5](#rum-tests): a request naming a thousand different model strings adds one series (`other`);
-  with `hash_account_names` set no label contains an account name.
+  the `account` value of every usage series equals the one the `ah_llm_proxy_account_*` series carry for the same
+  account.
 - _Rationale_: an unbounded label would make the proxy's `/metrics`, and the Prometheus that stores it, grow
   with whatever a client sends.
 
@@ -245,7 +248,7 @@ Each is seen failing against a deliberate break, then passing.
 | RUM-T-2 | A cut stream counts `estimated` and adds no estimated output; a 429 and a body with no usage count `absent`. Break: count the estimate.                                                                                                                                              |
 | RUM-T-3 | The dollar counter equals `request_cost(...).api_equivalent` for one exchange per dialect; an unknown model raises `unpriced` and not the dollars; `usage.cost` is used verbatim with `source="provider_reported"`. Break: price with a stale table; add 0 for unpriced.             |
 | RUM-T-4 | A response with the API-key limit headers sets the three gauges; a subscription response sets none. Break: drop the reset conversion.                                                                                                                                                |
-| RUM-T-5 | A thousand model strings add one `other` series; with `hash_account_names` no label holds an account name; no label is a session, request or device id. Break: label by the raw model string.                                                                                        |
+| RUM-T-5 | A thousand model strings add one `other` series; every `account` value equals the one the `ah_llm_proxy_account_*` series carry; no label is a session, request or device id. Break: label by the raw model string.                                                                  |
 | RUM-T-6 | A body that fails to parse does not change the relayed response, and counts `absent` (RUM-INV1). Break: propagate the parse error.                                                                                                                                                   |
 | RUM-T-7 | A real `promtool check metrics` accepts the rendered exposition, including empty families. Break: a family without its `# TYPE` line.                                                                                                                                                |
 | RUM-T-8 | Right after start, before any exchange, `usage_unpriced_exchanges_total` and the `provider_reported` dollar series exist at 0 for every known account and allow-listed model; one unpriced exchange then reads as an increase of 1. Break: create the series at the first increment. |
