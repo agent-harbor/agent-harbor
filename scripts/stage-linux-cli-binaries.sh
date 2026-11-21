@@ -52,14 +52,9 @@ arm64)
   ;;
 esac
 
-case "${AH_BUILD_CHANNEL-dev}" in
-dev) channel_suffix="" ;;
-release) channel_suffix=-release ;;
-*)
-  echo "Unsupported AH_BUILD_CHANNEL: ${AH_BUILD_CHANNEL}" >&2
-  exit 2
-  ;;
-esac
+# shellcheck source=lib/build-channel.sh
+source "$root/scripts/lib/build-channel.sh"
+channel_suffix="$(ah_build_channel_suffix)" || exit 2
 attribute="ah-background-portable$channel_suffix"
 
 if [[ "$mode" == inspect ]]; then

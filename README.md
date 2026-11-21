@@ -97,11 +97,9 @@ A single stateless supervisor or a long-lived chat session that relies on lossy 
 curl -fsSL https://install.agent-harbor.com | sh
 ```
 
-**Windows (PowerShell)**
+**Windows**
 
-```powershell
-irm https://install.agent-harbor.com/windows | iex
-```
+A PowerShell installer for Windows is coming; it is not published yet.
 
 <details>
 <summary><strong>Alternative Installation Channels (Homebrew, NixOS, APT, DNF/YUM, Arch, Alpine, Docker)</strong></summary>
