@@ -225,7 +225,15 @@ packer_validate() {
   # address, shared by every run on the host). The checksum below is checked on
   # every run, so a tampered cache fails. Set PACKER_PLUGIN_PATH to use another
   # directory, for example an empty one to force a fresh download.
-  export PACKER_PLUGIN_PATH="${PACKER_PLUGIN_PATH:-${XDG_CACHE_HOME:-$HOME/.cache}/agent-harbor/packer-plugins}"
+  #
+  # The default is under $HOME, not under XDG_CACHE_HOME: scripts/run-test-suite.sh
+  # (every `just test-*` recipe, and with it the Rust tests that run this
+  # script) points XDG_CACHE_HOME at a fresh directory per run so that tests do
+  # not share state, which would make every test run a cold download and put it
+  # back at the mercy of the GitHub rate limit. This is a download cache keyed
+  # by the pinned version and verified against the pinned hash, like
+  # ~/.cache/ah/cargo-target for build output.
+  export PACKER_PLUGIN_PATH="${PACKER_PLUGIN_PATH:-$HOME/.cache/agent-harbor/packer-plugins}"
   mkdir -p "$PACKER_PLUGIN_PATH"
   packer init "$copy/digitalocean" &&
     verify_packer_plugin &&

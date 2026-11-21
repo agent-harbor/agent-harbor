@@ -3168,6 +3168,21 @@ fn test_cloud_launcher_packer_plugin_is_pinned_with_a_checksum() {
         script.contains("verify_packer_plugin &&"),
         "the checksum is enforced before validate"
     );
+    // The default plugin directory must not depend on XDG_CACHE_HOME:
+    // scripts/run-test-suite.sh points it at a fresh directory per run, so a
+    // default under it is a cold download in every test run, and that hits the
+    // anonymous GitHub rate limit (the image-ids test failed this way).
+    assert!(
+        script.contains("PACKER_PLUGIN_PATH:-$HOME/.cache/agent-harbor/packer-plugins}"),
+        "the default plugin directory is a persistent one under $HOME"
+    );
+    assert!(
+        !script
+            .lines()
+            .filter(|line| !line.trim_start().starts_with('#'))
+            .any(|line| line.contains("XDG_CACHE_HOME")),
+        "no code line of validate-offline.sh may depend on XDG_CACHE_HOME"
+    );
 }
 
 // ---------------------------------------------------------------------------
