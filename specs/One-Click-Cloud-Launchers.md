@@ -633,6 +633,19 @@ credentials and a built image. It is an operator or release-environment step:
 other mode. The workflow assembles artifacts and prints the plans; it does not build or publish
 an image, attach release assets, or hold credentials.
 
+_Amended 2026-11-21 (M6; approval pending):_ the NixOS appliance image is a Nix output of this
+repository. `nix/ah-oss-hub-appliance.nix` composes `ah-fleet-hub.nix` (which configures the load
+balancer and PostgreSQL), cloud-init and sshd on a 20 GiB ext4 root, with `/var/lib/ah` mounted from
+the volume labelled `ah-data` (`nosuid,nodev`, and an absent device does not stop the boot). `nix/ah-oss-hub-images.nix` exposes
+`nixosConfigurations.ah-oss-hub-<system>` (the default `sqlite` profile) and
+`ah-oss-hub-postgresql-<system>` for `x86_64-linux` and `aarch64-linux`, and
+`packages.<system>.ah-oss-hub-image[-postgresql]`, a UEFI qcow2 disk image, which the release job
+builds with `nix build .#ah-oss-hub-image` on a host of the image's architecture. The image has
+one database profile (chosen at build time, not by the first-boot parameters) and one TLS mode, the
+internal CA, so it does not yet read `/etc/ah/hub-launcher.env`; its fleet URL for executors is the
+first address of `AH_TLS_SANS`. Conversion to each provider's import format (raw, fixed VHD, GCE
+tarball) is not built.
+
 `README.md` and `docs/guides/self-hosted-cloud-launchers.md` carry a launch link per cloud
 (AWS Launch Stack, Google Cloud Shell, Deploy to Azure, Deploy to Oracle Cloud; Hetzner and
 DigitalOcean have none) and a Terraform quickstart per cloud. Links that load a release artifact

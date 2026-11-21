@@ -74,6 +74,7 @@
         ./nix/sc27-base-images.nix
         ./nix/sc28-devcontainer-images.nix
         ./nix/sc15-role-images.nix
+        ./nix/ah-oss-hub-images.nix
       ];
 
       # Re-export bundler functions directly on the flake output.
