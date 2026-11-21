@@ -302,7 +302,7 @@ fn indicators(rest: &str) -> String {
 
 /// The live recorder's global shortcuts without an inbox source: New
 /// conversation and All shortcuts by their post-leader keys (SVSB-AREQ14).
-const LIVE_SHORTCUTS: &str = "Ctrl+N New conversation \u{2022} ? All shortcuts";
+const LIVE_SHORTCUTS: &str = "n New conversation \u{2022} ? All shortcuts";
 const HELP: &str = "? All shortcuts";
 
 /// The agents of the matrix and their gutters (§ Gutters).
@@ -343,12 +343,20 @@ fn native_live_row_at_80_120_and_202_columns() {
                         CAPTION,
                     ),
                     // No switch in the live row (SVSB-AREQ4): New
-                    // conversation keeps its room.
+                    // conversation keeps its room; Codex's narrower gutters
+                    // leave room for the changes' disk size.
                     (true, 120) => expected_row(
                         width,
                         inset,
                         LIVE_SHORTCUTS,
-                        &indicators(&sep(HALTS_COMPACT, CHANGES_NO_DISK)),
+                        &indicators(&sep(
+                            HALTS_COMPACT,
+                            if inset == 2 {
+                                CHANGES_NO_DISK
+                            } else {
+                                "5 changes \u{00B7} 412 MB"
+                            },
+                        )),
                         CAPTION_SHORT,
                     ),
                     (true, _) => expected_row(
@@ -361,15 +369,10 @@ fn native_live_row_at_80_120_and_202_columns() {
                     (false, 202) => {
                         expected_row(width, inset, LIVE_SHORTCUTS, &indicators(HALTS), CAPTION)
                     }
-                    // The halts in full; Claude Code's wider gutters shorten
-                    // the caption.
-                    (false, 120) => expected_row(
-                        width,
-                        inset,
-                        LIVE_SHORTCUTS,
-                        &indicators(HALTS),
-                        if inset == 2 { CAPTION_SHORT } else { CAPTION },
-                    ),
+                    // The halts and the caption in full.
+                    (false, 120) => {
+                        expected_row(width, inset, LIVE_SHORTCUTS, &indicators(HALTS), CAPTION)
+                    }
                     // The model's name ("Sonnet 4.5") leaves room at 80 for
                     // All shortcuts and the caption without the changes.
                     (false, _) => expected_row(

@@ -129,7 +129,7 @@ pub const LIVE_RECORDER_COMMANDS: &[LiveCommand] = &[
     command(KeyboardOperation::MoveToNextSnapshot),
     command(KeyboardOperation::ScrollUpThreeLines),
     command(KeyboardOperation::ScrollDownThreeLines),
-    command(KeyboardOperation::DraftNewTask),
+    command(KeyboardOperation::NewConversation),
     command(KeyboardOperation::ShowExecutionFollower),
     mnemonic(
         KeyboardOperation::ShowContextBreakdown,
@@ -319,7 +319,7 @@ pub fn leader_caption_key(keymap: &KeymapConfig, form: LeaderForm) -> Option<Str
 /// The live recorder's shortcut widgets (SVSB-AREQ14), the same in both of
 /// its views: the bell and `Alt+] Next in inbox` while an inbox source is
 /// attached (`inbox_count`; LRK-AREQ7, no leader), New conversation and All
-/// shortcuts by their post-leader keys (`keys:draft-new-task`'s key, `?`,
+/// shortcuts by their post-leader keys (`keys:new-conversation`'s `n`, `?`,
 /// which opens the command palette after the leader), and the leader the
 /// caption names. Every key is the user's binding.
 pub fn live_status_shortcuts(
@@ -338,7 +338,7 @@ pub fn live_status_shortcuts(
             )
         }),
         new: Some(ShortcutKey::after_leader(
-            command_key_label(keymap, KeyboardOperation::DraftNewTask).unwrap_or_default(),
+            command_key_label(keymap, KeyboardOperation::NewConversation).unwrap_or_default(),
         )),
         help: Some(ShortcutKey::after_leader(HELP_KEY)),
         leader: leader_label(keymap, form),

@@ -61,7 +61,9 @@ pub static SESSION_VIEWER_MODE: crate::view_model::input::InputMinorMode =
         KeyboardOperation::MoveToNextField,
         KeyboardOperation::MoveToPreviousField,
         KeyboardOperation::DismissOverlay,
-        KeyboardOperation::DraftNewTask,
+        // New conversation, `n` (operator decision Q3 of 2026-11-21); not
+        // while the task entry has the focus, where `n` is a letter.
+        KeyboardOperation::NewConversation,
         // Runtime switch to the Agent Activity UI (Session-Viewer-UI-Extensions
         // M2). Resolved through this minor-mode table so the native viewer can
         // flip to the Activity view without tearing down the session.
@@ -847,7 +849,7 @@ impl SessionViewerViewModel {
             status_shortcuts: crate::view::status_bar::StatusShortcuts::without_leader(
                 crate::live_keys::primary_key_label(
                     &crate::Settings::default().keymap(),
-                    KeyboardOperation::DraftNewTask,
+                    KeyboardOperation::NewConversation,
                 ),
             ),
             footer_runway: None,
@@ -1197,6 +1199,9 @@ impl SessionViewerViewModel {
 
         // Check SESSION_VIEWER_MODE
         if let Some(op) = SESSION_VIEWER_MODE.resolve_key_to_operation(key, &settings) {
+            if self.new_conversation_is_typed(&op) {
+                return false;
+            }
             if self.should_forward_to_agent(&op) {
                 return false;
             }
@@ -1204,6 +1209,17 @@ impl SessionViewerViewModel {
         }
 
         false
+    }
+
+    /// Whether `operation` is New conversation's bare key where it is not
+    /// ours: typed into the focused task entry, where it is a letter
+    /// (operator decision Q3 of 2026-11-21: `n` "no text field focused"), or
+    /// in the live recorder, where bare keys are the agent's and New
+    /// conversation follows the leader.
+    fn new_conversation_is_typed(&self, operation: &KeyboardOperation) -> bool {
+        *operation == KeyboardOperation::NewConversation
+            && (self.focus_element == SessionViewerFocusState::TaskEntry
+                || self.session_mode == SessionViewerMode::LiveRecording)
     }
 
     /// Whether the given operation should be forwarded to the agent PTY rather than
@@ -1328,7 +1344,10 @@ impl SessionViewerViewModel {
 
         // Try session viewer operations.
         // In LiveRecording mode, agent-passthrough keys (Tab/Shift+Tab) are skipped.
-        if let Some(operation) = SESSION_VIEWER_MODE.resolve_key_to_operation(&key, &settings) {
+        if let Some(operation) = SESSION_VIEWER_MODE
+            .resolve_key_to_operation(&key, &settings)
+            .filter(|operation| !self.new_conversation_is_typed(operation))
+        {
             if self.should_forward_to_agent(&operation) {
                 tracing::debug!(
                     "resolve_key_to_operation (SESSION_VIEWER): {:?} -> {:?} (forwarding to agent)",
@@ -1588,7 +1607,7 @@ impl SessionViewerViewModel {
                 }
                 return vec![];
             }
-            KeyboardOperation::DraftNewTask => {
+            KeyboardOperation::DraftNewTask | KeyboardOperation::NewConversation => {
                 debug!(operation = ?operation, "Resolved keyboard operation in session viewer");
                 if !self.task_entry_visible {
                     // Show task entry at latest snapshot for new draft

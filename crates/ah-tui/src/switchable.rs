@@ -2725,7 +2725,7 @@ impl SwitchableSession {
         if self.active.is_activity() {
             self.set_active(ActiveUi::Native, switch)?;
         }
-        let _ = self.native.run_operation(KeyboardOperation::DraftNewTask);
+        let _ = self.native.run_operation(KeyboardOperation::NewConversation);
         Ok(())
     }
 
@@ -3024,8 +3024,8 @@ impl SwitchableSession {
         }
         // New conversation's post-leader key acts over either view, as its
         // widget says in both (SVSB-AREQ14).
-        if keymap.matches(KeyboardOperation::DraftNewTask, &key) {
-            return self.run_live_command(KeyboardOperation::DraftNewTask, switch);
+        if keymap.matches(KeyboardOperation::NewConversation, &key) {
+            return self.run_live_command(KeyboardOperation::NewConversation, switch);
         }
         if self.active.is_activity() {
             return self.handle_activity_key(key, keymap, switch);

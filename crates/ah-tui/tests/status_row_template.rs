@@ -187,7 +187,7 @@ fn laid_out3(width: u16, left: &str, centre: &str, right: &str) -> String {
 /// recorder's New conversation and All shortcuts by their post-leader keys
 /// (SVSB-AREQ14).
 const HELP: &str = "? All shortcuts";
-const LIVE_SHORTCUTS: &str = "Ctrl+N New conversation \u{2022} ? All shortcuts";
+const LIVE_SHORTCUTS: &str = "n New conversation \u{2022} ? All shortcuts";
 
 fn post_record_row(table: &str, width: u16) -> String {
     row(
@@ -483,7 +483,7 @@ fn a_drop_order_override_at_80_and_120_columns() {
 
 const BELL: &str = "\u{1f514} 3";
 const NEXT: &str = "Alt+] Next in inbox";
-const NEW: &str = "Ctrl+N New conversation";
+const NEW: &str = "n New conversation";
 const CAPTION_SHORT: &str = "Ctrl+6 \u{2026}";
 const CHANGES_COMPACT_NO_DISK: &str = "5 changes";
 
