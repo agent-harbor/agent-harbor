@@ -94,7 +94,14 @@ impl EntitlementSource for PlatformEntitlementSource {
             });
         };
 
-        let mut request = ureq::get(&url).timeout(self.timeout);
+        // A platform whose catalog entry names a `ca_cert_file` (an internal-CA
+        // hub) is trusted through the shared rustls configuration; any other
+        // address keeps ureq's default agent.
+        let agent = match ah_rest_client::trust::rustls_client_config(&url) {
+            Some(tls) => ureq::AgentBuilder::new().tls_config(tls).build(),
+            None => ureq::agent(),
+        };
+        let mut request = agent.get(&url).timeout(self.timeout);
         if let Some(token) = &self.auth_token {
             request = request.set("Authorization", &format!("Bearer {token}"));
         }
@@ -181,5 +188,28 @@ mod tests {
             source.url_for("acme corp", "extra/figma").unwrap(),
             "https://p.example/api/v1/orgs/acme%20corp/entitlements/extra%2Ffigma"
         );
+    }
+
+    #[cfg(test)]
+    mod ca_trust_tests {
+        use super::*;
+
+        /// The platform entitlement lookup reaches a platform behind an internal
+        /// CA through its catalog `ca_cert_file` (M2 item 0). Real TLS, no mock;
+        /// only the handshake is asserted. `ureq` blocks, so the call runs off the
+        /// runtime that drives the test server.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn platform_entitlement_lookup_trusts_the_catalog_ca() {
+            ah_rest_client::trust::test_tls::assert_trusts_catalog_ca("{}", |url| async move {
+                let _ = tokio::task::spawn_blocking(move || {
+                    let source = PlatformEntitlementSource::new(Some(url), None);
+                    let _ = ah_extras::entitlement::EntitlementSource::is_entitled(
+                        &source, "org", "sku",
+                    );
+                })
+                .await;
+            })
+            .await;
+        }
     }
 }

@@ -73,6 +73,7 @@ pub mod quarantine;
 pub mod rate_limit_parking;
 pub mod recording_generations;
 pub mod recording_summaries;
+pub mod repository_fetcher;
 pub mod resource_intents;
 pub mod safety_action_store;
 pub mod scheduled_tasks;
@@ -295,9 +296,10 @@ pub use llm_proxy_usage_bindings::{ProxyUsageBinding, ProxyUsageBindingStore};
 /// scope a turn falls under, written in one transaction
 /// (specs/Spend-Circuit-Breakers.md).
 pub use spend_ledger::{
-    BudgetApproval, BudgetApprovalOutcome, BudgetCeilingBase, SpendApprovalUnit, SpendLedgerEntry,
-    SpendLedgerStore, SpendRecordOutcome, SpendRollupKey, SpendTurn, SpendTurnScopes,
-    SpendWindowRollup, SpendWindowShare,
+    BudgetAncestorCeiling, BudgetAncestorGap, BudgetAncestorTopUp, BudgetApproval,
+    BudgetApprovalOutcome, BudgetCeilingBase, BudgetRaisedCeiling, SpendApprovalUnit,
+    SpendLedgerEntry, SpendLedgerStore, SpendRecordOutcome, SpendRollupKey, SpendTurn,
+    SpendTurnScopes, SpendWindowRollup, SpendWindowShare, below_hard_threshold, minimum_top_up,
 };
 
 /// Per-session prompt snapshots (specs/Enabled-Practices.md "Prompt assembly").
@@ -434,6 +436,11 @@ pub use manager_item_evaluations::{ManagerItemEvaluationRecord, ManagerItemEvalu
 pub use recording_generations::RecordingGenerations;
 pub use recording_summaries::{
     RecordingSummaries, RecordingSummaryPosition, RecordingSummaryRecord,
+};
+pub use repository_fetcher::{
+    BackoffSettings, BranchMove, CheckoutRemote, MirrorKind, RemoteRecord, RemoteRegistration,
+    RemoteState, RemoteTier, RepositoryFetcherStore, RepositoryFetcherStoreError,
+    RepositoryFetcherStoreResult, RoundOutcome, RoundRecorded, backoff_secs,
 };
 pub use session_delivery_operations::{
     NewSessionDelivery, SessionDeliveryAuditEvent, SessionDeliveryClaim, SessionDeliveryCompletion,

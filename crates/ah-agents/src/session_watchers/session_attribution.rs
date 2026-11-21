@@ -141,8 +141,13 @@ impl SessionAttributor {
 
     /// Read what the stores under the watch `roots` say now: every pass, from
     /// launch on, so that a registry entry that lives only while its short
-    /// run does is seen.
-    pub(crate) fn observe(&mut self, roots: &[PathBuf]) {
+    /// run does is seen. `registry` parses each entry file once per version
+    /// of it.
+    pub(crate) fn observe(
+        &mut self,
+        roots: &[PathBuf],
+        registry: &mut crate::native_session_owner::ClaudeRegistryReader,
+    ) {
         if self.map != Some(NativeSessionProcessMap::ClaudeRegistry) {
             return;
         }
@@ -154,10 +159,7 @@ impl SessionAttributor {
             let Some(config_dir) = root.parent() else {
                 continue;
             };
-            for (pid, session_id) in crate::native_session_owner::ClaudeRegistration::live_entries(
-                config_dir,
-                REGISTRY_ENTRY_LIMIT,
-            ) {
+            for (pid, session_id) in registry.live_entries(config_dir, REGISTRY_ENTRY_LIMIT) {
                 let named = self.sessions.entry(session_id).or_default();
                 named.entry(pid).or_insert_with(|| ancestry(pid, agent_pid));
             }

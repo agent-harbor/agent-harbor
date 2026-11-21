@@ -45,12 +45,9 @@ export const mockSession: Session = {
     branch: 'feature/oauth2',
   },
   runtime: { type: 'local' },
-  agent: {
-    type: 'claude-code',
-    version: 'latest',
-    // The feed's sender of the agent's rows: "Opus 4.7" (the April design).
-    settings: { model: 'claude-opus-4-7' },
-  },
+  // No model: a page over a recorded run takes its agent and model from the
+  // recording (`recordedAgent`), never from this fixture.
+  agent: { type: 'claude-code', version: 'latest' },
   links: {
     self: `/api/v1/sessions/${SESSION_ID}`,
     events: `/api/v1/sessions/${SESSION_ID}/events`,

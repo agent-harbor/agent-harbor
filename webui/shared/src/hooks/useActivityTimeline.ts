@@ -71,6 +71,7 @@ import { ActivityTimelineVM, type ActivityCard } from '../viewmodel/activity-tim
 import { SubAgentCardVM } from '../viewmodel/sub-agent-card-vm.js';
 import { SPAN_ACTIVITY } from '../lib/hit-test.js';
 import { normalizeLinkSpans } from '../lib/linkify.js';
+import { cleanCallOutput } from '../lib/activity-presentation.js';
 
 // =============================================================================
 // Types
@@ -631,7 +632,8 @@ function convertWireToolResultEvent(event: WireToolResultEvent): ActivityCard {
     timestamp: eventDate(event),
     content: {
       command: event.tool_name,
-      output: event.tool_output ?? '',
+      // Without the agent's wrapper (Codex's chunk header, `<tool_use_error>`).
+      output: cleanCallOutput(event.tool_output ?? ''),
       exitCode: toolResultExitCode(event),
       duration: 0,
     },
@@ -839,6 +841,16 @@ function convertAgentQuestionEvent(event: SessionAgentQuestionEvent): ActivityCa
  * Returns null for events that don't map to activity cards (e.g., status, log, progress).
  */
 export function convertSessionEventToCard(event: SessionEvent): ActivityCard | null {
+  const card = convertSessionEventToCardContent(event);
+  // The model that produced the event, when it names one: the row's sender.
+  const model = (event as { model?: unknown }).model;
+  if (card && typeof model === 'string' && model.trim() && card.model === undefined) {
+    return { ...card, model: model.trim() };
+  }
+  return card;
+}
+
+function convertSessionEventToCardContent(event: SessionEvent): ActivityCard | null {
   if (isAgentQuestionEvent(event)) {
     return convertAgentQuestionEvent(event);
   }

@@ -790,6 +790,62 @@ export interface ApproveBudgetRequest {
   mode: 'add' | 'set';
   amount: number;
   reason?: string;
+  /**
+   * Explicit top-ups of the session's other ceilings, one per level and
+   * unit (`--top-up <level>=<delta>`). Required for every level with a
+   * ceiling, other than the tripped one, that would otherwise trip again on
+   * the resumed session's next turn (`spend_ancestor_top_up_required`):
+   * an ancestor level's, a narrower level's, or another window of the
+   * tripped level. Refused for any other level
+   * (`spend_top_up_not_required`). Nothing is ever topped up automatically.
+   */
+  topUps?: BudgetAncestorTopUp[];
+}
+
+/**
+ * A level of the spend hierarchy whose ceilings an approval tops up
+ * explicitly. The name is round D's, when only levels above the tripped
+ * ceiling took a top-up; the branch (the session) and the tripped level
+ * (for its other windows) take one too.
+ */
+export type BudgetAncestorLevel = 'branch' | 'campaign' | 'role' | 'department' | 'org';
+
+/**
+ * An explicit top-up of one level. One amount raises each of the level's
+ * ceilings in the unit that would trip again. `mode` is `add` when absent;
+ * `set` makes `amount` the new ceiling (USD only), which must be above the
+ * window's spend and the ceiling in force and is recorded as the
+ * difference.
+ */
+export interface BudgetAncestorTopUp {
+  level: BudgetAncestorLevel;
+  unit: 'usd' | 'tokens';
+  mode?: 'add' | 'set';
+  /** Microdollars for `usd`, tokens for `tokens`. */
+  amount: number;
+}
+
+/** A ceiling, other than the tripped one, that an approval raised. */
+export interface BudgetRaisedAncestor {
+  overrideId: string;
+  level: BudgetAncestorLevel;
+  scope: string;
+  window: string;
+  unit: 'usd' | 'tokens';
+  delta: number;
+  newLimit: number;
+  spent: number;
+}
+
+/**
+ * A level with a ceiling that would trip again after an approval, with the
+ * smallest top-up (microdollars or tokens) that clears it: the largest gap
+ * among the level's re-tripping ceilings in the unit.
+ */
+export interface SpendTopUpGap {
+  level: BudgetAncestorLevel;
+  unit: 'usd' | 'tokens';
+  minimum: number;
 }
 
 /** One session an approval resumed. */
@@ -811,6 +867,8 @@ export interface ApproveBudgetResponse {
   spent: number;
   approvedBy: string;
   resumed: BudgetResumedSession[];
+  /** The ancestor ceilings raised by the request's explicit top-ups. */
+  ancestors?: BudgetRaisedAncestor[];
 }
 
 /** The refusal codes of a budget approval (`SpendApprovalErrorBody.error`). */
@@ -822,6 +880,8 @@ export type SpendApprovalErrorCode =
   | 'spend_pause_already_approved'
   | 'session_paused_by_budget'
   | 'spend_top_up_invalid'
+  | 'spend_ancestor_top_up_required'
+  | 'spend_top_up_not_required'
   | (string & {});
 
 /** The next role of the `spend.approve` escalation chain. */
@@ -833,13 +893,16 @@ export interface SpendNextApprover {
 /**
  * The body of a refused approval: `spend_approval_forbidden` or
  * `spend_envelope_exceeded` (403), `not_paused_by_budget`,
- * `spend_approval_ambiguous`, `spend_pause_already_approved` or
- * `session_paused_by_budget` (409), `spend_top_up_invalid` (422).
+ * `spend_approval_ambiguous`, `spend_pause_already_approved`,
+ * `session_paused_by_budget` or `spend_ancestor_top_up_required` (409),
+ * `spend_top_up_invalid` or `spend_top_up_not_required` (422).
  */
 export interface SpendApprovalErrorBody {
   error: SpendApprovalErrorCode;
   detail: string;
   nextApprover?: SpendNextApprover;
+  /** For `spend_ancestor_top_up_required`: each level that would trip again. */
+  topUpGaps?: SpendTopUpGap[];
 }
 
 /**
@@ -3704,6 +3767,20 @@ export interface ContractContraction {
   rebuiltArtifacts?: string[];
   /** Why repositories were removed; present exactly when one is */
   reason?: string;
+  /** A monorepo path subset the session is focused on (NSP6); focus-only */
+  focus?: ContractPathFocus;
+}
+
+/**
+ * The path subset of one remaining repository a contracted session is
+ * focused on. Focus-only in version 1 (NSP-AREQ11): the whole repository is
+ * still present, so nothing is isolated.
+ */
+export interface ContractPathFocus {
+  repository: string;
+  /** Path prefixes relative to the repository root, sorted and unique */
+  prefixes: string[];
+  isolation: 'focus-only';
 }
 
 /** An admitted execution contract (`sha256:` content-addressed). */

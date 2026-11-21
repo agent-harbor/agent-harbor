@@ -16,19 +16,29 @@
 #   llm-api-proxy proxy         the forwarding proxy, with
 #        ^                      --record-llm-traffic-in-ahr: every request and
 #        |                      response, redacted, goes to the recorder
-#   codex exec / claude -p      the real agent CLI; it executes the scripted
-#        |                      tool calls for real in a scratch workspace
+#   codex / claude              the real agent's INTERACTIVE TUI; it executes
+#        |                      the scripted tool calls for real in a scratch
+#        |                      workspace
 #   ah agent record             the recorder: PTY + session events + LLM
 #                               traffic, written to one .ahr file
+#
+# The agent is driven by the repository's native-TUI runner (NativeTuiHarness,
+# tests/e2e-tests/acp-client-runs-scenario; the test `webui_recording` there):
+# a scratch HOME with the first-run prompts pre-accepted, each of the
+# scenario's `userInputs` typed into the composer at its relativeTime, and the
+# agent quit with its own command after the last turn, so the terminal
+# recording is a real interactive session. The first run compiles that test
+# crate (a few minutes); `ah` and `llm-api-proxy` are the installed ones.
 #
 # Afterwards the agent's native session file is converted with the production
 # importer (`ah session import`) for the conversation events (user input,
 # thoughts, tool use/result) that a bare `ah agent record` does not fuse, and
 # scripts/ahr-to-webui-fixtures.py turns both into the WebUI's wire shapes.
 #
-# No provider credentials are involved: the agent's key is the placeholder
-# `test-key-main_agent` (the mock routes on it), the upstream is the loopback
-# mock, and HOME/AH_HOME/CODEX_HOME are scratch directories.
+# No provider credentials are involved: the agent's key is the runner's
+# placeholder, which the forwarding proxy maps to `test-key-main_agent` (the
+# mock routes on it), the upstream is the loopback mock, and HOME (the
+# workspace, as the runner sets it), AH_HOME and XDG_* are scratch directories.
 #
 # Usage: scripts/record-webui-fixtures.sh [scenario-name...]
 #          (default: every recordable scenario, see --list)
@@ -48,7 +58,7 @@
 #        existing FIXTURE_SCRATCH without recording again),
 #        WEBUI_RECORDING_OUT (the output directory of the one scenario named;
 #        default: target/webui-recordings/manual/<name>).
-# Needs: curl, git, python3 with PyYAML (all in the nix dev shell).
+# Needs: cargo, curl, git, python3 with PyYAML (all in the nix dev shell).
 
 set -euo pipefail
 
@@ -153,7 +163,7 @@ ENCLOSING_ENV=(AH_BIN AH_SESSION_ID AH_AGENT_LAUNCHED_BY AH_RECORDER_IPC_SOCKET
   AH_NIX_STORE_BIN AH_NIX_GC_ROOTS_DIR AH_CONTINUOUS_SNAPSHOTS
   AH_STATIC_SYSCALL_INTERCEPTION_METHOD AH_CLAUDE_BINARY AH_RUNNER_AGENT_FILE
   AH_SANDBOX_TOOLS_DIR AH_SAFETY_EXEC_VETO_SOCKET AH_NOTIFICATION_USAGE_TIMING
-  AH_THIRD_PARTY_GRANT AH_API_BASE_URL
+  AH_THIRD_PARTY_GRANT AH_API_BASE_URL TMUX TMUX_PANE STY ZELLIJ ZELLIJ_SESSION_NAME
   OPENAI_BASE_URL OPENAI_API_BASE CODEX_API_BASE OPENAI_API_KEY CODEX_API_KEY
   ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN ANTHROPIC_BASE_URL CLAUDE_CONFIG_DIR CODEX_HOME
   CLAUDE_CODE_OAUTH_TOKEN CLAUDECODE CLAUDE_CODE_ENTRYPOINT
@@ -254,10 +264,6 @@ EOF
   commit_workspace "$d"
 }
 
-first_prompt() { # scenario.yaml
-  scenario_keys "$1" | cut -f2-
-}
-
 record_one() {
   local name=$1 agent=$2 scen=$3
   local dir="$SCRATCH/$name"
@@ -283,65 +289,59 @@ record_one() {
   local proxy_port
   proxy_port=$(wait_port "$proxy_log" "listening on port")
 
-  local provider base pattern model
+  # The agent asks for the model the mock serves (`WEBUI_REC_MODEL`); Claude
+  # Code also asks for a claude-* helper model. Both map to the served one.
+  local provider base mappings model
   if [[ $agent == codex ]]; then
-    provider=openai base="http://127.0.0.1:$mock_port/v1" pattern=gpt model=gpt-5.1-codex
+    provider=openai base="http://127.0.0.1:$mock_port/v1" model=gpt-5.1-codex
+    mappings='{"source_pattern":"gpt","provider":"openai","model":"gpt-5.1-codex"}'
   else
-    provider=anthropic base="http://127.0.0.1:$mock_port" pattern=claude model=claude-sonnet-4-5
+    provider=anthropic base="http://127.0.0.1:$mock_port" model=claude-sonnet-4-5
+    mappings='{"source_pattern":"claude","provider":"anthropic","model":"claude-sonnet-4-5"},
+     {"source_pattern":"test-model","provider":"anthropic","model":"claude-sonnet-4-5"}'
   fi
   # The upstream header carries the same placeholder key: the mock routes the
   # main agent's role on it (`matchApiKey: true`).
   curl -sf --noproxy '*' -X POST "http://127.0.0.1:$proxy_port/prepare-session" \
     -H 'content-type: application/json' -d @- >/dev/null <<EOF
-{"api_key":"test-key-main_agent",
+{"api_key":"test-session",
  "providers":[{"name":"$provider","base_url":"$base",
                "headers":{"authorization":"Bearer test-key-main_agent","x-api-key":"test-key-main_agent"}}],
- "model_mappings":[{"source_pattern":"$pattern","provider":"$provider","model":"$model"}],
+ "model_mappings":[$mappings],
  "default_provider":"$provider","auto_switch_enabled":false}
 EOF
 
-  local prompt
-  prompt=$(first_prompt "$scen")
-  local -a child agent_env
-  if [[ $agent == codex ]]; then
-    mkdir -p "$dir/codex-home"
-    printf '[features]\nplugins = false\n' >"$dir/codex-home/config.toml"
-    agent_env=(CODEX_HOME="$dir/codex-home" OPENAI_API_KEY=test-key-main_agent
-      CODEX_API_KEY=test-key-main_agent)
-    child=("$CODEX" exec
-      -c "model_providers.ah={ name = \"ah\", base_url = \"http://127.0.0.1:$proxy_port/v1\", env_key = \"OPENAI_API_KEY\", wire_api = \"responses\", supports_websockets = false }"
-      -c 'model_provider="ah"' -c "model=$model"
-      --skip-git-repo-check --dangerously-bypass-approvals-and-sandbox "$prompt")
-  else
-    agent_env=(ANTHROPIC_BASE_URL="http://127.0.0.1:$proxy_port" ANTHROPIC_API_KEY=test-key-main_agent
-      CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 DISABLE_TELEMETRY=1 DISABLE_AUTOUPDATER=1
-      DISABLE_ERROR_REPORTING=1)
-    child=("$CLAUDE" -p --model "$model" --dangerously-skip-permissions "$prompt")
-  fi
+  # The runner's agent keeps its state under the workspace (its HOME): keep
+  # that out of the workspace's own changes.
+  printf '.codex/\n.claude/\n.claude.json*\n.cache/\n.config/\n.local/\n*.ahr\n' >>"$dir/work/.git/info/exclude"
 
   local rc=0
-  (cd "$dir/work" && env "${unset_args[@]}" \
-    HOME="$dir/home" _AH_TEST_HOME="$dir/home" AH_HOME="$dir/ah-home" \
+  (cd "$ROOT" && env "${unset_args[@]}" \
+    _AH_TEST_HOME="$dir/home" AH_HOME="$dir/ah-home" \
     XDG_CONFIG_HOME="$dir/home/.config" XDG_CACHE_HOME="$dir/home/.cache" \
     XDG_DATA_HOME="$dir/home/.local/share" XDG_STATE_HOME="$dir/home/.local/state" \
-    "${agent_env[@]}" AH_TUI_MINIMAL_TERMINAL=1 AH_CMDTRACE_LOG=0 STACKABLE_HOOKS_LOG=0 \
-    timeout 600 "$AH" agent record --headless --out-file "$dir/session.ahr" \
-    --notification-socket "$sock" --session-id "fixture-$name" --cols 120 --rows 36 -- \
-    "${child[@]}") >"$dir/record.log" 2>&1 || rc=$?
+    AH_BIN="$AH" LLM_API_PROXY_BIN="$LLM_API_PROXY" CODEX="$CODEX" CLAUDE="$CLAUDE" \
+    AH_TUI_MINIMAL_TERMINAL=1 AH_CMDTRACE_LOG=0 STACKABLE_HOOKS_LOG=0 \
+    WEBUI_REC_SCENARIO="$scen" WEBUI_REC_AGENT="$agent" WEBUI_REC_WORKDIR="$dir/work" \
+    WEBUI_REC_AHR="$dir/session.ahr" WEBUI_REC_PROXY_PORT="$proxy_port" \
+    WEBUI_REC_NOTIFICATION_SOCKET="$sock" WEBUI_REC_SESSION_ID="fixture-$name" \
+    WEBUI_REC_MODEL="$model" \
+    timeout 900 "$DRIVER" --ignored --exact record_interactive_session_for_the_webui \
+    --nocapture) >"$dir/record.log" 2>&1 || rc=$?
   stop_started
   rm -rf "$sockdir"
   # A recording that failed halfway is never exported: the plugin would cache it.
   if [[ $rc != 0 ]]; then
-    echo "$name: \`ah agent record\` exited $rc (see $dir/record.log)" >&2
+    echo "$name: the interactive recording (webui_recording) exited $rc (see $dir/record.log)" >&2
     exit 1
   fi
 
   # The native session file -> AHR, through the production importer.
   local native
   if [[ $agent == codex ]]; then
-    native=$(ls -1 "$dir"/codex-home/sessions/*/*/*/rollout-*.jsonl 2>/dev/null | head -1 || true)
+    native=$(ls -1 "$dir"/work/.codex/sessions/*/*/*/rollout-*.jsonl 2>/dev/null | head -1 || true)
   else
-    native=$(ls -1t "$dir"/home/.claude/projects/*/*.jsonl 2>/dev/null | tail -1 || true)
+    native=$(ls -1t "$dir"/work/.claude/projects/*/*.jsonl 2>/dev/null | tail -1 || true)
   fi
   if [[ -z $native ]]; then
     echo "$name: the agent wrote no native session file (see $dir/record.log)" >&2
@@ -359,6 +359,13 @@ export_one() {
   local X=(env "${unset_args[@]}")
   "${X[@]}" "$AH" agent replay --print-llm-traffic --json "$dir/session.ahr" >"$dir/llm-traffic.report.json"
   "${X[@]}" "$AH" --json session traffic --ahr "$dir/session.ahr" --list >"$dir/llm-traffic.list.json"
+  # The details as the real assembler parses them (the RAW LLM view's Turn and
+  # Conversation tabs). An `ah` older than `--details` leaves them out.
+  "${X[@]}" "$AH" --json session traffic --ahr "$dir/session.ahr" --list --all --details \
+    >"$dir/llm-traffic.details.json" 2>"$dir/llm-traffic.details.log" || {
+    echo "$name: this ah has no \`session traffic --details\`; the fixtures carry no parsed conversation" >&2
+    echo '[]' >"$dir/llm-traffic.details.json"
+  }
   "${X[@]}" "$AH" session-file inspect-ahr --json --events --limit 1000000 "$dir/session.ahr" >"$dir/session.events.json"
   if [[ -f $dir/native.ahr ]]; then
     "${X[@]}" "$AH" session-file inspect-ahr --json --events --limit 1000000 "$dir/native.ahr" >"$dir/native.events.json"
@@ -370,9 +377,58 @@ export_one() {
   python3 -I "$ROOT/scripts/ahr-to-webui-fixtures.py" \
     --session-events "$dir/session.events.json" --native-events "$dir/native.events.json" \
     --traffic "$dir/llm-traffic.report.json" --traffic-list "$dir/llm-traffic.list.json" \
+    --traffic-details "$dir/llm-traffic.details.json" \
     --agent-version "$("${X[@]}" "${agent_bin[$agent]}" --version 2>/dev/null | head -1)" \
     --ah-version "$("$AH" --version 2>/dev/null | head -1)" --scenario "${scen#"$ROOT"/}" \
     --name "$name" --agent "$agent" --workdir "$dir/work" --scratch "$SCRATCH" --out "$out"
+  # The terminal's keyframes over the exported frames, for the stand-in's
+  # scrub of the TUI view (TDP-AREQ7): built here, never when a story renders.
+  "$KEYFRAMES" "$out/pty-sse.json" "$out/keyframes.json"
+}
+
+# The keyframes builder (crates/ah-recorder/src/bin/ahr_keyframes.rs), the
+# server's own (ah_recorder::keyframes).
+build_keyframes_tool() {
+  local log="$SCRATCH/keyframes-build.log"
+  mkdir -p "$SCRATCH"
+  (cd "$ROOT" && cargo build -p ah-recorder --bin ahr_keyframes --message-format=json) \
+    >"$log" 2>"$log.stderr" || {
+    echo "building the keyframes tool failed (see $log.stderr)" >&2
+    exit 1
+  }
+  python3 -P -c '
+import json, sys
+for line in open(sys.argv[1], encoding="utf-8"):
+    try:
+        msg = json.loads(line)
+    except ValueError:
+        continue
+    if msg.get("reason") == "compiler-artifact" and msg.get("executable") and msg["target"]["name"] == "ahr_keyframes":
+        print(msg["executable"])
+' "$log" | tail -1
+}
+
+# The interactive driver: the native-TUI runner's `webui_recording` test,
+# built once (cargo does nothing when it is current) and run directly, one
+# recording at a time.
+build_driver() {
+  local log="$SCRATCH/driver-build.log"
+  mkdir -p "$SCRATCH"
+  (cd "$ROOT" && cargo build -p acp-client-runs-scenario --test webui_recording \
+    --message-format=json) >"$log" 2>"$log.stderr" || {
+    echo "building the interactive driver failed (see $log.stderr)" >&2
+    exit 1
+  }
+  python3 -P -c '
+import json, sys
+for line in open(sys.argv[1], encoding="utf-8"):
+    try:
+        msg = json.loads(line)
+    except ValueError:
+        continue
+    if msg.get("reason") == "compiler-artifact" and msg.get("executable") and msg["target"]["name"] == "webui_recording":
+        print(msg["executable"])
+' "$log" | tail -1
 }
 
 names=("$@")
@@ -382,6 +438,28 @@ if [[ -n ${WEBUI_RECORDING_OUT:-} && ${#names[@]} -ne 1 ]]; then
   exit 2
 fi
 echo "scratch: $SCRATCH"
+# The operator's rules for cargo on this machine: no incremental state, and
+# the shared target pruned to its cap after each build.
+export CARGO_INCREMENTAL=0
+prune_target() {
+  local target=${CARGO_TARGET_DIR:-}
+  [[ -n $target && -x $ROOT/scripts/prune-cargo-target-units.sh ]] || return 0
+  "$ROOT/scripts/prune-cargo-target-units.sh" --target="$target" --cap=30G \
+    >"$SCRATCH/prune.log" 2>&1 || true
+}
+KEYFRAMES=$(build_keyframes_tool)
+[[ -x $KEYFRAMES ]] || {
+  echo "the keyframes tool was not built (see $SCRATCH/keyframes-build.log.stderr)" >&2
+  exit 1
+}
+if [[ -z ${SKIP_RECORD:-} ]]; then
+  DRIVER=$(build_driver)
+  [[ -x $DRIVER ]] || {
+    echo "the interactive driver was not built (see $SCRATCH/driver-build.log.stderr)" >&2
+    exit 1
+  }
+fi
+prune_target
 for n in "${names[@]}"; do
   [[ -n ${SCENARIOS[$n]:-} ]] || {
     echo "unknown scenario $n (not recordable: see $0 --list)" >&2

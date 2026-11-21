@@ -31,7 +31,8 @@ pub mod stale;
 pub use catalog::{CatalogEntry, DefinitionCatalog};
 pub use contraction::{
     CachePath, ImageLayerSource, PreparedSession, SESSION_CACHE_DIR, SessionStart,
-    content_outside_repositories, plan_contraction,
+    content_outside_repositories, plan_contraction, plan_path_contraction,
+    untracked_on_cone_levels,
 };
 pub use definition::{
     CacheMode, DefinitionRefusal, RefusalReason, Selection, StartingPointDefinition,
@@ -39,7 +40,7 @@ pub use definition::{
 };
 pub use prepare::{
     PreparationOutcome, PreparationRequest, PreparationState, PrepareError, Preparer, Publication,
-    SessionCacheBackends, ShippedSessionBackends, UpdaterKey, WhenBusy,
+    SessionCacheBackends, ShippedSessionBackends, UpdaterKey, WhenBusy, select_backend,
 };
 pub use resolve::{NamedStartingPointResolution, PathFocus, ResolveError, resolve_definition};
 pub use stale::{

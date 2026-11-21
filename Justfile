@@ -928,6 +928,16 @@ check-darwin-user-activation:
 check-static-shim:
     ./scripts/check-static-shim-invariants.sh
 
+# The one-click cloud launcher templates under packaging/cloud-launchers/, run
+# through the real offline validators (tofu validate on every Terraform module
+# and the OCI stack, cfn-lint, bicep build == azuredeploy.json, packer
+# validate) and then the crate's test, which feeds every rendered first-boot
+# document to `cloud-init schema`. Nothing touches a cloud; `tofu init` and
+# `packer init` download provider plugins from the public registries.
+validate-cloud-launchers:
+    "{{root-dir}}/packaging/cloud-launchers/validate-offline.sh"
+    AH_REQUIRE_CLOUD_VALIDATORS=1 just test-rust-package-focused ah-cloud-bootstrap
+
 # Build the mock-agent ACP example client.
 #
 # Separate from `build-rust-test-binaries` on purpose: `--example` is a GLOBAL
@@ -4832,6 +4842,12 @@ test-install-script-nix-route:
 test-install-script-release-contract:
     @"{{root-dir}}/tests/install-script-release-contract-test"
 
+# README.md, the docs site and docs/ name only install routes that exist: no
+# github:agent-harbor/agent-harbor flake, get.agent-harbor.com/sh, Cachix,
+# install-nix.sh, old Homebrew taps, Scoop or Winget (IS-M8). Reads the tree.
+test-public-pages-stale-routes:
+    @python3 -I "{{root-dir}}/tests/public_pages_stale_routes_test.py"
+
 # The distro harness's own logic (matrix, docker invocation, outcome
 # judgement) with a fake docker. No containers.
 test-install-script-distro-harness:
@@ -4872,6 +4888,54 @@ test-build-oq-from-cargo-lock:
 # package, and the deb and rpm do not (real nfpm packages).
 test-nfpm-oq-conflict:
     @python3 "{{root-dir}}/tests/nfpm_oq_conflict_test.py"
+
+# Validate that the .apk of agent-harbor and agent-harbor-cli, and no other
+# package, installs the snapshot daemon's OpenRC service, and that the
+# maintainer scripts give the OpenRC steps (real nfpm packages, IS-M6).
+# AH_OPENRC_CONTAINER_TEST=1 also loads the script with openrc-run in an
+# alpine container (needs docker).
+test-nfpm-openrc-service:
+    @python3 "{{root-dir}}/tests/nfpm_openrc_service_test.py"
+
+# Validate that every nFPM package with an install hook runs the same hook on
+# a pacman or apk upgrade (Arch post_upgrade(), apk .post-upgrade; IS-M9 G2).
+# AH_NFPM_UPGRADE_CONTAINER_TEST=1 also upgrades agent-harbor and
+# agent-harbor-cli with the real pacman and apk in containers (needs docker).
+test-nfpm-upgrade-hooks:
+    @python3 "{{root-dir}}/tests/nfpm_upgrade_hooks_test.py"
+
+# Validate that the .deb, .rpm, .apk and Arch package of each nFPM config
+# install the same files with the same modes, and the same /usr/bin
+# launchers with their payloads (IS-M9 G3; real nfpm packages).
+test-nfpm-format-parity:
+    @python3 "{{root-dir}}/tests/nfpm_format_parity_test.py"
+
+# Validate that agent-harbor and agent-harbor-cli declare each other a
+# conflict in every format, with the file takeover from agent-harbor-fs
+# (IS-M9). AH_NFPM_RELATIONS_CONTAINER_TEST=1 also switches variant with the
+# real apt, dnf, pacman and apk in containers (needs docker).
+test-nfpm-package-relations:
+    @python3 "{{root-dir}}/tests/nfpm_package_relations_test.py"
+
+# Validate that the nFPM packages' channel-bearing payloads follow
+# AH_BUILD_CHANNEL and that release.yml builds them before the WebUI embed
+# (IS-M9; no Nix build).
+test-lightweight-packages-release-channel:
+    @python3 "{{root-dir}}/tests/lightweight_packages_release_channel_test.py"
+
+# Refuse the nFPM packages in <dist> unless each is there in all four formats
+# with identical files, agent-harbor and agent-harbor-cli put ah and oq on
+# PATH, pacman and apk upgrades run the activation, and (with
+# --ah-channel=<channel>) the ah payload reports that build channel. release.yml
+# runs it on the packages it built (IS-M9).
+[positional-arguments]
+check-nfpm-packages dist="dist" *options:
+    python3 -I "{{root-dir}}/scripts/check_nfpm_packages.py" "${@:2}" "$1"
+
+# The release check above, on real nfpm packages of the real configs, with
+# each defect it exists for put into the directory (IS-M9).
+test-check-nfpm-packages:
+    @python3 "{{root-dir}}/tests/check_nfpm_packages_test.py"
 
 # Validate that the Nix-bundler agent-harbor-fs .deb and .rpm link the same
 # executables beside the bundler's own link, and that the whole agent-harbor
@@ -5003,6 +5067,17 @@ test-verify-fork-package-darwin-contract:
 # musl package's Rust target to its own architecture (evaluation only).
 test-portable-linux-aarch64-eval:
     @bash "{{root-dir}}/tests/portable-linux-aarch64-eval-test"
+
+# Evaluate the dev shells a macOS release job enters, on aarch64-darwin, so a
+# Linux-only package in them fails here and not in a release run.
+test-darwin-devshell-eval:
+    @bash "{{root-dir}}/tests/darwin-devshell-eval-test"
+
+# Every repo-root assets/ file the WebUI imports must be copied into the hermetic
+# Nix WebUI build source (nix/webui-csr.nix), or the Nix build fails where the
+# ordinary one passes.
+test-webui-csr-assets-contract:
+    @bash "{{root-dir}}/tests/webui-csr-assets-contract"
 
 # Pin the memory budget of the three Linux arm64 release jobs (one compiler at a time).
 test-arm64-release-parallelism-contract:

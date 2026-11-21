@@ -1,0 +1,67 @@
+#+TITLE: install.agent-harbor.com/windows serves the POSIX install script, so the documented PowerShell install fails
+
+* Issue
+  :PROPERTIES:
+  :status: open (the documented line was removed 2026-11-21; IS-M11 tracks the PowerShell installer)
+  :recorded: 2026-11-20
+  :observed_in: agent-harbor @ 8aed4a97a69 (agents); https://install.agent-harbor.com/windows fetched anonymously 2026-11-20
+  :area: =README.md= (Install Agent Harbor, Windows); =apps/docs.agent-harbor.com/app/page.mdx=, =app/getting-started/quickstart/page.mdx=, =app/getting-started/installation/page.mdx=; =release.yml= job =generate-install-script=; =specs/Docs-Site-PRD.md=
+  :END:
+
+* Observed
+
+  The README and three docs-site pages tell Windows users to run
+  =irm https://install.agent-harbor.com/windows | iex=. That URL answers
+  200 with =Content-Type: text/plain= and the bash bundle of =install/=
+  (its first lines are =#!/usr/bin/env bash= and =# --- BUNDLED INSTALL
+  SCRIPT ---=). PowerShell's =iex= cannot run it.
+
+  =release.yml= job =generate-install-script= deploys only =dist/install.sh=,
+  its copy =dist/index.html= and =dist/_headers= to the Cloudflare Pages
+  project =agent-harbor-install=. There is no Windows script in =install/=
+  or anywhere in the deploy, so =/windows= is answered by Pages' fallback
+  to =index.html=.
+
+* Expected
+
+  - =specs/Packaging.md=, Installation Methods Summary: "Windows installer |
+    Windows | Windows users (future)". The Public Release Channels table has
+    no Windows channel, and
+    =2026-11-13-the-github-release-repository-is-internal-so-channel-2-and-the-windows-installers-have-no-anonymous-source.org=
+    records that there is no anonymous Windows download.
+  - =metacraft-dev-guidelines/policies/public-docs-referencing-specs.md= §2.1:
+    public documentation must not present links its readers cannot follow.
+
+* Evidence
+
+  =curl -sL https://install.agent-harbor.com/windows | head -3= (2026-11-20)
+  prints the bash bundle's header; =curl -s -o /dev/null -w '%{http_code}
+  %{content_type}'= prints =200 text/plain; charset=utf-8=.
+
+* Suggested direction
+
+  Decided by Zahary Karadjov, 2026-11-21 (IS-M8 W1 (b)): both, in order.
+  The =irm https://install.agent-harbor.com/windows | iex= line was removed
+  from README.md, the three docs-site pages and the published =llms.txt= and
+  =llms-full.txt= copies, which now say that a PowerShell installer for
+  Windows is coming; =specs/Docs-Site-PRD.md= says the same, and
+  =tests/public_pages_stale_routes_test.py= rejects the line until the
+  installer ships. A PowerShell installer served at =/windows= is IS-M11 of
+  the plan below, an operator priority. The issue stays open until it ships.
+
+  The options as recorded on 2026-11-20:
+
+  1. Remove the PowerShell line from the four pages and say that Windows has
+     no public installer yet, until the Windows installers are published
+     anonymously (the 2026-11-13 issue's options).
+  2. Or publish a PowerShell installer at =/windows= that installs a public
+     Windows build, which needs that build to exist on a public channel
+     first.
+
+  Either way, =specs/Docs-Site-PRD.md= (which lists the =irm= command and
+  =scoop= and =winget=) needs matching text, for approval.
+
+* Related
+
+  - Milestone =milestones/2026-11-19-Install-Script-and-Nix-Route.milestones.org=, IS-M8 (found while correcting the stale public pages; the line removed) and IS-M11 (the PowerShell installer).
+  - =2026-11-13-the-github-release-repository-is-internal-so-channel-2-and-the-windows-installers-have-no-anonymous-source.org=.

@@ -888,6 +888,36 @@ const WORKSPACE_FEED_SWEEP_PRIVILEGES: [(&str, &str); 2] = [
     ("workspace_feed_refs", "SELECT, INSERT, UPDATE, DELETE"),
 ];
 
+/// The repository state fetcher's model (`specs/Repository-State-Fetcher.md`
+/// § "The published model"; RSF-M1, migration
+/// `20261120000400_repository_fetcher`), written by
+/// `ah_local_db::RepositoryFetcherStore`. Like the commit sweep's state it is
+/// tenant-global background work, so it runs on the product background login
+/// and takes the same posture through the same convergence:
+///
+/// * `repository_remotes`: a remote's registration (INSERT, `ON CONFLICT DO
+///   UPDATE`), its round results (UPDATE), reads (SELECT) and the deletion of
+///   a retired remote (DELETE);
+/// * `repository_remote_branches`: a round upserts and deletes branch tips,
+///   and the retirement deletes them;
+/// * `repository_checkout_remotes`: checkout mappings are upserted, read and
+///   deleted when a checkout disappears or its remote is retired.
+///
+/// No request, platform-worker or other authority: no request path reads or
+/// writes the model. Every key leads with `org_id`. The real-hosted boot
+/// check (`REAL_HOSTED_REPOSITORY_FETCHER_TABLES`) asserts the same.
+const REPOSITORY_FETCHER_PRIVILEGES: [(&str, &str); 3] = [
+    ("repository_remotes", "SELECT, INSERT, UPDATE, DELETE"),
+    (
+        "repository_remote_branches",
+        "SELECT, INSERT, UPDATE, DELETE",
+    ),
+    (
+        "repository_checkout_remotes",
+        "SELECT, INSERT, UPDATE, DELETE",
+    ),
+];
+
 /// The [`UNSERVED_TENANT_TABLES`] whose `id` is drawn from an owned serial
 /// sequence. Nothing hosted inserts into them, so convergence strips every
 /// non-owner grantee from the sequence, including the request USAGE/SELECT
@@ -2707,10 +2737,15 @@ async fn converge_session_delivery_policy(
                 .execute(transaction.as_mut())
                 .await?;
 
-                // The commit sweep's own state: the background login only,
-                // through one constant-`true` policy each. See
-                // `WORKSPACE_FEED_SWEEP_PRIVILEGES`.
-                for (sweep_table, sweep_privileges) in WORKSPACE_FEED_SWEEP_PRIVILEGES {
+                // The commit sweep's own state and the repository fetcher's
+                // model: the background login only, through one
+                // constant-`true` policy each. See
+                // `WORKSPACE_FEED_SWEEP_PRIVILEGES` and
+                // `REPOSITORY_FETCHER_PRIVILEGES`.
+                for (sweep_table, sweep_privileges) in WORKSPACE_FEED_SWEEP_PRIVILEGES
+                    .into_iter()
+                    .chain(REPOSITORY_FETCHER_PRIVILEGES)
+                {
                     let sweep_table = format!("{schema}.\"{sweep_table}\"");
                     converge_forced_tenant_isolation(
                         transaction.as_mut(),

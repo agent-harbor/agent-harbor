@@ -83,6 +83,15 @@ pub enum SelectionReason {
     AllAtLimit { until: chrono::DateTime<Utc> },
 }
 
+/// The gate's name in a selection reason: the window that gated the slot
+/// (`MAS-INV31`, `MAS-AREQ9`).
+fn admission_gate_name(window: ah_credentials::admission::GatingWindow) -> &'static str {
+    match window {
+        ah_credentials::admission::GatingWindow::FiveHour => "five-hour",
+        ah_credentials::admission::GatingWindow::Weekly => "weekly",
+    }
+}
+
 impl std::fmt::Display for SelectionReason {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -113,12 +122,15 @@ impl std::fmt::Display for SelectionReason {
                     write!(f, ", decided by the weekly reset ordering")?;
                 }
                 match admission {
-                    Some(SlotAdmission::Admitted { load }) => {
-                        write!(f, ", five-hour admission passed at load {load:.2}")?
-                    }
-                    Some(SlotAdmission::Unavailable { why }) => write!(
+                    Some(SlotAdmission::Admitted { load, window }) => write!(
                         f,
-                        ", five-hour admission unavailable ({}): the concurrency cap applied",
+                        ", {} admission passed at load {load:.2}",
+                        admission_gate_name(*window)
+                    )?,
+                    Some(SlotAdmission::Unavailable { why, window }) => write!(
+                        f,
+                        ", {} admission unavailable ({}): the concurrency cap applied",
+                        admission_gate_name(*window),
                         why.as_str()
                     )?,
                     Some(SlotAdmission::Overridden { .. }) | None => {}
@@ -2092,10 +2104,10 @@ mod tests {
     }
 
     /// SEL-T-135 at the local launcher (`OD-40`, decided
-    /// 2026-11-17; MUT-115, MUT-116): `verified` reports only its weekly
-    /// window, so it has no binding window; the launcher's selection records
-    /// `Unavailable { NoBindingWindow }` for it and bounds it by the
-    /// launcher's configured cap (`[credentials.selection]
+    /// 2026-11-17; `MAS-AREQ9`; MUT-115, MUT-116): `verified` reports only its
+    /// weekly window (5-hour state `unknown`), so the weekly gate decides it;
+    /// the launcher's selection records `Admitted` on the weekly window and
+    /// bounds it by the launcher's configured cap (`[credentials.selection]
     /// max-concurrent-per-account`, which the launcher reads; the shipped 2
     /// when unset), so it takes a slot below the cap and none at it, at the
     /// default cap and at a configured cap of 4. `stale`, whose 5-hour
@@ -2183,11 +2195,16 @@ mod tests {
 
         let verified = select(cap - 1, cap).await;
         assert_eq!(verified.account.name, "verified", "{}", verified.reason);
-        assert_eq!(
-            admission(&verified),
-            Some(SlotAdmission::Unavailable {
-                why: UnavailableReason::NoBindingWindow
-            })
+        assert!(
+            matches!(
+                admission(&verified),
+                Some(SlotAdmission::Admitted {
+                    window: ah_credentials::admission::GatingWindow::Weekly,
+                    ..
+                })
+            ),
+            "{}",
+            verified.reason
         );
         let stale = select(cap, cap - 1).await;
         assert_eq!(stale.account.name, "stale", "{}", stale.reason);
@@ -2195,7 +2212,8 @@ mod tests {
             matches!(
                 admission(&stale),
                 Some(SlotAdmission::Unavailable {
-                    why: UnavailableReason::StaleReading { .. }
+                    why: UnavailableReason::StaleReading { .. },
+                    window: ah_credentials::admission::GatingWindow::FiveHour,
                 })
             ),
             "{:?}",
@@ -2216,11 +2234,16 @@ mod tests {
         // cap would refuse, and four do not. `stale` stays on the shipped 2.
         let three = select_under(&configured, &accounts, &limits, 3, cap).await;
         assert_eq!(three.account.name, "verified", "{}", three.reason);
-        assert_eq!(
-            admission(&three),
-            Some(SlotAdmission::Unavailable {
-                why: UnavailableReason::NoBindingWindow
-            })
+        assert!(
+            matches!(
+                admission(&three),
+                Some(SlotAdmission::Admitted {
+                    window: ah_credentials::admission::GatingWindow::Weekly,
+                    ..
+                })
+            ),
+            "{}",
+            three.reason
         );
         let four = select_under(&configured, &accounts, &limits, 4, cap - 1).await;
         assert_eq!(four.account.name, "stale", "{}", four.reason);

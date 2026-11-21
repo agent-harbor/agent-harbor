@@ -3049,8 +3049,14 @@ pub async fn stream_task_events(
     }
 
     let mut history = Vec::new();
+    let mut keys = Vec::new();
     for (session_order, session_id) in session_ids.iter().enumerate() {
-        for event in load_session_events(&state, session_id).await {
+        let events = load_session_events(&state, session_id).await;
+        // Each session's events are ordered by its own history's keys (a
+        // seconds-era budget event is ordered by its millisecond time), then
+        // the sessions are interleaved by them.
+        keys.extend(crate::handlers::sessions::chronological_keys(&events));
+        for event in events {
             history.push(TaskScopedSessionEvent {
                 task_id: task_id.clone(),
                 session_id: session_id.clone(),
@@ -3059,7 +3065,9 @@ pub async fn stream_task_events(
             });
         }
     }
-    history.sort_by_key(|event| (event.event.timestamp(), event.session_order));
+    let mut keyed: Vec<(u64, TaskScopedSessionEvent)> = keys.into_iter().zip(history).collect();
+    keyed.sort_by_key(|(key, event)| (*key, event.session_order));
+    let history: Vec<TaskScopedSessionEvent> = keyed.into_iter().map(|(_, event)| event).collect();
 
     let after = query.get("after").and_then(|value| value.parse::<usize>().ok()).unwrap_or(0);
     let live_cursor = Arc::new(AtomicUsize::new(history.len()));

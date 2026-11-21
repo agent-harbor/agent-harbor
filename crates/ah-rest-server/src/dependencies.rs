@@ -1684,8 +1684,22 @@ const REAL_HOSTED_WORKSPACE_FEED_SWEEP_TABLES: [(&str, &str); 2] = [
     ("workspace_feed_refs", "DELETE,INSERT,SELECT,UPDATE"),
 ];
 
+/// The repository state fetcher's model tables (RSF-M1, migration
+/// `20261120000400_repository_fetcher`) and the exact effective privileges
+/// the product background login holds on each
+/// (`REPOSITORY_FETCHER_PRIVILEGES` in `crates/ah-migrate/src/lib.rs`). They
+/// take the same posture as the commit sweep's tables, checked by the same
+/// function: the fetcher is background work, and no request path reads or
+/// writes its model.
+const REAL_HOSTED_REPOSITORY_FETCHER_TABLES: [(&str, &str); 3] = [
+    ("repository_remotes", "DELETE,INSERT,SELECT,UPDATE"),
+    ("repository_remote_branches", "DELETE,INSERT,SELECT,UPDATE"),
+    ("repository_checkout_remotes", "DELETE,INSERT,SELECT,UPDATE"),
+];
+
 /// Assert the workspace feed's commit-sweep tables (EP17;
-/// [`REAL_HOSTED_WORKSPACE_FEED_SWEEP_TABLES`]) carry exactly the posture
+/// [`REAL_HOSTED_WORKSPACE_FEED_SWEEP_TABLES`]) and the repository fetcher's
+/// model tables ([`REAL_HOSTED_REPOSITORY_FETCHER_TABLES`]) carry exactly the posture
 /// `ah-migrate` converges: forced RLS; exactly the tenant floor's two policies
 /// plus the product background login's `ah_session_delivery_worker` policy
 /// (all commands, constant `true`); the background login exactly the table's
@@ -1698,7 +1712,10 @@ async fn validate_real_hosted_workspace_feed_sweep_posture(
     names: &ah_platform_api::schema::PgNames,
     delivery_worker_role: &str,
 ) -> Result<()> {
-    for (table, delivery_privileges) in REAL_HOSTED_WORKSPACE_FEED_SWEEP_TABLES {
+    for (table, delivery_privileges) in REAL_HOSTED_WORKSPACE_FEED_SWEEP_TABLES
+        .into_iter()
+        .chain(REAL_HOSTED_REPOSITORY_FETCHER_TABLES)
+    {
         // The same eight checks, in the same order, as the feed log's.
         let posture: Option<HostedSessionDeliveryPosture> = sqlx::query_as(
             "SELECT relation.relrowsecurity, relation.relforcerowsecurity, \
