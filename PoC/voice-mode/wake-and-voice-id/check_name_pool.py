@@ -9,7 +9,7 @@ milestones/2026-11-02-Voice-Mode-Prototypes.milestones.org).
 Reads name-selection.md beside this file, whose candidate tables hold every
 name measured with rank-names.sh, and its "Admitted suggestion pool" table,
 and checks, with the bar the operator approved on 2026-11-03 (MN-Q3 in
-specs/Voice-Channel.md, "The suggestion pool"):
+specs/Voice-Activation.md, "The suggestion pool"):
 
   1. Every admitted name was measured and meets the bar: at least 19/24
      detected, at least 15/16 heard as the name by Whisper, and no false
@@ -19,7 +19,7 @@ specs/Voice-Channel.md, "The suggestion pool"):
      dropped silently.
   3. "Harbor" is not admitted (it fails the bar, and the spec forbids
      suggesting it).
-  4. The pool size that specs/Voice-Channel.md states ("The admitted pool
+  4. The pool size that specs/Voice-Activation.md states ("The admitted pool
      holds N names") is the number of admitted names.
   5. No name is both admitted and left out by rule 1, and no name is
      admitted twice.
@@ -46,7 +46,7 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, "..", "..", ".."))
 SELECTION = os.path.join(HERE, "name-selection.md")
-SPEC = os.path.join(REPO, "specs", "Voice-Channel.md")
+SPEC = os.path.join(REPO, "specs", "Voice-Activation.md")
 
 MIN_DETECTED = 19 / 24
 MIN_HEARD = 15 / 16
@@ -98,7 +98,7 @@ def runs_cell(cell):
 
 
 def check_spec_pool(spec_text, pool_rows, measured):
-    """Check 6: the pool table in Voice-Channel.md against the admitted
+    """Check 6: the pool table in Voice-Activation.md against the admitted
     pool of name-selection.md (pool_rows, by lower-cased name) and the
     candidate tables (measured). Returns a list of failure messages."""
     spec_rows = None
@@ -107,7 +107,7 @@ def check_spec_pool(spec_text, pool_rows, measured):
             spec_rows = [dict(zip(header, r)) for r in rows]
             break
     if spec_rows is None:
-        return ["specs/Voice-Channel.md has no pool table (Category, Name, Detected, Heard, Real speech)"]
+        return ["specs/Voice-Activation.md has no pool table (Category, Name, Detected, Heard, Real speech)"]
     failures, seen = [], set()
     for row in spec_rows:
         name, key = row["name"], row["name"].lower()
@@ -139,7 +139,7 @@ def check_spec_pool(spec_text, pool_rows, measured):
 def check(selection_text, spec_text):
     """Check the pool in name-selection.md (selection_text) against its
     candidate tables, and against the pool size and the pool table stated
-    in Voice-Channel.md (spec_text). Returns (failures, summary): a list of
+    in Voice-Activation.md (spec_text). Returns (failures, summary): a list of
     one-line failure messages, empty when every check holds, and a
     one-line summary."""
     measured, admitted, pool_rows, failures = {}, [], {}, []
@@ -181,9 +181,9 @@ def check(selection_text, spec_text):
 
     m = re.search(r"The admitted pool holds (\d+) names", spec_text)
     if not m:
-        failures.append("specs/Voice-Channel.md does not state the pool size")
+        failures.append("specs/Voice-Activation.md does not state the pool size")
     elif int(m.group(1)) != len(admitted):
-        failures.append(f"specs/Voice-Channel.md says {m.group(1)} names, the pool has {len(admitted)}")
+        failures.append(f"specs/Voice-Activation.md says {m.group(1)} names, the pool has {len(admitted)}")
 
     failures.extend(check_spec_pool(spec_text, pool_rows, measured))
 
@@ -197,7 +197,7 @@ def main(argv=None):
     falsifying mutations in the milestone are run that way)."""
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--selection", default=SELECTION, help="name-selection.md to check")
-    parser.add_argument("--spec", default=SPEC, help="Voice-Channel.md that states the pool size and lists the pool")
+    parser.add_argument("--spec", default=SPEC, help="Voice-Activation.md that states the pool size and lists the pool")
     args = parser.parse_args(argv)
     try:
         with open(args.selection, encoding="utf-8") as f:
