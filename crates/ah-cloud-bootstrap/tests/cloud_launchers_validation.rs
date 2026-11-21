@@ -2033,6 +2033,16 @@ fn check_volume_mount_assets() {
     ] {
         assert!(unit.contains(must), "unit lacks {must}");
     }
+    // The unit is written outside /etc/systemd/system: NixOS keeps that
+    // directory generated and read-only, so a write there fails and fails
+    // cloud-init's first stage with it (observed booting the OSS Hub appliance,
+    // nix/nixos-modules/tests/ah-oss-hub-appliance-boot-test.nix). The
+    // directory below is on systemd's search path on Ubuntu and writable on
+    // NixOS, where the image's own unit of the same name takes precedence.
+    assert_eq!(
+        VOLUME_MOUNT_UNIT_PATH,
+        "/usr/local/lib/systemd/system/ah-hub-volume-mount.service"
+    );
     assert_eq!(
         data_volume_discovery_glob(Platform::Hetzner),
         Some("/dev/disk/by-id/scsi-0HC_Volume_*")
@@ -2057,6 +2067,34 @@ fn check_volume_mount_assets() {
     let guard = s.find("if has_signature \"$device\"").expect("format guard");
     assert!(guard < mkfs, "the signature check precedes mkfs");
     assert!(s.contains("blkid --probe") && s.contains("2) return 1"));
+    // The volume can be mounted by someone else while the script waits for the
+    // device or formats it: on the NixOS appliance systemd mounts the `ah-data`
+    // label as soon as it appears (observed booting the appliance: two stacked
+    // mounts of one device). So the mount state is checked again after the wait
+    // and again after the format, and never only at the start.
+    let waited = s.find("device=$(wait_for_device)").expect("waits for the device");
+    let formatted = s.find("mkfs.ext4").unwrap();
+    let mount_point_check = "findmnt --noheadings --mountpoint \"$MOUNTPOINT\"";
+    assert!(
+        s[waited..formatted].contains(mount_point_check),
+        "the mount point is checked again after the device appeared"
+    );
+    // Where systemd has a mount unit for the mount point (the NixOS image's
+    // own mount of the label) the script asks it to mount instead of mounting
+    // beside it: systemd starts that unit by itself when the label appears, and
+    // two mounters stacked the volume twice (observed booting the appliance on
+    // a blank Hetzner-style volume). A start of a unit is idempotent and
+    // serialised with the automatic one; elsewhere (Ubuntu) there is no such
+    // unit and the script mounts directly.
+    assert!(
+        s.contains("systemd-escape") && s.contains("systemctl start \"$unit\""),
+        "the script defers to a systemd mount unit when there is one"
+    );
+    let last_mount = s.rfind("mount -o nosuid,nodev \"$device\" \"$MOUNTPOINT\"").unwrap();
+    assert!(
+        s[formatted..last_mount].contains(mount_point_check),
+        "the mount point is checked again after formatting"
+    );
     assert!(s.contains("-L \"$LABEL\"") && s.contains("LABEL=ah-data"));
     assert!(s.contains("MOUNTPOINT=/var/lib/ah") && s.contains("nosuid,nodev"));
     assert!(
