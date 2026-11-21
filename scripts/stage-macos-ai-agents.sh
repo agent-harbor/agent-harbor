@@ -32,8 +32,9 @@
 #
 # Each staged file is checked before it is accepted, so a change to the Nix
 # packaging cannot silently ship a store-bound executable again:
-#   - `codex` and `codex-code-mode-host` must contain no /nix/store string at
-#     all. An exec target is a string in the data segment, which the Mach-O
+#   - `codex` and `codex-code-mode-host` must contain no Nix store path (a
+#     /nix/store/<hash>-<name> string; a bare /nix/store literal is not one). An
+#     exec target is a string in the data segment, which the Mach-O
 #     load-command checks (fix-macos-nix-refs.sh, verify-macos-bundle-deps.sh)
 #     do not see.
 #   - `codex-acp` must not be a Nix wrapper (a `makeCWrapper` binary or a
@@ -90,8 +91,23 @@ is_nix_wrapper() {
   grep -aq 'makeCWrapper' "$file"
 }
 
+# A store object's path is `<store>/<32-character Nix base32 hash>-<name>`
+# (https://nixos.org/manual/nix/stable/protocols/store-path.html; the base32
+# alphabet has no e, o, t or u). Matching the bare prefix `<store>/` is not
+# enough: upstream's codex binary carries the string literal `/nix/store` next
+# to `/mnt/c/Windows/System32` and other path literals in its read-only data,
+# and adjacent literals read as `/nix/store/mnt/c/Windows/System32...`, which is
+# no store path and no exec target (release dry run 44868948987, Build macOS
+# app, failed on exactly that). A store-bound executable carries a hashed path.
+store_path_regex() {
+  # Escape the store directory for use inside an extended regular expression.
+  local dir
+  dir="$(printf '%s' "$STORE_DIR" | sed 's/[^[:alnum:]_/-]/\\&/g')"
+  printf '%s/[0-9a-df-np-sv-z]{32}-' "$dir"
+}
+
 contains_store_path() {
-  grep -aqF "$STORE_DIR/" "$1"
+  grep -aqE "$(store_path_regex)" "$1"
 }
 
 FAILURES=0
@@ -127,7 +143,7 @@ for name in codex codex-code-mode-host; do
     fail "$staged contains a $STORE_DIR path, so it cannot run on a Mac without Nix:"
     # Diagnostic only: `|| true` keeps a SIGPIPE from `head` (pipefail) from
     # aborting before the failure summary; the check above already failed.
-    grep -aoE "$STORE_DIR/[^[:space:][:cntrl:]'\"]*" "$staged" | sort -u | head -5 | sed 's/^/    /' >&2 || true
+    grep -aoE "$(store_path_regex)[^[:space:][:cntrl:]'\"]*" "$staged" | sort -u | head -5 | sed 's/^/    /' >&2 || true
   fi
 done
 
