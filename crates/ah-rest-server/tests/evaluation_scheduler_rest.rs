@@ -206,14 +206,30 @@ impl Fixture {
     /// A live session whose agent ended its turn and parked for the user
     /// at the fixture's now. Returns the session and its inbox item's id.
     async fn ended_turn(&self) -> (String, String) {
+        let session_id = self.parked_turn().await;
+        let item = self.item_of(&session_id).await;
+        (session_id, item)
+    }
+
+    /// A live session whose agent ended its turn and parked for the user at
+    /// the fixture's now, its inbox item left unread: [`Self::ended_turn`]
+    /// for a turn that parks once the server's clock has passed the
+    /// fixture's now by the acting point or more. The acting point is
+    /// measured from the item's entry, which is the park's time, so such an
+    /// item is due as it enters: the scheduler evaluates it as soon as the
+    /// inbox change wakes it, and a delivered continuation releases the wait
+    /// (`specs/Manager-Agent.md` § The evaluation scheduler, "When the
+    /// Manager acts"). The item can then leave the inbox before any read of
+    /// it, so there is no id to read, and reading one would race the
+    /// delivery under test.
+    async fn parked_turn(&self) -> String {
         let session_id = self.running_session().await;
         self.event(
             &session_id,
             SessionEvent::session_awaiting_input("claude-stop-hook", millis(self.now)),
         )
         .await;
-        let item = self.item_of(&session_id).await;
-        (session_id, item)
+        session_id
     }
 
     /// A live session held on a blocking confirmation (the agent waits on
@@ -2260,9 +2276,12 @@ async fn e2e_manager_turn_is_spend_gated_and_its_context_carries_the_soft_warnin
         prompts[0]
     );
 
-    // 80%: the notice is in the Manager's context, after the prompt.
+    // 80%: the notice is in the Manager's context, after the prompt. The
+    // clock stays 54 minutes on, so this turn and the next are due as they
+    // park: the scheduler may deliver to this one before the inbox could be
+    // read, so their items are not read (`Fixture::parked_turn`).
     fixture.commit_org_spend(10_000).await;
-    let (warned_session, _) = fixture.ended_turn().await;
+    let warned_session = fixture.parked_turn().await;
     let delivered = fixture.delivered_within(&warned_session, DUE, &mut log).await;
     assert_eq!(
         delivered.len(),
@@ -2292,7 +2311,7 @@ async fn e2e_manager_turn_is_spend_gated_and_its_context_carries_the_soft_warnin
     // 97.5%: the Manager turn's own 30,000-token reservation does not fit, so
     // the turn is refused before the Manager is asked.
     fixture.commit_org_spend(175_000).await;
-    let (refused_session, _) = fixture.ended_turn().await;
+    let refused_session = fixture.parked_turn().await;
     // The evaluation ran and ended deferred: its point is used up (an
     // evaluated position) and nothing was delivered. A turn the spend read
     // failed on would instead be retried with no evaluated position, and an

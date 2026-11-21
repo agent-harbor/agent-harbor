@@ -680,6 +680,12 @@ slow-timeout = { period = "900s", terminate-after = 8, grace-period = "10s" }
 filter = 'package(=ah-reprobuild-cache) & binary(=nsp7_bundle_delivery)'
 slow-timeout = { period = "900s", terminate-after = 6, grace-period = "30s" }
 
+# NSP10's plain-AMI fallback exports one such bundle and boots one VM
+# (`nsp10_plain_ami_bundle_fallback.rs`, `just test-nsp10-plain-ami-bundle-fallback`).
+[[profile.default.overrides]]
+filter = 'package(=ah-reprobuild-cache) & binary(=nsp10_plain_ami_bundle_fallback)'
+slow-timeout = { period = "900s", terminate-after = 4, grace-period = "30s" }
+
 [[profile.default.overrides]]
 # Root and platform integration tests that install the signed-context
 # PostgreSQL layer all mutate the singleton `ah_crypto_executor` membership.
@@ -2437,6 +2443,18 @@ slow-timeout = { period = "120s", terminate-after = 6, grace-period = "20s" }
 filter = 'package(acp-client-runs-scenario) & binary(agent_fork)'
 test-group = 'acp-spawn-heavy'
 slow-timeout = { period = "120s", terminate-after = 5, grace-period = "20s" }
+
+[[profile.default.overrides]]
+# M15 (Inbox Prioritization): `manager_full_loop_e2e` runs a real Claude Code
+# leaf and the server's real Manager through the LLM API Proxy. The Manager is
+# Claude Code on the proxy-fed baseline: a start, the journal feeds and a fork,
+# each a Claude Code start-up. The test bounds the leaf's turn (5 min) and the
+# loop (15 min) itself; this limit is above both, so the test reports which one
+# failed rather than being killed. Serialized under acp-spawn-heavy, as it
+# starts several agent processes and capture proxies.
+filter = 'package(acp-client-runs-scenario) & binary(manager_full_loop_e2e)'
+test-group = 'acp-spawn-heavy'
+slow-timeout = { period = "300s", terminate-after = 5, grace-period = "20s" }
 
 [[profile.default.overrides]]
 # EP16: `agent_compaction` drives real Claude Code, Codex and Gemini CLI TUIs

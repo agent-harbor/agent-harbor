@@ -1,0 +1,84 @@
+#+TITLE: PKG-AREQ8 says the FSKit extension is enabled "with pluginkit", but the repo enables it through the per-user enabled-modules file
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-21
+  :observed_in: source read at agent-harbor @ origin/agents 93045e0f10b0, during the P8 investigation (unattended FSKit activation on a SIP-enabled Tart macOS guest); not run
+  :area: specs/Packaging.md PKG-AREQ8 item 2; Justfile deploy-fskit-extension*; crates/agentharborfs/src/modes/fskit.rs; crates/ah-cli/src/system.rs
+  :END:
+
+* Observed
+
+  =specs/Packaging.md:283-295= (PKG-AREQ8, approved 2026-11-21, item 2)
+  lists among the activation steps every deploy runs:
+
+  #+begin_quote
+  registration and enablement of the FSKit extension, as
+  =just deploy-fskit-extension= does it: =lsregister=, a restart of
+  =fskitd=, and enabling the extension with =pluginkit=;
+  #+end_quote
+
+  That is not how =just deploy-fskit-extension= (or any other part of the
+  repo) enables the extension:
+
+  - =Justfile:5801= (=deploy-fskit-extension-dev=) and =Justfile:5838=
+    (=deploy-fskit-extension=) enable it by running
+    =ah system enable-extensions=.
+  - =ah system enable-extensions= (=crates/ah-cli/src/system.rs:162=, =:464=)
+    calls =enable_fskit_extension()=
+    (=crates/agentharborfs/src/modes/fskit.rs:328-405=), which writes the
+    extension's bundle ID into the *current user's*
+    =~/Library/Group Containers/group.com.apple.fskit.settings/enabledModules.plist=
+    and sends =SIGHUP= to =fskit_agent=. The doc comment says why: the
+    macOS 15.4 System Settings toggle failed for this extension because
+    fskitd filtered it by team ID
+    (=docs/research/FsKitExtensions/activation-investigation-log.md:9-21=,
+    =:62-70=).
+  - =pluginkit= is used only to *list* the module
+    (=pluginkit -m -p com.apple.fskit.fsmodule=,
+    =crates/agentharborfs/src/modes/fskit.rs:250-270=). Nothing in the repo
+    enables the module with =pluginkit=.
+
+* Expected
+
+  PKG-AREQ8 item 2 names the mechanism the repo uses, or the repo uses the
+  mechanism the spec names. Two facts bear on which:
+
+  - FSKit enablement is per user. Apple DTS: "FSKit is based on app
+    extensions, and app extensions are fundamentally scoped to a given
+    user", and an FSKit module cannot be enabled globally
+    (https://developer.apple.com/forums/thread/808594). Whatever the step
+    is, it runs as, and is checked for, the user whose enablement the mount
+    consults, not as root.
+  - The same DTS reply calls the files backing these settings "very much
+    implementation details and thus not something I can encourage folks to
+    rely on", and warns they may become MAC-protected. The documented path
+    is the System Settings pane that
+    =FSClient.openFileSystemExtensionsSettings()= opens
+    (https://developer.apple.com/documentation/fskit/fsclient/openfilesystemextensionssettings()).
+    So "enabled through the enabled-modules file" is accurate for today's
+    code, but it names an undocumented mechanism in an approved spec, and
+    PKG-AREQ8's own rule (a step needing one-time consent is named, never
+    silently skipped) bears on whether the file write counts as that
+    consent.
+
+  This is a spec/code mismatch in an approved requirement. Changing the
+  spec's wording is the operator's decision (P8 question P8-2) and is not
+  made here; this issue records the mismatch while that decision is open.
+
+* Suggested direction
+
+  Once P8-2 is answered, either:
+
+  - amend PKG-AREQ8 item 2 to say the extension is enabled for the target
+    user through =ah system enable-extensions= (the enabled-modules file and
+    a =fskit_agent= reload), with =pluginkit -m= as the registration check,
+    and name the file's undocumented status as a known fragility; or
+  - keep the spec's intent of a documented mechanism and change the deploy
+    so the consent step is the System Settings toggle (scripted or reported
+    as missing), with the file write dropped.
+
+  Either way the item's check should prove a real mount rather than the
+  presence of the plist entry, since =pluginkit= listing the module does not
+  show it is enabled.

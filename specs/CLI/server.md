@@ -575,8 +575,11 @@ BEHAVIOR:
   that keeps failing is retried every five minutes instead of every ten
   seconds, while a crash of a daemon that ran longer than that is restarted
   at once.
-- When `--server-identity dev` is in effect, dev-mode TLS bypass on the
-  client side is gated by `AH_INSECURE_TLS=1` (see ENVIRONMENT below).
+- No client switch turns certificate verification off. A hub with an
+  internal or self-signed certificate is trusted through the `ca_cert_file`
+  of its `[servers.<name>]` catalog entry (see "Automatic TLS Provisioning" in
+  `specs/One-Click-Cloud-Launchers.md`); the former `AH_INSECURE_TLS=1`
+  variable was removed and is ignored.
 
 Backward-compatible flat form:
 
@@ -592,10 +595,6 @@ ENVIRONMENT (set on the client side):
 
 - `AH_REST_HOST` / `AH_REST_PORT` — REST host/port overrides honoured
   by the `--rest-host` / `--rest-port` flags.
-- `AH_INSECURE_TLS=1` — dev-mode TLS bypass for REST and fleet
-  listeners. Only honoured when the server is started in
-  `--server-identity dev` mode. Used by SC8 demos against the local
-  dev server.
 - `AH_FLEET_SERVER_HOST_HINT` — overrides the hostname embedded in the
   fleet QUIC server's SPIFFE leaf SVID. Useful when the access point
   binds `0.0.0.0` and clients dial it by a non-default name.
@@ -2463,9 +2462,6 @@ host server otherwise resolves from its in-process fleet inventory:
   `ExecuteAgent` dispatch and session metadata. When unset,
   devcontainer launches use the image `WORKDIR` if available; VM
   launches leave `cwd` unset so the guest uses its provisioned default.
-- `AH_INSECURE_TLS=1` — Bypass TLS verification when dialing the
-  host's REST and fleet listeners. Only honoured by SC8 demos against
-  the dev REST server; never set this in production.
 - `AH_BOOTSTRAP_PAYLOAD_BASE64` — (SC10 carrier) Base64-encoded JSON
   payload the in-container `bootstrap-from-carrier` reads to seed
   the enrollment registry. Set automatically by the unified

@@ -1,7 +1,7 @@
 ---
 title: Project VM Recipes — shared Layer-3 / Layer-4 recipe pipeline
 status: Draft, M58 Implemented
-last_updated: 2026-08-30
+last_updated: 2026-11-21
 ---
 
 <!--
@@ -25,6 +25,9 @@ Revision 4 (2026-06-30) — M58 shared idempotent recipe IR:
   * Added the per-stage `check` / `repair` / `verify` idempotence contract.
   * Documented the shared VM, Dockerfile/BuildKit, and temporary cloud VM
     execution graph, plus the cross-OS writable host-source mount rejection.
+Revision 5 (2026-11-21) — the `agent` account is UID 605, as in every image
+  sessions boot (D14 of the G6 v5 draft; approved by Zahary Karadjov,
+  2026-11-21).
 -->
 
 ## Summary
@@ -309,7 +312,7 @@ script = "scripts/dev-vm/stage2-project.sh"
 # (`Cloud-VM-Base-Images.md §3`): `agent`, `ah-enroll`, `admin`,
 # `root`, or a project-defined custom user the prior stages have
 # created. Platform-aware defaults: on Linux bases the default is
-# `agent` (UID 2000, sudo NOPASSWD for the AH bootstrap path); on
+# `agent` (UID 605, sudo NOPASSWD for the AH bootstrap path); on
 # macOS bases the default is `admin` (the only interactive user the
 # Tahoe image ships); on Windows bases the default is `agent`.
 # `root` is accepted but discouraged — prefer a stage that uses
