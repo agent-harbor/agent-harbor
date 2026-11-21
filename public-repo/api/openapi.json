@@ -7849,6 +7849,13 @@
               }
             ]
           },
+          "credentials": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ConnectorDeclaredCredentialNode"
+            },
+            "description": "A connector's session credentials (`[[credentials]]`), in manifest\norder; omitted when it declares none, and for a preset."
+          },
           "dependsOn": {
             "type": "array",
             "items": {
@@ -7859,6 +7866,13 @@
           "description": {
             "type": "string",
             "description": "One-line description."
+          },
+          "executorCredentials": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ConnectorDeclaredCredentialNode"
+            },
+            "description": "A connector's executor credentials (`[[executor_credentials]]`): the\nwrite-scoped credentials only the server's executor of an approved\ncall binds, never a session; in manifest order, omitted when none."
           },
           "name": {
             "type": "string",
@@ -7902,6 +7916,44 @@
               "type": "string"
             },
             "description": "One line per Extension whose manifest could not be read (reported,\nnever dropped)."
+          }
+        }
+      },
+      "ConnectorDeclaredCredentialNode": {
+        "type": "object",
+        "description": "One credential a connector's manifest declares (`[[credentials]]` or\n`[[executor_credentials]]`), as written, with the command that seals it.\nThe manifest's facts only: nothing here is read from the vault, and the\ndeclaration holds no secret.",
+        "required": [
+          "name",
+          "kind",
+          "scopes",
+          "addCommand"
+        ],
+        "properties": {
+          "addCommand": {
+            "type": "string",
+            "description": "The `ah credentials add` command that seals it: the same text the\n`ah workspace init --with` setup hint prints. It carries no secret."
+          },
+          "kind": {
+            "type": "string",
+            "description": "`api_key`, `oauth_subscription` or `bearer_token` (`--kind`)."
+          },
+          "name": {
+            "type": "string",
+            "description": "The credential name (`--credential`)."
+          },
+          "scopes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The scopes the manifest declares for it, in manifest order."
+          },
+          "service": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The vault service it is sealed under (`--service`, operator decision\nH); absent only outside `saas-connector`s, which always declare one."
           }
         }
       },
