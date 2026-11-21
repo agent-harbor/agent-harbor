@@ -135,7 +135,7 @@ Keybindings:
 
 A two-line minibuffer-like overlay pinned to the bottom of the side window, rendered as a text-propertied buffer region. When the focused task accepts input, the overlay is active; pressing `C-c C-c` submits, `C-c C-k` cancels. For multi-line replies, `M-RET` opens a dedicated `*Agent Harbor Reply*` popup buffer for composition (the same pattern Magit uses for commit messages).
 
-Voice input modes (`click-to-talk`, `hold-to-talk`, `always-on`) are exposed via `M-x agent-harbor-voice-toggle`. They require an external recording binary (configurable, default `sox` or `arecord` on Linux, `rec` on macOS) plus the daemon's transcription endpoint.
+Voice input modes (`click-to-talk`, `hold-to-talk`, `always-on`) are exposed via `M-x agent-harbor-voice-toggle`. They require an external recording binary (configurable, default `sox` or `arecord` on Linux, `rec` on macOS) plus the daemon's transcription endpoint. The transcript returns as a read-back in the reply window, corrections marked, and is sent only on `C-c C-c` or a spoken OK; the ASR prompt and the anchors come from the visible windows' text and point ([Voice Read-Back](../Voice-Read-Back.md)). (Approved 2026-11-21 by Zahary Karadjov.) [status:proposed]
 
 ## Task Entry Flow [status:proposed]
 
@@ -732,5 +732,5 @@ nothing because `ah autocomplete --json` is missing or too old.
 1. [status:open] Should the package depend on `magit-section` directly (clean for Magit users) or vendor a stripped copy (avoids the dependency)? Leaning depend.
 2. [status:open] Should the side window be sticky across frame changes (persists when the user switches frames) or per-frame? Per-frame matches Emacs idioms; sticky matches the WebUI's mental model.
 3. [status:open] How aggressively should the package refresh buffers on switch — at the granularity of "any buffer rooted under the old branch" or only "buffers the user actually visits in the side-window timeline"? The first is more correct; the second is faster on large workspaces.
-4. [status:open] Voice input via the daemon: does the daemon expose a streaming transcription HTTP/WS endpoint, or only file-upload-based? If the latter, we accumulate audio chunks until `silence > threshold`, then upload.
+4. [status:resolved] Voice input via the daemon: does the daemon expose a streaming transcription HTTP/WS endpoint, or only file-upload-based? If the latter, we accumulate audio chunks until `silence > threshold`, then upload. Answer (approved 2026-11-21 by Zahary Karadjov): The daemon exposes both: `POST /api/v1/voice/transcriptions` for a finished recording, and the always-on stream (`POST /api/v1/voice/always-on`, chunks) for streaming ([REST-Service/API.md](../REST-Service/API.md) § Voice Input, TTS, and Calls). The read-back needs only the finished transcript.
 5. [status:open] EXWM users (Emacs as a window manager) may want the side window to behave specially — e.g. host the WebUI in an X11 frame. Out of scope for MVP; raise as a feature request if asked.
