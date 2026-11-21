@@ -4370,8 +4370,17 @@ optionally, the latest binding decision it recorded per account (the reason, and
 ordering decided it), so the hub can show it. The batch grows one more optional member,
 `bindings: [{account_id, reason, reset_ordering_decided, at_ms}]`, omitted when empty, accepted **only**
 from a proxy credential (a batch from a device or any other sender that carries it is refused), with at
-most one element per account; the newest `at_ms` wins. The proxy host sends the records it wrote since the
-hub last acknowledged them. The hub keeps one row per account (the latest only, no history) and holds no
+most one element per account: a batch naming one account twice is malformed and refused whole (`400`),
+storing nothing (`AccountLimitObservationsBatch::repeated_binding_account`). A batch carries at most 500
+bindings (`ACCOUNT_LIMIT_BINDINGS_MAX_BATCH`, as many as credential facts); a larger one is refused `400`
+and stores nothing, so a proxy host with more sends them over several batches. A batch carrying bindings
+from any sender but a proxy service token with `account-limits:write` (a device's named key, a session
+token, an executor) is refused `403` and stores nothing, as a proxy's batch carrying `facts` is. The newest
+`at_ms` wins against the row the hub already holds, so a replayed older record changes nothing, and a
+record whose `at_ms` equals the stored one changes nothing either (the first stored stays, so a resent
+batch never flips the row). `at_ms` is the proxy host's clock and is not corrected by the clock skew. The member is named
+`bindings` in the acknowledgement's `accepted` once stored. The proxy host sends the records it wrote since
+the hub last acknowledged them. The hub keeps one row per account (the latest only, no history) and holds no
 account name beyond the account id it already holds. An older hub ignores the unknown member; an older
 proxy sends none. Deploy order: hub, then proxy host, then WebUI. The plan is EWS10
 (`milestones/2026-11-14-Expiry-Weighted-Selection.milestones.org`).

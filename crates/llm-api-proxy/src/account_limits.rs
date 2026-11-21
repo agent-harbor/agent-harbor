@@ -549,6 +549,9 @@ impl IngestBufferSink {
                 facts: Vec::new(),
                 roster: None,
                 device_status: None,
+                // The proxy host's binding decisions (milestone EWS10) are
+                // not sent yet: the sender is a later step of EWS10.
+                bindings: Vec::new(),
             };
             match self.poster.post(&body).await? {
                 IngestAnswer::Acked(ack) => {

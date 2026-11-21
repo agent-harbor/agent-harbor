@@ -9142,6 +9142,13 @@ export interface AccountLimits {
    * predates it, which reads as `unknown`.
    */
   five_hour_limit?: AccountFiveHourLimit;
+  /**
+   * The latest decision by which a new session was bound to the account, as
+   * a proxy host reported it (EWS10; spec § REST API, "`latest_binding`").
+   * Absent for an account never bound through a proxy and from a hub that
+   * predates it: show nothing then.
+   */
+  latest_binding?: AccountLatestBinding;
   /** The plan tier after the 2026-10-30 rename (AL48): Pro, Max or Ultra; `anthropic` accounts only. */
   plan?: AccountPlan;
   /**
@@ -9670,6 +9677,29 @@ export interface AccountLimitObservationsBatch {
   roster?: AccountLimitsRoster;
   /** A device daemon's collector state, in-flight refreshes and refresh records (AL39). */
   device_status?: AccountLimitsDeviceStatus;
+  /**
+   * A proxy host's latest binding per account since the hub last acknowledged
+   * them (EWS10): accepted only from a proxy credential, at most one element
+   * per account.
+   */
+  bindings?: AccountBindingUpload[];
+}
+
+/**
+ * An account's latest binding (EWS10): the decision reason and whether the
+ * weekly reset ordering decided it (`ah_rest_api_contract::AccountLatestBinding`).
+ */
+export interface AccountLatestBinding {
+  /** `policy`, `load_fallback`, `only_account`, … */
+  reason: string;
+  reset_ordering_decided: boolean;
+  /** When the binding was made, on the proxy host's clock (Unix ms). */
+  at_ms: number;
+}
+
+/** One element of a batch's `bindings` (EWS10): the account and its latest binding. */
+export interface AccountBindingUpload extends AccountLatestBinding {
+  account_id: string;
 }
 
 /**

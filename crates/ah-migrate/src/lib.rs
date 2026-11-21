@@ -710,6 +710,9 @@ const WORKFLOW_NODE_INSTANCES_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE
 /// * `account_limit_device_rosters`, `account_limit_device_status`: what a hub
 ///   keeps of each device's registry and collector state (migration
 ///   `20261031000100_account_limit_hub_view`, milestone AL39).
+/// * `account_limit_latest_bindings`: the latest binding decision per account
+///   a remote proxy pushed to the hub (migration
+///   `20261121000100_account_limit_latest_bindings`, milestone EWS10).
 /// * `account_standings`: the hub's copy of each account's standing record
 ///   (Account-Onboarding.md § The standing record; migration
 ///   `20261115000100_account_standings`, milestone ASC2), served under the
@@ -811,7 +814,7 @@ const WORKFLOW_NODE_INSTANCES_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE
 ///
 /// The real-hosted boot posture check in
 /// `crates/ah-rest-server/src/dependencies.rs` asserts the same posture.
-const UNSERVED_TENANT_TABLES: [&str; 39] = [
+const UNSERVED_TENANT_TABLES: [&str; 40] = [
     "agents",
     "runtimes",
     "operations",
@@ -833,6 +836,7 @@ const UNSERVED_TENANT_TABLES: [&str; 39] = [
     "account_limit_sync_devices",
     "account_limit_device_rosters",
     "account_limit_device_status",
+    "account_limit_latest_bindings",
     "account_standings",
     "cache_gap_samples",
     "direct_sessions",

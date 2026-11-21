@@ -228,7 +228,7 @@ const BADGE_SERVICE_POOL_CONNECTIONS: u32 = 4;
 /// writers ([`validate_real_hosted_workspace_feed_events_posture`]), and the
 /// commit sweep's repository baselines and branch tips are the background
 /// login's ([`validate_real_hosted_workspace_feed_sweep_posture`]).
-const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 39] = [
+const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 40] = [
     "agents",
     "runtimes",
     "operations",
@@ -250,6 +250,7 @@ const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 39] = [
     "account_limit_sync_devices",
     "account_limit_device_rosters",
     "account_limit_device_status",
+    "account_limit_latest_bindings",
     "account_standings",
     "cache_gap_samples",
     "direct_sessions",
