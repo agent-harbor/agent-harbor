@@ -21,6 +21,16 @@
 # (crates/ah-cloud-bootstrap/tests/cloud_launchers_validation.rs), which
 # renders every provider's document; `just validate-cloud-launchers` runs both.
 #
+# `--minimum-providers` runs a different, slower check instead of the steps
+# above: every terraform/<cloud> module (and the OCI stack root) is copied, each
+# `required_providers` constraint `>= X` is rewritten to the exact `= X` in the
+# copy, and `tofu init` + `tofu validate` run against that oldest release the
+# constraint admits. The default run validates against the NEWEST provider
+# release, so without this a declared minimum could name a release that lacks an
+# attribute the module uses and nobody would see it. The recorded minimums are
+# asserted by cloud_launchers_validation.rs (PROVIDER_MINIMUMS), which fails when
+# a constraint is edited without re-running this.
+#
 # The tools come from the dev shell (nix/package-sets/tools.nix,
 # `cloudLauncherValidators`). Work happens in a temporary copy so no
 # .terraform directory or lock file lands in the repository.
@@ -28,6 +38,16 @@ set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 failures=()
+
+mode=default
+case "${1:-}" in
+"") ;;
+--minimum-providers) mode=minimum-providers ;;
+*)
+  echo "usage: $0 [--minimum-providers]" >&2
+  exit 2
+  ;;
+esac
 
 for tool in tofu cfn-lint bicep packer python3; do
   command -v "$tool" >/dev/null || {
@@ -66,6 +86,65 @@ tofu_validate() {
   tofu -chdir="$1" init -backend=false -input=false -no-color >/dev/null &&
     tofu -chdir="$1" validate -no-color
 }
+
+# pin_minimum <module dir>: rewrite every provider constraint `>= X` inside
+# required_providers to `= X` (the `required_version` of OpenTofu itself is left
+# alone) and print `<source> <X>`. Fails when a provider has no `>=` floor, so a
+# constraint of another shape cannot silently skip the check.
+pin_minimum() {
+  python3 -I - "$1/versions.tf" <<'PY'
+import re, sys
+path = sys.argv[1]
+text = open(path).read()
+block = re.search(r"required_providers\s*\{(.*)\n  \}", text, re.S)
+if not block:
+    sys.exit(f"{path}: no required_providers block")
+found = []
+def pin(m):
+    found.append((m.group("src"), m.group("min")))
+    return f'{m.group("head")}version = "= {m.group("min")}"'
+body, n = re.subn(
+    r'(?P<head>source\s*=\s*"(?P<src>[^"]+)"\s*\n\s*)version\s*=\s*">=\s*(?P<min>[0-9][0-9.]*)"',
+    pin, block.group(1))
+if n == 0:
+    sys.exit(f"{path}: no provider with a `>= X` floor to pin")
+open(path, "w").write(text.replace(block.group(1), body))
+for src, minimum in found:
+    print(f"{src} {minimum}")
+PY
+}
+
+tofu_validate_minimum() {
+  pins="$(pin_minimum "$1")" || return 1
+  echo "oldest admitted release: $pins"
+  tofu_validate "$1" || return 1
+  # The version `init` really installed, from the lock file it wrote: proof the
+  # exact minimum was resolved rather than a newer release.
+  echo "installed: $(sed -n 's/^  version *= *"\(.*\)"/\1/p' "$1/.terraform.lock.hcl" | tr '\n' ' ')"
+}
+
+if [ "$mode" = minimum-providers ]; then
+  # The OCI stack root as the release script lays it out; its provider
+  # constraint lives in module/versions.tf. Built first, because the loop below
+  # rewrites the constraint of $copy/terraform/oci that stack.zip is made from.
+  stack_minimum() {
+    python3 -I "$copy/release/build_release_artifacts.py" --tag unreleased --out "$work/release" >/dev/null &&
+      python3 -I -c 'import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])' \
+        "$work/release/stack.zip" "$work/oci-stack" &&
+      tofu_validate_minimum "$work/oci-stack/module"
+  }
+  step "tofu validate OCI stack.zip module at the declared provider minimum" stack_minimum
+  for cloud in aws gcp azure oci hetzner digitalocean; do
+    step "tofu validate terraform/$cloud at the declared provider minimum" \
+      tofu_validate_minimum "$copy/terraform/$cloud"
+  done
+  if ((${#failures[@]})); then
+    printf 'FAILED: %s\n' "${failures[@]}" >&2
+    exit 1
+  fi
+  echo "all declared provider minimums validate"
+  exit 0
+fi
 
 for cloud in aws gcp azure oci hetzner digitalocean; do
   step "tofu validate terraform/$cloud" tofu_validate "$copy/terraform/$cloud"

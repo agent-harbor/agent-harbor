@@ -2790,6 +2790,56 @@ fn test_hetzner_and_digitalocean_cloud_launcher_templates_validate() {
     }
 }
 
+/// The provider constraint of every Terraform module and the oldest release
+/// `tofu validate` accepted it against (`validate-offline.sh
+/// --minimum-providers`, run 2026-11-21: each module validated with its
+/// provider pinned to exactly this minimum). Lowering a constraint, adding a
+/// provider or changing the floor without re-running that command and updating
+/// this table fails the test below, so an unvalidated minimum cannot slip in.
+const PROVIDER_MINIMUMS: &[(&str, &str, &str)] = &[
+    ("aws", "hashicorp/aws", ">= 5.0"),
+    ("gcp", "hashicorp/google", ">= 5.0"),
+    ("azure", "hashicorp/azurerm", ">= 4.0"),
+    ("oci", "oracle/oci", ">= 6.0"),
+    ("hetzner", "hetznercloud/hcloud", ">= 1.62.0"),
+    ("digitalocean", "digitalocean/digitalocean", ">= 2.40"),
+];
+
+#[test]
+fn test_cloud_launcher_provider_minimums_are_the_validated_ones() {
+    for cloud in ["aws", "gcp", "azure", "oci", "hetzner", "digitalocean"] {
+        let body = tf::parse(&format!("terraform/{cloud}/versions.tf"));
+        let terraform = tf::blocks(&body, "terraform");
+        assert_eq!(terraform.len(), 1, "{cloud}: one terraform block");
+        let required = tf::blocks(terraform[0].body(), "required_providers");
+        assert_eq!(required.len(), 1, "{cloud}: one required_providers block");
+        let mut declared = BTreeMap::new();
+        for attr in required[0].body().attributes() {
+            let hcl::Expression::Object(fields) = attr.expr() else {
+                panic!("{cloud}: provider {} is not an object", attr.key());
+            };
+            let field = |name: &str| {
+                fields
+                    .iter()
+                    .find(|(k, _)| tf::key_text(k) == name)
+                    .map(|(_, v)| tf::text(v))
+                    .unwrap_or_else(|| panic!("{cloud}: provider {} has no {name}", attr.key()))
+            };
+            declared.insert(field("source"), field("version"));
+        }
+        let recorded: BTreeMap<String, String> = PROVIDER_MINIMUMS
+            .iter()
+            .filter(|(c, _, _)| *c == cloud)
+            .map(|(_, source, constraint)| (source.to_string(), constraint.to_string()))
+            .collect();
+        assert_eq!(
+            declared, recorded,
+            "{cloud}: the declared provider constraints differ from the minimums validated with \
+             `validate-offline.sh --minimum-providers`; re-run it, then update PROVIDER_MINIMUMS"
+        );
+    }
+}
+
 // ---------------------------------------------------------------------------
 // M6: release pipeline and documentation launch buttons
 // ---------------------------------------------------------------------------
