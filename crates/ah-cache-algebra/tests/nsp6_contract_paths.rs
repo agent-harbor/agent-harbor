@@ -169,6 +169,7 @@ fn imported(backend: &StoreBackend, artifact: &str) -> (Vec<Artifact>, tempfile:
         .export(ExportParams {
             artifacts: vec![artifact.to_string()],
             destination: staging.path().join("b.bundle").display().to_string(),
+            delivery: None,
         })
         .expect("export");
     let fresh = tempfile::tempdir().unwrap();

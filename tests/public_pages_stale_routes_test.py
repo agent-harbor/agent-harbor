@@ -2,11 +2,12 @@
 # Copyright 2026 Schelling Point Labs Inc
 # SPDX-License-Identifier: AGPL-3.0-only
 
-"""The README, the docs site and docs/ name only install routes that exist (IS-M8).
+"""The README, the public sites and docs/ name only install routes that exist (IS-M8).
 
 milestones/2026-11-19-Install-Script-and-Nix-Route.milestones.org, IS-M8,
-Verification: "a search of README.md, apps/docs.agent-harbor.com and docs/ for
-the stale names". Operator answer of 2026-11-20, item 7 (Q5).
+Verification: "a search of README.md, llms.txt, llms-full.txt, every public
+site under apps/ and docs/ for the stale names". Operator answer of
+2026-11-20, item 7 (Q5).
 
 Every name below was once printed as a way to get Agent Harbor and no longer
 leads anywhere a reader can follow:
@@ -50,10 +51,19 @@ import traceback
 
 ROOT = Path(__file__).resolve().parents[1]
 
-# What the check reads, relative to the repository root. README.md and the docs
-# site are published (.github/workflows/sync-docs.yml also publishes llms.txt
-# and llms-full.txt); docs/ is the repository's own documentation.
-SCANNED = ("README.md", "llms.txt", "llms-full.txt", "apps/docs.agent-harbor.com", "docs")
+# What the check reads, relative to the repository root, besides the public
+# sites (site_dirs). README.md is published (.github/workflows/sync-docs.yml
+# also publishes llms.txt and llms-full.txt); docs/ is the repository's own
+# documentation.
+SCANNED = ("README.md", "llms.txt", "llms-full.txt", "docs")
+# A directory of apps/ is a public site when it has a `public/` directory: the
+# static files that Next.js serves from the site's root
+# (https://nextjs.org/docs/app/api-reference/file-conventions/public-folder).
+# Both sites keep copies of llms.txt and llms-full.txt there, and their pages
+# are published too, so the whole site directory is read. A site added later
+# is read without editing this file.
+APPS_DIR = "apps"
+SITE_MARKER = "public"
 # Build output and installed dependencies are not pages.
 SKIPPED_DIRS = {"node_modules", ".next", "out", ".turbo"}
 TEXT_SUFFIXES = {".md", ".mdx", ".txt", ".tsx", ".ts", ".jsx", ".js", ".mjs", ".html", ".json",
@@ -143,10 +153,20 @@ class Hit:
     stale: Stale
 
 
+def site_dirs(root: Path) -> list[str]:
+    """Each public site directory under apps/ (one with a `public/` directory),
+    relative to root."""
+    apps = root / APPS_DIR
+    if not apps.is_dir():
+        return []
+    return [path.relative_to(root).as_posix() for path in sorted(apps.iterdir())
+            if (path / SITE_MARKER).is_dir()]
+
+
 def pages(root: Path) -> list[Path]:
-    """Every text file under SCANNED, skipping build output."""
+    """Every text file under SCANNED and the public sites, skipping build output."""
     found: list[Path] = []
-    for rel in SCANNED:
+    for rel in (*SCANNED, *site_dirs(root)):
         top = root / rel
         if top.is_file():
             found.append(top)
@@ -220,10 +240,17 @@ def case_scanner_catches_every_stale_name() -> None:
         (root / "docs").mkdir()
         (root / "apps/docs.agent-harbor.com/app/x").mkdir(parents=True)
         (root / "apps/docs.agent-harbor.com/node_modules/pkg").mkdir(parents=True)
+        (root / "apps/docs.agent-harbor.com/public").mkdir()
+        (root / "apps/site.example/public").mkdir(parents=True)
+        # An app without public/ is not a site, so its files are not pages.
+        (root / "apps/native").mkdir()
         (root / "README.md").write_text("\n".join(current) + "\n", encoding="utf-8")
         (root / "docs/page.md").write_text("\n".join(samples.values()) + "\n", encoding="utf-8")
         (root / "apps/docs.agent-harbor.com/app/x/page.mdx").write_text(
             "curl https://get.agent-harbor.com/sh\n", encoding="utf-8")
+        (root / "apps/site.example/public/llms.txt").write_text(
+            "irm https://install.agent-harbor.com/windows | iex\n", encoding="utf-8")
+        (root / "apps/native/notes.md").write_text("cachix\n", encoding="utf-8")
         # Installed dependencies are not pages.
         (root / "apps/docs.agent-harbor.com/node_modules/pkg/README.md").write_text(
             "cachix\n", encoding="utf-8")
@@ -232,7 +259,8 @@ def case_scanner_catches_every_stale_name() -> None:
         assert not unused
         found = sorted((h.path, h.stale.name) for h in hits)
         expected = sorted([("docs/page.md", n) for n in samples]
-                          + [("apps/docs.agent-harbor.com/app/x/page.mdx", "get.agent-harbor.com/sh")])
+                          + [("apps/docs.agent-harbor.com/app/x/page.mdx", "get.agent-harbor.com/sh"),
+                             ("apps/site.example/public/llms.txt", "the unpublished PowerShell installer")])
         assert found == expected, f"scanner found {found}, expected {expected}"
 
         allow = (Allowed("docs/page.md", "Verify Cachix token", "fixture"),
@@ -259,11 +287,18 @@ def case_every_allowance_still_matches() -> None:
 
 def case_the_scan_reads_the_named_trees() -> None:
     """Vacuity guard: the scanned trees exist and hold the pages that carried the
-    stale names, so the scan cannot pass by reading nothing."""
+    stale names, so the scan cannot pass by reading nothing; and every public/
+    directory under apps/ is read."""
     names = {p.relative_to(ROOT).as_posix() for p in pages(ROOT)}
     for page in ("README.md", "apps/docs.agent-harbor.com/app/getting-started/installation/page.mdx",
-                 "docs/Release-Checklist.md"):
+                 "docs/Release-Checklist.md",
+                 "apps/agent-harbor.com/public/llms.txt", "apps/agent-harbor.com/public/llms-full.txt",
+                 "apps/docs.agent-harbor.com/public/llms.txt",
+                 "apps/docs.agent-harbor.com/public/llms-full.txt"):
         assert page in names, f"{page} is not scanned"
+    for public in sorted((ROOT / APPS_DIR).glob(f"*/{SITE_MARKER}")):
+        rel = public.relative_to(ROOT).as_posix()
+        assert any(name.startswith(rel + "/") for name in names), f"{rel} is not scanned"
 
 
 def case_ci_runs_this_check() -> None:

@@ -58,7 +58,13 @@ fn goldens() -> Vec<(String, Definition)> {
         "contract.paths.request.json".to_string(),
         Definition::Message(Operation::Contract, Direction::Request),
     ));
+    // Schema revision 3 (NSP7): an export that writes a delivery bundle.
+    all.push((
+        "export.delivery.request.json".to_string(),
+        Definition::Message(Operation::Export, Direction::Request),
+    ));
     for error in [
+        "export.delivery-unsupported",
         "combine.not-composable",
         "combine.incompatible",
         "unsupported-version",
@@ -155,6 +161,9 @@ fn test_backend_wire_form_golden() {
     round_trips::<Response<ExportResult>>("export.response.json");
     round_trips::<Request<ImportParams>>("import.request.json");
     round_trips::<Response<ImportResult>>("import.response.json");
+    round_trips::<Request<ExportParams>>("export.delivery.request.json");
+    round_trips::<Request<InspectParams>>("inspect.request.json");
+    round_trips::<Response<BundleManifest>>("inspect.response.json");
     for (name, definition) in &goldens {
         if *definition == Definition::ErrorResponse {
             round_trips::<Response<Value>>(name);

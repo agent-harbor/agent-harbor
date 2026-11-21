@@ -41,6 +41,21 @@
   Measure it by running one build through the relay with a known output size and sampling the
   wrapper's RSS before and after.
 
+* Update (2026-11-21, 12:30): a second session shows it
+
+  The same wrapper (=.ah-wrapped=, the outer =ah claude= process) of another session on
+  nixos-ci-bare-002, =credacq-m11@subs-mgr= (pid 1753852, started about 85 minutes earlier,
+  launched with a long prompt and running builds), held 50.4 GB resident at 12:25 EET with a
+  peak (VmHWM) of 68.7 GB, and was falling from 49.2 GB to 47.3 GB over a minute, i.e. it
+  grows and releases in large steps. At that moment the host had 4 GB free, memory pressure
+  =some avg10=25=, a load average of 116 to 168 and no OOM kill yet. The first observation
+  (sup-core, 86 GB, killed by the kernel at 04:04 on 2026-11-19) is therefore not a one-off,
+  and it is not tied to a cold workspace: this session had been running for 85 minutes.
+  A third wrapper on the host (pid 2091470, 25 hours) held 4.7 GB and the sup-core wrapper
+  7.5 GB after two days, so the growth is not proportional to the session's age either.
+  The wrapper's own code is what to measure; the manager does not touch another manager's
+  session.
+
 * Expected
 
   The wrapper's memory is bounded by something that does not scale with the files a build

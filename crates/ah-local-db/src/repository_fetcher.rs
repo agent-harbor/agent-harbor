@@ -27,9 +27,28 @@
 //! `ah_git_remote_identity::redact_user_info`): a credential embedded in a
 //! remote URL is used by Git but never written here (§ "Privacy").
 //!
+//! # Interests and retained commits
+//!
+//! A consumer may register **interest** in a remote, with an expiry, so the
+//! fetcher keeps it in its set and active although no checkout of it is in
+//! use ([`RepositoryFetcherStore::register_interest`]), and may **keep** a
+//! commit in the remote's mirror under a key of its own
+//! ([`RepositoryFetcherStore::record_keep`]); the fetcher pins a kept commit
+//! at `<N>/keep/<consumer>/<commit>` while any key of that consumer holds it
+//! (§ "Reading and subscribing").
+//!
+//! # Scheduling state
+//!
+//! The scheduler reads which remotes are due ([`RepositoryFetcherStore::due_remotes`]),
+//! moves a remote between tiers, makes one due at once (a nudge, or the end of
+//! an offline period), and records an offline attempt without counting it as
+//! a failure ([`RepositoryFetcherStore::record_offline`]). It learns which
+//! checkouts were used recently from the daemon's own records
+//! ([`RepositoryFetcherStore::checkout_activity`]).
+//!
 //! # Hosted PostgreSQL
 //!
-//! The three tables are written only by the product background login
+//! The five tables are written only by the product background login
 //! (`REPOSITORY_FETCHER_PRIVILEGES` in `crates/ah-migrate/src/lib.rs`), like
 //! the workspace feed's sweep state; every key leads with `org_id`.
 
@@ -683,7 +702,12 @@ impl<'a> RepositoryFetcherStore<'a> {
         let mut tx = self.pool.begin().await?;
         // Children first: SQLite enforces the cascade only with foreign keys
         // on, and the explicit deletes keep both backends equal.
-        for table in ["repository_checkout_remotes", "repository_remote_branches"] {
+        for table in [
+            "repository_checkout_remotes",
+            "repository_remote_branches",
+            "repository_fetcher_interests",
+            "repository_fetcher_keeps",
+        ] {
             let sql = portable_conn(
                 &mut tx,
                 &format!("DELETE FROM {table} WHERE org_id = ? AND remote_id = ?"),
@@ -800,5 +824,521 @@ impl<'a> RepositoryFetcherStore<'a> {
             .execute(&mut *conn)
             .await?
             .rows_affected())
+    }
+}
+
+/// A consumer's interest in a remote (§ "Which repositories", item 4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InterestRecord {
+    /// The owning organization.
+    pub org_id: String,
+    /// The remote.
+    pub remote_id: String,
+    /// The consumer that registered it (`badges`).
+    pub consumer: String,
+    /// The consumer's own key for it (a request).
+    pub interest_key: String,
+    /// When it lapses unless registered again.
+    pub expires_at: String,
+}
+
+/// A commit a consumer retains in a remote's mirror.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeepRecord {
+    /// The remote.
+    pub remote_id: String,
+    /// The consumer.
+    pub consumer: String,
+    /// The consumer's own key for it.
+    pub keep_key: String,
+    /// The retained commit.
+    pub commit_id: String,
+}
+
+/// When a checkout was last used, from the daemon's own records: a
+/// repository the catalog lists (`repository_catalog.last_accessed`), or the
+/// workspace of a task or session (`tasks.workspace_path`,
+/// `sessions.workspace_path`; § "Which repositories", item 2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckoutActivity {
+    /// The owning organization.
+    pub org_id: String,
+    /// The checkout or workspace root, as recorded.
+    pub path: String,
+    /// The latest use, in Unix seconds: the catalog's access time, a task's
+    /// last update, a session's end, or now for a session still running.
+    /// `None` when no recorded time could be read.
+    pub last_used_unix: Option<i64>,
+}
+
+/// Parse a timestamp the daemon's tables hold (RFC 3339, or SQLite's
+/// `YYYY-MM-DD HH:MM:SS`) into Unix seconds.
+fn unix_seconds(timestamp: &str) -> Option<i64> {
+    if let Ok(parsed) = chrono::DateTime::parse_from_rfc3339(timestamp) {
+        return Some(parsed.timestamp());
+    }
+    chrono::NaiveDateTime::parse_from_str(timestamp, "%Y-%m-%d %H:%M:%S%.f")
+        .ok()
+        .map(|naive| naive.and_utc().timestamp())
+}
+
+impl RepositoryFetcherStore<'_> {
+    /// Register (or renew) `consumer`'s interest `key` in a registered remote
+    /// until `ttl_secs` from now, and answer it.
+    pub async fn register_interest(
+        &self,
+        org_id: &str,
+        remote_id: &str,
+        consumer: &str,
+        key: &str,
+        ttl_secs: i64,
+    ) -> RepositoryFetcherStoreResult<InterestRecord> {
+        let mut tx = self.pool.begin().await?;
+        let now = db_now_conn(&mut tx).await?;
+        let expires_at = db_now_plus_conn(&mut tx, ttl_secs.max(0)).await?;
+        let known = remote_on(&mut tx, org_id, remote_id).await?;
+        if known.is_none() {
+            return Err(RepositoryFetcherStoreError::UnknownRemote(
+                remote_id.to_string(),
+            ));
+        }
+        let sql = portable_conn(
+            &mut tx,
+            "INSERT INTO repository_fetcher_interests (org_id, remote_id, consumer, \
+               interest_key, expires_at, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?) \
+             ON CONFLICT (org_id, remote_id, consumer, interest_key) DO UPDATE SET \
+               expires_at = excluded.expires_at, updated_at = excluded.updated_at",
+        );
+        sqlx::query(&sql)
+            .bind(org_id)
+            .bind(remote_id)
+            .bind(consumer)
+            .bind(key)
+            .bind(&expires_at)
+            .bind(&now)
+            .bind(&now)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(InterestRecord {
+            org_id: org_id.to_string(),
+            remote_id: remote_id.to_string(),
+            consumer: consumer.to_string(),
+            interest_key: key.to_string(),
+            expires_at,
+        })
+    }
+
+    /// Withdraw `consumer`'s interest `key` in a remote. Answers whether one
+    /// was registered.
+    pub async fn release_interest(
+        &self,
+        org_id: &str,
+        remote_id: &str,
+        consumer: &str,
+        key: &str,
+    ) -> RepositoryFetcherStoreResult<bool> {
+        let mut conn = self.pool.acquire().await?;
+        let sql = portable_conn(
+            &mut conn,
+            "DELETE FROM repository_fetcher_interests \
+             WHERE org_id = ? AND remote_id = ? AND consumer = ? AND interest_key = ?",
+        );
+        let deleted = sqlx::query(&sql)
+            .bind(org_id)
+            .bind(remote_id)
+            .bind(consumer)
+            .bind(key)
+            .execute(&mut *conn)
+            .await?;
+        Ok(deleted.rows_affected() > 0)
+    }
+
+    /// Every interest that has not expired, of every organization (the
+    /// scheduler serves them all), by organization and remote.
+    pub async fn live_interests(&self) -> RepositoryFetcherStoreResult<Vec<InterestRecord>> {
+        let mut conn = self.pool.acquire().await?;
+        let now = db_now_conn(&mut conn).await?;
+        let sql = portable_conn(
+            &mut conn,
+            "SELECT org_id, remote_id, consumer, interest_key, expires_at \
+             FROM repository_fetcher_interests WHERE expires_at > ? \
+             ORDER BY org_id, remote_id, consumer, interest_key",
+        );
+        let rows = sqlx::query(&sql).bind(&now).fetch_all(&mut *conn).await?;
+        rows.iter()
+            .map(|row| {
+                Ok(InterestRecord {
+                    org_id: row.try_get("org_id")?,
+                    remote_id: row.try_get("remote_id")?,
+                    consumer: row.try_get("consumer")?,
+                    interest_key: row.try_get("interest_key")?,
+                    expires_at: row.try_get("expires_at")?,
+                })
+            })
+            .collect()
+    }
+
+    /// Delete every expired interest, and answer how many there were.
+    pub async fn delete_expired_interests(&self) -> RepositoryFetcherStoreResult<u64> {
+        let mut conn = self.pool.acquire().await?;
+        let now = db_now_conn(&mut conn).await?;
+        let sql = portable_conn(
+            &mut conn,
+            "DELETE FROM repository_fetcher_interests WHERE expires_at <= ?",
+        );
+        Ok(sqlx::query(&sql).bind(&now).execute(&mut *conn).await?.rows_affected())
+    }
+
+    /// Record that `consumer` keeps `commit_id` in a registered remote's
+    /// mirror under `key`. Answers whether this is the first key of that
+    /// consumer to hold the commit (so the caller pins it).
+    pub async fn record_keep(
+        &self,
+        org_id: &str,
+        remote_id: &str,
+        consumer: &str,
+        key: &str,
+        commit_id: &str,
+    ) -> RepositoryFetcherStoreResult<bool> {
+        let mut tx = self.pool.begin().await?;
+        let now = db_now_conn(&mut tx).await?;
+        if remote_on(&mut tx, org_id, remote_id).await?.is_none() {
+            return Err(RepositoryFetcherStoreError::UnknownRemote(
+                remote_id.to_string(),
+            ));
+        }
+        let held = portable_conn(
+            &mut tx,
+            "SELECT COUNT(*) AS holders FROM repository_fetcher_keeps \
+             WHERE org_id = ? AND remote_id = ? AND consumer = ? AND commit_id = ?",
+        );
+        let holders: i64 = sqlx::query(&held)
+            .bind(org_id)
+            .bind(remote_id)
+            .bind(consumer)
+            .bind(commit_id)
+            .fetch_one(&mut *tx)
+            .await?
+            .try_get("holders")?;
+        let insert = portable_conn(
+            &mut tx,
+            "INSERT INTO repository_fetcher_keeps (org_id, remote_id, consumer, keep_key, \
+               commit_id, created_at) VALUES (?, ?, ?, ?, ?, ?) \
+             ON CONFLICT (org_id, remote_id, consumer, keep_key, commit_id) DO NOTHING",
+        );
+        sqlx::query(&insert)
+            .bind(org_id)
+            .bind(remote_id)
+            .bind(consumer)
+            .bind(key)
+            .bind(commit_id)
+            .bind(&now)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(holders == 0)
+    }
+
+    /// Release every commit `consumer` keeps in a remote under `key`, and
+    /// answer the commits no key of that consumer holds any more (so the
+    /// caller unpins them), in one transaction.
+    pub async fn release_keep(
+        &self,
+        org_id: &str,
+        remote_id: &str,
+        consumer: &str,
+        key: &str,
+    ) -> RepositoryFetcherStoreResult<Vec<String>> {
+        let mut tx = self.pool.begin().await?;
+        let held = portable_conn(
+            &mut tx,
+            "SELECT commit_id FROM repository_fetcher_keeps \
+             WHERE org_id = ? AND remote_id = ? AND consumer = ? AND keep_key = ? \
+             ORDER BY commit_id",
+        );
+        let commits: Vec<String> = sqlx::query(&held)
+            .bind(org_id)
+            .bind(remote_id)
+            .bind(consumer)
+            .bind(key)
+            .fetch_all(&mut *tx)
+            .await?
+            .iter()
+            .map(|row| row.try_get("commit_id"))
+            .collect::<Result<_, _>>()?;
+        let delete = portable_conn(
+            &mut tx,
+            "DELETE FROM repository_fetcher_keeps \
+             WHERE org_id = ? AND remote_id = ? AND consumer = ? AND keep_key = ?",
+        );
+        sqlx::query(&delete)
+            .bind(org_id)
+            .bind(remote_id)
+            .bind(consumer)
+            .bind(key)
+            .execute(&mut *tx)
+            .await?;
+        let still = portable_conn(
+            &mut tx,
+            "SELECT COUNT(*) AS holders FROM repository_fetcher_keeps \
+             WHERE org_id = ? AND remote_id = ? AND consumer = ? AND commit_id = ?",
+        );
+        let mut unheld = Vec::new();
+        for commit in commits {
+            let holders: i64 = sqlx::query(&still)
+                .bind(org_id)
+                .bind(remote_id)
+                .bind(consumer)
+                .bind(&commit)
+                .fetch_one(&mut *tx)
+                .await?
+                .try_get("holders")?;
+            if holders == 0 {
+                unheld.push(commit);
+            }
+        }
+        tx.commit().await?;
+        Ok(unheld)
+    }
+
+    /// Every commit retained in a remote's mirror, by consumer, key and
+    /// commit.
+    pub async fn keeps(
+        &self,
+        org_id: &str,
+        remote_id: &str,
+    ) -> RepositoryFetcherStoreResult<Vec<KeepRecord>> {
+        let mut conn = self.pool.acquire().await?;
+        let sql = portable_conn(
+            &mut conn,
+            "SELECT remote_id, consumer, keep_key, commit_id FROM repository_fetcher_keeps \
+             WHERE org_id = ? AND remote_id = ? ORDER BY consumer, keep_key, commit_id",
+        );
+        let rows = sqlx::query(&sql).bind(org_id).bind(remote_id).fetch_all(&mut *conn).await?;
+        rows.iter()
+            .map(|row| {
+                Ok(KeepRecord {
+                    remote_id: row.try_get("remote_id")?,
+                    consumer: row.try_get("consumer")?,
+                    keep_key: row.try_get("keep_key")?,
+                    commit_id: row.try_get("commit_id")?,
+                })
+            })
+            .collect()
+    }
+
+    /// Move a remote to `tier`. Answers whether it changed.
+    pub async fn set_tier(
+        &self,
+        org_id: &str,
+        remote_id: &str,
+        tier: RemoteTier,
+    ) -> RepositoryFetcherStoreResult<bool> {
+        let mut conn = self.pool.acquire().await?;
+        let sql = portable_conn(
+            &mut conn,
+            "UPDATE repository_remotes SET tier = ? \
+             WHERE org_id = ? AND remote_id = ? AND tier <> ?",
+        );
+        let updated = sqlx::query(&sql)
+            .bind(tier.as_str())
+            .bind(org_id)
+            .bind(remote_id)
+            .bind(tier.as_str())
+            .execute(&mut *conn)
+            .await?;
+        Ok(updated.rows_affected() > 0)
+    }
+
+    /// Make a remote due now (a nudge, § "Nudges"), whatever its backoff.
+    /// Answers whether it is registered.
+    pub async fn make_due_now(
+        &self,
+        org_id: &str,
+        remote_id: &str,
+    ) -> RepositoryFetcherStoreResult<bool> {
+        let mut conn = self.pool.acquire().await?;
+        let now = db_now_conn(&mut conn).await?;
+        let sql = portable_conn(
+            &mut conn,
+            "UPDATE repository_remotes SET next_due_at = ? WHERE org_id = ? AND remote_id = ?",
+        );
+        let updated = sqlx::query(&sql)
+            .bind(&now)
+            .bind(org_id)
+            .bind(remote_id)
+            .execute(&mut *conn)
+            .await?;
+        Ok(updated.rows_affected() > 0)
+    }
+
+    /// The remotes of every organization that are due now (never attempted,
+    /// or `next_due_at` reached), soonest first, as `(org, remote)`.
+    pub async fn due_remotes(&self) -> RepositoryFetcherStoreResult<Vec<(String, String)>> {
+        let mut conn = self.pool.acquire().await?;
+        let now = db_now_conn(&mut conn).await?;
+        let sql = portable_conn(
+            &mut conn,
+            "SELECT org_id, remote_id FROM repository_remotes \
+             WHERE next_due_at IS NULL OR next_due_at <= ? \
+             ORDER BY next_due_at IS NOT NULL, next_due_at, org_id, remote_id",
+        );
+        let rows = sqlx::query(&sql).bind(&now).fetch_all(&mut *conn).await?;
+        rows.iter()
+            .map(|row| Ok((row.try_get("org_id")?, row.try_get("remote_id")?)))
+            .collect()
+    }
+
+    /// Make due now every remote whose last success is older than its tier's
+    /// interval (`active_secs` or `dormant_secs`), or that never succeeded:
+    /// what the fetcher does when the machine comes back online (§
+    /// "Offline"). Answers how many it made due.
+    pub async fn make_unconfirmed_due_now(
+        &self,
+        active_secs: i64,
+        dormant_secs: i64,
+    ) -> RepositoryFetcherStoreResult<u64> {
+        let mut tx = self.pool.begin().await?;
+        let now = db_now_conn(&mut tx).await?;
+        let active_cutoff = db_now_plus_conn(&mut tx, -active_secs.max(0)).await?;
+        let dormant_cutoff = db_now_plus_conn(&mut tx, -dormant_secs.max(0)).await?;
+        let sql = portable_conn(
+            &mut tx,
+            "UPDATE repository_remotes SET next_due_at = ? \
+             WHERE confirmed_at IS NULL \
+                OR (tier = 'active' AND confirmed_at <= ?) \
+                OR (tier = 'dormant' AND confirmed_at <= ?)",
+        );
+        let updated = sqlx::query(&sql)
+            .bind(&now)
+            .bind(&active_cutoff)
+            .bind(&dormant_cutoff)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(updated.rows_affected())
+    }
+
+    /// Record an attempt the machine being offline defeated: the state
+    /// becomes `offline` with Git's reason, the model and the failure count
+    /// are kept (offline failures do not count towards a remote's backoff,
+    /// § "Offline"), and so is the next due time. Answers what changed.
+    pub async fn record_offline(
+        &self,
+        org_id: &str,
+        remote_id: &str,
+        error: &str,
+    ) -> RepositoryFetcherStoreResult<RoundRecorded> {
+        let mut tx = self.pool.begin().await?;
+        let before = remote_on(&mut tx, org_id, remote_id)
+            .await?
+            .ok_or_else(|| RepositoryFetcherStoreError::UnknownRemote(remote_id.to_string()))?;
+        let now = db_now_conn(&mut tx).await?;
+        let sql = portable_conn(
+            &mut tx,
+            "UPDATE repository_remotes SET state = 'offline', last_error = ?, \
+               last_attempt_at = ? WHERE org_id = ? AND remote_id = ?",
+        );
+        sqlx::query(&sql)
+            .bind(error)
+            .bind(&now)
+            .bind(org_id)
+            .bind(remote_id)
+            .execute(&mut *tx)
+            .await?;
+        let record = remote_on(&mut tx, org_id, remote_id)
+            .await?
+            .ok_or_else(|| RepositoryFetcherStoreError::UnknownRemote(remote_id.to_string()))?;
+        tx.commit().await?;
+        Ok(RoundRecorded {
+            default_branch: None,
+            branches: Vec::new(),
+            default_tip: None,
+            state: (record.state != before.state).then_some((before.state, record.state)),
+            record,
+        })
+    }
+
+    /// Every organization with a registered remote.
+    pub async fn org_ids(&self) -> RepositoryFetcherStoreResult<Vec<String>> {
+        let mut conn = self.pool.acquire().await?;
+        let rows = sqlx::query("SELECT DISTINCT org_id FROM repository_remotes ORDER BY org_id")
+            .fetch_all(&mut *conn)
+            .await?;
+        rows.iter().map(|row| Ok(row.try_get("org_id")?)).collect()
+    }
+
+    /// When each checkout and workspace the daemon knows was last used, of
+    /// every organization: the catalog's repositories (SQLite only; hosted
+    /// PostgreSQL has no catalog), and the workspaces of tasks and sessions.
+    /// A path recorded more than once answers its latest use.
+    pub async fn checkout_activity(&self) -> RepositoryFetcherStoreResult<Vec<CheckoutActivity>> {
+        let mut conn = self.pool.acquire().await?;
+        let now = chrono::Utc::now().timestamp();
+        let mut latest: BTreeMap<(String, String), Option<i64>> = BTreeMap::new();
+        let mut note = |org: String, path: String, used: Option<i64>| {
+            if path.is_empty() {
+                return;
+            }
+            let entry = latest.entry((org, path)).or_insert(None);
+            if used > *entry {
+                *entry = used;
+            }
+        };
+        if !crate::db_time::conn_is_postgres(&mut conn) {
+            let rows = sqlx::query(
+                "SELECT org_id, path, last_accessed FROM repository_catalog \
+                 WHERE vcs_type = 'git'",
+            )
+            .fetch_all(&mut *conn)
+            .await?;
+            for row in rows {
+                note(
+                    row.try_get("org_id")?,
+                    row.try_get("path")?,
+                    Some(row.try_get::<i64, _>("last_accessed")?),
+                );
+            }
+        }
+        let tasks = sqlx::query(
+            "SELECT CAST(org_id AS TEXT) AS org_id, workspace_path, updated_at FROM tasks \
+             WHERE workspace_path IS NOT NULL",
+        )
+        .fetch_all(&mut *conn)
+        .await?;
+        for row in tasks {
+            let updated: Option<String> = row.try_get("updated_at")?;
+            note(
+                row.try_get("org_id")?,
+                row.try_get("workspace_path")?,
+                updated.as_deref().and_then(unix_seconds),
+            );
+        }
+        let sessions = sqlx::query(
+            "SELECT CAST(org_id AS TEXT) AS org_id, workspace_path, started_at, ended_at \
+             FROM sessions WHERE workspace_path IS NOT NULL",
+        )
+        .fetch_all(&mut *conn)
+        .await?;
+        for row in sessions {
+            let ended: Option<String> = row.try_get("ended_at")?;
+            let started: String = row.try_get("started_at")?;
+            // A session still running is in use now.
+            let used = match ended {
+                Some(ended) => unix_seconds(&ended),
+                None => unix_seconds(&started).map(|_| now),
+            };
+            note(row.try_get("org_id")?, row.try_get("workspace_path")?, used);
+        }
+        Ok(latest
+            .into_iter()
+            .map(|((org_id, path), last_used_unix)| CheckoutActivity {
+                org_id,
+                path,
+                last_used_unix,
+            })
+            .collect())
     }
 }
