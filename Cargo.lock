@@ -5045,6 +5045,7 @@ dependencies = [
  "uuid",
  "vt100",
  "which 7.0.3",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]

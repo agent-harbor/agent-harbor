@@ -26,6 +26,7 @@ use std::io::{BufRead as _, BufReader, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
+#[cfg(unix)]
 use ah_process_output::ReliableOutput as _;
 
 use ah_local_db::connection::open_sqlite_read_only;

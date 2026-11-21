@@ -1298,8 +1298,9 @@ low-priority = true                    # default
 - `exclude`: native session paths never imported. An entry without `*`, `?`
   or `[` is a path, and excludes it and everything under it; any other entry
   is a glob pattern matched against the whole path (`**` crosses
-  directories). A leading `~/` is the home directory. Excluded files are
-  never read.
+  directories). A leading `~/` is the home directory the import finds the
+  native stores under (on Windows `USERPROFILE`, not `HOME`;
+  Fleet-Session-Archive.md §3 "Bulk import"). Excluded files are never read.
 - `concurrency`: sessions converted and uploaded at once.
 - `max-upload-bytes-per-second`: the rate limit, shared by every session of
   the run, over the bytes of the recording frames sent; one second's worth

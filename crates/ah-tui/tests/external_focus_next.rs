@@ -14,6 +14,12 @@
 //! on stderr). No local multiplexer is consulted (`NoLocalFocus`): the
 //! command is the only way to focus.
 
+// Unix-only by construction: every case's command stand-in is a `#!/bin/sh`
+// script made executable with `PermissionsExt::from_mode`, and one case
+// stops a leftover process with `libc::kill`. Windows runs no script by its
+// shebang.
+#![cfg(unix)]
+
 use std::cell::RefCell;
 use std::io;
 use std::path::{Path, PathBuf};

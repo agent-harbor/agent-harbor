@@ -630,7 +630,8 @@ async fn an_unauthenticated_caller_without_the_approver_credential_cannot_decide
     assert_eq!(show(&state, &held.id).await.status, ProposalStatus::Pending);
     assert!(fx.stub.calls().is_empty(), "nothing ran");
 
-    // The credential is the directory's own, owner-only on disk.
+    // The credential is the directory's own, owner-only on disk (a Unix mode).
+    #[cfg(unix)]
     let proposal_dir = state.config.connector_proposals_dir.clone().unwrap();
     #[cfg(unix)]
     {
@@ -2315,13 +2316,20 @@ async fn a_multi_tenant_server_refuses_a_decision_with_the_webui_credentials() {
 //   line it receives and, as a mode file says, answers, dies after reading
 //   the call, or exits before answering `initialize`: the claims are what the
 //   server sent it and how its behaviour is classified.
+//
+// Unix only, every item: both stand-ins are `#!python3` scripts made
+// executable by mode, and the server's stdio executor is itself Unix only
+// (off Unix an approved call is `dispatch_failed` without starting anything).
 
 /// The stdio connector the M7e tests install in the server's store.
+#[cfg(unix)]
 const LEDGER_CONNECTOR: &str = "ledger-stdio";
 
 /// Restores `AH_BIN` when dropped (tests holding it are `serial(env)`).
+#[cfg(unix)]
 struct AhBinGuard(Option<std::ffi::OsString>);
 
+#[cfg(unix)]
 impl Drop for AhBinGuard {
     fn drop(&mut self) {
         match self.0.take() {
@@ -2334,6 +2342,7 @@ impl Drop for AhBinGuard {
 /// The stand-in for the server's `ah extensions connector-call`: records its
 /// arguments, whether it was handed launch secrets, and the plan, then runs
 /// the plan's command (see the section header for why it does not sandbox).
+#[cfg(unix)]
 const FAKE_AH: &str = r#"
 import json, os, sys
 LOG = '{log}'
@@ -2353,6 +2362,7 @@ os.execve(plan['command'], [plan['command']] + list(plan['args']), env)
 /// The recording stdio connector. Its mode file says what it does with a
 /// call: `answer`, `die` (read it, exit without answering) or `nostart`
 /// (exit before answering `initialize`).
+#[cfg(unix)]
 const RECORDING_CONNECTOR: &str = r#"
 import json, os, sys
 LOG = os.environ['LEDGER_LOG']
@@ -2378,6 +2388,7 @@ for line in sys.stdin:
 "#;
 
 /// The stand-ins' paths and logs.
+#[cfg(unix)]
 struct StdioConnector {
     _guard: AhBinGuard,
     fake_ah_log: std::path::PathBuf,
@@ -2386,6 +2397,7 @@ struct StdioConnector {
     workspace_log: std::path::PathBuf,
 }
 
+#[cfg(unix)]
 impl StdioConnector {
     fn set_mode(&self, mode: &str) {
         std::fs::write(&self.mode_file, mode).unwrap();
@@ -2414,6 +2426,7 @@ impl StdioConnector {
     }
 }
 
+#[cfg(unix)]
 fn python3_path() -> std::path::PathBuf {
     std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
         .map(|dir| dir.join("python3"))
@@ -2421,6 +2434,7 @@ fn python3_path() -> std::path::PathBuf {
         .expect("python3 on PATH for the stdio stand-ins")
 }
 
+#[cfg(unix)]
 fn write_python(path: &std::path::Path, body: &str) {
     use std::os::unix::fs::PermissionsExt as _;
     std::fs::write(path, format!("#!{}\n{body}", python3_path().display())).unwrap();
@@ -2430,6 +2444,7 @@ fn write_python(path: &std::path::Path, body: &str) {
 /// Install the recording connector in the server's store (`$AH_HOME`), a
 /// **different** manifest of the same name in the session's workspace (which
 /// the server must never run), and the stand-in `ah` as `AH_BIN`.
+#[cfg(unix)]
 fn stdio_connector(fx: &Fixture, mode: &str) -> StdioConnector {
     let home = fx._home.path();
     let bin = home.join("m7e-bin");
@@ -2512,6 +2527,7 @@ write_gated_tools = [
     }
 }
 
+#[cfg(unix)]
 fn ledger_request(tool: &str, arguments: Value) -> CreateProposalRequest {
     CreateProposalRequest {
         extension: LEDGER_CONNECTOR.to_string(),
@@ -2524,6 +2540,7 @@ fn ledger_request(tool: &str, arguments: Value) -> CreateProposalRequest {
 
 /// A server with no integration action registered, and [`SESSION`] recorded
 /// with a sandbox profile (static posture, containers allowed).
+#[cfg(unix)]
 async fn stdio_state(fx: &Fixture) -> AppState {
     let state = server_over(fx, &[], ":memory:").await;
     let mut record = ah_local_db::SessionRecord::new(SESSION, "running", "2026-11-20T00:00:00Z");
@@ -2544,6 +2561,7 @@ async fn stdio_state(fx: &Fixture) -> AppState {
 /// carrying the session's sandbox profile; the call carries the proposal id
 /// as its JSON-RPC id and idempotency key. A replay is `409` and starts
 /// nothing; of two concurrent approvals one wins and the call runs once.
+#[cfg(unix)]
 #[tokio::test]
 #[serial_test::serial(env)]
 async fn approving_a_proposal_for_a_stdio_connector_runs_the_call_once() {
@@ -2678,6 +2696,7 @@ async fn approving_a_proposal_for_a_stdio_connector_runs_the_call_once() {
 /// starts nothing; a connector whose tool rule declares `idempotent = true` is
 /// re-sent under the same key (three sends in all), and one that never
 /// answered `initialize` is `dispatch_failed` and retried by approving again.
+#[cfg(unix)]
 #[tokio::test]
 #[serial_test::serial(env)]
 async fn a_stdio_connector_that_dies_after_the_call_is_ambiguous_and_never_resent() {
@@ -2760,6 +2779,7 @@ async fn a_stdio_connector_that_dies_after_the_call_is_ambiguous_and_never_resen
 /// Department SaaS Connectors M7e: a connector whose only server is `http`
 /// (or which declares none the executor can start) is refused before
 /// anything is claimed, when no integration action is registered.
+#[cfg(unix)]
 #[tokio::test]
 #[serial_test::serial(env)]
 async fn an_approval_with_no_action_and_no_stdio_server_is_refused_unclaimed() {

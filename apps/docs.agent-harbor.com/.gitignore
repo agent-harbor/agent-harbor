@@ -3,3 +3,4 @@
 public/install.sh
 public/store-paths.json
 public/store-paths-*.json
+public/install.ps1
