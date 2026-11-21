@@ -22,6 +22,8 @@
  * duration syntax (`45s`, `30m`, `2h`, `1d`; a bare number is seconds).
  */
 
+import { canonicalRepo } from './panel-state.mjs';
+
 /** The refresh interval when none is configured. */
 export const DEFAULT_REFRESH_MS = 5 * 60 * 1000;
 
@@ -57,8 +59,9 @@ export function durationMs(raw) {
 
 /**
  * @typedef {object} MonitorSettings
- * @property {string[]} repos the repositories to watch, deduplicated, in order:
- *   `repos` first, then each campaign's
+ * @property {string[]} repos the repositories to watch, in order: `repos`
+ *   first, then each campaign's; one spelling per repository (a bare name is
+ *   `metacraft-labs/<name>`)
  * @property {number} refreshMs the poll interval
  * @property {number} redQuietHours the pr-red quiet time
  * @property {Readonly<Record<string, string[]>>} campaigns the campaign map
@@ -83,7 +86,16 @@ export function monitorSettings(options) {
   const listed = Array.isArray(opts['repos'])
     ? opts['repos'].filter(r => typeof r === 'string')
     : [];
-  const repos = [...new Set([...listed, ...Object.values(campaigns).flat()])];
+  // One entry per repository: a bare name and its `metacraft-labs/<name>`
+  // spelling are the same repository (read once, one row, one inbox item);
+  // the first spelling is kept.
+  /** @type {Map<string, string>} */
+  const byRepo = new Map();
+  for (const spec of [...listed, ...Object.values(campaigns).flat()]) {
+    const key = canonicalRepo(spec);
+    if (!byRepo.has(key)) byRepo.set(key, spec);
+  }
+  const repos = [...byRepo.values()];
   const refresh = durationMs(opts['refresh-interval']) ?? DEFAULT_REFRESH_MS;
   const quiet = durationMs(opts['pr-red-quiet']);
   return {
