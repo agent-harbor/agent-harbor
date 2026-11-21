@@ -34,6 +34,7 @@ import {
 } from '../../components/changes-sidebar/changes-mock';
 import type {
   AgentHarborFsBranchDiffResponse,
+  AgentHarborFsBranchInfo,
   ContextBreakdown,
   LlmTrafficExchangeDetail,
   LlmTrafficList,
@@ -113,6 +114,12 @@ export interface TaskDetailsFixture {
   timeline?: SessionTimelineResponse;
   /** The task's milestone plan (the breadcrumb's "2/5" progress); none hides it. */
   milestones?: MilestoneProgressResponse;
+  /**
+   * The AgentHarborFS branches listed for the focused session (the status
+   * bar's Fork selector; a fork's own branch names it in its title); none by
+   * default.
+   */
+  branches?: AgentHarborFsBranchInfo[];
   /** The terminal's text as the recording replays it (the Terminal view's .txt download). */
   terminalLines?: string[];
   /**
@@ -586,7 +593,7 @@ function createMockApi(fixture: TaskDetailsFixture, bus: MockEventBus): TaskDeta
     getTaskSessions: async () => currentSessions(),
     getSession: async () => currentSession(),
     listSessions: async () => ({ items: [currentSession()], total: 1 }),
-    listAgentHarborFsBranches: async () => ({ branches: [] }),
+    listAgentHarborFsBranches: async () => ({ branches: fixture.branches ?? [] }),
     getSessionTimeline: async () =>
       fixture.timeline ?? {
         sessionId,

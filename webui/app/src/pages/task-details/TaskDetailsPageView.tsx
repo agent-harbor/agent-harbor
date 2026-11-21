@@ -102,6 +102,7 @@ import { SuggestionCard } from '../../components/task-details/cards/SuggestionCa
 import { ApprovalRequestCard } from '../../components/task-details/cards/ApprovalRequestCard';
 import { LoginRequiredCard } from '../../components/task-details/cards/LoginRequiredCard';
 import { promptDisplayTitle } from '../../viewmodel/session-card-vm';
+import { forkDisplayTitle } from '../../viewmodel/fork-title';
 import { buildTaskDetailsSessionOptionLabel } from '../../viewmodel/task-details-route-breadcrumbs-vm';
 import type { ChatHistorySessionDetailDto } from './history-types';
 import type { TaskDetailsPageVM } from './task-details-page-vm';
@@ -351,6 +352,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     events,
     activeChatSession,
     branchOptions,
+    forkTitleName,
     capabilities,
     centerView,
     createTerminalEventSource,
@@ -533,7 +535,10 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                   scroll
                   initialPinned={filesListPinned}
                   class="min-h-0 flex-1"
-                  title={promptDisplayTitle(task()?.prompt, `Task ${taskId() ?? ''}`, 80)}
+                  title={forkDisplayTitle(
+                    promptDisplayTitle(task()?.prompt, `Task ${taskId() ?? ''}`, 80),
+                    forkTitleName(),
+                  )}
                   {...(focusedSessionStatus() ? { status: focusedSessionStatus()! } : {})}
                   files={filteredModifiedFiles()}
                   diffFor={getDiffForFile}
@@ -1215,10 +1220,14 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                     sessionPath={[
                       {
                         id: focusedSessionId() ?? taskId() ?? 'task',
-                        name: promptDisplayTitle(
-                          task()?.prompt,
-                          `Task ${focusedSessionId() ?? taskId()}`,
-                          160,
+                        // A fork's name is part of its title (operator, 2026-11-21).
+                        name: forkDisplayTitle(
+                          promptDisplayTitle(
+                            task()?.prompt,
+                            `Task ${focusedSessionId() ?? taskId()}`,
+                            160,
+                          ),
+                          forkTitleName(),
                         ),
                         isActive: true,
                       },
