@@ -37,8 +37,10 @@ defenses, and when a CAPTCHA may go to a solver service, is decided once in
 - Make ASR and TTS providers pluggable and measurable.
 - Support local, browser-web, official API, and fixture backends behind the same
   orchestration layer.
-- Support a pre-task audio call with the Manager Agent before a development
-  session is launched.
+- Provide the ASR, TTS and dialogue backends that voice input
+  ([Voice Activation](Voice-Activation.md), [Voice Transcription](Voice-Transcription.md),
+  [Voice Read-Back](Voice-Read-Back.md), [Voice Dictation Intents](Voice-Dictation-Intents.md))
+  and prepared calls ([Voice Channel](Voice-Channel.md)) run on.
 - Let users compare quality, latency, reliability, resource use, and cost in
   practice using the same prompt/audio corpus.
 - Reuse Agent Harbor's existing chat-service browser adapters instead of creating
@@ -126,6 +128,12 @@ Possible transport modes:
 Browser voice backends are expected to be less stable than local backends because
 provider UIs change. They should be opt-in and health-checked before each use.
 
+A browser voice dialogue is a live responder for prepared calls only. In the prototypes a note was
+typed into the provider's page at about 15 ms a character (Grok, 2026-11-19), so a call brief
+cannot be given to a browser talker by typing (a 4000-token brief, roughly 16,000 characters,
+would take about four minutes; derived). Whether a brief can be pasted or attached is probed per
+service before a browser talker is offered for calls.
+
 ### Official API Backends
 
 Official ASR, TTS, and realtime APIs may be supported as another backend family.
@@ -197,11 +205,13 @@ not replace the local ASR/TTS pipeline. Even when a browser voice dialogue is
 enabled, Agent Harbor should keep local ASR/TTS available for fallback,
 transcript verification, regression tests, and accessibility modes.
 
+Voice input runs on ASR, correction and TTS alone, so the local backends carry it end to end.
+
 A local speech-to-speech live responder has not been measured. The voice
 prototypes have one (LFM2.5-Audio-1.5B on MLX). Its one latency run on the
 operator's desktop was stopped after the first turn, because loading the
 model left the desktop short of memory and macOS grew its swap. Before a
-local live responder is offered, its time from the end of speech to the
+local live responder is offered for calls, its time from the end of speech to the
 first audible reply is measured as the self-hosted and cloud paths were, on
 a host that can hold the model.
 
@@ -262,6 +272,105 @@ pub enum DialogueEvent {
     SessionEnded,
 }
 ```
+
+_Moved here from [Voice Channel](Voice-Channel.md) on 2026-11-21 (approved 2026-11-21 by Zahary Karadjov): Text-to-Speech with its content adaptation, and the crate architecture._
+
+## Text-to-Speech (TTS)
+
+For voice output, the system synthesizes agent responses into speech:
+
+```typescript
+interface TTSProvider {
+  /** Synthesize text to audio. */
+  synthesize(text: string, options?: TTSOptions): Promise<AudioBuffer>;
+
+  /** Available voices. */
+  voices(): Promise<Voice[]>;
+}
+
+interface TTSOptions {
+  voice?: string;
+  speed?: number; // 0.5–2.0, default 1.0
+  format?: 'wav' | 'mp3' | 'opus';
+}
+```
+
+### TTS Content Adaptation
+
+Agent responses often contain code, tables, and technical content that does not read well as speech. The TTS pipeline includes a content adapter:
+
+- Code blocks → "Here's a code example. I'll skip reading the code, but it shows how to configure the heartbeat policy."
+- Tables → Summarized as bullet points.
+- URLs → "Link to the ACP spec" (not the raw URL).
+- Technical identifiers → Spelled out or phonetically pronounced based on vocabulary.
+
+## Crate Architecture
+
+Audio processing is isolated in a dedicated crate so the same pipeline can be embedded in the TUI, WebUI, Electron app, and any other communication channel that receives voice streams. See [Repository Layout](Repository-Layout.md) for the full workspace map.
+
+### `ah-audio` — Shared Audio Processing Library
+
+A Rust library crate that owns all audio concerns: recording, transcription, domain correction, TTS, and VAD. It exposes abstract traits for the ASR/TTS backends and a concrete pipeline that wires them together.
+
+| Responsibility                | Details                                                                                                 |
+| ----------------------------- | ------------------------------------------------------------------------------------------------------- |
+| `TranscriptionProvider` trait | Whisper local (ONNX), OpenAI, Deepgram, Google Cloud STT                                                |
+| `TTSProvider` trait           | System TTS, OpenAI, ElevenLabs                                                                          |
+| `DomainErrorCorrector`        | Vocabulary matching (Levenshtein, Soundex/Metaphone), context disambiguation, compound term recognition |
+| Voice Activity Detection      | Silero VAD via ONNX Runtime                                                                             |
+| Audio I/O                     | Record from mic (cpal), play audio, encode/decode (wav, opus)                                           |
+| Domain dictionary builder     | Consumes vocabulary from `semantic-search` crate                                                        |
+| Content adapter               | Transforms agent responses for speech (skip code blocks, summarize tables)                              |
+
+```rust
+// crates/ah-audio/src/lib.rs
+
+pub trait TranscriptionProvider: Send + Sync {
+    fn transcribe(&self, audio: &AudioBuffer, options: &TranscriptionOptions)
+        -> Result<TranscriptionResult>;
+    fn is_available(&self) -> Result<bool>;
+}
+
+pub trait TTSProvider: Send + Sync {
+    fn synthesize(&self, text: &str, options: &TTSOptions) -> Result<AudioBuffer>;
+    fn voices(&self) -> Result<Vec<Voice>>;
+}
+
+/// The full voice processing pipeline.
+pub struct VoicePipeline {
+    transcriber: Box<dyn TranscriptionProvider>,
+    corrector: DomainErrorCorrector,
+    tts: Box<dyn TTSProvider>,
+    vad: VoiceActivityDetector,
+}
+
+impl VoicePipeline {
+    /// Transcribe audio and apply domain correction.
+    pub fn process_audio(&self, audio: &AudioBuffer) -> Result<CorrectedTranscript>;
+
+    /// Synthesize text to speech with content adaptation.
+    pub fn speak(&self, text: &str) -> Result<AudioBuffer>;
+
+    /// Update the domain dictionary from an updated vocabulary.
+    pub fn rebuild_dictionary(&mut self, vocabulary: &[VocabularyTerm]) -> Result<()>;
+}
+```
+
+Dependencies: `cpal` (audio I/O), `ort` (ONNX Runtime for Whisper/VAD), `rusqlite` (only indirectly via `semantic-search` vocabulary). No Agent Harbor domain types — the crate is reusable beyond AH, though the domain correction feature naturally benefits from AH's vocabulary.
+
+### Integration Points
+
+| Consumer               | How it uses `ah-audio`                                                         |
+| ---------------------- | ------------------------------------------------------------------------------ |
+| `ah-cli`               | `ah voice` subcommands: `start`, `memo`, `transcribe`, `correct`               |
+| `ah-tui`               | Inline voice input widget (mic icon, push-to-talk)                             |
+| WebUI (Electron)       | Voice button calls `ah-audio` via N-API native addon or subprocess             |
+| `ah-core`              | Wires `ah-audio`'s `DomainErrorCorrector` to `ah-doc-index` vocabulary updates |
+| Communication channels | Any channel receiving voice streams delegates to `ah-audio` for transcription  |
+
+The voice-input specs that use the pipeline: [Voice Activation](Voice-Activation.md),
+[Voice Transcription](Voice-Transcription.md), [Voice Read-Back](Voice-Read-Back.md) and
+[Voice Dictation Intents](Voice-Dictation-Intents.md); calls: [Voice Channel](Voice-Channel.md).
 
 ## Browser Adapter Extension
 
@@ -488,6 +597,7 @@ The suite should contain:
 - Domain vocabulary terms.
 - Expected wake/leader phrase behavior.
 - Expected task-draft fields.
+- Expected read-back text, intents and anchors.
 - Optional human scoring prompts for conversational quality.
 
 Metrics:
@@ -507,6 +617,12 @@ Metrics:
   transcript extraction success, audio capture success.
 - Resource impact: RSS, CPU, threads, file descriptors, GPU use when available.
 - Cost mode: local, web subscription, or metered API.
+- The call brief's effect: from the end of speech to the first audible reply and to the answer
+  spoken, with and without the brief; the share of questions the brief answers; the
+  invented-fact rate.
+
+Transcription, read-back and intent metrics are defined in their own specs and run on this
+harness.
 
 Reports should be machine-readable JSON plus a compact Markdown summary.
 
@@ -573,7 +689,15 @@ kind = "browser-voice-dialogue"
 service = "gemini"
 browser_profile = "gemini"
 virtual_audio = "pipewire"
+
+[voice.tts]
+provider = "system"            # "system" | "openai" | "elevenlabs"
+voice = "default"
+speed = 1.0
 ```
+
+`[voice.transcription]` and `[voice.correction]` are in Voice-Transcription.md; `[voice.readback]`
+in Voice-Read-Back.md.
 
 ## Implementation Milestones
 
@@ -589,10 +713,11 @@ virtual_audio = "pipewire"
    `DialogueBackend` implementations.
 7. **Browser voice dialogue, Linux**: add PipeWire virtual audio input/output and
    adapter capability probes.
-8. **Manager audio call**: add pre-task conversation controller and `TaskDraft`
-   confirmation path.
+8. **Spoken task specification**: see Voice-Dictation-Intents.md.
 9. **UI integration**: expose backend selection, health, benchmark reports, and
    active voice-session state in Slint/WebUI.
+10. **Voice-input specs**: Voice-Activation, Voice-Transcription, Voice-Read-Back and
+    Voice-Dictation-Intents, each with its own milestones in the Voice Use Cases plan.
 
 ## Acceptance Gates
 

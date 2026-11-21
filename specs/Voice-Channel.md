@@ -645,45 +645,11 @@ Parsed intent: {
 }
 ```
 
-## Text-to-Speech (TTS)
-
-For voice output, the system synthesizes agent responses into speech:
-
-```typescript
-interface TTSProvider {
-  /** Synthesize text to audio. */
-  synthesize(text: string, options?: TTSOptions): Promise<AudioBuffer>;
-
-  /** Available voices. */
-  voices(): Promise<Voice[]>;
-}
-
-interface TTSOptions {
-  voice?: string;
-  speed?: number; // 0.5–2.0, default 1.0
-  format?: 'wav' | 'mp3' | 'opus';
-}
-```
-
-### TTS Content Adaptation
-
-Agent responses often contain code, tables, and technical content that does not read well as speech. The TTS pipeline includes a content adapter:
-
-- Code blocks → "Here's a code example. I'll skip reading the code, but it shows how to configure the heartbeat policy."
-- Tables → Summarized as bullet points.
-- URLs → "Link to the ACP spec" (not the raw URL).
-- Technical identifiers → Spelled out or phonetically pronounced based on vocabulary.
-
 ## Configuration
 
 ```toml
 [voice]
 enabled = false
-
-[voice.tts]
-provider = "system"            # "system" | "openai" | "elevenlabs"
-voice = "default"
-speed = 1.0
 
 [voice.memo]
 max_duration_secs = 120
@@ -708,67 +674,8 @@ save_audio = true
 
 ## Crate Architecture
 
-Audio processing is isolated in a dedicated crate so the same pipeline can be embedded in the TUI, WebUI, Electron app, and any other communication channel that receives voice streams. See [Repository Layout](Repository-Layout.md) for the full workspace map.
-
-### `ah-audio` — Shared Audio Processing Library
-
-A Rust library crate that owns all audio concerns: recording, transcription, domain correction, TTS, and VAD. It exposes abstract traits for the ASR/TTS backends and a concrete pipeline that wires them together.
-
-| Responsibility                | Details                                                                                                 |
-| ----------------------------- | ------------------------------------------------------------------------------------------------------- |
-| `TranscriptionProvider` trait | Whisper local (ONNX), OpenAI, Deepgram, Google Cloud STT                                                |
-| `TTSProvider` trait           | System TTS, OpenAI, ElevenLabs                                                                          |
-| `DomainErrorCorrector`        | Vocabulary matching (Levenshtein, Soundex/Metaphone), context disambiguation, compound term recognition |
-| Voice Activity Detection      | Silero VAD via ONNX Runtime                                                                             |
-| Audio I/O                     | Record from mic (cpal), play audio, encode/decode (wav, opus)                                           |
-| Domain dictionary builder     | Consumes vocabulary from `semantic-search` crate                                                        |
-| Content adapter               | Transforms agent responses for speech (skip code blocks, summarize tables)                              |
-
-```rust
-// crates/ah-audio/src/lib.rs
-
-pub trait TranscriptionProvider: Send + Sync {
-    fn transcribe(&self, audio: &AudioBuffer, options: &TranscriptionOptions)
-        -> Result<TranscriptionResult>;
-    fn is_available(&self) -> Result<bool>;
-}
-
-pub trait TTSProvider: Send + Sync {
-    fn synthesize(&self, text: &str, options: &TTSOptions) -> Result<AudioBuffer>;
-    fn voices(&self) -> Result<Vec<Voice>>;
-}
-
-/// The full voice processing pipeline.
-pub struct VoicePipeline {
-    transcriber: Box<dyn TranscriptionProvider>,
-    corrector: DomainErrorCorrector,
-    tts: Box<dyn TTSProvider>,
-    vad: VoiceActivityDetector,
-}
-
-impl VoicePipeline {
-    /// Transcribe audio and apply domain correction.
-    pub fn process_audio(&self, audio: &AudioBuffer) -> Result<CorrectedTranscript>;
-
-    /// Synthesize text to speech with content adaptation.
-    pub fn speak(&self, text: &str) -> Result<AudioBuffer>;
-
-    /// Update the domain dictionary from an updated vocabulary.
-    pub fn rebuild_dictionary(&mut self, vocabulary: &[VocabularyTerm]) -> Result<()>;
-}
-```
-
-Dependencies: `cpal` (audio I/O), `ort` (ONNX Runtime for Whisper/VAD), `rusqlite` (only indirectly via `semantic-search` vocabulary). No Agent Harbor domain types — the crate is reusable beyond AH, though the domain correction feature naturally benefits from AH's vocabulary.
-
-### Integration Points
-
-| Consumer               | How it uses `ah-audio`                                                         |
-| ---------------------- | ------------------------------------------------------------------------------ |
-| `ah-cli`               | `ah voice` subcommands: `start`, `memo`, `transcribe`, `correct`               |
-| `ah-tui`               | Inline voice input widget (mic icon, push-to-talk)                             |
-| WebUI (Electron)       | Voice button calls `ah-audio` via N-API native addon or subprocess             |
-| `ah-core`              | Wires `ah-audio`'s `DomainErrorCorrector` to `ah-doc-index` vocabulary updates |
-| Communication channels | Any channel receiving voice streams delegates to `ah-audio` for transcription  |
+The `ah-audio` crate and its integration points are specified in
+[Voice Backend System](Voice-Backend-System.md#crate-architecture).
 
 ### Developer/Debugging Commands (`ah-cli`)
 
