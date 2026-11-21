@@ -1009,7 +1009,7 @@ mod tests {
         let other = dir.path().join("other");
         let store = dir.path().join("store");
         for path in [&installed, &other, &store] {
-            fs::create_dir_all(path).unwrap();
+            std::fs::create_dir_all(path).unwrap();
         }
         let daemon_bin = installed.join("bin").join("ah");
         let daemon = |runtime_root: Option<&Path>, publishes: bool| DaemonPidFile {

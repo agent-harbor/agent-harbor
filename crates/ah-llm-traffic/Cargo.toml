@@ -15,6 +15,7 @@ description = "The LLM traffic visualizer's model: a session's captured exchange
 # the rules the proxy and the recorder already applied, so no surface built on
 # this crate can show a credential an older recording kept.
 ah-credentials = { workspace = true }
+ah-llm-cost = { workspace = true }
 # The session events the model is built from (`LlmTraffic`, `LlmRequest`).
 ah-rest-api-contract = { workspace = true }
 chrono = { workspace = true }

@@ -1,0 +1,55 @@
+#+TITLE: Packaging.md specifies the macOS install flow twice, and the second copy installs Nix and differs from the script
+
+* Issue
+  :PROPERTIES:
+  :status: resolved (2026-11-20) by 14a3d1c2fd8 (IS-M2, draft S6, approved by Zahary Karadjov 2026-11-20)
+  :recorded: 2026-11-19
+  :observed_in: agent-harbor @ d9b57eca664 (bg-packaging, equal to origin/agents)
+  :area: =specs/Packaging.md= § "Native Installation Flow (Option 2)" → "macOS (DMG/App Bundle)", and § "macOS Installation Flow"
+  :END:
+
+* Observed
+
+  The macOS install is specified twice in § "Install Script Specification":
+  - "macOS (DMG/App Bundle)", under § "Native Installation Flow": "No Nix
+    installation required". The steps are Homebrew, the arm64 check, the
+    DMG download, the mount and the copy to =/Applications=. This is what
+    =install_macos= in =install/install-native.sh= does.
+  - § "macOS Installation Flow": "2. *Install Nix package manager* (if not
+    present) - Run Nix installer for macOS", then "Download =Agent
+    Harbor.app= from release artifacts", "Stage =ah=, =llm-api-proxy=,
+    bundled agents, =ah-lib=, and sandbox tools into the user activation
+    store", and "=setup_snapshot_daemon_launchd_for_macos()=".
+
+  The second copy disagrees with the first and with the script. The script
+  installs no Nix on macOS, and =setup_snapshot_daemon_launchd_for_macos=
+  does not exist in =install/= at HEAD.
+
+* Expected
+
+  One specification of the macOS route, matching =install_macos=.
+  [[file:../specs/Packaging.md][Packaging.md]] § "Installation Method
+  Selection" itself says "macOS: Always uses DMG/app bundle (no Nix
+  required, binaries bundled in app)".
+
+* Plan
+
+  Fixed by IS-M2's deliverable "Specs and docs as approved: S2, S3, S5, S6,
+  …": S6 deletes § "macOS Installation Flow", from its heading to the line
+  before § "GUI Integration After Install Script". The text awaits the
+  operator's approval. The launcher step of the first copy is a separate
+  question; see
+  =2026-11-19-packaging-md-says-usr-local-bin-ah-is-not-a-symlink-but-the-macos-installer-symlinks-it.org=.
+
+* Resolution
+
+  14a3d1c2fd8 lands the approved text (Zahary Karadjov, 2026-11-20). S6
+  deletes § "macOS Installation Flow", so the only macOS route in
+  =specs/Packaging.md= is the DMG flow that =install_macos= follows. At
+  0ab06ee601d the spec no longer mentions
+  =setup_snapshot_daemon_launchd_for_macos=. The launcher-symlink question
+  stays with its own issue (see Plan).
+
+* Related
+
+  - Milestone =milestones/2026-11-19-Install-Script-and-Nix-Route.milestones.org=, IS-M2.

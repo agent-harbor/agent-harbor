@@ -120,10 +120,13 @@ describe('the new-conversation page (WHOME-AREQ1)', () => {
     const first = tree.querySelector(
       '[data-node="initiative"][data-id="agent-harbor:milestones/p0.milestones.org"]',
     )!;
-    expect(first.textContent!.split('Plan 0').length - 1).toBe(1);
+    expect(first.textContent!.split('plan-0').length - 1).toBe(1);
     expect(first.querySelectorAll('[data-testid="initiative-progress-dot"]')).toHaveLength(1);
-    // Its branch is the second, muted line.
-    expect(first.querySelector('[data-testid="branch-name"]')!.textContent).toBe('plan-0');
+    // The branch is the row's name (WHOME-AREQ2), the plan's title in the tooltip.
+    expect(first.querySelector('[data-row-title]')!.textContent).toBe('plan-0');
+    expect(first.querySelector('[data-row-title]')!.getAttribute('title')).toBe(
+      'plan-0\nPlan: Plan 0',
+    );
     expect(screen.getByTestId('home-tree-initiatives-all').textContent).toBe(
       'Show all 24 active branches',
     );
@@ -190,7 +193,8 @@ describe('the new-conversation page (WHOME-AREQ1)', () => {
     fireEvent.keyDown(document, { key: 'Escape' });
     expect(shell.getAttribute('data-expanded')).toBeNull();
     fireEvent.dblClick(toggle);
-    fireEvent.dblClick(toggle);
+    // Maximized, a (keyboard) click restores the normal width.
+    fireEvent.click(toggle);
     expect(shell.getAttribute('data-expanded')).toBeNull();
     expect(screen.getByTestId('task-details-task-list-panel')).toBeTruthy();
     expect(navigate).not.toHaveBeenCalled();
@@ -204,20 +208,22 @@ describe('the new-conversation page (WHOME-AREQ1)', () => {
     expect(navigate).not.toHaveBeenCalled();
   });
 
-  it("maximizes the changes sidebar from its toggle's double click, and a click hides it", async () => {
+  it("maximizes the changes sidebar from its toggle's double click; then a click restores it, a double click hides it", async () => {
     setup();
     const shell = await screen.findByTestId('home-page');
     const toggle = screen.getByTestId('task-details-right-sidebar-toggle');
     expect(screen.queryByTestId('home-changes-fullscreen')).toBeNull();
     fireEvent.dblClick(toggle);
     expect(shell.getAttribute('data-expanded')).toBe('right');
-    // A (keyboard) click, maximized, hides it and leaves the maximized state.
-    fireEvent.click(toggle);
-    expect(shell.getAttribute('data-expanded')).toBeNull();
-    expect(screen.queryByTestId('task-details-files-panel')).toBeNull();
+    // A (keyboard) click, maximized, restores the normal width.
     fireEvent.click(toggle);
     expect(shell.getAttribute('data-expanded')).toBeNull();
     expect(screen.getByTestId('task-details-files-panel')).toBeTruthy();
+    // A double click, maximized, hides it completely.
+    fireEvent.dblClick(toggle);
+    fireEvent.dblClick(toggle);
+    expect(shell.getAttribute('data-expanded')).toBeNull();
+    expect(screen.queryByTestId('task-details-files-panel')).toBeNull();
   });
 
   it('has resize handles between the columns', async () => {
@@ -516,5 +522,31 @@ describe('robustness (review of increment 1)', () => {
       setConversationId('conv-areq-ledger');
       await waitFor(() => expect(managerChanges).toHaveBeenCalledWith('conv-areq-ledger'));
     });
+  });
+});
+
+describe('the shared shell (WHOME-AREQ7)', () => {
+  it("has the task page's search box, whose completions open a conversation or a session", async () => {
+    const { vm, navigate } = setup({ conversationId: 'conv-areq-ledger' });
+    expect(await screen.findByTestId('home-search')).toBeTruthy();
+    const found = await vm.searchCompletions('ledger');
+    expect(found[0]).toMatchObject({ id: '/c/conv-areq-ledger', kind: 'conversation' });
+    expect(found.some(completion => completion.kind === 'session')).toBe(true);
+    vm.openSearchCompletion(found[0]!);
+    expect(navigate).toHaveBeenCalledWith('/c/conv-areq-ledger');
+    expect(await vm.searchCompletions('   ')).toEqual([]);
+  });
+
+  it("draws the turns as the feed's rows and the input flush along the bottom", async () => {
+    setup({ conversationId: 'conv-areq-ledger' });
+    await waitFor(() =>
+      expect(screen.getAllByTestId('chat-conversation-turn').length).toBeGreaterThan(0),
+    );
+    for (const turn of screen.getAllByTestId('chat-conversation-turn')) {
+      expect(turn.querySelector('[data-testid="activity-card"]')).toBeTruthy();
+    }
+    expect(screen.getByTestId('home-instructions-host').className).toContain('border-t');
+    // The top bar keeps the task page's top edge (the activity strip's room).
+    expect(screen.getByTestId('home-top-bar-edge').getAttribute('data-placement')).toBe('top');
   });
 });

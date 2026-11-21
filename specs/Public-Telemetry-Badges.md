@@ -1,7 +1,7 @@
 ---
 title: Public Telemetry Badges
 status: Draft
-last_updated: 2026-11-16
+last_updated: 2026-11-19
 ---
 
 # Public Telemetry Badges
@@ -34,12 +34,20 @@ unassisted or third-party activity on a Git forge:
    `-LOC`) rolled up into a user badge must originate from an authenticated `.ahr` recording
    stream (`crates/ah-recorder`, `crates/ah-server/src/uploader.rs`) uploaded by an enrolled
    executor or recorded by a local/hosted Agent Harbor session owned by that user.
-3. **Forge Webhooks Confirm Merge State Only**: When a user optionally connects the Agent Harbor
-   GitHub App or GitLab integration, webhook events (`pull_request` / `merge_request`) are used
-   strictly as a secondary confirmation filter over PRs and commit SHAs **already recorded by an
-   Agent Harbor session** (matching `(repo_fingerprint, pr_number, head_sha)` in the session
-   attribution ledger). Webhook events whose commits were not produced inside an Agent Harbor
-   session are dropped unconditionally.
+3. **Merge State Comes From Git; Forge Webhooks Optionally Confirm It** (operator direction
+   2026-11-19): a request counts as merged when an Agent Harbor session's checkout shows its
+   head on the request's target branch, or on the repository's default branch when the target
+   is unknown (§1 item 5, "Merges observed in Git"; operator decision 2026-11-19), with no
+   GitHub App or webhook involved; the daemon's periodic detector (☐ planned, §1 item 5,
+   "Periodic detection") makes the same observation from its own fetch of the remote. That
+   observation only marks a request **already recorded by an Agent Harbor session**, at a head a
+   session of the same user produced or saw. When a user
+   optionally connects the Agent Harbor GitHub App or GitLab integration, webhook events
+   (`pull_request` / `merge_request`) additionally mark such a request forge-verified, again
+   strictly as a confirmation over PRs and commit SHAs already recorded by an Agent Harbor
+   session (matching `(repo_fingerprint, pr_number, head_sha)` in the session attribution
+   ledger); webhook events whose commits were not produced inside an Agent Harbor session are
+   dropped unconditionally.
 
 ---
 
@@ -76,8 +84,10 @@ unassisted or third-party activity on a Git forge:
 |  3. Anti-halting watchdog records PreventedHalt episodes                          |
 |  4. ah-command-trace + session_git + ah-workspace-delta observe git commits,      |
 |     diff stats (+additions / -deletions), tracked LOC/tests, and gh/gitlab-cli PR refs    |
-|  5. Recorder writes SessionGitCommit, SessionPullRequest & DeepResearchBrief      |
-|     frames into session events.ahr and streams via AhRecordingToken to hub        |
+|  5. At finalization session_git checks the owner's open requests against each    |
+|     one's fetched target branch, else default branch (merges observed in Git)     |
+|  6. Recorder writes SessionGitCommit, SessionPullRequest (+ MergeObserved) &      |
+|     DeepResearchBrief frames into events.ahr and streams via AhRecordingToken     |
 +-----------------------------------------+-----------------------------------------+
                                           |
                                           v
@@ -89,8 +99,9 @@ unassisted or third-party activity on a Git forge:
 |     derivations into session-tier analytics store                                 |
 |  3. Deduplicated per-user ledger (badge_attributed_commits / badge_attributed_prs)|
 |     ensures each (user_id, repo_fingerprint, commit_sha) is counted at most once  |
-|  4. Optional GitHub/GitLab webhook listener marks existing AH-attributed PR rows  |
-|     as forge-verified merged without admitting non-AH commits or PRs              |
+|  4. Merge observations mark existing AH-attributed PR rows merged; an optional    |
+|     GitHub/GitLab webhook listener marks them forge-verified merged, never        |
+|     admitting non-AH commits or PRs                                               |
 |  5. GET /badges/users/:handle/telemetry.svg checks user opt-in policy and         |
 |     renders cached 880x232 SVG with ETag + Cache-Control                          |
 +-----------------------------------------------------------------------------------+
@@ -170,6 +181,43 @@ When an Agent Harbor session executes on an enrolled executor, local daemon, or 
      merged or edited by number or URL rather than from its branch, or one in a repository that
      is not the command's checkout.
 
+   - `SessionPullRequestMergeObserved`, emitted at session finalization after the session's
+     commit attribution, for each request of the session's owner that the session's checkout
+     shows merged into its target branch (item 5, "Merges observed in Git"). It only marks a
+     request the owner's ledger already has (§2 item 2); it never makes the ledger admit one:
+     - `session_id`: the finalizing session
+     - `repo_fingerprint`: the request's 64-hex-char repository digest
+     - `forge_kind`: `github` | `gitlab` | `gitea` | `other`
+     - `pr_number`: `u64`
+     - `head_sha`: the request head the check was made for (the latest head the owner's sessions
+       observed on the request)
+     - `evidence`: `ancestor` | `patch_ids` | `combined_patch_id`, which check showed the merge
+     - `timestamp`: Unix seconds at which the merge was observed
+
+     It carries no repository, branch or remote name and no patch id.
+
+   - `SessionPullRequestBaseBranch`, emitted right after the `SessionPullRequestAttributed` of a
+     forge CLI command that names the request's base (target) branch (item 5, "Command trace";
+     operator decision 2026-11-19), and only then. It is a separate event, not a field of the
+     request event, for the reason `SessionGitCommitPatchId` is: the request event shipped in a
+     fleet pin and runners send events to the daemon as SSZ, so its layout is frozen
+     ([Live-Upgrades.md](Live-Upgrades.md) LU-AREQ7). A build that predates it drops it, and its
+     request's merge is then decided by the default branch, as before:
+     - `session_id`, `repo_fingerprint`, `forge_kind`, `pr_number`: those of the request event it
+       follows
+     - `base_branch`: the branch name exactly as the command line gave it, when it is a **plain
+       ref name** (`ah_rest_api_contract::is_plain_ref_name`): at most 255 bytes; no leading
+       `-`; no `..`, `@{`, space, control character or any of `~ ^ : ? * [ \`; not `@`; no
+       trailing `.`; and every `/`-separated component non-empty, not starting with `.` and not
+       ending in `.lock` ([`git check-ref-format`](https://git-scm.com/docs/git-check-ref-format)
+       for a branch, plus the leading `-` and the length bound). A command whose base is not one
+       records no base (its request event is still recorded), and a reader ignores such an event,
+       so the name can never reach `git` as an option or as revision syntax. The name is private
+       data (§ "Privacy & Redaction Rules", item 4)
+     - `timestamp`: the request event's
+
+     The latest base recorded for a request, by any session of its owner, is the request's base.
+
    - `SessionRepoInventorySample`:
      - `session_id`: UUID / session identifier
      - `repo_fingerprint`: 64-hex-char digest
@@ -190,7 +238,10 @@ When an Agent Harbor session executes on an enrolled executor, local daemon, or 
      - `timestamp`: Unix seconds
 
    The four variants are appended after every earlier `SessionEvent` variant, so their SSZ
-   union indices are new and every earlier one is unchanged (`specs/Session-Events.md`).
+   union indices are new and every earlier one is unchanged (`specs/Session-Events.md`); so are
+   `SessionGitCommitPatchId`, `SessionGitCommitMessageDigest`,
+   `SessionPullRequestMergeObserved` and `SessionPullRequestBaseBranch`, each appended last when
+   it was added.
 
 5. **Which commits and requests are the session's** (`crates/ah-badge-attribution`):
    - **Range at finalization** (`session_git`): at launch the inspection records, per workspace
@@ -213,11 +264,86 @@ When an Agent Harbor session executes on an enrolled executor, local daemon, or 
      `-R/--repo` names, else the checkout's. Read-only commands (`gh pr view`, `list`, …) and
      failed commands attribute nothing. Only the command line and the command's own output are
      read; no forge API is called.
+     **Base branch.** Such a command that names the request's base (target) branch also records
+     it (`SessionPullRequestBaseBranch`, item 4): `gh pr create` and `gh pr edit` with
+     `-B`/`--base` ([gh pr create](https://cli.github.com/manual/gh_pr_create),
+     [gh pr edit](https://cli.github.com/manual/gh_pr_edit)), `glab mr create` (or `new`) with
+     `-b`/`--target-branch` and `glab mr update` with `--target-branch`
+     ([glab mr create](https://gitlab.com/gitlab-org/cli/-/blob/main/docs/source/mr/create.md),
+     [glab mr update](https://gitlab.com/gitlab-org/cli/-/blob/main/docs/source/mr/update.md)),
+     in each spelling the CLIs' flag parser accepts (`--base x`, `--base=x`, `-B x`, `-Bx`), the
+     last one winning. Every such command records it, never deduplicated, so a base changed back
+     to an earlier value is the latest again. A command that names no base records none: the
+     base the forge then chose (the repository's default branch, or a CLI's per-branch setting)
+     is unknown.
    - **Line counts** follow `git diff-tree -r -M --numstat --root`: binary files are excluded,
      renames are detected so a moved file counts only its edits, a root commit counts its tree as
      added, and a merge commit counts zero lines (its merged-in lines belong to the merged
      commits, which may not be the session's).
    - The same commit may be recorded by both producers; readers deduplicate (below).
+   - **Merges observed in Git** (operator direction 2026-11-19: git primary, webhooks optional).
+     At finalization, after the range attribution and under the same conditions (no event is
+     produced for a session `session_git` does not inspect: a VM, devcontainer, remote-host or
+     base-snapshot session), the call that wins the finalization checks the requests of the
+     session's owner (§2 "Who the user is") that are still open: those the owner's sessions
+     opened (an `opened` observation; a request only `updated` is not one the ledger holds) and
+     that no session merged or observed merged, folded from the owner's stored session events as
+     the ledger folds them, each with its latest non-empty head `H` (none without one) and its
+     latest recorded base branch (none when no command named one). The finalizing session's own
+     requests are among them. For each workspace repository whose end was captured and each such
+     request:
+     - **Target branch** (operator decision 2026-11-19: the request's target branch, recorded
+       from the command that named it, with the default branch as the fallback when it is
+       unknown). The request's repository is the remote of the checkout whose canonical URL
+       (item 3) gives the request's `repo_fingerprint` (`origin` first, then the others by name;
+       a fork's request on its upstream is decided by the `upstream` remote). The commit `D` that
+       decides is:
+       1. when the request has a recorded base branch `T` (item 4, `SessionPullRequestBaseBranch`),
+          the one `refs/remotes/<remote>/<T>` names, for the first such remote that has that ref:
+          the target branch as the checkout last fetched it;
+       2. otherwise the one `refs/remotes/<remote>/HEAD` names, for the first such remote that has
+          it: the default branch as the checkout last fetched it.
+
+       A recorded base whose remote-tracking ref the checkout does not have (a branch it never
+       fetched, or one deleted after the merge) counts as **unknown**, so the default branch
+       decides, as it does for a request whose base no command named. So does a base or remote
+       name that is not a plain ref name (item 4): neither is ever passed to `git`, which
+       receives only the full ref name `refs/remotes/<remote>/<branch>`. Only remote-tracking
+       refs are read, never a local branch, and nothing is fetched, so a request merged only
+       locally, or merged on the forge but not yet fetched, is not observed; a checkout without
+       either ref observes nothing for the request. A request is observed at most once per
+       finalization, by the first repository that shows it merged. Which ref decides is one
+       function (`ah_badge_attribution::merge::deciding_commit`).
+
+     - **Checks**, with `B` the merge base of `H` and `D`, the first that holds giving the
+       `evidence`: (1) `ancestor`: `H` is an ancestor of `D` (a merge commit or a fast-forward);
+       (2) `patch_ids`: `B..H` has at least one non-merge commit with a patch, and every such
+       commit's patch id is that of some non-merge commit of `B..D` (a rebase merge; a partial
+       cherry-pick is not a merge); (3) `combined_patch_id`: the **combined patch id**, the id
+       `git patch-id --stable` prints for `git diff-tree -p -r -M B H` (the whole change of the
+       request, under the options the per-commit patch id of item 4 uses), is that of some
+       non-merge commit of `B..D` (a squash merge). Patch ids are compared as their blinded
+       digests and never leave the check. `B..D` is read up to its newest 10,000 non-merge
+       commits; a request whose `B..H` has more than 10,000 non-merge commits is judged by checks
+       1 and 3 alone. A head whose object the checkout does not have, or with no history in
+       common with `D`, is not observed.
+     - **Trust.** The checks read the session's own checkout; the observation can only mark a
+       request the owner's sessions recorded, at a head they produced or saw (§2 item 2), and a
+       user who wants forge-confirmed merges alone sets `require_forge_verified_commits`
+       (§ "Configuration Schema").
+     - **Periodic detection** (☐ planned, badge milestone M6; approved 2026-11-19 by operator,
+       relayed by fm-mgr). Besides the finalization check, the daemon (and a single-tenant
+       server) runs the same checks periodically as a consumer of the
+       [repository state fetcher](Repository-State-Fetcher.md#badge-merge-detection-public-telemetry-badges-m6-the-periodic-detector),
+       so a request merged after its last session ended is observed within one fetch interval
+       instead of at the next finalization that happens to look. The candidates are the same open
+       requests, of the owners of the sessions recorded on that machine, folded the same way. `D`
+       is chosen by the same rule and the same function (`deciding_commit`): the recorded target
+       branch, else the default branch, read from the fetcher's model of the remote (what its last
+       round confirmed) instead of a checkout's remote-tracking refs. The checks run in the
+       fetcher's mirror, with the session's checkout as a transient alternate when the head is only
+       there. Such an observation belongs to no session; §2 item 2, "Session-less merge
+       observations", says where it is recorded.
 
 6. **Deep research briefs** (`ah ask --deep-research`, which `ah research` delegates to): when
    the run is inside a recorded Agent Harbor session — the recorder's IPC endpoint is in its
@@ -329,6 +455,30 @@ or `/finalize`:
      `merged` is final, the earliest opening and merge times are kept, and `latest_head_sha`
      is the most recently observed non-empty head. An `updated` observation only refreshes the
      head of a request already in the ledger: the ledger admits no request on an update alone.
+   - **Merge observations** (`SessionPullRequestMergeObserved`, §1 item 5) are update-only too.
+     One changes only the observing session owner's own row of the request (same user,
+     `repo_fingerprint`, `forge_kind` and `pr_number`), and only when its `head_sha` is the row's
+     `latest_head_sha` or a commit of that user's commit ledger in the repository (the rule a
+     forge confirmation matches by, item 3). It sets `status = 'merged'` and keeps the earlier of
+     the row's merge time and the observation's `timestamp`; it leaves `forge_verified`, the head
+     and the row's organization as they are, inserts nothing, and a repeat changes nothing.
+     Wherever a set of observations is written together (a session's events at ingest, all of an
+     owner's sessions at materialization), the merge observations are written after every
+     commit and request observation, so one finds the row of a request that another session of
+     the set opened.
+   - **Session-less merge observations** (☐ planned, badge milestone M6; operator decision
+     2026-11-19, option (a), relayed by fm-mgr). A merge the periodic detector observes (§1
+     item 5, "Periodic detection") is not a session event and is recorded in no session's
+     recording. It carries the fields of `SessionPullRequestMergeObserved` without
+     `session_id`: `repo_fingerprint`, `forge_kind`, `pr_number`, `head_sha`, `evidence` and
+     `timestamp` (when the fetch round that showed the merge confirmed it). The daemon applies it
+     to its own ledger through the update-only rule above, for the owner whose request it was a
+     candidate for. Where that user's badge ledger is on another server (the hosted plane, or the
+     server the user's sessions upload their recordings to), the daemon sends it there with
+     `POST /api/v1/user/badge-observations` (§ "HTTP Endpoints & Caching Contract", item 4) under
+     the user's own credential, and that server applies the same rule to the caller's own rows
+     only. A delivery that fails is retried later; the rule is idempotent, so a repeat changes
+     nothing. It carries no repository, branch or remote name, no URL and no patch id.
    - **Organization of a row**: each commit and request row records the organization it is
      counted under (`org_id`): that of the session that first observed it. A row whose
      organization no longer feeds the user's badge (§ "Badge Scope Across Organizations"), or
@@ -336,7 +486,13 @@ or `/finalize`:
      next feeding session that observes the same commit, change or request; until then it does
      not count. So a commit that sessions of two organizations observed keeps counting when one
      of them opts out or is hidden, and one only an excluded organization observed does not.
-3. **Optional Forge Webhook Verification**:
+3. **Merge State: Git Detection, Optional Forge Verification**:
+   A request counts as merged once a session observed its merge in Git (§1 item 5, the ledger
+   rule of item 2) or a session merged it through the forge CLI; neither needs a forge webhook.
+   The forge webhooks below are an optional, additional path: they mark a row
+   `forge_verified`, which only `require_forge_verified_commits` reads (§ "Configuration
+   Schema").
+
    When a repository has the Agent Harbor GitHub App or GitLab webhook configured, an incoming
    `pull_request` (`action = closed`, `merged = true`) or `merge_request` (`action = merge`)
    event computes `repo_fingerprint` and looks up `(repo_fingerprint, forge_kind, pr_number)`
@@ -369,8 +525,11 @@ or `/finalize`:
      id-keyed SECURITY DEFINER resolver
      ([Hosted-Tenant-Isolation.md](Hosted-Tenant-Isolation.md#security-definer-resolvers)); the
      confirmation then runs on the badge service pool, which the real-hosted server opens at boot.
-     A GitHub installation that two organizations' installs both link resolves to neither, so its
-     merges are not confirmed until one of them is revoked.
+     A GitHub installation that several organizations' installs link resolves to each of them,
+     and the delivery is processed once per install (operator decision 2026-11-18, "apply in each,
+     rows decide"); by the matching rule below only the rows whose users' sessions produced or saw
+     the merged head are confirmed, so an organization without such a row is untouched, and a
+     repeat in any of them changes nothing.
    - **Repository.** Every remote the payload names for the request's repository (GitHub
      `repository.clone_url`, `ssh_url`, `html_url`, `git_url`, the base repository; GitLab
      `project.git_http_url`, `git_ssh_url`, `web_url`, the target project) is canonicalized as
@@ -398,30 +557,30 @@ or `/finalize`:
      or not a row matched, so a webhook cannot probe the ledger.
    - **`push` events** are not consumed: a commit row has no merge state to confirm, and nothing
      on the badge counts a confirmed commit.
-   - **Ledger timing.** The ledger rows a confirmation matches are written at recording ingest,
-     when the session's attribution frames reach the server (`append` or `/finalize`, the
-     opening of this section), not when a badge rollup is next materialized; so a merge
-     delivered after the frames of the session that opened the request matches its row. A merge
-     delivered before any session's frames named the request matches nothing and, by the rule
-     above, is not kept for later. An `append` records the attribution events of its batch,
-     retransmitted frames included, and `/finalize` those of the whole recording before the
-     recording is marked finalized, so a commit and its patch id or message digest event that
-     two batches separated are joined at the latest then. The writes are the ledger's own
-     idempotent ones: re-ingesting frames changes no row, and the rows are those a replay of
-     the same events would write. A failed ledger write answers the `append` or `/finalize`
-     with `500` after the frames are stored, so the client's resend redoes it. A session of an
-     organization that does not feed its owner's badge, because the owner hid it or because it
-     opted out of badges (§ "Badge Scope Across Organizations"), is recorded under that
-     organization: by the organization rule above its rows do not count while the organization
+   - **Ledger timing.** A merge observed in Git reaches the ledger like any attribution event: at
+     recording ingest of the frames of the session that observed it, or when the owner's rollup is
+     next materialized. The ledger rows a confirmation matches are written at recording ingest, when
+     the session's attribution frames reach the server (`append` or `/finalize`, the opening of this
+     section), not when a badge rollup is next materialized; so a merge delivered after the frames
+     of the session that opened the request matches its row. A merge delivered before any session's
+     frames named the request matches nothing and, by the rule above, is not kept for later. An
+     `append` records the attribution events of its batch, retransmitted frames included, and
+     `/finalize` those of the whole recording before the recording is marked finalized, so a commit
+     and its patch id or message digest event that two batches separated are joined at the latest
+     then. The writes are the ledger's own idempotent ones: re-ingesting frames changes no row, and
+     the rows are those a replay of the same events would write. A failed ledger write answers the
+     `append` or `/finalize` with `500` after the frames are stored, so the client's resend redoes
+     it. A session of an organization that does not feed its owner's badge, because the owner hid it
+     or because it opted out of badges (§ "Badge Scope Across Organizations"), is recorded under
+     that organization: by the organization rule above its rows do not count while the organization
      stays hidden or opted out, and they count once the owner shows it again or the organization
      opts back in, which the uploaded frames could not give back later (they are not among the
-     stored session events a materialization replays). Such an observation takes no row over
-     from another organization: a row moves only to a feeding session's organization. Events
-     that reach the server other than
-     as recording frames (events the server records for a session it runs itself, such as
-     its own Git capture of the session's workspace) are written when
-     the owner's rollup is next materialized, which replays the owner's stored session events
-     through the same writes.
+     stored session events a materialization replays). Such an observation takes no row over from
+     another organization: a row moves only to a feeding session's organization. Events that reach
+     the server other than as recording frames (events the server records for a session it runs
+     itself, such as its own Git capture of the session's workspace) are written when the owner's
+     rollup is next materialized, which replays the owner's stored session events through the same
+     writes.
 
 ---
 
@@ -574,7 +733,9 @@ Stored in `user_telemetry_badge_configs` (`ah-local-db`) and configurable via RE
 `require_forge_verified_commits` (default `false`) restricts the badge's request counters to
 requests a forge webhook confirmed merged (§2 item 3): when it is on, a request no webhook
 confirmed counts nowhere on the badge (neither opened nor merged, nor towards the active
-repositories); saving it invalidates the materialized rollup like any other setting.
+repositories); saving it invalidates the materialized rollup like any other setting. A merge
+observed in Git (§1 item 5) is not a forge verification: with the setting on, a request merged
+only by that observation does not count.
 
 `hidden_org_ids` lists the organizations the user hid from their badge (§ "Badge Scope
 Across Organizations"); it defaults to empty and is stored sorted and without duplicates.
@@ -623,6 +784,11 @@ hold a look-alike of another's badge address, and the handle is always one URL p
    the commit message digest (§1; operator decision 2026-11-12). A common message such as
    `wip` or `Fix typo` is recovered by hashing it, so a message digest is never in any public
    output, response header, error body or `ETag` input either.
+   A request's base branch name (`SessionPullRequestBaseBranch`, §1) is private data too: it is
+   kept in the owner's session events, read only by the merge checks (the finalization's, and
+   the daemon's periodic detector, ☐ planned), and never in any public output, response header,
+   error body or `ETag` input, nor in a merge observation, `POST /api/v1/user/badge-observations`
+   or the ledger.
 
 ---
 
@@ -739,6 +905,32 @@ milestone.
   refused with `403` unless the caller is an administrator of that organization (role `owner`,
   `admin` or `platform_admin`, or a role granting the executor-management permission: the
   gate configuration changes use).
+
+### 4. `POST /api/v1/user/badge-observations`
+
+☐ Planned (badge milestone M6; the route is the operator's decision of 2026-11-19, option (a),
+relayed by fm-mgr). The authenticated route by which a daemon delivers its periodic detector's
+session-less merge observations (§2 item 2, "Session-less merge observations") to a badge
+ledger on this server.
+
+- **Caller**: a user credential (the `ah login` session or a user API key). A session-scoped
+  recording token (`AhRecordingToken`) or an SDK token is refused with `403`, as is a
+  multi-tenant request that names no user. On a single-user installation the principal is the
+  local owner, as in §2 item 2 "Who the user is".
+- **Body**: `{"observations": [ … ]}`, each observation an object with exactly
+  `repo_fingerprint`, `forge_kind`, `pr_number`, `head_sha`, `evidence` and `timestamp`: at
+  most 256 observations and 64 KiB; `repo_fingerprint` 64 lowercase hex characters, `head_sha` 40 or 64, `forge_kind` and `evidence` from their
+  enumerations (§1 item 4), `timestamp` in Unix seconds. Unknown fields, and a malformed body or
+  field, are refused with `400` and nothing is written.
+- **Effect**: each observation goes through the update-only merge-observation rule of §2 item 2
+  for the **caller's own rows only** (the row's user is the caller): it never inserts, never
+  changes another user's row, keeps the earlier merge time, leaves `forge_verified`, the head
+  and the organization as they are, and a repeat changes nothing. A `timestamp` later than the
+  request's receipt counts as the receipt time. The caller's materialized rollup is dropped when
+  a row changed. On the real-hosted plane the write runs on the badge service pool, as the forge
+  confirmation does (§2 item 3).
+- **Answer**: `204` whether or not a row changed. Logs carry the number of observations, never
+  a fingerprint or a head.
 
 ---
 

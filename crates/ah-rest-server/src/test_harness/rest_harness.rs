@@ -249,6 +249,11 @@ impl RestHarness {
         cache_warmth.watch_store(&observed_store);
         let inbox = crate::inbox::InboxTracker::new(config.inbox.clone());
         let reconnect_window = crate::reconnect_window::ReconnectWindow::default();
+        // As `dependencies.rs` wires it: a single-user server whose store
+        // keeps the persisted wait state reads it (milestone M16).
+        if crate::wait_state::kept_on(&config) && observed_store.wait_state_stream().is_some() {
+            inbox.read_rows();
+        }
         let sdk_tokens = Arc::new(crate::sdk_auth::SdkTokenIssuer::new_ephemeral());
         inbox.watch_store(&observed_store);
         let app_state = AppState {
@@ -299,7 +304,9 @@ impl RestHarness {
             side_effects: Default::default(),
             cache_warmth: cache_warmth.clone(),
             proxy_usage: Default::default(),
+            watch_limits: Default::default(),
             context_asks: Default::default(),
+            account_switches: Default::default(),
             inbox: inbox.clone(),
             reconnect_window: reconnect_window.clone(),
             upgrade_marks: Default::default(),

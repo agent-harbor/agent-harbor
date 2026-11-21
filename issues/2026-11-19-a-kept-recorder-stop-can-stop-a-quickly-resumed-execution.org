@@ -1,0 +1,41 @@
+#+TITLE: A stop kept for a recorder that never attached can stop a quickly resumed execution
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-14
+  :observed_in: agent-harbor =agents=; source read, not run
+  :area: =crates/ah-rest-server/src/executor.rs= (=undelivered_recorder_stops=, =deliver_undelivered_stop=)
+  :END:
+
+  Moved here on 2026-11-19 from
+  =issues/2026-11-14-eight-recorder-wrapped-signal-e2e-tests-of-launcher-session-priority-fail.org=,
+  which was resolved and removed; this part is unrelated to those tests.
+
+* Observed
+
+  When a stop is made before the session's recorder attaches, the daemon
+  keeps it for 60 s (=UNDELIVERED_RECORDER_STOP_TTL=) and delivers it when a
+  recorder attaches while the row still reads =stopping=, =stopped= or
+  =cancelled=. That stop could reach the wrong execution. This happens when
+  the recorder never attaches and, within 60 s, a local resume starts a new
+  recorder that attaches while the row still reads =stopped=. The resumed
+  execution is then stopped.
+
+* Expected
+
+  A stop reaches only the execution it was made for.
+  =specs/Session-Activity-States.md= § "How an execution ends (operator
+  decisions, 2026-11-12)", decision 1 (amended 2026-11-15), sends a kept stop
+  to a recorder that attaches within a minute "while the row still holds the
+  stop", and says "a row a resume has moved on since is not stopped again".
+  The row's status is the only check, so a resume whose recorder attaches
+  before the resume moves the row on is stopped again.
+
+* Why it is not fixed yet
+
+  The kept stop cannot be tied to the recorder it was meant for. The
+  recorder mints its own identity (=RecorderControlCapability=), and the
+  daemon first learns it when the recorder attaches. Every resume path is
+  specified to record a start before the row runs again, so this happens
+  only with a resume that writes the row after its recorder connects.

@@ -11,6 +11,7 @@ repository.workspace = true
 description = "Agent Harbor session Git, pull-request and workspace-inventory attribution for public telemetry badges: blinded repository fingerprints, start..end and command-trace commit attribution, forge CLI reference parsing"
 
 [dependencies]
+ah-git-remote-identity = { workspace = true }
 ah-proc-contain = { workspace = true }
 ah-process-output = { workspace = true }
 ah-rest-api-contract = { workspace = true }

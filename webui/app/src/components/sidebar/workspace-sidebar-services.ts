@@ -13,6 +13,7 @@
  * Types only.
  */
 
+import type { SessionPriority } from '@agent-harbor/rest-client';
 import type { HistoryFacets } from '@agent-harbor/webui-shared/lib/history-completion';
 
 import type {
@@ -82,6 +83,16 @@ export interface WorkspaceSidebarServices {
   navigate(path: string): void;
   /** How often the tree is re-read while the page is on screen; 0 never. */
   pollMs: number;
+  /**
+   * The inbox priority of a session waiting on the operator: the effective
+   * priority of its item in the inbox's order (`GET /api/v1/inbox`, the
+   * InboxContext), which orders the Active branches; reactive. Absent, or
+   * `undefined` for a session: a session whose badge counts waiting requests
+   * is taken at `normal`.
+   */
+  inboxPriority?: (sessionId: string) => SessionPriority | undefined;
+  /** The clock that paces the Active branches' re-sorting; default `Date.now`. */
+  now?: () => number;
   /** The tree's reads a fixture serves because the server lacks their route. */
   mocked?: () => string[];
   /**

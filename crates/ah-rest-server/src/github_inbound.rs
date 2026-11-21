@@ -206,12 +206,20 @@ async fn redispatch_queued(
     installation_id: u64,
     delivery: ah_bot_manager::QueuedDelivery,
 ) {
-    // Look up the install matching this installation_id.
-    let install = match state
-        .chat_org_installs
-        .find_by_installation_id("github", installation_id)
-        .await
-    {
+    // The install the delivery was queued for: an installation several
+    // organizations link queues one copy per install
+    // (External-Conversation-Routing.md "Webhook receivers"), each
+    // re-dispatched through its own install. A copy queued without one falls
+    // back to the installation's install.
+    let resolved = match delivery.install_id {
+        Some(install_id) => state
+            .chat_org_installs
+            .get_by_id(install_id)
+            .await
+            .map(|found| found.filter(|install| install.is_active())),
+        None => state.chat_org_installs.find_by_installation_id("github", installation_id).await,
+    };
+    let install = match resolved {
         Ok(Some(i)) => i,
         Ok(None) => {
             tracing::warn!(
@@ -222,7 +230,7 @@ async fn redispatch_queued(
             return;
         }
         Err(err) => {
-            tracing::warn!(error = %err, "chat_webhook/github: find_by_installation_id failed");
+            tracing::warn!(error = %err, "chat_webhook/github: queued delivery install lookup failed");
             return;
         }
     };
@@ -247,6 +255,44 @@ async fn redispatch_queued(
         Some(p) => p,
         None => return,
     };
+
+    // A copy queued for one of several installs linking the installation is
+    // dispatched only when its organization holds the repository's binding,
+    // as the inline path decides ("apply in each, rows decide").
+    if delivery.install_id.is_some() {
+        let shared = match state.chat_org_installs.find_for_github_delivery(installation_id).await {
+            Ok(installs) => installs.len() > 1,
+            Err(err) => {
+                tracing::warn!(error = %err, "chat_webhook/github: queued delivery install lookup failed");
+                return;
+            }
+        };
+        if shared {
+            let owned = match state
+                .chat_project_bindings
+                .get_active("github", &parsed.repo_id)
+                .await
+            {
+                Ok(Some(binding)) => {
+                    binding.is_active() && binding_routes_through(&binding, &install, true)
+                }
+                Ok(None) => false,
+                Err(err) => {
+                    tracing::warn!(error = %err, "chat_webhook/github: queued delivery binding lookup failed");
+                    return;
+                }
+            };
+            if !owned {
+                tracing::info!(
+                    installation_id = installation_id,
+                    install_id = install.id,
+                    delivery_id = %delivery.delivery_id,
+                    "chat_webhook/github: queued copy's install does not hold the binding; dropping"
+                );
+                return;
+            }
+        }
+    }
 
     let Some(dispatcher) = state.github_dispatcher.clone() else {
         tracing::warn!(
@@ -278,6 +324,22 @@ async fn redispatch_queued(
             "chat_webhook/github: queued delivery re-dispatched successfully"
         );
     }
+}
+
+/// Whether `install`'s share of a GitHub delivery may dispatch through the
+/// project `binding`. With one install linking the forge installation
+/// (`shared` false) every binding routes through it, as before. When several
+/// organizations' installs link it, the delivery is processed once per
+/// install and the rows decide (operator decision 2026-11-18;
+/// External-Conversation-Routing.md "Webhook receivers"): the binding is a row
+/// of one organization, so only that organization's install dispatches it,
+/// and the conversation is never handed to another organization's install.
+pub fn binding_routes_through(
+    binding: &ah_bot_manager::ChatProjectBinding,
+    install: &ChatOrgInstall,
+    shared: bool,
+) -> bool {
+    !shared || binding.org_id == install.org_id
 }
 
 /// Re-shape a [`ChatOrgInstall`] into the

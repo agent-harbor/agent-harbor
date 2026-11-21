@@ -219,7 +219,9 @@ async fn gitlab_webhook_auto_disable_alert() {
     });
 
     let http = reqwest::Client::new();
-    let url = format!("http://{addr}/api/v1/chat/gitlab/webhook/{WEBHOOK_SECRET}");
+    // The install's hook URL as the server registers it, the only GitLab
+    // hook URL it serves.
+    let url = format!("http://{addr}/api/v1/chat/gitlab/webhook/{install_id}/{WEBHOOK_SECRET}");
 
     // Helper: POST a webhook with a fresh delivery id.  The handler
     // surfaces a 500 because the dispatcher returns Err — that's the
@@ -486,7 +488,9 @@ async fn gitlab_oauth_refresh_failure_needs_reauth() {
     );
     let now = chrono::Utc::now().timestamp();
     let sig = sign_for_test(&body, now);
-    let url = format!("http://{addr}/api/v1/chat/gitlab/webhook/{WEBHOOK_SECRET}");
+    // The install's hook URL as the server registers it, the only GitLab
+    // hook URL it serves.
+    let url = format!("http://{addr}/api/v1/chat/gitlab/webhook/{install_id}/{WEBHOOK_SECRET}");
     let resp = http
         .post(&url)
         .header(GITLAB_SIGNATURE_HEADER, &sig)

@@ -20,14 +20,19 @@
 //! own role root.
 //!
 //! `a_write_gated_connector_with_a_cleartext_credential_is_refused_at_task_launch`
-//! drives the same seam with a connector Extension (Department SaaS Connectors
-//! operator decisions C and B).
+//! and `a_write_gated_connector_with_a_brokered_credential_is_materialized_at_task_launch`
+//! drive the same seam with a connector Extension (Department SaaS Connectors
+//! operator decisions C, G and B; M7d).
 //!
 //! The M7f tests (`a_rest_task_with_a_shield_pattern_connector_is_refused_at_launch`,
 //! `a_rest_task_without_shield_patterns_is_not_refused_at_launch`,
 //! `an_unloadable_neighbour_does_not_hide_a_shield_pattern_connector`) drive
 //! the production `TaskExecutor`, the server's resolution and the same seam
 //! with connectors that declare `shield_patterns` (operator decision E).
+//!
+//! `a_third_party_task_with_a_credentialed_connector_is_refused_at_launch`
+//! drives the server's resolution and the same seam with a credentialed
+//! connector in a `third_party_no_store` session (operator decision F3).
 //!
 //! No test double is used: the executor, the session store, the Extension
 //! store, the manifests and the workspace are the production ones over real
@@ -44,6 +49,7 @@ mod failure_log;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use ah_config_types::session_trust::ThirdPartyGrantPresence;
 use ah_domain_types::AgentSoftware;
 use ah_extensions as ah_extras;
 use ah_extras::InMemoryEntitlementSource;
@@ -271,13 +277,16 @@ async fn verify_task_create_consumes_structured_extras_and_roles() {
     );
 }
 
-/// Department SaaS Connectors operator decision C: the server's task launch
-/// path refuses a connector with write-gated tools that declares a credential
-/// (which the launch would put into the sandbox in cleartext) before anything
-/// is materialized, naming the connector and M7. The same connector without
-/// the credential, launched without a session as this seam does, is refused
-/// for want of a session (operator decision B). Real manifests on disk, the real consumption
-/// seam and an in-memory database; no test double.
+/// Department SaaS Connectors operator decision C, as M7d leaves it: the
+/// server refuses a connector with write-gated tools that declares a
+/// credential where nothing would broker it, here a role's set (materialized
+/// for the role's sessions, to which no launch hands its connectors), before
+/// anything is materialized, naming the connector and M7d. In the task's own
+/// set the credential is brokered by the launch the server hands it to, so
+/// decision C does not refuse it; this seam launches without a session, so
+/// decision B does, and so it does the same connector without a credential.
+/// Real manifests on disk, the real consumption seam and an in-memory
+/// database; no test double.
 #[tokio::test]
 async fn a_write_gated_connector_with_a_cleartext_credential_is_refused_at_task_launch() {
     let mut log = failure_log::FailureLog::new(
@@ -294,7 +303,7 @@ async fn a_write_gated_connector_with_a_cleartext_credential_is_refused_at_task_
             .replace("name = \"stripe-finance\"", &format!("name = \"{name}\""));
         if credential {
             manifest.push_str(
-                "\n[[credentials]]\nname = \"stripe-api-key\"\nkind = \"api_key\"\n\
+                "\n[[credentials]]\nname = \"stripe-api-key\"\nservice = \"stripe\"\nkind = \"api_key\"\n\
                  inject_as = { env = \"STRIPE_API_KEY\" }\n",
             );
         }
@@ -312,7 +321,51 @@ async fn a_write_gated_connector_with_a_cleartext_credential_is_refused_at_task_
         roles: std::collections::BTreeMap::new(),
     };
 
+    // A role's set: nothing brokers its connectors, so the credential would
+    // reach the role's sandbox in cleartext.
     let workspace = tmp.path().join("refused");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let role_request = ExtrasRequest {
+        with: Vec::new(),
+        without: Vec::new(),
+        roles: std::collections::BTreeMap::from([(
+            "reviewer".to_string(),
+            RoleExtrasRequest {
+                with: vec![ExtrasWithEntry::name("stripe-finance")],
+                without: Vec::new(),
+            },
+        )]),
+    };
+    let err = consume_task_extras(
+        &db,
+        &ORG_SCOPE,
+        &role_request,
+        &store,
+        agent,
+        &version,
+        &workspace,
+        &entitlement,
+        None,
+    )
+    .await
+    .expect_err("a write-gated connector with a cleartext credential is refused");
+    let message = format!("{err:#}");
+    log.record(format_args!(
+        "stripe-finance (with a credential, role set) refused: {message}"
+    ));
+    assert!(message.contains("'stripe-finance'"), "{message}");
+    assert!(
+        message.contains("cleartext") && message.contains("M7d"),
+        "{message}"
+    );
+    assert!(
+        files_containing(&workspace, "stripe").is_empty(),
+        "nothing of the connector was materialized"
+    );
+
+    // The task's own set: brokered, so decision C lets it through, and the
+    // missing session refuses it (decision B), before anything is written.
+    let workspace = tmp.path().join("task-set");
     std::fs::create_dir_all(&workspace).unwrap();
     let err = consume_task_extras(
         &db,
@@ -326,21 +379,14 @@ async fn a_write_gated_connector_with_a_cleartext_credential_is_refused_at_task_
         None,
     )
     .await
-    .expect_err("a write-gated connector with a cleartext credential is refused");
+    .expect_err("a write-gated connector without a session is refused");
     let message = format!("{err:#}");
     log.record(format_args!(
-        "stripe-finance (with a credential) refused: {message}"
+        "stripe-finance (with a credential, task set, no session) refused: {message}"
     ));
-    assert!(message.contains("'stripe-finance'"), "{message}");
-    assert!(
-        message.contains("cleartext") && message.contains("M7"),
-        "{message}"
-    );
-    assert_eq!(
-        std::fs::read_dir(&workspace).unwrap().count(),
-        0,
-        "nothing was materialized"
-    );
+    assert!(message.contains("no Agent Harbor session id"), "{message}");
+    assert!(!message.contains("cleartext"), "{message}");
+    assert_eq!(std::fs::read_dir(&workspace).unwrap().count(), 0);
 
     // Without the credential the cleartext refusal does not apply, but this
     // seam launches with no session (`consume_task_extras` passes none; the
@@ -367,6 +413,128 @@ async fn a_write_gated_connector_with_a_cleartext_credential_is_refused_at_task_
     assert!(message.contains("'stripe-plain'"), "{message}");
     assert!(message.contains("no Agent Harbor session id"), "{message}");
     assert!(!message.contains("cleartext"), "{message}");
+    assert_eq!(std::fs::read_dir(&workspace).unwrap().count(), 0);
+}
+
+/// Department SaaS Connectors M7d (decisions C lifted, G and B): the server's
+/// task launch accepts a write-gated connector that declares a credential,
+/// materializes it with its server behind the Connector Tool Gateway and
+/// hands it to the launcher as a brokered connector (its Extension
+/// directory), with no secret anywhere in what it hands over: this server
+/// holds no vault, and the credential reaches the session only as the
+/// placeholder the launcher materializes. Without a session the same
+/// connector is still refused (decision B). Real manifests on disk, the real
+/// consumption seam with the built-in Extensions beneath the store, and an
+/// in-memory database; the one substitution is the gateway's `ah` (the test
+/// binary, as for `a_rest_task_without_shield_patterns_is_not_refused_at_launch`:
+/// it is named in the wrapped command and never run).
+#[tokio::test]
+async fn a_write_gated_connector_with_a_brokered_credential_is_materialized_at_task_launch() {
+    const SECRET: &str = "sk_live_M7D_REST_SECRET_never_handed_over";
+    let mut log = failure_log::FailureLog::new(
+        "task_create_extras_consume",
+        "a_write_gated_connector_with_a_brokered_credential_is_materialized_at_task_launch",
+    );
+    let tmp = tempfile::tempdir().unwrap();
+    log.record(format_args!("fixture: {}", tmp.path().display()));
+    let gateway = std::env::current_exe().expect("the test executable");
+    // SAFETY: set before any other thread reads the environment; nextest runs
+    // each test in its own process.
+    unsafe { std::env::set_var(ah_extras::gateway_launch::GATEWAY_EXECUTABLE_ENV, &gateway) };
+    let store_root = tmp.path().join("store");
+    let dir = store_root.join("stripe-finance");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("extra.toml"),
+        format!(
+            "{}\n[[credentials]]\nname = \"stripe-api-key\"\nservice = \"stripe\"\nkind = \"api_key\"\n\
+             inject_as = {{ env = \"STRIPE_API_KEY\" }}\n",
+            ah_extras::test_support::STRIPE_FINANCE_TOML
+        ),
+    )
+    .unwrap();
+    let db = Database::open_in_memory().await.expect("db");
+    let store =
+        ah_extras::builtin::InstalledWithBuiltins::with_default_ah_lib(vec![store_root.clone()]);
+    let entitlement: Arc<dyn ah_extras::EntitlementSource + Send + Sync> =
+        Arc::new(InMemoryEntitlementSource::new());
+    let agent = AgentSoftware::Claude;
+    let version = agent.extra_translation_capability().verified_version.to_string();
+    let request = ExtrasRequest {
+        with: vec![ExtrasWithEntry::name("stripe-finance")],
+        ..ExtrasRequest::default()
+    };
+
+    let workspace = tmp.path().join("launched");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let consumed = ah_rest_server::extras_consume::consume_task_extras_with_builtins(
+        &db,
+        &ORG_SCOPE,
+        &request,
+        &store,
+        agent,
+        &version,
+        &workspace,
+        &entitlement,
+        None,
+        Some("session-m7d"),
+    )
+    .await
+    .expect("decision C lifted: the brokered write-gated connector launches")
+    .expect("a set was consumed");
+    log.record(format_args!("consumed: {consumed:?}"));
+    // The built-ins' default enablement adds their defaults beside it.
+    assert!(
+        consumed.session_extras.contains(&"stripe-finance".to_string()),
+        "{:?}",
+        consumed.session_extras
+    );
+    assert_eq!(
+        consumed.brokered_connectors,
+        vec![dir.clone()],
+        "the credentialed connector is handed to the launcher to broker"
+    );
+    // Its server reaches the agent behind the gateway, with the session.
+    let server = consumed
+        .launch_mcp_servers
+        .iter()
+        .find(|server| server.name == "stripe")
+        .expect("the connector's server is in the launch's MCP configuration");
+    let args = server.args.clone().unwrap_or_default();
+    assert_eq!(server.command.as_deref(), Some(gateway.to_str().unwrap()));
+    assert!(
+        args.windows(2).any(|pair| pair == ["--session", "session-m7d"]),
+        "{args:?}"
+    );
+    // Placeholders only: nothing handed over carries a secret or names the
+    // credential's value; the server never resolves it.
+    let handed = format!("{:?}", consumed.launch_mcp_servers);
+    assert!(
+        !handed.contains(SECRET) && !handed.contains("STRIPE_API_KEY="),
+        "{handed}"
+    );
+    assert!(files_containing(&workspace, SECRET).is_empty());
+
+    // Without a session the same connector is refused (decision B).
+    let workspace = tmp.path().join("no-session");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let err = ah_rest_server::extras_consume::consume_task_extras_with_builtins(
+        &db,
+        &ORG_SCOPE,
+        &request,
+        &store,
+        agent,
+        &version,
+        &workspace,
+        &entitlement,
+        None,
+        None,
+    )
+    .await
+    .expect_err("a write-gated connector without a session is refused");
+    let message = format!("{err:#}");
+    log.record(format_args!("no session: {message}"));
+    assert!(message.contains("no Agent Harbor session id"), "{message}");
     assert_eq!(std::fs::read_dir(&workspace).unwrap().count(), 0);
 }
 
@@ -568,7 +736,7 @@ async fn a_rest_task_with_a_shield_pattern_connector_is_refused_at_launch() {
 }
 
 /// M7f, the contrast and the second line of defence: through the server's
-/// real resolution (`refuse_unshielded_connector_shield_patterns`, which the
+/// real resolution (`refuse_unlaunchable_connector_set`, which the
 /// executor runs before provisioning) and the real consumption seam (which a
 /// relaunch and every role set go through), a connector declaring
 /// `shield_patterns` is refused, as task set and as role set, with nothing
@@ -576,7 +744,7 @@ async fn a_rest_task_with_a_shield_pattern_connector_is_refused_at_launch() {
 /// materialized.
 #[tokio::test]
 async fn a_rest_task_without_shield_patterns_is_not_refused_at_launch() {
-    use ah_rest_server::extras_consume::refuse_unshielded_connector_shield_patterns;
+    use ah_rest_server::extras_consume::refuse_unlaunchable_connector_set;
 
     let mut log = failure_log::FailureLog::new(
         "task_create_extras_consume",
@@ -621,12 +789,13 @@ async fn a_rest_task_without_shield_patterns_is_not_refused_at_launch() {
         ("task set", task("ledger-a")),
         ("role set", role("ledger-a")),
     ] {
-        let err = refuse_unshielded_connector_shield_patterns(
+        let err = refuse_unlaunchable_connector_set(
             &db,
             &ORG_SCOPE,
             &request,
             &with_builtins,
             &entitlement,
+            ThirdPartyGrantPresence::Absent,
         )
         .await
         .expect_err("a pattern-declaring connector is refused before provisioning");
@@ -668,12 +837,13 @@ async fn a_rest_task_without_shield_patterns_is_not_refused_at_launch() {
         ("task set", task("ledger-plain")),
         ("role set", role("ledger-plain")),
     ] {
-        refuse_unshielded_connector_shield_patterns(
+        refuse_unlaunchable_connector_set(
             &db,
             &ORG_SCOPE,
             &request,
             &with_builtins,
             &entitlement,
+            ThirdPartyGrantPresence::Absent,
         )
         .await
         .unwrap_or_else(|err| panic!("{label}: a connector without patterns is allowed: {err:#}"));
@@ -714,7 +884,7 @@ async fn a_rest_task_without_shield_patterns_is_not_refused_at_launch() {
 /// connector from the refusal.
 #[tokio::test]
 async fn an_unloadable_neighbour_does_not_hide_a_shield_pattern_connector() {
-    use ah_rest_server::extras_consume::refuse_unshielded_connector_shield_patterns;
+    use ah_rest_server::extras_consume::refuse_unlaunchable_connector_set;
 
     let mut log = failure_log::FailureLog::new(
         "task_create_extras_consume",
@@ -747,12 +917,13 @@ async fn an_unloadable_neighbour_does_not_hide_a_shield_pattern_connector() {
         ..ExtrasRequest::default()
     };
 
-    let err = refuse_unshielded_connector_shield_patterns(
+    let err = refuse_unlaunchable_connector_set(
         &db,
         &ORG_SCOPE,
         &request,
         &with_builtins,
         &entitlement,
+        ThirdPartyGrantPresence::Absent,
     )
     .await
     .expect_err("the connector is refused despite its unloadable neighbour");
@@ -791,4 +962,171 @@ async fn an_unloadable_neighbour_does_not_hide_a_shield_pattern_connector() {
         message.contains("'ghost' is not available") && !message.contains("shield_patterns"),
         "consumption fails on loading ghost, before the connector: {message}"
     );
+}
+
+/// The connector `name` (no shield patterns), declaring the credential
+/// `<name>-key` when `credentialed`.
+fn install_connector_with_credential(root: &Path, name: &str, credentialed: bool) {
+    install_shield_connector(root, name, &[]);
+    if credentialed {
+        let manifest = root.join(name).join("extra.toml");
+        let mut text = std::fs::read_to_string(&manifest).unwrap();
+        text.push_str(&format!(
+            "\n[[credentials]]\nname = \"{name}-key\"\nservice = \"ledger\"\nkind = \"api_key\"\n\
+             inject_as = {{ env = \"LEDGER_API_KEY\" }}\n"
+        ));
+        std::fs::write(&manifest, text).unwrap();
+    }
+}
+
+/// Operator decision F3, REST path: in a `third_party_no_store` session a
+/// connector declaring a credential (read-only here: decision C does not
+/// apply) is refused by the server's pre-provisioning resolution, as task set
+/// and as role set, and by the consumption seam (a relaunch, every role set)
+/// with nothing materialized. A connector without a credential is allowed and
+/// materialized under the same grant, and the credentialed one is allowed by
+/// the pre-provisioning check of a trusted-local session.
+///
+/// The grant marker is this process's `AH_THIRD_PARTY_GRANT`, which
+/// consumption reads as the gateway wrapping does; it is set before any other
+/// thread reads the environment (nextest runs each test in its own process),
+/// as `GATEWAY_EXECUTABLE_ENV` is for the reason given in the header.
+#[tokio::test]
+async fn a_third_party_task_with_a_credentialed_connector_is_refused_at_launch() {
+    use ah_rest_server::extras_consume::refuse_unlaunchable_connector_set;
+
+    let gateway = std::env::current_exe().expect("the test executable");
+    // SAFETY: no other thread exists yet (see the doc comment).
+    unsafe {
+        std::env::set_var(ah_extras::gateway_launch::GATEWAY_EXECUTABLE_ENV, &gateway);
+        std::env::set_var("AH_THIRD_PARTY_GRANT", "1");
+    }
+    let mut log = failure_log::FailureLog::new(
+        "task_create_extras_consume",
+        "a_third_party_task_with_a_credentialed_connector_is_refused_at_launch",
+    );
+    let tmp = tempfile::tempdir().unwrap();
+    let store_root = tmp.path().join("store");
+    install_connector_with_credential(&store_root, "ledger-keyed", true);
+    install_connector_with_credential(&store_root, "ledger-open", false);
+    let db = Database::open_in_memory().await.expect("db");
+    let installed = ah_extras::store::DirExtraStore::new(vec![store_root.clone()]);
+    let with_builtins =
+        ah_extras::builtin::InstalledWithBuiltins::with_default_ah_lib(vec![store_root.clone()]);
+    let entitlement: Arc<dyn ah_extras::EntitlementSource + Send + Sync> =
+        Arc::new(InMemoryEntitlementSource::new());
+    let agent = AgentSoftware::Claude;
+    let version = agent.extra_translation_capability().verified_version.to_string();
+    let task = |name: &str| ExtrasRequest {
+        with: vec![ExtrasWithEntry::name(name)],
+        ..ExtrasRequest::default()
+    };
+    let role = |name: &str| ExtrasRequest {
+        roles: std::collections::BTreeMap::from([(
+            "reviewer".to_string(),
+            RoleExtrasRequest {
+                with: vec![ExtrasWithEntry::name(name)],
+                without: Vec::new(),
+            },
+        )]),
+        ..ExtrasRequest::default()
+    };
+
+    for (label, request) in [
+        ("task set", task("ledger-keyed")),
+        ("role set", role("ledger-keyed")),
+    ] {
+        let err = refuse_unlaunchable_connector_set(
+            &db,
+            &ORG_SCOPE,
+            &request,
+            &with_builtins,
+            &entitlement,
+            ThirdPartyGrantPresence::Present,
+        )
+        .await
+        .expect_err("a credentialed connector is refused before provisioning");
+        let message = format!("{err:#}");
+        log.record(format_args!("{label}: pre-provisioning refusal: {message}"));
+        assert!(
+            message.contains("[\"ledger-keyed\"]")
+                && message.contains("third_party_no_store")
+                && message.contains("M8"),
+            "{label}: {message}"
+        );
+        refuse_unlaunchable_connector_set(
+            &db,
+            &ORG_SCOPE,
+            &request,
+            &with_builtins,
+            &entitlement,
+            ThirdPartyGrantPresence::Absent,
+        )
+        .await
+        .unwrap_or_else(|err| panic!("{label}: a trusted-local session is allowed: {err:#}"));
+
+        let workspace = tmp.path().join(format!("refused-{}", label.replace(' ', "-")));
+        std::fs::create_dir_all(&workspace).unwrap();
+        let err = consume_task_extras(
+            &db,
+            &ORG_SCOPE,
+            &request,
+            &installed,
+            agent,
+            &version,
+            &workspace,
+            &entitlement,
+            None,
+        )
+        .await
+        .expect_err("consumption refuses it too");
+        let message = format!("{err:#}");
+        log.record(format_args!("{label}: consumption refusal: {message}"));
+        assert!(
+            message.contains("third_party_no_store"),
+            "{label}: {message}"
+        );
+        assert!(
+            files_containing(&workspace, "marker-ledger-keyed").is_empty(),
+            "{label}: nothing was materialized"
+        );
+    }
+
+    for (label, request) in [
+        ("task set", task("ledger-open")),
+        ("role set", role("ledger-open")),
+    ] {
+        refuse_unlaunchable_connector_set(
+            &db,
+            &ORG_SCOPE,
+            &request,
+            &with_builtins,
+            &entitlement,
+            ThirdPartyGrantPresence::Present,
+        )
+        .await
+        .unwrap_or_else(|err| {
+            panic!("{label}: a connector without credentials is allowed: {err:#}")
+        });
+        let workspace = tmp.path().join(format!("allowed-{}", label.replace(' ', "-")));
+        std::fs::create_dir_all(&workspace).unwrap();
+        consume_task_extras(
+            &db,
+            &ORG_SCOPE,
+            &request,
+            &installed,
+            agent,
+            &version,
+            &workspace,
+            &entitlement,
+            None,
+        )
+        .await
+        .unwrap_or_else(|err| panic!("{label}: consumption allows it: {err:#}"))
+        .expect("something was consumed");
+        assert!(
+            !files_containing(&workspace, "marker-ledger-open").is_empty(),
+            "{label}: the connector's skill was materialized"
+        );
+    }
 }

@@ -1,0 +1,60 @@
+#+TITLE: The cache-backend conformance suite does not exercise contract's paths (schema revision 2)
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-20
+  :observed_in: branch =nsp6= (NSP6 review), host nixos-ci-bare-003
+  :area: crates/ah-cache-algebra/src/conformance.rs (the suite and =ConformanceFixture=); crates/ah-named-starting-points/src/contraction.rs (=Preparer::contract_in_place=)
+  :END:
+
+* Observed
+
+  NSP6 added =contract='s =paths= as cache-backend schema revision 2
+  (=specs/Named-Starting-Points.md= § "The backend contract", "Paths" and
+  "Versioning"). The conformance suite was changed only to accept a backend
+  reporting revision 1 or 2 in =describe-conforms= (tested by
+  =crates/ah-cache-algebra/tests/nsp6_contract_paths.rs=
+  =conformance_suite_knows_revisions_one_and_two=). No check of the suite sends
+  =paths=:
+
+  - A composable backend that reports revision 2 and answers =contract= with
+    =paths= by minting a new identity over the *uncut* entry passes the suite.
+    Agent Harbor's own check of the answer (=contract_in_place=: the part
+    covering the focused repository must not be the publication's uncut member
+    artifact) compares identities only, so such a backend would deliver build
+    output of paths outside the subset into a focused session's =.ah-cache=.
+    The reference backend's cut is covered by content
+    (=nsp6_contract_paths.rs=, and the NSP6 e2e marker scan, mutation m5 of the
+    NSP6 review), but that is a test of the reference backend, not a law the
+    suite holds every backend to.
+  - A whole-workspace backend reporting revision 2 is not checked to answer
+    =rebuild= to =paths=, nor is any backend checked to refuse malformed =paths=
+    (=unknown-repository=, =invalid-request=) as the spec says.
+  - The other side of the revision rule, "Agent Harbor never sends =paths= to a
+    backend reporting 1; the session takes the rebuild path, naming the
+    revision", has no test: every NSP6 test runs the shipped backends, which
+    report 2.
+
+  The suite's =ConformanceFixture= has one directory of sources per
+  repository, so a =paths= check needs a fixture with subdirectories carrying
+  their own markers; NSP8 (the Reprobuild backend) builds its fixtures against
+  that type.
+
+* Expected
+
+  The spec says the conformance suite is how a backend is accepted
+  (§ "Conformance suite") and that it knows revisions 1 and 2. For a backend
+  reporting revision 2 it should hold the =paths= semantics by content: a
+  composable backend's cut holds markers of the kept directories only (and of
+  the root's files), with its own identity, and composes with =excluded=; a
+  whole-workspace backend answers =rebuild=; malformed =paths= are refused with
+  the codes the spec names. For a backend reporting 1 the =paths= checks do not
+  run. A test with a backend reporting revision 1 should show a focused
+  session taking the rebuild path with the revision named.
+
+* Notes
+
+  - Not fixed in the NSP6 review: it extends the suite's fixture type and adds
+    a law, which is more than a mechanical correction; it should land before
+    NSP8 declares a backend of revision 2.

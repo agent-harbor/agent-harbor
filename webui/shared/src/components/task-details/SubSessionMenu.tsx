@@ -245,8 +245,7 @@ export function SubSessionMenu(props: SubSessionMenuProps): JSX.Element {
         class={`
           fixed z-50
           min-w-[280px] max-w-[400px] max-h-[400px]
-          bg-surface-overlay border border-bdr rounded-lg
-          shadow-lg shadow-black/50
+          popup-surface
           overflow-y-auto overflow-x-hidden
           backdrop-blur-sm
         `}

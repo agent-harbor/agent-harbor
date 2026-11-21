@@ -1,0 +1,164 @@
+#+TITLE: The Windows release build stops on five ungated Unix-only items in ah-session-view, ah-rest-server, ah-tui and ah-cli
+
+* Issue
+  :PROPERTIES:
+  :status: open: the build compiles under temporary gates (81b30c37563, a88369aecbd and the commit that records this), pending an MSVC check on a Windows host; the design questions are tracked separately (Related)
+  :recorded: 2026-11-20
+  :observed_in: agent-harbor @ d9b57eca664 (=agents=), release dry run https://github.com/agent-harbor/agent-harbor/actions/runs/44565465437, job "Build Windows installers (x64)" (135707444040); reproduced on 721900ef1a4 by a Linux cross check (=cargo check --target x86_64-pc-windows-gnu=, rust-overlay 1.94.1 with the Windows std, nixpkgs' mingw-w64 gcc 15.2.0)
+  :area: =crates/ah-session-view/src/provider.rs=, =crates/ah-rest-server/src/named_starting_point_maintenance.rs=, =crates/ah-tui/src/external_focus.rs=, =crates/ah-cli/src/foreign_helper_cmd.rs=, =crates/ah-cli/src/session_attach_terminal.rs=
+  :END:
+
+* Observed
+
+  =just build-cli-windows-x64= in the release dry run failed in
+  =ah-session-view=:
+
+  #+begin_example
+  error[E0432]: unresolved import `ah_fs_snapshots_daemon::client`
+    --> crates\ah-session-view\src\provider.rs:17:29
+  17 | use ah_fs_snapshots_daemon::client::DaemonClient;
+  note: found an item that was configured out
+    --> crates\ah-fs-snapshots-daemon\src\lib.rs:10:9
+   9 | #[cfg(unix)]
+  10 | pub mod client;
+  error: could not compile `ah-session-view` (lib) due to 1 previous error
+  error: recipe `build-cli-windows-x64` failed on line 8723 with exit code 101
+  #+end_example
+
+  Cargo stopped at the first failed crate, so the job never compiled the
+  crates that depend on it. A Linux cross check of the release crate set
+  (the packages =build-cli-windows-x64= builds, with =ah-cli/voice=) found
+  four more breaks behind it, each fixed in turn and the check re-run until
+  the set was clean:
+
+  | # | Target              | Broken item                                                                                                          | Introduced by |
+  |---+---------------------+----------------------------------------------------------------------------------------------------------------------+---------------|
+  | 1 | ah-session-view lib | =provider.rs= imports =ah_fs_snapshots_daemon::client= (=cfg(unix)=) for =ZfsDaemonProvider=, compiled everywhere | c14887cd6b2 (WA3), extended by f2fb96bb3e9 (NSP3) |
+  | 2 | ah-rest-server lib  | =named_starting_point_maintenance.rs:93,675= construct =ZfsDaemonProvider= over =DaemonClient::new()= ungated (E0432, E0433) | 229148d5f5c (NSP3 server maintenance) |
+  | 3 | ah-tui lib          | =external_focus.rs:429= =local_host_name= calls =libc::gethostname=, which =libc= does not declare on Windows (E0425) | 1c2e7ea0ecd |
+  | 4 | ah-cli lib          | =foreign_helper_cmd.rs:42= imports =login_acquisition::import=, a module gated to Linux and macOS (E0432)             | d1b6f67cc19 (SDS3) |
+  | 5 | ah-cli lib          | =session_attach_terminal.rs:880= =field.parse().ok()= collected into =Vec<u16>=: on Windows =encode_unicode= (through =console=, =indicatif=, =hf-hub=) adds =FromIterator= impls for =Vec<u16>=, so inference fails (E0283, E0284) | 4038bc8b203 (M15b) |
+
+  Rows 1, 2, 4 and 5 are in d9b57eca664, the dry run's commit; row 3
+  landed after it. None is reported by CI: =agents= has no CI, and the
+  local gates compile only the host's =cfg= (issue of 2026-11-05, Related).
+  The arm64 job of the same run (135707443734) was still in progress when
+  this was recorded; it compiles the same sources and nothing above depends
+  on the architecture.
+
+* Expected
+
+  The release crate set builds for Windows (=.github/workflows/release.yml=,
+  "Build Windows installers"). That compiling is all this issue covers. The
+  gates that achieve it are a temporary unblock for the release dry run.
+  They do not settle what Windows should do. That is set by the operator's
+  statement of 2026-11-20 (Zahary Karadjov):
+
+  - Rows 1 and 2: AgentHarborFS is a snapshot provider on every operating
+    system, through WinFsp on Windows; ZFS is Linux, with
+    hidden/experimental macOS support; Btrfs is Linux only; AgentHarborFS
+    also has an experimental interpose mode on every operating system. So
+    "Windows has no copy-on-write provider" is not the design. Session
+    views are not yet wired to those providers, and until they are, a host
+    without the ZFS daemon client takes the fallback path of
+    [[file:../specs/Workspace-Repositories.md][Workspace Repositories]]
+    § "Full workspace starting points and session views" ("On a provider
+    without same-filesystem copy-on-write clones, fall back to materializing
+    only the selected closure into a fresh directory and report the slower
+    path"). Tracked in [[file:2026-11-20-session-views-select-only-zfs-and-never-agentharborfs-or-btrfs.org][2026-11-20-session-views-select-only-zfs-and-never-agentharborfs-or-btrfs.org]].
+  - Row 3: the ={local_host}= placeholder of =[multiplexer.navigation]=
+    focus commands (=specs/config.schema.expected.json=) has a value on
+    every platform; a placeholder without one is dropped. Windows' name is
+    =COMPUTERNAME=, as =ah_domain_types::session_handle::host_name= reads it.
+  - Row 4: Windows needs browser-session import, including the foreign
+    helper's two import operations. The module is Linux and macOS only
+    today (=crates/ah-cli/src/login_acquisition/mod.rs=), so the gate that
+    answers both as unknown operations on Windows is temporary. Tracked in
+    [[file:2026-11-20-browser-session-import-is-not-implemented-on-windows.org][2026-11-20-browser-session-import-is-not-implemented-on-windows.org]] and milestone M10 of
+    =milestones/Browser-Automation/Session-Acquisition.milestones.org=.
+  - Row 5: no platform behaviour; the expression must type-check everywhere.
+
+* Temporary gates (the build compiles; the design is open)
+
+  - Rows 1 and 2: 81b30c37563 ("fix(session-view): build ah-cli for Windows
+    without the daemon client") moved the ZFS provider to
+    =provider/zfs.rs= behind =cfg(unix)=, with =copy_on_write_provider=
+    answering =None= elsewhere; it is recorded in
+    =2026-11-20-ah-cli-does-not-compile-for-windows-ah-session-view-uses-the-unix-only-snapshots-daemon-client.org= (resolved and deleted in a1354039975;
+    in git history).
+    An equivalent change in this branch's working tree was dropped in its
+    favour. The commit that records this section narrows the gate, and
+    ah-session-view's =ah-fs-snapshots-daemon= dependency, to Linux and
+    macOS, ZFS's platforms, and rewrites the comments to name the missing
+    provider wiring as a known defect. It also adds the Linux/macOS unit
+    test =named_starting_point_maintenance::tests::the_unix_copy_on_write_provider_is_zfs_through_the_daemon=,
+    because the only other test reaching that function is the ZFS e2e,
+    which needs the ZFS test dataset.
+  - Rows 3 to 5: a88369aecbd ("fix(windows): let the K2c-2 crates and
+    their tests compile on Windows again"), with the same gates this
+    branch's working tree had. The commit that records this section marks
+    the row 4 gate TEMPORARY in =foreign_helper_cmd.rs=, and replaces both
+    of ah-tui's host-name readers (a88369aecbd added a second, untrimmed
+    =COMPUTERNAME= one) with =ah_domain_types::session_handle::host_name=,
+    now public, so ={local_host}= and the session handle's =host=
+    qualifier name the machine the same way on every platform.
+
+  Pending: =just check-cli-windows-x64= and =just build-cli-windows-x64= on
+  a Windows host. The Linux cross check below checks Rust code only. Close
+  this issue, for "the Windows build compiles" only, when they pass.
+
+* Evidence
+
+  - CI log: =gh api repos/agent-harbor/agent-harbor/actions/jobs/135707444040/logs=,
+    lines 16099 to 16116.
+  - Cross check on 721900ef1a4, before the fix:
+    =cargo check --offline --target x86_64-pc-windows-gnu -p ah-session-view --lib=
+    fails with the CI's E0432 at =crates/ah-session-view/src/provider.rs:17:29=.
+    With row 1 fixed, =-p ah-session-view -p ah-rest-server --lib= stops at
+    row 2; with rows 1 and 2 fixed, the release set stops at row 3, then at
+    rows 4 and 5.
+  - After the fix (the working tree, before rows 1 and 2 were taken from
+    81b30c37563): the release set (=-p ah-cli --features ah-cli/voice -p
+    ah-background -p agentharborfs-winfsp-host -p llm-api-proxy -p
+    ah-sandbox-interpose-shim -p ah-mcp-connector=, =--keep-going=) reports
+    no error in any agent-harbor crate except two that this check cannot
+    reach: =stackable-hooks= (=target_env = "gnu"= selects its =LD_PRELOAD=
+    backend on windows-gnu; the MSVC release build does not), which stops
+    =ah-sandbox-interpose-shim=, and =skia-bindings= (a full Skia source
+    build for windows-gnu), which stops =ah-background=. =-p ah-session-view
+    --lib --tests= passes. The check stubbed build scripts that need the
+    MSVC or WinFsp SDK (=detours-rs=, =winfsp-sys= 0.2 and 0.12,
+    =libesedb-sys=, =whisper-rs-sys= with its pregenerated bindings), pointed
+    =OPENSSL_DIR= at headers only, and took the winpthreads headers from
+    zig's mingw copy; it checks Rust code, not those C builds.
+  - =git log -S= on each line names the commits in the table.
+  - Review of the gates (81b30c37563 for rows 1 and 2, this branch's
+    equivalent of rows 3 to 5, on =agents= @ b4e9e499d04): the same cross check of the
+    release set again reports only =stackable-hooks= and =skia-bindings=;
+    =ah-session-view=, =ah-rest-server=, =ah-tui= and =ah-cli= check
+    cleanly. Mutation: an ungated =use ah_fs_snapshots_daemon::client::DaemonClient=
+    in =provider.rs= fails =-p ah-session-view --lib= with the CI's E0432.
+    Mutation: a Unix =copy_on_write_provider= answering =None= fails
+    =the_unix_copy_on_write_provider_is_zfs_through_the_daemon=.
+  - Linux: the lib unit tests of the touched modules pass (=ah-domain-types=
+    =session_handle= 5, =ah-tui= =external_focus= 2, =ah-rest-server=
+    =named_starting_point_maintenance= 6, =ah-cli= =foreign_helper= and
+    =session_attach_terminal= 23). =just test-rust-package ah-session-view=
+    passes 16 of 18; the two failures, and the one in
+    =nsp3_named_starting_point_maintenance_e2e=, are the host's missing ZFS
+    test dataset (=zfs_test_environment=, =tests/common/mod.rs:513=, which
+    runs =zfs get= before any code under test), with test sources identical
+    on =agents=.
+
+* Related
+
+  - issues/2026-11-20-session-views-select-only-zfs-and-never-agentharborfs-or-btrfs.org
+    (rows 1 and 2: the providers session views should use)
+  - issues/2026-11-20-browser-session-import-is-not-implemented-on-windows.org
+    (row 4: Windows browser-session import)
+  - issues/2026-11-20-ah-cli-does-not-compile-for-windows-ah-session-view-uses-the-unix-only-snapshots-daemon-client.org
+    (rows 1 and 2, found on eli-pc; resolved and deleted in a1354039975,
+    in git history)
+  - issues/2026-11-05-the-only-windows-rust-ci-lane-is-continue-on-error-so-ungated-unix-code-keeps-breaking-the-native-windows-build.org
+    (why CI did not report it; these are five more rows of the same class)
+  - issues/2026-11-16-the-release-dry-runs-linux-packages-and-windows-x64-jobs-ran-past-their-18-hour-limit.org

@@ -23,7 +23,12 @@ import {
   type EgressRefusal,
   type EgressResolver,
 } from '../browser-automation/egress-proxy';
-import { explicitSiteRuleFor, parseSiteModesConfig } from '../browser-automation/site-modes';
+import {
+  explicitSiteRuleFor,
+  parseSiteModesConfig,
+  sitePackPolicy,
+} from '../browser-automation/site-modes';
+import { TunnelTickets, sessionTunnelRefusal } from '../browser-automation/side-channels';
 
 const NONE = new Set<string>();
 
@@ -292,9 +297,15 @@ async function withProxy(
   egress: EgressPolicy,
   resolve: EgressResolver,
   body: (port: number, refusals: EgressRefusal[]) => Promise<void>,
+  admitsTunnel?: (host: string, port: number) => string | null,
 ): Promise<void> {
   const refusals: EgressRefusal[] = [];
-  const proxy = new EgressProxy({ policy: egress, resolve, onRefused: r => refusals.push(r) });
+  const proxy = new EgressProxy({
+    policy: egress,
+    resolve,
+    onRefused: r => refusals.push(r),
+    ...(admitsTunnel !== undefined ? { admitsTunnel } : {}),
+  });
   const port = await proxy.start();
   try {
     await body(port, refusals);
@@ -443,6 +454,104 @@ test.describe('the proxy', () => {
       expect((await proxiedGet(port, 'http://user:pw@shop.localhost/')).status).toBe(400);
       expect((await connectThrough(port, 'no-port')).status).toContain(' 400 ');
     });
+  });
+
+  test("the host's own network reaches loopback by name, by literal and over a fallback", async () => {
+    const site = await fixtureSite();
+    try {
+      await withProxy(policy({ network: 'host' }), noResolver, async (port, refusals) => {
+        // `localhost` names are dialled at 127.0.0.1 and then ::1; the
+        // fixture listens on the first. No name is resolved by the proxy.
+        for (const host of ['127.0.0.1', 'shop.localhost']) {
+          const tunnel = await connectThrough(port, `${host}:${site.port}`);
+          expect(tunnel.status, host).toContain(' 200 ');
+        }
+        expect(refusals).toEqual([]);
+      });
+    } finally {
+      site.server.close();
+    }
+    expect(
+      decideEgress(policy({ network: 'host' }), 'shop.localhost', 80, ['127.0.0.1', '::1']),
+    ).toEqual({ admit: true, address: '127.0.0.1', fallbacks: ['::1'] });
+  });
+
+  test('a tunnel the host did not admit is refused before any lookup; plain HTTP is not gated', async () => {
+    const site = await fixtureSite();
+    let lookups = 0;
+    const resolver: EgressResolver = async () => {
+      lookups += 1;
+      return ['127.0.0.1'];
+    };
+    try {
+      await withProxy(
+        policy({ network: 'host' }),
+        resolver,
+        async (port, refusals) => {
+          const refused = await connectThrough(port, `127.0.0.1:${site.port}`);
+          expect(refused.status).toContain(' 403 ');
+          expect(refusals).toEqual([
+            {
+              host: '127.0.0.1',
+              port: site.port,
+              url: `https://127.0.0.1:${site.port}`,
+              reason: 'no ticket',
+            },
+          ]);
+          const admitted = await connectThrough(port, `admitted.localhost:${site.port}`);
+          expect(admitted.status).toContain(' 200 ');
+          // An absolute-form request is a web request the request gate
+          // already decided; the tunnel gate is for CONNECT only.
+          expect((await proxiedGet(port, `http://127.0.0.1:${site.port}/`)).status).toBe(200);
+          expect(lookups).toBe(0);
+        },
+        host => (host === 'admitted.localhost' ? null : 'no ticket'),
+      );
+    } finally {
+      site.server.close();
+    }
+  });
+
+  test("a running site pack's tunnels stay inside its domains although the session holds a ticket", async () => {
+    const site = await fixtureSite();
+    let connections = 0;
+    site.server.on('connection', () => {
+      connections += 1;
+    });
+    // The session's request gate admitted a request of another instance to
+    // the fixture (a ticket), while a pack declaring only shop.localhost runs.
+    const tickets = new TunnelTickets();
+    tickets.issue(`http://127.0.0.1:${site.port}/`);
+    tickets.issue(`https://shop.localhost:${site.port}/`);
+    let packPolicy: ReturnType<typeof sitePackPolicy> | undefined = sitePackPolicy(undefined, {
+      name: 'tools/shop',
+      domains: ['shop.localhost'],
+      defaultMode: 'agent',
+    });
+    try {
+      await withProxy(
+        policy({ network: 'host' }),
+        async () => ['127.0.0.1'],
+        async (port, refusals) => {
+          const refused = await connectThrough(port, `127.0.0.1:${site.port}`);
+          expect(refused.status).toContain(' 403 ');
+          expect(refusals).toHaveLength(1);
+          expect(refusals[0].reason).toContain('outside the domains site pack tools/shop declares');
+          expect(connections).toBe(0);
+          // Inside the pack's domains the ticket opens the tunnel.
+          const admitted = await connectThrough(port, `shop.localhost:${site.port}`);
+          expect(admitted.status).toContain(' 200 ');
+          expect(connections).toBe(1);
+          // Once the run ends, the ticket alone decides again.
+          packPolicy = undefined;
+          const after = await connectThrough(port, `127.0.0.1:${site.port}`);
+          expect(after.status).toContain(' 200 ');
+        },
+        (host, tunnelPort) => sessionTunnelRefusal(tickets, packPolicy, host, tunnelPort),
+      );
+    } finally {
+      site.server.close();
+    }
   });
 
   test('check() refuses a URL of another scheme without a lookup', async () => {

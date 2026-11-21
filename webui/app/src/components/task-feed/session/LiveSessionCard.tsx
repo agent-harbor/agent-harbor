@@ -17,6 +17,7 @@ import { Show, createMemo, createResource, createSignal } from 'solid-js';
 import { type Session } from '../../../lib/api.js';
 import { useSessionCardServices } from '../../../contexts/SessionCardServicesContext';
 import { useSessionLiveActivity } from './useSessionLiveActivity';
+import { useSessionCardWatch } from './useSessionCardWatch';
 import { SessionCardView } from './SessionCardView';
 import { SessionCardVM } from '../../../viewmodel/session-card-vm';
 import { formatDiffSummary } from '../../../viewmodel/task-diff-summary-vm';
@@ -79,6 +80,9 @@ export const LiveSessionCard = (props: LiveSessionCardProps) => {
   const [shareDialog, setShareDialog] = createSignal<ShareDialogState | null>(null);
 
   const session = () => props.session;
+  // The card's compact cost chip and its watch stream (M12a): the figure comes from the
+  // card-level watch on HTTP/2 and from the session list's cost field on HTTP/1.1.
+  const cardWatch = useSessionCardWatch(session);
   const {
     sessionStatus,
     awaitingInput,
@@ -244,7 +248,11 @@ export const LiveSessionCard = (props: LiveSessionCardProps) => {
 
   return (
     <>
-      <SessionCardView {...viewProps()} />
+      <SessionCardView
+        {...viewProps()}
+        costChip={cardWatch.costChip()}
+        rootRef={cardWatch.rootRef}
+      />
       <Show when={shareDialog()}>
         {dialog => (
           <div
@@ -259,7 +267,7 @@ export const LiveSessionCard = (props: LiveSessionCardProps) => {
               }
             }}
           >
-            <div class="w-full max-w-md rounded-lg border border-bdr bg-surface-card p-4 shadow-xl">
+            <div class="popup-surface w-full max-w-md p-4">
               <div class="mb-4 flex items-start justify-between gap-3">
                 <div>
                   <h2

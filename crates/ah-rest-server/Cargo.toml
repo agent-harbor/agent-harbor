@@ -156,6 +156,7 @@ ah-notification-routing = { workspace = true }
 # Consumed by the server-side `GranteeResolver` that replaces the header seam.
 ah-org-context = { workspace = true }
 ah-otel = { workspace = true }
+ah-outbound-address = { workspace = true }
 # Experimental Plugin Framework: relay plugin WebUI frames over the SSE/WS
 # fan-out (behind experimental.plugins). See specs/Plugin-Framework.md.
 ah-passthrough-protocol = { workspace = true }
@@ -178,7 +179,12 @@ ah-prompt-assembly = { workspace = true }
 ah-recorder = { workspace = true }
 ah-recovery-capability = { workspace = true }
 ah-repo = { workspace = true }
+ah-repository-fetcher = { workspace = true }
 ah-rest-api-contract = { workspace = true }
+# NSP3: named starting-point maintenance publishes WA3 baselines through the
+# session-view store and the snapshots daemon's ZFS provider
+# (`named_starting_point_maintenance`).
+ah-session-view = { workspace = true }
 
 # HTTP client for internal calls
 ah-rest-client = { workspace = true }
@@ -439,6 +445,9 @@ ah-ampa-manifest = { workspace = true }
 ah-approval-surface = { workspace = true, features = ["test-support"] }
 # Step 2b tests: the repo's software ES256 authenticator (a real signer, no mock).
 ah-authenticator = { path = "../ah-authenticator" }
+# NSP3: the maintenance worker's unit tests build publications, whose backend
+# record is the cache algebra's.
+ah-cache-algebra = { workspace = true }
 ah-cli = { workspace = true }
 # The agent-process cancellation barrier regression test needs a real
 # contained process owner (`AgentProcessHandle::spawn_contained_command_for_test`)
@@ -479,6 +488,7 @@ ah-notification-routing = { workspace = true }
 # OpenTelemetry M4: an in-process OTLP collector, so the executor's telemetry
 # tests can show what a launched session does (and does not) export.
 ah-otel = { workspace = true, features = ["test-support"] }
+ah-rest-client = { workspace = true, features = ["test-tls"] }
 # NI-M1: the session-state scenario files, replayed through the shipped inbox fold.
 ah-scenario-format = { workspace = true }
 ah-screen-activity = { workspace = true }
@@ -542,6 +552,8 @@ tempfile = "3"
 # when a test fails.
 tracing-subscriber = { workspace = true }
 tracing-test = "0.2"
+# TDP-AREQ7: the keyframe tests check the screen a seek renders.
+vt100 = { workspace = true }
 # Email-Channel M1: locate the `mailpit` binary on PATH for the
 # MailpitFixture test helper.  Fixture panics with an install hint
 # when the binary is missing — tests are NOT skipped.
@@ -550,6 +562,11 @@ wiremock = "0.6"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 fuser = { workspace = true, features = ["abi-7-40"] }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+# NSP3: the maintenance e2e test starts a session from the published baseline
+# and runs its first command in the Linux session sandbox.
+sandbox-core = { workspace = true }
 
 # macOS: opt-in only (see the `agentharborfs-import-fuse` feature). The fuser fork's
 # build script links macFUSE unconditionally on macOS, so leaving this

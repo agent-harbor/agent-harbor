@@ -75,7 +75,7 @@ const POLL_INTERVAL: Duration = Duration::from_millis(50);
 /// async loop in [`wait_for_readiness`].
 ///
 /// This is NOT a shortening of the readiness budget: the loop keeps re-issuing
-/// slices until [`DEFAULT_DAEMON_DISCOVERY_TIMEOUT`] (or whatever deadline the
+/// slices until [`daemon_discovery_timeout`] (or whatever deadline the
 /// caller set) is reached, and a readiness signal still wakes the wait
 /// immediately. It bounds only how long an ABANDONED wait can keep a
 /// `spawn_blocking` thread — and therefore Tokio runtime shutdown, and
@@ -99,7 +99,111 @@ const READINESS_WAIT_SLICE: Duration = Duration::from_millis(250);
 /// the machine is busy — the worst time to fail. The daemon's own readiness
 /// budget is on the same order, so callers should wait at least this long
 /// before concluding the daemon is actually broken.
+///
+/// Callers use [`daemon_discovery_timeout`], which honours the
+/// [`DAEMON_DISCOVERY_TIMEOUT_ENV`] override; this is its default.
 pub const DEFAULT_DAEMON_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Environment variable that overrides [`DEFAULT_DAEMON_DISCOVERY_TIMEOUT`]
+/// for every cross-process daemon discovery wait in this process, in the
+/// configuration duration syntax (`45s`, `30m`, `2h`, `1d`, or a bare number
+/// of seconds; [`ah_config_types::duration::parse_config_duration`]).
+///
+/// It exists for hosts where a daemon's cold start is slow by an order of
+/// magnitude for a known reason, such as a harness that runs `ah` under a
+/// recorder or tracer (`specs/Auto-Daemonization.md` § "Startup: what the PID
+/// file waits for"). It is an environment variable rather than a
+/// configuration key because the waits it bounds run before, or without, a
+/// loaded configuration (auto-spawn, the recorder, the daemon's own instance
+/// lock), and because a spawned daemon must inherit it.
+pub const DAEMON_DISCOVERY_TIMEOUT_ENV: &str = "AH_DAEMON_DISCOVERY_TIMEOUT";
+
+/// The longest [`DAEMON_DISCOVERY_TIMEOUT_ENV`] accepts: one year. Longer
+/// values are refused rather than clamped. Nobody means them, and a deadline
+/// computed as `Instant::now() + timeout` overflows (and panics) for values
+/// near `u64::MAX` seconds, which the duration syntax otherwise accepts.
+pub const MAX_DAEMON_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(365 * 24 * 60 * 60);
+
+/// A [`DAEMON_DISCOVERY_TIMEOUT_ENV`] value that was set but cannot be used.
+/// Its message names the variable, the value, why it was refused, and the
+/// default used instead.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InvalidDaemonDiscoveryTimeout {
+    raw: String,
+    problem: String,
+}
+
+impl std::fmt::Display for InvalidDaemonDiscoveryTimeout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{DAEMON_DISCOVERY_TIMEOUT_ENV}={:?} is not a usable daemon discovery timeout ({}); \
+             using the default {DEFAULT_DAEMON_DISCOVERY_TIMEOUT:?}. Write a whole number \
+             followed by s, m, h or d (45s, 30m, 2h, 1d), or a bare number of seconds, up to \
+             365d",
+            self.raw, self.problem
+        )
+    }
+}
+
+impl std::error::Error for InvalidDaemonDiscoveryTimeout {}
+
+/// The effective budget for a cross-process wait on the daemon (discovery,
+/// auto-spawn readiness, the REST readiness probe, the daemon's sockets, the
+/// instance lock): [`DAEMON_DISCOVERY_TIMEOUT_ENV`] when it is set, otherwise
+/// [`DEFAULT_DAEMON_DISCOVERY_TIMEOUT`].
+///
+/// The variable is read once per process, so every wait in it uses the same
+/// budget. A value that is set but unusable
+/// ([`InvalidDaemonDiscoveryTimeout`]) is an error: it is printed on stderr
+/// (whatever the log level, and before a tracing subscriber may exist) and
+/// logged, and the default applies. Every wait still has a budget, so the
+/// waits keep working; the harness that set the value sees that it was not
+/// honoured.
+pub fn daemon_discovery_timeout() -> Duration {
+    static TIMEOUT: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+    *TIMEOUT.get_or_init(|| {
+        match resolve_daemon_discovery_timeout(|name| std::env::var(name).ok()) {
+            Ok(timeout) => timeout,
+            Err(invalid) => {
+                tracing::error!(name = DAEMON_DISCOVERY_TIMEOUT_ENV, "{invalid}");
+                // Not `eprintln!` (disallowed by clippy.toml); a failed write to
+                // stderr has nowhere better to go.
+                let _ = std::io::Write::write_all(
+                    &mut std::io::stderr().lock(),
+                    format!("ah: error: {invalid}\n").as_bytes(),
+                );
+                DEFAULT_DAEMON_DISCOVERY_TIMEOUT
+            }
+        }
+    })
+}
+
+/// [`daemon_discovery_timeout`] for an environment given as `lookup` (which
+/// receives the variable name). Unset or blank is the default; a set value
+/// must be a non-zero duration of at most [`MAX_DAEMON_DISCOVERY_TIMEOUT`].
+fn resolve_daemon_discovery_timeout(
+    lookup: impl FnOnce(&str) -> Option<String>,
+) -> Result<Duration, InvalidDaemonDiscoveryTimeout> {
+    let Some(raw) = lookup(DAEMON_DISCOVERY_TIMEOUT_ENV).filter(|raw| !raw.trim().is_empty())
+    else {
+        return Ok(DEFAULT_DAEMON_DISCOVERY_TIMEOUT);
+    };
+    let invalid = |problem: String| InvalidDaemonDiscoveryTimeout {
+        raw: raw.clone(),
+        problem,
+    };
+    match ah_config_types::duration::parse_config_duration(&raw) {
+        Ok(timeout) if timeout.is_zero() => Err(invalid(
+            "zero would make every wait for the daemon fail at once".to_string(),
+        )),
+        Ok(timeout) if timeout > MAX_DAEMON_DISCOVERY_TIMEOUT => {
+            Err(invalid("it is longer than one year".to_string()))
+        }
+        Ok(timeout) => Ok(timeout),
+        Err(error) => Err(invalid(error.to_string())),
+    }
+}
 
 /// Inputs for [`ensure_daemon_running`].
 ///
@@ -144,7 +248,7 @@ impl EnsureDaemonOptions {
             spawn_env: Vec::new(),
             expected_version: None,
             version_match: PayloadVersionMatch::Exact,
-            overall_timeout: DEFAULT_DAEMON_DISCOVERY_TIMEOUT,
+            overall_timeout: daemon_discovery_timeout(),
         }
     }
 }
@@ -638,6 +742,9 @@ async fn ensure_daemon_running_after_lock<S: Spawner>(
     let mut attempt: u32 = 0;
     loop {
         attempt += 1;
+        // Whether the daemon's home (the directory of its PID file) is there
+        // before this attempt: see the `Died` arm below.
+        let state_dir_before_spawn = existing_state_dir(&opts.pid_file_path);
         let waiter = if no_autospawn {
             None
         } else {
@@ -654,6 +761,22 @@ async fn ensure_daemon_running_after_lock<S: Spawner>(
                         // one). Talk to the winner instead of respawning.
                         wait_for_pid_file(&opts.pid_file_path, deadline).await?;
                         return connect_with_retry(&opts.control_sock_path, deadline).await;
+                    }
+                    if let Some(removed) =
+                        state_dir_before_spawn.as_deref().filter(|dir| state_dir_removed(dir))
+                    {
+                        // The home was removed while the daemon started (a
+                        // test that ended dropped it, or the user deleted
+                        // it): that, not load, is why it died. A respawn
+                        // would recreate the home for a daemon nobody asked
+                        // to live there (`specs/Auto-Daemonization.md`
+                        // § On-demand spawn).
+                        return Err(anyhow!(
+                            "daemon exited during initialisation after its state directory {} \
+                             was removed; not starting another one there{}",
+                            removed.display(),
+                            daemon_log_excerpt(&opts.spawn_args, DaemonFate::Exited)
+                        ));
                     }
                     if attempt < MAX_SPAWN_ATTEMPTS && Instant::now() < deadline {
                         warn!(
@@ -691,6 +814,19 @@ async fn ensure_daemon_running_after_lock<S: Spawner>(
         }
         return connect_with_retry(&opts.control_sock_path, deadline).await;
     }
+}
+
+/// The directory holding `pid_file` when it exists, as the daemon's home whose
+/// removal [`ensure_daemon_running_after_lock`] does not undo.
+fn existing_state_dir(pid_file: &Path) -> Option<PathBuf> {
+    pid_file.parent().filter(|dir| dir.is_dir()).map(Path::to_path_buf)
+}
+
+/// Whether `dir`, seen to exist before, is now gone. Only a definite
+/// `NotFound` counts: a directory that cannot be read for another reason is
+/// not taken for one that was removed.
+fn state_dir_removed(dir: &Path) -> bool {
+    matches!(std::fs::metadata(dir), Err(error) if error.kind() == ErrorKind::NotFound)
 }
 
 /// Maximum number of times [`ensure_daemon_running_after_lock`] respawns a
@@ -1182,6 +1318,107 @@ mod tests {
     use std::sync::Arc;
     #[cfg(unix)]
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// A unique log file for one test (AGENTS.md § Test writing guidelines).
+    fn discovery_timeout_test_log(test_name: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "ah-server-client-{test_name}-{}.log",
+            std::process::id()
+        ));
+        std::fs::write(&path, format!("starting {test_name}\n")).expect("write test log");
+        path
+    }
+
+    fn append_discovery_timeout_test_log(path: &Path, line: &str) {
+        use std::io::Write as _;
+        let mut file = OpenOptions::new().append(true).open(path).expect("open test log");
+        writeln!(file, "{line}").expect("append test log");
+    }
+
+    /// Resolve the override from a fake environment holding `value` under
+    /// exactly the name `AH_DAEMON_DISCOVERY_TIMEOUT`, so a renamed or
+    /// misspelled variable makes the lookup miss and the tests fail.
+    fn resolve_with(value: &str) -> Result<Duration, InvalidDaemonDiscoveryTimeout> {
+        let value = value.to_string();
+        resolve_daemon_discovery_timeout(move |name| {
+            (name == "AH_DAEMON_DISCOVERY_TIMEOUT").then_some(value)
+        })
+    }
+
+    /// `AH_DAEMON_DISCOVERY_TIMEOUT` takes the configuration duration syntax
+    /// (`specs/Configuration.md`): a bare number is seconds, `s`/`m`/`h`/`d`
+    /// are units. A recorder slows a daemon's cold start by an order of
+    /// magnitude (a hub recorded under MCR took about 20 minutes to listen),
+    /// so the harness that records it must be able to raise every
+    /// cross-process discovery wait at once.
+    #[test]
+    fn daemon_discovery_timeout_override_accepts_the_config_duration_syntax() {
+        let log = discovery_timeout_test_log(
+            "daemon_discovery_timeout_override_accepts_the_config_duration_syntax",
+        );
+        for (raw, expected) in [
+            ("45m", Duration::from_secs(45 * 60)),
+            ("1800", Duration::from_secs(1800)),
+            (" 2h ", Duration::from_secs(2 * 60 * 60)),
+            ("365d", Duration::from_secs(365 * 24 * 60 * 60)),
+        ] {
+            let resolved = resolve_with(raw);
+            append_discovery_timeout_test_log(&log, &format!("{raw:?} -> {resolved:?}"));
+            assert_eq!(resolved, Ok(expected), "{raw:?} (log: {})", log.display());
+        }
+    }
+
+    /// Unset or blank keeps the 120 s default; that is not an error.
+    #[test]
+    fn daemon_discovery_timeout_unset_or_blank_is_the_default() {
+        let log =
+            discovery_timeout_test_log("daemon_discovery_timeout_unset_or_blank_is_the_default");
+        assert_eq!(
+            resolve_daemon_discovery_timeout(|_| None),
+            Ok(DEFAULT_DAEMON_DISCOVERY_TIMEOUT)
+        );
+        for raw in ["", "   "] {
+            assert_eq!(
+                resolve_with(raw),
+                Ok(DEFAULT_DAEMON_DISCOVERY_TIMEOUT),
+                "{raw:?}"
+            );
+        }
+        assert_eq!(DEFAULT_DAEMON_DISCOVERY_TIMEOUT, Duration::from_secs(120));
+        append_discovery_timeout_test_log(&log, "unset and blank resolve to 120s");
+    }
+
+    /// A value the operator set but that cannot be used (malformed, zero, or
+    /// past the one-year ceiling, which also keeps `Instant + timeout` from
+    /// overflowing) is an error naming the variable, not a quiet fallback: a
+    /// harness that wrote `2hours` must learn it is running with 120 s.
+    #[test]
+    fn an_unusable_daemon_discovery_timeout_is_an_error_naming_the_variable() {
+        let log = discovery_timeout_test_log(
+            "an_unusable_daemon_discovery_timeout_is_an_error_naming_the_variable",
+        );
+        for raw in [
+            "2hours",
+            "1.5h",
+            "ten minutes",
+            "0",
+            "0s",
+            "366d",
+            "18446744073709551615",
+        ] {
+            let resolved = resolve_with(raw);
+            append_discovery_timeout_test_log(&log, &format!("{raw:?} -> {resolved:?}"));
+            let error = resolved.expect_err(&format!(
+                "{raw:?} must be rejected (log: {})",
+                log.display()
+            ));
+            let message = error.to_string();
+            assert!(
+                message.contains("AH_DAEMON_DISCOVERY_TIMEOUT") && message.contains("120s"),
+                "the error names the variable and the default it falls back to: {message}"
+            );
+        }
+    }
 
     /// `observe_daemon_start` tells a running daemon (instance lock held), a
     /// daemon being started (spawn lock held), neither (once the lock files

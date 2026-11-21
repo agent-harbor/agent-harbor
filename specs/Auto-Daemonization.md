@@ -290,16 +290,20 @@ session's estimate stays unknown.
 
 ✓ Met (`an_on_demand_spawn_runs_daemon_serve_and_writes_no_deprecation_banner`
 and `a_person_who_runs_daemon_serve_is_told_it_is_deprecated` in
-`crates/ah-cli/tests/daemon_on_demand_spawn.rs`).
+`crates/ah-cli/tests/daemon_on_demand_spawn.rs`;
+`the_daemon_client_route_spawns_daemon_serve_not_a_bare_ah` in
+`crates/ah-tui/src/acp_client.rs` for the ACP client's forwarders, which
+until 2026-11-18 spawned a bare `ah`: the interactive dashboard).
 
 Decision of the operator, 2026-11-17, settling the two argv this spec and
 [CLI/server.md § Planned Changes](CLI/server.md#planned-changes) named for
 the spawn: CLI/server.md, the later decision, is followed. Every on-demand
 spawner of the per-user daemon — an `ah` command that finds no daemon
 (`ah session …`, `ah acp`, `ah tui`, `ah webui`, `ah health`, `ah task
---execution server`), the recorder, the background service, the daemon port
-helper, the footprint measurement — runs the hidden
-`ah daemon serve --daemon-child`, never `ah server start
+--execution server`), the recorder, the ACP client's session-event and
+command-trace forwarders (which take the recorder's discovery), the
+background service, the daemon port helper, the footprint measurement — runs
+the hidden `ah daemon serve --daemon-child`, never `ah server start
 --no-access-point-loop`. The deprecation banner of `ah daemon serve` is
 addressed to a person who runs it; a spawn writes none, to its stderr or to
 the daemon's log. The spawner marks itself with `--daemon-child`
@@ -519,6 +523,37 @@ they never delete the PID file or sockets of a daemon holding it, never spawn a 
 one beside it, and after asking an unreachable daemon to stop they confirm it is gone
 (lock released, pid exited) before replacing it — or fail, naming the PID file.
 
+A client never replaces a running daemon because it is slow. After discovery, a
+command that reaches the local daemon over REST (`ah session list` and the other
+`ah session` commands among them) probes `/api/v1/healthz` and `/api/v1/readyz`, 5 s
+per attempt. A running daemon that has not answered is probed again every 0.5 s until
+the discovery timeout runs out, and the wait is announced once on stderr, so a slow
+daemon (a loaded host, a recorder) is used as soon as it answers. Between attempts the
+client re-reads the PID file, so it follows a hot upgrade to the successor's port; the
+window in which a daemon holds the instance lock but no PID file exists yet (the
+predecessor removed its file, the successor has not written one) is waited out within
+the same budget. Each attempt is two requests of at most 5 s, so the probing phase
+ends within the budget plus about 10 s; a wedged daemon therefore holds a command for
+the whole budget before it reports. When the probe still fails, the client:
+
+- replaces the daemon only when the process the PID file records is gone (its PID
+  file is stale; nothing is killed), or when the daemon is running and answered
+  `/readyz` with HTTP 503 (its session schema is not ready) and the command is about
+  to create work. A read-only observer such as `ah session list` or
+  `ah session traffic` never replaces a running daemon. Before it replaces one, the
+  client prints the reason on stderr whatever the log level, because replacing a
+  daemon ends the sessions it runs. It stops only the daemon it judged: when the PID
+  file names another daemon by then (another client replaced it already, or a
+  hot-upgrade successor took over), that daemon is left alone. With no PID file, a
+  daemon that holds the instance lock counts as running, not gone;
+- otherwise (a timeout, a refused or reset connection, any other answer) leaves the
+  daemon running and fails with an error that names its pid and PID file, says it
+  was left running and how long the client waited, and suggests raising
+  `AH_DAEMON_DISCOVERY_TIMEOUT`, `ah daemon status`, or `kill <pid>` for a wedged
+  daemon. A daemon that misses a probe on a loaded host, or under a recorder or
+  tracer, is slow, not dead; clients used to send it SIGTERM and then SIGKILL after a
+  single 5 s probe, which ended every session it served.
+
 #### Startup: what the PID file waits for
 
 The PID file is the daemon's readiness signal: clients that find the instance lock
@@ -534,6 +569,40 @@ is not awaited. On a busy host those passes issue several substrate commands per
 ledger row and took longer than ten minutes, during which the daemon was
 unreachable (issue
 [2026-10-29-hot-upgrade-successor-stuck-starting](../issues/2026-10-29-hot-upgrade-successor-stuck-starting.org)).
+
+The **discovery timeout** bounds the waits for a daemon to become reachable that go
+through `ah_server::client::daemon_discovery_timeout()`: a client's discovery and
+auto-spawn readiness wait, the REST readiness probe of the commands that reach the
+local daemon over REST (above), the recorder's and the TUI's waits for the daemon's
+sockets, `ah webui`/`ah acp`/`ah tui` attaching to the daemon, a daemon waiting for the
+instance lock its predecessor holds, and the hot-upgrade coordinator's default budget
+for its successor ([Daemon-Hot-Upgrades.md](Daemon-Hot-Upgrades.md)). It defaults to
+120 s. A few waits keep their own fixed budgets, for example the Tier-1 launcher's
+10 s daemon check. The hot-upgrade salvage-window extension is not a wait and
+stays at 120 s: raising it would keep leases and executors that really died from being
+reaped for as long.
+
+The environment variable `AH_DAEMON_DISCOVERY_TIMEOUT` overrides the discovery timeout
+for every one of those waits at once, in the configuration duration syntax (`45s`,
+`30m`, `2h`, `1d`, or a bare number of seconds; [Configuration.md](Configuration.md)),
+up to one year. It is read once per process. Unset or empty means the default. A value
+that is set but unusable (malformed, zero, or longer than a year) is an error: the
+process prints it on stderr, naming the variable and the value, logs it, and uses the
+120 s default. A harness that runs `ah` under a recorder or tracer, which slows a
+daemon's cold start by an order of magnitude (a hub recorded under MCR took about 20
+minutes to listen), sets it in the environment of both the daemon and its clients,
+for example `AH_DAEMON_DISCOVERY_TIMEOUT=2h`. A spawned daemon inherits it.
+
+A wait inside the daemon process for something the same process does is not a
+discovery wait and has no deadline. `ah server start` (the hub) runs its fleet QUIC
+listener beside the unified server, and the listener adds its bound endpoint
+(`"fleet": {"host", "port"}`) to the PID file the unified server writes at the end of
+its startup. The listener waits for the unified server's in-process notice that the
+PID file (and the legacy `daemon.pid` shim) has been written, however long startup
+takes, then publishes once. If the unified server ends before it writes the PID file,
+its own result ends the hub; the listener reports nothing of its own. (It used to poll
+the PID file under the 120 s discovery timeout and ended a slow-starting hub with
+"failed to publish fleet QUIC endpoint ... PID file is not ready".)
 
 Every startup step is named in the daemon log as it finishes, with its duration
 (`daemon startup step finished step=...`), and a step that takes 5 s or more is
@@ -669,6 +738,16 @@ The new spawn path uses the same primitives. Differences:
   receives stderr.
 - The CLI waits up to `wait_secs` (default 5s) for the PID file to
   appear and the control socket to accept a connection, then proceeds.
+- A daemon that exits during initialisation, before it signals readiness,
+  is respawned a bounded number of times (5), because under load that is
+  usually transient. It is not respawned when the directory of its PID
+  file, its home, existed when it was spawned and is gone when it has
+  exited: the home was removed under it (a test ended and dropped its
+  temporary home, § Test-run binding; or a person deleted it), and a
+  respawn would only recreate it for a daemon nobody runs there any more.
+  The discovery then fails, naming the directory
+  (`ensure_daemon_does_not_respawn_into_a_removed_home` in
+  `crates/ah-server/tests/readiness_handshake.rs`).
 - On Windows, `setsid()` is not available; we use the same fallback
   used today by ACP — return a clear error and require manual
   start, until a `CREATE_NEW_PROCESS_GROUP`-based equivalent lands.
@@ -808,6 +887,25 @@ window when the last of them ends:
   Fleet traffic never touches the IPC sockets or the REST middleware, so it
   needs this hold of its own.
 - An active fleet enrollment (above).
+
+**Tray traffic (mechanism, 2026-11-19).** The Background Process marks its two
+requests with the header `X-AH-Client: tray`: the activity stream
+`GET /api/v1/metrics/tokens` and the feedback poll
+`GET /api/v1/feedback-deliveries?channel=tray`. The REST middleware that counts
+requests honours the tag only when **all** of these hold: the method is `GET`,
+the path is exactly one of those two (the poll only with `channel=tray`), the
+request is not a WebSocket upgrade, and the value is exactly `tray`. Anything
+else carrying the header, a task creation, any other read, a `POST` to a feed
+path, a WebSocket, counts as an ordinary request. A header is a plain claim any
+local process can make, and the design accepts that: a process that spoofs it
+gets only the freedom to hold one of two read-only feeds open without keeping
+the daemon awake, which is the very privilege the tray has. It cannot hide a
+mutation, a session read, a launch, or a socket from the idle timer, so it
+cannot make the daemon exit under work. The tag is not authentication and
+grants no access. The Background Process also never starts the daemon for these
+requests: it reads the PID file, connects only to a daemon that is running, and
+waits when there is none (_Tier 1_); a daemon that idled out stays stopped until
+something that needs it starts it.
 
 REST counts in its own right because REST traffic never touches the IPC
 sockets. A daemon that timed only its IPC accepts once removed its PID file
@@ -1262,7 +1360,17 @@ thousands of sessions:
   the session — a post-completion status transition, a recorder reconnecting
   (§ Foreground reconnection), an upload after an eviction — reopens
   `events.ahr` in append mode, which recovers the block tail and appends
-  after the records already there.
+  after the records already there. Recovering the tail reads the whole
+  recording, minutes for one of hundreds of MB, so it runs outside the
+  registry's lock, under its session's events lock alone: a reopen delays
+  only its own session's writes. An upload's writes, the events-lock wait
+  included, run on the blocking pool, never on the server's async workers.
+
+  Why: on the fleet hub a reopen of a 480 MB recording ran under the
+  registry's one lock on an async worker, every other upload then blocked
+  another worker on that lock, and with all four workers blocked the hub
+  answered nothing, registration and authentication included, for 85-98 s
+  every few minutes (2026-11-20).
 
 ### Terminal backlog
 

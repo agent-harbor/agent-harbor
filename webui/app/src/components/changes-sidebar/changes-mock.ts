@@ -864,6 +864,56 @@ the config (fifteen minutes by default).`,
   };
 }
 
+/**
+ * A branch session's changes from its recorded diffs alone (unified diffs by
+ * path): each file classified by its path (tests, specs, the rest is
+ * implementation) and by its diff (a new file is added, a removed one
+ * deleted). No AREQs, milestones or requests: a recording has none.
+ */
+export function createRecordedBranchFixture(input: {
+  sessionId: string;
+  branch: string;
+  fileDiffs: Record<string, string>;
+}): MockChangesFixture {
+  const status = (patch: string): FileChange['status'] =>
+    /^new file mode /m.test(patch)
+      ? 'added'
+      : /^deleted file mode /m.test(patch)
+        ? 'deleted'
+        : 'modified';
+  const category = (path: string): FileChange['category'] =>
+    /(^|\/)tests?\/|\.test\.|_test\./.test(path)
+      ? 'test'
+      : /^specs\/|\.md$/.test(path)
+        ? 'spec'
+        : 'implementation';
+  const files = Object.entries(input.fileDiffs).map(([path, patch]) =>
+    file(path, category(path), status(patch), patch),
+  );
+  const of = (kind: FileChange['category']) => files.filter(f => f.category === kind);
+  return {
+    areqs: [],
+    needsYou: [],
+    milestones: [],
+    branches: [
+      {
+        repo: 'workspace',
+        branch: input.branch,
+        sessionId: input.sessionId,
+        sessionAlias: null,
+        stage: 'working',
+        record: record({
+          spec_files: of('spec'),
+          test_files: of('test'),
+          implementation_files: of('implementation'),
+        }),
+        byMilestone: [],
+        byCommit: [],
+      },
+    ],
+  };
+}
+
 export interface MockChangesOptions {
   fixture?: MockChangesFixture;
   /** Simulated latency per call, in ms (default 0). */

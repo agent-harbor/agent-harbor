@@ -175,6 +175,8 @@ pub enum NotificationKind {
     ErrorEscalation,
     HeartbeatReport,
     General,
+    CallRequest,             // a prepared call offered to the user (Voice-Channel.md)
+    UrgentCall,              // an urgent call the Manager places (Voice-Channel.md → Urgent Calls)
 
     // Automation-driven
     AutomationTwoFactor,     // ah browser/ah desktop 2FA prompt
@@ -451,6 +453,21 @@ pub fn builtin_routes() -> Vec<NotificationRoute> {
             }),
             ..
         },
+        // UrgentCall → presence-aware, then the failover chain; the user's own
+        // route replaces it (Voice-Channel.md → Urgent Calls)
+        NotificationRoute {
+            match_filter: MatchFilter {
+                kind: Some(NotificationKindMatcher::AnyOf(vec![NotificationKind::UrgentCall])),
+                ..
+            },
+            sink_kind: SinkKind::PresenceAware,
+            failover: Some(FailoverChain {
+                timeout_secs: 45,
+                next_route_id: /* the user's next configured sink */,
+                max_escalations: 2,
+            }),
+            ..
+        },
         // Default: WebUI inbox + no-op other sinks
         NotificationRoute {
             match_filter: MatchFilter::default(), // matches everything
@@ -462,6 +479,10 @@ pub fn builtin_routes() -> Vec<NotificationRoute> {
     ]
 }
 ```
+
+Urgent-call budgets are enforced by the Voice Channel before publication
+([Voice-Channel.md → Urgent Calls](Voice-Channel.md#urgent-calls)), not by the router
+(approved 2026-11-21 by Zahary Karadjov).
 
 ## Inbox State Machine
 

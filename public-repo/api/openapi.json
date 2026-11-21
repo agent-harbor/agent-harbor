@@ -1589,6 +1589,17 @@
               }
             ]
           },
+          "runway": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/AccountRunways",
+                "description": "How long until the account's windows need rotating at the rate the\nwhole fleet is using them now (`specs/Account-Limits-Dashboard.md`\nAL-AREQ13, milestone M7 of the status-row plan): the burn rate of the\nlast 30 minutes of every device's observations of each account-wide\n`rolling_5h` and `weekly` window, and the runway it gives, computed by\n`ah_account_limits::runways_with` at the response's `now_ms`. The\nsession viewer and the WebUI render what is served here and hold no\nrate rule of their own. Omitted by a server that predates it, and for\nan account with neither window."
+              }
+            ]
+          },
           "signed_in": {
             "type": "string",
             "description": "`signed_in`, `signed_out`, `invalid` or `unknown`, from the newest\ncredential facts of any device."
@@ -2802,6 +2813,70 @@
           }
         }
       },
+      "AccountRunway": {
+        "type": "object",
+        "description": "One window's runway to rotation (`specs/Account-Limits-Dashboard.md`\nAL-AREQ13): where the window stands if the fleet keeps using the account\nat the rate of the last 30 minutes.",
+        "required": [
+          "state"
+        ],
+        "properties": {
+          "at_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "For `exhausts_at`, the projected exhaustion; for `limited`, the reset\nthe limit holds until; `null` otherwise. Unix milliseconds."
+          },
+          "rate_pct_per_hour": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "The fleet's burn rate of the window, in percentage points of the\nwindow per hour; `0` for `idle`, `null` while it is not known\n(`unknown`: fewer than two observations in 30 minutes)."
+          },
+          "state": {
+            "type": "string",
+            "description": "`exhausts_at`, `not_before_reset`, `limited`, `idle` or `unknown`\n([`limit_eta_state`] spells the same five); a client reads a state it\ndoes not know as `unknown`."
+          }
+        }
+      },
+      "AccountRunways": {
+        "type": "object",
+        "description": "The runways of an account's account-wide `rolling_5h` and `weekly`\nwindows and the window that binds (AL-AREQ13).",
+        "properties": {
+          "binding": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`rolling_5h` or `weekly`: the window with the earliest `exhausts_at`;\n`null` when no window exhausts before it resets."
+          },
+          "rolling_5h": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/AccountRunway",
+                "description": "The account-wide `rolling_5h` window's; omitted without one."
+              }
+            ]
+          },
+          "weekly": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/AccountRunway",
+                "description": "The account-wide `weekly` window's; omitted without one."
+              }
+            ]
+          }
+        }
+      },
       "AccountSubscriptionView": {
         "type": "object",
         "description": "An account's plan as the subscription model reads it\n(`specs/Account-Limits-Dashboard.md` § \"Plans and subscriptions\", AL31):\nthe subscription family, the tier by its canonical id when the model\nknows it, and always the provider's own tier string, verbatim.",
@@ -2833,6 +2908,79 @@
               "null"
             ],
             "description": "The tier's canonical id in the subscription model's vocabulary\n(`x.premium_plus`, `SuperGrok Heavy`) when the model knows it; `None`\nfor a tier it does not know or no stated tier. A stable spelling:\nclients map it to a display name."
+          }
+        }
+      },
+      "AccountSwitchRefusal": {
+        "type": "object",
+        "description": "The `409` body of a refused switch.",
+        "required": [
+          "reason",
+          "message"
+        ],
+        "properties": {
+          "message": {
+            "type": "string",
+            "description": "The reason in words, for a person (the session stays on its account)."
+          },
+          "reason": {
+            "$ref": "#/components/schemas/AccountSwitchRefusalReason",
+            "description": "Why."
+          }
+        }
+      },
+      "AccountSwitchRefusalReason": {
+        "type": "string",
+        "description": "Why a switch is refused with `409`.",
+        "enum": [
+          "pinned",
+          "no_alternate",
+          "target_not_permitted"
+        ]
+      },
+      "AccountSwitchRequest": {
+        "type": "object",
+        "description": "The body of `POST /api/v1/sessions/{id}/account-switch`: the account to\nswitch to, or the automatic strategy that chooses it; never both, and\nneither means the default strategy `balanced`.",
+        "properties": {
+          "strategy": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The automatic strategy that chooses the account: `balanced` (the\ndefault), `highest-limit` or `round-robin`; `auto` is accepted as an\nalias of `balanced`."
+          },
+          "target_account": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The account to move the session to (it must be one the session's\npolicy permits and that is not limited)."
+          }
+        },
+        "additionalProperties": false
+      },
+      "AccountSwitchResponse": {
+        "type": "object",
+        "description": "The `200` answer of a switch.",
+        "required": [
+          "previous_account",
+          "account"
+        ],
+        "properties": {
+          "account": {
+            "type": "string",
+            "description": "The account the session's next request uses."
+          },
+          "previous_account": {
+            "type": "string",
+            "description": "The account the session was on."
+          },
+          "strategy": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The strategy that chose `account`, when the choice was automatic\n(`auto` is answered as `balanced`); absent for a named target."
           }
         }
       },
@@ -2925,6 +3073,10 @@
               "null"
             ],
             "description": "How (`sign-in`, `device-code`, `import`, `adoption`, `migration`, ...)."
+          },
+          "pool_member": {
+            "type": "boolean",
+            "description": "Whether it is a member of the account's pool (VAR-AREQ3; decisions\nQ124 and Q126 of `specs/Vault-Account-Credentials.md`): a\nnon-reusable credential, active and recorded in the vault. A reusable\ncredential (an API key, a setup token) never is. `false` from a\nserver that predates the pool."
           },
           "secret_here": {
             "type": "boolean",
@@ -5272,7 +5424,9 @@
           "payment",
           "contract",
           "captcha",
-          "site_pack"
+          "site_pack",
+          "site_pack_promotion",
+          "site_pack_publication"
         ]
       },
       "ApprovalSurface": {
@@ -5333,6 +5487,13 @@
             ],
             "description": "The approver's note, kept in the audit row."
           },
+          "topUps": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/BudgetAncestorTopUp"
+            },
+            "description": "Explicit top-ups of the session's other ceilings, at most one per\nlevel and unit. Required for every level with a ceiling, other than\nthe tripped one, that would otherwise trip again on the resumed\nsession's next turn ([`SPEND_ANCESTOR_TOP_UP_REQUIRED`]), and refused\nfor any other ([`SPEND_TOP_UP_NOT_REQUIRED`])."
+          },
           "unit": {
             "$ref": "#/components/schemas/BudgetTopUpUnit",
             "description": "The unit of [`Self::amount`]."
@@ -5355,6 +5516,13 @@
           "resumed"
         ],
         "properties": {
+          "ancestors": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/BudgetRaisedAncestor"
+            },
+            "description": "The other ceilings raised with it by the request's explicit top-ups\n(an ancestor level's, a narrower level's or another window of the\ntripped level), each with its own audit row. The field keeps its\nround D name."
+          },
           "approvedBy": {
             "type": "string",
             "description": "The approving `[[org.people]]` id, or the account (or `owner`) in a\nworkspace with no organization context."
@@ -5380,7 +5548,7 @@
             "items": {
               "$ref": "#/components/schemas/BudgetResumedSession"
             },
-            "description": "The sessions paused on this ceiling that the approval resumed."
+            "description": "The sessions paused on this ceiling, or on a raised ancestor\nceiling, that the approval resumed."
           },
           "scope": {
             "type": "string",
@@ -5734,6 +5902,15 @@
           "gitlab",
           "gitea",
           "other"
+        ]
+      },
+      "BadgeMergeEvidence": {
+        "type": "string",
+        "description": "Which Git check showed that a pull/merge request was merged into its\nrepository's default branch (`specs/Public-Telemetry-Badges.md` §\n\"Merges observed in Git\").",
+        "enum": [
+          "ancestor",
+          "patch_ids",
+          "combined_patch_id"
         ]
       },
       "BadgePullRequestState": {
@@ -6144,6 +6321,47 @@
           }
         }
       },
+      "BudgetAncestorLevel": {
+        "type": "string",
+        "description": "A level of the spend hierarchy whose ceilings an approval tops up\nexplicitly ([`BudgetAncestorTopUp`]). The hierarchy, broadest first, is\nthe organization, the department, the role, the campaign and the branch\n(session). Round D took top-ups of the levels above the tripped ceiling\nonly, hence the type's name; since round D2 any level with a ceiling\nthat would trip again takes one, the branch and the tripped level itself\n(for its other windows) included.",
+        "enum": [
+          "branch",
+          "campaign",
+          "role",
+          "department",
+          "org"
+        ]
+      },
+      "BudgetAncestorTopUp": {
+        "type": "object",
+        "description": "An explicit top-up of one level, in one unit\n(`--top-up <level>=<delta>`): it raises each of that level's ceilings in\nthat unit, other than the tripped one, that would otherwise trip again on\nthe resumed session's next turn, each by the same amount and with its own\n`spend_budget_overrides` row.",
+        "required": [
+          "level",
+          "unit",
+          "amount"
+        ],
+        "properties": {
+          "amount": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Microdollars for `usd`, tokens for `tokens`. Positive.",
+            "minimum": 0
+          },
+          "level": {
+            "$ref": "#/components/schemas/BudgetAncestorLevel",
+            "description": "The level."
+          },
+          "mode": {
+            "$ref": "#/components/schemas/BudgetTopUpMode",
+            "description": "Whether [`Self::amount`] is added to the ceiling (`add`, the default\nwhen the field is absent, as round D sent it) or is the new ceiling\n(`set`, USD only). A new ceiling must be above both the window's\nspend and the ceiling in force, is recorded as the difference, and\nis refused when the level has more than one ceiling in the unit that\nwould trip again."
+          },
+          "unit": {
+            "$ref": "#/components/schemas/BudgetTopUpUnit",
+            "description": "The unit of [`Self::amount`]: the unit of the level's ceiling."
+          }
+        },
+        "additionalProperties": false
+      },
       "BudgetPauseState": {
         "type": "object",
         "description": "The structured pause metadata of a session in\n[`SessionStatus::PausedByBudget`] (`specs/Spend-Circuit-Breakers.md`\n§ \"`SessionStatus::PausedByBudget`\"): which cap tripped, by how much, and\nthe top-up the approval surfaces offer first.\n\nAmounts are the unit's integer, as in the ledger: microdollars for `usd`,\ntokens for `tokens`, basis points of the window for\n`subscription_window_percent`.",
@@ -6192,6 +6410,60 @@
           "window": {
             "type": "string",
             "description": "`per_branch`, `per_campaign`, `daily`, `weekly` or `monthly`."
+          }
+        }
+      },
+      "BudgetRaisedAncestor": {
+        "type": "object",
+        "description": "A ceiling other than the tripped one that an approval raised.",
+        "required": [
+          "overrideId",
+          "level",
+          "scope",
+          "window",
+          "unit",
+          "delta",
+          "newLimit",
+          "spent"
+        ],
+        "properties": {
+          "delta": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The top-up, in the unit's integer (an absolute top-up's difference\nfrom the ceiling in force).",
+            "minimum": 0
+          },
+          "level": {
+            "$ref": "#/components/schemas/BudgetAncestorLevel",
+            "description": "The level."
+          },
+          "newLimit": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The effective ceiling after it.",
+            "minimum": 0
+          },
+          "overrideId": {
+            "type": "string",
+            "description": "Its `spend_budget_overrides` audit row."
+          },
+          "scope": {
+            "type": "string",
+            "description": "The ceiling's scope (`branch`, `campaign`, `role:<id>`,\n`department:<id>`, `org`)."
+          },
+          "spent": {
+            "type": "integer",
+            "format": "int64",
+            "description": "What the window has spent.",
+            "minimum": 0
+          },
+          "unit": {
+            "$ref": "#/components/schemas/BudgetTopUpUnit",
+            "description": "Its unit."
+          },
+          "window": {
+            "type": "string",
+            "description": "Its window."
           }
         }
       },
@@ -8456,6 +8728,77 @@
           }
         }
       },
+      "ContractContraction": {
+        "type": "object",
+        "description": "The contraction of a session started from a named starting point\n(`specs/Named-Starting-Points.md` § \"A contracted session (NSP4)\"): which\nrepositories of the starting point's closure the session keeps, which it\nremoves, what happens to the cache artifacts derived from them, and why.\n\nA session over the full selection records an empty contraction: nothing\nremoved, no artifact removed or rebuilt, no reason. The session's\npreparation reads the record from the admitted contract and prepares\nexactly what it says.",
+        "required": [
+          "startingPoint",
+          "artifact",
+          "cacheMode",
+          "remainingRepositories"
+        ],
+        "properties": {
+          "artifact": {
+            "type": "string",
+            "description": "The identity of the cache artifact the starting point's publication\nserves (what the session would get uncontracted)."
+          },
+          "cacheMode": {
+            "type": "string",
+            "description": "The publication's cache backend mode: `composable` or\n`whole-workspace`."
+          },
+          "focus": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ContractPathFocus",
+                "description": "A monorepo path subset the session is focused on: path prefixes of\none remaining repository (`specs/Named-Starting-Points.md`\n§ \"Monorepo path subsets (NSP6)\"). Focus-only in version 1\n(NSP-AREQ11). Absent: every remaining repository is whole."
+              }
+            ]
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why the repositories were removed; present exactly when something\nis removed."
+          },
+          "rebuiltArtifacts": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Whole-workspace backend: the publication's artifact, which the\nsession does not get and which is rebuilt over the remaining\nselection (sorted identities)."
+          },
+          "remainingRepositories": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The repositories the session keeps, sorted."
+          },
+          "removedArtifacts": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Composable backend: the removed repositories' own artifacts, which\nare not in the session (sorted identities)."
+          },
+          "removedRepositories": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The closure repositories the session removes, sorted."
+          },
+          "startingPoint": {
+            "type": "string",
+            "description": "The named starting point the session starts from."
+          }
+        },
+        "additionalProperties": false
+      },
       "ContractGrants": {
         "type": "object",
         "description": "The grants an admitted contract holds, by reference (never a secret).",
@@ -8563,6 +8906,33 @@
               "type": "string"
             },
             "description": "GovernedRepos(S): the remaining repositories plus the\ninherited history-exposed ones, sorted."
+          }
+        },
+        "additionalProperties": false
+      },
+      "ContractPathFocus": {
+        "type": "object",
+        "description": "The path subset of one repository a contracted session is focused on.\nThe whole repository is still present in the session (its object store\nholds every path), so the subset focuses the agents and does not isolate\nthem: `isolation` is always `focus-only` (Named Starting Points,\nNSP-AREQ11), and a record asking for anything else is refused.",
+        "required": [
+          "repository",
+          "prefixes",
+          "isolation"
+        ],
+        "properties": {
+          "isolation": {
+            "type": "string",
+            "description": "`focus-only`."
+          },
+          "prefixes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Path prefixes relative to its root, `/`-separated, sorted and unique."
+          },
+          "repository": {
+            "type": "string",
+            "description": "The repository (one of the remaining repositories)."
           }
         },
         "additionalProperties": false
@@ -11640,6 +12010,17 @@
               }
             ]
           },
+          "contraction": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ContractContraction",
+                "description": "The contraction of a session started from a named starting point\n(absent: the session does not start from one). Boxed: the contract\ntravels on task-creation paths that run close to the test stack size."
+              }
+            ]
+          },
           "fields": {
             "type": "object",
             "description": "The resolved fields, normalized: the workspace as its identity, grant\nand requirement lists sorted."
@@ -14459,6 +14840,26 @@
         "type": "string",
         "description": "Idempotency key for POST requests (ULID format)"
       },
+      "InboxBackfill": {
+        "type": "object",
+        "description": "`GET /api/v1/inbox`'s `backfill`: the sessions whose wait state is\ncomplete (`done`) of all the server knows (`total`).",
+        "required": [
+          "done",
+          "total"
+        ],
+        "properties": {
+          "done": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "total": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
       "InboxBoost": {
         "type": "object",
         "description": "An item's boost: every reason that applies and when the boost ends.",
@@ -14722,6 +15123,17 @@
           "generatedAt"
         ],
         "properties": {
+          "backfill": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/InboxBackfill",
+                "description": "How far the server has come building the persisted wait state of the\nsessions it had before it kept one (`specs/REST-Service/API.md`\n§ Inbox, `specs/Session-Activity-States.md` § The wait state is kept\nper session): absent once every session has a complete row, and on a\nserver that keeps none. While present, the items list only the\nsessions whose wait is known."
+              }
+            ]
+          },
           "degraded": {
             "type": "array",
             "items": {
@@ -14747,6 +15159,12 @@
             ],
             "format": "date-time",
             "description": "The next instant the order or an explanation changes on its own (a\nboost ends, a cache starts expiring or goes cold), so a client knows\nwhen to fetch again without polling. Absent when nothing is timed."
+          },
+          "unknown": {
+            "type": "integer",
+            "format": "int64",
+            "description": "How many sessions' wait is not known yet (no row, or a row started by\na live event that the backfill has not completed): they may wait\nwithout being listed. Absent when zero.",
+            "minimum": 0
           }
         }
       },
@@ -15949,6 +16367,143 @@
               "null"
             ],
             "description": "Lowercase hex SHA-256 of that vault's identity Ed25519 public key.\nA device compares `held_accounts` with its own accounts, and hands\nlogins over, only when this is its own vault's fingerprint."
+          }
+        },
+        "additionalProperties": false
+      },
+      "LlmProxySwitchAnswer": {
+        "type": "object",
+        "description": "The body of `POST /api/v1/llm-proxy/switch-requests/{id}`: a result or an\nerror.",
+        "properties": {
+          "error": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/LlmProxySwitchError",
+                "description": "Why it was not."
+              }
+            ]
+          },
+          "result": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/LlmProxySwitched",
+                "description": "The switch that was performed."
+              }
+            ]
+          }
+        },
+        "additionalProperties": false
+      },
+      "LlmProxySwitchError": {
+        "type": "object",
+        "description": "A switch the proxy did not perform.",
+        "required": [
+          "code"
+        ],
+        "properties": {
+          "code": {
+            "type": "string",
+            "description": "`pinned`, `no_alternate`, `target_not_permitted` (the `409` reasons),\n`unknown_strategy` (the host serves no such strategy) or\n`session_unknown` (the proxy holds no such capture session); another\nvalue is a holder error."
+          },
+          "strategies": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The strategy names the host serves (`unknown_strategy`)."
+          }
+        },
+        "additionalProperties": false
+      },
+      "LlmProxySwitchRequest": {
+        "type": "object",
+        "description": "One switch the hub hands a polling proxy.",
+        "required": [
+          "id",
+          "ah_session_id",
+          "capture_session_id",
+          "deadline_ms"
+        ],
+        "properties": {
+          "ah_session_id": {
+            "type": "string",
+            "description": "The Agent Harbor session."
+          },
+          "capture_session_id": {
+            "type": "string",
+            "description": "The capture session the proxy holds the binding under (the one its\nusage items named for the session)."
+          },
+          "deadline_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "When the ask expires (Unix ms, the hub's clock); the proxy does not\nperform it after it.",
+            "minimum": 0
+          },
+          "id": {
+            "type": "string",
+            "description": "The ask's id, which the answer names."
+          },
+          "strategy": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The strategy that chooses the account, canonical (`balanced`,\n`highest-limit`, `round-robin`); absent for a named target."
+          },
+          "target_account": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The account to switch to; absent for an automatic choice."
+          }
+        },
+        "additionalProperties": false
+      },
+      "LlmProxySwitchRequests": {
+        "type": "object",
+        "description": "The answer to [`LLM_PROXY_SWITCH_REQUESTS_PATH`].",
+        "required": [
+          "requests"
+        ],
+        "properties": {
+          "requests": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/LlmProxySwitchRequest"
+            },
+            "description": "At most [`LLM_PROXY_SWITCH_REQUESTS_MAX`] switches; empty when the wait\nelapsed with none."
+          }
+        }
+      },
+      "LlmProxySwitched": {
+        "type": "object",
+        "description": "A switch that was performed.",
+        "required": [
+          "previous_account",
+          "account"
+        ],
+        "properties": {
+          "account": {
+            "type": "string",
+            "description": "The account its next request uses."
+          },
+          "previous_account": {
+            "type": "string",
+            "description": "The account the session was on."
+          },
+          "provider": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The account's upstream provider, when known (for the recorded event)."
           }
         },
         "additionalProperties": false
@@ -18582,7 +19137,7 @@
               "string",
               "null"
             ],
-            "description": "Which proof of the local owner decided: `approver_token` (the\n`X-AH-Proposal-Approver` header) or `gui_token` (`AhUiToken`). Absent\nfor a signed-in principal and for decisions recorded before it existed."
+            "description": "Which proof of the local owner decided: `approver_token` (the\n`X-AH-Proposal-Approver` header), `gui_token` (`AhUiToken`) or\n`webui_session` (the WebUI's `ah_ui_session` cookie, with\n`Sec-Fetch-Site: same-origin` and `X-AH-Requested-With: webui`). Absent\nfor a signed-in principal and for decisions recorded before it existed."
           },
           "note": {
             "type": [
@@ -20883,6 +21438,17 @@
                 ],
                 "description": "If this session is a compaction continuation, the session it continues from.\n\nDistinct from `parent_session_ids`: continuations represent the same logical\nsession split due to context window limits, not a fork in the DAG."
               },
+              "cost": {
+                "oneOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "$ref": "#/components/schemas/SessionListCost",
+                    "description": "The compact cost figure of a list item (`GET /api/v1/sessions`,\n`specs/REST-Service/API.md` § list sessions). Absent on a single\nsession, and absent on a list item when the caller may not read its\nusage records or it has no usage source. Refreshed between reloads by\nthe card level of the session's watch stream."
+                  }
+                ]
+              },
               "createdAt": {
                 "type": "string",
                 "format": "date-time",
@@ -22037,7 +22603,7 @@
           "timestamp": {
             "type": "integer",
             "format": "int64",
-            "description": "Unix timestamp (seconds).",
+            "description": "When the cap tripped: Unix timestamp in milliseconds, equal to\n`tripped_at_ms`, like the other session-lifecycle events. A trip\nrecorded by an older build carries whole seconds\n(`tripped_at_ms / 1000`).",
             "minimum": 0
           },
           "tripped_at_ms": {
@@ -22132,7 +22698,7 @@
           "timestamp": {
             "type": "integer",
             "format": "int64",
-            "description": "Unix timestamp (seconds).",
+            "description": "When the approval was decided: Unix timestamp in milliseconds, like the\nother session-lifecycle events. An approval recorded by an older build\ncarries whole seconds.",
             "minimum": 0
           },
           "unit": {
@@ -24215,6 +24781,52 @@
               }
             ],
             "description": "Spend circuit-breaker: a budget approval raised the tripped ceiling\n(`specs/Spend-Circuit-Breakers.md` § \"Authority Check and Audit\nTrail\"). Appended last so every earlier SSZ union index is unchanged."
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/SessionPullRequestMergeObservedEvent",
+                "description": "Badge attribution: the session's checkout showed that a request its\nowner's sessions opened was merged into the repository's default\nbranch (`specs/Public-Telemetry-Badges.md` § \"Merges observed in\nGit\"). Appended last so every earlier SSZ union index is unchanged; a\nreader that does not know it drops it."
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "session_pull_request_merge_observed"
+                    ]
+                  }
+                }
+              }
+            ],
+            "description": "Badge attribution: the session's checkout showed that a request its\nowner's sessions opened was merged into the repository's default\nbranch (`specs/Public-Telemetry-Badges.md` § \"Merges observed in\nGit\"). Appended last so every earlier SSZ union index is unchanged; a\nreader that does not know it drops it."
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/SessionPullRequestBaseBranchEvent",
+                "description": "Badge attribution: the base (target) branch the forge CLI command that\nproduced the preceding `SessionPullRequestAttributed` named\n(`specs/Public-Telemetry-Badges.md` § \"Merges observed in Git\").\nAppended last so every earlier SSZ union index is unchanged; a reader\nthat does not know it drops it and decides the request's merge by the\ndefault branch."
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "session_pull_request_base_branch"
+                    ]
+                  }
+                }
+              }
+            ],
+            "description": "Badge attribution: the base (target) branch the forge CLI command that\nproduced the preceding `SessionPullRequestAttributed` named\n(`specs/Public-Telemetry-Badges.md` § \"Merges observed in Git\").\nAppended last so every earlier SSZ union index is unchanged; a reader\nthat does not know it drops it and decides the request's merge by the\ndefault branch."
           }
         ]
       },
@@ -25310,6 +25922,33 @@
           },
           "self": {
             "type": "string"
+          }
+        }
+      },
+      "SessionListCost": {
+        "type": "object",
+        "description": "A session's compact cost figure, the `cost` of each item of\n`GET /api/v1/sessions` (`specs/REST-Service/API.md` § list sessions, and\n§ Session watch streams). The three fields are those of\n[`SessionUsageCost`] for the same usage records, with the same names,\nunits and meaning.",
+        "required": [
+          "apiEquivalentMicroUsd",
+          "realMicroUsd",
+          "realApproximate"
+        ],
+        "properties": {
+          "apiEquivalentMicroUsd": {
+            "type": "integer",
+            "format": "int64",
+            "description": "`SessionUsageCost::api_equivalent_micro_usd`.",
+            "minimum": 0
+          },
+          "realApproximate": {
+            "type": "boolean",
+            "description": "`SessionUsageCost::real_approximate` (the `~` mark of the real figure)."
+          },
+          "realMicroUsd": {
+            "type": "integer",
+            "format": "int64",
+            "description": "`SessionUsageCost::real_micro_usd`.",
+            "minimum": 0
           }
         }
       },
@@ -26657,6 +27296,125 @@
           }
         }
       },
+      "SessionPullRequestBaseBranchEvent": {
+        "type": "object",
+        "description": "Badge attribution: the branch a pull/merge request targets (its base),\nas the forge CLI command a session ran named it (`gh pr create|edit\n--base`, `glab mr create|update --target-branch`;\n`specs/Public-Telemetry-Badges.md` § \"Merges observed in Git\", \"Target\nbranch\"). Emitted right after the `SessionPullRequestAttributed` of the\nsame command, and only when the command named a base: a request whose base\nno command named has none, and its merge is decided by the repository's\ndefault branch.\n\nThe request event's layout is frozen (`specs/Live-Upgrades.md` LU-AREQ7:\nit shipped in fleet pin 11, and runners send events to the daemon as SSZ),\nso the base travels in an event of its own, as a commit's patch id does\n(`SessionGitCommitPatchId`); a reader that predates it drops it and\ndecides by the default branch, as before.\n\nThe branch name is private data, like the fingerprints: it is read only\nby the finalization's merge check and never appears in any public output.",
+        "required": [
+          "session_id",
+          "repo_fingerprint",
+          "forge_kind",
+          "pr_number",
+          "base_branch",
+          "timestamp"
+        ],
+        "properties": {
+          "base_branch": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The base branch's name as the command gave it (`main`,\n`release/1.2`), a plain Git ref name ([`is_plain_ref_name`]). The\nproducer records no other, and readers ignore an event carrying one."
+          },
+          "forge_kind": {
+            "$ref": "#/components/schemas/BadgeForgeKind",
+            "description": "The forge the request lives on."
+          },
+          "pr_number": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The request's number on its forge.",
+            "minimum": 0
+          },
+          "repo_fingerprint": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "64 lowercase hex chars: the request's repository fingerprint (see\n[`SessionGitCommitAttributedEvent`])."
+          },
+          "session_id": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The Agent Harbor session that ran the command. UTF-8 encoded."
+          },
+          "timestamp": {
+            "type": "integer",
+            "format": "int64",
+            "description": "When the forge CLI command completed, Unix seconds (the request\nevent's `timestamp`). The latest base recorded for a request is its\nbase.",
+            "minimum": 0
+          }
+        }
+      },
+      "SessionPullRequestMergeObservedEvent": {
+        "type": "object",
+        "description": "Badge attribution: a session's checkout showed that a pull/merge request\nits owner's sessions opened was merged into the repository's default\nbranch (`specs/Public-Telemetry-Badges.md` § \"Merges observed in Git\").\n\nEmitted at session finalization, after the session's commit attribution,\nfor each still-open request of the session owner in a workspace\nrepository whose default branch contains it. It only marks a request the\nowner's ledger already has as merged; it never makes the ledger admit\none. It carries no repository, branch or remote name and no patch id.",
+        "required": [
+          "session_id",
+          "repo_fingerprint",
+          "forge_kind",
+          "pr_number",
+          "head_sha",
+          "evidence",
+          "timestamp"
+        ],
+        "properties": {
+          "evidence": {
+            "$ref": "#/components/schemas/BadgeMergeEvidence",
+            "description": "Which check showed the merge."
+          },
+          "forge_kind": {
+            "$ref": "#/components/schemas/BadgeForgeKind",
+            "description": "The forge the request lives on."
+          },
+          "head_sha": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The request head the check was made for: the latest head the owner's\nsessions observed on the request."
+          },
+          "pr_number": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The request's number on its forge.",
+            "minimum": 0
+          },
+          "repo_fingerprint": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "64 lowercase hex chars: the request's repository fingerprint (see\n[`SessionGitCommitAttributedEvent`])."
+          },
+          "session_id": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The session whose finalization observed the merge. UTF-8 encoded."
+          },
+          "timestamp": {
+            "type": "integer",
+            "format": "int64",
+            "description": "When the merge was observed, Unix seconds.",
+            "minimum": 0
+          }
+        }
+      },
       "SessionRateLimitWaitCompletedEvent": {
         "type": "object",
         "description": "Session-lifecycle event: a rate/usage-limit wait-out **finished**\n(`RAR-AREQ8`; emitted by `RAR5`), unpausing the session watchdogs.",
@@ -27136,7 +27894,7 @@
           "timestamp": {
             "type": "integer",
             "format": "int64",
-            "description": "Unix timestamp.",
+            "description": "When the threshold was crossed: Unix timestamp in milliseconds, like\nthe other session-lifecycle events. A warning recorded by an older\nbuild carries whole seconds.",
             "minimum": 0
           },
           "unit": {
@@ -28300,6 +29058,41 @@
           }
         }
       },
+      "SessionWatchCard": {
+        "type": "object",
+        "description": "The card of a session's watch stream at `level=card`\n(`specs/REST-Service/API.md` § Session watch streams): the figures a task\ncard or list row shows for the session. The stream's `data` is this object\nwith the stream's `sessionId` and `level` added.",
+        "required": [
+          "awaitsInput"
+        ],
+        "properties": {
+          "awaitsInput": {
+            "type": "boolean",
+            "description": "Whether the session is waiting for user input (`activity.awaitingInput`)."
+          },
+          "cost": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SessionListCost",
+                "description": "The compact cost figure. Absent when the caller may not read the\nsession's usage records or the session has no usage source, so a card\nshows no chip."
+              }
+            ]
+          },
+          "status": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SessionStatus",
+                "description": "The session's status, as its list item carries it. Absent for a session\nthis hub holds no row for (its usage records are bound to the caller\nby a remote proxy), which has no status here to report."
+              }
+            ]
+          }
+        }
+      },
       "SessionWorkspaceEvent": {
         "type": "object",
         "description": "Workspace lifecycle event\n\nEmitted during workspace provisioning to track the state of isolated workspaces\n(overlay, snapshot, git_worktree modes). Clients should wait for `WorkspaceStatus::Ready`\nbefore assuming the workspace is available at the specified mount path.",
@@ -28827,7 +29620,7 @@
           },
           "error": {
             "type": "string",
-            "description": "One of the codes of this module ([`SPEND_ENVELOPE_EXCEEDED`], ...)."
+            "description": "The refusal's code: `spend_approval_forbidden` or\n`spend_envelope_exceeded` (403); `not_paused_by_budget`,\n`spend_approval_ambiguous`, `spend_pause_already_approved`,\n`session_paused_by_budget` or `spend_ancestor_top_up_required` (409,\nwith [`Self::top_up_gaps`]); `spend_top_up_invalid` or\n`spend_top_up_not_required` (422)."
           },
           "nextApprover": {
             "oneOf": [
@@ -28839,6 +29632,13 @@
                 "description": "Who to ask instead, for an authority or envelope refusal in an\norganization whose chain has a next role."
               }
             ]
+          },
+          "topUpGaps": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SpendTopUpGap"
+            },
+            "description": "For [`SPEND_ANCESTOR_TOP_UP_REQUIRED`]: every level with a ceiling,\nother than the tripped one, that would trip again, with its minimum\ntop-up."
           }
         }
       },
@@ -28881,6 +29681,31 @@
           "role": {
             "type": "string",
             "description": "The role."
+          }
+        }
+      },
+      "SpendTopUpGap": {
+        "type": "object",
+        "description": "A level with a ceiling, other than the tripped one, that would trip again\nafter an approval, with the smallest top-up that clears it\n([`SPEND_ANCESTOR_TOP_UP_REQUIRED`]). A level with several such ceilings\nin the unit (the organization's week and month) is one gap: its minimum\nis the largest of theirs, and one top-up of that amount raises each.",
+        "required": [
+          "level",
+          "unit",
+          "minimum"
+        ],
+        "properties": {
+          "level": {
+            "$ref": "#/components/schemas/BudgetAncestorLevel",
+            "description": "The level."
+          },
+          "minimum": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The smallest top-up, in the unit's integer (microdollars or tokens),\nthat brings each of the level's re-tripping ceilings in the unit below\nits hard threshold: `spent * 100 < (ceiling + minimum) *\nhard_limit_percent` for every one of them.",
+            "minimum": 0
+          },
+          "unit": {
+            "$ref": "#/components/schemas/BudgetTopUpUnit",
+            "description": "The unit of its ceiling, which its top-up is given in."
           }
         }
       },
@@ -31059,6 +31884,32 @@
           }
         }
       },
+      "UnknownStrategyBody": {
+        "type": "object",
+        "description": "The `400` body of a switch that names a strategy the proxy host does not\nserve (`error` is `unknown_strategy`), or both a target and a strategy\n(`error` is `target_and_strategy`).",
+        "required": [
+          "error",
+          "message",
+          "strategies"
+        ],
+        "properties": {
+          "error": {
+            "type": "string",
+            "description": "`unknown_strategy` or `target_and_strategy`."
+          },
+          "message": {
+            "type": "string",
+            "description": "In words."
+          },
+          "strategies": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The strategy names the proxy host serves (`balanced`,\n`highest-limit`, `round-robin`)."
+          }
+        }
+      },
       "UnmetRequirement": {
         "type": "object",
         "description": "A specific requirement that could not be satisfied.",
@@ -31113,19 +31964,6 @@
               "null"
             ],
             "description": "What was asked (at most [`MAX_THREAD_ASKED_CHARS`] characters)."
-          }
-        }
-      },
-      "UsageSummaryEnd": {
-        "type": "object",
-        "description": "The data of the `end` frame of the usage-summary stream.",
-        "required": [
-          "reason"
-        ],
-        "properties": {
-          "reason": {
-            "type": "string",
-            "description": "Always [`USAGE_SUMMARY_END_REASON_SESSION_ENDED`]."
           }
         }
       },

@@ -249,6 +249,12 @@ pub enum ExtrasCommands {
     /// test a connector's policy.
     #[command(name = "connector-gateway")]
     ConnectorGateway(super::gateway::GatewayArgs),
+    /// Internal: run one approved call's connector server in a fresh sandbox
+    /// with its executor credentials brokered (Department SaaS Connectors
+    /// M7e). The server's approved-call executor starts it with a plan it
+    /// wrote; it is not meant to be run by hand.
+    #[command(name = "connector-call", hide = true)]
+    ConnectorCall(super::connector_call::ConnectorCallArgs),
     /// Publish an Extra: sign + version + content-address it and write the
     /// artifact to a registry. An outward publish requires the
     /// `publication.approve` grant; `--org-internal` publishes to the workspace's
@@ -269,6 +275,12 @@ pub enum ExtrasCommands {
         #[arg(long = "as")]
         requester: Option<String>,
     },
+    /// Promote a workspace's site pack to the organization's set, or publish
+    /// it to a Marketplace, once a person approved its exact version
+    /// (`org.change` to promote, `publication.approve` to publish). An
+    /// Extension declaring site packs is refused by `publish`.
+    #[command(name = "site-pack", subcommand)]
+    SitePack(super::site_pack::SitePackCommands),
 }
 
 impl ExtrasArgs {
@@ -285,6 +297,13 @@ impl ExtrasArgs {
                 let status = args.run(config).await?;
                 if !status.success() {
                     anyhow::bail!("the connector's MCP server exited with {status}");
+                }
+                Ok(())
+            }
+            ExtrasCommands::ConnectorCall(args) => {
+                let status = args.run().await?;
+                if !status.success() {
+                    anyhow::bail!("the approved call's connector server exited with {status}");
                 }
                 Ok(())
             }
@@ -370,6 +389,7 @@ impl ExtrasArgs {
                 requester,
                 json,
             ),
+            ExtrasCommands::SitePack(command) => command.run(&repo_root(config), json).await,
         }
     }
 }

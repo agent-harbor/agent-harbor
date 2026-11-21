@@ -60,8 +60,18 @@ export interface ActivityCardProps {
   type: ActivityCardTypeLabel;
   /** Title text shown in the floating title box */
   title?: string;
+  /**
+   * The body already shows the title (a command card's `$ …` line), so the
+   * header leaves it out and the fact is shown once (AFP-AREQ3b). The title
+   * still names the card for assistive technology.
+   */
+  titleInBody?: boolean;
   /** Sender name displayed as the primary label (e.g., "You", "Opus 4.7", "Alice") */
   senderName?: string | undefined;
+  /** The sender's tooltip: the full model id behind a model's name. */
+  senderTitle?: string | undefined;
+  /** The action label's tooltip (the full model id when the label names a model). */
+  actionTitle?: string | undefined;
   /** Short action label shown after sender name (e.g., "thinking", "edited 3 files") */
   actionLabel?: string | undefined;
   /** Timestamp string for display */
@@ -69,7 +79,7 @@ export interface ActivityCardProps {
   /** Whether the card is dimmed (after fork point) */
   isDimmed?: boolean;
   /** Index in the timeline (used for alternating backgrounds) */
-  index?: number;
+  index?: number | undefined;
   /** Children content for the card body */
   children: JSX.Element;
   /** Callback when copy button is clicked */
@@ -78,6 +88,8 @@ export interface ActivityCardProps {
   onExpand?: ((expanded: boolean) => void) | undefined;
   /** Classes applied to the body while the card is collapsed */
   collapsedBodyClass?: string | undefined;
+  /** More of the header after the action label, e.g. a link to the fork that served a turn. */
+  meta?: JSX.Element;
 }
 
 // =============================================================================
@@ -224,23 +236,34 @@ export const ActivityCard: ParentComponent<ActivityCardProps> = props => {
                 >
                   {icon()} {props.type}
                 </span>
-                <span class="text-muted text-[10px]">·</span>
-                <h4
-                  class="text-xs text-secondary truncate"
-                  title={props.title}
-                  data-testid="card-title"
-                >
-                  {props.title}
-                </h4>
+                <Show when={props.title && !props.titleInBody}>
+                  <span class="text-muted text-[10px]">·</span>
+                  <h4
+                    class="text-xs text-secondary truncate"
+                    title={props.title}
+                    data-testid="card-title"
+                  >
+                    {props.title}
+                  </h4>
+                </Show>
               </>
             }
           >
-            <span class="min-w-0 text-xs font-semibold text-primary break-words">
+            <span
+              class="min-w-0 text-xs font-semibold text-primary break-words"
+              data-testid="card-sender"
+              title={props.senderTitle}
+            >
               {props.senderName}
             </span>
-            <Show when={props.actionLabel}>
+            <Show when={props.actionLabel && !props.titleInBody}>
               <span class="text-muted/50 text-[10px]">·</span>
-              <span class="min-w-0 text-[10px] text-muted/50 break-words">{props.actionLabel}</span>
+              <span class="min-w-0 text-[10px] text-muted/50 break-words" title={props.actionTitle}>
+                {props.actionLabel}
+              </span>
+            </Show>
+            <Show when={props.meta}>
+              <span class="min-w-0 text-[10px] text-muted">{props.meta}</span>
             </Show>
           </Show>
         </div>

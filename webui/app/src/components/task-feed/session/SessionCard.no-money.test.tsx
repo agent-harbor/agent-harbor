@@ -4,18 +4,18 @@
  *
  * WUI-AREQ1 guard (specs/WebUI-PRD.md; milestone M12a of the status-row plan,
  * deliverable 8): outside the task details page's cost chips and popup, no
- * surface shows a dollar value. The one other exception, the compact cost chip
- * of a task card or list row (deliverable 6), is not implemented: its data
- * mechanism is [status:proposed] and undecided. So today a card shows no dollar
- * value at all, and this test asserts exactly that; when the compact chip lands
- * it becomes the one allowed figure and this test is changed with it.
+ * surface shows a dollar value. The one other exception is the compact cost chip
+ * of a task card or list row (deliverable 6, approved with the watch streams on
+ * 2026-11-17): the figure alone, in the `session-cost-chip` element, with no rate
+ * and no popup. So a card shows at most that one figure, and only when the list
+ * item or its card stream carries a cost.
  *
- * Two parts. (1) Render: the real `SessionCard`, running and finished, for a
- * session whose wire object carries cost-like fields, has no `$` amount and no
- * `/h` rate in its text. (2) Source: the status-row chips (`StatusRowChips`,
- * `status-chips-vm`) are imported by the task details page only, so no card,
- * row, inbox item or other surface can draw them by accident. Negative control:
- * the same text check run on a string that holds `$0.61` fails.
+ * Two parts. (1) Render: the real `SessionCard`, running and finished. A card with
+ * no cost shows no `$` amount and no `/h` rate; a card with a cost shows exactly
+ * one `$` amount, the chip's, and no rate. (2) Source: the status-row chips
+ * (`StatusRowChips`, `status-chips-vm`) are imported by the task details page
+ * only, so no card, row, inbox item or other surface can draw them by accident.
+ * Negative control: the same text check run on a string that holds `$0.61` fails.
  *
  * Mocks, as in SessionCard.test.tsx and for the same reason: the context hooks,
  * router and SSE manager are replaced so the card renders alone and makes no
@@ -67,7 +67,7 @@ vi.mock('../../../contexts/ToastContext', () => ({
 /** A dollar amount (`$0.61`, `~$1,234.56`) or a rate (`/h`). */
 const MONEY = /\$\s?\d|\d\s?\/h\b/;
 
-const session = (status: string): Session =>
+const session = (status: string, withCost = false): Session =>
   ({
     id: 'session-1',
     prompt: 'Test task prompt',
@@ -76,19 +76,38 @@ const session = (status: string): Session =>
     vcs: { repo_url: 'https://github.com/test/repo.git', branch: 'main' },
     agent: { type: 'claude-sonnet-4-5', version: '1.0.0' },
     recent_events: [],
-    // What the proposed list `cost` field would carry: it must not be drawn today.
-    cost: { apiEquivalentMicroUsd: 608_200, realMicroUsd: 608_200, realApproximate: false },
+    // The list item's compact cost (SessionListCost), absent unless the case gives one.
+    ...(withCost
+      ? { cost: { apiEquivalentMicroUsd: 608_200, realMicroUsd: 608_200, realApproximate: false } }
+      : {}),
   }) as unknown as Session;
 
 afterEach(cleanup);
 
-describe('WUI-AREQ1: no dollar value on a task card', () => {
-  it.each(['running', 'completed'])('a %s card shows no dollar value and no rate', status => {
-    render(() => <SessionCard session={session(status)} />);
-    const card = screen.getByRole('article');
-    expect(card.textContent!.length).toBeGreaterThan(0);
-    expect(card.textContent).not.toMatch(MONEY);
-  });
+describe('WUI-AREQ1: no dollar value on a task card except the compact chip', () => {
+  it.each(['running', 'completed'])(
+    'a %s card without a cost shows no dollar value and no rate',
+    status => {
+      render(() => <SessionCard session={session(status)} />);
+      const card = screen.getByRole('article');
+      expect(card.textContent!.length).toBeGreaterThan(0);
+      expect(card.textContent).not.toMatch(MONEY);
+      expect(screen.queryByTestId('session-cost-chip')).toBeNull();
+    },
+  );
+
+  it.each(['running', 'completed'])(
+    'a %s card with a cost shows the one compact chip, and no rate',
+    status => {
+      render(() => <SessionCard session={session(status, true)} />);
+      const chip = screen.getByTestId('session-cost-chip');
+      expect(chip.textContent).toBe('$0.61');
+      const card = screen.getByRole('article');
+      // The chip is the card's only dollar figure, and no rate is drawn.
+      expect(card.textContent!.match(/\$\s?\d/g)).toHaveLength(1);
+      expect(card.textContent).not.toMatch(/\d\s?\/h\b/);
+    },
+  );
 
   it('the check fails on a card that shows a figure (negative control)', () => {
     expect('Test task prompt $0.61').toMatch(MONEY);
@@ -116,6 +135,7 @@ describe('the status-row chips are drawn by the task details page only', () => {
     expect(importers).toEqual([
       'app/src/pages/task-details/TaskDetailsPageView.tsx',
       'app/src/pages/task-details/services.ts',
+      'app/src/pages/task-details/session-models.ts',
       'app/src/pages/task-details/task-details-page-vm.ts',
       'app/src/stories/pages/task-details-mock-services.ts',
       'app/src/viewmodel/status-chips-vm.ts',

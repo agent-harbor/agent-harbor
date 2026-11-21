@@ -69,3 +69,18 @@
   2026-11-13 after the v0.6.17 republish: every other channel except the nixpkgs fork
   package is OK). This issue stays open and is not a regression; delete it when the first
   release containing the fix shows the probe's =install-script= line OK.
+
+* Status (2026-11-19)
+
+  Still open, by this file's own rule: the fix has not reached a release.
+  https://install.agent-harbor.com still serves the v0.6.17 bundle (73,514
+  bytes, read anonymously 2026-11-19). It has no
+  =require_apple_silicon_on_macos=, and it still carries the v0.6.17 store
+  paths, including the =aarch64-darwin= one. The repository keeps the fix
+  from fe515fa7114 through IS-M1 and IS-M2: =install/install.sh='s =main=
+  calls =require_apple_silicon_on_macos= first, and the one dispatcher
+  (c04e819ff2f) means that the bundle runs that same =main=.
+  =tests/install-script-intel-macos-test= runs in ci.yml (=just
+  test-install-script-intel-macos=). Delete this file when the first
+  release containing the fix shows the probe's =install-script= line OK, as
+  above.

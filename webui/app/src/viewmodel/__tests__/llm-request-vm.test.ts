@@ -124,27 +124,27 @@ describe('truncateSummary', () => {
 
 describe('shortModelName', () => {
   it('extracts short name from claude-opus-4-*', () => {
-    expect(shortModelName('claude-opus-4-20250514')).toBe('opus-4');
+    expect(shortModelName('claude-opus-4-20250514')).toBe('Opus 4');
   });
 
   it('extracts short name from claude-3-5-sonnet-*', () => {
-    expect(shortModelName('claude-3-5-sonnet-20241022')).toBe('3-5-sonnet');
+    expect(shortModelName('claude-3-5-sonnet-20241022')).toBe('Sonnet 3.5');
   });
 
   it('extracts short name from claude-sonnet-4-*', () => {
-    expect(shortModelName('claude-sonnet-4-20250514')).toBe('sonnet-4');
+    expect(shortModelName('claude-sonnet-4-20250514')).toBe('Sonnet 4');
   });
 
   it('strips date suffix from gpt-4o-*', () => {
-    expect(shortModelName('gpt-4o-2024-08-06')).toBe('gpt-4o');
+    expect(shortModelName('gpt-4o-2024-08-06')).toBe('GPT-4o');
   });
 
   it('handles gpt model without date suffix', () => {
-    expect(shortModelName('gpt-4o')).toBe('gpt-4o');
+    expect(shortModelName('gpt-4o')).toBe('GPT-4o');
   });
 
-  it('returns unknown model as-is', () => {
-    expect(shortModelName('some-custom-model')).toBe('some-custom-model');
+  it('cases a model no rule knows word by word', () => {
+    expect(shortModelName('some-custom-model')).toBe('Some Custom Model');
   });
 
   it('returns empty string for empty input', () => {
@@ -152,7 +152,7 @@ describe('shortModelName', () => {
   });
 
   it('handles claude model without date suffix', () => {
-    expect(shortModelName('claude-opus-4')).toBe('opus-4');
+    expect(shortModelName('claude-opus-4')).toBe('Opus 4');
   });
 });
 
@@ -178,7 +178,7 @@ describe('LlmRequestVM', () => {
   it('constructs with valid data', () => {
     const vm = new LlmRequestVM(createLlmRequestEvent());
     expect(vm.model).toBe('claude-opus-4-20250514');
-    expect(vm.shortModel).toBe('opus-4');
+    expect(vm.shortModel).toBe('Opus 4');
     expect(vm.messageCount).toBe(12);
     expect(vm.hasToolCalls).toBe(true);
     expect(vm.inputTokens).toBe(1500);
@@ -216,19 +216,19 @@ describe('LlmRequestVM', () => {
   describe('title', () => {
     it('includes LLM Request prefix for session-tied', () => {
       const vm = new LlmRequestVM(createLlmRequestEvent({ isSessionTied: true }));
-      expect(vm.title).toBe('LLM Request → opus-4');
+      expect(vm.title).toBe('LLM Request → Opus 4');
     });
 
     it('shows compact format for auxiliary', () => {
       const vm = new LlmRequestVM(createLlmRequestEvent({ isSessionTied: false }));
-      expect(vm.title).toBe('opus-4 · 1,800 tokens');
+      expect(vm.title).toBe('Opus 4 · 1,800 tokens');
     });
   });
 
   describe('inlineLabel', () => {
     it('returns compact format with short model and total tokens', () => {
       const vm = new LlmRequestVM(createLlmRequestEvent());
-      expect(vm.inlineLabel).toBe('opus-4 · 1,800 tokens');
+      expect(vm.inlineLabel).toBe('Opus 4 · 1,800 tokens');
     });
   });
 

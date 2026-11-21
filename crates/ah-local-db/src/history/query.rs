@@ -198,6 +198,58 @@ impl HistoryQuery {
         words
     }
 
+    /// The PostgreSQL target of the query (FSA12's content store,
+    /// `specs/Encrypted-Chat-History-Database.md` "The PostgreSQL content
+    /// store"): one [`PostgresTerm`] per term, in term order. Every term
+    /// must match, as every FTS5 term must.
+    ///
+    /// A term's words are what FTS5's `unicode61` tokenizer makes of it:
+    /// the runs of letters and digits (FTS5 matches a string literal of
+    /// several tokens as a phrase). They keep their case and accents: SQL
+    /// folds them with the same functions the stored text is folded with
+    /// (`to_tsquery`'s `simple` dictionary and `ah_history_fold`, after
+    /// `ah_history_unaccent`), so both sides fold alike whatever the
+    /// database's collation folds.
+    pub fn postgres_terms(&self) -> Vec<PostgresTerm> {
+        self.terms
+            .iter()
+            .filter_map(|term| {
+                let words = unicode61_words(&term.text);
+                if words.is_empty() {
+                    return None;
+                }
+                let last = words.len() - 1;
+                let tsquery = words
+                    .iter()
+                    .enumerate()
+                    .map(|(index, word)| {
+                        let lexeme = tsquery_lexeme(word);
+                        if term.kind == TermKind::Prefix && index == last {
+                            format!("{lexeme}:*")
+                        } else {
+                            lexeme
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" <-> ");
+                Some(PostgresTerm {
+                    tsquery,
+                    like_pattern: format!("%{}%", words.join("%")),
+                })
+            })
+            .collect()
+    }
+
+    /// The whole query as one `tsquery` (`to_tsquery` syntax): every term's
+    /// [`PostgresTerm::tsquery`] joined by `&`.
+    pub fn tsquery_expression(&self) -> String {
+        self.postgres_terms()
+            .into_iter()
+            .map(|term| term.tsquery)
+            .collect::<Vec<_>>()
+            .join(" & ")
+    }
+
     /// The texts a snippet looks for, lowercased.
     pub fn needles(&self) -> Vec<String> {
         self.terms
@@ -221,6 +273,46 @@ fn push_term(terms: &mut Vec<QueryTerm>, text: String, kind: TermKind) -> Result
     }
     terms.push(QueryTerm { text, kind });
     Ok(())
+}
+
+/// How one term of a query matches a conversation of the PostgreSQL content
+/// store ([`HistoryQuery::postgres_terms`]). A conversation is a candidate
+/// for the term when the stored vector matches [`Self::tsquery`] or the
+/// folded title or body is `LIKE` [`Self::like_pattern`]; the candidates are
+/// then ranked in memory with FTS5, which drops the ones FTS5 does not
+/// match.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PostgresTerm {
+    /// The term in `to_tsquery` syntax: its words as quoted lexemes joined
+    /// by `<->` (a phrase), the last one followed by `:*` for a prefix.
+    /// Nothing in it is an operator a query could inject: every lexeme is
+    /// a quoted run of letters and digits.
+    pub tsquery: String,
+    /// The term's words in order, with `%` before, between and after them:
+    /// a `LIKE` pattern, folded in SQL like the text it is matched against
+    /// (lowercased, unaccented), which `pg_trgm`'s GIN index serves. It matches wherever FTS5's word,
+    /// phrase, prefix or trigram query matches, including inside a host
+    /// name, an e-mail address or a path that PostgreSQL's parser keeps as
+    /// one lexeme. The words hold no `%`, `_` or `\`, so the pattern needs
+    /// no escaping.
+    pub like_pattern: String,
+}
+
+/// The tokens FTS5's `unicode61` tokenizer makes of `text`: the runs of
+/// letters and digits ([https://sqlite.org/fts5.html#unicode61_tokenizer]),
+/// in their own case (SQL folds them, [`HistoryQuery::postgres_terms`]).
+fn unicode61_words(text: &str) -> Vec<String> {
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// `word` as a quoted `tsquery` lexeme: single quotes around it, with every
+/// quote doubled and every backslash escaped
+/// ([https://www.postgresql.org/docs/current/datatype-textsearch.html#DATATYPE-TSQUERY]).
+pub fn tsquery_lexeme(word: &str) -> String {
+    format!("'{}'", word.replace('\\', "\\\\").replace('\'', "''"))
 }
 
 /// `text` as an FTS5 string literal: double quotes around it and every
@@ -332,6 +424,69 @@ mod tests {
             kinds(&query),
             [("open phrase".to_string(), TermKind::Phrase)]
         );
+    }
+
+    /// The `tsquery` target: phrases with `<->`, a prefix's last word with
+    /// `:*`, terms joined by `&`; and the folded `LIKE` patterns, the words
+    /// in order. Operators and quotes of the input are never operators of
+    /// the `tsquery`: only runs of letters and digits become lexemes.
+    #[test]
+    fn the_tsquery_target_quotes_every_lexeme() {
+        let query = HistoryQuery::parse(r#"Slate "grey heron" lant* foo.bar*"#).expect("parse");
+        let terms = query.postgres_terms();
+        assert_eq!(
+            terms.iter().map(|t| t.tsquery.as_str()).collect::<Vec<_>>(),
+            [
+                "'Slate'",
+                "'grey' <-> 'heron'",
+                "'lant':*",
+                "'foo' <-> 'bar':*"
+            ]
+        );
+        assert_eq!(
+            terms.iter().map(|t| t.like_pattern.as_str()).collect::<Vec<_>>(),
+            ["%Slate%", "%grey%heron%", "%lant%", "%foo%bar%"]
+        );
+        assert_eq!(
+            query.tsquery_expression(),
+            "'Slate' & 'grey' <-> 'heron' & 'lant':* & 'foo' <-> 'bar':*"
+        );
+        for raw in [
+            "a & b",
+            "x | y",
+            "!z",
+            "'quoted' <-> it",
+            "back\\slash",
+            "100%_done",
+        ] {
+            let query = HistoryQuery::parse(raw).expect(raw);
+            for term in query.postgres_terms() {
+                // Only quoted lexemes, `<->` and `:*` remain.
+                let structure: String = term
+                    .tsquery
+                    .split(" <-> ")
+                    .map(|lexeme| lexeme.trim_end_matches(":*"))
+                    .all(|lexeme| {
+                        lexeme.len() >= 2
+                            && lexeme.starts_with('\'')
+                            && lexeme.ends_with('\'')
+                            && lexeme[1..lexeme.len() - 1].chars().all(char::is_alphanumeric)
+                    })
+                    .to_string();
+                assert_eq!(structure, "true", "{raw}: {}", term.tsquery);
+                assert!(
+                    !term.like_pattern.contains('_') && !term.like_pattern.contains('\\'),
+                    "{raw}: {}",
+                    term.like_pattern
+                );
+            }
+        }
+        assert_eq!(tsquery_lexeme("it's"), "'it''s'");
+        assert_eq!(tsquery_lexeme(r"a\b"), r"'a\\b'");
+        // Accented and non-Latin letters are words, kept as they are: SQL
+        // folds case and accents with the functions the stored text uses.
+        let query = HistoryQuery::parse("Café Ωmega").expect("parse");
+        assert_eq!(query.tsquery_expression(), "'Café' & 'Ωmega'");
     }
 
     #[test]

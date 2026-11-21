@@ -112,9 +112,8 @@ type RequestDefinerPosture = (bool, bool, bool, bool, bool, bool, bool, bool);
 /// Session prompt snapshots (Enabled-Practices EP2) are recorded once and read
 /// back by the dispatch of a session placed on an organization's executor,
 /// signed for the session's organization: SELECT and INSERT only, no
-/// sequence. The session index's entries are written, read and deleted (a
-/// re-import) and their blind-index tokens inserted, read and deleted, never
-/// updated (Fleet-Session-Archive.md §4; no sequence). The chat-platform
+/// sequence. The session index's entries are the tenant's rows of
+/// `conversations` (below; Fleet-Session-Archive.md §4). The chat-platform
 /// installs are created by the install callbacks, read by the install routes
 /// and the chat-install placement info, and given new metadata or revoked
 /// (an UPDATE), in their organization's signed transaction; nothing deletes
@@ -128,8 +127,13 @@ type RequestDefinerPosture = (bool, bool, bool, bool, bool, bool, bool, bool);
 /// is read, written, rewritten and removed by its member alone, in a
 /// transaction signed for the organization and the member: all four
 /// privileges, no sequence, and the RESTRICTIVE owner policy
-/// ([`RelationAccess::member_owner`]).
-const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 28] = [
+/// ([`RelationAccess::member_owner`]). So is the history's content store
+/// ([`ah_local_db::HISTORY_CONTENT_TABLES`], FSA12 after SDS3):
+/// `history_sync_cursors` with the same owner policy, `conversations` with
+/// the owner policy that also admits the tenant's coding sessions
+/// (`owner_user_id = '' OR owner_user_id = current_user_id()`,
+/// [`ah_local_db::hosted_history_owner_predicate_of`]).
+const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 30] = [
     ("binding_budgets", "DELETE,INSERT,SELECT,UPDATE", ""),
     ("chat_accounts", "DELETE,INSERT,SELECT,UPDATE", ""),
     ("chat_backfill_cursors", "DELETE,INSERT,SELECT,UPDATE", ""),
@@ -147,6 +151,7 @@ const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 28] = [
     ("chat_sync_listings", "DELETE,INSERT,SELECT,UPDATE", ""),
     ("cloud_image_intents", "SELECT", ""),
     ("conversation_dispatches", "INSERT,SELECT,UPDATE", ""),
+    ("conversations", "DELETE,INSERT,SELECT,UPDATE", ""),
     ("drafts", "DELETE,INSERT,SELECT,UPDATE", ""),
     ("events", "SELECT", ""),
     ("execution_contracts", "INSERT,SELECT", ""),
@@ -154,6 +159,7 @@ const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 28] = [
     ("execution_profile_bindings", "INSERT,SELECT", ""),
     ("execution_profile_revisions", "INSERT,SELECT", ""),
     ("fs_snapshots", "DELETE,INSERT,SELECT", "USAGE"),
+    ("history_sync_cursors", "DELETE,INSERT,SELECT,UPDATE", ""),
     ("image_gc_reconciliation_runs", "SELECT", ""),
     ("imported_sessions", "INSERT,SELECT,UPDATE", ""),
     (
@@ -186,7 +192,10 @@ const BADGE_SERVICE_POOL_CONNECTIONS: u32 = 4;
 /// are here too: no hosted subscriber runs yet. So are the remote LLM proxy's
 /// tokens, device revocations, registrations and usage bindings
 /// (`20261118000100_llm_proxy_usage_bindings`): their routes are mounted on
-/// the open server only (`handlers::llm_proxy`). So are the account limits
+/// the open server only (`handlers::llm_proxy`). So are the claim authority's
+/// claims of credential pool members
+/// (`20261119000300_credential_pool_claims`), which only the claim owner, a
+/// local daemon or the open server, keeps. So are the account limits
 /// dashboard's tables (`20261021000100_account_limits`), which only the local
 /// daemon and the open server use. So are the learned prompt-cache lifetime
 /// samples (`20261024000600_cache_gap_samples`), which the cache-warmth
@@ -212,12 +221,14 @@ const BADGE_SERVICE_POOL_CONNECTIONS: u32 = 4;
 /// agent conducts with its replies (`20261114000100_email_correspondence`),
 /// and the write-gated connector proposals and their effect log
 /// (`20261113000900_connector_proposals`), which only a single-operator
-/// server keeps (a multi-tenant one answers `404` on every proposal route). The
-/// feed log itself has hosted
+/// server keeps (a multi-tenant one answers `404` on every proposal route),
+/// and the persisted per-session wait state
+/// (`20261120000200_session_wait_state`), which only a single-user server
+/// keeps. The feed log itself has hosted
 /// writers ([`validate_real_hosted_workspace_feed_events_posture`]), and the
 /// commit sweep's repository baselines and branch tips are the background
 /// login's ([`validate_real_hosted_workspace_feed_sweep_posture`]).
-const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 37] = [
+const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 39] = [
     "agents",
     "runtimes",
     "operations",
@@ -230,6 +241,7 @@ const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 37] = [
     "llm_proxy_revoked_devices",
     "llm_proxy_registrations",
     "llm_proxy_usage_bindings",
+    "credential_pool_claims",
     "account_limit_windows",
     "account_limit_observations",
     "account_credential_facts",
@@ -255,6 +267,7 @@ const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 37] = [
     "connector_proposal_effects",
     "email_threads",
     "email_thread_replies",
+    "session_wait_state",
 ];
 
 /// Exact effective request privileges on `share_grants`, sorted and
@@ -1671,8 +1684,28 @@ const REAL_HOSTED_WORKSPACE_FEED_SWEEP_TABLES: [(&str, &str); 2] = [
     ("workspace_feed_refs", "DELETE,INSERT,SELECT,UPDATE"),
 ];
 
+/// The repository state fetcher's model tables (RSF-M1, migrations
+/// `20261120000400_repository_fetcher` and
+/// `20261121000100_repository_fetcher_interests_keeps`) and the exact effective privileges
+/// the product background login holds on each
+/// (`REPOSITORY_FETCHER_PRIVILEGES` in `crates/ah-migrate/src/lib.rs`). They
+/// take the same posture as the commit sweep's tables, checked by the same
+/// function: the fetcher is background work, and no request path reads or
+/// writes its model.
+const REAL_HOSTED_REPOSITORY_FETCHER_TABLES: [(&str, &str); 5] = [
+    ("repository_remotes", "DELETE,INSERT,SELECT,UPDATE"),
+    ("repository_remote_branches", "DELETE,INSERT,SELECT,UPDATE"),
+    ("repository_checkout_remotes", "DELETE,INSERT,SELECT,UPDATE"),
+    (
+        "repository_fetcher_interests",
+        "DELETE,INSERT,SELECT,UPDATE",
+    ),
+    ("repository_fetcher_keeps", "DELETE,INSERT,SELECT,UPDATE"),
+];
+
 /// Assert the workspace feed's commit-sweep tables (EP17;
-/// [`REAL_HOSTED_WORKSPACE_FEED_SWEEP_TABLES`]) carry exactly the posture
+/// [`REAL_HOSTED_WORKSPACE_FEED_SWEEP_TABLES`]) and the repository fetcher's
+/// model tables ([`REAL_HOSTED_REPOSITORY_FETCHER_TABLES`]) carry exactly the posture
 /// `ah-migrate` converges: forced RLS; exactly the tenant floor's two policies
 /// plus the product background login's `ah_session_delivery_worker` policy
 /// (all commands, constant `true`); the background login exactly the table's
@@ -1685,7 +1718,10 @@ async fn validate_real_hosted_workspace_feed_sweep_posture(
     names: &ah_platform_api::schema::PgNames,
     delivery_worker_role: &str,
 ) -> Result<()> {
-    for (table, delivery_privileges) in REAL_HOSTED_WORKSPACE_FEED_SWEEP_TABLES {
+    for (table, delivery_privileges) in REAL_HOSTED_WORKSPACE_FEED_SWEEP_TABLES
+        .into_iter()
+        .chain(REAL_HOSTED_REPOSITORY_FETCHER_TABLES)
+    {
         // The same eight checks, in the same order, as the feed log's.
         let posture: Option<HostedSessionDeliveryPosture> = sqlx::query_as(
             "SELECT relation.relrowsecurity, relation.relforcerowsecurity, \
@@ -2282,7 +2318,7 @@ async fn validate_real_hosted_session_delivery_posture(
                 worker: None,
                 member_owner: false,
             }
-        } else if ah_local_db::SYNC_STATE_TABLES.contains(&tenant_table) {
+        } else if ah_local_db::is_hosted_history_owner_relation(tenant_table) {
             RelationAccess {
                 member_owner: true,
                 ..RelationAccess::default()
@@ -3587,8 +3623,11 @@ struct RelationAccess<'a> {
     /// The relation's rows each belong to one member: it carries, besides the
     /// tenant floor, exactly the RESTRICTIVE
     /// [`ah_local_db::HOSTED_HISTORY_OWNER_POLICY`] for every command, scoped
-    /// to the request role alone, `owner_user_id = current_user_id()` as both
-    /// `USING` and `WITH CHECK` (the chat history's sync state, FSA12).
+    /// to the request role alone, with the relation's owner predicate
+    /// ([`ah_local_db::hosted_history_owner_predicate_of`]) as both `USING`
+    /// and `WITH CHECK`: `owner_user_id = current_user_id()`, and on
+    /// `conversations` also `owner_user_id = ''` (the chat history's sync
+    /// state and content store, FSA12).
     member_owner: bool,
 }
 
@@ -3710,8 +3749,10 @@ const LOGIN_REQUESTS_OWNER_ACCESS: OwnerAccess<'static> = OwnerAccess {
 ///
 /// With `access.member_owner`, the relation carries exactly one more policy:
 /// the RESTRICTIVE [`ah_local_db::HOSTED_HISTORY_OWNER_POLICY`] for every
-/// command, scoped to the request role alone, with
-/// `owner_user_id = current_user_id()` as both `USING` and `WITH CHECK`.
+/// command, scoped to the request role alone, with the relation's owner
+/// predicate ([`ah_local_db::hosted_history_owner_predicate_deparsed`]:
+/// `owner_user_id = current_user_id()`, on `conversations` OR-ed with
+/// `owner_user_id = ''`) as both `USING` and `WITH CHECK`.
 /// Dropped, widened to PERMISSIVE (which would OR it into the floor), scoped
 /// to another role or given another predicate, it refuses the boot: the
 /// relation's rows would be readable across the members of an organization.
@@ -3808,9 +3849,9 @@ async fn validate_real_hosted_signed_request_tenant_relation(
                  AND policy.polcmd = '*' AND NOT policy.polpermissive \
                  AND policy.polroles = ARRAY[($2::name)::regrole::oid] \
                  AND translate(pg_get_expr(policy.polqual, policy.polrelid), ' ()', '') \
-                     = format('owner_user_id=%s.current_user_id', $4) \
+                     = $25 \
                  AND translate(pg_get_expr(policy.polwithcheck, policy.polrelid), ' ()', '') \
-                     = format('owner_user_id=%s.current_user_id', $4))), \
+                     = $25)), \
            (SELECT COUNT(*) = 2 + CASE WHEN $8 THEN 1 ELSE 0 END \
                                 + CASE WHEN $21 THEN 1 ELSE 0 END \
                                 + CASE WHEN $17 THEN 1 ELSE 0 END \
@@ -3938,6 +3979,10 @@ async fn validate_real_hosted_signed_request_tenant_relation(
     .bind(owner.and_then(|owner| owner.update_policy).unwrap_or(""))
     .bind(member_owner)
     .bind(ah_local_db::HOSTED_HISTORY_OWNER_POLICY)
+    .bind(
+        ah_local_db::hosted_history_owner_predicate_deparsed(tenant_table, &names.sec_schema)
+            .unwrap_or_default(),
+    )
     .fetch_optional(pool)
     .await
     .with_context(|| format!("inspect {relation_kind} posture for {tenant_table}"))?;
@@ -5149,9 +5194,17 @@ impl DefaultServerDependencies {
         // A hosted deployment never runs Git in a session's workspace on this
         // server: the path is the tenant's, on its executor. The background
         // store below shares this setting.
-        let session_store = session_store.with_server_workspace_inspection(
-            crate::hosted_placement::local_execution_allowed(&config),
-        );
+        let session_store = session_store
+            .with_server_workspace_inspection(crate::hosted_placement::local_execution_allowed(
+                &config,
+            ))
+            .with_badge_deployment_mode(config.deployment_mode);
+        // The persisted per-session wait state (`crate::wait_state`) is kept
+        // by a single-user server only: a multi-tenant server's logins hold
+        // no authority on `session_wait_state` yet
+        // (`REAL_HOSTED_UNSERVED_TENANT_TABLES`). The background store below
+        // shares this setting.
+        let session_store = session_store.with_wait_state(crate::wait_state::kept_on(&config));
         // Each session's configured LLM credential, at rest in the vault of
         // the daemon's credential registry (`crate::session_credentials`).
         let session_credentials = config.session_credentials.clone().or_else(|| {
@@ -5725,6 +5778,12 @@ impl DefaultServerDependencies {
         cache_warmth.watch_store(&session_store_trait);
         // What each session waits on, for the inbox (Inbox Prioritization M4).
         let inbox = crate::inbox::InboxTracker::new(config.inbox.clone());
+        // A single-user server's inbox reads each session's persisted wait
+        // state instead of folding it here (milestone M16).
+        if crate::wait_state::kept_on(&config) && session_store_trait.wait_state_stream().is_some()
+        {
+            inbox.read_rows();
+        }
         inbox.watch_store(&session_store_trait);
         // Milestone AL19b: the passive agent-output collector records the
         // agents' limit messages from session output, on a device daemon
@@ -5833,7 +5892,9 @@ impl DefaultServerDependencies {
             side_effects,
             cache_warmth,
             proxy_usage: Default::default(),
+            watch_limits: Default::default(),
             context_asks: Default::default(),
+            account_switches: Default::default(),
             inbox,
             reconnect_window: Default::default(),
             upgrade_marks: Default::default(),
@@ -6116,6 +6177,12 @@ impl DefaultServerDependencies {
         // (Session-Activity-States.md § "Recording summaries are kept as
         // recordings are written"): kept from here on, and backfilled now.
         crate::recording_summaries::start(&state);
+        // The rows of the sessions that have none yet, or an incomplete or
+        // outdated one (Session-Activity-States.md § "The wait state is kept
+        // per session", "Backfill").
+        if let Some(backfill) = crate::wait_state::start_backfill(&state) {
+            background_abort_handles.push(backfill.abort_handle());
+        }
 
         if state.config.platform.byo_executor_enabled {
             let recovery_state = state.clone();

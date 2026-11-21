@@ -31,6 +31,28 @@ pub fn bytes_address(bytes: &[u8]) -> String {
     sha256_address(bytes)
 }
 
+/// `sha256:<hex>` of the file at `path`, read in pieces (a bundle may be
+/// larger than memory should hold at once).
+pub fn file_address(path: &Path) -> io::Result<String> {
+    use std::io::Read as _;
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0u8; 1 << 20];
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    let mut out = String::with_capacity(71);
+    out.push_str("sha256:");
+    for byte in hasher.finalize() {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    Ok(out)
+}
+
 /// Lowercase hex SHA-256 of `bytes`.
 pub fn hex_sha256(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);

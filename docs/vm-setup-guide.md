@@ -213,7 +213,8 @@ For advanced scenarios requiring bidirectional communication, enroll VMs as flee
 On each VM:
 
 ```bash
-# Build and install the follower daemon
+# Build and install the follower daemon (the flake is in the internal
+# agent-harbor/agent-harbor repository: organisation members only)
 nix build github:agent-harbor/agent-harbor#ah-followerd
 sudo cp result/bin/ah-followerd /usr/local/bin/
 ```

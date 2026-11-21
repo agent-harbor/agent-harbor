@@ -1,0 +1,28 @@
+#+TITLE: recorder_integration expects the recorded command to lead the PTY session, not the command supervisor
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-19
+  :observed_in: agent-harbor =agents= (=7663610eb51=, with and without the 5 s supervisor grace) on m3 (macOS)
+  :area: =tests/e2e-tests/acp-client-runs-scenario/tests/recorder_integration.rs= (=test_recorder_kill_terminates_and_reaps_recorded_process_tree=)
+  :END:
+
+* Observed
+
+  The test fails in 3 s with =recorder PTY child does not own an isolated
+  session/process group=. Its log shows the recorded script as
+  =root_pid=64617= in session and process group 64616 (=root_pgid=,
+  =root_sid=), not its own, and =signal_target=Process(64617)=. It failed
+  the same way with the supervisor's grace at 2 s and at 5 s, so the
+  grace change did not cause it.
+
+* Expected
+
+  On Unix, =ah agent record= runs its command under the command supervisor
+  (=crates/ah-tui/src/record.rs=, =arm_recorded_child_termination=: "the
+  PTY leader is the command supervisor"). The supervisor stops every
+  process of the recorded tree (=specs/CLI/server.md= § "Signals and exit
+  status"). The supervisor, not the script, leads the PTY's session and
+  process group. The test should find the supervisor (the script's parent)
+  as the session leader and check that the tree is reaped through it.

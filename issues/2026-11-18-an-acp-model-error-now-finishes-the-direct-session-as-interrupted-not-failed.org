@@ -1,0 +1,55 @@
+#+TITLE: An ACP model error now finishes the direct session's report as interrupted, not failed
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-18
+  :observed_in: agent-harbor spend-otel @ 748910747c6
+  :area: crates/ah-cli/tests/direct_session_activity.rs (acp_model_error_finishes_session_and_publishes_report_and_monitor_event); the ACP session's turn-failure path (crates/ah-agents/src/acp_session.rs)
+  :END:
+
+* Observed
+
+  =ah-cli::direct_session_activity acp_model_error_finishes_session_and_publishes_report_and_monitor_event=
+  fails at =direct_session_activity.rs:563=, on the tree at =748910747c6=
+  with nothing uncommitted and with the uncommitted Spend-Circuit-Breakers
+  M5 round D change alike. The fake bridge answers the prompt with
+  =-32000 404 not_found_error=; the session's report reaches =state:
+  finished=, but its =outcome= is ="interrupted"= where the test expects
+  ="failed"=.
+
+  =issues/2026-10-12-failed-turns-outside-acp-launches-are-unreported.org=
+  recorded this test passing (the ACP case settled =failed= with the error
+  as =failure_reason=), so the outcome changed since. The commit was not
+  bisected.
+
+* Expected
+
+  A turn that fails with a non-retryable model error finishes the session
+  as =failed= with the error as its failure (the closed issue
+  =2026-10-07-a-failed-agent-turn-leaves-the-session-running-and-unreported=,
+  fixed in =e5af5550ea=, and the 2026-10-12 issue's measurement); an
+  =interrupted= outcome tells the operator the session was stopped, not
+  that the model refused.
+
+* Evidence
+
+  =just test-rust-package ah-cli --test-threads 8 --no-fail-fast=, Linux
+  x86_64 (nixos-ci-bare-001), debug build, 2026-11-18:
+
+  #+begin_example
+  panicked at crates/ah-cli/tests/direct_session_activity.rs:563:5:
+  assertion `left == right` failed
+    left: String("interrupted")
+   right: "failed"
+  #+end_example
+
+* Suggested direction
+
+  Bisect between the 2026-10-12 measurement and =748910747c6= for the
+  change that maps this path to =interrupted=.
+
+* Related
+
+  - =issues/2026-10-12-failed-turns-outside-acp-launches-are-unreported.org=
+  - =issues/2026-11-13-ah-cli-tests-fail-on-a-clean-origin-agents-and-nothing-records-which.org= (lists =direct_session_activity= with a different message)

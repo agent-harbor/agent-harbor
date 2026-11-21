@@ -1789,8 +1789,13 @@ pub(crate) async fn open_session_store() -> Result<Box<dyn ChatSessionStore>> {
 /// report it in their own words.
 pub(crate) async fn open_session_store_raw()
 -> ah_local_db::chat_history::ChatHistoryResult<Box<dyn ChatSessionStore>> {
+    // Opening `history.sqlite` makes this process the history-key holder
+    // (SDS2 isolation), so from here on a foreign database is parsed only in
+    // a helper process, as in the daemon (SDS3, "Foreign opens leave the
+    // daemon").
+    crate::daemon::runtime::install_foreign_database_helpers();
     let store = EncryptedChatHistoryStore::open_default_daemon(history_key_source()).await?;
-    Ok(Box::new(store))
+    Ok(ah_local_db::history::open_history_backend(store).await?.into_sessions())
 }
 
 #[derive(Serialize)]

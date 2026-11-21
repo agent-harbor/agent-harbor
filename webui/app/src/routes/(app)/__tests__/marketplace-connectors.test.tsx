@@ -29,6 +29,7 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from '@solidjs/te
 import { MetaProvider } from '@solidjs/meta';
 import {
   APPROVED_BY_WEBUI,
+  APPROVED_IN_BROWSER,
   CONNECTORS,
   CREDENTIAL_STATUSES,
   EXECUTED_REFUND,
@@ -37,9 +38,9 @@ import {
   REJECTED_BY_WEBUI,
 } from '~/test/fixtures/department-connectors';
 
-/** The server's reason for refusing a decision made with only the WebUI's cookie. */
+/** The server's reason for refusing a decision whose WebUI cookie it did not accept (an expired session). */
 const COOKIE_REFUSAL =
-  "the WebUI session cookie (`ah_ui_session`) is not accepted for proposal decisions: a sandboxed agent can read it from the browser's cookie store, and deciding with it awaits the operator's ruling on that finding; decide from the Agent Harbor desktop app, or with `ah proposals approve|reject`";
+  "the WebUI session cookie (`ah_ui_session`) decides a proposal only when the session is live and the request comes from the WebUI's own page (Sec-Fetch-Site: same-origin and X-AH-Requested-With: webui); sign in again with `ah webui --open`, or decide with `ah proposals approve|reject`";
 
 const browseMarketplace = vi.hoisted(() => vi.fn());
 const listExtras = vi.hoisted(() => vi.fn());
@@ -332,9 +333,23 @@ describe('renders department connectors catalog and write-gated proposal approva
     expect(within(card).queryByTestId('proposal-actions')).toBeNull();
   });
 
-  // In a plain browser the request carries only the session cookie, which the
-  // server refuses for decisions pending the operator's ruling on the
-  // sandbox-readable browser cookie store: the card shows that reason.
+  // In a plain browser the WebUI decides with its session cookie (operator
+  // decision Q): the answered card names the WebUI as the proof.
+  it('shows a decision made in a plain browser as made with the WebUI', async () => {
+    approveConnectorProposal.mockResolvedValue(APPROVED_IN_BROWSER);
+    const card = await pendingCard();
+    listConnectorProposals.mockImplementation(() => new Promise(() => {}));
+    fireEvent.click(within(card).getByRole('button', { name: 'Approve & Execute' }));
+    fireEvent.click(within(card).getByRole('button', { name: 'Confirm Approve & Execute' }));
+    await waitFor(() =>
+      expect(within(card).getByTestId('proposal-status').textContent).toBe('approved'),
+    );
+    expect(within(card).getByTestId('proposal-decision').textContent).toContain('with the WebUI');
+    expect(within(card).queryByTestId('proposal-actions')).toBeNull();
+  });
+
+  // A cookie the server does not accept (an expired session) is refused: the
+  // card shows that reason.
   it("shows a refused decision's reason and keeps the card pending", async () => {
     approveConnectorProposal.mockRejectedValue(
       Object.assign(new Error('Forbidden'), {

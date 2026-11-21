@@ -1119,7 +1119,14 @@ fn recorder_status_event(status: ah_domain_types::TaskState) -> SessionEvent {
     SessionEvent::status(status.into(), recorder_event_timestamp())
 }
 
-fn session_metadata_event(args: &RecordArgs) -> Option<SessionEvent> {
+/// The `session_metadata` event the recorder writes at the start of a
+/// recording (an `EVENT_TAG_SESSION_INFO` record) and sends the daemon: the
+/// agent the launch names (`agent.agent.software`, and the launcher's probed
+/// `agent.agent.version`, `latest` without one), its model and its workspace.
+/// `None` when the launch names no agent. Public so a test can write the
+/// record exactly as the recorder does; the `.ahr` replay viewer's version
+/// popup reads it back (`crate::replay::recorded_agent`).
+pub fn session_metadata_event(args: &RecordArgs) -> Option<SessionEvent> {
     let software = args
         .agent_software
         .as_deref()
@@ -3260,7 +3267,10 @@ fn session_event_from_spend_signal(
                 limit: data.limit,
                 spent: data.spent,
                 soft_warn_percent: data.soft_warn_percent,
-                timestamp: data.recorded_at_ms / 1_000,
+                // Milliseconds, like every other session-lifecycle event, so
+                // the history keeps the warning in its place
+                // (`specs/Spend-Circuit-Breakers.md` § "`SessionStatus::PausedByBudget`", round E).
+                timestamp: data.recorded_at_ms,
             },
         )),
         1 => Some(SessionEvent::BudgetCircuitBreakerTripped(
@@ -4315,16 +4325,25 @@ fn deliver_recorded_child_signal(
     }
 }
 
-const RECORDED_CHILD_TERMINATION_GRACE_PERIOD: Duration = Duration::from_secs(2);
+/// The recorder's own escalation after a graceful stop of the recorded tree:
+/// the command supervisor's grace, which it backs up (the supervisor already
+/// escalates by itself; this covers a supervisor that does not).
+#[cfg(unix)]
+const RECORDED_CHILD_TERMINATION_GRACE_PERIOD: Duration =
+    ah_proc_contain::command_supervisor::GRACE;
+/// The same grace where there is no command supervisor (Windows).
+#[cfg(not(unix))]
+const RECORDED_CHILD_TERMINATION_GRACE_PERIOD: Duration = Duration::from_secs(5);
 type RecordedChildTerminationDeadline = (tokio::time::Instant, u32);
 
 /// Deliver a graceful lifecycle signal and arm one bounded escalation window.
 /// Repeated signals do not move an existing deadline forward, so signal floods
 /// cannot keep an uncooperative child alive indefinitely.
 ///
-/// On Unix the PTY leader is the command supervisor, which accepts the signal
-/// from its parent and sends it to every member of the tree itself; it alone
-/// is signalled, as for the forced stop, so the agent receives it once.
+/// On Unix the PTY leader is the command supervisor, which accepts the request
+/// from its parent (through its stop channel, then the signal) and sends the
+/// signal to every member of the tree itself; it alone is signalled, as for
+/// the forced stop, so the agent receives it once.
 fn arm_recorded_child_termination(
     session: &mut RecordingSession,
     agent_pid: Option<u32>,
@@ -4335,7 +4354,7 @@ fn arm_recorded_child_termination(
     let delivered = agent_pid.context("recorded supervisor PID is unavailable").and_then(|pid| {
         let signal =
             libc::c_int::try_from(signal).context("recorded child signal exceeds c_int")?;
-        ah_recorder::pty_utils::signal_pty_supervisor(pid, signal).map_err(Into::into)
+        session.signal_supervisor(pid, signal).map_err(Into::into)
     });
     #[cfg(not(unix))]
     let delivered = deliver_recorded_child_signal(session, agent_pid, signal);
@@ -4368,8 +4387,7 @@ fn force_recorded_child_termination(
     #[cfg(unix)]
     let delivered = if supervised {
         agent_pid.context("recorded supervisor PID is unavailable").and_then(|pid| {
-            ah_recorder::pty_utils::signal_pty_supervisor(pid, signal as libc::c_int)
-                .map_err(Into::into)
+            session.signal_supervisor(pid, signal as libc::c_int).map_err(Into::into)
         })
     } else {
         deliver_recorded_child_signal(session, agent_pid, signal)
@@ -4648,6 +4666,11 @@ fn build_live_switchable_session(
     // Name the leader the way this terminal lets the operator type it
     // (`specs/ah-agent-record.md` §6.0.5 LRK-AREQ2).
     session.set_leader_form(crate::live_keys::LeaderForm::detect());
+    // Next in inbox brings an item's own pane to the front before following
+    // it here: a marked pane of the enclosing multiplexer, else the user's
+    // focus command (`specs/Terminal-Multiplexers/TUI-Multiplexers-Overview.md`
+    // § External focus commands).
+    session.set_pane_navigator(Some(crate::external_focus::PaneNavigator::for_this_host()));
     session
 }
 
@@ -5593,7 +5616,7 @@ pub fn recording_daemon_ensure_options() -> ah_server::client::EnsureDaemonOptio
         spawn_env,
         expected_version: None,
         version_match: ah_server::client::PayloadVersionMatch::Exact,
-        overall_timeout: ah_server::client::DEFAULT_DAEMON_DISCOVERY_TIMEOUT,
+        overall_timeout: ah_server::client::daemon_discovery_timeout(),
     }
 }
 
@@ -12148,6 +12171,32 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
             .collect::<Vec<_>>(),
     );
 
+    // The channel through which this recorder asks the supervisor to stop
+    // (`ah_proc_contain::command_supervisor::StopChannel`): Darwin can report
+    // a stop signal that waited as sent by another process, so the signal's
+    // sender alone could drop the stop. Without one (no private FIFO could be
+    // made) the supervisor still reads the sender.
+    #[cfg(unix)]
+    let supervisor_stop = match ah_proc_contain::command_supervisor::StopChannel::new() {
+        Ok(channel) => {
+            let (key, path) = channel.env();
+            match path.to_str() {
+                Some(path) => {
+                    pty_config.env_vars.push((key.to_owned(), path.to_owned()));
+                    Some(channel)
+                }
+                None => {
+                    warn!(path = %path.display(), "Supervisor stop channel path is not UTF-8; not using it");
+                    None
+                }
+            }
+        }
+        Err(error) => {
+            warn!(%error, "Could not make the supervisor stop channel; the supervisor reads signal senders");
+            None
+        }
+    };
+
     // Spawn command in PTY
     let (mut recorder, rx) = PtyRecorder::spawn(&spawn_command, &spawn_args, pty_config.clone())
         .context(if cfg!(unix) {
@@ -12578,6 +12627,10 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
         Some(recording_terminal_state.clone()),
     );
     session.attach_backlog(pty_backlog);
+    #[cfg(unix)]
+    if let Some(channel) = supervisor_stop {
+        session.set_supervisor_stop_channel(channel);
+    }
     debug!("RecordingSession created");
     // The upgrade driver counts every write to the agent's PTY (the input rule
     // of Live-Upgrades "Stop and resume", step 2).
@@ -13000,12 +13053,26 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
             daemon_pid_file: None,
             agent_software: facts.agent_software,
             agent_version: args.agent_version.clone(),
+            agent_pending: false,
+            replay: false,
         });
         if let Some(source) = crate::local_context_source::breakdown_source_for_recording(
             args.session_id.as_deref(),
             args.remote_usage.as_ref(),
         ) {
             switchable.set_context_source(source);
+        }
+        // The runway segment and the account popup (SVSB-AREQ7): the hub of
+        // a remote-proxy launch serves the session's account. A local
+        // capture has no hub, so the row shows no runway and the popup is not
+        // offered.
+        if let Some(source) = args
+            .remote_usage
+            .as_ref()
+            .zip(args.session_id.as_deref())
+            .and_then(|(feed, session_id)| feed.0.account_source(session_id.to_string()))
+        {
+            switchable.set_account_source(source);
         }
 
         Some((switchable, viewer_config, terminal))
@@ -13228,6 +13295,12 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     // also the loop's heartbeat while nothing else happens.
     let mut relay_tick = tokio::time::interval(crate::live_relay::RELAY_TICK);
     relay_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    // The runway segment's countdown and the hub's account limits
+    // (SVSB-AREQ7): a tick asks the hub when its answer is due and redraws
+    // the row when an answer arrived or the countdown's minute changed.
+    let mut account_tick = tokio::time::interval(std::time::Duration::from_secs(1));
+    account_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     // Main event loop - handle PTY events, IPC events, and user input. Re-render only
     // when something happened that could have changed what we display.
@@ -15280,6 +15353,11 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                             }
                         }
                     }
+                    _ = account_tick.tick(), if viewer_setup.is_some() => {
+                        if let Some((switchable, _, _)) = &mut viewer_setup {
+                            needs_redraw |= switchable.tick_account();
+                        }
+                    }
                     // The terminal took everything queued: draw the frame skipped
                     // while it was busy.
                     _ = async {
@@ -15543,12 +15621,14 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
             );
         }
 
-        // A context breakdown answer arrived (LRC-AREQ4), or a hub's version
-        // for the version popup (SVSB-AREQ12): redraw what shows it. Both
-        // flags are taken (`|`, not `||`), so neither is left set.
-        needs_redraw |= viewer_setup
-            .as_ref()
-            .is_some_and(|(s, _, _)| s.context_breakdown_changed() | s.version_popup_changed());
+        // A context breakdown answer arrived (LRC-AREQ4), a hub's version
+        // for the version popup (SVSB-AREQ12) or the hub's account data for
+        // the runway segment and the account popup (SVSB-AREQ7): redraw what
+        // shows it. All the flags are taken (`|`, not `||`), so none is left
+        // set.
+        needs_redraw |= viewer_setup.as_ref().is_some_and(|(s, _, _)| {
+            s.context_breakdown_changed() | s.version_popup_changed() | s.account_changed()
+        });
 
         if needs_redraw {
             frame_pacer.request();
@@ -17657,6 +17737,7 @@ mod esc_action_tests {
         let available = crate::live_keys::LiveCommandAvailability {
             inbox: false,
             recorded_changes: true,
+            account_popup: false,
         };
         let close = palette_entries(&keymap, available, crate::live_keys::LeaderForm::Plain)
             .into_iter()
@@ -22465,7 +22546,10 @@ mod spend_signal_tests {
                 assert_eq!(event.limit, 300_000);
                 assert_eq!(event.spent, 240_000);
                 assert_eq!(event.soft_warn_percent, 80);
-                assert_eq!(event.timestamp, 1_800_000_000, "ms are recorded in seconds");
+                assert_eq!(
+                    event.timestamp, 1_800_000_000_999,
+                    "a warning's timestamp is its millisecond signal time"
+                );
             }
             other => panic!("expected SpendWarning, got {other:?}"),
         }
@@ -22487,7 +22571,10 @@ mod spend_signal_tests {
                 // A quarter of the cap above what was spent.
                 assert_eq!(pause.suggested_top_up, 400 + 75_000);
                 assert_eq!(event.hard_limit_percent, 100);
-                assert_eq!(event.timestamp, 1_800_000_000, "ms are recorded in seconds");
+                assert_eq!(
+                    event.timestamp, 1_800_000_000_999,
+                    "a trip's timestamp is its millisecond trip time"
+                );
             }
             other => panic!("expected BudgetCircuitBreakerTripped, got {other:?}"),
         }

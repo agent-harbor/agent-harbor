@@ -1586,6 +1586,54 @@ async fn hosted_server_refuses_drifted_signed_request_tenant_relation() {
                 names.request
             ),
         ),
+        // FSA12 after SDS3: the content store. `conversations` keeps the
+        // owner policy that also admits the tenant's coding sessions (`''`);
+        // unforced, widened to every row, or narrowed to the strict
+        // predicate (which would hide every coding session), it refuses the
+        // boot. `history_sync_cursors` keeps the strict predicate: given the
+        // `''` arm, it refuses the boot.
+        (
+            "conversations",
+            "ALTER TABLE public.conversations NO FORCE ROW LEVEL SECURITY".to_string(),
+            "ALTER TABLE public.conversations FORCE ROW LEVEL SECURITY".to_string(),
+        ),
+        (
+            "conversations",
+            "ALTER POLICY ah_history_owner ON public.conversations USING (true)".to_string(),
+            format!(
+                "ALTER POLICY ah_history_owner ON public.conversations \
+                 USING (owner_user_id = '' OR owner_user_id = {sec}.current_user_id())",
+                sec = names.sec_schema
+            ),
+        ),
+        (
+            "conversations",
+            format!(
+                "ALTER POLICY ah_history_owner ON public.conversations \
+                 USING (owner_user_id = {sec}.current_user_id()) \
+                 WITH CHECK (owner_user_id = {sec}.current_user_id())",
+                sec = names.sec_schema
+            ),
+            format!(
+                "ALTER POLICY ah_history_owner ON public.conversations \
+                 USING (owner_user_id = '' OR owner_user_id = {sec}.current_user_id()) \
+                 WITH CHECK (owner_user_id = '' OR owner_user_id = {sec}.current_user_id())",
+                sec = names.sec_schema
+            ),
+        ),
+        (
+            "history_sync_cursors",
+            format!(
+                "ALTER POLICY ah_history_owner ON public.history_sync_cursors \
+                 USING (owner_user_id = '' OR owner_user_id = {sec}.current_user_id())",
+                sec = names.sec_schema
+            ),
+            format!(
+                "ALTER POLICY ah_history_owner ON public.history_sync_cursors \
+                 USING (owner_user_id = {sec}.current_user_id())",
+                sec = names.sec_schema
+            ),
+        ),
         // The exact sequence set `login_requests` may hold must still refuse
         // on `events`, whose id sequence nobody may use.
         (
@@ -5047,7 +5095,7 @@ async fn hosted_server_refuses_drifted_share_grant_resolver() {
 /// converged by ah-migrate only, so the boot posture check is the only thing
 /// that notices drift. Independent drifts, one at a time, each reverted
 /// exactly: the GitHub resolver made SECURITY INVOKER, its body changed to
-/// resolve an installation two organizations' installs both link, an
+/// return revoked installs too, an
 /// installation-id-only overload of the GitLab resolver added (no secret),
 /// EXECUTE on the GitLab resolver granted to PUBLIC, its body changed to
 /// ignore the routing secret; and on the table the owner-only resolver policy
@@ -5103,10 +5151,10 @@ async fn hosted_server_refuses_drifted_chat_install_resolvers() {
     };
     let github_body = ah_local_db::HOSTED_GITHUB_INSTALL_RESOLVER_BODY;
     let gitlab_body = ah_local_db::HOSTED_GITLAB_INSTALL_RESOLVER_BODY;
-    let resolves_ambiguity = github_body.replace("WHERE (SELECT count(*) FROM matching) = 1", "");
+    let ignores_revocation = github_body.replace("AND install_row.revoked_at IS NULL", "");
     assert_ne!(
-        resolves_ambiguity, github_body,
-        "the GitHub body drift must actually drop the one-install predicate"
+        ignores_revocation, github_body,
+        "the GitHub body drift must actually drop the revocation predicate"
     );
     let ignores_secret = gitlab_body.replace(
         "AND (install_row.install_metadata::jsonb ->> 'webhook_secret') = p_secret",
@@ -5134,7 +5182,7 @@ async fn hosted_server_refuses_drifted_chat_install_resolvers() {
         ),
         (
             &github_refusal,
-            github_definition(&resolves_ambiguity),
+            github_definition(&ignores_revocation),
             github_definition(github_body),
         ),
         (

@@ -15,9 +15,9 @@
 use ah_credentials::config::{ConfiguredAccount, EffectiveRepoLlmPolicy};
 use ah_credentials::{
     Account, AccountCandidate, AccountLimits, AccountRegistry, AdmissionInputs, AgentSoftware,
-    CredentialsConfig, LaunchClass, LimitSnapshotSource, LiveSessionCounts, PolicyWeights,
-    SelectionStrategy, SlotAdmission, advance_and_save, candidates_with_live_counts,
-    filter_candidates_by_repo_policy, load_rotation_state, reset_ordering_decided_admitted,
+    CredentialsConfig, LaunchClass, LimitSnapshotSource, LiveSessionCounts, SelectionStrategy,
+    SlotAdmission, advance_and_save, candidates_with_live_counts, filter_candidates_by_repo_policy,
+    load_rotation_state, reset_ordering_decided_admitted,
     select_assignments_admitted_with_repo_policy,
 };
 use anyhow::{Context, Result};
@@ -83,6 +83,15 @@ pub enum SelectionReason {
     AllAtLimit { until: chrono::DateTime<Utc> },
 }
 
+/// The gate's name in a selection reason: the window that gated the slot
+/// (`MAS-INV31`, `MAS-AREQ9`).
+fn admission_gate_name(window: ah_credentials::admission::GatingWindow) -> &'static str {
+    match window {
+        ah_credentials::admission::GatingWindow::FiveHour => "five-hour",
+        ah_credentials::admission::GatingWindow::Weekly => "weekly",
+    }
+}
+
 impl std::fmt::Display for SelectionReason {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -113,12 +122,15 @@ impl std::fmt::Display for SelectionReason {
                     write!(f, ", decided by the weekly reset ordering")?;
                 }
                 match admission {
-                    Some(SlotAdmission::Admitted { load }) => {
-                        write!(f, ", five-hour admission passed at load {load:.2}")?
-                    }
-                    Some(SlotAdmission::Unavailable { why }) => write!(
+                    Some(SlotAdmission::Admitted { load, window }) => write!(
                         f,
-                        ", five-hour admission unavailable ({}): the concurrency cap applied",
+                        ", {} admission passed at load {load:.2}",
+                        admission_gate_name(*window)
+                    )?,
+                    Some(SlotAdmission::Unavailable { why, window }) => write!(
+                        f,
+                        ", {} admission unavailable ({}): the concurrency cap applied",
+                        admission_gate_name(*window),
                         why.as_str()
                     )?,
                     Some(SlotAdmission::Overridden { .. }) | None => {}
@@ -395,6 +407,42 @@ fn best_preferred_tier(
     accounts.iter().filter(|account| tier(account) == best).cloned().collect()
 }
 
+/// The `[credentials.selection]` table of the user's resolved configuration
+/// (`crate::config::load_config`, the same layers every other launcher read
+/// uses), which the scored selection needs: the cap on live sessions per
+/// account and the overdue-boost settings. The proxy host reads the same table
+/// through the same type ([`ah_credentials::config::selection_config_from_resolved`],
+/// `MAS-INV7`).
+///
+/// Absent, or a configuration that cannot be loaded, is `None`: the shipped
+/// defaults, as a launch behaved before the table was read, so a broken
+/// configuration never stops a launch that selection does not need. A table
+/// that does not parse warns (naming the table, never a value) and is `None`;
+/// so does a configuration that cannot be loaded.
+pub fn configured_selection() -> Option<ah_credentials::config::CredentialSelectionConfig> {
+    match crate::config::load_config(None, None, None) {
+        Ok(loaded) => ah_credentials::config::selection_config_from_resolved(&loaded.resolved_json),
+        Err(error) => {
+            // Loud on purpose: a silent fall back to the shipped cap of 2 is
+            // the hazard this read exists to remove. The error text is kept
+            // at debug, because a parse error may quote the file.
+            debug!(error = %format!("{error:#}"), "cannot load the configuration");
+            warn!(
+                "cannot load the configuration; selecting under the default \
+                 [credentials.selection] (cap and overdue boost)"
+            );
+            None
+        }
+    }
+}
+
+/// The credentials configuration of a launch as the launcher builds it: the
+/// storage location, and the operator's `[credentials.selection]`
+/// ([`configured_selection`]). The one entry the launcher and its tests use.
+pub fn launcher_credentials_config() -> Result<CredentialsConfig> {
+    super::start::AgentStartArgs::credentials_config_from_env()
+}
+
 /// Select an account via the scored-policy strategy
 /// (`SelectionStrategy::Balanced`). Wraps
 /// [`ah_credentials::select_assignments_admitted_with_repo_policy`] with
@@ -409,8 +457,8 @@ fn best_preferred_tier(
 /// `now` of this call (`MAS-INV7`). A percent-only window is gated in
 /// percentage points (capacity 100); an account whose gate is unavailable is
 /// held to the shipped cap of 2, except one with no binding window, which
-/// takes the configured cap (the launcher's is the default, 2, until it reads
-/// the configured one); no closed-state row is kept locally (an absent row
+/// takes the configured cap (`[credentials.selection] max-concurrent-per-account`
+/// the launcher reads, 2 when unset); no closed-state row is kept locally (an absent row
 /// is open).
 ///
 /// Each candidate's `concurrent_sessions` is its live session count from the
@@ -432,7 +480,10 @@ async fn select_via_policy(
     let overdue = config
         .overdue_boost_settings()
         .context("Invalid [credentials.selection.overdue-boost] setting")?;
-    let weights = overdue.weights_for(PolicyWeights::default(), agent);
+    // The base weights carry the configured
+    // `[credentials.selection] max-concurrent-per-account`, through the
+    // function the proxy host uses (`MAS-INV7`).
+    let weights = overdue.weights_for(config.selection_weights(), agent);
     let rotation = load_rotation_state(config)
         .await
         .context("Failed to load rotation state for scored-policy selection")?;
@@ -757,7 +808,7 @@ pub async fn peek_round_robin_selection(
 mod tests {
     use super::*;
     use ah_credentials::account_limits::WindowKind;
-    use ah_credentials::{AccountStatus, InMemoryLimitSnapshots, RateLimitInfo};
+    use ah_credentials::{AccountStatus, InMemoryLimitSnapshots, PolicyWeights, RateLimitInfo};
     use chrono::{DateTime, Utc};
     use tempfile::TempDir;
 
@@ -2053,14 +2104,15 @@ mod tests {
     }
 
     /// SEL-T-135 at the local launcher (`OD-40`, decided
-    /// 2026-11-17; MUT-115, MUT-116): `verified` reports only its weekly
-    /// window, so it has no binding window; the launcher's selection records
-    /// `Unavailable { NoBindingWindow }` for it and bounds it by the
-    /// launcher's configured cap. That cap is the default
-    /// (`PolicyWeights::default().max_concurrent_per_account`, 2) until the
-    /// launcher reads the configured one (EWS5), so it takes a slot below the
-    /// cap and none at it. `stale`, whose 5-hour reading is 20 minutes old,
-    /// records `StaleReading` under the shipped cap.
+    /// 2026-11-17; `MAS-AREQ9`; MUT-115, MUT-116): `verified` reports only its
+    /// weekly window (5-hour state `unknown`), so the weekly gate decides it;
+    /// the launcher's selection records `Admitted` on the weekly window and
+    /// bounds it by the launcher's configured cap (`[credentials.selection]
+    /// max-concurrent-per-account`, which the launcher reads; the shipped 2
+    /// when unset), so it takes a slot below the cap and none at it, at the
+    /// default cap and at a configured cap of 4. `stale`, whose 5-hour
+    /// reading is 20 minutes old, records `StaleReading` under the shipped
+    /// cap, whatever is configured.
     #[tokio::test]
     #[serial_test::parallel(env)]
     async fn an_account_with_no_binding_window_takes_the_launchers_configured_cap() {
@@ -2105,25 +2157,36 @@ mod tests {
         );
         let accounts = vec![make_account("verified", AgentSoftware::Claude), stale];
         let cap = PolicyWeights::default().max_concurrent_per_account;
-        let select = |verified_live: u32, stale_live: u32| {
+        let mut configured = config.clone();
+        configured.selection = Some(ah_credentials::config::CredentialSelectionConfig {
+            max_concurrent_per_account: Some(4),
+            ..Default::default()
+        });
+        async fn select_under(
+            config: &CredentialsConfig,
+            accounts: &[Account],
+            limits: &InMemoryLimitSnapshots,
+            verified_live: u32,
+            stale_live: u32,
+        ) -> SelectedCredential {
             let live = LiveSessionCounts::from([
                 ("verified".to_string(), verified_live),
                 ("stale".to_string(), stale_live),
             ]);
-            let (config, accounts, limits) = (&config, &accounts, &limits);
-            async move {
-                select_credential_with_admission(
-                    config,
-                    &AgentSoftware::Claude,
-                    accounts,
-                    None,
-                    &live,
-                    limits,
-                    LaunchClass::Scheduled,
-                )
-                .await
-                .expect("selects")
-            }
+            select_credential_with_admission(
+                config,
+                &AgentSoftware::Claude,
+                accounts,
+                None,
+                &live,
+                limits,
+                LaunchClass::Scheduled,
+            )
+            .await
+            .expect("selects")
+        }
+        let select = |verified_live: u32, stale_live: u32| {
+            select_under(&config, &accounts, &limits, verified_live, stale_live)
         };
         let admission = |selected: &SelectedCredential| match &selected.reason {
             SelectionReason::Policy { admission, .. } => *admission,
@@ -2132,11 +2195,16 @@ mod tests {
 
         let verified = select(cap - 1, cap).await;
         assert_eq!(verified.account.name, "verified", "{}", verified.reason);
-        assert_eq!(
-            admission(&verified),
-            Some(SlotAdmission::Unavailable {
-                why: UnavailableReason::NoBindingWindow
-            })
+        assert!(
+            matches!(
+                admission(&verified),
+                Some(SlotAdmission::Admitted {
+                    window: ah_credentials::admission::GatingWindow::Weekly,
+                    ..
+                })
+            ),
+            "{}",
+            verified.reason
         );
         let stale = select(cap, cap - 1).await;
         assert_eq!(stale.account.name, "stale", "{}", stale.reason);
@@ -2144,7 +2212,8 @@ mod tests {
             matches!(
                 admission(&stale),
                 Some(SlotAdmission::Unavailable {
-                    why: UnavailableReason::StaleReading { .. }
+                    why: UnavailableReason::StaleReading { .. },
+                    window: ah_credentials::admission::GatingWindow::FiveHour,
                 })
             ),
             "{:?}",
@@ -2159,6 +2228,37 @@ mod tests {
             "{:?}",
             both_at_cap.reason
         );
+
+        // A configured cap of 4 is what the launcher applies to `verified`
+        // (EWS5): three live sessions still take a slot, which the shipped
+        // cap would refuse, and four do not. `stale` stays on the shipped 2.
+        let three = select_under(&configured, &accounts, &limits, 3, cap).await;
+        assert_eq!(three.account.name, "verified", "{}", three.reason);
+        assert!(
+            matches!(
+                admission(&three),
+                Some(SlotAdmission::Admitted {
+                    window: ah_credentials::admission::GatingWindow::Weekly,
+                    ..
+                })
+            ),
+            "{}",
+            three.reason
+        );
+        let four = select_under(&configured, &accounts, &limits, 4, cap - 1).await;
+        assert_eq!(four.account.name, "stale", "{}", four.reason);
+        let both_full = select_under(&configured, &accounts, &limits, 4, cap).await;
+        assert!(
+            matches!(
+                both_full.reason,
+                SelectionReason::PolicyFallbackMostRecentlyUsed
+            ),
+            "{:?}",
+            both_full.reason
+        );
+        // The same three live sessions at the default cap exclude `verified`.
+        let default_cap = select(3, cap - 1).await;
+        assert_eq!(default_cap.account.name, "stale", "{}", default_cap.reason);
     }
 
     /// EWS8, the no-pass rule at the local launcher (SEL-T-110, W7): when the

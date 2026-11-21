@@ -12,7 +12,11 @@ This document specifies the filesystem snapshot abstraction used by Agent Harbor
 Adaptations vs the legacy plan:
 
 - We drop OverlayFS and direct file‑copy strategies in favor of Git‑based snapshots on platforms/filesystems without CoW support. This simplifies the matrix and keeps behavior consistent.
-- AgentHarborFS provides per‑process branch isolation and path‑preserving mounts on macOS/Windows; on Linux we use ZFS/Btrfs for CoW and namespaces/binds for path preservation.
+- AgentHarborFS provides copy-on-write branches and path-preserving views
+  on Linux (FUSE), macOS (FSKit) and Windows (WinFsp). On Linux, ZFS and
+  Btrfs are also native CoW providers, and path preservation uses mount
+  namespaces and binds. ZFS on macOS is experimental (§ "Providers by
+  platform").
 
 ## Abstractions
 
@@ -104,6 +108,27 @@ Why `cleanup_token`?
 - Git‑based snapshots (see Git‑based Snapshots doc)
 
 Providers expose the same operations via the trait; the Workspace Manager and Agent Time‑Travel are provider‑agnostic.
+
+### Providers by platform
+
+Decided by Zahary Karadjov on 2026-11-20.
+
+| Provider                             | Linux              | macOS                                  | Windows            |
+| ------------------------------------ | ------------------ | -------------------------------------- | ------------------ |
+| ZFS (through the snapshots daemon)   | supported          | experimental, hidden (explicit opt-in) | not available      |
+| Btrfs (through the snapshots daemon) | supported          | not available                          | not available      |
+| AgentHarborFS, kernel transport      | supported (FUSE)   | supported (FSKit; FUSE-T fallback)     | supported (WinFsp) |
+| AgentHarborFS, interpose mode        | experimental       | experimental                           | experimental       |
+| Git                                  | supported (no CoW) | supported (no CoW)                     | supported (no CoW) |
+
+Every consumer that prepares an isolated copy-on-write workspace uses this
+matrix through the one selection in § "Provider Selection (Auto)". That
+covers agent workspaces, starting points, and session views
+([Workspace Repositories](../Workspace-Repositories.md#full-workspace-starting-points-and-session-views)).
+An experimental cell is never picked by `auto` unless this section says so.
+Interpose is used only when named
+(`--fs-snapshots agentharborfs-interpose`), or on macOS as the transport
+when FSKit is unavailable.
 
 ## Build-Cache Warmth in Isolated Branches
 
@@ -313,9 +338,15 @@ new dataset the session owns.
 Auto detection evaluates all available providers and picks the highest‑scoring capability for the host repo and requested working‑copy mode:
 
 0. Disabled (explicit): bypass snapshotting entirely; Time‑Travel FsSnapshots disabled. No snapshot hook is installed and `ah agent fs snapshot` takes nothing under such a launch (§"Continuous snapshots are opt-in")
-1. ZFS (dataset or ancestor dataset writable): cow‑overlay supported on Linux via clone + bind
-2. Btrfs subvolume: cow‑overlay supported on Linux via subvolume snapshot + bind
-3. AgentHarborFS (macOS/Windows best‑effort; Linux optional): cow‑overlay supported via FSKit/WinFsp/FUSE
+1. ZFS (dataset or ancestor dataset writable): cow-overlay through clone +
+   bind. Linux; on macOS experimental, considered only when explicitly
+   enabled.
+2. Btrfs subvolume: cow-overlay through subvolume snapshot + bind. Linux
+   only.
+3. AgentHarborFS: cow-overlay on Linux (FUSE), macOS (FSKit, FUSE-T
+   fallback) and Windows (WinFsp). It scores as preferred when its host can
+   be brought up for the path, and below Git otherwise. Interpose mode is
+   experimental on all three, and is considered only when named.
 4. Git‑based snapshots: supports Worktree and In‑Place; does not support Cow‑Overlay. When Cow‑Overlay is requested and only Git is available, the orchestrator SHALL either select AgentHarborFS (if available) or fall back to Worktree with a diagnostic.
 
 Working‑copy compatibility:
@@ -396,6 +427,37 @@ empty mount-point directories whose clone dataset no longer exists and removes
 them with `rmdir`; directories that are non-empty, younger than a few minutes,
 or belong to a dataset that still exists are never touched.
 
+### Reaping orphaned AgentHarborFS FUSE mounts
+
+The ZFS reaper above keys on clone-dataset existence, which does not describe a
+FUSE mount: when an `agentharborfs-fuse-host` dies without an orderly teardown
+(a daemon crash, an idle-exit under `--idle-exit-after`, or an OOM kill) it
+leaves behind (a) a kernel mount entry whose `/dev/fuse` connection is severed —
+any access returns `ENOTCONN` ("transport endpoint is not connected") — and (b)
+a `fuse-runtime/status.json` frozen in a non-terminal state (`starting`). The
+supervisor's own cleanup retries "until gone", so it cannot run once its daemon
+is gone, and nothing else reaped the residue, so it accumulated across daemon
+restarts.
+
+The `ah-fs-snapshots-daemon` therefore runs a **startup reaper** for
+AgentHarborFS FUSE residue:
+
+- It sweeps `/proc/self/mountinfo` for `agentharborfs-*` FUSE mount points,
+  lazily unmounts (`fusermount -u -z`) and `rmdir`s every one whose endpoint
+  reports `ENOTCONN` **and** which no live process serves, and leaves every
+  other mount untouched. A severed FUSE connection is an unambiguous signal
+  that the host is gone — a live host always answers `statfs` — so this is the
+  dead-mount analogue of the ZFS reaper's "clone no longer exists" predicate and
+  needs no wall-clock age guard; the no-owning-process check is the belt-and-
+  suspenders guard against racing a host being (re)started.
+- It transitions this daemon's own `status.json` from a non-terminal state to a
+  terminal `failed` (resetting `restart_count`) and removes the stale
+  `agentharborfs-fuse-host.pid` when the recorded mount is gone and the recorded
+  pid is dead, so `ah health` and status queries stop reporting a host that is
+  not there. A min-age guard (a status younger than a couple of minutes is left
+  alone) protects a status a concurrent/just-started instance may be mid-write
+  on, mirroring the "younger than a few minutes … never touched" guard above.
+
 ## Git‑Based Snapshots (Summary)
 
 Git provider captures the working state as a commit without mutating the user’s branch, then uses `git worktree` for writable workspaces. Details are in "[Git-Based-Snapshots.md](Git-Based-Snapshots.md)". Key properties:
@@ -410,8 +472,13 @@ Time‑Travel associates `SessionMoment`s with `SnapshotRef { id, provider }`. S
 
 ## Platform Strategies (Updated)
 
-- Linux: prefer ZFS/Btrfs; AgentHarborFS optional for unified behavior when CoW is unavailable; Git is the portable fallback.
-- macOS/Windows: prefer AgentHarborFS for cow‑overlay; Git provider is always available as a fallback (worktree).
+- Linux: ZFS, Btrfs and AgentHarborFS (FUSE) are all CoW providers, and
+  selection picks the best one for the path. Git is the portable fallback.
+- macOS: AgentHarborFS (FSKit) is the CoW provider. ZFS is experimental
+  and hidden. Git is the fallback (worktree).
+- Windows: AgentHarborFS (WinFsp) is the CoW provider. Git is the fallback
+  (worktree).
+- Interpose mode is experimental on all three platforms.
 - Remote/VM: the same provider selection runs remotely; persistent sync (Mutagen) recommended for host↔VM file transfer.
 
 ## Provider Directory Layout
@@ -497,6 +564,34 @@ The paths below show **production** locations (no `AH_DEV_MODE`). In dev mode, a
   as root with no `--socket-path` binds the system socket.
 - FUSE mount: `/run/user/{uid}/agentharborfs`
   - Or: `$XDG_RUNTIME_DIR/agentharborfs`
+
+##### How the daemon resolves the FUSE host binary
+
+The `ah-fs-snapshots-daemon` serves an AgentHarborFS FUSE branch by spawning a
+separate `agentharborfs-fuse-host` process. That helper is **part of the
+installed daemon tooling** and the daemon resolves it **deterministically,
+never through the ambient `PATH`** — a packaged/fleet daemon runs with a
+scrubbed `PATH` (zfs, btrfs, coreutils) that never carries the helper, so a
+bare-name lookup could only ever fail. Resolution order (first existing wins):
+
+1. `$AGENTHARBORFS_FUSE_HOST_BIN` — an explicit override (set but not naming an
+   executable is an error, not a fall-through).
+2. Beside the running daemon — the directory of its own `current_exe()`. On
+   Linux `current_exe()` resolves `/proc/self/exe` to the real binary, so this
+   is the daemon's build/install directory whether it was reached through a
+   bundle symlink or not. A dev build places `ah-fs-snapshots-daemon` and
+   `agentharborfs-fuse-host` side by side in the same cargo target directory,
+   and **the packaged daemon MUST ship `agentharborfs-fuse-host` in the same
+   directory as `ah-fs-snapshots-daemon`** (the fleet-server / Nix bundle
+   installs it into the daemon derivation's own `bin/`).
+3. A sibling `../libexec/agentharborfs-fuse-host` (and
+   `../libexec/agent-harbor/agentharborfs-fuse-host`) — the documented install
+   layout the activation-store upgrade tests assume.
+
+When the helper cannot be resolved for an explicitly requested
+`agentharborfs-fuse` mount, the daemon fails the mount **immediately** with that
+cause, rather than letting the host-restart backoff loop swallow the error until
+the 15 s mount-readiness wait fires with a blind "mount did not become ready".
 
 **macOS:**
 

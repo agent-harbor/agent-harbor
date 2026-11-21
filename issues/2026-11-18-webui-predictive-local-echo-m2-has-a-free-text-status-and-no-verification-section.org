@@ -1,0 +1,53 @@
+#+TITLE: Webui-Predictive-Local-Echo M2 has a free-text status and no Verification section, failing the milestone lint and the parser conformance tests
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-18
+  :observed_in: agent-harbor spend-otel @ 748910747c6
+  :area: milestones/Webui-Predictive-Local-Echo.milestones.org (M2)
+  :END:
+
+* Observed
+
+  =milestones/Webui-Predictive-Local-Echo.milestones.org= M2 ("Panel wiring
+  and per-viewer toggle") has =:status: wiring reviewed and fixed; on agents=
+  and no =*** Verification= subsection (since =760331d27ac= /
+  =09a572c8876=). Two =ah-cli= tests fail on it, on the tree at
+  =748910747c6= with nothing uncommitted and with the uncommitted
+  Spend-Circuit-Breakers M5 round D change alike:
+
+  - =milestone_lint_exclude_list every_milestone_file_the_hook_checks_passes_plain_ah_lint=:
+    "1 of the 239 milestone/plan files the =milestone-lint= hook checks fail
+    plain =ah lint=". The detail file lists this one file:
+    "line 88: Invalid milestone status 'wiring reviewed and fixed; on
+    agents', must be one of: planned, in_progress, partially_completed,
+    completed, blocked, superseded, done" and "line 86: Milestone 'M2: Panel
+    wiring and per-viewer toggle' missing required subsection: *** Verification".
+  - =milestone_parser_conformance milestone_parser_conformance_specs_public=:
+    "the Rust and TypeScript milestone parsers disagree on 1 of 184 plans":
+    Rust reads M2's status as ="wiring reviewed and fixed; on agents"=, the
+    TypeScript parser as ="wiring"=.
+
+* Expected
+
+  A milestone status is one of the values =ah lint= lists, and every
+  milestone has a Verification subsection (the milestone format the lint
+  enforces). With a valid status the two parsers have nothing to disagree on.
+
+* Evidence
+
+  =just test-rust-package ah-cli --test-threads 8 --no-fail-fast=, Linux
+  x86_64 (nixos-ci-bare-001), debug build, 2026-11-18; messages quoted above.
+
+* Suggested direction
+
+  Set M2's status to a valid value (likely =in_progress= or
+  =partially_completed=, with the note moved into the body) and add its
+  Verification subsection. Separately, the parsers' disagreement on a
+  status containing =;= is a conformance gap the lint happens to mask.
+
+* Related
+
+  - =issues/2026-11-18-the-three-deliverable-parsers-disagree-on-nested-rows-and-on-partial-checkboxes-so-the-webuis-done-total-is-not-what-ah-milestone-check-judges.org= (another parser disagreement)
+  - =issues/2026-11-17-ah-lint-check-tests-reports-1791-errors-across-the-tracked-milestones-so-just-lint-milestone-files-cannot-pass.org=

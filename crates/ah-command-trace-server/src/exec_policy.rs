@@ -295,6 +295,12 @@ pub struct SessionPolicyInputs<'a> {
     /// The enforcement self-test's canary, so the policy promises to refuse
     /// it and the self-test can learn whether the veto is live.
     pub canary: Option<&'a Path>,
+    /// The propagation self-test's canaries — one per inline-shell route, so
+    /// a route's removal cannot destroy another route's evidence
+    /// (`ah_recorder::propagation_self_test`). The policy must promise to
+    /// refuse every one of them, or the routes that aim at them measure
+    /// nothing.
+    pub extra_canaries: &'a [PathBuf],
 }
 
 /// The paths a launched session ordinarily needs to write, besides its
@@ -400,6 +406,9 @@ impl RemovalPolicy {
             policy = policy.with_writable_root(root);
         }
         if let Some(canary) = inputs.canary {
+            policy = policy.with_canary(canary);
+        }
+        for canary in inputs.extra_canaries {
             policy = policy.with_canary(canary);
         }
         policy
@@ -3215,6 +3224,8 @@ mod tests {
             sandbox_home: Some(sandbox_home),
             writable_roots: &roots,
             canary: Some(&tree.canary),
+
+            extra_canaries: &[],
         });
 
         // The home the sandbox presents is the protected one, whatever the
@@ -3307,6 +3318,8 @@ mod tests {
             sandbox_home: Some(sandbox_home),
             writable_roots: &[],
             canary: Some(&tree.canary),
+
+            extra_canaries: &[],
         });
         let argv: Vec<String> = ["rm", "-rf", "build"].into_iter().map(str::to_string).collect();
         let decision = incomplete.evaluate(&request("rm", &argv, &tmpdir));
@@ -3648,6 +3661,8 @@ mod tests {
             sandbox_home: Some(&tree.home),
             writable_roots: &roots,
             canary: Some(&tree.canary),
+
+            extra_canaries: &[],
         })
         .with_writable_root(&linux_tmpdir)
         .with_writable_root(&nested_cache)
@@ -4056,6 +4071,8 @@ mod tests {
             sandbox_home: Some(&tree.home),
             writable_roots: &roots,
             canary: Some(&tree.canary),
+
+            extra_canaries: &[],
         })
         .with_writable_root(Path::new("/run/user/1000"))
         .with_mount_points([&tree.mount]);

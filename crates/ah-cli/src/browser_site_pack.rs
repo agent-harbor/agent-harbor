@@ -40,13 +40,9 @@
 //! (`ah browser internal-run`), which loads the pack from the daemon's own
 //! store: the session only names the pack and the script.
 
-use std::io::Write as _;
-use std::path::PathBuf;
-
 use ah_extensions::site_pack::{ResolvedSitePack, find_site_pack};
 use anyhow::{Context as _, Result, anyhow};
 use chrono::Utc;
-use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 /// The error code of a run refused because the pack's version is neither
@@ -54,8 +50,6 @@ use serde_json::{Value, json};
 pub(crate) const SITE_PACK_UNAPPROVED: &str = "SITE_PACK_UNAPPROVED";
 /// The error code of a pack that cannot be found or loaded.
 pub(crate) const SITE_PACK_INVALID: &str = "SITE_PACK_INVALID";
-/// The basename of the site-pack audit log, in the Extensions store root.
-pub(crate) const SITE_PACK_AUDIT_LOG: &str = "site-pack-audit.jsonl";
 /// The `reason` the Electron host gives a refusal of a host outside the
 /// pack's declared domains.
 pub(crate) const OUTSIDE_PACK_DOMAINS: &str = "outside-pack-domains";
@@ -88,69 +82,12 @@ impl std::fmt::Display for PackRefusal {
     }
 }
 
-/// One line of the site-pack audit log.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SitePackAuditRecord {
-    /// RFC 3339.
-    pub timestamp: String,
-    /// `run_allowed`, `run_refused` or `domain_refused`.
-    pub event: String,
-    /// `<extension>/<pack>`.
-    pub pack: String,
-    /// The pack's content hash, when the pack loaded.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pack_hash: Option<String>,
-    /// The script, when one was named.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub script: Option<String>,
-    /// The browser profile.
-    pub profile: String,
-    /// Who asked: the agent session, or the person at the terminal.
-    pub requested_by: String,
-    /// Why (the trust basis of an allowed run, the refusal's code, the
-    /// refused URL).
-    pub detail: String,
-    /// The approval request involved, when there is one.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub approval_request: Option<String>,
-}
+pub use ah_extensions::site_pack::SitePackAuditRecord;
 
-/// The site-pack audit log's path.
-pub(crate) fn audit_log_path() -> PathBuf {
-    ah_extensions::extensions_store_root().join(SITE_PACK_AUDIT_LOG)
-}
-
-/// Append `record` to the audit log and the `ah_audit` tracing target. A
-/// failure to persist is reported through tracing and never changes the
-/// run's own outcome.
+/// Append `record` to the audit log and the `ah_audit` tracing target
+/// (`ah_extensions::site_pack::append_site_pack_audit`).
 fn audit(record: &SitePackAuditRecord) {
-    tracing::warn!(
-        target: "ah_audit",
-        event = %record.event,
-        pack = %record.pack,
-        profile = %record.profile,
-        requested_by = %record.requested_by,
-        detail = %record.detail,
-        "site pack"
-    );
-    let path = audit_log_path();
-    let result = (|| -> Result<()> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("creating {}", parent.display()))?;
-        }
-        let line = serde_json::to_string(record)?;
-        let mut file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
-            .with_context(|| format!("opening {}", path.display()))?;
-        writeln!(file, "{line}").with_context(|| format!("appending to {}", path.display()))?;
-        Ok(())
-    })();
-    if let Err(error) = result {
-        tracing::warn!(%error, "could not write the site-pack audit record");
-    }
+    ah_extensions::site_pack::append_site_pack_audit(record);
 }
 
 /// Who asks for a run, for the approval request and the audit log: the agent

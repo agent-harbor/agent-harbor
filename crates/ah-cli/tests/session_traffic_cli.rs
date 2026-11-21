@@ -241,7 +241,28 @@ fn llm_traffic_cli_lists_and_exports_a_recording() {
     let jsonl = traffic(home.path(), &recording, &["--export", "jsonl"], &mut log);
     assert_eq!(jsonl.lines().count(), 2);
 
-    for output in [&json, &text, &jsonl, &har.to_string()] {
+    // The recorded WebUI fixtures' details: the assembler's parsed
+    // conversation and response, and the second turn's prompt delta.
+    let details = traffic(
+        home.path(),
+        &recording,
+        &["--json", "--list", "--details"],
+        &mut log,
+    );
+    let parsed: serde_json::Value = serde_json::from_str(&details).expect("details JSON");
+    let details_list = parsed.as_array().expect("an array of details");
+    assert_eq!(details_list.len(), 2);
+    assert_eq!(details_list[1]["summary"]["id"], "x-2");
+    assert!(
+        details_list[1]["conversation"]["messages"].is_array(),
+        "{details}"
+    );
+    assert!(
+        details_list[1]["responseContent"]["blocks"].is_array(),
+        "{details}"
+    );
+
+    for output in [&json, &text, &jsonl, &har.to_string(), &details] {
         assert!(
             !output.contains(FAKE_ANTHROPIC_KEY),
             "the planted key was printed: {output}"

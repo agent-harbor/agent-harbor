@@ -11,28 +11,45 @@ This directory contains the installation scripts for Agent Harbor.
 **Usage:**
 
 ```bash
-curl -fsSL https://install.agent-harbor.com/install.sh | bash
+curl -fsSL https://install.agent-harbor.com/install.sh | sh
 ```
 
-The canonical install script (`install.sh`) serves as a dispatcher that:
+The served file is a bundle of this directory, made by
+`scripts/bundle-install-script.sh`: the POSIX `sh` entry (`posix-entry.sh`)
+followed by the bash installer, so it runs under whatever `sh` is (dash on
+Debian and Ubuntu, busybox on Alpine). Without bash it installs bash on Alpine,
+after confirmation, and stops elsewhere.
+
+The canonical install script (`install.sh`) is the one dispatcher, in this
+directory and in the bundle. It:
 
 1. Detects the user's platform (Linux distribution or macOS)
-2. Offers installation method choice on Linux (Nix or native package manager)
-3. Delegates to the appropriate installation method
+2. Takes the one route for that host (there is no method choice)
+3. Delegates to the native installation (`install-native.sh`), or on NixOS
+   prints the NixOS module configuration
 
 ### Linux Installation
 
-On Linux, users can choose between:
+On Linux the script installs the **native packages**, whether or not the host
+has Nix:
 
-1. **Native packages** (`--native` flag, default for most distros):
-   - Uses platform-specific package managers (apt, yum, pacman, apk)
-   - Downloads pre-built .deb, .rpm, .pkg.tar.zst, or .apk packages
-   - Automatic updates via package manager
+- Uses platform-specific package managers (apt, dnf/yum, pacman, apk)
+- Downloads pre-built .deb, .rpm, .pkg.tar.zst, or .apk packages
+- Brings the system services (the snapshot daemon's systemd units and group)
+- Automatic updates via package manager
 
-2. **Nix** (`--nix` flag):
-   - Uses the Nix package manager
-   - Optionally uses Attic binary cache for faster installation
-   - Reproducible, isolated installation
+### NixOS
+
+On NixOS the script installs nothing. It prints how to enable the
+`services.agent-harbor` NixOS module of the
+[agent-harbor/nixpkgs](https://github.com/agent-harbor/nixpkgs#installing) fork
+(a flake input on the fork's channel branch, then
+`services.agent-harbor.enable = true;`).
+
+The installer's former Nix route (`--nix`, `--with-agents`, `--without-agents`,
+`INSTALL_MODE=nix`) never installed the system services Agent Harbor needs and
+was retired: those options exit with status 2 before any change. `--native`
+and `--auto` are still accepted and change nothing.
 
 ### macOS Installation
 
@@ -43,7 +60,7 @@ On macOS, installation is always via **DMG** (native app bundle):
 - CLI binaries bundled at `/Applications/Agent Harbor.app/Contents/Resources/cli/`
 - Daemon and CLI symlink can be set up via GUI wizard or install script
 
-**Note:** Nix installation is **not used on macOS** by default. The DMG approach provides:
+**Note:** The install script does not use Nix on macOS. The DMG approach provides:
 
 - Native macOS integration
 - System extension (FSKit) support
@@ -54,9 +71,9 @@ On macOS, installation is always via **DMG** (native app bundle):
 
 ### Scripts
 
+- **posix-entry.sh** - The bundle's POSIX `sh` entry, which finds bash and runs the installer
 - **install.sh** - Canonical dispatcher script
-- **install-native.sh** - Native package installation (Linux)
-- **install-nix.sh** - Nix-based installation (Linux, optional on macOS)
+- **install-native.sh** - Native package installation (Linux) and the DMG (macOS)
 
 ### Libraries
 
@@ -64,22 +81,10 @@ On macOS, installation is always via **DMG** (native app bundle):
 
 ## macOS Daemon Setup
 
-### Automatic Installation
-
-When using `install-nix.sh` on macOS (e.g., for development), the snapshot daemon is automatically installed as a LaunchDaemon:
-
-```bash
-# During install-nix.sh execution:
-sudo ah-fs-snapshots-daemon install
-```
-
-This happens automatically after the CLI binary is installed, using the existing `sudo` context to avoid redundant privilege prompts.
-
-**Implementation:** `lib/common.sh` - `setup_snapshot_daemon_launchd_for_macos()` function
-
 ### Manual Installation
 
-If the daemon was not installed automatically, users can install it manually:
+The install script does not install the daemon on macOS. Users can install it
+manually:
 
 ```bash
 sudo ah-fs-snapshots-daemon install
@@ -101,18 +106,21 @@ ls /var/run/agent-harbor/
 
 ## Testing
 
-Run the install script test suite:
+The install script's tests run the bundle and `install.sh` on faked hosts
+(fake package managers on a closed `PATH`; no packages are installed). They
+need the dev shell, which provides dash and busybox:
 
 ```bash
-./scripts/test-install.sh
+just test-install-script-posix-entry     # runs under dash, busybox sh and bash
+just test-install-script-one-dispatcher  # the bundle's dispatcher is install.sh's
+just test-install-script-native-routes   # distribution detection, plans, --dry-run, verification
+just test-install-script-ci-contract     # CI runs the served script
+just test-install-script-intel-macos     # an Intel Mac is refused
 ```
 
-This verifies:
-
-- Daemon installation function exists in common.sh
-- Daemon setup is called in install scripts
-- Daemon installation logic is valid (macOS)
-- Daemon status checks (manual verification)
+`scripts/verify-install-script-e2e.sh` pipes the bundle into `sh` in real
+distribution containers against test repositories (ci.yml "Verify the install
+script").
 
 ## Development
 

@@ -144,7 +144,7 @@
     - [ ] A base-relative diff: =ah session diff --base [<rev>]= and =GET /sessions/{id}/diff?base=<rev>=, against the merge base with the landing branch (committed work included), over all three diff paths.
     - [ ] =specs/Scenario-Format.md=: fleet scenarios (several sessions with their own timelines, plus fleet-level events: a session started elsewhere, status changes, inbox items, initiative progress, test-run events), played by the mock server.
     - [ ] =specs/Input-Commands.md= (FES-AREQ1..5, committed with this plan as =status: proposed=): get the operator's confirmation and settle its Open Decisions, first D1 (how input commands share the launcher's =/= with workflows).
-    - [ ] Get the operator's confirmation of FES-AREQ6 (suggested UI actions, =specs/UI-Introspection-and-Steering-Broker.md=), FES-AREQ7 (inbox auto-switch, =specs/Inbox-Prioritization.md=), FES-AREQ8 (gaze context, =specs/Voice-Channel.md=) and the Initiative entry of =specs/Glossary.md=.
+    - [ ] Get the operator's confirmation of FES-AREQ6 (suggested UI actions, =specs/UI-Introspection-and-Steering-Broker.md=), FES-AREQ7 (inbox auto-switch, =specs/Inbox-Prioritization.md=), FES-AREQ8 (gaze context, =specs/Eye-Tracking.md=; reworded and confirmed 2026-11-21 by Zahary Karadjov) and the Initiative entry of =specs/Glossary.md=.
     - [ ] Record the moves of this plan's Introduction in the FCM file (FM5, FM9: "delivered by FES-M12 / FES-M13"; FM10: reads FES-M3) and the UI-Broker file (M4: =ah agent ui presence --json= delivered by FES-M5). Re-point or retire the moved deliverables' verification entries there (FM5's =test_milestone_parser_all_three_wiki_layouts_and_review_record= becomes FES-M12's =test_milestone_parser_all_three_layouts_and_review_record=; FM9's cursor tests become FES-M13's), so no plan demands a test under a second name.
     - [ ] Every changed spec has a =*** Spec Changes= entry with =approval: approved … (feedback <id>)=, or the milestone stays =partially_completed=.
 
@@ -622,7 +622,7 @@
 *** Deliverables
     - [ ] =suggest_actions= in the UI broker (FES-AREQ6): front-end descriptors advertise an action vocabulary; a suggestion is delivered to the active front-end as one approval card; =auto_approve_actions= performs listed actions without the card and records them in the session's activity; an unadvertised action is refused.
     - [ ] Inbox auto-switch (FES-AREQ7) in the WebUI and the TUI: after the operator's own action takes the item on screen out of its waiting state, move to the next item with its input box focused; never while typing; off by default.
-    - [ ] Gaze context (FES-AREQ8): the REST and voice-call surfaces accept a front-end's semantic gaze records for a span and deliver them with the transcript to the manager.
+    - [ ] Gaze context (FES-AREQ8, =specs/Eye-Tracking.md=): the transcription and voice-call surfaces accept a front-end's semantic gaze records for an utterance's span, deliver them with the transcript, and give them to the ASR prompt, correction and anchoring steps.
 
 *** Verification
     - test_name: test_suggest_actions_approval_and_auto_approve

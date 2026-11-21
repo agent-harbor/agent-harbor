@@ -54,6 +54,8 @@ pub enum RefusalReason {
     EnforcedPathIsolation,
     /// `cache.mode` is neither `composable` nor `whole-workspace`.
     UnknownCacheMode,
+    /// `cache.backend` is not a well-formed backend id.
+    InvalidCacheBackend,
     /// A tracked branch the membership rules refuse.
     InvalidTrackedRef,
     /// A recipe command with no program.
@@ -74,6 +76,7 @@ impl RefusalReason {
             RefusalReason::PathOutsideRepository => "path-outside-repository",
             RefusalReason::EnforcedPathIsolation => "enforced-path-isolation",
             RefusalReason::UnknownCacheMode => "unknown-cache-mode",
+            RefusalReason::InvalidCacheBackend => "invalid-cache-backend",
             RefusalReason::InvalidTrackedRef => "invalid-tracked-ref",
             RefusalReason::InvalidRecipe => "invalid-recipe",
         }
@@ -175,6 +178,10 @@ pub struct StartingPointDefinition {
     pub recipe: Recipe,
     /// The cache algebra mode.
     pub cache_mode: CacheMode,
+    /// The registered cache backend the definition declares
+    /// (`cache.backend`); `None` is the backend Agent Harbor ships for the
+    /// mode.
+    pub cache_backend: Option<String>,
     /// Tracked refs declared by the definition (repository id → branches);
     /// `None` means the plan's `track` of each closure repository.
     pub track: Option<BTreeMap<String, Vec<String>>>,
@@ -383,6 +390,18 @@ fn validate_body(
         }
     };
 
+    let cache_backend = body.cache.as_ref().and_then(|cache| cache.backend.clone());
+    if let Some(id) = cache_backend
+        .as_deref()
+        .filter(|id| !ah_cache_algebra::registry::valid_backend_id(id))
+    {
+        refusals.push(DefinitionRefusal::new(
+            "cache.backend",
+            RefusalReason::InvalidCacheBackend,
+            format!("{id:?} is not a backend id (lowercase letters, digits, `.`, `_`, `-`)"),
+        ));
+    }
+
     if let Some(track) = &body.track {
         for (repository, branches) in track {
             if !valid_id(repository) {
@@ -427,6 +446,7 @@ fn validate_body(
             toolchain: recipe.toolchain,
         },
         cache_mode,
+        cache_backend,
         track: body.track.clone(),
         body,
     })

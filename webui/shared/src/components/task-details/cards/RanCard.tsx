@@ -59,6 +59,8 @@ export interface PipelineStage {
  * Props for the RanCard component.
  */
 export interface RanCardProps {
+  /** The row's index in the feed: every other row gets a faint tint (ActivityCard). */
+  index?: number | undefined;
   /** The command that was executed */
   command: string;
   /** Command output (stdout/stderr combined) */
@@ -77,6 +79,8 @@ export interface RanCardProps {
   onStop?: () => void;
   /** Sender name for the activity card header */
   senderName?: string;
+  /** The sender's tooltip: the full model id behind a model's name. */
+  senderTitle?: string | undefined;
   /**
    * Click-to-open link spans resolved for the command `output` (activity spans,
    * char ranges into the full `output` text). Detected file paths in the output
@@ -574,9 +578,12 @@ export function RanCard(props: RanCardProps): JSX.Element {
 
   return (
     <ActivityCard
+      index={props.index}
       type="ran"
       title={title()}
+      titleInBody
       senderName={props.senderName}
+      senderTitle={props.senderTitle}
       actionLabel={
         props.pipelineStages
           ? `ran ${(props.command.split('|')[0] ?? '').trim().split(' ')[0]}...`

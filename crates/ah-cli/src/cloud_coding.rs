@@ -1471,6 +1471,9 @@ mod electron_rpc_timeout_tests {
     /// starts hundreds of fresh test binaries and stand-ins queues the
     /// stand-in's first exec past the client's 10 s wait for `ready`, which
     /// read as the code under test failing.
+    ///
+    /// Every caller is a Unix-only case.
+    #[cfg(unix)]
     pub(super) fn fake_electron(script: &str, args: &[String]) -> ElectronLaunchConfig {
         let mut pre_args = vec![
             "-c".to_string(),
@@ -2098,6 +2101,8 @@ mod site_modes_fail_closed_tests {
     use super::{ensure_rpc_params_site_modes_readable, rpc_params_profile_dirs};
     use serde_json::json;
     use std::path::PathBuf;
+    // Only the Unix-only fake-host case waits.
+    #[cfg(unix)]
     use std::time::Duration;
 
     /// Every field a host request names a profile by is checked, including
@@ -2287,6 +2292,100 @@ fn append_cdp_loopback_flags(cmd: &mut Command) {
     cmd.arg("--remote-debugging-address=127.0.0.1");
 }
 
+/// The Electron automation host's command as `ah` starts it, before its
+/// `--automation-mode` and host arguments: the app, the display session's
+/// environment and flags, the app-entry variables, the loopback CDP flags and
+/// its own process group ([`ElectronRpcClient::spawn_with_host_args`]).
+fn automation_host_command(
+    config: &ElectronLaunchConfig,
+    display_session: &crate::display_session::DisplaySession,
+) -> Command {
+    let mut cmd = Command::new(&config.binary_path);
+    for arg in &config.pre_args {
+        cmd.arg(arg);
+    }
+
+    // Apply display session env vars (sets WAYLAND_DISPLAY when a nested
+    // compositor was launched for headless operation).
+    display_session.apply_env(&mut cmd);
+
+    // On headless / GPU-less hosts, pass software-rendering and
+    // headless-safe Chromium flags (SwiftShader software GL + --no-zygote) so
+    // Electron's startup does not hang before `app.whenReady()` while still
+    // providing a working WebGL context. This is a no-op on hardware-accelerated
+    // desktops. See `DisplaySession::chromium_flags`.
+    for flag in display_session.electron_automation_flags() {
+        cmd.arg(flag);
+    }
+
+    // Tell the TypeScript PlaywrightManager where to find the Electron
+    // binary and app entry for launching the automation BrowserWindow.
+    // In nix devshells there's no node_modules/electron, so the binary
+    // path must be passed explicitly. We also set ELECTRON_APP_ROOT and
+    // ELECTRON_APP_ENTRY because the TypeScript __dirname-based repo
+    // root calculation can be incorrect depending on the checkout path.
+    cmd.env("ELECTRON_EXECUTABLE", &config.binary_path);
+    if let Some(app_dir) = config.pre_args.first() {
+        cmd.env("ELECTRON_APP_ROOT", app_dir);
+        let entry = std::path::Path::new(app_dir).join("dist-electron").join("index.js");
+        cmd.env("ELECTRON_APP_ENTRY", &entry);
+    }
+
+    // Enable Chrome DevTools Protocol so Playwright can connect to this
+    // Electron instance via connectOverCDP() while keeping the debugging
+    // listener pinned to loopback.
+    append_cdp_loopback_flags(&mut cmd);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+
+        // Electron can leave Chromium helper children behind when the RPC
+        // path wedges. A dedicated process group lets CLI command timeouts
+        // terminate the whole automation host instead of only the parent.
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setpgid(0, 0) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
+
+    cmd
+}
+
+/// A command that starts the Electron automation host for an Agent Browser
+/// Profile exactly as `ah` does ([`ElectronRpcClient::spawn`]), with the
+/// display session it renders into (on a headless Linux machine, a nested
+/// compositor this value keeps alive), for end-to-end tests that speak the
+/// host's stdio JSON-RPC themselves. The caller adds the environment it
+/// needs, sets stdio and spawns [`Self::command`]; keep the value alive for
+/// the host's lifetime.
+pub struct AutomationHostCommand {
+    pub command: Command,
+    _display: crate::display_session::DisplaySession,
+}
+
+impl AutomationHostCommand {
+    /// The command for `profile_path`, resolving the Electron app as `ah`
+    /// does from the current directory.
+    pub fn for_profile(profile_path: &std::path::Path) -> Result<Self> {
+        let config = find_electron_for_automation().context("finding Electron automation host")?;
+        let display = crate::display_session::DisplaySession::ensure()
+            .context("ensuring display session for Electron")?;
+        let mut command = automation_host_command(&config, &display);
+        command
+            .arg("--automation-mode")
+            .arg(format!("--profile-path={}", profile_path.display()));
+        Ok(Self {
+            command,
+            _display: display,
+        })
+    }
+}
+
 impl ElectronRpcClient {
     /// Spawn Electron in automation mode and create an RPC client.
     ///
@@ -2317,59 +2416,7 @@ impl ElectronRpcClient {
         host_args: &[String],
         display_session: &crate::display_session::DisplaySession,
     ) -> Result<Self> {
-        let mut cmd = Command::new(&config.binary_path);
-        for arg in &config.pre_args {
-            cmd.arg(arg);
-        }
-
-        // Apply display session env vars (sets WAYLAND_DISPLAY when a nested
-        // compositor was launched for headless operation).
-        display_session.apply_env(&mut cmd);
-
-        // On headless / GPU-less hosts, pass software-rendering and
-        // headless-safe Chromium flags (SwiftShader software GL + --no-zygote) so
-        // Electron's startup does not hang before `app.whenReady()` while still
-        // providing a working WebGL context. This is a no-op on hardware-accelerated
-        // desktops. See `DisplaySession::chromium_flags`.
-        for flag in display_session.electron_automation_flags() {
-            cmd.arg(flag);
-        }
-
-        // Tell the TypeScript PlaywrightManager where to find the Electron
-        // binary and app entry for launching the automation BrowserWindow.
-        // In nix devshells there's no node_modules/electron, so the binary
-        // path must be passed explicitly. We also set ELECTRON_APP_ROOT and
-        // ELECTRON_APP_ENTRY because the TypeScript __dirname-based repo
-        // root calculation can be incorrect depending on the checkout path.
-        cmd.env("ELECTRON_EXECUTABLE", &config.binary_path);
-        if let Some(app_dir) = config.pre_args.first() {
-            cmd.env("ELECTRON_APP_ROOT", app_dir);
-            let entry = std::path::Path::new(app_dir).join("dist-electron").join("index.js");
-            cmd.env("ELECTRON_APP_ENTRY", &entry);
-        }
-
-        // Enable Chrome DevTools Protocol so Playwright can connect to this
-        // Electron instance via connectOverCDP() while keeping the debugging
-        // listener pinned to loopback.
-        append_cdp_loopback_flags(&mut cmd);
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-
-            // Electron can leave Chromium helper children behind when the RPC
-            // path wedges. A dedicated process group lets CLI command timeouts
-            // terminate the whole automation host instead of only the parent.
-            unsafe {
-                cmd.pre_exec(|| {
-                    if libc::setpgid(0, 0) == -1 {
-                        return Err(std::io::Error::last_os_error());
-                    }
-                    Ok(())
-                });
-            }
-        }
-
+        let mut cmd = automation_host_command(config, display_session);
         let mut child = cmd
             .arg("--automation-mode")
             .args(host_args)

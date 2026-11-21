@@ -241,36 +241,71 @@ QUIC fleet gateway (default UDP port `9443`, authenticated via the hub's SVID CA
 supports three TLS modes selected automatically from first-boot parameters (`cloud-init` / stack
 inputs):
 
+### Mode selection
+
+The mode is chosen once, from the first-boot parameters, and is an option of the
+hub's NixOS module (`services.agent-harbor.fleet-hub.tls`), which a launcher's
+stack parameters set (`AH_PUBLIC_DOMAIN` becomes `tls.publicDomain`,
+`AH_ACME_EMAIL` becomes `tls.acmeEmail`, the certificate and key paths or
+secrets become `tls.custom.certificateFile` / `tls.custom.keyFile`). With
+`tls.mode` left unset the module selects: **custom** when an operator
+certificate is given, else **acme** when a public domain is given, else
+**internal-ca**. `tls.mode` forces one. The load balancer module
+(`ah-load-balancer.nix`, nginx) implements all three as `tls.mode`; the hub
+module turns it on in front of the loopback REST listener
+(`rest.host = "127.0.0.1"`, which the module requires with TLS), so HTTPS is the
+only way in.
+
 ### Mode 1: Public Domain with Automatic ACME (`tls_mode = "acme"`)
 
 Activated whenever the operator provides a public DNS hostname (`AH_PUBLIC_DOMAIN=ah.example.com`)
-and an optional ACME contact email (`AH_ACME_EMAIL=ops@example.com`):
+and an ACME contact email (`AH_ACME_EMAIL=ops@example.com`):
 
-1. The reverse proxy (`ah-load-balancer` / Caddy) binds TCP ports `80` and `443`.
+1. The reverse proxy (`ah-load-balancer`, nginx) binds TCP ports `80` and `443`.
 2. Port `80` serves ACME HTTP-01 challenges and redirects all other traffic (`308 Permanent Redirect`)
    to `https://<AH_PUBLIC_DOMAIN>`.
-3. Port `443` negotiates TLS 1.3 / TLS 1.2 via Let's Encrypt (HTTP-01 or TLS-ALPN-01) and proxies
-   `/api/*`, `/badges/*`, and WebUI routes (including SSE and WebSocket attach upgrades) to the
-   local `ah server start` listener on `127.0.0.1:3000`.
+3. Port `443` negotiates TLS 1.3 / TLS 1.2 with a Let's Encrypt certificate (HTTP-01, through NixOS's
+   ACME module) and proxies `/api/*`, `/badges/*`, and WebUI routes (including SSE and WebSocket
+   attach upgrades) to the local `ah server start` listener on `127.0.0.1:3001` (the module's
+   `rest.port`).
+
+The contact email is required (amended M2): NixOS's ACME module refuses to register an account
+without one, so a launcher whose user supplies none must supply its own address. TLS-ALPN-01 is not
+offered (amended M2): the nginx and NixOS ACME path validates by HTTP-01 only.
 
 ### Mode 2: Raw IP or Tailnet Hostname with Internal CA (`tls_mode = "internal-ca"`)
 
-Activated automatically when `AH_PUBLIC_DOMAIN` is omitted (for example, launching on a raw EC2 /
-Hetzner IP address or a Tailscale / NetBird tailnet IP):
+Activated automatically when no public domain and no operator certificate is given (for example,
+launching on a raw EC2 / Hetzner IP address or a Tailscale / NetBird tailnet IP):
 
-1. On first boot, `ah-hub-first-boot.service` generates a dedicated TLS Root CA
-   (`/var/lib/ah/identity/tls-internal/root-ca.crt`) and a leaf certificate carrying Subject
-   Alternative Names (SANs) for the instance's public IPv4/IPv6 addresses, private VPC IP, and
-   discovered hostname.
-2. The SHA-256 SPKI fingerprint of `root-ca.crt` is encoded directly into the initial bootstrap
-   token (`bootstrap_v1_<token>_fp_<sha256>`) so `ah login --server https://<ip> --bootstrap-token ...`
-   verifies and pins the hub's TLS root certificate on first contact without insecure
-   `--insecure-skip-tls-verify` flags.
+1. On first boot, `ah-hub-tls-internal.service` (a oneshot as the hub's account, ordered before
+   `ah-hub-first-boot.service` and `nginx.service`, which require it) runs `ah server tls-internal`,
+   which generates a dedicated TLS root CA in `/var/lib/ah/identity/tls-internal/` (`root-ca.crt`,
+   `root-ca.key`) and a server certificate carrying Subject Alternative Names for the machine's host
+   name, the global addresses of its network interfaces (private VPC IP, tailnet IP) and the
+   addresses the launcher passes (`tls.internalCa.extraSans`, or `AH_TLS_SANS` in
+   `/etc/ah/hub-tls.env`): the public IPv4/IPv6 address a cloud NATs to the instance is on no
+   interface, so the launcher supplies it. The server certificate and its key are
+   `server-chain.crt` (the certificate followed by the root) and `server.key`. nginx serves that
+   chain, handed to it as systemd credentials because the files are the hub account's, so the TLS
+   server presents the root and a client can pin it without a second request.
+2. The root is never replaced while its files exist (replacing it would invalidate every pinned
+   client). The server certificate is valid two years and is re-issued, by the same command run
+   weekly by `ah-hub-tls-internal-renew.timer` (which restarts nginx onto the new certificate), when
+   it is within 60 days of expiry or when the machine's addresses changed.
+3. The SHA-256 SPKI fingerprint of `root-ca.crt` is encoded directly into the initial bootstrap
+   token (`bootstrap_v1_<token>_fp_<sha256>`; `ah server bootstrap-token --init --tls-ca-cert-file
+root-ca.crt`) so `ah login --server https://<ip> --bootstrap-token ...` verifies and pins the
+   hub's TLS root certificate on first contact without insecure `--insecure-skip-tls-verify` flags.
+   `ah login` verifies the server's certificate for the address it was given against that root, as
+   specified in § CLI & WebUI Redemption below.
 
 ### Mode 3: Operator-Supplied Certificate (`tls_mode = "custom"`)
 
 Activated when TLS certificate and private key PEM paths or cloud secret ARNs are passed via
-stack parameters.
+stack parameters. The files are handed to nginx as systemd credentials (they may be readable by
+root only), and the certificate is served as given. No CA is generated and the bootstrap token
+carries no `_fp_` suffix; the operator's certificate must be trusted by the clients' system store.
 
 ---
 
@@ -319,8 +354,19 @@ ah login --server https://ah.example.com --bootstrap-token bootstrap_v1_...
 ```
 
 1. **TLS Pin Verification**: If the token contains an `_fp_<sha256>` suffix (`internal-ca` mode),
-   `ah-cli` verifies that the server's presented TLS certificate chain anchors to the matching
-   CA fingerprint and stores the CA certificate under `~/.config/agent-harbor/certs/<server>.crt`.
+   `ah-cli` verifies the connection that carries the redemption against the pin and against nothing
+   else: the chain the server presents must contain a certificate whose SHA-256 SPKI fingerprint is
+   the pinned value, and the server's certificate must validate against that certificate as the sole
+   trust anchor for the host or IP address the user gave (SAN match, validity, signature), so the
+   system's roots play no part. A chain without the pinned certificate, a server certificate that
+   does not validate against it for the address, a different fingerprint, or a malformed pin fails
+   the TLS handshake before any HTTP request, so the token is never sent: the command exits non-zero
+   naming the pin, the hub's token is unconsumed and nothing is written on the workstation. On
+   success the pinned certificate is stored under `~/.config/agent-harbor/certs/<server>.crt` (the
+   directory of the user configuration, `0600`) and the `[servers.<name>]` entry references it as
+   `ca_cert_file`, which every later REST client of that server trusts in addition to the system
+   roots ([Configuration.md](Configuration.md) § servers catalog). A token without `_fp_` (ACME or
+   custom mode) is redeemed over a connection verified by the system's roots, as before.
 2. **Atomic Redemption**: `ah-cli` calls `POST /api/v1/auth/bootstrap-token/redeem` with the
    bootstrap token and the workstation's hostname.
 3. **Server State Transition**:
@@ -356,8 +402,9 @@ ah login --server https://ah.example.com --bootstrap-token bootstrap_v1_...
      first executor. The command line, flag disambiguation against the executor enrollment token
      and failure messages are specified in
      [`CLI/login.md` § Claiming a new hub](CLI/login.md#claiming-a-new-hub).
-   - Until M2 lands the TLS pin check of step 1, `ah login` refuses a token that carries a
-     `_fp_` suffix, and sends a token over plain `http://` only to a loopback host.
+   - `ah login` sends a token over plain `http://` only to a loopback host (an SSH tunnel to the
+     hub's loopback listener); there is no TLS handshake to pin on that connection, so a `_fp_`
+     suffix is validated but has nothing to verify, and no CA is stored.
 
 ---
 
@@ -380,68 +427,260 @@ validity, Terraform `validate`/`plan` cleanliness, and end-to-end bootstrap payl
     with `DeletionPolicy: Retain` on stack deletion.
   - Security Group opening TCP `22` (configurable CIDR), TCP `80`/`443` (HTTPS/ACME), and UDP
     `9443` (QUIC fleet gateway).
-  - Elastic IP (optional when `DomainName` is linked via Route 53 alias/A record).
+  - Elastic IP, always allocated and associated (amended M3): its address is the public address
+    the internal-CA certificate must cover (see Mode 2), and it survives a stop/start, so a
+    `DomainName` record (Route 53 or other) can point at it. A stack output names it.
+- **Image mapping**: the template resolves the AMI through the public SSM parameter
+  `/agent-harbor/oss-hub/ami/<arch>/latest` (`x86_64` or `arm64`), which the image-publishing
+  pipeline maintains (amended M3; a template cannot carry a current per-region AMI table). The
+  default instance type per architecture is `t3.medium` / `t4g.medium`. The mapping is
+  `LAUNCHER_IMAGES` in `crates/ah-cloud-bootstrap/src/launcher.rs`, and the validation test
+  checks the templates against it.
 
 ### 2. Google Cloud Platform (GCP)
 
 - **Artifacts**:
-  - Public GCE image family `agent-harbor-oss-hub` (`x86_64` and `arm64` T2A).
+  - Public GCE image families `agent-harbor-oss-hub` (`x86_64`) and `agent-harbor-oss-hub-arm64`
+    (T2A) in the image project `agent-harbor-images` (amended M3: an image family holds one
+    architecture, so the two architectures are two families; the project name is provisional).
   - Google Cloud Console Click-to-Deploy / Infrastructure Manager template:
     `packaging/cloud-launchers/gcp/deployment.yaml`.
   - Terraform module: `packaging/cloud-launchers/terraform/gcp/`.
 - **Provisioned Resources**:
   - GCE VM (`e2-standard-2` default) with Shielded VM (Secure Boot + vTPM) enabled.
-  - Regional Persistent Disk (`pd-ssd` / `hyperdisk-balanced`, `100 GiB`) attached with
-    `auto_delete = false` and mounted at `/var/lib/ah`.
-  - VPC firewall rules for TCP `80`/`443` and UDP `9443`.
+  - Persistent Disk (`pd-ssd`, `100 GiB`) attached under the device name `ah-data` (the guest's
+    `/dev/disk/by-id/google-ah-data`) with `auto_delete = false` and mounted at `/var/lib/ah`.
+    The disk is zonal, not regional (amended M3: the hub is one instance, and a regional disk
+    needs a replica-zone pair and an instance in one of them; high availability is out of
+    scope). Retention: the Terraform module sets `prevent_destroy` on the disk. Deployment
+    Manager has no per-resource retain setting, so deleting a deployment deletes the disk unless
+    the delete runs with `--delete-policy=ABANDON`; the config says so beside the disk.
+  - VPC firewall rules for TCP `22` (a required source range), `80`/`443` and UDP `9443`. A
+    static external address is reserved and given to the instance for the same reason as on AWS.
+
+### First-boot UserData (AWS, GCP, Azure, OCI, Hetzner and DigitalOcean)
+
+The launcher passes the instance a cloud-config document (AWS `UserData`, GCE `user-data`
+metadata, Hetzner and DigitalOcean `user_data`) that `render_launcher_cloud_config` in `crates/ah-cloud-bootstrap` renders and every
+template embeds; the validation test compares each template's document with the crate's. It
+writes:
+
+- `/var/lib/ah/bootstrap.json`: the hub's own `BootstrapPayload` (Cloud-VM-Bootstrap-Wire.md §2).
+  The hub is its own server, so the payload enrolls over loopback (`https://127.0.0.1`, fleet
+  `https://127.0.0.1:9443`) with the platform's instance identity (`iid_aws` / `iid_gcp` / `iid_azure` / `iid_oci`), an
+  empty TLS pin (the hub's certificate does not exist yet), tenant `self-hosted`, project
+  `default`, and the operator's SSH public key as the creator credential (user `admin`, limited
+  to the SSH source CIDR). Hetzner and DigitalOcean offer no signed instance identity (their
+  metadata service is unauthenticated), so their payload names `jwt_token`, the only method those
+  platforms support, with no token: the hub enrolls itself over loopback and its first-boot unit
+  mints the credential (amended M5).
+- `/etc/ah/hub-tls.env` (`AH_TLS_SANS`: the instance's public address, then the extra
+  addresses), which the hub's certificate unit already reads.
+- `/etc/ah/hub-launcher.env` (`AH_TLS_MODE`, `AH_PUBLIC_DOMAIN`, `AH_ACME_EMAIL`,
+  `AH_TLS_CUSTOM_CERT_FILE`, `AH_TLS_CUSTOM_KEY_FILE`): the stack parameters that become
+  `tls.mode`, `tls.publicDomain`, `tls.acmeEmail` and `tls.custom.*`
+  (`LauncherParams::nixos_tls_options` is the one place that mapping lives). The image's
+  first-boot unit must read this file to apply the TLS options; that unit is image work
+  not yet done, so today the file is the launcher's half of the contract.
+- `fs_setup` for the data volume: an `ext4` file system labelled `ah-data` on the attached
+  device, created only when the device holds no file system, so a retained volume re-attached to
+  a new instance keeps its contents. Hetzner and DigitalOcean name no device in advance (a
+  volume appears as `/dev/disk/by-id/scsi-0HC_Volume_<id>` or `scsi-0DO_Volume_<name>`), so
+  their document has no `fs_setup`; it writes `/etc/ah/ah-hub-volume-mount.sh` and
+  `ah-hub-volume-mount.service` instead and enables the unit with `runcmd` (amended M5; see
+  sections 4 and 5).
+
+Every value is restricted to characters that cannot inject lines into the environment files,
+and a launcher refuses what the module would refuse (ACME without a domain and an email, a lone
+certificate or key). The document stays well under 4 KiB (AWS's in-band limit of this crate is
+8 KiB, EC2's own 16 KiB in base64), except on Hetzner and DigitalOcean, where it carries the
+mount script and stays under 12 KiB (their limits are 32 and 64 KiB; amended M5).
+
+Operator-supplied certificates are given as file paths only; fetching them from a cloud secret
+(an ARN) is not implemented.
 
 ### 3. Microsoft Azure
 
 - **Artifacts**:
-  - Azure Community Gallery image (`AgentHarborOssHub`, Gen2 VM `x86_64` and `arm64`).
+  - Azure Community Gallery image definitions `AgentHarborOssHub` (`x86_64`) and
+    `AgentHarborOssHub-arm64` (Gen2 VM; amended M4: a gallery image definition holds one
+    architecture, so there are two; the gallery's public name `agent-harbor-images` is
+    provisional).
   - ARM / Bicep template: `packaging/cloud-launchers/azure/main.bicep` and compiled
-    `packaging/cloud-launchers/azure/main.json` powering the **Deploy to Azure** 1-click
-    portal button.
+    `packaging/cloud-launchers/azure/azuredeploy.json` (amended M4: the file name the Deploy to
+    Azure button's `templateUri` points at) powering the **Deploy to Azure** 1-click portal
+    button.
   - Terraform module: `packaging/cloud-launchers/terraform/azure/`.
 - **Provisioned Resources**:
-  - Azure Linux VM (`Standard_B2s_v2` / `Standard_D2s_v5`) with Trusted Launch.
-  - Managed Disk (`Premium_LRS`, `100 GiB`, `lun = 0`) mounted at `/var/lib/ah`.
-  - Network Security Group + Standard Static Public IP + optional Azure DNS label.
+  - Azure Linux VM (`Standard_B2s_v2` default, `x86_64`; `Standard_D2s_v5`, or the Ampere
+    `Standard_D2ps_v5` with the arm64 image) with Trusted Launch (Secure Boot + vTPM) and
+    password login disabled. The admin account is `azureuser` (amended M4: Azure reserves
+    `admin`); the first-boot payload's `admin` break-glass user is created in the guest.
+  - Managed Disk (`Premium_LRS`, `100 GiB`, `lun = 0`) of its own, attached with
+    `deleteOption: Detach`, seen in the guest as `/dev/disk/azure/scsi1/lun0` and mounted at
+    `/var/lib/ah`. Retention: deleting the VM keeps the disk and the Terraform module sets
+    `prevent_destroy`; deleting the resource group deletes the disk (amended M4: the template
+    says so beside the disk and asks to delete the VM, not the group).
+  - Network Security Group (TCP `22` from the required `SshCidr`, `80`, `443`, UDP `9443`) +
+    Standard Static Public IP + optional Azure DNS label.
+  - The first-boot document is the VM's `customData` (base64). The Public IP's address is
+    known when the VM is created, so it leads `AH_TLS_SANS` as on AWS and GCP. Bicep has no
+    pattern constraint, so the Bicep/ARM template rejects values containing characters that
+    could break out of the document (a denylist, failing the deployment while it is evaluated);
+    the Terraform module uses the same allowlists as the other clouds.
 
 ### 4. Hetzner Cloud
 
 - **Artifacts**:
-  - Portable Cloud-Init 1-click bundle: `packaging/cloud-launchers/hetzner/cloud-init.yaml`.
-  - `hcloud` CLI one-command launcher script: `packaging/cloud-launchers/hetzner/launch-hcloud.sh`.
+  - Portable Cloud-Init 1-click bundle: `packaging/cloud-launchers/hetzner/cloud-init.yaml`
+    (its `__AH_*__` markers are replaced by the operator or by the script).
+  - `hcloud` CLI one-command launcher script: `packaging/cloud-launchers/hetzner/launch-hcloud.sh`
+    (`--dry-run` validates and renders without running any `hcloud` command).
   - Terraform module: `packaging/cloud-launchers/terraform/hetzner/`.
+  - The appliance image is the newest snapshot labelled `agent-harbor-image=oss-hub-x86_64` or
+    `agent-harbor-image=oss-hub-arm64` (amended M5: Hetzner snapshots have no names; the label
+    values are provisional until the image pipeline publishes them).
 - **Provisioned Resources**:
-  - Hetzner Cloud Server (`cpx21` `x86_64` or `cax21` Ampere `arm64`).
-  - Hetzner Cloud Volume (`100 GiB`, `automount = false`, formatted and mounted at `/var/lib/ah`
-    by `ah-hub-volume-mount.service`).
-  - Hetzner Cloud Firewall allowing TCP `22`, `80`, `443`, and UDP `9443`.
+  - Hetzner Cloud Server (`cpx21` `x86_64` or `cax21` Ampere `arm64`) with a primary IPv4
+    created first (amended M5: the address is then known before the server, so it leads
+    `AH_TLS_SANS` as on AWS; it is not deleted with the server).
+  - Hetzner Cloud Volume (`100 GiB`, `automount = false`, not formatted by Hetzner; the guest's
+    `ah-hub-volume-mount.service` finds it by label `ah-data` or by
+    `/dev/disk/by-id/scsi-0HC_Volume_*`, creates an `ext4` file system labelled `ah-data` only
+    when the device holds no file system or partition table, and mounts it at `/var/lib/ah`
+    on every boot; amended M5). The Terraform module sets `prevent_destroy` on the Volume,
+    and deleting the server never removes it.
+  - Hetzner Cloud Firewall allowing TCP `22` (a required source range), `80`, `443`, and UDP
+    `9443`.
 
 ### 5. DigitalOcean
 
 - **Artifacts**:
-  - DigitalOcean 1-Click Droplet Marketplace image definition (`packaging/cloud-launchers/digitalocean/packer.pkr.hcl`
-    - Nix/systemd image builder).
-  - First-boot interactive MOTD & `doctl` one-liner (`packaging/cloud-launchers/digitalocean/README.md`).
+  - DigitalOcean 1-Click Droplet Marketplace image definition (`packaging/cloud-launchers/digitalocean/packer.pkr.hcl`).
+    Amended M5: it builds from an Ubuntu LTS base and installs the release `.deb` (pinned by
+    SHA-256) with the mount unit and the MOTD, not with a Nix image builder; the package
+    is an input (`hub_package_url`), so what the image contains is provisional.
+  - First-boot interactive MOTD (`motd/99-agent-harbor-hub`) and login prompt
+    (`motd/ah-hub-onboarding.sh`) that explain `sudo ah server bootstrap-token` and
+    `ah login --server https://<address> --bootstrap-token <token>`, and a `doctl` one-liner
+    (`packaging/cloud-launchers/digitalocean/README.md`).
   - Terraform module: `packaging/cloud-launchers/terraform/digitalocean/`.
 - **Provisioned Resources**:
-  - Droplet (`s-2vcpu-4gb` default) + attached DigitalOcean Block Storage Volume (`100 GiB`)
-    mounted at `/var/lib/ah` + Cloud Firewall + Reserved IP.
+  - Droplet (`s-2vcpu-4gb` default, `x86_64` only: Droplets have no Arm sizes) + attached
+    DigitalOcean Block Storage Volume (`100 GiB`, no initial file system) mounted at
+    `/var/lib/ah` by the same `ah-hub-volume-mount.service` (glob
+    `/dev/disk/by-id/scsi-0DO_Volume_*`) + Cloud Firewall (TCP `22` from a required range,
+    `80`, `443`, UDP `9443`, explicit outbound rules) + Reserved IP, which leads
+    `AH_TLS_SANS`. The Terraform module sets `prevent_destroy` on the volume.
 
 ### 6. Oracle Cloud Infrastructure (OCI)
 
 - **Artifacts**:
   - OCI Resource Manager Stack archive (`packaging/cloud-launchers/oci/stack.zip` built from
-    `packaging/cloud-launchers/oci/main.tf` and `schema.yaml`) powering the **Deploy to Oracle
-    Cloud** 1-click button.
+    `packaging/cloud-launchers/oci/main.tf`, `schema.yaml` and a copy of
+    `packaging/cloud-launchers/terraform/oci/` as `module/`; amended M4: the resources live once,
+    in the module, and `main.tf` is the stack's thin root) powering the **Deploy to Oracle
+    Cloud** 1-click button. `schema.yaml` renders the Console form: dropdowns for the
+    compartment, the shape and the SSH public key, and an optional public domain with the
+    ACME email.
   - Supports `VM.Standard.A1.Flex` (`arm64`, 2–4 OCPUs, 12–24 GiB RAM — compatible with OCI Always
-    Free tier) and `VM.Standard.E4.Flex` (`x86_64`).
+    Free tier) and `VM.Standard.E4.Flex` (`x86_64`, the default). The image is the custom image
+    `agent-harbor-oss-hub-x86_64` or `agent-harbor-oss-hub-arm64` (looked up by display name in
+    the compartment, or given as an OCID; provisional until the image pipeline publishes it).
 - **Provisioned Resources**:
-  - Compute instance + Block Volume (`100 GiB` paravirtualized attachment mounted at `/var/lib/ah`) +
-    VCN + Internet Gateway + Security List opening TCP `22`, `80`, `443`, and UDP `9443`.
+  - Compute instance + Block Volume (`100 GiB`, at least `50 GiB`, paravirtualized attachment
+    at `/dev/oracleoci/oraclevdb`, mounted at `/var/lib/ah`) + VCN + Internet Gateway + Security
+    List opening TCP `22` (a required source range), `80`, `443`, and UDP `9443`. The Terraform
+    module sets `prevent_destroy` on the volume (a Resource Manager Destroy job therefore
+    refuses until the volume is removed from state on purpose); terminating the instance never
+    removes it.
+  - The first-boot document is the instance's `user_data` metadata (base64). OCI assigns the
+    public address after launch and offers no way to name it in advance, so it cannot lead
+    `AH_TLS_SANS` as on the other clouds (amended M4): the certificate covers the public address
+    only when it is listed in `tls_extra_sans` (a reserved public IP the operator created and
+    assigned), and a public domain with ACME needs no address at all.
+
+---
+
+## Release Pipeline & Documentation
+
+(Added by M6; the section is an amendment awaiting human approval.)
+
+A release tag (`v<major>.<minor>.<patch>[-<pre>]`) runs
+`.github/workflows/cloud-launcher-release.yml`, which assembles, with
+`packaging/cloud-launchers/release/build_release_artifacts.py`, the artifacts the
+launch buttons load:
+
+- `stack.zip`: `oci/main.tf`, `oci/schema.yaml` and a copy of `terraform/oci/` as `module/`,
+  reproducible byte for byte (sorted entries, fixed timestamps);
+- `cloudformation.yaml`, `azuredeploy.json` and `deployment.yaml`: verbatim copies of the AWS,
+  Azure and GCP templates;
+- `image-manifest.json` (schema `agent-harbor.cloud-launchers.image-manifest.v1`): the release
+  tag, one row per provider and architecture (`ref` is the image the launcher resolves, the
+  `LAUNCHER_IMAGES` mapping; `id` is the published image's id, `null` until the image pipeline
+  publishes it), the artifact names and each provider's entrypoints. The copy committed at
+  `packaging/cloud-launchers/image-manifest.json` is the `unreleased` manifest and is generated;
+- `SHA256SUMS`.
+
+The manifest is the release's record of the image ids. The templates still resolve images by the
+names of the Provider-Specific sections (SSM parameter, image family, gallery definition, display
+name, label selector); the feed described in the amendment below is the only way an id reaches a
+template default.
+
+_Amended 2026-11-21 (M6; approval pending):_ the feed from published ids to the manifest and the
+template defaults is offline and runs from an ids file, so it is tested with fixture ids and the real
+publication stays external. `build_release_artifacts.py --apply-ids <file>` (in place) and `--ids <file>`
+(at assembly) read a JSON file of schema `agent-harbor.cloud-launchers.image-ids.v1`: `release` and
+`images`, one `{provider, arch, id}` row per manifest row, `id` an opaque provider string or `null`
+(AWS an AMI id, GCP an image self-link, Azure a Community Gallery image version of the row's own
+gallery and definition, OCI an image OCID, Hetzner a snapshot id, DigitalOcean a numeric image id;
+ASCII, with no quote, backslash or whitespace). The tool refuses, and writes nothing, on an unknown
+schema, an unknown, missing or duplicate row, a badly formed id, a partial file (some ids null, some
+not), ids with the release `unreleased`, or a template default that is neither the committed value nor
+an id. It then writes `image-manifest.json` with the ids filled in (still byte-reproducible) and
+rewrites the defaults of the templates that take an id. Two do, both the `x86_64` row because one
+variable serves both architectures with the default machine type's: `terraform/azure` `image_id` and
+`terraform/digitalocean` `image`. The name-based resolution (SSM parameter, image family, display name,
+label selector) is never removed and is what every template uses when no ids are applied: an all-null
+file restores the committed files byte for byte. No other template takes an id by default:
+
+- AWS resolves through the SSM parameter that the release updates, so the tool prints the
+  `aws ssm put-parameter ... --value <ami>` for the external publish step instead of editing the
+  template; GCP finds the image through its family, which creating the image advances.
+- `azure/azuredeploy.json` is `bicep build` output that carries a `templateHash` only the compiler
+  computes, and the validation gate requires it to equal `main.bicep`'s build byte for byte, so
+  neither file is edited; the id is recorded and printed as the `imageId` parameter to pass.
+- An OCI image OCID is per region and a Hetzner snapshot id per project, so a default in a published
+  template would be wrong for every other user; they are recorded in the manifest and printed as the
+  `image_ocid` / `image_id` value to pass. The arm64 rows likewise.
+
+`publish-images.sh --dry-run` ends its plan with this step.
+
+Publishing an appliance image (building it with Nix, uploading it, registering it, updating the
+SSM parameter or image family, the gallery version, the marketplace listing) needs the provider's
+credentials and a built image. It is an operator or release-environment step:
+`release/publish-images.sh --dry-run` prints the plan per provider and architecture and has no
+other mode. The workflow assembles artifacts and prints the plans; it does not build or publish
+an image, attach release assets, or hold credentials.
+
+_Amended 2026-11-21 (M6; approval pending):_ the NixOS appliance image is a Nix output of this
+repository. `nix/ah-oss-hub-appliance.nix` composes `ah-fleet-hub.nix` (which configures the load
+balancer and PostgreSQL), cloud-init and sshd on a 20 GiB ext4 root, with `/var/lib/ah` mounted from
+the volume labelled `ah-data` (`nosuid,nodev`, and an absent device does not stop the boot). `nix/ah-oss-hub-images.nix` exposes
+`nixosConfigurations.ah-oss-hub-<system>` (the default `sqlite` profile) and
+`ah-oss-hub-postgresql-<system>` for `x86_64-linux` and `aarch64-linux`, and
+`packages.<system>.ah-oss-hub-image[-postgresql]`, a UEFI qcow2 disk image, which the release job
+builds with `nix build .#ah-oss-hub-image` on a host of the image's architecture. The image has
+one database profile (chosen at build time, not by the first-boot parameters) and one TLS mode, the
+internal CA, so it does not yet read `/etc/ah/hub-launcher.env`; its fleet URL for executors is the
+first address of `AH_TLS_SANS`. Conversion to each provider's import format (raw, fixed VHD, GCE
+tarball) is not built.
+
+`README.md` and `docs/guides/self-hosted-cloud-launchers.md` carry a launch link per cloud
+(AWS Launch Stack, Google Cloud Shell, Deploy to Azure, Deploy to Oracle Cloud; Hetzner and
+DigitalOcean have none) and a Terraform quickstart per cloud. Links that load a release artifact
+(`releases/latest/download/<artifact>`) are marked provisional until a release publishes it;
+CloudFormation's Launch Stack additionally needs the template mirrored to S3.
 
 ---
 

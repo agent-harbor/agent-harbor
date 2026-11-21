@@ -296,9 +296,13 @@ impl RestScheduledTasksApi {
     /// An API on the server at `base_url` (`http://host:port`), sending
     /// `bearer_token` when given.
     pub fn new(base_url: impl Into<String>, bearer_token: Option<String>) -> Self {
+        let base_url = base_url.into().trim_end_matches('/').to_string();
         Self {
-            http: reqwest::Client::new(),
-            base_url: base_url.into().trim_end_matches('/').to_string(),
+            // Trusts the CA the server's catalog entry names (`ca_cert_file`).
+            http: ah_rest_client::trust::client_builder(&base_url)
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new()),
+            base_url,
             bearer_token,
         }
     }

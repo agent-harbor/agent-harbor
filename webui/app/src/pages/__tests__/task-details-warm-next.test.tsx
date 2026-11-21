@@ -73,6 +73,7 @@ function stubInbox(
     items: () => [],
     current: () => null,
     degraded: () => [],
+    completeness: () => ({ backfill: null, unknown: 0 }),
     itemFor: () => null,
     position: () => null,
     arrivedByNavigation: () => false,
@@ -162,7 +163,7 @@ async function renderRoute() {
   // Settled: both pages read what they need.
   await waitFor(() =>
     expect(screen.getAllByTestId('task-details-activity-panel')[0]?.textContent).toContain(
-      'OAuth2',
+      'data validation module',
     ),
   );
   return { history, navigated, shows, calls, listReads, pressNext };
@@ -170,6 +171,10 @@ async function renderRoute() {
 
 const item = (id: string) =>
   screen.getAllByTestId('warm-item').find(el => el.getAttribute('data-session-id') === id)!;
+
+// The page renders a recorded run (WTA-AREQ13), heavier in jsdom than the
+// hand-written events it replaced.
+vi.setConfig({ testTimeout: 30_000 });
 
 describe('task details: the next item is warm', () => {
   it('tdp_areq1_the_next_page_is_in_the_dom_hidden_and_inert_while_the_shown_one_is_visible', async () => {

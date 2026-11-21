@@ -94,7 +94,15 @@ sha1 = "0.10"
 ah-credential-broker = { workspace = true }
 ah-fs-snapshots-daemon = { workspace = true }
 libc = "0.2"
-nix = { workspace = true, features = ["fs", "ioctl", "term", "user"] }
+nix = { workspace = true, features = [
+  "fs",
+  "ioctl",
+  "net",
+  "socket",
+  "term",
+  "uio",
+  "user",
+] }
 
 [target.'cfg(windows)'.dependencies]
 ah-sandbox-windows = { workspace = true }
@@ -589,6 +597,9 @@ ah-tui-multiplexer = { workspace = true }
 # M2 `ah logout` locks the local vault via ah-vault's session lock; `ah login`
 # checks vault presence to decide whether there is anything to lock.
 ah-vault = { workspace = true }
+# A suspended guest's memory is sealed at rest with the vault's AEAD
+# (`server::guest_sessions::sealed_memory`).
+ah-vault-crypto = { workspace = true }
 # M4 `ah credentials sync` pushes/pulls vault objects through the platform
 # blind relay using the bearer token `ah login` stored.
 ah-vault-sync-client = { workspace = true }
@@ -727,7 +738,10 @@ tempfile = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tokio-stream = "0.1"
-tokio-tungstenite = "0.24"
+# `rustls-tls-webpki-roots` makes `wss://` dialable (and `Connector::Rustls`
+# available) without relying on another crate to enable it by feature
+# unification: the attach tunnel dials hubs over TLS.
+tokio-tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"] }
 # SC21 A1: `rt` feature exposes `tokio_util::task::TaskTracker`, used
 # by `spawn_session_mitm_proxy` so the dispatcher can drain in-flight
 # TLS handlers before tearing the proxy down.
@@ -824,6 +838,8 @@ ah-proc-inspect = { workspace = true }
 # (`ah-remote-session-daemon`, located in target/ at test time).
 ah-remote-exec = { workspace = true, features = ["test-support"] }
 ah-remote-session-daemon = { workspace = true }
+# The real-TLS server behind a throwaway CA the `ca_trust_tests` use.
+ah-rest-client = { workspace = true, features = ["test-tls"] }
 # SDS17: the screen-activity delivery e2e seeds a real archive index to search.
 ah-screen-archive = { workspace = true }
 # GA7 / DMI-AREQ1 boundary test: hosts a real daemon control socket with the
@@ -851,7 +867,6 @@ ah-test-private-daemon = { workspace = true }
 # the whole process tree they start (recorder, launcher, agent, its MCP servers
 # and commands) on success, failure, panic and termination signals.
 ah-test-process-tree = { workspace = true }
-ah-vault-crypto = { workspace = true }
 # M13's acceptance gate: the walk validates its own component list through
 # `AcceptancePath`, so a run with a mocked executor or a hand-rolled enrollment
 # is refused at setup rather than passing and proving nothing.
@@ -902,6 +917,12 @@ hyper-util = { version = "0.1", features = [
 ] }
 jsonwebtoken = { version = "10.0", default-features = false, features = [
   "rust_crypto",
+] }
+# Department SaaS Connectors M7d: `connector_broker_launch` runs `ah` with the
+# session's egress broker pointed at loopback mock SaaS hosts and a test root
+# (`BrokerUpstream::for_launch`); only the `ah` cargo test builds honours them.
+llm-api-proxy = { workspace = true, features = [
+  "connector-broker-test-upstream",
 ] }
 mailparse = "0.14"
 pbkdf2 = "0.12"

@@ -1,0 +1,16 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "ah-git-remote-identity"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Canonical identity of a Git remote URL (host/path, scheme, user info, port and .git dropped), shared by badge attribution's repository fingerprints and the repository state fetcher"
+
+# Std only: the badge attribution crate runs in executors, and the repository
+# state fetcher must not depend on the badges crate
+# (specs/Repository-State-Fetcher.md § "Terms").
+[dependencies]

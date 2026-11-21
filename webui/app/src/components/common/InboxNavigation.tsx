@@ -24,23 +24,35 @@
  * took minutes); a failed read says why and offers a retry
  * (issues/2026-11-17-the-hub-inbox-is-empty-until-its-first-read-hydrates-every-session.org).
  *
- * The pages put it at the right end of their status bar (operator,
- * 2026-11-18: "Let's try placing the prev <inbox> next buttons in the bottom
- * status bar, right aligned"): `compact` fits the bar's one line, and
+ * The pages put it at the left edge of their status bar (the operator,
+ * 2026-11-19: "put the bell on the [left] edge of the status bar and show only
+ * few shortcuts that follow it"): `compact` fits the bar's one line, and
  * `placement="above"` opens the list upward, fixed to the viewport so the
- * bar (which scrolls sideways, and so clips) does not cut it, and no taller
+ * bar (which clips) does not cut it, from the bell's left edge, and no taller
  * than the room above the bar.
  */
 
 import { For, Show, createSignal, onCleanup, onMount, type JSX } from 'solid-js';
 
-import { inboxSessionLabel, liveExplanation } from '@agent-harbor/webui-shared/viewmodel/inbox-vm';
+import { barIconToneClass } from '@agent-harbor/webui-shared/components/task-details/bar-icon-button';
+import {
+  inboxSessionLabel,
+  liveExplanation,
+  type InboxIndexing,
+} from '@agent-harbor/webui-shared/viewmodel/inbox-vm';
 import { useInbox, type InboxReadStatus } from '../../contexts/InboxContext';
 import { InputRequiredIndicator } from './InputRequiredIndicator';
 import { BudgetPauseCard } from '../task-details/BudgetPauseCard';
+import { ShortcutButton } from '../layout/status-bar-shortcuts';
 
-const buttonClass =
-  'rounded px-2 py-1 font-mono text-xs text-secondary transition-colors hover:bg-surface-hover/50 hover:text-heading disabled:cursor-not-allowed disabled:opacity-40 focus-visible:ring-2 focus-visible:ring-cyan-400';
+/** Whether the browser runs on macOS (its keys read ⌥, not Alt). */
+const onMac = () =>
+  typeof navigator !== 'undefined' && /mac/i.test(navigator.platform || navigator.userAgent);
+
+/** The shortcut of an inbox step as the bar shows it: ⌥[ on macOS, Alt+[ elsewhere. */
+export const keyLabel = (bracket: '[' | ']'): string => `${onMac() ? '⌥' : 'Alt+'}${bracket}`;
+
+const buttonClass = `rounded-md px-2 py-1 font-mono text-xs disabled:opacity-40 ${barIconToneClass()}`;
 
 /** How long a re-read of an order already shown runs before the bell says so. */
 export const SLOW_READ_MS = 3_000;
@@ -69,8 +81,27 @@ export function readStatusText(
     : { kind: 'loading', text };
 }
 
-const compactButtonClass =
-  'h-5 rounded px-1 font-mono text-[11px] leading-none text-secondary transition-colors hover:bg-surface-hover/50 hover:text-heading disabled:cursor-not-allowed disabled:opacity-40 focus-visible:ring-2 focus-visible:ring-cyan-400';
+/**
+ * The line that says the order may be incomplete, or `null` when every
+ * session's wait is known: the server is still building the wait state of
+ * the sessions it had before it kept one, and the sessions not indexed yet
+ * may wait without being listed (specs/REST-Service/API.md § Inbox,
+ * `backfill` and `unknown`; specs/Session-Activity-States.md § The wait
+ * state is kept per session).
+ */
+export function indexingText(indexing: InboxIndexing): string | null {
+  const { backfill, unknown } = indexing;
+  const sessions = (count: number) => (count === 1 ? '1 session' : `${count} sessions`);
+  if (unknown > 0 && backfill) {
+    return `${sessions(unknown)} not yet indexed (${backfill.done}/${backfill.total})`;
+  }
+  if (unknown > 0) return `${sessions(unknown)} not yet indexed`;
+  if (backfill) return `Indexing sessions… ${backfill.done}/${backfill.total}`;
+  return null;
+}
+
+/** The status bar's own buttons (Retry): the bar's 12 px text. */
+const compactButtonClass = `h-5 rounded-md border border-bdr-interactive bg-surface-hover px-1.5 text-xs leading-none disabled:opacity-40 ${barIconToneClass()}`;
 
 /** The gap between the status bar and the list opened above it, and the list's margin from the viewport's edges. */
 const LIST_GAP_PX = 4;
@@ -87,7 +118,7 @@ export function InboxNavigation(props: InboxNavigationProps = {}) {
   const inbox = useInbox();
   const [open, setOpen] = createSignal(false);
   // Above, the list is fixed to the viewport where the controls are when it opens.
-  const [anchor, setAnchor] = createSignal<{ bottom: number; right: number; maxHeight: number }>();
+  const [anchor, setAnchor] = createSignal<{ bottom: number; left: number; maxHeight: number }>();
   let root: HTMLDivElement | undefined;
   const above = () => props.placement === 'above';
   const button = () => (props.compact ? compactButtonClass : buttonClass);
@@ -96,7 +127,7 @@ export function InboxNavigation(props: InboxNavigationProps = {}) {
     const rect = root.getBoundingClientRect();
     setAnchor({
       bottom: Math.max(0, window.innerHeight - rect.top + LIST_GAP_PX),
-      right: Math.max(LIST_MARGIN_PX, window.innerWidth - rect.right),
+      left: Math.max(LIST_MARGIN_PX, rect.left),
       maxHeight: Math.max(120, rect.top - LIST_GAP_PX - LIST_MARGIN_PX),
     });
   };
@@ -107,7 +138,7 @@ export function InboxNavigation(props: InboxNavigationProps = {}) {
   const listStyle = (): JSX.CSSProperties | undefined => {
     const a = anchor();
     if (!above() || !a) return undefined;
-    return { bottom: `${a.bottom}px`, right: `${a.right}px`, 'max-height': `${a.maxHeight}px` };
+    return { bottom: `${a.bottom}px`, left: `${a.left}px`, 'max-height': `${a.maxHeight}px` };
   };
 
   onMount(() => {
@@ -147,6 +178,21 @@ export function InboxNavigation(props: InboxNavigationProps = {}) {
         const feedback = () => inbox().items().length - stopped();
         const status = () =>
           readStatusText(inbox().readStatus(), inbox().loaded(), inbox().localNow());
+        const indexing = () => (inbox().loaded() ? indexingText(inbox().completeness()) : null);
+        const indexingLine = (where: 'bar' | 'list') => (
+          <Show when={indexing()}>
+            {text => (
+              <span
+                class={`text-xs text-muted ${where === 'list' ? 'block px-3 py-2' : 'max-w-[16rem] truncate px-1'}`}
+                role="status"
+                data-testid={`inbox-indexing${where === 'list' ? '-list' : ''}`}
+                title="The inbox lists only the sessions whose wait is known; the server builds the others’ in the background."
+              >
+                {text()}
+              </span>
+            )}
+          </Show>
+        );
         const statusLine = (where: 'bar' | 'list') => (
           <Show when={status()}>
             {line => (
@@ -176,48 +222,90 @@ export function InboxNavigation(props: InboxNavigationProps = {}) {
             )}
           </Show>
         );
+        const waiting = () => inbox().items().length;
+        // In the status bar Next has nothing to walk while nothing waits.
+        const idle = () => props.compact === true && waiting() === 0;
+        const prevButton = () => (
+          <button
+            type="button"
+            class={button()}
+            disabled={idle() || !inbox().canPrev()}
+            onClick={() => inbox().prev()}
+            title={`Previous visited item (${keyLabel('[')})`}
+            aria-label="Previous inbox item"
+            aria-keyshortcuts="Alt+["
+            data-testid="inbox-prev"
+          >
+            {props.compact ? 'Prev' : '‹ Prev'}
+          </button>
+        );
+        const nextButton = () => (
+          <button
+            type="button"
+            class={button()}
+            disabled={idle() || !inbox().canNext()}
+            onClick={() => inbox().next()}
+            title={`Next item waiting for you (${keyLabel(']')})`}
+            aria-label="Next inbox item"
+            aria-keyshortcuts="Alt+]"
+            data-testid="inbox-next"
+          >
+            {props.compact ? 'Next' : 'Next ›'}
+          </button>
+        );
+        const bell = () => (
+          <InputRequiredIndicator
+            blockedCount={stopped()}
+            feedbackCount={feedback()}
+            onActivate={toggle}
+            {...(props.compact ? { compact: true } : {})}
+          />
+        );
         return (
           <div
-            class="relative flex items-center gap-0.5"
+            class={`relative flex items-center ${props.compact ? 'gap-1.5 text-xs' : 'gap-0.5'}`}
             data-testid="inbox-navigation"
             data-placement={above() ? 'above' : 'below'}
             ref={root}
           >
-            <button
-              type="button"
-              class={button()}
-              disabled={!inbox().canPrev()}
-              onClick={() => inbox().prev()}
-              title="Previous visited item ([)"
-              aria-label="Previous inbox item"
-              data-testid="inbox-prev"
+            <Show
+              when={props.compact}
+              fallback={
+                <>
+                  {prevButton()}
+                  {statusLine('bar')}
+                  {indexingLine('bar')}
+                  {bell()}
+                  {nextButton()}
+                </>
+              }
             >
-              ‹ Prev
-            </button>
-            {statusLine('bar')}
-            <InputRequiredIndicator
-              blockedCount={stopped()}
-              feedbackCount={feedback()}
-              onActivate={toggle}
-              {...(props.compact ? { compact: true } : {})}
-            />
-            <button
-              type="button"
-              class={button()}
-              disabled={!inbox().canNext()}
-              onClick={() => inbox().next()}
-              title="Next item waiting for you (])"
-              aria-label="Next inbox item"
-              data-testid="inbox-next"
-            >
-              Next ›
-            </button>
+              {/* The status bar's group, at its left edge (the operator,
+                  2026-11-19): the bell with its count, then "⌥] Next in inbox"
+                  (Alt+] elsewhere), a button like every shortcut of the bar.
+                  Prev has no button; Alt+[ still steps back (All shortcuts
+                  lists it). */}
+              {statusLine('bar')}
+              {indexingLine('bar')}
+              {bell()}
+              <ShortcutButton
+                shortcut={{
+                  id: 'next-in-inbox',
+                  keys: keyLabel(']'),
+                  ariaKeys: 'Alt+]',
+                  label: 'Next in inbox',
+                  run: () => inbox().next(),
+                  enabled: () => !idle() && inbox().canNext(),
+                }}
+                testId="inbox-next"
+              />
+            </Show>
             <Show when={open()}>
               <div
                 class={
                   above()
-                    ? 'fixed z-50 w-[28rem] max-w-[calc(100vw-1rem)] overflow-auto rounded-lg border border-bdr bg-surface-card p-1 shadow-xl'
-                    : 'absolute right-0 top-full z-40 mt-1 max-h-[70vh] w-[28rem] max-w-[90vw] overflow-auto rounded-lg border border-bdr bg-surface-card p-1 shadow-xl'
+                    ? 'popup-surface fixed z-50 w-[28rem] max-w-[calc(100vw-1rem)] overflow-auto p-1'
+                    : 'popup-surface absolute right-0 top-full z-40 mt-1 max-h-[70vh] w-[28rem] max-w-[90vw] overflow-auto p-1'
                 }
                 style={listStyle()}
                 role="menu"
@@ -225,6 +313,7 @@ export function InboxNavigation(props: InboxNavigationProps = {}) {
                 data-testid="inbox-list"
               >
                 {statusLine('list')}
+                {indexingLine('list')}
                 <For each={inbox().degraded()}>
                   {missing => (
                     <p
@@ -239,7 +328,11 @@ export function InboxNavigation(props: InboxNavigationProps = {}) {
                 <Show
                   when={inbox().items().length > 0}
                   fallback={
-                    <Show when={inbox().degraded().length === 0 && inbox().loaded()}>
+                    <Show
+                      when={
+                        inbox().degraded().length === 0 && inbox().loaded() && indexing() === null
+                      }
+                    >
                       <p class="px-3 py-2 text-xs text-muted">Nothing waits for you.</p>
                     </Show>
                   }

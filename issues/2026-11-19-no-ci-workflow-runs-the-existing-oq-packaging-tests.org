@@ -1,0 +1,103 @@
+#+TITLE: No CI workflow runs the existing oq packaging tests
+
+* Issue
+  :PROPERTIES:
+  :status: open (fix landed on agents (IS-M9); close after the next release dry run's Linux jobs pass)
+  :recorded: 2026-11-19
+  :observed_in: agent-harbor @ 3e4f6aad817 (bg-packaging, which contains origin/agents 9abc4915f75; =ci.yml= differs between them only by two unrelated contract steps)
+  :area: =.github/workflows/ci.yml=; =Justfile= (=test-nfpm-oq-conflict=, =test-rust-unit-shard=); =tests/nfpm_oq_conflict_test.py=; =crates/ah-activation-store/tests/m5_platform_package_matrix.rs=
+  :END:
+
+* Observed
+
+  Two tests cover =oq= in the native Linux packages, and no workflow runs
+  either of them:
+
+  - =tests/nfpm_oq_conflict_test.py=, recipe =just test-nfpm-oq-conflict=.
+    =git grep -n 'nfpm_oq_conflict\|test-nfpm-oq-conflict'= finds it only in
+    the Justfile, in comments in the two nFPM configs, in
+    =tests/bundle_linux_package_test.py=, in a milestone and in
+    =specs/Packaging.md=. Nothing under =.github/= runs it.
+  - =e2e_native_linux_nfpm_packages_put_oq_on_path= (and its three siblings)
+    in =crates/ah-activation-store/tests/m5_platform_package_matrix.rs=. This
+    is an integration-test binary, compiled only under =#![cfg(unix)]=.
+    - The Unix Rust gate in =ci.yml= runs
+      =just test-rust-unit-shard=, which passes =--lib=, so it never builds
+      integration tests.
+    - The only non-=--lib= shard, =just test-rust-shard=, runs on Windows,
+      where this file compiles to nothing.
+    - =git grep m5_platform_package_matrix -- .github Justfile scripts=
+      finds nothing.
+
+  =Packaging.md= § "Package Components" names
+  =tests/nfpm_oq_conflict_test.py= as the check that "builds the four formats
+  from the real nFPM configs and reads the conflict back from each".
+
+* Expected
+
+  Not specified for these tests. Proposed: a test that the spec names as the
+  check of a packaging requirement runs in required CI.
+  - Metacraft's repository requirements (=metacraft-dev-guidelines=
+    =policies/repo-requirements.md= § "5. CI Workflow") require a =test= job
+    on the mainline and say that required tests must fail loudly rather than
+    be skipped.
+  - The repository already guards one such hole for =ah-extensions=:
+    =tests/extras_ci_coverage_contract.py=, "Keep integration tests out of
+    the --lib coverage hole in required Unix CI".
+
+* Impact
+
+  A change that breaks =/usr/bin/oq= in a package, or the =oq= conflict
+  declaration, lands with every CI check green. The release does not check
+  =oq= either (see Related), so the first report would come from a user.
+
+* Suggested direction (test first)
+
+  - *Test first:* a CI-coverage contract in the style of
+    =extras_ci_coverage_contract.py=. It parses =ci.yml= and fails until
+    these run:
+    - =just test-nfpm-oq-conflict=;
+    - the =m5_platform_package_matrix= binary (for example
+      =just test-rust-package-focused ah-activation-store --test m5_platform_package_matrix=);
+    - the format-parity and upgrade-hook tests proposed in the Related
+      issues, once they exist.
+  - Then add the steps.
+    - The nFPM tests take seconds and need the dev shell's =nfpm=, =bsdtar=,
+      =dpkg-deb= and =rpm=, so the =lint= job is a candidate: it already
+      runs =test-release-linux-repo-packages= and the other release-contract
+      checks.
+    - The Rust binary needs a Unix leg that builds integration tests.
+  - Which job hosts each step is a CI-capacity choice for whoever lands it.
+
+
+* Fix (IS-M9 G4)
+
+  - *Test:* =tests/install-script-ci-contract-test= (=just
+    test-install-script-ci-contract=, in =ci.yml='s =lint= job) now requires
+    =ci.yml= to run, and the Justfile to define, =test-nfpm-upgrade-hooks=,
+    =test-nfpm-format-parity=, =test-nfpm-package-relations=,
+    =test-lightweight-packages-release-channel= and =test-check-nfpm-packages=
+    beside the existing =test-nfpm-oq-conflict= and =test-nfpm-openrc-service=,
+    and to run =just test-rust-package-focused ah-activation-store --test
+    m5_platform_package_matrix=. Fail first: "install-script-ci-contract: 8 of
+    54 checks failed" (the four first recipes, missing from ci.yml and the
+    Justfile), then "FAIL [ci rust step] missing: just
+    test-rust-package-focused ah-activation-store --test
+    m5_platform_package_matrix"; pass: "ok: 57 checks".
+  - *Fix:* =.github/workflows/ci.yml:189-202=, five =lint= steps next to the
+    IS-M6 ones (real nfpm builds with stand-in payloads, no containers, about
+    a second each); =ci.yml:855=, the =m5_platform_package_matrix= binary in
+    the Linux unit-test job's shard 1, next to the other focused integration
+    test there (it reads =packaging/nfpm= and runs the launcher with a POSIX
+    shell; locally "9 tests run: 9 passed"). The Justfile recipes are at
+    =Justfile:4894-4927=.
+  - *At release:* the tests above check the configs. What the release built
+    is checked by =scripts/check_nfpm_packages.py= in =build-linux=
+    (=.github/workflows/release.yml:340=), and the installed =oq= by the
+    repository installs of the G5 issue.
+
+* Related
+
+  - =2026-11-19-no-test-checks-that-the-four-nfpm-formats-install-the-same-usr-bin-links-and-payloads.org=
+  - =2026-11-19-arch-and-alpine-upgrades-of-the-unified-agent-harbor-package-never-activate-the-new-version.org=
+  - =2026-11-19-the-release-never-checks-oq-in-the-packages-it-ships-and-never-installs-from-the-arch-and-alpine-repositories.org=

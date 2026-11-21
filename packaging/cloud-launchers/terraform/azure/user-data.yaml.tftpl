@@ -1,0 +1,25 @@
+#cloud-config
+write_files:
+  - path: /var/lib/ah/bootstrap.json
+    permissions: "0600"
+    owner: root:root
+    content: '{"schema_version":1,"vm_id":"${vm_id}","tenant_id":"self-hosted","project_id":"default","creator":{"ssh_authorized_key":"${ssh_public_key}","ssh_from_cidrs":["${ssh_cidr}"],"ssh_user":"admin","purpose":"operator break-glass administration of a self-hosted hub"},"enrollment":{"server_url":"https://127.0.0.1","fleet_url":"https://127.0.0.1:9443","server_spiffe_id":"spiffe://agent-harbor.local/ah/serve","server_tls_pin_sha256":"","method":"iid_azure"}}'
+  - path: /etc/ah/hub-tls.env
+    permissions: "0600"
+    owner: root:root
+    content: |
+      AH_TLS_SANS=${tls_sans}
+  - path: /etc/ah/hub-launcher.env
+    permissions: "0644"
+    owner: root:root
+    content: |
+      AH_TLS_MODE=${tls_mode}
+      AH_PUBLIC_DOMAIN=${public_domain}
+      AH_ACME_EMAIL=${acme_email}
+      AH_TLS_CUSTOM_CERT_FILE=${custom_certificate_file}
+      AH_TLS_CUSTOM_KEY_FILE=${custom_key_file}
+fs_setup:
+  - label: ah-data
+    filesystem: ext4
+    device: /dev/disk/azure/scsi1/lun0
+    partition: none

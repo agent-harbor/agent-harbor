@@ -90,7 +90,7 @@ describe('TaskDetailsShell', () => {
     expect(onToggle).toHaveBeenCalledTimes(1);
   });
 
-  describe('sidebar toggle click semantics (operator, 2026-11-18)', () => {
+  describe('sidebar toggle click semantics (operator, 2026-11-19)', () => {
     afterEach(() => vi.useRealTimers());
 
     function renderToggle(initial: { visible?: boolean; maximized?: boolean } = {}) {
@@ -152,25 +152,93 @@ describe('TaskDetailsShell', () => {
       expect(maximized()).toBe(true);
     });
 
-    it('maximized, a single click hides it, and showing it again is the normal width', () => {
-      const { toggle, visible, maximized } = renderToggle({ maximized: true });
+    it('maximized, a single click restores the normal width, still visible', () => {
+      const { toggle, visible, maximized, onClick } = renderToggle({ maximized: true });
+      expect(toggle.getAttribute('aria-label')).toBe(
+        'Toggle the tree: click to restore the normal width, double-click or Shift+Enter to hide',
+      );
       fireEvent.click(toggle, { detail: 1 });
       vi.advanceTimersByTime(SIDEBAR_TOGGLE_DOUBLE_CLICK_MS);
-      expect(visible()).toBe(false);
       expect(maximized()).toBe(false);
+      expect(visible()).toBe(true);
+      expect(onClick).not.toHaveBeenCalled();
+      expect(toggle.getAttribute('aria-label')).toBe(
+        'Toggle the tree (double-click or Shift+Enter to maximize)',
+      );
+    });
+
+    it('maximized, a double click hides it completely, and showing it again is the normal width', () => {
+      const { toggle, visible, maximized, doubleClick } = renderToggle({ maximized: true });
+      doubleClick();
+      vi.advanceTimersByTime(1000);
+      expect(maximized()).toBe(false);
+      expect(visible()).toBe(false);
       fireEvent.click(toggle, { detail: 1 });
       vi.advanceTimersByTime(SIDEBAR_TOGGLE_DOUBLE_CLICK_MS);
       expect(visible()).toBe(true);
       expect(maximized()).toBe(false);
     });
 
-    it('maximized, a double click restores the normal width, still visible', () => {
-      const { visible, maximized, onClick, doubleClick } = renderToggle({ maximized: true });
-      doubleClick();
-      vi.advanceTimersByTime(1000);
+    it('a slow double click on a maximized sidebar, whose first click already restored it, still hides it', () => {
+      const { toggle, visible, maximized } = renderToggle({ maximized: true });
+      fireEvent.click(toggle, { detail: 1 });
+      vi.advanceTimersByTime(SIDEBAR_TOGGLE_DOUBLE_CLICK_MS + 50);
       expect(maximized()).toBe(false);
-      expect(visible()).toBe(true);
-      expect(onClick).not.toHaveBeenCalled();
+      fireEvent.click(toggle, { detail: 2 });
+      fireEvent.dblClick(toggle, { detail: 2 });
+      vi.advanceTimersByTime(1000);
+      expect(visible()).toBe(false);
+      expect(maximized()).toBe(false);
+    });
+
+    it('toggling one sidebar while the other is maximized restores the other and shows this one', () => {
+      vi.useFakeTimers();
+      const [left, setLeft] = createSignal(true);
+      const [right, setRight] = createSignal(true);
+      const [expanded, setExpanded] = createSignal<'left' | 'right' | null>('left');
+      render(() => (
+        <>
+          <TaskDetailsSidebarToggleButton
+            side="left"
+            active={left()}
+            onClick={() => setLeft(v => !v)}
+            maximized={expanded() === 'left'}
+            otherMaximized={expanded() === 'right'}
+            onMaximizedChange={m => setExpanded(m ? 'left' : null)}
+          />
+          <TaskDetailsSidebarToggleButton
+            side="right"
+            active={right()}
+            onClick={() => setRight(v => !v)}
+            maximized={expanded() === 'right'}
+            otherMaximized={expanded() === 'left'}
+            onMaximizedChange={m => setExpanded(m ? 'right' : null)}
+          />
+        </>
+      ));
+      const rightToggle = screen.getByTestId('task-details-right-sidebar-toggle');
+      // Hidden behind the left sidebar's full screen, the right one is not pressed.
+      expect(rightToggle.getAttribute('aria-pressed')).toBe('false');
+      fireEvent.click(rightToggle, { detail: 1 });
+      vi.advanceTimersByTime(SIDEBAR_TOGGLE_DOUBLE_CLICK_MS);
+      expect(expanded()).toBe(null);
+      expect(left()).toBe(true);
+      expect(right()).toBe(true);
+      expect(rightToggle.getAttribute('aria-pressed')).toBe('true');
+      // A hidden right sidebar is shown too.
+      setRight(false);
+      setExpanded('left');
+      fireEvent.click(rightToggle, { detail: 0 });
+      expect(expanded()).toBe(null);
+      expect(right()).toBe(true);
+      // Its double click maximizes it in the left one's place.
+      setExpanded('left');
+      fireEvent.click(rightToggle, { detail: 1 });
+      fireEvent.click(rightToggle, { detail: 2 });
+      fireEvent.dblClick(rightToggle, { detail: 2 });
+      vi.advanceTimersByTime(1000);
+      expect(expanded()).toBe('right');
+      expect(left()).toBe(true);
     });
 
     it('a slow double click, whose first click already ran, still maximizes', () => {
@@ -185,18 +253,25 @@ describe('TaskDetailsShell', () => {
       expect(maximized()).toBe(true);
     });
 
-    it('Shift+Enter and Shift+Space maximize and restore; a keyboard click toggles at once', () => {
+    it('Shift+Enter and Shift+Space act as the double click; a keyboard click acts at once', () => {
       const { toggle, visible, maximized, onClick } = renderToggle();
       fireEvent.keyDown(toggle, { key: 'Enter', shiftKey: true });
       expect(maximized()).toBe(true);
+      // Maximized, Shift+Space (as a double click) hides it completely.
       fireEvent.keyDown(toggle, { key: ' ', shiftKey: true });
       fireEvent.keyUp(toggle, { key: ' ', shiftKey: true });
       expect(maximized()).toBe(false);
-      expect(visible()).toBe(true);
-      expect(onClick).not.toHaveBeenCalled();
+      expect(visible()).toBe(false);
+      expect(onClick).toHaveBeenCalledTimes(1);
       // Enter or Space alone activate the button (a click with no detail): no wait.
       fireEvent.click(toggle, { detail: 0 });
-      expect(visible()).toBe(false);
+      expect(visible()).toBe(true);
+      // Maximized, Enter alone restores the normal width.
+      fireEvent.keyDown(toggle, { key: 'Enter', shiftKey: true });
+      expect(maximized()).toBe(true);
+      fireEvent.click(toggle, { detail: 0 });
+      expect(maximized()).toBe(false);
+      expect(visible()).toBe(true);
     });
 
     it('turns off the double-tap zoom, so a double tap on a touch screen maximizes', () => {
@@ -213,7 +288,7 @@ describe('TaskDetailsShell', () => {
       expect(toggle.getAttribute('aria-keyshortcuts')).toContain('Shift+Enter');
       doubleClick();
       expect(toggle.getAttribute('aria-label')).toBe(
-        'Toggle the tree (double-click or Shift+Enter to restore)',
+        'Toggle the tree: click to restore the normal width, double-click or Shift+Enter to hide',
       );
     });
   });
@@ -262,11 +337,14 @@ describe('TaskDetailsShell', () => {
       fireEvent.keyDown(left, { key: 'ArrowLeft' });
       expect(panel.style.width).toBe('264px');
 
-      // The right sidebar grows as its separator moves left.
+      // The right sidebar grows as its separator moves left: from the even
+      // split it opened at (1440 - 288 - two 4 px handles) / 2 = 572, kept once
+      // a sidebar moved.
       const right = screen.getByTestId('task-details-right-resize-handle');
       const files = screen.getByTestId('task-details-files-panel');
+      expect(files.style.width).toBe('572px');
       fireEvent.keyDown(right, { key: 'ArrowLeft' });
-      expect(files.style.width).toBe('408px');
+      expect(files.style.width).toBe('596px');
     });
 
     it('toggles the full width with Enter on a separator', () => {
@@ -397,14 +475,15 @@ describe('TaskDetailsShell', () => {
       const { onExpandedChange, expanded } = renderResizable();
       const left = screen.getByTestId('task-details-left-resize-handle');
       const panel = screen.getByTestId('task-details-task-list-panel');
-      // 1440 px, the files at 384: the left sidebar stops at 1440 - 384 - 360 = 696.
+      // 1440 px, the files at the even split's 572 (kept once dragging starts):
+      // the left sidebar stops at 1440 - 572 - 360 = 508.
       fireEvent.pointerDown(left, { button: 0, clientX: 288, pointerId: 1 });
-      for (let x = 328; x <= 728; x += 40)
+      for (let x = 328; x <= 568; x += 40)
         fireEvent.pointerMove(window, { clientX: x, pointerId: 1 });
-      expect(panel.style.width).toBe('696px');
+      expect(panel.style.width).toBe('508px');
       expect(onExpandedChange).not.toHaveBeenCalled();
       // The pointer goes on, in small steps, beyond the overshoot.
-      for (let x = 768; x <= 808; x += 40)
+      for (let x = 608; x <= 648; x += 40)
         fireEvent.pointerMove(window, { clientX: x, pointerId: 1 });
       expect(onExpandedChange).toHaveBeenLastCalledWith('left');
       expect(expanded()).toBe('left');

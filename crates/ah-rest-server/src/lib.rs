@@ -12,6 +12,7 @@ pub use ah_extensions;
 
 pub mod account_limits;
 pub mod account_limits_facts;
+pub mod account_switch_asks;
 pub mod acp;
 pub mod acp_bridge;
 pub mod acp_bridge_terminals;
@@ -132,12 +133,15 @@ pub mod mock_control_store;
 pub mod mock_dependencies;
 pub mod mock_spend_ledger;
 pub mod models;
+pub mod named_starting_point_maintenance;
 pub mod notification_routes;
 pub mod oauth_token_crypto;
 pub mod operation_effects;
 pub mod operation_execution;
 pub mod operation_registry;
-pub mod outbound_address;
+/// The outbound address policy, moved to `ah-outbound-address` so the
+/// repository state fetcher shares it; re-exported under its old path.
+pub use ah_outbound_address as outbound_address;
 pub mod output_schema;
 pub mod payment_methods;
 pub mod person_credential;
@@ -161,6 +165,7 @@ pub mod reconnect_window;
 pub mod recording_summaries;
 pub mod recording_upload_auth;
 pub mod registry_credentials_provider;
+pub mod repository_fetcher;
 pub mod request_activity;
 pub mod resume_machinery;
 pub mod review_record;
@@ -232,6 +237,7 @@ mod test_env;
 /// See [`test_harness`] for why this is in the crate rather than `tests/`.
 #[cfg(feature = "test-support")]
 pub mod test_harness;
+pub mod tls_internal;
 pub mod tray_metrics;
 pub mod upgrade_marks;
 pub mod usage_summary;
@@ -241,6 +247,8 @@ pub mod usage_summary;
 /// boot step (which needs `ah-vm` + `ah-cloud-bootstrap`, both CLI-side
 /// dependencies).
 pub mod vm_session_launcher;
+pub mod wait_state;
+pub mod watch;
 pub mod webui_assets;
 /// The WebUI passkey of the OSS single-user hub (Self-Hosted-Fleet §3.9, step 2b):
 /// the sign-in mode, the relying party, the passkey store and the ceremony checks.

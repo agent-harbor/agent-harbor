@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# `ah-agents` names `notify::FsEventWatcher` on macOS (native-session discovery
+# wants FSEvents, not kqueue's descriptor per watched file). notify's macOS
+# backends are not additive: with `macos_kqueue` enabled by ANY crate of the
+# build, notify 8.2 exports no `FsEventWatcher` at all, and `ah-agents` fails
+# to compile on macOS. Release dry run 44838349318 (Build macOS app) died on
+# exactly that, because `ah-identity-provider` enabled `macos_kqueue`, and no
+# Linux job compiles the macOS-only code.
+#
+# This test resolves the feature graph for a macOS target (no darwin toolchain
+# needed: `cargo tree` resolves, it does not compile) and fails if `notify`
+# carries `macos_kqueue`. `--locked` also proves the lockfile is current.
+# Exit 0 on success, 1 when macos_kqueue is enabled, 2 on a missing tool.
+set -euo pipefail
+
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+command -v cargo >/dev/null || { echo "notify-macos-backend-contract: cargo is required" >&2; exit 2; }
+
+tree="$(cd "${root}" && cargo tree --locked --target aarch64-apple-darwin -e features -i notify)"
+
+if grep -q 'macos_kqueue' <<<"${tree}"; then
+  echo "FAIL: notify resolves with macos_kqueue for aarch64-apple-darwin; notify::FsEventWatcher (ah-agents) does not exist then:" >&2
+  grep -B1 -A3 'macos_kqueue' <<<"${tree}" >&2
+  exit 1
+fi
+grep -q 'macos_fsevent' <<<"${tree}" || { echo "FAIL: notify does not resolve with macos_fsevent for aarch64-apple-darwin" >&2; exit 1; }
+echo "ok: notify resolves with macos_fsevent and without macos_kqueue for aarch64-apple-darwin"

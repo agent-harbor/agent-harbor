@@ -660,6 +660,81 @@ pub fn find_site_pack(
     load_site_pack(&dir, pack, builtin)
 }
 
+/// The basename of the site-pack audit log, in the Extensions store root.
+pub const SITE_PACK_AUDIT_LOG: &str = "site-pack-audit.jsonl";
+
+/// One line of the site-pack audit log
+/// (`<Extensions store>/site-pack-audit.jsonl`): every run-gate decision and
+/// refused host (`ah browser run-script --pack`), and every promotion to the
+/// organization's set and publication outward, allowed or refused.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SitePackAuditRecord {
+    /// RFC 3339.
+    pub timestamp: String,
+    /// `run_allowed`, `run_refused`, `domain_refused`, `promoted`,
+    /// `promotion_refused`, `published` or `publication_refused`.
+    pub event: String,
+    /// `<extension>/<pack>`.
+    pub pack: String,
+    /// The pack's content hash, when the pack loaded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pack_hash: Option<String>,
+    /// The script, when one was named.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub script: Option<String>,
+    /// The browser profile of a run (empty for a promotion or publication).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub profile: String,
+    /// Who asked: the agent session, or the person at the terminal.
+    pub requested_by: String,
+    /// Why (the trust basis of an allowed run, the refusal's code, the
+    /// refused URL, the set or target written).
+    pub detail: String,
+    /// The approval request involved, when there is one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_request: Option<String>,
+}
+
+/// The site-pack audit log's path.
+pub fn site_pack_audit_log_path() -> PathBuf {
+    crate::extensions_store_root().join(SITE_PACK_AUDIT_LOG)
+}
+
+/// Append `record` to the site-pack audit log and the `ah_audit` tracing
+/// target. A failure to persist is reported through tracing and never changes
+/// the outcome of what is audited.
+pub fn append_site_pack_audit(record: &SitePackAuditRecord) {
+    tracing::warn!(
+        target: "ah_audit",
+        event = %record.event,
+        pack = %record.pack,
+        profile = %record.profile,
+        requested_by = %record.requested_by,
+        detail = %record.detail,
+        "site pack"
+    );
+    let path = site_pack_audit_log_path();
+    let result = (|| -> anyhow::Result<()> {
+        use anyhow::Context as _;
+        use std::io::Write as _;
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("creating {}", parent.display()))?;
+        }
+        let line = serde_json::to_string(record)?;
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .with_context(|| format!("opening {}", path.display()))?;
+        writeln!(file, "{line}").with_context(|| format!("appending to {}", path.display()))?;
+        Ok(())
+    })();
+    if let Err(error) = result {
+        tracing::warn!(%error, "could not write the site-pack audit record");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -120,8 +120,8 @@ export interface PortalPageEntry {
   /** The WebUI route the app loads. Always `/portal/<page>`. */
   readonly route: string;
   /**
-   * Whether the TUI dashboard shows this page. No page does yet: the TUI is
-   * M11, so a `surface=tui` link for a page falls back to the app.
+   * Whether the TUI dashboard shows this page. No page does yet, so a
+   * `surface=tui` link for a page falls back to the app with a notice.
    */
   readonly tui: boolean;
 }
@@ -296,6 +296,22 @@ export interface ParseOptions {
    * `url-handler.default-surface` setting). Defaults to `app`.
    */
   defaultSurface?: LinkSurface;
+  /**
+   * Whether a primary TUI dashboard is running for this user (AUL-AREQ2, M11).
+   * The caller asks the daemon's dashboard registry; the parser does not reach
+   * the daemon itself. Defaults to `false`, so a `tui` request falls back to
+   * the app with a notice until the caller says a dashboard is primary.
+   */
+  tuiAvailable?: boolean;
+}
+
+/**
+ * The surface choice a link is resolved with: the default surface and whether
+ * the TUI can show a target. Passed to each form's parser.
+ */
+interface SurfaceChoice {
+  defaultSurface: LinkSurface;
+  tuiAvailable: boolean;
 }
 
 // ============================================================================
@@ -385,7 +401,10 @@ const SESSION_TUI_FALLBACK_MESSAGE =
  * // { success: false, code: 'malformed', error: 'Invalid URL scheme: expected "agent-harbor", got "https"' }
  */
 export function parseAgentHarborUrl(url: string, options: ParseOptions = {}): ParseResult {
-  const defaultSurface: LinkSurface = options.defaultSurface ?? 'app';
+  const surfaces: SurfaceChoice = {
+    defaultSurface: options.defaultSurface ?? 'app',
+    tuiAvailable: options.tuiAvailable ?? false,
+  };
 
   // Handle empty or invalid input
   if (!url || typeof url !== 'string') {
@@ -434,18 +453,18 @@ export function parseAgentHarborUrl(url: string, options: ParseOptions = {}): Pa
   // Route based on the host (command type)
   switch (host) {
     case 'task':
-      return parseTaskUrl(parsedUrl, defaultSurface);
+      return parseTaskUrl(parsedUrl, surfaces);
 
     case 'shared':
-      return parseSharedSessionUrl(parsedUrl, defaultSurface);
+      return parseSharedSessionUrl(parsedUrl, surfaces);
 
     case 'portal':
-      return parsePortalLink(afterHost, null, defaultSurface);
+      return parsePortalLink(afterHost, null, surfaces);
 
     case 'account-limits':
       // The alias of portal/account-limits (decision L3): the same rules, with
       // the page fixed, and the action shape of AL21.
-      return parsePortalLink(afterHost, 'account-limits', defaultSurface);
+      return parsePortalLink(afterHost, 'account-limits', surfaces);
 
     case 'create':
       // 'create' URLs are not supported in this milestone
@@ -485,9 +504,11 @@ interface ResolvedSurface {
 /**
  * Resolves the surface of a link (AUL-AREQ2, decisions L2 and L4).
  *
- * `tui` is not available in this version for any target, so a `tui` request
- * opens in the app with a notice. The notice is never dropped: the caller
- * shows it. No other surface is ever opened, and no URL is opened.
+ * A `tui` request opens in the TUI only when `tuiAvailable` says a primary
+ * dashboard can show the target; otherwise it opens in the app with a notice.
+ * The notice is never dropped: the caller shows it. No other surface is ever
+ * opened, and no URL is opened. The Rust mirror of this decision is
+ * `ah_link_surface::decide`; both read one fixture table.
  *
  * @param requested - The `surface` the link names, when it names one
  * @param defaultSurface - The surface used when the link names none
@@ -584,12 +605,12 @@ function decodeSegment(segment: string): string | null {
  * @param afterHost - The link's text after `agent-harbor://<host>`
  * @param fixedPage - The page the form names itself (the alias), or `null` when
  *   the link names the page
- * @param defaultSurface - The surface used when the link names none
+ * @param surfaces - The default surface and whether the TUI can show the page
  */
 function parsePortalLink(
   afterHost: string,
   fixedPage: string | null,
-  defaultSurface: LinkSurface,
+  surfaces: SurfaceChoice,
 ): ParseResult {
   // Backslashes, whitespace and control characters have no place in a portal
   // link. The URL parser would silently strip some of them.
@@ -694,7 +715,12 @@ function parsePortalLink(
       : { type: 'portal', page: entry.page };
   return accept(
     action,
-    resolveSurface(requested, defaultSurface, entry.tui, PORTAL_TUI_FALLBACK_MESSAGE),
+    resolveSurface(
+      requested,
+      surfaces.defaultSurface,
+      surfaces.tuiAvailable && entry.tui,
+      PORTAL_TUI_FALLBACK_MESSAGE,
+    ),
   );
 }
 
@@ -702,10 +728,10 @@ function parsePortalLink(
  * Parses a task URL (agent-harbor://task/<id>).
  *
  * @param parsedUrl - The pre-parsed URL object
- * @param defaultSurface - The surface used when the link names none
+ * @param surfaces - The default surface and whether the TUI can show the task
  * @returns A ParseResult for the task action
  */
-function parseTaskUrl(parsedUrl: URL, defaultSurface: LinkSurface): ParseResult {
+function parseTaskUrl(parsedUrl: URL, surfaces: SurfaceChoice): ParseResult {
   // Extract task ID from pathname (e.g., '/abc123' -> 'abc123')
   // The pathname includes the leading slash
   const pathname = parsedUrl.pathname;
@@ -797,7 +823,12 @@ function parseTaskUrl(parsedUrl: URL, defaultSurface: LinkSurface): ParseResult 
     action,
     launchTui
       ? { surface: 'app' }
-      : resolveSurface(surface.surface, defaultSurface, false, SESSION_TUI_FALLBACK_MESSAGE),
+      : resolveSurface(
+          surface.surface,
+          surfaces.defaultSurface,
+          surfaces.tuiAvailable,
+          SESSION_TUI_FALLBACK_MESSAGE,
+        ),
   );
 }
 
@@ -810,10 +841,10 @@ function parseTaskUrl(parsedUrl: URL, defaultSurface: LinkSurface): ParseResult 
  * MUST NOT be validated as a task id).
  *
  * @param parsedUrl - The pre-parsed URL object
- * @param defaultSurface - The surface used when the link names none
+ * @param surfaces - The default surface and whether the TUI can show the session
  * @returns A ParseResult for the shared-session action
  */
-function parseSharedSessionUrl(parsedUrl: URL, defaultSurface: LinkSurface): ParseResult {
+function parseSharedSessionUrl(parsedUrl: URL, surfaces: SurfaceChoice): ParseResult {
   const pathname = parsedUrl.pathname;
   const sessionId = pathname.replace(/^\/+/, '').replace(/\/+$/, '');
 
@@ -853,7 +884,12 @@ function parseSharedSessionUrl(parsedUrl: URL, defaultSurface: LinkSurface): Par
   };
   return accept(
     action,
-    resolveSurface(surface.surface, defaultSurface, false, SESSION_TUI_FALLBACK_MESSAGE),
+    resolveSurface(
+      surface.surface,
+      surfaces.defaultSurface,
+      surfaces.tuiAvailable,
+      SESSION_TUI_FALLBACK_MESSAGE,
+    ),
   );
 }
 

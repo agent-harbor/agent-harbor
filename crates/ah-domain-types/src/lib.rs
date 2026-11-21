@@ -17,6 +17,7 @@ pub mod agent_harbor_state;
 pub mod agent_version;
 pub mod auto_answer_timing;
 pub mod browser_profile;
+pub mod browser_stores;
 pub mod build_channel;
 pub mod canonical_json;
 pub mod capture_dir;
@@ -135,7 +136,8 @@ pub use session_supervision::{
     CompletionProof, ContinuationOperationEvidence, ContinuationOperationKind,
     ContinuationOperationState, DesiredProgress, ExecutorAssignmentState, ExecutorSelector,
     ExecutorSessionAssignment, ForkParentPreservationEvidence, Initiator, InitiatorKind,
-    ObservedExecution, RecoveryCause, SessionContinuationOperation, SessionObligationState,
+    ObservedExecution, RecoveryCause, RecoveryEvidence, RecoveryEvidenceClass,
+    RecoveryEvidenceRecord, SessionContinuationOperation, SessionObligationState,
     SupervisionStateError, TargetExecutionProfile, TerminalAction, TerminalActionKind,
     TerminalEvidence, TerminalTransitionEvidence, WakeBehavior,
     session_obligation_payload_reference_id, session_obligation_release_authority_digest,

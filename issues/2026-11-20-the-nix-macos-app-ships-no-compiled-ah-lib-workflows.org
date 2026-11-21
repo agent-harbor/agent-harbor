@@ -1,0 +1,57 @@
+#+TITLE: The Nix macOS app ships no compiled ah-lib workflows
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-20
+  :observed_in: agent-harbor =agents= @ =29f79dc6980= (m1, =nix build .#agent-harbor-macos-app=, 2026-11-20)
+  :area: =nix/macos-app.nix= (=--resource ${../ah-lib}=ah-lib=)
+  :END:
+
+* Observed
+
+  The FM1 macOS packaging rerun on m1 built
+  =/nix/store/559d73q87a17gzlid4g55w0yv6w8p8z3-agent-harbor-macos-app-0.6.17=.
+  Its =Contents/Resources/ah-lib/= has no =dist/=. Running a workflow with
+  the app's own =cli/ah= from a directory that is not a checkout fails:
+
+  #+begin_example
+  No workflow named 'implement' under ah-lib/dist/workflows
+  #+end_example
+
+  =nix/macos-app.nix= copies the tracked =ah-lib= source tree. The compiled
+  workflows and loops (=ah-lib/dist=) are build output, produced by =just
+  build-loop-driver= and absent from the flake source. The Node.js packages
+  they load are absent too. The electron-builder DMG ships both since
+  =b97991c9bda= (=just stage-ah-lib-runtime=, shipped as
+  =ah-lib/node_modules=). The Nix app was not changed.
+
+  Found as a side finding of the FM1 packaging check
+  (=milestones/2026-10-28-Fleet-and-Campaign-Manager.milestones.org=, FM1,
+  "Ship oq with the packaged ah runtime"). FM1 itself passed: the app
+  carries =oq=, and the plan check passed through it when run from a
+  checkout.
+
+* Expected
+
+  =specs/Packaging.md= PKG-AREQ5: the macOS app Agent Harbor ships, "the
+  electron-builder DMG and the Nix-built =agent-harbor-macos-app= alike",
+  runs =ah review= and =ah exec= workflows on its own runtime. That needs
+  =ah-lib/dist= and the packages
+  in § "Compiled workflows and the Node.js packages they load". The section
+  now says the Nix-built app does not ship them yet.
+
+* Notes
+
+  - The fix needs =ah-lib= compiled inside Nix: TypeScript over ah-lib and
+    the SDK packages, from the Yarn lock. It also needs the same closure
+    =scripts/stage-ah-lib-runtime.py= computes, placed at
+    =Contents/Resources/ah-lib/node_modules=. The same derivation would
+    serve the Nix package, which also ships ah-lib without =dist=.
+  - Not part of FM1's =oq= work. FM1-f's Packaging.md text covers =oq= in
+    =cli/=, which the rerun verified.
+
+* Related
+
+  - =issues/2026-11-20-the-dmg-ships-ah-lib-workflows-without-their-node-dependencies.org= (resolved, in git history)
+  - =specs/Packaging.md= § "Nix-Built macOS App", PKG-AREQ5

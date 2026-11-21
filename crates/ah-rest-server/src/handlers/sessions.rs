@@ -353,12 +353,15 @@ const CONTEXT_BREAKDOWN_ROUTE: &str = "/sessions/:id/context-breakdown";
 /// on, for its remote proxy's usage records (LRC-AREQ1): the event stream, the
 /// context breakdown, and the usage summary and its stream, which are computed
 /// from those same records (`specs/REST-Service/API.md` § Session Usage
-/// Summary).
-const PROXY_USAGE_ROUTES: [&str; 4] = [
+/// Summary). The operator's account switch is admitted the same way: the
+/// remote proxy that holds the session's capture session performs it, and the
+/// handler authorizes it itself ([`super::account_switch`]).
+const PROXY_USAGE_ROUTES: [&str; 5] = [
     "/sessions/:id/events",
     CONTEXT_BREAKDOWN_ROUTE,
+    "/sessions/:id/account-switch",
     "/sessions/:id/usage-summary",
-    "/sessions/:id/usage-summary/stream",
+    "/sessions/:id/watch",
 ];
 
 /// Whether `matched_path` is one of [`PROXY_USAGE_ROUTES`]. A function of its
@@ -1524,6 +1527,8 @@ fn event_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::SessionDeepResearchCompleted(_) => "session_deep_research_completed",
         SessionEvent::SessionGitCommitPatchId(_) => "session_git_commit_patch_id",
         SessionEvent::SessionGitCommitMessageDigest(_) => "session_git_commit_message_digest",
+        SessionEvent::SessionPullRequestMergeObserved(_) => "session_pull_request_merge_observed",
+        SessionEvent::SessionPullRequestBaseBranch(_) => "session_pull_request_base_branch",
         SessionEvent::AgentCacheReport(_) => "agent_cache_report",
         SessionEvent::LlmUsage(_) => "llm_usage",
         SessionEvent::AgentSessionReport(_) => "agent_session_report",
@@ -1774,6 +1779,19 @@ fn event_label(event: &SessionEvent) -> String {
             event.forge_kind.as_str(),
             event.pr_number,
             event.state.as_str()
+        ),
+        SessionEvent::SessionPullRequestMergeObserved(event) => format!(
+            "Pull request merge observed: {} #{} ({})",
+            event.forge_kind.as_str(),
+            event.pr_number,
+            event.evidence.as_str()
+        ),
+        // The branch name is private badge data (like the fingerprints the
+        // other badge labels leave out), so the label does not show it.
+        SessionEvent::SessionPullRequestBaseBranch(event) => format!(
+            "Pull request base branch recorded: {} #{}",
+            event.forge_kind.as_str(),
+            event.pr_number
         ),
         SessionEvent::SessionRepoInventorySample(event) => format!(
             "Repository inventory: {} code lines, {} doc lines, {}",
@@ -3492,6 +3510,7 @@ fn legacy_internal_session_from_summary_and_recorders(
         manager_request: None,
         provisioned_workspace_cleanup: None,
         session: Session {
+            cost: None,
             id: session_id.to_string(),
             org_id: Some(tenant_id_string(tenant_ctx)),
             project_id: None,
@@ -3573,8 +3592,13 @@ fn session_event_datetime(event: &SessionEvent) -> Option<DateTime<Utc>> {
 
 /// Accept legacy second-based recordings while exposing one public unit.
 fn session_event_timestamp_ms(event: &SessionEvent) -> u64 {
-    let timestamp = event.timestamp();
-    if timestamp < 10_000_000_000 {
+    event_timestamp_to_ms(event.timestamp())
+}
+
+/// An event timestamp in milliseconds: legacy recordings carry seconds,
+/// current events milliseconds.
+pub(crate) fn event_timestamp_to_ms(timestamp: u64) -> u64 {
+    if timestamp < SECONDS_TIMESTAMP_BOUND {
         timestamp.saturating_mul(1000)
     } else {
         timestamp
@@ -3584,8 +3608,9 @@ fn session_event_timestamp_ms(event: &SessionEvent) -> u64 {
 /// An event timestamp as a time: legacy recordings carry seconds, current
 /// events milliseconds.
 pub(crate) fn event_timestamp_to_datetime(timestamp: u64) -> Option<DateTime<Utc>> {
+    let seconds = timestamp < SECONDS_TIMESTAMP_BOUND;
     let timestamp = i64::try_from(timestamp).ok()?;
-    if timestamp < 10_000_000_000 {
+    if seconds {
         DateTime::<Utc>::from_timestamp(timestamp, 0)
     } else {
         DateTime::<Utc>::from_timestamp_millis(timestamp)
@@ -3698,6 +3723,7 @@ async fn load_session_events_from(
     recordings_dir: Option<&FsPath>,
     session_id: &str,
 ) -> LoadedSessionEvents {
+    count_history_load();
     let sql_events = store.get_session_events(session_id).await.unwrap_or_default();
     let loaded_ahr = load_ahr_session_events(recordings_dir, session_id).await;
     let ahr_events = loaded_ahr.events;
@@ -3707,6 +3733,23 @@ async fn load_session_events_from(
         ahr_event_count,
         ahr_events_path: loaded_ahr.path,
     }
+}
+
+/// How many times this process read a session's whole history
+/// ([`load_session_events_from`], and the wait-state backfill's replay,
+/// [`crate::wait_state::rebuild_row`]). A test of a read path that must read
+/// no history (the inbox after a restart, milestone M16) compares it before
+/// and after.
+static HISTORY_LOADS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// [`HISTORY_LOADS`] so far.
+pub fn history_loads() -> u64 {
+    HISTORY_LOADS.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Count one read of a session's whole history ([`HISTORY_LOADS`]).
+pub(crate) fn count_history_load() {
+    HISTORY_LOADS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 }
 
 /// [`load_session_events_from`]'s events alone, for the cache-warmth
@@ -3789,7 +3832,7 @@ fn load_ahr_session_events_from_path(
     }
 }
 
-fn merge_session_event_sources(
+pub(crate) fn merge_session_event_sources(
     sql_events: Vec<SessionEvent>,
     ahr_events: Vec<SessionEvent>,
 ) -> Vec<SessionEvent> {
@@ -3828,11 +3871,76 @@ fn merge_session_event_sources(
 }
 
 fn chronologically_sorted_session_events(mut events: Vec<SessionEvent>) -> Vec<SessionEvent> {
-    // `sort_by_key` is stable, so events with identical timestamps retain their
-    // durable source order while mixed SQL/AHR history satisfies the REST
-    // contract's timestamp ordering requirement.
-    events.sort_by_key(SessionEvent::timestamp);
+    sort_session_events_chronologically(&mut events);
     events
+}
+
+/// The boundary below which an event `timestamp` is read as whole seconds
+/// (a millisecond time below it falls in April 1970), as
+/// [`event_timestamp_to_datetime`] reads it.
+const SECONDS_TIMESTAMP_BOUND: u64 = 10_000_000_000;
+
+/// Sort one session's history (in store order: SQL `seq`, then the AHR
+/// events the SQL rows do not already hold) into time order.
+///
+/// The sort is stable, so events of one time keep their store order, while
+/// mixed SQL/AHR history satisfies the REST contract's timestamp ordering
+/// requirement. The keys are [`chronological_keys`].
+pub(crate) fn sort_session_events_chronologically(events: &mut Vec<SessionEvent>) {
+    let keys = chronological_keys(events);
+    let mut keyed: Vec<(u64, SessionEvent)> = keys.into_iter().zip(events.drain(..)).collect();
+    keyed.sort_by_key(|(key, _)| *key);
+    events.extend(keyed.into_iter().map(|(_, event)| event));
+}
+
+/// The time each event of one session's history (in store order) is ordered
+/// by: its `timestamp`, except for the spend circuit-breaker events (a trip,
+/// an approval, a soft warning) recorded before M5 round E, which carried
+/// whole seconds while every other
+/// lifecycle event carries milliseconds (`specs/Spend-Circuit-Breakers.md`
+/// § "`SessionStatus::PausedByBudget`", round E). Sorted by those
+/// seconds, a trip and an approval went before every status and resume, so
+/// a re-trip after an approval folded before the approval's resume, which
+/// released it.
+///
+/// - A seconds-era `BudgetCircuitBreakerTripped` (its `timestamp` is
+///   `tripped_at_ms / 1000`) is ordered by its own `tripped_at_ms`.
+/// - A seconds-era `BudgetOverrideApproved` or `SpendWarning` has no
+///   millisecond time of its own. It is ordered at the time of the event
+///   that follows it in store order when that event falls in its second (for
+///   an approval, its `SessionResumed`, written right after it), so the
+///   stable sort keeps it just before that event; otherwise at the last
+///   millisecond of its second, since nothing stored after it shares that
+///   second. The start of the second would not do: it would sort an approval
+///   before a trip of the same second that it released.
+///
+/// Applied to a history this order has already sorted, it gives the same
+/// keys, so a reader of [`load_session_events`] may key it again (the task
+/// stream and the paginated history do).
+pub(crate) fn chronological_keys(events: &[SessionEvent]) -> Vec<u64> {
+    let mut keys = vec![0; events.len()];
+    let mut next_key: Option<u64> = None;
+    for (index, event) in events.iter().enumerate().rev() {
+        let key = match event {
+            SessionEvent::BudgetCircuitBreakerTripped(trip)
+                if trip.timestamp < SECONDS_TIMESTAMP_BOUND
+                    && trip.timestamp == trip.tripped_at_ms / 1_000 =>
+            {
+                trip.tripped_at_ms
+            }
+            SessionEvent::BudgetOverrideApproved(_) | SessionEvent::SpendWarning(_)
+                if event.timestamp() < SECONDS_TIMESTAMP_BOUND =>
+            {
+                let second = event.timestamp().saturating_mul(1_000);
+                let last = second.saturating_add(999);
+                next_key.filter(|next| (second..=last).contains(next)).unwrap_or(last)
+            }
+            other => other.timestamp(),
+        };
+        keys[index] = key;
+        next_key = Some(key);
+    }
+    keys
 }
 
 fn status_counts(events: &[SessionEvent]) -> Vec<(SessionStatus, usize)> {
@@ -3967,7 +4075,7 @@ async fn build_timeline_data(
         session_id,
         &internal_session.session,
     ));
-    events.sort_by_key(SessionEvent::timestamp);
+    sort_session_events_chronologically(&mut events);
 
     let records = session_snapshot_records(state, tenant_ctx, session_id).await?;
     // A hosted session's snapshots are held by its executor; the server holds
@@ -4735,6 +4843,7 @@ pub async fn create_session(
         manager_request: None,
         provisioned_workspace_cleanup: None,
         session: Session {
+            cost: None,
             id: session_id.clone(),
             org_id: Some(tenant_id_string(&tenant_ctx)),
             project_id: None,
@@ -4886,6 +4995,7 @@ pub async fn list_sessions(
     Extension(team_ctx): Extension<ah_local_db::TeamContext>,
     State(state): State<AppState>,
     Query(filters): Query<FilterQuery>,
+    extensions: axum::http::Extensions,
 ) -> ServerResult<Json<SessionListResponse>> {
     crate::session_list_filters::validate(&filters)?;
     let live_recorder_session_ids = live_agent_record_session_ids();
@@ -4978,6 +5088,13 @@ pub async fn list_sessions(
             .existing_session_ids_for_team(&fleet_candidates, &org_id, team, allow_unscoped)
             .await?
     };
+    // A connected server's session shows that server's wait state, not a
+    // row of this one's.
+    let fleet_only_ids = fleet_candidates
+        .iter()
+        .filter(|session_id| !local_fleet_ids.contains(*session_id))
+        .cloned()
+        .collect::<HashSet<_>>();
     let appended_fleet = crate::handlers::fleet_sessions::append_fleet_sessions(
         &state,
         &filters,
@@ -5010,6 +5127,19 @@ pub async fn list_sessions(
         .await;
         apply_recording_reconciled_filters(&mut filtered_sessions, &filters);
     }
+    // Each session's wait and state, copied from its persisted wait-state row
+    // as the inbox and the session detail copy it, so the three agree
+    // (`specs/Session-Activity-States.md` § The wait state is kept per
+    // session). Only the page being returned.
+    if crate::wait_state::rows_kept(&state) {
+        crate::wait_state::copy_rows_into(
+            &state,
+            filtered_sessions
+                .iter_mut()
+                .filter(|session| !fleet_only_ids.contains(&session.id)),
+        )
+        .await;
+    }
 
     // Triage without opening every report: the `outcome:` each settled
     // session's report states (`specs/Sub-Session-Reporting.md`). Only the
@@ -5037,6 +5167,15 @@ pub async fn list_sessions(
     // installed one, or with an agent upgrade pending
     // (`specs/Live-Upgrades.md` § Display).
     state.upgrade_marks.attach(&mut filtered_sessions).await;
+    // Each item's compact cost, for the page being returned only
+    // (`specs/REST-Service/API.md` § list sessions, `cost`).
+    crate::handlers::usage_summary::attach_list_costs(
+        &state,
+        &tenant_ctx,
+        &extensions,
+        &mut filtered_sessions,
+    )
+    .await;
 
     let response_total = session_list_response_total(total)?;
     Ok(Json(SessionListResponse {
@@ -5369,13 +5508,18 @@ fn recording_only_session(
 ///
 /// `listed` are the sessions the caller already has from the store; they are
 /// not repeated, and neither are the sessions the store holds; only sessions
-/// `candidate` accepts are kept. Each is read from its recording summary
+/// `candidate` accepts are kept, and only those `among` names when it is
+/// given (the inbox's waiting sessions, read from their persisted wait
+/// state). Each is read from its recording summary
 /// ([`crate::recording_summaries`]), never from its recording, so a read of
 /// the inbox (each park and release wakes the cache-expiry notifier into
 /// one) decodes nothing.
 ///
 /// See `specs/Inbox-Prioritization.md` § How the server serves it and
 /// `issues/2026-11-08-the-inbox-misses-sessions-that-exist-only-as-a-recording.org`.
+// The list's scope (organization, team, unscoped access, filters) plus the
+// inbox's two narrowings: grouping them would only rename the call site.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn recording_only_inbox_sessions(
     state: &AppState,
     org_id: &str,
@@ -5383,6 +5527,7 @@ pub(crate) async fn recording_only_inbox_sessions(
     allow_unscoped: bool,
     filters: &FilterQuery,
     listed: &[Session],
+    among: Option<&HashSet<&str>>,
     candidate: impl Fn(&SessionStatus) -> bool,
 ) -> anyhow::Result<Vec<Session>> {
     if !allow_unscoped
@@ -5402,6 +5547,7 @@ pub(crate) async fn recording_only_inbox_sessions(
     let unlisted = recorded_ids
         .into_iter()
         .filter(|session_id| !listed.contains(session_id.as_str()))
+        .filter(|session_id| among.is_none_or(|among| among.contains(session_id.as_str())))
         .collect::<Vec<_>>();
     if unlisted.is_empty() {
         return Ok(Vec::new());
@@ -5712,6 +5858,13 @@ pub async fn get_session(
         }
         Err(error) => return Err(error),
     };
+    // Its wait and state, copied from its persisted wait-state row as the
+    // session list and the inbox copy it (`specs/Session-Activity-States.md`
+    // § The wait state is kept per session).
+    if crate::wait_state::rows_kept(&state) {
+        crate::wait_state::copy_rows_into(&state, std::iter::once(&mut internal_session.session))
+            .await;
+    }
     if allow_unscoped_sessions(&state)
         && status_carries_failure_reason(&internal_session.session.status)
         && internal_session.session.activity.failure_reason.is_none()
@@ -6228,6 +6381,7 @@ async fn create_hosted_session_branch(
     };
 
     let child_session = Session {
+        cost: None,
         id: child_session_id.clone(),
         org_id: parent.session.org_id.clone(),
         project_id: parent.session.project_id.clone(),
@@ -6771,6 +6925,7 @@ async fn create_session_branch_from_request(
         };
 
     let child_session = Session {
+        cost: None,
         id: child_session_id.clone(),
         org_id: parent.session.org_id.clone(),
         project_id: parent.session.project_id.clone(),
@@ -15740,22 +15895,11 @@ pub async fn get_session_events_history(
 
     let total_count = all_events.len();
 
-    // Filter by before timestamp if specified
-    let filtered: Vec<_> = if let Some(before_ts) = query.before {
-        all_events
-            .into_iter()
-            .filter(|e| session_event_timestamp_ms(e) < before_ts)
-            .collect()
-    } else {
-        all_events
-    };
-
-    // Take the last `limit` events (most recent)
-    let page_start = filtered.len().saturating_sub(limit);
-    let page = &filtered[page_start..];
-    let has_more = page_start > 0;
-
-    let oldest_timestamp = page.first().map(session_event_timestamp_ms).unwrap_or(0);
+    let HistoryPage {
+        page,
+        has_more,
+        oldest_timestamp,
+    } = session_history_page(all_events, query.before, limit);
 
     // Session-Sharing M4: a shared/grantee history view is redaction-filtered.
     let redact = if query.view.as_deref().is_some_and(|v| v.eq_ignore_ascii_case("shared"))
@@ -15779,6 +15923,65 @@ pub async fn get_session_events_history(
         "oldest_timestamp": oldest_timestamp,
         "total_count": total_count,
     })))
+}
+
+/// One page of a session's history, oldest first.
+struct HistoryPage {
+    page: Vec<SessionEvent>,
+    has_more: bool,
+    /// The `before` cursor of the next (older) page, in milliseconds.
+    oldest_timestamp: u64,
+}
+
+/// The newest `limit` events of a chronologically sorted history that are
+/// older than `before` (milliseconds).
+///
+/// The cursor is compared with the time the history is sorted by
+/// ([`chronological_keys`], read as milliseconds), not with each event's
+/// served `timestamp`: a budget event recorded in whole seconds before M5
+/// round E is sorted at its millisecond time, and a cursor taken from the
+/// start of its second would skip the events sorted between that and it.
+///
+/// A page never ends inside a run of events of one time, since the next
+/// page's `before` would skip the rest of the run: it stops short of the
+/// run (so it may hold fewer than `limit` events), or, when the run fills the
+/// whole page, takes all of it (more than `limit`). Such runs are ordinary:
+/// a seconds-era approval is ordered at its resume's millisecond, and events
+/// of one millisecond happen.
+fn session_history_page(
+    events: Vec<SessionEvent>,
+    before: Option<u64>,
+    limit: usize,
+) -> HistoryPage {
+    let cursor_ms: Vec<u64> =
+        chronological_keys(&events).into_iter().map(event_timestamp_to_ms).collect();
+    let filtered: Vec<(SessionEvent, u64)> = events
+        .into_iter()
+        .zip(cursor_ms)
+        .filter(|(_, at)| before.is_none_or(|before| *at < before))
+        .collect();
+    let at = |index: usize| filtered[index].1;
+    let mut page_start = filtered.len().saturating_sub(limit);
+    if page_start > 0 && page_start < filtered.len() && at(page_start - 1) == at(page_start) {
+        let run = at(page_start);
+        let mut after_run = page_start;
+        while after_run < filtered.len() && at(after_run) == run {
+            after_run += 1;
+        }
+        if after_run < filtered.len() {
+            page_start = after_run;
+        } else {
+            while page_start > 0 && at(page_start - 1) == run {
+                page_start -= 1;
+            }
+        }
+    }
+    let oldest_timestamp = filtered.get(page_start).map(|(_, at)| *at).unwrap_or(0);
+    HistoryPage {
+        page: filtered.into_iter().skip(page_start).map(|(event, _)| event).collect(),
+        has_more: page_start > 0,
+        oldest_timestamp,
+    }
 }
 
 async fn current_context_chars(
@@ -17229,6 +17432,7 @@ mod tests {
 
     fn test_session(id: &str, status: SessionStatus, started_at: DateTime<Utc>) -> Session {
         Session {
+            cost: None,
             id: id.to_string(),
             org_id: Some("00000000-0000-0000-0000-000000000000".to_string()),
             project_id: Some("ah-local-default".to_string()),
@@ -18213,6 +18417,7 @@ mod tests {
             true,
             &FilterQuery::default(),
             &[],
+            None,
             |_| true,
         )
         .await
@@ -18963,6 +19168,299 @@ mod tests {
             merged.windows(2).all(|window| window[0].timestamp() <= window[1].timestamp()),
             "mixed durable history contains a timestamp inversion; log={}; merged={merged:?}",
             log_path.display()
+        );
+    }
+
+    /// The campaign's cap before [`budget_approval_event`] raised it.
+    const CAP: u64 = 10_000_000;
+    /// The ceiling [`budget_approval_event`] raised the cap to.
+    const RAISED: u64 = 12_540_000;
+
+    /// A budget trip of the campaign's `limit` cap at `tripped_at_ms`, with
+    /// the `timestamp` given (milliseconds now; whole seconds before round E).
+    fn budget_trip_event(limit: u64, tripped_at_ms: u64, timestamp: u64) -> SessionEvent {
+        let mut trip = ah_rest_api_contract::SessionBudgetCircuitBreakerTrippedEvent::new(
+            "campaign",
+            "per_campaign",
+            "usd",
+            limit,
+            limit + 40_000,
+            100,
+            tripped_at_ms,
+        );
+        trip.timestamp = timestamp;
+        SessionEvent::BudgetCircuitBreakerTripped(trip)
+    }
+
+    /// An approval raising the campaign's cap, recorded at `timestamp`.
+    fn budget_approval_event(timestamp: u64) -> SessionEvent {
+        SessionEvent::BudgetOverrideApproved(
+            ah_rest_api_contract::SessionBudgetOverrideApprovedEvent {
+                override_id: b"ovr-1".to_vec(),
+                scope: b"campaign".to_vec(),
+                window: b"per_campaign".to_vec(),
+                unit: b"usd".to_vec(),
+                delta: 2_540_000,
+                new_limit: RAISED,
+                approved_by: b"zahary".to_vec(),
+                reason: Vec::new(),
+                timestamp,
+            },
+        )
+    }
+
+    /// The history of a session that tripped, was approved and resumed, and
+    /// tripped again at the raised ceiling (`specs/Spend-Circuit-Breakers.md`
+    /// § "`SessionStatus::PausedByBudget`": a trip no later approval or resume
+    /// released pauses the session). With millisecond budget timestamps the
+    /// sort keeps the store's order, and the second trip is the wait.
+    #[test]
+    fn a_re_trip_after_an_approval_sorts_after_the_resume() {
+        let second_trip_ms = 1_794_968_486_190;
+        let stored = vec![
+            SessionEvent::status(SessionStatus::Queued, 1_794_968_485_433),
+            budget_trip_event(CAP, 1_794_968_485_800, 1_794_968_485_800),
+            SessionEvent::status(SessionStatus::PausedByBudget, 1_794_968_485_842),
+            SessionEvent::status(SessionStatus::Running, 1_794_968_486_147),
+            budget_approval_event(1_794_968_486_100),
+            SessionEvent::session_resumed(
+                ah_rest_api_contract::SessionDeliverer::Human,
+                1_794_968_486_175,
+            ),
+            budget_trip_event(RAISED, second_trip_ms, second_trip_ms),
+        ];
+        let sorted = chronologically_sorted_session_events(stored.clone());
+        let position = |wanted: &SessionEvent| {
+            sorted
+                .iter()
+                .position(|event| event == wanted)
+                .expect("the event is in the history")
+        };
+        assert!(
+            position(&stored[5]) < position(&stored[6]),
+            "the re-trip follows the resume: {sorted:?}"
+        );
+        let fold = crate::inbox::WaitFold::of(&sorted);
+        let waiting = fold.waiting().expect("the re-trip holds a budget wait");
+        assert_eq!(
+            waiting.budget.as_ref().map(|pause| pause.tripped_at_ms),
+            Some(second_trip_ms)
+        );
+    }
+
+    /// A trip and a resume of one millisecond keep the order they were
+    /// stored in, whichever it is: the history sort is stable.
+    #[test]
+    fn a_trip_and_a_resume_of_one_millisecond_keep_their_store_order() {
+        let at = 1_794_968_486_175;
+        let trip = budget_trip_event(RAISED, at, at);
+        let resume =
+            SessionEvent::session_resumed(ah_rest_api_contract::SessionDeliverer::Human, at);
+        let resume_then_trip = vec![resume.clone(), trip.clone()];
+        assert_eq!(
+            chronologically_sorted_session_events(resume_then_trip.clone()),
+            resume_then_trip
+        );
+        let trip_then_resume = vec![trip, resume];
+        assert_eq!(
+            chronologically_sorted_session_events(trip_then_resume.clone()),
+            trip_then_resume
+        );
+    }
+
+    /// The stored history of agent-harbor spend-otel issue
+    /// 2026-11-18 (a re-trip sorted before the resume): its trips and its
+    /// approval were recorded in whole seconds, before round E. A seconds-era
+    /// trip is ordered by its own `tripped_at_ms`, and a seconds-era approval
+    /// at the event stored after it in its second, so the history keeps its
+    /// store order and the re-trip is the wait.
+    #[test]
+    fn a_seconds_era_trip_and_approval_sort_among_millisecond_events() {
+        let second_trip_ms = 1_794_968_486_190;
+        let stored = vec![
+            SessionEvent::status(SessionStatus::Queued, 1_794_968_485_433),
+            budget_trip_event(CAP, 1_794_968_485_800, 1_794_968_485),
+            SessionEvent::status(SessionStatus::PausedByBudget, 1_794_968_485_842),
+            SessionEvent::status(SessionStatus::Running, 1_794_968_486_147),
+            budget_approval_event(1_794_968_486),
+            SessionEvent::session_resumed(
+                ah_rest_api_contract::SessionDeliverer::Human,
+                1_794_968_486_175,
+            ),
+            budget_trip_event(RAISED, second_trip_ms, 1_794_968_486),
+        ];
+        let sorted = chronologically_sorted_session_events(stored.clone());
+        assert_eq!(
+            sorted, stored,
+            "the seconds-era events keep their store order"
+        );
+        let fold = crate::inbox::WaitFold::of(&sorted);
+        assert_eq!(
+            fold.waiting()
+                .and_then(|waiting| waiting.budget.as_ref())
+                .map(|pause| pause.tripped_at_ms),
+            Some(second_trip_ms),
+            "the re-trip holds a budget wait"
+        );
+    }
+
+    /// A seconds-era approval that nothing stored after it shares a second
+    /// with is ordered at the end of its second: after a trip of that second
+    /// it released (the start of the second would put it first), and before
+    /// the next second's events.
+    #[test]
+    fn a_seconds_era_approval_sorts_at_the_end_of_its_second() {
+        let trip = budget_trip_event(CAP, 1_794_968_486_400, 1_794_968_486);
+        let approval = budget_approval_event(1_794_968_486);
+        let next = SessionEvent::status(SessionStatus::Running, 1_794_968_487_050);
+        let earlier = SessionEvent::status(SessionStatus::Queued, 1_794_968_480_000);
+        let stored = vec![
+            trip.clone(),
+            approval.clone(),
+            next.clone(),
+            earlier.clone(),
+        ];
+        assert_eq!(
+            chronological_keys(&stored),
+            vec![
+                1_794_968_486_400,
+                1_794_968_486_999,
+                1_794_968_487_050,
+                1_794_968_480_000
+            ]
+        );
+        assert_eq!(
+            chronologically_sorted_session_events(stored),
+            vec![earlier, trip, approval, next]
+        );
+    }
+
+    /// A soft warning of the campaign's cap at 80%, recorded at `timestamp`.
+    fn spend_warning_event(timestamp: u64) -> SessionEvent {
+        SessionEvent::SpendWarning(ah_rest_api_contract::SessionSpendWarningEvent {
+            scope: b"campaign".to_vec(),
+            window: b"per_campaign".to_vec(),
+            unit: b"usd".to_vec(),
+            limit: CAP,
+            spent: 8_000_000,
+            soft_warn_percent: 80,
+            timestamp,
+        })
+    }
+
+    /// A soft warning is ordered by its time like the trip that follows it:
+    /// in milliseconds (round E) at its own time, after the status before it;
+    /// recorded in seconds by an older build, just before the event stored
+    /// next in its second, or at the end of its second when none is, never
+    /// ahead of the statuses and resume that preceded it.
+    #[test]
+    fn a_spend_warning_sorts_among_millisecond_events_in_either_unit() {
+        let running = SessionEvent::status(SessionStatus::Running, 1_794_968_485_100);
+        let warning_ms = spend_warning_event(1_794_968_485_300);
+        let trip = budget_trip_event(CAP, 1_794_968_485_800, 1_794_968_485_800);
+        let stored = vec![running.clone(), warning_ms, trip.clone()];
+        assert_eq!(
+            chronologically_sorted_session_events(stored.clone()),
+            stored
+        );
+
+        let warning_secs = spend_warning_event(1_794_968_485);
+        let stored = vec![running.clone(), warning_secs.clone(), trip.clone()];
+        assert_eq!(
+            chronological_keys(&stored),
+            vec![1_794_968_485_100, 1_794_968_485_800, 1_794_968_485_800]
+        );
+        assert_eq!(
+            chronologically_sorted_session_events(stored.clone()),
+            stored
+        );
+
+        let next = SessionEvent::status(SessionStatus::Completed, 1_794_968_487_000);
+        let stored = vec![running, warning_secs, next];
+        assert_eq!(chronological_keys(&stored)[1], 1_794_968_485_999);
+        assert_eq!(
+            chronologically_sorted_session_events(stored.clone()),
+            stored
+        );
+    }
+
+    /// Paging a history backwards with `before` visits every event once,
+    /// when a trip recorded in whole seconds (before round E) is sorted at
+    /// its millisecond time (the cursor is that time, not the start of its
+    /// second, which would skip the status sorted before it in that second)
+    /// and a seconds-era approval at its resume's millisecond (a page never
+    /// splits that run, which the next page's `before` would skip).
+    #[test]
+    fn the_history_cursor_pages_past_a_seconds_era_trip_without_skipping() {
+        let stored = vec![
+            SessionEvent::status(SessionStatus::Queued, 1_794_968_484_900),
+            SessionEvent::status(SessionStatus::Running, 1_794_968_485_100),
+            budget_trip_event(CAP, 1_794_968_485_800, 1_794_968_485),
+            SessionEvent::status(SessionStatus::PausedByBudget, 1_794_968_485_842),
+            budget_approval_event(1_794_968_486),
+            SessionEvent::session_resumed(
+                ah_rest_api_contract::SessionDeliverer::Human,
+                1_794_968_486_175,
+            ),
+            SessionEvent::status(SessionStatus::Running, 1_794_968_486_300),
+        ];
+        let sorted = chronologically_sorted_session_events(stored.clone());
+        assert_eq!(sorted, stored);
+        for limit in 1..=stored.len() {
+            let mut seen = Vec::new();
+            let mut before = None;
+            loop {
+                let HistoryPage {
+                    page,
+                    has_more,
+                    oldest_timestamp,
+                } = session_history_page(sorted.clone(), before, limit);
+                assert!(
+                    !page.is_empty(),
+                    "limit {limit}: a page before {before:?} is empty"
+                );
+                let mut older_first = page;
+                older_first.append(&mut seen);
+                seen = older_first;
+                if !has_more {
+                    break;
+                }
+                before = Some(oldest_timestamp);
+            }
+            assert_eq!(
+                seen, stored,
+                "limit {limit}: every event is paged exactly once"
+            );
+        }
+
+        let five = session_history_page(sorted.clone(), None, 5);
+        assert_eq!(five.page, stored[2..].to_vec());
+        assert_eq!(
+            five.oldest_timestamp, 1_794_968_485_800,
+            "the trip's own millisecond"
+        );
+
+        // The approval is ordered at its resume's millisecond. A page of 2
+        // would end between them: it stops short of the run. A page of 1
+        // would be inside the run: it takes all of it.
+        let two = session_history_page(sorted.clone(), None, 2);
+        assert_eq!(two.page, stored[6..].to_vec());
+        assert_eq!(two.oldest_timestamp, 1_794_968_486_300);
+        let one = session_history_page(sorted, Some(1_794_968_486_300), 1);
+        assert_eq!(one.page, stored[4..6].to_vec());
+        assert_eq!(one.oldest_timestamp, 1_794_968_486_175);
+    }
+
+    /// Events other than the two budget events are ordered by their own
+    /// `timestamp`, unchanged, and a millisecond trip by its timestamp.
+    #[test]
+    fn chronological_keys_leave_other_events_and_millisecond_trips_alone() {
+        let status = SessionEvent::status(SessionStatus::Running, 1_700_000_000);
+        let trip = budget_trip_event(CAP, 1_794_968_486_400, 1_794_968_486_400);
+        let approval = budget_approval_event(1_794_968_486_500);
+        assert_eq!(
+            chronological_keys(&[status, trip, approval]),
+            vec![1_700_000_000, 1_794_968_486_400, 1_794_968_486_500]
         );
     }
 
@@ -20158,6 +20656,7 @@ mod tests {
                 Extension(ah_local_db::TeamContext::new(self.tenant.clone(), None)),
                 State(self.state.clone()),
                 Query(FilterQuery::default()),
+                axum::http::Extensions::new(),
             )
             .await
             .expect("session list");
@@ -20253,6 +20752,7 @@ mod tests {
                 Extension(ah_local_db::TeamContext::new(self.tenant.clone(), None)),
                 State(self.state.clone()),
                 Query(FilterQuery::default()),
+                axum::http::Extensions::new(),
             )
             .await
             .expect("session list");
@@ -22003,6 +22503,8 @@ mod tests {
                 credential: crate::data_auth::UiCredentialId::from_digest([7; 32]),
             })),
             Some(Extension(hub.tenant.clone())),
+            None,
+            None,
             Path("rowless-gone".to_string()),
         )
         .await
