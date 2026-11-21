@@ -67,3 +67,15 @@
 
   Recorded by HS-M4 unit U4's review round 12 (codetracer-pm
   =milestones/Self-Healing-Pipeline.milestones.org=).
+
+* Additional evidence, 2026-11-21 (=bb7cbe3a2c=, Linux)
+
+  Still overflowing at =origin/agents= =bb7cbe3a2c=: run by name with no user
+  namespace (=just test-rust-package-focused ah-cli --lib=, nextest, the dev
+  shell's debug profile with =CARGO_PROFILE_DEV_DEBUG=0=), all seven abort with
+  =fatal runtime error: stack overflow= (SIGABRT, about 2.4 s each):
+  =enroll::tests::bootstrap_token_file_is_read_trimmed_and_exclusive= and the six
+  =login::enrollment::tests::test_login_m6_*=. The same seven abort under a
+  reviewer's namespaced harness, and at the clean base
+  =5389464c8e=; 3 of 3 at a clean =2ee762e651= earlier. Not caused by the change
+  under review, which touches no parsing code.

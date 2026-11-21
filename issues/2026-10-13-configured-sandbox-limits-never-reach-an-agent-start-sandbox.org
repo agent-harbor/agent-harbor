@@ -30,6 +30,27 @@
   and its digest. Audit and `ah session show` report what a session actually
   ran under."
 
+* Measured (2026-11-19)
+
+  =crates/ah-cli/tests/agent_start_configured_limits_linux.rs=
+  (=agent_start_takes_its_configured_limits=), run with =--run-ignored only= at
+  agent-harbor =b5e2eb4fc6= plus the change adding =blacklist-paths= and =ro-paths= forwarding, on Linux (a delegated cgroup v2
+  scope of the user's manager). A user configuration =$AH_HOME/config.toml= sets
+  =[sandbox.limits] pids-max = 77= and =memory-max = "333M"=; =ah config= with the
+  same environment shows =sandbox.limits.pids-max=77= and
+  =sandbox.limits.memory-max="333M"= (the control: the file is the one =ah=
+  reads). A stand-in =claude= started by a real =ah agent start --sandbox= read,
+  inside the sandbox, the cgroup it ran in
+  (=…/ah-sandbox-153899-….scope/sbx-4e4daf94…=): =pids.max= 8192 and =memory.max=
+  53874962432 (the host-relative defaults), not 77 and 349175808; re-measured on
+  2026-11-21 at =origin/agents= =bb7cbe3a2c= with the same values. Red, as this
+  issue says. The test stays =#[ignore]=d (owned by SBP-M3) so no suite
+  carries a known failure; SBP-M3's Verification names it, and SBP-M3 removes
+  the =#[ignore]=.
+
+  A task that sets no =limits= and no =tmpfs-size= is not affected: its
+  sandbox runs under the host-relative defaults either way.
+
 * Next step
 
   Sandbox Profiles SBP-M3: `ah agent start` reduces through
