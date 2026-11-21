@@ -28,7 +28,11 @@
 #      Debian (dash, no gnupg) and Rocky Linux too, and the fast job runs the
 #      install script's unit tests and the nFPM contracts of the packages its
 #      native route installs (the .apk's OpenRC service, IS-M6, and the oq
-#      conflict).
+#      conflict), plus IS-M9's: the Arch and apk upgrade hooks (G2), the
+#      four formats' file parity (G3), the agent-harbor/agent-harbor-cli
+#      conflicts, and the release channel of the packages' payloads (G4);
+#      and IS-M3's distro-detection, re-run (with the variant switch the
+#      conflicts need) and verification tests, which no workflow ran.
 
 set -uo pipefail
 
@@ -125,9 +129,18 @@ fi
 for recipe in test-install-script-posix-entry test-install-script-one-dispatcher \
   test-install-script-ci-contract test-install-script-native-routes test-install-script-nix-route \
   test-install-script-distro-harness test-install-script-release-contract \
-  test-nfpm-openrc-service test-nfpm-oq-conflict; do
+  test-install-script-distro-detection test-install-script-rerun test-install-script-verify \
+  test-nfpm-openrc-service test-nfpm-oq-conflict \
+  test-nfpm-upgrade-hooks test-nfpm-format-parity test-nfpm-package-relations \
+  test-lightweight-packages-release-channel test-check-nfpm-packages; do
   expect_contains "ci fast step" "$(cat "$ci")" "just ${recipe}"
   if grep -qE "^${recipe}:" "${root}/Justfile"; then pass; else fail "[recipes] Justfile has no ${recipe}"; fi
 done
+
+# IS-M9 (G4): the nFPM package contract in ah-activation-store, which checks
+# /usr/bin/oq and its payload, is an integration-test binary; the --lib
+# shards never build it, so a step names it.
+expect_contains "ci rust step" "$(cat "$ci")" \
+  "just test-rust-package-focused ah-activation-store --test m5_platform_package_matrix"
 
 ish_finish install-script-ci-contract "CI and the recipes run the served installer; the retired one is gone"

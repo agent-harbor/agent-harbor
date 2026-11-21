@@ -90,6 +90,15 @@ STALE = (
           "nothing: Agent Harbor is not in winget-pkgs"),
     Stale("the blocksense-network image", re.compile(r"ghcr\.io/blocksense-network/agent-harbor"),
           "ghcr.io/agent-harbor/agent-harbor"),
+    # install.agent-harbor.com/windows serves the POSIX install script, so
+    # `irm ... | iex` fails (issues/2026-11-20-install-agent-harbor-com-windows-
+    # serves-the-posix-install-script-so-the-documented-powershell-install-fails.org).
+    # The line may come back once the PowerShell installer of IS-M11
+    # (milestones/2026-11-19-Install-Script-and-Nix-Route.milestones.org) ships
+    # and is served at that URL; remove this entry then.
+    Stale("the unpublished PowerShell installer",
+          re.compile(r"\birm\b.*install\.agent-harbor\.com/windows", re.IGNORECASE),
+          "nothing yet: say that a Windows installer is coming (IS-M11)"),
 )
 
 
@@ -194,6 +203,7 @@ def case_scanner_catches_every_stale_name() -> None:
         "a Scoop bucket": "scoop install metacraft/agent-harbor",
         "a Winget package": "winget install AgentHarbor.AgentHarbor",
         "the blocksense-network image": "docker pull ghcr.io/blocksense-network/agent-harbor:latest",
+        "the unpublished PowerShell installer": "irm https://install.agent-harbor.com/windows | iex",
     }
     assert set(samples) == {s.name for s in STALE}, "every stale name needs a fixture line"
     # Routes that exist, which must not be flagged.

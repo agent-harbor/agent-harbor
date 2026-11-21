@@ -10,7 +10,7 @@
 `commander`. In a checkout Node finds them in the workspace's node_modules.
 An installed app has no such tree, so a packaged `ah exec implement` failed
 with "Cannot find module '@agent-harbor/workflow-sdk'"
-(issues/2026-11-20-the-dmg-ships-ah-lib-workflows-without-their-node-
+(resolved issue, in git history: issues/2026-11-20-the-dmg-ships-ah-lib-workflows-without-their-node-
 dependencies.org).
 
 This writes DEST/node_modules holding that closure, which the Electron

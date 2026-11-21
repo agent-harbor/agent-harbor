@@ -1523,13 +1523,17 @@
         #                 `allowUnfree`); not in the binary cache, so the first
         #                 realisation compiles the Go sources.
         #   * cloud-init - its `schema` checker validates the rendered user-data.
+        #                 Linux only: nixpkgs builds it against dmidecode, which
+        #                 is unavailable on Darwin, so evaluating the dev shell
+        #                 there fails outright. The user-data check reports that
+        #                 the tool is absent (`validator("cloud-init")`).
         cloudLauncherValidators = [
           pkgs.opentofu
           (pkgs.python3Packages.toPythonApplication pkgs.python3Packages.cfn-lint)
           pkgs.bicep
           pkgs.packer
-          pkgs.cloud-init
-        ];
+        ]
+        ++ lib.optionals isLinux [ pkgs.cloud-init ];
 
         # Data processing and query tools
         # JSON, YAML, and other structured data manipulation utilities

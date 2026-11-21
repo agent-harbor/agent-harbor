@@ -5,18 +5,24 @@
 # Verify an Arch Linux repository works correctly in an Arch Linux container.
 #
 # This script tests the complete Arch repository workflow:
-#   1. Import the GPG signing key
-#   2. Configure the repository in pacman.conf
-#   3. Run pacman -Sy
-#   4. Install agent-harbor from the repository
-#   5. Verify the installed package works
+#   1. Import the GPG signing key (or, for an unsigned repository, trust it)
+#   2. Configure the repository in pacman.conf, as install/install-native.sh does
+#   3. Run pacman -Sy (a repository pacman cannot sync fails here)
+#   4. Install one package variant from the repository
+#   5. Verify that `ah --version` and `oq --version` work and that /usr/bin/ah
+#      and /usr/bin/oq belong to that package (scripts/lib/verify-installed-cli.sh)
 #
 # Usage:
-#   ./scripts/verify-arch-repo.sh [--skip-gui] <repo-path-or-url>
+#   ./scripts/verify-arch-repo.sh [--skip-gui] [--package NAME] <repo-path-or-url>
 #
 # Arguments:
-#   --skip-gui          Optional. Skip verification of agent-harbor-gui package.
+#   --skip-gui          Optional. Do not look for the agent-harbor-gui package.
 #                       Useful for local testing when GUI package is not built.
+#   --package NAME      Optional. The variant to install: agent-harbor-cli
+#                       (default) or agent-harbor. Exactly this package is
+#                       installed; the two own the same /usr/bin files, so
+#                       they are never installed together, and a missing one
+#                       fails instead of falling back to the other.
 #   repo-path-or-url    Either:
 #                       - Local directory containing the repository (e.g., dist/arch-repo)
 #                       - URL of the repository (e.g., https://arch.agent-harbor.com)
@@ -29,32 +35,32 @@
 #   0 - All tests passed
 #   1 - Test failure or setup error
 #
-# Verification tests covered:
-#   - e2e_arch_repo_install: Add repo, pacman -Sy, install all package variants:
-#       * agent-harbor (complete CLI suite)
-#       * agent-harbor-fs (FUSE filesystem host)
-#       * agent-harbor-cli (CLI tools)
-#       * agent-harbor-gui (Desktop GUI)
-#   - verify_repo_gpg_signatures: Verify repository database is properly signed
-#
 # Examples:
-#   # Test a locally built repository (all packages)
+#   # Test a locally built repository
 #   ./scripts/verify-arch-repo.sh dist/arch-repo
 #
-#   # Test a locally built repository (skip GUI package)
-#   ./scripts/verify-arch-repo.sh --skip-gui dist/arch-repo
+#   # Test the unified package of a locally built repository, without the GUI
+#   ./scripts/verify-arch-repo.sh --skip-gui --package agent-harbor dist/arch-repo
 #
 #   # Test the production repository
 #   ./scripts/verify-arch-repo.sh https://arch.agent-harbor.com
 #
 # References:
 #   - https://wiki.archlinux.org/title/Unofficial_user_repositories
-#   - https://wiki.archlinux.org/title/Pacman
+#   - https://man.archlinux.org/man/pacman.conf.5 (SigLevel, Server)
 
 set -euo pipefail
 
+# The installed-package check shared by the four repository scripts; the
+# docker run mounts it read-only at /opt/ah-verify.
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+VERIFY_HELPER="${SCRIPT_DIR}/lib/verify-installed-cli.sh"
+
+USAGE="Usage: $0 [--skip-gui] [--package NAME] <repo-path-or-url>"
+
 # Parse arguments
 SKIP_GUI=false
+PACKAGE=agent-harbor-cli
 REPO_ARG=""
 
 while [[ $# -gt 0 ]]; do
@@ -63,17 +69,27 @@ while [[ $# -gt 0 ]]; do
     SKIP_GUI=true
     shift
     ;;
+  --package)
+    if [[ $# -lt 2 || -z "$2" || "$2" == -* ]]; then
+      echo "--package needs a package name" >&2
+      echo "$USAGE" >&2
+      exit 1
+    fi
+    PACKAGE="$2"
+    shift 2
+    ;;
   --help | -h)
-    echo "Usage: $0 [--skip-gui] <repo-path-or-url>"
+    echo "$USAGE"
     echo ""
     echo "Options:"
-    echo "  --skip-gui    Skip verification of agent-harbor-gui package"
-    echo "  --help, -h    Show this help message"
+    echo "  --skip-gui        Do not look for the agent-harbor-gui package"
+    echo "  --package NAME    Install NAME (default: agent-harbor-cli; or agent-harbor)"
+    echo "  --help, -h        Show this help message"
     exit 0
     ;;
   -*)
     echo "Unknown option: $1" >&2
-    echo "Usage: $0 [--skip-gui] <repo-path-or-url>" >&2
+    echo "$USAGE" >&2
     exit 1
     ;;
   *)
@@ -84,7 +100,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 if [[ -z "${REPO_ARG}" ]]; then
-  echo "Usage: $0 [--skip-gui] <repo-path-or-url>" >&2
+  echo "$USAGE" >&2
   exit 1
 fi
 
@@ -92,18 +108,17 @@ fi
 if [[ -t 1 ]] && [[ "${CI:-}" != "true" ]]; then
   RED='\033[0;31m'
   GREEN='\033[0;32m'
-  YELLOW='\033[1;33m'
   NC='\033[0m'
 else
   RED=''
   GREEN=''
-  YELLOW=''
   NC=''
 fi
 
 log_info() { echo -e "${GREEN}[INFO]${NC} $*"; }
-log_warn() { echo -e "${YELLOW}[WARN]${NC} $*"; }
 log_error() { echo -e "${RED}[ERROR]${NC} $*" >&2; }
+
+DOCKER_ARGS=(-v "${VERIFY_HELPER}:/opt/ah-verify/verify-installed-cli.sh:ro")
 
 # Determine if we're testing a local directory or a remote URL
 if [[ "${REPO_ARG}" =~ ^https?:// ]]; then
@@ -112,6 +127,7 @@ if [[ "${REPO_ARG}" =~ ^https?:// ]]; then
   log_info "Testing remote repository: ${REPO_URL}"
 else
   REPO_MODE="local"
+  REPO_URL=""
   REPO_DIR="${REPO_ARG}"
 
   if [[ ! -d "${REPO_DIR}" ]]; then
@@ -123,9 +139,10 @@ else
   REPO_DIR_ABS="$(cd "${REPO_DIR}" && pwd)"
   log_info "Testing local repository: ${REPO_DIR_ABS}"
 
-  # Verify required files exist - check for database in any architecture subdirectory
+  # pacman fetches <arch>/agent-harbor.db, which build-arch-repo.sh writes as
+  # a regular copy of agent-harbor.db.tar.gz.
   FOUND_DB=false
-  for db_file in "${REPO_DIR_ABS}"/*/agent-harbor.db*; do
+  for db_file in "${REPO_DIR_ABS}"/*/agent-harbor.db; do
     if [[ -f "${db_file}" ]]; then
       FOUND_DB=true
       break
@@ -134,288 +151,107 @@ else
 
   if [[ "${FOUND_DB}" == "false" ]]; then
     log_error "Repository appears incomplete: no agent-harbor.db found"
-    log_error "Expected: ${REPO_DIR_ABS}/*/agent-harbor.db.tar.gz"
+    log_error "Expected: ${REPO_DIR_ABS}/<arch>/agent-harbor.db"
     exit 1
   fi
+  DOCKER_ARGS+=(-v "${REPO_DIR_ABS}:/srv/repo:ro")
 fi
 
 echo ""
-log_info "=== Verifying Arch Linux Repository Installation in Arch Linux ==="
+log_info "=== Verifying Arch Linux Repository Installation of ${PACKAGE} in Arch Linux ==="
 echo ""
 
-# Log skip-gui mode if enabled
-if [[ "${SKIP_GUI}" == "true" ]]; then
-  log_info "Skipping GUI package verification (--skip-gui enabled)"
-fi
+# One container script for both modes; only the repository URL and the key
+# source differ. It is single-quoted, and every input reaches it as an
+# environment variable, so nothing in it is expanded by this shell.
+docker run --rm \
+  "${DOCKER_ARGS[@]}" \
+  -e "REPO_MODE=${REPO_MODE}" \
+  -e "REPO_URL=${REPO_URL}" \
+  -e "SKIP_GUI=${SKIP_GUI}" \
+  -e "PACKAGE=${PACKAGE}" \
+  archlinux:latest \
+  bash -c '
+    set -euo pipefail
 
-# Build the Docker run command based on mode
-if [[ "${REPO_MODE}" == "local" ]]; then
-  # For local testing, we mount the repository and serve it via a simple HTTP server
-  docker run --rm \
-    -v "${REPO_DIR_ABS}:/srv/repo:ro" \
-    -e "SKIP_GUI=${SKIP_GUI}" \
-    archlinux:latest \
-    bash -c '
-            set -euo pipefail
+    echo "[1/6] Initializing pacman keyring and upgrading the image..."
+    pacman-key --init >/dev/null 2>&1
+    pacman-key --populate archlinux >/dev/null 2>&1
+    # A full upgrade: Arch does not support partial upgrades, and on an older
+    # image `pacman -Sy <pkg>` fails on file conflicts
+    # (https://wiki.archlinux.org/title/System_maintenance#Partial_upgrades_are_unsupported).
+    pacman -Syu --noconfirm --needed python >/dev/null
 
-            echo "[1/7] Setting up local repository server..."
-            # Initialize pacman keyring first
-            pacman-key --init >/dev/null 2>&1 || true
-            pacman-key --populate archlinux >/dev/null 2>&1 || true
+    if [[ "${REPO_MODE}" == "local" ]]; then
+        # Serve the repository over HTTP, as the real one is served.
+        cd /srv/repo
+        PORT=$(python -c "import socket; s=socket.socket(); s.bind((str(), 0)); print(s.getsockname()[1]); s.close()")
+        python -m http.server "${PORT}" >/dev/null 2>&1 &
+        HTTP_PID=$!
+        sleep 2
+        if ! kill -0 "${HTTP_PID}" 2>/dev/null; then
+            echo "ERROR: Failed to start HTTP server on port ${PORT}" >&2
+            exit 1
+        fi
+        REPO_URL="http://127.0.0.1:${PORT}"
+        echo "      Local repository served at ${REPO_URL}"
+    fi
 
-            # Install Python for simple HTTP server
-            pacman -Sy --noconfirm python >/dev/null 2>&1
-            echo "      Python installed."
+    echo "[2/6] Configuring GPG key trust..."
+    KEY_FILE=/tmp/agent-harbor-gpg-key.asc
+    if ! curl -fsSL "${REPO_URL}/gpg-key.asc" -o "${KEY_FILE}" 2>/dev/null; then
+        KEY_FILE=""
+    fi
+    if [[ -n "${KEY_FILE}" ]]; then
+        pacman-key --add "${KEY_FILE}"
+        KEY_ID=$(gpg --show-keys --with-colons "${KEY_FILE}" | grep -m1 "^fpr:" | cut -d: -f10)
+        pacman-key --lsign-key "${KEY_ID}"
+        echo "      GPG key imported and trusted: ${KEY_ID}"
+        SIG_LEVEL="Required DatabaseOptional"
+    else
+        # The repository is unsigned today: the release builds it with
+        # build-arch-repo-unsigned. Until it is signed
+        # (issues/2026-11-12-the-arch-and-alpine-repositories-are-unsigned-x86-64-only-and-their-documented-key-urls-answer-404.org,
+        # IS-M4), the only way to install from it is to skip the checks.
+        echo "      WARNING: no gpg-key.asc: the repository is unsigned, so SigLevel = Never"
+        SIG_LEVEL="Never"
+    fi
 
-            # Start a simple HTTP server serving the repository on an ephemeral port
-            cd /srv/repo
-            PORT=$(python -c "import socket; s=socket.socket(); s.bind((str(), 0)); print(s.getsockname()[1]); s.close()")
-            python -m http.server "${PORT}" &
-            HTTP_PID=$!
-            sleep 2
+    echo "[3/6] Configuring pacman repository..."
+    # The Server line install/install-native.sh (plan_pacman) writes: the
+    # repository is <url>/<arch>/agent-harbor.db and pacman expands $arch.
+    printf "\n[agent-harbor]\nSigLevel = %s\nServer = %s/\$arch\n" "${SIG_LEVEL}" "${REPO_URL}" >>/etc/pacman.conf
+    tail -3 /etc/pacman.conf | sed "s/^/        /"
 
-            # Verify server is running
-            if ! kill -0 ${HTTP_PID} 2>/dev/null; then
-                echo "ERROR: Failed to start HTTP server on port ${PORT}" >&2
-                exit 1
-            fi
-            echo "      Local repository server started on port ${PORT}"
+    echo "[4/6] Running pacman -Sy..."
+    pacman -Sy --noconfirm
 
-            REPO_URL="http://127.0.0.1:${PORT}"
+    echo "[5/6] Verifying packages are available..."
+    PACKAGES="agent-harbor agent-harbor-fs agent-harbor-cli"
+    [[ "${SKIP_GUI}" == "true" ]] || PACKAGES="${PACKAGES} agent-harbor-gui"
+    for pkg in ${PACKAGES}; do
+        if pacman -Si "agent-harbor/${pkg}" >/dev/null 2>&1; then
+            echo "      Found: ${pkg}"
+        else
+            echo "      WARNING: not in the repository: ${pkg}" >&2
+        fi
+    done
+    if ! pacman -Si "agent-harbor/${PACKAGE}" >/dev/null 2>&1; then
+        echo "ERROR: ${PACKAGE} is not in the agent-harbor repository. It holds:" >&2
+        pacman -Sl agent-harbor >&2 || true
+        exit 1
+    fi
 
-            echo "[2/7] Configuring GPG key trust..."
-            # Check if we have a GPG key and if so, import it
-            if [[ -f /srv/repo/gpg-key.asc ]]; then
-                # Import the key to pacman keyring
-                pacman-key --add /srv/repo/gpg-key.asc 2>/dev/null || true
-                # Get the key ID from the file and sign it locally
-                KEY_ID=$(gpg --show-keys /srv/repo/gpg-key.asc 2>/dev/null | grep -E "^      [A-F0-9]" | head -1 | tr -d " " | tail -c 17)
-                if [[ -n "${KEY_ID}" ]]; then
-                    pacman-key --lsign-key "${KEY_ID}" 2>/dev/null || true
-                    echo "      GPG key imported and trusted: ${KEY_ID}"
-                fi
-                SIG_LEVEL="Required DatabaseOptional"
-            else
-                echo "      WARNING: No GPG key found (repository may be unsigned)"
-                SIG_LEVEL="Never"
-            fi
-            echo ""
+    echo "[6/6] Installing ${PACKAGE} and verifying it..."
+    # As install/install-native.sh does: one full upgrade that installs it.
+    pacman -Syu --noconfirm --needed "agent-harbor/${PACKAGE}"
+    . /opt/ah-verify/verify-installed-cli.sh
+    verify_installed_cli pacman "${PACKAGE}"
 
-            echo "[3/7] Configuring pacman repository..."
-            # Detect architecture directory
-            ARCH="x86_64"
-            if [[ -d /srv/repo/x86_64 ]]; then
-                ARCH="x86_64"
-            elif [[ -d /srv/repo/aarch64 ]]; then
-                ARCH="aarch64"
-            fi
-
-            # Add the repository to pacman.conf
-            cat >> /etc/pacman.conf <<EOF
-
-[agent-harbor]
-SigLevel = ${SIG_LEVEL}
-Server = ${REPO_URL}/\$arch
-EOF
-            echo "      Repository added to /etc/pacman.conf"
-            echo "      Configuration:"
-            tail -5 /etc/pacman.conf | sed "s/^/        /"
-            echo ""
-
-            echo "[4/7] Running pacman -Sy..."
-            pacman -Sy 2>&1 | grep -E "(agent-harbor|error|warning)" || true
-            echo "      pacman -Sy completed"
-            echo ""
-
-            echo "[5/7] Verifying packages are available..."
-            # Determine which packages to verify based on SKIP_GUI flag
-            if [[ "${SKIP_GUI}" == "true" ]]; then
-                PACKAGES="agent-harbor agent-harbor-fs agent-harbor-cli"
-            else
-                PACKAGES="agent-harbor agent-harbor-fs agent-harbor-cli agent-harbor-gui"
-            fi
-            MISSING_PACKAGES=""
-            for pkg in $PACKAGES; do
-                if pacman -Si "$pkg" >/dev/null 2>&1; then
-                    echo "      Found: $pkg"
-                else
-                    echo "      MISSING: $pkg"
-                    MISSING_PACKAGES="$MISSING_PACKAGES $pkg"
-                fi
-            done
-
-            if [[ -n "$MISSING_PACKAGES" ]]; then
-                echo "WARNING: Some packages not found in repository:$MISSING_PACKAGES" >&2
-                echo "This may be expected if not all packages are built."
-                echo "Available packages in agent-harbor repo:"
-                pacman -Sl agent-harbor 2>/dev/null || true
-            fi
-            echo ""
-
-            echo "[6/7] Installing agent-harbor (complete CLI suite)..."
-            # Install fuse3 first as it may be required
-            pacman -S --noconfirm fuse3 2>/dev/null || true
-
-            # Try to install agent-harbor
-            if pacman -Si agent-harbor >/dev/null 2>&1; then
-                pacman -S --noconfirm agent-harbor
-                echo "      agent-harbor installed successfully"
-            else
-                echo "      WARNING: agent-harbor package not found, trying agent-harbor-cli..."
-                if pacman -Si agent-harbor-cli >/dev/null 2>&1; then
-                    pacman -S --noconfirm agent-harbor-cli
-                    echo "      agent-harbor-cli installed successfully"
-                else
-                    echo "ERROR: Neither agent-harbor nor agent-harbor-cli found in repository" >&2
-                    exit 1
-                fi
-            fi
-            echo ""
-
-            echo "[7/7] Verifying installation..."
-            if command -v ah >/dev/null 2>&1; then
-                VERSION_OUTPUT=$(ah --version)
-                echo "      ah --version: ${VERSION_OUTPUT}"
-
-                if [[ -z "${VERSION_OUTPUT}" ]]; then
-                    echo "ERROR: ah --version returned empty output" >&2
-                    exit 1
-                fi
-                echo "      PASSED: ah command works."
-            else
-                echo "ERROR: ah command not found after installation" >&2
-                exit 1
-            fi
-
-            # Check for agentharborfs-fuse if this is the combined package
-            if command -v agentharborfs-fuse >/dev/null 2>&1; then
-                echo "      agentharborfs-fuse binary found"
-            fi
-
-            # Stop the HTTP server
-            kill ${HTTP_PID} 2>/dev/null || true
-
-            echo ""
-            echo "=== All Arch Linux repository verification tests passed ==="
-            if [[ "${SKIP_GUI}" == "true" ]]; then
-                echo "    Verified CLI packages from repository"
-                echo "    Skipped: agent-harbor-gui"
-            else
-                echo "    Verified packages from repository"
-            fi
-        '
-else
-  # For remote testing, we use the actual URL
-  docker run --rm \
-    -e "SKIP_GUI=${SKIP_GUI}" \
-    archlinux:latest \
-    bash -c "
-            set -euo pipefail
-
-            REPO_URL='${REPO_URL}'
-
-            echo '[1/7] Initializing pacman keyring...'
-            pacman-key --init >/dev/null 2>&1 || true
-            pacman-key --populate archlinux >/dev/null 2>&1 || true
-            echo '      Pacman keyring initialized'
-            echo ''
-
-            echo '[2/7] Installing prerequisites...'
-            pacman -Sy --noconfirm curl >/dev/null 2>&1
-            echo '      Prerequisites installed'
-            echo ''
-
-            echo '[3/7] Downloading and importing GPG key...'
-            # Try to download the GPG key
-            if curl -fsSL \"\${REPO_URL}/gpg-key.asc\" -o /tmp/gpg-key.asc 2>/dev/null; then
-                pacman-key --add /tmp/gpg-key.asc 2>/dev/null || true
-                KEY_ID=\$(gpg --show-keys /tmp/gpg-key.asc 2>/dev/null | grep -E '^      [A-F0-9]' | head -1 | tr -d ' ' | tail -c 17)
-                if [[ -n \"\${KEY_ID}\" ]]; then
-                    pacman-key --lsign-key \"\${KEY_ID}\" 2>/dev/null || true
-                    echo \"      GPG key imported and trusted: \${KEY_ID}\"
-                fi
-                SIG_LEVEL='Required DatabaseOptional'
-            else
-                echo '      WARNING: Could not download GPG key, disabling signature verification'
-                SIG_LEVEL='Never'
-            fi
-            echo ''
-
-            echo '[4/7] Configuring pacman repository...'
-            # Add the repository to pacman.conf
-            cat >> /etc/pacman.conf <<EOF
-
-[agent-harbor]
-SigLevel = \${SIG_LEVEL}
-Server = \${REPO_URL}/\\\$arch
-EOF
-            echo '      Repository added to /etc/pacman.conf'
-            echo ''
-
-            echo '[5/7] Running pacman -Sy...'
-            pacman -Sy 2>&1 | grep -E '(agent-harbor|error|warning)' || true
-            echo '      pacman -Sy completed'
-            echo ''
-
-            echo '[6/7] Verifying packages are available...'
-            # Determine which packages to verify based on SKIP_GUI flag
-            if [[ \"\${SKIP_GUI}\" == 'true' ]]; then
-                PACKAGES='agent-harbor agent-harbor-fs agent-harbor-cli'
-            else
-                PACKAGES='agent-harbor agent-harbor-fs agent-harbor-cli agent-harbor-gui'
-            fi
-            MISSING_PACKAGES=''
-            for pkg in \$PACKAGES; do
-                if pacman -Si \"\$pkg\" >/dev/null 2>&1; then
-                    echo \"      Found: \$pkg\"
-                else
-                    echo \"      MISSING: \$pkg\"
-                    MISSING_PACKAGES=\"\$MISSING_PACKAGES \$pkg\"
-                fi
-            done
-
-            if [[ -n \"\$MISSING_PACKAGES\" ]]; then
-                echo \"WARNING: Some packages not found in repository:\$MISSING_PACKAGES\" >&2
-                echo 'This may be expected if not all packages are published.'
-            fi
-            echo ''
-
-            echo '[7/7] Installing and verifying agent-harbor...'
-            pacman -S --noconfirm fuse3 2>/dev/null || true
-
-            if pacman -Si agent-harbor >/dev/null 2>&1; then
-                pacman -S --noconfirm agent-harbor
-                echo '      agent-harbor installed successfully'
-            else
-                echo '      WARNING: agent-harbor not found, trying agent-harbor-cli...'
-                pacman -S --noconfirm agent-harbor-cli
-                echo '      agent-harbor-cli installed successfully'
-            fi
-
-            if command -v ah >/dev/null 2>&1; then
-                VERSION_OUTPUT=\$(ah --version)
-                echo \"      ah --version: \${VERSION_OUTPUT}\"
-
-                if [[ -z \"\${VERSION_OUTPUT}\" ]]; then
-                    echo 'ERROR: ah --version returned empty output' >&2
-                    exit 1
-                fi
-                echo '      PASSED: ah command works.'
-            else
-                echo 'ERROR: ah command not found after installation' >&2
-                exit 1
-            fi
-
-            echo ''
-            echo '=== All Arch Linux repository verification tests passed ==='
-            if [[ \"\${SKIP_GUI}\" == 'true' ]]; then
-                echo '    Verified CLI packages from repository'
-                echo '    Skipped: agent-harbor-gui'
-            else
-                echo '    Verified packages from repository'
-            fi
-        "
-fi
+    if [[ -n "${HTTP_PID:-}" ]]; then kill "${HTTP_PID}" 2>/dev/null || true; fi
+    echo ""
+    echo "=== Arch Linux repository verification passed: ${PACKAGE} ==="
+  '
 
 echo ""
 log_info "SUCCESS: Arch Linux repository verification complete."

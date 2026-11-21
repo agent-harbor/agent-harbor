@@ -7887,6 +7887,14 @@ organization. No response field can carry a token, cookie or seed. Contract
 types: `ah_rest_api_contract::account_limits`; TypeScript mirror and
 `listAccountLimits` / `subscribeAccountLimits` in `js-libs/rest-client`.
 
+Approved by the operator on 2026-11-21 (EWS10, two optional members, both additive): the account entry of
+`GET /api/v1/account-limits` and of `GET /api/v1/account-limits/{account_id}` may carry
+`latest_binding: {reason, reset_ordering_decided, at_ms}`, and the batch of
+`POST /api/v1/account-limits/observations:batch` may carry `bindings: [{account_id, reason,
+reset_ordering_decided, at_ms}]`, accepted only with a proxy service token (`account-limits:write`) and at
+most one element per account, the newest `at_ms` winning. Both are omitted when empty, so older hubs and
+clients ignore them. See [Account-Limits-Dashboard.md](../Account-Limits-Dashboard.md) § Push and § REST API.
+
 Milestones AL39 (✓) and AL40 (✓), operator decision of 2026-10-30
 ([Account-Limits-Dashboard.md § Hub as the source of truth](../Account-Limits-Dashboard.md#hub-as-the-source-of-truth)):
 the open server a device's `credentials.account-limits.sync-server` names is
