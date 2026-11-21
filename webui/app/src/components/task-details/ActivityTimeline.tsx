@@ -529,6 +529,7 @@ export function ActivityTimeline(props: ReadOnlyActivityTimelineProps) {
         ? { onAnswerQuestion: props.onAnswerQuestion }
         : {})}
       {...(props.onOpenFileLink !== undefined ? { onOpenFileLink: props.onOpenFileLink } : {})}
+      {...(props.onOpenInRawLlm !== undefined ? { onOpenInRawLlm: props.onOpenInRawLlm } : {})}
       {...(props.class !== undefined ? { class: props.class } : {})}
       {...(props.enableVirtualScroll !== undefined
         ? { enableVirtualScroll: props.enableVirtualScroll }

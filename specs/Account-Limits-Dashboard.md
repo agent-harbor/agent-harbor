@@ -4365,6 +4365,17 @@ out.
 | Remote proxy (`serve-remote`)                | The batch route with a proxy service token, `account-limits:write` (AL17, sink (c))                               | Nothing: the proxy reports windows only                                                |
 | Session proxies of a device (sinks (a), (b)) | Into the device's own store, then pushed by that device's daemon                                                  | Nothing                                                                                |
 
+**Bindings (EWS10, approved by the operator on 2026-11-21).** The remote proxy's batch also carries,
+optionally, the latest binding decision it recorded per account (the reason, and whether the weekly reset
+ordering decided it), so the hub can show it. The batch grows one more optional member,
+`bindings: [{account_id, reason, reset_ordering_decided, at_ms}]`, omitted when empty, accepted **only**
+from a proxy credential (a batch from a device or any other sender that carries it is refused), with at
+most one element per account; the newest `at_ms` wins. The proxy host sends the records it wrote since the
+hub last acknowledged them. The hub keeps one row per account (the latest only, no history) and holds no
+account name beyond the account id it already holds. An older hub ignores the unknown member; an older
+proxy sends none. Deploy order: hub, then proxy host, then WebUI. The plan is EWS10
+(`milestones/2026-11-14-Expiry-Weighted-Selection.milestones.org`).
+
 **What was missing before AL39.** § Batch payload said a batch element carries
 "window or credential-facts fields". As built by AL16 and AL17 a batch carried
 window observations only (`AccountLimitObservationsBatch.observations` and
@@ -5220,6 +5231,17 @@ server alike:
 | `POST /account-limits/refresh`              | Manual refresh of all accounts, under the same pacing. Always `202 {refresh_id, accounts, skipped: [{account_id, reason, until_ms?, detail?}]}`. AL11                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
 | `POST /account-limits/observations:batch`   | Ingest from devices and proxies (see Multi-device). Answers `{acked_through_seq, clock_skew_ms}`, or `409 {reason: local_seq_conflict, resume_after_seq}` when another observation of the device holds one of the batch's numbers. AL15, AL16                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
 | `GET /account-limits/sync/windows`          | The stored latest rows written after `changed_since` (the server's Unix ms), with each observation's `local_seq`: `{now_ms, windows: [AccountLimitSyncWindow]}`. What a synchronizing device pulls (see Multi-device, "As implemented"). A data endpoint of the `account-limits` source. AL16                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+
+**`latest_binding` (EWS10, approved by the operator on 2026-11-21).** An account entry of `GET /account-limits`
+and `GET /account-limits/{account_id}` carries, optionally, `latest_binding: {reason,
+reset_ordering_decided, at_ms}`: the latest decision by which a new session was bound to the account, as the
+proxy host reported it ([Push](#push-every-collection-point-to-the-hub)). It is omitted by a hub that
+predates it and for an account never bound through a proxy; it follows the same `serde(default,
+skip_serializing_if)` rule as the other optional members, so an older client ignores it. The SSE stream is
+unchanged: the dashboard refetches the snapshot, as it does for pacing. The WebUI shows "ordering decided
+this binding" and the reason next to the weekly reset and the unspent share, and nothing when the field is
+absent. The contract is `crates/ah-rest-api-contract/src/account_limits.rs`; `public-repo/api/openapi.json`
+is regenerated from it.
 
 A fallback's row of `collectors[]` also carries its exercise (AL23, see
 [Collector health](#collector-health)): `last_exercise_outcome` (`agree`,

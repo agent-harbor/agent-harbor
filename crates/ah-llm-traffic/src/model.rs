@@ -227,6 +227,44 @@ pub struct ExchangeSummary {
     /// Where the record came from.
     #[serde(default)]
     pub origin: ExchangeOrigin,
+    /// What the request added to the prompt since the previous request of its
+    /// thread; absent for a thread's first request and without a parsed body.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_delta: Option<PromptDelta>,
+    /// The API-equivalent cost of the exchange's usage (USD), from the price
+    /// table of `ah_llm_cost`; absent without usage or for an unpriced model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_usd: Option<f64>,
+}
+
+/// What a request added to the prompt since the previous request of its
+/// thread (`specs/LLM-Traffic-Visualizer.md` LTV-AREQ4, the Turn tab): a
+/// coding agent resends the whole history every turn, so what is new is the
+/// tail from `added_from_message` on. When the prefix changed (the system
+/// prompt, the tools or an earlier message differ: compaction, a
+/// cache-busting edit), the prompt was rewritten rather than grown, which is
+/// what explains a cache miss.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct PromptDelta {
+    /// The previous exchange of the thread.
+    pub previous_id: String,
+    /// The index of the first message the request added. The previous
+    /// request's messages, and the echo of its response, come before it.
+    pub added_from_message: u32,
+    /// Whether the prompt was rewritten rather than grown.
+    pub changed_prefix: bool,
+    /// What changed in the prefix: `system`, `tools`, `messages`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub changed: Vec<String>,
+    /// How many of the previous request's messages the request no longer has.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub removed_messages: u32,
+}
+
+fn is_zero(value: &u32) -> bool {
+    *value == 0
 }
 
 /// What kind of conversation a thread is.

@@ -54,6 +54,8 @@ interface PresentationTable {
   merge: Array<{ rule: string; by: string; windowMs?: number }>;
   subagents?: SubagentRules;
   commandPaths: Array<{ match: string; decode?: 'base64' }>;
+  /** The verb a shell call is titled by, by its category (Claude Code's tool names). */
+  verbs?: Partial<Record<ActivityCategory, string>>;
   outputPreamble: string[];
   outputWrappers?: string[];
   failure: { statuses: string[]; noExitCode: number; outputPatterns: string[] };
@@ -753,12 +755,8 @@ function lineCountOf(text: string): number {
   return text ? text.replace(/\n$/, '').split('\n').length : 0;
 }
 
-const CATEGORY_NAMES: Partial<Record<ActivityCategory, string>> = {
-  read: 'Read',
-  search: 'Search',
-  edit: 'Edit',
-  command: 'Bash',
-};
+/** The verb a shell call is titled by, by what it does (the table's `verbs`). */
+const CATEGORY_NAMES: Partial<Record<ActivityCategory, string>> = table.verbs ?? {};
 
 /** A tool call's header (`Read(src/a.rs)`) and result line (`Read 8 lines`). */
 function describeCall(fact: Fact, events: readonly AnyEvent[], failed: boolean, running: boolean) {
@@ -774,11 +772,16 @@ function describeCall(fact: Fact, events: readonly AnyEvent[], failed: boolean, 
     '';
   // A script that writes a named file reads as the edit it is: `Edit(src/a.rs)`.
   const scripted = fact.command ? commandPath(fact.command) : '';
+  // A shell tool (Codex's `exec_command`) is named as Claude Code names its
+  // own, `Bash(…)`, or by the file it reads or writes (`Read(Cargo.toml)`),
+  // never by its raw name.
+  const shown =
+    toolCategory.get(tool.toLowerCase()) === 'shell' ? (CATEGORY_NAMES.command ?? tool) : tool;
   const title = scripted
     ? `${CATEGORY_NAMES[fact.category] ?? tool}(${scripted})`
     : subject
-      ? `${tool}(${subject})`
-      : tool;
+      ? `${shown}(${subject})`
+      : shown;
   const output = outputOf(fact, events);
   let detail: string;
   if (running) detail = 'Running…';
