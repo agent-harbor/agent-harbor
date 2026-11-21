@@ -32,7 +32,12 @@
 #      booted system (nix/nixos-modules/tests/ah-oss-hub-appliance-boot-test.nix):
 #      no root login, the `admin` account, the payload consumer, a dormant
 #      enrollment daemon, the discovery unit ordered after cloud-init's config
-#      stage and cloud-init leaving the ssh host keys alone.
+#      stage and cloud-init leaving the ssh host keys alone;
+#   9. the appliance polish found by the first boot check (milestone M6): the
+#      EC2 udev rules (`amazon-ec2-utils`, which name an NVMe volume `/dev/sdf`
+#      on AWS Nitro), `cloud-init` on the system PATH, the ESP mounted without
+#      world access (`umask=0077`) and the payload consumer told not to start
+#      the enrollment daemon (`AH_BOOTSTRAP_SKIP_DAEMON_TRIGGER`).
 #
 # No stub: the configurations under test are the real ones, with the flake's
 # real `ah` package (an evaluation reads its derivation path and builds none of
@@ -203,6 +208,21 @@ let
       ++ check (p "cloud-init regenerates the ssh host keys") (
         config.services.cloud-init.settings.ssh_deletekeys == false
         && config.services.cloud-init.settings.ssh_genkeytypes == [ ]
+      )
+      # -- 9: appliance polish. The udev rules are what makes `/dev/sdf` exist on
+      # a Nitro instance (the volume is `/dev/nvme1n1` to the kernel); only a
+      # real instance proves the symlink, here the rules' presence is pinned.
+      ++ check (p "the EC2 udev rules (amazon-ec2-utils) are not installed") (
+        lib.any (pkg: (pkg.pname or "") == "amazon-ec2-utils") config.services.udev.packages
+      )
+      ++ check (p "cloud-init is not on the system PATH") (
+        lib.any (pkg: (pkg.pname or "") == "cloud-init") config.environment.systemPackages
+      )
+      ++ check (p "/boot (the ESP) is not mounted umask=0077") (
+        lib.elem "umask=0077" (config.fileSystems."/boot".options or [ ])
+      )
+      ++ check (p "the payload consumer does not skip the enrollment daemon trigger") (
+        (services.ah-bootstrap-from-carrier.environment.AH_BOOTSTRAP_SKIP_DAEMON_TRIGGER or "") == "1"
       )
       # -- 7: the public address reaches the hub
       ++ check (p "the hub does not read the generated gateway environment") (
