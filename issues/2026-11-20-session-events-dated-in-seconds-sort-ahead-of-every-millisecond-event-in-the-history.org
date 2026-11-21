@@ -12,7 +12,10 @@
 
   A session's history mixes two units in =SessionEvent::timestamp=.
   The lifecycle events (=Status=, =SessionResumed=, the tool and log events)
-  carry Unix milliseconds. Five events carry Unix seconds:
+  carry Unix milliseconds. Eight events carry Unix seconds. Spend-Circuit-Breakers
+  M5 round E2 added the last three on 2026-11-21: the two pull-request events
+  came with a merge of =origin/agents=, and the first survey missed
+  =SessionRepoInventorySample=.
 
   | Event                                | Producer (where =timestamp= is set)                                                                                                                                         |
   |--------------------------------------+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
@@ -21,6 +24,9 @@
   | =SessionGitCommitAttributed=         | =ah_badge_attribution::commit_event= / =commit_events=, called by =crates/ah-command-trace-server/src/badge_attribution.rs= with =self.end_secs=                          |
   | =SessionPullRequestAttributed=       | =ah_badge_attribution::pull_request_event=, called by the same file with =self.end_secs=                                                                                    |
   | =SessionDeepResearchCompleted=       | =SessionEvent::session_deep_research_completed=, called by the recorder's =deep_research_event= (=crates/ah-tui/src/record.rs=) with the =completed_at= seconds =ah ask= sends over the recorder IPC (=crates/ah-cli/src/ask.rs=) |
+  | =SessionRepoInventorySample=        | =ah_badge_attribution::inventory_event=, called by =finalize_repository= (=crates/ah-badge-attribution/src/lib.rs=) with the same =timestamp= as the commit events, i.e. =self.end_secs= |
+  | =SessionPullRequestMergeObserved=    | =ah_badge_attribution::merge_observed_event= / =merge_observations= (=crates/ah-badge-attribution/src/merge.rs=), called by =SessionGit::badge_merge_observations= (=crates/ah-rest-server/src/session_git.rs=) with =ah_badge_attribution::unix_now()=; also =badge_forge_webhook::github_merge= / =gitlab_merge= (=crates/ah-rest-server/src/badge_forge_webhook.rs=) with the forge's =merged_at= or =received_at= seconds |
+  | =SessionPullRequestBaseBranch=       | =ah_badge_attribution::pull_request_base_branch_event= (=crates/ah-badge-attribution/src/lib.rs=), called by =crates/ah-command-trace-server/src/badge_attribution.rs= with =self.end_secs= |
 
   The server puts a history in time order with
   =handlers::sessions::chronologically_sorted_session_events=. That function
@@ -54,7 +60,7 @@
   Round E gave those three events millisecond timestamps. It also added
   =handlers::sessions::chronological_keys=, which orders their seconds-era
   rows by a derived millisecond time and keeps store order for ties. No fold
-  depends on the order of the five events above, so the effect is the feed
+  depends on the order of the eight events above, so the effect is the feed
   and timeline order only.
 
 * Expected
@@ -66,10 +72,12 @@
   - The code states the same contract. The comment on =chronologically_sorted_session_events=
     says mixed SQL/AHR history "satisfies the REST contract's
     timestamp ordering requirement".
-  - The five events' unit itself follows their specs:
+  - The eight events' unit itself follows their specs:
     - =specs/Public-Telemetry-Badges.md= (the =SessionGitCommitAttributed=,
       =SessionPullRequestAttributed= and =SessionDeepResearchCompleted=
-      field lists: "=timestamp=: Unix seconds").
+      field lists: "=timestamp=: Unix seconds"; the contract types document
+      =SessionRepoInventorySample=, =SessionPullRequestMergeObserved= and
+      =SessionPullRequestBaseBranch= =timestamp= as Unix seconds too).
     - =specs/LLM-Request-Capture.md= (the =LlmUsage= record,
       =completedAtMs= / =timestamp=; =types.rs= documents =timestamp= as
       "Unix timestamp (seconds) of =completed_at_ms=").
@@ -85,7 +93,7 @@
   variants, without changing their wire unit:
   - =LlmUsage= by its own =completed_at_ms=, which is exact.
   - =LlmUsageTiming= by the record it carries, which is the same time.
-  - The three badge events by =timestamp * 1000= or by the event stored next
+  - The six badge events by =timestamp * 1000= or by the event stored next
     within their second, the rule round E uses for seconds-dated approvals
     and warnings. Ties keep store order.
 

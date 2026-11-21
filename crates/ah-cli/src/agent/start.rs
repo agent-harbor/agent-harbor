@@ -3733,6 +3733,23 @@ pub struct AgentStartArgs {
     #[arg(long = "read-only-workspace")]
     pub read_only_workspace: bool,
 
+    /// Hide a path inside the sandbox (repeatable): a directory is covered by
+    /// an empty one, a file by an empty file. A `--mount-rw`, `--mount-ro` or
+    /// workspace path below it stays reachable with its own class. Needs the
+    /// Linux sandbox in the static posture (`--sandbox --sandbox-mode
+    /// static`), the only posture that hides; refused otherwise rather than
+    /// ignored. The REST server passes a task's `sandbox.blacklist-paths` here.
+    #[arg(long = "blacklist", value_name = "PATH")]
+    pub blacklist: Vec<PathBuf>,
+
+    /// Bind a path read-only onto itself inside the sandbox (repeatable),
+    /// sealed after the writable areas are opened; below a `--blacklist` path
+    /// it stays readable while its siblings are hidden. Needs the Linux
+    /// sandbox (`--sandbox`). The REST server passes a task's
+    /// `sandbox.ro-paths` here.
+    #[arg(long = "mount-ro", value_name = "PATH")]
+    pub mount_ro: Vec<PathBuf>,
+
     /// Custom prompt text to pass to the agent (overrides task/session prompt)
     #[arg(long, value_name = "TEXT")]
     pub prompt: Option<String>,
@@ -5014,6 +5031,72 @@ pub(crate) fn agent_needs_scoped_credentials(agent: AgentSoftware) -> bool {
             | AgentSoftware::CursorCli
             | AgentSoftware::Cursor
     )
+}
+
+/// Why `--blacklist` / `--mount-ro` cannot be applied to this launch, or `None`.
+///
+/// Both are enforced by the Linux sandbox's mount plan alone, and a hidden
+/// path only by its static posture (`sandbox_fs::policy`: the dynamic posture
+/// hides nothing it is given). A launch that could not enforce them is refused
+/// rather than started without them, because the caller asked for a path to be
+/// hidden or unwritable and would otherwise believe it was. Each path must name
+/// one absolute directory (`ah_config_types::sandbox::sandbox_path_entry_problem`).
+pub(crate) fn sandbox_path_classes_problem(
+    linux_sandbox: bool,
+    mode: crate::sandbox::SandboxModeArg,
+    blacklist: &[PathBuf],
+    mount_ro: &[PathBuf],
+) -> Option<String> {
+    if blacklist.is_empty() && mount_ro.is_empty() {
+        return None;
+    }
+    if !linux_sandbox {
+        return Some(
+            "--blacklist and --mount-ro need the Linux sandbox (--sandbox); without it the \
+             paths would stay readable and writable"
+                .to_string(),
+        );
+    }
+    if !blacklist.is_empty() && mode != crate::sandbox::SandboxModeArg::Static {
+        return Some(
+            "--blacklist needs the static posture (--sandbox-mode static): the dynamic \
+             posture hides nothing"
+                .to_string(),
+        );
+    }
+    let entries = blacklist
+        .iter()
+        .map(|path| ("blacklist-paths", path))
+        .chain(mount_ro.iter().map(|path| ("ro-paths", path)));
+    for (key, path) in entries {
+        let Some(text) = path.to_str() else {
+            return Some(format!("sandbox.{key}: {path:?} is not valid UTF-8"));
+        };
+        if let Some(problem) = ah_config_types::sandbox::sandbox_path_entry_problem(key, text) {
+            return Some(problem);
+        }
+    }
+    None
+}
+
+/// The paths `ah agent start`'s Linux sandbox binds read-only onto themselves
+/// (`sandbox_fs::FilesystemConfig::readonly_bind_mounts`), sealed after the
+/// writable areas are re-opened: the granted directory data sources (SDS7), the
+/// workspace when `--read-only-workspace` names it (so its own read-write bind
+/// does not re-open it, while `--mount-rw` paths outside it stay writable), and
+/// each `--mount-ro` path. A read-only bind is carried into a `--blacklist`
+/// ancestor and stays readable there (`sandbox_core::fs_policy`,
+/// `hide_carrying`), which is how a task's `ro-paths` shows one directory of a
+/// hidden root.
+pub(crate) fn sandbox_read_only_paths(
+    data_sources: &[PathBuf],
+    read_only_workspace: Option<&std::path::Path>,
+    mount_ro: &[PathBuf],
+) -> Vec<PathBuf> {
+    let mut paths = data_sources.to_vec();
+    paths.extend(read_only_workspace.map(std::path::Path::to_path_buf));
+    paths.extend(mount_ro.iter().cloned());
+    paths
 }
 
 impl AgentStartArgs {
@@ -8305,6 +8388,8 @@ impl AgentStartArgs {
         // alone no longer catches them there.
         if self.sandbox
             || self.read_only_workspace
+            || !self.blacklist.is_empty()
+            || !self.mount_ro.is_empty()
             || self.sandbox_mode != crate::sandbox::SandboxModeArg::Dynamic
             || !matches!(self.sandbox_type.as_str(), "" | "local")
             || self.allow_network.is_some()
@@ -11075,10 +11160,11 @@ impl AgentStartArgs {
                 // writable areas are re-opened, so the workspace's own
                 // read-write bind does not re-open it, while `--mount-rw`
                 // paths outside it stay writable.
-                let mut read_only_paths = self.directory_exposure.read_only.clone();
-                if self.read_only_workspace {
-                    read_only_paths.push(config.working_dir.clone());
-                }
+                let read_only_paths = sandbox_read_only_paths(
+                    &self.directory_exposure.read_only,
+                    self.read_only_workspace.then_some(config.working_dir.as_path()),
+                    &self.mount_ro,
+                );
 
                 let mut sandbox = crate::sandbox::create_sandbox_from_args_with_cgroup_root(
                     extras_effective_allow_network,
@@ -11092,6 +11178,7 @@ impl AgentStartArgs {
                     &ipc_endpoint_dirs,
                     &self.directory_exposure.hidden,
                     &read_only_paths,
+                    &self.blacklist,
                     delegated_cgroup_root,
                     self.sandbox_mode.into(),
                     agent_harbor_daemon_dir.as_deref(),
@@ -14239,6 +14326,13 @@ impl AgentStartArgs {
                  workspace would stay writable"
             );
         }
+        sandbox_path_classes_problem(
+            self.sandbox && cfg!(target_os = "linux"),
+            self.sandbox_mode,
+            &self.blacklist,
+            &self.mount_ro,
+        )
+        .map_or(Ok(()), |problem| Err(anyhow::anyhow!(problem)))?;
         if let Some(AllowedToolsArg(tools)) = &self.allowed_tools {
             if !agent_software.supports_tool_allow_list() {
                 anyhow::bail!(
