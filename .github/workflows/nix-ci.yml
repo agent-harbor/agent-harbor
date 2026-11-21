@@ -361,9 +361,15 @@ jobs:
         env:
           GIT_COMMIT_SHA: ${{ github.sha }}
           GIT_PR_URL: ${{ github.event.pull_request.html_url }}
+        # A preview always carries the Windows script at /windows (IS-M11); the
+        # bundler checks with pwsh that it parses. _headers serves both scripts
+        # as text/plain, as the production deployment does.
         run: |
           mkdir -p apps/docs.agent-harbor.com/public
-          scripts/bundle-install-script.sh apps/docs.agent-harbor.com/public
+          AH_BUNDLE_REQUIRE_PWSH=1 nix shell --inputs-from . nixpkgs#powershell -c \
+            scripts/bundle-install-script.sh apps/docs.agent-harbor.com/public
+          printf '/*\n  Content-Type: text/plain; charset=utf-8\n  X-Content-Type-Options: nosniff\n' \
+            > apps/docs.agent-harbor.com/public/_headers
 
       - name: Deploy Install Script to Cloudflare Pages
         id: deploy-site
@@ -372,6 +378,16 @@ jobs:
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           command: pages deploy apps/docs.agent-harbor.com/public --project-name=agent-harbor-install --branch=${{ github.head_ref || github.ref_name }} --commit-hash=${{ github.sha }}
+
+      # The preview's /windows, /windows/ and /install.ps1 serve this branch's
+      # install.ps1 byte for byte, and / is still the POSIX bundle (IS-M11).
+      - name: Check that the preview's /windows serves the PowerShell install script
+        env:
+          PREVIEW_URL: ${{ steps.deploy-site.outputs.deployment-url }}
+        run: |
+          nix shell --inputs-from . nixpkgs#python3 nixpkgs#powershell -c \
+            python3 -I tests/install_script_windows_served_test.py \
+            --base-url "$PREVIEW_URL" --dist apps/docs.agent-harbor.com/public
 
       - name: Generate PR comment
         id: pr-comment

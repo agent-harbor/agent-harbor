@@ -16,10 +16,18 @@
 #      own usage, parse_args and main; the bundler adds no shell function of its
 #      own.
 #
+# It also writes the Windows install script, install/install.ps1, as
+# <output-dir>/install.ps1, and the Cloudflare Pages rewrites that serve it at
+# /windows (specs/Packaging.md, "Windows Install Script"), unless
+# --without-windows is given. The release passes --without-windows until a
+# signed Windows release exists on downloads.agent-harbor.com (release.yml
+# generate-install-script), so the public /windows goes live only then.
+#
 # Usage:
 #   ./scripts/bundle-install-script.sh [options] [output-dir]
 #
 # Options:
+#   --without-windows   Do not write install.ps1 or its /windows rewrites
 #   -h, --help          Show this help message
 #
 # Examples:
@@ -46,6 +54,7 @@ PARTS=(install/lib/common.sh install/install-native.sh install/install.sh)
 
 # Default configuration
 OUTPUT_DIR="apps/docs.agent-harbor.com/public"
+WITH_WINDOWS=true
 
 # Parse arguments
 while [[ $# -gt 0 ]]; do
@@ -56,6 +65,7 @@ while [[ $# -gt 0 ]]; do
     echo "Usage: $0 [options] [output-dir]"
     echo ""
     echo "Options:"
+    echo "  --without-windows Do not write install.ps1 or its /windows rewrites"
     echo "  -h, --help        Show this help message"
     echo ""
     echo "Build provenance, printed by the installer's banner:"
@@ -66,6 +76,10 @@ while [[ $# -gt 0 ]]; do
     echo "  $0"
     echo "  GIT_COMMIT_SHA=\"\$(git rev-parse HEAD)\" $0 dist"
     exit 0
+    ;;
+  --without-windows)
+    WITH_WINDOWS=false
+    shift
     ;;
   -*)
     echo "Unknown option: $1" >&2
@@ -142,6 +156,54 @@ mv "$bundle" "$OUTPUT_DIR/install.sh"
 cat >"$OUTPUT_DIR/_redirects" <<'REDIRECTS'
 / /install.sh 200
 REDIRECTS
+
+# The Windows install script. A 200 rule is a rewrite, not a redirect, so
+# `irm https://install.agent-harbor.com/windows` gets the script in one
+# response; `/windows/` is the same. `_headers` (`/*`) gives both paths
+# text/plain. https://developers.cloudflare.com/pages/configuration/redirects/
+rm -f "$OUTPUT_DIR/install.ps1"
+if [[ "$WITH_WINDOWS" == true ]]; then
+  ps1_src="${ROOT_DIR}/install/install.ps1"
+  ps1="${work}/install.ps1"
+  # Provenance only, and only values that cannot break out of the quotes.
+  sha="${GIT_COMMIT_SHA:-}"
+  [[ "$sha" =~ ^[0-9a-f]{7,40}$ ]] || sha=""
+  pr="${GIT_PR_URL:-}"
+  [[ "$pr" =~ ^https://github\.com/[A-Za-z0-9._/-]+$ ]] || pr=""
+  for line in "\$AhBuildCommitSha = ''" "\$AhBuildPrUrl = ''" \
+    "\$AhDownloadsBase = 'https://downloads.agent-harbor.com'" \
+    "\$AhPublisherOrganization = 'Schelling Point Labs Inc'"; do
+    if [[ "$(grep -cxF -- "    ${line}" "$ps1_src")" != 1 ]]; then
+      echo "error: install/install.ps1 must hold the line '${line}' once (production constants and provenance)" >&2
+      exit 1
+    fi
+  done
+  sed -e "s|^    \\\$AhBuildCommitSha = ''\$|    \$AhBuildCommitSha = '${sha}'|" \
+    -e "s|^    \\\$AhBuildPrUrl = ''\$|    \$AhBuildPrUrl = '${pr}'|" "$ps1_src" >"$ps1"
+  # ASCII only: Windows PowerShell 5.1 decodes a response without a charset
+  # as Latin-1 (see the script's header).
+  if LC_ALL=C grep -q '[^ -~[:space:]]' "$ps1"; then
+    echo "error: install/install.ps1 is not ASCII" >&2
+    exit 1
+  fi
+  # The parse check needs pwsh. The deployments (release.yml, nix-ci.yml)
+  # set AH_BUNDLE_REQUIRE_PWSH=1, so a deployed install.ps1 always parsed;
+  # local and test bundles without pwsh only warn (the CI lint parses it in
+  # tests/install_script_windows_served_test.py and the Pester tests).
+  if ! command -v pwsh >/dev/null 2>&1; then
+    if [[ "${AH_BUNDLE_REQUIRE_PWSH:-}" == 1 ]]; then
+      echo "error: pwsh is needed to check that install.ps1 parses (AH_BUNDLE_REQUIRE_PWSH=1); run under 'nix shell --inputs-from . nixpkgs#powershell'" >&2
+      exit 1
+    fi
+    echo "warning: pwsh is not on PATH, so install.ps1 was not checked to parse" >&2
+  elif ! AH_PS1="$ps1" pwsh -NoProfile -NonInteractive -Command '$e = $null; [void] [System.Management.Automation.Language.Parser]::ParseFile($env:AH_PS1, [ref] $null, [ref] $e); if ($e.Count) { $e | ForEach-Object { [Console]::Error.WriteLine($_.ToString()) }; exit 1 }'; then
+    echo "error: install/install.ps1 does not parse" >&2
+    exit 1
+  fi
+  mv "$ps1" "$OUTPUT_DIR/install.ps1"
+  printf '%s\n' '/windows /install.ps1 200' '/windows/ /install.ps1 200' >>"$OUTPUT_DIR/_redirects"
+  echo "Windows install script generated at: $OUTPUT_DIR/install.ps1 (served at /windows)"
+fi
 
 echo "Bundled install script generated at: $OUTPUT_DIR/install.sh"
 echo "Script size: $(wc -c <"$OUTPUT_DIR/install.sh") bytes"
