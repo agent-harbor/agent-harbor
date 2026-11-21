@@ -20,7 +20,7 @@ surfaces and launch destination.
 The same Tier-1 process also owns global audio entry for the Manager Agent:
 a configurable hold-to-talk shortcut and an optional always-on leader-keyword
 mode. These audio paths are entry points into the existing
-[Voice Channel](Voice-Channel.md) / `ah task --voice-input` pipeline, not a
+[Voice Transcription](Voice-Transcription.md) / `ah task --voice-input` pipeline, not a
 separate transcription or routing implementation.
 
 ## Related Documents
@@ -118,8 +118,13 @@ draft.
 
 Audio entry is global and does not require the launcher window to be visible.
 Hold-to-talk dictates into the launcher composer; the always-on leader keyword
-routes speech to the Manager Agent directly. Both use the existing voice
-pipeline.
+sends a request to the Manager Agent, or feedback to a focused waiting session,
+after a read-back. The modes, the wake phrase, the Manager name and enrollment
+are specified in [Voice Activation](Voice-Activation.md); the speech then goes
+through [Voice Transcription](Voice-Transcription.md),
+[Voice Read-Back](Voice-Read-Back.md) and
+[Voice Dictation Intents](Voice-Dictation-Intents.md). This section specifies
+the launcher's UX for them (approved 2026-11-21 by Zahary Karadjov).
 
 ### Hold-To-Talk Shortcut
 
@@ -129,7 +134,10 @@ pipeline.
 - Hold-to-talk is dictation. Pressing it shows the launcher with an active
   capture row; on release the transcript is appended to the composer prompt,
   where it can be edited, combined with `@`/`/` mentions, and sent with Enter.
-  Nothing is sent to the Manager Agent until the user submits.
+  Nothing is sent to the Manager Agent until the user submits. The composer is
+  the read-back: the appended transcript shows each correction marked, with the
+  original on hover, and a low-confidence correction as a choice. Enter is the
+  OK.
 - Transcription uses the shared voice/task path:
   `ah task create --voice-prompt-file <wav> --print-voice-prompt` runs the same
   normalization, transcription and domain correction as
@@ -166,8 +174,12 @@ Today the listener waits for `<leader>, please ...` with the built-in leader
   leader has no configuration default and no fallback, and `Harbor` is never
   one. Until a name is chosen the listener does not run. An optional leader
   suffix (empty by default) makes the listener require a word after the name,
-  such as `Vega, please ...`. The spoken prefix is removed
-  before the remainder is sent to the Manager Agent.
+  such as `Vega, please ...`. The spoken prefix is removed, and the remainder
+  is read back in the active audio overlay (the corrected text and the
+  understood action, spoken when the launcher is hidden) before it is sent; the
+  user's OK sends it, a correction amends it, and silence or cancel sends
+  nothing ([Voice Read-Back](Voice-Read-Back.md)). Where it goes is
+  [Voice Activation → Always-On Listening](Voice-Activation.md#always-on-listening).
 - Each workspace may give its Manager its own name. The listener listens for
   every workspace's name at once and sends an utterance to the Manager of the
   workspace whose name opened it; two workspaces may not share a name
@@ -229,6 +241,14 @@ Today the listener waits for `<leader>, please ...` with the built-in leader
 - Automated rendering tests must cover non-empty output and state distinction for
   the audio overlays; visual review captures must include the active
   hold-to-talk state and the leader-keyword active state.
+
+### Incoming Calls
+
+The launcher shows incoming call requests and urgent calls
+([Voice Channel](Voice-Channel.md#urgent-calls)) as an overlay: an urgent call
+rings with its reason and "Why now" and offers Answer, Decline, Later and Text
+me instead; nothing is captured until Answer (approved 2026-11-21 by Zahary
+Karadjov).
 
 ## Shared Launcher Shell
 
