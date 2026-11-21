@@ -1,6 +1,6 @@
 # Agent Harbor Packaging
 
-<!-- cspell:words LASTEXITCODE msiexec NAVIMATICS WDAC accesspointd dearmored espeak followerd GGML ggml gpasswd gpgcheck HKLM Intune Kokoro lessac libclang libonnxruntime onnxruntime phonemize postupgrade preremove preun preupgrade SLES soname Zorin -->
+<!-- cspell:words LASTEXITCODE lsregister msiexec NAVIMATICS WDAC accesspointd dearmored espeak followerd GGML ggml gpasswd gpgcheck HKLM Intune Kokoro lessac libclang libonnxruntime onnxruntime phonemize postupgrade preremove preun preupgrade SLES soname Zorin -->
 
 ## Overview
 
@@ -29,7 +29,8 @@ decision of 2026-11-17 on the macOS app's Electron runtime. Later milestones cit
 by ID. PKG-AREQ6 records the operator's decision of 2026-11-18 on release
 metadata for user fleets. PKG-AREQ7 records the operator's decision of
 2026-11-21 on signing the fleet's pinned macOS app and moving it to
-Electron 44.
+Electron 44. PKG-AREQ8 records the operator's decision of 2026-11-21 that a
+fleet Mac's deploy installs and activates the full end-user app and checks it.
 
 ### Source
 
@@ -253,6 +254,69 @@ Developer ID and the source revision of the pin
 `xcrun stapler validate` accepting it, `ELECTRON_RUN_AS_NODE=1` with the app's
 executable printing the Node.js of Electron 44.10.2, and a notification the
 app posts showing in Notification Center.
+
+### PKG-AREQ8: A fleet Mac's deploy installs the full end-user app, activates every part of it, and checks it `[status:approved]`
+
+Decided 2026-11-21 by Zahary Karadjov (relayed by agent-upgrades). ☐ Not
+implemented; planned as BPP-M4 in
+[the Background Process Packaging plan](../milestones/2026-11-02-Background-Process-Packaging.milestones.org).
+
+Operator, 2026-11-21, verbatim: "this is not acceptable. We need to deploy a
+proper full package that resembles what end users of agent harbor get after
+the installation. Ideally, it will also be signed with our production keys
+... it's very important that all components are deployed, they are properly
+signed and all necessary OS activation steps are executed, so each new
+deployment is fully functional. It's acceptable if the regular CI procedures
+use the production keys while the fast emergency lane uses developer keys for
+the builds."
+
+It extends
+[PKG-AREQ7](#pkg-areq7-the-fleets-pinned-macos-app-is-developer-id-signed-and-notarized-in-ci-then-moves-to-electron-44-statusapproved)
+and requires:
+
+1. **The fleet install equals the end-user install.** A fleet Mac installs
+   every component the DMG ships, built and signed together, including the
+   FSKit extension (`Contents/Extensions/AgentHarborFSKitExtension.appex`),
+   the Background Process login item
+   (`Contents/Library/LoginItems/Agent Harbor Background Process.app`) and
+   the privileged daemon (`ah-fs-snapshots-daemon` and its LaunchDaemon).
+2. **Every OS activation step runs on each deploy, and is checked.** Each
+   deploy runs every OS activation step that the end-user install or the
+   app's first launch performs:
+   - Launch Services registration of the installed app;
+   - registration and enablement of the FSKit extension, as
+     `just deploy-fskit-extension` does it: `lsregister`, a restart of
+     `fskitd`, and enabling the extension with `pluginkit`;
+   - (re)registration of the Background Process login item and of the
+     privileged daemon;
+   - after each step, a check that what it activated is active.
+
+   A step that needs a one-time user consent in System Settings is named,
+   and the deploy says that the consent is missing instead of silently
+   skipping the step.
+
+3. **Production keys in CI, development keys only in the emergency lane.**
+   Regular CI signs with the production Developer ID keys and notarizes, as
+   PKG-AREQ7 requires. The manual emergency lane may sign with Apple
+   Development keys. A development-signed build that claims restricted
+   entitlements (the FSKit ones) launches only on a Mac whose device ID is in
+   the development provisioning profile. The emergency lane therefore needs
+   every fleet Mac registered in that profile, or else falls back to the last
+   CI-signed app.
+4. **Each deploy is checked end to end, and a failure is loud.** After a
+   deploy, the host checks the installed app end to end: `codesign` and
+   `spctl` accept it, the FSKit extension is listed and enabled, and the
+   privileged daemon and the Background Process login item are running. A
+   failed check is reported loudly, not passed over.
+
+_Why:_ the operator requires each new deployment to be fully functional. The
+app the fleet's `home-switch` installed on 2026-11-21 is the ad-hoc-signed
+`agent-harbor-macos-app-release`, which has no FSKit extension
+([§ Nix-Built macOS App](#nix-built-macos-app)): m4 and m1 had no extension in
+the bundle and none registered, and m3 kept FSKit only through a Developer ID
+build installed by hand.
+_Observed by:_ the end-to-end check of item 4, run after each deploy on each
+fleet Mac.
 
 ## Public Release Channels
 
