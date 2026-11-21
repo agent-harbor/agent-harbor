@@ -93,6 +93,7 @@ mod task_names {
     pub(super) const WHATSAPP_RATE_LIMIT_SWEEPER: &str = "WhatsApp rate-limit sweeper";
     pub(super) const OPERATION_ORPHAN_SWEEPER: &str = "operation orphan sweeper";
     pub(super) const WORKSPACE_FEED_COMMIT_SWEEP: &str = "workspace feed commit sweep";
+    pub(super) const REPOSITORY_FETCHER: &str = "repository state fetcher";
     pub(super) const OPERATION_PROGRESS_DRIVER: &str = "operation progress driver";
     pub(super) const SUGGESTION_AUTO_APPROVAL_REAPER: &str = "suggestion auto-approval reaper";
     pub(super) const LOGIN_SURFACE_IDLE_REAPER: &str = "login-surface idle reaper";
@@ -545,6 +546,18 @@ impl Server {
                 task_names::WORKSPACE_FEED_COMMIT_SWEEP,
                 sweep.abort_handle(),
             );
+        }
+
+        // RSF-M1: the repository state fetcher's scheduler
+        // (`specs/Repository-State-Fetcher.md`). On a single-tenant server
+        // with a state directory it fetches the remotes of the workspaces
+        // this server knows into mirrors of its own, never the user's
+        // checkouts, and session finalization nudges it
+        // (`crate::repository_fetcher`). Its rounds are not daemon activity.
+        if let Some((fetcher, _service)) =
+            crate::repository_fetcher::start_repository_fetcher(&state)
+        {
+            dependency_tasks.push(task_names::REPOSITORY_FETCHER, fetcher.abort_handle());
         }
 
         // Graph-Workflows GW2: the operation progress driver. Every replica
@@ -5762,10 +5775,13 @@ mod tests {
     /// The sorted names a local server's dependency tasks should carry:
     /// `names`, plus the workspace feed's commit sweep, which starts whenever
     /// the server has a project materializer directory (both callers give it
-    /// one of their own, so the sweep never reads this user's).
+    /// one of their own, so the sweep never reads this user's), and the
+    /// repository state fetcher, which starts on a single-tenant server with
+    /// a state directory (that same directory, for an in-memory database).
     fn expected_dependency_task_names(names: &[&'static str]) -> Vec<&'static str> {
         let mut expected = names.to_vec();
         expected.push(task_names::WORKSPACE_FEED_COMMIT_SWEEP);
+        expected.push(task_names::REPOSITORY_FETCHER);
         expected.sort_unstable();
         expected
     }

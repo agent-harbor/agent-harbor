@@ -299,3 +299,105 @@ pub fn count_invocations(log: &Path, word: &str, also: Option<&str>) -> usize {
         })
         .count()
 }
+
+/// A fetcher whose rounds run as `config` says, with daemon-owned mirrors
+/// under `<dir>/mirrors` maintained every `maintenance` (a day in production;
+/// tests that check what maintenance drops make it every round).
+pub fn configured_fetcher(
+    db: Arc<Database>,
+    dir: &Path,
+    environment: Arc<Vec<(OsString, OsString)>>,
+    git_program: Option<&Path>,
+    config: &ah_repository_fetcher::FetcherConfig,
+    maintenance: std::time::Duration,
+) -> Arc<RepositoryFetcher> {
+    let mut settings = config.round_settings(dir.join("scratch"));
+    settings.base_environment = Some(environment);
+    if let Some(program) = git_program {
+        settings.git_program = program.to_path_buf();
+    }
+    Arc::new(RepositoryFetcher::new(
+        db,
+        Arc::new(
+            DaemonMirrors::new(dir.join("mirrors"), config.filter)
+                .with_maintenance_interval(maintenance),
+        ),
+        settings,
+    ))
+}
+
+/// The stand-in for the server's set source (`ServerRepositorySet` in
+/// `ah-rest-server`, which reads the catalog, tasks and sessions, applies the
+/// workspace detection rules and plans enrolled workspaces' closures): it
+/// answers the inputs the test sets, and expands a path to itself. What the
+/// fetcher does with the inputs — the remotes that matter, excludes, tiers,
+/// interests — is what these tests cover; the server's own sources are
+/// covered by its tests.
+#[derive(Default)]
+pub struct FixedSource {
+    pub inputs: std::sync::Mutex<ah_repository_fetcher::SetInputs>,
+}
+
+#[async_trait::async_trait]
+impl ah_repository_fetcher::RepositorySetSource for FixedSource {
+    async fn inputs(&self) -> anyhow::Result<ah_repository_fetcher::SetInputs> {
+        Ok(self.inputs.lock().expect("inputs").clone())
+    }
+
+    async fn expand(
+        &self,
+        org_id: &str,
+        path: &Path,
+    ) -> anyhow::Result<Vec<ah_repository_fetcher::CheckoutCandidate>> {
+        Ok(vec![checkout_candidate(org_id, path, Some(unix_now()))])
+    }
+}
+
+/// A checkout candidate of `org_id` at `path`, last used at `last_used`.
+pub fn checkout_candidate(
+    org_id: &str,
+    path: &Path,
+    last_used: Option<i64>,
+) -> ah_repository_fetcher::CheckoutCandidate {
+    ah_repository_fetcher::CheckoutCandidate {
+        org_id: org_id.to_string(),
+        path: path.to_path_buf(),
+        workspace_root: path.parent().map(Path::to_path_buf),
+        workspace_id: None,
+        last_used_unix: last_used,
+    }
+}
+
+/// Seconds since the Unix epoch, now.
+pub fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("after the epoch")
+        .as_secs() as i64
+}
+
+/// Poll `probe` every 50 ms until it answers `Some`, at most `limit`.
+pub async fn wait_for<T, F, Fut>(limit: std::time::Duration, mut probe: F) -> Option<T>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Option<T>>,
+{
+    let deadline = std::time::Instant::now() + limit;
+    loop {
+        if let Some(value) = probe().await {
+            return Some(value);
+        }
+        if std::time::Instant::now() >= deadline {
+            return None;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
+
+/// Seconds since the epoch of a timestamp the database wrote.
+pub fn epoch_seconds(timestamp: &str) -> f64 {
+    chrono::DateTime::parse_from_rfc3339(timestamp)
+        .expect("an RFC 3339 timestamp")
+        .timestamp_millis() as f64
+        / 1000.0
+}

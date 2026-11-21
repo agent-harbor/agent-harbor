@@ -1185,6 +1185,14 @@ pub struct ServerConfig {
     /// server does not vet its operator's repositories, so it ignores this.
     pub workspace_feed_fetch_allow: crate::outbound_address::OutboundAllowList,
 
+    /// `[repository-fetcher]`: the repository state fetcher's settings
+    /// (`specs/Repository-State-Fetcher.md` § "Configuration";
+    /// [`crate::repository_fetcher::start_repository_fetcher`]). RSF-M1
+    /// stage 2 runs it with the approved defaults
+    /// ([`ah_repository_fetcher::FetcherConfig::daemon`]: on, 5 minutes
+    /// active, hourly dormant); stage 4 reads the section into it.
+    pub repository_fetcher: ah_repository_fetcher::FetcherConfig,
+
     /// `[named-starting-points]`: keep the named starting points of enrolled
     /// workspaces prepared and current on this server
     /// (`specs/Named-Starting-Points.md` § "Preparation", "Tracked-ref
@@ -1634,6 +1642,7 @@ impl Default for ServerConfig {
             operation_orphan_sweep_interval: DEFAULT_OPERATION_ORPHAN_SWEEP_INTERVAL,
             workspace_feed_sweep_interval: DEFAULT_WORKSPACE_FEED_SWEEP_INTERVAL,
             workspace_feed_fetch_allow: crate::outbound_address::OutboundAllowList::none(),
+            repository_fetcher: ah_repository_fetcher::FetcherConfig::daemon(),
             named_starting_points: None,
             llm_proxy_allow_plain_http: false,
             usage_summary_keep_alive_millis: crate::usage_summary::DEFAULT_KEEP_ALIVE_MILLIS,

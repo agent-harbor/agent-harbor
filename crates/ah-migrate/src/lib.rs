@@ -901,12 +901,19 @@ const WORKSPACE_FEED_SWEEP_PRIVILEGES: [(&str, &str); 2] = [
 /// * `repository_remote_branches`: a round upserts and deletes branch tips,
 ///   and the retirement deletes them;
 /// * `repository_checkout_remotes`: checkout mappings are upserted, read and
-///   deleted when a checkout disappears or its remote is retired.
+///   deleted when a checkout disappears or its remote is retired;
+/// * `repository_fetcher_interests` (migration
+///   `20261121000100_repository_fetcher_interests_keeps`): a consumer's
+///   interest is upserted, read by the scheduler, released and deleted when
+///   it expires or its remote is retired;
+/// * `repository_fetcher_keeps` (same migration): a retained commit is
+///   inserted (`ON CONFLICT DO NOTHING`), read, released and deleted with its
+///   remote.
 ///
 /// No request, platform-worker or other authority: no request path reads or
 /// writes the model. Every key leads with `org_id`. The real-hosted boot
 /// check (`REAL_HOSTED_REPOSITORY_FETCHER_TABLES`) asserts the same.
-const REPOSITORY_FETCHER_PRIVILEGES: [(&str, &str); 3] = [
+const REPOSITORY_FETCHER_PRIVILEGES: [(&str, &str); 5] = [
     ("repository_remotes", "SELECT, INSERT, UPDATE, DELETE"),
     (
         "repository_remote_branches",
@@ -916,6 +923,11 @@ const REPOSITORY_FETCHER_PRIVILEGES: [(&str, &str); 3] = [
         "repository_checkout_remotes",
         "SELECT, INSERT, UPDATE, DELETE",
     ),
+    (
+        "repository_fetcher_interests",
+        "SELECT, INSERT, UPDATE, DELETE",
+    ),
+    ("repository_fetcher_keeps", "SELECT, INSERT, UPDATE, DELETE"),
 ];
 
 /// The [`UNSERVED_TENANT_TABLES`] whose `id` is drawn from an owned serial
