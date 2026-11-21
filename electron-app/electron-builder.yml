@@ -286,15 +286,18 @@ pkg:
 #               See docs/contributors/how-to-set-up-production-code-signing.md.
 #
 win:
+  # No `arch` here: the recipe's --x64 / --arm64 flag decides. electron-builder
+  # builds a target that lists its own `arch` for exactly those archs whenever
+  # the command line names no target, so `--win --x64` with `arch: [x64,
+  # arm64]` built an arm64 app as well, from whatever binaries were on disk
+  # (app-builder-lib targetFactory.js computeArchToTargetNamesMap; issue
+  # 2026-11-12, the Windows x64 release job also builds arm64 installers).
+  # Each Windows recipe builds the installers of one architecture, the one
+  # whose CLI it built (tests/electron_build_outputs_test.py,
+  # windows_recipes_build_only_their_own_arch).
   target:
     - target: nsis
-      arch:
-        - x64
-        - arm64
     - target: msi
-      arch:
-        - x64
-        - arm64
   icon: assets/icon.ico
   # Code signing is intentionally NOT configured here. Setting
   # `win.signtoolOptions.sign` to a custom hook makes electron-builder use
