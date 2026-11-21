@@ -341,9 +341,19 @@ refer to the canonical term and include the legacy name in parentheses.
 
 **Voice Channel**
 
-- **Definition**: A `CommunicationChannel` implementation for spoken interaction. Supports real-time conversation and async voice memos. Uses domain error correction to fix ASR mistakes on project-specific terms.
+- **Definition**: The `CommunicationChannel` for prepared calls: an agent calls the user about a specific situation, with a call brief that primes the live responder and the thinking assistant.
 - **Code**: `VoiceChannel` implementing `CommunicationChannel`.
 - **Notes**: See [Voice-Channel.md](Voice-Channel.md).
+
+**Call Brief**
+
+- **Definition**: The write-up an agent prepares before calling the user: situation, why now (urgent calls), questions with options, the facts likely asked, and what is not known.
+- **Notes**: See [Voice-Channel.md](Voice-Channel.md#the-call-brief).
+
+**Urgent Call**
+
+- **Definition**: A prepared call the Manager places without the user's request, for a reason from a closed list, within a rate budget; the user can always decline.
+- **Notes**: See [Voice-Channel.md](Voice-Channel.md#urgent-calls).
 
 **Voice Memo**
 

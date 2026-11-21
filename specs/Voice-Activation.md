@@ -685,9 +685,24 @@ by Zahary Karadjov.
 
 ## Configuration
 
-The activation settings are the `[voice.desktop]` keys, specified in
-[Configuration.md → `[voice.desktop]`](Configuration.md), which stays authoritative; the
-Manager's name and its keys are named in [Configuration](#manager-name-configuration) above.
+The activation settings are the `[voice.desktop]` keys. The Manager's name and its keys are
+specified in [Configuration.md → `[voice.desktop]`](Configuration.md), which stays authoritative
+for them, and named in [Configuration](#manager-name-configuration) above. The block, moved here
+from Voice Channel's Configuration on 2026-11-21, also holds the keys Configuration.md does not
+state yet:
+
+```toml
+[voice.desktop]
+hold_to_talk_shortcut = "Super+Alt+Space"
+# Always-on listening is the resident-mode key background.always-on-voice,
+# not a [voice.desktop] key (Slint-Tier1-Launcher-PRD.md).
+# leader: the Manager's name, chosen in onboarding. No default.
+# leader = "Vega"   # example only; there is no default
+leader_suffix = ""             # optional word required after the name
+max_capture_secs = 120
+save_audio = true
+```
+
 Always-on listening is the resident-mode key `background.always-on-voice`
 ([Slint-Tier1-Launcher-PRD.md → Always-On Leader Keyword](Slint-Tier1-Launcher-PRD.md#always-on-leader-keyword)).
 

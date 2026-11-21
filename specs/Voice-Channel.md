@@ -1,7 +1,7 @@
 ---
 title: Voice Channel
 status: Draft
-last_updated: 2026-11-17
+last_updated: 2026-11-21
 ---
 
 # Voice Channel
@@ -10,22 +10,23 @@ last_updated: 2026-11-17
 
 ## Summary
 
-The Voice Channel is a [Communication Channel](Communication-Channels.md) implementation that enables spoken interaction with Agent Harbor. It supports two modes: real-time conversation for interactive work and async voice memos for hands-free task submission and status consumption. The key innovation is domain-vocabulary error correction, which uses the [Semantic Index](Semantic-Index.md) to rescue project-specific terms from garbled ASR transcriptions — turning "agent office" back into "AgentHarborFS" and "a seep bridge" into "ACP bridge".
+The Voice Channel is the [Communication Channel](Communication-Channels.md) for **prepared calls**: an agent that needs the user on a specific situation calls the user, after writing a **call brief** that primes both the live responder and the thinking assistant, so that the call's questions are answered fast and from facts. A call is either a **call request**, which waits until the user accepts it, or an **urgent call**, which the Manager places on its own initiative when a matter cannot wait, within the limits of [Urgent Calls](#urgent-calls). Voice input outside a call — dictating a task, narrating feedback on a waiting session, voice memos — is specified with each surface that offers it and in [Voice Activation](Voice-Activation.md), [Voice Transcription](Voice-Transcription.md), [Voice Read-Back](Voice-Read-Back.md) and [Voice Dictation Intents](Voice-Dictation-Intents.md); gaze in [Eye Tracking](Eye-Tracking.md).
 
 ## Goals
 
-- Provide voice as a first-class communication channel for Agent Harbor.
-- Correct domain-specific transcription errors using vocabulary from the Semantic Index.
-- Support async voice memos: record, transcribe, correct, parse intent, route to Manager Agent.
-- Support real-time voice conversation for interactive task discussion.
-- Abstract the transcription provider so users can choose between local (Whisper) and cloud ASR.
-- Support a backend registry for local ASR/TTS, browser-driven web chat/voice
-  sessions, optional official APIs, and deterministic fixture providers. The
-  detailed backend design is tracked in
-  [Voice Backend System](Voice-Backend-System.md).
+- Let an agent call the user about a specific situation: through a call request the user accepts, or, when the matter is urgent, by an urgent call the Manager places.
+- Prime the live responder and the thinking assistant with the same call brief, prepared before the call is offered, so the call's questions are answered from facts.
+- Keep urgent calls rare, justified, declinable and accountable: a closed list of reasons, a per-situation and per-day budget, and a record of every call and its outcome.
+- Keep the live responder's first audible reply within the measured 1-3 s, and let a finding reach the user without waiting behind a long holding reply.
+- Confirm every decision made in a call by reading it back before it is recorded.
+- Support a backend registry for the live responder (local, browser-driven, official API, fixtures); the detailed backend design is tracked in [Voice Backend System](Voice-Backend-System.md).
+
+_Summary, Goals and Non-Goals: re-scoped to prepared calls, approved 2026-11-21 by Zahary Karadjov._
 
 ## Non-Goals
 
+- Voice input outside a call (dictation, review narration, voice memos): see the voice-input specs named in the Summary and each surface's PRD.
+- Calls that open the microphone without the user answering. An urgent call rings; it never listens before the user answers.
 - Building a general-purpose voice assistant. Voice is a channel to Agent Harbor, not a standalone product.
 - Speaker identification or multi-speaker diarization (single-user assumption).
   Verifying that the speaker is the one enrolled user
@@ -36,52 +37,39 @@ The Voice Channel is a [Communication Channel](Communication-Channels.md) implem
 ## Architecture
 
 ```
-┌──────────────────────────────────────────────────────────────────┐
-│  Voice Input                                                      │
-│  (microphone / voice memo file)                                   │
-└───────────────────┬──────────────────────────────────────────────┘
-                    │
-           ┌────────▼─────────┐
-           │  ASR Engine       │
-           │  (Whisper /       │
-           │   Cloud ASR)      │
-           └────────┬─────────┘
-                    │ raw transcript
-           ┌────────▼─────────┐
-           │  Domain Error     │
-           │  Correction       │◄──── Semantic Index vocabulary
-           └────────┬─────────┘
-                    │ corrected transcript
-           ┌────────▼─────────┐
-           │  Intent Parser    │
-           │  (task / question │
-           │   / feedback)     │
-           └────────┬─────────┘
-                    │
-           ┌────────▼─────────┐
-           │  Channel Router   │
-           │  → Manager Agent  │
-           └──────────────────┘
-
-┌──────────────────────────────────────────────────────────────────┐
-│  Voice Output                                                     │
-│                                                                    │
-│  Manager Agent response → TTS Engine → Audio playback             │
-└──────────────────────────────────────────────────────────────────┘
+ session ──(proposal)──► Manager ── writes ──► call brief (+ "Why now" if urgent)
+                            │                        │
+           ┌────────────────┴─────────────┐          │
+           ▼                              ▼          │
+   call request (waits)         urgent call (rings; budget, escalation)
+           └──────────► Notification Routing ◄───────┘
+                               │ user answers
+                               ▼ call opens
+             ┌─────────────────┴──────────────────────────┐
+             ▼                                            ▼
+   live responder (talker)                       thinking assistant (brain)
+   brief summary as a conversation item          brief as its first prompt
+             ▲                                            │ findings
+             │ audio                                      ▼
+   conductor: turn end, audio fan-out to talker + ASR, findings into the talker
+             │
+   ASR (brief identifiers as prompt) → domain correction → brain's transcript
+             │
+   decisions → read-back → OK → the conversation that raised the call
 ```
 
 ## Voice as a CommunicationChannel
 
 The Voice Channel implements the `CommunicationChannel` trait from [Communication Channels](Communication-Channels.md):
 
-| Capability         | Value                                    |
-| ------------------ | ---------------------------------------- |
-| Rich content       | No (audio is inherently linear text)     |
-| Attachments        | No                                       |
-| Real-time          | Yes (real-time conversation mode)        |
-| Threading          | No (conversations are sequential)        |
-| Content formats    | "text" (transcribed/synthesized)         |
-| Max message length | ~2 minutes per voice memo (configurable) |
+| Capability         | Value                                                     |
+| ------------------ | --------------------------------------------------------- |
+| Rich content       | No (audio is inherently linear text)                      |
+| Attachments        | No                                                        |
+| Real-time          | Yes (real-time conversation mode)                         |
+| Threading          | No (conversations are sequential)                         |
+| Content formats    | "text" (transcribed/synthesized)                          |
+| Max message length | one call; per-utterance bounds from the call's VAD policy |
 
 ```typescript
 class VoiceChannel implements CommunicationChannel {
@@ -100,34 +88,80 @@ class VoiceChannel implements CommunicationChannel {
   }
 
   async receive(options?: { timeout_ms?: number }): Promise<Message | null> {
-    // Record audio, transcribe, correct, parse intent
-    const audio = await this.recordAudio(options?.timeout_ms);
-    if (!audio) return null;
-    const raw = await this.transcriber.transcribe(audio);
-    const corrected = await this.corrector.correct(raw);
-    return this.parseAsMessage(corrected);
+    // The next corrected user turn of the active call (ASR → domain
+    // correction, Voice-Transcription.md), or null when no call is open.
+    return this.activeCall?.nextUserTurn(options?.timeout_ms) ?? null;
   }
 }
 ```
 
-## Two Modes of Operation
+## The Prepared Call
 
-### Real-Time Conversation
+A prepared call has four parts: the call brief, the way the call is offered (a call request, or an
+urgent call), the call, and the read-back of its decisions. The call itself runs on the
+[Persistent Voice Call Contract](#persistent-voice-call-contract) with the two-layer orchestration
+below.
 
-Interactive, bidirectional voice communication with the Manager Agent. Suited for:
+**Who starts it.** An agent that needs the user on one situation. There are two kinds of call:
 
-- Discussing task requirements before submission
-- Reviewing agent progress verbally
-- Providing feedback on completed work
-- Quick questions about project state
+- **A call request** (not urgent). The Manager, or a session through the Manager, publishes a
+  response-required notification through [Notification Routing](Notification-Routing.md). The user
+  accepts it, defers it or declines it. The user's own "call me about the landing failure" also
+  becomes a call request, which the Manager prepares.
+- **An urgent call.** The Manager decides that a matter cannot wait for the user to look at the
+  inbox, and rings the user now, without any prior request or approval from them. A session that
+  thinks it needs one asks the Manager, and only the Manager decides
+  ([Urgent Calls](#urgent-calls)).
 
-**Flow:**
+For both kinds, the microphone opens only when the user answers. Answering is the consent; nothing
+is captured before it ([WebUI And Desktop Voice Surfaces](#webui-and-desktop-voice-surfaces)).
 
-1. User initiates voice session (`ah voice start` or WebUI button).
-2. Voice Activity Detection (VAD) segments user speech.
-3. Each segment is transcribed, corrected, and sent to the Manager Agent.
-4. Manager Agent responses are synthesized to speech and played back.
-5. Session ends on user command or silence timeout.
+**What context is prepared, and by whom.** The caller writes a **call brief** before the call is
+offered ([The call brief](#the-call-brief)). For an urgent call the caller is always the Manager;
+for a call request a session may draft it. The same brief goes to both layers:
+
+- **The live responder** gets a summary of it as a conversation item, sent while the user is
+  silent ([Live Responder Prompt Contract](#live-responder-prompt-contract)). It must fit the live
+  responder's context: about 4000 tokens for MiniCPM-o 4.5 on a 24 GB GPU in the prototypes.
+- **The thinking assistant** gets the full brief as its first prompt. This generalises the
+  pre-fetched workspace facts, which took workspace questions from 29.3 / 33.7 s to 2.6 / 3.8 s
+  with one model request and no tool call
+  ([Manager Thinking Assistant Contract](#manager-thinking-assistant-contract)).
+
+That a brief written for one situation covers most of that call's questions is still to be
+measured.
+
+**Which layers run.** The turn end (a VAD stop at 0.6 s, with a semantic turn-end model as a
+veto); the speech-to-speech talker; ASR with the brief's identifiers as its prompt, and domain
+correction ([Voice Transcription](Voice-Transcription.md)), whose corrected transcript the thinking
+assistant reads; the thinking assistant; and the conductor. The talker may answer from the brief,
+in about 1-3 s, but must not state anything the brief does not contain: without a brief it
+invented facts in 6 of 18 runs.
+
+**What the user hears and sees.** The talker's replies; an urgent call opens with "why now" in one
+sentence. The brief is shown as the call's context resource, with the transcript and the findings
+alongside it. Before the call ends, every decision is read back and confirmed with OK
+([Voice Read-Back](Voice-Read-Back.md)), because recognition still misses identifiers (recall
+0.27 in the prototypes).
+
+**How it ends.** The user hangs up, or the caller marks the situation decided. The confirmed
+decisions, the open items and the transcript go to the conversation that raised the call, and
+close its notification. An urgent call also records its outcome
+([Urgent Calls → Records](#records)).
+
+_From the voice prototypes' findings (`PoC/voice-mode/README.md`, "Findings (VMP-M11)") and the
+operator's use cases of 2026-11-20; approved 2026-11-21 by Zahary Karadjov._
+
+### The call brief
+
+The caller writes the brief before the call is offered. It is a Markdown document stored as a call
+context resource (`GET /api/v1/manager/call-requests/{requestId}/brief`), with these sections:
+**Situation**; **Why now** (urgent calls only: the urgency reason and the cost of waiting);
+**Questions** (each with options and a recommendation); **Facts** (repositories and branches,
+files, identifiers, figures, links, session and task ids); and **Not known**. The live responder
+receives a summary within its context limit as a conversation item; the thinking assistant
+receives the whole brief in its first prompt. The brief's identifiers are the ASR prompt for the
+call ([Voice Transcription](Voice-Transcription.md)).
 
 ### Persistent Voice Call Contract
 
@@ -136,19 +170,14 @@ voice memos. A caller opens one call session, streams audio chunks whenever the
 user speaks, receives assistant audio events on the same logical session, and
 keeps the session alive until either the user or the Manager Agent ends it.
 
-Supported call origins all feed the same call-session core:
+Every call is offered as a call request or an urgent call ([The Prepared Call](#the-prepared-call), [Urgent Calls](#urgent-calls)). The user answers it on any surface that can carry the call:
 
 - **Communication channels**: Slack, Telegram, Discord, or other adapters that
   support voice calls or voice-message streams.
 - **Agent Harbor WebRTC bridge**: browser or native UI clients stream microphone
-  audio to Harbor and receive synthesized assistant audio over the same call.
-- **WebUI**: push-to-talk, hold-to-talk, and explicitly enabled always-on audio
-  modes all bind to the same call-session contract.
-- **Desktop push/hold-to-talk**: native desktop capture uses the same call core
-  while exposing platform-specific capture indicators.
-- **Always-on desktop input**: the leader phrase starts a call, the desktop
-  process keeps listening while the call is active, and the call ends by policy
-  or Manager Agent decision.
+  audio to Harbor and receive the assistant's audio over the same call.
+- **WebUI** and **desktop**: the call request's accept control, or the urgent
+  call's answer control, opens the call; the microphone opens only then.
 
 The transport contract is:
 
@@ -165,17 +194,18 @@ The transport contract is:
 4. Each closed utterance is sent through the shared voice pipeline: ASR, domain
    correction, first-turn leader stripping when required, artifact policy, and
    Manager Agent routing.
-5. The Manager Agent's text reply is passed through the configured TTS backend
-   and emitted as an assistant-audio event for the transport to play, upload, or
-   forward. When the live responder is a speech-to-speech talker
+5. The live responder's audio is the assistant-audio event: a speech-to-speech
+   talker's own audio
    ([Real-Time Manager Call Orchestration](#real-time-manager-call-orchestration)),
-   the talker's audio is the assistant-audio event, and the text it reports
-   is recorded as the assistant's turn.
+   with the text it reports recorded as the assistant's turn, or a text reply
+   passed through the configured TTS backend. A decision the user makes is
+   answered with a read-back event ([Voice Read-Back](Voice-Read-Back.md)), and
+   recorded only after the user's OK.
 6. The session emits an explicit terminal event with `user_requested`,
    `agent_completed`, `client_closed`, or later `idle_timeout` /
    `transport_lost` style reasons.
 
-_Steps 3 and 5: from the voice prototypes' findings (SP2 in `PoC/voice-mode/findings-spec-proposals.md`); approved 2026-11-17 by Zahary Karadjov._
+_Steps 3 and 5: from the voice prototypes' findings (SP2 in `PoC/voice-mode/findings-spec-proposals.md`); approved 2026-11-17 by Zahary Karadjov. The call origins and step 5's read-back: approved 2026-11-21 by Zahary Karadjov._
 
 Always-on listening does not start a call: a call starts only from a call request or an
 urgent call. What a wake phrase starts is specified in
@@ -210,7 +240,8 @@ end policy.
 
 ### Real-Time Manager Call Orchestration
 
-Manager calls use a two-layer agent shape:
+A prepared call uses a two-layer agent shape, both layers primed with the same call brief
+([The call brief](#the-call-brief)):
 
 1. **Live Manager Responder**: a latency-optimized voice agent that owns the
    spoken turn, call state, interruptions, and user-facing answer.
@@ -294,13 +325,14 @@ The prompt must contain:
 
 - Active call id, source, user identity/channel identity, locale, configured
   consent policy, and audio/TTS backend ids.
-- The current task/project/session/page/channel snapshot summary, so the first
-  answer does not require a tool call for critical context. It must fit the
-  live responder's context limit; for a speech-to-speech talker, the screen
-  summary goes in as a conversation item while the user is silent and the
-  talker idle, not in the instructions, where each 1000 tokens delayed the
-  first reply by about 0.4 s in the prototypes. (MiniCPM-o 4.5 on a 24 GB
-  GPU answered reliably with up to about 4000 tokens of context.)
+- The call brief and the current task/project/session/page/channel snapshot
+  summary, so the first answer does not require a tool call for critical
+  context. Together they must fit the live responder's context limit; for a
+  speech-to-speech talker, the brief's summary and the screen summary go in as
+  conversation items while the user is silent and the talker idle, not in the
+  instructions, where each 1000 tokens delayed the first reply by about 0.4 s in
+  the prototypes. (MiniCPM-o 4.5 on a 24 GB GPU answered reliably with up to
+  about 4000 tokens of context.)
 - A latency-first response contract: keep the live responder's reasoning off or
   minimal where the backend supports it, answer quickly, usually with one short
   spoken response, avoid reading logs/code/tables aloud, and say when details
@@ -311,9 +343,9 @@ The prompt must contain:
 - A delegation contract: immediately assign any exploration, repository
   inspection, active task discovery, project/session discovery, or context
   gathering to asynchronous Manager Thinking Assistants instead of blocking the
-  spoken turn. The live responder must not state facts about the user's work,
-  repositories, tasks or sessions that are neither in its prompt nor in a
-  finding; it acknowledges the request in one short sentence and waits for
+  spoken turn. The live responder may answer from the call brief; it must not
+  state facts about the user's work, repositories, tasks or sessions that are
+  neither in the brief, nor elsewhere in its prompt, nor in a finding; it acknowledges the request in one short sentence and waits for
   the finding. An instruction in the prompt is not enough to meet this: the
   implementation must test it on spoken workspace questions.
 - An assistant-work contract: thinking assistants may use deeper reasoning,
@@ -334,7 +366,13 @@ The prompt must contain:
   barge-in. Transport-specific mechanics vary, especially for remote or delayed
   playback such as telephony.
 
-_The snapshot and delegation items: from the voice prototypes' findings (SP3 in `PoC/voice-mode/findings-spec-proposals.md`); approved 2026-11-17 by Zahary Karadjov._
+- A decision contract: when the user decides one of the brief's questions, or
+  anything that changes work, the live responder asks for the read-back and
+  records the decision only after the user's OK.
+- For an urgent call, the first reply states why now in one sentence, from the
+  brief's **Why now**, and offers to decline ("If this can wait, say later").
+
+_The snapshot and delegation items: from the voice prototypes' findings (SP3 in `PoC/voice-mode/findings-spec-proposals.md`); approved 2026-11-17 by Zahary Karadjov. The call brief, the decision contract and the urgent-call reply: approved 2026-11-21 by Zahary Karadjov._
 
 Prompt assembly is testable output, not hidden glue. The implementation must
 provide deterministic prompt snapshots for fixture call contexts and must verify
@@ -349,13 +387,15 @@ They do not speak to the user directly unless the live responder explicitly
 forwards a finding. Each assistant receives a narrow objective, tool permissions,
 deadline, and reporting cadence.
 
-Each assistant's first prompt carries the workspace facts a spoken question
-most often needs, gathered before the question: at least the workspace's
-repositories and the branch each is on. In the voice prototypes this took a
-workspace question from a median of 29.3 s ("which branch is the platform
-repo on") and 33.7 s ("which repositories are in this workspace") to 2.6 s
-and 3.8 s: one model request and no tool call, where without the facts the
-agent made 2-15 model requests and 2-23 tool calls.
+Each assistant's first prompt carries the call brief in full and at least the
+workspace's repositories and the branch each is on, gathered before the call is
+offered. In the voice prototypes pre-fetched workspace facts took a workspace
+question from a median of 29.3 s ("which branch is the platform repo on") and
+33.7 s ("which repositories are in this workspace") to 2.6 s and 3.8 s: one
+model request and no tool call, where without the facts the agent made 2-15
+model requests and 2-23 tool calls. How far a brief prepared for the call's
+situation extends this to the call's own questions is to be measured (the
+brief: approved 2026-11-21 by Zahary Karadjov).
 
 A finding is delivered to the user as soon as the user is not speaking. It
 must not wait long behind a reply that only holds the turn: a holding reply
@@ -413,20 +453,8 @@ Assistants must be able to discover:
   references, and user-approved OCR/vision summaries.
 - Voice call context: current transcript, partial utterance, VAD state, TTS
   playback state, selected ASR/TTS engines, and call lifecycle events.
-- Eye-tracking signals: gaze target, dwell time, and attention shifts,
-  only after an explicit opt-in capability and disclosure surface exists.
-  (☐ FES-AREQ8, stated by the developer on 2026-11-04: in continuous-listening
-  mode, voice input is correlated with eye-tracking data, so the user can
-  comment on what they are currently looking at or scrolling through.) A
-  front-end that tracks gaze reports **gaze context** for the moments an
-  utterance spans: timestamped records of the semantic object under the gaze
-  (the front-end's own identifier and kind for it, a short label, and a
-  reference the agent can resolve, such as a file and line or a resource URL),
-  dwell time and scroll movement. Mapping screen positions to semantic objects
-  is the front-end's job, because only it knows what it shows; Agent Harbor
-  receives semantic records, never raw gaze coordinates or camera frames. The
-  transcript and the gaze context of the same span reach the manager together,
-  and the routing decides what of it to cite, as for any other context.
+- Gaze context, when the user's front-end has a gaze source and the user opted
+  in ([Eye Tracking](Eye-Tracking.md)).
 
 Assistants may intervene in active projects, tasks, and sessions through
 existing Agent Harbor orchestration APIs only inside consent boundaries:
@@ -452,6 +480,15 @@ GET /api/v1/manager/voice-descriptors
 POST /api/v1/manager/thinking-assistants
 POST /api/v1/manager/thinking-assistants/{assistantId}/reports
 POST /api/v1/manager/thinking-assistants/{assistantId}/interventions
+POST /api/v1/manager/call-requests                     # brief + questions; returns a request id
+GET  /api/v1/manager/call-requests/{requestId}/brief   # the brief as a context resource
+POST /api/v1/manager/call-requests/{requestId}/accept  # opens the call
+POST /api/v1/manager/call-requests/{requestId}/decline # with optional "later"
+POST /api/v1/manager/urgent-call-proposals             # a session proposes; the Manager decides
+POST /api/v1/manager/urgent-calls                      # Manager only; reason, urgency, brief; refused over budget
+POST /api/v1/manager/urgent-calls/{callId}/respond     # answer | decline | later | text_me
+POST /api/v1/manager/urgent-calls/{callId}/mark        # the user's "was this urgent?" yes | no
+GET  /api/v1/manager/urgent-calls?since=…              # the call records
 ```
 
 `GET /api/v1/manager/voice-descriptors` is REST metadata for future MCP and UI
@@ -477,13 +514,25 @@ Required snapshot fields:
 - `memory`: relevant memory/context-file resource URIs and update permissions.
 - `consent`: allowed capture scopes, standing authorizations, and actions that
   require explicit confirmation.
+- `brief`: the call brief's resource URI, who wrote it, and when; for an urgent
+  call, its reason and urgency.
 
 ### WebUI And Desktop Voice Surfaces
 
 The WebUI must expose:
 
-- Push-to-talk and hold-to-talk controls that clearly show recording state.
-- An explicitly enabled always-on audio mode with leader/wake configuration.
+- An incoming call request, showing who asks and the brief's situation and
+  questions, with Accept, Later and Decline.
+- An incoming urgent call, ringing, showing the reason and "Why now" first, with
+  Answer, Decline, Later and Text me instead; while it rings, nothing is
+  captured.
+- The brief as a panel for the whole call.
+- During the call, the activation modes of
+  [Voice Activation](Voice-Activation.md#activation-modes) (push-to-talk,
+  hold-to-talk, open microphone), chosen by the user, with the recording state
+  always visible.
+- The call history: call requests and urgent calls, with each urgent call's
+  reason, outcome and the "was this urgent?" mark.
 - TTS engine and voice selection, including local engines, browser/web-interface
   engines, and optional official API engines.
 - Call state: idle, connecting, listening, user speaking, thinking, assistant
@@ -499,6 +548,8 @@ permission as required by `getUserMedia`
 Screen/window context capture must use a separate user activation and cannot
 assume persistent permission
 ([MDN getDisplayMedia](https://developer.mozilla.org/en-US/docs/Web/API/MediaDevices/getDisplayMedia)).
+The read-back of decisions uses the read-back display of
+[Voice Read-Back](Voice-Read-Back.md).
 
 Desktop surfaces must disclose:
 
@@ -526,6 +577,9 @@ Milestone VMC1 - Prompt And Call-State Foundation:
     supported, delegation, interruption, and consent clauses.
   - Call-state serialization tests cover reconnect, interruption, and end
     reasons.
+  - Prompt tests assert that the call brief's summary is present as a
+    conversation item and within the live responder's context limit, and that
+    the brief is the thinking assistant's first prompt.
 
 Milestone VMC2 - Context Snapshot REST Surface:
 
@@ -563,14 +617,16 @@ Milestone VMC4 - Persistent Streaming Call Behavior:
 
 - Keep one call session alive across multiple user turns from WebRTC,
   WebSockets/server-side bridges, Telegram/Slack/etc adapters, WebUI, desktop
-  push/hold-to-talk, and always-on leader mode.
+  push/hold-to-talk, and a call opened from an accepted call request or an
+  answered urgent call.
 - Support barge-in, reconnect, idle timeout, maximum duration, and explicit hang
   up.
 - Tests:
   - Streaming REST/WebSocket fixture tests cover chunk ordering, duplicate
     chunks, reconnect, and terminal events.
-  - Persistent-call regression tests prove follow-up utterances after leader wake
-    do not need the leader phrase.
+  - Persistent-call regression tests prove follow-up utterances in a call opened
+    from an accepted call request or an answered urgent call do not need the
+    leader phrase.
   - Local ASR/TTS and browser/official-backend fixture tests prove backend
     selection does not change call semantics.
 
@@ -605,8 +661,121 @@ Milestone VMC6 - End-To-End Synthetic Audio Calls:
     consent, user approves, orchestration API applies the change, and the audit
     log links it to the call.
 
+Milestone VMC7 - Call Requests And Briefs:
+
+- An agent publishes a call request with a brief through Notification Routing;
+  the user accepts, defers or declines; the microphone opens only on accept.
+- Tests: a declined or unanswered request never opens capture; an accepted one
+  opens a call whose prompts carry the brief; a decision is recorded only after
+  its read-back is confirmed, and reaches the conversation that raised the call.
+
+Milestone VMC8 - Urgent Calls:
+
+- The Manager places an urgent call with a reason from the closed list and a
+  brief with **Why now**; a session can only propose one.
+- It rings presence-aware, escalates along the user's failover chain, honours
+  quiet hours below `override_for`, and ends as a call request plus a text brief
+  when unanswered.
+- Tests: a session's direct urgent call is refused; a call without a listed
+  reason is refused; a storm fixture of 20 urgent proposals in an hour rings at
+  most `max_per_hour`; a declined situation does not ring again within the
+  cooldown unless raised to Critical; a decline on any sink retracts every other
+  delivery within one second; no capture opens before an answer; every call
+  leaves a record with reason, sinks tried, outcome and the optional mark.
+
+_VMC1 and VMC4's changes, VMC7 and VMC8: approved 2026-11-21 by Zahary Karadjov._
+
 This section is a planning contract. It does not claim that the real-time
 Manager call implementation is complete.
+
+## Urgent Calls
+
+An urgent call is a prepared call that the Manager places on its own initiative, without a request
+or approval from the user, because waiting for the user to read the inbox would cost more than
+interrupting them. Urgent calls are rare by design: the Manager must name a reason from a closed
+list, every urgent call is recorded with its outcome, a budget limits how often the user is rung,
+and the user can always decline.
+
+Notification Routing provides the delivery: the `Urgency` levels, failover chains, the built-in
+"Critical → fan out to all available sinks" route, the first response retracting sibling
+deliveries, and quiet hours with `override_for`
+([Notification-Routing.md](Notification-Routing.md),
+[Communication-Channels.md](Communication-Channels.md) `[communication.quiet_hours]`). The
+budget below is the Voice Channel's own: the router has no rate limit on notifications to the user.
+
+_Approved 2026-11-21 by Zahary Karadjov, carrying out the operator's direction of 2026-11-20 that
+an agent may call the user without prior approval when a matter is urgent enough._
+
+### What counts as urgent
+
+A matter is urgent when the expected cost of waiting until the user next sees the inbox is greater
+than the cost of interrupting them. The Manager must name one reason from this closed list:
+
+| Reason               | Example                                                                                                            | Urgency            |
+| -------------------- | ------------------------------------------------------------------------------------------------------------------ | ------------------ |
+| `irreversible_soon`  | an action that cannot be undone is about to run or has started: a force-push, a deletion, a publication, a payment | Critical           |
+| `security_or_secret` | a leaked credential, a policy violation (`PolicyViolationAlert`), an account flagged                               | Critical           |
+| `production_impact`  | a live service or a release is failing, or a user-facing outage                                                    | Critical           |
+| `spend_running`      | money or quota is being spent while blocked, at a rate ([Spend-Circuit-Breakers.md](Spend-Circuit-Breakers.md))    | High               |
+| `fleet_blocked`      | several sessions, or a whole plan, are blocked on one decision only the user can make                              | High               |
+| `deadline_at_risk`   | a deadline the user set will be missed if the decision waits for the next inbox check                              | High               |
+| `asked_to_be_called` | the user asked to be called for this class of event ("call me if the landing fails")                               | as the user set it |
+
+These are **not** urgent: one session blocked on a question; a review that is ready; a failure
+that is reported and harms nothing while it waits; a question that a call request could carry.
+Those become call requests or ordinary notifications.
+
+### Who decides
+
+The Manager only. A session, a delegated agent or an automation that thinks it needs an urgent call
+publishes an `UrgentCallProposal` to the Manager, carrying its reason and a draft brief. The
+Manager accepts it, writing the final brief and its **Why now**; downgrades it to a call request;
+or answers the session itself. No other agent can ring the user.
+
+### How the call reaches the user
+
+1. The call is published as a notification of kind `UrgentCall`, with `urgency` High or Critical
+   and `expect_response` set. Its responses are `answer`, `decline`, `later(time)` and `text_me`.
+2. **Ring:** it is delivered first through the presence-aware sink, to the surface where the user
+   is active: the desktop launcher's incoming-call overlay, the WebUI, or a channel.
+3. **Escalation:** if it is unanswered after `ring_timeout_s`, the route's failover chain moves to
+   the next sink the user configured, for example a phone push or a Telegram or Slack voice call,
+   up to `max_escalations` (default 2). A Critical call fans out to all available sinks at once,
+   and the first answer or decline retracts the others.
+4. **Quiet hours:** only urgency at or above `override_for` rings during quiet hours, which is
+   Critical by default. A High call waits for the end of quiet hours as a call request.
+5. **End of the chain:** an unanswered call becomes a call request in the inbox, and the brief is
+   sent as a text message on the user's preferred channel.
+
+### The user can always decline
+
+Every ring offers Decline, Later and "Text me instead". Declining needs no reason, ends the
+escalation at once, and has no effect other than the cooldown below. `[voice.call] urgent_calls =
+"off"` turns urgent calls into call requests entirely, and `"critical_only"` allows only Critical
+ones. Neither setting can make a call open the microphone without an answer.
+
+### Records
+
+Every urgent call is recorded as its notification plus a call record holding: the reason, the
+urgency and the brief; who proposed it and that the Manager decided it; the sinks tried, with their
+timings; the outcome (answered, declined, later, text, or unanswered); the call's duration and
+decisions; and the user's optional **"was this urgent?"** mark (yes or no), asked once after the
+call. The WebUI's call history lists urgent calls apart from call requests, with these fields.
+
+### Rate limits
+
+- **Per situation:** at most one urgent call per situation, keyed by the notification's
+  `correlation_id`. After a decline or "Later", none for `cooldown_after_decline_min` unless the
+  situation's urgency rises to Critical, or its reason changes.
+- **Per period:** at most `max_per_hour` and `max_per_day` urgent calls, counted across all
+  situations.
+- **Over budget:** the call becomes a call request, and the Manager's next report says that the
+  budget held it back.
+- **Learning from the marks:** a reason class marked "not urgent" twice in 7 days needs Critical
+  urgency to ring for the next 7 days.
+
+The defaults are in [Configuration](#configuration) (2 per hour, 4 per day, a 240-minute cooldown,
+a 45-second ring). The defaults are initial values, to be tuned from the call records.
 
 ## Configuration
 
@@ -618,47 +787,32 @@ enabled = false
 vad_threshold = 0.5
 silence_timeout_ms = 2000
 
-[voice.desktop]
-hold_to_talk_shortcut = "Super+Alt+Space"
-# Always-on listening is the resident-mode key background.always-on-voice,
-# not a [voice.desktop] key (Slint-Tier1-Launcher-PRD.md).
-# leader: the Manager's name, chosen in onboarding. No default.
-# leader = "Vega"   # example only; there is no default
-leader_suffix = ""             # optional word required after the name
-max_capture_secs = 120
-save_audio = true
+[voice.call]
+accept_call_requests = "ask"          # "ask" | "off"
+urgent_calls = "on"                   # "on" | "critical_only" | "off" (off: urgent calls become call requests)
+ring_timeout_s = 45                   # initial value; to be tuned from the call records
+max_per_hour = 2                      # initial value
+max_per_day = 4                       # initial value
+cooldown_after_decline_min = 240      # initial value; Critical overrides
 ```
 
-## Crate Architecture
-
-The `ah-audio` crate and its integration points are specified in
-[Voice Backend System](Voice-Backend-System.md#crate-architecture).
-
-### Developer/Debugging Commands (`ah-cli`)
-
-The `ah voice` commands are developer-facing tools for testing and debugging the audio pipeline:
-
-```bash
-# Record audio from microphone (saves to file)
-ah voice record --output recording.wav
-
-# Transcribe an audio file
-ah voice transcribe recording.wav
-
-# Test domain error correction on text
-ah voice correct "check the a seep bridge configuration"
-
-# Rebuild the domain dictionary from the Semantic Index
-ah voice rebuild-dictionary
-
-# List available TTS voices
-ah voice voices
-```
+Transcription and correction settings are in
+[Voice Transcription](Voice-Transcription.md#configuration); read-back in
+[Voice Read-Back](Voice-Read-Back.md#configuration); TTS in
+[Voice Backend System → Configuration Shape](Voice-Backend-System.md#configuration-shape);
+memo settings in [Communication Channels](Communication-Channels.md#voice-channel);
+the desktop listener's in [Configuration.md → `[voice.desktop]`](Configuration.md)
+and [Voice Activation → Configuration](Voice-Activation.md#configuration);
+quiet hours in [Communication Channels](Communication-Channels.md)
+(`[communication.quiet_hours]`).
 
 ## Cross-References
 
 - [Communication Channels](Communication-Channels.md) — the abstract channel framework this implements
-- [Semantic Index](Semantic-Index.md) — provides domain vocabulary for transcription error correction
+- [Semantic Index](Semantic-Index.md) — vocabulary for the ASR prompt and correction, via Voice Transcription
 - [Manager Agent](Manager-Agent.md) — receives parsed voice input and sends voice responses
 - [Agent Memory](Agent-Memory.md) — voice memos can create memory entries directly
-- [Repository Layout](Repository-Layout.md) — crate placement within the workspace
+- [Notification Routing](Notification-Routing.md) — call requests, urgent-call delivery, escalation
+- [Spend Circuit Breakers](Spend-Circuit-Breakers.md) — the `spend_running` reason
+- [Voice Activation](Voice-Activation.md), [Voice Transcription](Voice-Transcription.md), [Voice Read-Back](Voice-Read-Back.md), [Voice Dictation Intents](Voice-Dictation-Intents.md), [Voice Backend System](Voice-Backend-System.md)
+- [Eye Tracking](Eye-Tracking.md) — gaze context
