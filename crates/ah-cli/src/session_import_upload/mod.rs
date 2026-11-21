@@ -344,11 +344,18 @@ pub async fn run_upload(args: UploadArgs) -> Result<UploadReport> {
     };
     report.changed_since = cutoff;
 
-    let excludes = ExcludePatterns::new(import.exclude())?;
+    // One `~` for the whole run, the audit's: the stores are discovered under
+    // it and `[import] exclude` expands it, so an exclude names what
+    // discovery finds.
+    let locations = StoreLocations::of_invoking_user();
+    let excludes = ExcludePatterns::new(
+        import.exclude(),
+        locations.as_ref().ok().map(|locations| locations.home.as_path()),
+    )?;
     let agent_homes = std::fs::canonicalize(ah_home.join("agents")).ok();
     let jobs = match &args.session_file {
         Some(path) => vec![single_job(path, args.agent).await?],
-        None => discover(&args, agent_homes.clone(), &mut report).await?,
+        None => discover(&args, locations?, agent_homes.clone(), &mut report).await?,
     };
     let jobs = filter_jobs(jobs, &excludes, agent_homes.as_deref(), cutoff, &mut report);
 
@@ -458,10 +465,11 @@ async fn single_job(path: &Path, agent: Option<SessionFileAgent>) -> Result<Job>
     })
 }
 
-/// Discover the stores of `args.agents` (every format when empty) as the audit
-/// does, and count what discovery leaves out.
+/// Discover the stores of `args.agents` (every format when empty) at
+/// `locations` as the audit does, and count what discovery leaves out.
 async fn discover(
     args: &UploadArgs,
+    locations: StoreLocations,
     agent_homes: Option<PathBuf>,
     report: &mut UploadReport,
 ) -> Result<Vec<Job>> {
@@ -472,10 +480,6 @@ async fn discover(
         agents.sort();
         agents.dedup();
         agents
-    };
-    let locations = StoreLocations {
-        home: dirs::home_dir().context("cannot determine the home directory")?,
-        honor_environment: true,
     };
     let plan = tokio::task::spawn_blocking(move || {
         let roots = PollutionRoots::for_current_host();
@@ -556,25 +560,47 @@ struct ExcludePatterns {
 }
 
 impl ExcludePatterns {
-    fn new(entries: &[String]) -> Result<Self> {
-        let home = dirs::home_dir();
+    /// `entries`, with a leading `~` expanded to `home`: the home the run
+    /// discovers the stores under ([`StoreLocations::of_invoking_user`]).
+    /// Without a home, `~` is left as written.
+    fn new(entries: &[String], home: Option<&Path>) -> Result<Self> {
         let mut prefixes = Vec::new();
         let mut globs = Vec::new();
         for entry in entries {
-            let expanded = match (entry.strip_prefix("~/"), &home) {
-                (Some(rest), Some(home)) => home.join(rest).to_string_lossy().into_owned(),
-                _ if entry == "~" => {
-                    home.clone().unwrap_or_default().to_string_lossy().into_owned()
-                }
-                _ => entry.clone(),
+            // `~/<rest>` is `<rest>` under `home`; whether it is a pattern
+            // is decided by what the user wrote, not by the home, which may
+            // hold a `[` or (verbatim, `\\?\`) a `?`.
+            let (home, rest) = match (entry.strip_prefix("~/"), home) {
+                (Some(rest), Some(home)) => (Some(home), rest),
+                _ if entry == "~" => (Some(home.unwrap_or(Path::new(""))), ""),
+                _ => (None, entry.as_str()),
             };
-            if expanded.contains(['*', '?', '[']) {
+            if rest.contains(['*', '?', '[']) {
+                let pattern = match home {
+                    Some(home) => {
+                        let home = home.to_string_lossy();
+                        let separator = if home.ends_with(std::path::is_separator) {
+                            ""
+                        } else {
+                            std::path::MAIN_SEPARATOR_STR
+                        };
+                        format!("{}{separator}{rest}", glob::Pattern::escape(&home))
+                    }
+                    None => rest.to_string(),
+                };
                 globs.push(
-                    glob::Pattern::new(&expanded)
+                    glob::Pattern::new(&pattern)
                         .with_context(|| format!("invalid [import] exclude pattern {entry:?}"))?,
                 );
             } else {
-                let path = PathBuf::from(&expanded);
+                // Component by component: under a verbatim home, `join` would
+                // keep the `/`s inside one component.
+                let path = match home {
+                    Some(home) => Path::new(rest)
+                        .components()
+                        .fold(home.to_path_buf(), |path, component| path.join(component)),
+                    None => PathBuf::from(rest),
+                };
                 prefixes.push(std::fs::canonicalize(&path).unwrap_or(path));
             }
         }
@@ -1037,16 +1063,47 @@ mod tests {
     #[test]
     #[serial_test::parallel(env)]
     fn excludes_match_prefixes_and_globs() {
-        let excludes = ExcludePatterns::new(&[
-            "/srv/scratch".to_string(),
-            "/home/u/.claude/projects/*-private-*/**".to_string(),
-        ])
+        let excludes = ExcludePatterns::new(
+            &[
+                "/srv/scratch".to_string(),
+                "/home/u/.claude/projects/*-private-*/**".to_string(),
+            ],
+            None,
+        )
         .unwrap();
         assert!(excludes.matches(Path::new("/srv/scratch/a/b.jsonl")));
         assert!(!excludes.matches(Path::new("/srv/scratchpad/b.jsonl")));
         assert!(excludes.matches(Path::new("/home/u/.claude/projects/-x-private-y/s.jsonl")));
         assert!(!excludes.matches(Path::new("/home/u/.claude/projects/-x-y/s.jsonl")));
-        assert!(ExcludePatterns::new(&["/a/[".to_string()]).is_err());
+        assert!(ExcludePatterns::new(&["/a/[".to_string()], None).is_err());
+    }
+
+    /// A `~` in `[import] exclude` is the home discovery reads the stores
+    /// under, so an exclude written against `~/.claude/projects/...` names the
+    /// files discovery finds there: also under a home whose name holds glob
+    /// characters (a `[`, and on Windows the `?` of a canonical, verbatim
+    /// `\\?\` path), which neither makes a path entry a pattern nor
+    /// breaks a pattern entry.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_tilde_exclude_expands_to_the_discovery_home() {
+        let root = tempfile::tempdir().expect("root");
+        let home = std::fs::canonicalize(root.path()).expect("canonical root").join("dev[1]");
+        let excludes = ExcludePatterns::new(
+            &[
+                "~/.claude/projects/-x-private".to_string(),
+                "~/.codex/sessions/**/rollout-*-secret.jsonl".to_string(),
+            ],
+            Some(&home),
+        )
+        .unwrap();
+        let projects = home.join(".claude").join("projects");
+        assert!(excludes.matches(&projects.join("-x-private").join("s.jsonl")));
+        assert!(!excludes.matches(&projects.join("-x-public").join("s.jsonl")));
+        let sessions = home.join(".codex").join("sessions");
+        let rollout = sessions.join("2026").join("10").join("rollout-1-secret.jsonl");
+        assert!(excludes.matches(&rollout));
+        assert!(!excludes.matches(&sessions.join("2026").join("rollout-1.jsonl")));
     }
 
     #[test]

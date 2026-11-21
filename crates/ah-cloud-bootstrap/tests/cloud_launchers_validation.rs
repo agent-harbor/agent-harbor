@@ -45,9 +45,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
+#[cfg(unix)]
+use ah_cloud_bootstrap::launcher::LAUNCHER_IMAGES;
 use ah_cloud_bootstrap::launcher::{
     CpuArch, DATA_VOLUME_LABEL, GCP_IMAGE_PROJECT, HUB_LAUNCHER_ENV_PATH, HUB_TLS_ENV_PATH,
-    LAUNCHER_IMAGES, LauncherParams, TlsModeParam, VOLUME_MOUNT_SCRIPT, VOLUME_MOUNT_SCRIPT_PATH,
+    LauncherParams, TlsModeParam, VOLUME_MOUNT_SCRIPT, VOLUME_MOUNT_SCRIPT_PATH,
     VOLUME_MOUNT_UNIT_PATH, data_volume_discovery_glob, default_data_volume_device, launcher_image,
     parse_env_file, render_launcher_cloud_config, render_launcher_user_data, volume_mount_unit,
 };
@@ -55,6 +57,7 @@ use ah_cloud_bootstrap::{
     BootstrapPayload, GUEST_BOOTSTRAP_JSON_PATH, Platform, RenderedBootstrap, UserDataKind,
     base64_decode, spec_for,
 };
+#[cfg(unix)]
 use ah_process_output::ReliableOutput;
 use serde_yaml::Value;
 
@@ -2791,10 +2794,12 @@ fn test_hetzner_and_digitalocean_cloud_launcher_templates_validate() {
 // M6: release pipeline and documentation launch buttons
 // ---------------------------------------------------------------------------
 
+#[cfg(unix)]
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
+#[cfg(unix)]
 fn provider_name(p: Platform) -> &'static str {
     match p {
         Platform::Aws => "aws",
@@ -2807,6 +2812,7 @@ fn provider_name(p: Platform) -> &'static str {
     }
 }
 
+#[cfg(unix)]
 fn arch_name(a: CpuArch) -> &'static str {
     match a {
         CpuArch::X86_64 => "x86_64",
@@ -2851,12 +2857,14 @@ fn run_generator(
     run_tool("python3", &args)
 }
 
+#[cfg(unix)]
 fn sha256_hex(bytes: &[u8]) -> String {
     use sha2::{Digest, Sha256};
     hex::encode(Sha256::digest(bytes))
 }
 
 /// All regular files below `dir` (relative, `/`-separated), sorted.
+#[cfg(unix)]
 fn files_below(dir: &std::path::Path) -> Vec<String> {
     fn walk(base: &std::path::Path, dir: &std::path::Path, out: &mut Vec<String>) {
         for e in std::fs::read_dir(dir).unwrap() {
@@ -2875,6 +2883,7 @@ fn files_below(dir: &std::path::Path) -> Vec<String> {
     out
 }
 
+#[cfg(unix)]
 const RELEASE_ARTIFACTS: [&str; 4] = [
     "stack.zip",
     "cloudformation.yaml",
@@ -3191,6 +3200,7 @@ fn check_publish_plans() {
 
 /// The release workflow parses, triggers on tags, publishes nothing, and runs
 /// only scripts that exist.
+#[cfg(unix)]
 fn check_release_workflow() {
     let path = repo_root().join(".github/workflows/cloud-launcher-release.yml");
     let text = std::fs::read_to_string(&path).unwrap();
@@ -3292,6 +3302,7 @@ fn check_release_workflow() {
 /// Every relative link of a documentation file that points into
 /// `packaging/cloud-launchers`, the workflow or the spec resolves to a file or
 /// directory that exists.
+#[cfg(unix)]
 fn check_doc_links(doc_rel: &str) -> BTreeSet<String> {
     let doc = repo_root().join(doc_rel);
     let text = std::fs::read_to_string(&doc).unwrap();
@@ -3321,6 +3332,7 @@ fn check_doc_links(doc_rel: &str) -> BTreeSet<String> {
 }
 
 /// The browser-button URLs of the docs name only artifacts the release builds.
+#[cfg(unix)]
 fn check_button_urls(doc_rel: &str) {
     let text = std::fs::read_to_string(repo_root().join(doc_rel)).unwrap();
     let mut seen = BTreeSet::new();
@@ -3346,6 +3358,7 @@ fn check_button_urls(doc_rel: &str) {
     );
 }
 
+#[cfg(unix)]
 fn check_docs(manifest: &serde_json::Value) {
     for doc in ["README.md", "docs/guides/self-hosted-cloud-launchers.md"] {
         let targets = check_doc_links(doc);

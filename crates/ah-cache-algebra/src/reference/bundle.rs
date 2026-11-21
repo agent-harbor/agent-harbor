@@ -16,7 +16,7 @@
 //! last file; any failure is `bundle-invalid` and nothing is unpacked.
 
 use crate::digest::{TreeFile, bytes_address, safe_relative_path, tree_files};
-use crate::protocol::{ErrorCode, ProtocolError, valid_identity};
+use crate::protocol::{CacheMode, ErrorCode, ProtocolError, valid_identity};
 use crate::reference::store::{ArtifactManifest, EntryManifest, Store};
 use serde::{Deserialize, Serialize};
 use std::io::Write;
@@ -45,6 +45,13 @@ pub struct BundleIndex {
     pub version: u32,
     /// The backend that wrote it.
     pub backend: String,
+    /// That backend's version (schema revision 3 writes it; absent in a
+    /// bundle written before).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend_version: Option<String>,
+    /// That backend's mode (as `backend_version`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend_mode: Option<CacheMode>,
     /// The artifacts it holds.
     pub artifacts: Vec<ArtifactManifest>,
     /// The entries those artifacts are made of.
@@ -59,11 +66,21 @@ fn internal(context: impl std::fmt::Display, error: impl std::fmt::Display) -> P
     ProtocolError::new(ErrorCode::Internal, format!("{context}: {error}"))
 }
 
+/// The backend a bundle is written by: its name, version and mode.
+pub struct Writer<'a> {
+    /// `describe`'s name.
+    pub name: &'a str,
+    /// `describe`'s version.
+    pub version: &'a str,
+    /// `describe`'s mode.
+    pub mode: CacheMode,
+}
+
 /// Write a bundle of `artifacts` (and every entry they list) from `store` to
 /// `destination`, which must not exist. Returns the file's digest.
 pub fn write_bundle(
     store: &Store,
-    backend: &str,
+    backend: &Writer<'_>,
     artifacts: Vec<ArtifactManifest>,
     destination: &Path,
 ) -> Result<String, ProtocolError> {
@@ -82,7 +99,9 @@ pub fn write_bundle(
     let index = BundleIndex {
         format: FORMAT.to_string(),
         version: 1,
-        backend: backend.to_string(),
+        backend: backend.name.to_string(),
+        backend_version: Some(backend.version.to_string()),
+        backend_mode: Some(backend.mode),
         artifacts,
         entries,
     };

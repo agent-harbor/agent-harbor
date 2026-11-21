@@ -179,7 +179,94 @@ async fn exercise(log: &mut TestLog, db: &Database) {
         store.record_round(&org, "ffff", &failure).await.is_err(),
         "unknown remote"
     );
+    // Interests: renewed in place, live until they expire, withdrawn.
+    store
+        .register_interest(&org, "00aa", "badges", "pr-1", 3600)
+        .await
+        .expect("interest");
+    store
+        .register_interest(&org, "00aa", "badges", "pr-1", 3600)
+        .await
+        .expect("renew");
+    store
+        .register_interest(&org, "00aa", "badges", "pr-2", -1)
+        .await
+        .expect("expired");
+    assert!(store.register_interest(&org, "ffff", "badges", "x", 60).await.is_err());
+    let live: Vec<_> = store
+        .live_interests()
+        .await
+        .expect("live")
+        .into_iter()
+        .filter(|interest| interest.org_id == org)
+        .collect();
+    assert_eq!(live.len(), 1, "{live:?}");
+    assert_eq!(live[0].interest_key, "pr-1");
+    assert!(store.delete_expired_interests().await.expect("expire") >= 1);
+    assert!(store.release_interest(&org, "00aa", "badges", "pr-1").await.expect("release"));
+    assert!(!store.release_interest(&org, "00aa", "badges", "pr-1").await.expect("again"));
+
+    // Keeps: the first key pins, a commit stays held while any key holds it.
+    let commit = "d".repeat(40);
+    assert!(store.record_keep(&org, "00aa", "badges", "pr-1", &commit).await.expect("keep"));
+    assert!(!store.record_keep(&org, "00aa", "badges", "pr-2", &commit).await.expect("keep"));
+    assert!(!store.record_keep(&org, "00aa", "badges", "pr-2", &commit).await.expect("idem"));
+    assert_eq!(store.keeps(&org, "00aa").await.expect("keeps").len(), 2);
+    assert!(
+        store
+            .release_keep(&org, "00aa", "badges", "pr-1")
+            .await
+            .expect("rel")
+            .is_empty()
+    );
+    assert_eq!(
+        store.release_keep(&org, "00aa", "badges", "pr-2").await.expect("rel"),
+        vec![commit.clone()]
+    );
+    store.record_keep(&org, "00aa", "feed", "tip", &commit).await.expect("keep");
+    store
+        .register_interest(&org, "00aa", "badges", "pr-3", 3600)
+        .await
+        .expect("interest");
+
+    // Scheduling state: tiers, due now, offline without a failure counted.
+    assert!(store.set_tier(&org, "00aa", RemoteTier::Dormant).await.expect("tier"));
+    assert!(!store.set_tier(&org, "00aa", RemoteTier::Dormant).await.expect("same"));
+    assert!(store.make_due_now(&org, "00aa").await.expect("due"));
+    assert!(
+        store
+            .due_remotes()
+            .await
+            .expect("due")
+            .contains(&(org.clone(), "00aa".to_string()))
+    );
+    let offline = store.record_offline(&org, "00aa", "Connection refused").await.expect("offline");
+    assert_eq!(offline.record.state, RemoteState::Offline);
+    assert_eq!(offline.record.consecutive_failures, 0);
+    assert!(!offline.model_changed());
+    assert!(store.org_ids().await.expect("orgs").contains(&org));
+    // Going online makes due only what was confirmed longer than its tier's
+    // interval ago: just confirmed is not, with a zero interval it is.
+    let fresh = store.remote(&org, "00aa").await.expect("read").expect("row");
+    store.make_unconfirmed_due_now(3600, 3600).await.expect("resume");
+    assert_eq!(
+        store.remote(&org, "00aa").await.expect("read").expect("row").next_due_at,
+        fresh.next_due_at,
+        "confirmed within the interval: not rescheduled"
+    );
+    assert!(store.make_unconfirmed_due_now(0, 0).await.expect("resume") >= 1);
+
+    // Retirement takes interests and keeps with the remote.
     assert!(store.delete_remote(&org, "00aa").await.expect("delete"));
+    assert!(store.keeps(&org, "00aa").await.expect("keeps").is_empty());
+    assert!(
+        !store
+            .live_interests()
+            .await
+            .expect("live")
+            .iter()
+            .any(|interest| interest.org_id == org)
+    );
     assert!(store.remote(&org, "00aa").await.expect("read").is_none());
     assert!(store.checkouts_of_remote(&org, "00aa").await.expect("maps").is_empty());
     assert!(store.branches(&org, "00aa").await.expect("branches").is_empty());

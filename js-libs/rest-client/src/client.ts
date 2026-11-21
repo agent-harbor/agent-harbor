@@ -3745,13 +3745,15 @@ export class ApiClient {
    * (`POST /api/v1/proposals/{id}/approve`). Answers the updated proposal,
    * whose `execution` says whether the effect ran.
    *
-   * On a single-user server the WebUI decides as the local owner with the
-   * Electron GUI's token, which the app adds (operator decision Q,
-   * `specs/Department-SaaS-Connectors.md` § Approval Proposals). The WebUI's
-   * session cookie is refused for decisions pending the operator's ruling,
-   * so from a plain browser this answers 403. A refusal throws
-   * `ApiClientError`: 403 (no accepted credential, the cookie included, or
-   * over the approver's spend envelope and escalated), 404
+   * On a single-user server the WebUI decides as the local owner (operator
+   * decision Q, `specs/Department-SaaS-Connectors.md` § Approval Proposals):
+   * in the Electron app with the GUI token the app adds, and in a plain
+   * browser with its session cookie, which the server accepts only with
+   * `Sec-Fetch-Site: same-origin` (the browser adds it) and
+   * `X-AH-Requested-With: webui`, which this call sends (the SDS5 CSRF rule).
+   * A refusal throws `ApiClientError`: 403 (no accepted credential, such as
+   * an expired session, or over the approver's spend envelope and
+   * escalated), 404
    * (no such proposal, or a multi-tenant server), 409 (already decided) and
    * 422 (no integration action is registered for the tool).
    *
@@ -3781,7 +3783,11 @@ export class ApiClient {
     return this.decideConnectorProposal(id, 'reject', { note });
   }
 
-  /** `POST /api/v1/proposals/{id}/{verdict}`. */
+  /**
+   * `POST /api/v1/proposals/{id}/{verdict}`, with `X-AH-Requested-With: webui`
+   * so the WebUI's session cookie may decide (see
+   * {@link approveConnectorProposal}).
+   */
   private async decideConnectorProposal(
     id: string,
     verdict: 'approve' | 'reject',
@@ -3790,6 +3796,7 @@ export class ApiClient {
     return this.request(`/proposals/${encodeURIComponent(id)}/${verdict}`, {
       method: 'POST',
       body: JSON.stringify(request),
+      headers: { 'X-AH-Requested-With': 'webui' },
     });
   }
 

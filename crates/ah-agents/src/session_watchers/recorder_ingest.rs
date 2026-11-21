@@ -423,8 +423,9 @@ impl NativeSessionWatchPlan {
     }
 
     /// Run discovery on its timer, as when its roots cannot be watched for
-    /// changes, giving `reason`.
-    #[cfg(test)]
+    /// changes, giving `reason`. Only the Linux and macOS discovery-wakeup
+    /// tests use it.
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
     #[must_use]
     pub(crate) fn with_discovery_polling(mut self, reason: &str) -> Self {
         self.discovery_polling = Some(reason.to_owned());
@@ -11119,7 +11120,9 @@ mod tests {
     }
 
     /// The user messages `events` forwards within `window`, and whether its
-    /// channel closed (native ingestion ended) meanwhile.
+    /// channel closed (native ingestion ended) meanwhile. Only the Unix NI-M8
+    /// cases use it.
+    #[cfg(unix)]
     async fn forwarded_messages(
         events: &mut mpsc::Receiver<SessionFileEvent>,
         window: Duration,
@@ -11140,9 +11143,12 @@ mod tests {
     }
 
     /// A stand-in for a recorded agent: a live process of its own, which the
-    /// test kills when it is dropped.
+    /// test kills when it is dropped (a `sleep`; only the Unix NI-M8 cases use
+    /// it).
+    #[cfg(unix)]
     struct StandInAgent(std::process::Child);
 
+    #[cfg(unix)]
     impl StandInAgent {
         fn start() -> Result<Self> {
             Ok(Self(
@@ -11171,6 +11177,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     impl Drop for StandInAgent {
         fn drop(&mut self) {
             let _ = self.0.kill();
@@ -11441,6 +11448,8 @@ mod tests {
 
     /// The fixture of the unnamed-lease tests: a Claude config directory and
     /// workspace, and the registry directory and project directory in it.
+    /// Like the rest below, only the Unix unnamed-lease tests use it.
+    #[cfg(unix)]
     struct UnnamedLeaseFixture {
         _temp: tempfile::TempDir,
         workspace: PathBuf,
@@ -11449,6 +11458,7 @@ mod tests {
         watcher_env: Vec<(String, String)>,
     }
 
+    #[cfg(unix)]
     impl UnnamedLeaseFixture {
         fn new() -> Result<Self> {
             let temp = tempfile::TempDir::new().context("create Claude fixture")?;
@@ -11505,6 +11515,7 @@ mod tests {
 
     /// Make the lease `plan` holds read as a lease of an older recorder,
     /// which names neither a recorder nor an agent.
+    #[cfg(unix)]
     fn blank_lease(plan: &NativeSessionWatchPlan) -> Result<()> {
         for lease in plan.ownership_locks.iter() {
             lease.write_text("").context("blank a held lease")?;
@@ -11515,6 +11526,7 @@ mod tests {
     /// Run a watcher of `agent_pid` under `grace` against `fixture`, with
     /// `silent` (an unnamed lease) held, and return what it forwarded of its
     /// own session in `window`.
+    #[cfg(unix)]
     async fn own_session_followed_beside(
         fixture: &UnnamedLeaseFixture,
         agent_pid: u32,
