@@ -648,8 +648,12 @@ yet" 400 that `cli_login` and `browser_session` still answer.
   refused key not sealed, a missing group refused before any request, idempotence and `--replace`,
   unreachable versus `--no-probe`, drift sealed with unknown limits, no key in any output; the
   refused-key test fails under a mutation that seals on 401). `ah accounts add|list|show|remove`
-  is the thin CLI over it, type-checked; no CLI-level test has run yet (an `ah-cli` test build
-  does not fit this host's disk). Login-shaped methods (`cli_login`,
+  is the thin CLI over it. Its CLI-level tests (2026-11-20,
+  `crates/ah-cli/tests/accounts_onboarding_cli.rs`) run the real `ah` binary against the loopback
+  MiniMax: a key on stdin and its group are checked once and sealed, `--json` is one object with no
+  key, re-adding is unchanged with no second check, `list`/`show` (by label and by
+  `<agent>:<label>`) name the account and `remove` takes it out; a 401 exits non-zero naming the
+  console and seals nothing; a missing group is refused before any request. Login-shaped methods (`cli_login`,
   `browser_session`) point to `ah credentials add` / `import` until `ah accounts add` drives
   them (`setup_token` is driven since OB8, below). `--only` is OB4.
 - **OB5** implemented (2026-10-31): `POST /api/v1/accounts` (`CreateAccountRequest` /
@@ -671,8 +675,11 @@ yet" 400 that `cli_login` and `browser_session` still answer.
   re-running adds a policy. As for `ah policy`, only `--scope user` is writable until FP4; the
   database scopes are refused before anything is probed. `--json` adds a `policy` object. Tests:
   the step runs between probe and seal (it sees no sealed key), never for a refused key, again for
-  an unchanged one, and a failing step stores nothing. The clap flag rules are type-checked but
-  not yet executed by a CLI-level test.
+  an unchanged one, and a failing step stores nothing. The CLI-level tests (2026-11-20, as for
+  OB3) run the flag rules: `--only` without `--scope` and `--scope` without `--only` are usage
+  errors, `--scope org` is refused before the provider is called, and `--only open-source --scope
+user` writes the policy for `opencode:<label>` into the user layer, seals the key and reports the
+  policy in `--json`; re-running it changes neither.
 - **OB6** implemented (2026-10-31). The Add-account picker is the server's provider listing:
   `GET /api/v1/login-capabilities`, `LoginProvidersResponse`, built from `CATALOG_PROVIDERS` and
   the same descriptors, with the TS client's `getLoginProviders`. An older server without the
