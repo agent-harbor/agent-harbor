@@ -18,6 +18,8 @@ remote = ["reqwest"]
 ah-domain-types = { path = "../ah-domain-types" }
 ah-process-output = { workspace = true }
 ah-repo = { path = "../ah-repo" }
+# Trusts a server's catalog `ca_cert_file` (`ah_rest_client::trust`).
+ah-rest-client = { workspace = true }
 ah-starting-point = { path = "../ah-starting-point" }
 anyhow = { workspace = true }
 async-trait = { workspace = true }
@@ -28,6 +30,7 @@ tokio = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
+ah-rest-client = { workspace = true, features = ["test-tls"] }
 ah-rest-server = { path = "../ah-rest-server" }
 ah-starting-point = { path = "../ah-starting-point", features = [
   "test-support",

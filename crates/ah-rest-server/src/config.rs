@@ -1185,6 +1185,14 @@ pub struct ServerConfig {
     /// server does not vet its operator's repositories, so it ignores this.
     pub workspace_feed_fetch_allow: crate::outbound_address::OutboundAllowList,
 
+    /// `[repository-fetcher]`: the repository state fetcher's settings
+    /// (`specs/Repository-State-Fetcher.md` § "Configuration";
+    /// [`crate::repository_fetcher::start_repository_fetcher`]). RSF-M1
+    /// stage 2 runs it with the approved defaults
+    /// ([`ah_repository_fetcher::FetcherConfig::daemon`]: on, 5 minutes
+    /// active, hourly dormant); stage 4 reads the section into it.
+    pub repository_fetcher: ah_repository_fetcher::FetcherConfig,
+
     /// `[named-starting-points]`: keep the named starting points of enrolled
     /// workspaces prepared and current on this server
     /// (`specs/Named-Starting-Points.md` § "Preparation", "Tracked-ref
@@ -1221,6 +1229,14 @@ pub struct ServerConfig {
     /// frames of a test thread's small stack (servers started from a test
     /// body overflow it with little growth).
     pub usage_summary_keep_alive_millis: u32,
+
+    /// How often a session watch stream (`GET /api/v1/sessions/{id}/watch`)
+    /// sends a `: keep-alive` comment while it has nothing else to send
+    /// (`specs/REST-Service/API.md` § Session watch streams). Defaults to
+    /// [`crate::usage_summary::DEFAULT_KEEP_ALIVE_MILLIS`] (15 s);
+    /// `[watch] keep-alive-millis` in the TOML file. Milliseconds in a `u32`,
+    /// as [`Self::usage_summary_keep_alive_millis`] explains.
+    pub watch_keep_alive_millis: u32,
 
     /// How often each replica's operation progress driver advances every
     /// unsettled operation (`specs/Graph-Workflows.md` §"Shared operation
@@ -1626,9 +1642,11 @@ impl Default for ServerConfig {
             operation_orphan_sweep_interval: DEFAULT_OPERATION_ORPHAN_SWEEP_INTERVAL,
             workspace_feed_sweep_interval: DEFAULT_WORKSPACE_FEED_SWEEP_INTERVAL,
             workspace_feed_fetch_allow: crate::outbound_address::OutboundAllowList::none(),
+            repository_fetcher: ah_repository_fetcher::FetcherConfig::daemon(),
             named_starting_points: None,
             llm_proxy_allow_plain_http: false,
             usage_summary_keep_alive_millis: crate::usage_summary::DEFAULT_KEEP_ALIVE_MILLIS,
+            watch_keep_alive_millis: crate::usage_summary::DEFAULT_KEEP_ALIVE_MILLIS,
             operation_progress_interval: DEFAULT_OPERATION_PROGRESS_INTERVAL,
             operation_execution_lease: DEFAULT_OPERATION_EXECUTION_LEASE,
             operations: crate::operation_registry::OperationsConfig::default(),
@@ -2450,6 +2468,10 @@ pub struct TomlConfig {
     #[serde(default, rename = "usage-summary")]
     pub usage_summary: TomlUsageSummaryConfig,
 
+    /// `[watch]`: the session watch streams' keep-alive period.
+    #[serde(default)]
+    pub watch: TomlWatchConfig,
+
     /// `[operations]`: registered workflow commands and integration actions,
     /// and the operation execution and wait-event limits.
     #[serde(default)]
@@ -2488,6 +2510,17 @@ impl TomlLlmProxyConfig {
 pub struct TomlUsageSummaryConfig {
     /// `keep-alive-millis` ([`ServerConfig::usage_summary_keep_alive_millis`]); must
     /// be positive.
+    #[serde(rename = "keep-alive-millis")]
+    pub keep_alive_millis: Option<u64>,
+}
+
+/// `[watch]` section of the server's TOML config
+/// (`specs/Configuration.md` § "`[watch]` Section (server)").
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TomlWatchConfig {
+    /// `keep-alive-millis` ([`ServerConfig::watch_keep_alive_millis`]); must be
+    /// positive.
     #[serde(rename = "keep-alive-millis")]
     pub keep_alive_millis: Option<u64>,
 }
@@ -2898,6 +2931,12 @@ impl ServerConfig {
         std::time::Duration::from_millis(u64::from(self.usage_summary_keep_alive_millis))
     }
 
+    /// The session watch streams' keep-alive period
+    /// ([`Self::watch_keep_alive_millis`]).
+    pub fn watch_keep_alive(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(u64::from(self.watch_keep_alive_millis))
+    }
+
     /// Apply a server `[llm-proxy]` section (`specs/Configuration.md`
     /// § "`[llm-proxy]` Section (server)"). The one place the section reaches
     /// a [`ServerConfig`]: `ah-rest-server --config` applies its TOML file's
@@ -3054,6 +3093,19 @@ impl ServerConfig {
                 u32::try_from(millis).map_err(|_| ConfigError::Invalid {
                     path: path.to_string(),
                     message: "usage-summary.keep-alive-millis is too large".to_string(),
+                })?;
+        }
+        if let Some(millis) = toml_config.watch.keep_alive_millis {
+            if millis == 0 {
+                return Err(ConfigError::Invalid {
+                    path: path.to_string(),
+                    message: "watch.keep-alive-millis must be positive".to_string(),
+                });
+            }
+            config.watch_keep_alive_millis =
+                u32::try_from(millis).map_err(|_| ConfigError::Invalid {
+                    path: path.to_string(),
+                    message: "watch.keep-alive-millis is too large".to_string(),
                 })?;
         }
         if let Some(named) = &toml_config.named_starting_points {
@@ -3600,19 +3652,29 @@ mod toml_tests {
     /// zero cadence fails the load naming the key.
     #[test]
     fn test_load_toml_named_starting_points() {
+        // Absolute state directories on this platform: `/zfs/nsp` names no
+        // drive, so Windows takes it as relative.
+        #[cfg(unix)]
+        let (nsp, other) = ("/zfs/nsp", "/a");
+        #[cfg(not(unix))]
+        let (nsp, other) = ("C:/zfs/nsp", "C:/a");
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("server.toml");
         std::fs::write(&path, "[server]\nport = 8080\n").unwrap();
         let loaded = ServerConfig::default().load_toml_file(path.to_str().unwrap()).unwrap();
         assert_eq!(loaded.named_starting_points, None, "off by default");
 
-        std::fs::write(&path, "[named-starting-points]\nstate-dir = \"/zfs/nsp\"\n").unwrap();
+        std::fs::write(
+            &path,
+            format!("[named-starting-points]\nstate-dir = \"{nsp}\"\n"),
+        )
+        .unwrap();
         let loaded = ServerConfig::default().load_toml_file(path.to_str().unwrap()).unwrap();
         assert_eq!(
             loaded.named_starting_points,
-            Some(Box::new(NamedStartingPointsConfig::new("/zfs/nsp")))
+            Some(Box::new(NamedStartingPointsConfig::new(nsp)))
         );
-        let defaults = NamedStartingPointsConfig::new("/zfs/nsp");
+        let defaults = NamedStartingPointsConfig::new(nsp);
         assert_eq!(
             defaults.environment,
             DEFAULT_NAMED_STARTING_POINT_ENVIRONMENT
@@ -3624,8 +3686,10 @@ mod toml_tests {
 
         std::fs::write(
             &path,
-            "[named-starting-points]\nstate-dir = \"/zfs/nsp\"\nenvironment = \"linux-local\"\n\
-             refresh-cadence-secs = 30\n",
+            format!(
+                "[named-starting-points]\nstate-dir = \"{nsp}\"\nenvironment = \"linux-local\"\n\
+                 refresh-cadence-secs = 30\n"
+            ),
         )
         .unwrap();
         let loaded = ServerConfig::default().load_toml_file(path.to_str().unwrap()).unwrap();
@@ -3635,23 +3699,27 @@ mod toml_tests {
 
         for (text, key) in [
             (
-                "[named-starting-points]\nenvironment = \"x\"\n",
+                "[named-starting-points]\nenvironment = \"x\"\n".to_string(),
                 "state-dir",
             ),
             (
-                "[named-starting-points]\nstate-dir = \"rel\"\n",
+                "[named-starting-points]\nstate-dir = \"rel\"\n".to_string(),
                 "state-dir",
             ),
             (
-                "[named-starting-points]\nstate-dir = \"/a\"\nenvironment = \"a b\"\n",
+                format!(
+                    "[named-starting-points]\nstate-dir = \"{other}\"\nenvironment = \"a b\"\n"
+                ),
                 "environment",
             ),
             (
-                "[named-starting-points]\nstate-dir = \"/a\"\nrefresh-cadence-secs = 0\n",
+                format!(
+                    "[named-starting-points]\nstate-dir = \"{other}\"\nrefresh-cadence-secs = 0\n"
+                ),
                 "refresh-cadence-secs",
             ),
         ] {
-            std::fs::write(&path, text).unwrap();
+            std::fs::write(&path, &text).unwrap();
             let error = ServerConfig::default()
                 .load_toml_file(path.to_str().unwrap())
                 .expect_err("an invalid section fails the load");

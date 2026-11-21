@@ -18,12 +18,16 @@
 //! - [`contraction`]: sessions that keep only some of a starting point's
 //!   repositories, with the caches that follow them and the contraction
 //!   record of their admitted contract (NSP4).
+//! - [`delivery`]: a target's declaration of whether it offers reusable
+//!   images, the delivery path that follows, and delivering a session's
+//!   starting point as a bundle to a target that offers none (NSP7).
 
 #![deny(missing_docs)]
 
 pub mod catalog;
 pub mod contraction;
 pub mod definition;
+pub mod delivery;
 pub mod prepare;
 pub mod resolve;
 pub mod stale;
@@ -31,15 +35,21 @@ pub mod stale;
 pub use catalog::{CatalogEntry, DefinitionCatalog};
 pub use contraction::{
     CachePath, ImageLayerSource, PreparedSession, SESSION_CACHE_DIR, SessionStart,
-    content_outside_repositories, plan_contraction,
+    content_outside_repositories, plan_contraction, plan_path_contraction,
+    untracked_on_cone_levels,
 };
 pub use definition::{
     CacheMode, DefinitionRefusal, RefusalReason, Selection, StartingPointDefinition,
     parse_definition,
 };
+pub use delivery::{
+    DeliveryBundle, DeliveryError, DeliveryPath, DeliveryReport, LocalTarget, SessionDelivery,
+    SshTarget, TargetChannel, TargetDeclaration, TargetOutput, choose_delivery, deliver,
+    export_delivery,
+};
 pub use prepare::{
     PreparationOutcome, PreparationRequest, PreparationState, PrepareError, Preparer, Publication,
-    SessionCacheBackends, ShippedSessionBackends, UpdaterKey, WhenBusy,
+    SessionCacheBackends, ShippedSessionBackends, UpdaterKey, WhenBusy, select_backend,
 };
 pub use resolve::{NamedStartingPointResolution, PathFocus, ResolveError, resolve_definition};
 pub use stale::{

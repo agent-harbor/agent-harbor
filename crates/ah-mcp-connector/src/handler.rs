@@ -21,7 +21,9 @@ use std::str::FromStr;
 /// The framework parses and hands it to the connector; what each mode changes
 /// in a connector is specified with that connector's handlers (M4-M6). It is
 /// not the consent boundary: the Connector Tool Gateway in front of the server
-/// decides every call from the connector's `[connector_policy]`.
+/// decides every call from the connector's `[connector_policy]`. A write tool
+/// is listed only in `write-gated` mode, so an approved execution
+/// ([`crate::approved`]) needs that mode too.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AccessMode {
     /// `read-only`.
@@ -98,6 +100,23 @@ pub struct ToolCall {
     pub name: String,
     /// The call's arguments (an empty object when the client sent none).
     pub arguments: Map<String, Value>,
+    /// The idempotency key of an approved proposal's execution, when this
+    /// call is one ([`crate::approved::ApprovedCall::claim`]): the only case
+    /// in which a handler runs a write tool, passing the key to its write
+    /// function. `None` for every other call, and a write tool is then the
+    /// tool error of a write that was not executed.
+    pub approved_execution: Option<String>,
+}
+
+impl ToolCall {
+    /// A call of `name` with `arguments` that is not an approved execution.
+    pub fn new(name: impl Into<String>, arguments: Map<String, Value>) -> Self {
+        Self {
+            name: name.into(),
+            arguments,
+            approved_execution: None,
+        }
+    }
 }
 
 /// A tool's successful result.

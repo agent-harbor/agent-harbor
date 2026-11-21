@@ -134,7 +134,9 @@ production guarantee for those channels.
 ## macOS App from the Nix Flake
 
 A Nix-managed Mac can take `Agent Harbor.app` from the same pinned flake
-revision as its `ah`, instead of from a DMG. Build it and copy it into
+revision as its `ah`, instead of from a DMG. The flake is in the
+`agent-harbor/agent-harbor` repository, which is internal, so these commands
+work only for members of the organisation. Build it and copy it into
 `/Applications`:
 
 ```bash

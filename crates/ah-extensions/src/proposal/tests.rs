@@ -652,6 +652,8 @@ fn a_tool_with_no_amount_field_is_not_envelope_checked() {
 #[test]
 fn the_artifact_cannot_be_steered_outside_the_workspace() {
     let fx = fixture("the_artifact_cannot_be_steered_outside_the_workspace");
+    // The symlink target; the symlink case below is Unix-only.
+    #[cfg(unix)]
     let outside = tempfile::tempdir().unwrap();
     // The outbox is a symlink an agent planted, pointing outside the workspace.
     std::fs::create_dir_all(fx.workspace.path().join("departments/finance")).unwrap();

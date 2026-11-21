@@ -23,7 +23,10 @@
 //! @tag integration
 //! @spec specs/Interactive-Login-Requests.md
 
-#![allow(clippy::disallowed_methods)] // tests write diagnostics to their logs
+#![allow(clippy::disallowed_methods)]
+// tests write diagnostics to their logs
+// The approval surface listens on a Unix socket in a 0700 directory.
+#![cfg(unix)]
 
 use std::collections::{BTreeSet, HashMap};
 use std::io::{BufRead, BufReader};

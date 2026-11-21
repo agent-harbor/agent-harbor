@@ -18,6 +18,9 @@ set -euo pipefail
 VERSION="${1:?usage: build-macos-electron-app.sh <version>}"
 
 # Build prerequisites (already inside the Nix dev shell via the Justfile shell).
+# ah-lib's compiled workflows and their staged Node.js packages come from the
+# recipe's `stage-ah-lib-runtime` dependency, which runs before this script;
+# beforePack.cjs refuses to package without them.
 just electron-build-webui
 just build-cli-darwin-arm64
 just build-ai-agents-darwin

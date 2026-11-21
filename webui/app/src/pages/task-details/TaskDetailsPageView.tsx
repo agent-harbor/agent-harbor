@@ -17,6 +17,7 @@ import {
   Show,
   For,
   createEffect,
+  createSignal,
   getOwner,
   on,
   onCleanup,
@@ -72,6 +73,17 @@ import { ShareControl } from '../../components/task-details/ShareControl';
 import { PageWorkspaceSwitcher } from '../../components/layout/PageWorkspaceSwitcher';
 import { ManagerPopupHeader } from '../../components/task-details/ManagerPopupHeader';
 import { ActivityStrip } from '../../components/task-details/ActivityStrip';
+import { TerminalSeekPreview } from '../../components/task-details/TerminalSeekPreview';
+import {
+  VerbosityControl,
+  isVerbosityKey,
+  nextVerbosity,
+} from '../../components/task-details/VerbosityControl';
+import {
+  readVerbositySetting,
+  saveVerbositySetting,
+} from '@agent-harbor/webui-shared/lib/ui-settings';
+import type { Verbosity } from '@agent-harbor/webui-shared/lib/activity-presentation';
 import { OpenInIdeButton } from '../../components/task-details/OpenInIdeButton';
 import { SnapshotBrowser } from '../../components/task-details/SnapshotBrowser';
 import { TaskHealthChips } from '../../components/task-details/TaskHealthChips';
@@ -92,6 +104,7 @@ import { promptDisplayTitle } from '../../viewmodel/session-card-vm';
 import { buildTaskDetailsSessionOptionLabel } from '../../viewmodel/task-details-route-breadcrumbs-vm';
 import type { ChatHistorySessionDetailDto } from './history-types';
 import type { TaskDetailsPageVM } from './task-details-page-vm';
+import { modelLabel, modelTooltip } from '@agent-harbor/webui-shared/lib/model-display-name';
 
 /**
  * Whether a session is in a terminal state (Session-Sharing M7: a completed
@@ -256,8 +269,9 @@ function ChatConversationHistoryView(props: { detail: ChatHistorySessionDetailDt
                 <span
                   class="rounded border border-bdr-subtle bg-surface-hover px-2 py-0.5 text-[11px] text-muted"
                   data-testid="chat-session-model-badge"
+                  title={modelTooltip(props.detail.model)}
                 >
-                  {props.detail.model}
+                  {modelLabel(props.detail.model)}
                 </span>
               </Show>
               <span class="text-[11px] text-muted">
@@ -342,6 +356,8 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     createTerminalSocket,
     rawLlm,
     rawLlmOpened,
+    showMomentIn,
+    openInRawLlm,
     clientMounted,
     contextFilesGrouped,
     contextFilesTotalCount,
@@ -427,6 +443,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     showSnapshotBrowser,
     statusChips,
     contextBreakdown,
+    accountPopup,
     sudoApprovals,
     suggestions,
     switchCenterView,
@@ -447,6 +464,12 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     terminalWatchOnly,
     terminalWsUrl,
     timelineFocusMoment,
+    scrubMode,
+    setScrubMode,
+    scrub,
+    viewMoment,
+    backToLive,
+    terminalKeyframes,
     timelineSeek,
     upgradeState,
     workspaceName,
@@ -456,6 +479,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     copyBranchName,
     canCopyBranch,
     agentName,
+    agentModel,
     breadcrumbProgress,
     progressMilestones,
     showTaskProgress,
@@ -622,6 +646,35 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     ),
   );
 
+  // The activity feed's verbosity (AFP-AREQ4): the user's setting
+  // (`ui.activity.verbosity`); the knob's change holds for this session's view
+  // until another session is shown, unless it is saved.
+  const [savedVerbosity, setSavedVerbosity] = createSignal<Verbosity>(readVerbositySetting());
+  const [verbosity, setVerbosity] = createSignal<Verbosity>(savedVerbosity());
+  createEffect(on(focusedSessionId, () => setVerbosity(untrack(savedVerbosity)), { defer: true }));
+  // A seek's way back (TDP-AREQ7): End returns to live, outside text fields.
+  createEffect(() => {
+    if (!active()) return;
+    const onEnd = (event: KeyboardEvent) => {
+      if (event.key !== 'End' || timelineFocusMoment() === undefined) return;
+      const target = event.target as HTMLElement | null;
+      if (target?.closest('input, textarea, [contenteditable="true"], .xterm')) return;
+      backToLive();
+    };
+    document.addEventListener('keydown', onEnd);
+    onCleanup(() => document.removeEventListener('keydown', onEnd));
+  });
+  createEffect(() => {
+    if (!active()) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (!isVerbosityKey(event) || centerView() !== 'activity') return;
+      event.preventDefault();
+      setVerbosity(level => nextVerbosity(level));
+    };
+    document.addEventListener('keydown', onKey);
+    onCleanup(() => document.removeEventListener('keydown', onKey));
+  });
+
   // The centre's view switch (Rich Text | Terminal | LLM Traffic; the operator
   // renamed Activity to Rich Text, 2026-11-18; the id stays `activity`): the left
   // end of the instructions card's bottom row (the operator, 2026-11-19).
@@ -677,6 +730,17 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
           </Present>
         </div>
       </div>
+      <Show when={centerView() === 'activity'}>
+        <VerbosityControl
+          level={verbosity()}
+          saved={savedVerbosity()}
+          onChange={setVerbosity}
+          onSave={() => {
+            saveVerbositySetting(verbosity());
+            setSavedVerbosity(verbosity());
+          }}
+        />
+      </Show>
     </div>
   );
   // Watch only, in the Terminal view: in the place of the composer's buttons
@@ -776,7 +840,8 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
   const modelChip = () =>
     [...modelChips].find(chip => chip.isConnected && chip.getClientRects().length > 0);
   const modelSegment = () => {
-    const name = () => modelSwitch.currentModel()?.name ?? agentName();
+    const current = () => modelSwitch.currentModel()?.id ?? agentModel();
+    const name = () => modelLabel(current()) || agentName();
     return (
       <Show
         when={modelSwitch.available()}
@@ -784,6 +849,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
           <span
             class="inline-flex items-center px-2 text-xs text-secondary"
             data-testid="usage-model"
+            title={modelTooltip(current())}
           >
             {name()}
           </span>
@@ -792,7 +858,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
         <button
           type="button"
           class="inline-flex max-w-40 items-center truncate px-2 text-xs text-secondary transition-colors hover:bg-surface-hover hover:text-heading focus:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-brand-primary"
-          title={`Model: ${name()}. Change the session's model`}
+          title={`Model: ${name()}${current() ? ` (${current()})` : ''}. Change the session's model`}
           aria-haspopup="dialog"
           aria-expanded={modelSwitch.open()}
           data-testid="usage-model"
@@ -818,7 +884,9 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
             {row => (
               <div class="mb-1.5" data-testid="spend-by-model-row">
                 <div class="flex justify-between gap-3">
-                  <span class="text-heading">{row.model}</span>
+                  <span class="text-heading" title={modelTooltip(row.model)}>
+                    {modelLabel(row.model)}
+                  </span>
                   <span class="font-mono text-heading">{row.total}</span>
                 </div>
                 <For each={row.parts}>
@@ -852,6 +920,20 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
             : statusChips.costPopup()
         }
         contextPopup={statusChips.contextPopup()}
+        // The runway chip and the account popup (WPAR-AREQ3): none without the account service.
+        account={
+          accountPopup.available
+            ? {
+                segment: accountPopup.segment() ?? null,
+                rows: accountPopup.rows() ?? [],
+                button: accountPopup.button() ?? null,
+                notes: accountPopup.notes() ?? [],
+                picker: accountPopup.picker() ?? null,
+                onOpen: accountPopup.open,
+                onSwitch: accountPopup.beginSwitch,
+              }
+            : undefined
+        }
         contextBreakdown={contextBreakdown.view()}
         onContextOpen={contextBreakdown.open}
         onContextRefresh={contextBreakdown.refresh}
@@ -1250,7 +1332,14 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                     nowMs={Date.now()}
                     live={!focusedSessionIsTerminal()}
                     placement="below"
-                    {...(stripViewingMs() !== undefined ? { viewingMs: stripViewingMs()! } : {})}
+                    {...(viewMoment() !== undefined
+                      ? { viewingMs: viewMoment()! }
+                      : stripViewingMs() !== undefined
+                        ? { viewingMs: stripViewingMs()! }
+                        : {})}
+                    scrubMode={scrubMode()}
+                    onScrub={scrub}
+                    onScrubModeChange={setScrubMode}
                     onLink={followActivityLink}
                     onCreateBranch={event => {
                       if (event.momentId) handleScrubberBranch(event.momentId);
@@ -1366,6 +1455,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                       {ownerSessionId => (
                         <ActivityTimeline
                           agentName={agentName()}
+                          agentModel={agentModel()}
                           sessionId={ownerSessionId}
                           subscribeToSessionEvents={events}
                           sessionStatus={focusedSessionStatus()!}
@@ -1398,9 +1488,9 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                           }
                           onBranch={handleTimelineBranch}
                           onOpenFileLink={handleOpenFileLink}
-                          {...(timelineFocusMoment() !== undefined
-                            ? { focusTimestampMs: timelineFocusMoment()! }
-                            : {})}
+                          onOpenInRawLlm={openInRawLlm}
+                          verbosity={verbosity()}
+                          focusTimestampMs={viewMoment()}
                         />
                       )}
                     </Show>
@@ -1415,12 +1505,16 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                       aria-hidden={centerView() !== 'raw-llm' ? 'true' : undefined}
                       data-testid="center-view-raw-llm"
                     >
-                      <LlmTrafficPanel vm={rawLlm} />
+                      <LlmTrafficPanel
+                        vm={rawLlm}
+                        onGui={ms => showMomentIn('activity', ms)}
+                        onTui={ms => showMomentIn('terminal', ms)}
+                      />
                     </div>
                   </Show>
                   <Show when={terminalOpened()}>
                     <div
-                      class="min-h-0 min-w-0 flex-1 overflow-auto"
+                      class="relative min-h-0 min-w-0 flex-1 overflow-auto"
                       classList={{ hidden: centerView() !== 'terminal' }}
                       ref={element => {
                         terminalHost = element;
@@ -1473,6 +1567,18 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                           onOpenSession={handleOpenTerminalSession}
                           onRecordingWithoutTerminal={() => setRecordingHadNoTerminal(true)}
                         />
+                      </Show>
+                      {/* TDP-AREQ7: the terminal at the strip's moment (a hover
+                          preview or a committed seek), over the live one. */}
+                      <Show when={viewMoment() !== undefined && terminalKeyframes()}>
+                        {client => (
+                          <TerminalSeekPreview
+                            atMs={viewMoment()!}
+                            load={ms => client().at(ms)}
+                            committed={timelineFocusMoment() !== undefined}
+                            onBackToLive={backToLive}
+                          />
+                        )}
                       </Show>
                     </div>
                   </Show>

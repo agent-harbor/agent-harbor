@@ -225,6 +225,7 @@ fn create_owned_session_at(
     let tenant_key = TenantKey::new(org_id.to_string(), None);
 
     let session = Session {
+        cost: None,
         id: session_id.clone(),
         org_id: Some(org_id.to_string()),
         project_id: None,

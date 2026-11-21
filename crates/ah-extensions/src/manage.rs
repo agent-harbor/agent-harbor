@@ -782,6 +782,18 @@ pub enum PublishError {
         /// The requester's role ids, comma-joined.
         roles: String,
     },
+    /// The Extension declares site packs, which enter the organization's set
+    /// or a Marketplace only through a person's approval of their exact
+    /// version.
+    #[error(
+        "Extension '{name}' declares site packs: promote it with `ah extensions site-pack \
+         promote` or publish it with `ah extensions site-pack publish`, which wait for a \
+         person's approval of the exact pack version"
+    )]
+    SitePackNeedsApproval {
+        /// The Extension name.
+        name: String,
+    },
 }
 
 /// A publish request: what to publish, where, who is asking, and with which
@@ -824,6 +836,25 @@ pub fn publish_extra(req: PublishRequest, audit: &dyn PublishAuditSink) -> Resul
         .with_context(|| format!("failed to load Extra from {}", req.path.display()))?;
     let name = extra.manifest.name.clone();
     let roles = req.org.roles_of(req.requester);
+
+    // A site pack's code runs in a credentialed browser, and an Extension in
+    // the organization's set or a Marketplace registry counts as signed there
+    // (SITE-AREQ3). So neither target takes one through this path, whose
+    // org-internal publish is ungated and whose outward grant check trusts the
+    // requester's own claim: a pack enters either only through the person's
+    // approval of its exact version (`ah extensions site-pack promote|publish`,
+    // `specs/Extensions.md` § "Promotion and publication").
+    if !extra.manifest.site_packs.is_empty() {
+        audit.record(&audit_record(
+            PublishDecision::Denied,
+            req.requester,
+            &roles,
+            None,
+            req.target,
+            &name,
+        ));
+        return Err(PublishError::SitePackNeedsApproval { name }.into());
+    }
 
     // Enforce the outward gate. Org-internal publishes are not gated by
     // `publication.approve` (they modify `.ah/org/`, which is `org.change`).

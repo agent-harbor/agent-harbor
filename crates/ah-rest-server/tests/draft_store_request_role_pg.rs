@@ -4313,16 +4313,18 @@ impl ah_local_db::ChatHistoryKeySource for FixedIndexKeys {
 }
 
 /// Fleet-Session-Archive FSA5 on the hosted request login: the session index
-/// (`chat_sessions`, `chat_blind_index`) is written, searched and reset
-/// through the actual non-owner request login, in the organization's signed
-/// tenant transaction, under forced row-level security.
+/// (the tenant's `session-history` rows of the history content store's
+/// `conversations`, FSA12) is written, searched and reset through the actual
+/// non-owner request login, in the organization's signed tenant
+/// transaction, under forced row-level security.
 ///
 /// * An imported session's upload, finalized through the production
 ///   recording routes, is indexed (the finalize rebuilds its entry), and the
 ///   production search route finds it for its own organization only: the
 ///   other organization's search for the same text finds nothing.
-/// * Both tables are ENABLE+FORCE RLS: an unsigned request transaction sees
-///   no entry and no token and cannot insert one.
+/// * The relation is ENABLE+FORCE RLS: an unsigned request transaction sees
+///   no entry and cannot insert one; the sealed index's tables no longer
+///   exist.
 /// * A re-import deletes the entry in the re-import's signed transaction (the
 ///   request role's DELETE), so the truncated recording's text is gone.
 ///
@@ -4429,30 +4431,38 @@ async fn hosted_session_index_is_tenant_scoped_under_the_request_role() {
     let (_, b_own) = search(org_b.clone(), "HOSTED-INDEX-MARKER-LYNX").await;
     assert_eq!(ids(&b_own), vec![session_b.clone()], "{b_own}");
 
-    // Forced RLS on both tables; an unsigned request transaction sees and
+    // Forced RLS on the relation; an unsigned request transaction sees and
     // inserts nothing.
-    for table in ["chat_sessions", "chat_blind_index"] {
-        let (enabled, forced): (bool, bool) = sqlx::query_as(&format!(
-            "SELECT relrowsecurity, relforcerowsecurity FROM pg_catalog.pg_class \
-             WHERE oid = 'public.{table}'::regclass"
-        ))
+    let (enabled, forced): (bool, bool) = sqlx::query_as(
+        "SELECT relrowsecurity, relforcerowsecurity FROM pg_catalog.pg_class \
+         WHERE oid = 'public.conversations'::regclass",
+    )
+    .fetch_one(&fixture.owner)
+    .await
+    .expect("inspect RLS posture");
+    assert!(enabled && forced, "conversations must be ENABLE+FORCE RLS");
+    let unsigned: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM conversations")
+        .fetch_one(request_db.pool())
+        .await
+        .expect("unsigned count");
+    assert_eq!(unsigned, 0, "an unsigned request reads conversations");
+    // The sealed index of migration 20261028000100 stays for earlier
+    // releases (docs/Database-Migrations.md rule 8); this build provisions
+    // no salt for it (its entries and tokens are counted, signed, by
+    // `chat_history_tenant_scope_pg`).
+    let salts: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM public.chat_history_meta")
         .fetch_one(&fixture.owner)
         .await
-        .expect("inspect RLS posture");
-        assert!(enabled && forced, "{table} must be ENABLE+FORCE RLS");
-        let unsigned: i64 = sqlx::query_scalar(&format!("SELECT COUNT(*) FROM {table}"))
-            .fetch_one(request_db.pool())
-            .await
-            .expect("unsigned count");
-        assert_eq!(unsigned, 0, "an unsigned request reads {table}");
-    }
+        .expect("count the sealed index's salt");
+    assert_eq!(salts, 0, "this build provisioned the sealed index's salt");
     let unsigned_insert = sqlx::query(
-        "INSERT INTO chat_blind_index (token_hmac, token_kind, session_id, org_id) \
-         VALUES ($1, 1, $2, $3)",
+        "INSERT INTO conversations (org_id, owner_user_id, id, source, platform, unit, title, \
+         participants, activity, message_count, body, payload) \
+         VALUES ($1, '', $2, 'session-history', 'x', 'bounded-thread', 't', '[]', '0', 0, \
+         'b', '\\x00'::bytea)",
     )
-    .bind(vec![0u8; 16])
-    .bind(&session_a)
     .bind(&org_a)
+    .bind(&session_a)
     .execute(request_db.pool())
     .await;
     let insert_error = unsigned_insert.expect_err("an unsigned insert is refused").to_string();
@@ -4460,10 +4470,11 @@ async fn hosted_session_index_is_tenant_scoped_under_the_request_role() {
         insert_error.contains("row-level security"),
         "refused by the tenant policy: {insert_error}"
     );
-    let stored: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM chat_sessions")
-        .fetch_one(&fixture.owner)
-        .await
-        .expect("entries through the migration identity");
+    let stored: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM conversations WHERE index_source_seq IS NOT NULL")
+            .fetch_one(&fixture.owner)
+            .await
+            .expect("entries through the migration identity");
     assert_eq!(stored, 2, "one entry per imported session");
 
     // A re-import (converter bump) deletes org A's entry with its recording.
@@ -4480,15 +4491,12 @@ async fn hosted_session_index_is_tenant_scoped_under_the_request_role() {
         (StatusCode::OK, serde_json::json!("reimport")),
         "{reimported}"
     );
-    let (kept, tokens): (i64, i64) = sqlx::query_as(
-        "SELECT (SELECT COUNT(*) FROM chat_sessions WHERE session_id = $1), \
-                (SELECT COUNT(*) FROM chat_blind_index WHERE session_id = $1)",
-    )
-    .bind(&session_a)
-    .fetch_one(&fixture.owner)
-    .await
-    .expect("org A's entry after the re-import");
-    assert_eq!((kept, tokens), (0, 0), "the re-import deletes the entry");
+    let kept: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM conversations WHERE id = $1")
+        .bind(&session_a)
+        .fetch_one(&fixture.owner)
+        .await
+        .expect("org A's entry after the re-import");
+    assert_eq!(kept, 0, "the re-import deletes the entry");
     let (_, after) = search(org_a.clone(), "HOSTED-INDEX-MARKER-ORCA").await;
     log.record(format_args!("org A after the re-import: {after}"));
     assert!(

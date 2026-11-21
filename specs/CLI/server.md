@@ -2186,6 +2186,18 @@ OPTIONS
   --read-only-workspace         Bind the workspace read-only in the Linux sandbox
                                  (needs --sandbox); --mount-rw paths outside it stay
                                  writable. Refused without the Linux sandbox.
+  --blacklist <PATH>...         Hide a path in the Linux sandbox; a --mount-rw,
+                                 --mount-ro or workspace path below it keeps its class.
+                                 Needs --sandbox and --sandbox-mode static (the only
+                                 posture that hides); refused otherwise. An absolute
+                                 path without . or .. components. The REST server
+                                 passes a task's `blacklist-paths` here.
+  --mount-ro <PATH>...          Bind a path read-only onto itself in the Linux sandbox
+                                 (needs --sandbox); below a --blacklist path it stays
+                                 readable. An absolute path. The REST server passes a
+                                 task's `ro-paths` here
+                                 ([Local-Sandboxing-on-Linux.md](../Sandboxing/Local-Sandboxing-on-Linux.md),
+                                 "Path classes nested in a hidden path").
   --model <MODEL>               Model to use for the agent (overridable per agent)
   --codex-model <MODEL>         Model for Codex agent (default: gpt-5-codex)
   --claude-model <MODEL>        Model for Claude agent (default: sonnet)
@@ -2695,7 +2707,14 @@ What `ah agent start` does when it is sent a stop signal (`SIGTERM`,
     the terminal's Ctrl-C and its hangup alike with `si_code` 0, not
     `SI_USER`, and `si_pid` set to the process that sent the signal, wrote the
     `^C` or closed the terminal; so the sender is read whatever `si_code`
-    says, and only the supervisor's pid tells anything.)
+    says, and only the supervisor's pid tells anything. That holds only for
+    a signal delivered at once. Darwin keeps one `si_pid` per process, which
+    every signal posted to it overwrites: a signal that waits while blocked
+    is reported with the sender of the last signal posted after it, such as
+    a child that exited (measured on Darwin 25.5, 2026-11-19). The launch
+    reads its signals with its handlers installed and unblocked, so the
+    window is short, but it is open:
+    `issues/2026-11-19-on-macos-a-forwarding-launch-can-misread-the-sender-of-a-signal.org`.)
   - **A terminal hangup comes with `SIGCONT`.** When the launch leads its
     session and forwards the terminal's hangup, it also sends the agent the
     `SIGCONT` the kernel pairs a hangup with (Linux), so a stopped agent wakes
@@ -2745,7 +2764,35 @@ What `ah agent start` does when it is sent a stop signal (`SIGTERM`,
   - **The recorder's supervisor gives the tree 5 s.** A stop the recorder
     makes (a `SIGTERM` or `SIGHUP` it received, or `ah session stop`) is sent
     to every process of the recorded tree, and whatever still runs 5 s later
-    is killed (`ah_proc_contain::command_supervisor::GRACE`). The 5 s cover
+    is killed (`ah_proc_contain::command_supervisor::GRACE`). The supervisor
+    shares the recorded tree's process group, so it also receives the stop
+    signals a process of the tree sends its own group (a tool's `kill 0`);
+    those retire nothing. The recorder therefore hands the supervisor a
+    **stop channel**, a FIFO in a private temporary directory named in
+    `AH_COMMAND_SUPERVISOR_STOP_CHANNEL`
+    (`ah_proc_contain::command_supervisor::StopChannel`). For each stop it
+    writes the request there (the signal number) before it signals the
+    supervisor. The supervisor acts on what the channel says and treats a
+    `SIGTERM`, `SIGHUP` or `SIGUSR1` only as a reason to read it, whoever
+    sent it; a terminal hangup (`SIGHUP` from the kernel) still retires the
+    tree. The supervisor removes the variable from its command's environment
+    and keeps the descriptor close-on-exec, so no process of the tree is
+    handed the channel, and once it has opened the FIFO it removes it and its
+    directory, so a recorder that dies leaves nothing in the temporary
+    directory. A supervisor started without a channel accepts a
+    `kill(2)` from its parent, read from `si_pid`. That was the only rule
+    until 2026-11-19, and on macOS it could drop the recorder's stop: the
+    supervisor keeps its signals blocked while it walks its tree, a stop
+    that arrives meanwhile waits, and Darwin then reports it with the sender
+    of whatever signal was posted after it (above). The stop must also be
+    _read_ within the 5 s: on macOS the supervisor observes its tree between
+    signals by descending it (`proc_listchildpids`), not by listing the
+    host's process table, which on a loaded host was measured taking up to
+    13.6 s (load average above 100, 2026-11-19) — long enough that the
+    recorder's stop was read only after the grace, so the agent was never
+    asked and was killed. For the same reason the first graceful signal goes
+    to the members already known before the retirement lists the table. The
+    5 s cover
     the agent's own clean-up and then the launch's settlement and exit:
     settling records the session's Git end before it writes the row, which
     runs several `git` processes. With the 2 s it was before (until

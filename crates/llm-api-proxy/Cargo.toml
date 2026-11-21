@@ -14,6 +14,12 @@ repository.workspace = true
 # TEST-ONLY: the Manager option E measurement stage (src/manager_feed_poc.rs).
 # No shipped binary enables it.
 manager-feed-poc = []
+# TEST-ONLY: `connector_broker::BrokerUpstream::for_launch` honours the
+# AH_CONNECTOR_BROKER_TEST_UPSTREAM_* variables (a test root and loopback
+# routes for mock SaaS hosts). Enabled only by ah-cli's dev-dependencies, so
+# only the `ah` that `cargo test` builds has it; never a release or Nix
+# package build.
+connector-broker-test-upstream = []
 
 [dependencies]
 # The shared limit-header table and model of the account limits dashboard

@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# The macOS release job (build-macos-app in release.yml) enters the `default`
+# dev shell on an aarch64-darwin runner. Release dry run 44821531150 died in its
+# `Setup Nix` step because a Linux-only package (`cloud-init`, via
+# `cloudLauncherValidators`) had been added to that shell: "Refusing to evaluate
+# package 'dmidecode-3.7' ... not available on the requested hostPlatform
+# aarch64-darwin". Nothing exercised the darwin shells outside a macOS release
+# run, so this test evaluates them here.
+#
+# Real Nix evaluation, no mocks: `drvPath` forces every build input's outPath,
+# which is where nixpkgs's platform check fires, and it needs only `nix`, not a
+# darwin builder (evaluation never builds). A check on package names alone
+# would pass, because the platform check does not run for names. Exit 0 on
+# success, 1 on a failed check, 2 on a missing prerequisite.
+set -euo pipefail
+
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+command -v nix >/dev/null || { echo "darwin-devshell-eval-test: nix is required" >&2; exit 2; }
+
+failures=0
+# Only the `default` shell: it is what the macOS job enters (`devshell` is
+# unset there, so setup-nix resolves `.#default`). The `release` shell is for
+# the Linux and Windows jobs and does not evaluate on darwin (`pacman` is
+# Linux-only); no macOS job enters it, so it is deliberately not checked.
+shell=default
+if nix --extra-experimental-features 'nix-command flakes' eval --raw \
+  "${root}#devShells.aarch64-darwin.${shell}.drvPath" >/dev/null; then
+  printf 'ok: devShells.aarch64-darwin.%s evaluates\n' "${shell}"
+else
+  printf 'FAIL: devShells.aarch64-darwin.%s does not evaluate\n' "${shell}" >&2
+  failures=$((failures + 1))
+fi
+
+[ "${failures}" -eq 0 ]

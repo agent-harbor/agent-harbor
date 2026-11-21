@@ -2485,8 +2485,9 @@ pub(crate) async fn record_session<S>(store: &S, session: &ah_rest_api_contract:
 where
     S: ah_local_db::session_git_state::Store + crate::models::SessionStore + ?Sized,
 {
-    if session.base_snapshot.is_some()
-        || session.workspace.host.is_some()
+    // A workspace on another host, or inside a VM or container, is not on
+    // this machine's filesystem.
+    if session.workspace.host.is_some()
         || matches!(
             session.workspace.snapshot_provider.as_str(),
             "vm" | "remote-vm" | "devcontainer" | "remote-devcontainer"
@@ -2496,6 +2497,19 @@ where
     }
     let workspace = Path::new(&session.workspace.mount_path);
     if !workspace.is_absolute() {
+        return;
+    }
+    // The session's end nudges the repository state fetcher for its
+    // repositories' remotes, so the model catches the push the session just
+    // made (`specs/Repository-State-Fetcher.md` § "Nudges"). Coalesced by
+    // the fetcher, so a repeated terminal write costs nothing.
+    if session.status.is_terminal() {
+        if let Some(nudge) = store.repository_nudge() {
+            let org_id = session.org_id.as_deref().unwrap_or(ah_local_db::DEFAULT_TENANT_ID);
+            nudge.session_ended(org_id, workspace);
+        }
+    }
+    if session.base_snapshot.is_some() {
         return;
     }
     let result = if session.status.is_terminal() {

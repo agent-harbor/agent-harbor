@@ -407,6 +407,32 @@ async fn a_session_with_a_row_is_read_by_its_launcher_alone() {
     let (status, body) = env.summary(&session, Some(&alice)).await;
     assert_eq!(status, StatusCode::OK, "the launcher reads: {body}");
     assert_eq!(body["requests"], json!(8), "vacuity guard: it has records");
+    // Each share is the TUI's: the part over the occupied tokens, whole percent, rounded
+    // half up (`occupancy_percent`), so the shares are checked against the counts.
+    let context = &body["context"];
+    let tokens = context["tokens"].as_u64().expect("the occupied tokens");
+    assert!(
+        tokens > 0,
+        "vacuity guard: the context is measured: {context}"
+    );
+    let share = |part: u64| (part * 100 + tokens / 2) / tokens;
+    let count = |field: &str| context[field].as_u64().expect(field);
+    let written = count("cacheWrite5mTokens")
+        + count("cacheWrite1hTokens")
+        + count("cacheWriteDefaultTokens");
+    assert_eq!(
+        context["cacheReadPercent"].as_u64(),
+        Some(share(count("cacheReadTokens")))
+    );
+    assert_eq!(context["cacheWritePercent"].as_u64(), Some(share(written)));
+    assert_eq!(
+        context["uncachedInputPercent"].as_u64(),
+        Some(share(count("uncachedInputTokens")))
+    );
+    assert_eq!(
+        context["outputPercent"].as_u64(),
+        Some(share(count("outputTokens")))
+    );
     assert!(env.open_stream(&session, Some(&alice), &[]).await.is_ok());
 
     let (status, _) = env.summary(&session, None).await;
@@ -415,11 +441,13 @@ async fn a_session_with_a_row_is_read_by_its_launcher_alone() {
         env.open_stream(&session, None, &[]).await.err(),
         Some(StatusCode::UNAUTHORIZED)
     );
+    // The stream is the session's watch at its detail level (M12a: the usage-summary
+    // stream was removed and its assertions moved here).
     for query in ["view=shared", "st=anything", "view=shared&st=anything"] {
-        for path in ["usage-summary", "usage-summary/stream"] {
+        for (path, level) in [("usage-summary", ""), ("watch", "level=detail&")] {
             let response = env
                 .client
-                .get(env.url(&format!("/api/v1/sessions/{session}/{path}?{query}")))
+                .get(env.url(&format!("/api/v1/sessions/{session}/{path}?{level}{query}")))
                 .header("authorization", &alice)
                 .send()
                 .await
@@ -427,7 +455,7 @@ async fn a_session_with_a_row_is_read_by_its_launcher_alone() {
             assert_eq!(
                 response.status(),
                 StatusCode::NOT_FOUND,
-                "{path}?{query}: a shared view gets none"
+                "{path}?{level}{query}: a shared view gets none"
             );
             let text = response.text().await.expect("body");
             assert!(
@@ -484,6 +512,29 @@ async fn a_session_with_a_row_is_read_by_its_launcher_alone() {
             assert_eq!(first["requests"], body["requests"], "{first}");
         }
     }
+}
+
+/// The usage-summary stream's route is removed (M12a, the approved removal): its
+/// frames are the session watch's detail level. Even the launcher, with a valid
+/// credential, gets `404` on the old path.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_usage_summary_stream_path_is_gone() {
+    let env = Env::start(None).await;
+    let session = env.create_session("alice").await;
+    env.post_usage(&session, &resumed_session(now_ms())).await;
+    let alice = Env::auth(&env.alice_key);
+    let response = env
+        .client
+        .get(env.url(&format!("/api/v1/sessions/{session}/usage-summary/stream")))
+        .header("authorization", &alice)
+        .send()
+        .await
+        .expect("old path");
+    assert_eq!(
+        response.status(),
+        StatusCode::NOT_FOUND,
+        "the removed route"
+    );
 }
 
 fn tenant_jwt(secret: &str, user: &str, org: &str, role: &str) -> String {
@@ -617,10 +668,13 @@ async fn another_tenant_gets_404_for_the_summary_and_the_stream() {
     assert_eq!(own["requests"], json!(1), "vacuity guard: it has a record");
     // 1_000 input at 4 and 1_000 output at 20 USD per million.
     assert_eq!(cost_of(&own, "apiEquivalentMicroUsd"), 24_000);
-    for (route, label) in [
-        (summary_url.clone(), "summary"),
-        (format!("{summary_url}/stream"), "stream"),
-    ] {
+    // The stream is the session's watch at its detail level (M12a moved the
+    // usage-summary stream's assertions there).
+    let watch_url = format!(
+        "{}/api/v1/sessions/{session}/watch?level=detail",
+        harness.rest_url
+    );
+    for (route, label) in [(summary_url.clone(), "summary"), (watch_url, "stream")] {
         let other_tenant = get(route.clone(), owner_b.clone()).await;
         assert_eq!(
             other_tenant.status(),

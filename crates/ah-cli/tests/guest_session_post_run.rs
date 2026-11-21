@@ -153,6 +153,7 @@ async fn a_completed_guest_sessions_diff_and_files_are_served_until_it_ends() {
             credential_projection: None,
             output_files: Vec::new(),
             prompt_snapshot: None,
+            session_deadline_unix: None,
         },
     )
     .await;

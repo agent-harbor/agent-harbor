@@ -17,6 +17,7 @@
 //!   backend process or an in-process backend.
 //! - [`reference`]: the whole-workspace default backend and the composable
 //!   reference backend, and the deliberate faults the suite must reject.
+//! - [`registry`]: which backend a declaration names.
 //! - [`records`]: artifact records, whose identities are never reused for
 //!   different contents.
 //! - [`conformance`]: the laws every backend must pass.
@@ -31,6 +32,7 @@ pub mod digest;
 pub mod protocol;
 pub mod records;
 pub mod reference;
+pub mod registry;
 pub mod schema;
 
 pub use backend::CacheBackend;

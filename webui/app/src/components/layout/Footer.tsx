@@ -33,6 +33,7 @@ import { useDrafts } from '../../contexts/DraftContext';
 import { useFocus } from '../../contexts/FocusContext';
 import { useTokenUsageContext } from '../../contexts/TokenUsageContext';
 import { keyLabel } from '../common/InboxNavigation';
+import { verbosityKeyLabel } from '../task-details/VerbosityControl';
 import {
   ShortcutButton,
   isTextField,
@@ -40,6 +41,7 @@ import {
   type HintKey,
   type StatusBarShortcut,
 } from './status-bar-shortcuts';
+import { TRAFFIC_KEYS } from '../llm-traffic/traffic-keys';
 
 export interface FooterProps {
   /**
@@ -328,7 +330,15 @@ export const Footer = (props: FooterProps = {}) => {
     },
     {
       title: 'Task page',
-      rows: [{ keys: messageManager.keys, label: messageManager.label }],
+      rows: [
+        { keys: messageManager.keys, label: messageManager.label },
+        { keys: verbosityKeyLabel(), label: 'Activity verbosity (cycle)' },
+      ],
+    },
+    {
+      // LTV-AREQ6: the keys the RAW LLM view and the terminal view share.
+      title: 'RAW LLM view',
+      rows: TRAFFIC_KEYS.map(({ label, help }) => ({ keys: label, label: help })),
     },
   ]);
 

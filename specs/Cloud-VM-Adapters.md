@@ -569,6 +569,26 @@ Not carried yet: per-session launch options (the instance is shaped by
 daemon (`ah-rest-server`), still fail the route closed with a configuration
 error.
 
+### Targets without a session image (NSP7)
+
+Where a session's starting point reaches the instance is decided by the
+target's declaration, not by the adapter's capabilities in general: the
+launcher declares, for the account and region it launches in, whether the
+target offers reusable images (`TargetDeclaration::reusable_images` in
+`ah_named_starting_points::delivery`, [Named Starting
+Points](Named-Starting-Points.md#transport-without-images-serves-nsp-areq7)).
+`true` takes the image path above. `false` (a region with no session image,
+or a provider with no image service) launches a plain base image and
+delivers the starting point as a bundle over a `TargetChannel` (a shell as
+the instance's administrator and a file copy) once the instance is
+reachable; a bundle is large and never travels in `UserData` ([Cloud VM
+Bootstrap Wire](Cloud-VM-Bootstrap-Wire.md) §3). Which channel a plain base
+image offers (it has no enrollment agent) is NSP10's to decide. A
+target that declares neither is refused before anything is launched. The
+AWS fallback that launches a plain AMI and takes the bundle path is NSP10's
+deliverable 3; a bundle of the Reprobuild backend is path-locked, so the
+instance must provide the roots its manifest records.
+
 ## Image management
 
 Each platform has its own image distribution path. The campaign ships

@@ -707,7 +707,7 @@ fn vm_session_daemon_options_start_fleet_enabled_daemon_with_payload_identity() 
     assert_eq!(opts.spawn_args, expected_args);
     assert_eq!(
         opts.overall_timeout,
-        ah_server::client::DEFAULT_DAEMON_DISCOVERY_TIMEOUT
+        ah_server::client::daemon_discovery_timeout()
     );
     assert!(opts.spawn_env.contains(&(OsString::from("AH_TEST_ENV"), OsString::from("1"))));
     assert!(opts.spawn_env.contains(&(
@@ -1915,8 +1915,12 @@ fn direct_noninteractive_acp_launcher_does_not_advertise_prompt_subscriber() {
 /// @tag cli
 /// @tag unit
 #[test]
-#[serial_test::parallel(env)]
+#[serial_test::serial(env)]
 fn test_an_empty_starts_role_prompt_rides_its_first_follow_up_once() {
+    let _env = crate::test_env::EnvSnapshot::take();
+    // Resolving a role writes the built-in Extensions' on-disk copies into
+    // `$AH_HOME/cache/builtin-extensions`: this test's own.
+    let _profile = crate::test_env::TestUserProfile::enter();
     let mut args = AgentStartArgs::default_for_vm_provisioning();
     args.role = Some("reviewer".to_string());
     args.prompt = None;
@@ -8220,6 +8224,8 @@ async fn test_mcp_config_tilde_expansion() {
         priority: None,
         allowed_tools: None,
         read_only_workspace: false,
+        blacklist: Vec::new(),
+        mount_ro: Vec::new(),
     };
 
     let result = args
@@ -8371,6 +8377,8 @@ async fn test_mcp_config_absolute_path() {
         priority: None,
         allowed_tools: None,
         read_only_workspace: false,
+        blacklist: Vec::new(),
+        mount_ro: Vec::new(),
     };
 
     let result = args
@@ -11689,6 +11697,8 @@ fn vm_orch_test_args(
         priority: None,
         allowed_tools: None,
         read_only_workspace: false,
+        blacklist: Vec::new(),
+        mount_ro: Vec::new(),
     }
 }
 
@@ -17902,4 +17912,101 @@ fn acp_stdio_is_for_a_local_promptless_acp_launch_only() {
             .expect_err("refused");
         assert!(error.to_string().contains("--acp-stdio"), "{error}");
     }
+}
+
+/// `--blacklist` and `--mount-ro` (the REST server's launch surface for a task's
+/// `sandbox.blacklist-paths` and `sandbox.ro-paths`) reach the launch, and a
+/// launch that could not enforce them is refused rather than started without
+/// them: off the Linux sandbox, a hidden path outside the static posture (which
+/// alone hides), and an entry that is not one absolute directory.
+#[test]
+#[serial_test::parallel(env)]
+fn blacklist_and_mount_ro_reach_the_launch_or_are_refused() {
+    use crate::sandbox::SandboxModeArg::{Dynamic, Static};
+    let args = capture_test_args(
+        "claude",
+        &[
+            "--sandbox-mode",
+            "static",
+            "--blacklist",
+            "/srv/root",
+            "--mount-ro",
+            "/srv/root/own-trace",
+            "--mount-rw",
+            "/srv/root/own-report",
+        ],
+    );
+    assert_eq!(args.blacklist, vec![PathBuf::from("/srv/root")]);
+    assert_eq!(args.mount_ro, vec![PathBuf::from("/srv/root/own-trace")]);
+
+    let problem = |linux: bool, mode, blacklist: &[&str], mount_ro: &[&str]| {
+        let paths = |list: &[&str]| list.iter().map(PathBuf::from).collect::<Vec<_>>();
+        sandbox_path_classes_problem(linux, mode, &paths(blacklist), &paths(mount_ro))
+    };
+    assert_eq!(
+        problem(true, Static, &["/srv/root"], &["/srv/root/own-trace"]),
+        None
+    );
+    assert_eq!(
+        problem(false, Dynamic, &[], &[]),
+        None,
+        "nothing asked, nothing refused"
+    );
+    assert_eq!(
+        problem(true, Dynamic, &[], &["/srv/root/own-trace"]),
+        None,
+        "a read-only bind works in both postures"
+    );
+    for (linux, mode, blacklist, mount_ro, expected) in [
+        (false, Static, &["/srv/root"][..], &[][..], "Linux sandbox"),
+        (false, Static, &[][..], &["/srv/x"][..], "Linux sandbox"),
+        (true, Dynamic, &["/srv/root"][..], &[][..], "static posture"),
+        (
+            true,
+            Static,
+            &["~/.ssh"][..],
+            &[][..],
+            "not an absolute path",
+        ),
+        (true, Static, &[][..], &["/srv/root/../etc"][..], "'..'"),
+        (true, Static, &["/"][..], &[][..], "root directory"),
+    ] {
+        let refused = problem(linux, mode, blacklist, mount_ro).unwrap_or_else(|| {
+            panic!("{blacklist:?} {mount_ro:?} on linux={linux} {mode:?} was accepted")
+        });
+        assert!(refused.contains(expected), "{refused}");
+    }
+}
+
+/// What `ah agent start`'s Linux sandbox binds read-only: the granted data
+/// sources, the workspace under `--read-only-workspace`, and every `--mount-ro`
+/// path (a REST task's `ro-paths`), each once, in that order.
+#[test]
+#[serial_test::parallel(env)]
+fn the_sandbox_binds_the_data_sources_the_read_only_workspace_and_every_mount_ro_path_read_only() {
+    let data = vec![PathBuf::from("/srv/data")];
+    let mount_ro = vec![
+        PathBuf::from("/srv/traces/own"),
+        PathBuf::from("/srv/manuals"),
+    ];
+    let workspace = std::path::Path::new("/ws");
+    assert_eq!(
+        sandbox_read_only_paths(&data, Some(workspace), &mount_ro),
+        vec![
+            PathBuf::from("/srv/data"),
+            PathBuf::from("/ws"),
+            PathBuf::from("/srv/traces/own"),
+            PathBuf::from("/srv/manuals")
+        ]
+    );
+    assert_eq!(
+        sandbox_read_only_paths(&[], None, &mount_ro),
+        mount_ro,
+        "--mount-ro alone"
+    );
+    assert_eq!(
+        sandbox_read_only_paths(&data, None, &[]),
+        data,
+        "no --mount-ro, as before"
+    );
 }

@@ -2186,6 +2186,9 @@ fn opencode_placeholder_uses_operator_alias_in_inline_provider_config() {
 
 // REST provider credential transport tests (`executor/tests/credential_transport.rs`).
 mod credential_transport;
+// Every REST first-launch test drives a POSIX shell `ah` stub and is gated to
+// Unix or Linux, so on Windows the module would hold only unused fixtures.
+#[cfg(unix)]
 mod managed_launch;
 
 #[test]
@@ -4640,6 +4643,8 @@ async fn a_relaunch_keeps_the_sessions_sandbox_and_tool_allow_list() -> anyhow::
         mode: Some(ah_rest_api_contract::SandboxMode::Static),
         read_only_workspace: Some(true),
         allow_network: Some(false),
+        blacklist_paths: vec!["/srv/traces".to_string()],
+        ro_paths: vec!["/srv/traces/own".to_string()],
         ..SandboxConfig::default()
     });
     let id = store.create_session(&request).await?.pop().expect("session");
@@ -4669,6 +4674,16 @@ async fn a_relaunch_keeps_the_sessions_sandbox_and_tool_allow_list() -> anyhow::
         "{args:?}"
     );
     assert_eq!(value_of("--allow-network").as_deref(), Some("false"));
+    assert_eq!(
+        value_of("--blacklist").as_deref(),
+        Some("/srv/traces"),
+        "{args:?}"
+    );
+    assert_eq!(
+        value_of("--mount-ro").as_deref(),
+        Some("/srv/traces/own"),
+        "{args:?}"
+    );
     Ok(())
 }
 
@@ -5906,6 +5921,8 @@ async fn task_executor_launch_args_carry_the_tool_allow_list_and_sandbox_posture
         rw_paths: vec!["/srv/report".to_string()],
         read_only_workspace: Some(true),
         allow_network: Some(false),
+        blacklist_paths: vec!["/srv/traces".to_string(), "/home/operator".to_string()],
+        ro_paths: vec!["/srv/traces/own".to_string()],
         ..SandboxConfig::default()
     });
 
@@ -5928,6 +5945,12 @@ async fn task_executor_launch_args_carry_the_tool_allow_list_and_sandbox_posture
     let Some(ah_cli::Commands::Claude(claude)) = parsed.command else {
         panic!("expected the claude launcher");
     };
+    // The launch the launcher builds from these flags, taken before the
+    // assertions below move fields out of them.
+    let start = claude
+        .common
+        .clone()
+        .into_agent_start_args(ah_domain_types::AgentSoftware::Claude)?;
     assert_eq!(claude.common.allowed_tools.map(|list| list.0), Some(tools));
     assert_eq!(
         claude.common.sandbox_mode,
@@ -5938,6 +5961,22 @@ async fn task_executor_launch_args_carry_the_tool_allow_list_and_sandbox_posture
         vec![std::path::PathBuf::from("/srv/report")]
     );
     assert!(claude.common.read_only_workspace);
+    // Before they were emitted, a task's `blacklist-paths` was stored on the
+    // session and hid nothing.
+    assert_eq!(
+        claude.common.blacklist,
+        vec![
+            std::path::PathBuf::from("/srv/traces"),
+            std::path::PathBuf::from("/home/operator")
+        ]
+    );
+    assert_eq!(
+        claude.common.mount_ro,
+        vec![std::path::PathBuf::from("/srv/traces/own")]
+    );
+    // And they reach the launch the launcher builds.
+    assert_eq!(start.blacklist, claude.common.blacklist);
+    assert_eq!(start.mount_ro, claude.common.mount_ro);
 
     // No list and the default posture: no flags, as before.
     let plain = session_store.create_session(&make_request()).await?.pop().unwrap();
@@ -15819,11 +15858,15 @@ async fn upsert_org_telemetry_fragment(
     Ok(())
 }
 
-/// The fake secrets of the M6 executor test.
+/// The fake secrets of the M6 executor test (Unix-only, as is
+/// [`m6_received_anywhere`]).
+#[cfg(unix)]
 const M6_ENV_SECRET: &str = "ghp_m6fakeexecutorsecret0123456789abcd";
+#[cfg(unix)]
 const M6_FILE_SECRET: &str = "m6-fake-executor-file-secret";
 
 /// Whether `needle` appears in any header value or body `receiver` got.
+#[cfg(unix)]
 fn m6_received_anywhere(receiver: &ah_otel::test_support::OtlpHttpReceiver, needle: &str) -> bool {
     let headers = receiver
         .trace_request_headers()
