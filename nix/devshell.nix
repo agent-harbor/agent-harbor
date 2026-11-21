@@ -24,6 +24,10 @@
       # file for why not all of util-linux).
       flockOnly = import ./flock-only.nix { inherit pkgs; };
 
+      # Pester 5 for the Windows install script's unit tests under pwsh
+      # (tests/install-script-windows); exported as AH_PESTER_MODULE below.
+      pester = import ./pester.nix { inherit pkgs; };
+
       # Use the regular nixpkgs input from nixos-modules for packages that require Swift
       # The current pkgs comes from nixpkgs-unstable which may have versions not in cache
       # See: https://github.com/NixOS/nixpkgs/pull/350674 (mpv Swift requirement)
@@ -80,6 +84,7 @@
         playwrightTools
         nativeBuildTools
         dataProcessingTools
+        cloudLauncherValidators
         # Multi-Version-Agent-Compatibility M3: per-version claude-code /
         # codex derivations, keyed by version string, plus a symlinkJoin
         # that exposes bin/{claude,codex}-<ver> alongside the pinned
@@ -229,6 +234,7 @@
         ++ playwrightTools
         ++ nativeBuildTools
         ++ dataProcessingTools
+        ++ cloudLauncherValidators
         ++ pythonCompressionLibs
         ++ [
           rustToolchain
@@ -433,11 +439,17 @@
           # Only expose the static multi-call binary for empty-root tests.
           # BusyBox's applet links must not shadow real dpkg-deb/coreutils in
           # the build environment (notably electron-builder's package tools).
+          # dash: Debian's and Ubuntu's /bin/sh, under which the served install
+          # script must run (`curl ... | sh`, tests/install-script-*-test).
+          pkgs.dash
           (pkgs.runCommand "ah-background-test-shell" { } ''
             mkdir -p "$out/bin"
             ln -s ${pkgs.pkgsStatic.busybox}/bin/busybox "$out/bin/busybox"
           '')
           pkgs.qemu # qemu-system-*, qemu-img
+          # The guest-session runtime (Batch K2c-2) runs each guest's QEMU in
+          # a network namespace of its own made by `pasta`.
+          pkgs.passt
           pkgs.openssh # ssh, scp, ssh-keygen
           # System monitoring tools for performance tests
           pkgs.procps # ps, top, etc. for memory monitoring
@@ -651,6 +663,9 @@
         if isLinux then
           ''
             ${detectChromiumRevision}
+            # The Pester module the Windows install script's unit tests
+            # import (just test-install-script-windows-unit; nix/pester.nix).
+            export AH_PESTER_MODULE="${pester}/Pester.psd1"
             export PLAYWRIGHT_LAUNCH_OPTIONS_EXECUTABLE_PATH="${pkgs.playwright-driver.browsers}/chromium-$CHROMIUM_REV/chrome-linux64/chrome"
             export PLAYWRIGHT_CHROMIUM_EXECUTABLE="${pkgs.playwright-driver.browsers}/chromium-$CHROMIUM_REV/chrome-linux64/chrome"
             export PUPPETEER_EXECUTABLE_PATH="${pkgs.chromium}/bin/chromium"

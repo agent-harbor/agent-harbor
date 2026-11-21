@@ -465,7 +465,23 @@ Label details:
   ([Plan cost](Credentials-Management.md#mas-plan-cost)). Every plan in the
   prior table has a real cost from the session's first request.
 - **Runway.** `⟳ <duration>` is the time until the binding window reaches the
-  rotation point; `⟳ resets <duration>` when the window resets first.
+  rotation point; `⟳ resets <duration>` when the window resets first. The
+  viewer renders what the hub serves of the session's account
+  ([Account-Limits-Dashboard.md § Runway](Account-Limits-Dashboard.md#al-areq13))
+  and works out no rate or runway itself (approved by the operator on
+  2026-11-20). The session's account is the one that
+  served its latest request (the usage record's `account`), looked up in
+  `GET /api/v1/account-limits`, which the viewer reads again every 30 seconds
+  and when the account popup opens. `<duration>` is the served `exhausts_at`
+  of the account's `binding` window less the viewer's clock; with no binding
+  window, or with a hub that serves no runway, `<duration>` is the time to the
+  account's nearest reset ahead of its account-wide 5-hour and weekly windows;
+  while one of them is limited it is the time to the last of their resets, in
+  `color:error`. The segment is not shown while the account has none of these
+  windows or none with a reset ahead, before a request names the account, with
+  no hub to read it from (a local capture, the replay viewer), and until the
+  hub's first answer; a hub that stops answering leaves the last answer in
+  place. The durations are the account limits page's (`1h40m`, `2h`, `<1m`).
 - **Leader caption.** `<leader>` is the key the operator types: `Ctrl+6`, or
   `Ctrl+Shift+6` in hosts that deliver only the shifted form (LRK-AREQ2).
   `<leader> then key` says that the post-leader key shown before a label is
@@ -983,12 +999,29 @@ Serves: SVSB-AREQ7.
 Title `Account`.
 
 The runway segment's click, the leader followed by `a`
-(`keys:show-account-popup`) and the command palette open it.
+(`keys:show-account-popup`) and the command palette open it (approved by the
+operator on 2026-11-20). The popup is
+**offered** while a hub serves the session's account (a remote-proxy launch):
+only then does the leader-mode row list `a Account`, the palette list "Show
+the session's account", and the follower act. It is not offered in the `.ahr`
+replay viewer, whose leader-mode row lists `c Context`, `$ Cost` and
+`Esc Cancel` only, nor with a local capture. Opening it asks the hub again for
+the account's limits and for the alternates.
 
 - The active account, its plan, and each window with utilization, reset time,
   burn rate and runway
   ([Account-Limits-Dashboard.md § Runway](Account-Limits-Dashboard.md#al-areq13)).
+  The windows are the account-wide ones the hub serves, the 5-hour window, the
+  weekly window, then a daily or monthly one; each reads `Used`, `Resets in`
+  and, for the 5-hour and weekly windows, the fleet's `Burn rate` and `Runway`
+  as served (`unknown` where the hub states no figure).
 - The alternates the proxy would pick next, with their headroom.
+  (Approved by the operator on 2026-11-20.) The accounts
+  `GET /api/v1/account-picker?sessionId=…` serves as selectable (not the
+  session's own, not limited, not denied by policy, not unavailable), in the
+  order it serves them, each with its plan, the remaining share of its
+  binding window and that window's reset. A session launched with a named
+  account (`pinned`) lists none and says so.
 - A **Switch Account** button
   ([Remote-LLM-Proxy-Account-Selection.md § Operator-initiated switch](Remote-LLM-Proxy-Account-Selection.md#operator-initiated-switch)).
   It opens the [account picker](Credentials-Management.md#account-picker) with
@@ -1019,6 +1052,47 @@ with `target_account` for an account, or `strategy` for an Auto entry
 ([REST API § Switch Session Account](REST-Service/API.md#switch-session-account)).
 A refusal (`pinned`, `no_alternate`, `target_not_permitted`) is shown in words
 in the popup, and the session stays on its account.
+
+**Details of the Switch Account button (M7b).** Approved by the operator on
+2026-11-20.
+
+- The **Switch Account** button is the popup's first row, so it is in view
+  when the popup opens: `[ Switch Account ]` at the left. A click on it, or
+  `Enter` wherever the popup is scrolled to, opens the picker. A session
+  launched with a named account shows the label muted and, at the right,
+  `pinned`; neither the click nor `Enter` does anything then. The button is
+  offered once the hub has listed the session's account (the picker needs
+  its agent).
+- The picker is the dialog of TPK-AREQ1 in the modal style, titled
+  `Account · <agent>`, over the popup, which stays open under it. While it
+  is open it takes every key and click, a click outside it does nothing, and
+  `Esc` on the list closes it (the popup remains). Opening it asks for the
+  context breakdown whose cost the confirmation states.
+- The cost line has the stem `The next request rewrites the cached prefix:`
+  before each of its forms, `about ~$0.0792 if the cache is warm` (the
+  figure from the breakdown's `costIfColdMicroUsd`, four decimals below a
+  dollar as the breakdown's `Cost if cold` row words it), `counting…`,
+  `cost not known` and `the cache has expired: no extra cost`. The breakdown
+  being unavailable, refused, or serving no cost is `cost not known`; the
+  cache having expired (its `expired` flag, or its `expiresInMs` counted
+  down against the viewer's clock) is the last form even when the answer has
+  a cost. The line is redrawn while the confirmation shows, so a breakdown
+  that arrives replaces `counting…`.
+- What became of the switch is a note under the button: `switching…` while
+  the request is awaited, `Switched to <account>: the next request uses it`
+  after a `200` (the popup then asks the hub for the limits and the
+  alternates again, and the account heading and the row's runway follow with
+  the session's next request), and after a refusal or a failure `Not
+switched: <reason>` and `The session stays on its account`. The reasons are
+  the viewer's own words for `pinned` (`the session was launched with a named
+account`), `no_alternate` (`no other account is permitted and not limited`),
+  `target_not_permitted` (`that account cannot be used now`), `400`
+  (`the hub refused the request`, or `the proxy host does not serve that
+strategy`), `429` (`another switch is in progress, try again`), `502`
+  (`the proxy answered with an error`), `503` (`no proxy is serving this
+session`), `504` (`the proxy did not answer in time`), any other status
+  (`the hub answered HTTP <status>`) and no answer (`the hub did not
+answer`). The note stays until the popup is opened again.
 
 ### Version popup
 
@@ -1351,8 +1425,10 @@ the panel for it, so the panel popup never scrolls.
   implements. `crates/ah-tui/src/switchable.rs` (`SwitchableSession`) and
   `crates/ah-tui/src/viewer.rs` (`ViewerContextBreakdown`, the `.ahr` replay
   viewer) each hold the one open popup and route keys and clicks to it.
-  `viewer.rs` also holds the replay viewer's leader mode (LRK-AREQ9) and
-  hands its caption and leader-mode row to the view model;
+  `viewer.rs` also holds the replay viewer's leader mode (LRK-AREQ9) in
+  `ReplayViewer`, which routes its keys and mouse apart from the terminal
+  `ViewerEventLoop` draws on, and hands its caption and leader-mode row to the
+  view model;
   `crates/ah-tui/src/replay.rs` reads the recording's `session_metadata`
   event and receives the local version from the `ah` binary for the replay
   viewer's version popup.

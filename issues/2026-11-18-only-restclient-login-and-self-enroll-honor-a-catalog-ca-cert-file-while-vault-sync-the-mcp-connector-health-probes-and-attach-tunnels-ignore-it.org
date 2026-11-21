@@ -1,0 +1,49 @@
+#+TITLE: Only RestClient, the login session exchange and self-enroll honor a catalog entry's ca_cert_file; vault sync, the MCP connector, health probes and the attach tunnels ignore it
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-18
+  :observed_in: agent-harbor branch =cloud-launchers= (One-Click-Cloud-Launchers M2, uncommitted at the time of recording; code read, not a measured run)
+  :area: =crates/ah-rest-client/src/trust.rs=, =crates/ah-cli/src/server_catalog.rs= (=load_catalog=), the =reqwest= clients of the CLI and the daemon
+  :END:
+
+* Expected
+
+  =specs/Configuration.md=, "Connected REST Servers", says that =ca_cert_file= of
+  a =[servers.<name>]= entry is a PEM CA trusted for that server's HTTPS in
+  addition to the system roots. A hub that runs with =tls_mode = "internal-ca"=
+  (=specs/One-Click-Cloud-Launchers.md=, "Automatic TLS Provisioning") is only
+  reachable over HTTPS through that CA, so every connection the CLI and the
+  daemon make to the server should honor it.
+
+* Observed
+
+  The CA is registered per origin with =ah_rest_client::trust= when the CLI
+  loads the catalog and when the daemon parses it. Only the code that builds its
+  client from that registry trusts it:
+
+  - =RestClient= (so the REST commands and the daemon's upstream pool),
+  - the =ah login= session exchange and refresh (=trust::client_builder=),
+  - the fleet self-enroll mint.
+
+  Other =reqwest= clients are built with the system roots only and never read
+  the registry, so against a hub with an internal CA they fail the TLS
+  handshake with an unknown-issuer error: the vault sync transport, the MCP
+  connector, the health probes and the attach tunnels. The fleet QUIC
+  connection is not affected, since it authenticates with the hub's SVID CA.
+
+* Cause
+
+  The registry was added to the clients M2 needed (login, REST, self-enroll)
+  and not to every client that dials a catalog server. There is no shared
+  constructor for "an HTTP client for a catalog server", so each call site
+  builds its own.
+
+* Fix
+
+  Build every client that dials a catalog server from =trust::client_builder=
+  (or give the call sites one helper that does), and add a test per call site
+  that reaches an HTTPS address whose certificate only the catalog CA vouches
+  for. Alternatively, specify which of those paths are out of scope for a hub
+  with an internal CA and say so in =specs/Configuration.md=.

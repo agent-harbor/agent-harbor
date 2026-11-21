@@ -523,9 +523,158 @@ fn path_selection(
             ));
         }
     }
+    let declared = data.membership.repositories.get(repository).map(|entry| &entry.path_inputs);
+    let inputs = match declared {
+        Some(declared) => path_inputs(declared, &paths.prefixes),
+        None => Vec::new(),
+    };
+    for input in &inputs {
+        if directories.binary_search_by(|d| d.as_str().cmp(input)).is_err() {
+            let commit = data.pins.get(repository).map(String::as_str).unwrap_or("?");
+            return Err(ProtocolError::new(
+                ErrorCode::UnknownPath,
+                format!(
+                    "build input {input:?} that {repository}'s path-inputs declare for the \
+                     selected prefixes names no directory of the repository at commit {commit}"
+                ),
+            ));
+        }
+    }
     Ok(PlannedPathSelection {
         repository: repository.to_string(),
         prefixes: paths.prefixes.clone(),
         isolation: PathIsolation::FocusOnly,
+        inputs,
     })
+}
+
+/// Whether `path` is `directory` or lies below it (`/`-separated, no
+/// trailing `/`).
+fn within(path: &str, directory: &str) -> bool {
+    path == directory || path.strip_prefix(directory).is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// The build inputs of `prefixes` by the membership's `path-inputs`: the
+/// inputs of every declared directory that holds a selected path or lies
+/// below one, transitively over the inputs it adds, without the paths a
+/// prefix (or another input) already covers. Sorted and unique.
+fn path_inputs(declared: &BTreeMap<String, Vec<String>>, prefixes: &[String]) -> Vec<String> {
+    let trim = |path: &str| path.strip_suffix('/').unwrap_or(path).to_string();
+    let selected: Vec<String> = prefixes.iter().map(|prefix| trim(prefix)).collect();
+    let mut covered: BTreeSet<String> = selected.iter().cloned().collect();
+    let mut queue: VecDeque<String> = selected.into_iter().collect();
+    while let Some(path) = queue.pop_front() {
+        for (directory, inputs) in declared {
+            let directory = trim(directory);
+            if !(within(&path, &directory) || within(&directory, &path)) {
+                continue;
+            }
+            for input in inputs {
+                let input = trim(input);
+                if covered.insert(input.clone()) {
+                    queue.push_back(input);
+                }
+            }
+        }
+    }
+    let prefixes: BTreeSet<String> = prefixes.iter().map(|prefix| trim(prefix)).collect();
+    // An input below another selected or input directory is held with it.
+    covered
+        .iter()
+        .filter(|path| !prefixes.contains(*path))
+        .filter(|path| !covered.iter().any(|other| other != *path && within(path, other)))
+        .cloned()
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    //! # Mocks
+    //!
+    //! None: `plan_from` is a pure function of the snapshot's data, which is
+    //! written here as `resolve` would record it.
+
+    use super::*;
+
+    fn data(path_inputs: &str) -> SnapshotData {
+        let text = format!(
+            "[repositories.mono]\npath = \"mono\"\nurl = \"u\"\n\
+             [repositories.mono.path-inputs]\n{path_inputs}\n\
+             [projects.all]\nrepositories = [\"mono\"]\n"
+        );
+        SnapshotData {
+            membership_path: DEFAULT_MEMBERSHIP_PATH.to_string(),
+            membership: Membership::parse(&text).expect("membership"),
+            pins: BTreeMap::from([("mono".to_string(), "a".repeat(40))]),
+            track: BTreeMap::new(),
+            directories: BTreeMap::from([(
+                "mono".to_string(),
+                [
+                    "libs",
+                    "libs/core",
+                    "libs/util",
+                    "packages",
+                    "packages/alpha",
+                    "packages/alpha/src",
+                    "packages/beta",
+                    "tools",
+                ]
+                .iter()
+                .map(|d| d.to_string())
+                .collect(),
+            )]),
+        }
+    }
+
+    fn plan_paths(data: &SnapshotData, prefixes: &[&str]) -> Result<Plan, ProtocolError> {
+        plan_from(
+            data,
+            "sha256:x",
+            &["all".to_string()],
+            Some(&["mono".to_string()]),
+            Some(&PathSelection {
+                repository: "mono".to_string(),
+                prefixes: prefixes.iter().map(|p| p.to_string()).collect(),
+            }),
+        )
+    }
+
+    /// NSP6: a path selection's plan reports the declared build inputs of
+    /// its prefixes, transitively, for a declared directory holding a prefix
+    /// or lying below one, without what a prefix already covers.
+    #[test]
+    fn path_selection_reports_declared_build_inputs() {
+        let data = data(
+            "\"packages/alpha\" = [\"libs/core\"]\n\"libs/core\" = [\"libs/util\"]\n\
+             \"packages/beta\" = [\"tools\"]\n",
+        );
+        let inputs = |prefixes: &[&str]| {
+            plan_paths(&data, prefixes)
+                .expect("plan")
+                .path_selection
+                .expect("selection")
+                .inputs
+        };
+        assert_eq!(inputs(&["packages/alpha"]), ["libs/core", "libs/util"]);
+        // A prefix below a declared directory needs what it needs.
+        assert_eq!(inputs(&["packages/alpha/src"]), ["libs/core", "libs/util"]);
+        // A prefix above declared directories needs what each needs.
+        assert_eq!(inputs(&["packages"]), ["libs/core", "libs/util", "tools"]);
+        // What a prefix covers is not an input.
+        assert_eq!(inputs(&["packages/alpha", "libs"]), Vec::<String>::new());
+        assert_eq!(inputs(&["packages/beta"]), ["tools"]);
+        assert_eq!(inputs(&["tools"]), Vec::<String>::new());
+    }
+
+    /// NSP6: a declared input the repository lacks at the pinned commit is
+    /// refused with `unknown-path`, naming it.
+    #[test]
+    fn a_missing_build_input_is_unknown_path() {
+        let data = data("\"packages/alpha\" = [\"libs/gone\"]\n");
+        let error = plan_paths(&data, &["packages/alpha"]).expect_err("refused");
+        assert_eq!(error.code, ErrorCode::UnknownPath, "{error:?}");
+        assert!(error.message.contains("libs/gone"), "{error:?}");
+        // The negative control: a prefix that needs nothing plans.
+        assert!(plan_paths(&data, &["packages/beta"]).is_ok());
+    }
 }

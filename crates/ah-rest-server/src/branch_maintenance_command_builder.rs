@@ -451,6 +451,28 @@ fn layer4_command(invocation: &Layer4CommandInvocation) -> std::process::Command
     command
 }
 
+/// Hand the child the daemon key of the database its
+/// [`STARTING_POINT_DB_URL_ENV`] names, when this process holds one
+/// (`ah_local_db::daemon_db_key`). A handoff that cannot be prepared fails
+/// the run: the child would meet an encrypted file without a key.
+#[cfg(unix)]
+fn hand_database_key(
+    command: &mut std::process::Command,
+    invocation: &Layer4CommandInvocation,
+) -> Result<Option<ah_core::daemon_db_key_handoff::ChildKeyHandoff>, String> {
+    let Some(database) = invocation
+        .env
+        .iter()
+        .find(|(key, _)| key == STARTING_POINT_DB_URL_ENV)
+        .and_then(|(_, url)| url.to_str())
+        .and_then(ah_local_db::sqlite_file_of_url)
+    else {
+        return Ok(None);
+    };
+    ah_core::daemon_db_key_handoff::hand_daemon_database_key_to_child(command, &database)
+        .map_err(|error| format!("cannot hand the database key to ah vm starting-point: {error}"))
+}
+
 #[derive(Debug, Default)]
 struct StdLayer4StartingPointCommandRunner;
 
@@ -461,7 +483,13 @@ impl Layer4StartingPointCommandRunner for StdLayer4StartingPointCommandRunner {
         invocation: Layer4CommandInvocation,
     ) -> Result<Layer4CommandOutput, String> {
         tokio::task::spawn_blocking(move || {
-            layer4_command(&invocation)
+            let mut command = layer4_command(&invocation);
+            // SDS3 decision 3c: the child opens the daemon's database, so a
+            // daemon that keyed it hands it the key on an inherited pipe
+            // (nothing when the database is plaintext or not this process's).
+            #[cfg(unix)]
+            let _key_handoff = hand_database_key(&mut command, &invocation)?;
+            command
                 .reliable_output()
                 .map(|output| Layer4CommandOutput {
                     success: output.status.success(),

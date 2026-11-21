@@ -29,10 +29,14 @@
 # Key directories scanned (all files are scanned, but these are the most
 # likely locations for Nix-leaked paths):
 #   - Contents/MacOS/*                    (Electron main process)
-#   - Contents/Resources/cli/*            (ah, codex, codex-acp, claude-code-acp)
+#   - Contents/Resources/cli/*            (ah, codex, codex-code-mode-host, codex-acp, claude-code-acp)
 #   - Contents/Extensions/AgentHarborFSKitExtension.appex/Contents/MacOS/*
 #   - Contents/Resources/sandbox-tools/bin/* and .../lib/*
 #   - Contents/Frameworks/**              (Electron framework binaries)
+#
+# Load commands are not the only way to depend on the store: a Nix wrapper
+# names its exec target as a string. scripts/stage-macos-ai-agents.sh rejects
+# those for the agents when the bundle is staged.
 #
 # References:
 #   - Mach-O file format: https://developer.apple.com/documentation/kernel/mach-o

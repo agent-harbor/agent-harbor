@@ -5,12 +5,14 @@
  * TaskHealthChips component (Session-Analytics M4).
  *
  * Renders the two session-health chips on the Task Details header:
- * - **⛨ N halts prevented** — deep-links to the Session Analytics session view.
- * - **◳ N changes recorded · S MB** — opens the AgentHarborFS Snapshot Browser.
+ * - **N halts prevented** — deep-links to the Session Analytics session view
+ *   (no symbol before the count, the operator 2026-11-19, as the TUI's row).
+ * - **N changes recorded · S MB** — opens the AgentHarborFS Snapshot Browser
+ *   (no symbol before the count either, the operator 2026-11-19).
  *
  * Pure view: all counts/labels/deep-link intents come from the
  * `task-health-chips-vm` ViewModel; this component maps semantic state to
- * glyphs + styling and forwards activation as a navigation intent.
+ * styling and forwards activation as a navigation intent.
  */
 
 import { Show } from 'solid-js';
@@ -19,11 +21,6 @@ import type {
   TaskHealthChips as TaskHealthChipsVM,
   HealthChipNavIntent,
 } from '../../viewmodel/task-health-chips-vm.js';
-
-const CHIP_GLYPH = {
-  'halts-prevented': '⛨', // ⛨
-  'changes-recorded': '◳', // ◳
-} as const;
 
 export interface TaskHealthChipsProps {
   /** The derived chips from `deriveTaskHealthChips`. */
@@ -35,6 +32,11 @@ export interface TaskHealthChipsProps {
    * halts prevented and the snapshots recorded only when relevant).
    */
   hideEmpty?: boolean;
+  /**
+   * Only one of the chips: the instructions card's centre group shows each
+   * in its own place (the operator, 2026-11-19).
+   */
+  only?: 'halts' | 'changes';
 }
 
 export const TaskHealthChips = (props: TaskHealthChipsProps) => {
@@ -46,7 +48,11 @@ export const TaskHealthChips = (props: TaskHealthChipsProps) => {
       class="flex min-w-0 flex-shrink-0 flex-wrap items-center gap-1 sm:gap-2"
       data-testid="task-health-chips"
     >
-      <Show when={!props.hideEmpty || props.chips.haltsPrevented.count > 0}>
+      <Show
+        when={
+          props.only !== 'changes' && (!props.hideEmpty || props.chips.haltsPrevented.count > 0)
+        }
+      >
         <button
           type="button"
           class={chipClass}
@@ -57,11 +63,12 @@ export const TaskHealthChips = (props: TaskHealthChipsProps) => {
           aria-label={props.chips.haltsPrevented.label}
           onClick={() => props.onActivate(props.chips.haltsPrevented.nav)}
         >
-          <span aria-hidden="true">{CHIP_GLYPH['halts-prevented']}</span>
-          <span class="hidden sm:inline">{props.chips.haltsPrevented.label}</span>
+          <span>{props.chips.haltsPrevented.label}</span>
         </button>
       </Show>
-      <Show when={!props.hideEmpty || props.chips.changesRecorded.count > 0}>
+      <Show
+        when={props.only !== 'halts' && (!props.hideEmpty || props.chips.changesRecorded.count > 0)}
+      >
         <button
           type="button"
           class={chipClass}
@@ -72,8 +79,7 @@ export const TaskHealthChips = (props: TaskHealthChipsProps) => {
           aria-label={props.chips.changesRecorded.label}
           onClick={() => props.onActivate(props.chips.changesRecorded.nav)}
         >
-          <span aria-hidden="true">{CHIP_GLYPH['changes-recorded']}</span>
-          <span class="hidden sm:inline">{props.chips.changesRecorded.label}</span>
+          <span>{props.chips.changesRecorded.label}</span>
         </button>
       </Show>
     </div>

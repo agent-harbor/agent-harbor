@@ -22,11 +22,13 @@
 import type {
   ApproveBudgetRequest,
   ApproveBudgetResponse,
+  BudgetAncestorLevel,
   BudgetPauseState,
   BudgetSpendShare,
   InboxBudgetSpend,
   InboxItem,
   SpendApprovalRefusal,
+  SpendTopUpGap,
 } from '@agent-harbor/rest-client';
 
 const MICRODOLLARS_PER_DOLLAR = 1_000_000;
@@ -250,6 +252,20 @@ export type ParsedTopUp =
   | { ok: false; error: string };
 
 /**
+ * A budget amount the operator types back and that still clears what it
+ * names: USD rounded up to the cent (`+$2.05` for 2,040,001 microdollars),
+ * tokens as a count in the grammar (`+40001t`).
+ */
+export function topUpText(unit: 'usd' | 'tokens', amount: number): string {
+  if (unit === 'usd') {
+    const cents = Math.ceil(amount / 10_000);
+    const dollars = cents / 100;
+    return `+$${Number.isInteger(dollars) ? dollars : dollars.toFixed(2)}`;
+  }
+  return `+${amount}t`;
+}
+
+/**
  * Read a custom top-up in the CLI's `--approve-budget` grammar
  * (specs/Spend-Circuit-Breakers.md § "CLI: `ah session resume <id>
  * --approve-budget <delta>`"; `ApproveBudgetRequest::from_delta` on the
@@ -258,7 +274,12 @@ export type ParsedTopUp =
  * tokens. Dollars are exact to the microdollar. The unit must be the
  * ceiling's (`unit`), which the server checks too.
  */
-export function parseTopUp(text: string, unit: string, reason?: string): ParsedTopUp {
+export function parseTopUp(
+  text: string,
+  unit: string,
+  reason?: string,
+  ceiling = 'The tripped ceiling',
+): ParsedTopUp {
   const fail = (error: string): ParsedTopUp => ({ ok: false, error });
   const grammar =
     'write +$50, +$12.50 or +50usd to raise a USD ceiling, $150 to set it, or +2M-tokens, +500k-tokens or +20000t to raise a token ceiling';
@@ -292,7 +313,7 @@ export function parseTopUp(text: string, unit: string, reason?: string): ParsedT
   if (amount > BigInt(Number.MAX_SAFE_INTEGER)) return fail(`"${trimmed}" is too large`);
   if (parsedUnit !== unit) {
     const ceilingUnit = unit === 'usd' ? 'USD' : unit === 'tokens' ? 'tokens' : unitLabel(unit);
-    return fail(`The tripped ceiling is in ${ceilingUnit}: enter a ${unitLabel(unit)} top-up`);
+    return fail(`${ceiling} is in ${ceilingUnit}: enter a ${unitLabel(unit)} top-up`);
   }
   const trimmedReason = reason?.trim();
   return {
@@ -306,11 +327,124 @@ export function parseTopUp(text: string, unit: string, reason?: string): ParsedT
   };
 }
 
+/**
+ * How a level reads: `This session`, `Campaign`, `Role`, `Department`,
+ * `Organization`.
+ */
+export function ancestorLevelLabel(level: BudgetAncestorLevel): string {
+  switch (level) {
+    case 'branch':
+      return 'This session';
+    case 'campaign':
+      return 'Campaign';
+    case 'role':
+      return 'Role';
+    case 'department':
+      return 'Department';
+    case 'org':
+      return 'Organization';
+  }
+}
+
+/**
+ * One level the card asks a top-up for, after the server refused an
+ * approval with `spend_ancestor_top_up_required`
+ * (specs/Spend-Circuit-Breakers.md § "CLI: `ah session resume <id>
+ * --approve-budget <delta>`"): an ancestor level, a narrower one (the
+ * session's own), or the tripped level for its other windows. Its label,
+ * the minimum the server named (the largest gap among the level's
+ * re-tripping ceilings), and the text the field starts with (that minimum,
+ * in the grammar). One amount raises each of the level's ceilings that
+ * would trip again.
+ */
+export interface AncestorTopUpField {
+  level: BudgetAncestorLevel;
+  unit: 'usd' | 'tokens';
+  /** `Campaign`, `Organization`, ... */
+  label: string;
+  /** The smallest top-up that clears it, microdollars or tokens. */
+  minimum: number;
+  /** `+$2.05` or `+40001t`. */
+  minimumText: string;
+}
+
+/** The fields of a refusal's gaps, one per level and unit, in the server's order. */
+export function ancestorTopUpFields(gaps: readonly SpendTopUpGap[]): AncestorTopUpField[] {
+  return gaps.map(gap => ({
+    level: gap.level,
+    unit: gap.unit,
+    label: ancestorLevelLabel(gap.level),
+    minimum: gap.minimum,
+    minimumText: topUpText(gap.unit, gap.minimum),
+  }));
+}
+
+/** An approval with its ancestor top-ups, or why the typed amounts are not one. */
+export type ParsedApproval =
+  | { ok: true; request: ApproveBudgetRequest }
+  | { ok: false; error: string };
+
+/**
+ * `request` (the approval the server refused) with an explicit top-up of
+ * each level in `fields`, read from `texts` (keyed by
+ * {@link ancestorFieldKey}) in the Custom Top-Up grammar. An addition must
+ * be in the level's unit and at least the level's minimum. A new ceiling
+ * (`$150`) is sent as `mode: 'set'`: the card does not know the level's
+ * ceiling in force or its spend, so the server checks that the new ceiling
+ * is above both and clears the minimum. A level is never topped up without
+ * the operator's own amount.
+ */
+export function withAncestorTopUps(
+  request: ApproveBudgetRequest,
+  fields: readonly AncestorTopUpField[],
+  texts: Readonly<Record<string, string>>,
+): ParsedApproval {
+  const topUps: NonNullable<ApproveBudgetRequest['topUps']> = [];
+  for (const field of fields) {
+    const text = texts[ancestorFieldKey(field)] ?? '';
+    const parsed = parseTopUp(
+      text,
+      field.unit,
+      undefined,
+      // The branch level reads "This session", so its ceiling is the
+      // session's, not "the this session ceiling".
+      field.level === 'branch'
+        ? "The session's ceiling"
+        : `The ${field.label.toLowerCase()} ceiling`,
+    );
+    if (!parsed.ok) return { ok: false, error: `${field.label}: ${parsed.error}` };
+    if (parsed.request.mode === 'set') {
+      topUps.push({
+        level: field.level,
+        unit: field.unit,
+        mode: 'set',
+        amount: parsed.request.amount,
+      });
+      continue;
+    }
+    if (parsed.request.amount < field.minimum) {
+      return { ok: false, error: `${field.label} needs at least ${field.minimumText}` };
+    }
+    topUps.push({ level: field.level, unit: field.unit, amount: parsed.request.amount });
+  }
+  return { ok: true, request: { ...request, topUps } };
+}
+
+/** The key of an ancestor field's text: its level and unit. */
+export function ancestorFieldKey(field: Pick<AncestorTopUpField, 'level' | 'unit'>): string {
+  return `${field.level}:${field.unit}`;
+}
+
 /** The CLI command that approves `request` for `sessionId` (`ah session resume … --approve-budget …`). */
 export function approveCommand(sessionId: string, request: ApproveBudgetRequest): string {
   const amount = request.unit === 'usd' ? formatTopUpDollars(request.amount) : `${request.amount}t`;
   const delta = request.mode === 'add' ? `+${amount}` : amount;
-  return `ah session resume ${sessionId} --approve-budget '${delta}'`;
+  const topUps = (request.topUps ?? []).map(topUp => {
+    const value = topUp.unit === 'usd' ? formatTopUpDollars(topUp.amount) : `${topUp.amount}t`;
+    const sign = topUp.mode === 'set' ? '' : '+';
+    return ` --top-up '${topUp.level}=${sign}${value}'`;
+  });
+  return `ah session resume ${sessionId} --approve-budget '${delta}'${topUps.join('')}`;
 }
 
 /** What the card says after a refused approval. */
@@ -325,6 +459,11 @@ export interface RefusalMessage {
   command?: string;
   /** Whether the inbox should be read again (the pause changed under the card). */
   refresh: boolean;
+  /**
+   * For `spend_ancestor_top_up_required`: each level the operator must top
+   * up explicitly, with its minimum.
+   */
+  ancestors?: AncestorTopUpField[];
 }
 
 /** The card's message for a refused approval of `request` for `sessionId`. */
@@ -395,6 +534,22 @@ export function refusalMessage(
             refresh: false,
           }
         : { ...base, title: 'This top-up does not resume the session.', refresh: false };
+    case 'spend_ancestor_top_up_required': {
+      const ancestors = ancestorTopUpFields(refusal.topUpGaps ?? []);
+      return {
+        ...base,
+        title:
+          'Raising this budget alone would pause the session again: other budgets of this session are at their limit too. Enter a top-up for each:',
+        ...(ancestors.length > 0 ? { ancestors } : {}),
+        refresh: false,
+      };
+    }
+    case 'spend_top_up_not_required':
+      return {
+        ...base,
+        title: 'A level you topped up does not need it. Remove its top-up and approve again.',
+        refresh: false,
+      };
     default:
       return {
         ...base,
@@ -409,13 +564,17 @@ export function refusalMessage(
 
 /** The card's line after an approval. */
 export function approvedMessage(response: ApproveBudgetResponse): string {
-  const raised =
-    response.unit === 'usd'
-      ? `+${formatTopUpDollars(response.delta)}`
-      : `+${formatTokens(response.delta)} tokens`;
+  const amount = (unit: string, delta: number) =>
+    unit === 'usd' ? `+${formatTopUpDollars(delta)}` : `+${formatTokens(delta)} tokens`;
+  const raised = amount(response.unit, response.delta);
+  const ancestors = (response.ancestors ?? []).map(
+    ancestor =>
+      `${amount(ancestor.unit, ancestor.delta)} on ${budgetScopeLabel(ancestor.scope)} ${budgetWindowLabel(ancestor.window)}`,
+  );
+  const also = ancestors.length > 0 ? ` (and ${ancestors.join(', ')})` : '';
   const resumed = response.resumed.filter(session => session.status !== 'paused_by_budget').length;
   const sessions = resumed === 1 ? '1 session' : `${resumed} sessions`;
-  return `Approved ${raised} by ${response.approvedBy}; ${sessions} resumed.`;
+  return `Approved ${raised}${also} by ${response.approvedBy}; ${sessions} resumed.`;
 }
 
 /**

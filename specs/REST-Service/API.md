@@ -1,6 +1,6 @@
 ## Agent Harbor REST Service — Purpose and Specification
 
-<!-- cspell:words unenroll underutilization -->
+<!-- cspell:words unenroll underutilization readbacks -->
 <!-- cspell:ignore Awork -->
 
 ### Purpose
@@ -1633,9 +1633,38 @@ picker offers one **Auto** entry per strategy
   accepted as an alias of `balanced` and echoed as `balanced`. Both together,
   or a `strategy` the proxy host does not serve, is `400` (`unknown_strategy`
   lists the names it serves, `balanced`, `highest-limit` and `round-robin`).
-  `409 { "reason": "pinned" | "no_alternate" | "target_not_permitted" }`.
+  `409 { "reason": "pinned" | "no_alternate" | "target_not_permitted", "message" }`.
   Semantics in
   [Remote-LLM-Proxy-Account-Selection.md § Operator-initiated switch](../Remote-LLM-Proxy-Account-Selection.md#operator-initiated-switch).
+  - A body of `{}` or no body at all is the default switch (`balanced`). The
+    `400` bodies are `{ "error": "unknown_strategy" | "target_and_strategy" |
+"invalid_request", "message", "strategies": [...] }`; `strategies` lists the
+    names the proxy host serves, `balanced`, `highest-limit` and `round-robin`.
+    A `target_account` is a bare account name of the proxy host's registry
+    (1-64 letters and digits, with single `-` or `_` between them), not an
+    `<agent>:<name>` label.
+  - `[status:proposed]` `target_not_permitted` also answers a target that is limited or unhealthy,
+    that the proxy host does not hold, or that already is the session's
+    account; `no_alternate` answers a strategy that finds no permitted account
+    other than the session's own that is not limited.
+  - `[status:proposed]` The proxy performs the switch, so the route answers only for a session a
+    remote proxy of the caller's organization serves (the hub holds its
+    capture session from the proxy's usage records). `404` for a session that
+    does not exist or that the caller may not act on (never told apart), `401`
+    with no credential, `503 holder_unreachable` when no proxy is polling for
+    the session, when the proxy no longer holds its capture session, or when
+    the session is served by this host's own capture (local MITM) which has no
+    remote proxy to switch, `504 holder_timeout` when the proxy does not
+    answer in 60 seconds, `502 holder_error` for an answer the hub's checks
+    refuse, and `429` (`Retry-After`) when another switch of the session is in
+    progress. The hub records the switch as the session event
+    `SessionAccountSwitched` (reason `operator`) and in the session's account
+    lineage once the proxy has performed it.
+  - The proxy reaches the hub, not the other way: it long-polls `GET
+/api/v1/llm-proxy/switch-requests[?wait=0..30]` and answers each switch on
+    `POST /api/v1/llm-proxy/switch-requests/{id}` with its service token
+    (scope `llm-usage:write`, the token its usage feed uses), as for
+    [the context breakdown's asks](#context-breakdown).
 
 #### Account Picker Items
 
@@ -1956,7 +1985,7 @@ spending rate and its context occupancy
 `ah_llm_cost` from the session's usage records
 ([Usage records](#logs-and-events)). Two routes carry it: a one-shot read for
 the initial state, and a dedicated Server-Sent Events stream that pushes each
-change ([The usage-summary stream](#session-usage-summary-stream)). Neither is
+change ([Session watch streams](#session-watch-streams)). Neither is
 part of the session event stream.
 
 - `GET /api/v1/sessions/{id}/usage-summary` → `200` `SessionUsageSummary`
@@ -2078,7 +2107,7 @@ part of the session event stream.
 - `rate` is `SessionCost::rate_per_hour` over the default window of 5 minutes
   and `rate_history` in 1-minute buckets, oldest first, both at `asOfMs`; the
   stream pushes the later figures
-  ([The usage-summary stream](#session-usage-summary-stream)).
+  ([Session watch streams](#session-watch-streams)).
 - `context` is absent before the first measurable main request; its fields are
   `ContextOccupancy` and `compactions` (`compactions` is
   `ah_llm_cost::occupancy::compactions`; a `before` or `after` that does not
@@ -2119,15 +2148,13 @@ part of the session event stream.
 - `503` `holder_unreachable` is not answered: the hub has no record of which sessions are
   local-MITM, so it serves the records it holds.
 
-<a id="session-usage-summary-stream"></a>
+##### The usage-summary stream is removed
 
-##### The usage-summary stream
-
-- `GET /api/v1/sessions/{id}/usage-summary/stream` (SSE,
-  `text/event-stream`) → the session's `SessionUsageSummary`, pushed when a
-  figure changes. A page reads `GET /api/v1/sessions/{id}/usage-summary` for
-  the initial state if it needs it before the stream connects, and draws every
-  later change from the stream; nothing polls.
+The `GET /api/v1/sessions/{id}/usage-summary/stream` route is removed (2026-11-19).
+Its job is the `detail` level of [Session watch streams](#session-watch-streams),
+which the details page uses (the operator's decision 4, 2026-11-17). The one-shot
+`GET /api/v1/sessions/{id}/usage-summary` stays. The stream's `summary` and `end`
+event names are gone with it.
 
 **Not part of the session event stream, never persisted.** The session event
 stream is `GET /api/v1/sessions/{id}/events` (and, multiplexed,
@@ -2216,8 +2243,7 @@ follow their sessions; over HTTP/1.1 the WebUI falls back as described below.
   absent when the caller may not read the usage records or the session has no
   usage source, and then a card shows no chip.
 - `detail`: everything `card` carries, and `summary`, the session's
-  `SessionUsageSummary`. The usage-summary stream is this level
-  ([The usage-summary stream](#session-usage-summary-stream)), until that stream is removed.
+  `SessionUsageSummary`, as the status row's figures.
 
 **Frames.** The first frame is a snapshot; later frames are changes.
 
@@ -2228,7 +2254,7 @@ follow their sessions; over HTTP/1.1 the WebUI falls back as described below.
   displayed cost figure (the figure the Show real cost choice selects, with its
   `~` mark). A record that changes no displayed figure sends nothing. For
   `detail`, the `summary`'s top-level fields that changed (`asOfMs` always), each
-  replacing the client's field whole, as the usage-summary stream defines a change.
+  replacing the client's field whole, as the `detail` level defines a change.
 - `data` is a JSON object: `{"sessionId": "...", "level": "card" | "detail", ...}`
   with the fields above. Frames carry no `id`, `Last-Event-ID` is ignored, and a
   reconnect starts with a new snapshot, so a client never reconciles missed
@@ -2251,16 +2277,16 @@ does not exist both get `404`, so a caller cannot tell them apart; `503`
 never shared between streams or tenants. No `cost` is sent for a session the
 caller may not read.
 
-**Coalescing.** Per stream, as the usage-summary stream: at most one `change`
+**Coalescing.** Per stream, as the `detail` level: at most one `change`
 per 2 s. A change inside the interval is sent when it ends, with the figures of
 that moment; the latest wins and none is queued. A `card` is recomputed when the
 session's status or `awaitsInput` changes and when a usage record is counted; a
 `detail` follows the usage-summary rules.
 
-**The usage-summary alias.** `GET /api/v1/sessions/{id}/usage-summary/stream`
-(landed in M12a) keeps its existing names, `event: summary` and `event: end`,
-and its behaviour, until it is removed. It is removed once the details page
-uses `?level=detail`. Its frames are the `detail` frames under those names.
+**The usage-summary alias is removed.** `GET /api/v1/sessions/{id}/usage-summary/stream`
+and its `event: summary` and `event: end` frames no longer exist; the details page
+uses `GET /api/v1/sessions/{id}/watch?level=detail`, whose frames are the
+`snapshot` and `change` frames above.
 
 **Deployment: TLS and HTTP/2.** A stream is one HTTP response, so over HTTP/1.1 a
 browser's six-connections-per-origin limit caps how many a page can hold. Over
@@ -2279,9 +2305,17 @@ HTTP/2 each stream is one of up to 128 concurrent streams on a connection
 - A plain `listen 80` deployment and direct access to the hub stay on HTTP/1.1,
   and the WebUI uses the fallback there.
 
-**Fallback over HTTP/1.1.** The client learns the protocol from the first watch
-response: `nextHopProtocol` in its Resource Timing entry (`h2` or `http/1.1`).
-Until the first answer it assumes HTTP/1.1.
+**Fallback over HTTP/1.1.** The client learns the protocol from the session list
+request: the `nextHopProtocol` of its Resource Timing entry for `GET /api/v1/sessions`
+(`h2` or `http/1.1`), a same-origin request the page makes before any card renders.
+An empty value, which a cross-origin response without `Timing-Allow-Origin` gives, is
+HTTP/1.1. Until that entry exists the page assumes HTTP/1.1, and no card opens a stream.
+_Manager's correction, 2026-11-19 (approved detail): the first watch response's entry
+was the source before. A browser creates a Resource Timing entry only when a response
+completes, and a live watch stream never completes, so the decision could not be
+reached and every page fell back. The operator's decision (per-session HTTP/2 streams
+with the HTTP/1.1 fallback) is unchanged; only the source of the protocol moved. No probe
+request and no protocol field are needed._
 
 - Over HTTP/2 the component opens its streams as described above.
 - Over HTTP/1.1 the behaviour is today's: the dashboard keeps four live slots for
@@ -2555,6 +2589,27 @@ and `project_id` query filters.
   its own: a boost ends, or a cache starts expiring or goes cold. A client
   fetches again then (and the WebUI when its session list changes) instead of
   polling.
+- The items come from each session's persisted wait state
+  ([Session-Activity-States.md § The wait state is kept per session](../Session-Activity-States.md#the-wait-state-is-kept-per-session));
+  the response never waits for a session's history to be read. On a
+  single-user server two optional fields say how complete that state is
+  (added 2026-11-18, milestone M16; a client that predates them ignores
+  them):
+  - `backfill: {"done": 4380, "total": 4612}`: the sessions whose wait state
+    is complete, of all the server knows (its sessions and its recordings).
+    Present while the server is still building the state of sessions it had
+    before it kept one; absent once `done` reaches `total`, and on a server
+    that keeps none.
+  - `unknown: 232`: the sessions whose wait is not known yet (no state, or a
+    `partial` one the backfill has not rebuilt yet: started by a live event,
+    or left for rebuilding because a delivery or a failed mirror put its
+    events out of order). They
+    may be waiting without being listed. Absent when zero. The WebUI's inbox
+    line shows it ("232 sessions not yet indexed"), as `ah health` shows the
+    backfill.
+- `cacheWarmth` is absent from an item whose session's estimate has not been
+  computed yet; the server computes it in the background and a later read
+  carries it.
 
 <a id="claim-an-inbox-item"></a>
 
@@ -2674,9 +2729,9 @@ roles, each `levels[]` entry with its `people`, the `covering` subset whose spen
 envelope covers the amount and `role_covers`, `notify_level`, and an `outcome` of
 `unrestricted`, `routed`, `envelope_exhausted` or `no_approver`), `status`
 (`pending`, `approved`, `rejected`), the `decision` (`subject`, `person`, `at`,
-`note`, and `credential`: which local-owner proof decided, `approver_token` or
-`gui_token`, absent for a signed-in principal and on decisions recorded before
-it existed), `escalations[]`, and `execution`:
+`note`, and `credential`: which local-owner proof decided, `approver_token`,
+`gui_token` or `webui_session`, absent for a signed-in principal and on
+decisions recorded before it existed), `escalations[]`, and `execution`:
 
 | `execution.state` | Meaning                                                                                                   |
 | ----------------- | --------------------------------------------------------------------------------------------------------- |
@@ -2720,14 +2775,28 @@ rejection needs a non-empty note (`400`). Both answer the updated `Proposal`.
   A multi-tenant server answers `404` whatever is presented. _(Approved
   2026-11-15 by operator, relayed by fm-mgr; this wording agent-proposed,
   approval pending.)_
-- **Not the WebUI's session cookie, pending the operator's ruling.** Decision
-  Q also accepted the `ah_ui_session` cookie, on the condition that no sandbox
-  can reach it, and the browser's cookie store is readable from a Linux sandbox
-  ([issue](../../issues/2026-11-18-the-linux-sandbox-does-not-hide-browser-cookie-stores.org)).
-  So a decision whose only UI credential is the cookie is `403`, with or
-  without `Sec-Fetch-Site: same-origin` and `X-AH-Requested-With: webui`, and
-  changes nothing; the problem's `detail` says the cookie is not accepted for
-  decisions. This stands until the operator rules on that finding.
+- **The WebUI's session cookie, from the WebUI's own page (operator decision
+  Q).** On a single-user server a decision whose only UI credential is the
+  signed-in WebUI's live `ah_ui_session` cookie is also accepted as the local
+  owner's, under the SDS5 CSRF rule for a state-changing cookie request: it
+  must carry `Sec-Fetch-Site: same-origin` (required, not tolerated when
+  absent) and `X-AH-Requested-With: webui`, the custom header that forces a
+  CORS preflight the daemon grants to no other origin. It records
+  `credential: webui_session`. The cookie without both headers (alone, with
+  one of them, on a `same-site` or `cross-site` fetch, with another
+  requested-with value), or an expired or forged cookie, is no credential:
+  without the approver credential the decision is `403`, its `detail` naming
+  the cookie and the rule, and nothing changes. With REST authentication
+  configured the accepted cookie is admitted as the deployment owner's, as
+  the GUI token is. The REST client sends `X-AH-Requested-With: webui` on
+  these two `POST`s. No sandbox can read the cookie from the person's
+  browser: the Linux sandbox hides the browsers' profile directories, which
+  hold their cookie stores
+  ([Local-Sandboxing-on-Linux.md § 5.2](../Sandboxing/Local-Sandboxing-on-Linux.md)).
+  A multi-tenant server answers `404` whatever is presented. _(Operator
+  decision Q approved 2026-11-15 and the cookie-store masking 2026-11-19, by
+  operator, relayed by fm-mgr; this wording agent-proposed, approval
+  pending.)_
 - **Over the envelope is escalation, not approval.** Approving above the caller's
   envelope is `403` and is recorded on the proposal (`escalations[]`); the next
   chain level whose envelope covers the amount is sent a `DraftApproval`
@@ -4513,12 +4582,11 @@ ApiKey scheme is not accepted in multi-tenant mode (so no API key has a
 document) and an SDK token is refused. The user id is encoded into a single
 file name that cannot leave the preferences root and cannot collide with
 another user's (lowercase hex of its UTF-8 bytes, or the SHA-256 of an id
-longer than 100 bytes); an empty user id is refused. The store neither copies
-nor deletes the organization-level files of the earlier layout
-(`<root>/<org>/preferences.json`): they are left untouched and unread, and a
-user without a document starts from an empty one
-([issue](../../issues/2026-11-14-multi-tenant-user-preferences-are-stored-per-organization-not-per-user.org)
-for the open question of migrating them).
+longer than 100 bytes); an empty user id is refused. A user with no
+preferences document of their own starts from empty preferences (approved by
+the operator on 2026-11-17). The organization-level files of the earlier
+layout (`<root>/<org>/preferences.json`) are neither migrated nor read: the
+store leaves them untouched.
 PUT requests use merge semantics: only the fields present in the request body
 are updated.
 
@@ -5084,17 +5152,28 @@ updates. Interventions record consent-aware proposed actions; consented
 ##### Voice Input, TTS, and Calls
 
 - `POST /api/v1/voice/transcriptions` — transcribe raw WAV bytes (`audio/wav` or `audio/x-wav`).
-- `POST /api/v1/voice/transcriptions/json` — transcribe `{ "audioBase64": "...", "contentType": "audio/wav" }`.
+- `POST /api/v1/voice/transcriptions/json` — transcribe `{ "audioBase64": "...", "contentType": "audio/wav" }`. Optional fields: `promptContext`, the identifiers for the ASR prompt ([Voice Transcription](../Voice-Transcription.md)); `gaze`, semantic gaze records for the utterance's span, per [Eye Tracking](../Eye-Tracking.md) (raw coordinates are refused); `readBack: true`, which returns a `ReadBack` ([Voice Read-Back](../Voice-Read-Back.md)) instead of a bare transcript.
+- `POST /api/v1/voice/readbacks/{readBackId}/answer` — an utterance or text answering a pending read-back; returns the amended read-back, or the commit.
+- `POST /api/v1/voice/readbacks/{readBackId}/confirm` — OK, with the committed text; returns the destination's id: a session message, a task or a draft ([Voice Dictation Intents](../Voice-Dictation-Intents.md#what-ok-commits)).
 - `GET /api/v1/voice/tts/backends` — list configured TTS engines, voices, availability, and the default engine.
 - `POST /api/v1/voice/tts/preview` — synthesize a short preview with `backendId`, optional `voiceId`, `text`, and `sampleRateHz`; returns base64 WAV audio plus metadata.
 - `POST /api/v1/voice/always-on` — start a VAD-backed always-on stream and return `streamId` plus sequencing/VAD settings.
 - `POST /api/v1/voice/always-on/{streamId}/chunks` — push WAV chunks as raw bytes or JSON base64; returns accepted sequence, VAD segments, and any transcriptions.
 - `DELETE /api/v1/voice/always-on/{streamId}` — finalize and remove an always-on stream.
-- `POST /api/v1/voice/calls` — start a persistent manager voice call with source/context/consent metadata, VAD options, leader phrase options, TTS options, optional scripted replies, and timeout policy.
+- `POST /api/v1/voice/calls` — start a persistent manager voice call, for the call request or urgent call it answers, with source/context/consent metadata, VAD options, leader phrase options, TTS options, optional scripted replies, and timeout policy.
 - `GET /api/v1/voice/calls/{callId}/context` — return live call context metadata for manager orchestration.
 - `POST /api/v1/voice/calls/{callId}/reconnect` — resume a persistent call and return recent events plus sequencing state.
 - `POST /api/v1/voice/calls/{callId}/chunks` — push a user audio turn and receive user-turn, assistant-audio, and ended events.
 - `DELETE /api/v1/voice/calls/{callId}` — finalize a persistent call and return final events.
+- `POST /api/v1/manager/call-requests` — publish a call request with its brief and questions; returns a request id ([Voice-Channel.md → The Prepared Call](../Voice-Channel.md#the-prepared-call)).
+- `GET /api/v1/manager/call-requests/{requestId}/brief` — the call brief as a context resource.
+- `POST /api/v1/manager/call-requests/{requestId}/accept` — accept a call request; opens the call.
+- `POST /api/v1/manager/call-requests/{requestId}/decline` — decline it, with an optional "later".
+- `POST /api/v1/manager/urgent-call-proposals` — a session proposes an urgent call; the Manager decides ([Voice-Channel.md → Urgent Calls](../Voice-Channel.md#urgent-calls)).
+- `POST /api/v1/manager/urgent-calls` — the Manager places an urgent call with its reason, urgency and brief; refused over budget.
+- `POST /api/v1/manager/urgent-calls/{callId}/respond` — `answer`, `decline`, `later` or `text_me`.
+- `POST /api/v1/manager/urgent-calls/{callId}/mark` — the user's "was this urgent?" mark, yes or no.
+- `GET /api/v1/manager/urgent-calls?since=…` — the urgent-call records.
 
 Voice audio endpoints currently accept WAV input. Chunk uploads support raw WAV
 with sequence headers or JSON base64 payloads. Responses include audio hashes and
@@ -5132,14 +5211,14 @@ Response `200 OK`:
 
 <a id="areq-ledger-and-manager-conversations"></a>
 
-☐ Proposed (operator, 2026-11-18; shapes by ux-ledger). The REST surface of
+Decided (operator, 2026-11-18; amended for the operator's decisions of 2026-11-19;
+shapes by ux-ledger). The REST surface of
 [Manager-Agent.md → The AREQ Ledger](../Manager-Agent.md#the-areq-ledger)
-(`FM-AREQ39`..`FM-AREQ44`),
+(`FM-AREQ39`..`FM-AREQ44`, `FM-AREQ50`),
 [Manager-Agent.md → Manager Conversations](../Manager-Agent.md#manager-conversations)
-(`FM-AREQ45`..`FM-AREQ49`) and the home tree's initiatives
-([WebUI-PRD.md → WHOME-AREQ2](../WebUI-PRD.md#whome-areq2-the-left-sidebar-is-a-tree-conversations-then-initiatives)).
-The links to those sections resolve once the `manager-ux-spec` branch, which
-adds them, lands on `agents`. The `ah agent areq` and `ah agent conversation`
+(`FM-AREQ45`..`FM-AREQ49`) and the home tree's active branches
+([WebUI-PRD.md → WHOME-AREQ2](../WebUI-PRD.md#whome-areq2-the-left-sidebar-is-a-tree-conversations-then-active-branches)).
+The `ah agent areq` and `ah agent conversation`
 commands ([CLI/manager.md](../CLI/manager.md)) print the same shapes with
 `--json`. Field names are camelCase, timestamps RFC 3339 UTC, errors
 Problem+JSON.
@@ -5147,8 +5226,9 @@ Problem+JSON.
 ##### AREQ Ledger
 
 The ledger is computed (level-triggered) from the spec files of every workspace
-repository at its branch roles, the `.ah/areqs/` records in the workspace root
-repository, milestones files and release tags. The server recomputes it on
+repository on its agentic mainline and the active branches (proposed cards
+included; there is no separate record store), milestones files, the Manager
+Journal's `ah agent areq track` entries and release tags. The server recomputes it on
 start, every `areq-ledger.refresh-interval` (5 min) and after every write
 through this API. Clients poll (suggested 15 s) and compare `revision`.
 
@@ -5163,18 +5243,23 @@ and the terminal `rejected`, `superseded`, `withdrawn`.
 
 Every entry has a `key`, used in URLs (URL-encode it; it contains `:`):
 
-- committed AREQ: `<repo>:<ID>`, e.g. `agent-harbor:FM-AREQ39`;
-- proposal (no spec file yet): `proposal:<slug>`, e.g. `proposal:areq-ledger-in-tui`.
+- an AREQ on its repository's agentic mainline: `<repo>:<ID>`, e.g.
+  `agent-harbor:FM-AREQ39`;
+- an AREQ only on an active branch: `<repo>:<ID>@<branch>`.
+
+Every AREQ, proposed or not, is a card in a spec file, so every entry has an id.
+(Until 2026-11-19 a proposal without a spec file had a `proposal:<slug>` key; the
+server answers such a key with `404`.)
 
 ###### `AreqEntry`
 
 ```text
 {
   "key": "agent-harbor:FM-AREQ39",
-  "id": "FM-AREQ39",                     // null for a proposal
+  "id": "FM-AREQ39",
   "namespace": "FM",
   "repo": "agent-harbor",
-  "specPath": "specs/Manager-Agent.md",  // governing spec file (a proposal: its target file)
+  "specPath": "specs/Manager-Agent.md",  // governing spec file
   "title": "Every operator requirement can be found and followed to delivery",
   "text": "From the moment a Manager proposes an AREQ ...",  // card body, Markdown, no heading line
   "stage": "approved",
@@ -5182,17 +5267,20 @@ Every entry has a `key`, used in URLs (URL-encode it; it contains `:`):
   "stuck": false,
   "supersededBy": null,                  // "FM-AREQ50" when stage = superseded
   "global": true,                        // shown in every session's changes sidebar
-  "branches": ["agents"],                // the role branches whose spec files hold the heading
+  "branches": ["agents"],                // the agentic mainline and active branches whose spec files hold the card
   "milestones": [
     { "file": "milestones/2026-10-28-Fleet-and-Campaign-Manager.milestones.org",
       "id": "FM15", "title": "The AREQ Ledger", "status": "planned" }
   ],
-  "sessions": ["ux-ledger"],             // record :SESSIONS: (aliases or ids)
-  "initiative": "Manager UX",            // record :INITIATIVE:, or null
-  "conversationId": "conv_01JD...",      // the conversation it was proposed in, or null
-  "origin": "the operator's words ...",  // record :ORIGIN:, or null
-  "proposedBy": "manager",               // proposals only, else null
-  "proposedAt": "2026-11-18T01:10:00Z",  // proposals only, else null
+  "sessions": ["ux-ledger"],             // computed from the milestones, plus `areq track` journal entries
+  "activeBranch": "manager-ux",          // its milestones files' landing target, or the branch it was proposed on; null on the mainline
+  "conversationId": "conv_01JD...",      // from the card's Origin: line, or null
+  "origin": "the operator's words ...",  // the card's Origin: text, or null
+  "provenance": "developer",             // "developer" (operator-stated) | "agent" (agent-added) | null while proposed
+  "approvedBy": { "person": "zahary", "role": "founder" },  // or { "policy": "judgement" }; null while proposed
+  "overrides": [],                       // [{ "by": {person, role}, "over": {person, role}, "at": "...", "message": "..." }]
+  "proposedBy": "manager",               // proposed cards, else null
+  "proposedAt": "2026-11-18T01:10:00Z",  // proposed cards, else null
   "approval": null,                      // see below
   "rejection": null                      // { "reason": "...", "at": "..." } when rejected
 }
@@ -5203,7 +5291,6 @@ Every entry has a `key`, used in URLs (URL-encode it; it contains `:`):
 ```text
 {
   "at": "2026-11-18T09:00:00Z",
-  "assignedId": "FM-AREQ50",             // the number approval assigned (proposals)
   "landing": {
     "state": "pending" | "queued" | "landed" | "pr_open" | "merged" | "failed",
     "repo": "agent-harbor",
@@ -5216,10 +5303,10 @@ Every entry has a `key`, used in URLs (URL-encode it; it contains `:`):
 ```
 
 The AREQ shows `stage: "approved"` as soon as the approval is recorded. The server
-then prepares the spec edit at once: one commit adding the card
-(`### <ID>: <Title> [status:approved]`) after the last card of its namespace, on a
-branch `areq/approve-<id>` on top of the repo's integration branch, built without
-touching any checkout (`landing.state: "pending"`, `branch` set, `message` says how it
+then prepares the spec edit at once: one commit that flips the card in place from
+`[status:proposed]` to `[status:approved] [origin:developer] [approved-by:<person>/<role>]`
+(with the edited text, if any), on a branch `areq/approve-<id>` on top of the branch
+that holds the card, built without touching any checkout (`landing.state: "pending"`, `branch` set, `message` says how it
 lands). `ah agent areq land <KEY> --session <handle>`, run in the repo's dev shell,
 registers it with the landing queue and pushes it (`queued`), or for a spec repo pushes
 it and opens a PR to `latest` (`pr_open`, `url`). Once the card is on the integration
@@ -5233,6 +5320,8 @@ Query (all optional, combinable):
 - `stage=<stage>` repeatable, or comma-separated;
 - `repo=<repo>`; `conversation=<conversationId>`;
 - `undelivered=true` (approved..reviewed..landed_on_mainline, not shipped/terminal);
+- `approvedByPolicy=true` (agent-added AREQs awaiting post-hoc review, FM-AREQ50);
+- `branch=<branch>`;
 - `stuck=true`;
 - `global=true` (only what the sidebar shows from every session);
 - `q=<text>` substring over id, title and text.
@@ -5260,13 +5349,13 @@ Query (all optional, combinable):
 
 Body: `{ "title"?: string, "text"?: string }` (at least one).
 `200 AreqEntry`. Allowed while `stage = proposed`; `409 Conflict` for any other
-stage (its `detail` names the stage). For a proposal it rewrites the proposal
-record, which the Manager's next fork reads. For a committed heading tagged
-`[status:proposed]` the reworded text is a spec edit and lands the way approval's
-does, through the landing queue or a pull request to `latest`
+stage (its `detail` names the stage), except that an agent-added AREQ
+(`provenance: "agent"`) may be edited too. The edited text is a spec edit of the
+card and lands the way approval's does, through the landing queue or a pull
+request to `latest`
 ([Manager-Agent.md → Approving, rewording and rejecting](../Manager-Agent.md#approving-rewording-and-rejecting)).
-☐ TODO (ux-ledger): the committed-heading path is not implemented yet; until it
-is, the server answers it with `409`.
+☐ TODO (ux-ledger): the in-place card edit replaces the proposal-record path,
+which the operator struck on 2026-11-19.
 
 ###### `POST /api/v1/areqs/{key}/approve`
 
@@ -5281,7 +5370,7 @@ completely (no number can be assigned safely; `detail` names what failed). The M
 authentication as implemented). Approve, reject and reword are the operator's: they
 need an organization `owner` or `operator`, and a request carrying an agent session's
 credential (`AhSessionToken` or `AhSdkToken`) is refused with `403` whatever role the
-deployment grants. The conversation routes and the AREQ and initiative reads
+deployment grants. The conversation routes and the AREQ and active-branch reads
 are allowlisted on the daemon's token-only session listener for a live session's
 capability token, so a sandboxed Manager can use them. A conversation turn's author,
 and whether a caller may start or post as the Manager, derive from that token (its
@@ -5395,27 +5484,29 @@ Body: `{ "seq"?: number }` (default: the last turn). Marks turns read for the
 
 Body: `{ "title": string }`. `200 ConversationSummary`.
 
-##### Initiatives
+##### Active branches
 
-No spec declares where an initiative lives yet (open question). Until it does: a
-**campaign** is a `.milestones.org` plan of any workspace repository, read at its
-unstable branch (or mainline); an **initiative** is the plans whose `* Document`
-carries the same `:initiative:`, or one plan alone. State is computed from the
-milestones (most plans keep no document `:status:`).
+An **active branch** ([Glossary](../Glossary.md), operator, 2026-11-19, replacing
+the initiative) groups the `.milestones.org` plans whose `* Document` declares it
+with `:landing_branch:`; a plan without one belongs to its repository's agentic
+mainline. A **campaign** is one such plan, read at its branch. State is computed
+from the milestones (most plans keep no document `:status:`).
 
-###### `GET /api/v1/initiatives?state=active|all`
+###### `GET /api/v1/active-branches?state=active|all`
 
-Default `active`: initiatives with a running or planned campaign. `200`:
+`GET /api/v1/initiatives` is a deprecated alias with the same answer, kept until
+the WebUI moves to the new path. Default `active`: branches with a running or
+planned campaign or a live session. `200`:
 
 ```text
 {
   "computedAt": "...",
   "items": [
     {
-      "id": "initiative:Manager UX",            // or the campaign id for a lone plan
-      "title": "Manager UX",
+      "id": "branch:manager-ux",                // the branch name
+      "title": "manager-ux",                    // the branch, with its repository when two repositories differ
       "state": "planned" | "running" | "completed",   // running first, then planned, then completed
-      "undeliveredAreqs": 4,                    // undelivered AREQs whose record names this initiative
+      "undeliveredAreqs": 4,                    // undelivered AREQs whose activeBranch is this branch
       "campaigns": [
         {
           "id": "agent-harbor:milestones/2026-10-28-Fleet-and-Campaign-Manager.milestones.org",
@@ -5428,7 +5519,7 @@ Default `active`: initiatives with a running or planned campaign. `200`:
           "milestonesTotal": 19,
           "currentMilestone": "FM1",            // :current_milestone:, else the first not completed
           "manager": "@fm-mgr",                 // the plan's :manager:, or null
-          "sessionIds": []                      // sessions the AREQ records name for its milestones
+          "sessionIds": []                      // sessions working on its milestones
         }
       ]
     }
@@ -5437,7 +5528,7 @@ Default `active`: initiatives with a running or planned campaign. `200`:
 ```
 
 Sessions under a campaign beyond `sessionIds` come from `GET /api/v1/sessions` as
-ux-home planned. Sessions in no initiative go under **Other sessions**.
+ux-home planned; every live session goes under its branch (no "Other sessions" group).
 
 ##### Changes (owned by ux-changes)
 
@@ -7103,11 +7194,16 @@ by an admin removal), surfaced here from the merged configuration.
     or starting with `.`) is `400`; a name no Extension has is `404`; an
     installed Extension whose manifest cannot be read is `422`, with the
     reason.
-  - **Which vault entry.** Until operator decision H gives `[[credentials]]`
-    a `service`, a declared credential is matched as a launch matches it
-    (`ah-extra-credential:<name>`): the vault's service credentials whose
-    sealed `name` equals the declared `name`, whatever their service.
-    `state` is `sealed` for exactly one match, `missing` for none and
+  - **Which vault entry.** A declared credential is matched as a launch
+    matches it. When the manifest declares its `service` (operator decision
+    H, approved 2026-11-19; every `saas-connector` credential declares one;
+    this bullet, Department SaaS Connectors M7c text, approved 2026-11-21 by
+    operator, relayed by fm-mgr),
+    the match is the vault service credential whose sealed `name` and
+    `service` both equal the declared ones; an entry of that name under
+    another service is not a match. When it declares none, the match is
+    every entry whose sealed `name` equals the declared `name`, whatever its
+    service. `state` is `sealed` for exactly one match, `missing` for none and
     `ambiguous` for several (a launch refuses both); it is `unknown` when
     `vault` is not `readable`. `service` is the matched entry's vault
     service, present only when `sealed`.
@@ -7818,6 +7914,14 @@ organization. No response field can carry a token, cookie or seed. Contract
 types: `ah_rest_api_contract::account_limits`; TypeScript mirror and
 `listAccountLimits` / `subscribeAccountLimits` in `js-libs/rest-client`.
 
+Approved by the operator on 2026-11-21 (EWS10, two optional members, both additive): the account entry of
+`GET /api/v1/account-limits` and of `GET /api/v1/account-limits/{account_id}` may carry
+`latest_binding: {reason, reset_ordering_decided, at_ms}`, and the batch of
+`POST /api/v1/account-limits/observations:batch` may carry `bindings: [{account_id, reason,
+reset_ordering_decided, at_ms}]`, accepted only with a proxy service token (`account-limits:write`) and at
+most one element per account, the newest `at_ms` winning. Both are omitted when empty, so older hubs and
+clients ignore them. See [Account-Limits-Dashboard.md](../Account-Limits-Dashboard.md) § Push and § REST API.
+
 Milestones AL39 (✓) and AL40 (✓), operator decision of 2026-10-30
 ([Account-Limits-Dashboard.md § Hub as the source of truth](../Account-Limits-Dashboard.md#hub-as-the-source-of-truth)):
 the open server a device's `credentials.account-limits.sync-server` names is
@@ -7879,7 +7983,20 @@ weekly?: {state, at_ms}}`: when each account-wide window runs out at the
   report is left out), computed beside `pacing` from the same inputs and
   optional on the wire in the same way
   ([Account-Limits-Dashboard.md § Pacing and the underutilization score](../Account-Limits-Dashboard.md#pacing-and-the-underutilization-score),
-  "The ETA to a limit"). From milestone AL48 an `anthropic` account also
+  "The ETA to a limit"). Every account also carries `runway {rolling_5h?:
+{state, at_ms, rate_pct_per_hour}, weekly?: {…}, binding}` (AL-AREQ13): how
+  long until each account-wide window needs rotating at the rate the whole
+  fleet is using it now. `rate_pct_per_hour` is the fleet's burn rate of the
+  window over the last 30 minutes (percentage points of the window per hour,
+  `0` for `idle`, `null` while `unknown`), read from every device's merged
+  observations (`account_limit_observations`); `state` and `at_ms` read as
+  the ETA's; `binding` is `rolling_5h` or `weekly`, the window with the
+  earliest `exhausts_at`, else `null`. The server computes it
+  (`ah_account_limits::runways_with`) and clients render what is served, with
+  no rate rule of their own; it is optional on the wire and is in the list,
+  the one-account route and the SSE `snapshot`
+  ([Account-Limits-Dashboard.md § Runway](../Account-Limits-Dashboard.md#al-areq13)).
+  From milestone AL48 an `anthropic` account also
   carries `five_hour_limit {state, reason?, verified, evidence?}` (`state` is
   `present`, `absent` or `unknown`) and `plan {tier, label, raw_tier?}`
   (`tier` is `pro`, `max`, `ultra` or `unknown`), both optional on the wire

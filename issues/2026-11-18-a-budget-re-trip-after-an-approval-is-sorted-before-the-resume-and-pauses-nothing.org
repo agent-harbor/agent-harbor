@@ -1,0 +1,130 @@
+#+TITLE: A budget re-trip after an approval sorts before the resume, so the session is never paused again
+
+* Issue
+  :PROPERTIES:
+  :status: resolved
+  :resolved: 2026-11-20
+  :recorded: 2026-11-18
+  :observed_in: agent-harbor spend-otel @ 748910747c6 (with the uncommitted M5 round D tree)
+  :area: crates/ah-rest-server/src/handlers/sessions.rs, crates/ah-rest-api-contract/src/types.rs, crates/ah-rest-server/src/budget_pause.rs
+  :END:
+
+* Observed
+
+  An approved and resumed session that trips its raised ceiling again is
+  never moved back to =paused_by_budget=. The budget-pause coordinator
+  (=budget_pause::handle_trip=) answers =TripOutcome::Ignored= for the
+  second trip, although the session row is =running= and the trip is newer
+  than every =spend_budget_overrides= row of its window.
+
+  The cause is the history's ordering. =handle_trip= folds the history that
+  =handlers::sessions::load_session_history= returns, and
+  =chronologically_sorted_session_events= sorts it with
+  =events.sort_by_key(SessionEvent::timestamp)=, by the raw =timestamp=.
+  =SessionBudgetCircuitBreakerTrippedEvent= and
+  =SessionBudgetOverrideApprovedEvent= carry that =timestamp= in whole
+  *seconds* (=SessionBudgetCircuitBreakerTrippedEvent::new= sets
+  =tripped_at_ms / 1_000=, and =budget_approval::approve= sets
+  =now_ms / 1_000=). =Status= and =SessionResumed= carry *milliseconds*. So
+  every trip and approval event sorts before every status and resume event.
+  The second trip is folded before the approval's =SessionResumed=, which
+  releases it (=WaitFold::apply=, =SessionResumed= clears =budget=), and the
+  fold's wait is empty.
+
+  A first trip is not affected, because nothing that releases a budget pause
+  follows it in the history yet. The other readers of the sorted history are
+  the inbox and the session view, and they presumably misorder the same
+  events. That was not checked.
+
+* Expected
+
+  =specs/Spend-Circuit-Breakers.md= § "Smart Inbox Escalation & Notification
+  Routing" item 2 (round A) says that "a re-trip after an approval pages
+  again". § "SessionStatus::PausedByBudget" (M5) says that the server moves
+  the session to =PausedByBudget= unless a *later* approval or resume
+  released the trip. A trip recorded after the resume is later than it, and
+  must pause the session.
+
+* Evidence
+
+  - Found on 2026-11-18 while writing the round D test
+    =test_an_approval_charges_the_envelope_its_largest_top_up=
+    (=crates/ah-rest-server/tests/sdk_budget.rs=). A first draft tripped the
+    resumed session again, after an approval, with
+    =BudgetCircuitBreakerTripped= at the raised ceiling. The session stayed
+    =running= for 90 s. Calling =ah_rest_server::budget_pause::handle_trip=
+    directly returned =Ok(Ignored)=, although the session row was
+    =Some(Running)= and =WaitFold::of(get_session_events(..))=, in store
+    order, held the wait. The stored events, in order, were: =Status(Queued)
+    ts 1794968485433=, =BudgetCircuitBreakerTripped ts 1794968485=,
+    =Status(PausedByBudget) ts 1794968485842=, =Status(Running) ts
+    1794968486147=, =BudgetOverrideApproved ts 1794968486=,
+    =SessionResumed ts 1794968486175=, =BudgetCircuitBreakerTripped ts
+    1794968486=. Sorting by =timestamp= moves both trips and the approval
+    ahead of the resume.
+  - The round D test does not trip the session again. It needs only one
+    approval, so it does not depend on this defect.
+
+* Suggested direction
+
+  Give the two budget events millisecond =timestamp=s, as the other
+  lifecycle events have. The two events are this campaign's own: the
+  seconds timestamps were introduced by Spend-Circuit-Breakers M5 round A,
+  and =specs/Spend-Circuit-Breakers.md= specifies both events, so the
+  campaign amends its own spec and fixes them (planned as M5 round E). No
+  other contract owner needs to decide. The other way is a history sort
+  that compares normalized milliseconds and keeps the store's order. Normalizing alone does not fix it: a trip in the
+  same second as the resume still sorts at the start of that second. Add a
+  regression test that approves, resumes, trips again and expects
+  =paused_by_budget=.
+
+* Resolution
+
+  Fixed in Spend-Circuit-Breakers M5 round E (commit 7582aaea851).
+
+  - Both events carry millisecond =timestamp=s, like the other lifecycle
+    events. =SessionBudgetCircuitBreakerTrippedEvent::new= sets it to
+    =tripped_at_ms=, and =budget_approval= dates each
+    =BudgetOverrideApproved= with the approval's =now_ms= (the
+    =created_at_ms= of its audit rows). The contract docs and
+    =public-repo/api/openapi.json= say milliseconds.
+  - The history sort
+    (=handlers::sessions::chronologically_sorted_session_events=) is
+    stable over =chronological_keys=, so events of one millisecond keep
+    their store order. Events stored before the fix keep their seconds and
+    are not rewritten. A seconds-era trip is ordered at its own
+    =tripped_at_ms=. A seconds-era approval is ordered at the next stored
+    event's time when that event falls in the approval's second (its own
+    =SessionResumed=). Otherwise it is ordered at the last millisecond of
+    its second, so it never goes before a trip of that second that it
+    released. The timeline and the task-scoped stream, which re-sorted by
+    raw =timestamp=, use the same keys.
+  - The coordinator added =SpendWarning= (M3's soft warning, which the
+    recorder dated in seconds) to the fix: it carries milliseconds too, and
+    a seconds-era warning is ordered by the approval rule.
+  - The paginated history (=GET /sessions/{id}/events/history=) pages by
+    the same millisecond keys: its =before= cursor and =oldest_timestamp=
+    are the time the history is ordered by, and a page never ends inside a
+    run of events of one time (the reviewer's addition).
+  - The other readers were checked. The inbox fold read the approval's
+    =timestamp= as seconds for its window start, and now reads either unit.
+    The local task manager's projection (=ah-core=
+    =convert_api_session_event=) read every event's =timestamp= as
+    seconds, and now reads either unit. =ah agent status= already formatted
+    these events as milliseconds.
+  - =specs/Spend-Circuit-Breakers.md= § "=SessionStatus::PausedByBudget="
+    has a round E paragraph with the unit, the ordering rule and the legacy
+    handling. The milestone's Spec Changes entry for it is pending.
+  - Regression tests:
+    =crates/ah-rest-server/tests/sdk_budget.rs=
+    =test_a_re_trip_after_an_approval_pauses_the_session_again= (approve,
+    resume, trip again at the raised ceiling in the resume's millisecond:
+    =paused_by_budget= again, and paged again), its seconds-era variant
+    =test_a_seconds_era_re_trip_after_an_approval_pauses_the_session_again=
+    (the re-trip recorded in seconds by an older recorder), and unit tests in
+    =handlers/sessions.rs= on the sort, including this issue's stored
+    history.
+
+* Related
+
+  - =milestones/2026-10-22-Spend-Circuit-Breakers.milestones.org= M5.

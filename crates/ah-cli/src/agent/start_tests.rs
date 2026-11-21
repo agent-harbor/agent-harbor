@@ -707,7 +707,7 @@ fn vm_session_daemon_options_start_fleet_enabled_daemon_with_payload_identity() 
     assert_eq!(opts.spawn_args, expected_args);
     assert_eq!(
         opts.overall_timeout,
-        ah_server::client::DEFAULT_DAEMON_DISCOVERY_TIMEOUT
+        ah_server::client::daemon_discovery_timeout()
     );
     assert!(opts.spawn_env.contains(&(OsString::from("AH_TEST_ENV"), OsString::from("1"))));
     assert!(opts.spawn_env.contains(&(
@@ -1915,8 +1915,12 @@ fn direct_noninteractive_acp_launcher_does_not_advertise_prompt_subscriber() {
 /// @tag cli
 /// @tag unit
 #[test]
-#[serial_test::parallel(env)]
+#[serial_test::serial(env)]
 fn test_an_empty_starts_role_prompt_rides_its_first_follow_up_once() {
+    let _env = crate::test_env::EnvSnapshot::take();
+    // Resolving a role writes the built-in Extensions' on-disk copies into
+    // `$AH_HOME/cache/builtin-extensions`: this test's own.
+    let _profile = crate::test_env::TestUserProfile::enter();
     let mut args = AgentStartArgs::default_for_vm_provisioning();
     args.role = Some("reviewer".to_string());
     args.prompt = None;

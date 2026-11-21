@@ -38,9 +38,13 @@ BPP-M2h adds two cases for the regressions release dry run 41732659870 found:
 BPP-M2l adds `docker_amd64_reuses_build_linux_cli`: release.yml's Docker
 amd64 job must wait for build-linux and only receive the image it built, and
 in a snapshot after the same modelled embed, the image's only CLI derivation
-must be the one the Nix-bundler `agent-harbor` package builds. A second,
-different modelled bundle must change that derivation, which is why the image
-is built in the job that built the CLI. Nix evaluation and Git are real.
+must be `ah-binary`, evaluated from that tree. A second, different modelled
+bundle must change that derivation, which is why the image is built in the
+job that ran the embed. Nix evaluation and Git are real. Since BPP-M2n
+(2026-11-18) build-linux builds no Nix-bundler `agent-harbor` package, which
+compiled `ah-binary` first until then: the image step is the CLI-building
+step, after the embed, and no earlier build-linux step may evaluate
+`ah-binary` again.
 
 BPP-M2m adds two cases. `unified_packages_reuse_electron_linux_x64_app`:
 build-linux must wait for the Electron x64 job, receive the app it built as
@@ -77,6 +81,11 @@ import uuid
 ROOT = Path(__file__).resolve().parents[1]
 BASE_OUTPUTS = ("ah-portable", "ah-fs-snapshots-daemon-portable", "llm-api-proxy-portable")
 SELECTOR = "scripts/stage-electron-linux-portable-cli.sh"
+# The channel-to-suffix mapping both stagers (and the nFPM packaging script)
+# source since IS-M9; the negative controls break it there.
+CHANNEL_LIB = "scripts/lib/build-channel.sh"
+RELEASE_SUFFIX = "release) printf -- '-release' ;;"
+DEV_SUFFIX_FOR_RELEASE = "release) printf '' ;;"
 SHIM = "scripts/nix-override-shim.sh"
 RECIPE = "stage-electron-linux-portable-cli-x64"
 WORKFLOW = ".github/workflows/release.yml"
@@ -89,6 +98,13 @@ STAGING_RECIPES = ("build-electron-linux-x64", RECIPE)
 # the Electron x64 app carries (BPP-M2m): the producer records them before its
 # build, and the Linux packages job checks them before it unpacks the app.
 EVALUATING_RECIPES = ("record-electron-linux-x64-derivations", "unpack-electron-linux-x64-app")
+# IS-M9: build-linux's nFPM package steps build the same release outputs
+# (scripts/build-lightweight-packages.sh selects them from AH_BUILD_CHANNEL).
+# Matched exactly (runs_exact_recipe), so the Nix bundler's `bundle-*-nix`
+# steps after the embed are not taken for them.
+NFPM_BUNDLE_RECIPES = tuple(f"bundle-{fmt}{kind}" for fmt in ("deb", "rpm", "apk", "archlinux")
+                            for kind in ("", "-fs", "-cli")) + tuple(
+    f"bundle-ai-tools-{fmt}" for fmt in ("deb", "rpm", "apk", "arch"))
 # Every proxy variable curl reads, pointed at the discard port, which nothing
 # listens on: any download Nix attempts fails at once and never leaves the host.
 NO_NETWORK = {name: "http://127.0.0.1:9" for name in
@@ -267,7 +283,7 @@ def background_helper_follows_channel(h):
         assert dev_attribute == HELPER_OUTPUT
         assert helper_selection(h, architecture, "dev") == (dev_attribute, dev_derivation), "default dev selection changed"
         h.check_closure(f"{dev_attribute} ({architecture})", dev_derivation, "dev")
-    with h.changed(HELPER_STAGER, lambda source: source.replace("channel_suffix=-release", "channel_suffix=", 1)):
+    with h.changed(CHANNEL_LIB, lambda source: source.replace(RELEASE_SUFFIX, DEV_SUFFIX_FOR_RELEASE, 1)):
         attribute, derivation = helper_selection(h, "x64", "release")
         assert attribute == HELPER_OUTPUT
         failure = h.check_closure(attribute, derivation, "release", expected=1)
@@ -437,15 +453,20 @@ def release_staging_runs_before_webui_embed(h):
     for name, job in sorted(evaluating_jobs.items()):
         assert job["release"], f"{name}: stages the release CLI without AH_BUILD_CHANNEL=release"
         assert not client.exists() and not h.git("status", "--porcelain").stdout
+        # The nFPM package steps all evaluate the same outputs; replaying the
+        # last one is enough to show that none follows the embed.
+        nfpm = [index for index, step in enumerate(job["steps"])
+                if any(runs_exact_recipe(step, recipe) for recipe in NFPM_BUNDLE_RECIPES)]
+        assert name != APP_CONSUMER or len(nfpm) == 16, f"{name}: {len(nfpm)} nFPM package steps, not 16"
         staged = 0
         try:
-            for step in job["steps"]:
+            for index, step in enumerate(job["steps"]):
                 if runs_recipe(step, EMBED_RECIPES):
                     client.mkdir(parents=True, exist_ok=True)
                     (client / "index.html").write_text("<!doctype html><title>BPP-M2h embed model</title>\n")
                     h.run(["bash", "-euo", "pipefail", "-c", embed_lines[0]])
                     assert h.git("status", "--porcelain").stdout, "embed model did not change the index"
-                elif runs_recipe(step, STAGING_RECIPES + EVALUATING_RECIPES):
+                elif runs_recipe(step, STAGING_RECIPES + EVALUATING_RECIPES) or (nfpm and index == nfpm[-1]):
                     result = h.inspect("release", expected=None)
                     assert result.returncode == 0, (
                         f"{name}: {step[0]!r} evaluates the release portable CLI after the WebUI embed "
@@ -513,7 +534,9 @@ def unified_packages_reuse_electron_linux_x64_app(h):
                for recipe in UNIFIED_BUNDLE_RECIPES]
     verify = find(APP_CONSUMER, "unified package check",
                   lambda step: runs_recipe(step, ("verify-unified-electron-app",)))
-    assert download < unpack < embed < bundles[0] and max(bundles) < verify, (download, unpack, embed, bundles, verify)
+    # IS-M9: the packages, whose `ah` is the release output, are built before
+    # the embed dirties the tree; the embed serves the dev builds after them.
+    assert download < unpack < bundles[0] and max(bundles) < verify < embed, (download, unpack, embed, bundles, verify)
 
     record = find(APP_PRODUCER, "derivation record", lambda step: runs_recipe(step, ("record-electron-linux-x64-derivations",)))
     build = find(APP_PRODUCER, "Electron build", lambda step: runs_recipe(step, ("build-electron-linux-x64",)))
@@ -606,10 +629,13 @@ DOCKER_JOB = "build-docker-amd64"
 DOCKER_PRODUCER = "build-linux"
 DOCKER_ARTIFACT = "docker-image-amd64"
 DOCKER_RECIPES = ("build-docker-image", "release-docker-image")
-# The Nix-bundler .deb step: scripts/bundle-linux-package.sh bundles
-# `packages.<system>.agent-harbor` by default, so this is the step that
-# compiles the dev-channel `ah` (`ah-binary`) in the producer job.
-CLI_BUILDING_RECIPES = ("bundle-deb-nix",)
+# Recipes whose step evaluates, and so compiles, the dev-channel `ah`
+# (`ah-binary`): the Nix-bundler `agent-harbor` .deb/.rpm (bundled
+# `packages.<system>.agent-harbor`, which requires it) until BPP-M2n removed
+# them, and the Docker image recipes. Since BPP-M2n the image step itself is
+# build-linux's only CLI-building step (specs/Packaging.md, "WebUI embedding
+# and verification", Build contract).
+CLI_BUILDING_RECIPES = ("bundle-deb-nix", "bundle-rpm-nix") + DOCKER_RECIPES
 SYSTEM = "x86_64-linux"
 
 
@@ -627,8 +653,8 @@ def docker_amd64_reuses_build_linux_cli(h):
     # built (zcngs…), and an ephemeral guest never finished compiling it
     # within the job's 180 minutes. The Docker job must wait for build-linux,
     # receive the image as an artifact and compile nothing; build-linux must
-    # build the image after the step that compiles the CLI, from the same
-    # tree, so the image costs it no second CLI.
+    # build the image after its embed, from the same tree, and the image
+    # step must be its only step that compiles that CLI (BPP-M2n).
     jobs = release_workflow_jobs((h.snapshot / WORKFLOW).read_text())
     assert {DOCKER_JOB, DOCKER_PRODUCER} <= set(jobs), sorted(jobs)
     docker, producer = jobs[DOCKER_JOB], jobs[DOCKER_PRODUCER]
@@ -652,7 +678,10 @@ def docker_amd64_reuses_build_linux_cli(h):
     upload = producer_step("image upload", lambda step: "actions/upload-artifact@" in step[0] + step[1]
                            and f"name: {DOCKER_ARTIFACT}\n" in step[1])
     assert "just build-docker-image x86_64" in producer["steps"][image][1], producer["steps"][image]
-    assert embed < cli < image < upload, (embed, cli, image, upload)
+    # BPP-M2n: the image step is the one CLI-building step (`producer_step`
+    # found exactly one), so no step before it evaluates `ah-binary`.
+    assert cli == image, f"{DOCKER_PRODUCER}: {producer['steps'][cli][0]!r} compiles the CLI, not the image step"
+    assert embed < image < upload, (embed, image, upload)
 
     # Evaluate both, as build-linux does at its image step: release channel,
     # after the embed (modelled by its index effect, as in
@@ -671,7 +700,6 @@ def docker_amd64_reuses_build_linux_cli(h):
         embed_bundle("build-linux")
         cli_drv = drv_path(h, f"legacyPackages.{SYSTEM}.ah-binary", environment)
         image_drv = drv_path(h, f"packages.{SYSTEM}.docker-image", environment)
-        package_drv = drv_path(h, f"packages.{SYSTEM}.agent-harbor", environment)
         cli_name = "-" + cli_drv.split("-", 1)[1]
         assert cli_name.startswith("-agent-harbor-cli-"), cli_drv
 
@@ -679,10 +707,8 @@ def docker_amd64_reuses_build_linux_cli(h):
             closure = h.run(["nix-store", "--query", "--requisites", derivation]).stdout.splitlines()
             return sorted({path for path in closure if path.endswith(cli_name)})
         image_clis = cli_builds(image_drv)
-        h.log.write(f"ah-binary: {cli_drv}\ndocker-image: {image_drv} (CLI builds {image_clis})\n"
-                    f"agent-harbor: {package_drv}\n")
+        h.log.write(f"ah-binary: {cli_drv}\ndocker-image: {image_drv} (CLI builds {image_clis})\n")
         assert image_clis == [cli_drv], f"the image needs CLI builds {image_clis}, not exactly {cli_drv}"
-        assert cli_drv in cli_builds(package_drv), "the Nix-bundler package does not build the image's CLI"
 
         # Negative control, the v0.6.17 mechanism: a WebUI bundle built
         # separately (as the Docker job's own embed did) differs in bytes, and
@@ -700,7 +726,7 @@ def docker_amd64_reuses_build_linux_cli(h):
 
 
 def rejects_old_dev_selection(h):
-    with h.changed(SELECTOR, lambda source: source.replace("suffix=-release", "suffix=", 1)):
+    with h.changed(CHANNEL_LIB, lambda source: source.replace(RELEASE_SUFFIX, DEV_SUFFIX_FOR_RELEASE, 1)):
         selected = h.records(h.inspect("release").stdout)
         assert set(selected) == set(BASE_OUTPUTS)
         for label, derivation in selected.items():

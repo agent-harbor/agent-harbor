@@ -13,6 +13,8 @@
 import { Show, createSignal, onCleanup, onMount, type JSX } from 'solid-js';
 
 import type { TaskDetailsLayoutVM } from '../../viewmodel/task-details-layout-vm.js';
+import { trackScrollbarActivity } from '../../lib/scrollbar-activity.js';
+import { barIconButtonClass } from './bar-icon-button.js';
 
 export interface TaskDetailsShellProps {
   layout: TaskDetailsLayoutVM;
@@ -218,9 +220,7 @@ export function TaskDetailsSidebarToggleButton(
       onKeyDown={onKeyDown}
       onKeyUp={onKeyUp}
       class={`
-        rounded p-1.5 transition-colors duration-150 cursor-pointer touch-manipulation select-none
-        focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400
-        ${props.active ? 'text-brand' : 'text-muted hover:text-primary'}
+        ${barIconButtonClass({ on: props.active })} cursor-pointer touch-manipulation select-none
         ${props.class ?? ''}
       `}
       title={label()}
@@ -247,6 +247,8 @@ export function TaskDetailsShell(props: TaskDetailsShellProps): JSX.Element {
 }
 
 const MIN_SIDEBAR = 220;
+/** The width of a resize handle between two columns (its `w-1`), px. */
+const HANDLE_PX = 4;
 const MIN_CENTER = 360;
 
 /**
@@ -386,13 +388,25 @@ function ResizeHandle(props: {
 function ResizableShell(props: TaskDetailsShellProps): JSX.Element {
   let root: HTMLDivElement | undefined;
   const [left, setLeft] = createSignal(288);
-  const [right, setRight] = createSignal(384);
+  // The right sidebar's width as dragged; until then an even split of the room
+  // the left sidebar leaves between the centre and it, so the changes
+  // sidebar's tab bar fits one row (the operator, 2026-11-19).
+  const [rightDragged, setRight] = createSignal<number | null>(null);
   const [dragging, setDragging] = createSignal(false);
   // The shell's own width, followed as the window (or the Storybook canvas) resizes.
   const [rootWidth, setRootWidth] = createSignal(1440);
   const width = () => rootWidth();
+  // The room the centre and the right sidebar share: the shell less the left
+  // sidebar and the resize handles (RS-AREQ19: the two equal within 1 px).
+  const shared = () =>
+    width() -
+    (props.layout.isTaskListVisible ? left() + HANDLE_PX : 0) -
+    (props.layout.isFilesVisible ? HANDLE_PX : 0);
+  const right = () => rightDragged() ?? Math.max(MIN_SIDEBAR, Math.floor(shared() / 2));
   onMount(() => {
     if (!root) return;
+    // A dragged quiet scrollbar stays shown when the pointer leaves its area.
+    onCleanup(trackScrollbarActivity(root));
     setRootWidth(root.clientWidth || 1440);
     if (typeof ResizeObserver === 'undefined') return;
     const observer = new ResizeObserver(() => setRootWidth(root?.clientWidth || 1440));
@@ -424,6 +438,9 @@ function ResizableShell(props: TaskDetailsShellProps): JSX.Element {
     // Once widened, the rest of the drag is ignored and leaves the widening's
     // animation running (a drag turns transitions off).
     if (props.expanded) return;
+    // A drag of either sidebar ends the even split: the right one keeps the
+    // width it is drawn at from then on.
+    if (rightDragged() === null) setRight(fitted().right);
     setDragging(true);
     // From the width as drawn, which a narrow shell fits below the dragged one.
     raw = (raw ?? fitted()[side]) + (side === 'left' ? dx : -dx);
@@ -433,7 +450,9 @@ function ResizableShell(props: TaskDetailsShellProps): JSX.Element {
       props.onExpandedChange?.(side);
       return;
     }
-    (side === 'left' ? setLeft : setRight)(clamp(raw, otherWidth(side)));
+    const next = clamp(raw, otherWidth(side));
+    if (side === 'left') setLeft(next);
+    else setRight(next);
   };
   const dragEnd = () => {
     raw = undefined;
@@ -469,13 +488,13 @@ function ResizableShell(props: TaskDetailsShellProps): JSX.Element {
   return (
     <div
       ref={root}
-      class={`flex h-full min-h-0 min-w-0 overflow-hidden bg-surface-page ${props.class ?? ''}`}
+      class={`scrollbars-autohide flex h-full min-h-0 min-w-0 overflow-hidden bg-surface-section ${props.class ?? ''}`}
       data-testid={props.testId ?? 'task-details-shell'}
       data-expanded={props.expanded ?? undefined}
     >
       <Show when={props.layout.isTaskListVisible}>
         <aside
-          class={`@container ${leftNarrowHidden() ? 'hidden md:flex' : 'flex'} flex-none flex-col overflow-hidden border-r border-bdr-subtle bg-surface-overlay`}
+          class={`@container ${leftNarrowHidden() ? 'hidden md:flex' : 'flex'} flex-none flex-col overflow-hidden border-r border-bdr-subtle bg-surface-section`}
           style={sideStyle('left')}
           data-testid="task-details-task-list-panel"
         >
@@ -496,7 +515,7 @@ function ResizableShell(props: TaskDetailsShellProps): JSX.Element {
       </Show>
 
       <section
-        class="flex min-w-0 flex-1 flex-col overflow-hidden bg-surface-overlay"
+        class="flex min-w-0 flex-1 flex-col overflow-hidden bg-surface-section"
         classList={{ hidden: centerHidden() }}
         data-testid="task-details-activity-panel"
       >
@@ -517,7 +536,7 @@ function ResizableShell(props: TaskDetailsShellProps): JSX.Element {
           />
         </Show>
         <aside
-          class={`@container ${rightNarrowHidden() ? 'hidden md:flex' : 'flex'} min-w-0 flex-none flex-col overflow-hidden bg-surface-page`}
+          class={`@container ${rightNarrowHidden() ? 'hidden md:flex' : 'flex'} min-w-0 flex-none flex-col overflow-hidden bg-surface-section`}
           style={sideStyle('right')}
           data-testid="task-details-files-panel"
         >
@@ -531,14 +550,15 @@ function ResizableShell(props: TaskDetailsShellProps): JSX.Element {
 function FixedShell(props: TaskDetailsShellProps): JSX.Element {
   return (
     <div
-      class={`flex h-full min-h-0 min-w-0 overflow-hidden bg-surface-page ${props.class ?? ''}`}
+      ref={element => onMount(() => onCleanup(trackScrollbarActivity(element)))}
+      class={`scrollbars-autohide flex h-full min-h-0 min-w-0 overflow-hidden bg-surface-section ${props.class ?? ''}`}
       data-testid={props.testId ?? 'task-details-shell'}
     >
       <Show when={props.layout.isTaskListVisible}>
         <aside
           class={`
             ${props.taskListAlwaysVisible ? 'flex' : 'hidden'} w-72 flex-shrink-0 flex-col overflow-hidden border-r ${props.taskListAlwaysVisible ? '' : 'lg:flex'}
-            border-bdr-subtle bg-surface-overlay
+            border-bdr-subtle bg-surface-section
           `}
           data-testid="task-details-task-list-panel"
         >
@@ -548,7 +568,7 @@ function FixedShell(props: TaskDetailsShellProps): JSX.Element {
 
       <section
         class={`
-          flex min-w-0 flex-1 flex-col overflow-hidden bg-surface-overlay
+          flex min-w-0 flex-1 flex-col overflow-hidden bg-surface-section
           ${props.layout.isFilesVisible ? 'xl:border-r xl:border-bdr-subtle' : ''}
         `}
         data-testid="task-details-activity-panel"
@@ -558,7 +578,7 @@ function FixedShell(props: TaskDetailsShellProps): JSX.Element {
 
       <Show when={props.layout.isFilesVisible}>
         <aside
-          class={`${props.filesAlwaysVisible ? 'flex' : 'hidden xl:flex'} min-w-0 w-96 flex-none flex-col overflow-hidden bg-surface-page`}
+          class={`${props.filesAlwaysVisible ? 'flex' : 'hidden xl:flex'} min-w-0 w-96 flex-none flex-col overflow-hidden bg-surface-section`}
           data-testid="task-details-files-panel"
         >
           {props.files}

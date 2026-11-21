@@ -170,8 +170,10 @@ as such by `ah config`.
 
 ### Home: the Conversation Layout
 
-☐ Proposed (operator, 2026-11-18: "So far, I'm describing the WebUI, but the TUI
-can have a similar organization as well."). The TUI mirrors the WebUI's home
+Decided (operator, 2026-11-18: "So far, I'm describing the WebUI, but the TUI
+can have a similar organization as well."; 2026-11-19: "The TUI and WebUI should
+use consistent workflows and terminology, so feel free to align the design of the
+TUI to the latest changes to the WebUI."). The TUI mirrors the WebUI's home
 ([WebUI-PRD.md → Home: the Conversation Page](WebUI-PRD.md#home-the-conversation-page),
 `WHOME-AREQ1`..`WHOME-AREQ6`), which owns the layout's requirements; this
 section says only where the TUI differs.
@@ -180,16 +182,19 @@ section says only where the TUI differs.
   the tree pane on the left (the tree of live work of
   [TUI-Dashboard-MVP.md → R12](TUI-Dashboard-MVP.md#r12-tree-view-of-live-work--proposed-2026-10-23),
   with Manager conversations at the top as
-  [R13](TUI-Dashboard-MVP.md#r13-conversations-and-initiatives-head-the-tree--proposed-2026-11-18)
+  [R13](TUI-Dashboard-MVP.md#r13-conversations-and-active-branches-head-the-tree-decided-2026-11-18-and-2026-11-19)
   orders it), the Manager conversation in the Agent Activity view in the
-  centre, and the changes pane on the right. The tree pane's full-screen mode
-  (`keys:toggle-sidebar-fullscreen`) **is the existing TUI dashboard**, the
+  centre, and the changes pane on the right.
+- **Maximizing is not the dashboard.** Maximizing the tree pane
+  (`keys:toggle-sidebar-fullscreen`) reflows its rows into a card grid, as the
+  WebUI's maximized sidebar does (WHOME-AREQ3). The existing TUI dashboard, the
   card grid of [Simplified Task-Centric Layout](#simplified-task-centric-layout)
-  with its managers row and filters, as the WebUI's full screen is its
-  dashboard page (WHOME-AREQ3).
+  with its managers row and filters, stays a screen of its own, opened by
+  `keys:open-dashboard` as the WebUI's hamburger menu opens `/dashboard`
+  (WHOME-AREQ1).
 - **Narrow terminals.** Below 120 columns the tree and changes panes are
-  overlays over the conversation instead of columns: the tree through its
-  full-screen mode, the changes pane through `keys:toggle-changes-pane`;
+  overlays over the conversation instead of columns: the tree through
+  `keys:toggle-sidebar-fullscreen`, the changes pane through `keys:toggle-changes-pane`;
   below 80 columns only one pane shows at a time.
 - **Input.** The input is the Task Entry component in its conversation layout
   ([Task-Entry-TUI-PRD.md → 2.6](Task-Entry-TUI-PRD.md#26-conversation-layout-new-conversation)):
@@ -197,11 +202,16 @@ section says only where the TUI differs.
   `keys:show-launch-options`) opens the [Advanced Task Launch Options
   Modal](#advanced-task-launch-options-modal) with its **Send to** choice, and
   the router runs as in the WebUI.
-- **Actions are keys.** Approve, reword and reject a proposed AREQ, and settle a
-  conversation, are keys in the changes pane and the tree
+- **Actions are keys.** Edit, Approve, Reject and Comment on a proposed AREQ,
+  as on the WebUI's cards (RS-AREQ11), and settle a conversation, are keys in
+  the changes pane and the tree
   ([TUI-Keyboard-Shortcuts.md](TUI-Keyboard-Shortcuts.md), the **Conversations
-  and AREQs** group, which owns the key assignments; ☐ Proposed (agent-upgrades / manager-ux-spec, not the operator)); reword opens the AREQ's text in the Task Entry text area,
-  and the configured editor on `Ctrl+X Ctrl+E`.
+  and AREQs** group, which owns the key assignments). Editing is inline: the
+  AREQ's text opens in the Task Entry text area, and the configured editor on
+  `Ctrl+X Ctrl+E` (☐ Open: whether the TUI keeps a separate reword step).
+- **Same names.** The changes pane's tabs are Requirements, Specs,
+  Implementation Details, Tests and Code (RS-AREQ9); feedback requests are
+  Questions in the conversation, not in the pane (RS-AREQ12).
 - **No terminal emulator inside a pane.** A session's live TUI opens in its own
   multiplexer window, as today; the centre pane shows the Activity view only.
 

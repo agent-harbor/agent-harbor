@@ -444,7 +444,7 @@ OPTIONS
                                      locally; a task sent to a server is
                                      resolved by that server. See
                                      [Department-SaaS-Connectors.md](../Department-SaaS-Connectors.md).
-  --voice-input                      Record voice, transcribe+correct, use as task prompt
+  --voice-input                      Record voice, transcribe+correct, read back, use the confirmed text as task prompt
   --voice-prompt-file <FILE>         Use a pre-recorded audio file as the task prompt
   --dry-run                          Show execution plan (selected strategy, agent config,
                                      prompts) as markdown without creating or executing
@@ -754,6 +754,7 @@ Behavior:
 
 - `--prompt <TEXT>`: The CLI MUST use `<TEXT>` verbatim as the task content.
 - `--prompt-file <FILE>`: The CLI MUST read the entire file contents as task content. If the file cannot be read, the command MUST abort with an error that includes the underlying reason.
+- `--voice-input`, `--voice-prompt-file <FILE>`: The `--voice-input` flag records audio, runs it through the speech pipeline (ASR → domain correction → intent parsing → read-back; [Voice Dictation Intents](../Voice-Dictation-Intents.md), [Voice Read-Back](../Voice-Read-Back.md)), and uses the confirmed text as the task prompt: the read-back is printed with corrections marked, and Enter (or a spoken OK) confirms it, `e` opens it in the editor, and Ctrl-C cancels. The `--voice-prompt-file` flag skips recording and processes an existing audio file; with `--non-interactive` it skips the read-back and uses the corrected text as is.
 - `--prompt-editor <inline|external>`: Selects the interactive editor used when no prompt-providing
   flag is given. It MUST default to `external`, and MUST have no effect when `--prompt`,
   `--prompt-file`, `--voice-input` or `--voice-prompt-file` is supplied.

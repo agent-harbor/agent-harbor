@@ -12,7 +12,6 @@
 
 use std::sync::OnceLock;
 
-use ah_local_db::TenantContext;
 use ah_local_db::history::ChatSessionStore;
 use ah_local_db::{
     ChatHistoryFacets, ChatHistoryFilter, ChatHistoryHasFeature, ChatModelFacetCache,
@@ -20,16 +19,18 @@ use ah_local_db::{
 };
 #[cfg(test)]
 use ah_local_db::{ChatSessionRowDecryptor, EncryptedChatHistoryStore};
+use ah_local_db::{TeamContext, TenantContext};
 use axum::{Extension, Json, extract::State};
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
 
 use super::{
-    ChatHistorySessionsResponse, index_recorded_sessions, item_from_decrypted,
-    map_chat_history_err, open_session_store_for_tenant,
+    ChatHistorySessionsResponse, HistoryAudience, attributed_principal, index_recorded_sessions,
+    item_from_decrypted, map_chat_history_err, open_session_store_for_tenant,
 };
 use crate::data_auth::DataPrincipal;
 use crate::error::{ServerError, ServerResult};
+use crate::middleware::tenant::AuthenticatedTenantPrincipal;
 use crate::state::AppState;
 
 /// Default and maximum page sizes of the session list.
@@ -373,13 +374,19 @@ pub async fn get_facets(
     State(state): State<AppState>,
     principal: Option<Extension<DataPrincipal>>,
     tenant: Option<Extension<TenantContext>>,
+    caller: Option<Extension<AuthenticatedTenantPrincipal>>,
+    team: Option<Extension<TeamContext>>,
 ) -> ServerResult<Json<ChatHistoryFacets>> {
-    let store = open_session_store_for_tenant(
+    let audience = HistoryAudience::of(caller, team);
+    let principal = attributed_principal(
         &state,
         tenant.as_ref(),
         principal.as_ref().map(|Extension(principal)| principal),
-    )
-    .await?;
+        &audience,
+    );
+    let store =
+        open_session_store_for_tenant(&state, tenant.as_ref(), principal.as_ref(), &audience)
+            .await?;
     let _ = index_recorded_sessions(&state, store.scope().org_id()).await;
     let facets = store.facets(model_facet_cache()).await.map_err(map_chat_history_err)?;
     Ok(Json(facets))

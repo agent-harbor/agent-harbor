@@ -430,8 +430,14 @@ pub enum PullRequestLedgerOutcome {
     /// An `updated` observation refreshed the head of a request the ledger
     /// already has.
     HeadUpdated,
+    /// A merge observed in Git marked the observer's row of the request
+    /// merged (or moved its merge time earlier).
+    MergeObserved,
     /// An `updated` observation of a request no session opened or merged:
-    /// the ledger admits no request on an update alone.
+    /// the ledger admits no request on an update alone. Likewise a merge
+    /// observed in Git that changes nothing: the observer has no row of the
+    /// request, the observed head is not one their sessions produced or saw
+    /// on it, or the row already says merged no later than the observation.
     Ignored,
 }
 
@@ -481,6 +487,70 @@ pub struct BadgeOwnedSession {
     pub session_id: String,
     /// The organization the session ran in (`sessions.org_id`).
     pub org_id: String,
+}
+
+/// The durable kinds (`session_events.kind`, the `type` tag of a stored
+/// session event) of the events a badge owner's open requests are folded
+/// from (`specs/Public-Telemetry-Badges.md` §1 item 5, "Merges observed in
+/// Git"): a request opened, updated or merged
+/// (`session_pull_request_attributed`), a merge observed in Git
+/// (`session_pull_request_merge_observed`), and the base (target) branch a
+/// command named for a request (`session_pull_request_base_branch`), which
+/// decides which branch the merge check reads.
+///
+/// [`BadgeLedgerStore::owned_request_event_payloads`] reads these alone,
+/// through the partial index `idx_session_events_badge_requests_v2`
+/// (migration `20261119000200_session_events_badge_request_index_base_kind`),
+/// whose predicate spells the same list in the same order: the two must
+/// change together. A change to the list is a new migration that creates a
+/// new, separately named index (an index already in the freeze set is never
+/// dropped or altered outside a flatten, docs/Database-Migrations.md rule 8).
+/// The two-kind `idx_session_events_badge_requests` of
+/// `20261119000100_session_events_badge_request_index` is kept for builds that
+/// predate the base-branch kind; this build's read does not use it, and a
+/// future flatten can remove it.
+pub const BADGE_REQUEST_EVENT_KINDS: [&str; 3] = [
+    "session_pull_request_attributed",
+    "session_pull_request_merge_observed",
+    "session_pull_request_base_branch",
+];
+
+/// The statement [`BadgeLedgerStore::owned_request_event_payloads`] runs,
+/// with `?` placeholders (the owner's user id, then `1` when the owner also
+/// owns the sessions of tasks with no recorded creator, else `0`). Public so
+/// a plan test can show it is answered by
+/// `idx_session_events_badge_requests_v2`.
+///
+/// The kinds are spelled as literals, exactly as the partial index predicate
+/// spells them, so both backends can prove the index applies (a bound
+/// parameter would hide the kinds from SQLite's planner).
+pub fn badge_owned_request_events_sql() -> String {
+    let kinds = BADGE_REQUEST_EVENT_KINDS
+        .iter()
+        .map(|kind| format!("'{kind}'"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "SELECT e.session_id AS session_id, e.payload AS payload \
+         FROM session_events e \
+         WHERE e.kind IN ({kinds}) AND e.payload IS NOT NULL \
+           AND e.session_id IN ( \
+             SELECT s.id FROM sessions s JOIN tasks t ON t.id = s.task_id \
+             WHERE t.created_by_user_id = ? \
+                OR (? = 1 AND (t.created_by_user_id IS NULL \
+                               OR TRIM(t.created_by_user_id) = ''))) \
+         ORDER BY e.session_id, e.seq"
+    )
+}
+
+/// One stored request event of a badge owner's session, as
+/// [`BadgeLedgerStore::owned_request_event_payloads`] reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BadgeRequestEventPayload {
+    /// The session the event was stored under.
+    pub session_id: String,
+    /// The event's JSON payload; decoding is the caller's.
+    pub payload: String,
 }
 
 /// One session of a badge owner as [`BadgeLedgerStore::owned_session_rows_on`]
@@ -842,6 +912,14 @@ impl<'a> BadgeLedgerStore<'a> {
     /// Deduplication Ledger": the ledger's states are `opened` and
     /// `merged`). A row whose organization no longer feeds the badge moves to
     /// the observer's ([`BadgeObserver`]).
+    ///
+    /// `merge_observed` (§ "Merges observed in Git") is update-only too: it
+    /// marks the observer's own row of the request (same user, repository,
+    /// forge and number) `merged` when the observed head is the row's
+    /// `latest_head_sha` or a commit of that user's commit ledger in the
+    /// repository, keeping the earliest merge time. It leaves
+    /// `forge_verified`, the head and the organization as they are, inserts
+    /// nothing, and a repeat changes nothing.
     pub async fn record_pull_request(
         &self,
         observer: &BadgeObserver<'_>,
@@ -855,6 +933,14 @@ impl<'a> BadgeLedgerStore<'a> {
         let status = match request.action {
             BadgePullRequestAction::Opened => BadgePullRequestStatus::Opened,
             BadgePullRequestAction::Merged => BadgePullRequestStatus::Merged,
+            BadgePullRequestAction::MergeObserved => {
+                let Some(head) = head else {
+                    return Ok(PullRequestLedgerOutcome::Ignored);
+                };
+                return self
+                    .record_merge_observation(user_id, request, number, head, observed_at)
+                    .await;
+            }
             BadgePullRequestAction::Updated => {
                 let Some(head) = head else {
                     return Ok(PullRequestLedgerOutcome::Ignored);
@@ -973,6 +1059,60 @@ impl<'a> BadgeLedgerStore<'a> {
         }
         query.execute(self.pool).await?;
         Ok(PullRequestLedgerOutcome::Recorded)
+    }
+
+    /// The `merge_observed` branch of [`Self::record_pull_request`]: one
+    /// guarded `UPDATE` of `user_id`'s row of the request, so the guard on
+    /// the current state makes a repeat a no-op and the row count says
+    /// whether anything changed. The head must be one the user's sessions
+    /// produced or last saw on the request, as for a forge confirmation
+    /// ([`Self::confirm_forge_merge`]), so an observation of another head
+    /// (another request reusing the number, a head no session of the user
+    /// saw) changes nothing.
+    async fn record_merge_observation(
+        &self,
+        user_id: &str,
+        request: &BadgePullRequestObservation,
+        number: i64,
+        head: &str,
+        observed_at: i64,
+    ) -> Result<PullRequestLedgerOutcome> {
+        let sql = portable(
+            self.pool,
+            r#"
+            UPDATE badge_attributed_prs SET
+                status = 'merged',
+                merged_at = CASE
+                    WHEN merged_at IS NULL OR merged_at > ? THEN ?
+                    ELSE merged_at END
+            WHERE user_id = ? AND repo_fingerprint = ? AND forge_kind = ? AND pr_number = ?
+              AND (status <> 'merged' OR merged_at IS NULL OR merged_at > ?)
+              AND (latest_head_sha = ?
+                   OR EXISTS (
+                       SELECT 1 FROM badge_attributed_commits AS commits
+                       WHERE commits.user_id = badge_attributed_prs.user_id
+                         AND commits.repo_fingerprint = badge_attributed_prs.repo_fingerprint
+                         AND commits.commit_sha = ?))
+            "#,
+        )
+        .await?;
+        let updated = sqlx::query(&sql)
+            .bind(observed_at)
+            .bind(observed_at)
+            .bind(user_id)
+            .bind(&request.repo_fingerprint)
+            .bind(&request.forge_kind)
+            .bind(number)
+            .bind(observed_at)
+            .bind(head)
+            .bind(head)
+            .execute(self.pool)
+            .await?;
+        Ok(if updated.rows_affected() > 0 {
+            PullRequestLedgerOutcome::MergeObserved
+        } else {
+            PullRequestLedgerOutcome::Ignored
+        })
     }
 
     /// Apply a forge's signed merge confirmation (§ "Optional Forge Webhook
@@ -1150,6 +1290,43 @@ impl<'a> BadgeLedgerStore<'a> {
                 Ok(BadgeOwnedSession {
                     session_id: row.try_get("id")?,
                     org_id: row.try_get("org_id")?,
+                })
+            })
+            .collect()
+    }
+
+    /// The stored request events ([`BADGE_REQUEST_EVENT_KINDS`]) of every
+    /// session `user_id` owns (the ownership rule of [`Self::owned_sessions`]),
+    /// in session id order and, within a session, in sequence order: what a
+    /// session's finalization folds into the owner's still-open requests
+    /// (`specs/Public-Telemetry-Badges.md` §1 item 5, "Merges observed in
+    /// Git"). Rows without a payload are skipped.
+    ///
+    /// Only these events are read, never the rest of a session's log, so the
+    /// cost follows the owner's request events rather than everything their
+    /// sessions recorded: the kind filter is answered by the partial index
+    /// `idx_session_events_badge_requests_v2`, which holds the request events
+    /// alone ([`badge_owned_request_events_sql`]).
+    ///
+    /// Like [`Self::owned_sessions`] it reads `sessions`, `tasks` and
+    /// `session_events` through the pool it was given: a local deployment's
+    /// one database, never the hosted badge service pool.
+    pub async fn owned_request_event_payloads(
+        &self,
+        user_id: &str,
+        owns_unattributed: bool,
+    ) -> Result<Vec<BadgeRequestEventPayload>> {
+        let sql = portable(self.pool, &badge_owned_request_events_sql()).await?;
+        let rows = sqlx::query(&sql)
+            .bind(user_id)
+            .bind(i64::from(owns_unattributed))
+            .fetch_all(self.pool)
+            .await?;
+        rows.iter()
+            .map(|row| {
+                Ok(BadgeRequestEventPayload {
+                    session_id: row.try_get("session_id")?,
+                    payload: row.try_get("payload")?,
                 })
             })
             .collect()

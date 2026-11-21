@@ -20,6 +20,7 @@
 
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
 
+import { richFeedbackRequests } from '../fixtures/feedback';
 import { AppFrame } from '../../components/layout/AppFrame';
 import { createTaskDetailsPageVM } from '../../pages/task-details/task-details-page-vm';
 import type { TaskDetailsPageOptions } from '../../pages/task-details/task-details-page-vm';
@@ -31,6 +32,15 @@ import {
   defaultTaskDetailsFixture,
   type TaskDetailsFixture,
 } from './task-details-mock-services';
+import { recordedTaskDetailsFixture } from './recorded-task-details';
+import { RecordedScenario, scenarioPicker, type ScenarioArgs } from './scenario-picker';
+import {
+  CLAUDE_CODE_ALL_EVENTS,
+  CODEX_ALL_EVENTS,
+  DEFAULT_RECORDING,
+  WEBUI_FEED_COVERAGE,
+  WEBUI_FEED_RUNS,
+} from '../fixtures/recorded';
 
 const meta = {
   title: 'Pages/TaskDetails',
@@ -40,6 +50,8 @@ const meta = {
 
 export default meta;
 type Story = StoryObj<typeof meta>;
+/** A story over a recording, with the scenario picker. */
+type RecordedStory = StoryObj<ScenarioArgs>;
 
 /** The page over a fixture, in the app frame. One place builds it, so every story is the same page. */
 function page(fixture: TaskDetailsFixture, options: TaskDetailsPageOptions = {}) {
@@ -91,17 +103,147 @@ function agentsFixture(count: number): TaskDetailsFixture {
 /** A Manager, an implementation agent and two reviewers running. */
 const manyAgentsFixture = () => agentsFixture(4);
 
-/** The task details page as the operator reviews it: header, left sidebar, activity, files. */
-export const Default: Story = { render: () => page(defaultTaskDetailsFixture()) };
+/**
+ * The task details page as the operator reviews it: header, left sidebar,
+ * activity, files. The GUI, TUI and RAW LLM views serve a recorded run
+ * (`codex_all_events` by default; the Scenario control picks another).
+ */
+export const Default: RecordedStory = {
+  ...scenarioPicker(DEFAULT_RECORDING),
+  render: (args: ScenarioArgs) => (
+    <RecordedScenario scenario={args.scenario} initial={DEFAULT_RECORDING}>
+      {recording => page(defaultTaskDetailsFixture({}, recording))}
+    </RecordedScenario>
+  ),
+};
+
+/**
+ * The top bar pie's popup open under the pie: the [Milestones | Sessions]
+ * switch and the branch with its copy button (the stand-in clipboard records
+ * the copy; "Copied" shows for a moment).
+ */
+export const PiePopup: Story = {
+  render: () => page(defaultTaskDetailsFixture(), { progressOpen: true }),
+};
+
+/**
+ * The model dialog open from the instructions card's centre group: the
+ * models of the session's agent software, and the other agent programs.
+ */
+export const ModelDialog: Story = {
+  render: () => page(defaultTaskDetailsFixture(), { modelDialog: { initialStep: 'choose' } }),
+};
+
+/** Another agent software chosen: the confirmation that the session stops and resumes. */
+export const ModelDialogAgentSwitch: Story = {
+  render: () =>
+    page(defaultTaskDetailsFixture(), {
+      modelDialog: {
+        initialStep: 'confirm',
+        initialChoice: { agentId: 'codex', modelId: 'gpt-5.2-codex' },
+      },
+    }),
+};
+
+/** The switch fails at the server: the dialog stays open and says why (press Switch model). */
+export const ModelSwitchFails: Story = {
+  render: () =>
+    page(
+      { ...defaultTaskDetailsFixture(), models: { switchFails: 'the agent refused the model' } },
+      {
+        modelDialog: {
+          initialStep: 'choose',
+          initialChoice: { agentId: 'claude-code', modelId: 'claude-sonnet-4-6' },
+        },
+      },
+    ),
+};
+
+/** The spend popup with several models: the main session's and the sub-agents'. */
+export const MultiModelSpend: Story = {
+  render: () =>
+    page(
+      { ...defaultTaskDetailsFixture(), models: { multiModelSpend: true } },
+      { usagePopup: 'cost' },
+    ),
+};
+
+/**
+ * A server that does not list the models (production until that route
+ * exists): the model is the session's, as plain text, not a dialog trigger.
+ */
+export const ModelNotListed: Story = {
+  render: () => page({ ...defaultTaskDetailsFixture(), models: { unavailable: true } }),
+};
+
+/** The session's feedback requests with the agent's rich content, collapsed at the top of the centre. */
+function richFeedbackFixture(fails?: string): TaskDetailsFixture {
+  const base = defaultTaskDetailsFixture();
+  return {
+    ...base,
+    feedback: [...(base.feedback ?? []), ...richFeedbackRequests(base.session.id)],
+    // The first answer fails; the row's Retry then records it.
+    ...(fails ? { feedbackRespondFails: fails, feedbackRespondFailsTimes: 1 } : {}),
+  };
+}
+
+/**
+ * Feedback requests with rich content, collapsed to rows at the very top of
+ * the centre column; the agent's own HTML form (a mockup, a table and
+ * choices, in the sandboxed iframe) is open over the feed.
+ */
+export const FeedbackCustomForm: Story = {
+  render: () => page(richFeedbackFixture(), { openFeedbackId: 'fb-rotation-policy' }),
+};
+
+/** A choice between two mockups; "Full screen" opens them in the lightbox (arrows, Escape). */
+export const FeedbackMockups: Story = {
+  render: () => page(richFeedbackFixture(), { openFeedbackId: 'fb-signin-mockup' }),
+};
+
+/** A question about two screenshots. */
+export const FeedbackScreenshots: Story = {
+  render: () => page(richFeedbackFixture(), { openFeedbackId: 'fb-dashboard-shots' }),
+};
+
+/**
+ * Answering fails at the server: the form stays open and says why, and so
+ * does the request's row, with Retry (the stand-in records the second try).
+ */
+export const FeedbackAnswerFails: Story = {
+  render: () =>
+    page(richFeedbackFixture('the hub is unreachable'), { openFeedbackId: 'fb-rotation-window' }),
+};
+
+/** The pie's popup when the clipboard refuses: the copy button says "Copy failed". */
+export const PiePopupClipboardRefuses: Story = {
+  render: () =>
+    page({ ...defaultTaskDetailsFixture(), clipboardRefuses: true }, { progressOpen: true }),
+};
+
+/**
+ * The agent keeps working: the stand-in streams a thinking event every 0.8 s.
+ * The feed follows while it is at the bottom; scroll up (wheel, keys, touch,
+ * the scrollbar) and it stays where you are; scroll back to the very bottom
+ * and it follows again.
+ */
+export const StreamingFeed: Story = {
+  render: () => page({ ...defaultTaskDetailsFixture(), streamMs: 800 }),
+};
 
 /**
  * The Terminal view: the instructions card collapses to its bottom row (the
  * view switch with Watch only, the spend and the context indicators) and the
  * focus goes to the terminal, whose own input box takes the typing (the
- * operator, 2026-11-19). LLM Traffic is a page of its own (the switch's link).
+ * operator, 2026-11-19).
  */
-export const TerminalView: Story = {
-  render: () => page(defaultTaskDetailsFixture({ centerView: 'terminal' })),
+export const TerminalView: RecordedStory = {
+  ...scenarioPicker(DEFAULT_RECORDING),
+  render: (args: ScenarioArgs) => (
+    <RecordedScenario scenario={args.scenario} initial={DEFAULT_RECORDING}>
+      {recording => page(defaultTaskDetailsFixture({ centerView: 'terminal' }, recording))}
+    </RecordedScenario>
+  ),
 };
 
 /** The left sidebar collapsed (the left sidebar toggle). */
@@ -201,4 +343,127 @@ export const ReviewCode: Story = {
 /** The review sidebar at the full width on Tests: the milestones reflow into columns of cards. */
 export const ReviewTestsWide: Story = {
   render: () => page(defaultTaskDetailsFixture(), { expanded: 'right', reviewTab: 'tests' }),
+};
+
+// Recorded sessions (stories/fixtures/recorded/README.md): a real scenario run,
+// its wire events replayed through the stand-in event bus.
+
+/** GUI over the recorded Codex run: commands, edits, sub-agents, LLM requests. */
+export const RecordedCodexGui: RecordedStory = {
+  ...scenarioPicker(CODEX_ALL_EVENTS),
+  render: (args: ScenarioArgs) => (
+    <RecordedScenario scenario={args.scenario} initial={CODEX_ALL_EVENTS}>
+      {recording => page(recordedTaskDetailsFixture(recording, 'activity'))}
+    </RecordedScenario>
+  ),
+};
+
+/** GUI over the recorded Claude Code run: a read, a write, an edit, failed tools. */
+export const RecordedClaudeCodeGui: RecordedStory = {
+  ...scenarioPicker(CLAUDE_CODE_ALL_EVENTS),
+  render: (args: ScenarioArgs) => (
+    <RecordedScenario scenario={args.scenario} initial={CLAUDE_CODE_ALL_EVENTS}>
+      {recording => page(recordedTaskDetailsFixture(recording, 'activity'))}
+    </RecordedScenario>
+  ),
+};
+
+/** GUI over the feed-coverage run: a new file, an edit, a pipeline, a failing command. */
+export const RecordedFeedCoverageGui: RecordedStory = {
+  ...scenarioPicker(WEBUI_FEED_COVERAGE),
+  render: (args: ScenarioArgs) => (
+    <RecordedScenario scenario={args.scenario} initial={WEBUI_FEED_COVERAGE}>
+      {recording => page(recordedTaskDetailsFixture(recording, 'activity'))}
+    </RecordedScenario>
+  ),
+};
+
+/** GUI over the feed-runs run: a long run of reads, a failure inside a run of commands. */
+export const RecordedFeedRunsGui: RecordedStory = {
+  ...scenarioPicker(WEBUI_FEED_RUNS),
+  render: (args: ScenarioArgs) => (
+    <RecordedScenario scenario={args.scenario} initial={WEBUI_FEED_RUNS}>
+      {recording => page(recordedTaskDetailsFixture(recording, 'activity'))}
+    </RecordedScenario>
+  ),
+};
+
+/** TUI over the recorded Codex run, replayed from `/pty` at its own pace (capped). */
+export const RecordedCodexTui: RecordedStory = {
+  ...scenarioPicker(CODEX_ALL_EVENTS),
+  render: (args: ScenarioArgs) => (
+    <RecordedScenario scenario={args.scenario} initial={CODEX_ALL_EVENTS}>
+      {recording => page(recordedTaskDetailsFixture(recording, 'terminal'))}
+    </RecordedScenario>
+  ),
+};
+
+/** TUI over the recorded Claude Code run (`claude -p` prints only its answer). */
+export const RecordedClaudeCodeTui: RecordedStory = {
+  ...scenarioPicker(CLAUDE_CODE_ALL_EVENTS),
+  render: (args: ScenarioArgs) => (
+    <RecordedScenario scenario={args.scenario} initial={CLAUDE_CODE_ALL_EVENTS}>
+      {recording => page(recordedTaskDetailsFixture(recording, 'terminal'))}
+    </RecordedScenario>
+  ),
+};
+
+/** TUI over the feed-coverage run. */
+export const RecordedFeedCoverageTui: RecordedStory = {
+  ...scenarioPicker(WEBUI_FEED_COVERAGE),
+  render: (args: ScenarioArgs) => (
+    <RecordedScenario scenario={args.scenario} initial={WEBUI_FEED_COVERAGE}>
+      {recording => page(recordedTaskDetailsFixture(recording, 'terminal'))}
+    </RecordedScenario>
+  ),
+};
+
+/** TUI over the feed-runs run. */
+export const RecordedFeedRunsTui: RecordedStory = {
+  ...scenarioPicker(WEBUI_FEED_RUNS),
+  render: (args: ScenarioArgs) => (
+    <RecordedScenario scenario={args.scenario} initial={WEBUI_FEED_RUNS}>
+      {recording => page(recordedTaskDetailsFixture(recording, 'terminal'))}
+    </RecordedScenario>
+  ),
+};
+
+/** RAW LLM over the recorded Codex run: its 19 exchanges, the newest selected. */
+export const RecordedCodexRawLlm: RecordedStory = {
+  ...scenarioPicker(CODEX_ALL_EVENTS),
+  render: (args: ScenarioArgs) => (
+    <RecordedScenario scenario={args.scenario} initial={CODEX_ALL_EVENTS}>
+      {recording => page(recordedTaskDetailsFixture(recording, 'raw-llm'))}
+    </RecordedScenario>
+  ),
+};
+
+/** RAW LLM over the recorded Claude Code run. */
+export const RecordedClaudeCodeRawLlm: RecordedStory = {
+  ...scenarioPicker(CLAUDE_CODE_ALL_EVENTS),
+  render: (args: ScenarioArgs) => (
+    <RecordedScenario scenario={args.scenario} initial={CLAUDE_CODE_ALL_EVENTS}>
+      {recording => page(recordedTaskDetailsFixture(recording, 'raw-llm'))}
+    </RecordedScenario>
+  ),
+};
+
+/** RAW LLM over the feed-coverage run. */
+export const RecordedFeedCoverageRawLlm: RecordedStory = {
+  ...scenarioPicker(WEBUI_FEED_COVERAGE),
+  render: (args: ScenarioArgs) => (
+    <RecordedScenario scenario={args.scenario} initial={WEBUI_FEED_COVERAGE}>
+      {recording => page(recordedTaskDetailsFixture(recording, 'raw-llm'))}
+    </RecordedScenario>
+  ),
+};
+
+/** RAW LLM over the feed-runs run. */
+export const RecordedFeedRunsRawLlm: RecordedStory = {
+  ...scenarioPicker(WEBUI_FEED_RUNS),
+  render: (args: ScenarioArgs) => (
+    <RecordedScenario scenario={args.scenario} initial={WEBUI_FEED_RUNS}>
+      {recording => page(recordedTaskDetailsFixture(recording, 'raw-llm'))}
+    </RecordedScenario>
+  ),
 };

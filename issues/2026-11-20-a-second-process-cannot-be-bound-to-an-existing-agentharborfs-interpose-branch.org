@@ -1,0 +1,94 @@
+#+TITLE: A second process cannot be bound to an existing AgentHarborFS interpose branch, and a failed bind falls back silently
+
+* Issue
+  :PROPERTIES:
+  :status: open (fix proposed for WA3b on Linux and macOS and WA3d on Windows; both milestones await operator approval)
+  :recorded: 2026-11-20
+  :observed_in: agent-harbor =agents= @ =27357b347cf= (code reading; nothing built or run)
+  :area: =crates/agentharborfs-interpose-shim/src/unix/mod.rs=; =crates/ah-fs-snapshots/src/agentharborfs.rs=; =crates/ah-cli/src/rest_branch_cmd.rs=
+  :END:
+
+* Observed
+
+  1. =ah branch exec= refuses an interpose branch
+     (=crates/ah-cli/src/rest_branch_cmd.rs:2083-2088=,
+     =specs/CLI/snapshot.md:354-357=). No =ah branch= operation binds a
+     process to an existing interpose branch, although the daemon serves
+     =branch.bind= (=crates/agentharborfs-daemon/src/daemon.rs:3541-3546=)
+     and children inherit their parent's binding
+     (=crates/agentharborfs-core/src/vfs.rs:3107-3141=).
+  2. The refusal detects interpose by =exec_path == source_path=
+     (=rest_branch_cmd.rs:2233-2246=). A store-backed interpose branch
+     records the backstore upper layer as =exec_path=
+     (=crates/ah-fs-snapshots/src/agentharborfs.rs:2499-2509=,
+     =:3485-3490=), so it is not detected.
+  3. The shim continues when the bind fails ("Don't fail the handshake if
+     branch binding fails", =crates/agentharborfs-interpose-shim/src/unix/mod.rs:2449-2455=).
+     The process then resolves to =BranchId::DEFAULT= (=vfs.rs:3248=).
+  4. =branch_from_snapshot= finds an interpose snapshot's session only in
+     the capturing process (=agentharborfs.rs:2466=, =:2629-2632=), although
+     the snapshot records its daemon socket (=:2016-2019=).
+  5. Nothing shows that the branch outlives the =ah branch create= process,
+     whose in-process ownership releases the supervisor mount on drop
+     (=agentharborfs.rs:6460-6467=, =:6515-6524=).
+  6. On macOS and Linux a bound process can start an image the shim cannot
+     load into (a SIP-protected or static executable,
+     =specs/AgentHarborFS/AgentHarborFS.md:422=), and that process runs
+     unbound.
+  7. Windows: the interpose daemon belongs to one =ah sandbox= launch
+     (=crates/ah-cli/src/sandbox.rs:3854=, =:8374-8570=), and the Windows
+     shim never binds a branch. =ah branch create --fs-snapshots
+     agentharborfs-interpose= makes a WinFsp branch with the default safety
+     net (=agentharborfs.rs:4174-4181=) and no branch with it off
+     (=:4183-4217=). Neither is an interpose branch. The operator,
+     2026-11-20: "Windows interpose does not involve WinFSP. It should work
+     like the interpose mode on other platforms - the involved processes get
+     hooks which redirect all operations to a locally running AgentHarborFS
+     daemon." The spec corrections that follow from it await approval and
+     are not recorded here.
+
+* Expected
+
+  - =specs/AgentHarborFS/AgentHarborFS.md:151-158= forbids falling back to
+    the real filesystem.
+  - Children run in their parent's branch
+    (=specs/AgentHarborFS/Branch-Directory-Architecture.md:378-382=, =:445=).
+  - The executor composes =ah branch exec= for every branch
+    (=specs/Composable-Branch-Agent-Workflow.md:196-198=).
+  - The operator, 2026-11-20: "it's perfectly possible to wire multiple
+    processes to the same branch in the interpose mechanism".
+  - The pending amendment to =snapshot.md= § =ah branch exec=, "Branches
+    isolated by process interposition", states the full rule.
+
+* Fix plan (test first)
+
+  On macOS without FSKit and on Linux. Each test is red today for the item
+  named.
+
+  1. =f1_interpose_branch_outlives_its_creator=: after =ah branch create
+     --fs-snapshots agentharborfs-interpose --json= exits, two later
+     =ah branch exec <id>= runs share the branch's content and the source is
+     untouched (items 1, 5).
+  2. =f1_branch_exec_binds_cmd_and_its_descendants=: a grandchild of =CMD=
+     writes into the branch; two concurrent =ah branch exec= of one branch
+     see each other's writes; the source and a sibling branch see neither
+     (item 1).
+  3. =f1_shim_bind_failure_fails_closed=: with =AGENTHARBORFS_BRANCH_ID=
+     naming a branch the daemon does not hold, =open(O_CREAT)= fails with
+     =EIO= and nothing is written to the source or the default branch
+     (item 3).
+  4. =f1_branch_exec_recognizes_a_store_backed_interpose_branch= (item 2).
+  5. =f1_from_snapshot_of_an_interpose_snapshot_in_a_fresh_process= (item 4).
+  6. =f1_bound_tree_refuses_an_image_the_shim_cannot_load=: a SIP-protected
+     binary on macOS, a static one on Linux, fails with =EPERM= naming the
+     image (item 6).
+  7. =f1_post_create_hook_runs_bound= and =f1_nested_sandbox_keeps_the_binding=.
+  8. Windows (item 7): until WA3d, =ah branch create --fs-snapshots
+     agentharborfs-interpose= fails closed, naming the missing long-lived
+     daemon, and leaves no obligation, record or WinFsp host process
+     (=wa3b_windows_interpose_branch_create_fails_closed=). WA3d fixes it.
+
+* Related
+
+  - =milestones/2026-10-06-Workspace-and-Execution-Profiles.milestones.org= (WA3b and WA3d proposed)
+  - =issues/2026-11-20-the-interpose-daemon-does-not-confine-bound-connections.org= (the daemon side of a bound connection)

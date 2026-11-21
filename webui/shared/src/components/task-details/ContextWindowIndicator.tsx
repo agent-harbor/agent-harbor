@@ -143,7 +143,7 @@ export function ContextWindowIndicator(props: ContextWindowIndicatorProps) {
       {/* Tooltip (expanded state) */}
       <Show when={isExpanded()}>
         <div
-          class="absolute z-10 px-3 py-2 text-sm text-heading bg-surface-overlay rounded-lg shadow-lg -top-2 right-14 w-80"
+          class="absolute z-10 px-3 py-2 text-sm text-heading popup-surface -top-2 right-14 w-80"
           data-testid="context-window-tooltip"
         >
           {/* Arrow pointing to indicator */}

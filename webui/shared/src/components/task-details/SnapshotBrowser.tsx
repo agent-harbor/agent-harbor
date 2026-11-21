@@ -457,7 +457,7 @@ export const SnapshotBrowser = (props: SnapshotBrowserProps) => {
       {/* Reclaim confirmation dialog */}
       <Show when={confirmingReclaim() && reclaimStore()}>
         <div class="fixed inset-0 z-50 flex items-center justify-center bg-black/50">
-          <div class="w-96 rounded-xl border border-bdr-subtle bg-surface-page p-6 shadow-xl">
+          <div class="popup-surface w-96 rounded-xl p-6">
             <h4 class="mb-2 text-sm font-semibold text-heading">Delete recorded changes?</h4>
             <p class="mb-4 text-xs text-muted">
               This permanently deletes {reclaimStore()!.selectedCount} recorded change
@@ -575,7 +575,7 @@ export const SnapshotBrowser = (props: SnapshotBrowserProps) => {
       {/* Create fork dialog */}
       <Show when={branchDialogSnapshotId()}>
         <div class="fixed inset-0 z-50 flex items-center justify-center bg-black/50">
-          <div class="rounded-xl border border-bdr-subtle bg-surface-page p-6 shadow-xl w-96">
+          <div class="popup-surface rounded-xl p-6 w-96">
             <h4 class="text-sm font-semibold text-heading mb-4">Create fork</h4>
             <div>
               <label class="mb-1 block text-xs font-medium text-muted">Fork name</label>

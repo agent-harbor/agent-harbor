@@ -151,8 +151,12 @@ OPTIONS
   `managed`; optional for `external-immutable` when the directory basename is
   sufficient for diagnostics.
 - `--runtime-channel <NAME>`: Package channel or installer family such as
-  `nix`, `native-linux`, `portable-linux`, `appimage`, `homebrew`, `macos-app`, or
-  `windows-msi`. Defaults to `package`.
+  `nix`, `native-linux`, `portable-linux`, `homebrew`, `macos-app`, or
+  `windows-msi`. Defaults to `package`. The value is recorded as a label; only
+  `nix` changes the command's behaviour. `appimage` named the Linux AppImage
+  channel, retired on 2026-11-18 ([Packaging.md § Canonical
+  Locations](../Packaging.md#canonical-locations)); it is still accepted as a
+  label and means nothing more.
 - `--daemon-bin <PATH>`: Daemon-capable `ah` binary to probe and start. Defaults
   to `<installed-version-dir>/bin/ah`.
 - `--runtime-pin <PATH>`: Optional package-manager-owned pin that keeps an
@@ -190,13 +194,6 @@ ah server activate-installed-version \
   --installed-version-dir "$HOME/opt/agent-harbor/agent-harbor-portable-1.2.3-x86_64-linux" \
   --storage-mode external-immutable \
   --runtime-channel portable-linux \
-  --activation-store "$XDG_STATE_HOME/agent-harbor/activation-store"
-
-# Linux AppImage: user created an immutable side-by-side AppImage root.
-ah server activate-installed-version \
-  --installed-version-dir "$HOME/.local/share/agent-harbor/versions/agent-harbor-appimage-1.2.3-x86_64-linux" \
-  --storage-mode external-immutable \
-  --runtime-channel appimage \
   --activation-store "$XDG_STATE_HOME/agent-harbor/activation-store"
 ```
 
@@ -742,7 +739,8 @@ browser-length (WSIGN-AREQ4). Check:
 ### ah server bootstrap-token
 
 ```text
-ah server bootstrap-token [--init [--tls-ca-fingerprint <HEX>]]
+ah server bootstrap-token [--init [--tls-ca-fingerprint <HEX> |
+                                    --tls-ca-cert-file <PATH>]]
                           [--state-dir <PATH>] [--runtime-dir <PATH>]
 ```
 
@@ -768,7 +766,7 @@ With `--init` it is the first-boot step (`ah-hub-first-boot.service`):
    invalidate every enrolled executor.
 2. It generates a 256-bit single-use secret, formatted
    `bootstrap_v1_<43 base62 characters>`, with `_fp_<sha256>` appended when
-   `--tls-ca-fingerprint` is given.
+   `--tls-ca-fingerprint` or `--tls-ca-cert-file` is given.
 3. It writes the SHA-256 of the secret (the fingerprint suffix is not part of
    the secret) to `<state-dir>/bootstrap/bootstrap-token.hash` (`0600`) and the
    plaintext token to `<runtime-dir>/initial-token`. The plaintext is never
@@ -800,6 +798,66 @@ OPTIONS
 - `--tls-ca-fingerprint <HEX>`: With `--init`, the SHA-256 (64 hex characters)
   of the hub's internal TLS root, appended to the token so the client can pin
   it (`tls_mode = "internal-ca"`, One-Click-Cloud-Launchers.md M2).
+- `--tls-ca-cert-file <PATH>`: With `--init`, the internal TLS root CA
+  certificate (PEM, `ah server tls-internal`'s `root-ca.crt`) whose SHA-256
+  SPKI fingerprint is appended to the token. Mutually exclusive with
+  `--tls-ca-fingerprint`. An unreadable or certificate-less file fails the
+  command before anything is written, rather than issuing a token the operator
+  believes is pinned.
+
+### ah server tls-internal
+
+```text
+ah server tls-internal [--state-dir <PATH>] [--dir <PATH>]
+                       [--tls-san <ADDRESS>]... [--discover-sans]
+                       [--print-fingerprint]
+```
+
+DESCRIPTION
+
+Creates or renews the self-hosted hub's internal TLS certificate authority
+(`tls_mode = "internal-ca"`,
+[One-Click-Cloud-Launchers.md](../One-Click-Cloud-Launchers.md) § "Mode 2").
+It is the `ExecStart` of `ah-hub-tls-internal.service` and of the weekly
+renewal, and runs as the account that owns the state directory. In
+`<state-dir>/identity/tls-internal/` (`--dir` overrides it, mode `0700`) it
+keeps:
+
+- `root-ca.crt` / `root-ca.key`: a dedicated root CA (ECDSA P-256, ten years,
+  path length 0, key usage `keyCertSign` and `cRLSign`). Created when both are
+  absent; never replaced. One without the other is refused (a new root would
+  invalidate every pinned client), as is a key that does not belong to the
+  certificate.
+- `server-chain.crt` / `server.key` / `server.sans`: the server certificate
+  (ECDSA P-256, two years, `serverAuth`, not a CA) followed by the root in the
+  chain file, its key (`0600`) and the SAN set it was issued for. Every
+  `--tls-san`, the host name and (with `--discover-sans`) the global
+  addresses of the machine's network interfaces (no loopback, no link-local)
+  become Subject Alternative Names: an IP address as an `iPAddress` name, the
+  rest as DNS names. It is re-issued, under the same root, when the SAN set
+  changed or fewer than 60 days of validity remain, and left alone otherwise,
+  so the command is safe to run at every boot and from a timer.
+
+Files are written atomically (temporary file, `fsync`, `rename`), so the TLS
+terminator never reads a torn file.
+
+It prints the root's SHA-256 SPKI fingerprint (public information, the value of
+the bootstrap token's `_fp_` suffix) and whether the server certificate was
+issued, never a key. With no address at all (no `--tls-san`, nothing
+discovered) it fails and writes nothing.
+
+OPTIONS
+
+- `--state-dir <PATH>`: The hub state directory. Default `$AH_HUB_STATE_DIR`,
+  else `/var/lib/ah`.
+- `--dir <PATH>`: The directory of the CA files, instead of
+  `<state-dir>/identity/tls-internal`.
+- `--tls-san <ADDRESS>`: An IP address or host name the certificate must cover.
+  Repeatable; `$AH_TLS_SANS` (comma-separated) is read too.
+- `--discover-sans`: Also cover the machine's host name and interface
+  addresses. A public address that a cloud provider NATs to the instance is on
+  no interface: pass it with `--tls-san`.
+- `--print-fingerprint`: Print only the fingerprint.
 
 ### ah server autostart / ah server remote-tasks
 
@@ -2637,7 +2695,14 @@ What `ah agent start` does when it is sent a stop signal (`SIGTERM`,
     the terminal's Ctrl-C and its hangup alike with `si_code` 0, not
     `SI_USER`, and `si_pid` set to the process that sent the signal, wrote the
     `^C` or closed the terminal; so the sender is read whatever `si_code`
-    says, and only the supervisor's pid tells anything.)
+    says, and only the supervisor's pid tells anything. That holds only for
+    a signal delivered at once. Darwin keeps one `si_pid` per process, which
+    every signal posted to it overwrites: a signal that waits while blocked
+    is reported with the sender of the last signal posted after it, such as
+    a child that exited (measured on Darwin 25.5, 2026-11-19). The launch
+    reads its signals with its handlers installed and unblocked, so the
+    window is short, but it is open:
+    `issues/2026-11-19-on-macos-a-forwarding-launch-can-misread-the-sender-of-a-signal.org`.)
   - **A terminal hangup comes with `SIGCONT`.** When the launch leads its
     session and forwards the terminal's hangup, it also sends the agent the
     `SIGCONT` the kernel pairs a hangup with (Linux), so a stopped agent wakes
@@ -2646,9 +2711,9 @@ What `ah agent start` does when it is sent a stop signal (`SIGTERM`,
     `SIGTERM` or `SIGHUP` it settles the row `interrupted` when the agent
     exits or 1 s after the signal, whichever comes first, because whoever
     sent it may follow up with `SIGKILL` (the recorder's supervisor gives its
-    tree 2 s). A `SIGTERM` is a reboot's or a logout's as far as the launch
-    can tell, and a `SIGHUP` a lost terminal: nobody decided the session
-    stops, and it can be resumed
+    tree 5 s, below). A `SIGTERM` is a reboot's or a logout's as far as the
+    launch can tell, and a `SIGHUP` a lost terminal: nobody decided the
+    session stops, and it can be resumed
     ([Session-Activity-States.md § How an execution ends](../Session-Activity-States.md#how-an-execution-ends-operator-decisions-2026-11-12),
     decision 1). It kills an agent that is still running 10 s after the
     signal. After `SIGINT` the run is `stopped` only if the agent then exits
@@ -2684,6 +2749,45 @@ What `ah agent start` does when it is sent a stop signal (`SIGTERM`,
     `128 + N`, and the recorder reports a non-zero code as
     `Process exited with non-zero status: N` and exits 1 itself, unless the
     recorder was asked to stop the run (REC-AREQ1, below).
+  - **The recorder's supervisor gives the tree 5 s.** A stop the recorder
+    makes (a `SIGTERM` or `SIGHUP` it received, or `ah session stop`) is sent
+    to every process of the recorded tree, and whatever still runs 5 s later
+    is killed (`ah_proc_contain::command_supervisor::GRACE`). The supervisor
+    shares the recorded tree's process group, so it also receives the stop
+    signals a process of the tree sends its own group (a tool's `kill 0`);
+    those retire nothing. The recorder therefore hands the supervisor a
+    **stop channel**, a FIFO in a private temporary directory named in
+    `AH_COMMAND_SUPERVISOR_STOP_CHANNEL`
+    (`ah_proc_contain::command_supervisor::StopChannel`). For each stop it
+    writes the request there (the signal number) before it signals the
+    supervisor. The supervisor acts on what the channel says and treats a
+    `SIGTERM`, `SIGHUP` or `SIGUSR1` only as a reason to read it, whoever
+    sent it; a terminal hangup (`SIGHUP` from the kernel) still retires the
+    tree. The supervisor removes the variable from its command's environment
+    and keeps the descriptor close-on-exec, so no process of the tree is
+    handed the channel, and once it has opened the FIFO it removes it and its
+    directory, so a recorder that dies leaves nothing in the temporary
+    directory. A supervisor started without a channel accepts a
+    `kill(2)` from its parent, read from `si_pid`. That was the only rule
+    until 2026-11-19, and on macOS it could drop the recorder's stop: the
+    supervisor keeps its signals blocked while it walks its tree, a stop
+    that arrives meanwhile waits, and Darwin then reports it with the sender
+    of whatever signal was posted after it (above). The stop must also be
+    _read_ within the 5 s: on macOS the supervisor observes its tree between
+    signals by descending it (`proc_listchildpids`), not by listing the
+    host's process table, which on a loaded host was measured taking up to
+    13.6 s (load average above 100, 2026-11-19) — long enough that the
+    recorder's stop was read only after the grace, so the agent was never
+    asked and was killed. For the same reason the first graceful signal goes
+    to the members already known before the retirement lists the table. The
+    5 s cover
+    the agent's own clean-up and then the launch's settlement and exit:
+    settling records the session's Git end before it writes the row, which
+    runs several `git` processes. With the 2 s it was before (until
+    2026-11-19), a launch on a loaded macOS host (load average 50 on 16
+    cores) was killed while it ran them, behind an agent that took 0.8 s to
+    exit: the Git end was lost and the recorder reported 137, not the
+    agent's code.
   - **The agent dies with the launch.** On Linux the agent is spawned with
     `PR_SET_PDEATHSIG` (`SIGKILL`), checked against the launch having already
     exited, so killing the launch outright (`SIGKILL`) kills the agent, as
@@ -2750,12 +2854,13 @@ whatever the launch exited with, and no spec said what it exits with.
 
 - **The code is the stop signal's, not the agent's.** An agent may trap the
   signal and exit with a code of its own, 0 included, or be killed by the
-  supervisor's `SIGKILL` when its 2 s grace runs out; neither says why the run
-  ended. The first signal of the request decides: a `SIGTERM` that the task
-  manager escalates to `SIGKILL` is still 143. Today a `SIGINT` from the task
-  manager is the dashboard's Stop button, which the recorder types into the
-  agent's terminal as Ctrl-C rather than stopping the run, so it does not
-  reach this rule.
+  supervisor's `SIGKILL` when its grace runs out (2 s when this was decided,
+  5 s since 2026-11-19: "The recorder's supervisor gives the tree 5 s",
+  above); neither says why the run ended. The first signal of the request
+  decides: a `SIGTERM` that the task manager escalates to `SIGKILL` is
+  still 143. Today a `SIGINT` from the task manager is the dashboard's Stop
+  button, which the recorder types into the agent's terminal as Ctrl-C
+  rather than stopping the run, so it does not reach this rule.
 - **An exit is still required.** A recorder that never saw its agent exit
   reports `Process did not exit cleanly` (exit 1), as before; a person who
   closed the recorder (`Esc` after the agent exited) still ends it with 0.

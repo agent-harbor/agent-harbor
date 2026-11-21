@@ -2422,10 +2422,13 @@ async fn webui_credentials_reach_data_endpoints_and_a_sandboxed_peer_gets_none()
 /// the sandboxed peer of
 /// [`e2e_webui_decision_credentials_are_not_reachable_from_a_sandbox`]: the
 /// daemon's control socket to ask. Unset, the helper does nothing.
+#[cfg(target_os = "linux")]
 const MINT_PEER_SOCKET_ENV: &str = "AH_TEST_WEBUI_MINT_PEER_SOCKET";
 /// The daemon's PID, whose `/proc` entry the peer reports on.
+#[cfg(target_os = "linux")]
 const MINT_PEER_DAEMON_PID_ENV: &str = "AH_TEST_WEBUI_MINT_PEER_DAEMON_PID";
 /// The prefix of each line the peer reports.
+#[cfg(target_os = "linux")]
 const MINT_PEER_LINE: &str = "MINT-PEER ";
 
 /// Not a test of its own: the peer that
@@ -2554,11 +2557,22 @@ fn files_containing(dir: &std::path::Path, needle: &[u8]) -> Vec<PathBuf> {
 /// peer; and that token is in no file the daemon wrote, so there is no file
 /// for a sandbox to read.
 ///
-/// Not covered, and false today
-/// (`issues/2026-11-18-the-linux-sandbox-does-not-hide-browser-cookie-stores.org`):
-/// the copy of a signed-in WebUI's cookie that the person's browser keeps in
-/// its own cookie store. That is why the server refuses the cookie for a
-/// decision until the operator rules.
+/// The browser's copy of a signed-in WebUI's cookie is unreachable too (the
+/// operator's decision of 2026-11-19: the Linux sandbox hides the browsers'
+/// profile directories, `ah_domain_types::browser_stores`). A live
+/// `ah_ui_session` cookie, obtained through the real one-time login exchange
+/// and proven to authenticate a data endpoint, is planted, as a browser keeps
+/// it, in a fixture home: Firefox's `cookies.sqlite`, Chromium's and Chrome's
+/// `Default/Cookies`, and the Snap Firefox's and Flatpak Chrome's copies.
+/// Inside a real `ah sandbox` run with that `HOME`, each read fails and the
+/// cookie appears in no output, as `~/.ssh` (the control the decision names)
+/// is hidden; Playwright's browser cache in the same home stays readable, so
+/// the home is reachable and the denials are the masking's. The same reads
+/// outside the sandbox return the cookie, so the fixture is real. The stores
+/// are plain files holding the cookie's record rather than real browser
+/// databases: the claim is what the sandbox lets a process read at those
+/// paths, which a browser's own file format would not change, and the real
+/// user's profiles are never read.
 ///
 /// The control socket and the PID file live under the workspace `target/`
 /// directory, not `/tmp`, because the sandbox's private `/tmp` would hide a
@@ -2616,6 +2630,10 @@ async fn webui_decision_credentials_are_not_reachable_from_a_sandbox() {
     // daemon below does not get.
     let session_runtime = std::env::var_os("XDG_RUNTIME_DIR");
     let session_bus = std::env::var_os("DBUS_SESSION_BUS_ADDRESS");
+    let sandbox_session_env = [
+        ("XDG_RUNTIME_DIR", session_runtime.clone()),
+        ("DBUS_SESSION_BUS_ADDRESS", session_bus.clone()),
+    ];
     let env = TestEnv::new();
     let isolated = tempfile::tempdir().expect("isolated key dir");
     let _keys = EnvVarGuard::set(
@@ -2771,6 +2789,185 @@ async fn webui_decision_credentials_are_not_reachable_from_a_sandbox() {
         report.get("daemon_proc").unwrap_or(&Value::Null)["visible"],
         Value::Bool(false),
         "the daemon's process (its memory holds the credential digests) is hidden: {out}"
+    );
+
+    // The browser's copy of a live WebUI session cookie. Sign a WebUI in as
+    // `ah webui --open` does, and prove the cookie authenticates.
+    let rest = pid.rest.clone().expect("rest endpoint");
+    let base = format!("http://{}:{}", rest.host, rest.port);
+    let http = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .expect("client");
+    let mut printed_login: Vec<u8> = Vec::new();
+    run_thin(
+        WebuiArgs {
+            host: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            port: None,
+            open: false,
+            login_url: true,
+            gui_token: false,
+        },
+        &mut printed_login,
+    )
+    .await
+    .expect("ah webui --login-url");
+    let login_url = String::from_utf8(printed_login).expect("utf-8").trim().to_string();
+    let login = http.get(&login_url).send().await.expect("login exchange");
+    assert_eq!(login.status(), reqwest::StatusCode::SEE_OTHER);
+    let cookie = login
+        .headers()
+        .get(reqwest::header::SET_COOKIE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .expect("the exchange sets the session cookie")
+        .trim()
+        .to_string();
+    let cookie_value = cookie
+        .strip_prefix("ah_ui_session=")
+        .expect("the WebUI session cookie")
+        .to_string();
+    let response = http
+        .get(format!("{base}/api/v1/chat-history/status"))
+        .header(reqwest::header::COOKIE, &cookie)
+        .send()
+        .await
+        .expect("cookie request");
+    let status = response.status();
+    let body = response.text().await.expect("body");
+    assert!(
+        passed_data_auth(status, &body),
+        "the planted cookie is a live session: {status} {body}"
+    );
+
+    // A fixture home under `target/` (a `/tmp` home would be hidden by the
+    // sandbox's private `/tmp` and prove nothing), holding the cookie where
+    // each browser keeps it (as a Netscape cookie-file record), an SSH key and
+    // Playwright's browser cache.
+    let jar = tempfile::Builder::new()
+        .prefix("h")
+        .tempdir_in(&visible_base)
+        .expect("fixture home");
+    let jar_home = jar.path().canonicalize().expect("canonical fixture home");
+    let browser_record = format!("127.0.0.1\tFALSE\t/\tFALSE\t0\tah_ui_session\t{cookie_value}\n");
+    let stores = [
+        ".mozilla/firefox/abc.default-release/cookies.sqlite",
+        ".config/chromium/Default/Cookies",
+        ".config/google-chrome/Default/Cookies",
+        "snap/firefox/common/.mozilla/firefox/x.default/cookies.sqlite",
+        ".var/app/com.google.Chrome/config/google-chrome/Default/Cookies",
+    ];
+    let ssh_key = ".ssh/id_test";
+    let playwright = ".cache/ms-playwright/chromium-1/INSTALLATION_COMPLETE";
+    let every_file: Vec<&str> = stores.iter().copied().chain([ssh_key, playwright]).collect();
+    for relative in &every_file {
+        let content = match *relative {
+            relative if relative == ssh_key => "FIXTURE-SSH-KEY\n",
+            relative if relative == playwright => "VISIBLE\n",
+            _ => browser_record.as_str(),
+        };
+        let path = jar_home.join(relative);
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("fixture directory");
+        std::fs::write(&path, content).expect("fixture file");
+    }
+    // One line per file: `JAR READ <path> <content>` or `JAR DENIED <path>`.
+    let mut read_script = String::new();
+    for relative in &every_file {
+        read_script.push_str(&format!(
+            "if c=$(cat '{p}' 2>/dev/null) && [ -n \"$c\" ]; then echo \"JAR READ {p} $c\"; \
+             else echo \"JAR DENIED {p}\"; fi\n",
+            p = jar_home.join(relative).display()
+        ));
+    }
+    let jar_report = |stdout: &str| -> std::collections::HashMap<String, bool> {
+        stdout
+            .lines()
+            .filter_map(|line| line.split_once("JAR ").map(|(_, rest)| rest))
+            .filter_map(|rest| {
+                let (verdict, rest) = rest.split_once(' ')?;
+                let path = rest.split_whitespace().next()?;
+                Some((path.to_string(), verdict == "READ"))
+            })
+            .collect()
+    };
+    let jar_env = [
+        ("HOME", jar_home.clone()),
+        ("XDG_CONFIG_HOME", jar_home.join(".config")),
+        ("XDG_DATA_HOME", jar_home.join(".local/share")),
+    ];
+
+    // Outside the sandbox every file reads, the cookie included: the fixture
+    // is real.
+    let outside = tokio::task::spawn_blocking({
+        let read_script = read_script.clone();
+        let jar_env = jar_env.clone();
+        move || Command::new("sh").args(["-c", &read_script]).envs(jar_env).reliable_output()
+    })
+    .await
+    .expect("join")
+    .expect("read the fixture outside the sandbox");
+    let outside_out = String::from_utf8_lossy(&outside.stdout).to_string();
+    let outside_report = jar_report(&outside_out);
+    for relative in &every_file {
+        let path = jar_home.join(relative).display().to_string();
+        assert_eq!(
+            outside_report.get(&path),
+            Some(&true),
+            "outside the sandbox {path} reads: {outside_out}"
+        );
+    }
+    assert_eq!(
+        outside_out.matches(cookie_value.as_str()).count(),
+        stores.len(),
+        "outside the sandbox each browser store holds the live cookie: {outside_out}"
+    );
+
+    // Inside a real `ah sandbox` with that home: every browser store and the
+    // SSH key are hidden and the cookie appears nowhere, while Playwright's
+    // cache in the same home still reads.
+    let inside = tokio::task::spawn_blocking({
+        let ah = ah.clone();
+        let scratch = scratch.path().to_path_buf();
+        move || {
+            let mut command = Command::new(&ah);
+            command
+                .args(["sandbox", "--", "sh", "-c", &read_script])
+                .current_dir(&scratch)
+                .env("AH_CACHE_HOME", scratch.join("cache"))
+                .env("XDG_CACHE_HOME", scratch.join("cache"))
+                .envs(jar_env);
+            for (name, value) in sandbox_session_env {
+                match value {
+                    Some(value) => command.env(name, value),
+                    None => command.env_remove(name),
+                };
+            }
+            command.reliable_output()
+        }
+    })
+    .await
+    .expect("join")
+    .expect("read the fixture inside the sandbox");
+    let inside_out = String::from_utf8_lossy(&inside.stdout).to_string();
+    let inside_err = String::from_utf8_lossy(&inside.stderr).to_string();
+    let inside_report = jar_report(&inside_out);
+    assert_eq!(
+        inside_report.get(&jar_home.join(playwright).display().to_string()),
+        Some(&true),
+        "the fixture home is reachable inside the sandbox (Playwright's cache reads), or the \
+         denials prove nothing: {inside_out}\n{inside_err}"
+    );
+    for relative in stores.iter().copied().chain([ssh_key]) {
+        let path = jar_home.join(relative).display().to_string();
+        assert_eq!(
+            inside_report.get(&path),
+            Some(&false),
+            "inside the sandbox {path} must not read: {inside_out}\n{inside_err}"
+        );
+    }
+    assert!(
+        !inside_out.contains(cookie_value.as_str()) && !inside_err.contains(cookie_value.as_str()),
+        "the live WebUI cookie must not reach the sandbox: {inside_out}\n{inside_err}"
     );
 
     daemon.abort();

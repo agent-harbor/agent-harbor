@@ -27,6 +27,7 @@
  * NO fetching — the payload is injected so the derivation stays pure.
  */
 
+import { modelLabel } from '../lib/model-display-name.js';
 import type {
   OrgRole,
   PromptFeedAuthoredKind,
@@ -208,7 +209,7 @@ export function buildPromptFeedView(payload: PromptFeedPayload): PromptFeedView 
       items.filter(i => i.agent).map(i => ({ value: i.agent!, label: i.agent! })),
     ),
     models: dedupeFacet(
-      items.filter(i => i.model).map(i => ({ value: i.model!, label: i.model! })),
+      items.filter(i => i.model).map(i => ({ value: i.model!, label: modelLabel(i.model) })),
     ),
   };
 

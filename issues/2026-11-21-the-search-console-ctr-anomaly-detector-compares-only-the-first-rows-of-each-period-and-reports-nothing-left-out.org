@@ -1,0 +1,74 @@
+#+TITLE: The Search Console CTR anomaly detector compares only the first rows of each period and reports that nothing was left out
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-21
+  :observed_in: agent-harbor @ 4cd00e203e (`saas-connectors`), code reading for the operator's approval of 2026-11-21 (nothing was run)
+  :area: crates/ah-mcp-connector/src/connectors/google_analytics.rs (=gsc_ctr_anomalies=, =MAX_GSC_ROWS=, =detect_ctr_anomalies=)
+  :owner: Department SaaS Connectors (M5)
+  :END:
+
+  Filed as the condition of the operator's approval of 2026-11-21 (approved
+  2026-11-21 by operator, relayed by fm-mgr): the scope cuts of the approval
+  digest's group 9, the row caps included, were approved as the current
+  scope on condition that each gap is filed as an issue, the caps "if they
+  truncate silently or block a catalog use case".
+
+* What was judged, and why only this cap is filed
+
+  The handler code was read for each cap of specs/Department-SaaS-Connectors.md
+  § "Marketing and CRM connector handlers", "Row caps" (M5, approved
+  2026-11-21):
+
+  - GA4 reports (10000 rows): =ga4_report= takes =limit= and =offset= and
+    answers =page.has_more= and =next_offset= from GA4's =rowCount=, so a
+    capped page says so and the caller can page on. The landing-page report
+    (=ga4_landing_pages=) also reports =has_more= but takes no =offset=, so
+    the caller is told, and cannot page past the first 10000 landing pages;
+    told, so not silent.
+  - Search Console queries (25000 rows, the API's own maximum): =gsc_query=
+    takes =start_row= and answers =has_more= and =next_start_row=. Not
+    silent.
+  - HubSpot pipeline summary (1000 deals): =pipeline_summary= sets
+    =truncated= when more deals exist. Not silent.
+  - Search Console CTR anomalies (=gsc.ctr_anomalies.detect=, capped at
+    25000 rows per period): *silent*, below. It also serves a catalog use
+    case: § "Catalog", 2. Marketing, lists "CTR regressions" for
+    =google-analytics-search-console= and a scheduled "CTR/traffic anomaly
+    detector triggering =marketing-ops-cycle=".
+
+* Observed (by reading the code)
+
+  =gsc_ctr_anomalies= makes one =search_analytics= call per period with
+  =start_row= 0 and the caller's =limit= (default 1000, at most
+  =MAX_GSC_ROWS= = 25000), never follows =has_more=, and hands the two row
+  sets to =detect_ctr_anomalies=, which reports only keys present in *both*
+  sets. Its answer always carries ={"has_more": false}= and no indication
+  that either period had more rows than were read.
+
+  Search Console returns rows ordered by clicks, descending (its documented
+  default order; not measured here), so a query or page whose
+  clicks fell sharply in the current period (the regression the tool looks
+  for) is the one most likely to drop out of the current period's first
+  =limit= rows, and it is then not compared at all. With the default limit
+  of 1000, any site with more than 1000 queries in a period is affected; the
+  caller is told there is nothing more.
+
+* Expected
+
+  § "Marketing and CRM connector handlers", "CTR regressions": the tool
+  "reports a key present in both [periods] with at least =min_impressions=
+  ... in each ... and a CTR that fell by at least =min_relative_drop=". The
+  spec states no row bound on that comparison, so a key that meets the rule
+  and is not reported is a defect. At the least, the answer must say when
+  either period was cut (=truncated: true= with the row counts read), as the
+  HubSpot summary and the Salesforce query do. Better: page each period up
+  to a stated bound, or query the current period filtered to the baseline's
+  keys, and state the bound in the spec.
+
+* Related
+
+  - milestones/2026-10-22-Department-SaaS-Connectors.milestones.org, M5
+    (the Search Console CTR poll, decision N, which would run this tool
+    daily).

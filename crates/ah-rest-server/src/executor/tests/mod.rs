@@ -2186,6 +2186,9 @@ fn opencode_placeholder_uses_operator_alias_in_inline_provider_config() {
 
 // REST provider credential transport tests (`executor/tests/credential_transport.rs`).
 mod credential_transport;
+// Every REST first-launch test drives a POSIX shell `ah` stub and is gated to
+// Unix or Linux, so on Windows the module would hold only unused fixtures.
+#[cfg(unix)]
 mod managed_launch;
 
 #[test]
@@ -3696,6 +3699,7 @@ async fn persist_task_contract(
             grants: Default::default(),
             launch_slot: None,
             llm_policy: None,
+            contraction: None,
             policy_revision: ah_execution_profiles::admission::policy_revision([]),
         })
         .map_err(|diagnostic| anyhow::anyhow!("{diagnostic}"))?;
@@ -15818,11 +15822,15 @@ async fn upsert_org_telemetry_fragment(
     Ok(())
 }
 
-/// The fake secrets of the M6 executor test.
+/// The fake secrets of the M6 executor test (Unix-only, as is
+/// [`m6_received_anywhere`]).
+#[cfg(unix)]
 const M6_ENV_SECRET: &str = "ghp_m6fakeexecutorsecret0123456789abcd";
+#[cfg(unix)]
 const M6_FILE_SECRET: &str = "m6-fake-executor-file-secret";
 
 /// Whether `needle` appears in any header value or body `receiver` got.
+#[cfg(unix)]
 fn m6_received_anywhere(receiver: &ah_otel::test_support::OtlpHttpReceiver, needle: &str) -> bool {
     let headers = receiver
         .trace_request_headers()
@@ -16546,6 +16554,7 @@ fn closure_contract() -> anyhow::Result<ah_execution_profiles::admission::Sealed
         grants: Default::default(),
         launch_slot: None,
         llm_policy: None,
+        contraction: None,
         policy_revision: ah_execution_profiles::admission::policy_revision([]),
     })
     .map_err(|diagnostic| anyhow::anyhow!("{diagnostic}"))

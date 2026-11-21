@@ -336,13 +336,16 @@ pub fn private_directory_of(_database: &Path) -> std::result::Result<(), String>
 
 /// Whether the server at `base_url` asks for a WebUI sign-in, or `None` when it
 /// does not answer (an older server, or one that is starting).
-async fn sign_in_required(base_url: &str) -> Option<bool> {
+pub(crate) async fn sign_in_required(base_url: &str) -> Option<bool> {
     let url = format!(
         "{}{}",
         base_url.trim_end_matches('/'),
         ah_rest_server::webui_passkey::SIGN_IN_METHODS_PATH
     );
-    let client = reqwest::Client::builder().timeout(Duration::from_secs(3)).build().ok()?;
+    let client = ah_rest_client::trust::client_builder(base_url)
+        .timeout(Duration::from_secs(3))
+        .build()
+        .ok()?;
     let body: serde_json::Value = client.get(url).send().await.ok()?.json().await.ok()?;
     body.get("required").and_then(serde_json::Value::as_bool)
 }

@@ -8,11 +8,13 @@
  */
 
 import type {
+  AccountSwitchFailure,
   ContextBodyUnavailableReason,
   ContextBreakdownErrorCode,
   ContextBreakdownRefusal,
   SpendApprovalErrorCode,
   SpendNextApprover,
+  SpendTopUpGap,
 } from './types.js';
 
 // =============================================================================
@@ -65,19 +67,74 @@ export function readContextBreakdownRefusal(error: unknown): ContextBreakdownRef
 }
 
 /**
+ * The refusal or failure of `POST /api/v1/sessions/{id}/account-switch` an
+ * error carries (REST-Service/API.md § Switch Session Account): the HTTP
+ * status, the `409` body's `reason` (`pinned`, `no_alternate`,
+ * `target_not_permitted`) and the body's `error` code (`unknown_strategy`,
+ * `holder_unreachable`, ...). The refusal bodies are not Problem+JSON, so
+ * the members are read from the parsed body, each checked before it is
+ * trusted. An error that is not an `ApiClientError` (the request never got an
+ * answer) is status `0`.
+ */
+export function readAccountSwitchFailure(error: unknown): AccountSwitchFailure {
+  if (!(error instanceof ApiClientError)) return { status: 0 };
+  const body = (error.apiError ?? {}) as unknown as Record<string, unknown>;
+  const failure: AccountSwitchFailure = { status: error.status };
+  const reason = body['reason'];
+  if (reason === 'pinned' || reason === 'no_alternate' || reason === 'target_not_permitted') {
+    failure.reason = reason;
+  }
+  const code = body['error'];
+  if (typeof code === 'string' && code !== '') failure.code = code;
+  return failure;
+}
+
+/**
  * A refused budget approval as the client reads it
  * (`POST /api/v1/sessions/{id}/approve-budget` and
  * `POST /api/v1/tasks/{taskId}/approve-budget`; specs/Spend-Circuit-Breakers.md
  * § "Authority Check and Audit Trail"): the HTTP status, and from the body
- * (`SpendApprovalErrorBody`) its `error` code, `detail` and the
- * `nextApprover` to ask. An error that is not an `ApiClientError` (the
- * request never got an answer) is status `0` with no code.
+ * (`SpendApprovalErrorBody`) its `error` code, `detail`, the
+ * `nextApprover` to ask and, for `spend_ancestor_top_up_required`, the
+ * `topUpGaps` (each level that would trip again and its minimum top-up). An error that is
+ * not an `ApiClientError` (the request never got an answer) is status `0`
+ * with no code.
  */
 export interface SpendApprovalRefusal {
   status: number;
   code?: SpendApprovalErrorCode;
   detail?: string;
   nextApprover?: SpendNextApprover;
+  topUpGaps?: SpendTopUpGap[];
+}
+
+const TOP_UP_LEVELS: ReadonlySet<string> = new Set([
+  'branch',
+  'campaign',
+  'role',
+  'department',
+  'org',
+]);
+
+/** The well-formed entries of a refusal's `topUpGaps`; the rest are dropped. */
+function readTopUpGaps(value: unknown): SpendTopUpGap[] {
+  if (!Array.isArray(value)) return [];
+  const gaps: SpendTopUpGap[] = [];
+  for (const entry of value) {
+    if (!entry || typeof entry !== 'object') continue;
+    const { level, unit, minimum } = entry as Record<string, unknown>;
+    if (
+      typeof level === 'string' &&
+      TOP_UP_LEVELS.has(level) &&
+      (unit === 'usd' || unit === 'tokens') &&
+      typeof minimum === 'number' &&
+      Number.isSafeInteger(minimum) &&
+      minimum > 0
+    ) {
+      gaps.push({ level: level as SpendTopUpGap['level'], unit, minimum });
+    }
+  }
+  return gaps;
 }
 
 /** Reads a budget approval's refusal from `error` ({@link SpendApprovalRefusal}). */
@@ -105,6 +162,8 @@ export function readSpendApprovalRefusal(error: unknown): SpendApprovalRefusal {
       };
     }
   }
+  const gaps = readTopUpGaps(body['topUpGaps']);
+  if (gaps.length > 0) refusal.topUpGaps = gaps;
   return refusal;
 }
 

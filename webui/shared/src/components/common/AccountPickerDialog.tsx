@@ -16,6 +16,12 @@
  * `option`s of a `listbox`, and a disabled row is `aria-disabled` and carries
  * its reason in its accessible description, so a screen reader reads why it
  * cannot be chosen. The highlighted row's reason is also in a live hint line.
+ *
+ * With a confirm step (TPK-AREQ5; the account popup's Switch Account) choosing a
+ * row shows the row's name, the instance's text and the two actions **Confirm**
+ * and **Back** in place of the list; the list and the filter stay in the
+ * document, hidden, so Back returns to them as they were. The focus is on
+ * Confirm, `Enter` confirms, `Esc` is Back, Tab moves between the two actions.
  */
 
 import { For, Show, createEffect, createSignal, onCleanup, onMount } from 'solid-js';
@@ -86,8 +92,31 @@ export function AccountPickerDialog(props: AccountPickerDialogProps) {
     document.getElementById(optionId(row))?.scrollIntoView?.({ block: 'nearest' });
   });
 
+  // The confirm step: the focus goes to Confirm when it shows, and back to the list or the
+  // filter (where the VM keeps it) when Back returns to them.
+  let confirmRef: HTMLButtonElement | undefined;
+  let backRef: HTMLButtonElement | undefined;
+  createEffect(() => {
+    const confirming = read(() => props.vm.confirming !== null);
+    if (typeof document === 'undefined') return;
+    queueMicrotask(() => {
+      const target = confirming ? confirmRef : props.vm.focus === 'list' ? listRef : filterRef;
+      target?.focus();
+    });
+  });
+
   const onKeyDown = (event: KeyboardEvent) => {
     if (event.isComposing) return;
+    if (props.vm.confirming) {
+      // Two actions: Tab stays between them, and Enter on Back is Back (the button's own click).
+      if (event.key === 'Tab') {
+        event.preventDefault();
+        event.stopPropagation();
+        (document.activeElement === confirmRef ? backRef : confirmRef)?.focus();
+        return;
+      }
+      if (event.key === 'Enter' && event.target === backRef) return;
+    }
     if (props.vm.handleKey(event)) {
       event.preventDefault();
       // The dialog may sit inside another modal: a key it took is not the parent's.
@@ -111,7 +140,7 @@ export function AccountPickerDialog(props: AccountPickerDialogProps) {
         aria-modal="true"
         aria-label={`Choose an account for ${props.vm.agent}`}
         data-testid="account-picker"
-        class="w-full max-w-lg rounded-xl border border-bdr bg-surface-overlay shadow-2xl"
+        class="popup-surface w-full max-w-lg rounded-xl"
         onClick={event => event.stopPropagation()}
         onKeyDown={onKeyDown}
       >
@@ -139,6 +168,7 @@ export function AccountPickerDialog(props: AccountPickerDialogProps) {
             onInput={event => props.vm.setFilter(event.currentTarget.value)}
             onFocus={() => props.vm.setFocus('filter')}
             class="w-full rounded-lg border border-bdr bg-surface-hover px-3 py-1.5 text-sm text-primary placeholder-muted focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none"
+            classList={{ hidden: read(() => props.vm.confirming !== null) }}
           />
         </div>
 
@@ -180,7 +210,10 @@ export function AccountPickerDialog(props: AccountPickerDialogProps) {
           data-testid="account-picker-list"
           onFocus={() => props.vm.setFocus('list')}
           class="max-h-72 overflow-y-auto py-1 focus:outline-none"
-          classList={{ hidden: read(() => props.vm.rows.length) === 0 }}
+          classList={{
+            hidden:
+              read(() => props.vm.rows.length) === 0 || read(() => props.vm.confirming !== null),
+          }}
         >
           <For each={read(() => [...props.vm.rows])}>
             {(row, index) => (
@@ -222,22 +255,67 @@ export function AccountPickerDialog(props: AccountPickerDialogProps) {
           </For>
         </ul>
 
-        <div
-          class="min-h-[2rem] border-t border-bdr px-4 py-2 text-xs text-muted"
-          aria-live="polite"
-          data-testid="account-picker-hint"
-        >
-          {read(() => props.vm.hint)}
-        </div>
-        <div class="border-t border-bdr px-4 py-2 text-xs text-muted">
-          <kbd class="font-bold text-secondary">↑↓</kbd> Move
-          <span class="mx-2">•</span>
-          <kbd class="font-bold text-secondary">Enter</kbd> Choose
-          <span class="mx-2">•</span>
-          <kbd class="font-bold text-secondary">Tab</kbd> Filter / list
-          <span class="mx-2">•</span>
-          <kbd class="font-bold text-secondary">Esc</kbd> Close
-        </div>
+        {/* The confirm step (TPK-AREQ5): the chosen row, the instance's text, Confirm and Back. */}
+        <Show when={read(() => props.vm.confirming)}>
+          {confirmation => (
+            <div
+              role="group"
+              aria-label="Confirm the choice"
+              data-testid="account-picker-confirm"
+              class="px-4 py-3 text-sm"
+            >
+              <div class="font-medium text-primary" data-testid="account-picker-confirm-item">
+                {confirmation().row.title}
+              </div>
+              <For each={confirmation().lines}>
+                {line => (
+                  <p class="mt-1 text-secondary" data-testid="account-picker-confirm-line">
+                    {line}
+                  </p>
+                )}
+              </For>
+              <div class="mt-3 flex gap-2">
+                <button
+                  type="button"
+                  ref={confirmRef}
+                  data-testid="account-picker-confirm-accept"
+                  class="rounded border border-brand/60 bg-brand/15 px-3 py-1 text-primary hover:bg-brand/25 focus:outline-none focus:ring-1 focus:ring-brand"
+                  onClick={() => props.vm.confirm()}
+                >
+                  Confirm
+                </button>
+                <button
+                  type="button"
+                  ref={backRef}
+                  data-testid="account-picker-confirm-back"
+                  class="rounded border border-bdr px-3 py-1 text-secondary hover:text-primary focus:outline-none focus:ring-1 focus:ring-brand"
+                  onClick={() => props.vm.back()}
+                >
+                  Back
+                </button>
+              </div>
+            </div>
+          )}
+        </Show>
+
+        <Show when={read(() => props.vm.confirming === null)}>
+          <div
+            class="min-h-[2rem] border-t border-bdr px-4 py-2 text-xs text-muted"
+            aria-live="polite"
+            data-testid="account-picker-hint"
+          >
+            {read(() => props.vm.hint)}
+          </div>
+          <div class="border-t border-bdr px-4 py-2 text-xs text-muted">
+            <kbd class="font-bold text-secondary">↑↓</kbd> Move
+            <span class="mx-2">•</span>
+            <kbd class="font-bold text-secondary">Enter</kbd> Choose
+            <span class="mx-2">•</span>
+            <kbd class="font-bold text-secondary">Tab</kbd> Filter / list
+            <span class="mx-2">•</span>
+            <kbd class="font-bold text-secondary">Esc</kbd> Close
+          </div>
+        </Show>
       </div>
     </div>
   );

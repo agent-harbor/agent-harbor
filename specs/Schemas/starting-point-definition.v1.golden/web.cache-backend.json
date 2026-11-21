@@ -1,0 +1,15 @@
+{
+  "description": "The web application, with its caches kept by a registered backend",
+  "source": {
+    "workspace": "ws_01JC0000000000000000000000",
+    "repositories": ["app"]
+  },
+  "materializer": "plain-git",
+  "recipe": {
+    "commands": [["make", "-j8"]],
+    "environment": { "CC": "clang" },
+    "toolchain": { "rustc": "1.94.1" }
+  },
+  "cache": { "mode": "composable", "backend": "reprobuild" },
+  "track": { "app": ["main"] }
+}

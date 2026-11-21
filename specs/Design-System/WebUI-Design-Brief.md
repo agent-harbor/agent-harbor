@@ -25,8 +25,8 @@ The Agent Harbor WebUI — a task-centric interface for creating and monitoring 
 
 ### Home (conversation page)
 
-- **Left**: the tree sidebar: Manager conversations on top (with New Conversation), then Active Branches, one row per branch (pie, title, sub-session count), expandable to sessions; widening it reflows it into a card grid and a double click on its toggle maximizes it
-- **Center**: the Manager conversation as a cardless chat; the input names no model or repository, with a settings icon; open questions are rows at the top of the column
+- **Left**: the tree sidebar: New Conversation and the Manager conversations on top, then the Active Branches, one row per branch (pie, title, sub-session count) with their live sessions, then a collapsed History; widening it reflows it into a card grid and a double click on its top-bar toggle maximizes it (not the Dashboard)
+- **Center**: the Manager conversation as a cardless chat; the input names no model or repository, with a settings icon; feedback requests are Questions rows at the top of the column
 - **Right**: the changes sidebar (tabs Requirements, Specs, Implementation Details, Tests, Code, with a filter box below the tab bar)
 - Specified in [WebUI-PRD.md → Home: the Conversation Page](../WebUI-PRD.md#home-the-conversation-page)
 

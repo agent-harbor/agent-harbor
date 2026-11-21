@@ -7,11 +7,11 @@ and prepared-guest test harness slices that prevents verbose inline logs from
 returning to host output. The gate closes the M6 checklist item for per-test
 log files and concise failure summaries without claiming the full host-side
 package harness, remaining Incus package workloads, VM restore executors,
-macOS, Windows, AppImage auto-update, or full release gates.
+macOS, Windows, or full release gates.
 
 The gate is intentionally about evidence hygiene, not package behavior. It
-does not rerun slow package matrices, Docker base-image builds, AppImage
-bundling, Incus lifecycle tests, or slow package-manager upgrade workloads.
+does not rerun slow package matrices, Docker base-image builds, Incus
+lifecycle tests, or slow package-manager upgrade workloads.
 
 ## Scope
 
@@ -26,10 +26,8 @@ entrypoints that represent completed Linux-verifiable slices:
   post-takeover rollback workload, Incus Pacman upgrade workload, Incus
   Pacman before-adoption rollback workload, and evidence-gate entrypoints
   under `tests/native-linux-package-upgrade/`.
-- Portable tarball and portable/AppImage evidence-gate entrypoints under
+- Portable tarball upgrade and portable evidence-gate entrypoints under
   `tests/portable-linux-upgrade/`.
-- AppImage upgrade and rollback entrypoints under
-  `tests/appimage-linux-upgrade/`.
 - Prepared guest lease, lease-maintenance, capability, Docker lifecycle, Incus
   lifecycle, and Incus snapshot recipe entrypoints.
 - The Linux package-activation coverage gate.
@@ -108,7 +106,7 @@ post-takeover publication-failure rollback evidence.
 These targets are deliberately lightweight. The gate must not run the native
 package matrix, rollback matrix, package-manager post-takeover rollback
 proofs, AI-tools package-manager post-takeover rollback proofs, Docker
-base-image builders, AppImage bundler, Incus lifecycle proof, Incus DEB
+base-image builders, Incus lifecycle proof, Incus DEB
 package workloads including `test-incus-native-linux-deb-post-takeover-rollback-upgrade`,
 Incus RPM package workloads including `test-incus-native-linux-rpm-upgrade`,
 `test-incus-native-linux-rpm-rollback-upgrade`, and
@@ -177,7 +175,6 @@ This gate does not claim:
   before-adoption rollback slices.
 - QEMU/libvirt VM package workloads or restore executors.
 - macOS or Windows package workloads.
-- AppImage auto-update behavior.
-- Non-Docker portable/AppImage platform coverage.
+- Non-Docker portable platform coverage.
 - Broader package-manager/container/VM rollback fault-injection coverage.
 - Full M6 or M7 release-gate orchestration.

@@ -165,13 +165,14 @@ vi.mock('../../../components/task-details/InstructionsCard', () => ({
     leading?: JSX.Element;
     trailing?: JSX.Element;
     composerControls?: JSX.Element;
+    collapsedControls?: JSX.Element;
   }) => (
     <div data-testid="instructions-card" data-collapsed={props.collapsed ? '' : undefined}>
       {!props.collapsed ? <textarea data-testid="instructions-input" /> : null}
       <div data-testid="instructions-bottom-row">
         {props.leading}
         {props.trailing}
-        {!props.collapsed ? props.composerControls : null}
+        {!props.collapsed ? props.composerControls : props.collapsedControls}
       </div>
     </div>
   ),
@@ -469,7 +470,7 @@ describe('M8 center-panel Activity ⇄ Terminal switch', () => {
     render(() => <TaskDetailsPage />);
     await waitFor(() => expect(screen.queryByTestId('activity-timeline')).not.toBeNull());
     const row = screen.getByTestId('instructions-bottom-row');
-    expect(within(row).getByTestId('llm-traffic-link')).toBeTruthy();
+    expect(within(row).getByTestId('center-view-tab-raw-llm')).toBeTruthy();
     // The downloads: the Share popup's Download section.
     fireEvent.click(await screen.findByTestId('share-button'));
     const menu = screen.getByTestId('share-downloads');

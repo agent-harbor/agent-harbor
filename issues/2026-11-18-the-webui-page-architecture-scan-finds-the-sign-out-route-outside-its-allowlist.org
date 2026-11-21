@@ -1,0 +1,69 @@
+#+TITLE: The WebUI page-architecture scan finds the sign-out route outside its allowlist
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-18
+  :observed_in: agent-harbor spend-otel @ 748910747c6
+  :area: webui/app/src/architecture/page-architecture.test.ts, webui/app/src/architecture/page-architecture-allowlist.json, webui/app/src/routes/auth/sign-out.tsx
+  :END:
+
+* Observed
+
+  =wta_areq6_allowlist_only_shrinks= in
+  =webui/app/src/architecture/page-architecture.test.ts= fails on a clean
+  tree at =748910747c6= (nothing uncommitted), Linux x86_64:
+
+  #+begin_example
+  (cd webui/app && npx vitest run src/architecture/page-architecture.test.ts)
+
+  FAIL  src/architecture/page-architecture.test.ts > page architecture (repository scan) > wta_areq6_allowlist_only_shrinks
+  AssertionError: current violators: ...
+  expected { route: [ …(52) ], view: [], …(2) } to deeply equal { route: [ …(51) ], view: [], …(2) }
+  + "routes/auth/sign-out.tsx",
+  #+end_example
+
+  The scan finds 52 route files that break the page rule, and the allowlist
+  names 51. The extra one is =routes/auth/sign-out.tsx=, which
+  =25eec0b412c feat(webui): on-brand sign-in pages and a sign-in gate for
+  the hub= (2026-11-06) last changed.
+
+  In the same baseline run of the four failing =webui/app= files, the
+  other failures are the two suites that
+  =issues/2026-11-02-two-webui-suites-fail-on-agents-since-shf-m14-the-ssr-draft-mock-lacks-fleet-launches-and-the-local-mode-nav-test-expects-hosted-only-items.org=
+  already records (=ssr-rendering.test.tsx=, =local-mode-shell.test.tsx=).
+
+  Also seen once, not reproduced: in a full =npx vitest run= of
+  =webui/app= (358 files, with Spend-Circuit-Breakers M5 round D
+  uncommitted on top), =src/__tests__/llm-traffic.test.tsx= "focuses the
+  first card at or after the moment, at second resolution" failed. It passed
+  when run alone, both with and without that change, so it looks
+  load-sensitive.
+
+* Expected
+
+  The test's own header says the allowlist is the debt: "the files that break
+  a rule today. It must equal" the scan's result, and only shrinks
+  (WebUI page-architecture rule, WTA-AREQ6). A new route either follows the
+  page rule or the change that adds it lists it, deliberately, in
+  =page-architecture-allowlist.json=.
+
+* Evidence
+
+  - Baseline: =git stash -u= of the M5 round D work on spend-otel at
+    =748910747c6=, then =just webui-build-libs= and the vitest command above,
+    on 2026-11-18. =Test Files 3 failed | 1 passed (4)=,
+    =Tests 8 failed | 24 passed (32)=, the =page-architecture= failure as
+    quoted.
+
+* Suggested direction
+
+  Make =routes/auth/sign-out.tsx= follow the page rule
+  (=page-architecture-rules.ts= says what it checks), or, if that is not worth doing now, add
+  it to the allowlist in the same commit that explains why. For the
+  =llm-traffic= moment test, check whether it depends on wall-clock time at
+  second resolution.
+
+* Related
+
+  - =issues/2026-11-02-two-webui-suites-fail-on-agents-since-shf-m14-the-ssr-draft-mock-lacks-fleet-launches-and-the-local-mode-nav-test-expects-hosted-only-items.org=

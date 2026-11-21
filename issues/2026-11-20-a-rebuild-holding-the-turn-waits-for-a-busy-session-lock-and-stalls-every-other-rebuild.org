@@ -1,0 +1,50 @@
+#+TITLE: A rebuild holding the rebuild turn waits for a busy session lock and stalls every other rebuild
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-20
+  :observed_in: review of fix/hub-append-freeze-and-index-starvation (agents, 2026-11-20)
+  :area: =crates/ah-rest-server/src/session_index.rs= (=index_session_full=), =crates/ah-rest-server/src/ahr_events.rs= (=lock_session=, =finalize_session=)
+  :END:
+
+* Observed
+
+  Found by the adversarial review of the 2026-11-20 hub hot fix, which made a
+  rebuild wait for the server's one rebuild turn holding nothing and then
+  take its session's events lock (Fleet-Session-Archive.md §4 "How a rebuild
+  writes"). Three consequences the hot fix leaves:
+
+  - The rebuild holding the turn waits for its session's events lock. A
+    holder can keep that lock for minutes: a finalize under recording
+    generations reading the whole recording for badge attribution
+    (=recording_finalize= → =recorded_badge_attribution=), a writer reopen of
+    a large recording, or another process sharing the recordings directory.
+    Meanwhile every other rebuild on the server waits (the catch-up and
+    scheduled rebuilds). No request waits for the turn any more, so this
+    delays indexing, not answers.
+  - Each waiter for a session's events lock occupies a blocking-pool thread
+    in =lock_session= / =lock_session_events= and cannot be cancelled. If
+    uploads of one session pile up behind a slow holder (a retry every 30 s
+    per uploader), the waiters grow without bound toward the pool's 512
+    threads.
+  - =finalize_session= checks =has_cached_writer= without the events lock;
+    since writers are opened outside the registry mutex, a writer being
+    opened at that moment is not seen, and it stays cached until LRU
+    eviction instead of being closed at the finalize. Nothing is lost (each
+    record is flushed).
+
+* Expected
+
+  A rebuild never holds the turn while it waits for a lock (§4); a session's
+  waiters occupy a bounded number of threads; a finalize closes the writer
+  it raced with.
+
+* Plan
+
+  - Under the turn, try the session's lock; if it is busy, give the turn up,
+    wait for the lock without it, release, and queue again.
+  - Put a per-session async mutex in front of the =flock=, so at most one
+    blocking thread waits per session.
+  - In =finalize_session=, look the writer up again after taking the lock
+    whenever the session's directory exists.

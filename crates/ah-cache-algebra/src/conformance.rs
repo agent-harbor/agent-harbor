@@ -474,6 +474,7 @@ impl<'a> Suite<'a> {
             .export(ExportParams {
                 artifacts: identities.clone(),
                 destination: destination.display().to_string(),
+                delivery: None,
             })
             .map_err(|error| describe_error(&format!("export {identities:?}"), &error))?;
         let bytes = std::fs::read(&destination)
@@ -953,6 +954,7 @@ impl<'a> Suite<'a> {
             .contract(ContractParams {
                 artifact: combined.identity.clone(),
                 excluded: vec![excluded.to_string()],
+                paths: None,
             })
             .map_err(|error| describe_error("contract", &error))?;
         let contracted = match outcome {
@@ -1049,6 +1051,7 @@ impl<'a> Suite<'a> {
             match self.primary.contract(ContractParams {
                 artifact: produced.identity.clone(),
                 excluded: excluded.clone(),
+                paths: None,
             }) {
                 Ok(ContractOutcome::Rebuild { .. }) => {}
                 other => {
@@ -1115,9 +1118,10 @@ pub fn run(
             "describe lists protocol versions {:?}, without {PROTOCOL_VERSION}",
             description.protocol_versions
         ))
-    } else if description.schema_version != crate::protocol::SCHEMA_VERSION {
+    } else if !(1..=crate::protocol::SCHEMA_VERSION).contains(&description.schema_version) {
         Err(format!(
-            "describe reports schema version {}, which this suite does not know (it knows {})",
+            "describe reports schema version {}, which this suite does not know (it knows 1 to \
+             {})",
             description.schema_version,
             crate::protocol::SCHEMA_VERSION
         ))

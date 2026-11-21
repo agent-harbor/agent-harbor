@@ -51,7 +51,7 @@ fn parked(request: &str) -> ParkedSafetyPrompt {
     ParkedSafetyPrompt {
         request: request.to_string(),
         tool: "rm".to_string(),
-        gate_refusal: GateRefusal::NotSandboxed,
+        gate_refusal: GateRefusal::NotWriteConfined,
         auto_deny_in_secs: Some(119),
     }
 }

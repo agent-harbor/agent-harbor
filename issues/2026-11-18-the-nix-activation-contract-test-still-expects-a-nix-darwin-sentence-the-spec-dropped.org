@@ -1,0 +1,49 @@
+#+TITLE: The Nix activation contract test still expects a nix-darwin sentence that Daemon-Hot-Upgrades.md dropped
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-18
+  :observed_in: agent-harbor spend-otel @ 748910747c6
+  :area: crates/ah-cli/tests/daemon_installed_version_activation.rs (m2_milestone_and_package_docs_track_nix_activation_contract), specs/Daemon-Hot-Upgrades.md (nix-darwin)
+  :END:
+
+* Observed
+
+  =ah-cli::daemon_deployed_version_activation m2_milestone_and_package_docs_track_nix_activation_contract=
+  fails on the tree at =748910747c6= with nothing uncommitted and with the
+  uncommitted Spend-Circuit-Breakers M5 round D change alike:
+
+  #+begin_example
+  panicked at crates/ah-cli/tests/daemon_installed_version_activation.rs:2147:9:
+  Daemon-Hot-Upgrades.md Nix contract missing `The current nix-darwin module uses the same installed-version activation command`
+  #+end_example
+
+  The test's needle list (=daemon_installed_version_activation.rs:1791=)
+  still names that sentence. =9dd8a4818f8= ("fix(nix-darwin): hand the
+  user's daemon over from a LaunchAgent, not the root activation") rewrote
+  the nix-darwin paragraph of =specs/Daemon-Hot-Upgrades.md= (now the
+  =darwinModules.ah-user-daemon= LaunchAgent handoff) and removed the
+  sentence, without updating the test.
+
+* Expected
+
+  The test tracks the spec's current Nix activation contract. The spec is
+  the authority; the needle should name what the spec now says about the
+  nix-darwin handoff.
+
+* Evidence
+
+  =just test-rust-package ah-cli --test-threads 8 --no-fail-fast=, Linux
+  x86_64 (nixos-ci-bare-001), debug build, 2026-11-18;
+  =git log -S"The current nix-darwin module uses the same installed-version activation command" -- specs/Daemon-Hot-Upgrades.md=
+  names =9dd8a4818f8= as the commit that removed it.
+
+* Suggested direction
+
+  Replace the needle with a phrase from the new nix-darwin paragraph (for
+  example the =com.agent-harbor.activate-installed-version= LaunchAgent).
+
+* Related
+
+  None.

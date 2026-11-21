@@ -106,6 +106,11 @@ export interface ActivityCard {
   timestamp: Date;
   /** Type-specific content (structure depends on type) */
   content: unknown;
+  /**
+   * The model that produced the event, when the event names one (its
+   * `model`): the row's sender instead of the session's model.
+   */
+  model?: string;
 }
 
 /**
@@ -772,6 +777,16 @@ export class ActivityTimelineVM {
       // Scrolled away from bottom, disable auto-follow
       this.disableAutoFollow();
     }
+  }
+
+  /**
+   * Records the scroll position without touching auto-follow: the View's
+   * follow-the-bottom decides that from the user's intent (a scroll position
+   * alone cannot tell the user's scroll from content growth).
+   */
+  recordScrollPosition(position: number, maxPosition: number): void {
+    this._scrollPosition = position;
+    this._maxScrollPosition = maxPosition;
   }
 
   /**

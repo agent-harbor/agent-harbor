@@ -10,7 +10,10 @@
 # - HTTP/HTTPS load balancing with health checks
 # - Sticky sessions for SSE/WebSocket connections
 # - Rate limiting at proxy level
-# - ACME/Let's Encrypt TLS automation
+# - TLS in three modes (`tls.mode`, specs/One-Click-Cloud-Launchers.md
+#   § Automatic TLS Provisioning): ACME/Let's Encrypt for a public domain,
+#   the hub's internal CA for a raw IP or tailnet name, or an
+#   operator-supplied certificate
 # - Security headers (HSTS, X-Frame-Options, etc.)
 # - Prometheus metrics via nginx-prometheus-exporter
 # - SSL/TLS best practices (TLS 1.2+, strong ciphers)
@@ -39,6 +42,31 @@
 
 let
   cfg = config.services.agent-harbor.load-balancer;
+
+  acmeMode = cfg.tls.mode == "acme";
+
+  # The nginx virtual host's name. Without a domain (internal-ca / custom on a
+  # raw IP) it is nginx's catch-all `_`, made the default server so a request
+  # addressed to the IP reaches it.
+  hostName = if cfg.domain == "" then "_" else cfg.domain;
+
+  # Where nginx reads the certificate and key of the non-ACME modes from. The
+  # files are the hub account's (mode 0600, on a 0700 data volume), which the
+  # unprivileged `nginx` user cannot open; systemd's LoadCredential= reads
+  # them as root and hands the unit private copies under
+  # /run/credentials/nginx.service/ (systemd.exec(5), "Credentials").
+  externalCertificate =
+    if cfg.tls.mode == "internal-ca" then
+      {
+        certificate = "${cfg.tls.internalCa.directory}/server-chain.crt";
+        key = "${cfg.tls.internalCa.directory}/server.key";
+      }
+    else
+      {
+        certificate = toString cfg.tls.custom.certificateFile;
+        key = toString cfg.tls.custom.keyFile;
+      };
+  credentialsDir = "/run/credentials/nginx.service";
 
   # Generate upstream backend configuration
   # See: https://nginx.org/en/docs/http/ngx_http_upstream_module.html
@@ -250,6 +278,7 @@ in
 
     domain = lib.mkOption {
       type = lib.types.str;
+      default = "";
       example = "api.example.com";
       description = ''
         Domain name for the load balancer.
@@ -257,7 +286,10 @@ in
         This is the public-facing domain that clients will connect to.
         Must be a valid DNS name that resolves to this server.
 
-        Required for ACME/Let's Encrypt certificate provisioning when TLS is enabled.
+        Required for ACME/Let's Encrypt certificate provisioning
+        (`tls.mode = "acme"`). In `internal-ca` and `custom` mode it may stay
+        empty: the load balancer then answers for any name or IP address it is
+        reached by, which is how a hub on a raw IP is served.
       '';
     };
 
@@ -501,15 +533,94 @@ in
         type = lib.types.bool;
         default = true;
         description = ''
-          Enable TLS/HTTPS with ACME (Let's Encrypt) automation.
+          Enable TLS/HTTPS. The certificate comes from `tls.mode`: ACME
+          (Let's Encrypt) automation by default.
 
-          When enabled, the load balancer will:
+          When enabled in `acme` mode, the load balancer will:
           - Obtain and renew TLS certificates automatically via Let's Encrypt
           - Force HTTPS (redirect HTTP to HTTPS)
           - Use TLS 1.2+ with strong cipher suites
           - Enable HSTS headers
 
           When disabled, the load balancer will serve HTTP only (development use).
+        '';
+      };
+
+      mode = lib.mkOption {
+        type = lib.types.enum [
+          "acme"
+          "internal-ca"
+          "custom"
+        ];
+        default = "acme";
+        example = "internal-ca";
+        description = ''
+          How the HTTPS endpoint obtains its certificate
+          (specs/One-Click-Cloud-Launchers.md § Automatic TLS Provisioning):
+
+          - `acme`: Let's Encrypt for `domain` (HTTP-01 on port 80, which also
+            redirects everything else to HTTPS with 308). Needs `domain` and
+            `acmeEmail`.
+          - `internal-ca`: the certificate `ah server tls-internal` keeps under
+            `internalCa.directory`, signed by the hub's own root CA, for a hub
+            reached by IP address or tailnet name. The root's fingerprint is
+            pinned in the bootstrap token.
+          - `custom`: the operator's own certificate and key
+            (`custom.certificateFile`, `custom.keyFile`).
+
+          Only meaningful with `tls.enable = true`.
+        '';
+      };
+
+      internalCa.directory = lib.mkOption {
+        type = lib.types.str;
+        default = "/var/lib/ah/identity/tls-internal";
+        description = ''
+          Directory `ah server tls-internal` maintains. nginx serves
+          `server-chain.crt` (the server certificate followed by the root CA,
+          so a client pinning the root by fingerprint finds it in the chain)
+          with `server.key`.
+        '';
+      };
+
+      internalCa.provisionUnit = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        example = "ah-hub-tls-internal.service";
+        description = ''
+          The systemd unit that creates and renews the files in
+          `internalCa.directory`. nginx starts after it and requires it, so it
+          never runs without a certificate. `null` when something else
+          provisions the directory.
+        '';
+      };
+
+      internalCa.requiresMountsFor = lib.mkOption {
+        type = lib.types.listOf lib.types.str;
+        default = [ ];
+        description = ''
+          Mount points that must be mounted before nginx starts, when
+          `internalCa.directory` lives on one (the appliance's data volume).
+        '';
+      };
+
+      custom.certificateFile = lib.mkOption {
+        type = lib.types.nullOr lib.types.path;
+        default = null;
+        description = ''
+          PEM certificate (with its intermediate certificates) for
+          `tls.mode = "custom"`. Passed to nginx as a systemd credential, so it
+          may be readable by root only. Give the path as a string
+          (`"/run/secrets/hub.crt"`), not a path literal, to keep the file out
+          of the Nix store.
+        '';
+      };
+
+      custom.keyFile = lib.mkOption {
+        type = lib.types.nullOr lib.types.path;
+        default = null;
+        description = ''
+          PEM private key for `tls.mode = "custom"`. See `custom.certificateFile`.
         '';
       };
 
@@ -523,7 +634,7 @@ in
           Let's Encrypt will send certificate expiration notices to this email
           (though certificates are automatically renewed).
 
-          Required when tls.enable is true.
+          Required when tls.enable is true and tls.mode is "acme".
         '';
       };
 
@@ -721,7 +832,7 @@ in
         '';
       }
       {
-        assertion = !cfg.tls.enable || cfg.tls.acmeEmail != null;
+        assertion = !cfg.tls.enable || !acmeMode || cfg.tls.acmeEmail != null;
         message = ''
           TLS is enabled but tls.acmeEmail is not set.
           Provide an email address for ACME/Let's Encrypt notifications.
@@ -731,12 +842,40 @@ in
         '';
       }
       {
-        assertion = cfg.domain != "";
+        assertion = !cfg.tls.enable || !acmeMode || cfg.domain != "";
         message = ''
-          Domain name is required for load balancer configuration.
+          Domain name is required for load balancer configuration with
+          tls.mode = "acme": Let's Encrypt issues certificates for names. For a
+          hub reached by IP address use tls.mode = "internal-ca".
 
           Example:
             services.agent-harbor.load-balancer.domain = "api.example.com";
+        '';
+      }
+      {
+        assertion = cfg.tls.enable || cfg.domain != "";
+        message = ''
+          Domain name is required for the plain-HTTP load balancer
+          (tls.enable = false); only the TLS modes serve an IP address.
+        '';
+      }
+      {
+        assertion =
+          !cfg.tls.enable
+          || cfg.tls.mode != "custom"
+          || (cfg.tls.custom.certificateFile != null && cfg.tls.custom.keyFile != null);
+        message = ''
+          tls.mode = "custom" needs both tls.custom.certificateFile and
+          tls.custom.keyFile.
+        '';
+      }
+      {
+        assertion =
+          !cfg.tls.enable
+          || cfg.tls.mode != "internal-ca"
+          || (lib.hasPrefix "/" cfg.tls.internalCa.directory);
+        message = ''
+          tls.internalCa.directory must be an absolute path.
         '';
       }
       {
@@ -754,7 +893,7 @@ in
     ];
 
     # Configure ACME for TLS certificates
-    security.acme = lib.mkIf cfg.tls.enable {
+    security.acme = lib.mkIf (cfg.tls.enable && acmeMode) {
       acceptTerms = true;
       defaults.email = cfg.tls.acmeEmail;
 
@@ -793,10 +932,18 @@ in
       '';
 
       # Virtual host configuration
-      virtualHosts.${cfg.domain} = {
-        # ACME certificate (if TLS enabled)
-        enableACME = cfg.tls.enable;
+      virtualHosts.${hostName} = {
+        # ACME certificate (acme mode), or the files the other modes name.
+        enableACME = cfg.tls.enable && acmeMode;
         forceSSL = cfg.tls.enable;
+        # Port 80 redirects everything but the ACME challenge with 308
+        # (specs/One-Click-Cloud-Launchers.md, Mode 1): unlike 301, a POST
+        # keeps its method and body across it.
+        redirectCode = 308;
+        # Without a name, this host answers for the IP address too.
+        default = cfg.domain == "";
+        sslCertificate = lib.mkIf (cfg.tls.enable && !acmeMode) "${credentialsDir}/tls.crt";
+        sslCertificateKey = lib.mkIf (cfg.tls.enable && !acmeMode) "${credentialsDir}/tls.key";
 
         # Additional SSL and general settings
         extraConfig =
@@ -807,11 +954,23 @@ in
             ssl_session_cache shared:SSL:10m;
             ssl_session_timeout 10m;
             ssl_session_tickets off;
-            ssl_stapling on;
-            ssl_stapling_verify on;
-            resolver 8.8.8.8 8.8.4.4 valid=300s;
-            resolver_timeout 5s;
           ''
+          + lib.optionalString cfg.tls.enable (
+            if acmeMode then
+              ''
+                ssl_stapling on;
+                ssl_stapling_verify on;
+                resolver 8.8.8.8 8.8.4.4 valid=300s;
+                resolver_timeout 5s;
+              ''
+            else
+              ''
+                # A private CA's certificate names no OCSP responder, so there
+                # is nothing to staple.
+                ssl_stapling off;
+                ssl_stapling_verify off;
+              ''
+          )
           + ''
             # Security headers
             ${securityHeadersConfig}
@@ -879,6 +1038,24 @@ in
       # proxyConfig above; enabling this would duplicate location directives.
       recommendedProxySettings = false;
       recommendedTlsSettings = true;
+    };
+
+    # The non-ACME modes' certificate and key, read by systemd as root (see
+    # `externalCertificate`), and nginx held back until the files exist.
+    systemd.services.nginx = lib.mkIf (cfg.tls.enable && !acmeMode) {
+      serviceConfig.LoadCredential = [
+        "tls.crt:${externalCertificate.certificate}"
+        "tls.key:${externalCertificate.key}"
+      ];
+      after = lib.optional (
+        cfg.tls.mode == "internal-ca" && cfg.tls.internalCa.provisionUnit != null
+      ) cfg.tls.internalCa.provisionUnit;
+      requires = lib.optional (
+        cfg.tls.mode == "internal-ca" && cfg.tls.internalCa.provisionUnit != null
+      ) cfg.tls.internalCa.provisionUnit;
+      unitConfig.RequiresMountsFor = lib.optionals (cfg.tls.mode == "internal-ca") (
+        cfg.tls.internalCa.requiresMountsFor
+      );
     };
 
     # nginx-prometheus-exporter service (if monitoring enabled)

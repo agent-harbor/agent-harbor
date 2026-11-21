@@ -31,11 +31,9 @@
  * A pure view: no service, no state but the search box's shortcut binding.
  */
 
-import { Show, onCleanup, onMount, type JSX } from 'solid-js';
+import { For, Show, children, createSignal, onCleanup, onMount, type JSX } from 'solid-js';
 
-/** The bar's icon button look: 28 px square, like every control of the bar. */
-const TOP_BAR_ICON_BUTTON_CLASS =
-  'inline-flex h-7 w-7 flex-none items-center justify-center rounded-md text-secondary transition-colors duration-150 hover:bg-surface-hover hover:text-heading focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/60 disabled:cursor-not-allowed disabled:text-muted disabled:hover:bg-transparent';
+import { barIconButtonClass } from './bar-icon-button.js';
 
 export interface PageTopBarProps {
   left?: JSX.Element;
@@ -59,41 +57,53 @@ export interface PageTopBarProps {
 }
 
 export function PageTopBar(props: PageTopBarProps): JSX.Element {
+  // Each slot's content is built once (a slot read by its `Show` and again by
+  // its body would build its JSX twice).
+  const left = children(() => props.left);
+  const crumbs = children(() => props.crumbs);
+  const actions = children(() => props.actions);
+  const right = children(() => props.right);
+  const edgeContent = children(() => props.edge);
   const testId = () => props.testId ?? 'page-top-bar';
   const edgeAt = () => props.edgePlacement ?? 'top';
+  // The top edge keeps its strip's height (10 px) on every page, with or
+  // without a strip, so the bar is as tall on the home and conversation pages
+  // as on a task page (WHOME-AREQ7, the operator 2026-11-19).
   const edge = () => (
-    <div class="relative" data-testid={`${testId()}-edge`} data-placement={edgeAt()}>
-      {props.edge}
+    <div
+      class={`relative ${edgeAt() === 'top' ? 'sm:min-h-2.5' : ''}`}
+      data-testid={`${testId()}-edge`}
+      data-placement={edgeAt()}
+    >
+      {edgeContent()}
     </div>
   );
   return (
     <header
-      class={`relative z-30 flex-none border-b border-bdr bg-surface-card ${props.class ?? ''}`}
+      class={`relative z-30 flex-none border-b border-bdr-subtle bg-surface-section ${props.class ?? ''}`}
       data-testid={testId()}
     >
-      <Show when={props.edge && edgeAt() === 'top'}>{edge()}</Show>
+      <Show when={edgeAt() === 'top'}>{edge()}</Show>
       <div
         class="flex h-11 min-w-0 items-center gap-1 px-2 sm:gap-1.5 sm:px-3"
         data-testid={`${testId()}-main`}
       >
-        <Show when={props.left}>
-          <div class="flex flex-none items-center gap-0.5">{props.left}</div>
+        <Show when={left()}>
+          <div class="flex flex-none items-center gap-0.5">{left()}</div>
         </Show>
         <div class="flex min-w-0 flex-1 items-center gap-1" data-testid={`${testId()}-crumbs`}>
-          {props.crumbs}
+          {crumbs()}
         </div>
-        <Show when={props.actions}>
+        <Show when={actions()}>
           <div class="flex flex-none items-center gap-0.5" data-testid={`${testId()}-controls`}>
-            {props.actions}
+            {actions()}
           </div>
         </Show>
-        <Show when={props.right}>
-          <div class="ml-0.5 flex flex-none items-center border-l border-bdr pl-1.5">
-            {props.right}
-          </div>
+        <Show when={right()}>
+          <div class="ml-0.5 flex flex-none items-center border-l border-bdr pl-1.5">{right()}</div>
         </Show>
       </div>
-      <Show when={props.edge && edgeAt() === 'bottom'}>{edge()}</Show>
+      <Show when={edgeContent() && edgeAt() === 'bottom'}>{edge()}</Show>
     </header>
   );
 }
@@ -115,8 +125,7 @@ export function TopBarIconButton(props: TopBarIconButtonProps): JSX.Element {
   return (
     <button
       type="button"
-      class={TOP_BAR_ICON_BUTTON_CLASS}
-      classList={{ 'text-brand': props.pressed === true }}
+      class={barIconButtonClass({ on: props.pressed === true })}
       title={props.title ?? props.label}
       aria-label={props.label}
       aria-pressed={props.pressed}
@@ -129,27 +138,132 @@ export function TopBarIconButton(props: TopBarIconButtonProps): JSX.Element {
   );
 }
 
+/** One completion of the top bar's search. */
+export interface SearchCompletion {
+  id: string;
+  title: string;
+  /** A muted second line: where it is, a snippet. */
+  detail?: string;
+  /** What it is (spec, code, task, session), as a small tag. */
+  kind?: string;
+}
+
 export interface TopBarSearchProps {
-  /** Opens the search (the page's search panel). */
-  onOpen: () => void;
+  /** The completions of a query (the page's injected search service). */
+  complete: (query: string) => Promise<SearchCompletion[]>;
+  /** Opens a completion. */
+  onSelect: (completion: SearchCompletion) => void;
   placeholder?: string;
-  /** Whether Mod+K opens it. Off while the page is not on screen. */
+  /** Whether Mod+K focuses it. Off while the page is not on screen. */
   bindShortcut?: boolean;
   disabled?: boolean;
   /** The tooltip, e.g. why the search is unavailable. */
   title?: string;
+  /** How long typing pauses before a query is sent, in ms (default 150). */
+  debounceMs?: number;
+  /** A query typed in when it mounts, its list open (a story's). */
+  initialQuery?: string;
   testId?: string;
 }
 
 const isMac = () => typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigator.platform);
 
+type SearchState =
+  | { kind: 'idle' }
+  | { kind: 'loading' }
+  | { kind: 'results'; items: SearchCompletion[] }
+  | { kind: 'error'; message: string };
+
 /**
- * The search entry point: a field-like button with the placeholder and the
- * shortcut on wide screens, the magnifier alone on narrow ones. Mod+K opens it,
- * except inside a text field or the terminal (Ctrl+K edits the shell's line).
+ * The top bar's search: a text box whose completions drop down under it as
+ * the operator types (the operator, 2026-11-19: no full-screen modal). The
+ * arrows move through them, Enter opens one, Escape closes the list (a second
+ * Escape leaves the box); Tab and leaving the box close it too. Mod+K focuses it, except inside a text field or the
+ * terminal (Ctrl+K edits the shell's line). The completions come from the
+ * page's injected search service.
  */
 export function TopBarSearch(props: TopBarSearchProps): JSX.Element {
+  let input: HTMLInputElement | undefined;
+  let root: HTMLDivElement | undefined;
+  const [query, setQuery] = createSignal('');
+  const [open, setOpen] = createSignal(false);
+  const [state, setState] = createSignal<SearchState>({ kind: 'idle' });
+  const [active, setActive] = createSignal(0);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let generation = 0;
+  const listId = `${props.testId ?? 'top-bar-search'}-list`;
+
+  const items = () => {
+    const current = state();
+    return current.kind === 'results' ? current.items : [];
+  };
+  const run = (text: string) => {
+    if (timer) clearTimeout(timer);
+    const mine = ++generation;
+    if (!text.trim()) {
+      setState({ kind: 'idle' });
+      return;
+    }
+    setState({ kind: 'loading' });
+    timer = setTimeout(() => {
+      props.complete(text.trim()).then(
+        found => {
+          if (mine !== generation) return;
+          setActive(0);
+          setState({ kind: 'results', items: found });
+        },
+        (error: unknown) => {
+          if (mine !== generation) return;
+          setState({
+            kind: 'error',
+            message: error instanceof Error ? error.message : String(error),
+          });
+        },
+      );
+    }, props.debounceMs ?? 150);
+  };
+  const choose = (completion: SearchCompletion | undefined) => {
+    if (!completion) return;
+    setOpen(false);
+    props.onSelect(completion);
+  };
+  const onKeyDown = (event: KeyboardEvent) => {
+    const count = items().length;
+    switch (event.key) {
+      case 'ArrowDown':
+        event.preventDefault();
+        setOpen(true);
+        if (count > 0) setActive(i => (i + 1) % count);
+        break;
+      case 'ArrowUp':
+        event.preventDefault();
+        if (count > 0) setActive(i => (i - 1 + count) % count);
+        break;
+      case 'Enter':
+        if (open() && count > 0) {
+          event.preventDefault();
+          choose(items()[active()]);
+        }
+        break;
+      case 'Escape':
+        event.preventDefault();
+        event.stopPropagation();
+        if (open() && query()) setOpen(false);
+        else input?.blur();
+        break;
+      case 'Tab':
+        // The list closes and the focus moves on, as Tab does.
+        setOpen(false);
+        break;
+    }
+  };
+
   onMount(() => {
+    if (props.initialQuery) {
+      setQuery(props.initialQuery);
+      setOpen(true);
+      run(props.initialQuery);
+    }
     const onKey = (event: KeyboardEvent) => {
       if (props.bindShortcut === false || props.disabled) return;
       if (event.key.toLowerCase() !== 'k' || event.altKey || event.shiftKey) return;
@@ -157,44 +271,134 @@ export function TopBarSearch(props: TopBarSearchProps): JSX.Element {
       const target = event.target instanceof Element ? event.target : null;
       if (target?.closest('.xterm, input, textarea, select, [contenteditable="true"]')) return;
       event.preventDefault();
-      props.onOpen();
+      input?.focus();
+      input?.select();
+      if (query()) setOpen(true);
+    };
+    const onPointer = (event: PointerEvent) => {
+      if (open() && root && !root.contains(event.target as Node)) setOpen(false);
     };
     window.addEventListener('keydown', onKey);
-    onCleanup(() => window.removeEventListener('keydown', onKey));
+    document.addEventListener('pointerdown', onPointer);
+    onCleanup(() => {
+      window.removeEventListener('keydown', onKey);
+      document.removeEventListener('pointerdown', onPointer);
+      if (timer) clearTimeout(timer);
+    });
   });
+
   const placeholder = () => props.placeholder ?? 'Search specs, tasks, sessions…';
+  const showList = () => open() && state().kind !== 'idle';
   return (
-    <button
-      type="button"
-      class="group inline-flex h-7 w-7 flex-none items-center justify-center gap-2 rounded-md text-secondary transition-colors duration-150 hover:bg-surface-hover hover:text-heading focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/60 disabled:cursor-not-allowed disabled:text-muted disabled:hover:bg-transparent lg:w-72 lg:justify-start lg:border lg:border-bdr lg:bg-surface-page/60 lg:px-2 lg:hover:border-bdr-interactive"
-      title={props.title ?? `${placeholder()} (${isMac() ? '⌘' : 'Ctrl+'}K)`}
-      aria-label="Search"
-      aria-keyshortcuts={isMac() ? 'Meta+K' : 'Control+K'}
-      disabled={props.disabled}
+    <div
+      ref={root}
+      class="relative flex-none"
       data-testid={props.testId ?? 'top-bar-search'}
-      onClick={() => props.onOpen()}
+      title={props.title}
     >
-      <svg
-        class="h-4 w-4 flex-none lg:h-3.5 lg:w-3.5"
-        fill="none"
-        stroke="currentColor"
-        viewBox="0 0 24 24"
-        aria-hidden="true"
-      >
-        <path
-          stroke-linecap="round"
-          stroke-linejoin="round"
-          stroke-width="2"
-          d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z"
+      <label class="group flex h-7 w-40 items-center gap-2 rounded-md border border-bdr-subtle bg-surface-input px-2 text-secondary transition-colors focus-within:border-brand/50 hover:border-bdr-interactive has-[:disabled]:cursor-not-allowed has-[:disabled]:text-muted lg:w-72">
+        <svg
+          class="h-3.5 w-3.5 flex-none"
+          fill="none"
+          stroke="currentColor"
+          viewBox="0 0 24 24"
+          aria-hidden="true"
+        >
+          <path
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            stroke-width="2"
+            d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z"
+          />
+        </svg>
+        <input
+          ref={input}
+          type="search"
+          class="min-w-0 flex-1 bg-transparent text-xs text-text-primary placeholder:text-text-muted focus:outline-none disabled:cursor-not-allowed [&::-webkit-search-cancel-button]:hidden"
+          placeholder={placeholder()}
+          aria-label="Search"
+          role="combobox"
+          aria-autocomplete="list"
+          aria-expanded={showList()}
+          aria-controls={listId}
+          aria-activedescendant={
+            showList() && items().length > 0 ? `${listId}-${active()}` : undefined
+          }
+          aria-keyshortcuts={isMac() ? 'Meta+K' : 'Control+K'}
+          disabled={props.disabled}
+          value={query()}
+          onInput={event => {
+            setQuery(event.currentTarget.value);
+            setOpen(true);
+            run(event.currentTarget.value);
+          }}
+          onFocus={() => {
+            if (query()) setOpen(true);
+          }}
+          // Leaving the box closes the list (a click on a completion keeps the
+          // focus: its pointerdown is prevented).
+          onBlur={() => setOpen(false)}
+          onKeyDown={onKeyDown}
+          data-testid={`${props.testId ?? 'top-bar-search'}-input`}
         />
-      </svg>
-      <span class="hidden min-w-0 flex-1 truncate text-left text-xs text-muted group-hover:text-secondary lg:inline">
-        {placeholder()}
-      </span>
-      <kbd class="hidden flex-none rounded border border-bdr bg-surface-hover px-1 font-mono text-[10px] leading-4 text-muted lg:inline">
-        {isMac() ? '⌘K' : 'Ctrl K'}
-      </kbd>
-    </button>
+        <kbd class="hidden flex-none rounded border border-bdr bg-surface-hover px-1 font-mono text-[10px] leading-4 text-muted lg:inline">
+          {isMac() ? '⌘K' : 'Ctrl K'}
+        </kbd>
+      </label>
+      <Show when={showList()}>
+        <div
+          id={listId}
+          class="popup-surface absolute right-0 top-full z-50 mt-1 max-h-[60vh] w-[28rem] max-w-[calc(100vw-1rem)] overflow-y-auto p-1"
+          role="listbox"
+          aria-label="Search results"
+          data-testid={`${props.testId ?? 'top-bar-search'}-results`}
+        >
+          <Show when={state().kind === 'loading'}>
+            <div class="px-3 py-2 text-xs text-muted" role="status">
+              Searching…
+            </div>
+          </Show>
+          <Show when={state().kind === 'error' && (state() as { message: string }).message}>
+            {message => (
+              <div class="px-3 py-2 text-xs text-status-error" role="alert">
+                The search failed: {message()}
+              </div>
+            )}
+          </Show>
+          <Show when={state().kind === 'results' && items().length === 0}>
+            <div class="px-3 py-2 text-xs text-muted">No matches</div>
+          </Show>
+          <For each={items()}>
+            {(item, index) => (
+              <div
+                id={`${listId}-${index()}`}
+                role="option"
+                aria-selected={index() === active()}
+                class={`flex cursor-pointer items-start gap-2 rounded px-3 py-1.5 ${
+                  index() === active() ? 'bg-surface-hover' : 'hover:bg-surface-hover/60'
+                }`}
+                onPointerMove={() => setActive(index())}
+                onPointerDown={event => event.preventDefault()}
+                onClick={() => choose(item)}
+                data-testid="top-bar-search-result"
+              >
+                <div class="min-w-0 flex-1">
+                  <div class="truncate text-xs text-primary">{item.title}</div>
+                  <Show when={item.detail}>
+                    <div class="truncate font-mono text-[10px] text-muted">{item.detail}</div>
+                  </Show>
+                </div>
+                <Show when={item.kind}>
+                  <span class="mt-0.5 flex-none rounded border border-bdr-subtle px-1 text-[9px] tracking-wide text-muted uppercase">
+                    {item.kind}
+                  </span>
+                </Show>
+              </div>
+            )}
+          </For>
+        </div>
+      </Show>
+    </div>
   );
 }
 

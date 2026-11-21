@@ -747,6 +747,12 @@ pub async fn admit(
             closure: planned.as_ref(),
             closure_unavailable: unavailable,
             launch_slot,
+            // No REST or CLI path launches a session from a named starting
+            // point yet: until NSP5 wires admission to it, a contraction
+            // record is computed and sealed by the callers of NSP4's
+            // `plan_contraction` (through `SealInputs::contraction`). A task
+            // launch names none.
+            contraction: None,
             policy_revision: policy_revision(policy_pins(&resolved)),
         },
     )

@@ -10,6 +10,7 @@ import solidSvg from 'vite-plugin-solid-svg';
 import { resolve } from 'path';
 import { existsSync } from 'node:fs';
 import { createPlatformContractAliases } from './platform-contract-aliases';
+import { ahRecordingPlugin } from './vite/ah-recording-plugin';
 
 const sharedSourceRoot = resolve(__dirname, '../shared/src');
 
@@ -29,11 +30,17 @@ export default defineConfig({
     }),
     solid(),
     solidSvg({ defaultAsComponent: false }),
+    // `ah-recording:<scenario>`: the recorded sessions the stand-ins replay,
+    // recorded once and cached (WTA-AREQ13), the same plugin as Storybook's.
+    ahRecordingPlugin(),
   ],
   test: {
     environment: 'jsdom',
     globals: true,
     setupFiles: ['./src/test/setup.ts'],
+    // Interactive recordings take longer than a worker may wait on an import:
+    // record the statically imported scenarios first (ah-recording-global-setup.ts).
+    globalSetup: ['./vite/ah-recording-global-setup.ts'],
     // Default include (the app's own *.test.* files) PLUS the commercial
     // platform viewmodel unit tests when the submodule is checked out. The
     // platform/ package has no test runner of its own; its pure viewmodel

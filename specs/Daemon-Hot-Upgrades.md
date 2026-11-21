@@ -737,8 +737,11 @@ Otherwise the phases are ordered around that step:
    open the daemon database, because opening it migrates it and a migration
    the successor adds is one the predecessor's build refuses on its next start
    ([Local-State-Isolation.md](Local-State-Isolation.md), DBISO-AREQ1). The
-   coordinator bounds this phase (`AH_DAEMON_ACTIVATION_PREPARE_TIMEOUT_SECS`,
-   default 120 s). Past it the coordinator aborts: it kills the successor, the
+   coordinator bounds this phase (`AH_DAEMON_ACTIVATION_PREPARE_TIMEOUT_SECS`;
+   by default the daemon discovery timeout, 120 s unless
+   `AH_DAEMON_DISCOVERY_TIMEOUT` raises it, see
+   [Auto-Daemonization.md](Auto-Daemonization.md) § _Startup: what the PID file
+   waits for_). Past it the coordinator aborts: it kills the successor, the
    predecessor was never signalled and keeps serving with its PID file intact,
    and the activation pointer is unchanged.
 2. **Commit.** The successor signals the predecessor and records `committed`
@@ -816,8 +819,9 @@ startup)`). If it fails after commit it records `failed-after-commit`.
    that is reported, not acted on. Every failure names the phase (and startup
    step) that stalled and who, if anyone, is serving: the predecessor (PID file
    intact), another daemon, a daemon that holds the instance lock without a PID
-   file yet (`ah` commands wait for it, each up to the 120 s discovery timeout,
-   and then fail rather than start a second one), or
+   file yet (`ah` commands wait for it, each up to the discovery timeout, 120 s
+   unless `AH_DAEMON_DISCOVERY_TIMEOUT` raises it, and then fail rather than
+   start a second one), or
    nobody (the next `ah` command starts a fresh daemon). A report never says
    that no daemon is running while one holds the instance lock. When the
    backstop expires with the successor still running, the command exits
@@ -1114,8 +1118,10 @@ M6: the daemon's `--upgrade-from` path (which drains the predecessor) calls
 before its own reconciler starts (not before the drain: that would open, and so
 migrate, the database before commit; see _Current implementation_ above) — it registers the successor version
 in `server_nodes` and writes a **durable** salvage-window extension for the
-drain interval, so the freshly-started successor's reconciler startup pass
-honours the longer window before it admits new launches. The base
+drain interval (a fixed 120 s; it does not follow `AH_DAEMON_DISCOVERY_TIMEOUT`,
+which would keep really dead leases unreaped for as long), so the
+freshly-started successor's reconciler startup pass honours the longer window
+before it admits new launches. The base
 `salvage_window` is the `AH_SALVAGE_WINDOW_SECS` knob (default = the canonical
 `reattach_window`, clamped `>= reattach_window`). See
 [Durable-Execution-State-and-HA.md](Durable-Execution-State-and-HA.md) §6.

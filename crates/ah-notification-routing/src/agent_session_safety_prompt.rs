@@ -130,9 +130,22 @@ pub enum GateRefusal {
     /// absent, because the measurement, not its age, is what the acceptance
     /// rests on.
     VetoNotAnswering,
-    /// The session does not run in a filesystem sandbox that keeps the host's
-    /// root and home read-only.
-    NotSandboxed,
+    /// Neither alternative the gate accepts on holds: the session's writes
+    /// are not known to be confined to its own branch/overlay filesystem,
+    /// and its commands are not known to stay under the veto whatever shell
+    /// starts them.
+    NotWriteConfined,
+    /// The session's commands are delivered to another host or process tree
+    /// — or it never said where they go, which is the same absence of
+    /// evidence.
+    CommandsRouted,
+    /// The proposed command hands its payload to a process tree no hooked
+    /// process started. Parks in every session.
+    DeliveryWrapperInText,
+    /// The acceptance would have rested on the measured propagation rule, and
+    /// the proposed command names one of the few shapes that move a removal
+    /// out of every hooked process anyway.
+    ParkedByText,
     /// The prompt was recognised but no option on its screen accepts — there
     /// was nothing to select even had the gate been met.
     NoAcceptingOption,
@@ -155,11 +168,14 @@ pub enum GateRefusal {
 impl GateRefusal {
     /// Every refusal, so a caller — or a test — can enumerate the vocabulary
     /// without re-typing it.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 11] = [
         Self::CategoryNotEnabled,
         Self::NotVetoLive,
         Self::VetoNotAnswering,
-        Self::NotSandboxed,
+        Self::NotWriteConfined,
+        Self::CommandsRouted,
+        Self::DeliveryWrapperInText,
+        Self::ParkedByText,
         Self::NoAcceptingOption,
         Self::DeadlineTooClose,
         Self::AnswerNotDelivered,
@@ -177,7 +193,10 @@ impl GateRefusal {
             Self::CategoryNotEnabled => "category_not_enabled",
             Self::NotVetoLive => "not_veto_live",
             Self::VetoNotAnswering => "veto_not_answering",
-            Self::NotSandboxed => "not_sandboxed",
+            Self::NotWriteConfined => "not_write_confined",
+            Self::CommandsRouted => "commands_routed",
+            Self::DeliveryWrapperInText => "delivery_wrapper_in_text",
+            Self::ParkedByText => "parked_by_text",
             Self::NoAcceptingOption => "no_accepting_option",
             Self::DeadlineTooClose => "deadline_too_close",
             Self::AnswerNotDelivered => "answer_not_delivered",
@@ -200,9 +219,23 @@ impl GateRefusal {
                 "the session's exec-time veto no longer refuses its own canary, so the \
                  enforcement the acceptance would rest on cannot be confirmed"
             }
-            Self::NotSandboxed => {
-                "the session does not run in a sandbox that keeps the host's root and home \
-                 read-only"
+            Self::NotWriteConfined => {
+                "the session's writes are not known to be confined to its own branch/overlay \
+                 filesystem, and its commands are not known to stay under the veto whatever \
+                 shell starts them"
+            }
+            Self::CommandsRouted => {
+                "the session's commands are delivered where no hook latched its exec-time \
+                 veto, or it never stated where they are delivered"
+            }
+            Self::DeliveryWrapperInText => {
+                "the proposed command hands its payload to a process tree no hooked process \
+                 started, which no local confinement reaches either"
+            }
+            Self::ParkedByText => {
+                "the acceptance would have rested on the measured propagation rule, and the \
+                 proposed command names a shape that moves a removal out of every hooked \
+                 process anyway"
             }
             Self::NoAcceptingOption => "the prompt's screen offered no accepting option to select",
             Self::DeadlineTooClose => {
@@ -613,7 +646,10 @@ mod tests {
                 "category_not_enabled",
                 "not_veto_live",
                 "veto_not_answering",
-                "not_sandboxed",
+                "not_write_confined",
+                "commands_routed",
+                "delivery_wrapper_in_text",
+                "parked_by_text",
                 "no_accepting_option",
                 "deadline_too_close",
                 "answer_not_delivered",
@@ -652,13 +688,13 @@ mod tests {
         );
         let silent_screen = ParkedSafetyPrompt {
             auto_deny_in_secs: None,
-            gate_refusal: GateRefusal::NotSandboxed,
+            gate_refusal: GateRefusal::NotWriteConfined,
             ..parked("q-rmdir-1", "rmdir")
         };
         let summary = safety_prompt_parked_summary("ses_child", &silent_screen);
         assert!(
             summary.contains("rmdir removal confirmation")
-                && summary.contains("read-only")
+                && summary.contains("not known to be confined")
                 && summary.ends_with("; the agent's screen stated no deadline"),
             "{summary}"
         );

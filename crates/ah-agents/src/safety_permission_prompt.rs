@@ -771,6 +771,15 @@ impl PermissionPromptServer {
             non_empty_var(TRACE_SOCKET_ENV).map_or_else(PathBuf::new, PathBuf::from),
             session_id,
         ));
+        // Nothing here states where the commands go or that a launcher was
+        // started with a sandbox requested, and nothing here could: this
+        // constructor reads an environment the agent's own child inherits.
+        // So a gate built this way parks every prompt, which is what
+        // `specs/Agent-Safety-Prompts.md` § "The headless surface cannot be a
+        // server inside the sandbox" requires of a server inside the sandbox.
+        // The production surface is the host-side gate the recorder serves
+        // (`ah_tui::session_safety::SessionSafety::serve_headless_gate`),
+        // reached through the authority-free relay.
         Ok(Self::new(gate))
     }
 
@@ -964,6 +973,13 @@ mod tests {
             shell_rejection: None,
             sip_protects_restricted_files: None,
             checked_at: chrono::Utc::now().to_rfc3339(),
+            // The propagation half says no, so these sessions accept (when
+            // they do) on write confinement. The alternative's own table is
+            // `ah_recorder::safety_prompt_gate`'s.
+            propagation_live: false,
+            propagation_reason: "env -i bash -c: no refusal came back".to_string(),
+            propagation_routes: Vec::new(),
+            propagation_checked_at: Some(chrono::Utc::now().to_rfc3339()),
         };
         EnforcementSelfTest::record_on_session(state, &outcome).expect("record the self-test");
     }
@@ -1005,6 +1021,8 @@ mod tests {
     /// gate's `a_veto_endpoint_that_does_not_answer_parks`.
     fn gate(state: &Path, enabled: bool) -> SafetyPromptGate {
         SafetyPromptGate::new(state, "sess-headless", enabled)
+            .with_sandbox_requested(true)
+            .with_command_delivery(ah_recorder::safety_prompt_gate::CommandDelivery::Local)
     }
 
     /// A `tools/call` for a critical-path removal, the catalogue's row 1.
@@ -1051,7 +1069,7 @@ mod tests {
                     } else if !veto_live {
                         GateRefusal::NotVetoLive
                     } else {
-                        GateRefusal::NotSandboxed
+                        GateRefusal::NotWriteConfined
                     };
                     assert!(
                         message.contains(expected.as_str()),
@@ -1100,6 +1118,10 @@ mod tests {
             ),
             sip_protects_restricted_files: Some(true),
             checked_at: chrono::Utc::now().to_rfc3339(),
+            propagation_live: false,
+            propagation_reason: "env -i bash -c: no refusal came back".to_string(),
+            propagation_routes: Vec::new(),
+            propagation_checked_at: Some(chrono::Utc::now().to_rfc3339()),
         };
         EnforcementSelfTest::record_on_session(&state, &outcome).expect("record the self-test");
 

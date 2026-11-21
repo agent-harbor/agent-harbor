@@ -1,341 +1,151 @@
 #!/usr/bin/env bash
 # Copyright 2026 Schelling Point Labs Inc
 # SPDX-License-Identifier: AGPL-3.0-only
+# cspell:words dearmor keyrings
 #
-# Agent Harbor native package installation script
-# Installs Agent Harbor using system package managers (APT, YUM, DNF, APK, etc.)
+# Agent Harbor native package installation backend
+# Installs Agent Harbor with the system package manager (APT, DNF/YUM, APK,
+# Pacman) on Linux, and from the DMG on macOS. install/install.sh sources it;
+# run directly, it installs the native packages on its own.
 #
 # Usage:
-#   ./install-native.sh [options]
-#   PACKAGE_VARIANT=agent-harbor-fs ./install-native.sh
+#   ./install-native.sh
+#   PACKAGE_VARIANT=agent-harbor-fs DRY_RUN=true ./install-native.sh
 
 set -euo pipefail
 
-# Get the directory where this script is located
+# >>> install-dev-only: the bundler (scripts/bundle-install-script.sh) drops
+# this block, because the bundle already holds lib/common.sh.
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-
-# Source common utilities
 # shellcheck source=lib/common.sh
 source "${SCRIPT_DIR}/lib/common.sh"
+# <<< install-dev-only
 
 # ============================================================================
 # Configuration
 # ============================================================================
 
-# Repository URLs (can be overridden via environment)
+# Repository URLs (can be overridden via environment; the tests do)
 APT_REPO_URL="${APT_REPO_URL:-https://apt.agent-harbor.com}"
 YUM_REPO_URL="${YUM_REPO_URL:-https://yum.agent-harbor.com}"
 ARCH_REPO_URL="${ARCH_REPO_URL:-https://arch.agent-harbor.com}"
 APK_REPO_URL="${APK_REPO_URL:-https://apk.agent-harbor.com}"
 MACOS_DMG_BASE_URL="${MACOS_DMG_BASE_URL:-https://downloads.agent-harbor.com/macos}"
 
-# Package variant (agent-harbor, agent-harbor-fs)
-# M2: agent-harbor-cli has been merged into agent-harbor (unified package)
-PACKAGE_VARIANT="${PACKAGE_VARIANT:-agent-harbor}"
-VERSION="${VERSION:-latest}"
+# The Alpine branch the APK repository is published for
+# (scripts/build-alpine-repo.sh: ${APK_REPO_URL}/<branch>/main/<arch>).
+APK_ALPINE_BRANCH="${APK_ALPINE_BRANCH:-v3.19}"
 
-# Testing options
+# Testing options: SKIP_GPG_CHECK=true trusts the unsigned test repositories
+# that CI's end-to-end run builds (scripts/build-test-repos.sh).
 SKIP_GPG_CHECK="${SKIP_GPG_CHECK:-false}"
 
 # ============================================================================
-# Package manager detection and installation
+# Install plans, one per package manager (see run_install_plan in common.sh)
 # ============================================================================
 
-# Detect the package manager based on OS/distro
-detect_package_manager() {
-  local distro="$1"
-
-  case "$distro" in
-  debian | ubuntu) echo "apt" ;;
-  fedora) echo "dnf" ;;
-  rhel | centos | rocky | almalinux | amzn) echo "yum" ;;
-  alpine) echo "apk" ;;
-  arch | manjaro) echo "pacman" ;;
-  opensuse) echo "zypper" ;;
-  darwin) echo "macos" ;;
-  *) echo "unknown" ;;
+# The prerequisites step every Linux plan starts with: installs what
+# missing_prerequisites finds missing, with PM's install command.
+plan_prerequisites() {
+  local pm="$1" missing
+  missing="$(missing_prerequisites "$pm")"
+  [[ -n "$missing" ]] || return 0
+  # shellcheck disable=SC2086 # the package names are separate words
+  case "$pm" in
+  apt)
+    as_root apt-get update
+    as_root apt-get install -y $missing
+    ;;
+  dnf | yum) as_root "$pm" install -y $missing ;;
+  apk) as_root apk add $missing ;;
+  pacman) as_root pacman -S --needed --noconfirm $missing ;;
   esac
 }
 
-# Install using APT (Debian, Ubuntu)
-install_apt() {
-  step "Installing via APT"
-
-  local SUDO
-  SUDO=$(maybe_sudo)
-
-  # Check if gpg is available when needed
-  if [[ "$SKIP_GPG_CHECK" != "true" ]] && ! has_cmd gpg; then
-    warn "gpg command not found - required for GPG key verification"
-    warn "Install gpg with: apt-get install gnupg"
-    warn "Or set SKIP_GPG_CHECK=true to skip GPG verification (not recommended)"
-    return 1
-  fi
-
-  # Build command preview for confirmation
-  local commands=""
-  if [[ "$SKIP_GPG_CHECK" != "true" ]]; then
-    commands="mkdir -p /etc/apt/keyrings
-fetch ${APT_REPO_URL}/gpg-key.asc | gpg --dearmor > /etc/apt/keyrings/agent-harbor.gpg"
-  fi
-  commands="${commands}
-echo \"deb ${APT_REPO_URL} stable main\" > /etc/apt/sources.list.d/agent-harbor.list
-apt-get update -qq
-apt-get install -y ${PACKAGE_VARIANT} tmux"
-
-  if ! confirm_package_manager_install "APT" "Debian/Ubuntu package manager" "$commands"; then
-    warn "APT installation declined by user"
-    return 1
-  fi
-
-  # GPG and repository configuration
+# APT (the Debian family).
+plan_apt() {
+  local options
+  plan_prerequisites apt
   if [[ "$SKIP_GPG_CHECK" == "true" ]]; then
-    warn "GPG check disabled - for testing only"
-    local apt_options="[trusted=yes]"
+    options="[trusted=yes]"
   else
-    info "Adding GPG key..."
-    ensure_privileges
-    mkdir -p /etc/apt/keyrings
-    if ! fetch "${APT_REPO_URL}/gpg-key.asc" 2>/dev/null | ${SUDO} gpg --dearmor >/etc/apt/keyrings/agent-harbor.gpg; then
-      warn "Failed to fetch or install GPG key from ${APT_REPO_URL}"
-      warn "Repository may not exist yet, or there may be a network issue"
-      return 1
-    fi
-    local apt_options="[signed-by=/etc/apt/keyrings/agent-harbor.gpg]"
+    as_root mkdir -p /etc/apt/keyrings
+    fetch_into_root "${APT_REPO_URL}/gpg-key.asc" gpg --dearmor --yes -o /etc/apt/keyrings/agent-harbor.gpg
+    options="[signed-by=/etc/apt/keyrings/agent-harbor.gpg]"
   fi
-
-  info "Adding APT repository..."
-  if ! echo "deb ${apt_options} ${APT_REPO_URL} stable main" | ${SUDO} tee /etc/apt/sources.list.d/agent-harbor.list >/dev/null; then
-    warn "Failed to add APT repository"
-    return 1
-  fi
-
-  info "Updating package lists..."
-  if ! ${SUDO} apt-get update -qq; then
-    warn "Failed to update package lists - repository may be unavailable"
-    return 1
-  fi
-
-  info "Installing ${PACKAGE_VARIANT} and tmux..."
-  if ! ${SUDO} apt-get install -y "$PACKAGE_VARIANT" tmux; then
-    warn "Failed to install ${PACKAGE_VARIANT} and tmux"
-    return 1
-  fi
+  write_root_file /etc/apt/sources.list.d/agent-harbor.list "deb ${options} ${APT_REPO_URL} stable main"
+  as_root apt-get update
+  as_root apt-get install -y "$PACKAGE_VARIANT" tmux
 }
 
-# Install using DNF (Fedora)
-install_dnf() {
-  step "Installing via DNF"
-
-  local SUDO
-  SUDO=$(maybe_sudo)
-
-  # Build command preview for confirmation
-  local gpg_cmd=""
+# DNF, or YUM where there is no DNF (the Fedora and RHEL families).
+plan_rpm() {
+  local pm gpg_check="1"
+  pm="$(detect_package_manager rhel)"
+  [[ "$SKIP_GPG_CHECK" == "true" ]] && gpg_check="0"
+  plan_prerequisites "$pm"
+  # The key first, then the repository that names it.
   if [[ "$SKIP_GPG_CHECK" != "true" ]]; then
-    gpg_cmd="rpm --import ${YUM_REPO_URL}/gpg-key.asc
-"
+    as_root rpm --import "${YUM_REPO_URL}/gpg-key.asc"
   fi
-
-  local commands="tee /etc/yum.repos.d/agent-harbor.repo <<EOF
-[agent-harbor]
-name=Agent Harbor Repository
-baseurl=${YUM_REPO_URL}
-enabled=1
-gpgcheck=$([[ "$SKIP_GPG_CHECK" == "true" ]] && echo "0" || echo "1")
-gpgkey=${YUM_REPO_URL}/gpg-key.asc
-metadata_expire=1h
-type=rpm-md
-EOF
-${gpg_cmd}dnf install -y ${PACKAGE_VARIANT} tmux"
-
-  if ! confirm_package_manager_install "DNF" "Fedora package manager" "$commands"; then
-    warn "DNF installation declined by user"
-    return 1
-  fi
-
-  if [[ "$SKIP_GPG_CHECK" == "true" ]]; then
-    warn "GPG check disabled - for testing only"
-    local gpg_check="0"
-    local repo_gpg_check="0"
-  else
-    local gpg_check="1"
-    local repo_gpg_check="1"
-  fi
-
-  info "Adding repository configuration..."
-  ${SUDO} tee /etc/yum.repos.d/agent-harbor.repo >/dev/null <<EOF
-[agent-harbor]
+  write_root_file /etc/yum.repos.d/agent-harbor.repo "[agent-harbor]
 name=Agent Harbor Repository
 baseurl=${YUM_REPO_URL}
 enabled=1
 gpgcheck=${gpg_check}
-repo_gpgcheck=${repo_gpg_check}
+repo_gpgcheck=${gpg_check}
 gpgkey=${YUM_REPO_URL}/gpg-key.asc
 metadata_expire=1h
-type=rpm-md
-EOF
-
-  if [[ "$SKIP_GPG_CHECK" != "true" ]]; then
-    info "Importing GPG key..."
-    ${SUDO} rpm --import "${YUM_REPO_URL}/gpg-key.asc"
-  fi
-
-  info "Installing ${PACKAGE_VARIANT} and tmux..."
-  ${SUDO} dnf install -y "$PACKAGE_VARIANT" tmux
+type=rpm-md"
+  plan_replace_conflicting_variants "$pm"
+  # `install` installs what is missing and leaves an installed package as it
+  # is; `upgrade` then brings the variant to the repository's release.
+  as_root "$pm" install -y "$PACKAGE_VARIANT" tmux
+  as_root "$pm" upgrade -y "$PACKAGE_VARIANT"
 }
 
-# Install using YUM (RHEL, CentOS, Amazon Linux)
-install_yum() {
-  step "Installing via YUM"
-
-  local SUDO
-  SUDO=$(maybe_sudo)
-
-  # Build command preview for confirmation
-  local gpg_cmd=""
-  if [[ "$SKIP_GPG_CHECK" != "true" ]]; then
-    gpg_cmd="rpm --import ${YUM_REPO_URL}/gpg-key.asc
-"
-  fi
-
-  local commands="tee /etc/yum.repos.d/agent-harbor.repo <<EOF
+# Pacman (the Arch family). The repository is laid out as
+# ${ARCH_REPO_URL}/<arch>/agent-harbor.db (scripts/build-arch-repo.sh), so the
+# Server line ends in /$arch; pacman expands $arch itself
+# (https://man.archlinux.org/man/pacman.conf.5#REPOSITORY_SECTIONS).
+plan_pacman() {
+  local sig_level="Optional TrustAll"
+  [[ "$SKIP_GPG_CHECK" == "true" ]] && sig_level="Never"
+  plan_prerequisites pacman
+  if ! grep -q '^\[agent-harbor\]' /etc/pacman.conf 2>/dev/null; then
+    # shellcheck disable=SC2016 # $arch is pacman's variable, written literally
+    write_root_file --append /etc/pacman.conf "
 [agent-harbor]
-name=Agent Harbor Repository
-baseurl=${YUM_REPO_URL}
-enabled=1
-gpgcheck=$([[ "$SKIP_GPG_CHECK" == "true" ]] && echo "0" || echo "1")
-gpgkey=${YUM_REPO_URL}/gpg-key.asc
-metadata_expire=1h
-EOF
-${gpg_cmd}yum install -y ${PACKAGE_VARIANT} tmux"
-
-  if ! confirm_package_manager_install "YUM" "RHEL/CentOS package manager" "$commands"; then
-    warn "YUM installation declined by user"
-    return 1
+SigLevel = ${sig_level}
+Server = ${ARCH_REPO_URL}/"'$arch'
   fi
+  # One full upgrade that also installs the variant: Arch does not support
+  # partial upgrades
+  # (https://wiki.archlinux.org/title/System_maintenance#Partial_upgrades_are_unsupported),
+  # and this upgrades an installed variant with the rest of the system.
+  plan_replace_conflicting_variants pacman
+  as_root pacman -Syu --needed --noconfirm "$PACKAGE_VARIANT" tmux
+}
 
+# APK (Alpine). The repository is ${APK_REPO_URL}/<branch>/main and its index
+# is signed with the RSA key published at ${APK_REPO_URL}/keys/ (apk verifies
+# indexes with the keys in /etc/apk/keys, https://wiki.alpinelinux.org/wiki/Apk_spec).
+plan_apk() {
+  local repo_line="${APK_REPO_URL}/${APK_ALPINE_BRANCH}/main" untrusted=""
+  plan_prerequisites apk
   if [[ "$SKIP_GPG_CHECK" == "true" ]]; then
-    warn "GPG check disabled - for testing only"
-    local gpg_check="0"
+    untrusted="--allow-untrusted"
   else
-    local gpg_check="1"
+    as_root mkdir -p /etc/apk/keys
+    fetch_into_root "${APK_REPO_URL}/keys/agent-harbor.rsa.pub" tee /etc/apk/keys/agent-harbor.rsa.pub
   fi
-
-  info "Adding repository configuration..."
-  ${SUDO} tee /etc/yum.repos.d/agent-harbor.repo >/dev/null <<EOF
-[agent-harbor]
-name=Agent Harbor Repository
-baseurl=${YUM_REPO_URL}
-enabled=1
-gpgcheck=${gpg_check}
-gpgkey=${YUM_REPO_URL}/gpg-key.asc
-metadata_expire=1h
-EOF
-
-  if [[ "$SKIP_GPG_CHECK" != "true" ]]; then
-    info "Importing GPG key..."
-    ${SUDO} rpm --import "${YUM_REPO_URL}/gpg-key.asc"
+  if ! grep -qxF "$repo_line" /etc/apk/repositories 2>/dev/null; then
+    write_root_file --append /etc/apk/repositories "$repo_line"
   fi
-
-  info "Installing ${PACKAGE_VARIANT} and tmux..."
-  ${SUDO} yum install -y "$PACKAGE_VARIANT" tmux
-}
-
-# Install using APK (Alpine Linux)
-install_apk() {
-  step "Installing via APK"
-
-  local SUDO
-  SUDO=$(maybe_sudo)
-
-  # Build command preview for confirmation
-  local commands="echo \"${APK_REPO_URL}/@agent-harbor\" >> /etc/apk/repositories"
-  if [[ "$SKIP_GPG_CHECK" != "true" ]]; then
-    commands="${commands}
-fetch ${APK_REPO_URL}/gpg-key.asc > /etc/apk/keys/agent-harbor@gpg-key.asc"
-  fi
-  commands="${commands}
-apk update
-apk add ${PACKAGE_VARIANT} tmux"
-
-  if ! confirm_package_manager_install "APK" "Alpine Linux package manager" "$commands"; then
-    warn "APK installation declined by user"
-    return 1
-  fi
-
-  info "Adding APK repository..."
-  echo "${APK_REPO_URL}/@agent-harbor" | ${SUDO} tee -a /etc/apk/repositories >/dev/null
-
-  if [[ "$SKIP_GPG_CHECK" != "true" ]]; then
-    info "Adding GPG key..."
-    fetch "${APK_REPO_URL}/gpg-key.asc" | ${SUDO} tee /etc/apk/keys/agent-harbor@gpg-key.asc >/dev/null
-  fi
-
-  info "Updating package index..."
-  ${SUDO} apk update
-
-  info "Installing ${PACKAGE_VARIANT} and tmux..."
-  ${SUDO} apk add "$PACKAGE_VARIANT" tmux
-}
-
-# Install using Pacman (Arch Linux)
-install_pacman() {
-  step "Installing via Pacman"
-
-  local SUDO
-  SUDO=$(maybe_sudo)
-
-  # Build command preview for confirmation
-  # Note: -Syu performs full system upgrade to avoid partial upgrade conflicts
-  local commands="echo \"[agent-harbor]\\nSigLevel = Optional TrustAll\\nServer = ${ARCH_REPO_URL}/\$arch/\$repo\" >> /etc/pacman.conf
-pacman -Syu
-pacman -S --noconfirm ${PACKAGE_VARIANT} tmux"
-
-  if ! confirm_package_manager_install "Pacman" "Arch Linux package manager" "$commands"; then
-    warn "Pacman installation declined by user"
-    return 1
-  fi
-
-  info "Adding repository configuration..."
-  # Add to pacman.conf if not already present
-  if ! grep -q "^\[agent-harbor\]" /etc/pacman.conf; then
-    echo -e "\n[agent-harbor]\nSigLevel = Optional TrustAll\nServer = ${ARCH_REPO_URL}/\$arch/\$repo" | ${SUDO} tee -a /etc/pacman.conf >/dev/null
-  fi
-
-  info "Updating package database and upgrading system..."
-  # Use -Syu to avoid partial upgrade conflicts (libgcc/libstdc++ vs gcc-libs)
-  ${SUDO} pacman -Syu --noconfirm
-
-  info "Installing ${PACKAGE_VARIANT} and tmux..."
-  ${SUDO} pacman -S --noconfirm "$PACKAGE_VARIANT" tmux
-}
-
-# Install using Zypper (openSUSE)
-install_zypper() {
-  step "Installing via Zypper"
-
-  local SUDO
-  SUDO=$(maybe_sudo)
-
-  # Build command preview for confirmation
-  local commands="zypper addrepo -f ${YUM_REPO_URL} agent-harbor
-zypper refresh
-zypper install -y ${PACKAGE_VARIANT} tmux"
-
-  if ! confirm_package_manager_install "Zypper" "openSUSE package manager" "$commands"; then
-    warn "Zypper installation declined by user"
-    return 1
-  fi
-
-  info "Adding repository..."
-  ${SUDO} zypper addrepo -f "${YUM_REPO_URL}" agent-harbor
-
-  info "Refreshing repositories..."
-  ${SUDO} zypper refresh
-
-  info "Installing ${PACKAGE_VARIANT} and tmux..."
-  ${SUDO} zypper install -y "$PACKAGE_VARIANT" tmux
+  as_root apk update ${untrusted:+"$untrusted"}
+  plan_replace_conflicting_variants apk
+  # --upgrade: an installed variant is upgraded, not left as it is.
+  as_root apk add --upgrade ${untrusted:+"$untrusted"} "$PACKAGE_VARIANT" tmux
 }
 
 # Build the public macOS DMG URL for the selected architecture.
@@ -379,6 +189,12 @@ cp -R 'Agent Harbor.app' '/Applications/Agent Harbor.app.new'
 mv '/Applications/Agent Harbor.app' '/Applications/Agent Harbor.app.previous.<timestamp>' || true
 mv '/Applications/Agent Harbor.app.new' '/Applications/Agent Harbor.app'
 ln -sf '/Applications/Agent Harbor.app/Contents/Resources/cli/ah-launcher' /usr/local/bin/ah"
+
+  if [[ "$DRY_RUN" == "true" ]]; then
+    step "Dry run: the macOS installation would run these commands"
+    printf '%s\n' "$commands"
+    return 0
+  fi
 
   if ! confirm_package_manager_install "macOS" "macOS native installer (DMG app bundle + Homebrew tmux)" "$commands"; then
     warn "macOS installation declined by user"
@@ -436,7 +252,7 @@ ln -sf '/Applications/Agent Harbor.app/Contents/Resources/cli/ah-launcher' /usr/
   local SUDO
   SUDO=$(maybe_sudo)
   if [[ -w "/Applications" ]]; then
-    rm -rf "$staged_dest"
+    rm -rf "${staged_dest:?}"
     cp -R "$app_path" "$staged_dest"
     if [[ -d "$dest" ]]; then
       mv "$dest" "$previous_dest"
@@ -444,7 +260,7 @@ ln -sf '/Applications/Agent Harbor.app/Contents/Resources/cli/ah-launcher' /usr/
     mv "$staged_dest" "$dest"
   else
     ensure_privileges
-    ${SUDO} rm -rf "$staged_dest"
+    ${SUDO} rm -rf "${staged_dest:?}"
     ${SUDO} cp -R "$app_path" "$staged_dest"
     if [[ -d "$dest" ]]; then
       ${SUDO} mv "$dest" "$previous_dest"
@@ -483,6 +299,15 @@ ln -sf '/Applications/Agent Harbor.app/Contents/Resources/cli/ah-launcher' /usr/
 
   info "Agent Harbor.app installed to /Applications/"
 
+  # Activate the FSKit extension inside the app bundle. `ah system
+  # enable-extensions` does it through the SystemExtensions framework; when it
+  # cannot (an older app, or no approval yet), the manual steps follow.
+  # (Carried over from the retired scripts/install.sh.)
+  if [[ -x "$cli_bin" ]] && "$cli_bin" system enable-extensions >/dev/null 2>&1; then
+    info "AgentHarborFS filesystem extension enabled"
+    return 0
+  fi
+
   # Print FSKit extension activation instructions
   echo ""
   info "To enable the AgentHarborFS filesystem extension:"
@@ -505,34 +330,22 @@ ln -sf '/Applications/Agent Harbor.app/Contents/Resources/cli/ah-launcher' /usr/
 # Main installation dispatcher
 # ============================================================================
 
+# Install for this host, or stop before any change when it is not served.
 install_native() {
-  local distro
-  distro=$(detect_os)
+  local family
+  family="$(detect_os)"
 
-  case "$distro" in
-  debian | ubuntu)
-    install_apt
-    ;;
-  fedora)
-    install_dnf
-    ;;
-  rhel | centos | rocky | almalinux | amzn)
-    install_yum
-    ;;
-  alpine)
-    install_apk
-    ;;
-  arch | manjaro)
-    install_pacman
-    ;;
-  opensuse)
-    install_zypper
-    ;;
-  darwin)
-    install_macos
+  case "$family" in
+  debian) run_install_plan "APT" "the Debian/Ubuntu package manager" plan_apt ;;
+  fedora | rhel) run_install_plan "$(detect_package_manager "$family" | tr '[:lower:]' '[:upper:]')" "the Fedora/RHEL package manager" plan_rpm ;;
+  alpine) run_install_plan "APK" "the Alpine Linux package manager" plan_apk ;;
+  arch) run_install_plan "Pacman" "the Arch Linux package manager" plan_pacman ;;
+  darwin) install_macos ;;
+  suse)
+    print_unsupported_routes "openSUSE and SLES are not supported: the .rpm packages depend on Fedora package names."
     ;;
   *)
-    die "Unsupported distribution: $distro"
+    print_unsupported_routes "Unsupported distribution: $(describe_os)"
     ;;
   esac
 }
@@ -541,55 +354,38 @@ install_native() {
 # Internal installation function (can be called directly or used standalone)
 # ============================================================================
 
-# Run the native installation process. Can be called directly when sourced,
-# or via main() when run standalone.
-# Returns 0 on success, 1 on failure.
+# Run the native installation, then verify it. Returns 0 on success, 1 on
+# failure; an unsupported host or a failed command exits.
 run_native_install_internal() {
-  info "Agent Harbor Native Installer"
-  info "============================="
+  local family
+  family="$(detect_os)"
 
-  local platform distro
-  platform=$(detect_platform)
-  distro=$(detect_os)
-
-  debug "Detected platform: $platform"
-  debug "Detected distribution: $distro"
-
-  info "Platform: $platform"
-  info "Distribution: $distro"
+  info "Platform: $(detect_platform)"
+  info "Distribution: $(describe_os) (${family})"
   info "Package variant: $PACKAGE_VARIANT"
-
-  # macOS doesn't need sudo for brew
-  if [[ "$distro" != "darwin" ]]; then
-    debug "Ensuring root privileges for non-macOS system..."
-    ensure_privileges
+  local conflicting
+  conflicting="$(conflicting_variants "$(detect_package_manager "$family")")"
+  if [[ -n "$conflicting" ]]; then
+    info "${PACKAGE_VARIANT} replaces the installed ${conflicting}: the packages conflict, so only one is installed."
   fi
 
-  # Install
-  debug "Starting native package installation..."
   if ! install_native; then
     error "Native installation failed"
     return 1
   fi
-
-  # Return success - verification is handled by caller (dispatcher or main)
-  return 0
+  verify_variant "$family"
 }
 
-# Standalone entry point (when script is executed directly)
+# >>> install-dev-only: the standalone entry point; the bundle's is install.sh's main.
 main() {
-  # Check if already installed (skips install if true)
+  require_valid_version
+  require_latest_version_on_linux
+  require_supported_linux_arch
   check_existing_installation || return 0
-
-  if ! run_native_install_internal; then
-    return 1
-  fi
-
-  verify_installation || true # Don't fail if ah not immediately in PATH
-  return 0
+  run_native_install_internal
 }
 
-# Run if executed directly (not sourced)
 if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
   main "$@"
 fi
+# <<< install-dev-only

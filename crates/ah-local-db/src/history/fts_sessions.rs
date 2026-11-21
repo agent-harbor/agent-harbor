@@ -44,7 +44,6 @@ use sqlx::{AnyConnection, Row as _};
 use super::fts_store::Fts5HistoryStore;
 use super::sessions::{ChatSessionRecord, ChatSessionStore, SESSION_COLUMNS};
 use super::sessions::{ChatSyncState, no_sync_state};
-use super::transcript_of;
 use crate::chat_history::structured::{
     RecordTable, facets_in, list_structured_in, search_structured_in,
 };
@@ -77,59 +76,6 @@ pub struct OpenRepairReport {
     pub accounts_restored: u64,
     /// Accounts whose sessions' labels were brought back to the account's.
     pub labels_restored: u64,
-}
-
-/// Remove the conversation of `session_id` from `conversations` and both of
-/// its external-content FTS5 indexes, on `conn` (a session the duplicate
-/// merge removed).
-pub(crate) async fn delete_conversation_in(
-    conn: &mut AnyConnection,
-    session_id: &str,
-) -> ChatHistoryResult<()> {
-    let row = sqlx::query("SELECT seq, title, body FROM conversations WHERE id = ?")
-        .bind(session_id)
-        .fetch_optional(&mut *conn)
-        .await?;
-    let Some(row) = row else {
-        return Ok(());
-    };
-    let seq: i64 = row.try_get("seq")?;
-    let title: String = row.try_get("title")?;
-    let body: String = row.try_get("body")?;
-    // https://sqlite.org/fts5.html#external_content_tables
-    for table in ["conversations_words", "conversations_subs"] {
-        sqlx::query(&format!(
-            "INSERT INTO {table} ({table}, rowid, title, body) VALUES ('delete', ?, ?, ?)"
-        ))
-        .bind(seq)
-        .bind(&title)
-        .bind(&body)
-        .execute(&mut *conn)
-        .await?;
-    }
-    sqlx::query("DELETE FROM conversations WHERE seq = ?")
-        .bind(seq)
-        .execute(&mut *conn)
-        .await?;
-    Ok(())
-}
-
-/// Keep the conversation of `session_id` (an own source of the conversation
-/// model) in step with its record: the transcript the SDS8 store derives
-/// from the same session, or none when the record is gone.
-pub(crate) async fn refresh_conversation_in(
-    conn: &mut AnyConnection,
-    session_id: &str,
-) -> ChatHistoryResult<()> {
-    let Some(session) = Fts5HistoryStore::session_exact_in(conn, session_id).await? else {
-        return delete_conversation_in(conn, session_id).await;
-    };
-    Fts5HistoryStore::upsert_in(conn, &transcript_of(session))
-        .await
-        .map_err(|error| match error {
-            super::HistoryError::Store(inner) => inner,
-            other => ChatHistoryError::InvalidArgument(other.to_string()),
-        })
 }
 
 /// The decode of a summary-only row (`session_id, summary_frame`).
@@ -224,10 +170,47 @@ impl Fts5HistoryStore {
                 "history.sqlite: repaired sessions a crash left ahead of the sync state"
             );
         }
-        self.open_report = Arc::new(report);
+        self.open_report = Arc::new(combined_open_report(sync.open_report(), report));
         self.repair_report = Arc::new(repair);
         self.sync = Some(sync);
         Ok(self)
+    }
+
+    /// The store with the sync state `sync` attached, without the open-time
+    /// steps: for a store this process already opened with
+    /// [`Self::with_sync_state`] (`super::open`'s per-process cache), whose
+    /// merge, seeding and repair ran then. The scope rule is the same. The
+    /// open report is what `sync`'s own open did.
+    ///
+    /// # Errors
+    ///
+    /// [`ChatHistoryError::ScopeRefused`] as [`Self::with_sync_state`].
+    pub(crate) fn attach_sync_state(
+        mut self,
+        sync: EncryptedChatHistoryStore,
+    ) -> ChatHistoryResult<Self> {
+        if !sync.scope().is_single_user()
+            && sync.scope() != &HistoryScope::single_user().stored_for(true)
+        {
+            return Err(ChatHistoryError::ScopeRefused(
+                "history.sqlite holds tenant zero's one member only".to_string(),
+            ));
+        }
+        self.scope = sync.scope().clone();
+        self.open_report = Arc::new(combined_open_report(
+            sync.open_report(),
+            OpenMaintenanceReport::default(),
+        ));
+        self.repair_report = Arc::default();
+        self.sync = Some(sync);
+        Ok(self)
+    }
+
+    /// This store without its sync state: what the per-process cache keeps.
+    pub(crate) fn without_sync_state(&self) -> Self {
+        let mut store = self.clone();
+        store.sync = None;
+        store
     }
 
     /// What the open-time repair did ([`Self::with_sync_state`]).
@@ -552,7 +535,6 @@ impl Fts5HistoryStore {
             .await?;
         }
         Self::write_tokens_in(conn, &session_id, &session_tokens(&req.payload)).await?;
-        refresh_conversation_in(conn, &session_id).await?;
 
         let syncs = is_chat && crate::chat_history::is_sync_provider(&req.provider);
         if let (true, Some(conversation), Some(key), Some(state)) = (
@@ -628,9 +610,9 @@ impl Fts5HistoryStore {
                     uncompressed_bytes, compressed_bytes, aead_alg, schema_version,
                     created_at, updated_at, last_synced_at, content_hash, index_source_seq,
                     summary_frame, payload_frame, source_frame,
-                    source_uncompressed_bytes, source_compressed_bytes, account_key
+                    source_uncompressed_bytes, source_compressed_bytes, account_key, org_id
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                          ?, ?, ?, ?, ?, ?)
+                          ?, ?, ?, ?, ?, ?, ?)
                 "#,
             )
             .bind(&columns.session_id)
@@ -662,13 +644,33 @@ impl Fts5HistoryStore {
             .bind(record.source_uncompressed_bytes)
             .bind(record.source_compressed_bytes)
             .bind(&columns.account_key)
+            .bind(&record.org_id)
             .execute(&mut *conn)
             .await?;
             if done.rows_affected() == 0 {
                 return Ok(false);
             }
-            Self::write_tokens_in(conn, &columns.session_id, &session_tokens(&record.payload))
-                .await?;
+            // A coding-session index entry's tokens are the session index's
+            // (its own caps); every other record's are the chat history's.
+            let tokens = if record.payload.extra_metadata.contains_key("index_turn_kinds") {
+                crate::chat_history::session_index::session_index_plain_tokens(
+                    &record.payload.title,
+                    record.payload.turns.iter().map(|turn| turn.content.as_str()),
+                )
+                .into_iter()
+                .map(|(kind, token)| (kind.as_i32(), token))
+                .collect()
+            } else {
+                session_tokens(&record.payload)
+            };
+            Self::write_tokens_in(conn, &columns.session_id, &tokens).await?;
+            if record.org_id != crate::DEFAULT_TENANT_ID {
+                sqlx::query("UPDATE chat_session_tokens SET org_id = ? WHERE session_id = ?")
+                    .bind(&record.org_id)
+                    .bind(&columns.session_id)
+                    .execute(&mut *conn)
+                    .await?;
+            }
             Ok(true)
         }
         .await;
@@ -1048,6 +1050,25 @@ impl ChatSessionStore for Fts5HistoryStore {
     ) -> ChatHistoryResult<String> {
         Ok(self.upsert_with(req, &SyncWriteMode::Import).await?.session_id())
     }
+}
+
+/// What this open did, as `ah chat-history status` reports it: the merges and
+/// seeding the SDS8 store's own open did over `daemon.sqlite` (on the first
+/// open after an upgrade, before the migration took its rows over) added to
+/// what this store's open did over `history.sqlite`; the conflicting groups
+/// are this store's count, the store that now holds the sessions.
+fn combined_open_report(
+    sealed: &OpenMaintenanceReport,
+    paged: OpenMaintenanceReport,
+) -> OpenMaintenanceReport {
+    let mut merged = paged;
+    for (provider, counts) in &sealed.merged_duplicates {
+        let entry = merged.merged_duplicates.entry(provider.clone()).or_default();
+        entry.groups_merged += counts.groups_merged;
+        entry.rows_removed += counts.rows_removed;
+    }
+    merged.seeded += sealed.seeded;
+    merged
 }
 
 /// Commit `history.sqlite`'s transaction, then the sync state's, when

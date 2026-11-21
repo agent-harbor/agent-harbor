@@ -846,7 +846,7 @@ never written in plaintext to config; only wrapped blobs and non-secret metadata
 
 ☐ Planned (Manager naming decision MN-Q7, approved 2026-11-03 by Zahary
 Karadjov;
-[Voice-Channel.md → Voice enrollment](Voice-Channel.md#voice-enrollment)).
+[Voice-Activation.md → Voice enrollment](Voice-Activation.md#voice-enrollment)).
 
 A voice profile is the speaker embedding built when the user enrolls their
 voice for always-on wake verification, together with the verification

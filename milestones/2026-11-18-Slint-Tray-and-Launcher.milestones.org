@@ -2,8 +2,8 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: The operator decided all 20 questions on 2026-11-18 (~/ah/tray-decisions.md) and the decisions are recorded in the specs. Awaiting the manager's confirmation of the executor table; then STL-M1, STL-M2, STL-M3, STL-M18 and FBAL-M0 can start, and the Windows host (STL-M20) is named.
-  :last_updated: 2026-11-18
+  :next_steps: STL-M1 to STL-M3 are landed; STL-M4 is in flight. OPERATOR PRIORITY (2026-11-19): the fleet-wide live stats and the Fleet popup come next, in this order: STL-M12, STL-M13, STL-M14 and the Fleet-Balance feed plan in parallel (FBAL-M0 to FBAL-M3, then FBAL-M4 and FBAL-M5), then STL-M22 (the popup's remedies). Everything else (STL-M5 to STL-M11, M15 to M19, Windows M20 and M21) waits behind them.
+  :last_updated: 2026-11-19
   :current_milestone: STL-M0
   :executive_summary: The Slint Background Process (crates/ah-background) already has the launcher, tray icon, fleet menu, voice dictation and autostart; this plan closes the audited gaps: web chat sends nothing, the Fleet popup and its balance feed do not exist, hotkey failure kills the tray, always-on voice predates the Manager-name design.
   :status: planned
@@ -50,7 +50,28 @@
   | home-pc           | Linux host of last resort                        | x86_64-linux, but BPP-M2 is driven there; use it only when that campaign is idle          |
   | m3 console session | STL-M17 (macOS pass), STL-M13 live checks       | Q16: the operator's agreement is needed for EACH live run; ask the manager, who asks the operator; never start a GUI run unasked |
   | win-ci-bare-001 | STL-M20, STL-M21 (non-visual parts) | Windows host named by the operator on 2026-11-19: a bare-metal Windows CI host, headless, nobody's desktop; checkout layout per ~/dotfiles/docs/home-fleet.md. It has no desktop session, so the tray, click and live checks of STL-M21 need a Windows desktop session that the manager names later. |
+  | nixos-ci-bare-004 | the Fleet-Balance feed plan, FBAL-M1 to FBAL-M5 (its own driver, manager agent-upgrades) | operator priority 2026-11-19: runs in parallel with STL-M12 to STL-M14 on m3; 590 GB free and the CPU gate clear on 2026-11-19; home-pc is the fallback when it is not |
   | Linux desktop session | STL-M17 (Linux pass)                         | a Linux host with a real desktop session; chosen when STL-M17 starts, with the same per-run agreement |
+
+  Priority order (operator, 2026-11-19: "what I'd like to have prioritised for
+  the tray is the fleet-wide live stats that it provides", and "the contents of
+  the popup that appears when I click it"). After STL-M4, which is in flight:
+
+  1. STL-M12 (popup window and every section, from fixtures), then STL-M13
+     (the tray opens it), then STL-M14 (live balance, asleep state), on m3.
+  2. In parallel, on nixos-ci-bare-004: FBAL-M0 to FBAL-M3, then FBAL-M4 and
+     FBAL-M5. The popup's full content is the deliverable, so the feed must
+     carry every number the popup shows. Sections whose data the feed's
+     snapshot does not hold today are listed in the Fleet-Balance plan, FBAL-M2
+     and FBAL-M3: the Machines, Accounts and Work rows, the sample interval,
+     and the Remedies section with its actions (FBAL-M4, FBAL-M5, STL-M22).
+  3. Everything else moves after: STL-M5 to STL-M11, STL-M15, STL-M16, STL-M18,
+     STL-M19, then the Windows milestones STL-M20 and STL-M21 and the live pass
+     STL-M17 (which now also covers the popup's visible behaviour).
+
+  The tooltip, icon and menu already show the fleet-wide numbers (fleet scope,
+  =degraded= text, per-machine menu rows; STL-M1 holds them); this priority adds
+  the popup behind the click.
 
   Rules for executors: =just= recipes must run through the dev shell. Unset
   =IN_NIX_SHELL= (=env -u IN_NIX_SHELL ./scripts/nix-env.sh -c 'just <recipe>'=),
@@ -274,7 +295,7 @@
 
 ** STL-M3: The tray does not keep the daemon awake
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: STL-M0
    :complexity: medium
    :requires: os.macos os.linux
@@ -285,20 +306,20 @@
    daemon is asleep" state and the popup's Wake button cannot occur.
 
 *** Deliverables
-    - [ ] Tests first: a daemon with a short idle window and one tray-class client; it must idle out.
-    - [ ] The Background Process marks its feed and polling requests as tray traffic and the daemon excludes them from its activity observer (Auto-Daemonization.md, Activity and idle shutdown).
-    - [ ] Tier 1 no longer wakes the daemon or defeats its idle timer while its icon is static.
-    - [ ] The default idle window stays 24 h; changing it is a separate operator decision and is not made here.
+    - [x] Tests first: a daemon with a short idle window and one tray-class client; it must idle out. Red on the baseline (=e2e_daemon_idles_out_with_a_resident_tray_client=, =test_tray_feed_requests_do_not_hold_the_daemon_awake=, =test_tray_marks_its_feed_and_polls_as_tray_traffic=), green after; evidence in ~/ah/fixes/tray-audit/stl-m3-evidence.md.
+    - [x] The Background Process marks its feed and polling requests as tray traffic and the daemon excludes them from its activity observer (Auto-Daemonization.md, Activity and idle shutdown, "Tray traffic"). Mechanism: the header =X-AH-Client: tray=, honoured only on =GET= of the two tray feed endpoints, never on a mutation or a WebSocket; =ah_rest_server::request_activity::is_tray_traffic=.
+    - [x] Tier 1 no longer wakes the daemon or defeats its idle timer while its icon is static.
+    - [x] The default idle window stays 24 h (unchanged; asserted by =the_flag_wins_over_the_key_and_zero_disables= in =idle.rs=); changing it is a separate operator decision and is not made here.
 
 *** Verification
     - test_name: test_tray_feed_requests_do_not_hold_the_daemon_awake
       description: A request tagged as the tray feed does not count in the daemon's activity observer, while an ordinary request does.
-      status: pending
+      status: passing 2026-11-19 on m3 (aarch64-darwin); in =crates/ah-rest-server/src/request_activity.rs= (with its abuse tests: the tag is ignored on mutations, other paths, other channels, WebSockets and near-miss values); red on the baseline, green after the fix, red again with the old counting restored and with a permissive classifier
 
     - test_name: e2e_daemon_idles_out_with_a_resident_tray_client
       description: A real daemon with a one-second idle window and a connected tray client stops, and the client stays quiet without restarting it.
-      status: pending
-      negative_control: The same run with an ordinary REST client holding the stream keeps the daemon up.
+      status: passing 2026-11-19 on m3 (aarch64-darwin); =crates/ah-cli/tests/stl_m3_tray_idle_e2e.rs=; red on the baseline, green after the fix, red again with the old counting restored; the client there is the test's own HTTP client sending the tray's requests (the real feed threads are exercised by =crates/ah-background/tests/stl_m3_tray_traffic.rs=, which shows they send the tag and never start a daemon)
+      negative_control: The same run with an ordinary REST client holding the stream keeps the daemon up (=e2e_daemon_stays_up_with_an_ordinary_stream_client=, passing).
 
 *** Modules to Study & Entry Points
     - =crates/ah-cli/src/daemon/idle.rs= (=DaemonActivity=, =hold_while_connected=).
@@ -479,7 +500,7 @@
    :depends_on: STL-M0
    :complexity: medium
    :requires: os.macos os.linux
-   :external_prereqs: Voice-Channel.md
+   :external_prereqs: Voice-Activation.md
    :END:
 
    Rows PRD-09, PRD-10, PRD-07. Decided (Q12, A): add the gate now and also find out why a default launch started the listener. The interim guard from the approved
@@ -513,7 +534,7 @@
 
 *** Modules to Study & Entry Points
     - =crates/ah-background/src/always_on.rs=, =audio.rs= (=AlwaysOnAudioConfig=, the leader default at line 65), =tray.rs= =ListeningMenu=.
-    - =specs/Voice-Channel.md= "Before a name is chosen".
+    - =specs/Voice-Activation.md= "Before a name is chosen".
 
 ** STL-M10: A keyword spotter and the voice-profile cue
    :PROPERTIES:
@@ -521,7 +542,7 @@
    :depends_on: STL-M9
    :complexity: large
    :requires: os.macos os.linux
-   :external_prereqs: Voice-Channel.md
+   :external_prereqs: Voice-Activation.md
    :END:
 
    Rows PRD-11 to PRD-14. It follows =milestones/2026-11-02-Voice-Mode-Prototypes.milestones.org=,
@@ -595,6 +616,7 @@
     - [ ] Tests first: screenshot tests from fixture snapshots covering each binding state, two binding, balanced, unknown, perishable surplus, no remedies, stale snapshot and daemon asleep, in both themes.
     - [ ] A 360 px wide borderless window, height following content up to 560 px, remedies scrolling beyond.
     - [ ] The layout: header, balance bars with the throughput rule, fleet rows, up to two remedies, footer. No dollar figure anywhere.
+    - [ ] Every section of Fleet-Popup.md is complete from fixtures, with its interactions: the headline wording for each state (limited by X: n of m sessions, balanced, unknown), up to two other pools in deficit worst first, the perishable-surplus line with its deadline and warning glyph, the Machines row (counts by host-room verdict, offline hollow, names when six or fewer), the Accounts row (in rotation, exhausted with the soonest reset, needing a login), the Work row (running, ready, on you), the remedies and the footer; every row emits the navigation target the spec names (capacity panel filtered to the pool, =agent-harbor://account-limits=, the inbox, Health).
     - [ ] Created on first open and destroyed after =AH_BACKGROUND_POPUP_KEEP_SECS= (default 300) hidden.
     - [ ] Bars and headline exposed in the accessibility tree; Tab, Enter and Esc.
 
@@ -688,6 +710,7 @@
     - [ ] Subscribe only while the popup is open; keep the last snapshot in memory; render at once from it and then live; show the age when older than one sample interval.
     - [ ] With the daemon asleep: the last snapshot with "as of ... ago" and a Wake Agent Harbor button; with no snapshot, the button and the footer. The Background Process never starts the daemon for the popup.
     - [ ] Header numbers and the =degraded= suffix identical to the tooltip.
+    - [ ] Every section reads its numbers from the snapshot (headline, bars, other pools, perishable surplus, Machines, Accounts, Work); a section whose field the snapshot lacks is reported, never filled with a guess.
 
 *** Verification
     - test_name: e2e_popup_updates_from_scripted_balance_events
@@ -931,6 +954,38 @@
 
 *** Modules to Study & Entry Points
     - =crates/ah-background/src/tray.rs= (non-Linux install), =autostart.rs=, =specs/Windows-E2E-Test-Remaining-Work.md=.
+
+** STL-M22: The popup's remedies and their actions
+   :PROPERTIES:
+   :status: planned
+   :depends_on: STL-M14 FBAL-M4 FBAL-M5
+   :complexity: medium
+   :requires: os.macos os.linux
+   :external_prereqs: Fleet-Balance.md
+   :END:
+
+   Added 2026-11-19 with the operator's priority on the popup's contents. The
+   Remedies section of Fleet-Popup.md shows the two highest-ranked open remedies,
+   each with one action; an action needing no money and no decision runs from
+   the popup, any other opens the remedy's page.
+
+*** Deliverables
+    - [ ] Tests first against a daemon serving scripted remedies.
+    - [ ] The section lists up to two remedies from the daemon's remedy endpoint; absent when none is open.
+    - [ ] A no-money, no-decision action (open the inbox, start an automatic planning session) runs from the popup through the daemon's action endpoint (FBAL-M5) and closes the popup after it has started; any other action opens the remedy's page in the app.
+    - [ ] No dollar figure; prices appear only on the offer page.
+
+*** Verification
+    - test_name: e2e_popup_lists_two_remedies_and_runs_a_free_action
+      description: With three open remedies, the popup shows the two best; activating a free one calls the action endpoint and closes the popup, and a costing one opens its page without calling it.
+      status: pending
+
+    - test_name: test_popup_remedies_section_absent_when_none_open
+      description: No remedies, no section and no gap in the layout.
+      status: pending
+
+*** Modules to Study & Entry Points
+    - =specs/Fleet-Balance/Remedies.md= (Ranking, Prices) and =specs/Fleet-Balance/Fleet-Popup.md= Remedies.
 
 * References
   - =~/ah/tray-audit.md=: the audit tables this plan is derived from.

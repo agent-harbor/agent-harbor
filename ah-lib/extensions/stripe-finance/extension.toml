@@ -11,13 +11,11 @@
 # tools are refused.
 #
 # Not declared yet, on purpose:
-# - `broker_only`: whether connector credentials are brokered is operator
-#   decision G, which may delete the field.
+# - `broker_only`: none. Operator decision G deleted the field: every
+#   connector credential is brokered.
 # - [[trigger_adapters]]: the `Stripe-Signature` webhook waits on decision L
 #   (where deliveries are received and which process holds the signing
 #   secret), which may add a field to the adapter.
-# - a `service` key on [[credentials]]: decision H. Until it lands the vault
-#   entry is found by the credential name alone.
 #
 # Until credential brokering lands (M7d), a launch refuses this connector in
 # its default `write-gated` mode because its credential would reach the
@@ -41,6 +39,7 @@ args = ["stripe", "--mode", "${options.access_mode}"]
 
 [[credentials]]
 name = "stripe-restricted-key"
+service = "stripe"
 kind = "api_key"
 scopes = [
   "balance:read",
@@ -54,6 +53,17 @@ scopes = [
   "radar:read",
   "subscriptions:read",
 ]
+inject_as = { env = "STRIPE_API_KEY" }
+
+# The write scopes of an approved refund, credit note or dispute evidence:
+# only the server's approved-call executor receives this key, never the
+# session (specs/Department-SaaS-Connectors.md, "The executor's write
+# credential").
+[[executor_credentials]]
+name = "stripe-write-key"
+service = "stripe"
+kind = "api_key"
+scopes = ["refunds:write", "credit_notes:write", "disputes:write"]
 inject_as = { env = "STRIPE_API_KEY" }
 
 [[options]]

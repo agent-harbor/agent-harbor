@@ -311,6 +311,19 @@ builder SHOULD advance from the nearest existing Layer 4 ancestor or from the
 Layer 3 project image, apply only source-level VCS changes, run the configured
 build command, and publish the resulting image atomically.
 
+**Images built from directories (NSP4).** The local image adapter also builds
+an image without a container runtime: `OciLayoutImageBuilder` writes an [OCI
+image layout](https://github.com/opencontainers/image-spec/blob/v1.1.0/image-layout.md)
+directory from an ordered list of layers, each a host directory placed at a
+path in the image and written as one uncompressed tar layer
+(`application/vnd.oci.image.layer.v1.tar`), with the config, manifest and
+index content-addressed by SHA-256 and the layout published by one rename.
+The result is an `oci-image` artifact whose provider-native reference is the
+layout directory (`provider = "oci-layout"`, the manifest digest in its
+metadata). A contracted starting point's image is built this way from the
+remaining repositories only, one layer each, never by deleting from a larger
+image ([Named Starting Points](Named-Starting-Points.md#a-contracted-session-nsp4)).
+
 ### Artifact Identity and Immutability
 
 Starting points have a provider-neutral backing artifact record so schedulers,
@@ -501,6 +514,12 @@ per `(workspace, starting point, execution-environment, ref)`, and every tracked
 ref of the definition moves the one starting point it keeps current; the previous
 publication is served until its replacement is published
 ([Named Starting Points](Named-Starting-Points.md#preparation-serves-nsp-areq1-nsp-areq2-nsp-areq3--nsp3)).
+Its maintenance loop is the REST server's named starting-point maintenance
+worker, started beside this one and, like it, only when configured
+(`[named-starting-points]`): instead of fetching the tracked refs on its own
+schedule it reads the heads the workspace feed's commit sweep recorded, runs a
+pass after every sweep, and backs off failures with the same policy (one
+minute, doubled per further failure, at most thirty).
 
 ### Image Artifact Cleanup
 

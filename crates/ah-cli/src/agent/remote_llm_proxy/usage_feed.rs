@@ -236,6 +236,20 @@ impl ah_tui::live_usage_feed::RemoteUsageSource for HubUsageSource {
         }))
     }
 
+    /// The hub's `GET /api/v1/account-limits` (each account's fleet runway,
+    /// AL-AREQ13) and `GET /api/v1/account-picker?sessionId=…` (the
+    /// alternates), read with the credential this feed reads with
+    /// (SVSB-AREQ7).
+    fn account_source(
+        &self,
+        session_id: String,
+    ) -> Option<std::sync::Arc<dyn ah_tui::view_model::account_popup::AccountSource>> {
+        Some(ah_tui::view_model::account_popup::RestAccountSource::new(
+            self.client.clone(),
+            session_id,
+        ))
+    }
+
     fn records(&self, session_id: String) -> BoxStream<'static, SessionLlmUsageEvent> {
         let client = self.client.clone();
         let (tx, rx) = tokio::sync::mpsc::channel::<SessionLlmUsageEvent>(1024);

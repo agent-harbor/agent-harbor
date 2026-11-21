@@ -1,7 +1,7 @@
 ---
 title: Workspaces
 status: Draft
-last_updated: 2026-10-11
+last_updated: 2026-11-19
 ---
 
 # Workspaces
@@ -24,7 +24,7 @@ A workspace is a directory containing one or more VCS repositories. It is the or
 
 - Replacing per-repository operations. Single-repo commands (e.g., `ah agent fs init-session`) still resolve to a specific repo within the workspace.
 - Supporting workspaces that span multiple unrelated directory trees. A workspace is always a single rooted directory.
-- Managing repository cloning or synchronization. Workspace detection works with whatever repositories are already on disk.
+- Managing repository cloning or synchronization. Workspace detection works with whatever repositories are already on disk, and Agent Harbor never clones, fetches into or updates the user's checkouts. To model the state of their remotes, the daemon fetches them into bare mirrors of its own, or into the user's Reprobuild clone caches when configured, and never writes a checkout ([Repository-State-Fetcher.md](Repository-State-Fetcher.md), ☐ planned).
 - Providing cross-workspace search or task aggregation. Each workspace is an independent unit.
 
 ## Definition
@@ -361,6 +361,8 @@ ah workspace show
 ### `ah workspace repos`
 
 Lists all repositories within the workspace, including their VCS type, current branch, and remote URLs (`--format json` for scripting).
+
+☐ Planned (RSF-M1): each repository also shows its remote's state from the [repository state fetcher](Repository-State-Fetcher.md#reading-and-subscribing): the default branch and its tip, when that state was last confirmed, and the fetch state with its error (`auth_required`, `unreachable`, …); `--format json` carries the same fields.
 
 ```bash
 ah workspace repos

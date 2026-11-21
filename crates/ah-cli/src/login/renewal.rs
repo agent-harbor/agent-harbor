@@ -197,23 +197,34 @@ static REFRESH_CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLoc
 /// fails is not kept, so the next refresh tries again; two refreshes racing
 /// the first build may both build, and the first one stored is kept.
 ///
+/// The shared client trusts the system roots only. A server that pinned its
+/// own CA at first contact (`ca_cert_file`, [`ah_rest_client::trust`]) needs
+/// that CA as well, which a client shared by every server cannot hold, so
+/// such a server gets a client of its own for each refresh: a hub with an
+/// internal CA is the rare case, and a refresh is rare enough that building
+/// one costs nothing that matters.
+///
 /// The client keeps no idle connection: a pooled connection is driven by a
 /// task of the runtime that opened it, and this process runs more than one
 /// tokio runtime, so a connection kept for later could be dead when another
 /// runtime's refresh picks it up. Refreshes are rare enough that each opening
 /// its own connection costs nothing that matters.
-fn http_client() -> Result<reqwest::Client, RefreshFailure> {
+fn http_client(server: &str) -> Result<reqwest::Client, RefreshFailure> {
+    if ah_rest_client::trust::has_server_ca(server) {
+        return build_http_client(server);
+    }
     if let Some(client) = REFRESH_CLIENT.get() {
         return Ok(client.clone());
     }
-    let client = build_http_client()?;
+    let client = build_http_client(server)?;
     Ok(REFRESH_CLIENT.get_or_init(|| client).clone())
 }
 
-fn build_http_client() -> Result<reqwest::Client, RefreshFailure> {
+fn build_http_client(server: &str) -> Result<reqwest::Client, RefreshFailure> {
     #[cfg(test)]
     REFRESH_CLIENT_BUILDS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    reqwest::Client::builder()
+    // Trusts the CA a hub pinned at first contact (`ca_cert_file`), if any.
+    ah_rest_client::trust::client_builder(server)
         .timeout(REFRESH_TIMEOUT)
         // The body carries the refresh token, and reqwest strips only the
         // `Authorization` header when a redirect changes host: never follow.
@@ -239,7 +250,7 @@ async fn oss_refresh(server: &str, refresh_token: &str) -> Result<RenewedPair, R
         expires_in: Option<i64>,
     }
     let url = endpoint(server, OSS_TOKEN_PATH)?;
-    let response = http_client()?
+    let response = http_client(server)?
         .post(url)
         .json(&serde_json::json!({
             "grant_type": "refresh_token",
@@ -280,7 +291,7 @@ async fn platform_refresh(
     refresh_token: &str,
 ) -> Result<RenewedPair, RefreshFailure> {
     let url = endpoint(server, crate::login::device_flow::REFRESH_PATH)?;
-    let response = http_client()?
+    let response = http_client(server)?
         .post(url)
         .json(&crate::login::device_flow::RefreshRequest {
             refresh_token: refresh_token.to_string(),

@@ -20,6 +20,7 @@ import {
   createPendingActivityLinkSpansSlot,
   initialEventsForSession,
   isActivityTextCard,
+  pairIntoExistingCard,
   planActivityLinkSpansHydration,
   sessionEventTimestampOrderKey,
   type SSEConnectionState,
@@ -78,6 +79,25 @@ export function ActivityTimeline(props: ReadOnlyActivityTimelineProps) {
   let subscribedSessionId: string | null = null;
   let observedSessionId: string | undefined;
   const renderedCardKeys = new Set<string>();
+  // The session's events in arrival order and the card each made or joined:
+  // the feed presents them at the verbosity (specs/Activity-Feed-Presentation.md).
+  const [presentedEvents, setPresentedEvents] = createSignal<SessionEvent[]>([]);
+  const presentedEventKeys = new Set<string>();
+  let presentedCardIds: Array<string | undefined> = [];
+  let pendingEvents: SessionEvent[] = [];
+  const recordEvent = (event: SessionEvent, card: ReturnType<typeof convertSessionEventToCard>) => {
+    const key = eventKey(event);
+    if (presentedEventKeys.has(key)) return;
+    presentedEventKeys.add(key);
+    presentedCardIds.push(card && timelineVM.getCard(card.id) ? card.id : undefined);
+    pendingEvents.push(event);
+  };
+  const flushEvents = () => {
+    if (pendingEvents.length === 0) return;
+    const added = pendingEvents;
+    pendingEvents = [];
+    setPresentedEvents(list => [...list, ...added]);
+  };
   // Most recent activity-text card id; a `link_spans` event applies to it.
   let lastActivityCardId: string | null = null;
   let lastLiveActivityCardId: string | null = null;
@@ -129,7 +149,7 @@ export function ActivityTimeline(props: ReadOnlyActivityTimelineProps) {
       lastLiveActivityCardId = card.id;
     }
     const key = activityCardDedupKey(card, props.sessionId);
-    if (renderedCardKeys.has(key)) return false;
+    if (renderedCardKeys.has(key)) return pairIntoExistingCard(timelineVM, card);
     renderedCardKeys.add(key);
     timelineVM.addCard(card);
     return true;
@@ -222,6 +242,7 @@ export function ActivityTimeline(props: ReadOnlyActivityTimelineProps) {
       if (!alreadyHydrated && addCardIfNew(card, 'hydration')) {
         changed = true;
       }
+      recordEvent(event, card);
     }
 
     for (const { event, targetCardId } of hydrationPlan.assignments) {
@@ -249,6 +270,7 @@ export function ActivityTimeline(props: ReadOnlyActivityTimelineProps) {
         : hydrationPlan.latestActivityCardId;
 
     changed = questionLifecycle.apply(timelineVM) || changed;
+    flushEvents();
     setIsLoading(false);
     if (changed) {
       triggerUpdate();
@@ -283,7 +305,10 @@ export function ActivityTimeline(props: ReadOnlyActivityTimelineProps) {
     }
 
     const card = convertSessionEventToCard(event);
-    if (addCardIfNew(card, 'live')) {
+    const added = addCardIfNew(card, 'live');
+    recordEvent(event, card);
+    flushEvents();
+    if (added) {
       if (card?.type === 'agent-question') questionLifecycle.apply(timelineVM);
       triggerUpdate();
     }
@@ -339,6 +364,10 @@ export function ActivityTimeline(props: ReadOnlyActivityTimelineProps) {
     hydratedInitialEventKeys.clear();
     questionLifecycle.clear();
     renderedCardKeys.clear();
+    presentedEventKeys.clear();
+    presentedCardIds = [];
+    pendingEvents = [];
+    setPresentedEvents([]);
     pendingActivityLinkSpans.clear();
     lastActivityCardId = null;
     lastLiveActivityCardId = null;
@@ -436,10 +465,19 @@ export function ActivityTimeline(props: ReadOnlyActivityTimelineProps) {
     triggerUpdate();
   };
 
+  // The scroll position is only recorded: whether the feed follows the bottom
+  // is the View's follow-the-bottom (createStickToBottom, TDP-AREQ25), which
+  // tells the user's scroll up from the feed's own scrolls and its growth. A
+  // position test here paused it whenever a smooth scroll to the bottom was
+  // overtaken by new content.
   const handleScroll = (scrollTop: number, scrollHeight: number, clientHeight: number) => {
-    timelineVM.updateScrollPosition(scrollTop, scrollHeight - clientHeight);
-    setIsAutoFollowPaused(!timelineVM.isAutoFollowing);
+    timelineVM.recordScrollPosition(scrollTop, scrollHeight - clientHeight);
     triggerUpdate();
+  };
+  const handleFollowChange = (following: boolean) => {
+    if (following) timelineVM.enableAutoFollow();
+    else timelineVM.disableAutoFollow();
+    setIsAutoFollowPaused(!following);
   };
 
   const handleBranch = (position: number, momentId?: string) => {
@@ -456,6 +494,7 @@ export function ActivityTimeline(props: ReadOnlyActivityTimelineProps) {
   return (
     <ActivityTimelineView
       agentName={props.agentName}
+      agentModel={props.agentModel}
       sessionId={props.sessionId}
       leading={props.leading}
       timeline={timeline()}
@@ -475,6 +514,7 @@ export function ActivityTimeline(props: ReadOnlyActivityTimelineProps) {
       onEventSelect={handleEventSelect}
       onJumpToLatest={handleJumpToLatest}
       onScroll={handleScroll}
+      onFollowChange={handleFollowChange}
       {...(props.readOnly ? {} : { onBranch: handleBranch })}
       {...(heroCardId() !== null
         ? {
@@ -489,6 +529,7 @@ export function ActivityTimeline(props: ReadOnlyActivityTimelineProps) {
         ? { onAnswerQuestion: props.onAnswerQuestion }
         : {})}
       {...(props.onOpenFileLink !== undefined ? { onOpenFileLink: props.onOpenFileLink } : {})}
+      {...(props.onOpenInRawLlm !== undefined ? { onOpenInRawLlm: props.onOpenInRawLlm } : {})}
       {...(props.class !== undefined ? { class: props.class } : {})}
       {...(props.enableVirtualScroll !== undefined
         ? { enableVirtualScroll: props.enableVirtualScroll }
@@ -496,6 +537,18 @@ export function ActivityTimeline(props: ReadOnlyActivityTimelineProps) {
       {...(props.virtualScrollThreshold !== undefined
         ? { virtualScrollThreshold: props.virtualScrollThreshold }
         : {})}
+      {...(props.focusTimestampMs !== undefined
+        ? { focusTimestampMs: props.focusTimestampMs }
+        : {})}
+      presentation={
+        props.verbosity === undefined
+          ? undefined
+          : {
+              events: presentedEvents(),
+              cardIdOf: index => presentedCardIds[index],
+              verbosity: props.verbosity,
+            }
+      }
     />
   );
 }

@@ -74,6 +74,7 @@
         ./nix/sc27-base-images.nix
         ./nix/sc28-devcontainer-images.nix
         ./nix/sc15-role-images.nix
+        ./nix/ah-oss-hub-images.nix
       ];
 
       # Re-export bundler functions directly on the flake output.
@@ -87,22 +88,12 @@
             "x86_64-linux"
             "aarch64-linux"
           ];
-          mkBundlers =
-            system:
-            (inputs.bundlers.bundlers.${system} or { })
-            // (
-              let
-                appimage = inputs.nix-appimage.bundlers.${system} or { };
-              in
-              if appimage ? default then { toAppImageNS = appimage.default; } else { }
-            );
         in
-        builtins.listToAttrs (
-          map (system: {
-            name = system;
-            value = mkBundlers system;
-          }) linuxSystems
-        );
+        # The release bundles only agent-harbor-fs (toDEB/toRPM). The
+        # nix-appimage `toAppImageNS` bundler is gone with the Linux AppImage
+        # activation channel (BPP-M2n, specs/Packaging.md "1. Nix Bundler
+        # Packages").
+        inputs.nixpkgs.lib.genAttrs linuxSystems (system: inputs.bundlers.bundlers.${system} or { });
     };
 
   # IMPORTANT: Do NOT use `git+file:./vendor/<submodule>` style URLs for flake inputs!
@@ -124,6 +115,18 @@
     # (`nix flake update repro-pin`); the adapter's tests refuse a `repro`
     # older than the minimum they name.
     repro-pin.url = "github:metacraft-labs/devops-modules/88e4d74b07f58f341be48f2c4ddc0a28991a9028";
+
+    # NSP8 (the Reprobuild cache backend) runs `repro cache key`, `repro cache
+    # explain` and `repro cache sharing`, which Reprobuild landed on its
+    # `agents` branch on 2026-11-20 (RBC4 and RBC5 of its cache-sharing
+    # campaign). The `devops-modules` revision above pins Reprobuild
+    # 84b459ad (0.2.24 + 67 commits), which has none of them, and no
+    # `devops-modules` revision carries a Reprobuild that has `sharing` yet.
+    # So the Reprobuild input of that pin is moved to the `agents` revision
+    # the milestone was measured with, `d2fcf145e2`, until `devops-modules`
+    # takes a Reprobuild at or past it; then this override goes (the backend's
+    # tests refuse a `repro` older than 0.2.29).
+    repro-pin.inputs.reprobuild.url = "github:metacraft-labs/reprobuild/d2fcf145e2e49285426c0e15bc077262c4d6aafe";
 
     nixpkgs.follows = "nixos-modules/nixpkgs-unstable";
 
@@ -197,19 +200,11 @@
       flake = false;
     };
 
-    # Linux package bundlers for generating .deb, .rpm, and AppImage packages
-    # from Nix derivations. Used via `nix bundle --bundler` CLI commands.
+    # Linux package bundlers (`toDEB`/`toRPM`) for the `agent-harbor-fs`
+    # Nix-bundler packages. Used via `nix bundle --bundler` CLI commands.
     # See: https://github.com/NixOS/bundlers
     bundlers = {
       url = "github:NixOS/bundlers";
-      inputs.nixpkgs.follows = "nixpkgs";
-    };
-
-    # Alternative AppImage bundler with User Namespace support.
-    # Produces self-contained AppImage executables for Linux.
-    # See: https://github.com/ralismark/nix-appimage
-    nix-appimage = {
-      url = "github:ralismark/nix-appimage";
       inputs.nixpkgs.follows = "nixpkgs";
     };
 

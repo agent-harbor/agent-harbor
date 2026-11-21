@@ -1,0 +1,68 @@
+<!doctype html>
+<!--
+Copyright 2026 Schelling Point Labs Inc
+SPDX-License-Identifier: AGPL-3.0-only
+
+Feedback-kit template: a notice with a video (specs/Agent-Feedback.md § The
+feedback kit). Something the user should see, not decide: a short
+recording (assets/demo.webm, inside the content directory: the CSP forbids
+CDNs), what changed, and an acknowledgement with an optional remark.
+The same video can instead be the attachment of an `information` request;
+use this page when the notice needs more than a caption.
+-->
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self' 'unsafe-inline' data: blob: https:; connect-src 'self'; frame-src 'self' https:; form-action 'none'; base-uri 'none'"
+    />
+    <title>Live indexing progress</title>
+    <link rel="stylesheet" href="/api/v1/feedback-kit.css" />
+    <script src="/api/v1/feedback-client.js"></script>
+  </head>
+  <body>
+    <form class="ah-stack">
+      <div class="ah-callout ah-success">
+        <h3>The dashboard now shows the indexing progress live.</h3>
+        <p>No reload needed: the bar moves as the indexer reports.</p>
+      </div>
+
+      <figure>
+        <video
+          src="assets/demo.webm"
+          controls
+          muted
+          loop
+          playsinline
+          width="480"
+          height="270"
+        ></video>
+        <figcaption>A four-second recording of the progress bar.</figcaption>
+      </figure>
+
+      <ul>
+        <li>The progress comes from the indexer's own events, every 2 s.</li>
+        <li>A failed job turns the bar red and links its log.</li>
+      </ul>
+
+      <label>
+        Anything to change? (optional)
+        <input name="remark" placeholder="e.g. show the ETA too" />
+      </label>
+
+      <div class="ah-actions">
+        <button
+          type="submit"
+          name="acknowledged"
+          value="true"
+          data-ah-type="boolean"
+          data-ah-submit
+        >
+          Got it
+        </button>
+      </div>
+    </form>
+  </body>
+</html>

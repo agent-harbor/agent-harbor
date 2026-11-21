@@ -4159,6 +4159,7 @@ mod tests {
             reset_credits: None,
             pacing: None,
             limit_eta: None,
+            runway: None,
             five_hour_limit: None,
             plan: None,
             created_at_ms: None,

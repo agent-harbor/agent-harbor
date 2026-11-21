@@ -313,111 +313,6 @@ impl WinFspHost {
         // `Z:.agentharborfs\control`.
         control_path_for_mount(&self.mount_point)
     }
-
-    /// Spawn a detached host at the canonical default mount point and wait
-    /// until the control file appears, but do NOT hold any handle on the
-    /// child — the host outlives every process in the test run.
-    ///
-    /// Modeled after Linux's `ensure_test_agentharborfs_daemon`
-    /// (`tests/e2e-tests/acp-client-runs-scenario/src/test_filesystem_detection.rs`)
-    /// which forks the daemon under `libc::setsid()` so the test runner's
-    /// process group teardown does not collect it.  The Windows
-    /// equivalents are `DETACHED_PROCESS` (already used by every
-    /// `spawn_host_isolated` call) PLUS skipping the
-    /// `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` job — that job is the right
-    /// choice for `ah sandbox`'s lazy auto-spawn (the host should
-    /// die with `ah.exe`) but the wrong choice for a *shared* test
-    /// daemon that must survive nextest's per-test process churn.
-    ///
-    /// On success the host is reachable at
-    /// `<default_mount>\.agentharborfs\control`; the caller can either set
-    /// `AGENTHARBORFS_CONTROL_PATH` for child processes or just let them probe
-    /// the default location.  When the control file is already present
-    /// the function is a no-op — the file existing means a host (this
-    /// run's or a previous one's) is already serving the mount, and
-    /// spawning a second would race over `FspFileSystemSetMountPoint`.
-    ///
-    /// Cleanup is the caller's problem.  The spawned host runs until the
-    /// machine reboots or the user `Stop-Process`-es it; that matches
-    /// `just start-ah-fs-snapshots-daemon`'s Linux contract.
-    pub fn spawn_detached_for_tests_at_default() -> Result<()> {
-        let mount_point = ah_domain_types::get_default_mount_point();
-        let control_path = mount_point.join(".agentharborfs").join("control");
-
-        // The host serving this mount — whether we are about to spawn it or
-        // one is already there — must be PERMANENT for the rest of the run.
-        // Clearing kill-on-close on the shared mount job opts it out of the
-        // last-user-out reap, so an unrelated `ah.exe` that reuses this mount
-        // and then exits cannot take the test daemon down with it.
-        if let Err(error) =
-            crate::winfsp_mount_lease::SharedMountJob::make_host_permanent(&mount_point)
-        {
-            tracing::warn!(
-                mount = %mount_point.display(),
-                %error,
-                "could not make the shared AgentHarborFS host permanent; \
-                 a departing `ah` process may reap the test daemon"
-            );
-        }
-
-        if probe_control_file(&control_path)? {
-            return Ok(());
-        }
-
-        // Cross-process serialization: nextest runs each test in its own
-        // process, and several `resolve_agentharborfs_control_path()` calls
-        // race into this function simultaneously.  Exactly the same
-        // pattern as `ensure_process_winfsp_host()` and Linux's
-        // `ensure_test_agentharborfs_daemon()` — lock + re-check, so only
-        // the first acquirer spawns; everyone else sees the control
-        // file already present after the lock releases.
-        let spawn_lock =
-            crate::winfsp_mount_lease::acquire_spawn_lock(&mount_point, SPAWN_LOCK_TIMEOUT)?;
-        if probe_control_file(&control_path)? {
-            return Ok(());
-        }
-
-        // `HostJob::None`: this is the whole point of the detached path.
-        // The host MUST survive when the calling test process exits, the way
-        // the Linux setsid pattern already lets `ah-fs-snapshots-daemon`
-        // survive its spawner.
-        //
-        // Args match `start_at_default`'s composition so the detached test
-        // daemon picks up the same `--workspace-root` and bench overrides
-        // the per-process host would have.  Detection walks up from CWD;
-        // combined with the self-nesting guard in
-        // `agentharborfs-core/src/vfs.rs::apply_materialization`, an in-tree CWD
-        // safely falls back to lazy semantics (no upfront copy of the
-        // workspace into its own `.ah/backstore`).
-        let extra = default_host_args(None);
-        let child_pid =
-            match spawn_host_and_wait(&mount_point, DEFAULT_READY_TIMEOUT, &extra, HostJob::None) {
-                Ok((child_pid, _job)) => child_pid,
-                // A host that did not take the spawn lock got there first. This
-                // mount is shared by design — the probes above would have reused
-                // that host had it been one moment earlier — so reuse it now.
-                Err(error)
-                    if is_mount_point_in_use(&error) && probe_control_file(&control_path)? =>
-                {
-                    tracing::warn!(
-                        mount = %mount_point.display(),
-                        error = %format!("{error:#}"),
-                        "another AgentHarborFS WinFsp host claimed the shared test mount while \
-                         this process was starting one; reusing it"
-                    );
-                    return Ok(());
-                }
-                Err(error) => return Err(error),
-            };
-        drop(spawn_lock);
-
-        tracing::info!(
-            mount = %mount_point.display(),
-            child_pid,
-            "AgentHarborFS WinFsp host ready (detached for tests)"
-        );
-        Ok(())
-    }
 }
 
 impl Drop for WinFspHost {
@@ -509,9 +404,6 @@ fn terminate_and_wait(pid: u32, timeout: Duration) -> bool {
 /// a *shared* mount was put in a *private* job, so the first transient
 /// `ah.exe` to exit killed a mount other processes were still using.
 pub(crate) enum HostJob<'a> {
-    /// No job at all — the host outlives its spawner until reboot or a manual
-    /// kill. Used by the deliberately permanent test daemon.
-    None,
     /// An anonymous job owned solely by this process: the host dies when this
     /// process does, orderly or not. Correct for a *private* mount point whose
     /// lifetime nobody else shares.
@@ -564,10 +456,10 @@ fn default_host_args(workspace_override: Option<&Path>) -> Vec<OsString> {
 /// Locate the host binary, prepare the mount point, spawn the host and wait
 /// until it answers at the mount point.  Returns `(pid, job_handle)`.
 ///
-/// The single spawn implementation behind every entry point, so the three
+/// The single spawn implementation behind every entry point, so the
 /// callers cannot drift in mount preparation, PATH composition, log-file
-/// placement or failure diagnostics.  `use_job_object` is the only axis on
-/// which they legitimately differ (see the callers for why).
+/// placement or failure diagnostics.  `job` (the [`HostJob`] regime) is the
+/// only axis on which they legitimately differ (see the callers for why).
 ///
 /// A mount point another host or volume already owns fails with
 /// [`MountPointInUse`] — whether this process notices before spawning (a
@@ -2081,9 +1973,6 @@ fn spawn_host_isolated(
         // via TerminateProcess" path; the host still runs, it just won't
         // be auto-reaped on abnormal parent exit.
         //
-        // The `use_job_object` flag opts out entirely: the test-detached
-        // spawn path needs the host to survive the calling test process,
-        // exactly the lifecycle the kill-on-close job would prevent.
         // `assign_to` is the job the still-suspended child will be put in;
         // `owned_job` is the handle THIS call must hand back to the caller
         // (only the private regime creates a job of its own — the shared one
@@ -2091,7 +1980,6 @@ fn spawn_host_isolated(
         let mut assign_to: Option<HANDLE> = None;
         let mut job_handle: Option<usize> = None;
         match job {
-            HostJob::None => {}
             HostJob::Shared(shared) => {
                 assign_to = Some(shared.raw());
             }
@@ -2391,7 +2279,7 @@ mod host_log_tests {
     ///
     /// One binary legitimately serves several mounts at once (a
     /// `AGENTHARBORFS_FUSE_MOUNT_POINT` override, one mount per worktree in dev
-    /// mode, the permanent test daemon alongside a sandbox's private mount).
+    /// mode, a test's private host alongside the per-user shared mount).
     /// Deriving the log name from the *binary* made the log file an accidental
     /// exclusion lock between hosts that share nothing else.
     #[test]

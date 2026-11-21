@@ -39,6 +39,16 @@ impl ForeignHelperArgs {
 
 /// Serve `operation`: the table of every operation a helper runs.
 fn dispatch(operation: &str, input: impl std::io::Read, output: impl std::io::Write) -> Result<()> {
+    // TEMPORARY: the browser-session import, and so its two helper
+    // operations below, are built only on Linux and macOS
+    // (`login_acquisition::import`), which unblocks the Windows build.
+    // Windows browser-session import is required (operator decision,
+    // 2026-11-20); until it lands a Windows helper answers both operations
+    // as unknown. Tracked in
+    // `issues/2026-11-20-browser-session-import-is-not-implemented-on-windows.org`
+    // and milestone M10 of
+    // `milestones/Browser-Automation/Session-Acquisition.milestones.org`.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     use crate::login_acquisition::import as login_import;
     use ah_agents::cursor::{CURSOR_AUTH_READ_OPERATION, CURSOR_AUTH_WRITE_OPERATION, CursorAgent};
     use ah_foreign_helper::serve_typed;
@@ -132,6 +142,7 @@ fn dispatch(operation: &str, input: impl std::io::Read, output: impl std::io::Wr
                 },
             )?
         }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         login_import::ROOKIE_CHROMIUM_READ_OPERATION => serve_typed(
             input,
             output,
@@ -140,6 +151,7 @@ fn dispatch(operation: &str, input: impl std::io::Read, output: impl std::io::Wr
                     .map_err(|error| format!("{error:#}"))
             },
         )?,
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         login_import::VALIDATE_COOKIE_STORE_OPERATION => serve_typed(
             input,
             output,

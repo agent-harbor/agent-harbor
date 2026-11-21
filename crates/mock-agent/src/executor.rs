@@ -115,6 +115,9 @@ pub struct AcpPlaybook {
 #[derive(Debug, Default)]
 struct ActionsResult {
     notifications: Vec<SessionNotification>,
+    /// When the timeline schedules each of `notifications` (ms from the
+    /// timeline's start): the time of the action that produced it.
+    notification_at_ms: Vec<u64>,
     cancel: bool,
     permission_requests: Vec<AgentPermissionRequestData>,
     file_reads: Vec<AgentFileReadsData>,
@@ -127,6 +130,11 @@ pub struct AcpTranscript {
     pub session_id: SessionId,
     pub historical: Vec<SessionNotification>,
     pub live: Vec<SessionNotification>,
+    /// When the timeline schedules each of `live` (ms from its start).
+    pub live_at_ms: Vec<u64>,
+    /// `acp.realTime`: `session/prompt` sends each of `live` at its time and
+    /// holds the turn until the last one (`ScenarioAgent::prompt`).
+    pub real_time: bool,
     pub cancel_requested: bool,
     pub permission_requests: Vec<AgentPermissionRequestData>,
     pub file_reads: Vec<AgentFileReadsData>,
@@ -178,9 +186,34 @@ pub struct ScenarioAgent {
     use_show_sandbox_follower: bool,
     /// Role filter for multi-role scenarios.
     role: Option<String>,
+    /// How long a turn waits for its pending terminal commands before it
+    /// ends anyway ([`DEFAULT_TERMINAL_WAIT`] unless
+    /// [`ScenarioAgent::with_terminal_wait`] changed it).
+    terminal_wait: Duration,
 }
 
+/// How long a turn waits for its pending terminal commands before it ends
+/// anyway, unless `--terminal-wait-ms` says otherwise.
+pub const DEFAULT_TERMINAL_WAIT: Duration = Duration::from_secs(10);
+
 impl ScenarioAgent {
+    /// Wait up to `wait` (instead of [`DEFAULT_TERMINAL_WAIT`]) for a turn's
+    /// pending terminal commands before ending the turn. A test that must
+    /// interrupt a turn while it waits on a long tool command sets this past
+    /// the moment it signals, so the turn cannot end on its own first however
+    /// slowly the host starts the command. Takes effect only on an agent not
+    /// yet shared (call it right after construction).
+    pub fn with_terminal_wait(mut self: Arc<Self>, wait: Duration) -> Arc<Self> {
+        match Arc::get_mut(&mut self) {
+            Some(agent) => agent.terminal_wait = wait,
+            None => tracing::warn!(
+                wait_ms = wait.as_millis() as u64,
+                "the agent is already shared; its terminal wait is not changed"
+            ),
+        }
+        self
+    }
+
     /// Construct with default follower behavior (enabled, matching prior semantics).
     /// This is a compatibility constructor that creates a single-session agent from
     /// a pre-built transcript. Use `new_multi_session` for proper multi-session support.
@@ -216,6 +249,7 @@ impl ScenarioAgent {
             client_conn: Mutex::new(None),
             use_show_sandbox_follower,
             role: None,
+            terminal_wait: DEFAULT_TERMINAL_WAIT,
         })
     }
 
@@ -259,6 +293,7 @@ impl ScenarioAgent {
             client_conn: Mutex::new(None),
             use_show_sandbox_follower,
             role,
+            terminal_wait: DEFAULT_TERMINAL_WAIT,
         })
     }
 
@@ -314,6 +349,36 @@ impl ScenarioAgent {
 
     /// Helper to stream a vector of notifications to the notifier (if attached).
     /// Returns true if streaming was cancelled mid-flight, false otherwise.
+    /// `acp.realTime`: send each of `updates` when the timeline schedules it
+    /// (`at_ms`, ms from the timeline's start; the turn's first update is
+    /// sent at once and the rest relative to it), holding the turn between
+    /// them. True when a `session/cancel` arrived, which ends the wait within
+    /// `PACE_CANCEL_CHECK`.
+    async fn stream_paced(
+        &self,
+        updates: &[SessionNotification],
+        at_ms: &[u64],
+        origin_ms: u64,
+        started: Instant,
+        session_id: &str,
+    ) -> bool {
+        for (index, note) in updates.iter().enumerate() {
+            let at = at_ms.get(index).copied().unwrap_or(origin_ms);
+            let deadline = started + Duration::from_millis(at.saturating_sub(origin_ms));
+            if wait_until_or_cancelled(deadline, PACE_CANCEL_CHECK, || {
+                self.get_cancel_flag(session_id)
+            })
+            .await
+            {
+                return true;
+            }
+            if self.stream_notifications(vec![note.clone()], session_id).await {
+                return true;
+            }
+        }
+        false
+    }
+
     async fn stream_notifications(
         &self,
         updates: Vec<SessionNotification>,
@@ -558,8 +623,22 @@ impl Agent for ScenarioAgent {
                     terminal_declaration_prefix_len(&transcript.live, &transcript.tool_runs);
                 let (before_terminal_requests, after_terminal_requests) =
                     transcript.live.split_at(declaration_prefix_len);
-                cancelled =
-                    self.stream_notifications(before_terminal_requests.to_vec(), &session_id).await;
+                let at_split = declaration_prefix_len.min(transcript.live_at_ms.len());
+                let (before_at_ms, after_at_ms) = transcript.live_at_ms.split_at(at_split);
+                let origin_ms = transcript.live_at_ms.first().copied().unwrap_or(0);
+                let started = Instant::now();
+                cancelled = if transcript.real_time {
+                    self.stream_paced(
+                        before_terminal_requests,
+                        before_at_ms,
+                        origin_ms,
+                        started,
+                        &session_id,
+                    )
+                    .await
+                } else {
+                    self.stream_notifications(before_terminal_requests.to_vec(), &session_id).await
+                };
 
                 // Execute side effects including terminal commands.
                 // This returns JoinHandles for any pending terminal streaming tasks.
@@ -572,9 +651,19 @@ impl Agent for ScenarioAgent {
                 // Stream the remainder after terminal creation has started so
                 // later assistant output retains its scenario order.
                 if !cancelled {
-                    cancelled = self
-                        .stream_notifications(after_terminal_requests.to_vec(), &session_id)
-                        .await;
+                    cancelled = if transcript.real_time {
+                        self.stream_paced(
+                            after_terminal_requests,
+                            after_at_ms,
+                            origin_ms,
+                            started,
+                            &session_id,
+                        )
+                        .await
+                    } else {
+                        self.stream_notifications(after_terminal_requests.to_vec(), &session_id)
+                            .await
+                    };
                 }
 
                 // CRITICAL: Yield to allow the SDK's IO loop to write queued notifications
@@ -604,7 +693,7 @@ impl Agent for ScenarioAgent {
                             let _ = handle.await;
                         }
                     };
-                    match tokio::time::timeout(Duration::from_secs(10), join_all).await {
+                    match tokio::time::timeout(self.terminal_wait, join_all).await {
                         Ok(()) => {
                             tracing::info!(
                                 session_id = %session_id,
@@ -614,7 +703,8 @@ impl Agent for ScenarioAgent {
                         Err(_) => {
                             tracing::warn!(
                                 session_id = %session_id,
-                                "Timed out waiting for pending terminal tasks after 10s"
+                                wait_ms = self.terminal_wait.as_millis() as u64,
+                                "Timed out waiting for pending terminal tasks"
                             );
                         }
                     }
@@ -676,6 +766,33 @@ impl Agent for ScenarioAgent {
         agent_client_protocol_schema::Error,
     > {
         Ok(agent_client_protocol_schema::SetSessionModeResponse { meta: None })
+    }
+}
+
+/// How long a paced turn (`acp.realTime`) sleeps between checks for a
+/// `session/cancel`: the bound on how late a cancel is noticed.
+pub const PACE_CANCEL_CHECK: Duration = Duration::from_millis(50);
+
+/// Wait until `deadline`, checking `cancelled` at least every `slice`.
+/// True when `cancelled` said so before the deadline, false when it passed.
+pub async fn wait_until_or_cancelled<F, Fut>(
+    deadline: Instant,
+    slice: Duration,
+    mut cancelled: F,
+) -> bool
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    loop {
+        if cancelled().await {
+            return true;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        sleep((deadline - now).min(slice)).await;
     }
 }
 
@@ -807,6 +924,8 @@ impl ScenarioExecutor {
             session_id: session_id.clone(),
             historical: historical_res.notifications,
             live: live_res.notifications,
+            live_at_ms: live_res.notification_at_ms,
+            real_time: self.scenario.acp.as_ref().and_then(|acp| acp.real_time).unwrap_or(false),
             cancel_requested: historical_res.cancel || live_res.cancel,
             permission_requests: [
                 historical_res.permission_requests,
@@ -1652,8 +1771,15 @@ fn actions_to_notifications(
     let mut file_writes = Vec::new();
     let mut tool_ids: HashMap<String, agent_client_protocol_schema::ToolCallId> = HashMap::new();
     let mut tool_seq = 0usize;
+    // Every notification an action produces is scheduled at the action's
+    // time; the vector is caught up before each action (and after the last),
+    // so the actions that `continue` past the end of the loop body count too.
+    let mut notification_at_ms: Vec<u64> = Vec::new();
+    let mut previous_at_ms = 0u64;
 
     for action in actions {
+        notification_at_ms.resize(notifications.len(), previous_at_ms);
+        previous_at_ms = action.at_ms;
         let update_opt = match &action.action {
             AcpAction::Prompt { input } => match &input.input {
                 ah_scenario_format::InputContent::Text(_) => {
@@ -2153,8 +2279,10 @@ fn actions_to_notifications(
             });
         }
     }
+    notification_at_ms.resize(notifications.len(), previous_at_ms);
     ActionsResult {
         notifications,
+        notification_at_ms,
         cancel,
         permission_requests,
         file_reads,

@@ -13,8 +13,9 @@
  * "Programmable Mock Server"):
  *
  * - Real: the SSR WebUI in a real browser, and the mock REST server's real
- *   `GET /api/v1/sessions/{id}/usage-summary` and `.../usage-summary/stream`
- *   routes (the production handlers of `ah-rest-server`, which the mock mounts)
+ *   `GET /api/v1/sessions/{id}/usage-summary` route and the session watch stream
+ *   `GET /api/v1/sessions/{id}/watch?level=detail` (the production handlers of
+ *   `ah-rest-server`, which the mock mounts)
  *   and its real `GET`/`PUT /api/v1/user/preferences`. The usage records are
  *   the ones the Rust tests replay (`crates/ah-rest-server/tests/
  *   usage_summary_fixture/mod.rs`, `resumed_session`: ten records, eight
@@ -165,43 +166,58 @@ test.describe('Status row chips on the task details page (WPAR-AREQ1, WPAR-AREQ2
       timeout: 30_000,
     });
     await expect(page.getByTestId('task-details-status-bar')).toBeVisible({ timeout: 30_000 });
+    await showInstructionsCard(page);
+  }
+
+  /**
+   * The chips are drawn in the instructions card's centre group, which shows on the GUI view
+   * (a session with a terminal opens on the TUI view) and only while the card is at least 540 px
+   * wide. The side panels are collapsed here so the card is as wide as the viewport allows, and
+   * the GUI view is selected explicitly (WebUI-PRD WPAR-AREQ1 states the widths).
+   */
+  async function showInstructionsCard(page: Page) {
+    for (const name of ['Toggle task list', 'Toggle files panel']) {
+      const toggle = page.getByRole('button', { name: new RegExp(`^${name}`) }).first();
+      if (
+        (await toggle.count()) > 0 &&
+        (await toggle.isVisible()) &&
+        (await toggle.getAttribute('aria-pressed')) === 'true'
+      ) {
+        await toggle.click();
+      }
+    }
+    await page.getByRole('tab', { name: 'GUI', exact: true }).click();
+    await expect(page.getByTestId('instructions-bottom-row')).toBeVisible();
   }
 
   /**
    * The instructions card's bottom row, where the chips are drawn (operator,
-   * 2026-11-19): the spend (cost, rate) at its left, the context at its right.
+   * 2026-11-19): one group in its centre, "[model | $spent ◔]"; the rate is
+   * the cost popup's, the context a pie whose figure is its tooltip.
    */
   const chipRow = (page: Page) => page.getByTestId('instructions-bottom-row');
 
-  const chip = (page: Page, id: 'cost' | 'rate' | 'context') =>
-    page.getByTestId(`status-chip-${id}`);
+  const chip = (page: Page, id: 'cost' | 'context') => page.getByTestId(`status-chip-${id}`);
 
   test("shows cost, spending rate and context in the instructions card's bottom row in the status row order, with the Rust fixture figures", async ({
     page,
   }) => {
     await openPage(page);
     await expect(chip(page, 'cost')).toHaveText('$0.61', { timeout: 20_000 });
-    await expect(chip(page, 'context')).toHaveText('3% ctx');
-    await expect(chip(page, 'rate')).toHaveText(RATE);
+    await expect(chip(page, 'context')).toHaveAttribute('title', '3% ctx');
 
-    // They are the bottom row's: cost and rate at its left (with the view switch),
-    // the context at its right, in the status row's order.
+    // They are the bottom row's centre group, in the status row's order.
     const order = await chipRow(page).evaluate(row => {
-      const ids = [...row.querySelectorAll('[data-testid^="status-chip-"]')].map(
+      const center = row.querySelector('[data-testid="instructions-center"]');
+      return [...(center?.querySelectorAll('[data-testid^="status-chip-"]') ?? [])].map(
         element => element.getAttribute('data-testid') ?? '',
       );
-      const leading = row.querySelector('[data-testid="instructions-leading"]');
-      const trailing = row.querySelector('[data-testid="instructions-trailing"]');
-      const inside = (container: Element | null, id: string) =>
-        !!container?.querySelector(`[data-testid="status-chip-${id}"]`);
-      return {
-        ids,
-        placed: [inside(leading, 'cost'), inside(leading, 'rate'), inside(trailing, 'context')],
-      };
     });
-    expect(order.ids).toEqual(['status-chip-cost', 'status-chip-rate', 'status-chip-context']);
-    expect(order.placed).toEqual([true, true, true]);
-    for (const id of ['cost', 'rate', 'context'] as const) {
+    // The approved order is cost, spending rate, runway, then context (WebUI-PRD
+    // WPAR-AREQ1). The runway chip needs the account service, which this fixture
+    // does not run, so the centre group is cost, rate and context.
+    expect(order).toEqual(['status-chip-cost', 'status-chip-rate', 'status-chip-context']);
+    for (const id of ['cost', 'context'] as const) {
       await expect(chip(page, id)).toHaveJSProperty('tagName', 'BUTTON');
     }
   });
@@ -233,34 +249,41 @@ test.describe('Status row chips on the task details page (WPAR-AREQ1, WPAR-AREQ2
     expect(
       Number(await popup.getByTestId('cost-popup-sparkline').getAttribute('data-bucket-count')),
     ).toBeGreaterThanOrEqual(10);
-    // The breakdowns, the Rust fixture's splits.
-    const byRole = popup.getByTestId('cost-popup-breakdown-1');
+    // The breakdowns, the Rust fixture's splits, found by their headings: the popup's own
+    // "By model" is replaced by the page's per-model table when the page has one (TDP-AREQ24).
+    const breakdown = (heading: string) =>
+      popup.locator('[data-testid^="cost-popup-breakdown-"]').filter({ hasText: heading }).first();
+    const byRole = breakdown('By role');
     await expect(byRole).toContainText('Main conversation$0.48');
     await expect(byRole).toContainText('Compaction$0.08');
     await expect(byRole).toContainText('Subagents$0.05');
-    const byModel = popup.getByTestId('cost-popup-breakdown-0');
-    await expect(byModel).toContainText('claude-opus-5-5$0.56');
-    await expect(byModel).toContainText('claude-sonnet-5-5$0.05');
-    const byKind = popup.getByTestId('cost-popup-breakdown-2');
+    const byModel = popup.getByTestId('spend-by-model');
+    await expect(byModel).toContainText('Opus 5.5');
+    await expect(byModel).toContainText('$0.56');
+    await expect(byModel).toContainText('Sonnet 5.5');
+    await expect(byModel).toContainText('$0.05');
+    const byKind = breakdown('By token kind');
     await expect(byKind).toContainText('Uncached input$0.02');
     await expect(byKind).toContainText('Cache reads$0.01');
     await expect(byKind).toContainText('5-minute cache writes$0.29');
     await expect(byKind).toContainText('1-hour cache writes$0.10');
     await expect(byKind).toContainText('Output$0.19');
-    await expect(popup.getByTestId('cost-popup-breakdown-3')).toContainText('work-api$0.61');
+    await expect(breakdown('By account')).toContainText('work-api$0.61');
   });
 
-  test('the rate chip opens the same cost popup', async ({ page }) => {
+  test('the spending rate is in the cost popup', async ({ page }) => {
     await openPage(page);
-    await expect(chip(page, 'rate')).toHaveText(RATE, { timeout: 20_000 });
-    await chip(page, 'rate').click();
-    await expect(page.getByTestId('cost-popup')).toBeVisible();
+    await expect(chip(page, 'cost')).toHaveText('$0.61', { timeout: 20_000 });
+    await chip(page, 'cost').click();
+    await expect(
+      page.getByTestId('cost-popup').getByTestId('cost-popup-rate').locator('dd').first(),
+    ).toHaveText(RATE);
   });
 
   test('a pushed frame changes the chips without a reload', async ({ page }) => {
     await openPage(page);
     await expect(chip(page, 'cost')).toHaveText('$0.61', { timeout: 20_000 });
-    await expect(chip(page, 'context')).toHaveText('3% ctx');
+    await expect(chip(page, 'context')).toHaveAttribute('title', '3% ctx');
     const loadedAt = await page.evaluate(() => performance.timeOrigin);
 
     await context.pushEvents(sessionId, [planRecord(Date.now())]);
@@ -268,8 +291,7 @@ test.describe('Status row chips on the task details page (WPAR-AREQ1, WPAR-AREQ2
     // The new request is on a plan with no plan-cost estimate: the real figure is the
     // API-equivalent one, marked approximate; it is 10% of the window.
     await expect(chip(page, 'cost')).toHaveText('~$2.61', { timeout: 15_000 });
-    await expect(chip(page, 'context')).toHaveText('10% ctx');
-    await expect(chip(page, 'rate')).toHaveText(/^~\$\d+\.\d{2}\/h$/);
+    await expect(chip(page, 'context')).toHaveAttribute('title', '10% ctx');
     expect(await page.evaluate(() => performance.timeOrigin)).toBe(loadedAt);
   });
 
@@ -280,15 +302,13 @@ test.describe('Status row chips on the task details page (WPAR-AREQ1, WPAR-AREQ2
     await context.pushEvents(sessionId, [planRecord(Date.now())]);
     await openPage(page);
     await expect(chip(page, 'cost')).toHaveText('~$2.61', { timeout: 20_000 });
-    await expect(chip(page, 'rate')).toHaveText(/^~\$/);
 
     await chip(page, 'cost').click();
     const checkbox = page.getByTestId('show-real-cost-checkbox');
     await expect(checkbox).toBeChecked();
     await checkbox.uncheck();
-    // Both chips switch to the API-equivalent figure at once, with no ~.
+    // The chip switches to the API-equivalent figure at once, with no ~.
     await expect(chip(page, 'cost')).toHaveText('$2.61');
-    await expect(chip(page, 'rate')).toHaveText(/^\$\d+\.\d{2}\/h$/);
     // The alternative value is still shown in the popup, marked approximate.
     await expect(page.getByTestId('cost-popup-figure-real')).toContainText('~$2.61');
     await expect(page.getByTestId('cost-popup-figure-api-equivalent')).toContainText('$2.61');
@@ -306,7 +326,6 @@ test.describe('Status row chips on the task details page (WPAR-AREQ1, WPAR-AREQ2
       timeout: 30_000,
     });
     await expect(chip(page, 'cost')).toHaveText('$2.61', { timeout: 20_000 });
-    await expect(chip(page, 'rate')).toHaveText(/^\$\d+\.\d{2}\/h$/);
     await chip(page, 'cost').click();
     await expect(page.getByTestId('show-real-cost-checkbox')).not.toBeChecked();
 
@@ -356,7 +375,7 @@ test.describe('Status row chips on the task details page (WPAR-AREQ1, WPAR-AREQ2
 
   test('the context popup shows the usage rows', async ({ page }) => {
     await openPage(page);
-    await expect(chip(page, 'context')).toHaveText('3% ctx', { timeout: 20_000 });
+    await expect(chip(page, 'context')).toHaveAttribute('title', '3% ctx', { timeout: 20_000 });
     await chip(page, 'context').click();
 
     const popup = page.getByTestId('context-popup');
@@ -365,7 +384,8 @@ test.describe('Status row chips on the task details page (WPAR-AREQ1, WPAR-AREQ2
       '3% of 1M (33,400 tokens)',
     );
     const usage = popup.getByTestId('context-popup-usage');
-    await expect(usage).toContainText('Modelclaude-opus-5-5');
+    // The model by its display name, the full id in its tooltip (assets/model-names.json).
+    await expect(usage).toContainText('ModelOpus 5.5');
     await expect(usage).toContainText('Cached30,000');
     await expect(usage).toContainText('Written2,000');
     await expect(usage).toContainText('Uncached300');
@@ -390,13 +410,18 @@ test.describe('Status row chips on the task details page (WPAR-AREQ1, WPAR-AREQ2
   }) => {
     const usageRequests: string[] = [];
     page.on('request', req => {
-      if (req.url().includes('/usage-summary')) usageRequests.push(new URL(req.url()).pathname);
+      const url = new URL(req.url());
+      if (url.pathname.endsWith('/usage-summary')) usageRequests.push(url.pathname);
+      if (url.pathname.endsWith('/watch')) {
+        usageRequests.push(`${url.pathname}?level=${url.searchParams.get('level')}`);
+      }
     });
     await openPage(page);
     await expect(chip(page, 'cost')).toHaveText('$0.61', { timeout: 20_000 });
     // Past several rate frames (one per 2 seconds while the rate is not zero).
     await page.waitForTimeout(7_000);
-    expect(usageRequests).toEqual([`/api/v1/sessions/${sessionId}/usage-summary/stream`]);
+    // One detail watch stream, and no one-shot usage-summary read.
+    expect(usageRequests).toEqual([`/api/v1/sessions/${sessionId}/watch?level=detail`]);
 
     // WUI-AREQ1: the rest of the header and the page body hold no dollar figure.
     const outside = await page.evaluate(() => {
@@ -409,13 +434,21 @@ test.describe('Status row chips on the task details page (WPAR-AREQ1, WPAR-AREQ2
     expect(outside).not.toMatch(/\$\s?\d/);
   });
 
-  for (const width of [1280, 768, 375]) {
-    test(`no chip overlaps another at ${width}px, and the popup stays on screen`, async ({
+  // At these widths the card is at least 540 px wide (side panels collapsed), so the centre group
+  // is drawn and its chips must not overlap (WPAR-AREQ1: drawn chips never overlap where the card
+  // is 540 px or wider).
+  for (const width of [1280, 768]) {
+    test(`at ${width}px the drawn chips do not overlap, and the popup stays on screen`, async ({
       page,
     }) => {
       await page.setViewportSize({ width, height: 900 });
       await openPage(page);
       await expect(chip(page, 'cost')).toHaveText('$0.61', { timeout: 20_000 });
+      await expect(page.getByTestId('instructions-center')).toBeVisible();
+      // Wait for the chips to lay out (the panels' collapse animates the card's width) before measuring.
+      for (const id of ['cost', 'rate', 'context'] as const) {
+        await expect(chip(page, id)).toBeVisible({ timeout: 10_000 });
+      }
 
       const boxes = await chipRow(page).evaluate(row =>
         [...row.querySelectorAll('[data-testid^="status-chip-"], [data-testid="center-view-tabs"]')]
@@ -436,6 +469,7 @@ test.describe('Status row chips on the task details page (WPAR-AREQ1, WPAR-AREQ2
       );
       // Vacuity guards: the three chips are among the measured boxes, with real size.
       const chipIds = boxes.map(box => box.id).filter(id => id.startsWith('status-chip-'));
+      // The spend chips and the context, in the approved order (the runway chip is absent here).
       expect(chipIds).toEqual(['status-chip-cost', 'status-chip-rate', 'status-chip-context']);
       for (let a = 0; a < boxes.length; a += 1) {
         for (let b = a + 1; b < boxes.length; b += 1) {
@@ -461,4 +495,33 @@ test.describe('Status row chips on the task details page (WPAR-AREQ1, WPAR-AREQ2
       }
     });
   }
+
+  // The gradual removal as implemented (WebUI-PRD WPAR-AREQ1): the thresholds are checked against
+  // the card's measured width at several viewport widths, so the hidden elements are asserted too.
+  test('the centre group and its chips give way as the card narrows, at the documented widths', async ({
+    page,
+  }) => {
+    for (const width of [375, 520, 600, 760, 1000, 1280]) {
+      await page.setViewportSize({ width, height: 900 });
+      await openPage(page);
+      const cardWidth = await page
+        .getByTestId('instructions-bottom-row')
+        .evaluate(row => Math.round(row.getBoundingClientRect().width));
+      const centreDrawn = await page.getByTestId('instructions-center').isVisible();
+      const rateDrawn = await page.getByTestId('status-chip-rate').isVisible();
+      expect(centreDrawn, `centre group at ${width}px (card ${cardWidth}px)`).toBe(
+        cardWidth >= 540,
+      );
+      expect(rateDrawn, `rate chip at ${width}px (card ${cardWidth}px)`).toBe(
+        cardWidth >= 600 && centreDrawn,
+      );
+      if (cardWidth >= 540) {
+        await expect(chip(page, 'cost')).toBeVisible();
+        await expect(chip(page, 'context')).toBeVisible();
+      } else {
+        await expect(chip(page, 'cost')).toBeHidden();
+        await expect(chip(page, 'context')).toBeHidden();
+      }
+    }
+  });
 });
