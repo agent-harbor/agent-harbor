@@ -1,0 +1,77 @@
+/**
+ * Copyright 2026 Schelling Point Labs Inc
+ * SPDX-License-Identifier: AGPL-3.0-only
+ *
+ * The feed-style prototypes' tokens (specs/Design-System/WebUI/feed-styles.md
+ * §1.1, FST-2/FST-3), scoped to the prototype frame ([data-feed-proto]).
+ * OKLCH, one lightness per theme so the hues read equally strong:
+ *   dark:  L 0.78 C 0.13 (operators' second tier L 0.68);
+ *   light: L 0.52 C 0.15 (operators' second tier L 0.42 — FST-3 says +0.10,
+ *          but L 0.62 is only 3.2–3.9:1 on white, below the 4.5:1 FST-2
+ *          asks of name text, so the second tier goes darker instead).
+ * Contrast as text on --surface-page (computed, sRGB-clipped):
+ *   dark  #05070d: self 9.8, agent 10.1, subagent 9.6, system 10.1,
+ *                  operator-0..3 9.5/9.5/10.7/10.3, operator-4..7 6.6/6.6/7.5/7.2;
+ *   light #ffffff: self 5.6, agent 5.5, subagent 5.9, system 5.5,
+ *                  operator-0..3 6.0/6.0/4.8/5.3, operator-4..7 9.2/9.2/7.1/8.2;
+ *   diff text: add 11.4 / 5.5, del 8.5 / 6.1 (dark / light).
+ * Hues avoid the status hues (success ~145, active ~50, warning ~90, error
+ * ~25) and the brand cyan (~200); operator hue 115 (olive) replaced 228,
+ * which read as the brand cyan in dark and as self's blue in light.
+ *
+ * Tints: color-mix(in oklch, var(--author-x) 6%, transparent) and so on
+ * (≤ 8 % behind text, FEED-8; 14 % for a person mark's disc, FST-10).
+ * The theme follows app.css: dark by default, light under :root.light.
+ */
+
+[data-feed-proto] {
+  --author-self: oklch(0.78 0.13 262);
+  --author-agent: oklch(0.78 0.03 250);
+  --author-subagent: oklch(0.78 0.13 305);
+  --author-system: oklch(0.78 0 0);
+  --author-operator-0: oklch(0.78 0.13 345);
+  --author-operator-1: oklch(0.78 0.13 325);
+  --author-operator-2: oklch(0.78 0.13 175);
+  --author-operator-3: oklch(0.78 0.13 115);
+  --author-operator-4: oklch(0.68 0.13 345);
+  --author-operator-5: oklch(0.68 0.13 325);
+  --author-operator-6: oklch(0.68 0.13 175);
+  --author-operator-7: oklch(0.68 0.13 115);
+
+  /* Diffs: the status hues, a quiet background and a readable sign/text. */
+  --proto-diff-add-fg: oklch(0.8 0.15 150);
+  --proto-diff-add-bg: oklch(0.8 0.15 150 / 0.1);
+  --proto-diff-del-fg: oklch(0.75 0.15 25);
+  --proto-diff-del-bg: oklch(0.75 0.15 25 / 0.1);
+  --proto-diff-ctx-fg: var(--text-secondary);
+
+  /* Questions (warning) and the model mark's glyph. */
+  --proto-question: var(--status-warning);
+  --proto-question-bg: color-mix(in oklch, var(--status-warning) 6%, transparent);
+  --proto-mark-glyph: var(--text-secondary);
+
+  /* The placeholder sidebars of the frame (FST-15): quiet. */
+  --proto-placeholder-bg: var(--surface-section);
+  --proto-placeholder-fg: var(--text-muted);
+  --proto-rule: var(--border-default);
+}
+
+:root.light [data-feed-proto] {
+  --author-self: oklch(0.52 0.15 262);
+  --author-agent: oklch(0.52 0.03 250);
+  --author-subagent: oklch(0.52 0.15 305);
+  --author-system: oklch(0.52 0 0);
+  --author-operator-0: oklch(0.52 0.15 345);
+  --author-operator-1: oklch(0.52 0.15 325);
+  --author-operator-2: oklch(0.52 0.15 175);
+  --author-operator-3: oklch(0.52 0.15 115);
+  --author-operator-4: oklch(0.42 0.15 345);
+  --author-operator-5: oklch(0.42 0.15 325);
+  --author-operator-6: oklch(0.42 0.15 175);
+  --author-operator-7: oklch(0.42 0.15 115);
+
+  --proto-diff-add-fg: oklch(0.5 0.15 150);
+  --proto-diff-add-bg: oklch(0.6 0.15 150 / 0.1);
+  --proto-diff-del-fg: oklch(0.52 0.18 25);
+  --proto-diff-del-bg: oklch(0.6 0.18 25 / 0.1);
+}

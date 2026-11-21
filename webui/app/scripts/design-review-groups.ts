@@ -203,15 +203,13 @@ export const REVIEW_GROUPS: Record<string, ReviewGroup> = {
   },
 
   'feed-styles': {
-    // The three alternative styles are not implemented yet (feed-styles.md);
-    // until they are, this is the current feed on the same recordings.
+    // feed-styles.md FST-18: each style (`current` = today's feed) × the three
+    // reference recordings and the synthetic multi-author session, in the
+    // prototype frame (stories/prototypes/feed-styles). The story arg
+    // `feedStyle` is the prototype-only switch; production is unchanged.
     description: 'the alternative feed styles on the same recordings',
-    sizes: ['1600'],
-    entries: [
-      'pages-taskdetails--recorded-claude-code-gui',
-      'pages-taskdetails--recorded-codex-gui',
-      'pages-taskdetails--recorded-feed-coverage-gui',
-    ],
+    sizes: PAGE_SIZES,
+    entries: [{ title: 'Prototypes/Feed Styles' }],
   },
 
   'instruction-card': {

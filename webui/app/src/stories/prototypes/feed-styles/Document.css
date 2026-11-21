@@ -1,0 +1,716 @@
+/**
+ * Copyright 2026 Schelling Point Labs Inc
+ * SPDX-License-Identifier: AGPL-3.0-only
+ *
+ * Feed style C, "Document" (feed-styles.md §4, FST-C-1..7): layout and
+ * prose rules the Tailwind utilities cannot express (container queries,
+ * the markdown body, hover swaps). Tokens only.
+ *
+ * The margin (FST-C-1): an 88 px left column when the feed column is
+ * ≥ 560 px wide (64 px made "SUB-AGENT" / "QUESTION" / names wrap or run
+ * into the text); below, it folds into an inline label before the run's
+ * first line (`.doc-inline-label`). A label never wraps: it ellipsizes.
+ *
+ * Measure (FEED-63): `ch` is the width of "0", wider than average text, so
+ * prose is capped in `em` (29em at 15 px ≈ 435 px: ~64 characters of
+ * Manrope, ≤ 72 of the Arial-metric fallback per line).
+ */
+
+.doc-feed {
+  container: doc-feed / inline-size;
+  --doc-gap: 4px;
+  --doc-gap-author: 12px;
+}
+
+/* ---------------------------------------------------------------- rows */
+
+.doc-row {
+  position: relative;
+  min-width: 0;
+}
+
+.doc-row--top {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+}
+
+/* The corner (mark, actions) is reserved on the first line only (FST-6): footnote headers pad, prose floats a spacer. */
+.doc-row--top > .doc-body > .doc-line:first-child,
+.doc-row--top > .doc-body > .doc-question > :first-child {
+  padding-right: 28px;
+}
+
+.doc-spacer {
+  float: right;
+  width: 26px;
+  height: var(--doc-first-line, 20px);
+}
+
+.doc-margin {
+  display: none;
+}
+
+.doc-inline-label {
+  font-style: normal;
+  float: left;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: var(--doc-first-line, 20px);
+  max-width: 45%;
+  margin-right: 8px;
+  white-space: nowrap;
+  overflow: hidden;
+}
+
+/* In a flex line (footnotes) the label is a flex item: keep it from shrinking to nothing. */
+.doc-line > .doc-inline-label {
+  float: none;
+  flex: 0 0 auto;
+  margin-right: 2px;
+}
+
+@container doc-feed (min-width: 560px) {
+  .doc-row--top {
+    grid-template-columns: 88px minmax(0, 1fr);
+  }
+
+  .doc-margin {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    min-width: 0;
+    padding-right: 8px;
+  }
+
+  .doc-margin > * {
+    max-width: 100%;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .doc-inline-label,
+  .doc-box-label {
+    display: none !important;
+  }
+}
+
+.doc-role {
+  font-size: 11px;
+  line-height: 14px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.doc-margin .doc-role {
+  overflow-wrap: normal;
+  white-space: nowrap;
+}
+
+.doc-time {
+  font-size: 11px;
+  line-height: 14px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-secondary);
+}
+
+/* The first line's box: the model mark / person mark and the hover actions (FST-6, FEED-46). */
+.doc-corner {
+  position: absolute;
+  top: 0;
+  right: 0;
+  height: var(--doc-first-line, 20px);
+  width: 24px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.doc-action {
+  position: absolute;
+  inset: auto;
+  top: 50%;
+  left: 50%;
+  width: 24px;
+  height: 24px;
+  margin: -12px 0 0 -12px;
+  display: none;
+  align-items: center;
+  justify-content: center;
+  border-radius: 4px;
+  color: var(--text-secondary);
+  background: var(--surface-page);
+}
+
+.doc-action:hover {
+  background: var(--surface-hover);
+  color: var(--text-primary);
+}
+
+.doc-action:focus-visible {
+  outline: 2px solid var(--brand-primary);
+  outline-offset: 0;
+}
+
+.doc-row--top:hover > .doc-corner > .doc-action,
+.doc-row--top:focus-within > .doc-corner > .doc-action {
+  display: inline-flex;
+}
+
+.doc-row--top:hover > .doc-corner > .doc-mark,
+.doc-row--top:focus-within > .doc-corner > .doc-mark {
+  visibility: hidden;
+}
+
+/* ---------------------------------------------------------- footnotes */
+
+.doc-line {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  min-height: 20px;
+  font-size: 13px;
+  line-height: 20px;
+  color: var(--text-secondary);
+}
+
+.doc-line--failed {
+  color: var(--text-primary);
+}
+
+.doc-glyph {
+  flex: 0 0 auto;
+  width: 14px;
+  height: 14px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.doc-verb {
+  flex: 0 0 auto;
+  font-weight: 500;
+  color: var(--text-primary);
+}
+
+.doc-verb--name {
+  flex: 0 1 auto;
+  min-width: 2ch;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.doc-line .doc-verb {
+  color: inherit;
+}
+
+.doc-line--failed .doc-verb,
+.doc-line:not(.doc-line--quiet) .doc-verb {
+  color: var(--text-primary);
+}
+
+.doc-subject {
+  display: flex;
+  min-width: 2ch;
+  flex: 0 3 auto;
+  white-space: nowrap;
+}
+
+.doc-subject > .doc-head {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 1ch;
+}
+
+.doc-subject > .doc-tail {
+  flex: 0 0 auto;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.doc-code {
+  font-family: var(--font-jetbrains-mono);
+  font-size: 12px;
+}
+
+.doc-detail {
+  margin-left: auto;
+  flex: 0 1 auto;
+  max-width: 60%;
+  min-width: 0;
+  padding-left: 8px;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-secondary);
+}
+
+.doc-detail > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* One line of facts: what does not fit wraps out of sight, lowest priority first (never cut mid-word). */
+.doc-facts {
+  flex: 0 1 auto;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  height: 20px;
+  overflow: hidden;
+}
+
+.doc-facts > span {
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.doc-fact--sep::before {
+  content: '·';
+  padding: 0 0.4em;
+}
+
+.doc-detail > button,
+.doc-detail > .doc-flag {
+  flex: 0 0 auto;
+}
+
+/* An inline text button (`+N lines`, `less`): 24 px hit area without growing the 20 px line. */
+.doc-more {
+  position: relative;
+  flex: 0 0 auto;
+  font-size: 12px;
+  line-height: 20px;
+  color: var(--text-secondary);
+  text-decoration: underline;
+  text-decoration-color: color-mix(in oklch, var(--text-secondary) 50%, transparent);
+  text-underline-offset: 2px;
+  font-variant-numeric: tabular-nums;
+}
+
+.doc-more::before {
+  content: '';
+  position: absolute;
+  inset: -2px -4px;
+}
+
+.doc-more:hover {
+  color: var(--text-primary);
+}
+
+.doc-more:focus-visible,
+.doc-expander:focus-visible,
+.doc-hidden:focus-visible {
+  outline: 2px solid var(--brand-primary);
+  outline-offset: 1px;
+  border-radius: 3px;
+}
+
+.doc-expander {
+  position: relative;
+  display: flex;
+  width: 100%;
+  min-width: 0;
+  text-align: left;
+  cursor: pointer;
+  border-radius: 3px;
+}
+
+/* 24 px hit area for the 20 px line (FEED-75). */
+.doc-expander::before {
+  content: '';
+  position: absolute;
+  inset: -2px 0;
+}
+
+.doc-expander:hover .doc-verb {
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.doc-chevron {
+  flex: 0 0 auto;
+  color: var(--text-secondary);
+  transition: transform 120ms ease;
+}
+
+/* Output: 12 px mono, 16 px lines, under a quiet result connector (FST-C-3, FEED-24). */
+.doc-output {
+  margin: 0 0 2px 7px;
+  padding: 1px 0 1px 13px;
+  border-left: 1px solid var(--border-default);
+  font-family: var(--font-jetbrains-mono);
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--text-secondary);
+  white-space: pre;
+}
+
+/* Clamped output: a line too long for the column ends in an ellipsis (its tooltip has it all). */
+.doc-output > div {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Full output scrolls inside its block. */
+.doc-output--full {
+  max-height: 400px;
+  overflow: auto;
+}
+
+.doc-output--full > div {
+  overflow: visible;
+  min-width: max-content;
+}
+
+/* Work blocks keep clear of the mark / action gutter (FST-6): one right edge with the facts. */
+.doc-row--top
+  > .doc-body
+  > :is(.doc-output, .doc-diff, .doc-children, .doc-report, .doc-thought-body) {
+  margin-right: 28px;
+}
+
+.doc-out-line--err {
+  color: var(--status-error);
+}
+
+.doc-out-line--err::before {
+  content: '! ';
+  font-weight: 700;
+}
+
+/* Inline diff (Detailed, FEED-26). */
+.doc-diff {
+  margin: 2px 0 2px 20px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 4px;
+  font-family: var(--font-jetbrains-mono);
+  font-size: 12px;
+  line-height: 16px;
+  overflow-x: auto;
+  white-space: pre;
+}
+
+.doc-diff > div {
+  padding: 0 8px 0 4px;
+  min-width: max-content;
+}
+
+.doc-diff-add {
+  background: var(--proto-diff-add-bg);
+  color: var(--text-primary);
+}
+
+.doc-diff-del {
+  background: var(--proto-diff-del-bg);
+  color: var(--text-primary);
+}
+
+.doc-diff-ctx {
+  color: var(--proto-diff-ctx-fg);
+}
+
+.doc-diff-sign {
+  display: inline-block;
+  width: 14px;
+  user-select: none;
+}
+
+.doc-diff-add .doc-diff-sign {
+  color: var(--proto-diff-add-fg);
+}
+
+.doc-diff-del .doc-diff-sign {
+  color: var(--proto-diff-del-fg);
+}
+
+.doc-add {
+  color: var(--proto-diff-add-fg);
+}
+
+.doc-del {
+  color: var(--proto-diff-del-fg);
+}
+
+.doc-children {
+  margin: 2px 0 2px 6px;
+  padding-left: 12px;
+  border-left: 1px solid var(--border-default);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+/* ------------------------------------------------------------- prose */
+
+.doc-prose {
+  max-width: 29em;
+  font-size: 15px;
+  line-height: 22.5px;
+  color: var(--text-primary);
+  overflow-wrap: anywhere;
+}
+
+.doc-prose--report {
+  max-width: 29em;
+  font-size: 14px;
+  line-height: 22px;
+}
+
+.doc-prose > * {
+  margin: 0;
+}
+
+.doc-prose > * + * {
+  margin-top: 8px;
+}
+
+.doc-prose h1,
+.doc-prose h2,
+.doc-prose h3,
+.doc-prose h4,
+.doc-prose h5,
+.doc-prose h6 {
+  font-size: 15px;
+  line-height: 22.5px;
+  font-weight: 600;
+}
+
+.doc-prose h1,
+.doc-prose h2 {
+  font-size: 16px;
+}
+
+.doc-prose ul,
+.doc-prose ol {
+  padding-left: 20px;
+}
+
+.doc-prose ul {
+  list-style: disc;
+}
+
+.doc-prose ol {
+  list-style: decimal;
+}
+
+.doc-prose li + li {
+  margin-top: 0;
+}
+
+.doc-prose li > p {
+  margin: 0;
+}
+
+.doc-prose strong {
+  font-weight: 600;
+}
+
+.doc-prose code {
+  font-family: var(--font-jetbrains-mono);
+  font-size: 0.85em;
+  padding: 0 3px;
+  border-radius: 3px;
+  background: var(--surface-card);
+}
+
+.doc-prose pre {
+  max-width: none;
+  padding: 6px 8px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 4px;
+  background: var(--surface-inset);
+  font-size: 12px;
+  line-height: 18px;
+  overflow-x: auto;
+}
+
+.doc-prose pre code {
+  padding: 0;
+  background: transparent;
+  font-size: 12px;
+}
+
+.doc-prose a {
+  color: var(--brand-primary);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.doc-prose blockquote {
+  padding-left: 10px;
+  border-left: 2px solid var(--border-default);
+  color: var(--text-secondary);
+}
+
+.doc-prose table {
+  font-size: 13px;
+  border-collapse: collapse;
+}
+
+.doc-prose th,
+.doc-prose td {
+  padding: 2px 8px;
+  border: 1px solid var(--border-default);
+}
+
+/* A label floated into the first line of the prose (completion "Done"). */
+.doc-float {
+  float: left;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22.5px;
+  margin-right: 8px;
+}
+
+.doc-thought {
+  font-style: italic;
+}
+
+.doc-thought-body {
+  max-width: 30em;
+  margin: 0 0 2px 20px;
+  font-size: 13.5px;
+  line-height: 20px;
+  font-style: italic;
+  color: var(--text-secondary);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* --------------------------------------------------------- user quote */
+
+.doc-quote {
+  padding: 2px 0 2px 10px;
+  border-left: 3px solid var(--doc-author);
+  border-radius: 0 4px 4px 0;
+}
+
+/* ---------------------------------------------------------- question */
+
+.doc-question {
+  padding: 8px 10px;
+  border: 1px solid var(--proto-question);
+  border-radius: 6px;
+  background: var(--proto-question-bg);
+}
+
+.doc-choice {
+  min-height: 32px;
+  padding: 0 12px;
+  border: 1px solid var(--border-interactive);
+  border-radius: 6px;
+  background: var(--surface-card);
+  font-size: 13px;
+  color: var(--text-primary);
+}
+
+.doc-choice:hover {
+  background: var(--surface-hover);
+}
+
+.doc-choice:focus-visible,
+.doc-input:focus-visible {
+  outline: 2px solid var(--brand-primary);
+  outline-offset: 1px;
+}
+
+.doc-input {
+  min-height: 32px;
+  padding: 0 10px;
+  border: 1px solid var(--border-interactive);
+  border-radius: 6px;
+  background: var(--surface-input);
+  font-size: 13px;
+  color: var(--text-primary);
+}
+
+/* ------------------------------------------------------------ hidden */
+
+.doc-hidden {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  height: 16px;
+  font-size: 11px;
+  line-height: 14px;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+}
+
+.doc-hidden::before {
+  content: '';
+  position: absolute;
+  inset: -4px 0;
+}
+
+.doc-hidden:hover {
+  color: var(--text-primary);
+}
+
+.doc-hairline {
+  flex: 1 1 auto;
+  height: 0;
+  border-top: 1px solid var(--border-default);
+}
+
+/* A narrow column keeps the footnote's own facts: the inline time goes to the label's tooltip. */
+@container doc-feed (max-width: 420px) {
+  .doc-line > .doc-inline-label > .doc-time {
+    display: none;
+  }
+}
+
+.doc-margin-note {
+  align-self: stretch;
+  text-align: right;
+  font-size: 11px;
+  line-height: 16px;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.doc-hidden-inline {
+  flex: 0 0 auto;
+}
+
+@container doc-feed (min-width: 560px) {
+  .doc-hidden-inline {
+    display: none;
+  }
+}
+
+/* Running (hero): one quiet cue; no motion under reduced motion (FEED-50). */
+@keyframes doc-pulse {
+  50% {
+    opacity: 0.35;
+  }
+}
+
+.doc-running {
+  animation: doc-pulse 1.4s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .doc-running {
+    animation: none;
+  }
+}
