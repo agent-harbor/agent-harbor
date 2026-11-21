@@ -407,6 +407,32 @@ async fn a_session_with_a_row_is_read_by_its_launcher_alone() {
     let (status, body) = env.summary(&session, Some(&alice)).await;
     assert_eq!(status, StatusCode::OK, "the launcher reads: {body}");
     assert_eq!(body["requests"], json!(8), "vacuity guard: it has records");
+    // Each share is the TUI's: the part over the occupied tokens, whole percent, rounded
+    // half up (`occupancy_percent`), so the shares are checked against the counts.
+    let context = &body["context"];
+    let tokens = context["tokens"].as_u64().expect("the occupied tokens");
+    assert!(
+        tokens > 0,
+        "vacuity guard: the context is measured: {context}"
+    );
+    let share = |part: u64| (part * 100 + tokens / 2) / tokens;
+    let count = |field: &str| context[field].as_u64().expect(field);
+    let written = count("cacheWrite5mTokens")
+        + count("cacheWrite1hTokens")
+        + count("cacheWriteDefaultTokens");
+    assert_eq!(
+        context["cacheReadPercent"].as_u64(),
+        Some(share(count("cacheReadTokens")))
+    );
+    assert_eq!(context["cacheWritePercent"].as_u64(), Some(share(written)));
+    assert_eq!(
+        context["uncachedInputPercent"].as_u64(),
+        Some(share(count("uncachedInputTokens")))
+    );
+    assert_eq!(
+        context["outputPercent"].as_u64(),
+        Some(share(count("outputTokens")))
+    );
     assert!(env.open_stream(&session, Some(&alice), &[]).await.is_ok());
 
     let (status, _) = env.summary(&session, None).await;
