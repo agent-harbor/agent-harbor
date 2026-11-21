@@ -136,13 +136,42 @@ impl StagingChooser {
     }
 
     /// The first qualifying candidate, or the disk fallback.
+    ///
+    /// A [`CandidateKind::MountedTmpfs`] qualifies only when `statfs` confirms
+    /// a tmpfs or ramfs; an operator RAM disk qualifies when it is an existing
+    /// directory. Neither qualifies by its name.
     fn choose(&self) -> (PathBuf, StagingBacking) {
-        todo!("PCI-M2: choose a staging root among {:?}", self.candidates)
+        for candidate in &self.candidates {
+            match candidate.kind {
+                CandidateKind::MountedTmpfs if is_ram_backed(&candidate.path) => {
+                    return (candidate.path.clone(), StagingBacking::Tmpfs);
+                }
+                CandidateKind::OperatorRamDisk if candidate.path.is_dir() => {
+                    return (candidate.path.clone(), StagingBacking::OperatorRamDisk);
+                }
+                _ => {}
+            }
+        }
+        (self.fallback_root.clone(), StagingBacking::DiskFallback)
     }
 
-    /// Create this run's staging directory.
+    /// Create this run's staging directory: a fresh 0700 directory under the
+    /// chosen root, never an existing one.
     pub fn open(&self) -> Result<StagingArea, StagingError> {
-        todo!("PCI-M2: open a staging area under {:?}", self.choose())
+        let (root, backing) = self.choose();
+        if backing == StagingBacking::DiskFallback {
+            std::fs::create_dir_all(&root).map_err(|source| StagingError::Io {
+                step: "create the fallback root",
+                path: root.clone(),
+                source,
+            })?;
+        }
+        let dir = create_private_dir(&root)?;
+        Ok(StagingArea {
+            dir,
+            backing,
+            files: Vec::new(),
+        })
     }
 }
 
@@ -201,12 +230,32 @@ impl StagingArea {
     /// The warning this staging owes the operator, if any (the disk
     /// fallback's best-effort warning).
     pub fn warning(&self) -> Option<String> {
-        todo!("PCI-M2: the fallback warning for {:?}", self.backing)
+        (self.backing == StagingBacking::DiskFallback)
+            .then(|| DISK_FALLBACK_WARNING.replace("{dir}", &self.dir.display().to_string()))
     }
 
     /// Write `bytes` to a new 0600 file `name` in the staging directory.
+    ///
+    /// `name` must be one plain path component, so a staged file can never
+    /// land outside the staging directory.
     pub fn stage(&mut self, name: &str, bytes: &[u8]) -> Result<PathBuf, StagingError> {
-        todo!("PCI-M2: stage {name} ({} bytes)", bytes.len())
+        let mut components = Path::new(name).components();
+        let single_normal = matches!(
+            (components.next(), components.next()),
+            (Some(std::path::Component::Normal(_)), None)
+        );
+        if !single_normal {
+            return Err(StagingError::BadName(name.to_owned()));
+        }
+        let path = self.dir.join(name);
+        // Recorded before the write, so a partial file is still cleaned up.
+        self.files.push(path.clone());
+        create_private_file(&path, bytes).map_err(|source| StagingError::Io {
+            step: "write the staged file",
+            path: path.clone(),
+            source,
+        })?;
+        Ok(path)
     }
 
     /// Delete every staged file and the directory: overwrite then unlink on
@@ -216,7 +265,20 @@ impl StagingArea {
     }
 
     fn cleanup(&mut self) -> CleanupReport {
-        todo!("PCI-M2: clean up {:?}", self.dir)
+        for file in std::mem::take(&mut self.files) {
+            if self.backing == StagingBacking::DiskFallback {
+                // Best effort: the filesystem may keep the old blocks (a
+                // journal, a copy-on-write snapshot), which the warning says.
+                overwrite_with_zeros(&file);
+            }
+            let _ = std::fs::remove_file(&file);
+        }
+        // Anything else that appeared in the directory is staged material too.
+        let _ = std::fs::remove_dir_all(&self.dir);
+        CleanupReport {
+            removed: !self.dir.exists(),
+            backing: self.backing,
+        }
     }
 }
 
@@ -262,7 +324,21 @@ impl SwapProbe {
     /// The warning when none is confirmed, naming each thing that could not be
     /// confirmed.
     pub fn warning(&self) -> Option<String> {
-        todo!("PCI-M2: swap warning for {self:?}")
+        if self.confirmed() {
+            return None;
+        }
+        let swap_state = match self.swap_off {
+            Some(false) => "swap is active",
+            _ => "it could not be confirmed that swap is off",
+        };
+        let encryption = match self.swap_encrypted {
+            Some(false) => "not every swap device is encrypted",
+            _ => "it could not be confirmed that swap is encrypted",
+        };
+        Some(format!(
+            "WARNING: {swap_state}, {encryption}, and the key buffer is not locked in memory \
+             (mlock), so staged passkey key material may be written to swap"
+        ))
     }
 }
 
@@ -273,11 +349,45 @@ pub fn probe_swap(
     device_is_protected: impl Fn(&str) -> Option<bool>,
     buffer_mlocked: bool,
 ) -> SwapProbe {
-    todo!(
-        "PCI-M2: probe {:?} {} {buffer_mlocked}",
-        proc_swaps.map(str::len),
-        device_is_protected("").is_some()
-    )
+    let Some(text) = proc_swaps else {
+        return SwapProbe {
+            swap_off: None,
+            swap_encrypted: None,
+            buffer_mlocked,
+        };
+    };
+    // `/proc/swaps`: one header line, then one active device per line whose
+    // first field is its path (proc(5)).
+    let devices: Vec<&str> = text
+        .lines()
+        .skip(1)
+        .filter_map(|line| line.split_whitespace().next())
+        .collect();
+    if devices.is_empty() {
+        return SwapProbe {
+            swap_off: Some(true),
+            swap_encrypted: None,
+            buffer_mlocked,
+        };
+    }
+    // Encrypted only when every device is known protected; one known
+    // unprotected device decides `false`; otherwise unknown.
+    let mut swap_encrypted = Some(true);
+    for device in devices {
+        match device_is_protected(device) {
+            Some(true) => {}
+            Some(false) => {
+                swap_encrypted = Some(false);
+                break;
+            }
+            None => swap_encrypted = None,
+        }
+    }
+    SwapProbe {
+        swap_off: Some(false),
+        swap_encrypted,
+        buffer_mlocked,
+    }
 }
 
 /// The run's staging and swap warnings, each printed once.
@@ -312,6 +422,75 @@ impl StagingNotices {
     /// The lines, in order.
     pub fn lines(&self) -> &[String] {
         &self.lines
+    }
+}
+
+/// Create a fresh 0700 directory under `root` with an unpredictable name,
+/// retrying on a name collision rather than reusing an existing directory.
+fn create_private_dir(root: &Path) -> Result<PathBuf, StagingError> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        builder.mode(0o700);
+    }
+    let mut last_error = None;
+    for _ in 0..16 {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos())
+            .unwrap_or_default();
+        let name = format!(
+            "ah-passkey-staging-{}-{nanos:x}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        );
+        let dir = root.join(name);
+        match builder.create(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                last_error = Some(error);
+            }
+            Err(source) => {
+                return Err(StagingError::Io {
+                    step: "create the staging directory",
+                    path: dir,
+                    source,
+                });
+            }
+        }
+    }
+    Err(StagingError::Io {
+        step: "create the staging directory",
+        path: root.to_path_buf(),
+        source: last_error.unwrap_or_else(|| std::io::Error::other("no free name")),
+    })
+}
+
+/// Overwrite a staged file's bytes with zeros in place (the disk fallback's
+/// best-effort scrub before the unlink). Errors are ignored: the unlink that
+/// follows is what the cleanup report checks.
+fn overwrite_with_zeros(path: &Path) {
+    let Ok(metadata) = std::fs::symlink_metadata(path) else {
+        return;
+    };
+    if !metadata.is_file() {
+        return;
+    }
+    let mut options = OpenOptions::new();
+    options.write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    if let Ok(mut file) = options.open(path) {
+        let zeros = vec![0u8; usize::try_from(metadata.len()).unwrap_or(0)];
+        let _ = file.write_all(&zeros);
+        let _ = file.sync_all();
     }
 }
 
