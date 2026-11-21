@@ -5394,6 +5394,13 @@ impl DefaultServerDependencies {
                     Some(preparer) => task_executor.with_contract_preparer(preparer),
                     None => task_executor,
                 };
+            // NSP5: sessions admitted from a named starting point are
+            // prepared from its publication.
+            let task_executor =
+                match crate::named_starting_point_sessions::NamedSessions::from_config(&config) {
+                    Ok(sessions) => task_executor.with_named_sessions(sessions),
+                    Err(_) => task_executor,
+                };
             // Graph-Workflows GW4: a registered command's execution reaches
             // the SDK with a token bound to its own operation, at this
             // server's own address — so a run it starts is nested under the

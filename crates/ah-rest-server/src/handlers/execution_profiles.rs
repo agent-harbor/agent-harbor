@@ -215,7 +215,7 @@ async fn scope(
 /// spelling is dropped rather than guessed: a wrong provider would route a
 /// repository to the wrong account, where a missing one only leaves the
 /// `provider` unknown and the account matched by name.
-fn configured_accounts_of(
+pub(crate) fn configured_accounts_of(
     reported: Option<&[ah_rest_api_contract::PreviewConfiguredAccount]>,
 ) -> Vec<ah_credentials::routing::ConfiguredAccount> {
     reported

@@ -173,6 +173,51 @@ pub enum DiagnosticCode {
     /// (`specs/Execution-Profiles.md` § "Binding budgets"): its ledger, children
     /// included, leaves nothing available.
     BindingBudgetExhausted,
+    /// The caller declined the contraction admission offered for a launch
+    /// from a named starting point (`specs/Named-Starting-Points.md` §
+    /// "Eligibility at admission (NSP5)"); the message carries the offer.
+    ContractionDeclined,
+    /// A repository admission would remove from a named starting point is a
+    /// dependency of one it would keep; the message names each
+    /// `repository → dependency` edge. No partial view is offered.
+    ContractionCutsDependency,
+    /// The launch names a named starting point that has no current
+    /// publication for the server's environment (not defined, or not
+    /// prepared yet), or the server keeps no named starting points.
+    UnknownStartingPoint,
+    /// A launch from a named starting point whose accounts the server cannot
+    /// determine (`specs/Named-Starting-Points.md` NSP-AREQ12): the server
+    /// holds no credential registry, or no usable account of the launch's
+    /// agent, the launch does not name exactly one agent, or it brings its own
+    /// LLM credential (`llmProvider`). Refused rather than admitted on the
+    /// full selection.
+    SessionAccountsUndetermined,
+    /// A launch from a named starting point reported `configuredAccounts`, and
+    /// none of them is an account the server holds for the launch's agent:
+    /// caller labels only narrow the server's accounts (NSP-AREQ12), so
+    /// nothing is left to admit the launch on.
+    ReportedAccountsNotHeld,
+    /// A launch from a named starting point also selects another starting
+    /// point (`fromSnapshot`, or an execution profile's `starting-point`):
+    /// the session of such a launch works in its contracted view and nothing
+    /// else (`specs/Named-Starting-Points.md` NSP-AREQ12), so the two are
+    /// never combined.
+    NamedStartingPointConflictsWithStartingPoint,
+    /// A launch from a named starting point inherits a session (in the
+    /// lineage the server records, or the one it declares) whose exposure the
+    /// server cannot determine: the session is absent or unreadable, has no
+    /// admitted contract, its contract records neither a repository LLM
+    /// policy, a contraction nor a closure, or the lineage is longer than the
+    /// server follows. Refused rather than read as an empty history
+    /// (`specs/Named-Starting-Points.md` NSP-AREQ12).
+    SessionHistoryUndetermined,
+    /// An SDK sub-session, a task-graph node or a GW1 operation's session
+    /// whose ancestry includes a session prepared from a named starting point
+    /// (or whose ancestry the server cannot determine): until the descendants
+    /// of such a session are confined to its contracted view, none is started
+    /// under it (`specs/Named-Starting-Points.md` § "Eligibility at admission
+    /// (NSP5)"). Nothing is placed.
+    NamedStartingPointSubSessionsUnsupported,
 }
 
 impl DiagnosticCode {
@@ -203,6 +248,18 @@ impl DiagnosticCode {
             Self::NotAuthorized => "not-authorized",
             Self::DisjointRepositoryLlmPolicy => "disjoint-repository-llm-policy",
             Self::BindingBudgetExhausted => "binding-budget-exhausted",
+            Self::ContractionDeclined => "contraction-declined",
+            Self::ContractionCutsDependency => "contraction-cuts-dependency",
+            Self::UnknownStartingPoint => "unknown-starting-point",
+            Self::SessionAccountsUndetermined => "session-accounts-undetermined",
+            Self::ReportedAccountsNotHeld => "reported-accounts-not-held",
+            Self::NamedStartingPointConflictsWithStartingPoint => {
+                "named-starting-point-conflicts-with-starting-point"
+            }
+            Self::SessionHistoryUndetermined => "session-history-undetermined",
+            Self::NamedStartingPointSubSessionsUnsupported => {
+                "named-starting-point-sub-sessions-unsupported"
+            }
         }
     }
 }
@@ -574,6 +631,14 @@ pub struct LaunchExecutionProfile {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "utoipa", schema(value_type = Option<Object>))]
     pub overrides: Option<ExecutionProfileBody>,
+    /// NSP5: start the session from a named starting point of the launch's
+    /// workspace; admission decides its contraction
+    /// (`specs/Named-Starting-Points.md` § "Eligibility at admission
+    /// (NSP5)"). Boxed: launch requests travel on task-creation paths that
+    /// run close to the test stack size.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "utoipa", schema(value_type = Option<LaunchNamedStartingPoint>))]
+    pub named_starting_point: Option<Box<LaunchNamedStartingPoint>>,
 }
 
 /// Which caller launched the work a contract was admitted for.
@@ -772,6 +837,13 @@ pub struct ContractContraction {
     /// is removed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// NSP5: why admission removed each repository (removed repository id →
+    /// the policy that excluded it), when admission offered the contraction
+    /// (`specs/Named-Starting-Points.md` § "Eligibility at admission
+    /// (NSP5)"). Empty for a contraction the caller chose, and for the full
+    /// selection; when present its keys are exactly `removedRepositories`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub removal_reasons: BTreeMap<String, String>,
 }
 
 impl ContractContraction {
@@ -781,7 +853,102 @@ impl ContractContraction {
             && self.removed_artifacts.is_empty()
             && self.rebuilt_artifacts.is_empty()
             && self.reason.is_none()
+            && self.removal_reasons.is_empty()
     }
+
+    /// The record as the CLI, the TUI and the WebUI show it, one line each
+    /// (NSP5, `specs/Named-Starting-Points.md` § "Eligibility at admission
+    /// (NSP5)"): the starting point and cache mode, then each removed
+    /// repository with its reason (admission's `removalReasons`, else the
+    /// record's `reason`), the remaining repositories, and the removed or
+    /// rebuilt artifacts; a full selection reads "nothing removed".
+    pub fn display_lines(&self) -> Vec<String> {
+        let mut lines = vec![format!(
+            "starting point {} ({} cache, artifact {})",
+            self.starting_point, self.cache_mode, self.artifact
+        )];
+        if self.removed_repositories.is_empty() {
+            lines.push("full selection: nothing removed".to_string());
+        }
+        for repository in &self.removed_repositories {
+            let why = self
+                .removal_reasons
+                .get(repository)
+                .or(self.reason.as_ref())
+                .map(String::as_str)
+                .unwrap_or("no reason recorded");
+            lines.push(format!("removed {repository}: {why}"));
+        }
+        lines.push(format!(
+            "remaining {}",
+            self.remaining_repositories.join(", ")
+        ));
+        if !self.removed_artifacts.is_empty() {
+            lines.push(format!(
+                "removed artifacts {}",
+                self.removed_artifacts.join(", ")
+            ));
+        }
+        if !self.rebuilt_artifacts.is_empty() {
+            lines.push(format!(
+                "rebuilt artifacts {}",
+                self.rebuilt_artifacts.join(", ")
+            ));
+        }
+        if let Some(reason) = &self.reason {
+            lines.push(format!("reason: {reason}"));
+        }
+        lines
+    }
+}
+
+/// What the caller does with the contraction admission offers for a launch
+/// from a named starting point (NSP5).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "kebab-case")]
+pub enum ContractionChoice {
+    /// Accept the largest admissible selection admission offers (the
+    /// default): an agent not admissible on every repository is admitted on
+    /// the contracted starting point.
+    #[default]
+    Accept,
+    /// Decline any contraction: a launch admission would contract is
+    /// refused (`contraction-declined`), the offer in the refusal.
+    Decline,
+}
+
+/// A launch from a named starting point (`specs/Named-Starting-Points.md` §
+/// "Eligibility at admission (NSP5)"): the session starts from the current
+/// publication of the starting point `name` of the launch's workspace, and
+/// admission decides its contraction.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct LaunchNamedStartingPoint {
+    /// The starting point's name in the launch's workspace.
+    pub name: String,
+    /// Whether the caller accepts the offered contraction.
+    #[serde(default)]
+    pub contraction: ContractionChoice,
+    /// The session whose transcript this launch inherits (a fork or a seeded
+    /// continuation). Its admitted contract's governed repositories are added to
+    /// the launch's history-exposed repositories, so the repository LLM policy
+    /// (RAR3) governs them as well, whatever the contraction removes. It can only
+    /// add history: the lineage the server records for the launch (its
+    /// `parentSessionId`) is inherited whether or not it is named here
+    /// (NSP-AREQ12).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inherits_from_session: Option<String>,
+    /// The launching client's configured LLM credential accounts, as labels
+    /// only. They can only narrow (NSP-AREQ12): admission decides the
+    /// contraction from the accounts the server holds for the launch's agent
+    /// (its credential registry), restricted to those named here (matched by
+    /// agent and name; a reported provider is not trusted). Absent: all of the
+    /// server's accounts of the agent. None of them held by the server:
+    /// refused (`reported-accounts-not-held`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub configured_accounts: Option<Vec<PreviewConfiguredAccount>>,
 }
 
 /// An admitted execution contract: what the run executes under. Caller-owned

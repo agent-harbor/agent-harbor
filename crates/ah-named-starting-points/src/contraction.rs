@@ -189,6 +189,7 @@ pub fn plan_contraction(
         removed_artifacts,
         rebuilt_artifacts,
         reason,
+        removal_reasons: BTreeMap::new(),
     })
 }
 
@@ -252,6 +253,19 @@ fn restricted(
     restricted
 }
 
+/// A publication's closure as its materializer plans it
+/// ([`Preparer::closure_dependencies`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ClosurePlan {
+    /// Each closure repository and the closure repositories it depends on
+    /// (sorted).
+    pub dependencies: BTreeMap<String, Vec<String>>,
+    /// The workspace source and every closure repository's remote, as the
+    /// snapshot records them (a single-tenant executor lets the confined
+    /// fetches read the local ones).
+    pub remotes: Vec<String>,
+}
+
 /// The remaining selection's checked plan and the snapshot it was planned
 /// from ([`Preparer::plan_remaining`]).
 struct RemainingPlan {
@@ -304,11 +318,15 @@ impl Preparer {
             ))
         })?;
         let record = start.contraction;
-        let expected = plan_contraction(
+        let mut expected = plan_contraction(
             &publication,
             &record.remaining_repositories,
             record.reason.as_deref(),
         )?;
+        // Admission's per-repository explanation (NSP5) is not derived from
+        // the publication; sealing checked that it names exactly the removed
+        // repositories.
+        expected.removal_reasons = record.removal_reasons.clone();
         if &expected != record {
             return Err(PrepareError::Contraction(format!(
                 "the contraction record of the admitted contract does not match starting point \
@@ -588,6 +606,83 @@ impl Preparer {
             )));
         }
         Ok(RemainingPlan { snapshot, planned })
+    }
+
+    /// The dependency edges of `publication`'s closure: each closure
+    /// repository and the closure repositories it depends on, planned (not
+    /// materialized) from the publication's recorded resolution snapshot.
+    /// Admission reads them to offer a contraction that keeps the closure
+    /// closed (`specs/Named-Starting-Points.md` § "Eligibility at admission
+    /// (NSP5)"). A publication without a recorded snapshot is refused, as
+    /// [`Self::start_session`] refuses it.
+    pub async fn closure_dependencies(
+        &self,
+        publication: &Publication,
+    ) -> Result<ClosurePlan, PrepareError> {
+        let snapshot = self.publication_snapshot(publication)?;
+        let selection = Selection::Repositories {
+            repositories: publication.closure.clone(),
+        };
+        let planned = self.plan_selection(&selection, &snapshot).await?;
+        let closure: BTreeSet<&String> = publication.closure.iter().collect();
+        let mut dependencies = BTreeMap::new();
+        let mut remotes = vec![snapshot.source.repository.clone()];
+        for repository in &planned.plan.repositories {
+            remotes.push(repository.url.clone());
+            if !closure.contains(&repository.id) {
+                return Err(PrepareError::Contraction(format!(
+                    "the plan of starting point {}'s closure holds {}, which its publication \
+                     does not; prepare it again",
+                    publication.key.starting_point, repository.id
+                )));
+            }
+            let mut depends_on: Vec<String> = repository
+                .depends_on
+                .iter()
+                .filter(|dependency| closure.contains(dependency))
+                .cloned()
+                .collect();
+            depends_on.sort();
+            depends_on.dedup();
+            dependencies.insert(repository.id.clone(), depends_on);
+        }
+        for id in &publication.closure {
+            dependencies.entry(id.clone()).or_default();
+        }
+        Ok(ClosurePlan {
+            dependencies,
+            remotes,
+        })
+    }
+
+    /// End the prepared session of `session_id` that started from `key`
+    /// under `contraction`, when its preparation outlived the
+    /// [`PreparedSession`] handle (an executor that releases the session
+    /// later, by id): its instances are marked ended, then removed with every
+    /// contracted baseline of its remaining selection no other session uses.
+    /// `Ok(false)` when no instance of the session exists.
+    pub fn end_session_of(
+        &self,
+        key: &UpdaterKey,
+        session_id: &str,
+        contraction: &ContractContraction,
+    ) -> Result<bool, PrepareError> {
+        let mut ended = false;
+        for instance in self.views.instances()? {
+            if instance.session_id == session_id {
+                self.views.end_session(&instance.id)?;
+                ended = true;
+            }
+        }
+        if !ended {
+            return Ok(false);
+        }
+        if !contraction.removed_repositories.is_empty() {
+            let contracted = self.contracted_key(key, &contraction.remaining_repositories)?;
+            self.retire_replaced(&contracted, "")?;
+        }
+        self.views.cleanup(&[])?;
+        Ok(true)
     }
 
     /// The updater key of `key`'s contracted baselines for `remaining`.

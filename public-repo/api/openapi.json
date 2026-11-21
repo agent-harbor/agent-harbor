@@ -8652,6 +8652,16 @@
             },
             "description": "The repositories the session keeps, sorted."
           },
+          "removalReasons": {
+            "type": "object",
+            "description": "NSP5: why admission removed each repository (removed repository id →\nthe policy that excluded it), when admission offered the contraction\n(`specs/Named-Starting-Points.md` § \"Eligibility at admission\n(NSP5)\"). Empty for a contraction the caller chose, and for the full\nselection; when present its keys are exactly `removedRepositories`.",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
           "removedArtifacts": {
             "type": "array",
             "items": {
@@ -8814,6 +8824,14 @@
             "description": "Why it is in the closure."
           }
         }
+      },
+      "ContractionChoice": {
+        "type": "string",
+        "description": "What the caller does with the contraction admission offers for a launch\nfrom a named starting point (NSP5).",
+        "enum": [
+          "accept",
+          "decline"
+        ]
       },
       "ConversationDispatch": {
         "type": "object",
@@ -10640,7 +10658,15 @@
           "grant-revoked",
           "not-authorized",
           "disjoint-repository-llm-policy",
-          "binding-budget-exhausted"
+          "binding-budget-exhausted",
+          "contraction-declined",
+          "contraction-cuts-dependency",
+          "unknown-starting-point",
+          "session-accounts-undetermined",
+          "reported-accounts-not-held",
+          "named-starting-point-conflicts-with-starting-point",
+          "session-history-undetermined",
+          "named-starting-point-sub-sessions-unsupported"
         ]
       },
       "DiagnosticSeverity": {
@@ -15246,6 +15272,17 @@
         "type": "object",
         "description": "The execution profile a launch runs under (`CreateTaskRequest.executionProfile`).\n\nResolved with the launch's inline fields exactly as a preview resolves\nthem: the profile's layers (or the pinned `revision`), then `overrides`,\nthen the inline fields.",
         "properties": {
+          "namedStartingPoint": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/LaunchNamedStartingPoint",
+                "description": "NSP5: start the session from a named starting point of the launch's\nworkspace; admission decides its contraction\n(`specs/Named-Starting-Points.md` § \"Eligibility at admission\n(NSP5)\"). Boxed: launch requests travel on task-creation paths that\nrun close to the test stack size."
+              }
+            ]
+          },
           "overrides": {
             "type": [
               "object",
@@ -15266,6 +15303,41 @@
               "null"
             ],
             "description": "A published revision to launch instead of the live configuration."
+          }
+        },
+        "additionalProperties": false
+      },
+      "LaunchNamedStartingPoint": {
+        "type": "object",
+        "description": "A launch from a named starting point (`specs/Named-Starting-Points.md` §\n\"Eligibility at admission (NSP5)\"): the session starts from the current\npublication of the starting point `name` of the launch's workspace, and\nadmission decides its contraction.",
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "configuredAccounts": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/PreviewConfiguredAccount"
+            },
+            "description": "The launching client's configured LLM credential accounts, as labels\nonly. They can only narrow (NSP-AREQ12): admission decides the\ncontraction from the accounts the server holds for the launch's agent\n(its credential registry), restricted to those named here (matched by\nagent and name; a reported provider is not trusted). Absent: all of the\nserver's accounts of the agent. None of them held by the server:\nrefused (`reported-accounts-not-held`)."
+          },
+          "contraction": {
+            "$ref": "#/components/schemas/ContractionChoice",
+            "description": "Whether the caller accepts the offered contraction."
+          },
+          "inheritsFromSession": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The session whose transcript this launch inherits (a fork or a seeded\ncontinuation). Its admitted contract's governed repositories are added to\nthe launch's history-exposed repositories, so the repository LLM policy\n(RAR3) governs them as well, whatever the contraction removes. It can only\nadd history: the lineage the server records for the launch (its\n`parentSessionId`) is inherited whether or not it is named here\n(NSP-AREQ12)."
+          },
+          "name": {
+            "type": "string",
+            "description": "The starting point's name in the launch's workspace."
           }
         },
         "additionalProperties": false

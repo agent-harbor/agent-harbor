@@ -201,6 +201,12 @@ pub enum SessionCommands {
     /// node here — a count that is right about the ledger can be lower than the
     /// number of agents running. See `specs/CLI/session.md`.
     Children(SessionChildrenArgs),
+    /// The execution contract a session launched under, from the REST
+    /// server; for a session started from a named starting point, its
+    /// contraction record: each removed repository and why, and what it
+    /// keeps (`specs/Named-Starting-Points.md` § "Eligibility at admission
+    /// (NSP5)"). `--json` prints the whole contract record.
+    Contract(SessionContractArgs),
     /// Walk the SESSION DAG downward from one session, children of children
     /// included.
     ///
@@ -361,6 +367,35 @@ pub struct SessionShowArgs {
     /// With `--around`: turns shown on each side of a match (default 2).
     #[arg(long, value_name = "N", requires = "around")]
     pub context: Option<usize>,
+}
+
+/// Args for `ah session contract` (NSP5).
+#[derive(Args, Clone)]
+pub struct SessionContractArgs {
+    #[command(flatten)]
+    pub rest: RestTargetArgs,
+    /// The session.
+    pub session_id: String,
+}
+
+/// The lines `ah session contract` prints for `record`: the contract's
+/// identity, then its contraction record as every surface shows it
+/// (`ContractContraction::display_lines`), or that the session did not
+/// start from a named starting point.
+pub fn session_contract_lines(
+    record: &ah_rest_api_contract::ExecutionContractRecord,
+) -> Vec<String> {
+    let mut lines = vec![format!("contract {} ({})", record.id, record.digest)];
+    match &record.contract.contraction {
+        Some(contraction) => {
+            lines.push("contraction:".to_string());
+            lines.extend(contraction.display_lines().into_iter().map(|line| format!("  {line}")));
+        }
+        None => {
+            lines.push("contraction: none (not started from a named starting point)".to_string())
+        }
+    }
+    lines
 }
 
 /// Args for `ah session children` and `ah session tree` (milestone M2).
@@ -1852,6 +1887,19 @@ pub async fn handle_session_command(
         // `Children --recursive` with the flag implied, one implementation.
         SessionCommands::Children(args) => handle_session_children(config, json, args, false).await,
         SessionCommands::Tree(args) => handle_session_children(config, json, args, true).await,
+        SessionCommands::Contract(args) => {
+            let target = args.rest.client_or_observe_local_daemon(config).await?;
+            let record =
+                target.rest_client().get_session_execution_contract(&args.session_id).await?;
+            if json {
+                write_stdout_line(serde_json::to_string_pretty(&record)?)?;
+            } else {
+                for line in session_contract_lines(&record) {
+                    write_stdout_line(line)?;
+                }
+            }
+            Ok(())
+        }
         SessionCommands::Summarize(args) => {
             let target = args.rest.client_or_observe_local_daemon(config).await?;
             let response = target
@@ -2140,6 +2188,7 @@ fn session_id_slots(
         SessionCommands::Children(a) | SessionCommands::Tree(a) => {
             slots.push(same(&a.rest, &mut a.session_id));
         }
+        SessionCommands::Contract(a) => slots.push(same(&a.rest, &mut a.session_id)),
         SessionCommands::Summarize(a) => slots.push(same(&a.rest, &mut a.session_id)),
         SessionCommands::Recording(a) => slots.push(same(&a.rest, &mut a.session_id)),
         SessionCommands::Plan(a) | SessionCommands::Loop(a) => {

@@ -358,6 +358,8 @@ export type {
   LaunchCallerKind,
   ContractLlmPolicy,
   ContractContraction,
+  LaunchNamedStartingPoint,
+  PreviewConfiguredAccount,
   ContractRepository,
   ExecutionContract,
   ExecutionContractRecord,

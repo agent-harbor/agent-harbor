@@ -114,6 +114,7 @@ pub mod modals; // Modal rendering components
 pub mod picker; // The picker: one renderer for every single-choice selection dialog
 pub mod plugin_feed; // Experimental Plugin Framework (X8b): live TUI panel/slot feed from the running host
 pub mod plugin_panel; // Experimental Plugin Framework: composite plugin TUI frames into a Rect
+pub mod session_contraction_view; // The session's contraction record (NSP5)
 pub mod session_viewer; // Session viewer rendering components
 pub mod share_view; // Share popup rendering (Session-Sharing M12)
 pub mod status_bar; // Unified footer/status-bar renderer shared by both session views
