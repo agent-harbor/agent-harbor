@@ -1,0 +1,50 @@
+#+TITLE: cms-social-publisher does not serve Bluesky, because its tokens are not substitutable bearer values
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-21
+  :observed_in: agent-harbor @ 4cd00e203e (`saas-connectors`), code and spec reading for the operator's approval of 2026-11-21 (nothing was run)
+  :area: crates/ah-mcp-connector/src/connectors/cms_social.rs; crates/ah-credential-broker/src/relay.rs (=ConnectorRelay::substitute=)
+  :owner: Department SaaS Connectors (M5)
+  :END:
+
+  Filed as the condition of the operator's approval of 2026-11-21 (approved
+  2026-11-21 by operator, relayed by fm-mgr): the scope cuts of the approval
+  digest's group 9 were approved as the current scope on condition that each
+  gap is filed as an issue. This is the "Bluesky not served" cut.
+
+* What the spec says
+
+  M5's deliverables name "Ghost and Bluesky publishing" for
+  =cms-social-publisher= (unticked, "Unspecified; Outstanding Tasks").
+
+  specs/Department-SaaS-Connectors.md § "Marketing and CRM connector
+  handlers", "Providers served" (M5, approved 2026-11-21): "Bluesky is not
+  served: its app-password sessions are short-lived JWTs refreshed at the
+  user's PDS and its OAuth tokens are DPoP-bound, and neither is a bearer
+  value the broker can substitute (§ Destination lock rule 3)." § "Vault
+  Sealing & OAuth2 Flows" item 3 and decision G: every connector credential
+  reaches a session only as a placeholder the session's broker substitutes.
+
+* Observed
+
+  =cms_social.rs= has no Bluesky handler, base or tool, and the manifest
+  declares no Bluesky host or credential. The broker's
+  =ConnectorRelay::substitute= replaces a placeholder with a stored value;
+  it neither refreshes an atproto session (=com.atproto.server.refreshSession=
+  at the user's PDS) nor signs a per-request DPoP proof.
+
+* Expected
+
+  Not specified. Proposed: decide between (a) a broker-side atproto session
+  refresher (the broker holds the app password or refresh JWT and mints the
+  access JWT per request; a broker and spec change), with the PDS host as a
+  per-tenant host; and (b) removing Bluesky from M5's deliverable and stating
+  in § "Catalog" that it is not served. Either needs a human's approval.
+
+* Related
+
+  - milestones/2026-10-22-Department-SaaS-Connectors.milestones.org, M5
+    (deliverable "Ghost and Bluesky publishing"; Outstanding Task
+    "Unspecified: Bluesky").

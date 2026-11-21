@@ -30,6 +30,8 @@ ah-activation-store = { workspace = true }
 ah-config-types = { workspace = true }
 ah-connectivity = { workspace = true }
 ah-core = { workspace = true }
+# M11 (AUL-AREQ2): the primary-dashboard registry the daemon holds.
+ah-desktop-focus = { workspace = true }
 ah-device-id = { workspace = true }
 ah-domain-types = { workspace = true }
 ah-ipc = { workspace = true }
@@ -123,6 +125,12 @@ tokio = { workspace = true, features = [
   "test-util",
 ] }
 tracing-subscriber = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# M11 dashboard registry: a dashboard is live while `(pid, start time)` still
+# names it, and the start time is the `starttime` field of `/proc/<pid>/stat`,
+# read through the same crate the macOS `pidfile::is_zombie` check below uses.
+ah-proc-inspect = { workspace = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # `pidfile::is_zombie`. XNU has no `/proc`, and the question "has this pid

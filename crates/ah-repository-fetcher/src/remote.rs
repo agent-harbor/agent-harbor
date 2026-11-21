@@ -72,6 +72,93 @@ impl RemoteKey {
             Self::LocalPath(_) => None,
         }
     }
+
+    /// The host of a network remote (the first segment of its canonical
+    /// form), which the scheduler's `max-per-host` limit counts by; `None`
+    /// for a local path.
+    pub fn host(&self) -> Option<&str> {
+        self.canonical().and_then(|canonical| canonical.split('/').next())
+    }
+}
+
+/// Whether `url` names a local repository (a path or `file://` URL) rather
+/// than one reached over the network.
+pub fn is_local_url(url: &str) -> bool {
+    local_path(url, Path::new("/")).is_some()
+}
+
+/// The names of `checkout`'s remotes that matter to the fetcher
+/// (`specs/Repository-State-Fetcher.md` § "Which repositories", item 3):
+///
+/// * the identity remote: `origin` when the checkout has one, and the remote
+///   the badge identity picks — the first, in `origin`-first name order, whose
+///   URL as written has a canonical form — when that is another
+///   (`ah_badge_attribution`'s `repository_identity`);
+/// * every remote a local branch names as `branch.<b>.remote` or
+///   `branch.<b>.pushRemote` (a fork pull requests are pushed to), when it is
+///   a configured remote (not `.`, the local repository, nor a URL).
+///
+/// Other remotes (a teammate's fork added once) are not fetched. Read-only:
+/// `git config --get-regexp`. Answers the names, the identity remote first,
+/// then the others by name.
+pub fn remotes_that_matter(git: &GitRunner, checkout: &Path) -> anyhow::Result<Vec<String>> {
+    let listed = config_regexp(git, checkout, r"^remote\..*\.url$")?;
+    let mut remotes: Vec<(String, String)> = listed
+        .into_iter()
+        .filter_map(|(key, url)| {
+            let name = key.strip_prefix("remote.")?.strip_suffix(".url")?;
+            Some((name.to_string(), url))
+        })
+        .filter(|(name, _)| valid_remote_name(name))
+        .collect();
+    remotes.sort_by(|(a, _), (b, _)| (a != "origin", a).cmp(&(b != "origin", b)));
+    remotes.dedup_by(|(a, _), (b, _)| a == b);
+    let configured = |name: &str| remotes.iter().any(|(known, _)| known == name);
+    let mut chosen: Vec<String> = Vec::new();
+    if configured("origin") {
+        chosen.push("origin".to_string());
+    }
+    if let Some((name, _)) = remotes
+        .iter()
+        .find(|(_, url)| ah_git_remote_identity::canonicalize_remote(url).is_some())
+    {
+        if !chosen.contains(name) {
+            chosen.push(name.clone());
+        }
+    }
+    let mut named_by_branches: Vec<String> =
+        config_regexp(git, checkout, r"^branch\..*\.(remote|pushremote)$")?
+            .into_iter()
+            .map(|(_, value)| value)
+            .filter(|name| configured(name) && !chosen.contains(name))
+            .collect();
+    named_by_branches.sort();
+    named_by_branches.dedup();
+    chosen.extend(named_by_branches);
+    Ok(chosen)
+}
+
+/// `git config -z --get-regexp <pattern>` in `checkout`, as `(key, value)`
+/// pairs; none when nothing matches (Git then exits 1).
+fn config_regexp(
+    git: &GitRunner,
+    checkout: &Path,
+    pattern: &str,
+) -> anyhow::Result<Vec<(String, String)>> {
+    match git.bytes(Some(checkout), &["config", "-z", "--get-regexp", pattern]) {
+        Ok(listed) => Ok(crate::mirror::parse_config_list(&listed)),
+        Err(error) => match error.downcast_ref::<crate::git::GitFailure>() {
+            // Exit 1 with nothing on stderr: no key matched
+            // (https://git-scm.com/docs/git-config#_description).
+            Some(failure)
+                if failure.kind == crate::git::GitFailureKind::Exited
+                    && failure.reason.is_empty() =>
+            {
+                Ok(Vec::new())
+            }
+            _ => Err(error),
+        },
+    }
 }
 
 /// A checkout's named remote, as read from the checkout.

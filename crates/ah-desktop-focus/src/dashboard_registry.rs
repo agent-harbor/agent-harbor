@@ -63,7 +63,8 @@ pub struct Caller {
 /// What a dashboard tells the daemon about itself when it registers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Registration {
-    /// The dashboard's id, chosen by the daemon's client.
+    /// The dashboard's id. The daemon chooses it, so no client can name another
+    /// dashboard's entry.
     pub id: String,
     /// The dashboard process.
     pub pid: u32,
@@ -122,8 +123,10 @@ impl DashboardRegistry {
         }
     }
 
-    /// Admits a caller: attested, not sandboxed, and of the owner's uid.
-    fn admit(&self, caller: &Caller) -> Result<(), Refusal> {
+    /// Admits a caller: attested, not sandboxed, and of the owner's uid. Every
+    /// mutation applies it; the daemon applies it to a query of the primary,
+    /// whose answer names a process.
+    pub fn admit(&self, caller: &Caller) -> Result<(), Refusal> {
         if !caller.attested {
             return Err(Refusal::Unattested);
         }
@@ -236,6 +239,17 @@ impl DashboardRegistry {
                     ))
             })
             .map(|entry| &entry.registration)
+    }
+
+    /// Removes one registration at once, and its claim, as when the
+    /// dashboard's connection to the daemon closes: a dashboard that exits is
+    /// replaced without waiting for its lease to run out. Returns whether the
+    /// id was registered.
+    pub fn deregister(&mut self, id: &str) -> bool {
+        if self.claim.as_deref() == Some(id) {
+            self.claim = None;
+        }
+        self.entries.remove(id).is_some()
     }
 
     /// Removes every registration that is no longer live, and a claim that

@@ -2226,6 +2226,7 @@ editor = "vim"
             bearer_token: None,
             multiplexer: Some(TerminalMultiplexer::Tmux),
             name: None,
+            primary: false,
             subcommand: None,
         };
 
@@ -2328,6 +2329,7 @@ editor = "vim"
             bearer_token: None,
             multiplexer: None,
             name: None,
+            primary: false,
             subcommand: None,
         };
 

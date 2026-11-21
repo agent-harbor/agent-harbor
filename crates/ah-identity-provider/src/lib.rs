@@ -709,7 +709,7 @@ impl IdentityProvider for FilesIdentityProvider {
 
     /// Watch for certificate file changes using filesystem notifications.
     ///
-    /// Uses the `notify` crate (inotify on Linux, kqueue on macOS/BSD)
+    /// Uses the `notify` crate (inotify on Linux, FSEvents on macOS)
     /// to watch the cert, key, and CA files for modifications.  When any
     /// watched file changes, all files are reloaded and new `TlsMaterials`
     /// are yielded.

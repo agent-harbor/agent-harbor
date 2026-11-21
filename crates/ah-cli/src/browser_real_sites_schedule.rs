@@ -885,6 +885,8 @@ exit 0
         fs::write(tool_dir.join(format!("msg-{verb}")), message).unwrap();
     }
 
+    // This and `installed_secs` serve the Unix-only replacement cases.
+    #[cfg(unix)]
     fn every(job: Job, secs: u64) -> Job {
         Job {
             every: Duration::from_secs(secs),
@@ -892,6 +894,7 @@ exit 0
         }
     }
 
+    #[cfg(unix)]
     fn installed_secs(paths: &SchedulePaths, platform: Platform) -> Option<u64> {
         status(platform, paths, &Tool::Skip).unwrap().every_secs
     }

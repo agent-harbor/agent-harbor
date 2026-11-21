@@ -1,0 +1,66 @@
+#+TITLE: Salesforce SOQL reads only four objects and at most 2000 rows, with no paging
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-21
+  :observed_in: agent-harbor @ 4cd00e203e (`saas-connectors`), code and spec reading for the operator's approval of 2026-11-21 (nothing was run)
+  :area: crates/ah-mcp-connector/src/connectors/salesforce.rs (=SOQL_OBJECTS=, =MAX_SOQL_ROWS=, =build_soql=, =soql_query=, =pipeline_hygiene=)
+  :owner: Department SaaS Connectors (M5)
+  :END:
+
+  Filed as the condition of the operator's approval of 2026-11-21 (approved
+  2026-11-21 by operator, relayed by fm-mgr): the scope cuts of the approval
+  digest's group 9, "the 4-object SOQL subset" included, were approved as
+  the current scope on condition that each gap is filed as an issue. This is
+  a product limit, not a defect against the spec.
+
+* What the spec says
+
+  specs/Department-SaaS-Connectors.md § "Catalog of Built-In Department SaaS
+  Connectors", 2. Marketing: "Bounded SOQL read queries (=Account=,
+  =Opportunity=, =Contact=, =Task=), pipeline hygiene audits, renewal risk
+  summaries". § "Marketing and CRM connector handlers", "Bounded SOQL" (M5,
+  approved 2026-11-21): the agent sends a structured query on one of those
+  four objects, with AND-ed typed filters and a =LIMIT= from 1 to 2000, "the
+  hard row cap; an answer is also cut at 2000 rows and says =truncated= when
+  Salesforce reports more".
+
+* Observed (by reading the code)
+
+  - =SOQL_OBJECTS= is exactly the four objects; =Lead=, =Case=, =Campaign=,
+    =OpportunityLineItem=, any custom object (=*__c=) and every other
+    standard object are =-32602=.
+  - Filters are AND-ed only; there is no =OR=, no aggregate (=COUNT=,
+    =SUM=, =GROUP BY=), no subquery and no relationship filter beyond one
+    hop in a field name.
+  - =soql_query= answers =truncated= from Salesforce's =done= flag and
+    =has_more: false=: there is no =nextRecordsUrl= follow-up and no offset,
+    so rows beyond the first 2000 matching ones cannot be read at all, only
+    narrowed by filters. The pipeline hygiene audit has the same cap
+    (=pipeline_hygiene=, "same cap" in the spec) and answers =truncated= the
+    same way.
+
+  The cap is not silent (=truncated= and =total_size= are reported), and it
+  is what the spec says. The limit is that an org with more than 2000 open
+  opportunities, or whose sales process lives in leads, cases or custom
+  objects, cannot be served by the catalog's "bounded SOQL" beyond this
+  subset, and "renewal risk summaries" (renewal dates are usually custom
+  fields on custom or standard objects) has no read that reaches them (M5
+  Outstanding Tasks, "renewal risk summaries").
+
+* Expected
+
+  Not specified beyond the subset. Proposed, for a human to decide when the
+  connector can reach Salesforce at all (it sends nothing until the
+  per-tenant host template exists): whether to widen the object list (by a
+  manifest option naming further objects, validated against the same field
+  grammar), add paging (=nextRecordsUrl= or keyset paging on =Id=) with a
+  per-call bound, and add aggregates for the pipeline and renewal summaries.
+  Each widens what an agent can read from the CRM and needs a spec change.
+
+* Related
+
+  - issues/2026-11-21-the-salesforce-handler-sends-nothing-until-the-per-tenant-host-template-exists.org
+  - milestones/2026-10-22-Department-SaaS-Connectors.milestones.org, M5
+    (Outstanding Tasks: "renewal risk summaries").

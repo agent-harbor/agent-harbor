@@ -3026,6 +3026,7 @@ name = "ah-llm-traffic"
 version = "0.6.17"
 dependencies = [
  "ah-credentials",
+ "ah-llm-cost",
  "ah-rest-api-contract",
  "chrono",
  "serde",
@@ -3978,8 +3979,10 @@ dependencies = [
  "ah-process-output",
  "ah-test-process-tree",
  "anyhow",
+ "async-trait",
  "chrono",
  "fs2",
+ "glob",
  "hex",
  "libc",
  "nix 0.30.1",
@@ -4620,6 +4623,7 @@ dependencies = [
  "ah-config-types",
  "ah-connectivity",
  "ah-core",
+ "ah-desktop-focus",
  "ah-device-id",
  "ah-domain-types",
  "ah-ipc",
@@ -5044,6 +5048,7 @@ dependencies = [
  "uuid",
  "vt100",
  "which 7.0.3",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]

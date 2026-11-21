@@ -29,7 +29,10 @@ mod failure_log;
 
 use ah_process_output::ReliableOutput;
 use failure_log::FailureLog;
-use std::path::{Path, PathBuf};
+// `Path` only names the Unix-only symlink case's target.
+#[cfg(unix)]
+use std::path::Path;
+use std::path::PathBuf;
 use std::process::{Command, Output};
 
 /// The workspace's specification files, workspace-relative; Part 2 must link

@@ -101,6 +101,7 @@ async function mount(
     refresh: () => undefined,
     readStatus: () => ({ state: 'current' }),
     loaded: () => true,
+    completeness: () => ({ backfill: null, unknown: 0 }),
     localNow: () => Date.now(),
     budgetItemFor: () => null,
     approveBudget: async () => {

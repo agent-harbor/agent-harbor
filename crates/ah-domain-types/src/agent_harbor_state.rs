@@ -362,12 +362,20 @@ pub fn agent_harbor_sensitive_paths(platform: StatePlatform, env: EnvLookup<'_>)
 /// consumer of this function (the Linux mount backend, the Seatbelt deny
 /// rules, every resolved `SandboxSpec`) hides them with Agent Harbor's own
 /// state.
+///
+/// On Linux it holds the person's browser profile directories as well
+/// ([`crate::browser_stores::browser_profile_stores`], the operator's
+/// decision of 2026-11-19), whose cookie stores hold the signed-in WebUI's
+/// `ah_ui_session` cookie among every other site's.
 pub fn agent_harbor_sensitive_paths_on_host(
     platform: StatePlatform,
     env: EnvLookup<'_>,
 ) -> Vec<PathBuf> {
     let mut out = agent_harbor_sensitive_paths(platform, env);
     for store in crate::client_stores::communication_client_stores(platform, env) {
+        push_unique(&mut out, store);
+    }
+    for store in crate::browser_stores::browser_profile_stores(platform, env) {
         push_unique(&mut out, store);
     }
     for root in agent_harbor_state_roots(platform, env).state_roots {
@@ -938,6 +946,31 @@ mod tests {
         assert!(
             !set.iter().any(|p| p.starts_with(root.join("recordings").join("session-1"))),
             "recordings/ is not scanned as a worktree: {set:?}"
+        );
+    }
+
+    /// The host set every backend hides carries the browser profile
+    /// directories on Linux (the operator's decision of 2026-11-19), beside
+    /// the SDS9 client stores, and none on macOS or Windows.
+    #[test]
+    fn the_host_set_carries_the_browser_profiles_on_linux_only() {
+        let env = env_of(&[("HOME", "/home/fixture")]);
+        let lookup = |key: &str| env.get(key).cloned();
+        let linux = agent_harbor_sensitive_paths_on_host(StatePlatform::Linux, &lookup);
+        for store in crate::browser_stores::browser_profile_stores(StatePlatform::Linux, &lookup) {
+            assert!(linux.contains(&store), "{}", store.display());
+        }
+        assert!(linux.contains(&PathBuf::from("/home/fixture/.mozilla")));
+        assert!(linux.contains(&PathBuf::from("/home/fixture/.config/google-chrome")));
+        assert!(linux.contains(&PathBuf::from("/home/fixture/.config/Slack")));
+        let env = env_of(&[("HOME", "/Users/fixture")]);
+        let lookup = |key: &str| env.get(key).cloned();
+        let macos = agent_harbor_sensitive_paths_on_host(StatePlatform::MacOs, &lookup);
+        assert!(
+            !macos
+                .iter()
+                .any(|path| path.ends_with("Google/Chrome") || path.ends_with(".mozilla")),
+            "{macos:?}"
         );
     }
 

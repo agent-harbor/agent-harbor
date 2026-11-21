@@ -239,8 +239,9 @@ const result = await sdk.waitOperation(operation);
   dispatch claims are.
 
   A proposal may also execute against a **stdio connector** (Department SaaS
-  Connectors M7e, operator decision I; this paragraph is agent-proposed,
-  pending approval). When no action is registered under the tool's name, a
+  Connectors M7e, operator decision I; this paragraph approved 2026-11-21 by
+  operator, relayed by fm-mgr). When no action is registered under the tool's
+  name, a
   third effect function beside `send` and `lookup`,
   `operation_effects::call_stdio_connector`, starts the stdio MCP server the
   server's own Extension store declares for the proposal's connector, in a new

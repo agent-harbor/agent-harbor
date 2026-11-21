@@ -136,7 +136,7 @@
 * Fix
 
   Spec: [[file:../specs/Command-Execution-Tracing.md][Command-Execution-Tracing.md]]
-  § "8. Signal-context safety". The rule is that a hook on an
+  § "9. Signal-context safety". The rule is that a hook on an
   async-signal-safe function does no heap allocation, takes no blocking lock,
   makes no lazy connection and reads no environment on any path a signal
   handler can reach.

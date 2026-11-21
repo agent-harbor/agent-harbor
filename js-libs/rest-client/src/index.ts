@@ -1010,6 +1010,7 @@ export type {
   LlmTrafficOrigin,
   LlmTrafficParsedResponse,
   LlmTrafficPart,
+  LlmTrafficPromptDelta,
   LlmTrafficState,
   LlmTrafficSourceKind,
   LlmTrafficSourceReport,

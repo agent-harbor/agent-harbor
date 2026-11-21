@@ -161,6 +161,11 @@ export function replayedSessionSummary(
       cacheWrite1hTokens: 0,
       cacheWriteDefaultTokens: 0,
       outputTokens: 1_100,
+      // Of the 33,400 occupied tokens (`EXPECTED.contextTokens`), each part's whole percent.
+      cacheReadPercent: 90,
+      cacheWritePercent: 6,
+      uncachedInputPercent: 1,
+      outputPercent: 3,
       compactions: [
         {
           requestId: 'req_05',

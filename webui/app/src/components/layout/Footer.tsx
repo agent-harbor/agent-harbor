@@ -41,6 +41,7 @@ import {
   type HintKey,
   type StatusBarShortcut,
 } from './status-bar-shortcuts';
+import { TRAFFIC_KEYS } from '../llm-traffic/traffic-keys';
 
 export interface FooterProps {
   /**
@@ -333,6 +334,11 @@ export const Footer = (props: FooterProps = {}) => {
         { keys: messageManager.keys, label: messageManager.label },
         { keys: verbosityKeyLabel(), label: 'Activity verbosity (cycle)' },
       ],
+    },
+    {
+      // LTV-AREQ6: the keys the RAW LLM view and the terminal view share.
+      title: 'RAW LLM view',
+      rows: TRAFFIC_KEYS.map(({ label, help }) => ({ keys: label, label: help })),
     },
   ]);
 

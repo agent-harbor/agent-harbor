@@ -115,7 +115,7 @@ pub mod core {
     /// Room the stdout/stderr descriptor table is created with. The `dup`
     /// family's hooks, which may run in a signal handler, add an entry only
     /// while that needs no allocation (specs/Command-Execution-Tracing.md
-    /// § "8. Signal-context safety").
+    /// § "9. Signal-context safety").
     pub const FD_TABLE_CAPACITY: usize = 64;
 
     /// Stream type for captured output
@@ -348,7 +348,9 @@ mod tests {
     /// The variable that turns the shim's own propagation off is the one the
     /// propagation hooks read in a child's environment to leave it out of the
     /// session (`stackable_hooks::auto_propagation::LEAVE_MARKER`): one name,
-    /// so a launcher that sets it in a child gets both.
+    /// so a launcher that sets it in a child gets both. Where the hooks are
+    /// built, as `stackable_hooks` gates `auto_propagation`.
+    #[cfg(any(target_env = "gnu", target_os = "macos", target_os = "ios"))]
     #[test]
     fn the_disable_variable_is_the_hooks_leave_marker() {
         assert_eq!(

@@ -39,7 +39,8 @@
 //!   rewritten whole whenever the checkouts' values change.
 //! * **No automatic maintenance.** `gc.auto=0`, `maintenance.auto=false`; the
 //!   fetcher runs `git maintenance run --task=gc` itself at most daily
-//!   ([`DaemonMirrors::maintain_if_due`]), under the mirror's lock.
+//!   ([`DaemonMirrors::maintain_if_due`]), under the mirror's lock, without
+//!   a reachability bitmap (`repack.writeBitmaps=false`).
 //! * **Retention.** A mirror whose remote has not been fetched for
 //!   `mirror-retention` is deleted ([`DaemonMirrors::retire_unused`]): it is
 //!   a cache, and deleting it costs a re-fetch.
@@ -285,9 +286,22 @@ impl DaemonMirrors {
         if !due {
             return Ok(false);
         }
+        // No reachability bitmap: nobody clones from a mirror, and in a
+        // blob-less mirror a commit kept from a checkout (outside the
+        // promisor packs) has promisor parents, so the non-promisor pack has
+        // no full closure and writing its bitmap fails the whole repack
+        // (measured on Git 2.54.0;
+        // https://git-scm.com/docs/git-config#Documentation/git-config.txt-repackwriteBitmaps).
         git.text(
             Some(&mirror.path),
-            &["maintenance", "run", "--task=gc", "--quiet"],
+            &[
+                "-c",
+                "repack.writeBitmaps=false",
+                "maintenance",
+                "run",
+                "--task=gc",
+                "--quiet",
+            ],
         )?;
         write_stamp(&stamp, unix_now())?;
         Ok(true)

@@ -2186,6 +2186,18 @@ OPTIONS
   --read-only-workspace         Bind the workspace read-only in the Linux sandbox
                                  (needs --sandbox); --mount-rw paths outside it stay
                                  writable. Refused without the Linux sandbox.
+  --blacklist <PATH>...         Hide a path in the Linux sandbox; a --mount-rw,
+                                 --mount-ro or workspace path below it keeps its class.
+                                 Needs --sandbox and --sandbox-mode static (the only
+                                 posture that hides); refused otherwise. An absolute
+                                 path without . or .. components. The REST server
+                                 passes a task's `blacklist-paths` here.
+  --mount-ro <PATH>...          Bind a path read-only onto itself in the Linux sandbox
+                                 (needs --sandbox); below a --blacklist path it stays
+                                 readable. An absolute path. The REST server passes a
+                                 task's `ro-paths` here
+                                 ([Local-Sandboxing-on-Linux.md](../Sandboxing/Local-Sandboxing-on-Linux.md),
+                                 "Path classes nested in a hidden path").
   --model <MODEL>               Model to use for the agent (overridable per agent)
   --codex-model <MODEL>         Model for Codex agent (default: gpt-5-codex)
   --claude-model <MODEL>        Model for Claude agent (default: sonnet)

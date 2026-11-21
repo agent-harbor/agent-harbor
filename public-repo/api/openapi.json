@@ -19137,7 +19137,7 @@
               "string",
               "null"
             ],
-            "description": "Which proof of the local owner decided: `approver_token` (the\n`X-AH-Proposal-Approver` header) or `gui_token` (`AhUiToken`). Absent\nfor a signed-in principal and for decisions recorded before it existed."
+            "description": "Which proof of the local owner decided: `approver_token` (the\n`X-AH-Proposal-Approver` header), `gui_token` (`AhUiToken`) or\n`webui_session` (the WebUI's `ah_ui_session` cookie, with\n`Sec-Fetch-Site: same-origin` and `X-AH-Requested-With: webui`). Absent\nfor a signed-in principal and for decisions recorded before it existed."
           },
           "note": {
             "type": [
@@ -28453,9 +28453,19 @@
           "cacheWrite1hTokens",
           "cacheWriteDefaultTokens",
           "outputTokens",
+          "cacheReadPercent",
+          "cacheWritePercent",
+          "uncachedInputPercent",
+          "outputPercent",
           "compactions"
         ],
         "properties": {
+          "cacheReadPercent": {
+            "type": "integer",
+            "format": "int32",
+            "description": "The cache-read share of `tokens`, whole percent (the TUI's `Cached` row).",
+            "minimum": 0
+          },
           "cacheReadTokens": {
             "type": "integer",
             "format": "int64",
@@ -28480,6 +28490,12 @@
             "description": "Input tokens written at the provider's single default lifetime.",
             "minimum": 0
           },
+          "cacheWritePercent": {
+            "type": "integer",
+            "format": "int32",
+            "description": "The cache-write share of `tokens` over all three lifetimes, whole percent\n(the TUI's `Written` row).",
+            "minimum": 0
+          },
           "compactions": {
             "type": "array",
             "items": {
@@ -28494,6 +28510,12 @@
           "model": {
             "type": "string",
             "description": "The model that served it."
+          },
+          "outputPercent": {
+            "type": "integer",
+            "format": "int32",
+            "description": "The output share of `tokens`, whole percent (the TUI's `Output` row). Each\nshare is rounded alone, so the four need not sum to 100.",
+            "minimum": 0
           },
           "outputTokens": {
             "type": "integer",
@@ -28515,6 +28537,12 @@
             "type": "integer",
             "format": "int64",
             "description": "`input + cache read + cache write + output`.",
+            "minimum": 0
+          },
+          "uncachedInputPercent": {
+            "type": "integer",
+            "format": "int32",
+            "description": "The uncached input share of `tokens`, whole percent (the TUI's `Uncached` row).",
             "minimum": 0
           },
           "uncachedInputTokens": {

@@ -634,6 +634,13 @@ impl Sandbox {
         &self.namespace_config
     }
 
+    /// The filesystem configuration this sandbox will apply, if one was set
+    /// ([`Sandbox::with_filesystem`]). Read-only: lets a launcher's test check
+    /// which paths its sandbox hides, binds and seals without starting one.
+    pub fn filesystem_config(&self) -> Option<&sandbox_fs::FilesystemConfig> {
+        self.filesystem_config.as_ref()
+    }
+
     /// Check if device access is allowed (if devices are enabled)
     #[cfg(feature = "devices")]
     pub fn is_device_access_allowed(&self, device_path: &str) -> bool {

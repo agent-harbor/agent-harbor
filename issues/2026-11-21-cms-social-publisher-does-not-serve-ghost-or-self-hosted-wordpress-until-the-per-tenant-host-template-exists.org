@@ -1,0 +1,67 @@
+#+TITLE: cms-social-publisher does not serve Ghost or self-hosted WordPress until the per-tenant host template exists
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-21
+  :observed_in: agent-harbor @ 4cd00e203e (`saas-connectors`), code and spec reading for the operator's approval of 2026-11-21 (nothing was run)
+  :area: crates/ah-mcp-connector/src/connectors/cms_social.rs; ah-lib/extensions/cms-social-publisher/extension.toml (=allowed_egress_hosts=); crates/ah-extensions (=ConnectorPolicy::validate=)
+  :owner: Department SaaS Connectors (M5)
+  :END:
+
+  Filed as the condition of the operator's approval of 2026-11-21 (approved
+  2026-11-21 by operator, relayed by fm-mgr): the scope cuts of the approval
+  digest's group 9 were approved as the current scope on condition that each
+  gap is filed as an issue. This is the "Ghost and self-hosted WordPress wait
+  on the per-tenant host template" cut.
+
+* What the spec says
+
+  specs/Department-SaaS-Connectors.md § "Catalog of Built-In Department SaaS
+  Connectors", 2. Marketing, Growth & CRM: =cms-social-publisher= serves
+  "Ghost, WordPress, Webflow, X, LI", reading existing posts and publishing
+  to "production CMS or social channels".
+
+  § "Marketing and CRM connector handlers", "Providers served" (M5, approved
+  2026-11-21): =cms-social= serves only providers whose API host is the same
+  for every customer (WordPress.com, Webflow, X, LinkedIn); "Ghost and
+  self-hosted WordPress (a host per site) wait for the per-tenant host
+  template". That template is § "Manifest Validation Rules" ("Decision
+  (agent-proposed, pending human approval)": a whole-entry
+  =${options.<key>}= in =allowed_egress_hosts= with a declared suffix), and
+  § "The connector server" fixes each API base as a compile-time constant.
+
+* Observed
+
+  =cms_social.rs= has handlers and compile-time bases for WordPress.com
+  (=public-api.wordpress.com=), Webflow, X and LinkedIn only; the manifest
+  declares those hosts and no Ghost or self-hosted WordPress host, option or
+  credential. A Ghost site or a WordPress install on its own domain cannot be
+  read or published to.
+
+* Expected
+
+  The catalog row: Ghost and WordPress sites are served. That needs (1) the
+  per-tenant host template approved and implemented in validation and the
+  broker, and (2) a rule for the handler side, which § "The connector
+  server" lacks: how a connector's API base may be the resolved tenant host.
+  M5's Outstanding Tasks list the options (the gateway passes the validated
+  host on the closed command line; the connector sends to a fixed origin the
+  broker maps; or per-tenant connectors are not built in). Until a human
+  decides, § "Catalog" should say the row is served for WordPress.com only.
+
+* Notes
+
+  Ghost's Admin API also authenticates with a short-lived JWT signed from an
+  Admin API key rather than a bearer token the broker substitutes (§
+  Destination lock rule 3), so Ghost needs a credential decision as well as
+  the host template; self-hosted WordPress with application passwords uses
+  HTTP Basic. Both are inferred from the providers' documentation, not
+  tested here.
+
+* Related
+
+  - issues/2026-11-21-the-salesforce-handler-sends-nothing-until-the-per-tenant-host-template-exists.org
+    (the same template).
+  - milestones/2026-10-22-Department-SaaS-Connectors.milestones.org, M5
+    (the per-tenant host template deliverable and Outstanding Task).

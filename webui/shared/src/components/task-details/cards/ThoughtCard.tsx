@@ -73,7 +73,23 @@ interface ContentBlock {
   content: string;
   language?: string;
   level?: number;
+  /** For a list: its items, each with its own marker and depth. */
+  items?: ListItem[];
 }
+
+/**
+ * One item of a list: `1.` items keep their number and `-` items their
+ * bullet, and an indented item nests under the one before it, so a numbered
+ * summary with sub-bullets reads as the agent wrote it.
+ */
+interface ListItem {
+  text: string;
+  /** The number of an ordered item (`3.`), absent for a bullet. */
+  number?: string;
+  depth: number;
+}
+
+const LIST_ITEM = /^(\s*)([-*+]|\d{1,3}[.)])\s+(.*)$/;
 
 // =============================================================================
 // Markdown Parser
@@ -96,13 +112,14 @@ function parseMarkdown(text: string): ContentBlock[] {
   const lines = text.split('\n');
 
   let i = 0;
-  let currentListItems: string[] = [];
+  let currentListItems: ListItem[] = [];
 
   const flushListItems = () => {
     if (currentListItems.length > 0) {
       blocks.push({
         type: 'list',
-        content: currentListItems.join('\n'),
+        content: currentListItems.map(item => item.text).join('\n'),
+        items: currentListItems,
       });
       currentListItems = [];
     }
@@ -160,10 +177,23 @@ function parseMarkdown(text: string): ContentBlock[] {
       continue;
     }
 
-    // Check for list item (- or *)
-    const listMatch = line.match(/^[-*]\s+(.+)$/);
-    if (listMatch) {
-      currentListItems.push(listMatch[1] ?? '');
+    // A list item: `- a`, `* a`, `1. a`, indented to nest.
+    const listMatch = line.match(LIST_ITEM);
+    if (listMatch && (listMatch[3] ?? '').trim()) {
+      const marker = listMatch[2] ?? '-';
+      const item: ListItem = {
+        text: (listMatch[3] ?? '').trim(),
+        depth: Math.min(3, Math.floor((listMatch[1] ?? '').replace(/\t/g, '  ').length / 2)),
+      };
+      if (/^\d/.test(marker)) item.number = marker;
+      currentListItems.push(item);
+      i++;
+      continue;
+    }
+    // An indented line after an item continues it.
+    if (currentListItems.length > 0 && /^\s{2,}\S/.test(line)) {
+      const last = currentListItems[currentListItems.length - 1]!;
+      last.text = `${last.text} ${line.trim()}`;
       i++;
       continue;
     }
@@ -184,15 +214,16 @@ function parseMarkdown(text: string): ContentBlock[] {
         if (!nextTrimmed) break;
         if (nextLine.startsWith('```')) break;
         if (nextLine.match(/^#{1,6}\s/)) break;
-        if (nextLine.match(/^[-*]\s/)) break;
+        if (LIST_ITEM.test(nextLine)) break;
 
         textLines.push(nextTrimmed);
         i++;
       }
 
+      // The agent's line breaks are kept: a summary's lines are its structure.
       blocks.push({
         type: 'text',
-        content: textLines.join(' '),
+        content: textLines.join('\n'),
       });
     } else {
       // Empty line - just skip
@@ -212,18 +243,27 @@ function parseMarkdown(text: string): ContentBlock[] {
 /**
  * Bullet list component.
  */
-function BulletList(props: { content: string }): JSX.Element {
-  const items = props.content.split('\n');
-
+function BulletList(props: { items: ListItem[] }): JSX.Element {
   return (
     <ul class="space-y-1 pl-4" data-testid="bullet-list">
-      <For each={items}>
+      <For each={props.items}>
         {item => (
-          <li class="flex items-start gap-2 text-sm text-primary">
-            <span class="text-cyan-400 mt-1" aria-hidden="true">
-              •
+          <li
+            class="flex items-start gap-2 text-sm text-primary"
+            style={{ 'margin-left': `${item.depth * 1.25}rem` }}
+            data-depth={item.depth}
+          >
+            <span
+              class={
+                item.number
+                  ? 'min-w-[1.25rem] flex-none text-right tabular-nums text-muted'
+                  : 'mt-1 flex-none text-cyan-400'
+              }
+              aria-hidden="true"
+            >
+              {item.number ?? '•'}
             </span>
-            <span>{item}</span>
+            <span class="min-w-0">{item.text}</span>
           </li>
         )}
       </For>
@@ -325,12 +365,15 @@ export function ThoughtCard(props: ThoughtCardProps): JSX.Element {
                   return <Header content={block.content} level={block.level ?? 2} />;
 
                 case 'list':
-                  return <BulletList content={block.content} />;
+                  return <BulletList items={block.items ?? []} />;
 
                 case 'text':
                 default:
                   return (
-                    <p class="text-sm text-primary leading-relaxed" data-testid="text-block">
+                    <p
+                      class="text-sm text-primary leading-relaxed whitespace-pre-line"
+                      data-testid="text-block"
+                    >
                       {block.content}
                     </p>
                   );

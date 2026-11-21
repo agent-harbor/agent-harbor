@@ -120,10 +120,9 @@ export const ProposalsUnavailable: Story = {
 };
 
 /**
- * A decision the server refuses (`403`): in a plain browser the request carries
- * only the session cookie, which the server does not accept for decisions
- * pending the operator's ruling on the sandbox-readable browser cookie store.
- * The card stays pending and shows the reason beside the actions.
+ * A decision the server refuses (`403`): here, in a plain browser whose WebUI
+ * session has expired, so the server does not accept its cookie. The card
+ * stays pending and shows the reason beside the actions.
  */
 export const DecisionRefused: Story = {
   args: {
@@ -137,7 +136,7 @@ export const DecisionRefused: Story = {
               title: 'Forbidden',
               status: 403,
               detail:
-                "the WebUI session cookie (`ah_ui_session`) is not accepted for proposal decisions: a sandboxed agent can read it from the browser's cookie store, and deciding with it awaits the operator's ruling on that finding; decide from the Agent Harbor desktop app, or with `ah proposals approve|reject`",
+                "the WebUI session cookie (`ah_ui_session`) decides a proposal only when the session is live and the request comes from the WebUI's own page (Sec-Fetch-Site: same-origin and X-AH-Requested-With: webui); sign in again with `ah webui --open`, or decide with `ah proposals approve|reject`",
             },
           });
         },

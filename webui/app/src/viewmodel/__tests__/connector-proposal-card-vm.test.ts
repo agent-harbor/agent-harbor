@@ -27,6 +27,7 @@ import {
 } from '../connector-proposal-card-vm';
 import {
   APPROVED_BY_WEBUI,
+  APPROVED_IN_BROWSER,
   EXECUTED_REFUND,
   PENDING_REFUND,
   REJECTED_BY_WEBUI,
@@ -228,10 +229,10 @@ describe('deciding a proposal (operator decision Q)', () => {
       note: 'Refund the original card instead',
       credential: 'the desktop app',
     });
+    expect(proposalCard(APPROVED_IN_BROWSER).decision?.credential).toBe('the WebUI');
     expect(credentialLabel('approver_token')).toContain('approver credential');
-    // Not a credential the server records today (the WebUI's cookie does not
-    // decide), so it is shown as sent.
-    expect(credentialLabel('webui_session')).toBe('webui_session');
+    expect(credentialLabel('gui_token')).toBe('the desktop app');
+    expect(credentialLabel('webui_session')).toBe('the WebUI');
     expect(credentialLabel('something_new')).toBe('something_new');
     expect(credentialLabel(undefined)).toBeUndefined();
   });
@@ -303,12 +304,12 @@ describe('deciding a proposal (operator decision Q)', () => {
       );
     const forbidden = await answer(
       403,
-      'the WebUI session cookie (`ah_ui_session`) is not accepted',
+      'the WebUI session cookie (`ah_ui_session`) decides a proposal only when the session is live',
     );
     expect(forbidden).toMatchObject({ kind: 'refused', status: 403, reload: false });
     if (forbidden.kind === 'refused') {
       expect(forbidden.message).toContain('Not allowed');
-      expect(forbidden.message).toContain('is not accepted');
+      expect(forbidden.message).toContain('only when the session is live');
     }
     expect(await answer(409, 'already approved')).toMatchObject({ status: 409, reload: true });
     const unregistered = await answer(422, 'no action');

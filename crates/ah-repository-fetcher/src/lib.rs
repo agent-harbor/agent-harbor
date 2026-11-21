@@ -26,21 +26,41 @@
 //!   runs rounds, commits each one's model change in one transaction
 //!   (`ah_local_db::RepositoryFetcherStore`) and then notifies
 //!   ([`RepositoryEvent`]).
+//! * [`set`] computes the repository set: enrolled workspaces' closures,
+//!   known checkouts and task workspaces expanded to member repositories, the
+//!   remotes that matter of each checkout and consumers' interests, less
+//!   `exclude`, each remote active or dormant.
+//! * [`scheduler`] runs the rounds ([`FetcherService`]): per-remote due times
+//!   with jitter, concurrency limits, backoff, offline detection and resume,
+//!   coalesced nudges (session finalization nudges its repositories'
+//!   remotes), at reduced priority.
+//! * [`reader`] is the consumers' side: [`RepositoryState`] reads and
+//!   subscriptions, and [`MirrorReader`] for read-only Git in a mirror, with a
+//!   checkout as a transient alternate; [`keeps`] retains commits a consumer
+//!   needs (copying one from a checkout) and records consumers' interest.
+//! * [`config`] is the typed `[repository-fetcher]` section
+//!   ([`FetcherConfig`]) with the approved defaults.
 //!
-//! RSF-M1 is delivered in stages: this crate has the first (Git, mirrors,
-//! rounds, the model). The repository set and scheduler, consumer interests
-//! and retained commits, `MirrorReader`, the Reprobuild clone-cache location
-//! and the configuration keys follow.
+//! RSF-M1 is delivered in stages: this crate has the first two (Git,
+//! mirrors, rounds, the model; the repository set, scheduler, interests,
+//! retained commits and the consumer API). The Reprobuild clone-cache
+//! location and reading the configuration keys follow.
 
 #![deny(clippy::unwrap_used, clippy::expect_used)]
 
+pub mod config;
 pub mod egress;
 mod fetcher;
 pub mod git;
+pub mod keeps;
 pub mod mirror;
+pub mod reader;
 pub mod remote;
 pub mod round;
+pub mod scheduler;
+pub mod set;
 
+pub use config::FetcherConfig;
 pub use egress::{Egress, FETCH_ALLOW_KEY, MIN_PINNING_GIT, RemoteTarget};
 pub use fetcher::{
     BranchChange, Change, FetcherSettings, RemoteChanged, RemoteSpec, RemoteStatusChanged,
@@ -51,5 +71,12 @@ pub use git::{
     GitRunner, NETWORK_GIT_ALLOW_PROTOCOL, NETWORK_PROTOCOL_ALLOW_LIST, NETWORK_URL_SCHEMES,
     RepositoryUrlPolicy, check_network_url,
 };
+pub use keeps::KeepOutcome;
 pub use mirror::{DaemonMirrors, LockOutcome, Mirror, MirrorFilter, MirrorLocation};
+pub use reader::{MirrorReader, RepositoryState};
 pub use remote::RemoteKey;
+pub use scheduler::{FetcherService, NudgeOutcome};
+pub use set::{
+    CheckoutCandidate, EnrolledRepository, Exclusions, RepositorySet, RepositorySetSource,
+    SetInputs, SetMember,
+};

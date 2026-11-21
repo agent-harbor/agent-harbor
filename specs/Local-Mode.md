@@ -1,7 +1,7 @@
 ---
 title: Local Mode Architecture
 status: Implemented
-last_updated: 2026-11-19
+last_updated: 2026-11-21
 ---
 
 # Local Mode Architecture
@@ -111,7 +111,7 @@ The daemon launches and supervises agent processes locally:
 - **ACP Execution**: Via `AcpAgentSession` for agents natively supporting the Agent Client Protocol (e.g. OpenCode, Goose).
 - **Session Continuation**: When a dormant session receives input via `POST /api/v1/sessions/{id}/prompt` or `POST /api/v1/sessions/{id}/deliver`, the local daemon materializes a new agent process, restores filesystem state, and replays history smoothly.
 
-### 3.6 Repository State Fetcher (☐ Planned)
+### 3.6 Repository State Fetcher (◐ In progress)
 
 The daemon keeps a model of the remote state of the workspace's repositories (branches, tips, default branch, when each was last confirmed), refreshed by periodic fetching and published to the features that need it (badge merge detection, the workspace feed, starting-point staleness):
 
