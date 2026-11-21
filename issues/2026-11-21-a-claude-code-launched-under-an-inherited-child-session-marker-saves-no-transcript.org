@@ -1,0 +1,54 @@
+#+TITLE: A Claude Code that AH launches under an inherited child-session marker saves no transcript
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-21
+  :observed_in: agent-harbor =inbox6-acp-stdio= (=d2f6a80124= and later), Claude Code 2.1.322, Linux x86_64 (nixos-ci-bare-003)
+  :area: =crates/ah-agents/src/claude.rs= (the Claude Code launch environment); every AH process that starts Claude Code: =ah agent start=, the REST server's executor, the Manager's sessions
+  :END:
+
+* Expected
+
+  The recorder of a Claude Code session follows its native transcript, the
+  JSONL session file (=specs/AHR-Event-Fusion.md= § 4 "Session file watcher"
+  and § Native Session Ownership Invariant). The Manager reads its decision
+  from that transcript (=specs/Manager-Agent.md=). So any Claude Code that AH
+  starts must save one, whatever AH itself was started from.
+
+* Observed
+
+  When AH runs inside a Claude Code session, its environment holds that
+  session's =CLAUDE_CODE_CHILD_SESSION= marker (and =CLAUDECODE=). An
+  operator's shell under Claude Code does, and so does an agent's test run.
+  Every Claude Code that AH then starts inherits the marker. Claude Code
+  treats it as "I am a child session" and turns transcript saving off:
+
+  #+begin_example
+  Transcript saving is off — inherited CLAUDE_CODE_CHILD_SESSION marker
+  #+end_example
+
+  No =~/.claude/projects/<cwd>/<id>.jsonl= is written. The recorder's
+  native-session discovery waits for a file that never appears. The session's
+  agent messages never reach its AHR, so the Manager sees no reply.
+
+  Found in the Manager full-loop e2e
+  (=tests/e2e-tests/acp-client-runs-scenario/tests/manager_full_loop_e2e.rs=)
+  run from an agent's shell: the leaf's transcript was never written. The
+  Manager's sessions are Claude Code launched the same way, so they are
+  exposed too. The test now removes the variable from its own process
+  before starting the server, as a workaround. The AH launch path removes
+  neither variable: =git grep CLAUDE_CODE_CHILD_SESSION -- crates= has no hit
+  outside tests.
+
+* Plan
+
+  The Claude Code launch (=ah_agents::claude=) removes =CLAUDE_CODE_CHILD_SESSION=
+  and =CLAUDECODE= from the child's environment, unless the launch asks for a
+  child session itself. An AH session is its own top-level Claude Code
+  session, not a sub-agent of whatever started AH. Add a launch test that
+  starts Claude Code with the marker in the parent's environment and asserts
+  the child does not see it.
+
+  Check Claude Code's other inherited session markers too, and do the same
+  for any other agent whose CLI reads such a marker.
