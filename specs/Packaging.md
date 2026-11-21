@@ -660,8 +660,9 @@ SaaS connector ([Department-SaaS-Connectors.md § The connector
 server](Department-SaaS-Connectors.md#the-connector-server-ah-mcp-connector)).
 The Connector Tool Gateway starts a built-in connector's server only from the
 directory of its own `ah` executable's canonical path (beside the real binary,
-not beside a link to it), never from `PATH` (operator decision S, approved 2026-11-15; this text is
-pending approval), so every package installs it there, as it installs `oq`:
+not beside a link to it), never from `PATH` (operator decision S, approved 2026-11-15; this text
+approved 2026-11-21 by operator, relayed by fm-mgr), so every package
+installs it there, as it installs `oq`:
 the Nix `ah` derivations build it in the same cargo invocation as `ah`
 (`ah-binary`, `ah-binary-unwrapped` and the release-channel `ah-release`,
 whose `postInstall` fails without it), `ah-mcp-connector-portable`, a static
