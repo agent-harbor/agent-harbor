@@ -292,6 +292,9 @@ jobs:
       - name: Verify the macOS dev shells evaluate
         run: just test-darwin-devshell-eval
 
+      - name: Verify the Nix WebUI build source carries the repo-root assets
+        run: just test-webui-csr-assets-contract
+
       - name: Verify the macOS release bundles the prebuilt codex and sets a time limit
         run: just test-macos-release-codex-contract
 
