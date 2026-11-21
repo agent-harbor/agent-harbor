@@ -1,0 +1,100 @@
+#+TITLE: A session DELETE in the NI-OD6 tests intermittently answers 500 "Internal server error"
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-21
+  :observed_in: agent-harbor origin/agents @ 43cd90f38ce, and spend-otel @ da78fdda4c6 (the same code merged)
+  :area: crates/ah-rest-server/src/handlers/sessions.rs (delete_session, delete_held_session; tests::ChannelHub::delete_in_team and the test_ni_od6_* tests), crates/ah-rest-server/src/session_deletion.rs
+  :END:
+
+* Observed
+
+  The =handlers::sessions::tests::test_ni_od6_*= group fails intermittently
+  in =ah-rest-server='s lib tests. The test's =DELETE /api/v1/sessions/{id}=
+  (routed straight to =delete_session= by =ChannelHub::delete_in_team=)
+  answers =500= with the problem document's generic detail
+  ="Internal server error"=. The test's =status.is_success()= assertion fails
+  and the rest of the test never runs.
+
+  Run four times on each tree with
+  =just test-rust-package-focused ah-rest-server -E 'test(test_ni_od6_) | test(test_ni_m3_a_session_stopped_on_a_question_waits_in_every_channel)'=:
+  - On =origin/agents= @ 43cd90f38ce,
+    =test_ni_od6_a_parent_in_another_team_is_told_nothing= failed in 4 of 4
+    runs and =test_ni_od6_a_deleted_sub_session_keeps_the_outcome_it_had= in
+    2 of 4.
+  - On the Spend-Circuit-Breakers merge of that tree (spend-otel @
+    da78fdda4c6), =test_ni_od6_a_parent_in_another_team_is_told_nothing=
+    failed in 3 of 4 and =test_ni_od6_deleting_a_sub_session_tells_its_parent_why=
+    in 1 of 4. In another run =test_ni_od6_a_deleted_session_is_in_no_channel_whatever_its_status=
+    failed the same way.
+
+  The other od6 tests passed in those runs. Which tests fail changes from run
+  to run, so the failure depends on timing, not on any one test's data.
+  Spend-Circuit-Breakers did not cause it: it fails the same way on
+  =origin/agents= without that campaign's changes, and the spend tables have
+  no foreign key to =sessions=.
+
+* Expected
+
+  =specs/Session-Activity-States.md= § "Abandoning a session is deleting it"
+  (operator decision NI-OD6, 2026-11-10):
+  - *Deletion.* =DELETE /api/v1/sessions/{id}= cancels the session and removes
+    it. Once it answers, the session is in no channel. Only a body that is
+    neither empty nor ={ "reason": ... }= is refused, with =400=.
+  - *A sub-session's reason reaches its parent.* The parent is told only when
+    the deleting caller's team scope can see it (the S2 case these tests
+    check).
+
+  None of the od6 tests sends a refused body, and none of them sets up a
+  failure (no executor route, no unavailable database). Each deletion should
+  succeed every time.
+
+* Evidence
+
+  - Logs of the four-run loops:
+    =/tmp/claude-1004/-home-zahary-ah-fixes-spend-otel/9a0d848a-a304-4d72-9b07-e94ff271405d/scratchpad/land/a2-flaky.log=
+    (=origin/agents=) and =.../land/m2-flaky.log= (the merge). The summary
+    is in =.../land/merge-report.md=.
+  - Each test writes its own report of both DELETE answers to its test log
+    (=create_test_log("ni_od6_cross_team_parent")= and the like).
+
+  The cause is not measured. =ServerError::Internal='s =IntoResponse= logs
+  the real error (=tracing::error!(error = %detail, "internal server error
+  suppressed from client response")=) and sends the client only the generic
+  detail. The lib tests install no tracing subscriber, so that line goes
+  nowhere. One attempt to capture it, a WARN-level =tracing_subscriber::fmt=
+  installed in =ChannelHub::new= with the group run under =--no-capture=, was
+  killed by the host's kernel OOM killer while it built (other workloads,
+  swap 92 of 95 GB). That attempt is not committed.
+
+  Inferred, not measured: =delete_held_session= turns these failures into
+  =ServerError::Internal=, and one of them is the cause:
+  - =controller.cancel_task= failing with an error that =is_db_unavailable=
+    does not classify ("failed to cancel session ...; it was not deleted");
+  - =DurableSessionInspectionStore::remove_session_async=;
+  - =session_deletion::mark_recording_deleted=;
+  - =session_deletion::record_for_origin=.
+  Two of these write to SQLite. A timing-dependent failure with the generic
+  500 fits =SQLITE_BUSY= from a deferred transaction that read and then tried
+  to write while a background writer of the first deletion (the parent
+  notice, the index entry) committed. That is the mechanism recorded for
+  =DELETE /api/v1/workspaces/{id}= in
+  =issues/2026-11-09-a-workspace-delete-racing-another-sqlite-writer-answers-500-database-is-locked.org=.
+  This is not confirmed.
+
+* Suggested direction
+
+  First capture the suppressed error: run the od6 group with a subscriber, or
+  have =ChannelHub::delete_in_team= report the =tracing= line in the test's
+  failure log. Then fix the step that fails. If it is =SQLITE_BUSY=, the
+  2026-11-09 issue's direction applies (begin read-then-write transactions
+  =IMMEDIATE=, or retry the transaction). A test retry would only hide it.
+
+* Related
+
+  - =issues/2026-11-09-a-workspace-delete-racing-another-sqlite-writer-answers-500-database-is-locked.org=
+    (the same 500 shape on another delete route).
+  - =issues/2026-10-16-a-channel-update-fails-with-busy-snapshot-under-concurrent-writes.org=
+    (the read-then-write window).
+  - =specs/Session-Activity-States.md= § "Abandoning a session is deleting it".

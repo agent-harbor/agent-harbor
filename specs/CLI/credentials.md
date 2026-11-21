@@ -639,7 +639,7 @@ OPTIONS
 
 EXAMPLES
   ah credentials add --service stripe --credential stripe-restricted-key --kind api_key --egress-host api.stripe.com
-  ah credentials add --service quickbooks --credential qbo-oauth --kind oauth_subscription --client-id <ID>
+  ah credentials add --service quickbooks --credential qbo-write-oauth --kind oauth_subscription --client-id <ID>
   ah credentials add --service salesforce --credential sf-oauth --kind oauth_subscription --client-id <ID> \
       --egress-host acme.my.salesforce.com --oauth-flow device-code
 ```
