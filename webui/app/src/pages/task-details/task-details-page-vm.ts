@@ -25,7 +25,11 @@ import {
   type Setter,
 } from 'solid-js';
 import { isServer } from 'solid-js/web';
-import { createModelSwitchVM, type ModelSwitchVMOptions } from './session-models';
+import {
+  createModelSwitchVM,
+  spendByModelFromSummary,
+  type ModelSwitchVMOptions,
+} from './session-models';
 import type { SearchCompletion } from '@agent-harbor/webui-shared/components/task-details/PageTopBar';
 import { isTerminalStatus } from '@agent-harbor/sse-client';
 import { normalizeLinkSpans } from '@agent-harbor/webui-shared/lib/linkify';
@@ -100,7 +104,7 @@ import { centerViewFor, sessionHasTerminal, type CenterView } from '../../viewmo
 import { createApiLlmTrafficServices } from '../../components/llm-traffic/llm-traffic-services';
 import {
   createLlmTrafficPageVM,
-  createMemoryTrafficStateStore,
+  type TrafficStateStore,
 } from '../../viewmodel/llm-traffic-page-vm';
 import type { DiffSummaryStats } from '../../viewmodel/task-diff-summary-vm';
 import { MilestoneProgressVM } from '../../viewmodel/milestone-progress-vm';
@@ -792,7 +796,17 @@ export function createTaskDetailsPageVM(
   const switchCenterView = (next: CenterView) => {
     setCenterViewChoice(next);
     services.preferences.writeCenterView(next);
+    // LTV-AREQ7: RAW LLM is kept in the URL (`?view=raw-llm&x=…&llmq=…`).
+    const inUrl = services.router.searchParams()['view'];
+    if ((next === 'raw-llm') !== (inUrl === 'raw-llm')) {
+      services.router.setSearchParams(
+        { view: next === 'raw-llm' ? 'raw-llm' : undefined },
+        { replace: true },
+      );
+    }
   };
+  // A link to RAW LLM (`?view=raw-llm`) opens it, whatever the viewer chose last.
+  if (services.router.searchParams()['view'] === 'raw-llm') setCenterViewChoice('raw-llm');
   const terminalWsUrl = createMemo(() => {
     // Only build the WS URL when the Terminal view is active — avoids opening a
     // socket for sessions the user never inspects, and keeps the memo inert
@@ -1031,13 +1045,26 @@ export function createTaskDetailsPageVM(
   createEffect(() => {
     if (centerView() === 'raw-llm') setRawLlmOpened(true);
   });
-  const rawLlmState = createMemoryTrafficStateStore();
+  // The RAW LLM view's query and exchange live in the page URL (LTV-AREQ7):
+  // `?x=<exchange>&llmq=<query>` (`q` is the history sidebar's).
+  const urlParam = (key: string): string => {
+    const value = services.router.searchParams()[key];
+    return typeof value === 'string' ? value : Array.isArray(value) ? (value[0] ?? '') : '';
+  };
+  const rawLlmState: TrafficStateStore = {
+    read: () => ({ query: urlParam('llmq'), selected: urlParam('x') || undefined }),
+    write: (next, options) =>
+      services.router.setSearchParams(
+        { llmq: next.query.trim() || undefined, x: next.selected },
+        { replace: options?.replace ?? false },
+      ),
+  };
   // A selected exchange belongs to its session: another focused session
   // starts on its own newest exchange, its filters kept.
   createEffect(
     on(
       focusedSessionId,
-      () => rawLlmState.write({ filter: rawLlmState.read().filter, selected: undefined }),
+      () => rawLlmState.write({ query: rawLlmState.read().query, selected: undefined }),
       { defer: true },
     ),
   );
@@ -1274,6 +1301,20 @@ export function createTaskDetailsPageVM(
         ));
     return createKeyframeClient(fetchKeyframes);
   });
+  /**
+   * RAW LLM's GUI and TUI buttons (LTV-AREQ7): the centre view switches and
+   * seeks to the exchange's moment, without navigating.
+   */
+  const showMomentIn = (view: 'activity' | 'terminal', ms: number) => {
+    switchCenterView(view);
+    commitSeek(ms);
+  };
+  /** The feed's LLM-request card: RAW LLM at that exchange (by id when the card has it). */
+  const openInRawLlm = (ms: number, exchangeId?: string) => {
+    switchCenterView('raw-llm');
+    if (exchangeId) rawLlm.select(exchangeId);
+    else rawLlm.selectAt(ms);
+  };
   // RAW LLM: a seek selects the exchange of that moment (LTV-AREQ7).
   createEffect(
     on([viewMoment, centerView] as const, ([moment, view]) => {
@@ -1438,10 +1479,14 @@ export function createTaskDetailsPageVM(
       id => {
         if (!id || !services.models) return;
         void modelSwitch.load();
-        void modelSwitch.loadSpend();
       },
     ),
   );
+  // The spend per model comes from the status row's usage-summary stream (no one-shot read).
+  createEffect(() => {
+    const summary = statusChipsState().summary;
+    modelSwitch.applySpend(summary ? spendByModelFromSummary(summary) : null);
+  });
   /** The activity feed's sender of the agent's rows ("Opus 4.7"), from the session's agent. */
   const agentName = createMemo(() => agentDisplayName(task()?.agent));
   /** The session's model id: the tooltip of the sender when it names that model. */
@@ -2609,6 +2654,8 @@ export function createTaskDetailsPageVM(
     loadLlmTrafficAvailability,
     /** The RAW LLM view's model (the session's LLM traffic). */
     rawLlm,
+    showMomentIn,
+    openInRawLlm,
     rawLlmOpened,
     terminalRecordingUrl,
     /** Opens the recording playback's stream; absent: the browser's `EventSource`. */

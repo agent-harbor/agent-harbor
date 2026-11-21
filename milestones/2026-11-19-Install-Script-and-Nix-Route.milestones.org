@@ -2,11 +2,11 @@
 
 * Document
   :PROPERTIES:
-  :last_updated: 2026-11-20
+  :last_updated: 2026-11-21
   :current_milestone: IS-M3
   :executive_summary: install.agent-harbor.com serves a bash bundle of install/ that fails under `curl | sh` on Debian, Ubuntu and Alpine, installs nothing on Alpine, Arch, Fedora/RHEL or derivative distributions, and offers a Nix route that cannot install anything and never installed the system services Agent Harbor needs. A second installer, scripts/install.sh, is not served but is the only one CI's end-to-end test runs. IS-M1 makes install/ the one installer, with a POSIX sh entry and one dispatcher, and moves the tests onto it. IS-M2 retires the Nix route: NixOS hosts are pointed at the agent-harbor/nixpkgs fork's NixOS module, and every other Linux host gets the native packages. IS-M3 makes the native path work on every listed distribution, upgrade on re-run, verify each variant and print its commands with --dry-run.
   :status: active
-  :next_steps: IS-M4 (Arch and Alpine signing, decided Q1 (a)) and the DNF gpgcheck change (draft item 24); IS-M5 to IS-M8 (aarch64 packages, OpenRC and the completion step, the macOS launcher, stale public pages and the Cloud-VM line), whose spec text comes back for approval; IS-M9 (G2 to G5, the file overlap and the dev-channel ah), test-first; the operator's approval of S12b, S13 and S14 and an answer to Q13; the fork-side oq and polkit work through agent-harbor/nixpkgs; the end-to-end runs on every listed distribution once build-linux-packages completes. IS-M10 tracks two open Windows items that await operator answers.
+  :next_steps: IS-M4 (Arch and Alpine signing, decided Q1 (a)) and the DNF gpgcheck change (draft item 24); IS-M11 (the PowerShell installer at install.agent-harbor.com/windows, an operator priority of 2026-11-21): in progress; the installer, its tests, the release's signing gate and channel 3 upload and the gated /windows route are written, and no release is installable until the signing certificate exists; IS-M6's OpenRC-side hot upgrade (spec text for approval); IS-M5 and IS-M7 (aarch64 packages, the macOS launcher), whose spec text comes back for approval; IS-M9 (G2 to G5, the file overlap and the dev-channel ah), test-first; the operator's approval of S12b, S13 and S14 and an answer to Q13; the fork-side oq and polkit work through agent-harbor/nixpkgs; the end-to-end runs on every listed distribution once build-linux-packages completes. IS-M10 tracks two open Windows items that await operator answers.
   :END:
 
 * Introduction
@@ -384,7 +384,7 @@
    :status: in_progress
    :complexity: medium
    :requires: linux, docker
-   :next_steps: Operator approval of the spec draft (D1 to D3: S4 steps 5 and 7, Linux Hot-Upgrade Requirements), then land the spec text; the code is on agents. Run the Alpine end-to-end case once the release .apk exists.
+   :next_steps: Draft the spec text for the OpenRC-side hot upgrade (O1 (c)) against specs/Daemon-Hot-Upgrades.md § "Privileged Snapshot Daemon Replacement", for approval; then implement it test-first. Run the Alpine end-to-end case once the release .apk exists.
    :END:
 
    Operator answer of 2026-11-20, item 7 (Q3/Q11). Closes
@@ -396,13 +396,14 @@
     - [X] The .apk ships an OpenRC service for ah-fs-snapshots-daemon: packaging/openrc/ah-fs-snapshots-daemon (openrc-run, supervise-daemon, `need localmount`; before start it creates /run/agentharborfsd 0750 root:agent-harbor, the socket unit's DirectoryMode and SocketGroup, and the daemon binds the socket 0660 with its directory's owner and group), installed as /etc/init.d/ah-fs-snapshots-daemon, mode 0755, by an nFPM `packager: apk` entry in agent-harbor.yaml and agent-harbor-cli.yaml only (not agent-harbor-fs). ${OPENRC_DIR} is expanded by scripts/build-lightweight-packages.sh and the 24 package-upgrade test scripts. Landed on agents, 2026-11-20.
     - [X] The package's maintainer scripts: postinstall.sh prints the OpenRC steps when the init script is installed (the same addgroup, rc-update and rc-service lines as install.sh), and does not add the service to a runlevel or start it, as deb/rpm do not enable the systemd socket; preremove.sh stops the service and removes it from every runlevel on final removal only. Landed on agents, 2026-11-20.
     - [X] The completion message gives the step for the host's init system: install/install.sh prints `sudo addgroup "$USER" agent-harbor`, `sudo rc-update add ah-fs-snapshots-daemon default` and `sudo rc-service ah-fs-snapshots-daemon start` on Alpine, the systemd step elsewhere. Landed on agents, 2026-11-20.
-    - [ ] S4 step 7 (and step 5, and Linux Hot-Upgrade Requirements) say so once approved: draft D1 to D3 written 2026-11-20 for approval, not applied.
+    - [X] S4 step 7 (and step 5, and Linux Hot-Upgrade Requirements) say so: draft D1 to D3 (~/.local/state/voice-mgr/bpp-is-m6-spec-draft.md), Approved by Zahary Karadjov, 2026-11-21, applied to specs/Packaging.md 2026-11-21. D3's last sentence was amended for O1 (c): it says the OpenRC-side hot upgrade is planned under IS-M6 and not yet implemented, instead of stating the operator's restart as the lasting behaviour.
+    - [ ] Full OpenRC-side hot upgrade matching specs/Daemon-Hot-Upgrades.md as closely as OpenRC allows; spec text for approval. Operator answer O1 (c), Approved by Zahary Karadjov, 2026-11-21: beyond restart-on-upgrade, the privileged snapshot daemon on Alpine is replaced after a package upgrade without the operator's manual restart.
 
 *** Spec Changes
     - spec: specs/Packaging.md
       sections: Native Installation Flow (Linux) steps 5 and 7; Linux Hot-Upgrade Requirements
-      summary: The .apk installs the OpenRC service instead of the systemd units; the completion step on Alpine is addgroup, rc-update add and rc-service start; the OpenRC service's rendezvous, and that on Alpine the daemon is not replaced without the operator's restart.
-      approval: pending (IS-M6 draft D1 to D3)
+      summary: The .apk installs the OpenRC service instead of the systemd units; the completion step on Alpine is addgroup, rc-update add and rc-service start; the OpenRC service's rendezvous, and that until the OpenRC-side hot upgrade planned under IS-M6 is implemented the daemon on Alpine is not replaced without the operator's restart.
+      approval: Approved by Zahary Karadjov, 2026-11-21 (IS-M6 draft D1 to D3; D3's last sentence amended for O1 (c))
 
 *** Verification
     - test_name: just test-install-script-native-routes (completion step)
@@ -426,8 +427,8 @@
       status: pending (not run: needs the release packages and IS-M4's signed Alpine repository, or a local unsigned repository)
 
 *** Outstanding Tasks
-    - [ ] Operator approval of the spec draft D1 to D3 (S4 steps 5 and 7, Linux Hot-Upgrade Requirements).
-    - [ ] D3 records that on Alpine the privileged daemon is replaced only by the operator's restart (no socket activation, so no --idle-exit-after); decide whether that is accepted or needs a deliverable against specs/Daemon-Hot-Upgrades.md.
+    - [X] Operator approval of the spec draft D1 to D3 (S4 steps 5 and 7, Linux Hot-Upgrade Requirements): Approved by Zahary Karadjov, 2026-11-21.
+    - [X] D3 records that on Alpine the privileged daemon is replaced only by the operator's restart (no socket activation, so no --idle-exit-after); decide whether that is accepted or needs a deliverable against specs/Daemon-Hot-Upgrades.md. Decided O1 (c), Approved by Zahary Karadjov, 2026-11-21: a deliverable (the full OpenRC-side hot upgrade above).
 
 ** IS-M7: The macOS launcher matches the activation design
    :PROPERTIES:
@@ -452,11 +453,12 @@
 
 ** IS-M8: Public pages and specs name only routes that exist
    :PROPERTIES:
-   :status: in_progress
+   :status: completed
+   :completed: 2026-11-21
    :complexity: small
    :requires: linux
-   :note: Q5's page fixes written test-first on home-pc 2026-11-20, reviewed and landed on agents 2026-11-20; Q9's spec text is a draft awaiting approval
-   :next_steps: The operator's approval of the Q9 draft; a decision on the Windows install line (issue below).
+   :note: Q5's page fixes written test-first on home-pc 2026-11-20, reviewed and landed on agents 2026-11-20; Q9 (B), P1 (yes), H1 and W1 (b) Approved by Zahary Karadjov, 2026-11-21, applied 2026-11-21
+   :next_steps: None in IS-M8; the PowerShell installer is IS-M11.
    :END:
 
    Operator answer of 2026-11-20, item 7 (Q5, Q9). D8 and D11 landed
@@ -478,15 +480,29 @@
     - [X] Q5: the Homebrew tap name, get.agent-harbor.com/sh, Scoop and Winget, the rest of README.md around line 114, the docs site's remaining `nix profile install github:agent-harbor/agent-harbor`, and Release-Checklist's remaining Cachix mentions. Fixes that only correct facts may land; spec text comes back for approval.
       - Reviewed and landed on agents 2026-11-20. README.md: the tap is agent-harbor/tap (formula and cask), the APT/DNF lines (get.agent-harbor.com/sh, a bare `dnf install`) and the Scoop bucket give way to the install script, which adds the APT, YUM, Arch or Alpine repository; the upgrade pointer no longer names Home Manager or a docs page without that content. The docs site's installation page: Arch and Alpine added, the tap corrected, the Scoop and Winget section removed; the index and quickstart lists match. docs/Release-Checklist.md: the tap and the GHCR image under agent-harbor, not blocksense-network, and the Homebrew step as release.yml performs it. docs/Installing-And-Upgrading.md and docs/vm-setup-guide.md, internal pages, say that their product-flake commands need access to the internal repository.
       - Already done before IS-M8: the docs site's `nix profile install github:agent-harbor/agent-harbor` (D9 to D11) and Release-Checklist's Cachix lines (D7), both in 14a3d1c2fd8.
-      - Found on the way and recorded, not changed: =issues/2026-11-20-install-agent-harbor-com-windows-serves-the-posix-install-script-so-the-documented-powershell-install-fails.org= (the `irm https://install.agent-harbor.com/windows | iex` line on four pages; needs a decision). specs/Docs-Site-PRD.md still lists `scoop`, `winget` and `nix` as install routes (spec text, for approval).
-    - [ ] Q9: replace the specs/Cloud-VM-Base-Images.md:177 line that names install-nix.sh as the route seeding the VM image's tool closure (spec text for approval).
-      - Drafted 2026-11-20, awaiting approval. Nothing seeds the closure today: `install-nix.sh` and `seed-tools-closure.sh` were steps proposed in ah-vm-image-templates docs/layered-image-architecture.md and never written (not the installer's install/install-nix.sh, which answers Q4), and the image templates install only `ah`. The draft gives exact old and new text for two options.
+      - Found on the way and recorded: =issues/2026-11-20-install-agent-harbor-com-windows-serves-the-posix-install-script-so-the-documented-powershell-install-fails.org= (the `irm https://install.agent-harbor.com/windows | iex` line on four pages; decided W1 below). specs/Docs-Site-PRD.md listed `scoop`, `winget` and `nix` as install routes (corrected under P1 below).
+    - [X] Q9: replace the specs/Cloud-VM-Base-Images.md:177 line that names install-nix.sh as the route seeding the VM image's tool closure (spec text for approval).
+      - Drafted 2026-11-20 (~/.local/state/voice-mgr/bpp-is-m8-q9-spec-draft.md). Nothing seeds the closure today: `install-nix.sh` and `seed-tools-closure.sh` were steps proposed in ah-vm-image-templates docs/layered-image-architecture.md and never written (not the installer's install/install-nix.sh, which answers Q4), and the image templates install only `ah`.
+      - Option B, Approved by Zahary Karadjov, 2026-11-21, applied 2026-11-21: the row is dropped from §3's table, and a paragraph after the table says that no base image installs the agentic toolchain yet, that seeding a Nix profile at Packer time is proposed and not implemented, and what the templates and the dev-VM recipe install today.
+    - [X] P1: specs/Docs-Site-PRD.md § 2.2 names only the routes that exist, Approved by Zahary Karadjov, 2026-11-21, applied 2026-11-21: the install script at install.agent-harbor.com (macOS, and on Linux the native package with APT, DNF/YUM, Pacman on Arch or APK on Alpine), the Homebrew tap agent-harbor/tap, the services.agent-harbor NixOS module of github:agent-harbor/nixpkgs and the ghcr.io/agent-harbor/agent-harbor image; no scoop, winget or nix profile, and no `irm` line. Each checked against release.yml (the APT, YUM, Arch and Alpine repositories, stage-homebrew-tap-release-assets, the GHCR jobs) and install/ (install.sh's usage text and the NixOS module message in install/lib/common.sh).
+    - [X] H1: the Home Manager pointer stays removed (removed under Q5), Approved by Zahary Karadjov, 2026-11-21; nothing to change.
+    - [X] W1 (b), Approved by Zahary Karadjov, 2026-11-21: until the PowerShell installer ships (IS-M11), the `irm https://install.agent-harbor.com/windows | iex` line is removed from README.md, the docs site's index, quickstart and installation pages, and llms.txt and llms-full.txt (the repository root and the copies in apps/agent-harbor.com/public and apps/docs.agent-harbor.com/public), which now say that a PowerShell installer for Windows is coming. tests/public_pages_stale_routes_test.py rejects the line, with a comment that it may come back once the installer ships. The issue above stays open and points at IS-M11.
+
+*** Spec Changes
+    - spec: specs/Cloud-VM-Base-Images.md
+      sections: §3 Base-image contents
+      summary: The agentic-toolchain row, which named the never-written install-nix.sh and seed-tools-closure.sh, is replaced by a paragraph after the table: no base image installs the toolchain yet, and a Packer-time Nix profile is proposed, not implemented.
+      approval: Approved by Zahary Karadjov, 2026-11-21 (IS-M8 Q9, option B)
+    - spec: specs/Docs-Site-PRD.md
+      sections: 2.2 Three Ways to Get Started, Path 1
+      summary: The install routes are the install script (macOS; APT, DNF/YUM, Pacman and APK on Linux), the Homebrew tap agent-harbor/tap, the services.agent-harbor NixOS module of github:agent-harbor/nixpkgs and the ghcr.io/agent-harbor/agent-harbor image; scoop, winget, nix and the irm line are gone, and a Windows installer is planned.
+      approval: Approved by Zahary Karadjov, 2026-11-21 (IS-M8 P1 and W1 (b))
 
 *** Verification
     - test_name: just test-public-pages-stale-routes
       file: tests/public_pages_stale_routes_test.py
-      description: A search of README.md, llms.txt, llms-full.txt, apps/docs.agent-harbor.com and docs/ for the stale names. No page names github:agent-harbor/agent-harbor, get.agent-harbor.com/sh, Cachix, install-nix.sh, a Homebrew tap other than agent-harbor/tap, a Scoop bucket, a Winget package or ghcr.io/blocksense-network/agent-harbor. Five lines are allowed, each by file and exact line text with its reason: devenv's own `cachix.enable` option in a research note, and four product-flake commands on the internal pages docs/Installing-And-Upgrading.md (the Nix-built macOS app) and docs/vm-setup-guide.md. An allowance that matches no line fails. A fixture case shows every stale name is caught and an allowance excuses only its line. ci.yml's lint job runs it.
-      status: passing (written first: on 8aed4a97a69 it found 17 lines on README.md, the installation page and docs/Release-Checklist.md; on the pages before 14a3d1c2fd8 it found 24, including the product flake (5) and Cachix (2); all five cases pass on the staged tree, 2026-11-20)
+      description: A search of README.md, llms.txt, llms-full.txt, apps/docs.agent-harbor.com and docs/ for the stale names. No page names github:agent-harbor/agent-harbor, get.agent-harbor.com/sh, Cachix, install-nix.sh, a Homebrew tap other than agent-harbor/tap, a Scoop bucket, a Winget package, ghcr.io/blocksense-network/agent-harbor or (since 2026-11-21, W1 (b)) `irm https://install.agent-harbor.com/windows`. Five lines are allowed, each by file and exact line text with its reason: devenv's own `cachix.enable` option in a research note, and four product-flake commands on the internal pages docs/Installing-And-Upgrading.md (the Nix-built macOS app) and docs/vm-setup-guide.md. An allowance that matches no line fails. A fixture case shows every stale name is caught and an allowance excuses only its line. ci.yml's lint job runs it.
+      status: passing (written first: on 8aed4a97a69 it found 17 lines on README.md, the installation page and docs/Release-Checklist.md; on the pages before 14a3d1c2fd8 it found 24, including the product flake (5) and Cachix (2); all five cases pass on the staged tree, 2026-11-20; with the irm entry, all five pass on the tree of 2026-11-21, whose fixture case shows the irm line is caught)
       falsifying_mutation: Restoring `curl -fsSL https://get.agent-harbor.com/sh | sh` or `brew install metacraft-labs/metacraft/agent-harbor` to README.md, or removing the lint step, fails the test.
 
 ** IS-M9: Upgrades activate, the package formats agree, and the packages do not overlap
@@ -591,3 +607,115 @@
     - test_name: the Windows release build
       description: Builds with the gates; each gate is lifted only with the approved behaviour and its test.
       status: pending
+
+** IS-M11: Windows: irm https://install.agent-harbor.com/windows | iex installs the signed MSI
+   :PROPERTIES:
+   :status: in_progress
+   :priority: high
+   :complexity: large
+   :requires: linux, windows
+   :depends_on: the Windows signing secrets and one signed release (no certificate exists yet); a real arm64 build, for arm64 only
+   :next_steps: The operator obtains the signing certificate; the secrets are added per docs/contributors/how-to-add-windows-signing-secrets.md; a release dry run proves signing; the first signed release publishes the x64 MSI on channel 3 and gives the identity EKU, which is set in install/install.ps1; /windows then goes live by itself. Meanwhile: the Windows CI job against fixture MSIs (verify-install-script-windows), F1 to F3 on a Windows host, the channel-probe rows, publish-release.yml's Windows upload, and the remaining deliverables below.
+   :END:
+
+   Operator, 2026-11-21, verbatim: "I'd like to have the windows installer
+   script developed as soon as possible". A priority milestone, scheduled
+   ahead of the other non-blocking work in this plan. Closes, once live,
+   issues/2026-11-20-install-agent-harbor-com-windows-serves-the-posix-install-script-so-the-documented-powershell-install-fails.org
+   (option 2) and, with WQ1 (A),
+   issues/2026-11-13-the-github-release-repository-is-internal-so-channel-2-and-the-windows-installers-have-no-anonymous-source.org
+   (option 2). IS-M8 removed the documented `irm ... | iex` line; it comes
+   back when /windows goes live.
+
+   Decisions, Approved by Zahary Karadjov, 2026-11-21
+   (bpp-is-m11-powershell-installer-spec-draft.md, bpp-answers-2026-11-21b.md):
+   W1 to W11, WQ2 and WQ6 to WQ10 as drafted; WQ1 (A), signed MSIs at
+   downloads.agent-harbor.com/windows/v<ver>/ with a SHA256SUMS per version
+   and windows/latest/SHA256SUMS written last; WQ4, the publisher
+   O=Schelling Point Labs Inc plus the identity EKU. Changed by the operator:
+   WQ5, verbatim "support arm64": the installer installs the arm64 MSI once a
+   real arm64 build is published, and until then stops on arm64 with "no arm64
+   build is published yet". Signing, verbatim: "OK, I haven't obtained a
+   signing certificate yet. I will prioritise this work. Let's have everything
+   else prepared with the gap clearly acknowledged and with a proper runbook
+   prepared for adding the necessary secrets later. We will manage the
+   certificates for CI use with age".
+
+   *Gap, acknowledged: until the signing certificate exists, no release can be
+   installed through the script.* No release is signed, so none is published
+   on channel 3, windows/latest/SHA256SUMS answers 404, and the script stops at
+   its step 3. The script's publisher identity EKU is empty until the first
+   signed release, and an empty EKU refuses every MSI (fail closed).
+   Production keeps /windows undeployed until both exist.
+
+   *Release dependency, arm64:* the arm64 MSI is published only from a real
+   arm64 build. Today the x64 job's arm64 MSI carries x64 CLI binaries
+   (issues/2026-11-12-the-windows-x64-release-job-also-builds-and-publishes-arm64-installers-whose-cli-binaries-are-x64.org,
+   kept open until a real arm64 build ships), and build-windows-arm64 has never
+   completed on the eph-win-arm64 pool: the Windows-ARM guest sizing infra
+   change (operator answer of 2026-11-21 on bpp-windows-arm64-runner-question.md;
+   metacraft-pm issues/2026-11-12-m3-windows-arm-runner-vms-do-not-reach-ssh-in-300-s-and-eph-win-arm64-jobs-queue-for-hours.md)
+   gates it. No infra pull request for it was found on 2026-11-21. Once both
+   land, publish passes --include-arm64 to scripts/upload-windows-cloudflare.sh.
+
+   Found while drafting (2026-11-21), recorded as issues: the Windows
+   auto-update configuration names blocksense/agent-harbor; the macOS route
+   checks no DMG checksum; nothing registers the per-user startup service on
+   Windows.
+
+*** Deliverables
+    - [X] install/install.ps1 as specs/Packaging.md "Windows Install Script" specifies: Windows PowerShell 5.1 and PowerShell 7.2+ (TLS 1.2 added on 5.1 and restored), x64 and arm64 (arm64 stops with "no arm64 build is published yet" while SHA256SUMS names none), the SHA256SUMS release resolution, SHA-256 then Authenticode (O=, identity EKU, timestamp) before any msiexec, the per-user MSI with /qn /norestart /l*v, the WinFsp offer with its own pinned SHA-256 and publisher, the rerun prompt "Agent Harbor <version> is installed. Upgrade? [y/N]" and WQ10, -Version/-Yes/-DryRun/-Verbose/-Help and the AH_INSTALL_ variables with exit statuses 0, 1 and 2, the completion message (WQ8), logging, the proxy, and no exit or leftover definition under iex.
+    - [X] release.yml: the signing gate (scripts/windows-signing-gate.sh) in build-windows-x64 and build-windows-arm64: a release tag with the six secrets signs and must verify every installer Valid and timestamped (scripts/verify-windows-installer-signatures.ps1), a tag with only some fails, none warns and leaves the installers off channel 3; dry runs as before. Switches on when the secrets exist.
+    - [X] release.yml publish: scripts/upload-windows-cloudflare.sh writes windows/v<ver>/AgentHarbor-<ver>-x64.msi, windows/v<ver>/SHA256SUMS computed from the signed file, and last windows/latest/SHA256SUMS, only when build-windows-x64 reports signed; the x64 artifact is downloaded apart from dist/, so the arm64 job's same-named MSI cannot replace it.
+    - [X] scripts/bundle-install-script.sh writes install.ps1 (provenance substituted, ASCII, parsed by pwsh, production constants) and the _redirects rewrites /windows and /windows/ to /install.ps1 (200); --without-windows leaves both out.
+    - [X] The live switch: generate-install-script bundles --without-windows until windows/latest/SHA256SUMS answers 200 and install.ps1 holds an identity EKU, then deploys /windows and checks it with tests/install_script_windows_served_test.py. nix-ci.yml previews always carry /windows (with _headers) and check it.
+    - [X] Pester 5 in the dev shell with a fixed hash (nix/pester.nix, AH_PESTER_MODULE); pwsh was already there (nix/devshell.nix).
+    - [X] docs/contributors/how-to-add-windows-signing-secrets.md (the age files in the infra repository's GitHub governance root, the Azure Artifact Signing path, the first signed release's EKU) and docs/contributors/how-to-set-up-install-script-hosting.md.
+    - [X] Spec text W1 to W11 as approved, with the arm64 amendment and the signing gap (Spec Changes below).
+    - [ ] ci.yml verify-install-script-windows: the script under powershell.exe 5.1 and pwsh 7 against fixture MSIs signed in the job, served from 127.0.0.1, on [self-hosted, windows, x64], path-filtered to the script's files. Not written: it needs a Windows host to develop (WiX fixtures, a job certificate, signtool) and one of the two Windows slots per run; later step.
+    - [ ] scripts/check-public-channels.sh: the channel 3 Windows paths and the /windows content check (W2, W3). Left until the first signed release, or the probe would report LAGS on every release.
+    - [ ] .github/workflows/publish-release.yml (manual promotion) uploads the Windows MSIs too, once it can tell they are signed.
+    - [ ] scripts/collect-windows-artifacts.ps1 collects only the top-level installers (issue 2026-11-12, collect-windows-artifacts).
+    - [ ] The POSIX bundle under MINGW/MSYS points at the PowerShell line.
+    - [ ] Once live: the irm line returns to README.md and the docs site's pages, tests/public_pages_stale_routes_test.py drops its entry, install/README.md names install.ps1.
+    - [ ] arm64 (gated on the release dependency above): the arm64 MSI built only by build-windows-arm64, a PE-machine check of every file in it, its SHA256SUMS line (--include-arm64).
+    - [ ] WQ8: the MSI adds its CLI directory to the user Path, in msiWinFsp.cjs's project hook, with its contract test.
+    - [ ] Spec text not covered by W1 to W11, for approval: specs/Repository-Layout.md's install/ tree gains install.ps1.
+
+*** Spec Changes
+    - spec: specs/Packaging.md
+      sections: Overview (platform table); Public Release Channels rows 3 and 9; Not a public channel (Windows); Install Script Specification (intro, Installation Method Selection, new Windows Install Script, Error Handling, Testing); Windows Packaging (Code Signing, Distribution Formats); Installation Methods Summary
+      summary: The PowerShell installer at /windows installs the signed per-user MSI from channel 3 after SHA-256 and Authenticode checks; arm64 is supported and installs once an arm64 build is published, stopping with "no arm64 build is published yet" until then; a release tag with the signing secrets must sign, and no release is installable until the certificate exists; SHA256SUMS is published, latest last; /windows goes live with the first signed release.
+      approval: Approved by Zahary Karadjov, 2026-11-21 (bpp-is-m11-powershell-installer-spec-draft.md W1 to W11; WQ5 and the signing gap amended per bpp-answers-2026-11-21b.md)
+
+*** Verification
+    - test_name: just test-install-script-windows-unit
+      file: tests/install-script-windows/
+      description: Pester 5 under pwsh on Linux, written first: arguments and exit statuses, the AH_INSTALL_ variables, the -Version check, host detection (PowerShell edition and version, language mode, SYSTEM, build, native architecture, arm64 with and without an arm64 line), TLS 1.2 on 5.1 restored, SHA256SUMS parsing, checksum, retries and signature decisions with real X509 certificates, the fail-closed empty EKU, the existing-installation decisions and the exact POSIX prompt, WQ10, WinFsp, msiexec exit codes, -DryRun's ordered command list, the completion message (WQ8), and iex leaving the caller's session alive and unchanged; plus scripts/verify-windows-installer-signatures.ps1.
+      status: passing (written first: 153 of 154 failed against a skeleton script; 158 of 158 pass)
+      vacuity_guard: A fresh install runs the whole flow with every check passing and reaches the mocked msiexec; each refusal changes one thing in that set-up.
+      falsifying_mutation: Removing the SHA-256 comparison (3 fail), accepting any publisher (3 fail), exiting under iex (2 fail), dropping the arm64 stop (1 fails).
+      allowed_mocks: The registry, Get-AuthenticodeSignature, msiexec, the network, the console and ServicePointManager, each behind one function of the script; justified in the test file's header. Get-FileHash, the files and the certificates are real; the iex cases run the unmodified script in a child pwsh.
+    - test_name: just test-install-script-windows-served
+      file: tests/install_script_windows_served_test.py
+      description: The real bundler's _redirects rewrites /windows and /windows/ to /install.ps1 with 200 and keeps / on the POSIX bundle; install.ps1 is ASCII, PowerShell, production constants, parses; --without-windows leaves both out; a non-ASCII script is refused. With --base-url, the same against a deployment (release and preview).
+      status: passing (offline mode; against https://install.agent-harbor.com it fails today, 17 checks, because /windows serves the POSIX bundle, which is the issue it closes)
+    - test_name: just test-windows-release-publishing
+      file: tests/windows-release-publishing-test
+      description: The signing gate's four cases, and the channel 3 upload's order (MSI, versioned SHA256SUMS, latest last), cache headers, SHA256SUMS from the uploaded file, arm64 left out without --include-arm64, and its refusals, with a fake rclone.
+      status: passing (20 checks; 15 of 20 failed with the scripts absent)
+    - test_name: tests/install-script-ci-contract-test
+      description: ci.yml runs the three recipes above; the bundler and both deployments ship and check /windows; release.yml runs the gate and the upload.
+      status: passing (76 checks)
+    - test_name: ci.yml verify-install-script-windows
+      file: tests/install-script-windows-e2e/
+      description: On a self-hosted Windows x64 runner, under powershell.exe 5.1 and pwsh 7: the test build of the script installs, keeps, upgrades and refuses fixture MSIs signed in the job and served from 127.0.0.1; -DryRun changes nothing.
+      status: pending (not written; later step)
+    - test_name: release check: the live irm | iex on a fresh Windows runner
+      description: After publish, the served script installs the released MSI from channel 3 with -Yes; ah --version prints the tag's version.
+      status: pending (needs a signed release)
+
+*** Outstanding Tasks
+    - [ ] The signing certificate (operator), then the secrets per docs/contributors/how-to-add-windows-signing-secrets.md, a dry run, the first signed release, and $AhPublisherIdentityEku from it (F5).
+    - [ ] Confirm on a Windows host: F1 (the MSI is per user, under %LOCALAPPDATA%\Programs\Agent Harbor), F2 (a stable UpgradeCode and a MajorUpgrade), F3 (InstallLocation in the uninstall entry; the script falls back to %LOCALAPPDATA%\Programs\Agent Harbor). F4 was confirmed on Linux on 2026-11-21: winfsp-2.1.25156.msi has SHA-256 073a70e0...db9f7a and a DigiCert EV signature by O=NAVIMATICS LLC, timestamped (osslsigncode verify).
+    - [ ] The arm64 release dependency above.

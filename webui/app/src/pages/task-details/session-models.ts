@@ -137,15 +137,9 @@ export function createModelSwitchVM(
       return undefined;
     }
   };
-  const loadSpend = async () => {
-    const id = sessionId();
-    if (!service || !id) return;
-    try {
-      setSpend(await service.spendByModel(id));
-    } catch {
-      setSpend(null);
-    }
-  };
+  // The spend comes from the session's usage-summary stream, which the page feeds in
+  // (WPAR-AREQ1: one stream, no one-shot usage-summary read); null hides the table.
+  const applySpend = (rows: ModelSpend[] | null) => setSpend(rows);
 
   const agents = () => catalog()?.agents ?? [];
   const currentAgent = () => agents().find(a => a.id === catalog()?.current.agentId);
@@ -201,7 +195,6 @@ export function createModelSwitchVM(
       setCatalog(cat => (cat ? { ...cat, current: target } : cat));
       setStep('choose');
       setOpen(false);
-      void loadSpend();
     } catch (cause) {
       setStep(back);
       setError(message(cause));
@@ -215,7 +208,7 @@ export function createModelSwitchVM(
   return {
     available: () => !!service && service.available(),
     load,
-    loadSpend,
+    applySpend,
     catalog,
     spend,
     currentModel,

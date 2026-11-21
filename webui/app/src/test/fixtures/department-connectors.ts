@@ -237,7 +237,7 @@ export const EXECUTED_REFUND: ConnectorProposal = {
 /**
  * {@link PENDING_REFUND} as the server answers it after the WebUI rejected it
  * with feedback (operator decision Q: the local owner, proven by the desktop
- * app's GUI token; the WebUI's cookie does not decide).
+ * app's GUI token).
  */
 export const REJECTED_BY_WEBUI: ConnectorProposal = {
   ...PENDING_REFUND,
@@ -269,6 +269,16 @@ export const APPROVED_BY_WEBUI: ConnectorProposal = {
       attempts: 1,
     },
   },
+};
+
+/**
+ * {@link PENDING_REFUND} as the server answers it after the WebUI approved it
+ * in a plain browser (operator decision Q: the local owner, proven by the
+ * WebUI's session cookie from its own page) and the connector answered 2xx.
+ */
+export const APPROVED_IN_BROWSER: ConnectorProposal = {
+  ...APPROVED_BY_WEBUI,
+  decision: { subject: 'owner', at: '2026-11-20T09:00:00Z', credential: 'webui_session' },
 };
 
 // =============================================================================

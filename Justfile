@@ -4809,6 +4809,26 @@ test-nix-bundler-release-outputs:
 test-appimage-activation-channel-retired:
     @python3 -I "{{root-dir}}/tests/appimage_activation_channel_retired_test.py"
 
+# The Windows install script, install/install.ps1 (IS-M11): Pester 5 under pwsh
+# on Linux, with the Windows-only commands mocked behind the script's seams.
+# Needs the dev shell (pwsh, and AH_PESTER_MODULE from nix/pester.nix).
+test-install-script-windows-unit:
+    @pwsh -NoProfile -NonInteractive -File "{{root-dir}}/tests/install-script-windows/run-tests.ps1"
+
+# /windows of the bundle is the PowerShell script (IS-M11): the bundler's
+# install.ps1 and _redirects, or, with --base-url URL [--dist DIR], a live
+# deployment. Needs pwsh (the dev shell).
+#   just test-install-script-windows-served
+#   just test-install-script-windows-served --base-url https://install.agent-harbor.com
+test-install-script-windows-served *ARGS:
+    @python3 -I "{{root-dir}}/tests/install_script_windows_served_test.py" {{ARGS}}
+
+# The release's Windows signing gate and the channel 3 upload of the signed
+# MSIs (IS-M11): scripts/windows-signing-gate.sh and
+# scripts/upload-windows-cloudflare.sh, with a fake rclone. No network.
+test-windows-release-publishing:
+    @"{{root-dir}}/tests/windows-release-publishing-test"
+
 # Validate that the install script refuses an Intel Mac and requests the arm64 DMG on Apple Silicon.
 test-install-script-intel-macos:
     @"{{root-dir}}/tests/install-script-intel-macos-test"
@@ -5093,6 +5113,17 @@ test-portable-linux-aarch64-eval:
 # Linux-only package in them fails here and not in a release run.
 test-darwin-devshell-eval:
     @bash "{{root-dir}}/tests/darwin-devshell-eval-test"
+
+# Every repo-root assets/ file the WebUI imports must be copied into the hermetic
+# Nix WebUI build source (nix/webui-csr.nix), or the Nix build fails where the
+# ordinary one passes.
+test-webui-csr-assets-contract:
+    @bash "{{root-dir}}/tests/webui-csr-assets-contract"
+
+# notify must not resolve with macos_kqueue for macOS: ah-agents names
+# notify::FsEventWatcher, which kqueue removes (checked from Linux).
+test-notify-macos-backend-contract:
+    @bash "{{root-dir}}/tests/notify-macos-backend-contract"
 
 # Pin the memory budget of the three Linux arm64 release jobs (one compiler at a time).
 test-arm64-release-parallelism-contract:

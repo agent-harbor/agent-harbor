@@ -1,0 +1,73 @@
+#+TITLE: Seventeen ah-cli hosted tests fail with PlatformMigration after a hosted-executor test aborts in the same run
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-18
+  :observed_in: agent-harbor spend-otel @ 748910747c6
+  :area: crates/ah-cli/tests/hosted_executor_workspace.rs, crates/ah-cli/tests/wa1_workspace_catalog_e2e.rs, crates/ah-migrate (shared crypto executor posture)
+  :END:
+
+* Observed
+
+  Linux x86_64 (nixos-ci-bare-001), debug build, on the tree at
+  =748910747c6= with nothing uncommitted (and again with the uncommitted
+  Spend-Circuit-Breakers M5 round D change on top), in one =ah-cli= package
+  run:
+
+  1. =hosted_executor_workspace hosted_snapshots_seek_and_branches_run_on_the_parents_executor=
+     aborts with a stack overflow (test 5851 of 6813).
+  2. Every later hosted test of =ah-cli= then fails at its migration step:
+     the other 8 tests of =hosted_executor_workspace=
+     (=hosted_executor_workspace.rs:634=, "migrate and converge the hosted
+     catalog: PlatformMigration") and all 9 of =wa1_workspace_catalog_e2e=
+     (=wa1_workspace_catalog_e2e.rs:162=, "one-shot product + platform
+     migration: PlatformMigration"), the latter some 900 tests later.
+
+  This is the cascade recorded for =ah-rest-server='s =hosted_boot_pg= and
+  =hosted_rls_boot= (an aborted fixture skips its =HostedFixture= release and
+  leaves the shared crypto executor role drifted), now in =ah-cli='s two
+  hosted binaries, which those issues do not name. The same run of
+  =ah-rest-server= showed that cascade again: 25 =hosted_boot_pg= and 35
+  =hosted_rls_boot= tests after
+  =hosted_operation_progress_driver_acts_under_rls_and_refuses_integrations=
+  overflowed, as =issues/2026-11-12-hosted-boot-pg-agent-execution-routes-test-overflows-its-stack.org=
+  already records.
+
+* Expected
+
+  One test's abort does not fail tests in other binaries of the run. The
+  fixture's own comment in =hosted_rls_boot.rs=
+  (=aborted_hosted_rls_fixture_does_not_poison_the_shared_crypto_executor=)
+  states that intent for the server's hosted tests; =ah-cli='s hosted tests
+  share the same Postgres cluster and need the same guarantee.
+
+* Evidence
+
+  =just test-rust-package ah-cli --test-threads 8 --no-fail-fast=, 2026-11-18:
+
+  #+begin_example
+  SIGABRT [ 29.472s] (5851/6813) ah-cli::hosted_executor_workspace hosted_snapshots_seek_and_branches_run_on_the_parents_executor
+  FAIL [  3.686s] (5853/6813) ah-cli::hosted_executor_workspace hosted_task_graph_nodes_are_placed_and_the_graph_lives_on_the_executor
+    panicked at crates/ah-cli/tests/hosted_executor_workspace.rs:634:10:
+    migrate and converge the hosted catalog: PlatformMigration
+  FAIL [  3.407s] (6725/6813) ah-cli::wa1_workspace_catalog_e2e e2e_wa1_catalog_api_create_read_list
+    panicked at crates/ah-cli/tests/wa1_workspace_catalog_e2e.rs:162:10:
+    one-shot product + platform migration: PlatformMigration
+  #+end_example
+
+  Whether the =wa1= tests pass when run without the aborting test was not
+  checked (no tests were run for this record).
+
+* Suggested direction
+
+  Fix the overflow
+  (=issues/2026-11-18-ah-cli-daemon-rest-footprint-and-hosted-executor-tests-overflow-their-stack.org=),
+  and make the shared crypto executor posture repair itself, or each hosted
+  fixture own its role, so a later test does not inherit an earlier abort.
+
+* Related
+
+  - =issues/2026-11-13-hosted-boot-pg-tests-fail-after-the-first-in-a-run-on-origin-agents.org=
+  - =issues/2026-11-12-hosted-boot-pg-agent-execution-routes-test-overflows-its-stack.org=
+  - =issues/2026-11-17-hosted-rls-boot-badge-relations-test-overflows-its-stack.org=

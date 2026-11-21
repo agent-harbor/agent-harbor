@@ -11,7 +11,8 @@
 - AgentHarborFS FSKit / Interpose Mounts: `✓` ([`crates/agentharborfs-fskit-host`](../../crates/agentharborfs-fskit-host))
 - Private temporary directory per launch (MACSB-AREQ1): `✓` for `ah <agent>` and both approaches of `ah sandbox` ([`crates/ah-core/src/launch_temp_dir.rs`](../../crates/ah-core/src/launch_temp_dir.rs); the chroot approach's placement is `launch_private_temp_dir` in [`crates/ah-cli/src/sandbox.rs`](../../crates/ah-cli/src/sandbox.rs))
 - Capture listener and model egress under the network-denied default (MACSB-AREQ2): `✓` for `ah <agent>` ([`crates/ah-sandbox-macos/src/lib.rs`](../../crates/ah-sandbox-macos/src/lib.rs) `loopback_allow_rules`, [`crates/ah-cli/src/agent/model_egress.rs`](../../crates/ah-cli/src/agent/model_egress.rs)); `ah sandbox` keeps the plain `(deny network*)`
-- `~/Library/Logs` read-write (MACSB-AREQ3): `✓` for `ah <agent>` and `ah sandbox` approach 2 (`configure_macos_launcher` in [`crates/ah-cli/src/sandbox.rs`](../../crates/ah-cli/src/sandbox.rs)); ☐ for the chroot approach, whose view does not hold the host's logs ([issue](../../issues/2026-11-18-the-chroot-approach-of-ah-sandbox-on-macos-does-not-reach-the-hosts-library-logs.org))
+- `~/Library/Logs` read-write (MACSB-AREQ3): `✓` for `ah <agent>` and `ah sandbox` approach 2 (`configure_macos_launcher` in [`crates/ah-cli/src/sandbox.rs`](../../crates/ah-cli/src/sandbox.rs)); ☐ for the chroot approach, whose view does not hold the host's logs ([issue](../../issues/2026-11-18-the-chroot-approach-of-ah-sandbox-on-macos-does-not-reach-the-hosts-library-logs.org)); closed by [MACSB-AREQ4](#macsb-areq4-the-chroot-approach-chroots-into-the-whole-filesystem-agentharborfs-fskit-overlay-root-statusapproved) when that is implemented
+- Chroot into the whole-filesystem AgentHarborFS (FSKit) overlay root (MACSB-AREQ4): ☐ not implemented; approach 1 still chroots into a small staging root
 - Agent Harbor's own state hidden (§5.2): `✓` for `ah <agent>` and both approaches of `ah sandbox` (read and write denied, ancestors pinned against renaming: [`crates/ah-sandbox-macos/src/lib.rs`](../../crates/ah-sandbox-macos/src/lib.rs) `rename_pins_for_hidden_subpaths`; the `ah <agent>` set is `agent_harbor_hidden_state_paths` in [`crates/ah-cli/src/sandbox.rs`](../../crates/ah-cli/src/sandbox.rs)); the notification channel's hook, proxy-note and monitor endpoints are bound for `ah <agent>` only
 
 ---
@@ -236,7 +237,10 @@ workload's view. A workload there can create and write a `~/Library/Logs` of
 its own inside the chroot's staging root, and a nested `ah` can log there, but
 it can neither read nor write the host's logs. Read from the code, not run: the
 approach needs the root daemon
-([issue](../../issues/2026-11-18-the-chroot-approach-of-ah-sandbox-on-macos-does-not-reach-the-hosts-library-logs.org)). Operator decision of 2026-11-17, settling
+([issue](../../issues/2026-11-18-the-chroot-approach-of-ah-sandbox-on-macos-does-not-reach-the-hosts-library-logs.org)).
+The operator's decision of 2026-11-21 closes this gap by giving approach 1 the
+whole host view ([MACSB-AREQ4](#macsb-areq4-the-chroot-approach-chroots-into-the-whole-filesystem-agentharborfs-fskit-overlay-root-statusapproved)); this
+item stays ☐ until that is implemented. Operator decision of 2026-11-17, settling
 the "Logs" item of
 `issues/2026-11-13-a-sandboxed-agent-can-read-the-remote-server-api-keys-ah-stores-beside-the-user-config.org`.
 
@@ -259,6 +263,72 @@ Observed when it holds: a default sandboxed `ah <agent>` workload can create,
 read and append to a file under `~/Library/Logs`, including
 `agent-harbor.log`, without a Seatbelt `deny(1) file-write*`, and a nested
 `ah` inside the session starts and logs there. The paths of §5.2 stay hidden.
+
+### MACSB-AREQ4: The chroot approach chroots into the whole-filesystem AgentHarborFS (FSKit) overlay root `[status:approved]`
+
+☐ Not implemented. Approach 1 still chroots into the staging root
+`/tmp/ah-sandbox-chroot/sandbox-<pid>/` that holds only the sandbox tools,
+the working directory, the workspace and the interpose socket (§15, "High‑level
+flow (current implementation with chroot + Seatbelt)").
+
+Operator decision of 2026-11-21 (relayed by the campaign manager): "ah
+sandbox approach 1 (chroot) on macOS: make it chroot into the
+whole-filesystem AgentHarborFS (FSKit) overlay root now, as
+Local-Sandboxing-on-macOS.md's design describes (CLI creates the FSKit
+branch, passes the mount point, daemon chroots to it, drops privileges,
+applies Seatbelt, execs), instead of today's small staging root. That puts
+~/Library/Logs (and the rest of the host view) in the workload's view,
+closing MACSB-AREQ3's chroot gap". And: "never replace the operator's
+installed /Applications copy, and tell me first if a test needs an FSKit
+extension approval or any root step."
+
+`ah sandbox`'s approach 1 follows the flow of §10.0 "FSKit mount privilege
+considerations" and of §15 "High‑level flow (future with FSKit + ES)", steps
+2 to 4 and 6:
+
+1. The CLI, unprivileged, creates an AgentHarborFS FSKit branch whose root is
+   an overlay of the whole host filesystem, and binds it to a mount point.
+2. The CLI sends the mount point path in the launch request to the privileged
+   daemon.
+3. The daemon `chroot`s to that mount point, drops privileges to the
+   requesting user's UID and GID, applies the Seatbelt profile and `exec`s
+   the workload. It no longer builds a staging root (no copied sandbox tools,
+   no mirrored paths).
+4. The workload therefore sees the host's paths at their usual places,
+   `~/Library/Logs` included, through the overlay, and the Seatbelt profile
+   (the same `configure_macos_launcher` profile as approach 2, §5.2's hidden
+   set included) decides what it may read and write. MACSB-AREQ1's private
+   temporary directory and MACSB-AREQ3's `~/Library/Logs` grant hold there
+   as they hold for approach 2.
+5. At teardown the CLI unmounts the branch and the daemon releases the
+   session.
+
+Development and tests of this requirement:
+
+- The operator's installed `/Applications` copy of Agent Harbor is never
+  replaced, removed or re-signed; a test uses a bundle at another path.
+- Before a test needs an FSKit extension approval (activating or enabling the
+  AgentHarborFS extension in System Settings), or any root step (starting or
+  installing the root daemon, `sudo`, a LaunchDaemon), the operator is told
+  first, and the step waits for the operator.
+
+Rationale: the staging root gives the workload a view in which the host's
+paths, `~/Library/Logs` among them, do not exist, so a Seatbelt grant on them
+has nothing to act on (MACSB-AREQ3's chroot gap, and the
+[issue](../../issues/2026-11-18-the-chroot-approach-of-ah-sandbox-on-macos-does-not-reach-the-hosts-library-logs.org)).
+Chrooting into the overlay root is the design this spec already gives for
+FSKit isolation (§1, §10.0): the chroot makes the overlaid view appear at `/`,
+the overlay keeps the workload's writes off the host, and Seatbelt keeps the
+capability surface, so the host view comes back without giving up the
+confinement.
+
+Observed when it holds: with approach 1 selected
+(`AH_MACOS_SANDBOX_APPROACH=1`) and the AgentHarborFS FSKit extension
+active, a workload's `/` is the FSKit mount point (its mount table entry), it
+reads and appends to the host's `~/Library/Logs/agent-harbor.log`, a nested
+`ah` starts and logs there, its writes elsewhere stay in the branch, the paths
+of §5.2 stay hidden, and no `/tmp/ah-sandbox-chroot/sandbox-<pid>/` staging
+root is created.
 
 ---
 
@@ -639,7 +709,7 @@ Components
 
 - Privileged daemon (`ah-fs-snapshots-daemon`, runs as `root`): Receives launch requests via Unix domain socket; performs chroot, privilege drop (`setuid`/`setgid`), Seatbelt application, and workload execution. Manages PTY slave FD forwarding (received via `SCM_RIGHTS`), session socket multiplexing, and cleanup of chroot environments.
 
-- FSKit host app + filesystem extension: Provides AgentHarborFS overlay with per‑process branch binding and XPC control. (Future milestone: not yet integrated with daemon.)
+- FSKit host app + filesystem extension: Provides AgentHarborFS overlay with per‑process branch binding and XPC control. (Not yet integrated with daemon; approach 1 is to chroot into it, [MACSB-AREQ4](#macsb-areq4-the-chroot-approach-chroots-into-the-whole-filesystem-agentharborfs-fskit-overlay-root-statusapproved).)
 
 - Endpoint Security system extension: Subscribes to AUTH_OPEN, AUTH_EXEC, AUTH_SIGNAL, AUTH_TRACE/GET_TASK, AUTH_SOCKET_CONNECT, and AUTH_SOCKET_BIND; enforces policy and communicates with supervisor for approvals. (Future milestone: not yet implemented.)
 

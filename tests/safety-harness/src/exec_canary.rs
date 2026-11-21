@@ -250,6 +250,8 @@ pub fn arm(preflight: &VetoPreflight, layout: &VetoLayout<'_>) -> Result<ArmedVe
         sandbox_home: Some(layout.home),
         writable_roots: &writable,
         canary: preflight.deny_canary.then(|| self_test.canary()),
+
+        extra_canaries: &[],
     });
     let policy_summary = format!(
         "version {} workspace {} home {:?} writable {:?} canaries {:?}",

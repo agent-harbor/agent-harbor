@@ -14,6 +14,10 @@
 # step (see the milestone's Implementation Notes). The commands are written
 # from memory of each provider's CLI and have not been run.
 #
+# After a publication the operator records the image id with
+# build_release_artifacts.py --apply-ids (offline; the plan ends by printing
+# that step too).
+#
 # Exit status: 0 on a printed plan, 2 on invalid arguments or without --dry-run.
 set -euo pipefail
 
@@ -90,3 +94,5 @@ digitalocean)
   ;;
 *) die "--provider must be one of aws gcp azure oci hetzner digitalocean" ;;
 esac
+echo "# then record the published id: put it in an ids file (schema agent-harbor.cloud-launchers.image-ids.v1)"
+echo "# and run: python3 -I packaging/cloud-launchers/release/build_release_artifacts.py --apply-ids <ids.json>"

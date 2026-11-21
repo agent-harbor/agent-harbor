@@ -62,10 +62,9 @@ Install the single `ah` binary on macOS, Linux, or Windows:
 ```bash
 # macOS and Linux
 curl -fsSL https://install.agent-harbor.com | sh
-
-# Windows (PowerShell)
-irm https://install.agent-harbor.com/windows | iex
 ```
+
+A PowerShell installer for Windows is coming; it is not published yet.
 
 Authenticate to `agent-harbor.com` (or your self-hosted hub):
 

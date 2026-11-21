@@ -2095,6 +2095,10 @@ mod tests {
         let app = base.path().join("app");
         fs::create_dir_all(app.join("src")).unwrap();
         fs::write(app.join("src/main.txt"), b"APP-BYTES").unwrap();
+        // The symbolic link is Unix-only: creating one on Windows needs
+        // `SeCreateSymbolicLinkPrivilege` (or Developer Mode), which a test
+        // host does not have. The rest of the layer checks run everywhere.
+        #[cfg(unix)]
         std::os::unix::fs::symlink("/etc/hostname", app.join("link")).unwrap();
         let cache = base.path().join("cache");
         fs::create_dir_all(&cache).unwrap();
@@ -2136,6 +2140,7 @@ mod tests {
             first.iter().any(|(p, _)| p == "app/src/main.txt"),
             "{first:?}"
         );
+        #[cfg(unix)]
         assert!(
             first.iter().any(|(p, t)| p == "app/link" && *t == tar::EntryType::Symlink),
             "{first:?}"

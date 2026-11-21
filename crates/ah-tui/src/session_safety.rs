@@ -63,7 +63,10 @@ use ah_recorder::agent_shell::{self, route_agent_shell};
 use ah_recorder::enforcement_self_test::{
     DEFAULT_CANARY_TIMEOUT, EnforcementSelfTest, SelfTestOutcome,
 };
-use ah_recorder::safety_prompt_gate::{SafetyPromptGate, VetoEndpoint};
+use ah_recorder::propagation_self_test::{
+    DEFAULT_ROUTE_TIMEOUT, PropagationSelfTest, PropagationSelfTestConfig,
+};
+use ah_recorder::safety_prompt_gate::{CommandDelivery, SafetyPromptGate, VetoEndpoint};
 use tracing::{info, warn};
 
 use crate::record::RecordArgs;
@@ -104,6 +107,13 @@ impl std::fmt::Debug for SafetyPromptNotifierHandle {
 /// measurements on the same session the gate reads.
 pub const SESSION_STATE_DIR_ENV: &str = "AH_SESSION_STATE_DIR";
 
+/// The name that says a session's commands are delivered to another host
+/// (`ah_cli::remote`'s command-exec selection hook). A session that carries
+/// it runs its commands where no hook latched this session's veto, so the
+/// gate parks whatever this session measured locally
+/// (`specs/Agent-Safety-Prompts.md` § "Commands not routed").
+pub const REMOTE_COMMAND_EXEC_SOCKET_ENV: &str = "AH_REMOTE_COMMAND_EXEC_SOCKET";
+
 /// Everything this session's safety machinery needs, prepared before the
 /// agent starts.
 pub struct SessionSafety {
@@ -124,6 +134,20 @@ pub struct SessionSafety {
     /// The prepared canary, held so the self-test can run it once the child
     /// environment is final.
     self_test: EnforcementSelfTest,
+    /// The prepared inline-shell routes, held for the same reason: the
+    /// propagation half runs from the agent's own shell with the child's own
+    /// environment (`ah_recorder::propagation_self_test`).
+    propagation: Option<PropagationSelfTest>,
+    /// Where this session says its commands are delivered. Derived from the
+    /// child's own environment: a session that carries Agent Harbor's remote
+    /// command-exec socket runs its commands where no hook latched this
+    /// session's veto.
+    command_delivery: CommandDelivery,
+    /// Whether this recorder started its launcher **with a sandbox requested
+    /// on the launcher's command line**, which is the only case in which the
+    /// sandbox probe's record counts
+    /// ([`sandbox_requested_on_command_line`]).
+    sandbox_requested: bool,
     /// The verdict this process measured, once it has. Handed to the gate
     /// directly rather than read back from the session's record.
     measured_veto: Option<SelfTestOutcome>,
@@ -321,18 +345,63 @@ impl SessionSafety {
             }
         };
 
+        // The propagation half: one canary per inline-shell route an accepted
+        // prompt can take, planned from the agent's own shell and the `PATH`
+        // the agent's own commands will search. A host where this cannot be
+        // prepared is a session with no propagation verdict, which parks the
+        // alternative rather than failing the session.
+        let search_path = child_path(&args.env_vars);
+        let propagation = match PropagationSelfTest::prepare(&PropagationSelfTestConfig {
+            canary_dir: &state_dir,
+            agent_shell: &shell,
+            search_path: search_path.as_deref(),
+            removal_program: None,
+        }) {
+            Ok(prepared) => Some(prepared),
+            Err(e) => {
+                warn!(
+                    error = %e,
+                    "could not prepare this session's propagation self-test; a safety prompt \
+                     can then only be accepted on write confinement"
+                );
+                None
+            }
+        };
+
         let writable_roots = session_writable_roots(
             workspace_root,
             tmpdir_for_child(&args.env_vars).as_deref(),
             &scratch_dirs(args, &state_dir),
             &tool_caches(args),
         );
+        // Every route's canary is declared on the policy too: a route whose
+        // canary the policy does not promise to refuse measures nothing.
+        let route_canaries =
+            propagation.as_ref().map(PropagationSelfTest::canaries).unwrap_or_default();
         let policy = RemovalPolicy::for_session(&SessionPolicyInputs {
             workspace_root,
             sandbox_home: agent_home(args).as_deref(),
             writable_roots: &writable_roots,
             canary: Some(self_test.canary()),
+            extra_canaries: &route_canaries,
         });
+        // Where the commands go. The gate cannot derive it, so the recorder
+        // states it from the one channel that says so: the child's own
+        // environment. `AH_REMOTE_COMMAND_EXEC_SOCKET` is how a session
+        // routes a command to another host (`ah_cli::remote`), and a command
+        // delivered there runs where no hook latched this session's veto.
+        let command_delivery = if child_env_value(&args.env_vars, REMOTE_COMMAND_EXEC_SOCKET_ENV)
+            .is_some_and(|value| !value.is_empty())
+        {
+            CommandDelivery::Routed
+        } else {
+            CommandDelivery::Local
+        };
+        // And whether the launcher this recorder is about to start was asked
+        // for a sandbox. That is the channel the agent — started later, and
+        // inside — cannot reach, and it is what decides whether the probe's
+        // record is read at all.
+        let sandbox_requested = sandbox_requested_on_command_line(&args.command, &args.args);
         info!(
             workspace = %workspace_root.display(),
             writable_roots = writable_roots.len(),
@@ -349,6 +418,9 @@ impl SessionSafety {
             shell_routing,
             socket: socket.to_path_buf(),
             self_test,
+            propagation,
+            command_delivery,
+            sandbox_requested,
             measured_veto: None,
             headless_socket: headless_socket.map(Path::to_path_buf),
             #[cfg(unix)]
@@ -524,6 +596,38 @@ impl SessionSafety {
                 return None;
             }
         };
+        // The second verdict of the same self-test: the inline-shell routes
+        // an accepted prompt can take, each started from the agent's own
+        // shell with the child's own environment. A session whose routes
+        // could not be run has no propagation verdict, which parks that
+        // alternative rather than claiming it.
+        let outcome = match &self.propagation {
+            Some(propagation) => {
+                let make = |argv: &[std::ffi::OsString]| {
+                    let mut command = std::process::Command::new(&argv[0]);
+                    command.args(&argv[1..]);
+                    for (name, value) in child_env {
+                        command.env(name, value);
+                    }
+                    command
+                };
+                match propagation.run(make, DEFAULT_ROUTE_TIMEOUT) {
+                    Ok(verdict) => {
+                        if verdict.propagation_live {
+                            info!(reason = %verdict.reason, "propagation self-test");
+                        } else {
+                            warn!(reason = %verdict.reason, "propagation self-test");
+                        }
+                        outcome.with_propagation(&verdict)
+                    }
+                    Err(e) => {
+                        warn!(error = %e, "the propagation self-test could not be run");
+                        outcome
+                    }
+                }
+            }
+            None => outcome,
+        };
         if outcome.veto_live {
             info!(summary = %outcome.summary(), "enforcement self-test");
         } else {
@@ -560,7 +664,9 @@ impl SessionSafety {
             &self.session_id,
             self.safety_prompts_enabled,
         )
-        .with_veto_endpoint(VetoEndpoint::new(&self.socket, &self.session_id));
+        .with_veto_endpoint(VetoEndpoint::new(&self.socket, &self.session_id))
+        .with_command_delivery(self.command_delivery)
+        .with_sandbox_requested(self.sandbox_requested);
         match &self.measured_veto {
             Some(outcome) => gate.with_measured_veto(outcome.clone()),
             // No self-test was run — because the shim is not injected, or it
@@ -635,6 +741,36 @@ fn child_path(env_vars: &[String]) -> Option<std::ffi::OsString> {
     child_env_value(env_vars, "PATH")
         .map(std::ffi::OsString::from)
         .or_else(|| std::env::var_os("PATH"))
+}
+
+/// Whether the command line this recorder is about to start **asks for a
+/// filesystem sandbox**.
+///
+/// `specs/Agent-Safety-Prompts.md` § "How each condition is established",
+/// condition 3: the sandbox probe's record is read only for a launcher the
+/// recorder started with a sandbox requested on the launcher's command line.
+/// That channel is this argv, which the recorder writes before the agent
+/// exists; the agent, started later and inside, cannot reach it. For every
+/// other session the record is not read, because the directory it sits in is
+/// one an unsandboxed agent — running as the operator's user — can write.
+///
+/// The request has to be **positive**. A launcher that would build a sandbox
+/// by default without saying so does not count: "nobody said" is a way of not
+/// knowing, and every way of not knowing parks. `--no-sandbox` anywhere on
+/// the line settles it the other way whatever else it says.
+fn sandbox_requested_on_command_line(command: &str, args: &[String]) -> bool {
+    let words = std::iter::once(command).chain(args.iter().map(String::as_str));
+    let mut requested = false;
+    for word in words {
+        // A `--flag=value` spelling carries its value in the same word.
+        let name = word.split_once('=').map_or(word, |(name, _)| name);
+        match name {
+            "--no-sandbox" => return false,
+            "--sandbox" | "--sandbox-type" | "--sandbox-mode" => requested = true,
+            _ => {}
+        }
+    }
+    requested
 }
 
 /// The home the session's agent is really presented, in the order of how
@@ -1358,5 +1494,62 @@ mod tests {
         // answer is the documented fallback.
         assert_eq!(child_shell(&["SHELL=sh".to_string()]), child_shell(&[]));
         assert!(child_shell(&[]).is_absolute());
+    }
+
+    /// The sandbox probe's record counts only for a launcher this recorder
+    /// started with a sandbox **positively** requested on its command line.
+    ///
+    /// The point of the term is that the channel is this argv, which the
+    /// agent cannot reach. So a line that says nothing does not count — not
+    /// even when the launcher it names would build a sandbox by default —
+    /// and `--no-sandbox` settles it the other way whatever else it says.
+    ///
+    /// @tag safety-prompts
+    /// @spec specs/Agent-Safety-Prompts.md § "How each condition is established"
+    #[test]
+    fn only_a_positively_requested_sandbox_lets_the_probes_record_count() {
+        let argv =
+            |words: &[&str]| words.iter().map(|word| (*word).to_string()).collect::<Vec<_>>();
+        for words in [
+            vec!["ah", "agent", "start", "--sandbox", "claude"],
+            vec!["ah", "agent", "start", "--sandbox-type", "local"],
+            vec!["ah", "agent", "start", "--sandbox-mode=static"],
+        ] {
+            let args = argv(&words[1..]);
+            assert!(
+                sandbox_requested_on_command_line(words[0], &args),
+                "{words:?} asks for a sandbox"
+            );
+        }
+        for words in [
+            // Nobody said. `ah agent start` would build one by default, and
+            // that is exactly the case this term refuses to read a record
+            // for: the line Agent Harbor wrote does not say so.
+            vec!["ah", "agent", "start", "claude"],
+            vec!["bash", "-lc", "claude"],
+            // Said, then unsaid.
+            vec![
+                "ah",
+                "agent",
+                "start",
+                "--sandbox",
+                "--no-sandbox",
+                "claude",
+            ],
+            vec![
+                "ah",
+                "agent",
+                "start",
+                "--no-sandbox",
+                "--sandbox",
+                "claude",
+            ],
+        ] {
+            let args = argv(&words[1..]);
+            assert!(
+                !sandbox_requested_on_command_line(words[0], &args),
+                "{words:?} does not ask for a sandbox"
+            );
+        }
     }
 }

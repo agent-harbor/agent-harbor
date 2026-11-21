@@ -180,8 +180,8 @@ pub use reset::{HttpResetAdapter, ResetAction, ResetOutcome};
 pub use rotation::{RotationState, advance_and_save, load_rotation_state, save_rotation_state};
 pub use selection::{
     ADMISSION_DEFERRED_CAUSE, AdmissionInputs, AdmissionWait, AdmittedSelection, LaunchClass,
-    SHIPPED_MAX_CONCURRENT_PER_ACCOUNT, SlotAdmission, gate_input_from_limits,
-    reset_ordering_decided_admitted, select_assignments_admitted,
+    SHIPPED_MAX_CONCURRENT_PER_ACCOUNT, SlotAdmission, WEEKLY_ADMISSION_DEFERRED_CAUSE,
+    gate_input_from_limits, reset_ordering_decided_admitted, select_assignments_admitted,
     select_assignments_admitted_with_repo_policy,
 };
 pub use selection::{

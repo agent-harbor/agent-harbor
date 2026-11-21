@@ -262,6 +262,18 @@ jobs:
       - name: Verify CI runs the served install script
         run: just test-install-script-ci-contract
 
+      # The Windows install script (IS-M11): Pester under the dev shell's pwsh,
+      # the /windows rewrite of the bundle, and the release's signing gate and
+      # channel 3 upload. No Windows host, no network.
+      - name: Verify the Windows install script (Pester)
+        run: just test-install-script-windows-unit
+
+      - name: Verify the bundle serves the Windows install script at /windows
+        run: just test-install-script-windows-served
+
+      - name: Verify the Windows signing gate and the channel 3 upload
+        run: just test-windows-release-publishing
+
       - name: Verify the public pages name only install routes that exist
         run: just test-public-pages-stale-routes
 
@@ -291,6 +303,12 @@ jobs:
 
       - name: Verify the macOS dev shells evaluate
         run: just test-darwin-devshell-eval
+
+      - name: Verify the Nix WebUI build source carries the repo-root assets
+        run: just test-webui-csr-assets-contract
+
+      - name: Verify notify keeps its FSEvents backend on macOS
+        run: just test-notify-macos-backend-contract
 
       - name: Verify the macOS release bundles the prebuilt codex and sets a time limit
         run: just test-macos-release-codex-contract

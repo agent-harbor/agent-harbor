@@ -93,7 +93,7 @@ function trip(atMs: number) {
     hard_limit_percent: 100,
     suggested_top_up: 20_000 + 1_250_000,
     tripped_at_ms: atMs,
-    timestamp: Math.floor(atMs / 1000),
+    timestamp: atMs,
   };
 }
 

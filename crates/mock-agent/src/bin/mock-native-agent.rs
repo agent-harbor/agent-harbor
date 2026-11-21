@@ -218,7 +218,9 @@ fn redirected_provider_addresses() -> Result<Vec<SocketAddr>> {
 }
 
 /// File-name stem of the command-trace shim library in either of its builds
-/// (`libah_command_trace_shim.{so,dylib}` and the `_static` variant).
+/// (`libah_command_trace_shim.{so,dylib}` and the `_static` variant). Looked
+/// for on Linux and macOS only.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 const SHIM_LIBRARY_STEM: &str = "libah_command_trace_shim";
 
 /// Whether the command-trace shim is mapped into this process: on Linux a

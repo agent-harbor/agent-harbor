@@ -1,0 +1,55 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! **The repository state fetcher** (`specs/Repository-State-Fetcher.md`;
+//! milestone RSF-M1).
+//!
+//! One component of the daemon (and of a server) fetches the remotes of the
+//! workspaces it knows into bare mirrors — never into the user's checkouts —
+//! and publishes a **model** of each remote: its branches and their tips, its
+//! default branch and that branch's tip, and when each was last confirmed.
+//! Features that need repository state read the model and subscribe to its
+//! change notifications instead of fetching on their own.
+//!
+//! * [`git`] runs Git: the URL policies ([`RepositoryUrlPolicy`]), the
+//!   multi-tenant anonymous environment and the single-tenant no-prompt
+//!   environment, with per-process time limits. Moved here from the
+//!   workspace feed (`ah_rest_server::workspace_feed`), which uses it.
+//! * [`egress`] vets and pins a multi-tenant fetch's network destination
+//!   (also moved from the workspace feed).
+//! * [`remote`] reads a checkout's remote read-only and identifies it, so one
+//!   repository named by several checkouts, workspaces or URL forms has one
+//!   mirror per organization.
+//! * [`mirror`] is the pluggable mirror location ([`MirrorLocation`]) with the
+//!   daemon-owned bare mirrors ([`DaemonMirrors`]).
+//! * [`round`] parses a probe and classifies failures; [`RepositoryFetcher`]
+//!   runs rounds, commits each one's model change in one transaction
+//!   (`ah_local_db::RepositoryFetcherStore`) and then notifies
+//!   ([`RepositoryEvent`]).
+//!
+//! RSF-M1 is delivered in stages: this crate has the first (Git, mirrors,
+//! rounds, the model). The repository set and scheduler, consumer interests
+//! and retained commits, `MirrorReader`, the Reprobuild clone-cache location
+//! and the configuration keys follow.
+
+#![deny(clippy::unwrap_used, clippy::expect_used)]
+
+pub mod egress;
+mod fetcher;
+pub mod git;
+pub mod mirror;
+pub mod remote;
+pub mod round;
+
+pub use egress::{Egress, FETCH_ALLOW_KEY, MIN_PINNING_GIT, RemoteTarget};
+pub use fetcher::{
+    BranchChange, Change, FetcherSettings, RemoteChanged, RemoteSpec, RemoteStatusChanged,
+    RepositoryEvent, RepositoryFetcher, RoundReport,
+};
+pub use git::{
+    ANONYMOUS_GIT_PASSED_VARIABLES, ANONYMOUS_GIT_SSH_COMMAND, GitFailure, GitFailureKind,
+    GitRunner, NETWORK_GIT_ALLOW_PROTOCOL, NETWORK_PROTOCOL_ALLOW_LIST, NETWORK_URL_SCHEMES,
+    RepositoryUrlPolicy, check_network_url,
+};
+pub use mirror::{DaemonMirrors, LockOutcome, Mirror, MirrorFilter, MirrorLocation};
+pub use remote::RemoteKey;

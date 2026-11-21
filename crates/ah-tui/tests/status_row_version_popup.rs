@@ -360,10 +360,12 @@ impl SilentListener {
     }
 
     fn unix(path: &std::path::Path) -> Self {
-        let listener = tokio::net::UnixListener::bind(path).expect("bind");
+        // The daemon's control endpoint: a Unix socket, a named pipe on
+        // Windows (`ah_ipc`).
+        let mut listener = ah_ipc::IpcListener::bind(path).expect("bind");
         let task = tokio::spawn(async move {
             let mut held = Vec::new();
-            while let Ok((stream, _)) = listener.accept().await {
+            while let Ok(stream) = listener.accept().await {
                 held.push(stream);
             }
         });
@@ -738,8 +740,27 @@ async fn replay_popup(
 /// Negative controls: a recording whose event carries the `latest`
 /// stand-in, one without the event, one without usage records, and the live
 /// recorder's popup, which has no note.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_replay_popup_reads_the_recorded_agent_version() {
+///
+/// The body runs on the stack `ah` gives its entrypoint
+/// (`ah_core::async_entrypoint::ENTRYPOINT_STACK_BYTES`), not on the 2 MiB
+/// test thread `#[tokio::test]` would `block_on` it on, which its future
+/// overflows in a debug build on Windows (the overflow is on that thread, not
+/// on a worker). The runtime's workers keep tokio's default stack, as `ah`'s
+/// own do.
+#[test]
+fn the_replay_popup_reads_the_recorded_agent_version() {
+    ah_core::async_entrypoint::run_on_entrypoint_stack("replay-popup-test", || {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("build the test's tokio runtime")
+            .block_on(replay_popup_reads_the_recorded_agent_version())
+    })
+    .expect("spawn the thread the test runs on");
+}
+
+async fn replay_popup_reads_the_recorded_agent_version() {
     let mut log = TestLog::new("the_replay_popup_reads_the_recorded_agent_version");
     let dir = tempfile::tempdir().expect("tempdir");
     let hub = RestHarness::start(Arc::new(TestTaskController::new())).await;

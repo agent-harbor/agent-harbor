@@ -125,16 +125,66 @@ pub struct SelfTestOutcome {
     pub sip_protects_restricted_files: Option<bool>,
     /// When the self-test ran (RFC 3339).
     pub checked_at: String,
+    /// The **second** verdict of the same self-test: every inline-shell route
+    /// an accepted prompt can take keeps its children under this session's
+    /// veto (`crate::propagation_self_test`, and
+    /// `specs/Command-Execution-Tracing.md` § 8).
+    ///
+    /// This is what lets the gate accept a session whose writes are not
+    /// confined, so `#[serde(default)]` matters in the fail-closed direction:
+    /// a record written before this field existed reads back as **not**
+    /// propagation-live, which parks.
+    #[serde(default)]
+    pub propagation_live: bool,
+    /// Why, naming the failing route when there is one. Empty on a record
+    /// that predates the propagation half.
+    #[serde(default)]
+    pub propagation_reason: String,
+    /// Every route, present or absent, with what it measured.
+    #[serde(default)]
+    pub propagation_routes: Vec<crate::propagation_self_test::PropagationRouteOutcome>,
+    /// When the routes were measured (RFC 3339), when they were.
+    #[serde(default)]
+    pub propagation_checked_at: Option<String>,
 }
 
 impl SelfTestOutcome {
     /// A one-line summary for a log or a notification.
     pub fn summary(&self) -> String {
         format!(
-            "veto {}: {}",
+            "veto {}, propagation {}: {}",
             if self.veto_live { "live" } else { "NOT live" },
+            if self.propagation_live {
+                "live"
+            } else {
+                "NOT live"
+            },
             self.reason
         )
+    }
+
+    /// Fold the propagation half's verdict into this outcome.
+    ///
+    /// The two halves are one record because they are one measurement of one
+    /// session: the gate reads both from the same place and places both by
+    /// the same freshness rule.
+    #[must_use]
+    pub fn with_propagation(
+        mut self,
+        verdict: &crate::propagation_self_test::PropagationVerdict,
+    ) -> Self {
+        self.propagation_live = verdict.propagation_live;
+        self.propagation_reason = verdict.reason.clone();
+        self.propagation_routes = verdict.routes.clone();
+        self.propagation_checked_at = Some(verdict.checked_at.clone());
+        self
+    }
+
+    /// How many inline-shell routes were present on the host that measured
+    /// this.
+    #[must_use]
+    pub fn propagation_routes_measured(&self) -> usize {
+        self.propagation_routes.iter().filter(|route| route.present).count()
     }
 }
 
@@ -378,6 +428,13 @@ impl EnforcementSelfTest {
                 .map(|rejection| rejection.describe(&self.shell)),
             sip_protects_restricted_files: exec_image_compat::sip_protects_restricted_files(),
             checked_at: chrono::Utc::now().to_rfc3339(),
+            // The propagation half is a separate run of separate routes, so
+            // it is folded in by `with_propagation` rather than guessed at
+            // here. Left false, which parks.
+            propagation_live: false,
+            propagation_reason: String::new(),
+            propagation_routes: Vec::new(),
+            propagation_checked_at: None,
         }
     }
 
@@ -463,7 +520,11 @@ fn os_bytes(value: &std::ffi::OsStr) -> &[u8] {
 
 /// A per-run nonce: the time and the process, hex-encoded. Not a secret — it
 /// only has to make two canaries different.
-fn nonce() -> String {
+///
+/// `pub(crate)` because the propagation half of the self-test
+/// (`crate::propagation_self_test`) names one canary per route and must draw
+/// them from the same source, or two routes could share a nonce.
+pub(crate) fn nonce() -> String {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|since| since.as_nanos())

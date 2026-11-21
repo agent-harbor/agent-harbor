@@ -17,6 +17,11 @@
     "   again by its command, the first `commands` regex that matches wins, else",
     "   `command`. A shell call's file is the first `commandPaths` capture (base64",
     "   decoded when it says so). Other `types` entries name their category.",
+    "   A shell call is titled as Claude Code titles its own (`verbs.command`,",
+    "   `Bash(cargo test)`), or by the file a `commandPaths` rule names, with its",
+    "   category's verb (`Read(Cargo.toml)` for `cat Cargo.toml`), never by the",
+    "   raw tool name (Codex's `exec_command`). A run names a shell call by its",
+    "   category's verb.",
     "2. Merge the events that report one fact (`merge`, in order): the events of",
     "   one tool call id; a `tool_execution` the recorder observed for a command",
     "   a `tool_use` already ran (same command within `windowMs`); a `file_edit`",
@@ -154,7 +159,10 @@
     "done": "Done ({parts})",
     "parts": { "toolUses": "{n} tool use{s}", "tokens": "{k} tokens", "duration": "{duration}" }
   },
+  "verbs": { "read": "Read", "search": "Search", "edit": "Edit", "command": "Bash" },
   "commandPaths": [
+    { "match": "^\\s*(?:cat|head|tail|nl|bat|less)\\s+(?:-[A-Za-z0-9]+\\s+(?:\\d+\\s+)?)*[\"']?([^\"'\\s|;&<>]+)[\"']?\\s*$" },
+    { "match": "^\\s*sed\\s+-n\\s+[\"'][^\"']*[\"']\\s+[\"']?([^\"'\\s|;&<>]+)[\"']?\\s*$" },
     {
       "match": "base64\\.b64decode\\(sys\\.argv\\[1\\]\\)[\\s\\S]*?'\\s+'([A-Za-z0-9+/=]+)'",
       "decode": "base64"

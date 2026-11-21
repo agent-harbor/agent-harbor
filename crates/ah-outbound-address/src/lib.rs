@@ -6,9 +6,10 @@
 //! (`specs/Hosted-Tenant-Isolation.md` § "The server's network position").
 //!
 //! When the server fetches a URL a tenant (or an organization admin) supplied
-//! — a workspace feed sweep of a tenant's repository
-//! ([`crate::workspace_feed`]), the GitLab install flow's token exchange
-//! ([`crate::handlers::gitlab_oauth`]) — the request leaves from the server's
+//! — a workspace feed sweep or a repository fetcher round of a tenant's
+//! repository (`ah-repository-fetcher`, used by `ah_rest_server::workspace_feed`),
+//! the GitLab install flow's token exchange
+//! (`ah_rest_server::handlers::gitlab_oauth`) — the request leaves from the server's
 //! network position, which reaches what no tenant should: loopback services,
 //! the private network the server runs in, an internal anonymous Git server,
 //! the cloud instance-metadata service at `169.254.169.254`. A fetch that
@@ -32,6 +33,10 @@
 //!   caller must then connect to the addresses it returns and nothing else
 //!   (it *pins* the connection), or a DNS answer that changes between the
 //!   check and the connection — DNS rebinding — would bypass the check.
+//!
+//! The policy lives in its own crate (it was `ah_rest_server::outbound_address`,
+//! which still re-exports it) so the repository state fetcher can vet its
+//! multi-tenant fetches with it without depending on the REST server.
 //!
 //! Std's `Ipv4Addr::is_global` / `Ipv6Addr::is_global` are still unstable
 //! (<https://github.com/rust-lang/rust/issues/27709>), hence the classifier

@@ -11,8 +11,10 @@ import { describe, expect, it } from 'vitest';
 
 import {
   canonicalFilterQuery,
+  compareNumeric,
   desugarFilterTerm,
   parseFilterQuery,
+  parseNumericComparison,
   replaceFilterKey,
   type FilterLanguageSpec,
 } from './filter-language';
@@ -153,5 +155,52 @@ describe('the filter language shortcuts (completion)', () => {
     const providers = computeHistoryCompletions('@', 1, facets, options).items;
     expect(providers[0]!.label).toBe('claude');
     expect(applyHistoryCompletion('@', providers[0]!).text).toBe('provider:claude');
+  });
+});
+
+describe('the numeric comparison extension', () => {
+  const spec: FilterLanguageSpec = {
+    keys: ['prompt', 'dur', 'cost', 'size', 'tool'],
+    sigils: {},
+    numeric: { prompt: 'count', dur: 'duration', cost: 'usd', size: 'bytes' },
+  };
+
+  it('reads an operator, a number and the key unit', () => {
+    const { clauses, errors } = parseFilterQuery(
+      'prompt:>100k dur:<=2.5s cost:0.05 -size:>1mb tool:Bash',
+      spec,
+    );
+    expect(errors).toEqual([]);
+    expect(clauses.map(c => [c.key, c.negated, c.comparison])).toEqual([
+      ['prompt', false, { op: '>', value: 100_000 }],
+      ['dur', false, { op: '<=', value: 2500 }],
+      ['cost', false, { op: '>=', value: 0.05 }],
+      ['size', true, { op: '>', value: 1024 * 1024 }],
+      ['tool', false, undefined],
+    ]);
+    expect(parseNumericComparison('cost', '$0.10', 'usd')).toEqual({
+      ok: true,
+      comparison: { op: '>=', value: 0.1 },
+    });
+    expect(parseNumericComparison('dur', '250', 'duration')).toEqual({
+      ok: true,
+      comparison: { op: '>=', value: 250 },
+    });
+  });
+
+  it('refuses a value that is not a comparison, naming an example', () => {
+    const { errors } = parseFilterQuery('prompt:lots dur:>10parsecs', spec);
+    expect(errors.map(e => e.message)).toEqual([
+      'prompt: takes a comparison such as prompt:>100k',
+      'dur: takes a comparison such as dur:>10s',
+    ]);
+  });
+
+  it('compares, and an unknown value never matches', () => {
+    expect(compareNumeric({ op: '>', value: 10 }, 11)).toBe(true);
+    expect(compareNumeric({ op: '>', value: 10 }, 10)).toBe(false);
+    expect(compareNumeric({ op: '<=', value: 10 }, 10)).toBe(true);
+    expect(compareNumeric({ op: '=', value: 10 }, 10)).toBe(true);
+    expect(compareNumeric({ op: '<', value: 10 }, undefined)).toBe(false);
   });
 });

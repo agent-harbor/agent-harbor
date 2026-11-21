@@ -14,6 +14,10 @@ Inputs (all produced by the prebuilt `ah`, i.e. production decoders):
                     native session file (user input, thoughts, tool use/result)
   --traffic         `ah agent replay --print-llm-traffic --json` (bodies)
   --traffic-list    `ah --json session traffic --ahr ... --list` (LlmTrafficList)
+  --traffic-details `ah --json session traffic --ahr ... --list --details`: each
+                    exchange's detail as the real assembler builds it, whose
+                    parsed `conversation` and `responseContent` the stand-ins
+                    serve (the RAW LLM view's Turn and Conversation tabs)
 
 The only reshaping done here (and nowhere hidden): scrubbing host paths and
 names, coalescing PTY records into frames, trimming long strings inside JSON
@@ -614,15 +618,21 @@ def coalesce_sse_deltas(body: str) -> tuple[str, int]:
     return "\n\n".join(render(*x) for x in out), merged
 
 
-def traffic_files(report, listing, session_id: str, scrub: Scrubber):
+def traffic_files(report, listing, parsed, session_id: str, scrub: Scrubber):
     listing = scrub.value(listing)
     listing["sessionId"] = session_id
     by_id = {x.get("exchangeId"): x for x in report.get("exchanges", [])}
+    parsed_by_id = {d.get("summary", {}).get("id"): d for d in parsed or []}
     details = {}
     coalesced = [0]
     for summary in listing.get("exchanges", []):
         x = by_id.get(summary["id"])
         detail = {"summary": summary}
+        # The assembler's own parse of the bodies, trimmed like the bodies.
+        assembled = parsed_by_id.get(summary["id"]) or {}
+        for field in ("conversation", "responseContent"):
+            if assembled.get(field) is not None:
+                detail[field] = scrub.value(trim_strings(assembled[field], BODY_STRING_LIMIT))
         if x:
             for side in ("request", "response"):
                 part = x.get(side) or {}
@@ -655,6 +665,7 @@ def main() -> None:
     ap.add_argument("--native-events", required=True)
     ap.add_argument("--traffic", required=True)
     ap.add_argument("--traffic-list", required=True)
+    ap.add_argument("--traffic-details", default=None)
     ap.add_argument("--scenario", required=True)
     ap.add_argument("--name", required=True)
     ap.add_argument("--agent", required=True)
@@ -676,7 +687,10 @@ def main() -> None:
     wire = wire_events(live, native, session_id, scrub)
     edits = git_file_edits(a.workdir, scrub)
     feed = feed_events(wire, session_id, edits)
-    listing, details, coalesced = traffic_files(load(a.traffic), load(a.traffic_list), session_id, scrub)
+    parsed = load(a.traffic_details) if a.traffic_details else []
+    listing, details, coalesced = traffic_files(
+        load(a.traffic), load(a.traffic_list), parsed, session_id, scrub
+    )
 
     sizes = {}
     sizes["pty-sse.json"] = dump(out / "pty-sse.json", frames)

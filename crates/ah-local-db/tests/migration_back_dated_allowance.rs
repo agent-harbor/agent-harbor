@@ -61,6 +61,26 @@ fn without(migrator: &Migrator, version: i64) -> Migrator {
     }
 }
 
+/// The migrations that change the spend tables after the spend ledger
+/// created them. A build old enough to lack the spend ledger lacks these
+/// too: each was written after the ledger reached `agents`.
+const SPEND_LEDGER_DEPENDENTS: [i64; 1] = [
+    // `20261120000500_spend_budget_override_approvals` (Spend-Circuit-Breakers
+    // M5 round D) adds `spend_budget_overrides.approval_id`.
+    20261120000500,
+];
+
+/// The migrations of a build that predates the spend ledger's landing, as
+/// a database applied them: every embedded migration but the spend ledger
+/// and the migrations that build on it.
+fn older_build(migrator: &Migrator) -> Migrator {
+    SPEND_LEDGER_DEPENDENTS
+        .iter()
+        .fold(without(migrator, SPEND_LEDGER), |older, version| {
+            without(&older, *version)
+        })
+}
+
 fn assert_allowance_is_the_spend_ledger_only() {
     assert_eq!(BACK_DATED_ALLOWANCE, &[SPEND_LEDGER]);
 }
@@ -113,8 +133,9 @@ async fn sqlite_database_at_recording_summaries_gains_the_spend_tables_on_upgrad
     let dir = tempfile::tempdir().expect("tempdir");
     let mut connection = open_sqlite(&dir.path().join("daemon.sqlite")).await;
 
-    // The database as an older build left it: everything but the spend ledger.
-    run_sqlite_migrations(&mut connection, &without(&SQLITE_MIGRATOR, SPEND_LEDGER))
+    // The database as an older build left it: everything but the spend ledger
+    // (and what builds on it).
+    run_sqlite_migrations(&mut connection, &older_build(&SQLITE_MIGRATOR))
         .await
         .expect("apply the migrations of the older build");
     assert!(
@@ -142,6 +163,13 @@ async fn sqlite_database_at_recording_summaries_gains_the_spend_tables_on_upgrad
         sqlite_recorded_versions(&mut connection).await.contains(&SPEND_LEDGER),
         "the spend ledger is recorded"
     );
+    let versions = sqlite_recorded_versions(&mut connection).await;
+    for dependent in SPEND_LEDGER_DEPENDENTS {
+        assert!(
+            versions.contains(&dependent),
+            "{dependent} is applied after the ledger"
+        );
+    }
 }
 
 #[tokio::test]
@@ -277,7 +305,7 @@ async fn postgres_database_at_recording_summaries_gains_the_spend_tables_on_upgr
     assert_allowance_is_the_spend_ledger_only();
     let (admin, database, mut connection) = fresh_postgres_database("upgrade").await;
 
-    run_postgres_migrations(&mut connection, &without(&POSTGRES_MIGRATOR, SPEND_LEDGER))
+    run_postgres_migrations(&mut connection, &older_build(&POSTGRES_MIGRATOR))
         .await
         .expect("apply the migrations of the older build");
     assert!(postgres_recorded_versions(&mut connection).await.contains(&RECORDING_SUMMARIES));
@@ -298,6 +326,13 @@ async fn postgres_database_at_recording_summaries_gains_the_spend_tables_on_upgr
         );
     }
     assert!(postgres_recorded_versions(&mut connection).await.contains(&SPEND_LEDGER));
+    let versions = postgres_recorded_versions(&mut connection).await;
+    for dependent in SPEND_LEDGER_DEPENDENTS {
+        assert!(
+            versions.contains(&dependent),
+            "{dependent} is applied after the ledger"
+        );
+    }
 
     drop_database(&admin, &database, connection).await;
 }
