@@ -2859,6 +2859,122 @@ mod tests {
         assert!(exited);
     }
 
+    /// Linux without `pidfd_open` (kernels before 5.3: ENOSYS; seccomp
+    /// profiles that deny it: EPERM) keeps the timed path (PTYE-AREQ2): the
+    /// recorder still starts, delivers all output before `Exit`, reports the
+    /// status, and a shutdown of an idle child still ends it. The syscall's
+    /// failure is injected (`fail_pidfd_open_on_this_thread`): a test host
+    /// cannot otherwise produce either condition.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn without_pidfd_open_the_recorder_falls_back_to_the_timed_path() {
+        for errno in [libc::ENOSYS, libc::EPERM] {
+            crate::pty_wait::fail_pidfd_open_on_this_thread(Some(errno));
+            let spawned = PtyRecorder::spawn(
+                "sh",
+                &[
+                    "-c".to_string(),
+                    "printf one; sleep 0.3; printf two; exit 4".to_string(),
+                ],
+                PtyRecorderConfig::default(),
+            );
+            let idle = PtyRecorder::spawn(
+                "sh",
+                &["-c".to_string(), "exec sleep 60".to_string()],
+                PtyRecorderConfig::default(),
+            );
+            crate::pty_wait::fail_pidfd_open_on_this_thread(None);
+
+            let (recorder, mut events) = spawned.expect("spawn without pidfd_open");
+            assert!(
+                recorder.waiter.is_none(),
+                "errno {errno}: a waiter was registered"
+            );
+            let (capture, _killer, _controller) = recorder.start_capture_and_get_killer();
+            let (seen, exited) = collect_until_exit(&mut events, Duration::from_secs(10));
+            capture.join().expect("no panic").expect("capture succeeds");
+            assert!(exited, "errno {errno}: no Exit event; saw {seen:?}");
+            assert_eq!(data_of(&seen), "onetwo", "errno {errno}");
+            assert!(
+                matches!(seen.last(), Some(PtyEvent::Exit { code: Some(4), .. })),
+                "errno {errno}: {seen:?}"
+            );
+
+            let (recorder, mut events) = idle.expect("spawn an idle child without pidfd_open");
+            assert!(recorder.waiter.is_none());
+            let (capture, mut killer, _controller) = recorder.start_capture_and_get_killer();
+            thread::sleep(Duration::from_millis(300));
+            let started = Instant::now();
+            killer.kill().expect("terminate the idle child");
+            let (seen, exited) = collect_until_exit(&mut events, Duration::from_secs(10));
+            capture.join().expect("no panic").expect("capture succeeds");
+            assert!(exited, "errno {errno}: no Exit after kill; saw {seen:?}");
+            assert!(started.elapsed() < Duration::from_secs(3), "errno {errno}");
+        }
+    }
+
+    /// A recorder's whole life (spawn, capture, exit, drop) leaves no
+    /// descriptor behind in the recording process on Linux: not the master,
+    /// the pidfd, nor the wake-up eventfd (PTYE-AREQ2). Many recorders run in
+    /// one long-lived `ah` process, so a per-session leak accumulates. The
+    /// count relies on nextest's process per test (the `just` recipes).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_finished_recorder_leaves_no_descriptor_open() {
+        let open_fds = || -> Vec<String> {
+            let mut fds: Vec<String> = std::fs::read_dir("/proc/self/fd")
+                .expect("/proc/self/fd")
+                .filter_map(|entry| {
+                    let entry = entry.ok()?;
+                    let target = std::fs::read_link(entry.path()).ok()?;
+                    Some(format!(
+                        "{} -> {}",
+                        entry.file_name().to_string_lossy(),
+                        target.display()
+                    ))
+                })
+                .collect();
+            fds.sort();
+            fds
+        };
+        // One recorder first, so lazily created process-wide descriptors
+        // (none expected, but not this test's subject) exist before counting.
+        let run = |script: &str| {
+            let (recorder, mut events) = PtyRecorder::spawn(
+                "sh",
+                &["-c".to_string(), script.to_string()],
+                PtyRecorderConfig::default(),
+            )
+            .expect("spawn the child");
+            assert!(recorder.waiter.is_some(), "the event-driven path is in use");
+            let (capture, killer, controller) = recorder.start_capture_and_get_killer();
+            let (seen, exited) = collect_until_exit(&mut events, Duration::from_secs(10));
+            capture.join().expect("no panic").expect("capture succeeds");
+            assert!(exited, "no Exit; saw {seen:?}");
+            drop((killer, controller, events));
+        };
+        run("printf warmup");
+        let before = open_fds();
+        for _ in 0..5 {
+            // Exits seen at EOF, and exits the pidfd reports while a
+            // descendant still holds the slave: the second is the path where
+            // the waiter itself closes its pidfd.
+            run("printf x; sleep 0.05; printf y");
+            run("printf x; sleep 0.3 & exit 0");
+        }
+        // The input-delivery thread lets go of its descriptor as it ends.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut after = open_fds();
+        while after.len() > before.len() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+            after = open_fds();
+        }
+        assert!(
+            after.len() <= before.len(),
+            "descriptors leaked by 5 recorders:\nbefore: {before:#?}\nafter: {after:#?}"
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn pty_child_killer_terminates_background_process_group_members() {
