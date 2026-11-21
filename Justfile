@@ -5295,7 +5295,8 @@ test-electron-linux-release-channels:
 
 # Every release recipe builds, and refuses to package without, the preloads and
 # renderers the Electron windows load, and stages ah-lib's runtime before
-# electron-builder. `--contract-only` skips the real build.
+# electron-builder; each Windows recipe builds only its own architecture.
+# `--contract-only` skips the real build.
 [positional-arguments]
 test-electron-build-outputs *args:
     @python3 "{{root-dir}}/tests/electron_build_outputs_test.py" "$@"
