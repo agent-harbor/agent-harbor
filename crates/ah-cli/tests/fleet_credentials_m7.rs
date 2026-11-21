@@ -35,6 +35,20 @@
 //! and [`test_enroll_drops_a_saved_request_gone_from_the_server`] (an expired or
 //! removed request is dropped with a clear message).
 //!
+//! The declared vault join (`specs/Self-Hosted-Fleet.md` § 3.2.2) is driven
+//! through the per-user daemon's own pass (`DeclaredEnrollments::run_vault_join_with`,
+//! the function the daemon's reconciliation passes and retry loop call), not
+//! the CLI command: [`test_declared_vault_join_posts_waits_joins_and_settles`]
+//! (posts a request that `ah login status` shows, resumes rather than
+//! re-posts it, posts a new one when the relay drops it, joins and pulls after
+//! the approval, then does nothing), [`test_declared_vault_join_moves_a_shared_copy_aside`]
+//! (a symlinked copy of `umk.json` is moved aside, its target untouched, and a
+//! grant of another vault is refused),
+//! [`test_declared_vault_join_replaces_a_foreign_device_vault`] (a whole
+//! vault directory of another device is moved aside after the approval; a
+//! symlinked `vault/` directory is refused before anything is posted) and
+//! [`test_declared_vault_join_without_a_passphrase_records_the_error`].
+//!
 //! [`e2e_pulled_account_launches_with_host_home`] (Host-Home Launch Composition
 //! HL10) launches the accounts a second device received -- by `enroll`'s pull,
 //! encrypted at rest on their origin, or only by the daemon's background pass --
@@ -1436,6 +1450,16 @@ async fn test_host_with_a_copied_vault_enrolls_as_a_device() {
         );
         vault.unlock(PASS_B).expect("the host's own passphrase opens the vault");
     }
+    // Self-Hosted-Fleet.md §3.2.2: the copy is moved aside, never deleted.
+    let displaced: Vec<PathBuf> = std::fs::read_dir(b.credentials_dir().join("vault/displaced"))
+        .expect("the copy was moved under vault/displaced/")
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .collect();
+    assert!(
+        displaced.len() == 1 && displaced[0].join("umk.json").is_file(),
+        "the copied umk.json is kept in one backup directory: {displaced:?}; {}",
+        log.context()
+    );
     assert!(
         b.registry_names().await.contains(ACCOUNT),
         "the enrolled host pulled the vault's accounts"
@@ -2441,4 +2465,568 @@ async fn e2e_pulled_account_launches_with_host_home() -> anyhow::Result<()> {
 
     server.stop();
     Ok(())
+}
+
+// =============================================================================
+// Declared vault join through the per-user daemon (Self-Hosted-Fleet.md §3.2.2)
+// =============================================================================
+
+/// The catalog name the declaration uses.
+const DECLARED_NAME: &str = "hub";
+
+/// The declarations the daemon of `host` reads: `[servers.hub]` naming the
+/// relay with an API key file, `join_vault = true`, and `extra` keys. The
+/// returned value carries the daemon's authority, as `FleetContext::for_daemon`
+/// gives it; a second call is a restarted daemon (no remembered schedule).
+fn declared_join(
+    host: &Host,
+    relay: &Relay,
+    extra: serde_json::Value,
+) -> ah_cli::fleet::declared::DeclaredEnrollments {
+    let key_file = host.home.join("declared-hub.key");
+    std::fs::write(&key_file, format!("{}\n", relay.api_key)).expect("write the key file");
+    let mut entry = serde_json::json!({
+        "url": relay.url(),
+        "auth_mode": "api_key",
+        "api_key_file": key_file,
+        "join_vault": true,
+        "device_name": host.name,
+    });
+    if let (Some(entry), Some(extra)) = (entry.as_object_mut(), extra.as_object()) {
+        for (key, value) in extra {
+            entry.insert(key.clone(), value.clone());
+        }
+    }
+    let declared = ah_cli::fleet::declared::DeclaredEnrollments::from_resolved(
+        &serde_json::json!({ "servers": { DECLARED_NAME: entry } }),
+    );
+    assert!(
+        declared.vault_join.is_some() && declared.vault_join_errors.is_empty(),
+        "{declared:?}"
+    );
+    declared.with_exchange(host.credentials_dir())
+}
+
+/// One daemon pass of the declared join, run now (as a start or a poke runs
+/// it), with `host`'s passphrase as `AH_VAULT_PASSPHRASE_FILE` supplies it.
+async fn join_pass(
+    declared: &ah_cli::fleet::declared::DeclaredEnrollments,
+    host: &Host,
+    log: &TestLog,
+) -> ah_cli::fleet::vault_join::VaultJoinOutcome {
+    let file = host.home.join("vault-passphrase");
+    std::fs::write(&file, format!("{}\n", host.passphrase)).expect("write the passphrase file");
+    let passphrase = ah_vault::passphrase_or_reason(None, Some(file.into_os_string()));
+    // Boxed, so that the test's own future stays small on the test thread.
+    let outcome = Box::pin(declared.run_vault_join_with(passphrase, true)).await;
+    log.record(format!(
+        "== [{}] declared join pass: {outcome:?}",
+        host.name
+    ));
+    outcome
+}
+
+/// The status record the pass left for `ah login status`.
+fn join_status(host: &Host) -> ah_cli::fleet::vault_join::VaultJoinStatus {
+    ah_cli::fleet::vault_join::read_status(&host.credentials_dir())
+        .expect("the declared join wrote its status record")
+}
+
+/// The declared join, pass by pass: the first pass posts a request and
+/// records its fingerprint, which `ah login status` shows (text and JSON) with
+/// the command to run on a trusted device; the next pass resumes it rather than
+/// posting another; when the relay drops it (expired, or removed) a pass posts
+/// a new one with a new fingerprint; after the approval on device A the next
+/// pass joins and pulls the vault's account; a further pass, and a restarted
+/// daemon's first, do nothing (no request, the relay holds none). No
+/// passphrase reaches the status record.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial(env)]
+async fn test_declared_vault_join_posts_waits_joins_and_settles() {
+    use ah_cli::fleet::vault_join::{VaultJoinOutcome, VaultJoinState};
+    let _env = env_snapshot::EnvSnapshot::take();
+    let log = TestLog::new("declared-join");
+    let relay = Relay::start().await;
+    let a = device_a_with_account(&relay, &log).await;
+    let b = Host::new("device-b", PASS_B);
+    let declared = declared_join(&b, &relay, serde_json::json!({}));
+
+    // First pass: a request is posted and recorded; nothing of a vault yet.
+    let first = match join_pass(&declared, &b, &log).await {
+        VaultJoinOutcome::Pending {
+            fingerprint,
+            posted: true,
+            replaced_expired: false,
+            ..
+        } => fingerprint,
+        other => panic!(
+            "the first pass posts a request: {other:?}; {}",
+            log.context()
+        ),
+    };
+    assert!(!ah_vault::Vault::open(b.credentials_dir()).is_initialized());
+    let status = join_status(&b);
+    assert_eq!(status.state, VaultJoinState::Pending, "{status:?}");
+    assert_eq!(
+        status.request.as_ref().map(|r| r.fingerprint.as_str()),
+        Some(first.as_str())
+    );
+    let pending = relay_pending(&a, &log);
+    assert_eq!(pending.len(), 1, "one request on the relay: {pending:?}");
+    assert_eq!(pending[0]["fingerprint"], first.as_str());
+    assert_eq!(pending[0]["name"], "device-b");
+
+    // `ah login status` shows the fingerprint and the command, without the daemon.
+    let text = b.must(&["login", "status"], &log);
+    assert!(
+        text.contains(&first) && text.contains(&format!("ah credentials device approve {first}")),
+        "login status shows the fingerprint to approve: {text}"
+    );
+    let rows = b.must_json(&["login", "status", "--json"], &log);
+    let row = rows
+        .as_array()
+        .and_then(|rows| rows.iter().find(|row| row.get("vault_join").is_some()))
+        .unwrap_or_else(|| panic!("a vault_join element: {rows}"));
+    assert_eq!(row["vault_join"]["state"], "pending", "{row}");
+    assert_eq!(row["vault_join"]["request"]["fingerprint"], first.as_str());
+    assert_eq!(
+        row["vault_join"]["approve_command"],
+        format!("ah credentials device approve {first}")
+    );
+
+    // Second pass: resumed, not re-posted.
+    match join_pass(&declared, &b, &log).await {
+        VaultJoinOutcome::Pending {
+            fingerprint,
+            posted: false,
+            ..
+        } => assert_eq!(fingerprint, first),
+        other => panic!("the second pass resumes: {other:?}; {}", log.context()),
+    }
+    assert_eq!(relay_pending(&a, &log).len(), 1, "no second request");
+
+    // The relay drops the request: the next pass posts a new one.
+    let transport =
+        ah_vault_sync_client::VaultSyncTransport::from_url_api_key(relay.url(), &relay.api_key)
+            .expect("relay transport");
+    let request_id = saved_pending(&b).expect("saved request")["request"]["id"]
+        .as_str()
+        .expect("request id")
+        .to_string();
+    transport.delete_enrollment(&request_id).await.expect("drop the request");
+    let second = match join_pass(&declared, &b, &log).await {
+        VaultJoinOutcome::Pending {
+            fingerprint,
+            replaced_expired: true,
+            ..
+        } => fingerprint,
+        other => panic!(
+            "a dropped request is replaced: {other:?}; {}",
+            log.context()
+        ),
+    };
+    assert_ne!(second, first, "a new request has a new fingerprint");
+    assert_eq!(
+        join_status(&b).request.map(|r| r.fingerprint),
+        Some(second.clone())
+    );
+
+    // The approval on the trusted device, then the next pass joins and pulls.
+    a.must(
+        &[
+            "credentials",
+            "device",
+            "approve",
+            &second,
+            "--server",
+            RELAY_NAME,
+        ],
+        &log,
+    );
+    match join_pass(&declared, &b, &log).await {
+        VaultJoinOutcome::Joined {
+            pull_error: None,
+            moved_aside: None,
+            ..
+        } => {}
+        other => panic!(
+            "the pass after the approval joins: {other:?}; {}",
+            log.context()
+        ),
+    }
+    let vault = ah_vault::Vault::open(b.credentials_dir());
+    assert!(vault.is_device());
+    assert!(vault.opens_as_this_device(PASS_B).expect("read the vault"));
+    assert!(saved_pending(&b).is_none(), "the saved request is consumed");
+    assert!(
+        b.registry_names().await.contains(ACCOUNT),
+        "the join pulled the vault's account; {}",
+        log.context()
+    );
+    let status = join_status(&b);
+    assert_eq!(status.state, VaultJoinState::Joined, "{status:?}");
+    assert_eq!(status.pulled, Some(true));
+    let text = b.must(&["login", "status"], &log);
+    assert!(text.contains("joined the vault"), "{text}");
+
+    // Settled: a further pass does nothing, and so does a restarted daemon's.
+    assert_eq!(
+        join_pass(&declared, &b, &log).await,
+        VaultJoinOutcome::NotDue
+    );
+    let restarted = declared_join(&b, &relay, serde_json::json!({}));
+    assert_eq!(
+        join_pass(&restarted, &b, &log).await,
+        VaultJoinOutcome::AlreadyJoined
+    );
+    assert!(relay_pending(&a, &log).is_empty(), "no new request");
+    assert!(saved_pending(&b).is_none());
+
+    let record =
+        std::fs::read_to_string(ah_cli::fleet::vault_join::status_path(&b.credentials_dir()))
+            .expect("read the status record");
+    for secret in [PASS_B, relay.api_key.as_str()] {
+        assert!(!record.contains(secret), "the status record holds a secret");
+    }
+}
+
+/// A host whose `umk.json` is a symlink into a secrets mount holding a copy of
+/// the vault: the declared join pins itself to the copy's vault and leaves the
+/// copy in place while the request waits; after the approval the link is moved
+/// aside (kept, its target untouched), this device's own vault is written, and
+/// the account is pulled. A host holding a copy of another vault has the grant
+/// of this one refused, and keeps its copy.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial(env)]
+async fn test_declared_vault_join_moves_a_shared_copy_aside() {
+    use ah_cli::fleet::vault_join::{VaultJoinOutcome, VaultJoinState};
+    let _env = env_snapshot::EnvSnapshot::take();
+    let log = TestLog::new("declared-join-copy");
+    let relay = Relay::start().await;
+    let a = device_a_with_account(&relay, &log).await;
+    let vault_a = ah_vault::Vault::open(a.credentials_dir())
+        .vault_fingerprint()
+        .expect("A's vault fingerprint");
+
+    /// `host`'s `vault/umk.json` as a symlink to a copy of `from`'s in a
+    /// "secrets mount" of its own; returns the link's target.
+    fn symlinked_copy(from: &Path, host: &Host) -> PathBuf {
+        let secrets = host.home.join("secrets");
+        std::fs::create_dir_all(&secrets).expect("mkdir secrets");
+        let target = secrets.join("umk.json");
+        std::fs::copy(from.join("vault").join("umk.json"), &target).expect("copy umk.json");
+        let vault_dir = host.credentials_dir().join("vault");
+        std::fs::create_dir_all(&vault_dir).expect("mkdir vault");
+        std::os::unix::fs::symlink(&target, vault_dir.join("umk.json")).expect("symlink");
+        target
+    }
+
+    let b = Host::new("device-b", PASS_B);
+    let target = symlinked_copy(&a.credentials_dir(), &b);
+    let target_bytes = std::fs::read(&target).expect("read the target");
+    let declared = declared_join(&b, &relay, serde_json::json!({}));
+    let fingerprint = match join_pass(&declared, &b, &log).await {
+        VaultJoinOutcome::Pending { fingerprint, .. } => fingerprint,
+        other => panic!(
+            "a copy-holding host posts a request: {other:?}; {}",
+            log.context()
+        ),
+    };
+    let link = b.credentials_dir().join("vault").join("umk.json");
+    assert!(
+        std::fs::symlink_metadata(&link).expect("stat").file_type().is_symlink(),
+        "nothing moves before the approval"
+    );
+    let pin = saved_pending(&b).expect("saved request")["expect_vault_fingerprint"]
+        .as_str()
+        .map(str::to_string);
+    assert_eq!(
+        pin.as_deref(),
+        Some(vault_a.digest_hex.as_str()),
+        "pinned to the copy"
+    );
+
+    a.must(
+        &[
+            "credentials",
+            "device",
+            "approve",
+            &fingerprint,
+            "--server",
+            RELAY_NAME,
+        ],
+        &log,
+    );
+    let moved = match join_pass(&declared, &b, &log).await {
+        VaultJoinOutcome::Joined {
+            moved_aside: Some(moved),
+            pull_error: None,
+            vault_fingerprint,
+            ..
+        } => {
+            assert_eq!(vault_fingerprint, vault_a.short);
+            moved
+        }
+        other => panic!(
+            "the approved copy-holder joins: {other:?}; {}",
+            log.context()
+        ),
+    };
+    let moved_link = moved.join("umk.json");
+    assert!(
+        std::fs::symlink_metadata(&moved_link).expect("stat").file_type().is_symlink(),
+        "the link itself was moved aside; {}",
+        log.context()
+    );
+    assert_eq!(std::fs::read_link(&moved_link).expect("readlink"), target);
+    assert_eq!(
+        std::fs::read(&target).expect("read"),
+        target_bytes,
+        "target untouched"
+    );
+    assert!(
+        std::fs::symlink_metadata(&link).expect("stat").file_type().is_file(),
+        "this device's own umk.json is a regular file"
+    );
+    assert!(
+        ah_vault::Vault::open(b.credentials_dir())
+            .opens_as_this_device(PASS_B)
+            .expect("read")
+    );
+    assert!(b.registry_names().await.contains(ACCOUNT));
+    let status = join_status(&b);
+    assert_eq!(status.moved_aside.as_deref(), Some(moved.as_path()));
+    assert!(status.status_line().contains("moved aside"), "{status:?}");
+
+    // A copy of another vault: A's grant is refused, the copy stays.
+    let stranger_dir = tempfile::tempdir().expect("stranger dir");
+    let stranger = stranger_dir.path().join("credentials");
+    ah_vault::Vault::open(&stranger)
+        .create_first_device("stranger-passphrase", "stranger")
+        .expect("another vault");
+    let c = Host::new("device-c", PASS_B);
+    let c_target = symlinked_copy(&stranger, &c);
+    let declared_c = declared_join(&c, &relay, serde_json::json!({}));
+    let fingerprint = match join_pass(&declared_c, &c, &log).await {
+        VaultJoinOutcome::Pending { fingerprint, .. } => fingerprint,
+        other => panic!("C posts a request: {other:?}; {}", log.context()),
+    };
+    a.must(
+        &[
+            "credentials",
+            "device",
+            "approve",
+            &fingerprint,
+            "--server",
+            RELAY_NAME,
+        ],
+        &log,
+    );
+    match join_pass(&declared_c, &c, &log).await {
+        VaultJoinOutcome::Failed(message) => assert!(
+            message.contains("not the expected one") || message.contains("this host holds"),
+            "{message}"
+        ),
+        other => panic!(
+            "a grant of another vault is refused: {other:?}; {}",
+            log.context()
+        ),
+    }
+    let c_link = c.credentials_dir().join("vault").join("umk.json");
+    assert_eq!(std::fs::read_link(&c_link).expect("still a link"), c_target);
+    assert!(!c.credentials_dir().join("vault").join("displaced").exists());
+    assert!(!ah_vault::Vault::open(c.credentials_dir()).is_device());
+    assert_eq!(join_status(&c).state, VaultJoinState::Error);
+}
+
+/// A declaration without a usable passphrase is a recorded error naming the
+/// passphrase file, never its contents, and posts nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial(env)]
+async fn test_declared_vault_join_without_a_passphrase_records_the_error() {
+    use ah_cli::fleet::vault_join::{VaultJoinOutcome, VaultJoinState};
+    let _env = env_snapshot::EnvSnapshot::take();
+    let log = TestLog::new("declared-join-no-passphrase");
+    let relay = Relay::start().await;
+    let a = device_a_with_account(&relay, &log).await;
+    let b = Host::new("device-b", PASS_B);
+    let declared = declared_join(&b, &relay, serde_json::json!({}));
+
+    let missing = b.home.join("absent-vault-passphrase");
+    let outcome = declared
+        .run_vault_join_with(
+            ah_vault::passphrase_or_reason(None, Some(missing.clone().into_os_string())),
+            true,
+        )
+        .await;
+    log.record(format!("missing file: {outcome:?}"));
+    let VaultJoinOutcome::Failed(message) = outcome else {
+        panic!(
+            "a missing passphrase file is an error: {outcome:?}; {}",
+            log.context()
+        );
+    };
+    assert!(
+        message.contains(&missing.display().to_string()),
+        "{message}"
+    );
+    assert!(message.contains("AH_VAULT_PASSPHRASE_FILE"), "{message}");
+    let status = join_status(&b);
+    assert_eq!(status.state, VaultJoinState::Error);
+    assert!(status.last_error.as_deref().is_some_and(|e| e.contains("cannot be read")));
+
+    // An empty file: named, and nothing of it quoted; still nothing posted.
+    let empty = b.home.join("empty-vault-passphrase");
+    std::fs::write(&empty, "\n").expect("write");
+    let outcome = declared
+        .run_vault_join_with(
+            ah_vault::passphrase_or_reason(None, Some(empty.clone().into_os_string())),
+            true,
+        )
+        .await;
+    assert!(
+        matches!(&outcome, VaultJoinOutcome::Failed(m) if m.contains("holds no passphrase")),
+        "{outcome:?}"
+    );
+    assert!(relay_pending(&a, &log).is_empty(), "nothing was posted");
+    assert!(saved_pending(&b).is_none());
+    let text = b.must(&["login", "status"], &log);
+    assert!(
+        text.contains("vault join") && text.contains("error"),
+        "{text}"
+    );
+}
+
+/// A host on which a whole vault directory of another device was deployed
+/// (its `this-device.json` included), which the configured passphrase does not
+/// open as this device's own: the declared join pins itself to that vault,
+/// posts its request beside it (the plain save refuses a host that has a
+/// `this-device.json`), and after the approval moves every membership file
+/// aside into one directory and joins as a device of its own. A host whose
+/// `vault/` directory is itself a symlink is refused before anything is
+/// posted, so nothing is written through it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial(env)]
+async fn test_declared_vault_join_replaces_a_foreign_device_vault() {
+    use ah_cli::fleet::vault_join::{VaultJoinOutcome, VaultJoinState};
+    let _env = env_snapshot::EnvSnapshot::take();
+    let log = TestLog::new("declared-join-foreign-device");
+    let relay = Relay::start().await;
+    let a = device_a_with_account(&relay, &log).await;
+    let vault_a = ah_vault::Vault::open(a.credentials_dir())
+        .vault_fingerprint()
+        .expect("A's vault fingerprint");
+
+    let b = Host::new("device-b", PASS_B);
+    copy_dir(
+        &a.credentials_dir().join("vault"),
+        &b.credentials_dir().join("vault"),
+    );
+    let a_device = std::fs::read(a.credentials_dir().join("vault/this-device.json"))
+        .expect("read A's this-device.json");
+    assert!(ah_vault::Vault::open(b.credentials_dir()).is_device());
+    let declared = declared_join(&b, &relay, serde_json::json!({}));
+    let fingerprint = match join_pass(&declared, &b, &log).await {
+        VaultJoinOutcome::Pending {
+            fingerprint,
+            posted: true,
+            ..
+        } => fingerprint,
+        other => panic!(
+            "a host holding a foreign device vault posts a request: {other:?}; {}",
+            log.context()
+        ),
+    };
+    assert_eq!(
+        saved_pending(&b).expect("saved request")["expect_vault_fingerprint"].as_str(),
+        Some(vault_a.digest_hex.as_str()),
+        "pinned to the vault the host holds"
+    );
+    assert_eq!(
+        std::fs::read(b.credentials_dir().join("vault/this-device.json")).expect("read"),
+        a_device,
+        "nothing moves before the approval"
+    );
+
+    a.must(
+        &[
+            "credentials",
+            "device",
+            "approve",
+            &fingerprint,
+            "--server",
+            RELAY_NAME,
+        ],
+        &log,
+    );
+    let moved = match join_pass(&declared, &b, &log).await {
+        VaultJoinOutcome::Joined {
+            moved_aside: Some(moved),
+            pull_error: None,
+            ..
+        } => moved,
+        other => panic!(
+            "the approved host joins and moves the foreign vault aside: {other:?}; {}",
+            log.context()
+        ),
+    };
+    for name in ["umk.json", "this-device.json", "devices.json"] {
+        assert!(
+            moved.join(name).is_file(),
+            "{name} was moved aside; {}",
+            log.context()
+        );
+    }
+    assert_eq!(
+        std::fs::read(moved.join("this-device.json")).expect("read"),
+        a_device
+    );
+    let vault = ah_vault::Vault::open(b.credentials_dir());
+    assert!(vault.opens_as_this_device(PASS_B).expect("read the vault"));
+    assert_eq!(join_status(&b).state, VaultJoinState::Joined);
+    assert!(b.registry_names().await.contains(ACCOUNT));
+
+    // A symlinked `vault/` directory holding a copy: refused before posting.
+    #[cfg(unix)]
+    {
+        let c = Host::new("device-c", PASS_B);
+        let shared = c.home.join("shared-vault");
+        std::fs::create_dir_all(&shared).expect("mkdir shared");
+        std::fs::copy(
+            a.credentials_dir().join("vault/umk.json"),
+            shared.join("umk.json"),
+        )
+        .expect("copy umk.json");
+        std::fs::create_dir_all(c.credentials_dir()).expect("mkdir credentials");
+        std::os::unix::fs::symlink(&shared, c.credentials_dir().join("vault"))
+            .expect("symlink the vault directory");
+        let pending_before = relay_pending(&a, &log).len();
+        let declared_c = declared_join(&c, &relay, serde_json::json!({}));
+        match join_pass(&declared_c, &c, &log).await {
+            VaultJoinOutcome::Failed(message) => {
+                assert!(message.contains("is a symlink"), "{message}");
+            }
+            other => panic!(
+                "a symlinked vault directory is refused: {other:?}; {}",
+                log.context()
+            ),
+        }
+        assert_eq!(
+            relay_pending(&a, &log).len(),
+            pending_before,
+            "nothing posted"
+        );
+        let mut entries: Vec<String> = std::fs::read_dir(&shared)
+            .expect("read shared")
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        entries.sort();
+        // The status record is the only file the pass writes, and it lands in
+        // the link's target like any `vault/` file the host writes; the
+        // membership files are untouched and nothing was moved or saved.
+        entries.retain(|name| name != ah_cli::fleet::vault_join::STATUS_FILE);
+        assert_eq!(entries, vec!["umk.json".to_string()], "{}", log.context());
+    }
 }
