@@ -17,6 +17,10 @@ description: |
 type: application
 version: 0.1.0
 appVersion: '0.1.0'
+# Unpublished and broken: the image it deploys is discontinued and its args do
+# not parse; see README.md and specs/Packaging.md § Discontinued: the Docker
+# image (https://helm.sh/docs/topics/charts/#the-chartyaml-file).
+deprecated: true
 
 keywords:
   - ai

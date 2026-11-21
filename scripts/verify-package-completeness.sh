@@ -21,14 +21,12 @@
 #   - .deb package file
 #   - .rpm package file
 #   - .tar.gz tarball
-#   - Docker image (by name/tag)
 #
 # Usage:
 #   ./scripts/verify-package-completeness.sh <target>
 #   ./scripts/verify-package-completeness.sh /nix/store/xxx-agent-harbor
 #   ./scripts/verify-package-completeness.sh dist/agent-harbor_1.0.0_amd64.deb
 #   ./scripts/verify-package-completeness.sh agent-harbor-portable-1.0.0-x86_64-linux.tar.gz
-#   ./scripts/verify-package-completeness.sh --docker ghcr.io/agent-harbor/agent-harbor:latest
 #   ./scripts/verify-package-completeness.sh --connector-server path/to/ah-mcp-connector
 
 set -euo pipefail
@@ -57,32 +55,25 @@ warn() { echo -e "  ${YELLOW}[WARN]${NC} $*"; }
 info() { echo -e "${BLUE}[INFO]${NC} $*"; }
 
 FAILURES=0
-CHECK_DOCKER=false
 CHECK_CONNECTOR_SERVER=false
 TARGET=""
 
 # Parse arguments
 while [[ $# -gt 0 ]]; do
   case "$1" in
-  --docker)
-    CHECK_DOCKER=true
-    TARGET="${2:-}"
-    shift 2
-    ;;
   --connector-server)
     CHECK_CONNECTOR_SERVER=true
     TARGET="${2:-}"
     shift 2
     ;;
   -h | --help)
-    echo "Usage: $0 [--docker] <target>"
+    echo "Usage: $0 [--connector-server] <target>"
     echo ""
     echo "Targets:"
     echo "  <directory>     Nix output or extracted package directory"
     echo "  <file.deb>      Debian package"
     echo "  <file.rpm>      RPM package"
     echo "  <file.tar.gz>   Portable tarball"
-    echo "  --docker <img>  Docker image name"
     echo "  --connector-server <binary>"
     echo "                  Only check that this ah-mcp-connector is a production build"
     exit 0
@@ -96,7 +87,7 @@ done
 
 if [[ -z "${TARGET}" ]]; then
   echo "Error: no target specified" >&2
-  echo "Usage: $0 [--docker] <target>" >&2
+  echo "Usage: $0 [--connector-server] <target>" >&2
   exit 1
 fi
 
@@ -548,44 +539,6 @@ extract_tarball() {
   tar -xzf "${tarball}" -C "${destination}"
 }
 
-# Check a Docker image
-check_docker_image() {
-  local image="$1"
-
-  info "Verifying Docker image: ${image}"
-
-  if ! command -v docker >/dev/null 2>&1; then
-    warn "docker not available, skipping Docker image checks"
-    return
-  fi
-
-  # Check for binaries
-  for bin in "${EXPECTED_BINARIES[@]}"; do
-    if docker run --rm --entrypoint ls "${image}" "/bin/${bin}" >/dev/null 2>&1; then
-      pass "Binary in Docker image: ${bin}"
-    else
-      fail "Binary in Docker image: ${bin} not found"
-    fi
-  done
-
-  # The connector server: its file in the image is a link to the store path
-  # beside the real `ah`, so running it through the link runs that file.
-  local stderr status
-  stderr=$(docker run --rm --entrypoint "/bin/${CONNECTOR_SERVER}" "${image}" fixture --mode read-only </dev/null 2>&1 >/dev/null) && status=0 || status=$?
-  if [[ "${status}" -eq 2 ]] && [[ "${stderr}" == *"this build serves:"* ]] && [[ "${stderr}" != *"serves:"*"fixture"* ]]; then
-    pass "Connector server in Docker image is a production build"
-  else
-    fail "Connector server in Docker image: /bin/${CONNECTOR_SERVER} missing or not a production build (exit ${status}): ${stderr}"
-  fi
-
-  # Check for ah-lib
-  if docker run --rm --entrypoint ls "${image}" /usr/share/agent-harbor/ah-lib/ >/dev/null 2>&1; then
-    pass "ah-lib/ present in Docker image"
-  else
-    fail "ah-lib/ not found in Docker image at /usr/share/agent-harbor/ah-lib/"
-  fi
-}
-
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
@@ -598,8 +551,6 @@ echo ""
 if [[ "${CHECK_CONNECTOR_SERVER}" == "true" ]]; then
   info "Checking the connector server: ${TARGET}"
   check_connector_server_binary "${TARGET}"
-elif [[ "${CHECK_DOCKER}" == "true" ]]; then
-  check_docker_image "${TARGET}"
 elif [[ -d "${TARGET}" ]]; then
   check_directory "${TARGET}"
 elif [[ -f "${TARGET}" ]]; then

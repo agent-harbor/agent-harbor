@@ -5,7 +5,7 @@
   :status: open
   :recorded: 2026-11-16
   :observed_in: release dry run 43882771512 (agents @ ab21c834d42), job "Build portable Linux binaries (aarch64)" (runner scale set =eph-linux-arm64=)
-  :area: =.github/workflows/release.yml= =build-portable-linux-aarch64=, =build-docker-arm64=; =scripts/verify-portable-agentharborfs-fuse.sh= and its three siblings; =scripts/docker-load-and-tag.sh=, =scripts/verify-docker.sh=; the =linux-arm-runner= golden of the =tart-linux-arm= provider (metacraft-labs/infra, =services/ephemeral-runner-host/darwin.nix=)
+  :area: =.github/workflows/release.yml= =build-portable-linux-aarch64=; =scripts/verify-portable-agentharborfs-fuse.sh= and its three siblings; the =linux-arm-runner= golden of the =tart-linux-arm= provider (metacraft-labs/infra, =services/ephemeral-runner-host/darwin.nix=)
   :END:
 
 * Observed
@@ -68,3 +68,12 @@
   [[file:2026-10-08-linux-arm64-release-builds-fail-in-yarns-fetch-step.org][Linux arm64 release builds fail in Yarn's fetch step]] (memory on the same
   guests; its 2026-11-16 section records the fixes that let the builds get this
   far).
+
+* 2026-11-21: the arm64 Docker image half is obsolete
+
+  The end-user Docker image is discontinued (specs/Packaging.md, "Discontinued: the Docker image" (D1, approved by Zahary Karadjov, 2026-11-21)).
+  =build-docker-arm64=, =scripts/docker-load-and-tag.sh= and
+  =scripts/verify-docker.sh= are gone, so the guests' missing Docker no longer
+  blocks an image step. The issue stays open for the aarch64 portable
+  verification, whose four =verify-portable-*.sh= scripts still run the binary
+  in a container.
