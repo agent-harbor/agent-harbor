@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! Real Git repositories served over smart HTTP for the workspace feed's
-//! network tests (`workspace_feed_credentials`, `workspace_feed_egress`).
+//! network tests (`workspace_feed_credentials`, `workspace_feed_egress`) and
+//! the repository state fetcher's (`crates/ah-repository-fetcher/tests/credentials.rs`,
+//! which includes this file by path).
 //!
 //! The server is a minimal HTTP/1.1 front for Git's own smart-HTTP CGI,
 //! `git http-backend` (<https://git-scm.com/docs/git-http-backend>):

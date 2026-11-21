@@ -1190,7 +1190,7 @@ own body, `{ "error": <code>, "detail", "nextApprover"?: { "role", "people" } }`
    level's amount, and its window's breaker is disarmed like the tripped
    one's. Every row of one approval carries the tripped row's `override_id`
    in a new nullable column, `approval_id` (migration
-   `20261120000400_spend_budget_override_approvals`). Round D2 extends
+   `20261120000500_spend_budget_override_approvals`). Round D2 extends
    items 2 and 3 from the ancestor ceilings to every other ceiling of the
    session (the round D2 paragraph below).
 4. _The envelope._ What a person used of their envelope this month is summed

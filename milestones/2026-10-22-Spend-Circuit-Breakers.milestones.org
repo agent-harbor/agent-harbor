@@ -787,7 +787,7 @@
       approval: pending
     - spec: specs/Spend-Circuit-Breakers.md
       sections: § "Authority Check and Audit Trail" (round D paragraph, item 3's last sentence and item 4)
-      summary: Round D implementer addition: how max-not-sum is stored. spend_budget_overrides gains a nullable approval_id column (migration 20261120000400_spend_budget_override_approvals, both dialects): every row of one approval carries the tripped row's override_id. Envelope use this month is summed per approval, each approval counting the largest USD top-up of its rows; a row without approval_id (written before the column, or by an older build) is its own approval. The routing's "remaining" authority (Smart Inbox item 2) reads the same sum.
+      summary: Round D implementer addition: how max-not-sum is stored. spend_budget_overrides gains a nullable approval_id column (migration 20261120000500_spend_budget_override_approvals, both dialects): every row of one approval carries the tripped row's override_id. Envelope use this month is summed per approval, each approval counting the largest USD top-up of its rows; a row without approval_id (written before the column, or by an older build) is its own approval. The routing's "remaining" authority (Smart Inbox item 2) reads the same sum.
       commits: 50628cbcda1
       approval: pending
     - spec: specs/CLI/session.md
@@ -863,7 +863,7 @@
     - =webui/shared/src/viewmodel/budget-approval-vm.ts= — the card's wording, top-ups, custom grammar and refusal messages
     - =js-libs/rest-client/src/client.ts= (=approveSessionBudget=, =approveTaskBudget=), =errors.ts= (=readSpendApprovalRefusal=)
     - =crates/ah-rest-server/src/mock_spend_ledger.rs= — the mock server's =/__mock__/spend-turns= for the WebUI e2e
-    - =crates/ah-local-db/migrations/20261120000400_spend_budget_override_approvals.*.sql= (both dialects) — =spend_budget_overrides.approval_id=, which groups the rows of one approval (round D)
+    - =crates/ah-local-db/migrations/20261120000500_spend_budget_override_approvals.*.sql= (both dialects) — =spend_budget_overrides.approval_id=, which groups the rows of one approval (round D)
 
 ** M6: Workspace-Template Org-Envelope Breaker Enforcement
    :PROPERTIES:
