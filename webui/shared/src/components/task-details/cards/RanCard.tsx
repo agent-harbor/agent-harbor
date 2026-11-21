@@ -581,6 +581,7 @@ export function RanCard(props: RanCardProps): JSX.Element {
       index={props.index}
       type="ran"
       title={title()}
+      titleInBody
       senderName={props.senderName}
       senderTitle={props.senderTitle}
       actionLabel={

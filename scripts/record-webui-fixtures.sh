@@ -359,6 +359,13 @@ export_one() {
   local X=(env "${unset_args[@]}")
   "${X[@]}" "$AH" agent replay --print-llm-traffic --json "$dir/session.ahr" >"$dir/llm-traffic.report.json"
   "${X[@]}" "$AH" --json session traffic --ahr "$dir/session.ahr" --list >"$dir/llm-traffic.list.json"
+  # The details as the real assembler parses them (the RAW LLM view's Turn and
+  # Conversation tabs). An `ah` older than `--details` leaves them out.
+  "${X[@]}" "$AH" --json session traffic --ahr "$dir/session.ahr" --list --all --details \
+    >"$dir/llm-traffic.details.json" 2>"$dir/llm-traffic.details.log" || {
+    echo "$name: this ah has no \`session traffic --details\`; the fixtures carry no parsed conversation" >&2
+    echo '[]' >"$dir/llm-traffic.details.json"
+  }
   "${X[@]}" "$AH" session-file inspect-ahr --json --events --limit 1000000 "$dir/session.ahr" >"$dir/session.events.json"
   if [[ -f $dir/native.ahr ]]; then
     "${X[@]}" "$AH" session-file inspect-ahr --json --events --limit 1000000 "$dir/native.ahr" >"$dir/native.events.json"
@@ -370,6 +377,7 @@ export_one() {
   python3 -I "$ROOT/scripts/ahr-to-webui-fixtures.py" \
     --session-events "$dir/session.events.json" --native-events "$dir/native.events.json" \
     --traffic "$dir/llm-traffic.report.json" --traffic-list "$dir/llm-traffic.list.json" \
+    --traffic-details "$dir/llm-traffic.details.json" \
     --agent-version "$("${X[@]}" "${agent_bin[$agent]}" --version 2>/dev/null | head -1)" \
     --ah-version "$("$AH" --version 2>/dev/null | head -1)" --scenario "${scen#"$ROOT"/}" \
     --name "$name" --agent "$agent" --workdir "$dir/work" --scratch "$SCRATCH" --out "$out"
