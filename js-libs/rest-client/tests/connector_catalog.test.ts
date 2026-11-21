@@ -125,6 +125,8 @@ describe('connector_catalog_client', () => {
     const bodies = fetchMock.mock.calls.map(call => {
       const init = call[1] as RequestInit;
       expect(init.method).toBe('POST');
+      // The SDS5 CSRF proof the server needs before the WebUI's cookie decides.
+      expect(new Headers(init.headers).get('x-ah-requested-with')).toBe('webui');
       return JSON.parse(String(init.body)) as unknown;
     });
     expect(bodies).toEqual([{}, { note: 'ok' }, { note: 'Refund the original card' }]);

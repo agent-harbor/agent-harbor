@@ -89,6 +89,8 @@ impl FakeSupervisor {
         self
     }
 
+    // Only the Unix-only graphical-session test sets an answer.
+    #[cfg(unix)]
     fn with_graphical_session(self, answer: Option<&str>) -> Self {
         *self.graphical_session.lock().expect("graphical session") = answer.map(str::to_owned);
         self
@@ -1863,6 +1865,11 @@ fn test_systemd_environment_keeps_dollar_and_doubles_percent() {
 /// `default.target.wants` link removed; the fallback for a session without the
 /// target or without a user bus; the daemon's unit, which must not change and
 /// must not probe; and `disable` removing either link.
+///
+/// Unix-only: the migration and stray-link cases plant their links with
+/// `std::os::unix::fs::symlink` (on Windows a symlink needs a privilege a
+/// test host may lack).
+#[cfg(unix)]
 #[test]
 fn test_graphical_session_registration_binds_to_the_session_or_falls_back() {
     use ah_core::resident::autostart::{

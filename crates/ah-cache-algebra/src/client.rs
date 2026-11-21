@@ -16,9 +16,10 @@
 use crate::adapter;
 use crate::backend::CacheBackend;
 use crate::protocol::{
-    Artifact, BackendDescription, CombineParams, Compatibility, CompatibleParams, ContractOutcome,
-    ContractParams, ErrorCode, ExportParams, ExportResult, ImportParams, ImportResult, Operation,
-    PROTOCOL_VERSION, ProduceParams, ProtocolError, Request, Response,
+    Artifact, BackendDescription, BundleManifest, CombineParams, Compatibility, CompatibleParams,
+    ContractOutcome, ContractParams, ErrorCode, ExportParams, ExportResult, ImportParams,
+    ImportResult, InspectParams, Operation, PROTOCOL_VERSION, ProduceParams, ProtocolError,
+    Request, Response,
 };
 use crate::schema;
 use ah_process_output::ReliableWaitWithOutput;
@@ -214,5 +215,8 @@ impl<T: Transport> CacheBackend for WireBackend<T> {
     }
     fn import(&self, params: ImportParams) -> Result<ImportResult, ProtocolError> {
         self.call(Operation::Import, params)
+    }
+    fn inspect(&self, params: InspectParams) -> Result<BundleManifest, ProtocolError> {
+        self.call(Operation::Inspect, params)
     }
 }

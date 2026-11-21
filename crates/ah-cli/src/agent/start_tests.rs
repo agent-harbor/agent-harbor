@@ -1915,8 +1915,12 @@ fn direct_noninteractive_acp_launcher_does_not_advertise_prompt_subscriber() {
 /// @tag cli
 /// @tag unit
 #[test]
-#[serial_test::parallel(env)]
+#[serial_test::serial(env)]
 fn test_an_empty_starts_role_prompt_rides_its_first_follow_up_once() {
+    let _env = crate::test_env::EnvSnapshot::take();
+    // Resolving a role writes the built-in Extensions' on-disk copies into
+    // `$AH_HOME/cache/builtin-extensions`: this test's own.
+    let _profile = crate::test_env::TestUserProfile::enter();
     let mut args = AgentStartArgs::default_for_vm_provisioning();
     args.role = Some("reviewer".to_string());
     args.prompt = None;

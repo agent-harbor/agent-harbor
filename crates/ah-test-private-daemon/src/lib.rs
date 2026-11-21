@@ -65,7 +65,9 @@ const PS: &str = if cfg!(target_os = "macos") {
     "ps"
 };
 
-/// How long a daemon has to exit after `SIGTERM` before it is killed.
+/// How long a daemon has to exit after `SIGTERM` before it is killed (Unix:
+/// Windows has no graceful signal to send first).
+#[cfg(unix)]
 const STOP_GRACE: Duration = Duration::from_secs(10);
 
 /// How long a killed daemon has to disappear.

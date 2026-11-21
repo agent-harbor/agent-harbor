@@ -71,6 +71,7 @@ Applies to commands that need to determine the snapshot provider for a path (e.g
 - A provider scoring 0 means "unusable for this path". It MUST NOT be selected, not even when it is the only provider probed; selection fails with "No suitable provider found" instead.
 - An explicitly requested provider (`--fs-snapshots <kind>`) that scores 0 MUST fail with that provider's capability notes. It MUST NOT be silently replaced by a different provider: a caller who asked whether ZFS works and is told "Git" has been given a wrong answer to the question they asked, and a caller who wanted CoW isolation would silently get a provider whose `supports_cow_overlay` is `false`.
 - Commands that report on provider selection SHOULD surface the notes of every probed provider, not only the winner. `provider_for` returns just the winner, so a detected-but-unusable provider (e.g. a ZFS dataset outside the snapshots daemon's allowlist) is otherwise invisible and its fallback looks identical to the provider not existing. `probe_all_providers` exists for this.
+- On macOS, when `--fs-snapshots auto` / `agentharborfs` cannot use FSKit it falls back to the interpose backend. This downgrade MUST NOT be silent: the AgentHarborFS capability note (surfaced via `probe_all_providers`, so `ah health` shows it) MUST name which condition is unmet — macOS older than 15.4, or macOS 15.4+ with the AgentHarborFS FSKit extension not registered — and, for the latter, the remedy (register the signed FSKit system extension). The branch-create path emits the same reason as a `warn` log. A detected-but-unusable FSKit is a detected-but-unusable provider in the sense of the previous bullet.
 
 ### Notes
 
@@ -80,6 +81,7 @@ Applies to commands that need to determine the snapshot provider for a path (e.g
   ([FS-Snapshots-Overview.md § Continuous snapshots are opt-in](FS-Snapshots/FS-Snapshots-Overview.md#continuous-snapshots-are-opt-in)).
 - Snapshots are provider‑authoritative. The CLI does not duplicate snapshot metadata in SQLite; minimal references may be emitted as session events (see [State Persistence](State-Persistence.md)).
 - Provider selection MUST NOT fall back to a copy‑based approach.
+- In-VM (guest) resolution of a bare `auto` / `agentharborfs` request follows the **guest** OS and matches the host default for that OS. A macOS guest defers to the provider's `Auto` resolution — FSKit on macOS 15.4+, interpose otherwise — exactly as the host `--fs-snapshots auto` path does, so the in-VM default does not silently diverge from the host default on a macOS target. Linux and Windows guests resolve to interpose, because their VM/devcontainer bases expose an `agentharborfs-daemon` interpose socket at boot rather than a pre-mounted FUSE/FSKit workspace (`crates/ah-cli/src/server/in_vm_local_services.rs`, `parse_agentharborfs_request` / `in_vm_default_agentharborfs_mode`).
 
 ### References
 

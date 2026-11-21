@@ -1,0 +1,155 @@
+#!/usr/bin/env bash
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# The release side of the Windows install script (IS-M11; specs/Packaging.md,
+# Windows Packaging, Code Signing, and Public Release Channels row 3):
+#
+# scripts/windows-signing-gate.sh
+#   - a tag run with every signing secret signs, and requires it;
+#   - a tag run with only some of them fails (it would skip signing);
+#   - a tag run with none warns and does not sign (no certificate exists yet);
+#   - any other run signs exactly when AZURE_CODE_SIGNING_ENDPOINT is set, as before.
+# scripts/upload-windows-cloudflare.sh
+#   - uploads windows/v<ver>/AgentHarbor-<ver>-x64.msi, then windows/v<ver>/SHA256SUMS,
+#     then windows/latest/SHA256SUMS last, with no-cache on latest only;
+#   - SHA256SUMS is computed from the uploaded file and is the install script's format;
+#   - the arm64 MSI is left out unless --include-arm64;
+#   - a missing x64 MSI, a bad version or missing credentials fail before any upload.
+#
+# Mock justification: rclone is a fake that records its arguments and the
+# uploaded file's content, because the real one needs R2 credentials and
+# writes to the production bucket. Everything else (sha256sum, the scripts)
+# runs for real. The release itself is the unmocked counterpart.
+
+set -uo pipefail
+
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+gate="${root}/scripts/windows-signing-gate.sh"
+upload="${root}/scripts/upload-windows-cloudflare.sh"
+work="$(mktemp -d)"
+trap 'rm -rf "${work:?}"' EXIT
+fails=0
+checks=0
+
+ok() {
+  checks=$((checks + 1))
+  if eval "$2"; then echo "ok: $1"; else
+    echo "FAIL: $1"
+    fails=$((fails + 1))
+  fi
+}
+
+secrets=(AZURE_CODE_SIGNING_ENDPOINT=https://eus.codesigning.azure.net AZURE_CODE_SIGNING_NAME=n AZURE_CERT_PROFILE_NAME=p AZURE_TENANT_ID=t AZURE_CLIENT_ID=c AZURE_CLIENT_SECRET=s)
+
+run_gate() { # run_gate <tag:true|false> [VAR=value...]
+  local tag="$1"
+  shift
+  env -i PATH="$PATH" AH_RELEASE_TAG_RUN="$tag" GITHUB_OUTPUT="${work}/out" "$@" bash "$gate" >"${work}/gate.log" 2>&1
+}
+
+: >"${work}/out"
+run_gate true "${secrets[@]}"
+rc=$?
+ok "tag, all secrets: exits 0" '[[ $rc -eq 0 ]]'
+ok "tag, all secrets: sign=true required=true" 'grep -qx "sign=true" "${work}/out" && grep -qx "required=true" "${work}/out"'
+
+: >"${work}/out"
+run_gate true AZURE_CODE_SIGNING_ENDPOINT=https://x AZURE_TENANT_ID=t
+rc=$?
+ok "tag, some secrets: fails" '[[ $rc -eq 1 ]]'
+ok "tag, some secrets: names what is missing" 'grep -q "missing: AZURE_CODE_SIGNING_NAME" "${work}/gate.log"'
+
+: >"${work}/out"
+run_gate true AZURE_CLIENT_SECRET=s
+rc=$?
+ok "tag, only a non-endpoint secret: fails too" '[[ $rc -eq 1 ]]'
+
+: >"${work}/out"
+run_gate true
+rc=$?
+ok "tag, no secrets: exits 0 (no certificate yet)" '[[ $rc -eq 0 ]]'
+ok "tag, no secrets: sign=false, with the warning" 'grep -qx "sign=false" "${work}/out" && grep -q "::warning::No Windows signing secrets" "${work}/gate.log"'
+
+: >"${work}/out"
+run_gate false AZURE_CODE_SIGNING_ENDPOINT=https://x
+rc=$?
+ok "dry run, endpoint only: signs as before, not required" '[[ $rc -eq 0 ]] && grep -qx "sign=true" "${work}/out" && grep -qx "required=false" "${work}/out"'
+
+: >"${work}/out"
+run_gate false
+rc=$?
+ok "dry run, no secrets: does not sign" '[[ $rc -eq 0 ]] && grep -qx "sign=false" "${work}/out"'
+
+# --- upload ---
+bin="${work}/bin"
+mkdir -p "$bin" "${work}/dist"
+cat >"${bin}/rclone" <<'FAKE'
+#!/usr/bin/env bash
+# Fake rclone: records "copyto <dest> <headers...>" and the uploaded content.
+src="" dst="" headers=()
+for a in "$@"; do
+  case "$a" in
+  --config=*) ;;
+  --header-upload=*) headers+=("${a#--header-upload=}") ;;
+  copyto) ;;
+  *) if [[ -z "$src" ]]; then src="$a"; else dst="$a"; fi ;;
+  esac
+done
+printf '%s|%s\n' "$dst" "$(IFS=';'; echo "${headers[*]}")" >>"${FAKE_RCLONE_LOG}"
+cp "$src" "${FAKE_RCLONE_STORE}/$(printf '%s' "$dst" | tr '/:' '__')"
+FAKE
+chmod +x "${bin}/rclone"
+printf 'x64 msi' >"${work}/dist/Agent Harbor 0.7.0.msi"
+printf 'arm64 msi carrying x64 binaries' >"${work}/dist/Agent Harbor 0.7.0 arm64.msi"
+printf 'nsis' >"${work}/dist/Agent Harbor Setup 0.7.0.exe"
+
+run_upload() {
+  : >"${work}/rclone.log"
+  rm -rf "${work:?}/store"
+  mkdir -p "${work}/store"
+  env PATH="${bin}:$PATH" FAKE_RCLONE_LOG="${work}/rclone.log" FAKE_RCLONE_STORE="${work}/store" \
+    CLOUDFLARE_ACCOUNT_ID=a R2_ACCESS_KEY_ID=k R2_SECRET_ACCESS_KEY=s \
+    bash "$upload" --artifact-dir "${work}/dist" "$@" >"${work}/upload.log" 2>&1
+}
+
+run_upload --version v0.7.0
+rc=$?
+ok "upload: exits 0" '[[ $rc -eq 0 ]]'
+ok "upload: the MSI, then the versioned SHA256SUMS, then latest/SHA256SUMS last" \
+  '[[ "$(cut -d"|" -f1 "${work}/rclone.log" | tr "\n" " ")" == "r2:downloads-agent-harbor/windows/v0.7.0/AgentHarbor-0.7.0-x64.msi r2:downloads-agent-harbor/windows/v0.7.0/SHA256SUMS r2:downloads-agent-harbor/windows/latest/SHA256SUMS " ]]'
+ok "upload: latest is no-cache, the versioned files immutable" \
+  'tail -1 "${work}/rclone.log" | grep -q "no-cache" && head -2 "${work}/rclone.log" | grep -c immutable | grep -qx 2'
+expected="$(printf 'x64 msi' | sha256sum | cut -d" " -f1)  AgentHarbor-0.7.0-x64.msi"
+ok "upload: SHA256SUMS is computed from the uploaded MSI, one line, GNU format" \
+  '[[ "$(cat "${work}/store/r2_downloads-agent-harbor_windows_latest_SHA256SUMS")" == "$expected" ]]'
+ok "upload: latest and versioned SHA256SUMS are identical" \
+  'cmp -s "${work}/store/r2_downloads-agent-harbor_windows_latest_SHA256SUMS" "${work}/store/r2_downloads-agent-harbor_windows_v0.7.0_SHA256SUMS"'
+ok "upload: no arm64 MSI without --include-arm64" '! grep -q arm64 "${work}/rclone.log"'
+
+run_upload --version 0.7.0 --include-arm64
+ok "upload --include-arm64: uploads it and lists it, still latest last" \
+  'grep -q "AgentHarbor-0.7.0-arm64.msi" "${work}/rclone.log" && grep -q "AgentHarbor-0.7.0-arm64.msi" "${work}/store/r2_downloads-agent-harbor_windows_latest_SHA256SUMS" && tail -1 "${work}/rclone.log" | grep -q latest/SHA256SUMS'
+
+run_upload --version 0.7.1
+rc=$?
+ok "upload: a missing x64 MSI fails before any upload" '[[ $rc -ne 0 && ! -s "${work}/rclone.log" ]]'
+run_upload --version '0.7.0;x'
+rc=$?
+ok "upload: a bad version fails before any upload" '[[ $rc -ne 0 && ! -s "${work}/rclone.log" ]]'
+: >"${work}/rclone.log"
+env -u R2_SECRET_ACCESS_KEY PATH="${bin}:$PATH" FAKE_RCLONE_LOG="${work}/rclone.log" FAKE_RCLONE_STORE="${work}/store" \
+  CLOUDFLARE_ACCOUNT_ID=a R2_ACCESS_KEY_ID=k bash "$upload" --artifact-dir "${work}/dist" --version 0.7.0 >/dev/null 2>&1
+rc=$?
+ok "upload: missing credentials fail before any upload" '[[ $rc -ne 0 && ! -s "${work}/rclone.log" ]]'
+env PATH="${bin}:$PATH" FAKE_RCLONE_LOG="${work}/rclone.log" FAKE_RCLONE_STORE="${work}/store" \
+  bash "$upload" --artifact-dir "${work}/dist" --version 0.7.0 --dry-run >"${work}/dry.log" 2>&1
+rc=$?
+ok "upload --dry-run: needs no credentials, uploads nothing, prints the plan" \
+  '[[ $rc -eq 0 && ! -s "${work}/rclone.log" ]] && grep -q "windows/latest/SHA256SUMS" "${work}/dry.log"'
+
+if [[ $fails -ne 0 ]]; then
+  echo "FAILED: ${fails} of ${checks} checks failed"
+  exit 1
+fi
+echo "ok: ${checks} checks"

@@ -2573,7 +2573,11 @@ impl ProcessManager {
         self.hide_sensitive_paths(child_env.get("HOME").map(std::ffi::OsStr::to_os_string))?;
 
         // Hide Agent Harbor's own state: databases, key files, recordings and
-        // the vault (`Sensitive-Data-Sources.md` § "Session availability").
+        // the vault (`Sensitive-Data-Sources.md` § "Session availability"),
+        // with the rest of the `sensitive-data` set: the mail and chat client
+        // stores (SDS9) and the person's browser profiles, whose cookie
+        // stores hold the signed-in WebUI's session cookie
+        // (`ah_domain_types::browser_stores`).
         self.hide_agent_harbor_state(child_env, &prepared.protected_config, &mounted_overlays)?;
 
         // Hide prohibited device paths (Docker sockets, /dev/mem, /dev/kmem, etc.)
@@ -2983,7 +2987,11 @@ impl ProcessManager {
 
     /// Hide Agent Harbor's sensitive state
     /// ([`ah_domain_types::agent_harbor_state`]): the daemon and CLI
-    /// databases, the key files, `recordings/` and the credential vault.
+    /// databases, the key files, `recordings/` and the credential vault, and
+    /// the rest of the `sensitive-data` set it resolves: the mail and chat
+    /// client stores ([`ah_domain_types::client_stores`]) and the person's
+    /// browser profile directories ([`ah_domain_types::browser_stores`]),
+    /// each hidden whole.
     ///
     /// The set is resolved from the environment captured before forking (the
     /// sandbox launcher's `HOME`, XDG directories and `AH_*` overrides), plus
@@ -3062,7 +3070,7 @@ impl ProcessManager {
             }
             self.hide_carrying(path, "0700", &carry).map_err(|e| {
                 Error::Execution(format!(
-                    "failed to hide Agent Harbor state {}: {e}",
+                    "failed to hide sensitive path {}: {e}",
                     path.display()
                 ))
             })?;

@@ -1,0 +1,60 @@
+#+TITLE: The codex task integration tests write their file through python3, which the agent's shell cannot find
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-18
+  :observed_in: agent-harbor spend-otel @ 748910747c6
+  :area: crates/ah-cli/src/task.rs (tests integration_test_codex_*), crates/llm-api-proxy/src/scenario/tool_profiles.rs (ToolProfiles::python_command)
+  :END:
+
+* Observed
+
+  Three =ah-cli= unit tests fail, on the tree at =748910747c6= with nothing
+  uncommitted and with the uncommitted Spend-Circuit-Breakers M5 round D
+  change alike: =task::tests::integration_test_codex_in_place=,
+  =task::tests::integration_test_codex_sandbox= ("Codex did not create
+  .../test.txt") and =task::tests::integration_test_codex_git_isolation=
+  ("ah agent start exited with exit status: 1").
+
+  The scenario mock realises a =writeFile= step for codex as a
+  =python3 -c '...'= command (=ToolProfiles::python_command=, since
+  =66ff2a17a02=). Codex runs it with =/run/current-system/sw/bin/zsh -c=, and
+  the shell answers =zsh:1: command not found: python3= (exit 127). In
+  =in_place= and =sandbox= codex then reports success and the file is
+  missing; in =git_isolation= the mock refuses to advance ("Tool result for
+  call id codex-record-workspace indicates failure/error, but scenario
+  agentToolUse 'runCmd' expected status ok") and the turn fails. Earlier
+  runs of =integration_test_codex_sandbox= kept under
+  =target/test-logs/ah-cli-task/= show the same line.
+
+* Expected
+
+  A scenario-driven agent test depends only on what the test environment
+  provides. Either the mock's file effect uses a program the agent's shell is
+  guaranteed to have, or the test (or the dev shell) puts =python3= on the
+  =PATH= the agent's commands see and says so. Which program the mock may
+  rely on is not specified.
+
+* Evidence
+
+  =just test-rust-package ah-cli --test-threads 8 --no-fail-fast=, Linux
+  x86_64 (nixos-ci-bare-001), debug build, 2026-11-18. From
+  =target/test-logs/ah-cli-task/integration_test_codex_in_place-3039446-1795019138863816377/full-output.log=:
+
+  #+begin_example
+  {"type":"item.completed","item":{"id":"item_1","type":"command_execution",
+   "command":"/run/current-system/sw/bin/zsh -c \"python3 -c 'import base64, sys ...'\"",
+   "aggregated_output":"zsh:1: command not found: python3\n","exit_code":127,"status":"failed"}}
+  {"type":"item.completed","item":{"id":"item_2","type":"agent_message","text":"Created test.txt successfully."}}
+  #+end_example
+
+* Suggested direction
+
+  Decide where =python3= comes from for agent-driven tests (the test's
+  environment or the mock's choice of command) and record it beside
+  =python_command=.
+
+* Related
+
+  - =issues/2026-10-18-integration-test-codex-sandbox-cannot-exec-a-homebrew-codex-on-macos.org= (the same test on macOS; a different cause)

@@ -347,6 +347,10 @@ fn maybe_auto_provision_login_surface(record: &LoginRequestRecord, owner: &str) 
 /// never on a loopback TCP port, which every local user can open: the
 /// daemon's credentialed `/novnc/{request_id}/…` proxy is the only way to the
 /// page (APR-AREQ6).
+///
+/// The auto-provisioning that runs it is Unix-only; its argv test runs
+/// everywhere.
+#[cfg(any(unix, test))]
 pub(crate) fn build_approval_surface_args(
     request_id: &str,
     owner: &str,

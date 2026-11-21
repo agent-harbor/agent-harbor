@@ -501,6 +501,20 @@ A session `S` can read source `D` only when all three hold:
   joined in `agent_harbor_sensitive_paths_on_host`), and the exports and
   stores a history account names are hidden like a directory source the session
   is not granted ([as implemented](#history-adapters-as-implemented-sds9)).
+- On Linux, the person's web browser profile directories (Firefox's and its
+  forks' profiles, Chromium's, Chrome's, Brave's, Edge's, Vivaldi's and
+  Opera's user data directories, GNOME Web's and qutebrowser's, with their
+  Flatpak and Snap homes), each hidden whole: their cookie stores hold the
+  signed-in WebUI's `ah_ui_session` cookie, which reads every session's
+  history here, and the person's sessions with every other site. Browser
+  caches and the browsers automation tools download (Playwright's
+  `~/.cache/ms-playwright`) stay visible, so an agent can run a browser, just
+  not on the person's own profile. _(Operator decision of 2026-11-19, relayed
+  by fm-mgr, recorded in Department SaaS Connectors M6; on Linux only, in the
+  same set, `crates/ah-domain-types/src/browser_stores.rs`, joined in
+  `agent_harbor_sensitive_paths_on_host`; the list is in
+  [Local-Sandboxing-on-Linux.md § 5.2](Sandboxing/Local-Sandboxing-on-Linux.md).
+  Wording agent-proposed, needs the SDS owner's acknowledgement.)_
 
 The daemon's loopback port is reachable from a session only through the
 session's capability token. On Linux this is the existing per-port exception.
@@ -573,12 +587,12 @@ a read-only tree, the read methods in the same classifier
 accepts only these credentials, and answers `401` with problem type
 `data-auth-required` when none is present:
 
-| Credential                              | Principal     | Notes                                                                                                                                                                                                                                                                                                                                                                                      |
-| --------------------------------------- | ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `Authorization: AhSessionToken <token>` | Agent session | Accepted only when the token lists **every** source the endpoint serves (both, for the unified chat-history endpoint; at least one on the per-source history tree of SDS8, which then serves only what the token lists); otherwise `403 data-source-not-granted`                                                                                                                           |
-| `Authorization: AhUiToken <token>`      | Electron GUI  | Minted over the control socket (below). Also decides connector proposals on a single-user server (operator decision Q, Department-SaaS-Connectors.md § Approval Proposals), where the cookie does not: the browser's cookie store is readable from a Linux sandbox (`issues/2026-11-18-the-linux-sandbox-does-not-hide-browser-cookie-stores.org`), pending the operator's ruling          |
-| Cookie `ah_ui_session`                  | WebUI         | Set by the one-time login exchange; accepted on data endpoints only, for `GET` and `HEAD` only (and on the two account limits refresh `POST`s with `Sec-Fetch-Site: same-origin` and `X-AH-Requested-With: webui`, pending the SDS owner's decision: Account-Limits-Dashboard.md § Open Questions 1), and refused when `Sec-Fetch-Site` is present and is neither `same-origin` nor `none` |
-| `ApiKey` or `Bearer` REST credential    | REST client   | Only when REST authentication is configured (`AH_API_KEY`, `AH_JWT_SECRET`), so the tenant middleware has validated it. Without it such a header proves nothing and is refused                                                                                                                                                                                                             |
+| Credential                              | Principal     | Notes                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| --------------------------------------- | ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `Authorization: AhSessionToken <token>` | Agent session | Accepted only when the token lists **every** source the endpoint serves (both, for the unified chat-history endpoint; at least one on the per-source history tree of SDS8, which then serves only what the token lists); otherwise `403 data-source-not-granted`                                                                                                                                                                                                                                                                                                                      |
+| `Authorization: AhUiToken <token>`      | Electron GUI  | Minted over the control socket (below). Also decides connector proposals on a single-user server (operator decision Q, Department-SaaS-Connectors.md § Approval Proposals)                                                                                                                                                                                                                                                                                                                                                                                                            |
+| Cookie `ah_ui_session`                  | WebUI         | Set by the one-time login exchange; accepted on data endpoints only, for `GET` and `HEAD` only (and on the two account limits refresh `POST`s with `Sec-Fetch-Site: same-origin` and `X-AH-Requested-With: webui`, pending the SDS owner's decision: Account-Limits-Dashboard.md § Open Questions 1), and refused when `Sec-Fetch-Site` is present and is neither `same-origin` nor `none`. Under the same two headers it also decides connector proposals on a single-user server (operator decision Q); the Linux sandbox hides the browser profiles that keep a copy of it (above) |
+| `ApiKey` or `Bearer` REST credential    | REST client   | Only when REST authentication is configured (`AH_API_KEY`, `AH_JWT_SECRET`), so the tenant middleware has validated it. Without it such a header proves nothing and is refused                                                                                                                                                                                                                                                                                                                                                                                                        |
 
 An `AhSdkToken` is not a data credential: it names a task, not granted
 sources, and the SDK route allowlist already refuses data endpoints. A
@@ -759,7 +773,10 @@ binary on macOS). SDS6's budgets, step-up and audit bound what it gets. What
 SDS5 closes is content access by any caller that can only make HTTP requests:
 other local users, browser pages and DNS rebinding, and sandboxed agents. The
 one gap left among them is a signed-in WebUI's cookie reaching another
-loopback server the user's browser visits (above).
+loopback server the user's browser visits (above). A sandboxed agent cannot
+copy the cookie from the browser's own store on Linux, where the sandbox hides
+the browser profiles (the `sensitive-data` set above); the macOS and Windows
+sandboxes do not hide them yet.
 
 ### Step-up
 

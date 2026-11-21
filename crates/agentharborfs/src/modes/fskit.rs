@@ -84,6 +84,47 @@ pub(crate) fn parse_macos_version_at_least(version: &str, min_major: u32, min_mi
     (major, minor) >= (min_major, min_minor)
 }
 
+/// Pure decision behind [`fskit_unavailable_reason`]: given the two probed
+/// conditions — whether the host is macOS 15.4+ and whether the AgentHarborFS
+/// FSKit extension (`extension_id`) is registered — return the downgrade
+/// message, or `None` when FSKit is usable (both hold).
+///
+/// Split out from the live probes so the distinction between the two failing
+/// conditions is unit-testable on any platform. Keeping the two cases separate
+/// is the point: a silent fallback to interpose is indistinguishable from
+/// "interpose is the intended default" unless the unmet condition is named
+/// (issue 2026-11-17: the FSKit->interpose downgrade on macOS is silent).
+///
+/// Only the macOS `fskit_unavailable_reason` and the unit tests call this, so
+/// on a non-macOS non-test build it has no caller; the lint allowance is gated
+/// to exactly that case rather than applied unconditionally.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn fskit_downgrade_message(
+    is_macos_15_4: bool,
+    extension_active: bool,
+    extension_id: &str,
+) -> Option<String> {
+    if is_macos_15_4 && extension_active {
+        return None;
+    }
+    if !is_macos_15_4 {
+        // The version gate: nothing on this host can enable FSKit.
+        Some(
+            "FSKit requires macOS 15.4+ (Sequoia); this host is older, so \
+             AgentHarborFS falls back to the interpose backend"
+                .to_string(),
+        )
+    } else {
+        // macOS 15.4+, but the extension is not registered: this is remediable.
+        Some(format!(
+            "the AgentHarborFS FSKit extension ({extension_id}) is not \
+             registered with the system (pluginkit does not list it), so FSKit \
+             cannot mount and AgentHarborFS falls back to the interpose \
+             backend; register the signed FSKit system extension to enable FSKit"
+        ))
+    }
+}
+
 // FSKit is only available on macOS 15.4+ (Sequoia)
 #[cfg(target_os = "macos")]
 pub(crate) mod fskit_impl {
@@ -260,6 +301,28 @@ pub(crate) mod fskit_impl {
     /// when you only need the extension check (e.g., for test skip logic).
     pub fn supports_fskit() -> bool {
         is_macos_15_4_or_later() && is_fskit_extension_active()
+    }
+
+    /// When FSKit cannot be auto-selected on this macOS host, a message naming
+    /// the specific unmet condition and its remedy; `None` when FSKit is usable
+    /// (`supports_fskit()` is true).
+    ///
+    /// This distinguishes the two ways `supports_fskit()` is false so the
+    /// FSKit->interpose downgrade is actionable rather than silent (used by the
+    /// `AgentHarborFsProvider` mode resolution and the `ah health` fs-snapshot
+    /// check):
+    ///
+    /// - macOS older than 15.4 — the FSKit user-space-filesystem floor
+    ///   ([`is_macos_15_4_or_later`]); nothing on this host can enable FSKit.
+    /// - macOS 15.4+ but the AgentHarborFS FSKit extension is not registered
+    ///   with the system ([`is_fskit_extension_active`] — `pluginkit` does not
+    ///   list it); the remedy is to register the signed system extension.
+    pub fn fskit_unavailable_reason() -> Option<String> {
+        super::fskit_downgrade_message(
+            is_macos_15_4_or_later(),
+            is_fskit_extension_active(),
+            FSKIT_EXTENSION_ID,
+        )
     }
 
     /// Enable the AgentHarborFS FSKit extension by writing to the
@@ -1250,6 +1313,20 @@ pub fn supports_fskit() -> bool {
     false
 }
 
+/// When FSKit cannot be auto-selected, a message naming the unmet condition
+/// and its remedy; `None` when FSKit is usable.
+///
+/// On macOS, distinguishes "older than 15.4" from "extension not registered"
+/// so the FSKit->interpose downgrade is actionable. On other platforms FSKit
+/// is never auto-selected, so there is no downgrade to report (`None`).
+#[cfg(target_os = "macos")]
+pub use fskit_impl::fskit_unavailable_reason;
+
+#[cfg(not(target_os = "macos"))]
+pub fn fskit_unavailable_reason() -> Option<String> {
+    None
+}
+
 /// Enable the AgentHarborFS FSKit extension via plist modification.
 ///
 /// On macOS, writes to the `enabledModules.plist` and signals `fskit_agent`.
@@ -1274,6 +1351,60 @@ mod tests {
     fn test_fskit_mode_name() {
         let mode = FSKitMode::new();
         assert_eq!(mode.name(), "fskit");
+    }
+
+    const TEST_EXT_ID: &str = "com.agentharbor.AgentHarbor.AgentHarborFS";
+
+    /// The downgrade decision names the version gate and the
+    /// extension-not-registered gate distinctly, and is silent only when FSKit
+    /// is fully usable. Regression guard for the silent-downgrade issue
+    /// (2026-11-17): the two failing conditions must be distinguishable.
+    #[test]
+    fn fskit_downgrade_message_distinguishes_the_two_conditions() {
+        // Both conditions met: no downgrade, no message.
+        assert_eq!(super::fskit_downgrade_message(true, true, TEST_EXT_ID), None);
+
+        // Version too old (whether or not the extension is "active"): the
+        // message blames the version floor and offers no local remedy.
+        for ext in [false, true] {
+            let reason = super::fskit_downgrade_message(false, ext, TEST_EXT_ID)
+                .expect("pre-15.4 must report a downgrade");
+            assert!(
+                reason.contains("15.4"),
+                "pre-15.4 downgrade must name the version floor: {reason}"
+            );
+            assert!(
+                !reason.contains("register"),
+                "pre-15.4 downgrade must not suggest registering an extension: {reason}"
+            );
+        }
+
+        // 15.4+ but the extension is not registered: the message blames the
+        // extension and points at the remedy.
+        let reason = super::fskit_downgrade_message(true, false, TEST_EXT_ID)
+            .expect("an unregistered extension on 15.4+ must report a downgrade");
+        assert!(
+            reason.contains(TEST_EXT_ID),
+            "extension downgrade must name the extension id: {reason}"
+        );
+        assert!(
+            reason.contains("register"),
+            "extension downgrade must point at the registration remedy: {reason}"
+        );
+        assert!(
+            !reason.contains("15.4"),
+            "extension downgrade must not blame the version floor: {reason}"
+        );
+    }
+
+    /// `fskit_unavailable_reason()` is `None` exactly when FSKit is usable, and
+    /// on a non-macOS target it is always `None` (FSKit is never auto-selected
+    /// there, so there is no downgrade to report).
+    #[test]
+    fn fskit_unavailable_reason_agrees_with_supports_fskit() {
+        assert_eq!(fskit_unavailable_reason().is_none(), supports_fskit());
+        #[cfg(not(target_os = "macos"))]
+        assert!(fskit_unavailable_reason().is_none());
     }
 
     /// Verifies that FSKitMode reports no ioctl support.
