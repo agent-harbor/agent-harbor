@@ -2074,6 +2074,10 @@ part of the session event stream.
     "cacheWrite1hTokens": 0,
     "cacheWriteDefaultTokens": 0,
     "outputTokens": 287,
+    "cacheReadPercent": 99,
+    "cacheWritePercent": 0,
+    "uncachedInputPercent": 0,
+    "outputPercent": 1,
     "compactions": [
       {
         "requestId": "req_011CW...",
@@ -2091,6 +2095,12 @@ part of the session event stream.
   client shows no cost or context chip. `requests` is the number of counted
   requests, and `0` with `usageSource: true` is the `0% ctx` of a session
   before its first main request.
+- `context`'s shares (`cacheReadPercent`, `cacheWritePercent`,
+  `uncachedInputPercent`, `outputPercent`) are each part's whole percent of
+  `tokens`, computed as the TUI computes the `Cached`, `Written`, `Uncached` and
+  `Output` rows of its context breakdown (rounded half up, at most 100).
+  `cacheWritePercent` covers all three cache lifetimes. Each share rounds alone,
+  so the four need not sum to 100.
 - `partial`, `estimated` and `unpricedRequests` are the ledger's
   ([LRC-AREQ1](../LLM-Request-Capture.md#lrc-areq1)): a gap marker, a cut
   stream's estimated usage and requests the price table cannot price, which
