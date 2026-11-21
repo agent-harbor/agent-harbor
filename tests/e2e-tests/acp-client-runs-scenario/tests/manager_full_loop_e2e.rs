@@ -258,8 +258,27 @@ where
 ///
 /// @tag inbox-prioritization
 /// @spec specs/Manager-Agent.md#mechanism-selection-follows-the-session-ui-style
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_ended_turn_is_continued_by_the_native_manager() -> Result<()> {
+#[test]
+fn an_ended_turn_is_continued_by_the_native_manager() -> Result<()> {
+    // The in-process server is built on this thread, and in an unoptimized
+    // build its router's layer stack (`Server::build_app`) moves the whole
+    // service by value through each layer: it overflows a test thread's
+    // default 2 MiB stack. The loop therefore runs on a thread with the
+    // entrypoint stack, and so do the runtime's workers.
+    ah_core::async_entrypoint::run_on_entrypoint_stack("manager-full-loop", || {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .thread_stack_size(ah_core::async_entrypoint::ENTRYPOINT_STACK_BYTES)
+            .enable_all()
+            .build()
+            .context("build the test's runtime")?
+            .block_on(Box::pin(ended_turn_continued()))
+    })
+    .context("start the test's thread")?
+}
+
+/// The body of [`an_ended_turn_is_continued_by_the_native_manager`].
+async fn ended_turn_continued() -> Result<()> {
     let claude = require_binary("claude")?;
     let proxy_bin = resolve_or_build_binary("llm-api-proxy").context("the llm-api-proxy binary")?;
     let temp = tempfile::Builder::new().prefix("manager-full-loop-").tempdir()?;
