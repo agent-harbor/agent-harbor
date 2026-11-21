@@ -624,7 +624,37 @@ launch buttons load:
 
 The manifest is the release's record of the image ids. The templates still resolve images by the
 names of the Provider-Specific sections (SSM parameter, image family, gallery definition, display
-name, label selector); wiring the published ids into template defaults is not done.
+name, label selector); the feed described in the amendment below is the only way an id reaches a
+template default.
+
+_Amended 2026-11-21 (M6; approval pending):_ the feed from published ids to the manifest and the
+template defaults is offline and runs from an ids file, so it is tested with fixture ids and the real
+publication stays external. `build_release_artifacts.py --apply-ids <file>` (in place) and `--ids <file>`
+(at assembly) read a JSON file of schema `agent-harbor.cloud-launchers.image-ids.v1`: `release` and
+`images`, one `{provider, arch, id}` row per manifest row, `id` an opaque provider string or `null`
+(AWS an AMI id, GCP an image self-link, Azure a Community Gallery image version of the row's own
+gallery and definition, OCI an image OCID, Hetzner a snapshot id, DigitalOcean a numeric image id;
+ASCII, with no quote, backslash or whitespace). The tool refuses, and writes nothing, on an unknown
+schema, an unknown, missing or duplicate row, a badly formed id, a partial file (some ids null, some
+not), ids with the release `unreleased`, or a template default that is neither the committed value nor
+an id. It then writes `image-manifest.json` with the ids filled in (still byte-reproducible) and
+rewrites the defaults of the templates that take an id. Two do, both the `x86_64` row because one
+variable serves both architectures with the default machine type's: `terraform/azure` `image_id` and
+`terraform/digitalocean` `image`. The name-based resolution (SSM parameter, image family, display name,
+label selector) is never removed and is what every template uses when no ids are applied: an all-null
+file restores the committed files byte for byte. No other template takes an id by default:
+
+- AWS resolves through the SSM parameter that the release updates, so the tool prints the
+  `aws ssm put-parameter ... --value <ami>` for the external publish step instead of editing the
+  template; GCP finds the image through its family, which creating the image advances.
+- `azure/azuredeploy.json` is `bicep build` output that carries a `templateHash` only the compiler
+  computes, and the validation gate requires it to equal `main.bicep`'s build byte for byte, so
+  neither file is edited; the id is recorded and printed as the `imageId` parameter to pass.
+- An OCI image OCID is per region and a Hetzner snapshot id per project, so a default in a published
+  template would be wrong for every other user; they are recorded in the manifest and printed as the
+  `image_ocid` / `image_id` value to pass. The arm64 rows likewise.
+
+`publish-images.sh --dry-run` ends its plan with this step.
 
 Publishing an appliance image (building it with Nix, uploading it, registering it, updating the
 SSM parameter or image family, the gallery version, the marketplace listing) needs the provider's
