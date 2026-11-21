@@ -2025,6 +2025,7 @@ dependencies = [
  "ah-execution-profiles",
  "ah-fs-snapshots-traits",
  "ah-ipc",
+ "ah-link-surface",
  "ah-llm-cost",
  "ah-local-db",
  "ah-proc-contain",

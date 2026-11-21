@@ -24,12 +24,14 @@
 //! is replaced without waiting for its lease to run out. The registry lives in
 //! memory only; after a daemon restart the dashboards register again.
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use ah_core::dashboard_wire::{
-    CODE_BAD_REQUEST, CODE_NOT_AUTHORIZED, CODE_NOT_LIVE, CODE_NOT_REGISTERED,
-    CODE_PROCESS_UNKNOWN, DashboardOp, DashboardSessionKind, PrimaryDashboard, Registered,
+    CODE_BAD_REQUEST, CODE_BAD_TARGET, CODE_BUSY, CODE_NOT_AUTHORIZED, CODE_NOT_LIVE,
+    CODE_NOT_REGISTERED, CODE_PROCESS_UNKNOWN, DashboardOp, DashboardSessionKind, OpenOutcome,
+    OpenTarget, PrimaryDashboard, Registered,
 };
 use ah_desktop_focus::dashboard_registry::{
     Caller, DashboardRegistry, ProcessTable, Refusal, Registration, SessionKind,
@@ -165,9 +167,25 @@ pub fn caller_of(peer: &ah_ipc::PeerProcess, attested: bool) -> PeerIdentity {
 /// connection.
 pub struct DashboardService {
     registry: Mutex<DashboardRegistry>,
+    /// Where each registered dashboard's targets go: the outbox of the
+    /// connection that registered it ([`ConnectionDashboards`]). Locked after
+    /// `registry` whenever both are held.
+    outboxes: Mutex<HashMap<String, Outbox>>,
     procs: Box<dyn ProcessTable + Send + Sync>,
     epoch: Instant,
 }
+
+/// How many targets may wait for a dashboard to read them. A link handler
+/// sends one per click, behind the browser's prompt and the focus throttle;
+/// a dashboard sixteen behind is not reading, and is refused [`CODE_BUSY`].
+const OUTBOX_DEPTH: usize = 16;
+
+/// The sending side of a connection's outbox: `(dashboard id, target)`.
+pub type Outbox = tokio::sync::mpsc::Sender<(String, OpenTarget)>;
+
+/// The receiving side, which the connection loop forwards onto its socket as
+/// `DashboardPush` frames.
+pub type OutboxReceiver = tokio::sync::mpsc::Receiver<(String, OpenTarget)>;
 
 impl std::fmt::Debug for DashboardService {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -189,6 +207,7 @@ impl DashboardService {
     pub fn with_process_table(owner_uid: u32, procs: Box<dyn ProcessTable + Send + Sync>) -> Self {
         Self {
             registry: Mutex::new(DashboardRegistry::new(owner_uid)),
+            outboxes: Mutex::new(HashMap::new()),
             procs,
             epoch: Instant::now(),
         }
@@ -203,6 +222,11 @@ impl DashboardService {
         // valid table of leases; keep serving it rather than poisoning every
         // later dashboard request.
         self.registry.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn outboxes(&self) -> std::sync::MutexGuard<'_, HashMap<String, Outbox>> {
+        // As for the registry: a map of senders stays usable after a panic.
+        self.outboxes.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Answers one operation from `peer` on the connection whose
@@ -256,6 +280,7 @@ impl DashboardService {
                     now,
                 )?;
                 connection.ids.push(id.clone());
+                self.outboxes().insert(id.clone(), connection.outbox());
                 tracing::info!(dashboard = %id, pid, "TUI dashboard registered");
                 Ok(Some(json(&Registered { id, title_beacon })))
             }
@@ -287,13 +312,70 @@ impl DashboardService {
                     });
                 Ok(Some(json(&primary)))
             }
+            DashboardOp::Open { target } => {
+                registry.admit(&peer.caller)?;
+                target
+                    .validate()
+                    .map_err(|reason| DashboardRefusal::new(CODE_BAD_TARGET, reason))?;
+                self.deliver(&mut registry, now, target).map(|outcome| Some(json(&outcome)))
+            }
+        }
+    }
+
+    /// Sends `target` to the primary dashboard. A primary whose connection
+    /// has gone (its outbox is closed) is deregistered on the spot and the
+    /// next one is tried, so a target is never sent into a dead connection
+    /// while a live dashboard exists. The loop ends because each failed
+    /// attempt removes one registration.
+    fn deliver(
+        &self,
+        registry: &mut DashboardRegistry,
+        now: u64,
+        target: OpenTarget,
+    ) -> Result<OpenOutcome, DashboardRefusal> {
+        let mut outboxes = self.outboxes();
+        loop {
+            let Some(primary) = registry.primary(now, self.procs.as_ref()) else {
+                return Ok(OpenOutcome::NoPrimary);
+            };
+            let dashboard = PrimaryDashboard {
+                id: primary.id.clone(),
+                pid: primary.pid,
+                session_kind: match primary.session_kind {
+                    SessionKind::LocalGui => DashboardSessionKind::LocalGui,
+                    SessionKind::Remote => DashboardSessionKind::Remote,
+                },
+                title_beacon: primary.title_beacon.clone(),
+            };
+            let sent = outboxes
+                .get(&dashboard.id)
+                .map(|outbox| outbox.try_send((dashboard.id.clone(), target.clone())));
+            match sent {
+                Some(Ok(())) => {
+                    tracing::info!(dashboard = %dashboard.id, ?target, "target delivered to the primary dashboard");
+                    return Ok(OpenOutcome::Delivered { dashboard });
+                }
+                Some(Err(tokio::sync::mpsc::error::TrySendError::Full(_))) => {
+                    return Err(DashboardRefusal::new(
+                        CODE_BUSY,
+                        "the primary dashboard has not read the targets already sent to it",
+                    ));
+                }
+                Some(Err(tokio::sync::mpsc::error::TrySendError::Closed(_))) | None => {
+                    tracing::info!(dashboard = %dashboard.id, "primary dashboard's outbox is gone; deregistered");
+                    registry.deregister(&dashboard.id);
+                    outboxes.remove(&dashboard.id);
+                }
+            }
         }
     }
 
     /// Removes a connection's dashboards when it closes.
     fn release(&self, ids: &[String]) {
         let mut registry = self.registry();
+        let mut outboxes = self.outboxes();
         for id in ids {
+            outboxes.remove(id);
             if registry.deregister(id) {
                 tracing::info!(dashboard = %id, "TUI dashboard's connection closed; deregistered");
             }
@@ -321,6 +403,14 @@ fn new_dashboard_id() -> String {
 pub struct ConnectionDashboards {
     service: Option<Arc<DashboardService>>,
     ids: Vec<String>,
+    /// The connection's outbox, made at its first registration.
+    outbox: Option<Outbox>,
+    /// Its receiving side, until the connection loop takes it
+    /// ([`Self::take_outbox_receiver`]).
+    outbox_receiver: Option<OutboxReceiver>,
+    /// The task that writes the outbox onto the socket; aborted with the
+    /// connection.
+    forwarder: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl ConnectionDashboards {
@@ -329,6 +419,33 @@ impl ConnectionDashboards {
         Self {
             service,
             ids: Vec::new(),
+            outbox: None,
+            outbox_receiver: None,
+            forwarder: None,
+        }
+    }
+
+    /// The connection's outbox, made on first use.
+    fn outbox(&mut self) -> Outbox {
+        if let Some(outbox) = &self.outbox {
+            return outbox.clone();
+        }
+        let (outbox, receiver) = tokio::sync::mpsc::channel(OUTBOX_DEPTH);
+        self.outbox = Some(outbox.clone());
+        self.outbox_receiver = Some(receiver);
+        outbox
+    }
+
+    /// The outbox's receiving side, once, after the connection's first
+    /// registration: the connection loop forwards it onto the socket.
+    pub fn take_outbox_receiver(&mut self) -> Option<OutboxReceiver> {
+        self.outbox_receiver.take()
+    }
+
+    /// Keeps the forwarding task, so it ends with the connection.
+    pub fn set_forwarder(&mut self, forwarder: tokio::task::JoinHandle<()>) {
+        if let Some(previous) = self.forwarder.replace(forwarder) {
+            previous.abort();
         }
     }
 
@@ -348,6 +465,9 @@ impl ConnectionDashboards {
 
 impl Drop for ConnectionDashboards {
     fn drop(&mut self) {
+        if let Some(forwarder) = self.forwarder.take() {
+            forwarder.abort();
+        }
         if let Some(service) = &self.service {
             service.release(&self.ids);
         }
