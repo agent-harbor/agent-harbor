@@ -1,6 +1,6 @@
 ## Agent Harbor REST Service — Purpose and Specification
 
-<!-- cspell:words unenroll underutilization -->
+<!-- cspell:words unenroll underutilization readbacks -->
 <!-- cspell:ignore Awork -->
 
 ### Purpose
@@ -5138,7 +5138,9 @@ updates. Interventions record consent-aware proposed actions; consented
 ##### Voice Input, TTS, and Calls
 
 - `POST /api/v1/voice/transcriptions` — transcribe raw WAV bytes (`audio/wav` or `audio/x-wav`).
-- `POST /api/v1/voice/transcriptions/json` — transcribe `{ "audioBase64": "...", "contentType": "audio/wav" }`.
+- `POST /api/v1/voice/transcriptions/json` — transcribe `{ "audioBase64": "...", "contentType": "audio/wav" }`. Optional fields: `promptContext`, the identifiers for the ASR prompt ([Voice Transcription](../Voice-Transcription.md)); `gaze`, semantic gaze records for the utterance's span, per [Eye Tracking](../Eye-Tracking.md) (raw coordinates are refused); `readBack: true`, which returns a `ReadBack` ([Voice Read-Back](../Voice-Read-Back.md)) instead of a bare transcript.
+- `POST /api/v1/voice/readbacks/{readBackId}/answer` — an utterance or text answering a pending read-back; returns the amended read-back, or the commit.
+- `POST /api/v1/voice/readbacks/{readBackId}/confirm` — OK, with the committed text; returns the destination's id: a session message, a task or a draft ([Voice Dictation Intents](../Voice-Dictation-Intents.md#what-ok-commits)).
 - `GET /api/v1/voice/tts/backends` — list configured TTS engines, voices, availability, and the default engine.
 - `POST /api/v1/voice/tts/preview` — synthesize a short preview with `backendId`, optional `voiceId`, `text`, and `sampleRateHz`; returns base64 WAV audio plus metadata.
 - `POST /api/v1/voice/always-on` — start a VAD-backed always-on stream and return `streamId` plus sequencing/VAD settings.

@@ -348,18 +348,24 @@ refer to the canonical term and include the legacy name in parentheses.
 **Voice Memo**
 
 - **Definition**: An async voice recording submitted by the user, which is transcribed, domain-corrected, parsed for intent, and routed to the Manager Agent. Enables hands-free task submission.
-- **Notes**: Flow: record → transcribe → correct → parse intent → route.
+- **Notes**: Flow: record → transcribe → correct → parse intent → read back → OK → route. See [Communication-Channels.md](Communication-Channels.md#voice-channel).
 
 **Transcription**
 
 - **Definition**: The process of converting audio speech to text via an ASR (Automatic Speech Recognition) engine. The raw transcript then undergoes domain error correction.
 - **Code**: `TranscriptionProvider` trait (Whisper local default, cloud alternatives).
+- **Notes**: See [Voice-Transcription.md](Voice-Transcription.md).
 
 **Domain Error Correction**
 
 - **Definition**: Post-transcription correction of domain-specific terms that ASR engines mis-recognize. Uses the Semantic Index's vocabulary table to match garbled terms to known project terminology via edit distance, phonetic similarity, and contextual disambiguation.
 - **Code**: `DomainErrorCorrector` interface.
-- **Notes**: Key examples: “agent office” → “AgentHarborFS”, “a seep” → “ACP”, “sequel light vec” → “sqlite-vec”.
+- **Notes**: Key examples: “agent office” → “AgentHarborFS”, “a seep” → “ACP”, “sequel light vec” → “sqlite-vec”. See [Voice-Transcription.md](Voice-Transcription.md#stage-2-domain-error-correction).
+
+**Read-Back**
+
+- **Definition**: What the speech pipeline understood, shown or spoken back to the user for an OK, a correction or cancel before voice input is committed.
+- **Notes**: See [Voice-Read-Back.md](Voice-Read-Back.md).
 
 **Notification Preference**
 

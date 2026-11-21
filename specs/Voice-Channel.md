@@ -608,54 +608,11 @@ Milestone VMC6 - End-To-End Synthetic Audio Calls:
 This section is a planning contract. It does not claim that the real-time
 Manager call implementation is complete.
 
-### Async Voice Memos
-
-Record-and-send workflow for hands-free task submission. Suited for:
-
-- Submitting tasks while away from keyboard (commuting, walking)
-- Recording thoughts and decisions for memory storage
-- Dictating feedback responses to agent requests
-
-**Flow:**
-
-1. User records a voice memo (`ah voice memo` or mobile app).
-2. Recording is transcribed and domain-corrected.
-3. Intent is parsed: task submission, feedback response, memory note, or question.
-4. Parsed content is routed to the Manager Agent as a standard message.
-5. Confirmation is sent back through the user's preferred channel.
-
-```
-User speaks: "Create a new task to add rate limiting to the ACP bridge.
-              Use the token bucket algorithm. Look at how we did it
-              for the REST API proxy last month."
-
-Raw ASR:     "Create a new task to add rate limiting to the a seep bridge.
-              Use the token bucket algorithm. Look at how we did it
-              for the rest API proxy last month."
-
-Corrected:   "Create a new task to add rate limiting to the ACP bridge.
-              Use the token bucket algorithm. Look at how we did it
-              for the REST API proxy last month."
-
-Parsed intent: {
-  type: "task_submission",
-  prompt: "Add rate limiting to the ACP bridge using token bucket algorithm.
-           Reference: REST API proxy rate limiting implementation.",
-  references: ["ACP bridge", "REST API proxy"]
-}
-```
-
 ## Configuration
 
 ```toml
 [voice]
 enabled = false
-
-[voice.memo]
-max_duration_secs = 120
-auto_submit = false            # if true, parsed intent is submitted without confirmation
-save_audio = true              # keep original audio files
-audio_path = ".ah/voice-memos/"
 
 [voice.realtime]
 vad_threshold = 0.5
@@ -697,23 +654,6 @@ ah voice rebuild-dictionary
 # List available TTS voices
 ah voice voices
 ```
-
-### Task Voice Input
-
-Voice input for tasks is integrated into the `ah task` command rather than being a separate workflow:
-
-```bash
-# Record voice, transcribe+correct, use as task prompt
-ah task --voice-input
-
-# Use a pre-recorded audio file as the task prompt
-ah task --voice-prompt-file recording.wav
-
-# Combine with other task flags
-ah task --voice-input --agent claude-code --sandbox local
-```
-
-The `--voice-input` flag records audio, runs it through the full transcription pipeline (ASR → domain correction → intent parsing), and uses the result as the task prompt. The `--voice-prompt-file` flag skips recording and processes an existing audio file.
 
 ## Cross-References
 
