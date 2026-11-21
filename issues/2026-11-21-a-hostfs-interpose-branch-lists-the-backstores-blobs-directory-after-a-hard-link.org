@@ -1,0 +1,67 @@
+#+TITLE: A HostFs interpose branch lists the backstore's =blobs= directory after a hard link to a baseline file
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-21
+  :observed_in: agent-harbor =bg-packaging= (the WA3e interpose fix, on =9ee44eadc44=), Linux, local debug build
+  :area: =crates/agentharborfs-core/src/vfs.rs= (=merge_backstore_dir_entries=, =link=); =crates/agentharborfs-core/src/storage.rs= (=HostFsBackstore::content_path=)
+  :severity: low (the baseline is not changed; the branch shows an entry it does not have, and a workspace directory named =blobs= at the root shares its place on disk with the backstore's content blobs)
+  :END:
+
+* Observed
+
+  Interpose, =--backstore-mode HostFs=, no branch view and no sandbox bind
+  (the =run_branch_session= set-up of =agentharborfs-e2e-tests=). In a
+  workspace whose root has =tool.sh= and no =blobs=:
+
+  #+begin_example
+  $ ln tool.sh tl.sh
+  $ ls -A
+  .git base.txt blobs del.txt dir2 emptydir sub tl.sh tool.sh tree
+  #+end_example
+
+  =blobs= is not in the workspace or the branch. It appears after any
+  hard link to a file only the lower layer has (=ln base.txt h.txt= too),
+  with and without the link copy-up of the WA3e fix, and not after an
+  edit (=echo x >> tool.sh=). InMemory does not show it.
+
+* Expected
+
+  A listing shows the branch's entries and nothing else
+  (=specs/AgentHarborFS/AgentHarborFS.md= § Interpose Mode: Critical
+  Requirements, item 3, "Complete path mediation": every mode serves the
+  same branch). The backstore's content blobs live "apart from everything
+  else a backstore root may hold (the path-mirrored upper, snapshot
+  directories)" (=storage.rs=, =content_path=), and the store layout puts
+  them under =blobs/= (=AgentHarborFS-Persistence.md= § The store).
+
+* Evidence
+  A temporary probe test in =agentharborfs-e2e-tests= that called
+  =run_branch_session= with =ln tool.sh tl.sh; ls -A= and printed the
+  shell's output, for =InMemory= and =HostFs=, on this tree with and
+  without the link copy-up. The cause below is inferred from reading the
+  code.
+
+* Suggested direction
+
+  Keep the path-mirrored upper and the blobs in disjoint subtrees of the
+  backstore root (for example =<root>/upper/...= beside =<root>/blobs/=),
+  or keep the blobs outside the root of a scratch interpose core. Add the
+  case to =branch_mutations_never_reach_the_baseline= (the listing after a
+  hard link to a baseline file).
+
+* Related
+  - [[file:2026-11-21-the-interpose-shim-repeats-namespace-operations-on-the-baseline-without-a-branch-view.org]]
+  - =milestones/2026-10-06-Workspace-and-Execution-Profiles.milestones.org= WA3e
+
+* Cause (from reading the code)
+
+  =HostFsBackstore= keeps content blobs at =<root>/blobs/<ab>/<id>=, and a
+  scratch interpose core keeps its path-mirrored upper at =<root>/<path>=:
+  the same directory. The core's =link= of a lower-only file writes the
+  content to a blob, creating =<root>/blobs=, and
+  =merge_backstore_dir_entries= merges every on-disk child of the upper
+  directory into the listing, so the root listing gains =blobs=. A
+  workspace directory named =blobs= at the root would be mirrored into the
+  same directory as the blobs.
