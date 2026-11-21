@@ -304,7 +304,10 @@ for fixture in "opensuse ID=opensuse-tumbleweed ID_LIKE=opensuse suse" "sles ID=
   expect_rc "unsupported ${name}" 1
   expect_no_changes "unsupported ${name}"
   expect_contains "unsupported ${name}" "$out" "https://downloads.agent-harbor.com/linux/latest/agent-harbor-portable-latest-x86_64-linux.tar.gz"
-  expect_contains "unsupported ${name}" "$out" "ghcr.io/agent-harbor/agent-harbor"
+  # The end-user Docker image is discontinued (specs/Packaging.md,
+  # "Discontinued: the Docker image"), so it is no route to offer.
+  expect_lacks "unsupported ${name}" "$out" "ghcr.io/agent-harbor/agent-harbor"
+  expect_lacks "unsupported ${name}" "$out" "docker pull"
   expect_lacks "unsupported ${name}" "$out" "agent-harbor-public"
   expect_lacks "unsupported ${name}" "$out" "github.com/agent-harbor/agent-harbor"
   expect_lacks "unsupported ${name}" "$calls" "zypper"

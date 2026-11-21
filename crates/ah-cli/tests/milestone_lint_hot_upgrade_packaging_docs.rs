@@ -45,9 +45,7 @@ fn verify_hot_upgrade_component_stance_is_complete() {
 
     let inventory = collect_package_inventory(&root);
     let channels: BTreeSet<_> = inventory.iter().map(|item| item.channel).collect();
-    for expected in [
-        "Nix", "nFPM", "Homebrew", "Electron", "Windows", "Portable", "Docker",
-    ] {
+    for expected in ["Nix", "nFPM", "Homebrew", "Electron", "Windows", "Portable"] {
         assert!(
             channels.contains(expected),
             "package inventory did not inspect the {expected} channel; inspected: {channels:?}"
@@ -157,41 +155,6 @@ fn unknown_portable_payloads_are_discovered_from_manifests() {
         "Portable",
         "new-ai-helper",
         "portable symlinkJoin path payloads must not be filtered by a known-name list",
-    );
-}
-
-#[test]
-fn unknown_docker_payloads_are_discovered_from_copy_to_root() {
-    let mut inventory = BTreeSet::new();
-    collect_docker_nix_manifest(
-        "nix/packages.nix",
-        r#"
-      docker-image = pkgs.dockerTools.buildImage {
-        copyToRoot = pkgs.buildEnv {
-          name = "image-root";
-          paths = [
-            ah-binary
-            pkgs.cacert
-            new-runtime-helper-binary
-          ];
-          pathsToLink = [
-            "/bin"
-            "/etc"
-          ];
-        };
-        config = {
-          Entrypoint = [ "/bin/ah" ];
-        };
-      };
-        "#,
-        &mut inventory,
-    );
-
-    assert_inventory_contains_unknown(
-        &inventory,
-        "Docker",
-        "new-runtime-helper-binary",
-        "Docker copyToRoot runtime payloads must not be filtered by a known-name list",
     );
 }
 
@@ -382,7 +345,6 @@ fn collect_package_inventory(root: &Path) -> BTreeSet<InventoryItem> {
     collect_electron(root, &mut inventory);
     collect_nix(root, &mut inventory);
     collect_portable(root, &mut inventory);
-    collect_docker(root, &mut inventory);
     collect_installers(root, &mut inventory);
 
     inventory
@@ -520,19 +482,6 @@ fn collect_portable(root: &Path, inventory: &mut BTreeSet<InventoryItem>) {
     }
 }
 
-fn collect_docker(root: &Path, inventory: &mut BTreeSet<InventoryItem>) {
-    let source = "nix/packages.nix";
-    let content = read(&root.join(source));
-    collect_docker_nix_manifest(source, &content, inventory);
-
-    let readme = read(&root.join("packaging/docker/README.md"));
-    for component in ["ah", "ah-fs-snapshots-daemon"] {
-        if readme.contains(component) {
-            add_component(inventory, "Docker", "packaging/docker/README.md", component);
-        }
-    }
-}
-
 fn collect_portable_nix_manifest(
     source: &'static str,
     content: &str,
@@ -638,33 +587,6 @@ fn portable_run_command_blocks(content: &str) -> Vec<&str> {
         .collect()
 }
 
-fn collect_docker_nix_manifest(
-    source: &'static str,
-    content: &str,
-    inventory: &mut BTreeSet<InventoryItem>,
-) {
-    let mut search_from = 0;
-    while let Some(relative_idx) = content[search_from..].find("dockerTools.buildImage") {
-        let image_start = search_from + relative_idx;
-        let image_tail = &content[image_start..];
-        if let Some(copy_to_root_idx) = image_tail.find("copyToRoot = pkgs.buildEnv") {
-            let build_env_tail = &image_tail[copy_to_root_idx..];
-            if let Some(paths_block) = extract_nix_list_after(build_env_tail, "paths") {
-                for item in nix_list_items(paths_block) {
-                    add_nix_list_component(inventory, "Docker", source, &item);
-                }
-            }
-        }
-
-        search_from = image_start + "dockerTools.buildImage".len();
-    }
-
-    for capture in Regex::new(r#"Entrypoint\s*=\s*\[\s*"([^"]+)""#).unwrap().captures_iter(content)
-    {
-        add_path_component(inventory, "Docker", source, &capture[1]);
-    }
-}
-
 fn portable_symlink_join_path_blocks(content: &str) -> Vec<&str> {
     Regex::new(
         r#"(?s)[A-Za-z0-9_.-]+-portable\s*=\s*pkgs\.symlinkJoin\s*\{.*?paths\s*=\s*\[(.*?)\];"#,
@@ -673,14 +595,6 @@ fn portable_symlink_join_path_blocks(content: &str) -> Vec<&str> {
     .captures_iter(content)
     .filter_map(|capture| capture.get(1).map(|matched| matched.as_str()))
     .collect()
-}
-
-fn extract_nix_list_after<'a>(content: &'a str, key: &str) -> Option<&'a str> {
-    let marker = format!("{key} = [");
-    let start = content.find(&marker)? + marker.len();
-    let rest = &content[start..];
-    let end = rest.find("];")?;
-    Some(&rest[..end])
 }
 
 fn nix_list_items(block: &str) -> Vec<String> {
@@ -1073,7 +987,6 @@ fn channel_is_documented(channel: &str, packaged_in: &str) -> bool {
         ("Electron", &["electron", "selected bundles", "windows"][..]),
         ("Windows", &["windows", "nsis", "msi", "electron"][..]),
         ("Portable", &["portable", "tarball"][..]),
-        ("Docker", &["docker"][..]),
     ]);
 
     aliases

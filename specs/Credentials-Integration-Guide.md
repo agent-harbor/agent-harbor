@@ -395,6 +395,15 @@ what AH-launched pods can do.
 
 ### 4.2 Install via Helm
 
+> The chart is not published: no workflow publishes it to `charts.agent-harbor.dev`
+> (the host itself was not probed for this draft).
+> It deploys the discontinued image `ghcr.io/agent-harbor/agent-harbor`, whose
+> `ah` does not accept the chart's arguments
+> ([Packaging.md § Discontinued: the Docker image](Packaging.md#discontinued-the-docker-image)).
+> The steps below describe the intended install and do not work today.
+
+<!-- Amended for the end-user Docker image discontinuation (D2), approved by Zahary Karadjov, 2026-11-21. -->
+
 ```sh
 helm repo add agent-harbor https://charts.agent-harbor.dev
 helm install ah agent-harbor/agent-harbor \

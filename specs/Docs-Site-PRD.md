@@ -44,7 +44,8 @@ The documentation, GitHub `README.md`, and `agent-harbor.com` website are struct
 ### 2.2 Three Ways to Get Started
 
 1. **Path 1: Install, Log In & Dispatch Across Your Fleet**:
-   - Install via the install script, `curl -fsSL https://install.agent-harbor.com | sh` (macOS and Linux; on Linux it adds the Agent Harbor repository and installs the native package with APT, DNF/YUM, Pacman on Arch or APK on Alpine), the Homebrew tap `agent-harbor/tap` (`brew install agent-harbor/tap/agent-harbor`), the `services.agent-harbor` NixOS module of `github:agent-harbor/nixpkgs`, or the Docker image `ghcr.io/agent-harbor/agent-harbor`. A Windows installer is planned and not yet published.
+   - Install via the install script, `curl -fsSL https://install.agent-harbor.com | sh` (macOS and Linux; on Linux it adds the Agent Harbor repository and installs the native package with APT, DNF/YUM, Pacman on Arch or APK on Alpine), the Homebrew tap `agent-harbor/tap` (`brew install agent-harbor/tap/agent-harbor`), or the `services.agent-harbor` NixOS module of `github:agent-harbor/nixpkgs`. A Windows installer is planned and not yet published.
+     <!-- Amended for the end-user Docker image discontinuation (D4), approved by Zahary Karadjov, 2026-11-21. -->
    - Run `ah login` to link machines and dispatch tasks from `agent-harbor.com`, the Desktop App (`ah desktop`), `ah tui`, Mobile PWA, or chat bots.
 2. **Path 2: Change Nothing — Just Prepend `ah` (Minimal-Impact Mode)**:
    - Run `ah claude`, `ah codex`, `ah gemini`, `ah grok`, `ah copilot`, `ah amp`, `ah cursor`, `ah opencode`, `ah qwen`, `ah goose`, or `ah agy`.

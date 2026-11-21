@@ -59,7 +59,6 @@ fn verify_packaging_spec_describes_installed_version_activation() {
         "macOS DMG/cask",
         "Homebrew formula",
         "Windows NSIS/MSI",
-        "Docker image",
     ];
     for channel in expected_channels {
         assert!(
@@ -143,11 +142,14 @@ fn verify_packaging_spec_describes_installed_version_activation() {
         ],
         &log,
     );
-    assert_row_mentions(
-        &canonical_by_channel,
-        "Docker image",
-        &["Immutable image layer", "Not hot-upgrade capable in-place"],
-        &log,
+    // The end-user Docker image is discontinued (Packaging.md, "Discontinued:
+    // the Docker image"; approved by Zahary Karadjov, 2026-11-21), so it is
+    // no activation channel and has no Canonical Locations row.
+    assert!(
+        !canonical_by_channel.contains_key("Docker image"),
+        "Packaging.md Canonical Locations still lists the discontinued `Docker image`; rows={:?}; {}",
+        canonical_by_channel.keys().collect::<Vec<_>>(),
+        log.failure_hint()
     );
 
     let procedure = markdown_section(&packaging, "### Activation Procedure")
@@ -3630,18 +3632,6 @@ fn verify_m7_operator_docs_and_cleanup_policy_locked_by_status_lint() {
             final_terms: &["stable `ah.exe` launchers", "installer registry entries"],
             forced_terms: &["unmount WinFsp mounts", "`MoveFileEx` delayed deletion"],
         },
-        CleanupRequirement {
-            channel: "Docker image",
-            normal_terms: &[
-                "outside the in-place hot-upgrade contract",
-                "live containers",
-            ],
-            final_terms: &["orchestrator's final removal policy"],
-            forced_terms: &[
-                "Force-remove running containers",
-                "bind mounts are not removed unless separately named",
-            ],
-        },
     ];
     assert_eq!(
         cleanup_by_channel.len(),
@@ -3691,16 +3681,25 @@ fn verify_m7_operator_docs_and_cleanup_policy_locked_by_status_lint() {
             "macOS app bundle, DMG, or cask",
             "Windows NSIS",
             "Windows MSI",
-            "Docker rolling replacement",
             "container, VM, or disposable",
             "`coverage.rollback`",
             "`coverage.post_takeover_rollback`",
             "post-takeover publication-failure rollback coverage",
-            "boundary-only",
             "local-simulator-only evidence",
             "wrong family or producer evidence",
-            "in-place hot-upgrade claims",
+            "The end-user Docker image is discontinued",
             "must not be cited as real macOS, Windows, VM, or package-manager evidence",
+        ],
+        &log,
+    );
+    // The Docker rolling-replacement family left the gate with the end-user
+    // image (Packaging.md, "Discontinued: the Docker image", 2026-11-21).
+    assert_all_absent(
+        "Package activation release gate design after the Docker image discontinuation",
+        &package_activation_release_gate_design,
+        &[
+            "Docker rolling replacement (`docker-rolling-replacement`",
+            "boundary-only",
         ],
         &log,
     );
@@ -3724,9 +3723,19 @@ fn verify_m7_operator_docs_and_cleanup_policy_locked_by_status_lint() {
             "release-failing-rollback-coverage",
             "release-missing-post-takeover-rollback-coverage",
             "release-failing-post-takeover-rollback-coverage",
-            "release-docker-in-place",
+            "release-retired-docker-family",
+            "unexpected package family/channel evidence docker-rolling-replacement/docker-image",
             "post_takeover_rollback",
+        ],
+        &log,
+    );
+    assert_all_absent(
+        "Package activation release gate script after the Docker image discontinuation",
+        &package_activation_release_gate_script,
+        &[
+            "release-docker-in-place",
             "Docker boundary proof must be an object",
+            "RequiredFamily(\"docker-rolling-replacement\"",
         ],
         &log,
     );
@@ -3740,7 +3749,7 @@ fn verify_m7_operator_docs_and_cleanup_policy_locked_by_status_lint() {
             "- [X] Add fixture-backed release-gate policy checks that fail when a standard non-Docker package family lacks passing container-backed, VM-backed, or disposable-host-backed activation, upgrade, rollback, post-takeover rollback, and cleanup evidence, or when Docker lacks rolling-replacement boundary evidence.",
             "- [X] Update user-facing installation and upgrade docs.",
             "- [X] Run the full repository validation suite for the reviewed change set.",
-            "- [ ] Satisfy the production package-family activation release gate with passing container-backed, VM-backed, or disposable-host-backed coverage evidence for every standard non-Docker release package family, plus passing Docker rolling-replacement boundary evidence.",
+            "- [ ] Satisfy the production package-family activation release gate with passing container-backed, VM-backed, or disposable-host-backed coverage evidence for every standard release package family. The Docker rolling-replacement family left the gate with the end-user Docker image (specs/Packaging.md, \"Discontinued: the Docker image\", approved by Zahary Karadjov, 2026-11-21).",
         ],
         &log,
     );
@@ -3986,8 +3995,8 @@ fn verify_installed_version_milestones_do_not_overclaim_completion() {
         m7,
         &[
             ":status: planned",
-            "- [ ] Satisfy the production package-family activation release gate with passing container-backed, VM-backed, or disposable-host-backed coverage evidence for every standard non-Docker release package family, plus passing Docker rolling-replacement boundary evidence.",
-            "- [ ] Keep `verify_all_package_activation_gates_green` pending until every standard non-Docker release package family has passing container-backed, VM-backed, or disposable-host-backed activation, upgrade, rollback, post-takeover publication-failure rollback, and cleanup evidence, and Docker has passing rolling-replacement boundary evidence.",
+            "- [ ] Satisfy the production package-family activation release gate with passing container-backed, VM-backed, or disposable-host-backed coverage evidence for every standard release package family. The Docker rolling-replacement family left the gate with the end-user Docker image (specs/Packaging.md, \"Discontinued: the Docker image\", approved by Zahary Karadjov, 2026-11-21).",
+            "- [ ] Keep `verify_all_package_activation_gates_green` pending until every standard release package family has passing container-backed, VM-backed, or disposable-host-backed activation, upgrade, rollback, post-takeover publication-failure rollback, and cleanup evidence.",
             "- [X] Audit completed milestone/status consistency for this 2026-05-28 Linux-verifiable documentation slice.",
             "- [ ] Keep future completed milestones limited to slices with verified passing tests and no unchecked outstanding work.",
         ],
@@ -4136,8 +4145,19 @@ fn verify_user_install_upgrade_docs_describe_installed_version_model() {
             "Homebrew, macOS app or cask installs, and Windows NSIS/MSI installs",
             "side-by-side/stable launcher behavior",
             "Package-family release evidence is required before claiming production smooth upgrade",
+        ],
+        &log,
+    );
+    // The guide's Docker section went with the end-user image (Packaging.md,
+    // "Discontinued: the Docker image", 2026-11-21).
+    assert_all_absent(
+        "Installing and Upgrading guide after the Docker image discontinuation",
+        &guide,
+        &[
+            "## Docker",
             "Docker uses rolling replacement only.",
             "does not provide an in-place daemon hot upgrade inside a running Docker container",
+            "ghcr.io/agent-harbor/agent-harbor",
         ],
         &log,
     );
