@@ -65,6 +65,9 @@
 //!   is a tool error. Executing an approved call is the gateway's executor's
 //!   job, and which transport carries it is an open operator decision (I).
 //! - In `read-only` mode the write tools are not listed at all.
+//! - [`quickbooks`] has no read tier: the session holds no QuickBooks
+//!   credential (operator option 4), so its reads are write-gated too and run
+//!   only as an approved execution, like its writes.
 //! - A credential comes from the environment variable the connector's
 //!   manifest injects it as (`[[credentials]] inject_as`), and is sent only as
 //!   a bearer header value (§ The connector server, outbound HTTP rule 4). A
