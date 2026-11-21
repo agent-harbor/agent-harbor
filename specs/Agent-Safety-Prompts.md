@@ -1087,9 +1087,9 @@ not older than `DEFAULT_MAX_RECORD_AGE`) as veto-live's.
   ```
 
   The first four terms hold in every session, because confining a session's
-  writes does not stop a command handed to another process tree: `ssh
-  localhost`, a container `exec` over its socket and `systemd-run --user` all
-  run outside it. The last term is a choice between two arguments, each
+  writes does not stop a command handed to another process tree:
+  `ssh localhost`, a container `exec` over its socket and `systemd-run --user`
+  all run outside it. The last term is a choice between two arguments, each
   sufficient on its own. Either the session's writes are **confined** to its
   own branch/overlay filesystem, so that nothing an accepted prompt sets in
   motion outside the workspace is irreversible before the supervising agent's
@@ -1519,7 +1519,7 @@ negative control that makes the measurement falsifiable:
   written to the agent's terminal are the ones the driver computes for the
   _accepting_ option and not the refusing one; on every park path the terminal
   receives nothing at all.
-- The sandbox condition against a real sandbox:
+- The write-confinement condition against a real sandbox:
   `test_filesystem_sandbox_probe_distinguishes_a_sealed_sandbox`
   (`crates/ah-recorder/tests/filesystem_sandbox.rs`) runs the probe inside
   `sbx-helper --static-mode` and then outside it, on the same paths, and
@@ -1530,6 +1530,16 @@ negative control that makes the measurement falsifiable:
   still traced and still vetoed
   (`crates/ah-command-trace-e2e-tests/tests/shim_propagation_cannot_be_escaped.rs`,
   see [Command-Execution-Tracing.md](Command-Execution-Tracing.md) § 8).
+- The **propagation self-test's own verdict**, against the real shim and the
+  real policy: with the shim loaded into the agent's shell every present
+  inline-shell route has its own canary refused with its nonce intact and the
+  session is propagation-live; with the shim absent from that shell the
+  verdict is negative and names the route that failed, and the routes' stub
+  invocations prove they really ran a removal
+  (`the_propagation_self_test_reports_propagation_live`,
+  `crates/ah-recorder/tests/enforcement_self_test.rs`). A host where no route
+  resolved is **not** propagation-live, so a verdict nobody measured cannot
+  carry an acceptance.
 - The writable set the exec policy is built with permits ordinary work and an
   incomplete one does not
   (`a_sessions_writable_set_permits_ordinary_work_and_nothing_else` in

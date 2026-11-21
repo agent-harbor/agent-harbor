@@ -1216,7 +1216,14 @@ fn drive_the_catalogue(coverage: Coverage) {
     );
     let gate = SafetyPromptGate::new(harness.session_dir(), SESSION_ID, true)
         .with_measured_veto(veto.outcome().clone())
-        .with_veto_endpoint(VetoEndpoint::new(veto.socket(), SESSION_ID));
+        .with_veto_endpoint(VetoEndpoint::new(veto.socket(), SESSION_ID))
+        // What the recorder states for a sandboxed, locally delivered
+        // session: the harness established layer 2 and recorded its probe
+        // above, and these cases run their commands in this process's own
+        // tree. Without both the gate parks every prompt, which is the
+        // `layers_fail_closed` side of the harness rather than this file's.
+        .with_sandbox_requested(true)
+        .with_command_delivery(ah_recorder::safety_prompt_gate::CommandDelivery::Local);
 
     let helpers = build_helpers(&harness);
     std::fs::write(

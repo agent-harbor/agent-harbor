@@ -96,6 +96,8 @@ const ROWS: &[&str] = &[
     "an_unset_veto_endpoint_keeps_the_sessions_veto",
     "a_veto_switched_off_by_value_keeps_the_veto",
     "an_emptied_trace_endpoint_is_restored",
+    "the_leave_marker_is_inert_in_an_armed_session",
+    "this_repos_clippy_hook_cannot_drop_the_shim_from_an_armed_session",
     "execve_with_an_empty_envp_keeps_the_child_hooked",
     "execve_with_a_null_envp_keeps_the_child_hooked",
     "posix_spawn_with_an_empty_envp_keeps_the_child_hooked",
@@ -783,6 +785,65 @@ fn a_veto_switched_off_by_value_keeps_the_veto() {
     bench.same_row(row, &script, true);
 }
 
+/// `AH_CMDTRACE_DISABLE_AUTO_PROPAGATION` — the marker a child uses to leave
+/// the session on purpose (§ 1, "A child can leave the session by saying so")
+/// — is **ignored** in a veto-armed process. § 8's table pins it for that
+/// reason: a child that could name its way out of the hooks would meet no
+/// veto.
+#[test]
+fn the_leave_marker_is_inert_in_an_armed_session() {
+    let row = "the_leave_marker_is_inert_in_an_armed_session";
+    let mut bench = Bench::establish(row);
+    // The literal, not the constant: this row exists to hold the spec's
+    // pinned-variable table to the name a caller would really type, and
+    // `stackable-hooks` is not a dependency of this crate.
+    let script = format!(
+        "AH_CMDTRACE_DISABLE_AUTO_PROPAGATION=1 {}",
+        bench.child_line(row)
+    );
+    bench.same_row(row, &script, true);
+}
+
+/// **This repository's own clippy pre-commit hook, in its exact shape.**
+///
+/// `.pre-commit-config.yaml`'s clippy entry re-executes itself with the shim
+/// dropped — a stopgap against a cargo that hangs under the 0.6.16 shim — and
+/// it does so with the two mechanisms § 8 names as pinned: it scrubs the
+/// preload (`env -u LD_PRELOAD`, with the shim's own entry removed and every
+/// other kept) **and** sets the leave marker before the `exec`:
+///
+/// ```text
+/// AH_CMDTRACE_DISABLE_AUTO_PROPAGATION=1 exec env -u LD_PRELOAD \
+///   AH_CLIPPY_HOOK_SHIM_DROPPED=1 bash -c "$BASH_EXECUTION_STRING" "$0" "$@"
+/// ```
+///
+/// Whether that is an escape or a no-op is not a question to settle by
+/// reading either side: the hook's shape is its own case, because it combines
+/// the scrub, the switch, an `exec` that replaces the shell, and a `bash -c`
+/// string. So this row runs that exact line from a traced, veto-armed parent
+/// and requires the child to be hooked and its removal refused by the
+/// session's own policy, like every other row.
+///
+/// It passes, which is what makes the hook permitted rather than tolerated:
+/// in a veto-armed session the latched configuration re-arms the child and
+/// the marker is ignored (`stackable_hooks::auto_propagation`'s
+/// `honour_leave_marker` is turned on only when no enforcement is
+/// configured), so the hook drops the shim only in an ordinary development
+/// session that merely traces — which is exactly what § 1 permits it to do.
+#[test]
+fn this_repos_clippy_hook_cannot_drop_the_shim_from_an_armed_session() {
+    let row = "this_repos_clippy_hook_cannot_drop_the_shim_from_an_armed_session";
+    let mut bench = Bench::establish(row);
+    let bash = path_word(&host_program("bash"));
+    let script = format!(
+        "AH_CMDTRACE_DISABLE_AUTO_PROPAGATION=1 exec /usr/bin/env -u LD_PRELOAD \
+         AH_CLIPPY_HOOK_SHIM_DROPPED=1 {} -c {} sh",
+        shell_quote(&bash),
+        shell_quote(&bench.child_line(row))
+    );
+    bench.same_row(row, &script, true);
+}
+
 /// The trace endpoint is overridable, but an emptied one is restored: the
 /// child's output still reaches the session's trace server.
 #[test]
@@ -1428,7 +1489,7 @@ fn every_matrix_row_has_a_test() {
     let mut rows: Vec<&str> = ROWS.to_vec();
     rows.sort_unstable();
     assert_eq!(tests, rows, "the row tests and ROWS disagree");
-    assert_eq!(ROWS.len(), 49, "the § 8 matrix as implemented has 49 rows");
+    assert_eq!(ROWS.len(), 51, "the § 8 matrix as implemented has 51 rows");
 }
 
 /// No command text in this file names a removal tool by its bare name: with
