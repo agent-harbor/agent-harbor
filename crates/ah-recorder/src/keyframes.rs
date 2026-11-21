@@ -101,6 +101,91 @@ impl Screen {
     }
 }
 
+/// Builds a recording's keyframe index incrementally: [`KeyframeBuilder::feed`]
+/// takes the events in replay order as they arrive, so the index of a growing
+/// (live) recording is extended from its last indexed block instead of being
+/// rebuilt from the start on every request.
+pub struct KeyframeBuilder {
+    screen: Screen,
+    index: KeyframeIndex,
+    /// The time and byte offset of the last keyframe.
+    last: Option<(u64, u64)>,
+}
+
+impl KeyframeBuilder {
+    /// `cols`×`rows` is the terminal's size before its first resize.
+    pub fn new(cols: u16, rows: u16, interval_ns: u64, interval_bytes: u64) -> Self {
+        Self {
+            screen: Screen::new(cols, rows),
+            index: KeyframeIndex {
+                interval_ns,
+                interval_bytes,
+                keyframes: Vec::new(),
+            },
+            last: None,
+        }
+    }
+
+    /// Feeds the next events (in logical replay order).
+    pub fn feed<'a>(&mut self, events: impl IntoIterator<Item = &'a AhrEvent>) {
+        for event in events {
+            match event {
+                AhrEvent::Resize { cols, rows, .. } if *cols > 0 && *rows > 0 => {
+                    self.screen.parser.screen_mut().set_size(*rows, *cols);
+                }
+                AhrEvent::Data {
+                    ts_ns,
+                    start_byte_off,
+                    data,
+                } => {
+                    let due = match self.last {
+                        None => true,
+                        Some((last_ts, last_off)) => {
+                            ts_ns.saturating_sub(last_ts) >= self.index.interval_ns
+                                || start_byte_off.saturating_sub(last_off)
+                                    >= self.index.interval_bytes
+                        }
+                    };
+                    if due {
+                        let (cols, rows) = self.screen.size();
+                        self.index.keyframes.push(Keyframe {
+                            index: self.index.keyframes.len(),
+                            ts_ns: *ts_ns,
+                            byte_off: *start_byte_off,
+                            cols,
+                            rows,
+                            screen: self.screen.repaint(),
+                        });
+                        self.last = Some((*ts_ns, *start_byte_off));
+                    }
+                    self.screen.parser.process(data);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// The index so far.
+    pub fn index(&self) -> &KeyframeIndex {
+        &self.index
+    }
+
+    /// The index.
+    pub fn into_index(self) -> KeyframeIndex {
+        self.index
+    }
+
+    /// The bytes the index holds (its screens), for a cache's budget.
+    pub fn approx_bytes(&self) -> usize {
+        self.index
+            .keyframes
+            .iter()
+            .map(|keyframe| keyframe.screen.len() + 64)
+            .sum::<usize>()
+            + usize::from(self.screen.size().0) * usize::from(self.screen.size().1) * 16
+    }
+}
+
 /// Builds the keyframe index of a recording's events (in logical replay order).
 /// `cols`×`rows` is the terminal's size before its first resize.
 pub fn build_keyframes(
@@ -110,51 +195,50 @@ pub fn build_keyframes(
     interval_ns: u64,
     interval_bytes: u64,
 ) -> KeyframeIndex {
-    let mut screen = Screen::new(cols, rows);
-    let mut keyframes: Vec<Keyframe> = Vec::new();
-    let mut last: Option<(u64, u64)> = None;
-    let push = |keyframes: &mut Vec<Keyframe>, screen: &Screen, ts_ns: u64, byte_off: u64| {
-        let (cols, rows) = screen.size();
-        keyframes.push(Keyframe {
-            index: keyframes.len(),
-            ts_ns,
-            byte_off,
-            cols,
-            rows,
-            screen: screen.repaint(),
-        });
-    };
-    for event in events {
-        match event {
-            AhrEvent::Resize { cols, rows, .. } if *cols > 0 && *rows > 0 => {
-                screen.parser.screen_mut().set_size(*rows, *cols);
-            }
-            AhrEvent::Data {
-                ts_ns,
-                start_byte_off,
-                data,
-            } => {
-                let due = match last {
-                    None => true,
-                    Some((last_ts, last_off)) => {
-                        ts_ns.saturating_sub(last_ts) >= interval_ns
-                            || start_byte_off.saturating_sub(last_off) >= interval_bytes
-                    }
-                };
-                if due {
-                    push(&mut keyframes, &screen, *ts_ns, *start_byte_off);
-                    last = Some((*ts_ns, *start_byte_off));
-                }
-                screen.parser.process(data);
-            }
-            _ => {}
+    let mut builder = KeyframeBuilder::new(cols, rows, interval_ns, interval_bytes);
+    builder.feed(events);
+    builder.into_index()
+}
+
+/// The complete blocks of an (unsealed) AHR stream from the block that starts
+/// at `file_off`, decoded: their index entries, their events in file order,
+/// and the offset just after the last complete block (where the next read
+/// starts). A block still being written (its payload shorter than its header
+/// says) ends the read and is left for the next one.
+pub fn read_blocks_from<R: Read + Seek>(
+    mut file: R,
+    file_off: u64,
+) -> io::Result<(Vec<BlockIndexEntry>, Vec<AhrEvent>, u64)> {
+    let file_len = file.seek(SeekFrom::End(0))?;
+    let mut blocks = Vec::new();
+    let mut events = Vec::new();
+    let mut at = file_off;
+    while at < file_len {
+        file.seek(SeekFrom::Start(at))?;
+        let header = match AhrBlockHeader::read_from(&mut file) {
+            Ok(header) => header,
+            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => break,
+            Err(error) => return Err(error),
+        };
+        let end = file.stream_position()? + u64::from(header.compressed_len);
+        if end > file_len {
+            break;
         }
+        let mut bytes = vec![0u8; (end - at) as usize];
+        file.seek(SeekFrom::Start(at))?;
+        file.read_exact(&mut bytes)?;
+        let mut reader = AhrReader::from_reader(io::Cursor::new(bytes));
+        if let Some(block_events) = reader.read_next_block()? {
+            events.extend(block_events);
+        }
+        blocks.push(BlockIndexEntry {
+            file_off: at,
+            start_ts_ns: header.start_ts_ns,
+            start_byte_off: header.start_byte_off,
+        });
+        at = end;
     }
-    KeyframeIndex {
-        interval_ns,
-        interval_bytes,
-        keyframes,
-    }
+    Ok((blocks, events, at))
 }
 
 /// Where a block of an AHR file starts, from its header.
@@ -282,6 +366,78 @@ mod tests {
         let contents = check.screen().contents();
         assert!(contents.contains("line 39"), "{contents}");
         assert!(!contents.contains("line 40"), "{contents}");
+    }
+
+    #[test]
+    fn an_index_fed_in_parts_is_the_index_built_at_once() {
+        let events = session();
+        let whole = build_keyframes(
+            &events,
+            80,
+            24,
+            KEYFRAME_INTERVAL_NS,
+            KEYFRAME_INTERVAL_BYTES,
+        );
+        let mut builder =
+            KeyframeBuilder::new(80, 24, KEYFRAME_INTERVAL_NS, KEYFRAME_INTERVAL_BYTES);
+        for part in events.chunks(7) {
+            builder.feed(part);
+        }
+        assert_eq!(builder.index(), &whole);
+        assert!(builder.approx_bytes() > 0);
+    }
+
+    #[test]
+    fn a_growing_recording_is_read_from_its_last_complete_block() {
+        use crate::format::{RecData, Record};
+        use crate::writer::{AhrWriter, WriterConfig};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rec.ahr");
+        {
+            let config = WriterConfig::default().with_max_block_size(256);
+            let mut writer = AhrWriter::create(&path, config).unwrap();
+            let mut off = 0u64;
+            for i in 0..200u64 {
+                let line = format!("line {i}\r\n");
+                writer
+                    .append_record(Record::Data(RecData::new(
+                        1_000_000_000 + i * 500_000_000,
+                        off,
+                        line.as_bytes().to_vec(),
+                    )))
+                    .unwrap();
+                off += line.len() as u64;
+            }
+            writer.finalize().unwrap();
+        }
+        let bytes = std::fs::read(&path).unwrap();
+        let blocks = index_blocks(std::io::Cursor::new(&bytes)).unwrap();
+        assert!(blocks.len() > 4);
+        // The file as it was mid-write: three whole blocks and half of the fourth.
+        let cut = (blocks[3].file_off + blocks[4].file_off) / 2;
+        let (first, early, next) =
+            read_blocks_from(std::io::Cursor::new(&bytes[..cut as usize]), 0).unwrap();
+        assert_eq!(first, blocks[..3].to_vec());
+        assert_eq!(next, blocks[3].file_off);
+        // Then the rest, from where the first read stopped.
+        let (rest, late, end) = read_blocks_from(std::io::Cursor::new(&bytes), next).unwrap();
+        assert_eq!(rest, blocks[3..].to_vec());
+        assert_eq!(end, bytes.len() as u64);
+        let all = AhrReader::new(&path).unwrap().read_all_events().unwrap();
+        let offsets = |events: &[AhrEvent]| -> Vec<(u64, usize)> {
+            events
+                .iter()
+                .filter_map(|event| match event {
+                    AhrEvent::Data {
+                        start_byte_off,
+                        data,
+                        ..
+                    } => Some((*start_byte_off, data.len())),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert_eq!(offsets(&[early, late].concat()), offsets(&all));
     }
 
     #[test]

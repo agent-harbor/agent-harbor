@@ -236,7 +236,7 @@ echo "world"
       expect(textBlock.textContent).toBe('This is a plain text paragraph.');
     });
 
-    it('combines consecutive text lines into single paragraph', () => {
+    it('keeps consecutive text lines in one paragraph, with their line breaks', () => {
       render(() => (
         <ThoughtCard
           thought={`Line one
@@ -248,8 +248,35 @@ Line three`}
 
       const textBlock = screen.getByTestId('text-block');
       expect(textBlock).toBeTruthy();
-      // Lines should be combined with space
-      expect(textBlock.textContent).toContain('Line one Line two Line three');
+      expect(textBlock.textContent).toBe('Line one\nLine two\nLine three');
+      expect(textBlock.className).toContain('whitespace-pre-line');
+    });
+
+    it("keeps a numbered summary's items and their nested bullets (Codex's final message)", () => {
+      render(() => (
+        <ThoughtCard
+          thought={`Here is a summary:
+
+1. Read Cargo.toml — confirmed deps
+2. Created src/validate.rs with three functions:
+   - validate_email() — format check
+   - validate_range() — range check
+3. Ran clippy — no warnings
+
+Files created:
+- src/validate.rs (validation helpers)`}
+          timestamp="10:30:00"
+        />
+      ));
+      const lists = screen.getAllByTestId('bullet-list');
+      expect(lists.length).toBe(2);
+      const items = lists[0]!.querySelectorAll('li');
+      expect(items.length).toBe(5);
+      expect(items[0]!.textContent).toBe('1.Read Cargo.toml — confirmed deps');
+      expect(items[2]!.getAttribute('data-depth')).toBe('1');
+      expect(items[2]!.textContent).toBe('•validate_email() — format check');
+      expect(items[4]!.textContent).toBe('3.Ran clippy — no warnings');
+      expect(lists[1]!.querySelectorAll('li').length).toBe(1);
     });
 
     it('separates paragraphs by empty lines', () => {

@@ -1,0 +1,59 @@
+#+TITLE: The displaced-daemon tests fail because the second daemon now refuses to take over a socket another daemon serves
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-18
+  :observed_in: agent-harbor spend-otel @ 748910747c6
+  :area: crates/ah-cli/tests/daemon_live_upgrade_m2.rs, crates/ah-cli/src/daemon/runtime.rs (remove_stale_socket_file, refuse_live)
+  :END:
+
+* Observed
+
+  =ah-cli::daemon_live_upgrade_m2 a_displaced_daemon_waits_for_its_children=
+  and =a_displaced_daemon_without_children_exits= fail after 70 to 80 s with
+  "the second daemon did not publish the PID file", on the tree at
+  =748910747c6= with nothing uncommitted and with the uncommitted
+  Spend-Circuit-Breakers M5 round D change alike.
+
+  The second daemon's stderr in the evidence directory ends:
+
+  #+begin_example
+  Error: pid 475302 is serving the socket /tmp/ahm2-475261-.../run/ctl.sock: refusing to unlink it
+  and take it over. Stop that process, or give this daemon sockets of its own (AH_SOCKET_DIR, or the
+  socket flags of `ah daemon serve`)
+  #+end_example
+
+  That refusal came in with =c06b81e2c53= ("fix(daemon): keep fleet sessions
+  flowing to the hub", 2026-11-17): a daemon given its own =AH_HOME= or
+  =AH_SOCKET_DIR= refuses to unlink a socket another process serves. These
+  tests start both daemons with their own scratch state root, so the second
+  one is refused instead of displacing the first.
+
+* Expected
+
+  =specs/Live-Upgrades.md= § Daemon replacement, "A displaced daemon leaves",
+  is what these tests check: a successor that takes the sockets makes the
+  predecessor leave. Either the tests start the successor in a way that is
+  still allowed to take over (as a hot-upgrade successor is), or the
+  refusal's exceptions cover this displacement; the commit's spec amendment
+  to =specs/Auto-Daemonization.md= § Sockets and ports and the Live-Upgrades
+  isolated-daemon limit say which.
+
+* Evidence
+
+  =just test-rust-package ah-cli --test-threads 8 --no-fail-fast=, Linux
+  x86_64 (nixos-ci-bare-001), debug build, 2026-11-18; evidence directory
+  =/tmp/ahm2-475261-1795021012924735439/daemon.stderr.log= (not durable).
+
+* Suggested direction
+
+  Read the two spec sections together and change whichever side disagrees
+  with them; do not weaken the refusal for the general case it was added
+  for.
+
+* Related
+
+  - =issues/2026-11-17-a-daemon-started-under-another-ah-home-takes-over-the-per-user-task-manager-socket-so-new-sessions-never-reach-the-hub.org= (the defect =c06b81e2c53= fixed)
+  - =issues/2026-11-04-replaced-primary-daemons-keep-running-for-hours.org= (the issue these tests were written for)
+  - =issues/2026-11-18-ah-login-and-daemon-start-e2e-tests-never-see-the-daemon-come-up.org= (possibly the same refusal; not checked)

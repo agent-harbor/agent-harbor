@@ -3111,6 +3111,8 @@ fn check_publish_plans() {
         assert_eq!(code, Some(0), "{provider}/{arch}: {err}");
         assert!(out.starts_with("# plan for "), "{out}");
         assert!(out.contains("v1.2.3"));
+        // It ends with the offline step that records the published id.
+        assert!(out.contains("--apply-ids <ids.json>"), "{out}");
         // The plan publishes to the place the launcher resolves the image from.
         let needle = match provider {
             "aws" | "gcp" | "hetzner" => Some(row.image_ref),
@@ -3382,4 +3384,673 @@ fn test_cloud_launcher_release_manifest_and_doc_links() {
     check_publish_plans();
     check_release_workflow();
     check_docs(&manifest);
+}
+
+// --- The image-id feed: published ids -> manifest -> template defaults -------
+//
+// `release/build_release_artifacts.py --apply-ids` is run for real, on a COPY
+// of packaging/cloud-launchers (the repository tree is never written), with
+// FIXTURE ids. No mock is involved and nothing is published: the real ids come
+// from the external publish step, which this file does not establish.
+
+/// The id-feed schema and the fixture rows: one id per `LAUNCHER_IMAGES` row.
+#[cfg(unix)]
+const IDS_SCHEMA: &str = "agent-harbor.cloud-launchers.image-ids.v1";
+
+#[cfg(unix)]
+fn fixture_id(provider: &str, arch: &str) -> &'static str {
+    match (provider, arch) {
+        ("aws", "x86_64") => "ami-0123456789abcdef0",
+        ("aws", "arm64") => "ami-0fedcba9876543210",
+        ("gcp", "x86_64") => {
+            "https://www.googleapis.com/compute/v1/projects/agent-harbor-images/global/images/ah-oss-hub-x86-64-1-2-3"
+        }
+        ("gcp", "arm64") => {
+            "https://www.googleapis.com/compute/v1/projects/agent-harbor-images/global/images/ah-oss-hub-arm64-1-2-3"
+        }
+        ("azure", "x86_64") => {
+            "/CommunityGalleries/agent-harbor-images/Images/AgentHarborOssHub/Versions/1.2.3"
+        }
+        ("azure", "arm64") => {
+            "/CommunityGalleries/agent-harbor-images/Images/AgentHarborOssHub-arm64/Versions/1.2.3"
+        }
+        ("oci", "x86_64") => "ocid1.image.oc1.eu-frankfurt-1.aaaaaaaaexamplex86",
+        ("oci", "arm64") => "ocid1.image.oc1.eu-frankfurt-1.aaaaaaaaexamplearm",
+        ("hetzner", "x86_64") => "123456789",
+        ("hetzner", "arm64") => "123456790",
+        ("digitalocean", "x86_64") => "200000001",
+        other => panic!("no fixture id for {other:?}"),
+    }
+}
+
+/// An ids document for every launcher image row: the fixture id (or null).
+#[cfg(unix)]
+fn ids_doc(release: &str, published: bool) -> serde_json::Value {
+    let rows: Vec<_> = LAUNCHER_IMAGES
+        .iter()
+        .map(|r| {
+            let (p, a) = (provider_name(r.platform), arch_name(r.arch));
+            serde_json::json!({
+                "provider": p,
+                "arch": a,
+                "id": if published { serde_json::json!(fixture_id(p, a)) } else { serde_json::Value::Null },
+            })
+        })
+        .collect();
+    serde_json::json!({"schema": IDS_SCHEMA, "release": release, "images": rows})
+}
+
+#[cfg(unix)]
+fn copy_tree(from: &std::path::Path, to: &std::path::Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for e in std::fs::read_dir(from).unwrap() {
+        let e = e.unwrap();
+        let dest = to.join(e.file_name());
+        if e.path().is_dir() {
+            copy_tree(&e.path(), &dest);
+        } else {
+            std::fs::copy(e.path(), &dest).unwrap();
+        }
+    }
+}
+
+/// path -> sha256 of every file below `dir`.
+#[cfg(unix)]
+fn digests(dir: &std::path::Path) -> BTreeMap<String, String> {
+    files_below(dir)
+        .into_iter()
+        .map(|f| {
+            let d = sha256_hex(&std::fs::read(dir.join(&f)).unwrap());
+            (f, d)
+        })
+        .collect()
+}
+
+/// Run the copy's generator with `args`.
+#[cfg(unix)]
+fn run_copy_generator(
+    copy: &std::path::Path,
+    args: &[&std::ffi::OsStr],
+) -> (Option<i32>, String, String) {
+    let script = copy.join("release/build_release_artifacts.py");
+    let mut all: Vec<&std::ffi::OsStr> = vec!["-I".as_ref(), script.as_os_str()];
+    all.extend_from_slice(args);
+    run_tool("python3", &all)
+}
+
+#[cfg(unix)]
+fn write_ids(dir: &std::path::Path, name: &str, text: &str) -> PathBuf {
+    let p = dir.join(name);
+    std::fs::write(&p, text).unwrap();
+    p
+}
+
+/// Everything the feed must refuse writes nothing, and says why.
+#[cfg(unix)]
+fn check_image_ids_refusals() {
+    let work = tempfile::tempdir().unwrap();
+    let copy = work.path().join("cl");
+    copy_tree(&root(), &copy);
+    let before = digests(&copy);
+
+    let mutate = |f: &dyn Fn(&mut serde_json::Value)| {
+        let mut d = ids_doc("v1.2.3", true);
+        f(&mut d);
+        d.to_string()
+    };
+    let set_id = |d: &mut serde_json::Value, idx: usize, id: serde_json::Value| {
+        d["images"][idx]["id"] = id;
+    };
+    let idx = |p: &str, a: &str| {
+        LAUNCHER_IMAGES
+            .iter()
+            .position(|r| provider_name(r.platform) == p && arch_name(r.arch) == a)
+            .unwrap()
+    };
+
+    let mut cases: Vec<(&str, String, &str)> = vec![
+        ("not json", "{".into(), "not valid JSON"),
+        ("json array", "[]".into(), "exactly"),
+        (
+            "nan",
+            mutate(&|_| {}).replace("\"v1.2.3\"", "NaN"),
+            "not valid JSON",
+        ),
+        (
+            "wrong schema",
+            mutate(&|d| d["schema"] = "x.v2".into()),
+            "unsupported ids schema",
+        ),
+        (
+            "extra top key",
+            mutate(&|d| d["extra"] = 1.into()),
+            "exactly",
+        ),
+        (
+            "bad release tag",
+            mutate(&|d| d["release"] = "1.2.3".into()),
+            "release tag",
+        ),
+        (
+            "ids with unreleased",
+            mutate(&|d| d["release"] = "unreleased".into()),
+            "real release tag",
+        ),
+        (
+            "unknown row",
+            mutate(&|d| {
+                d["images"].as_array_mut().unwrap().push(
+                    serde_json::json!({"provider": "digitalocean", "arch": "arm64", "id": "1"}),
+                )
+            }),
+            "unknown image row",
+        ),
+        (
+            "unknown provider",
+            mutate(&|d| d["images"][0]["provider"] = "ovh".into()),
+            "unknown image row",
+        ),
+        (
+            "missing row",
+            mutate(&|d| {
+                d["images"].as_array_mut().unwrap().pop();
+            }),
+            "missing rows",
+        ),
+        (
+            "duplicate row",
+            mutate(&|d| {
+                let first = d["images"][0].clone();
+                d["images"].as_array_mut().unwrap().push(first);
+            }),
+            "duplicate row",
+        ),
+        (
+            "partial (one null)",
+            mutate(&|d| set_id(d, 0, serde_json::Value::Null)),
+            "partial ids file",
+        ),
+        (
+            "row with extra key",
+            mutate(&|d| d["images"][0]["note"] = "x".into()),
+            "exactly",
+        ),
+        (
+            "numeric id",
+            mutate(&|d| set_id(d, idx("hetzner", "x86_64"), 123.into())),
+            "ASCII string or null",
+        ),
+        (
+            "azure id of the other architecture's definition",
+            mutate(&|d| {
+                set_id(
+                    d,
+                    idx("azure", "x86_64"),
+                    fixture_id("azure", "arm64").into(),
+                )
+            }),
+            "not a version of",
+        ),
+        (
+            "azure id of another gallery",
+            mutate(&|d| {
+                set_id(
+                    d,
+                    idx("azure", "x86_64"),
+                    "/CommunityGalleries/evil/Images/AgentHarborOssHub/Versions/1.2.3".into(),
+                )
+            }),
+            "not a version of",
+        ),
+    ];
+    // A malformed id per provider, including injection attempts: quote,
+    // newline (also trailing), whitespace, shell and HCL metacharacters.
+    let bad: [(&str, &[&str]); 6] = [
+        (
+            "aws",
+            &[
+                "ami-xyz",
+                "ami-0123456789abcdef0\n",
+                "AMI-0123456789abcdef0",
+                "ami-0123456789abcdef0 ",
+            ],
+        ),
+        (
+            "gcp",
+            &[
+                "ah-oss-hub",
+                "https://www.googleapis.com/compute/v1/projects/p/global/images/x",
+                "https://www.googleapis.com/compute/v1/projects/agent-harbor-images/global/images/a\";x",
+            ],
+        ),
+        (
+            "azure",
+            &[
+                "latest",
+                "/CommunityGalleries/agent-harbor-images/Images/AgentHarborOssHub/Versions/latest",
+                "/CommunityGalleries/agent-harbor-images/Images/AgentHarborOssHub/Versions/1.2.3\"\n  x = 1",
+            ],
+        ),
+        (
+            "oci",
+            &[
+                "agent-harbor-oss-hub-x86_64",
+                "ocid1.instance.oc1..aaaa",
+                "ocid1.image.oc1..aaaa$(id)",
+            ],
+        ),
+        ("hetzner", &["abc", "12 3", "1\"; rm -rf /", "123\n", ""]),
+        (
+            "digitalocean",
+            &[
+                "agent-harbor-oss-hub",
+                "12${var.x}",
+                "2000000010000000000000",
+                "٣",
+            ],
+        ),
+    ];
+    for (provider, values) in bad {
+        let arch_rows: Vec<&str> = if provider == "digitalocean" {
+            vec!["x86_64"]
+        } else {
+            vec!["x86_64", "arm64"]
+        };
+        for arch in arch_rows {
+            for v in values {
+                let i = idx(provider, arch);
+                cases.push((
+                    "bad id syntax",
+                    mutate(&|d| set_id(d, i, (*v).into())),
+                    "image id",
+                ));
+            }
+        }
+    }
+    // Azure rows get the ref-prefix message for ids that are well formed but
+    // foreign; the syntax message covers the rest, so accept either wording.
+    for (name, text, needle) in &cases {
+        let f = write_ids(work.path(), "ids.json", text);
+        let (code, out, err) = run_copy_generator(&copy, &["--apply-ids".as_ref(), f.as_os_str()]);
+        assert_eq!(code, Some(2), "{name}: must be refused ({out}{err})");
+        assert!(out.is_empty(), "{name}: a refusal prints no report: {out}");
+        let hint_ok = err.contains(needle)
+            || (*needle == "image id" && (err.contains("is not a ") || err.contains("ASCII")));
+        assert!(hint_ok, "{name}: stderr lacks {needle:?}: {err}");
+        assert_eq!(
+            digests(&copy),
+            before,
+            "{name}: a refusal must write nothing"
+        );
+        // The same input in assembly mode creates no output directory.
+        let out_dir = work.path().join("out");
+        let (code, _, _) = run_copy_generator(
+            &copy,
+            &[
+                "--ids".as_ref(),
+                f.as_os_str(),
+                "--out".as_ref(),
+                out_dir.as_os_str(),
+            ],
+        );
+        assert_eq!(code, Some(2), "{name}: assembly must refuse too");
+        assert!(!out_dir.exists(), "{name}: assembly created its output");
+    }
+
+    // A missing file, and --apply-ids with another option.
+    let missing = work.path().join("nope.json");
+    let (code, _, err) = run_copy_generator(&copy, &["--apply-ids".as_ref(), missing.as_os_str()]);
+    assert_eq!(code, Some(2), "{err}");
+    let good = write_ids(
+        work.path(),
+        "good.json",
+        &ids_doc("v1.2.3", true).to_string(),
+    );
+    let (code, _, _) = run_copy_generator(
+        &copy,
+        &[
+            "--apply-ids".as_ref(),
+            good.as_os_str(),
+            "--tag".as_ref(),
+            "v1.2.3".as_ref(),
+        ],
+    );
+    assert_eq!(code, Some(2));
+    // --tag must agree with the file's release.
+    let out_dir = work.path().join("out2");
+    let (code, _, err) = run_copy_generator(
+        &copy,
+        &[
+            "--ids".as_ref(),
+            good.as_os_str(),
+            "--tag".as_ref(),
+            "v9.9.9".as_ref(),
+            "--out".as_ref(),
+            out_dir.as_os_str(),
+        ],
+    );
+    assert_eq!(code, Some(2), "{err}");
+    assert!(!out_dir.exists());
+    assert_eq!(digests(&copy), before);
+
+    // A template default someone edited is neither the committed value nor an
+    // id: valid input is still refused, and nothing (not even the manifest)
+    // is written.
+    let tf = copy.join("terraform/digitalocean/variables.tf");
+    let edited = std::fs::read_to_string(&tf).unwrap().replace(
+        "default     = \"agent-harbor-oss-hub\"",
+        "default     = \"evil\"",
+    );
+    std::fs::write(&tf, edited).unwrap();
+    let before_edit = digests(&copy);
+    let (code, _, err) = run_copy_generator(&copy, &["--apply-ids".as_ref(), good.as_os_str()]);
+    assert_eq!(code, Some(2), "{err}");
+    assert!(
+        err.contains("neither the committed value nor an image id"),
+        "{err}"
+    );
+    assert_eq!(
+        digests(&copy),
+        before_edit,
+        "a refused apply wrote something"
+    );
+}
+
+/// The hcl default of `variable "<name>"` in a Terraform file.
+#[cfg(unix)]
+fn tf_variable_default(text: &str, name: &str) -> String {
+    let body = hcl::parse(text).expect("valid HCL");
+    let var = body
+        .blocks()
+        .find(|b| b.identifier() == "variable" && b.labels().iter().any(|l| l.as_str() == name))
+        .unwrap_or_else(|| panic!("variable {name}"));
+    match var.body().attributes().find(|a| a.key() == "default").unwrap().expr() {
+        hcl::Expression::String(s) => s.clone(),
+        other => panic!("default of {name} is {other:?}"),
+    }
+}
+
+/// Applying fixture ids fills the manifest and exactly the template defaults
+/// that take an id; the rest of the tree stays byte-identical.
+#[cfg(unix)]
+fn check_image_ids_apply() {
+    let work = tempfile::tempdir().unwrap();
+    let copy = work.path().join("cl");
+    copy_tree(&root(), &copy);
+    let before = digests(&copy);
+    let repo_before = digests(&root());
+    let ids = write_ids(
+        work.path(),
+        "ids.json",
+        &ids_doc("v1.2.3", true).to_string(),
+    );
+
+    let (code, out, err) = run_copy_generator(&copy, &["--apply-ids".as_ref(), ids.as_os_str()]);
+    assert_eq!(code, Some(0), "{err}");
+
+    // The manifest: the unreleased one with the release and every id filled in.
+    let m: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(copy.join("image-manifest.json")).unwrap())
+            .unwrap();
+    assert_eq!(m["release"], "v1.2.3");
+    let mut unreleased = json("image-manifest.json");
+    for row in unreleased["images"].as_array_mut().unwrap() {
+        let id = fixture_id(
+            row["provider"].as_str().unwrap(),
+            row["arch"].as_str().unwrap(),
+        );
+        row["id"] = id.into();
+    }
+    unreleased["release"] = "v1.2.3".into();
+    assert_eq!(
+        m, unreleased,
+        "the manifest differs from the committed one only in release and ids"
+    );
+    // The assembly path writes the same manifest, byte for byte.
+    let asm = work.path().join("asm");
+    let (code, asm_out, err) = run_copy_generator(
+        &copy,
+        &[
+            "--ids".as_ref(),
+            ids.as_os_str(),
+            "--out".as_ref(),
+            asm.as_os_str(),
+            "--manifest-only".as_ref(),
+        ],
+    );
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(
+        std::fs::read(asm.join("image-manifest.json")).unwrap(),
+        std::fs::read(copy.join("image-manifest.json")).unwrap()
+    );
+    assert_eq!(asm_out, out, "both modes print the same report");
+
+    // Exactly the manifest and the two template defaults changed.
+    let after = digests(&copy);
+    let changed: BTreeSet<&str> = after
+        .iter()
+        .filter(|(f, d)| before.get(*f) != Some(*d))
+        .map(|(f, _)| f.as_str())
+        .collect();
+    assert_eq!(
+        changed,
+        BTreeSet::from([
+            "image-manifest.json",
+            "terraform/azure/variables.tf",
+            "terraform/digitalocean/variables.tf",
+        ])
+    );
+    assert_eq!(
+        after.keys().collect::<Vec<_>>(),
+        before.keys().collect::<Vec<_>>()
+    );
+
+    // Those two files differ from the committed ones in the default line only,
+    // and the new default is the x86_64 fixture id.
+    let az_id = fixture_id("azure", "x86_64");
+    let az_old = read("terraform/azure/variables.tf");
+    let az_new = std::fs::read_to_string(copy.join("terraform/azure/variables.tf")).unwrap();
+    assert_eq!(
+        az_new,
+        az_old.replace(
+            "\"/communityGalleries/agent-harbor-images/images/AgentHarborOssHub/versions/latest\"",
+            &format!("\"{az_id}\"")
+        )
+    );
+    assert_eq!(tf_variable_default(&az_new, "image_id"), az_id);
+    let do_old = read("terraform/digitalocean/variables.tf");
+    let do_new = std::fs::read_to_string(copy.join("terraform/digitalocean/variables.tf")).unwrap();
+    assert_eq!(
+        do_new,
+        do_old.replacen(
+            "default     = \"agent-harbor-oss-hub\"",
+            "default     = \"200000001\"",
+            1
+        )
+    );
+    assert_eq!(tf_variable_default(&do_new, "image"), "200000001");
+    // The name-based paths of every other template are untouched (byte-identical,
+    // per the changed set): spell out the ones the spec names.
+    for rel in [
+        "aws/cloudformation.yaml",
+        "terraform/aws/variables.tf",
+        "gcp/deployment.yaml",
+        "terraform/gcp/variables.tf",
+        "azure/main.bicep",
+        "azure/azuredeploy.json",
+        "oci/main.tf",
+        "terraform/oci/variables.tf",
+        "terraform/hetzner/variables.tf",
+        "hetzner/launch-hcloud.sh",
+    ] {
+        assert_eq!(before[rel], after[rel], "{rel} must not change");
+    }
+
+    // The report names what consumes each id; AWS gets the SSM command for the
+    // external publish step, rows without a default say how to pass the id.
+    assert_eq!(out.lines().count(), LAUNCHER_IMAGES.len(), "{out}");
+    assert!(out.contains(
+        "aws/x86_64: external: aws ssm put-parameter --name /agent-harbor/oss-hub/ami/x86_64/latest \
+         --type String --data-type aws:ec2:image --overwrite --value ami-0123456789abcdef0"
+    ), "{out}");
+    assert!(out.contains("aws/arm64: external: aws ssm put-parameter --name /agent-harbor/oss-hub/ami/arm64/latest"), "{out}");
+    assert!(
+        out.contains(&format!(
+            "azure/x86_64: default of terraform/azure/variables.tf = {az_id}"
+        )),
+        "{out}"
+    );
+    assert!(
+        out.contains("azure/arm64: no default: pass -var image_id="),
+        "{out}"
+    );
+    assert!(
+        out.contains(
+            "digitalocean/x86_64: default of terraform/digitalocean/variables.tf = 200000001"
+        ),
+        "{out}"
+    );
+    assert!(
+        out.contains(
+            "oci/x86_64: no default (an OCID is per region): pass -var image_ocid=ocid1.image."
+        ),
+        "{out}"
+    );
+    assert!(
+        out.contains(
+            "hetzner/arm64: no default (a snapshot id is per project): pass -var image_id=123456790"
+        ),
+        "{out}"
+    );
+    assert!(
+        out.contains(
+            "gcp/x86_64: no default: the image family agent-harbor-oss-hub resolves to https://"
+        ),
+        "{out}"
+    );
+
+    // Applying again is a no-op.
+    let (code, out2, err) = run_copy_generator(&copy, &["--apply-ids".as_ref(), ids.as_os_str()]);
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(out2, out);
+    assert_eq!(digests(&copy), after, "apply is idempotent");
+
+    // A full assembly with ids ships the same artifacts as without (no shipped
+    // artifact carries a rewritten default) plus the manifest with the ids.
+    let plain = work.path().join("plain");
+    let full = work.path().join("full");
+    let pristine = work.path().join("pristine");
+    copy_tree(&root(), &pristine);
+    let (c1, _, e1) = run_copy_generator(
+        &pristine,
+        &[
+            "--tag".as_ref(),
+            "v1.2.3".as_ref(),
+            "--out".as_ref(),
+            plain.as_os_str(),
+        ],
+    );
+    let (c2, _, e2) = run_copy_generator(
+        &copy,
+        &[
+            "--ids".as_ref(),
+            ids.as_os_str(),
+            "--out".as_ref(),
+            full.as_os_str(),
+        ],
+    );
+    assert_eq!((c1, c2), (Some(0), Some(0)), "{e1}{e2}");
+    for f in RELEASE_ARTIFACTS {
+        assert_eq!(
+            std::fs::read(plain.join(f)).unwrap(),
+            std::fs::read(full.join(f)).unwrap(),
+            "{f}: ids change no shipped artifact"
+        );
+    }
+    assert!(
+        std::fs::read_to_string(full.join("image-manifest.json"))
+            .unwrap()
+            .contains("ami-0123456789abcdef0")
+    );
+
+    // The rewritten copy still passes the real offline validators when they
+    // are installed (`bicep build` must still equal azuredeploy.json,
+    // `tofu validate`, `cfn-lint`, `packer validate`; a missing tool skips
+    // unless AH_REQUIRE_CLOUD_VALIDATORS is set). The cloud-init renderer
+    // comparison is not repeated: the first-boot documents are in files the
+    // feed leaves byte-identical (asserted above).
+    let tools = ["tofu", "cfn-lint", "bicep", "packer"].map(validator);
+    if tools.iter().all(Option::is_some) {
+        let (code, out, err) = run_tool("bash", &[copy.join("validate-offline.sh").as_os_str()]);
+        assert_eq!(
+            code,
+            Some(0),
+            "validate-offline.sh on the rewritten copy: {out}{err}"
+        );
+    }
+
+    // The repository tree was never touched.
+    assert_eq!(digests(&root()), repo_before);
+}
+
+/// Applying all-null ids restores the committed state byte for byte, from any
+/// state the feed can produce.
+#[cfg(unix)]
+fn check_image_ids_round_trip() {
+    let work = tempfile::tempdir().unwrap();
+    let copy = work.path().join("cl");
+    copy_tree(&root(), &copy);
+    let before = digests(&copy);
+    let applied = write_ids(work.path(), "a.json", &ids_doc("v1.2.3", true).to_string());
+    let reverted = write_ids(
+        work.path(),
+        "r.json",
+        &ids_doc("unreleased", false).to_string(),
+    );
+
+    // The unreleased no-ids output is the committed tree: reverting a pristine
+    // tree changes nothing.
+    let (code, out, err) =
+        run_copy_generator(&copy, &["--apply-ids".as_ref(), reverted.as_os_str()]);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(out.lines().all(|l| l.ends_with("unpublished")), "{out}");
+    assert_eq!(digests(&copy), before);
+
+    for _ in 0..2 {
+        let (code, _, err) =
+            run_copy_generator(&copy, &["--apply-ids".as_ref(), applied.as_os_str()]);
+        assert_eq!(code, Some(0), "{err}");
+        assert_ne!(digests(&copy), before);
+        let (code, _, err) =
+            run_copy_generator(&copy, &["--apply-ids".as_ref(), reverted.as_os_str()]);
+        assert_eq!(code, Some(0), "{err}");
+        assert_eq!(
+            digests(&copy),
+            before,
+            "apply then revert is byte-identical"
+        );
+    }
+    // The committed manifest is also what an all-null `unreleased` assembly writes.
+    assert_eq!(
+        std::fs::read_to_string(copy.join("image-manifest.json")).unwrap(),
+        read("image-manifest.json")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn test_cloud_launcher_image_ids_refusals_write_nothing() {
+    check_image_ids_refusals();
+}
+
+#[cfg(unix)]
+#[test]
+fn test_cloud_launcher_image_ids_fill_manifest_and_template_defaults() {
+    check_image_ids_apply();
+}
+
+#[cfg(unix)]
+#[test]
+fn test_cloud_launcher_image_ids_round_trip_to_committed_files() {
+    check_image_ids_round_trip();
 }

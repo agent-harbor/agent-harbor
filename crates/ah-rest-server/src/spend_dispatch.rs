@@ -1027,6 +1027,26 @@ pub(crate) async fn policy_ceiling(
         }))
 }
 
+/// Every policy cap a turn of session `session_id`, running as `role` in
+/// `target`, is weighed against, as the layers resolve them now (before
+/// approved top-ups): the organization's, the campaign's, the department's
+/// and the role's calendar and campaign caps, and the `per_branch` caps of
+/// the branch, the department and the role keyed by the session. These are
+/// the ceilings a budget approval checks for one that would trip again
+/// (`specs/Spend-Circuit-Breakers.md` § "CLI: `ah session resume <id>
+/// --approve-budget <delta>`").
+pub(crate) async fn session_limits(
+    state: &AppState,
+    target: &DispatchTarget,
+    role: &str,
+    session_id: &str,
+) -> ServerResult<Vec<SpendLimit>> {
+    let caps = scope_caps(state, target, &[role.to_string()]).await?;
+    let mut limits = caps.limits.clone();
+    limits.extend(caps.branch_limits(role, session_id));
+    Ok(limits)
+}
+
 /// The role a session runs as (its SDK role label), `unknown` without one,
 /// as the ledger and the dispatch gate name it.
 pub(crate) fn session_role(session: &Session) -> String {

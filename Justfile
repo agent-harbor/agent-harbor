@@ -5093,6 +5093,17 @@ test-portable-linux-aarch64-eval:
 test-darwin-devshell-eval:
     @bash "{{root-dir}}/tests/darwin-devshell-eval-test"
 
+# Every repo-root assets/ file the WebUI imports must be copied into the hermetic
+# Nix WebUI build source (nix/webui-csr.nix), or the Nix build fails where the
+# ordinary one passes.
+test-webui-csr-assets-contract:
+    @bash "{{root-dir}}/tests/webui-csr-assets-contract"
+
+# notify must not resolve with macos_kqueue for macOS: ah-agents names
+# notify::FsEventWatcher, which kqueue removes (checked from Linux).
+test-notify-macos-backend-contract:
+    @bash "{{root-dir}}/tests/notify-macos-backend-contract"
+
 # Pin the memory budget of the three Linux arm64 release jobs (one compiler at a time).
 test-arm64-release-parallelism-contract:
     @python3 "{{root-dir}}/tests/arm64_release_parallelism_contract.py"

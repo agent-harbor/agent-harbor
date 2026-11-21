@@ -1294,66 +1294,214 @@ pub struct RecordingKeyframesResponse {
     pub output: Vec<RecordingOutputDto>,
 }
 
-/// A recording's keyframe index, built once and kept while the file is unchanged.
-struct KeyframeCacheEntry {
+/// A recording's keyframe index, built once and kept while the file is
+/// unchanged; a recording that grew (a live session) is extended from its last
+/// indexed block.
+struct KeyframeState {
     len: u64,
     modified: Option<std::time::SystemTime>,
-    index: ah_recorder::keyframes::KeyframeIndex,
+    builder: ah_recorder::keyframes::KeyframeBuilder,
     /// The AHR blocks (unsealed recordings): a seek decodes from the one that
     /// holds its keyframe.
     blocks: Option<Vec<ah_recorder::keyframes::BlockIndexEntry>>,
+    /// Where the next block to index starts (after the last complete block).
+    next_block_off: u64,
     /// The PTY events, kept only when the blocks cannot be read (a sealed recording).
     events: Option<Vec<AhrEvent>>,
+    /// How many times the index was extended rather than built.
+    extensions: u32,
 }
 
-static KEYFRAME_CACHE: std::sync::LazyLock<
-    std::sync::Mutex<HashMap<std::path::PathBuf, std::sync::Arc<KeyframeCacheEntry>>>,
-> = std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+impl KeyframeState {
+    /// The bytes the entry holds, for the cache's budget.
+    fn approx_bytes(&self) -> usize {
+        self.builder.approx_bytes()
+            + self.blocks.as_ref().map_or(0, |blocks| blocks.len() * 24)
+            + self.events.as_ref().map_or(0, |events| {
+                events
+                    .iter()
+                    .map(|event| match event {
+                        AhrEvent::Data { data, .. } => data.len() + 32,
+                        _ => 32,
+                    })
+                    .sum()
+            })
+    }
+
+    /// Builds the index of the recording at `path` (one pass). An unsealed
+    /// recording is read block by block up to its last complete block, so a
+    /// block still being written is left for the next request.
+    fn build(path: &Path, len: u64, modified: Option<std::time::SystemTime>) -> ServerResult<Self> {
+        let failed = |e: std::io::Error| {
+            ServerError::Internal(format!(
+                "failed to replay recording {}: {e}",
+                path.display()
+            ))
+        };
+        let unsealed = std::fs::File::open(path)
+            .ok()
+            .and_then(|file| {
+                ah_recorder::keyframes::read_blocks_from(std::io::BufReader::new(file), 0).ok()
+            })
+            .filter(|(blocks, ..)| !blocks.is_empty());
+        let (replay, blocks, next_block_off) = match unsealed {
+            Some((blocks, events, next)) => (
+                ah_recorder::replay_ahr_events(events).map_err(failed)?,
+                Some(blocks),
+                next,
+            ),
+            None => (replay_ahr_file(path).map_err(failed)?, None, len),
+        };
+        let mut builder = ah_recorder::keyframes::KeyframeBuilder::new(
+            replay.initial_cols,
+            replay.initial_rows,
+            ah_recorder::keyframes::KEYFRAME_INTERVAL_NS,
+            ah_recorder::keyframes::KEYFRAME_INTERVAL_BYTES,
+        );
+        builder.feed(&replay.events);
+        let events = blocks.is_none().then(|| {
+            replay
+                .events
+                .into_iter()
+                .filter(|event| matches!(event, AhrEvent::Data { .. } | AhrEvent::Resize { .. }))
+                .collect()
+        });
+        Ok(Self {
+            len,
+            modified,
+            builder,
+            blocks,
+            next_block_off,
+            events,
+            extensions: 0,
+        })
+    }
+
+    /// Extends the index with the blocks written since it was last read.
+    /// Returns false when it cannot (a sealed recording, or one that shrank),
+    /// and the caller builds it again.
+    fn extend(&mut self, path: &Path, len: u64, modified: Option<std::time::SystemTime>) -> bool {
+        let Some(blocks) = self.blocks.as_mut() else {
+            return false;
+        };
+        if len < self.next_block_off {
+            return false;
+        }
+        let Ok(file) = std::fs::File::open(path) else {
+            return false;
+        };
+        // Only complete blocks are read; one still being written is read
+        // again on the next request.
+        let Ok((new_blocks, events, next)) = ah_recorder::keyframes::read_blocks_from(
+            std::io::BufReader::new(file),
+            self.next_block_off,
+        ) else {
+            return false;
+        };
+        blocks.extend(new_blocks);
+        self.builder.feed(&events);
+        self.next_block_off = next;
+        self.len = len;
+        self.modified = modified;
+        self.extensions += 1;
+        true
+    }
+}
+
+struct KeyframeCacheEntry {
+    state: std::sync::Mutex<KeyframeState>,
+}
+
+/// The keyframe indexes the server keeps, least recently used first, bounded
+/// by the bytes they hold.
+#[derive(Default)]
+struct KeyframeCache {
+    entries: Vec<(
+        std::path::PathBuf,
+        std::sync::Arc<KeyframeCacheEntry>,
+        usize,
+    )>,
+}
+
+/// The keyframe cache's budget.
+const KEYFRAME_CACHE_BYTES: usize = 256 * 1024 * 1024;
+
+impl KeyframeCache {
+    /// The entry of `path`, now the most recently used.
+    fn touch(&mut self, path: &Path) -> Option<std::sync::Arc<KeyframeCacheEntry>> {
+        let at = self.entries.iter().position(|(p, ..)| p == path)?;
+        let item = self.entries.remove(at);
+        let entry = item.1.clone();
+        self.entries.push(item);
+        Some(entry)
+    }
+
+    /// Records `path`'s entry at `bytes` and evicts the least recently used
+    /// entries past the budget (never the one just recorded).
+    fn record(
+        &mut self,
+        path: &Path,
+        entry: std::sync::Arc<KeyframeCacheEntry>,
+        bytes: usize,
+        budget: usize,
+    ) {
+        self.entries.retain(|(p, ..)| p != path);
+        self.entries.push((path.to_path_buf(), entry, bytes));
+        let mut total: usize = self.entries.iter().map(|(.., b)| b).sum();
+        while total > budget && self.entries.len() > 1 {
+            let (.., evicted) = self.entries.remove(0);
+            total -= evicted;
+        }
+    }
+
+    #[cfg(test)]
+    fn total_bytes(&self) -> usize {
+        self.entries.iter().map(|(.., b)| b).sum()
+    }
+}
+
+static KEYFRAME_CACHE: std::sync::LazyLock<std::sync::Mutex<KeyframeCache>> =
+    std::sync::LazyLock::new(Default::default);
 
 /// The keyframe index of the recording at `path`: from the cache when the
-/// file is unchanged, else built (one pass) and cached.
+/// file is unchanged, extended when it grew, else built (one pass) and cached.
 fn keyframe_index_for(path: &Path) -> ServerResult<std::sync::Arc<KeyframeCacheEntry>> {
+    keyframe_index_in(&KEYFRAME_CACHE, path, KEYFRAME_CACHE_BYTES)
+}
+
+fn keyframe_index_in(
+    cache: &std::sync::Mutex<KeyframeCache>,
+    path: &Path,
+    budget: usize,
+) -> ServerResult<std::sync::Arc<KeyframeCacheEntry>> {
     let meta = std::fs::metadata(path)
         .map_err(|e| ServerError::Internal(format!("recording {}: {e}", path.display())))?;
     let (len, modified) = (meta.len(), meta.modified().ok());
-    if let Some(entry) = KEYFRAME_CACHE.lock().ok().and_then(|cache| cache.get(path).cloned()) {
-        if entry.len == len && entry.modified == modified {
-            return Ok(entry);
+    let cached = cache.lock().ok().and_then(|mut cache| cache.touch(path));
+    if let Some(entry) = cached {
+        let bytes = {
+            let mut state = entry
+                .state
+                .lock()
+                .map_err(|_| ServerError::Internal("keyframe cache poisoned".into()))?;
+            let fresh = state.len == len && state.modified == modified;
+            if !fresh && !state.extend(path, len, modified) {
+                *state = KeyframeState::build(path, len, modified)?;
+            }
+            state.approx_bytes()
+        };
+        if let Ok(mut cache) = cache.lock() {
+            cache.record(path, entry.clone(), bytes, budget);
         }
+        return Ok(entry);
     }
-    let replay = replay_ahr_file(path).map_err(|e| {
-        ServerError::Internal(format!(
-            "failed to replay recording {}: {e}",
-            path.display()
-        ))
-    })?;
-    let index = ah_recorder::keyframes::build_keyframes(
-        &replay.events,
-        replay.initial_cols,
-        replay.initial_rows,
-        ah_recorder::keyframes::KEYFRAME_INTERVAL_NS,
-        ah_recorder::keyframes::KEYFRAME_INTERVAL_BYTES,
-    );
-    let blocks = std::fs::File::open(path)
-        .ok()
-        .and_then(|file| ah_recorder::keyframes::index_blocks(std::io::BufReader::new(file)).ok())
-        .filter(|blocks| !blocks.is_empty());
-    let events = blocks.is_none().then(|| {
-        replay
-            .events
-            .into_iter()
-            .filter(|event| matches!(event, AhrEvent::Data { .. } | AhrEvent::Resize { .. }))
-            .collect()
-    });
+    let state = KeyframeState::build(path, len, modified)?;
+    let bytes = state.approx_bytes();
     let entry = std::sync::Arc::new(KeyframeCacheEntry {
-        len,
-        modified,
-        index,
-        blocks,
-        events,
+        state: std::sync::Mutex::new(state),
     });
-    if let Ok(mut cache) = KEYFRAME_CACHE.lock() {
-        cache.insert(path.to_path_buf(), entry.clone());
+    if let Ok(mut cache) = cache.lock() {
+        cache.record(path, entry.clone(), bytes, budget);
     }
     Ok(entry)
 }
@@ -1365,7 +1513,11 @@ pub fn render_keyframes_from_file(
     query: &RecordingKeyframesQuery,
 ) -> ServerResult<RecordingKeyframesResponse> {
     let entry = keyframe_index_for(path)?;
-    let index = &entry.index;
+    let state = entry
+        .state
+        .lock()
+        .map_err(|_| ServerError::Internal("keyframe cache poisoned".into()))?;
+    let index = state.builder.index();
     let ms = |ns: u64| ns / 1_000_000;
     let mut response = RecordingKeyframesResponse {
         session_id: session_id.to_string(),
@@ -1390,7 +1542,7 @@ pub fn render_keyframes_from_file(
         .split(',')
         .filter_map(|part| part.trim().parse().ok())
         .collect();
-    let output = match (&entry.blocks, &entry.events) {
+    let output = match (&state.blocks, &state.events) {
         (Some(blocks), _) => {
             let file = std::fs::File::open(path)
                 .map_err(|e| ServerError::Internal(format!("recording {}: {e}", path.display())))?;
@@ -1523,6 +1675,55 @@ mod tests {
             }
         }
         parser.screen().contents()
+    }
+
+    #[test]
+    fn tdp_areq7_a_growing_recording_extends_its_keyframe_index_from_the_last_block() {
+        let dir = tempfile::tempdir().unwrap();
+        let full = line_recording(dir.path(), 120);
+        let bytes = std::fs::read(&full).unwrap();
+        let blocks = ah_recorder::keyframes::index_blocks(std::io::Cursor::new(&bytes)).unwrap();
+        assert!(blocks.len() > 8);
+        let growing = dir.path().join("growing.ahr");
+        let cache = std::sync::Mutex::new(KeyframeCache::default());
+        // Mid-write: a third of the blocks and part of the next one.
+        let third = blocks.len() / 3;
+        let cut = (blocks[third].file_off + blocks[third + 1].file_off) / 2;
+        std::fs::write(&growing, &bytes[..cut as usize]).unwrap();
+        let entry = keyframe_index_in(&cache, &growing, usize::MAX).unwrap();
+        let early = entry.state.lock().unwrap().builder.index().keyframes.len();
+        assert_eq!(
+            entry.state.lock().unwrap().next_block_off,
+            blocks[third].file_off
+        );
+        // The rest arrives: the index grows from the last complete block.
+        std::fs::write(&growing, &bytes).unwrap();
+        let entry = keyframe_index_in(&cache, &growing, usize::MAX).unwrap();
+        let state = entry.state.lock().unwrap();
+        assert_eq!(state.extensions, 1);
+        assert!(state.builder.index().keyframes.len() > early);
+        let whole = KeyframeState::build(&full, bytes.len() as u64, None).unwrap();
+        assert_eq!(state.builder.index(), whole.builder.index());
+        assert_eq!(state.blocks, whole.blocks);
+    }
+
+    #[test]
+    fn tdp_areq7_the_keyframe_cache_evicts_the_least_recently_used_past_its_budget() {
+        let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+        let paths: Vec<_> = dirs.iter().map(|dir| line_recording(dir.path(), 30)).collect();
+        let cache = std::sync::Mutex::new(KeyframeCache::default());
+        keyframe_index_in(&cache, &paths[0], usize::MAX).unwrap();
+        let one = cache.lock().unwrap().total_bytes();
+        assert!(one > 0);
+        // A budget for two: the third evicts the least recently used.
+        let budget = one * 2 + one / 2;
+        keyframe_index_in(&cache, &paths[1], budget).unwrap();
+        keyframe_index_in(&cache, &paths[0], budget).unwrap();
+        keyframe_index_in(&cache, &paths[2], budget).unwrap();
+        let kept: Vec<_> =
+            cache.lock().unwrap().entries.iter().map(|(path, ..)| path.clone()).collect();
+        assert_eq!(kept, vec![paths[0].clone(), paths[2].clone()]);
+        assert!(cache.lock().unwrap().total_bytes() <= budget);
     }
 
     #[test]

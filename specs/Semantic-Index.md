@@ -16,7 +16,7 @@ The Semantic Index is the foundational knowledge retrieval layer for Agent Harbo
 - Index all project knowledge: specs, `.milestones.org` files, code comments, dependency documentation from [Local-Docs](../milestones/Local-Docs.milestones.org).
 - Support incremental updates: watch for file changes and re-index only affected documents.
 - Remain pluggable: alternative backends (Qdrant, pgvector, Chroma) can replace the default without changing callers.
-- Supply domain vocabulary for downstream consumers such as [Voice Channel](Voice-Channel.md) transcription correction.
+- Supply domain vocabulary for downstream consumers such as [Voice Transcription](Voice-Transcription.md) transcription correction.
 
 ## Non-Goals
 
@@ -226,7 +226,7 @@ This means agents can query "how does tokio spawn a task" and get results from b
 The index maintains a `vocabulary` table of domain-specific terms extracted from indexed documents. This vocabulary serves two purposes:
 
 1. **Query expansion**: Recognizing that "CoW" means "Copy-on-Write" in the project context.
-2. **Transcription correction**: The [Voice Channel](Voice-Channel.md) uses this vocabulary to correct ASR errors on domain terms (e.g., "agent FS" misheard as "agent office").
+2. **Transcription correction**: The [Voice Transcription](Voice-Transcription.md) uses this vocabulary to correct ASR errors on domain terms (e.g., "agent FS" misheard as "agent office").
 
 Vocabulary extraction runs as a post-indexing step:
 
@@ -417,7 +417,7 @@ ah-cli                    (user-facing: `ah search` subcommands)
 - [Remote Mode](Remote-Mode.md) — connected servers mode and persistent daemon architecture
 - [Manager Agent](Manager-Agent.md) — primary consumer; uses the index for task routing and context assembly
 - [Agent Memory](Agent-Memory.md) — stores experiential knowledge; uses the index for semantic recall
-- [Voice Channel](Voice-Channel.md) — uses domain vocabulary for transcription error correction
+- [Voice Transcription](Voice-Transcription.md) — uses domain vocabulary for transcription error correction
 - [Local-Docs](../milestones/Local-Docs.milestones.org) — source of dependency documentation for indexing
 - [Long-Horizon Task Execution](Long-Horizon-Task-Execution.md) — the execution framework that agents operate within
 - [Repository Layout](Repository-Layout.md) — crate placement within the workspace
