@@ -301,6 +301,14 @@ with the [channel probe](#channel-probe). Both treat the same statuses as failur
 through one piece of code (`scripts/lib/public-channels-report.sh`): every status
 except `OK` and `INFO` fails, including a status the probe may add later.
 
+Before it uploads the Linux repositories, `build-and-upload-repos` installs from each one it
+built, in a container of that distribution: `agent-harbor` from APT and YUM, and
+`agent-harbor-cli` from Arch and Alpine. It then runs `ah --version` and `oq --version`, and
+checks that `/usr/bin/ah` and `/usr/bin/oq` belong to the installed package
+(`scripts/lib/verify-installed-cli.sh`). A failure stops the release before anything is
+published. While the Arch and Alpine repositories are unsigned, these installs skip signature
+checks.
+
 - **The release gate.** The last job of `release.yml`, `public-channels-gate`, calls
   the reusable workflow `public-channels-gate.yml` with the release tag (or, for a
   `republish_tag` run, that tag). It runs `scripts/wait-for-public-channels.sh`,
@@ -610,8 +618,11 @@ Build contract:
 
 - The CSR bundle MUST be built (and, for Nix, `git add`-ed) **before** the `ah`
   binary is compiled. The release pipeline runs `just build-webui-csr-embed`
-  before the Linux package/portable/musl builds and before the Docker build; the
-  macOS/Windows Electron builds run the CSR build before compiling `ah`.
+  before the portable/musl builds and before the Docker build; the
+  macOS/Windows Electron builds run the CSR build before compiling `ah`. The
+  Linux packages job builds its nFPM packages before its embed, because their
+  `ah`, `ah-fs-snapshots-daemon` and `llm-api-proxy` are the
+  `*-portable-release` outputs (next bullet).
 - `git add`-ing the bundle dirties the tree, and the release-channel Nix
   outputs refuse a dirty tree, already at evaluation ([Local-State-Channels.md
   § Build channels](Local-State-Channels.md#build-channels)). A release job
@@ -620,7 +631,10 @@ Build contract:
   `*-portable-release` Nix outputs, is built once per release run, by the
   dedicated Electron x64 job, which has no embed step: with no git-tracked
   bundle the flake builds the CSR bundle itself and embeds that
-  (`webuiClientDir` in `nix/packages.nix`).
+  (`webuiClientDir` in `nix/packages.nix`). The nFPM packages' release-channel
+  payloads are the same derivations as the Electron x64 app's, and they embed
+  the same flake-built bundle. `scripts/build-lightweight-packages.sh` selects
+  them when `AH_BUILD_CHANNEL=release`.
 - The Linux packages job does not build the Electron app. It reuses the app
   the Electron x64 job built, and so starts only when that job has finished.
   Besides its AppImage, `.deb` and `.rpm`, the Electron x64 job uploads the
@@ -1142,6 +1156,28 @@ perform core workflows.
 | `agent-harbor-ai-tools` | `codex`, `codex-acp`, `claude-code-acp`                                                                                            | AI coding agent integrations                                           |
 | `agent-harbor`          | `ah`, `ah-background`, `ah-fs-snapshots-daemon`, `llm-api-proxy`, `agentharborfs-fuse`, Electron app, ah-lib, desktop/browser deps | Full installation                                                      |
 
+`agent-harbor-cli`, which the installer offers as a variant
+([Native Installation Flow](#native-installation-flow), step 5), installs the same `/usr/bin`
+launchers, payload paths, systemd units and polkit action as `agent-harbor`. The two are never
+installed together. Each package declares the other a conflict in every format: `Conflicts:` in
+the `.deb` and the `.rpm`, `conflicts` in the Arch package, and the negated dependency `!<name>`
+in the `.apk`. The `.deb`s also declare `Replaces:` on each other, so APT replaces one variant
+with the other in one step (Debian Policy § 7.6.2). DNF replaces it with `--allowerasing` (or
+`dnf swap`), pacman after the person confirms the removal, and apk after `apk del` of the
+installed variant; without that, each refuses and names the conflict. The install script replaces
+an installed conflicting variant itself ([Native Installation Flow](#native-installation-flow),
+step 5, below). `agent-harbor` also carries the five files of `agent-harbor-fs`, which
+`agent-harbor-cli` depends on. Its `.deb` declares `Replaces:` and its `.apk` `replaces` on
+`agent-harbor-fs`, which takes those files over without a conflict. Its Arch package declares a
+conflict, because pacman has no file takeover. RPM lets the two packages share the identical
+files. No package declares an RPM `Obsoletes` or an Arch `replaces` on another, because either
+would make `dnf upgrade` or `pacman -Syu` switch the variant without being asked.
+`tests/nfpm_package_relations_test.py` reads these relations back from the four formats. With
+`AH_NFPM_RELATIONS_CONTAINER_TEST=1` it also switches the variant both ways with the real package
+managers. The two variants are an interim state: a single combined `agent-harbor` package,
+carrying the core CLI and the desktop app on every platform, is planned and will retire
+`agent-harbor-cli`.
+
 ### System Dependencies
 
 The `agent-harbor` package declares both hard and soft dependencies on system packages:
@@ -1234,9 +1270,26 @@ Generated via [nfpm](https://nfpm.goreleaser.com/) using portable binaries (patc
 with bundled libs) or musl static binaries. These declare system dependencies like `fuse3`.
 
 - Formats: `.deb`, `.rpm`, `.pkg.tar.zst` (Arch), `.apk` (Alpine)
+- Build channel: from `AH_BUILD_CHANNEL`, which the release sets to `release`. With `release`,
+  the channel-bearing payloads (`ah`, `ah-fs-snapshots-daemon`, `llm-api-proxy`) are the
+  `*-portable-release` flake outputs; `oq`, `ah-mcp-connector`, the AgentHarborFS binaries and
+  the AI tools have no channel
+  ([Local-State-Channels.md § Build channels](Local-State-Channels.md#build-channels)).
 - Pro: small, fast, uses standard system package conventions
 - Con: portable variants require glibc 2.39+ (Ubuntu 24.04+); musl static works everywhere
-- Config files: `packaging/nfpm/agent-harbor.yaml`, `agent-harbor-fs.yaml`, `agent-harbor-ai-tools.yaml`
+- Config files: `packaging/nfpm/agent-harbor.yaml`, `agent-harbor-cli.yaml`, `agent-harbor-fs.yaml`, `agent-harbor-ai-tools.yaml`
+- Release check: before anything uploads them, the Linux packages job runs
+  `just check-nfpm-packages dist --ah-channel=release` (`scripts/check_nfpm_packages.py`) on the
+  sixteen packages it built. The check refuses the release in any of these cases:
+  - a package is missing in one format, or present twice;
+  - one format installs other paths or modes than the others, apart from the entries a config
+    restricts to one packager (the `.apk`'s OpenRC service);
+  - `agent-harbor` or `agent-harbor-cli` lacks `/usr/bin/ah` or `/usr/bin/oq`, or any `/usr/bin`
+    entry lacks its payload under `/usr/lib/agent-harbor/pkg/<version>/bin/`;
+  - an Arch package or `.apk` has an install hook but no identical upgrade hook. pacman runs only
+    `post_upgrade()` on an upgrade and apk only `.post-upgrade`, so the new version would never be
+    activated ([Package Script Rules](#package-script-rules));
+  - the packaged `ah --version` does not report `channel release`.
 
 #### 3. Portable Tarballs
 
@@ -2473,6 +2526,14 @@ Every host that is not NixOS takes this flow ([Installation Method Selection](#i
    - Pacman: `pacman -Syu --needed --noconfirm <variant> tmux`. This is a full upgrade, because
      Arch does not support partial upgrades.
    - APK: `apk update`, then `apk add --upgrade <variant> tmux`.
+
+   When a variant that conflicts with the requested one is installed (`agent-harbor-cli` for
+   `agent-harbor` and back; on Arch also `agent-harbor-fs` for `agent-harbor`), the plan replaces
+   it, after the repository is set up and before the install: DNF/YUM
+   `<pm> swap -y <installed> <variant>`, pacman `pacman -R --noconfirm <installed>...`, APK
+   `apk del <installed>`. APT needs no step: the `.deb`s' `Conflicts:` and `Replaces:` make
+   `apt-get install -y <variant>` switch. The script says "<variant> replaces the installed
+   <installed>", and the confirmation lists the removal with the other commands.
 
    `agent-harbor` installs `ah`, `oq`, `ah-fs-snapshots-daemon`, the AgentHarborFS binaries, the
    daemon's service (the socket-activated systemd units in the `.deb`, `.rpm` and Arch packages;
