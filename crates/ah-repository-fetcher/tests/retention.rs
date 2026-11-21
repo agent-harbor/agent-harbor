@@ -198,6 +198,24 @@ async fn exercise(log: &mut TestLog, filter: MirrorFilter) {
         "readers only read"
     );
 
+    // Maintenance with the copied commit pinned. In the blob-less mirror its
+    // parents are promisor objects, outside the pack Git's repack writes, so
+    // a reachability bitmap of that pack cannot be written; maintenance runs
+    // without one (`repack.writeBitmaps=false`) and succeeds. It writes its
+    // stamp only when `git maintenance` succeeds, and a failure would only be
+    // logged by the round.
+    let stamp = mirror.join("rsf-maintained-at");
+    std::fs::remove_file(&stamp).expect("every round so far maintained the mirror");
+    round(&fetcher, &id).await;
+    assert!(
+        stamp.is_file(),
+        "{filter:?}: maintenance succeeds with a commit copied from a checkout pinned"
+    );
+    assert!(
+        reader.has_commit(&local),
+        "the pinned copy survives maintenance"
+    );
+
     // A transient alternate reads a checkout's commit for one command and
     // leaves no lasting dependency.
     std::fs::write(checkout.join("unkept.txt"), "unkept\n").expect("write");
