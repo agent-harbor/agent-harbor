@@ -28,6 +28,7 @@
   | ews-a (closed 2026-11-15)      | EWS3, EWS4, EWS5   | the selection-code chain; its host, nixos-ci-bare-004, is now the landing gate's; EWS5's remainder is a fresh session after EWS8 |
   | (fresh session, Linux host)    | EWS9               | MAS-AREQ9, weekly-window admission; launched by the manager after EWS8 lands, on a host that `fleet-campaign capacity` says has room |
   | (fresh session, Linux host)    | EWS10              | the WebUI binding (Option A, operator 2026-11-21); launched by the manager as ews10@selection-and-accounts                           |
+  | selmetrics@selection-and-accounts (nixos-ci-bare-003) | EWS11 | the OBS-AREQ17 proxy counters (operator 2026-11-21); launched by the manager 2026-11-22, branch =selmetrics= |
   | nixos-ci-bare-002 (ews-b)      | EWS2, EWS8, EWS6   | the data export, the admission gate (added 2026-11-15) and the backtest; EWS6 reruns once EWS8 is completed                          |
   | (manager)                      | EWS1, EWS7         | spec text; EWS7: the =agents= commit for agent-upgrades, who bump the pin and apply it (operator, 2026-11-14, 2026-11-17)                |
 
@@ -2594,6 +2595,197 @@
       =GET /api/v1/account-limits/bindings= (strictly more surface for the same data: the same upload and table,
       plus a route, a second request per refresh and an access grant on every client), and the WebUI reading the
       proxy host directly (a new trust boundary).
+
+** EWS11: Selection and admission counters on the remote proxy (OBS-AREQ17 § 4.9)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: EWS8
+   :complexity: medium
+   :requires: os.linux
+   :END:
+
+   Added 2026-11-22 for the operator's requests of 2026-11-21 (verbatim in the Operator Requests Ledger,
+   R69). The requirement is OBS-AREQ17, approved by the operator and written in metacraft-pm
+   =infrastructure/fleet-observability.md= § 4.9, "New proxy counters (for =selection-and-accounts= to
+   build)", items 1 to 5 (metacraft-pm =latest=, 2af5ec4 or later): it fixes the names, the label sets, the
+   semantics and the tests named below; the Agent Harbor text is
+   [[file:../specs/Remote-LLM-Proxy.md][Remote-LLM-Proxy.md]] § Metrics, "Selection and admission counters".
+   The counters measure the objectives of =MAS-AREQ7= (a), =MAS-AREQ2= and =MAS-AREQ9=
+   (=specs/Credentials-Management.md=); =observability-mgr= builds the recording rules and the dashboard
+   against these names in infra (OBS-M13). This entry builds no rule and no dashboard, and changes no
+   selection or admission decision: the shared library (=crates/ah-credentials=, also used by the local
+   launcher) only returns the facts the counters need, and no pre-existing series changes.
+
+   Common to every family: the prefix =ah_llm_proxy_=, rendered in =remote/observability.rs= beside
+   =render_cold_cache_loss= in functions of their own (PR #702, the usage counters, edits the same file);
+   counters never decrease within a process and are exported at 0 for the whole closed label set of every
+   agent (and, per account, every account) the proxy serves from the first scrape, the zero-born pattern of
+   =153a462e9ad= (a seeded key is never taken back); the =account= label is written exactly as the existing
+   =account_*= families write it (see Notes). The =agent= label is the opening's agent, the one
+   =account_bindings_total= carries, except for =limit_events_total= and the two per-account families, which
+   carry the account's agent as every =account_*= family does.
+
+*** Deliverables
+    - [ ] *S1, reset ordering (panel a).* =account_reset_order_bindings_total{agent,outcome}=, =outcome= in
+      =earliest=, =blocked=, =other=, =not_applicable=, counted once per new binding at the same point as
+      =account_bindings_total= (=RemoteAccounts::record_binding=). Applicable: the binding reason is
+      =policy=, =load_fallback= or =five_hour_override= (scored selection or the load fallback; never
+      =named=, =session_affinity=, =native_session_affinity=, =associated_account=, =only_account= or
+      =switched=) and at least two candidates that passed the hard exclusions (limited, unhealthy, refused,
+      inactive, expired, outside the repository policy) hold at least 10% unspent weekly quota with weekly
+      resets at least 6 h apart, measured from the earliest such candidate. =earliest=: bound to the
+      competitor with the earliest weekly reset; =blocked=: bound elsewhere because admission denied that
+      competitor or it was at its concurrency bound; =other=: bound elsewhere with no such refusal (a miss).
+      The minimum new return data: the proxy ranking (=RankNotes= / =AdmittedOrder=) keeps, per candidate
+      that passed the hard exclusions, its weekly reset and unspent share and whether admission or the cap
+      refused it; =BindingDecision= carries the outcome.
+    - [ ] *S2, admission.* =admission_decisions_total{agent,decision,cause}=, one count per capture-session
+      opening that reaches the admission stage (runtime switches excluded; named, affinity and associated
+      bindings are bound without admission, =MAS-INV5=, and not counted): =deferred= is the 409 answer
+      (=cause= =five_hour= or =weekly= from the wait); =overridden= a binding as =five_hour_override= (=cause=
+      the override's window) or a =load_fallback= binding of an account at or above its cap (=cause=
+      =max_concurrent=); =unavailable= the bound account's admission =Unavailable= (=cause= its window);
+      =admitted= the bound account's =Admitted=, =cause= =none=; =denied= an opening refused with no account
+      and no wait (=cause= =max_concurrent= when every candidate past the hard exclusions was at its bound,
+      =other= otherwise). =entitlement_unknown= is in the closed set and exported at 0; no code path produces
+      it yet. 3 x 5 x 6 = 90 series at most.
+    - [ ] *S2, cap.* The gauge =account_max_concurrent_sessions{agent,account}=, the per-account cap in force:
+      the bound the admission stage applied at the account's latest selection (=concurrency_bound=, returned by
+      the library), else the configured =max-concurrent-per-account=.
+    - [ ] *S2, over cap.* =account_over_cap_bindings_total{agent,reason}=, a new binding made while the
+      account's live sessions were already at or above its cap in force, by the binding's existing =reason=
+      (the =selection_reason= spelling of =account_bindings_total=), so the 38 live sessions against a cap of
+      25 seen on 2026-11-21 get a cause (=MAS-AREQ9= baseline, "not established").
+    - [ ] *S3, interrupted sessions (MAS-AREQ9).*
+      =account_weekly_limit_interrupted_sessions_total{agent,account,five_hour_state}=: when an account's
+      account-wide weekly window enters a limit, add the number of sessions live on the account at that
+      instant; =five_hour_state= (=present=, =absent=, =unknown=, AL48-SEL) is read at the same instant from
+      the snapshot the selection reads.
+    - [ ] *S3, limit events (MAS-AREQ2's Observation).* =account_limit_events_total{agent,window,cause}=, one
+      count when an (account, window) goes from not limited to limited (a provider 429 that marks it, or a
+      header reading whose status becomes =limited=; the repeats while it stays limited count nothing),
+      =window= =weekly=, =rolling_5h= or =other= (a 429 that names no window is =other=); =cause= from the
+      sessions live on the account at that instant: =placed= when at least one was bound by Agent Harbor's
+      choice (=policy=, =only_account=, =load_fallback=, =switched=, =session_affinity=,
+      =native_session_affinity=, =associated_account=), =forced= when all are =named= or
+      =five_hour_override=, =outside= when none is live. The minimum new state: the limit book reports
+      whether a mark or a reading is a transition.
+    - [ ] [[file:../specs/Remote-LLM-Proxy.md][Remote-LLM-Proxy.md]] § Metrics lists the families (landed with
+      this entry, before the code); =tests/admin_surface.rs= pins the new family set.
+
+*** Verification
+    Each test runs the production code (the proxy selection, the admission library, the limit book, the
+    counters and the Prometheus writer) over invented fixtures (=account-A=, =account-B=, …), with no hub
+    and no network. The reviewer, not the executor, applies each mutation and records red/green in the
+    slice's review.
+    - test_name: test_reset_order_outcomes_partition_the_bindings
+      file: crates/llm-api-proxy/tests/remote_selection_counters.rs
+      description: T1 (OBS-AREQ17 item 5): for a recorded binding set made by the real selection, per agent, earliest + blocked + other + not_applicable equals the count of account_bindings_total.
+      status: pending
+      allowed_mocks: none
+      falsifying_mutation: M1, skip the reset-order count on one binding path (named or load_fallback): red
+      vacuity_guard: at least 20 bindings, at least one of each outcome, at least one named and one load_fallback binding
+    - test_name: test_reset_order_named_and_affinity_are_never_applicable
+      file: crates/llm-api-proxy/tests/remote_selection_counters.rs
+      description: T2: a named, a session-affinity, a native-affinity and an associated binding on a fleet where a scored binding would be applicable are each not_applicable.
+      status: pending
+      allowed_mocks: none
+      falsifying_mutation: M2, decide applicability from the competitors only, not the reason: red
+      vacuity_guard: the same fleet gives an applicable outcome for an unnamed opening
+    - test_name: test_reset_order_competitor_thresholds
+      file: crates/llm-api-proxy/tests/remote_selection_counters.rs
+      description: T3: a candidate under 10% unspent, or with a weekly reset within 6 h of the earliest, is not a competitor (the binding is not_applicable with one competitor left); at exactly 10% and exactly 6 h it is one.
+      status: pending
+      allowed_mocks: none
+      falsifying_mutation: M3, the 10% threshold or the 6 h separation dropped or moved: red
+      vacuity_guard: cases at 9%, 10%, 5 h 59 min and 6 h
+    - test_name: test_reset_order_blocked_and_other
+      file: crates/llm-api-proxy/tests/remote_selection_counters.rs
+      description: T4: an earliest-reset competitor denied by the admission stage, or at its concurrency bound, makes a binding elsewhere blocked; a binding elsewhere with no refusal (a strategy reorder) is other; the earliest bound is earliest.
+      status: pending
+      allowed_mocks: none
+      falsifying_mutation: M4, blocked counted as other (or the reverse): red
+      vacuity_guard: one admission denial, one cap refusal and one unrefused miss
+    - test_name: test_admission_decisions_by_decision_and_cause
+      file: crates/llm-api-proxy/tests/remote_selection_counters.rs
+      description: T5: openings that are admitted, deferred (five-hour and weekly), overridden (five-hour override, and load_fallback over the cap as max_concurrent), unavailable and denied each add one to their (decision, cause); named, affinity and associated openings and runtime switches add nothing.
+      status: pending
+      allowed_mocks: none
+      falsifying_mutation: M5, a decision recorded with the wrong cause, or a named opening counted: red
+      vacuity_guard: at least one opening per decision and both windows for deferred
+    - test_name: test_cap_gauge_and_over_cap_bindings
+      file: crates/llm-api-proxy/tests/remote_selection_counters.rs
+      description: T6: the gauge is the cap in force per account (the configured cap, and the fail-safe bound while the gate is unavailable); a binding of an account at or above it counts once under its reason (named, session_affinity, load_fallback); a binding below it counts nothing.
+      status: pending
+      allowed_mocks: none
+      falsifying_mutation: M6, the comparison made strictly above the cap, or the reason dropped: red
+      vacuity_guard: bindings at cap - 1, at the cap and above it, and both cap values
+    - test_name: test_limit_events_count_transitions_by_window_and_cause
+      file: crates/llm-api-proxy/tests/remote_selection_counters.rs
+      description: T7: a 429 and a limited header reading enter a limit once (repeats while limited add nothing, a new entry after recovery adds one); window weekly, rolling_5h and other (a 429 with no window); cause placed with a placed and a named session live, forced with only named or five_hour_override sessions, outside with none.
+      status: pending
+      allowed_mocks: none
+      falsifying_mutation: M7, every 429 counted (no transition), or affinity counted as forced: red
+      vacuity_guard: at least three repeats of one limit and one case per window and per cause
+    - test_name: test_weekly_limit_interrupted_sessions_by_five_hour_state
+      file: crates/llm-api-proxy/tests/remote_selection_counters.rs
+      description: T8: a weekly limit entry adds the live sessions of the account at that instant under its five_hour_state; a 5-hour entry adds nothing; a repeat adds nothing.
+      status: pending
+      allowed_mocks: none
+      falsifying_mutation: M8, add 1 per entry instead of the live sessions, or read the state of another account: red
+      vacuity_guard: entries with 0, 1 and 3 live sessions and at least two five_hour_state values
+    - test_name: test_selection_counters_exported_at_zero_before_the_first_event
+      file: crates/llm-api-proxy/tests/remote_selection_counters.rs
+      description: T9 (item 5): before any event every family is present at 0 for its whole closed set (12 reset-order, 90 admission, 27 limit-event series for three agents; three five_hour_state series per account; over-cap per reason); the first event then reads 0 to 1; no series disappears when an account leaves.
+      status: pending
+      allowed_mocks: none
+      falsifying_mutation: M9, a series created at its first increment, or one decision x cause pair missing from the set: red
+      vacuity_guard: the expected series count is computed from the closed sets, not from the exposition
+    - test_name: test_selection_counter_labels_are_bounded
+      file: crates/llm-api-proxy/tests/remote_selection_counters.rs
+      description: T10 (item 5, LOSS-INV3): every new family has exactly its label names, every value is in its closed set or is an agent or account name as the existing account_* series write it; no value equals the fixture's session ids, prompt, model or repository path.
+      status: pending
+      allowed_mocks: none
+      falsifying_mutation: M10, a session id or model added as a label: red
+      vacuity_guard: the fixture's session ids, prompt, model and path appear in the inputs of the openings
+    - test_name: the per-family closed-set tests in remote/observability.rs (unit)
+      file: crates/llm-api-proxy/src/remote/observability.rs
+      description: T11: each render function writes its family's # HELP and # TYPE and exactly its closed label set; the pre-existing families are byte-identical.
+      status: pending
+      allowed_mocks: none
+      falsifying_mutation: a value renamed or dropped from a closed set: red
+      vacuity_guard: the set size is asserted
+
+*** Notes
+    - *Executor.* =selmetrics@selection-and-accounts= on nixos-ci-bare-003, branch =selmetrics=, launched
+      2026-11-22. Slices: S1 (reset order), S2 (admission, cap, over cap), S3 (interrupted sessions and
+      limit events); one reviewed commit each, the mutations run by an independent review agent.
+    - *The account label (manager's decision, 2026-11-22, option A).* OBS-AREQ17 § 4.9 (and the usage-metrics
+      proposal of PR #702) say =account= goes "through the function the existing series use
+      (=hash_account_names= honoured)". In the code no Prometheus family hashes: every =account_*= family
+      writes the account name, and =hash_account_names= is the OTel switch of =[telemetry.otel]=, applied by
+      =metrics::credential_account_attribute= to one span attribute only. The new families write =account=
+      exactly as the existing ones do, so =live_sessions > on (agent,account) cap= joins byte-equal; a
+      fleet-wide hash switch for =/metrics= is a separate change. The manager asked =observability-mgr= and
+      the owner of PR #702 to correct the wording.
+    - *Admission mapping (manager, 2026-11-22).* At the proxy =denied= is a per-candidate result and the
+      concurrency bound a silent skip, so the per-opening mapping is the one in the deliverable; the load
+      fallback over the cap is =overridden= with =max_concurrent= because it is the path where the cap is not
+      enforced today, the one the over-cap counter shows (=reason= =load_fallback=).
+    - *Limit-event cause (manager, 2026-11-22, MAS-AREQ2 literally).* =forced= is a named account or an
+      explicit =five_hour_override= only, as MAS-AREQ2's Measure lists. =session_affinity=,
+      =native_session_affinity= and =associated_account= count as =placed=: they continue a placement Agent
+      Harbor made or follow its own repository policy, and counting them as forced would make the selection
+      look better than it is in the very measure that audits it. With both kinds live the event is =placed=.
+      The proxy tells them apart: each capture session keeps the =SelectionReason= it was issued with
+      (=CaptureSessions::issue=, =remote/server.rs=); a runtime switch rewrites it to =switched=, which is
+      Agent Harbor's choice and counts as =placed=.
+    - *Honest limits.* Proxy-hosted sessions only. =five_hour_state= reads what the proxy's snapshot knows;
+      where the usage-API and page markers have not reached it, an account reads =present= or =unknown=,
+      not =absent=. A provider 429 without window headers is =other=. Counters restart at 0 with the proxy.
+    - *Deploy.* No configuration and no new endpoint: the families appear on =/metrics= of =serve-remote= with
+      the next Agent Harbor pin that agent-upgrades rolls out to the proxy host; the infra rules of OBS-M13
+      read "no data: counter not exported yet" until then.
 
 * Decisions that shape later campaigns
 

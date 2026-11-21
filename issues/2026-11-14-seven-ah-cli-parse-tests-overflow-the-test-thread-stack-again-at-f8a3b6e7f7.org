@@ -65,8 +65,7 @@
   - 2026-10-22-parsing-the-whole-ah-cli-overflows-a-debug-test-threads-2-mib-stack.org (resolved)
   - 2026-10-27-ah-session-new-overflows-the-ah-main-thread-stack-in-a-debug-build.org
 
-  Recorded by HS-M4 unit U4's review round 12 (codetracer-pm
-  =milestones/Self-Healing-Pipeline.milestones.org=).
+  Recorded during a review of an unrelated change.
 
 * Additional evidence, 2026-11-21 (=bb7cbe3a2c=, Linux)
 

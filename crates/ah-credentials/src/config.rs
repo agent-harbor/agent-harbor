@@ -101,6 +101,12 @@ pub struct CredentialsConfig {
     #[serde(default)]
     pub minting: crate::vault_account::MintingConfig,
 
+    /// `[credentials.passkey-import]` and `[credentials.passkey-unattended]`
+    /// (`specs/Passkey-Credential-Importer.md` § Policy; PCI-M1), flattened so
+    /// the two tables stay where the spec puts them.
+    #[serde(flatten)]
+    pub passkey: PasskeySettings,
+
     /// Base configuration directory (resolved by config-core)
     /// This is set when extracting from resolved configuration
     #[serde(skip)]
@@ -109,6 +115,40 @@ pub struct CredentialsConfig {
     /// Override for AH_HOME (used for testing to avoid environment conflicts)
     #[serde(skip)]
     pub ah_home_override: Option<PathBuf>,
+}
+
+/// The passkey keys of `[credentials]` as the reader sees them, after the
+/// trusted-layer floor.
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, Default, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub struct PasskeySettings {
+    /// `[credentials.passkey-import]`: whether the passkey importer may run.
+    /// Off by default; a value from an untrusted layer is ignored.
+    #[serde(default)]
+    pub passkey_import: PasskeyImportSettings,
+
+    /// `[credentials.passkey-unattended]`: per provider, whether the
+    /// vault-backed authenticator may sign an unattended login (decision 5).
+    /// Every provider is off by default; a value from an untrusted layer is
+    /// ignored.
+    #[serde(default)]
+    pub passkey_unattended: std::collections::BTreeMap<String, bool>,
+
+    /// One line per passkey key whose untrusted value the policy floor
+    /// ignored, naming the key and the layer and never the value. The passkey
+    /// commands print these: the operator must learn that a project tried to
+    /// enable a feature only they may enable.
+    #[serde(skip)]
+    pub floor_notices: Vec<String>,
+}
+
+/// `[credentials.passkey-import]` as the reader sees it.
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, Default, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub struct PasskeyImportSettings {
+    /// `credentials.passkey-import.enabled` (default `false`).
+    #[serde(default)]
+    pub enabled: bool,
 }
 
 /// Auto-verification configuration
@@ -190,10 +230,24 @@ fn credential_key_history(
     ah_config_types::policy_floor::ScopeRef,
     ah_config_types::policy_floor::SecurityValue,
 )> {
+    credential_path_history(key, key.dotted(), provenance)
+}
+
+/// [`credential_key_history`] for one concrete spelling of `key`: a templated
+/// key (`credentials.passkey-unattended.*`) has one history per concrete path
+/// (`credentials.passkey-unattended.chatgpt`).
+fn credential_path_history(
+    key: ah_config_types::policy_floor::SecurityCriticalKey,
+    path: &str,
+    provenance: &config_core::provenance::Provenance,
+) -> Vec<(
+    ah_config_types::policy_floor::ScopeRef,
+    ah_config_types::policy_floor::SecurityValue,
+)> {
     use ah_config_types::policy_floor::{Monotonicity, SecurityValue};
     use serde_json::Value as Json;
 
-    let Some(changes) = provenance.changes.get(key.dotted()) else {
+    let Some(changes) = provenance.changes.get(path) else {
         return Vec::new();
     };
     changes
@@ -205,6 +259,7 @@ fn credential_key_history(
                     SecurityValue::Count(number.as_u64()?)
                 }
                 (Monotonicity::TrustedScopesOnly, Json::String(text)) => SecurityValue::text(text),
+                (Monotonicity::TrustedScopesOnly, Json::Bool(flag)) => SecurityValue::Bool(*flag),
                 (Monotonicity::TrustedScopesOnly, Json::Array(items)) => SecurityValue::List(
                     items.iter().filter_map(|item| item.as_str().map(str::to_owned)).collect(),
                 ),
@@ -349,6 +404,7 @@ impl CredentialsConfig {
             };
             report_floor(Key::CredentialsMintingOnDemandAccounts, &constraint);
         }
+        self.apply_passkey_trust_floor(provenance);
         for (key, field) in [
             (Key::CredentialsCryptoMemoryKib, &mut self.crypto.memory_kib),
             (
@@ -366,6 +422,80 @@ impl CredentialsConfig {
                 }
                 report_floor(key, &constraint);
             }
+        }
+    }
+
+    /// The trusted-layer floor of the two passkey keys
+    /// (`specs/Passkey-Credential-Importer.md` § Policy, "Enabling": a project
+    /// configuration cannot turn them on for a user who did not; PCI-M1).
+    ///
+    /// Each concrete path is floored on its own history: the importer's one
+    /// key, and every `credentials.passkey-unattended.<provider>` any layer
+    /// wrote. An untrusted layer's value is replaced by the highest trusted
+    /// layer's, or by the default (`false`) when no trusted layer set one, and
+    /// a notice naming the key and the layer is kept for the passkey commands
+    /// to print.
+    fn apply_passkey_trust_floor(&mut self, provenance: &config_core::provenance::Provenance) {
+        use ah_config_types::policy_floor::{
+            Constraint, KeyRequest, SecurityCriticalKey as Key, SecurityValue, apply_scope_floor,
+        };
+
+        let mut floor_path = |key: Key, path: &str| -> Option<bool> {
+            let history = credential_path_history(key, path, provenance);
+            if history.is_empty() {
+                return None;
+            }
+            let (effective, constraint) = apply_scope_floor(&KeyRequest { key, history });
+            if constraint == Constraint::Honoured {
+                return None;
+            }
+            report_floor(key, &constraint);
+            if let Constraint::UntrustedValueIgnored { by_scope, .. } = &constraint {
+                self.passkey.floor_notices.push(format!(
+                    "`{path}` set by the {by_scope} configuration layer is ignored: only a \
+                     trusted layer (your personal configuration) may enable passkey import or \
+                     unattended passkey sign-in"
+                ));
+            }
+            Some(matches!(effective, Some(SecurityValue::Bool(true))))
+        };
+
+        let import_path = crate::passkey::policy::PASSKEY_IMPORT_ENABLED_KEY;
+        let import_floored = floor_path(Key::CredentialsPasskeyImportEnabled, import_path);
+        let prefix = format!("{}.", crate::passkey::policy::PASSKEY_UNATTENDED_TABLE);
+        let provider_paths: Vec<String> = provenance
+            .changes
+            .keys()
+            .filter(|path| {
+                ah_config_types::policy_floor::passkey_unattended_key(path).is_some()
+                    && path.starts_with(&prefix)
+            })
+            .cloned()
+            .collect();
+        let mut provider_floored = Vec::new();
+        for path in provider_paths {
+            if let Some(value) = floor_path(Key::CredentialsPasskeyUnattended, &path) {
+                provider_floored.push((path[prefix.len()..].to_owned(), value));
+            }
+        }
+
+        if let Some(enabled) = import_floored {
+            self.passkey.passkey_import.enabled = enabled;
+        }
+        for (provider, enabled) in provider_floored {
+            if enabled {
+                self.passkey.passkey_unattended.insert(provider, true);
+            } else {
+                self.passkey.passkey_unattended.remove(&provider);
+            }
+        }
+    }
+
+    /// The passkey policy this configuration decides with (PCI-M1).
+    pub fn passkey_policy(&self) -> crate::passkey::policy::PasskeyPolicy {
+        crate::passkey::policy::PasskeyPolicy {
+            import_enabled: self.passkey.passkey_import.enabled,
+            unattended: self.passkey.passkey_unattended.clone(),
         }
     }
 
@@ -1320,6 +1450,7 @@ mod tests {
             proxy_auto_switch: false,
             selection: Default::default(),
             minting: Default::default(),
+            passkey: Default::default(),
             base_config_dir: None,
             ah_home_override: Some(ah_home.path().to_path_buf()),
         };
@@ -1530,6 +1661,7 @@ mod tests {
             proxy_auto_switch: false,
             selection: Default::default(),
             minting: Default::default(),
+            passkey: Default::default(),
             base_config_dir: None,
             ah_home_override: None,
         };

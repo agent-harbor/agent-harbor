@@ -27,6 +27,7 @@ pub mod import_browser;
 pub mod import_opencode;
 pub mod login;
 pub mod mint;
+pub mod passkey;
 pub mod projection;
 pub mod refresh;
 pub mod refresh_adapter;

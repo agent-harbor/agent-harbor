@@ -1065,28 +1065,6 @@ fn with_dependencies_expanded(
     Ok(names)
 }
 
-/// The `ah credentials add` command that seals `credential`, for a setup
-/// hint. The service is the one the manifest declares (operator decision H),
-/// which is what the launch and the broker look the credential up under; it
-/// is never the Extension's name, which no vault entry is keyed by. A
-/// credential that declares none (only outside `saas-connector`s) gets the
-/// placeholder `<service>`. An OAuth credential signs in, which takes the
-/// operator's registered `--client-id`
-/// (`specs/Department-SaaS-Connectors.md` § "Vault Sealing & OAuth2 Flows").
-fn credential_add_command(credential: &ah_extensions::schema::Credential) -> String {
-    let service = credential.service.as_deref().unwrap_or("<service>");
-    let kind = credential_kind_token(credential.kind);
-    let client_id = if credential.kind == ah_extensions::schema::CredentialKind::OauthSubscription {
-        " --client-id <ID>"
-    } else {
-        ""
-    };
-    format!(
-        "ah credentials add --service {service} --credential {} --kind {kind}{client_id}",
-        credential.name
-    )
-}
-
 /// Resolve the `--with` connectors: an Extension that resolves is enabled and
 /// its vault credentials are checked; one that does not is accepted only when
 /// the template recommends it (those are not all shipped yet) and is then only
@@ -1123,7 +1101,7 @@ fn plan_connectors(
                         .credentials
                         .presence(&credential.name, credential.service.as_deref());
                     let kind = credential_kind_token(credential.kind);
-                    let command = credential_add_command(credential);
+                    let command = credential.add_command();
                     match &presence {
                         CredentialPresence::Present => {}
                         CredentialPresence::Missing => hints.push(format!(
@@ -1148,7 +1126,7 @@ fn plan_connectors(
                 // "The executor's write credential"): hinted so the operator
                 // seals them too, never part of what a session needs.
                 for credential in &manifest.executor_credentials {
-                    let command = credential_add_command(credential);
+                    let command = credential.add_command();
                     match context
                         .credentials
                         .presence(&credential.name, credential.service.as_deref())
@@ -2704,12 +2682,12 @@ mod tests {
         )
         .expect("manifest");
         assert_eq!(
-            credential_add_command(&manifest.credentials[0]),
+            manifest.credentials[0].add_command(),
             "ah credentials add --service quickbooks --credential qbo-oauth --kind \
              oauth_subscription --client-id <ID>"
         );
         assert_eq!(
-            credential_add_command(&manifest.credentials[1]),
+            manifest.credentials[1].add_command(),
             "ah credentials add --service <service> --credential figma-pat --kind bearer_token"
         );
     }

@@ -11,11 +11,13 @@
 //! its `depends_on`, and for a `saas-connector` the `[connector_policy]`
 //! summary the WebUI **Department Connectors** tab shows (department, tool
 //! tiers, allowed egress hosts) with the access-policy mode its connector
-//! server is started in. It reports nothing about credentials: whether a
-//! connector's credentials are sealed, expired or missing is the separate
-//! per-Extension credential status (`GET /api/v1/extensions/{name}/credential-status`,
-//! operator decision R), whose types are below and which never carries a
-//! secret or token.
+//! server is started in, and the credentials the manifest declares (session
+//! and executor) with the `ah credentials add` command that seals each, for
+//! the **Configure Credentials** wizard. It reports no credential's state:
+//! whether a connector's credentials are sealed, expired or missing is the
+//! separate per-Extension credential status
+//! (`GET /api/v1/extensions/{name}/credential-status`, operator decision R),
+//! whose types are below and which never carries a secret or token.
 
 use serde::{Deserialize, Serialize};
 
@@ -79,6 +81,29 @@ pub struct ConnectorAccessModeNode {
     pub values: Vec<String>,
 }
 
+/// One credential a connector's manifest declares (`[[credentials]]` or
+/// `[[executor_credentials]]`), as written, with the command that seals it.
+/// The manifest's facts only: nothing here is read from the vault, and the
+/// declaration holds no secret.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectorDeclaredCredentialNode {
+    /// The credential name (`--credential`).
+    pub name: String,
+    /// The vault service it is sealed under (`--service`, operator decision
+    /// H); absent only outside `saas-connector`s, which always declare one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service: Option<String>,
+    /// `api_key`, `oauth_subscription` or `bearer_token` (`--kind`).
+    pub kind: String,
+    /// The scopes the manifest declares for it, in manifest order.
+    pub scopes: Vec<String>,
+    /// The `ah credentials add` command that seals it: the same text the
+    /// `ah workspace init --with` setup hint prints. It carries no secret.
+    pub add_command: String,
+}
+
 /// A `saas-connector` or `department-preset` Extension.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -108,6 +133,15 @@ pub struct ConnectorCatalogExtension {
     /// `ah-mcp-connector` server of the manifest takes a `--mode` argument.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub access_mode: Option<ConnectorAccessModeNode>,
+    /// A connector's session credentials (`[[credentials]]`), in manifest
+    /// order; omitted when it declares none, and for a preset.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub credentials: Vec<ConnectorDeclaredCredentialNode>,
+    /// A connector's executor credentials (`[[executor_credentials]]`): the
+    /// write-scoped credentials only the server's executor of an approved
+    /// call binds, never a session; in manifest order, omitted when none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub executor_credentials: Vec<ConnectorDeclaredCredentialNode>,
 }
 
 /// `GET /api/v1/extensions?category=saas-connector|department-preset`.
@@ -268,7 +302,21 @@ mod tests {
                         "default": "write-gated",
                         "option": "access_mode",
                         "values": ["read-only", "write-gated"]
-                    }
+                    },
+                    "credentials": [{
+                        "name": "stripe-restricted-key",
+                        "service": "stripe",
+                        "kind": "api_key",
+                        "scopes": ["balance:read"],
+                        "addCommand": "ah credentials add --service stripe --credential stripe-restricted-key --kind api_key"
+                    }],
+                    "executorCredentials": [{
+                        "name": "stripe-write-key",
+                        "service": "stripe",
+                        "kind": "api_key",
+                        "scopes": ["refunds:write"],
+                        "addCommand": "ah credentials add --service stripe --credential stripe-write-key --kind api_key"
+                    }]
                 },
                 {
                     "name": "legal-suite",
@@ -287,6 +335,15 @@ mod tests {
         assert_eq!(parsed.extensions[0].source, ExtensionCatalogSource::BuiltIn);
         assert!(parsed.extensions[1].connector_policy.is_none());
         assert!(parsed.extensions[1].access_mode.is_none());
+        assert_eq!(
+            parsed.extensions[0].executor_credentials[0].name,
+            "stripe-write-key"
+        );
+        assert!(
+            parsed.extensions[1].credentials.is_empty()
+                && parsed.extensions[1].executor_credentials.is_empty(),
+            "absent credential lists read as empty"
+        );
         assert_eq!(serde_json::to_value(&parsed).expect("serializes"), wire);
         assert_eq!(
             serde_json::to_value(ExtensionCategoryCatalogResponse::Connectors(parsed))
@@ -348,6 +405,7 @@ mod tests {
             "ConnectorPolicyNode",
             "ConnectorWriteGatedToolNode",
             "ConnectorAccessModeNode",
+            "ConnectorDeclaredCredentialNode",
             "ExtensionCategoryCatalogResponse",
             "ExtensionCredentialStatusResponse",
             "DeclaredCredentialStatus",
