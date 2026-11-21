@@ -214,9 +214,20 @@ def keep_wire(ev: dict) -> bool:
     return True
 
 
+# The conversation events the recorder fuses from the agent's native session
+# file when it records an interactive session (`--agent-software`).
+CONVERSATION_TYPES = {"user_input", "thought", "tool_use", "tool_result"}
+
+
 def wire_events(live_records, native_records, session_id: str, scrub: Scrubber):
     out = []
-    for ns, ev in list(agent_events(live_records)) + list(agent_events(native_records)):
+    live = list(agent_events(live_records))
+    native = list(agent_events(native_records))
+    # A recording that fused the native session itself already has the
+    # conversation: the imported copy would repeat every event.
+    if any(ev.get("type") in CONVERSATION_TYPES for _, ev in live):
+        native = [(ns, ev) for ns, ev in native if ev.get("type") not in CONVERSATION_TYPES]
+    for ns, ev in live + native:
         if not keep_wire(ev):
             continue
         ev = dict(ev)
@@ -225,8 +236,49 @@ def wire_events(live_records, native_records, session_id: str, scrub: Scrubber):
             ev["targetSessionId"] = session_id
         ev["timestamp"] = ms_of(ev, ns)
         out.append(trim_strings(scrub.value(ev), WIRE_STRING_LIMIT))
-    out.sort(key=lambda e: e["timestamp"])
-    return out
+    # A tool's result never comes before the call: the recorder can stamp the
+    # result (from the command trace) before it reads the call from the
+    # agent's session file. Such a result takes its call's time.
+    started = {}
+    for e in out:
+        if e.get("type") == "tool_use" and e.get("tool_execution_id"):
+            started.setdefault(e["tool_execution_id"], e["timestamp"])
+    for e in out:
+        if e.get("type") == "tool_result" and e.get("tool_execution_id") in started:
+            e["timestamp"] = max(e["timestamp"], started[e["tool_execution_id"]])
+    out.sort(key=lambda e: (e["timestamp"], 1 if e.get("type") == "tool_result" else 0))
+    return drop_composer_questions(out)
+
+
+def normalized(text: str) -> str:
+    return " ".join(str(text or "").split())
+
+
+def drop_composer_questions(events):
+    """Leave out the questions the recorder read off Claude Code's composer.
+
+    The runner types each input into the composer and quits with `/exit`. An
+    `ah` whose native-question recognizer predates the fix in
+    crates/ah-scenario-format (`is_claude_composer_or_its_menu`) took both
+    screens for `AskUserQuestion` pickers: the typed prompt (its wrapped
+    lines as the "options", the banner above as the "prompt") and the
+    slash-command menu under `❯ /exit`. They are the runner's keystrokes,
+    not the agent's questions: the question, its awaiting-input pair and
+    nothing else are dropped, keyed by the request id.
+    """
+    inputs = [normalized(e.get("content")) for e in events if e.get("type") == "user_input"]
+    composer = set()
+    for e in events:
+        if e.get("type") != "agent_question" or ":native-question:" not in str(e.get("request")):
+            continue
+        prompt = str(e.get("prompt") or "").lstrip()
+        typed = normalized(" ".join(str(o.get("label") or "") for o in e.get("options") or []))
+        if prompt.startswith("❯") or (typed and any(i.startswith(typed) for i in inputs)):
+            composer.add(e.get("request"))
+    if not composer:
+        return events
+    kinds = {"agent_question", "session_awaiting_input", "session_awaiting_input_kind"}
+    return [e for e in events if not (e.get("type") in kinds and e.get("request") in composer)]
 
 
 def last_line(text: str) -> str | None:
@@ -642,12 +694,26 @@ def main() -> None:
             counts[e["type"]] = counts.get(e["type"], 0) + 1
         return dict(sorted(counts.items()))
 
+    # The model the scenario's mock LLM served: the WebUI names the session's
+    # agent rows after it (no fixture default; the wire's own requests may say
+    # `unknown` when the agent's proxy does not report one).
+    def served_model():
+        named = lambda m: isinstance(m, str) and m.strip() and m != "unknown"
+        for x in listing.get("exchanges", []):
+            if x.get("inference") and named(x.get("model")):
+                return x["model"]
+        for e in wire:
+            if e.get("type") == "llm_request" and named(e.get("model")):
+                return e["model"]
+        return None
+
     meta = {
         "name": a.name,
         "sessionId": session_id,
         "scenario": a.scenario,
         "agent": a.agent,
         "agentVersion": a.agent_version,
+        "model": served_model(),
         "ahVersion": a.ah_version,
         "regenerate": f"just record-webui-fixtures {a.name}",
         "terminal": {

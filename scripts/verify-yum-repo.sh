@@ -52,6 +52,11 @@
 
 set -euo pipefail
 
+# The installed-package check shared by the four repository scripts; each
+# docker run mounts it read-only at /opt/ah-verify.
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+VERIFY_HELPER="${SCRIPT_DIR}/lib/verify-installed-cli.sh"
+
 # Parse arguments
 SKIP_GUI=false
 REPO_ARG=""
@@ -144,6 +149,7 @@ if [[ "${REPO_MODE}" == "local" ]]; then
   # For local testing, we mount the repository and serve it via a simple HTTP server
   docker run --rm --network host \
     -v "${REPO_DIR_ABS}:/srv/repo:ro" \
+    -v "${VERIFY_HELPER}:/opt/ah-verify/verify-installed-cli.sh:ro" \
     -e "SKIP_GUI=${SKIP_GUI}" \
     fedora:40 \
     bash -c '
@@ -245,13 +251,11 @@ EOF
             fi
 
             echo "[8/9] Verifying installation..."
-            VERSION_OUTPUT=$(ah --version)
-            echo "      ah --version: ${VERSION_OUTPUT}"
-
-            if [[ -z "${VERSION_OUTPUT}" ]]; then
-                echo "ERROR: ah --version returned empty output" >&2
-                exit 1
-            fi
+            # ah and oq run, and /usr/bin/ah and /usr/bin/oq belong to the
+            # nFPM agent-harbor package, not to a same-named package without
+            # them (scripts/lib/verify-installed-cli.sh).
+            . /opt/ah-verify/verify-installed-cli.sh
+            verify_installed_cli rpm agent-harbor
 
             # Verify GUI package installed its binary (only if not skipped)
             if [[ "${SKIP_GUI}" != "true" ]]; then
@@ -297,6 +301,7 @@ else
   # REPO_URL is passed via env var so we can use single-quoted bash -c
   # (avoiding the fragile \" and \$ escaping that double-quoted bash -c requires).
   docker run --rm --network host \
+    -v "${VERIFY_HELPER}:/opt/ah-verify/verify-installed-cli.sh:ro" \
     -e "SKIP_GUI=${SKIP_GUI}" \
     -e "REPO_URL=${REPO_URL}" \
     fedora:40 \
@@ -374,13 +379,11 @@ EOF
             fi
 
             echo "[8/9] Verifying installation..."
-            VERSION_OUTPUT=$(ah --version)
-            echo "      ah --version: ${VERSION_OUTPUT}"
-
-            if [[ -z "${VERSION_OUTPUT}" ]]; then
-                echo "ERROR: ah --version returned empty output" >&2
-                exit 1
-            fi
+            # ah and oq run, and /usr/bin/ah and /usr/bin/oq belong to the
+            # nFPM agent-harbor package, not to a same-named package without
+            # them (scripts/lib/verify-installed-cli.sh).
+            . /opt/ah-verify/verify-installed-cli.sh
+            verify_installed_cli rpm agent-harbor
 
             # Verify GUI package installed its binary (only if not skipped)
             if [[ "${SKIP_GUI}" != "true" ]]; then

@@ -23,7 +23,8 @@
 //! | a notification, or a response (we send no requests) | nothing                               |
 //!
 //! Requests are answered one at a time, in order. The server is stateless
-//! across requests apart from the tool list it captured at construction, so it
+//! across requests apart from the tool list it captured at construction and
+//! whether its approved call ([`crate::approved`]) has been claimed, so it
 //! does not refuse a `tools/list` that arrives before `initialize`; the client
 //! is the party the lifecycle constrains.
 
@@ -33,6 +34,7 @@ use std::sync::Arc;
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt as _, AsyncWrite, AsyncWriteExt as _};
 
+use crate::approved::ApprovedCall;
 use crate::handler::{ConnectorHandler, ToolCall, ToolDefinition, ToolError};
 use crate::jsonrpc::{self, RpcError};
 
@@ -74,6 +76,9 @@ pub struct McpServer {
     /// The handler's tools, captured and validated once.
     tools: Vec<ToolDefinition>,
     tool_names: HashSet<String>,
+    /// The approved call this process may execute, when the approved-call
+    /// executor started it ([`McpServer::with_approved_call`]).
+    approved_call: Option<ApprovedCall>,
 }
 
 impl std::fmt::Debug for McpServer {
@@ -81,6 +86,7 @@ impl std::fmt::Debug for McpServer {
         f.debug_struct("McpServer")
             .field("connector", &self.handler.connector())
             .field("tools", &self.tool_names.len())
+            .field("approved_call", &self.approved_call.is_some())
             .finish()
     }
 }
@@ -121,7 +127,16 @@ impl McpServer {
             handler,
             tools,
             tool_names,
+            approved_call: None,
         })
+    }
+
+    /// This server, started by the approved-call executor for `approved`: the
+    /// one call carrying its key is an approved execution, which runs a write
+    /// tool ([`crate::approved`]). Every other call is served as without it.
+    pub fn with_approved_call(mut self, approved: Option<ApprovedCall>) -> Self {
+        self.approved_call = approved;
+        self
     }
 
     /// Serve `reader` until end of input, writing each answer to `writer` as
@@ -299,9 +314,14 @@ impl McpServer {
                 ));
             }
         };
+        // Claimed only by a call that is otherwise valid, so a malformed call
+        // carrying the key cannot use up the process's one approved execution.
+        let approved_execution =
+            self.approved_call.as_ref().and_then(|approved| approved.claim(params));
         let call = ToolCall {
             name: name.to_string(),
             arguments,
+            approved_execution,
         };
         match self.handler.call_tool(call).await {
             Ok(output) => {
@@ -418,7 +438,9 @@ mod tests {
             self.0.clone()
         }
         async fn call_tool(&self, call: ToolCall) -> Result<ToolOutput, ToolError> {
-            Ok(ToolOutput::new(json!({"called": call.name})))
+            Ok(ToolOutput::new(
+                json!({"called": call.name, "approved": call.approved_execution}),
+            ))
         }
     }
 
@@ -467,6 +489,41 @@ mod tests {
             read_bounded_line(&mut reader, 5).await.unwrap(),
             Line::Eof
         ));
+    }
+
+    /// Only a server started with an approved call marks a call as its
+    /// execution, only when the call carries that key, and only once.
+    #[tokio::test]
+    async fn only_the_approved_key_marks_one_call_as_an_approved_execution() {
+        let key = "prop_01JD3Z5Q8R9T0V1W2X3Y4Z5A6B";
+        let call = |meta_key: &str| {
+            serde_json::to_vec(&json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": "a", "arguments": {}, "_meta": {crate::IDEMPOTENCY_META_KEY: meta_key}},
+            }))
+            .unwrap()
+        };
+        let approved = |answer: Option<Value>| {
+            answer.unwrap()["result"]["structuredContent"]["approved"].clone()
+        };
+        let tools = || vec![tool("a", json!({"type": "object"}))];
+
+        let plain = McpServer::new(Arc::new(Fixed(tools()))).unwrap();
+        assert_eq!(approved(plain.handle_line(&call(key)).await), Value::Null);
+
+        let executor = McpServer::new(Arc::new(Fixed(tools())))
+            .unwrap()
+            .with_approved_call(Some(ApprovedCall::new(key).unwrap()));
+        assert_eq!(
+            approved(executor.handle_line(&call("prop_other")).await),
+            Value::Null
+        );
+        assert_eq!(approved(executor.handle_line(&call(key)).await), json!(key));
+        assert_eq!(
+            approved(executor.handle_line(&call(key)).await),
+            Value::Null,
+            "the approved call runs once"
+        );
     }
 
     #[test]

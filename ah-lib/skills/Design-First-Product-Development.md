@@ -161,6 +161,15 @@ one request. Use that.
   anchoring a comment to a location, so invite that: "circle anything that is
   wrong" gets you something actionable, where "let me know what you think" gets you
   a sentence you will have to ask about again.
+- **Have a fork author the request.** The content directory of a `custom_form`
+  or of a request with rich attachments is written by a sub-agent forked from
+  your session (`ah agent command fork`), not by you. Give it the feedback kit's
+  reference (`feedback-kit.md`, `/api/v1/feedback-kit.md`) and templates
+  (`assets/feedback-kit/templates/`, start from the nearest); it renders the
+  result in a headless browser, reviews the screenshots
+  (`ah-lib/guides/Visual-Design-Iteration.md`), creates the request and returns
+  its id. Your context keeps the question, not the HTML. A plain-text request
+  needs no fork.
 
 **Ask on the channel the task arrived on.** If the user started this from the
 launcher, ask them there; if from a chat channel, ask there. A richer surface the

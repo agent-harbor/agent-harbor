@@ -10,6 +10,7 @@
  */
 
 import { createMemo, createResource, createSignal, For, Show, type JSX } from 'solid-js';
+import { modelLabel, modelTooltip } from '@agent-harbor/webui-shared/lib/model-display-name';
 
 import type {
   LlmTrafficExchangeDetail,
@@ -154,7 +155,13 @@ function ExchangeRow(props: {
           {formatClock(props.summary.startedAtMs, props.utc)}
         </span>
         <span class="w-20 shrink-0 truncate font-semibold">{props.thread?.label ?? '?'}</span>
-        <span class="w-36 shrink-0 truncate text-secondary">{props.summary.model ?? '–'}</span>
+        <span
+          class="w-36 shrink-0 truncate text-secondary"
+          title={modelTooltip(props.summary.model)}
+          data-testid="llm-traffic-row-model"
+        >
+          {modelLabel(props.summary.model) || '–'}
+        </span>
         <span class={`w-20 shrink-0 ${stateClass(props.summary)}`}>
           {stateLabel(props.summary)}
         </span>
@@ -307,7 +314,7 @@ function Detail(props: {
   ];
   const timeline = () => timelineHref(props.sessionId, summary());
   return (
-    <div class="flex h-full flex-col">
+    <div class="flex h-full flex-col" data-testid="llm-traffic-detail">
       <div class="flex items-center gap-1 border-b border-bdr px-2" role="tablist">
         <For each={tabs}>
           {([id, label]) => (
@@ -429,7 +436,13 @@ export function LlmTrafficView(props: LlmTrafficViewProps): JSX.Element {
           onChange={event => set({ model: event.currentTarget.value })}
         >
           <option value="">All models</option>
-          <For each={models()}>{model => <option value={model}>{model}</option>}</For>
+          <For each={models()}>
+            {model => (
+              <option value={model} title={model}>
+                {modelLabel(model)}
+              </option>
+            )}
+          </For>
         </select>
         <select
           aria-label="Thread"

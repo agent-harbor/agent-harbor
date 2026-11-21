@@ -85,7 +85,14 @@ impl EntitlementSource for PlatformEntitlementSource {
             });
         };
 
-        let mut request = ureq::get(&url).timeout(self.timeout);
+        // A platform whose catalog entry names a `ca_cert_file` (an internal-CA
+        // hub) is trusted through the shared rustls configuration; any other
+        // address keeps ureq's default agent.
+        let agent = match ah_rest_client::trust::rustls_client_config(&url) {
+            Some(tls) => ureq::AgentBuilder::new().tls_config(tls).build(),
+            None => ureq::agent(),
+        };
+        let mut request = agent.get(&url).timeout(self.timeout);
         if let Some(token) = &self.auth_token {
             request = request.set("Authorization", &format!("Bearer {token}"));
         }

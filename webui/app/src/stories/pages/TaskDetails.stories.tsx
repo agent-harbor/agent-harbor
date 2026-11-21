@@ -39,6 +39,7 @@ import {
   CODEX_ALL_EVENTS,
   DEFAULT_RECORDING,
   WEBUI_FEED_COVERAGE,
+  WEBUI_FEED_RUNS,
 } from '../fixtures/recorded';
 
 const meta = {
@@ -377,6 +378,16 @@ export const RecordedFeedCoverageGui: RecordedStory = {
   ),
 };
 
+/** GUI over the feed-runs run: a long run of reads, a failure inside a run of commands. */
+export const RecordedFeedRunsGui: RecordedStory = {
+  ...scenarioPicker(WEBUI_FEED_RUNS),
+  render: (args: ScenarioArgs) => (
+    <RecordedScenario scenario={args.scenario} initial={WEBUI_FEED_RUNS}>
+      {recording => page(recordedTaskDetailsFixture(recording, 'activity'))}
+    </RecordedScenario>
+  ),
+};
+
 /** TUI over the recorded Codex run, replayed from `/pty` at its own pace (capped). */
 export const RecordedCodexTui: RecordedStory = {
   ...scenarioPicker(CODEX_ALL_EVENTS),
@@ -407,6 +418,16 @@ export const RecordedFeedCoverageTui: RecordedStory = {
   ),
 };
 
+/** TUI over the feed-runs run. */
+export const RecordedFeedRunsTui: RecordedStory = {
+  ...scenarioPicker(WEBUI_FEED_RUNS),
+  render: (args: ScenarioArgs) => (
+    <RecordedScenario scenario={args.scenario} initial={WEBUI_FEED_RUNS}>
+      {recording => page(recordedTaskDetailsFixture(recording, 'terminal'))}
+    </RecordedScenario>
+  ),
+};
+
 /** RAW LLM over the recorded Codex run: its 19 exchanges, the newest selected. */
 export const RecordedCodexRawLlm: RecordedStory = {
   ...scenarioPicker(CODEX_ALL_EVENTS),
@@ -432,6 +453,16 @@ export const RecordedFeedCoverageRawLlm: RecordedStory = {
   ...scenarioPicker(WEBUI_FEED_COVERAGE),
   render: (args: ScenarioArgs) => (
     <RecordedScenario scenario={args.scenario} initial={WEBUI_FEED_COVERAGE}>
+      {recording => page(recordedTaskDetailsFixture(recording, 'raw-llm'))}
+    </RecordedScenario>
+  ),
+};
+
+/** RAW LLM over the feed-runs run. */
+export const RecordedFeedRunsRawLlm: RecordedStory = {
+  ...scenarioPicker(WEBUI_FEED_RUNS),
+  render: (args: ScenarioArgs) => (
+    <RecordedScenario scenario={args.scenario} initial={WEBUI_FEED_RUNS}>
       {recording => page(recordedTaskDetailsFixture(recording, 'raw-llm'))}
     </RecordedScenario>
   ),

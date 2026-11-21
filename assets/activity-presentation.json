@@ -1,0 +1,202 @@
+{
+  "$comment": [
+    "How a session's events become the rows of an activity feed",
+    "(specs/Activity-Feed-Presentation.md, AFP-AREQ1..4 and AREQ3b): one table",
+    "for every UI. The WebUI's presentActivity (webui/shared/src/lib/",
+    "activity-presentation.ts) and the TUI's Agent Activity view (crates/ah-tui/",
+    "src/activity_presentation.rs) read this file and apply it the same way:",
+    "1. Classify each event. A `type` in `technical` is technical, and so is a",
+    "   tool call whose output matches `technicalOutputs` (a call the agent's",
+    "   own harness refused, `unsupported call: send_message`: noise, not work),",
+    "   and a `user_input` whose text matches `technicalInputs` (a nudge the",
+    "   agent's harness sends as the user, not the user's message).",
+    "   `user_input` is `user`; a `thought` that names a `reasoning` (or a `thinking`) is `thought`,",
+    "   one that does not is the agent's `message`; `agent_question` is `question`.",
+    "   A tool event (`tool_use`, `tool_result`, `tool_execution`) is classified by",
+    "   its tool name in `tools` (case-insensitive); a `shell` tool is classified",
+    "   again by its command, the first `commands` regex that matches wins, else",
+    "   `command`. A shell call's file is the first `commandPaths` capture (base64",
+    "   decoded when it says so). Other `types` entries name their category.",
+    "2. Merge the events that report one fact (`merge`, in order): the events of",
+    "   one tool call id; a `tool_execution` the recorder observed for a command",
+    "   a `tool_use` already ran (same command within `windowMs`); a `file_edit`",
+    "   and a `diff` of one path, into the edit tool call of that path within",
+    "   `windowMs` before or after it when there is one (else into the nearest edit",
+    "   call that names no path, such as a shell script that writes a file); an",
+    "   agent message whose text is the command",
+    "   the next or previous call ran. The row keeps every merged event.",
+    "   A sub-agent is one row (`subagents`): its call (a `subagent` tool), its",
+    "   id (`idFromOutput`, from the call's result) and name (`nameArgs`); the",
+    "   user input that is its prompt (`promptArgs`, the same text within",
+    "   `windowMs`); a completion the parent was told (`completions`: by the",
+    "   agent id or the call id, with its report, status and usage); a message",
+    "   that repeats the report; and the `control` calls that wait for, message",
+    "   or stop it (the one `controlTargetArgs` names, else the latest). Its row",
+    "   reads `Agent(<name>)` and `done` with the `parts` it knows.",
+    "3. A tool call failed when its status is in `failure.statuses`, its exit code",
+    "   is non-zero and not `failure.noExitCode`, or its output matches one of",
+    "   `failure.outputPatterns`. A call's output is shown without the wrapper",
+    "   an agent adds around it (`outputPreamble`, removed from its start, and",
+    "   `outputWrappers`, replaced by their first group), in every view of it.",
+    "4. Coalesce (verbosity 1): consecutive tool rows form a run, broken by any",
+    "   category in `runs.breakOn`, by a failure (the failed call is a row of its",
+    "   own), and by a gap over `runs.gapMs`. A thought between two calls of a",
+    "   run is folded into it. A run of one row stays that row. The run's title",
+    "   is `runs.titles[category]` when all members share one, else `mixed`;",
+    "   `{n}` is the count, `{s}` is `s` when n is not 1.",
+    "5. Verbosity (`levels`): 0 keeps the user's messages and questions and the",
+    "   agent's last message of each turn, and folds the rest of the turn into one",
+    "   summary row (`runs.summary`); 1 coalesces; 2 shows every",
+    "   call; 3 also shows the technical events as quiet rows. `outputLines` and",
+    "   `thoughtLines` clamp a row's text (null: in full). Technical events take",
+    "   no row below 3: each run of them is one `hidden` row, shown as a",
+    "   `· N hidden ·` marker at `markersFrom` and above, or always at the start",
+    "   of the session. Every event stays reachable by expanding (AFP-AREQ1)."
+  ],
+  "defaultVerbosity": 1,
+  "levels": [
+    { "level": 0, "name": "Summary", "outputLines": 0, "thoughtLines": 0 },
+    { "level": 1, "name": "Default", "outputLines": 4, "thoughtLines": 1 },
+    { "level": 2, "name": "Detailed", "outputLines": 20, "thoughtLines": null },
+    { "level": 3, "name": "Everything", "outputLines": null, "thoughtLines": null }
+  ],
+  "markersFrom": 2,
+  "technical": [
+    "log",
+    "orchestration",
+    "llm_request",
+    "llm_usage",
+    "session_activity_observation",
+    "session_awaiting_input",
+    "session_awaiting_input_kind",
+    "session_resumed",
+    "agent_session_report",
+    "status",
+    "turn_complete",
+    "progress",
+    "link_spans",
+    "snapshot",
+    "relay"
+  ],
+  "technicalOutputs": ["^\\s*unsupported call:"],
+  "technicalInputs": ["^\\s*\\[Your previous response had no visible output\\."],
+  "types": {
+    "file_read": "read",
+    "file_edit": "edit",
+    "diff": "edit",
+    "sub_agent": "subagent",
+    "delegation": "subagent",
+    "plan": "message"
+  },
+  "tools": {
+    "read": ["read", "read_file", "view", "cat", "notebookread", "open_file"],
+    "search": [
+      "grep",
+      "glob",
+      "ls",
+      "list_dir",
+      "list_directory",
+      "find",
+      "search",
+      "websearch",
+      "web_search",
+      "webfetch",
+      "codebase_search",
+      "file_search"
+    ],
+    "edit": [
+      "edit",
+      "write",
+      "multiedit",
+      "notebookedit",
+      "apply_patch",
+      "str_replace",
+      "str_replace_editor",
+      "create_file",
+      "write_file",
+      "edit_file"
+    ],
+    "shell": ["bash", "exec_command", "shell", "run_command", "runcmd", "local_shell", "terminal"],
+    "subagent": ["task", "agent", "spawn_agent", "dispatch_agent"]
+  },
+  "commands": [
+    { "category": "read", "match": "^\\s*(?:cat|head|tail|less|nl|bat|sed\\s+-n)\\s+[^<\\s]" },
+    { "category": "search", "match": "^\\s*(?:grep|rg|ag|fd|find|ls|tree|git\\s+grep)(?:\\s|$)" },
+    { "category": "edit", "match": "^\\s*(?:apply_patch|python3?\\s+-c\\s+'import base64)" }
+  ],
+  "merge": [
+    { "rule": "tool-call", "by": "tool_execution_id" },
+    { "rule": "recorder-observation", "by": "command", "windowMs": 5000 },
+    { "rule": "file-edit-diff", "by": "path", "windowMs": 10000 },
+    { "rule": "echoed-command", "by": "command", "windowMs": 5000 }
+  ],
+  "subagents": {
+    "idFromOutput": ["\"agent_id\"\\s*:\\s*\"([^\"]+)\"", "\\bagentId:\\s*([A-Za-z0-9_-]+)"],
+    "nameArgs": ["description", "task_name", "subagent_type"],
+    "promptArgs": ["prompt", "message"],
+    "windowMs": 60000,
+    "completions": [
+      { "type": "thought", "match": "^Sub-agent (\\S+) completed:\\s*", "by": "agentId" },
+      {
+        "type": "user_input",
+        "match": "^\\s*<task-notification>",
+        "by": "callId",
+        "id": "<tool-use-id>([^<]+)</tool-use-id>",
+        "result": "<result>([\\s\\S]*?)</result>",
+        "status": "<status>([^<]+)</status>",
+        "toolUses": "<tool_uses>(\\d+)</tool_uses>",
+        "tokens": "<subagent_tokens>(\\d+)</subagent_tokens>",
+        "durationMs": "<duration_ms>(\\d+)</duration_ms>"
+      }
+    ],
+    "control": ["wait_agent", "close_agent", "resume_agent", "interrupt_agent", "send_message", "taskoutput"],
+    "controlTargetArgs": ["target", "id", "agent_id", "task_id", "to"],
+    "done": "Done ({parts})",
+    "parts": { "toolUses": "{n} tool use{s}", "tokens": "{k} tokens", "duration": "{duration}" }
+  },
+  "commandPaths": [
+    {
+      "match": "base64\\.b64decode\\(sys\\.argv\\[1\\]\\)[\\s\\S]*?'\\s+'([A-Za-z0-9+/=]+)'",
+      "decode": "base64"
+    }
+  ],
+  "outputPreamble": [
+    "^Chunk ID: [^\\n]*\\nWall time: [^\\n]*\\nProcess exited with code -?\\d+\\n(?:Original token count: \\d+\\n)?Output:\\n?"
+  ],
+  "outputWrappers": ["^\\s*<tool_use_error>([\\s\\S]*?)</tool_use_error>\\s*$"],
+  "failure": {
+    "statuses": ["failed", "error", "errored"],
+    "noExitCode": 4294967295,
+    "outputPatterns": [
+      "^\\s*<tool_use_error>",
+      "^\\s*Error:",
+      "^\\s*unsupported call",
+      "Process exited with code [1-9]"
+    ]
+  },
+  "runs": {
+    "gapMs": 60000,
+    "breakOn": ["user", "message", "question", "subagent"],
+    "titles": {
+      "read": "Read {n} file{s}",
+      "search": "Searched {n} time{s}",
+      "edit": "Edited {n} file{s}",
+      "command": "Ran {n} command{s}",
+      "tool": "Used {n} tool{s}",
+      "mixed": "Used {n} tool{s}"
+    },
+    "summary": {
+      "title": "Worked {duration}",
+      "parts": {
+        "read": "read {n} file{s}",
+        "search": "searched {n} time{s}",
+        "command": "ran {n} command{s}",
+        "edit": "edited {n} file{s}",
+        "tool": "used {n} tool{s}",
+        "subagent": "{n} sub-agent{s}",
+        "message": "{n} message{s}",
+        "thought": "{n} thought{s}"
+      }
+    }
+  }
+}

@@ -48,6 +48,8 @@ export interface ThoughtCardProps {
   isDimmed?: boolean;
   /** Sender name for the activity card header */
   senderName?: string;
+  /** The sender's tooltip: the full model id behind a model's name. */
+  senderTitle?: string | undefined;
   /**
    * Click-to-open link spans resolved for this thought text (activity spans,
    * char ranges into `thought`). When present, the thought renders as
@@ -56,6 +58,11 @@ export interface ThoughtCardProps {
   linkSpans?: LinkSpan[];
   /** Invoked when a file link in the thought is opened. */
   onOpenFileLink?: OpenFileLinkHandler;
+  /**
+   * The text is the agent's message, not its reasoning: an agent row headed
+   * by the sender (the model's name), without the "thinking" label.
+   */
+  message?: boolean;
 }
 
 /**
@@ -286,9 +293,10 @@ export function ThoughtCard(props: ThoughtCardProps): JSX.Element {
     <ActivityCard
       index={props.index}
       type="thought"
-      title="Thinking..."
+      title={props.message ? 'Message' : 'Thinking...'}
       senderName={props.senderName}
-      actionLabel="thinking"
+      senderTitle={props.senderTitle}
+      actionLabel={props.message ? undefined : 'thinking'}
       timestamp={props.timestamp}
       isDimmed={props.isDimmed ?? false}
       onCopy={handleCopy}

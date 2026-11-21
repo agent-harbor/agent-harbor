@@ -148,6 +148,16 @@ mac:
       to: cli/codex
       filter:
         - '**/*'
+    # Code Mode's host process; codex (>= 0.143.0) spawns it from the directory
+    # of its own executable. Staged with codex by scripts/stage-macos-ai-agents.sh.
+    - from: ../target/aarch64-apple-darwin/release/codex-code-mode-host
+      to: cli/codex-code-mode-host
+      filter:
+        - '**/*'
+    - from: ../target/x86_64-apple-darwin/release/codex-code-mode-host
+      to: cli/codex-code-mode-host
+      filter:
+        - '**/*'
     - from: ../target/aarch64-apple-darwin/release/codex-acp
       to: cli/codex-acp
       filter:

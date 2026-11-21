@@ -260,6 +260,11 @@ CARGO_BUILD_AH_REMOTE_SESSION_DAEMON := "-p ah-remote-session-daemon"
 # built as `cargo test -p ah-cli` builds it, so its daemon account limits
 # collectors never call a real provider (Account Limits AL25).
 CARGO_BUILD_AH_CLI := "-p ah-cli --features ah-cli/account-limits-test-support,ah-cli/attach-tui-seam"
+# The built-in SaaS connector server, which ah-cli's approved-call executor
+# test (`connector_builtin_approved_call`) runs beside the test `ah`, as every
+# distribution ships it (operator decision S). Built without its test-only
+# `test-hooks` feature, like a packaged build.
+CARGO_BUILD_AH_MCP_CONNECTOR := "-p ah-mcp-connector"
 # The standalone plain Git project materializer and its fault-injecting
 # fixture are spawned by the ah-cli and ah-git-materializer WA2 tests, and the
 # conformance runner of ah-project-materializer by the ah-git-materializer ones.
@@ -299,6 +304,7 @@ CARGO_BUILD_RUST_TEST_BINARIES := \
   CARGO_BUILD_AH_FOLLOWERD + " " + \
   CARGO_BUILD_AH_ACCESS_POINTD + " " + \
   CARGO_BUILD_AH_CLI + " " + \
+  CARGO_BUILD_AH_MCP_CONNECTOR + " " + \
   CARGO_BUILD_AH_GIT_MATERIALIZER + " " + \
   CARGO_BUILD_CGROUP_ENFORCEMENT_TESTS_PLATFORM + " " + \
   CARGO_BUILD_OVERLAY_ENFORCEMENT_TESTS + " " + \
@@ -334,6 +340,7 @@ CARGO_BUILD_RUST_TEST_BINARIES_WINDOWS := \
   CARGO_BUILD_AH_COMMAND_RELAY + " " + \
   CARGO_BUILD_AH_COMMAND_TRACE_E2E + " " + \
   CARGO_BUILD_AH_CLI + " " + \
+  CARGO_BUILD_AH_MCP_CONNECTOR + " " + \
   CARGO_BUILD_AH_GIT_MATERIALIZER + " " + \
   CARGO_BUILD_MOCK_AGENT + " " + \
   CARGO_BUILD_AH_AGENTS + " " + \
@@ -920,6 +927,16 @@ check-darwin-user-activation:
 # See specs/Static-Binary-Command-Interception.md. x86_64-linux only.
 check-static-shim:
     ./scripts/check-static-shim-invariants.sh
+
+# The one-click cloud launcher templates under packaging/cloud-launchers/, run
+# through the real offline validators (tofu validate on every Terraform module
+# and the OCI stack, cfn-lint, bicep build == azuredeploy.json, packer
+# validate) and then the crate's test, which feeds every rendered first-boot
+# document to `cloud-init schema`. Nothing touches a cloud; `tofu init` and
+# `packer init` download provider plugins from the public registries.
+validate-cloud-launchers:
+    "{{root-dir}}/packaging/cloud-launchers/validate-offline.sh"
+    AH_REQUIRE_CLOUD_VALIDATORS=1 just test-rust-package-focused ah-cloud-bootstrap
 
 # Build the mock-agent ACP example client.
 #
@@ -4825,6 +4842,12 @@ test-install-script-nix-route:
 test-install-script-release-contract:
     @"{{root-dir}}/tests/install-script-release-contract-test"
 
+# README.md, the docs site and docs/ name only install routes that exist: no
+# github:agent-harbor/agent-harbor flake, get.agent-harbor.com/sh, Cachix,
+# install-nix.sh, old Homebrew taps, Scoop or Winget (IS-M8). Reads the tree.
+test-public-pages-stale-routes:
+    @python3 -I "{{root-dir}}/tests/public_pages_stale_routes_test.py"
+
 # The distro harness's own logic (matrix, docker invocation, outcome
 # judgement) with a fake docker. No containers.
 test-install-script-distro-harness:
@@ -4865,6 +4888,54 @@ test-build-oq-from-cargo-lock:
 # package, and the deb and rpm do not (real nfpm packages).
 test-nfpm-oq-conflict:
     @python3 "{{root-dir}}/tests/nfpm_oq_conflict_test.py"
+
+# Validate that the .apk of agent-harbor and agent-harbor-cli, and no other
+# package, installs the snapshot daemon's OpenRC service, and that the
+# maintainer scripts give the OpenRC steps (real nfpm packages, IS-M6).
+# AH_OPENRC_CONTAINER_TEST=1 also loads the script with openrc-run in an
+# alpine container (needs docker).
+test-nfpm-openrc-service:
+    @python3 "{{root-dir}}/tests/nfpm_openrc_service_test.py"
+
+# Validate that every nFPM package with an install hook runs the same hook on
+# a pacman or apk upgrade (Arch post_upgrade(), apk .post-upgrade; IS-M9 G2).
+# AH_NFPM_UPGRADE_CONTAINER_TEST=1 also upgrades agent-harbor and
+# agent-harbor-cli with the real pacman and apk in containers (needs docker).
+test-nfpm-upgrade-hooks:
+    @python3 "{{root-dir}}/tests/nfpm_upgrade_hooks_test.py"
+
+# Validate that the .deb, .rpm, .apk and Arch package of each nFPM config
+# install the same files with the same modes, and the same /usr/bin
+# launchers with their payloads (IS-M9 G3; real nfpm packages).
+test-nfpm-format-parity:
+    @python3 "{{root-dir}}/tests/nfpm_format_parity_test.py"
+
+# Validate that agent-harbor and agent-harbor-cli declare each other a
+# conflict in every format, with the file takeover from agent-harbor-fs
+# (IS-M9). AH_NFPM_RELATIONS_CONTAINER_TEST=1 also switches variant with the
+# real apt, dnf, pacman and apk in containers (needs docker).
+test-nfpm-package-relations:
+    @python3 "{{root-dir}}/tests/nfpm_package_relations_test.py"
+
+# Validate that the nFPM packages' channel-bearing payloads follow
+# AH_BUILD_CHANNEL and that release.yml builds them before the WebUI embed
+# (IS-M9; no Nix build).
+test-lightweight-packages-release-channel:
+    @python3 "{{root-dir}}/tests/lightweight_packages_release_channel_test.py"
+
+# Refuse the nFPM packages in <dist> unless each is there in all four formats
+# with identical files, agent-harbor and agent-harbor-cli put ah and oq on
+# PATH, pacman and apk upgrades run the activation, and (with
+# --ah-channel=<channel>) the ah payload reports that build channel. release.yml
+# runs it on the packages it built (IS-M9).
+[positional-arguments]
+check-nfpm-packages dist="dist" *options:
+    python3 -I "{{root-dir}}/scripts/check_nfpm_packages.py" "${@:2}" "$1"
+
+# The release check above, on real nfpm packages of the real configs, with
+# each defect it exists for put into the directory (IS-M9).
+test-check-nfpm-packages:
+    @python3 "{{root-dir}}/tests/check_nfpm_packages_test.py"
 
 # Validate that the Nix-bundler agent-harbor-fs .deb and .rpm link the same
 # executables beside the bundler's own link, and that the whole agent-harbor
@@ -4997,6 +5068,11 @@ test-verify-fork-package-darwin-contract:
 test-portable-linux-aarch64-eval:
     @bash "{{root-dir}}/tests/portable-linux-aarch64-eval-test"
 
+# Evaluate the dev shells a macOS release job enters, on aarch64-darwin, so a
+# Linux-only package in them fails here and not in a release run.
+test-darwin-devshell-eval:
+    @bash "{{root-dir}}/tests/darwin-devshell-eval-test"
+
 # Pin the memory budget of the three Linux arm64 release jobs (one compiler at a time).
 test-arm64-release-parallelism-contract:
     @python3 "{{root-dir}}/tests/arm64_release_parallelism_contract.py"
@@ -5005,6 +5081,12 @@ test-arm64-release-parallelism-contract:
 # (evaluates the aarch64-darwin bundle; builds nothing).
 test-macos-release-codex-contract:
     @python3 "{{root-dir}}/tests/macos_release_codex_contract.py"
+
+# The same contract, plus: build this host's ai-coding-agents, stage it with
+# build-ai-agents-darwin's staging script and run the staged codex without Nix
+# (downloads upstream's codex; the wrapper shape is the same on every system).
+test-macos-release-codex-staging:
+    @python3 "{{root-dir}}/tests/macos_release_codex_contract.py" --stage-host
 
 # Report the version each public release channel serves (default: latest tag).
 # Probes the live channels anonymously; exits non-zero if any lags or is unreadable.
@@ -5145,7 +5227,8 @@ test-electron-linux-release-channels:
     @python3 "{{root-dir}}/tests/electron_linux_release_channels.py"
 
 # Every release recipe builds, and refuses to package without, the preloads and
-# renderers the Electron windows load. `--contract-only` skips the real build.
+# renderers the Electron windows load, and stages ah-lib's runtime before
+# electron-builder. `--contract-only` skips the real build.
 [positional-arguments]
 test-electron-build-outputs *args:
     @python3 "{{root-dir}}/tests/electron_build_outputs_test.py" "$@"
@@ -7662,7 +7745,12 @@ collect-electron-artifacts arch:
     ./scripts/collect-electron-artifacts.sh {{arch}}
 
 # Build the unsigned macOS Electron .app (arm64) + prerequisites (release pipeline).
-build-macos-electron-app version:
+# Depends on `stage-ah-lib-runtime` as every `build-electron-*` recipe does:
+# beforePack.cjs refuses to package without ah-lib's compiled workflows and
+# staged runtime packages, which is how release dry run 44756029326's macOS
+# job failed (tests/electron_build_outputs_test.py,
+# `release_recipes_stage_the_ah_lib_runtime`).
+build-macos-electron-app version: stage-ah-lib-runtime
     ./scripts/build-macos-electron-app.sh {{version}}
 
 # Package the standalone macOS arm64 CLI tarball (release pipeline).
@@ -8685,14 +8773,17 @@ build-cli-darwin-x64:
 # host architecture only. To produce a true universal (fat) build you would need
 # to build on both arm64 and x64 hosts and combine the outputs.
 #
-# This target builds for the CURRENT architecture and copies the binaries into
-# the target/<triple>/release/ directory where electron-builder.yml expects them.
+# This target builds for the CURRENT architecture and stages the executables into
+# the target/<triple>/release/ directory where electron-builder.yml expects them,
+# through scripts/stage-macos-ai-agents.sh: `codex` is the executable the Nix
+# wrapper runs (the wrapper itself execs a /nix/store path), shipped with the
+# `codex-code-mode-host` Code Mode needs beside it.
 #
 # For CI universal builds:
 #   Run this target once on an arm64 host and once on an x64 host, or use
 #   cross-compilation support if available in the upstream flake inputs.
 #
-# Output: target/<current-triple>/release/{codex,codex-acp,claude-code-acp}
+# Output: target/<current-triple>/release/{codex,codex-code-mode-host,codex-acp,claude-code-acp}
 build-ai-agents-darwin:
     @if [ "$(uname -s)" != "Darwin" ]; then \
         echo "Error: build-ai-agents-darwin requires macOS"; \
@@ -8721,30 +8812,15 @@ build-ai-agents-darwin:
     fi; \
     echo "Nix output: $NIX_OUT"; \
     TARGET_DIR="target/$TRIPLE/release"; \
-    mkdir -p "$TARGET_DIR"; \
-    MISSING_BINS=""; \
-    for BIN in codex codex-acp claude-code-acp; do \
-        if [ -f "$NIX_OUT/bin/$BIN" ]; then \
-            cp -f "$NIX_OUT/bin/$BIN" "$TARGET_DIR/$BIN"; \
-            chmod +wx "$TARGET_DIR/$BIN"; \
-            echo "  Copied $BIN -> $TARGET_DIR/$BIN"; \
-        else \
-            echo "Error: required AI agent binary not found: $NIX_OUT/bin/$BIN"; \
-            MISSING_BINS="$MISSING_BINS $BIN"; \
-        fi; \
-    done; \
-    if [ -n "$MISSING_BINS" ]; then \
-        echo "Error: ai-coding-agents is missing required binaries:$MISSING_BINS"; \
-        exit 1; \
-    fi; \
+    ./scripts/stage-macos-ai-agents.sh "$NIX_OUT" "$TARGET_DIR" || exit 1; \
     echo "Fixing /nix/store dylib references..."; \
-    for BIN in codex codex-acp claude-code-acp; do \
+    for BIN in codex codex-code-mode-host codex-acp claude-code-acp; do \
         if [ -f "$TARGET_DIR/$BIN" ]; then \
             ./scripts/fix-macos-nix-refs.sh "$TARGET_DIR/$BIN"; \
         fi; \
     done; \
     echo "AI agent binaries for $TRIPLE:"; \
-    ls -lh "$TARGET_DIR/codex" "$TARGET_DIR/codex-acp" "$TARGET_DIR/claude-code-acp" 2>/dev/null || true
+    ls -lh "$TARGET_DIR/codex" "$TARGET_DIR/codex-code-mode-host" "$TARGET_DIR/codex-acp" "$TARGET_DIR/claude-code-acp" 2>/dev/null || true
 
 # Build CLI binaries for Linux (both architectures)
 # Note: Cross-compilation from macOS requires appropriate toolchains

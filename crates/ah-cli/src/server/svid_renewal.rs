@@ -214,20 +214,22 @@ impl RenewableIdentity {
             self.remote_server.trim_end_matches('/')
         );
         let response =
-            crate::server::enrollment_pool::production_connector::enrollment_http_client()?
-                .post(&url)
-                .json(&serde_json::json!({
-                    "method": SVID_RENEWAL_METHOD,
-                    "proof": {
-                        "cert_pem": cert_pem,
-                        "org_id": self.org_id,
-                        "signed_at": signed_at,
-                        "signature": B64.encode(signature),
-                    },
-                }))
-                .send()
-                .await
-                .with_context(|| format!("POST {url}"))?;
+            crate::server::enrollment_pool::production_connector::enrollment_http_client(
+                &self.remote_server,
+            )?
+            .post(&url)
+            .json(&serde_json::json!({
+                "method": SVID_RENEWAL_METHOD,
+                "proof": {
+                    "cert_pem": cert_pem,
+                    "org_id": self.org_id,
+                    "signed_at": signed_at,
+                    "signature": B64.encode(signature),
+                },
+            }))
+            .send()
+            .await
+            .with_context(|| format!("POST {url}"))?;
         let status = response.status();
         if !status.is_success() {
             let body = response.text().await.unwrap_or_default();

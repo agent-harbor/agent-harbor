@@ -45,6 +45,7 @@ proposal receives it, never the agent's session.
   the sandbox in cleartext: write-gated connectors with credentials wait for
   credential brokering (Department SaaS Connectors milestone M7d).
 - An approved proposal is run by the server against this connector's own
-  server in a fresh sandbox with `stripe-write-key` (M7e), but the connector
-  server does not perform writes yet (Department SaaS Connectors M4).
+  server in a fresh sandbox with `stripe-write-key` (M7e), once, with the
+  proposal id as Stripe's `Idempotency-Key` (M4). The connector server runs
+  a write for nothing else.
 - The `Stripe-Signature` webhook trigger is not declared yet.

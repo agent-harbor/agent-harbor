@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: open (fix landed on agents (IS-M9); close after the next release dry run's Linux jobs pass)
   :recorded: 2026-11-19
   :observed_in: agent-harbor @ 3e4f6aad817 (bg-packaging, which contains origin/agents 9abc4915f75; the cited files read the same on both)
   :area: =packaging/nfpm/*.yaml=; =tests/nfpm_oq_conflict_test.py=; =crates/ah-activation-store/tests/m5_platform_package_matrix.rs=
@@ -72,6 +72,31 @@
   - To avoid repeating code, move =stage()=, =expand()= and =build()= out of
     =tests/nfpm_oq_conflict_test.py= into a shared helper. The conflict
     test, this test and the upgrade-hook test then import it.
+
+
+* Fix (IS-M9 G3)
+
+  - *Test:* =tests/nfpm_format_parity_test.py= (=just test-nfpm-format-parity=,
+    in =ci.yml='s =lint= job). For each of the four configs it builds the four
+    formats and requires: the same paths with the same modes in every format,
+    except entries the config restricts to one packager (=packager:=, today
+    the .apk's OpenRC service); the /usr/bin set above; every /usr/bin entry
+    byte-equal to =packaging/nfpm/launchers/agent-harbor-launcher=, mode
+    0755, with a payload under =usr/lib/agent-harbor/pkg/<version>/bin/=.
+  - *Fail first:* the guard passes on today's tree, as expected (parity held
+    by construction). Its negative control builds =agent-harbor.yaml= with an
+    apk-only =contents:= override that drops =/usr/bin/oq= and requires the
+    comparison to report "usr/bin/oq is only in the deb package of the pair
+    apk/deb"; it does. Pass: "Ran 2 tests in 1.156s OK".
+  - *Shared helper:* =tests/lib/nfpm_packages.py= (staging, expansion, build,
+    container helper) and the readers of =scripts/check_nfpm_packages.py=
+    (=files=, =member=, =pkginfo=, =arch_hooks=, =apk_hooks=,
+    =parity_problems=), so the tests read packages the way the release
+    check does. =tests/nfpm_oq_conflict_test.py= imports them and re-exports
+    the names =tests/nfpm_openrc_service_test.py= imports.
+  - *At release:* =scripts/check_nfpm_packages.py= applies the same parity
+    check to the sixteen packages the release built
+    (=.github/workflows/release.yml:340=).
 
 * Related
 

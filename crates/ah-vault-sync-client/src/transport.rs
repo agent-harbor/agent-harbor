@@ -70,7 +70,10 @@ impl VaultSyncTransport {
     /// authenticating with the platform JWT `bearer` token.
     pub fn new(base_url: Url, bearer: impl Into<String>) -> Self {
         Self {
-            http: Client::new(),
+            // Trusts the CA the server's catalog entry names (`ca_cert_file`).
+            http: ah_rest_client::trust::client_builder(base_url.as_str())
+                .build()
+                .unwrap_or_else(|_| Client::new()),
             base_url,
             bearer: bearer.into(),
             api_key: None,

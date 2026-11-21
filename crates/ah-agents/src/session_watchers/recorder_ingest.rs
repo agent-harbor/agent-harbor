@@ -25,7 +25,7 @@ use std::fs::{File, Metadata};
 use std::io::{self, BufRead as _, Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
 use ah_core::agent_paths::{
@@ -40,7 +40,9 @@ use sha2::{Digest as _, Sha256};
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
+use crate::native_session_owner::{ClaudeRegistration, ClaudeRegistryReader};
 use crate::recorded_native_sessions::RecordedNativeSessionsLedger;
+use crate::session_watchers::discovery_wake::DiscoveryWake;
 use crate::session_watchers::session_attribution::{
     OtherRecordings, SessionAttribution, SessionAttributor, descends_from,
     native_session_process_map,
@@ -52,8 +54,42 @@ use crate::session_watchers::{
     stop_and_drain,
 };
 
-/// Poll interval while waiting for the agent's native session file to appear.
+/// The shortest time between two discovery passes, and the timer of a
+/// discovery whose roots cannot be watched for changes
+/// ([`DiscoveryWake`]): a burst of changes is taken in one pass at most this
+/// often.
 const DISCOVERY_POLL_INTERVAL: Duration = Duration::from_millis(150);
+
+/// How often an idle discovery rescans its roots although no change was
+/// reported: the backstop for a change the file system did not report
+/// (`specs/AHR-Event-Fusion.md` § "Discovery wakeups"). It also forgets
+/// every settled rejection, so each file is proven again from scratch.
+const DISCOVERY_SAFETY_RESCAN_INTERVAL: Duration = Duration::from_secs(120);
+
+/// How long after a change that needed a pass discovery keeps passing at
+/// [`DISCOVERY_POLL_INTERVAL`] before it waits for changes again. An
+/// ownership proof can depend on something written just after the file it
+/// proves (the rest of a first record, a correlated row elsewhere, a
+/// registry entry), as a timer-driven discovery always saw on its next pass.
+const DISCOVERY_FOLLOW_UP_WINDOW: Duration = Duration::from_secs(5);
+
+/// When discovery first looks again at candidates whose verdict can change
+/// without any file under a root changing (a session the agent's session map
+/// does not name yet, an ambiguous set of sessions). Each further look
+/// waits twice as long, up to the safety rescan, so a candidate that stays
+/// unsettled (a session no map ever names) costs a few passes, not a timer;
+/// a change that starts a pass starts the sequence again.
+const DISCOVERY_UNSETTLED_FIRST_RECHECK: Duration = Duration::from_secs(1);
+
+/// How long after a session is pinned discovery keeps looking up its
+/// registration on [`REGISTRATION_LOOKUP_INTERVAL`] when the session map's
+/// directory cannot be watched (it is a symlink, or the roots cannot be
+/// watched at all). Claude Code writes its entry at startup.
+const REGISTRATION_UNWATCHED_LOOKUP_WINDOW: Duration = Duration::from_secs(60);
+
+/// How often a discovery waiting for changes checks whether it was asked to
+/// stop. This reads a flag; it scans nothing.
+const DISCOVERY_STOP_CHECK_INTERVAL: Duration = Duration::from_millis(150);
 
 /// Maximum post-exit delay used to confirm that a newly discovered source has
 /// a stable filesystem identity. Some native agents create a session file and
@@ -77,20 +113,27 @@ const REGISTRATION_LOOKUP_INTERVAL: Duration = Duration::from_secs(1);
 
 /// The registration of the Claude Code process that runs `pinned`, read from
 /// the store its main transcript is in, when that process is the recorded
-/// agent (`agent_pid`) or one it started.
+/// agent (`agent_pid`) or one it started. `deferred` is set when the lookup
+/// was not made because the last one was less than
+/// [`REGISTRATION_LOOKUP_INTERVAL`] ago: discovery then owes it a pass at
+/// `next_lookup`.
 fn pinned_session_registration(
     agent: &AgentType,
     agent_pid: Option<u32>,
     watched_sources: &HashMap<PathBuf, NativeSessionSourceProof>,
     pinned: &str,
     next_lookup: &mut tokio::time::Instant,
-) -> Option<crate::native_session_owner::ClaudeRegistration> {
+    registry: &mut ClaudeRegistryReader,
+    deferred: &mut bool,
+) -> Option<ClaudeRegistration> {
+    *deferred = false;
     if *agent != AgentType::ClaudeCode {
         return None;
     }
     let agent_pid = agent_pid?;
     let now = tokio::time::Instant::now();
     if now < *next_lookup {
+        *deferred = true;
         return None;
     }
     *next_lookup = now + REGISTRATION_LOOKUP_INTERVAL;
@@ -99,11 +142,7 @@ fn pinned_session_registration(
         .find(|(_, proof)| proof.session_id == pinned && proof.parent_session_id.is_none())
         .and_then(|(session_file, _)| claude_config_dir_of(session_file))
         .and_then(|config_dir| {
-            crate::native_session_owner::ClaudeRegistration::of_session(
-                &config_dir,
-                pinned,
-                |pid| descends_from(pid, agent_pid),
-            )
+            registry.of_session(&config_dir, pinned, |pid| descends_from(pid, agent_pid))
         })
 }
 
@@ -295,6 +334,49 @@ pub struct NativeSessionWatchPlan {
     /// How long a lease that names nothing counts as a recording still
     /// starting ([`DEFAULT_AGENTLESS_LEASE_GRACE`]).
     agentless_grace: Duration,
+    /// What discovery has done so far ([`Self::discovery_stats`]).
+    discovery_stats: Arc<DiscoveryStats>,
+    /// Discovery runs on its timer from the start, for this reason, instead
+    /// of watching its roots for changes (a test of the fallback taken when
+    /// the roots cannot be watched).
+    discovery_polling: Option<String>,
+}
+
+/// What a recorder's native-session discovery has done: how many passes it
+/// ran and what they read (`specs/AHR-Event-Fusion.md` § "Discovery
+/// wakeups"). An idle discovery's counters stay still.
+#[derive(Debug, Default)]
+pub struct DiscoveryStats {
+    passes: AtomicU64,
+    directories_read: AtomicU64,
+    registry_entries_read: AtomicU64,
+    polling: AtomicBool,
+}
+
+impl DiscoveryStats {
+    /// Discovery passes run.
+    #[must_use]
+    pub fn passes(&self) -> u64 {
+        self.passes.load(Ordering::Relaxed)
+    }
+
+    /// Directories the passes listed under the native roots.
+    #[must_use]
+    pub fn directories_read(&self) -> u64 {
+        self.directories_read.load(Ordering::Relaxed)
+    }
+
+    /// Session-map (Claude Code registry) entry files opened and parsed.
+    #[must_use]
+    pub fn registry_entries_read(&self) -> u64 {
+        self.registry_entries_read.load(Ordering::Relaxed)
+    }
+
+    /// Whether discovery has fallen back to its timer.
+    #[must_use]
+    pub fn polling(&self) -> bool {
+        self.polling.load(Ordering::Relaxed)
+    }
 }
 
 /// When a lease that names nothing was first seen so, and whether the
@@ -331,6 +413,22 @@ impl NativeSessionWatchPlan {
     #[must_use]
     pub fn main_transcript_followed(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.main_followed)
+    }
+
+    /// What the discovery this plan starts has done; it is updated while the
+    /// watcher runs.
+    #[must_use]
+    pub fn discovery_stats(&self) -> Arc<DiscoveryStats> {
+        Arc::clone(&self.discovery_stats)
+    }
+
+    /// Run discovery on its timer, as when its roots cannot be watched for
+    /// changes, giving `reason`.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn with_discovery_polling(mut self, reason: &str) -> Self {
+        self.discovery_polling = Some(reason.to_owned());
+        self
     }
 
     /// Override how long a held lease that names neither an agent nor a
@@ -1335,14 +1433,18 @@ fn collapse_antigravity_transcripts(
     collapsed
 }
 
+/// Every native session file of `agent` under `root`, appended to `out`;
+/// returns how many directories were listed.
 fn collect_native_session_files(
     root: &Path,
     agent: &AgentType,
     out: &mut Vec<PathBuf>,
-) -> io::Result<()> {
+) -> io::Result<u64> {
     let mut directories = vec![(root.to_path_buf(), 0_usize)];
     let mut scanned_entries = 0_usize;
+    let mut directories_read = 0_u64;
     while let Some((directory, depth)) = directories.pop() {
+        directories_read = directories_read.saturating_add(1);
         if depth > NATIVE_SESSION_SCAN_DEPTH_LIMIT {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -1381,7 +1483,7 @@ fn collect_native_session_files(
             }
         }
     }
-    Ok(())
+    Ok(directories_read)
 }
 
 fn capture_native_session_watch_baseline(
@@ -2298,6 +2400,8 @@ pub fn prepare_recorder_session_watcher_resuming(
         main_followed: Arc::new(AtomicBool::new(false)),
         agentless_leases: std::sync::Mutex::new(HashMap::new()),
         agentless_grace: DEFAULT_AGENTLESS_LEASE_GRACE,
+        discovery_stats: Arc::new(DiscoveryStats::default()),
+        discovery_polling: None,
     })
 }
 
@@ -5126,6 +5230,288 @@ fn make_watcher(
     })
 }
 
+/// What a directory beside the roots holds that discovery reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SideDirKind {
+    /// The agent's session map: Claude Code's live-session registry.
+    SessionMap,
+    /// Records an ownership proof correlates with a transcript under the
+    /// root: AntiGravity's `history.jsonl`, `agy*.log` and
+    /// `cache/conversation_metadata.json`.
+    ProofInputs,
+}
+
+/// The directories beside `roots` whose files discovery reads, watched
+/// non-recursively with the roots ([`DiscoveryWake`]): Claude Code's
+/// registry, `<config dir>/sessions` beside each `<config dir>/projects`
+/// root; AntiGravity's state directory (the parent of its `brain` root) and
+/// its `cache`.
+fn native_session_side_dirs(agent: &AgentType, roots: &[PathBuf]) -> Vec<(PathBuf, SideDirKind)> {
+    let parents = roots.iter().filter_map(|root| root.parent());
+    match agent {
+        AgentType::ClaudeCode => parents
+            .map(|config_dir| (config_dir.join("sessions"), SideDirKind::SessionMap))
+            .collect(),
+        AgentType::AntiGravity => parents
+            .flat_map(|state_dir| {
+                [
+                    (state_dir.to_path_buf(), SideDirKind::ProofInputs),
+                    (state_dir.join("cache"), SideDirKind::ProofInputs),
+                ]
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// A rejection discovery need not repeat: the object it was made for, by
+/// its identity and its creation time (where the platform keeps one), so a
+/// new file that reuses a freed inode number is not taken for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SettledRejection {
+    identity: NativeSessionFileIdentity,
+    created: Option<SystemTime>,
+}
+
+impl SettledRejection {
+    fn of(path: &Path) -> Option<Self> {
+        let metadata = std::fs::symlink_metadata(path).ok()?;
+        let identity = native_session_file_identity(path, &metadata);
+        (metadata.file_type().is_file() && identity.is_available()).then(|| Self {
+            identity,
+            created: metadata.created().ok(),
+        })
+    }
+}
+
+/// Whether the rejection settled for `path` still holds: the path is still
+/// the object that was rejected.
+fn rejection_still_settled(settled: &HashMap<PathBuf, SettledRejection>, path: &Path) -> bool {
+    settled
+        .get(path)
+        .is_some_and(|rejected| SettledRejection::of(path).as_ref() == Some(rejected))
+}
+
+/// Settle the rejection of `path` when no later write can overturn it, and
+/// say whether it was settled. Only append-only JSONL transcripts whose
+/// ownership is declared by their first records (Claude Code, Codex) are
+/// settled, and only when those records declare a session, a workspace and
+/// a start time that the launch filter itself rejects: appending to the file
+/// does not change them. A proof that failed for any other reason (the file
+/// could not be opened, it was replaced while it was read, a record not
+/// written in full yet, a correlated record written elsewhere) is looked at
+/// again on every pass.
+fn settle_rejection(
+    settled: &mut HashMap<PathBuf, SettledRejection>,
+    path: &Path,
+    agent: &AgentType,
+    expected_cwd: &Path,
+    launch_started_at: SystemTime,
+) -> bool {
+    if !matches!(agent, AgentType::ClaudeCode | AgentType::Codex)
+        || is_shared_sqlite_store(path, agent)
+    {
+        return false;
+    }
+    let Some(before) = SettledRejection::of(path) else {
+        return false;
+    };
+    let declared = native_session_file_declared_metadata(path, agent);
+    let complete = declared.session_id.as_deref().is_some_and(|id| !id.trim().is_empty())
+        && declared.cwd.is_some()
+        && declared.session_started_at.is_some();
+    if !complete
+        || native_session_file_matching_metadata(path, agent, expected_cwd, launch_started_at)
+            .is_some()
+    {
+        return false;
+    }
+    // What was read must be the object identified: a path replaced while it
+    // was read is left unsettled.
+    if SettledRejection::of(path) != Some(before) {
+        return false;
+    }
+    settled.insert(path.to_path_buf(), before);
+    true
+}
+
+/// The file names SQLite keeps beside a database (`-wal`, `-shm`,
+/// `-journal`): <https://www.sqlite.org/tempfiles.html>. A shared store gains
+/// rows by writing its write-ahead log first.
+fn sqlite_sidecar_database(path: &Path) -> Option<PathBuf> {
+    let name = path.file_name()?.to_str()?;
+    ["-wal", "-shm", "-journal"]
+        .iter()
+        .find_map(|suffix| name.strip_suffix(suffix))
+        .map(|database| path.with_file_name(database))
+}
+
+/// What [`discovery_interest`] judges a reported change by.
+struct DiscoveryState<'a> {
+    agent: &'a AgentType,
+    plan: &'a NativeSessionWatchPlan,
+    side_dirs: &'a [(PathBuf, SideDirKind)],
+    watched_sources: &'a HashMap<PathBuf, NativeSessionSourceProof>,
+    settled_rejections: &'a HashMap<PathBuf, SettledRejection>,
+    /// A session is pinned.
+    pinned: bool,
+    /// The registration of the pinned session's process is still looked
+    /// for, so a change of an entry of the agent's process tree may name it.
+    registration_needed: bool,
+    /// A candidate's verdict can change with no file under a root changing:
+    /// every change of the session map may decide it.
+    unsettled: bool,
+    /// A file under a root was proven for now only: a change of a record its
+    /// proof correlates with may complete it.
+    unproven: bool,
+}
+
+/// Which changes of `path` call for a discovery pass
+/// (`specs/AHR-Event-Fusion.md` § "Discovery wakeups").
+fn discovery_interest(
+    path: &Path,
+    state: &DiscoveryState<'_>,
+) -> crate::session_watchers::discovery_wake::Interest {
+    use crate::session_watchers::discovery_wake::Interest;
+    // A root itself, or a directory above it: its creation, removal or
+    // replacement.
+    if state.plan.roots.iter().any(|root| root.starts_with(path)) {
+        return Interest::All;
+    }
+    let under_root = state.plan.roots.iter().any(|root| path.starts_with(root));
+    if !under_root {
+        // A directory beside the roots. The session map is read on every
+        // pass anyway; a change of it alone needs a pass only while the
+        // pinned session's registration is looked for (and then only an
+        // entry of the agent's own process tree, `<pid>.json`), or while a
+        // candidate waits for the map to name it.
+        let kind = state
+            .side_dirs
+            .iter()
+            .find(|(dir, _)| path.starts_with(dir))
+            .map(|(_, kind)| *kind);
+        return match kind {
+            Some(SideDirKind::SessionMap) => {
+                let of_the_agent = || {
+                    let pid = path
+                        .file_stem()
+                        .and_then(OsStr::to_str)
+                        .and_then(|stem| stem.parse::<u32>().ok());
+                    match (pid, state.plan.agent_pid) {
+                        (Some(pid), Some(agent_pid)) => descends_from(pid, agent_pid),
+                        _ => false,
+                    }
+                };
+                // Only an entry of the recorded agent's own process tree can
+                // name the pinned session's process, or make a waiting
+                // candidate this recording's; any other entry can at most
+                // make it another's, which it already does not follow. Other
+                // Claude Code processes rewrite their entries constantly.
+                if (state.unsettled || state.registration_needed) && of_the_agent() {
+                    Interest::All
+                } else {
+                    Interest::None
+                }
+            }
+            Some(SideDirKind::ProofInputs) if state.unproven || state.unsettled => Interest::All,
+            _ => Interest::None,
+        };
+    }
+    // A followed source is tailed by its own watcher, which revalidates it
+    // before every event; its declared ownership is in its first records,
+    // which appending does not change. A shared store gains rows by writes,
+    // so each write is looked at.
+    if let Some(proof) = state.watched_sources.get(path) {
+        return if proof.resumed_store || is_shared_sqlite_store(path, state.agent) {
+            Interest::All
+        } else {
+            Interest::Structure
+        };
+    }
+    if state.settled_rejections.contains_key(path) {
+        return Interest::Structure;
+    }
+    // A pre-spawn file is never this launch's, whatever is written to it;
+    // except a shared store's new rows, and the earlier session a launch
+    // continues, which is found by being written to.
+    let baseline = &state.plan.baseline;
+    if baseline.files.contains(path)
+        && !baseline.shared_stores.contains_key(path)
+        && (state.plan.continued_session_id.is_none() || state.pinned)
+    {
+        return Interest::Structure;
+    }
+    if is_native_session_file(path, state.agent) {
+        return Interest::All;
+    }
+    // Any other file under a root: a shared store's write-ahead log is the
+    // store's data; a directory (created, removed, renamed) may hold session
+    // files; any other file's data is no session's (another session's tool
+    // output, a lock).
+    if sqlite_sidecar_database(path)
+        .is_some_and(|database| is_shared_sqlite_store(&database, state.agent))
+    {
+        return Interest::All;
+    }
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if !metadata.is_dir() => Interest::None,
+        _ => Interest::Structure,
+    }
+}
+
+/// Wait until discovery's next pass is due (`specs/AHR-Event-Fusion.md`
+/// § "Discovery wakeups"), and return the changed paths that woke it
+/// (`Some`, empty after lost events), or `None` when no change did:
+///
+/// * a change `interest` calls for (always, once the roots cannot be
+///   watched: then this waits [`DISCOVERY_POLL_INTERVAL`], the timer
+///   discovery ran on before);
+/// * `due`, a deadline the discovery's state sets (the safety rescan at the
+///   latest);
+/// * passes at [`DISCOVERY_POLL_INTERVAL`] until `follow_up_until`;
+/// * `interrupted`: the recording stops, or forwarding failed.
+///
+/// Every change taken, whether it wakes the pass or not, is shown to
+/// `observe` first (the registry reader forgets the entries it names).
+/// No pass starts sooner than [`DISCOVERY_POLL_INTERVAL`] after the last
+/// one, so a burst of changes is one pass.
+async fn wait_for_next_discovery_pass(
+    wake: &mut DiscoveryWake,
+    last_pass_at: tokio::time::Instant,
+    due: tokio::time::Instant,
+    follow_up_until: Option<tokio::time::Instant>,
+    interrupted: impl Fn() -> bool,
+    mut observe: impl FnMut(&crate::session_watchers::discovery_wake::Changes),
+    interest: impl Fn(&Path) -> crate::session_watchers::discovery_wake::Interest,
+) -> Option<Vec<PathBuf>> {
+    let earliest = last_pass_at + DISCOVERY_POLL_INTERVAL;
+    if wake.polling() {
+        tokio::time::sleep_until(earliest).await;
+        return None;
+    }
+    let mut woken_by = None;
+    loop {
+        let now = tokio::time::Instant::now();
+        let due = if follow_up_until.is_some_and(|until| now < until) {
+            due.min(earliest)
+        } else {
+            due
+        };
+        if interrupted() || wake.has_failed() || now >= due {
+            break;
+        }
+        let changes = wake.take_changes();
+        observe(&changes);
+        if let Some(paths) = changes.needing_pass(&interest) {
+            woken_by = Some(paths);
+            break;
+        }
+        wake.changed_within((due - now).min(DISCOVERY_STOP_CHECK_INTERVAL)).await;
+    }
+    tokio::time::sleep_until(earliest).await;
+    woken_by
+}
+
 /// Spawn a background task that discovers native session files proven to belong
 /// to the prepared local launch and forwards parsed events until `stop` is set.
 ///
@@ -5161,7 +5547,7 @@ async fn run_watch_loop(
         ?agent,
         roots = ?plan.roots,
         expected_cwd = %plan.expected_cwd.display(),
-        "recorder session watcher: polling for native session file"
+        "recorder session watcher: looking for native session file"
     );
 
     let mut watched_sources: HashMap<PathBuf, NativeSessionSourceProof> = HashMap::new();
@@ -5198,6 +5584,30 @@ async fn run_watch_loop(
     let mut drain_discovery_started_at = None;
     let mut reported_late_antigravity_full = HashSet::new();
     let mut plan = plan;
+    // When the next pass runs (`specs/AHR-Event-Fusion.md` § "Discovery
+    // wakeups"): on a change under a root or in the session map, on a
+    // deadline the state below sets, or on the low-rate safety rescan.
+    let stats = Arc::clone(&plan.discovery_stats);
+    let side_dirs = native_session_side_dirs(&agent, &plan.roots);
+    let mut wake = DiscoveryWake::new(
+        &plan.roots,
+        &side_dirs.iter().map(|(dir, _)| dir.clone()).collect::<Vec<_>>(),
+        plan.discovery_polling.take(),
+    );
+    let mut registry = ClaudeRegistryReader::new();
+    let mut registration_lookup_deferred: bool;
+    // Files a pass rejected for good: their complete ownership record names
+    // another workspace or time, and appending to them cannot change that.
+    // A change of their data is not looked at again; a new object at the
+    // path is, and the safety rescan forgets them all.
+    let mut settled_rejections: HashMap<PathBuf, SettledRejection> = HashMap::new();
+    let mut settled_since = tokio::time::Instant::now();
+    let mut follow_up_until: Option<tokio::time::Instant> = None;
+    // The changed paths that woke this pass, if a change did.
+    let mut woken_by: Option<Vec<PathBuf>> = None;
+    // The next look at unsettled candidates, and the wait after it.
+    let mut unsettled_recheck: Option<(tokio::time::Instant, Duration)> = None;
+    let mut pinned_at: Option<tokio::time::Instant> = None;
 
     // The transcript the launcher named as the resumed session is followed
     // first, from its pre-spawn length, and pins the session: what the child
@@ -5305,6 +5715,26 @@ async fn run_watch_loop(
         }
         let drain_requested = stop.load(Ordering::Relaxed);
 
+        // Watches first, then reads: a change after a watch is added is
+        // reported, and one before it is seen by this pass.
+        wake.ensure_watches();
+        stats.polling.store(wake.polling(), Ordering::Relaxed);
+        stats.passes.fetch_add(1, Ordering::Relaxed);
+        let pass_started_at = tokio::time::Instant::now();
+        if pass_started_at.duration_since(settled_since) >= DISCOVERY_SAFETY_RESCAN_INTERVAL {
+            settled_rejections.clear();
+            settled_since = pass_started_at;
+        }
+        registration_lookup_deferred = false;
+        let mut registration_looked_up_for: Option<String> = None;
+        // Candidates whose verdict can change with no file under a root
+        // changing; files whose proof failed only for now; and whether a
+        // candidate that would be followed waits for its identity to prove
+        // stable on a consecutive pass.
+        let mut unsettled = false;
+        let mut unproven_paths: HashSet<PathBuf> = HashSet::new();
+        let mut awaiting_stability = false;
+
         let mut found: Vec<PathBuf> = Vec::new();
         for root in &plan.roots {
             let current = pinned_native_session_root_identity(root);
@@ -5336,16 +5766,21 @@ async fn run_watch_loop(
                 break 'discovery;
             }
             if root.exists() {
-                if let Err(error) = collect_native_session_files(root, &agent, &mut found) {
-                    warn!(
-                        ?agent,
-                        root = %root.display(),
-                        %error,
-                        "recorder session watcher: native session scan failed; failing closed"
-                    );
-                    fail_closed.store(true, Ordering::Relaxed);
-                    stop.store(true, Ordering::Relaxed);
-                    break 'discovery;
+                match collect_native_session_files(root, &agent, &mut found) {
+                    Ok(directories_read) => {
+                        stats.directories_read.fetch_add(directories_read, Ordering::Relaxed);
+                    }
+                    Err(error) => {
+                        warn!(
+                            ?agent,
+                            root = %root.display(),
+                            %error,
+                            "recorder session watcher: native session scan failed; failing closed"
+                        );
+                        fail_closed.store(true, Ordering::Relaxed);
+                        stop.store(true, Ordering::Relaxed);
+                        break 'discovery;
+                    }
                 }
             }
         }
@@ -5384,7 +5819,8 @@ async fn run_watch_loop(
 
         // What the stores' session maps say now (rule 3), read on every
         // pass so a short run's registry entry is seen while it lives.
-        attributor.observe(&plan.roots);
+        attributor.observe(&plan.roots, &mut registry);
+        stats.registry_entries_read.store(registry.files_read(), Ordering::Relaxed);
 
         // A launch that continues an earlier session (`codex resume`,
         // `opencode --session` / `--continue`): that session's file or row
@@ -5417,6 +5853,7 @@ async fn run_watch_loop(
                                 SessionAttribution::Another => false,
                                 SessionAttribution::Unmapped => plan.may_follow_unmapped(path),
                             };
+                            unsettled |= !follow && attribution != SessionAttribution::Another;
                             if !follow && not_followed.insert(path.to_path_buf()) {
                                 info!(
                                     ?agent,
@@ -5471,6 +5908,7 @@ async fn run_watch_loop(
                         }
                     }
                     ResumedFind::Ambiguous(session_ids) => {
+                        unsettled = true;
                         debug!(
                             ?agent,
                             ?session_ids,
@@ -5499,6 +5937,9 @@ async fn run_watch_loop(
                 reject(&session_file, "it existed before the launch");
                 continue;
             }
+            if rejection_still_settled(&settled_rejections, &session_file) {
+                continue;
+            }
             let source_proof = match native_session_file_source_proof(
                 &session_file,
                 &agent,
@@ -5522,10 +5963,38 @@ async fn run_watch_loop(
                 }) {
                     Some(Ok(proof)) => proof,
                     Some(Err(rule)) => {
+                        // Not settled: the fork's proof may hold once more of
+                        // its transcript is written.
+                        unproven_paths.insert(session_file.clone());
                         reject(&session_file, rule);
                         continue;
                     }
                     None => {
+                        // The named fork's transcript is never settled: its
+                        // copied first record fails the launch filter by
+                        // design, and only the fork proof may take it.
+                        let named_fork = plan.forked.as_ref().is_some_and(|fork| {
+                            session_file
+                                .file_stem()
+                                .is_some_and(|stem| stem == fork.session_id.as_str())
+                        });
+                        if baseline_shared_store.is_none()
+                            && !named_fork
+                            && settle_rejection(
+                                &mut settled_rejections,
+                                &session_file,
+                                &agent,
+                                &plan.expected_cwd,
+                                plan.launch_started_at,
+                            )
+                        {
+                            reject(
+                                &session_file,
+                                "no source proof: its cwd or its start is not this launch's",
+                            );
+                            continue;
+                        }
+                        unproven_paths.insert(session_file.clone());
                         reject(
                             &session_file,
                             "no source proof: its cwd or its start is not this launch's",
@@ -5593,6 +6062,7 @@ async fn run_watch_loop(
                 SessionAttribution::Another => false,
                 SessionAttribution::Unmapped => plan.may_follow_unmapped(session_file),
             };
+            unsettled |= !follow && attribution != SessionAttribution::Another;
             if follow {
                 attributed.push(candidate);
             } else if not_followed.insert(session_file.clone()) {
@@ -5639,11 +6109,14 @@ async fn run_watch_loop(
                     &watched_sources,
                     &pinned,
                     &mut next_registration_lookup,
+                    &mut registry,
+                    &mut registration_lookup_deferred,
                 );
+                registration_looked_up_for = Some(pinned.clone());
             }
             let current = registration
                 .as_ref()
-                .and_then(crate::native_session_owner::ClaudeRegistration::current_session_id);
+                .and_then(|registration| registry.current_session_id(registration));
             let mut successor = None;
             let mut unproven = Vec::new();
             for (index, (session_file, session_id, proof)) in remaining.iter().enumerate() {
@@ -5682,6 +6155,7 @@ async fn run_watch_loop(
                 break;
             }
             if let Some(index) = successor {
+                awaiting_stability |= unstable_candidate_paths.contains(&remaining[index].0);
                 if !unstable_candidate_paths.contains(&remaining[index].0) {
                     let root = remaining.remove(index);
                     info!(
@@ -5712,14 +6186,16 @@ async fn run_watch_loop(
                 if drain_requested {
                     break;
                 }
-                tokio::time::sleep(DISCOVERY_POLL_INTERVAL).await;
-                continue;
-            }
-            let root_index = root_indices[0];
-            if !unstable_candidate_paths.contains(&remaining[root_index].0) {
-                let root = remaining.remove(root_index);
-                accepted_session_ids.insert(root.1.clone());
-                selected.push(root);
+                // Nothing is selected; the pass ends and waits like any other.
+                unsettled = true;
+            } else {
+                let root_index = root_indices[0];
+                awaiting_stability |= unstable_candidate_paths.contains(&remaining[root_index].0);
+                if !unstable_candidate_paths.contains(&remaining[root_index].0) {
+                    let root = remaining.remove(root_index);
+                    accepted_session_ids.insert(root.1.clone());
+                    selected.push(root);
+                }
             }
         }
 
@@ -5741,6 +6217,14 @@ async fn run_watch_loop(
             accepted_session_ids.insert(child.1.clone());
             selected.push(child);
         }
+        // A child of the accepted family still proving its identity stable.
+        awaiting_stability |= remaining.iter().any(|(path, _, proof)| {
+            unstable_candidate_paths.contains(path)
+                && proof
+                    .parent_session_id
+                    .as_ref()
+                    .is_some_and(|parent| accepted_session_ids.contains(parent))
+        });
 
         for (session_file, session_id, source_proof) in selected {
             if source_proof.parent_session_id.as_ref().is_some_and(|parent| {
@@ -5846,15 +6330,23 @@ async fn run_watch_loop(
         // names another session once the agent goes on in one (`/clear`).
         if registration.is_none() {
             if let Some(pinned) = pinned_session_id.as_deref() {
-                registration = pinned_session_registration(
-                    &agent,
-                    plan.agent_pid,
-                    &watched_sources,
-                    pinned,
-                    &mut next_registration_lookup,
-                );
+                // Once a pass has looked the session up, a second look in the
+                // same pass would only be deferred, and would owe a pass for
+                // nothing.
+                if registration_looked_up_for.as_deref() != Some(pinned) {
+                    registration = pinned_session_registration(
+                        &agent,
+                        plan.agent_pid,
+                        &watched_sources,
+                        pinned,
+                        &mut next_registration_lookup,
+                        &mut registry,
+                        &mut registration_lookup_deferred,
+                    );
+                }
             }
         }
+        stats.registry_entries_read.store(registry.files_read(), Ordering::Relaxed);
 
         // The recorded child has exited. The scan above is deliberately still
         // performed once so a file created between the previous poll and exit
@@ -5870,7 +6362,116 @@ async fn run_watch_loop(
             break;
         }
         drain_discovery_started_at = None;
-        tokio::time::sleep(DISCOVERY_POLL_INTERVAL).await;
+
+        if pinned_session_id.is_some() {
+            pinned_at.get_or_insert(pass_started_at);
+        }
+        // A change of a file that this pass proved for now only (its first
+        // record still being written), of a directory (one created under a
+        // root may gain files before its own watch is added), or lost
+        // changes, is followed by passes at the old rate for a short while.
+        let follow_up = woken_by.as_ref().is_some_and(|paths| {
+            paths.is_empty()
+                || paths.iter().any(|path| {
+                    unproven_paths.contains(path)
+                        || std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_dir())
+                })
+        });
+        if follow_up {
+            follow_up_until = Some(pass_started_at + DISCOVERY_FOLLOW_UP_WINDOW);
+        }
+        // Unsettled candidates are looked at again after 1 s, then 2 s,
+        // 4 s, ... up to the safety rescan; a change starts that over.
+        unsettled_recheck = if unsettled {
+            match unsettled_recheck {
+                Some((at, wait)) if woken_by.is_none() && pass_started_at >= at => {
+                    let wait = (wait * 2).min(DISCOVERY_SAFETY_RESCAN_INTERVAL);
+                    Some((pass_started_at + wait, wait))
+                }
+                Some(recheck) if woken_by.is_none() => Some(recheck),
+                _ => Some((
+                    pass_started_at + DISCOVERY_UNSETTLED_FIRST_RECHECK,
+                    DISCOVERY_UNSETTLED_FIRST_RECHECK,
+                )),
+            }
+        } else {
+            None
+        };
+        let registration_needed = agent == AgentType::ClaudeCode
+            && plan.agent_pid.is_some()
+            && pinned_session_id.is_some()
+            && registration.is_none();
+        // The deadlines the state sets: a candidate's identity proof that
+        // needs a consecutive pass, a new root waiting for its registration
+        // (both bounded), a registry lookup that was deferred, unsettled
+        // candidates, the lease refresh, and the safety rescan.
+        let mut due = (pass_started_at + DISCOVERY_SAFETY_RESCAN_INTERVAL)
+            .min(leases_refreshed_at + OWNERSHIP_LEASE_REFRESH_INTERVAL);
+        if awaiting_stability || !unproven_roots.is_empty() {
+            due = due.min(pass_started_at + DISCOVERY_POLL_INTERVAL);
+        }
+        if registration.is_none() && registration_lookup_deferred {
+            due = due.min(next_registration_lookup);
+        }
+        // A registry no watch reports (a symlink, no watcher): its entry is
+        // looked up on the lookup interval for a while after the pin.
+        if registration_needed
+            && pinned_at.is_some_and(|at| at.elapsed() < REGISTRATION_UNWATCHED_LOOKUP_WINDOW)
+            && side_dirs
+                .iter()
+                .any(|(dir, kind)| *kind == SideDirKind::SessionMap && !wake.watches(dir))
+        {
+            due = due.min(next_registration_lookup.max(pass_started_at + DISCOVERY_POLL_INTERVAL));
+        }
+        if let Some((at, _)) = unsettled_recheck {
+            due = due.min(at);
+        }
+        let side_maps = side_dirs
+            .iter()
+            .filter(|(_, kind)| *kind == SideDirKind::SessionMap)
+            .map(|(dir, _)| dir.as_path())
+            .collect::<Vec<_>>();
+        woken_by = wait_for_next_discovery_pass(
+            &mut wake,
+            pass_started_at,
+            due,
+            follow_up_until,
+            || {
+                stop.load(Ordering::Relaxed)
+                    || tx.is_closed()
+                    || fail_closed.load(Ordering::Relaxed)
+            },
+            |changes| {
+                // An entry a change names is read again even when its size
+                // and times look unchanged (a rewrite within one timestamp
+                // tick).
+                for path in changes.paths.keys() {
+                    if side_maps.iter().any(|map| path.starts_with(map)) {
+                        registry.forget(path);
+                    }
+                }
+            },
+            |path| {
+                discovery_interest(
+                    path,
+                    &DiscoveryState {
+                        agent: &agent,
+                        plan: &plan,
+                        side_dirs: &side_dirs,
+                        watched_sources: &watched_sources,
+                        settled_rejections: &settled_rejections,
+                        pinned: pinned_session_id.is_some(),
+                        registration_needed,
+                        unsettled,
+                        unproven: !unproven_paths.is_empty(),
+                    },
+                )
+            },
+        )
+        .await;
+        if follow_up_until.is_some_and(|until| tokio::time::Instant::now() >= until) {
+            follow_up_until = None;
+        }
     }
 
     for forwarder in forwarders {
@@ -13655,6 +14256,886 @@ mod tests {
         session("ses_tied", &workspace, None, 1_000)?;
         assert_eq!(named()?, None);
         Ok(())
+    }
+
+    /// Discovery wakeups (`specs/AHR-Event-Fusion.md` § "Discovery
+    /// wakeups"): an idle discovery rescans nothing on a timer, and every
+    /// change it must see still wakes it.
+    ///
+    /// The counters these tests read ([`DiscoveryStats`]) are the watcher's
+    /// own; the file system, its change notifications and the registry
+    /// files are real. The one injected condition is
+    /// [`NativeSessionWatchPlan::with_discovery_polling`], which takes the
+    /// fallback a recorder takes when its roots cannot be watched (the
+    /// per-user inotify limits): exhausting a host-wide kernel limit from a
+    /// test would break every other process of the user.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    mod discovery_wakeups {
+        use super::*;
+
+        /// A Claude Code config directory with a history: `projects` project
+        /// directories of `files` transcripts each, all of another workspace
+        /// and older than any launch, and `entries` live registry entries
+        /// (this process's pid, as every Claude Code process of a busy host
+        /// has one).
+        fn claude_home(
+            temp: &Path,
+            projects: usize,
+            files: usize,
+            entries: usize,
+        ) -> Result<PathBuf> {
+            let config = temp.join("claude-config");
+            let elsewhere = temp.join("elsewhere");
+            std::fs::create_dir_all(&elsewhere).context("create the other workspace")?;
+            for project in 0..projects {
+                let dir = config.join("projects").join(format!("project-{project}"));
+                std::fs::create_dir_all(&dir).context("create a history project")?;
+                for file in 0..files {
+                    std::fs::write(
+                        dir.join(format!("{}.jsonl", uuid::Uuid::new_v4())),
+                        claude_user_message(&elsewhere, &format!("HISTORY_{project}_{file}")),
+                    )
+                    .context("write a history transcript")?;
+                }
+            }
+            let sessions = config.join("sessions");
+            std::fs::create_dir_all(&sessions).context("create the registry")?;
+            for entry in 0..entries {
+                std::fs::write(
+                    sessions.join(format!("{}.json", 4_000_000 + entry)),
+                    serde_json::json!({
+                        "pid": std::process::id(),
+                        "sessionId": uuid::Uuid::new_v4().to_string(),
+                    })
+                    .to_string(),
+                )
+                .context("write a registry entry")?;
+            }
+            Ok(config)
+        }
+
+        struct Started {
+            stats: Arc<DiscoveryStats>,
+            events: mpsc::Receiver<SessionFileEvent>,
+            stop: Arc<AtomicBool>,
+        }
+
+        fn start(config: &Path, workspace: &Path, polling: Option<&str>) -> Result<Started> {
+            std::fs::create_dir_all(workspace).context("create the workspace")?;
+            let watcher_env = env(&[(
+                "CLAUDE_CONFIG_DIR",
+                config.to_str().context("UTF-8 config dir")?,
+            )]);
+            let mut plan =
+                prepare_recorder_session_watcher(&AgentType::ClaudeCode, &watcher_env, workspace)?
+                    .with_agent_pid(Some(std::process::id()));
+            if let Some(reason) = polling {
+                plan = plan.with_discovery_polling(reason);
+            }
+            let stats = plan.discovery_stats();
+            let stop = Arc::new(AtomicBool::new(false));
+            let events = spawn_recorder_session_watcher(AgentType::ClaudeCode, plan, stop.clone())
+                .context("Claude Code has a recorder watcher")?;
+            Ok(Started {
+                stats,
+                events,
+                stop,
+            })
+        }
+
+        /// Wait until the first pass has run.
+        async fn first_pass(stats: &DiscoveryStats) -> Result<()> {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while stats.passes() == 0 {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .context("the first discovery pass did not run")
+        }
+
+        /// The next user message forwarded within `within`.
+        async fn next_message(
+            events: &mut mpsc::Receiver<SessionFileEvent>,
+            within: Duration,
+        ) -> Option<String> {
+            tokio::time::timeout(within, async {
+                loop {
+                    let event = events.recv().await?;
+                    if let SessionEntryType::UserMessage { content } = event.entry_type {
+                        return Some(content);
+                    }
+                }
+            })
+            .await
+            .ok()
+            .flatten()
+        }
+
+        /// This process's user plus system CPU time.
+        fn process_cpu() -> Duration {
+            // SAFETY: `getrusage` only writes the zeroed struct it is given.
+            let usage = unsafe {
+                let mut usage: libc::rusage = std::mem::zeroed();
+                libc::getrusage(libc::RUSAGE_SELF, &mut usage);
+                usage
+            };
+            let time = |tv: libc::timeval| {
+                Duration::from_secs(u64::try_from(tv.tv_sec).unwrap_or(0))
+                    + Duration::from_micros(u64::try_from(tv.tv_usec).unwrap_or(0))
+            };
+            time(usage.ru_utime) + time(usage.ru_stime)
+        }
+
+        /// The operator's requirement: idle recorders do not rescan their
+        /// session directories on a timer. Several idle recorders over a
+        /// populated home must, together, stay within a budget of passes,
+        /// directory listings, registry-entry reads and CPU that a timer
+        /// rescan exceeds many times over.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[serial_test::parallel(env)]
+        async fn idle_discovery_does_not_rescan_its_roots_on_a_timer() -> Result<()> {
+            const WATCHERS: usize = 4;
+            const IDLE: Duration = Duration::from_secs(4);
+            let log = RecorderIngestTestLog::new("idle-discovery-budget")?;
+            let temp = tempfile::TempDir::new().context("create the fixture")?;
+            let config = claude_home(temp.path(), 40, 25, 30)?;
+            let mut started = Vec::new();
+            for index in 0..WATCHERS {
+                started.push(start(
+                    &config,
+                    &temp.path().join(format!("ws-{index}")),
+                    None,
+                )?);
+            }
+            for watcher in &started {
+                first_pass(&watcher.stats).await?;
+            }
+            // Let the start settle (a lease refresh, a first registry read).
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let before = started
+                .iter()
+                .map(|watcher| {
+                    (
+                        watcher.stats.passes(),
+                        watcher.stats.directories_read(),
+                        watcher.stats.registry_entries_read(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            let cpu_before = process_cpu();
+            tokio::time::sleep(IDLE).await;
+            let cpu = process_cpu().saturating_sub(cpu_before);
+            let mut over = Vec::new();
+            for (index, (watcher, (passes, directories, entries))) in
+                started.iter().zip(before).enumerate()
+            {
+                let passes = watcher.stats.passes() - passes;
+                let directories = watcher.stats.directories_read() - directories;
+                let entries = watcher.stats.registry_entries_read() - entries;
+                log.append(format!(
+                    "watcher={index} polling={} passes={passes} directories_read={directories} \
+                     registry_entries_read={entries}",
+                    watcher.stats.polling()
+                ))?;
+                // One pass at most (a change the fixture's own writes
+                // reported late), and no registry entry parsed again.
+                if watcher.stats.polling() || passes > 1 || directories > 41 || entries > 0 {
+                    over.push(index);
+                }
+            }
+            log.append(format!("idle={IDLE:?} cpu_ms={}", cpu.as_millis()))?;
+            for watcher in &started {
+                watcher.stop.store(true, Ordering::Relaxed);
+            }
+            anyhow::ensure!(
+                over.is_empty(),
+                "idle recorders {over:?} rescanned their roots while nothing changed; {}",
+                log.failure_hint()
+            );
+            // Four idle recorders for four seconds: well under a tenth of a
+            // core between them (a timer rescan of this home takes several
+            // times that).
+            anyhow::ensure!(
+                cpu < IDLE / 10,
+                "idle recorders used {cpu:?} of CPU in {IDLE:?}; {}",
+                log.failure_hint()
+            );
+            log.append("result=ok")?;
+            Ok(())
+        }
+
+        /// A transcript created while discovery idles is found by its change,
+        /// long before the safety rescan, and its records are forwarded once
+        /// each, in order. Stopping releases the watcher's inotify instance.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[serial_test::parallel(env)]
+        async fn a_new_transcript_wakes_idle_discovery() -> Result<()> {
+            let log = RecorderIngestTestLog::new("discovery-new-transcript")?;
+            let temp = tempfile::TempDir::new().context("create the fixture")?;
+            let config = claude_home(temp.path(), 3, 3, 3)?;
+            #[cfg(target_os = "linux")]
+            let inotify_before = inotify_instances()?;
+            let workspace = temp.path().join("ws");
+            let mut started = start(&config, &workspace, None)?;
+            first_pass(&started.stats).await?;
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let session_id = uuid::Uuid::new_v4().to_string();
+            let project = config.join("projects/new-project");
+            std::fs::create_dir_all(&project).context("create the new project")?;
+            let transcript = project.join(format!("{session_id}.jsonl"));
+            let records = ["FIRST", "SECOND", "THIRD"]
+                .iter()
+                .map(|content| {
+                    claude_user_message_with_lineage(&workspace, &session_id, false, None, content)
+                })
+                .collect::<String>();
+            std::fs::write(&transcript, records).context("write the transcript")?;
+            let mut seen = Vec::new();
+            while seen.len() < 3 {
+                match next_message(&mut started.events, Duration::from_secs(5)).await {
+                    Some(content) => seen.push(content),
+                    None => break,
+                }
+            }
+            log.append(format!("seen={seen:?} passes={}", started.stats.passes()))?;
+            anyhow::ensure!(
+                seen == ["FIRST", "SECOND", "THIRD"],
+                "the new transcript was not forwarded once, in order: {seen:?}; {}",
+                log.failure_hint()
+            );
+            // No duplicate follows.
+            anyhow::ensure!(
+                next_message(&mut started.events, Duration::from_millis(500)).await.is_none(),
+                "a record was forwarded twice; {}",
+                log.failure_hint()
+            );
+            started.stop.store(true, Ordering::Relaxed);
+            tokio::time::timeout(Duration::from_secs(20), async {
+                while started.events.recv().await.is_some() {}
+            })
+            .await
+            .context("the watcher did not stop")?;
+            #[cfg(target_os = "linux")]
+            {
+                let inotify_after = inotify_instances()?;
+                log.append(format!(
+                    "inotify before={inotify_before} after={inotify_after}"
+                ))?;
+                anyhow::ensure!(
+                    inotify_after <= inotify_before,
+                    "the stopped watcher kept its inotify instance ({inotify_before} -> \
+                     {inotify_after}); {}",
+                    log.failure_hint()
+                );
+            }
+            log.append("result=ok")?;
+            Ok(())
+        }
+
+        /// This process's open inotify instances.
+        #[cfg(target_os = "linux")]
+        fn inotify_instances() -> Result<usize> {
+            let mut count = 0;
+            for entry in std::fs::read_dir("/proc/self/fd").context("read /proc/self/fd")? {
+                let entry = entry.context("read a descriptor")?;
+                if std::fs::read_link(entry.path())
+                    .is_ok_and(|target| target.as_os_str() == "anon_inode:inotify")
+                {
+                    count += 1;
+                }
+            }
+            Ok(count)
+        }
+
+        /// A transcript created empty and given its first record only after
+        /// the follow-up window: the append alone wakes discovery.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[serial_test::parallel(env)]
+        async fn an_append_to_an_unproven_transcript_wakes_idle_discovery() -> Result<()> {
+            let log = RecorderIngestTestLog::new("discovery-append")?;
+            let temp = tempfile::TempDir::new().context("create the fixture")?;
+            let config = claude_home(temp.path(), 2, 2, 2)?;
+            let workspace = temp.path().join("ws");
+            let mut started = start(&config, &workspace, None)?;
+            first_pass(&started.stats).await?;
+            let session_id = uuid::Uuid::new_v4().to_string();
+            let transcript = config.join(format!("projects/project-0/{session_id}.jsonl"));
+            std::fs::write(&transcript, "").context("create the empty transcript")?;
+            tokio::time::sleep(DISCOVERY_FOLLOW_UP_WINDOW + Duration::from_secs(1)).await;
+            let passes = started.stats.passes();
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            anyhow::ensure!(
+                started.stats.passes() == passes,
+                "discovery kept passing after the follow-up window; {}",
+                log.failure_hint()
+            );
+            append(
+                &transcript,
+                &claude_user_message_with_lineage(&workspace, &session_id, false, None, "LATE"),
+            )?;
+            let seen = next_message(&mut started.events, Duration::from_secs(5)).await;
+            log.append(format!("seen={seen:?}"))?;
+            started.stop.store(true, Ordering::Relaxed);
+            anyhow::ensure!(
+                seen.as_deref() == Some("LATE"),
+                "the first record appended to an empty transcript was not found; {}",
+                log.failure_hint()
+            );
+            log.append("result=ok")?;
+            Ok(())
+        }
+
+        /// A transcript renamed into a root (written elsewhere first) wakes
+        /// discovery.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[serial_test::parallel(env)]
+        async fn a_transcript_renamed_into_a_root_wakes_idle_discovery() -> Result<()> {
+            let log = RecorderIngestTestLog::new("discovery-rename")?;
+            let temp = tempfile::TempDir::new().context("create the fixture")?;
+            let config = claude_home(temp.path(), 2, 2, 2)?;
+            let workspace = temp.path().join("ws");
+            let mut started = start(&config, &workspace, None)?;
+            first_pass(&started.stats).await?;
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let session_id = uuid::Uuid::new_v4().to_string();
+            let staged = temp.path().join("staged.jsonl");
+            std::fs::write(
+                &staged,
+                claude_user_message_with_lineage(&workspace, &session_id, false, None, "RENAMED"),
+            )
+            .context("stage the transcript")?;
+            std::fs::rename(
+                &staged,
+                config.join(format!("projects/project-1/{session_id}.jsonl")),
+            )
+            .context("rename the transcript into the root")?;
+            let seen = next_message(&mut started.events, Duration::from_secs(5)).await;
+            log.append(format!("seen={seen:?}"))?;
+            started.stop.store(true, Ordering::Relaxed);
+            anyhow::ensure!(
+                seen.as_deref() == Some("RENAMED"),
+                "a transcript renamed into the root was not found; {}",
+                log.failure_hint()
+            );
+            log.append("result=ok")?;
+            Ok(())
+        }
+
+        /// A root removed while discovery idles (moved away: its identity is
+        /// gone) stops the watcher at once, fail-closed, rather than at the
+        /// safety rescan.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[serial_test::parallel(env)]
+        async fn a_removed_root_stops_idle_discovery() -> Result<()> {
+            let log = RecorderIngestTestLog::new("discovery-removed-root")?;
+            let temp = tempfile::TempDir::new().context("create the fixture")?;
+            let config = claude_home(temp.path(), 2, 2, 2)?;
+            let workspace = temp.path().join("ws");
+            let mut started = start(&config, &workspace, None)?;
+            first_pass(&started.stats).await?;
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            std::fs::rename(config.join("projects"), config.join("projects-moved"))
+                .context("move the root away")?;
+            let closed = tokio::time::timeout(Duration::from_secs(5), async {
+                while started.events.recv().await.is_some() {}
+            })
+            .await
+            .is_ok();
+            log.append(format!("closed={closed} passes={}", started.stats.passes()))?;
+            started.stop.store(true, Ordering::Relaxed);
+            anyhow::ensure!(
+                closed,
+                "the watcher did not stop when its root was moved away; {}",
+                log.failure_hint()
+            );
+            log.append("result=ok")?;
+            Ok(())
+        }
+
+        /// A sub-agent transcript in a directory created after the main
+        /// transcript was pinned (a new directory under the recursive watch)
+        /// wakes discovery.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[serial_test::parallel(env)]
+        async fn a_transcript_in_a_new_directory_wakes_idle_discovery() -> Result<()> {
+            let log = RecorderIngestTestLog::new("discovery-new-directory")?;
+            let temp = tempfile::TempDir::new().context("create the fixture")?;
+            let config = claude_home(temp.path(), 2, 2, 2)?;
+            let workspace = temp.path().join("ws");
+            let mut started = start(&config, &workspace, None)?;
+            first_pass(&started.stats).await?;
+            let session_id = uuid::Uuid::new_v4().to_string();
+            let project = config.join("projects/project-0");
+            std::fs::write(
+                project.join(format!("{session_id}.jsonl")),
+                claude_user_message_with_lineage(&workspace, &session_id, false, None, "MAIN"),
+            )
+            .context("write the main transcript")?;
+            let main = next_message(&mut started.events, Duration::from_secs(5)).await;
+            anyhow::ensure!(
+                main.as_deref() == Some("MAIN"),
+                "the main transcript was not followed: {main:?}; {}",
+                log.failure_hint()
+            );
+            tokio::time::sleep(DISCOVERY_FOLLOW_UP_WINDOW + Duration::from_secs(1)).await;
+            let sidechains = project.join(&session_id).join("subagents");
+            std::fs::create_dir_all(&sidechains).context("create the sub-agent directory")?;
+            std::fs::write(
+                sidechains.join("agent-reviewer.jsonl"),
+                claude_user_message_with_lineage(
+                    &workspace,
+                    &session_id,
+                    true,
+                    Some("reviewer"),
+                    "SIDECHAIN",
+                ),
+            )
+            .context("write the sub-agent transcript")?;
+            let seen = next_message(&mut started.events, Duration::from_secs(5)).await;
+            log.append(format!("seen={seen:?}"))?;
+            started.stop.store(true, Ordering::Relaxed);
+            anyhow::ensure!(
+                seen.as_deref() == Some("SIDECHAIN"),
+                "a sub-agent transcript in a new directory was not found; {}",
+                log.failure_hint()
+            );
+            log.append("result=ok")?;
+            Ok(())
+        }
+
+        /// A root that does not exist at launch is watched through its
+        /// deepest existing ancestor; once created, its transcripts are found.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[serial_test::parallel(env)]
+        async fn a_root_created_after_launch_wakes_idle_discovery() -> Result<()> {
+            let log = RecorderIngestTestLog::new("discovery-late-root")?;
+            let temp = tempfile::TempDir::new().context("create the fixture")?;
+            let config = temp.path().join("fresh-config");
+            std::fs::create_dir_all(&config).context("create the config dir")?;
+            let workspace = temp.path().join("ws");
+            let mut started = start(&config, &workspace, None)?;
+            first_pass(&started.stats).await?;
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let session_id = uuid::Uuid::new_v4().to_string();
+            let project = config.join("projects/late");
+            std::fs::create_dir_all(&project).context("create the root")?;
+            std::fs::write(
+                project.join(format!("{session_id}.jsonl")),
+                claude_user_message_with_lineage(&workspace, &session_id, false, None, "LATE_ROOT"),
+            )
+            .context("write the transcript")?;
+            let seen = next_message(&mut started.events, Duration::from_secs(5)).await;
+            log.append(format!("seen={seen:?}"))?;
+            started.stop.store(true, Ordering::Relaxed);
+            anyhow::ensure!(
+                seen.as_deref() == Some("LATE_ROOT"),
+                "a transcript under a root created after launch was not found; {}",
+                log.failure_hint()
+            );
+            log.append("result=ok")?;
+            Ok(())
+        }
+
+        /// Another workspace's session, started after the launch and written
+        /// to all the time, is rejected once: its appends wake nothing.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[serial_test::parallel(env)]
+        async fn appends_to_another_workspaces_session_do_not_wake_discovery() -> Result<()> {
+            let log = RecorderIngestTestLog::new("discovery-foreign-appends")?;
+            let temp = tempfile::TempDir::new().context("create the fixture")?;
+            let config = claude_home(temp.path(), 2, 2, 2)?;
+            let workspace = temp.path().join("ws");
+            let mut started = start(&config, &workspace, None)?;
+            first_pass(&started.stats).await?;
+            let elsewhere = temp.path().join("elsewhere");
+            let foreign_id = uuid::Uuid::new_v4().to_string();
+            let foreign = config.join(format!("projects/project-1/{foreign_id}.jsonl"));
+            std::fs::write(
+                &foreign,
+                claude_user_message_with_lineage(&elsewhere, &foreign_id, false, None, "F0"),
+            )
+            .context("write the foreign transcript")?;
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let passes = started.stats.passes();
+            for index in 0..20 {
+                append(
+                    &foreign,
+                    &claude_user_message_with_lineage(
+                        &elsewhere,
+                        &foreign_id,
+                        false,
+                        None,
+                        &format!("F{index}"),
+                    ),
+                )?;
+                tokio::time::sleep(Duration::from_millis(75)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let woken = started.stats.passes() - passes;
+            log.append(format!("passes_during_foreign_appends={woken}"))?;
+            // Our own session is still found.
+            let session_id = uuid::Uuid::new_v4().to_string();
+            std::fs::write(
+                config.join(format!("projects/project-0/{session_id}.jsonl")),
+                claude_user_message_with_lineage(&workspace, &session_id, false, None, "OURS"),
+            )
+            .context("write our transcript")?;
+            let seen = next_message(&mut started.events, Duration::from_secs(5)).await;
+            started.stop.store(true, Ordering::Relaxed);
+            anyhow::ensure!(
+                woken == 0,
+                "appends to another workspace's session woke discovery {woken} times; {}",
+                log.failure_hint()
+            );
+            anyhow::ensure!(
+                seen.as_deref() == Some("OURS"),
+                "our transcript was not found after the foreign appends: {seen:?}; {}",
+                log.failure_hint()
+            );
+            log.append("result=ok")?;
+            Ok(())
+        }
+
+        /// When the roots cannot be watched (no watcher, the watch limit
+        /// exhausted), discovery falls back to its timer and still finds the
+        /// transcript.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[serial_test::parallel(env)]
+        async fn discovery_falls_back_to_its_timer_when_roots_cannot_be_watched() -> Result<()> {
+            let log = RecorderIngestTestLog::new("discovery-fallback")?;
+            let temp = tempfile::TempDir::new().context("create the fixture")?;
+            let config = claude_home(temp.path(), 2, 2, 2)?;
+            let workspace = temp.path().join("ws");
+            let mut started = start(
+                &config,
+                &workspace,
+                Some("the inotify watch limit is exhausted (test)"),
+            )?;
+            first_pass(&started.stats).await?;
+            let passes = started.stats.passes();
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let timer_passes = started.stats.passes() - passes;
+            let session_id = uuid::Uuid::new_v4().to_string();
+            std::fs::write(
+                config.join(format!("projects/project-0/{session_id}.jsonl")),
+                claude_user_message_with_lineage(&workspace, &session_id, false, None, "POLLED"),
+            )
+            .context("write the transcript")?;
+            let seen = next_message(&mut started.events, Duration::from_secs(5)).await;
+            log.append(format!(
+                "polling={} timer_passes={timer_passes} seen={seen:?}",
+                started.stats.polling()
+            ))?;
+            started.stop.store(true, Ordering::Relaxed);
+            anyhow::ensure!(
+                started.stats.polling() && timer_passes >= 3,
+                "discovery did not fall back to its timer; {}",
+                log.failure_hint()
+            );
+            anyhow::ensure!(
+                seen.as_deref() == Some("POLLED"),
+                "the polling fallback did not find the transcript; {}",
+                log.failure_hint()
+            );
+            log.append("result=ok")?;
+            Ok(())
+        }
+        /// Review finding: AntiGravity proves ownership through
+        /// `<state>/history.jsonl`, outside the watched root. A history row
+        /// written after the follow-up window must still be found promptly
+        /// (the 150 ms timer found it on its next pass).
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[serial_test::parallel(env)]
+        async fn an_antigravity_history_row_written_late_wakes_idle_discovery() -> Result<()> {
+            let log = RecorderIngestTestLog::new("discovery-agy-late-history")?;
+            let fixture = AgyRecorderFixture::new("late history probe")?;
+            let plan = prepare_recorder_session_watcher(
+                &AgentType::AntiGravity,
+                &fixture.env()?,
+                &fixture.workspace,
+            )?;
+            let stats = plan.discovery_stats();
+            let stop = Arc::new(AtomicBool::new(false));
+            let mut events =
+                spawn_recorder_session_watcher(AgentType::AntiGravity, plan, Arc::clone(&stop))
+                    .context("AntiGravity recorder watcher unavailable")?;
+            first_pass(&stats).await?;
+            let user = fixture.user_input_line(SystemTime::now())?;
+            let history = fixture.state_dir().join("history.jsonl");
+            let stash = fixture.gemini_dir.join("history.stash");
+            std::fs::rename(&history, &stash).context("stash history")?;
+            let step = agy_planner_line(1, "PROBE_STEP", false);
+            std::fs::write(fixture.full(), format!("{user}\n{step}\n")).context("transcript")?;
+            tokio::time::sleep(DISCOVERY_FOLLOW_UP_WINDOW + Duration::from_millis(1500)).await;
+            let passes_before = stats.passes();
+            std::fs::rename(&stash, &history).context("restore history")?;
+            let found = tokio::time::timeout(Duration::from_secs(5), async {
+                while let Some(event) = events.recv().await {
+                    if format!("{event:?}").contains("PROBE_STEP") {
+                        return true;
+                    }
+                }
+                false
+            })
+            .await
+            .unwrap_or(false);
+            log.append(format!(
+                "RESULT antigravity found={found} passes_before={passes_before} passes_after={}",
+                stats.passes()
+            ))?;
+            stop.store(true, Ordering::Relaxed);
+            anyhow::ensure!(
+                found,
+                "AntiGravity transcript proven by a late history row was not found within 5 s; {}",
+                log.failure_hint()
+            );
+            Ok(())
+        }
+
+        /// Review finding: once a session is pinned and its registration has
+        /// not been found, every write to ANY registry entry (other Claude
+        /// processes of the host) wakes a full pass.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[serial_test::parallel(env)]
+        async fn another_processs_registry_churn_does_not_wake_pinned_discovery() -> Result<()> {
+            let log = RecorderIngestTestLog::new("discovery-registry-churn")?;
+            let temp = tempfile::TempDir::new().context("create the fixture")?;
+            let config = claude_home(temp.path(), 20, 10, 5)?;
+            let workspace = temp.path().join("ws");
+            let mut started = start(&config, &workspace, None)?;
+            first_pass(&started.stats).await?;
+            let session_id = uuid::Uuid::new_v4().to_string();
+            std::fs::write(
+                config.join(format!("projects/project-0/{session_id}.jsonl")),
+                claude_user_message_with_lineage(&workspace, &session_id, false, None, "MAIN"),
+            )
+            .context("write the main transcript")?;
+            let main = next_message(&mut started.events, Duration::from_secs(5)).await;
+            anyhow::ensure!(
+                main.as_deref() == Some("MAIN"),
+                "not pinned: {main:?}; {}",
+                log.failure_hint()
+            );
+            tokio::time::sleep(DISCOVERY_FOLLOW_UP_WINDOW + Duration::from_secs(2)).await;
+            let idle_before = started.stats.passes();
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            let idle = started.stats.passes() - idle_before;
+            let before = (started.stats.passes(), started.stats.directories_read());
+            let foreign = config.join("sessions/4000000.json");
+            for index in 0..10 {
+                std::fs::write(
+                    &foreign,
+                    serde_json::json!({
+                        "pid": std::process::id(),
+                        "sessionId": uuid::Uuid::new_v4().to_string(),
+                        "status": format!("busy-{index}"),
+                    })
+                    .to_string(),
+                )
+                .context("rewrite a foreign registry entry")?;
+                tokio::time::sleep(Duration::from_millis(400)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let passes = started.stats.passes() - before.0;
+            let directories = started.stats.directories_read() - before.1;
+            log.append(format!(
+                "RESULT registry churn: idle_passes_3s={idle} passes={passes} directories_read={directories}"
+            ))?;
+            started.stop.store(true, Ordering::Relaxed);
+            anyhow::ensure!(
+                passes <= 1,
+                "10 rewrites of another process's registry entry woke {passes} full passes \
+                 ({directories} directory listings); {}",
+                log.failure_hint()
+            );
+            Ok(())
+        }
+
+        /// Review finding: two recordings on one tuple (first + companion) and
+        /// one unmapped session of the workspace: neither may follow it, the
+        /// candidate is "unsettled" forever, and both rescan once a second
+        /// for the rest of the recording while idle.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[serial_test::parallel(env)]
+        async fn an_unmapped_session_does_not_keep_idle_recordings_rescanning() -> Result<()> {
+            let log = RecorderIngestTestLog::new("discovery-unmapped-idle")?;
+            let temp = tempfile::TempDir::new().context("create the fixture")?;
+            let config = claude_home(temp.path(), 20, 10, 5)?;
+            let workspace = temp.path().join("ws");
+            let first = start(&config, &workspace, None)?;
+            first_pass(&first.stats).await?;
+            let second = start(&config, &workspace, None)?;
+            first_pass(&second.stats).await?;
+            let session_id = uuid::Uuid::new_v4().to_string();
+            std::fs::write(
+                config.join(format!("projects/project-0/{session_id}.jsonl")),
+                claude_user_message_with_lineage(&workspace, &session_id, false, None, "UNMAPPED"),
+            )
+            .context("write an unmapped transcript")?;
+            tokio::time::sleep(DISCOVERY_FOLLOW_UP_WINDOW + Duration::from_secs(2)).await;
+            let before = [
+                (first.stats.passes(), first.stats.directories_read()),
+                (second.stats.passes(), second.stats.directories_read()),
+            ];
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            let after = [
+                (
+                    first.stats.passes() - before[0].0,
+                    first.stats.directories_read() - before[0].1,
+                ),
+                (
+                    second.stats.passes() - before[1].0,
+                    second.stats.directories_read() - before[1].1,
+                ),
+            ];
+            log.append(format!(
+                "RESULT unmapped idle 5s (passes, directories_read): {after:?}"
+            ))?;
+            first.stop.store(true, Ordering::Relaxed);
+            second.stop.store(true, Ordering::Relaxed);
+            anyhow::ensure!(
+                after.iter().all(|(passes, _)| *passes <= 1),
+                "idle recordings kept rescanning: {after:?}; {}",
+                log.failure_hint()
+            );
+            Ok(())
+        }
+
+        /// Review finding: a single recording; a launch-valid session of its
+        /// workspace that the registry names for another live process (pid 1)
+        /// is "another's". It stays in `pending_sources`, so discovery passes
+        /// every 150 ms for the rest of the recording.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[serial_test::parallel(env)]
+        async fn anothers_session_does_not_keep_idle_discovery_polling() -> Result<()> {
+            let log = RecorderIngestTestLog::new("discovery-anothers-idle")?;
+            let temp = tempfile::TempDir::new().context("create the fixture")?;
+            let config = claude_home(temp.path(), 20, 10, 5)?;
+            let workspace = temp.path().join("ws");
+            let started = start(&config, &workspace, None)?;
+            first_pass(&started.stats).await?;
+            let session_id = uuid::Uuid::new_v4().to_string();
+            std::fs::write(
+                config.join("sessions/1.json"),
+                serde_json::json!({ "pid": 1, "sessionId": session_id }).to_string(),
+            )
+            .context("register the session for another process")?;
+            std::fs::write(
+                config.join(format!("projects/project-0/{session_id}.jsonl")),
+                claude_user_message_with_lineage(&workspace, &session_id, false, None, "ANOTHER"),
+            )
+            .context("write another process's transcript")?;
+            tokio::time::sleep(DISCOVERY_FOLLOW_UP_WINDOW + Duration::from_secs(2)).await;
+            let before = (started.stats.passes(), started.stats.directories_read());
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            let after = (
+                started.stats.passes() - before.0,
+                started.stats.directories_read() - before.1,
+            );
+            log.append(format!(
+                "RESULT another idle 5s (passes, directories_read): {after:?}"
+            ))?;
+            started.stop.store(true, Ordering::Relaxed);
+            anyhow::ensure!(
+                after.0 <= 1,
+                "idle recording kept rescanning: {after:?}; {}",
+                log.failure_hint()
+            );
+            Ok(())
+        }
+
+        /// Review finding: while an unmapped session neither recording may
+        /// take waits to be named, rewrites of another process's registry
+        /// entry (its status, constantly) wake no pass: only an entry of the
+        /// recorded agent's own process tree can make it this recording's.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[serial_test::parallel(env)]
+        async fn registry_churn_does_not_wake_recordings_waiting_on_an_unmapped_session()
+        -> Result<()> {
+            let log = RecorderIngestTestLog::new("discovery-unmapped-churn")?;
+            let temp = tempfile::TempDir::new().context("create the fixture")?;
+            let config = claude_home(temp.path(), 20, 10, 5)?;
+            let workspace = temp.path().join("ws");
+            let first = start(&config, &workspace, None)?;
+            first_pass(&first.stats).await?;
+            let second = start(&config, &workspace, None)?;
+            first_pass(&second.stats).await?;
+            let session_id = uuid::Uuid::new_v4().to_string();
+            std::fs::write(
+                config.join(format!("projects/project-0/{session_id}.jsonl")),
+                claude_user_message_with_lineage(&workspace, &session_id, false, None, "UNMAPPED"),
+            )
+            .context("write an unmapped transcript")?;
+            tokio::time::sleep(DISCOVERY_FOLLOW_UP_WINDOW + Duration::from_secs(2)).await;
+            let before = (first.stats.passes(), first.stats.directories_read());
+            let foreign = config.join("sessions/4000000.json");
+            for index in 0..20 {
+                std::fs::write(
+                    &foreign,
+                    serde_json::json!({
+                        "pid": std::process::id(),
+                        "sessionId": "11111111-2222-4333-8444-555555555555",
+                        "status": format!("busy-{index}"),
+                    })
+                    .to_string(),
+                )
+                .context("rewrite a foreign registry entry")?;
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+            let after = (
+                first.stats.passes() - before.0,
+                first.stats.directories_read() - before.1,
+            );
+            log.append(format!(
+                "unmapped+churn 5s (passes, directories_read): {after:?}"
+            ))?;
+            first.stop.store(true, Ordering::Relaxed);
+            second.stop.store(true, Ordering::Relaxed);
+            anyhow::ensure!(
+                after.0 <= 2,
+                "registry churn woke {after:?}; {}",
+                log.failure_hint()
+            );
+            Ok(())
+        }
+
+        /// A change of a file that is no session's (another session's tool
+        /// output) wakes nothing, and does not start the follow-up passes,
+        /// even while an unproven transcript (created empty, never written)
+        /// lies under the root.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[serial_test::parallel(env)]
+        async fn other_files_do_not_wake_discovery_beside_an_unproven_transcript() -> Result<()> {
+            let log = RecorderIngestTestLog::new("discovery-other-files")?;
+            let temp = tempfile::TempDir::new().context("create the fixture")?;
+            let config = claude_home(temp.path(), 2, 2, 2)?;
+            let workspace = temp.path().join("ws");
+            let started = start(&config, &workspace, None)?;
+            first_pass(&started.stats).await?;
+            std::fs::write(config.join("projects/project-0/empty-forever.jsonl"), "")
+                .context("create an empty transcript")?;
+            let tool_results = config.join("projects/project-1/other-session/tool-results");
+            std::fs::create_dir_all(&tool_results).context("create a tool-results directory")?;
+            tokio::time::sleep(DISCOVERY_FOLLOW_UP_WINDOW + Duration::from_secs(1)).await;
+            let passes = started.stats.passes();
+            for index in 0..10 {
+                std::fs::write(tool_results.join(format!("result-{index}.txt")), "output")
+                    .context("write another session's tool output")?;
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let woken = started.stats.passes() - passes;
+            log.append(format!("passes_during_other_files={woken}"))?;
+            started.stop.store(true, Ordering::Relaxed);
+            anyhow::ensure!(
+                woken == 0,
+                "files that are no session's woke discovery {woken} times; {}",
+                log.failure_hint()
+            );
+            log.append("result=ok")?;
+            Ok(())
+        }
     }
 
     // --- Rule 4, the fork exception (operator, 2026-11-18) ---

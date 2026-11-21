@@ -54,6 +54,9 @@ url = { workspace = true }
 # freshly built `ah-mcp-connector` binary (`CARGO_BIN_EXE_…`) and may enable
 # `test-hooks` (§ The connector server).
 ah-cli = { workspace = true }
+# `approved_execution` checks that the executor's approved-call variable and
+# `_meta` key (defined in ah-extensions) are the ones this crate reads.
+ah-extensions = { workspace = true }
 ah-local-db = { workspace = true }
 # This crate with `test-hooks`, for every suite (`test_support`).
 ah-mcp-connector = { path = ".", features = ["test-hooks"] }

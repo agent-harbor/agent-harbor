@@ -265,24 +265,11 @@ jobs:
       - name: Check and unpack the Electron x64 app
         run: just unpack-electron-linux-x64-app "${RUNNER_TEMP}/electron-linux-x64-app"
 
-      # Build + git-add the WebUI CSR bundle before every other package build.
-      # Every `ah` that ships in a Linux package (lightweight nfpm cli/unified,
-      # the portable + musl tarballs, and the Homebrew tarball that reuses the
-      # portable build) embeds
-      # webui/app/dist/client/ at compile time via rust-embed. These dev-channel
-      # Nix builds use that directory when it exists and is git-tracked
-      # (nix/packages.nix webuiCsrExists); the step self-verifies the bundle, so
-      # a missing/partial CSR build fails here rather than shipping silently.
-      # Only the Electron app check above precedes it, because the
-      # release-channel derivations it evaluates refuse the tree this step
-      # dirties. `build-webui-csr-embed.sh` runs its own `yarn install`.
-      - name: Build WebUI CSR assets for embedding
-        run: just build-webui-csr-embed
-
       # =======================================================================
       # Lightweight packages (M17/M18) - Built with nfpm from portable binaries
       # These are smaller (~15-20MB) and use system dynamic linker.
-      # Dependency chain: agent-harbor -> agent-harbor-cli -> agent-harbor-fs -> fuse3
+      # Dependencies: agent-harbor-cli -> agent-harbor-fs -> fuse3; agent-harbor ->
+      # agent-harbor-ai-tools. agent-harbor and agent-harbor-cli conflict (IS-M9).
       # M20: agent-harbor-ai-tools is built separately for modular AI tool installation
       # =======================================================================
       - name: Build lightweight agent-harbor-fs .deb package
@@ -342,6 +329,34 @@ jobs:
       # have the manifest's content digest (BPP-M2m).
       - name: Check the unified packages carry the Electron x64 app
         run: just verify-unified-electron-app "${RUNNER_TEMP}/electron-linux-x64-app/electron-linux-x64-app.json" dist
+
+      # IS-M9: the sixteen nFPM packages themselves, before anything uploads
+      # them: each package in all four formats with identical files (G3),
+      # /usr/bin/ah and /usr/bin/oq with their payloads in agent-harbor and
+      # agent-harbor-cli (G5), the Arch and apk upgrade hooks that activate
+      # the new version (G2), and an `ah` that reports the release channel.
+      # Reads the files with dpkg-deb, rpm and bsdtar from the release shell;
+      # tests/check_nfpm_packages_test.py checks each refusal.
+      - name: Check the nFPM packages agree across formats and activate on upgrade
+        run: just check-nfpm-packages dist --ah-channel=release
+
+      # Build + git-add the WebUI CSR bundle for the dev-channel builds below:
+      # the portable + musl tarballs, the Homebrew tarball that reuses the
+      # portable build, and the Docker image each embed
+      # webui/app/dist/client/ at compile time via rust-embed. These Nix
+      # builds use that directory when it exists and is git-tracked
+      # (nix/packages.nix webuiCsrExists); the step self-verifies the bundle, so
+      # a missing/partial CSR build fails here rather than shipping silently.
+      # The Electron app check and the nFPM packages above precede it,
+      # because the release-channel derivations they evaluate
+      # (`*-portable-release`; scripts/build-lightweight-packages.sh selects
+      # them from AH_BUILD_CHANNEL, IS-M9) refuse the tree this step dirties.
+      # Built before it, their release `ah` embeds the WebUI the flake builds
+      # itself (nix/packages.nix webuiClientDir), the same derivation as the
+      # Electron app's. Pinned by tests/lightweight_packages_release_channel_test.py.
+      # `build-webui-csr-embed.sh` runs its own `yarn install`.
+      - name: Build WebUI CSR assets for embedding
+        run: just build-webui-csr-embed
 
       # =======================================================================
       # Nix bundler packages (M18) - agent-harbor-fs only, fully self-contained (~23 MB)
@@ -1544,7 +1559,7 @@ jobs:
       # Build the Electron app bundle with all components:
       #   - WebUI (static client build)
       #   - CLI binaries (ah, ah-fs-snapshots-daemon) for both macOS architectures
-      #   - AI coding agents (codex, codex-acp, claude-code-acp) for current arch
+      #   - AI coding agents (codex, codex-code-mode-host, codex-acp, claude-code-acp) for current arch
       #   - Portable sandbox-tools (GNU coreutils, bash, grep, etc.)
       #   - FSKit extension (AgentHarborFSKitExtension.appex, universal)
       # electron-builder creates the .app bundle (unsigned — we sign with rcodesign next).
@@ -2555,6 +2570,23 @@ jobs:
 
       - name: Verify YUM repository installation
         run: ./scripts/verify-yum-repo.sh --skip-gui dist/yum-repo
+
+      # Install from the Arch and Alpine repositories as a user would, and run
+      # `ah --version` and `oq --version` from the installed package
+      # (specs/Packaging.md, PKG-AREQ1, channels 6 and 7). agent-harbor-cli is
+      # the variant installed: it ships the same /usr/bin/ah and /usr/bin/oq
+      # as agent-harbor and also pulls agent-harbor-fs from the repository,
+      # without agent-harbor's desktop dependencies (chromium, sway, ffmpeg,
+      # ...); the two conflict, so only one is installed.
+      - name: Verify Arch Linux repository installation
+        # Unsigned until issues/2026-11-12-the-arch-and-alpine-repositories-are-unsigned-x86-64-only-and-their-documented-key-urls-answer-404.org
+        # is fixed (IS-M4): with no gpg-key.asc the script sets SigLevel = Never.
+        run: ./scripts/verify-arch-repo.sh --skip-gui --package agent-harbor-cli dist/arch-repo
+
+      - name: Verify Alpine APK repository installation
+        # Unsigned until issues/2026-11-12-the-arch-and-alpine-repositories-are-unsigned-x86-64-only-and-their-documented-key-urls-answer-404.org
+        # is fixed (IS-M4): with no keys/agent-harbor.rsa.pub the script uses --allow-untrusted.
+        run: ./scripts/verify-alpine-repo.sh --skip-gui --package agent-harbor-cli dist/apk-repo
 
       - name: Verify APT repository structure
         run: |

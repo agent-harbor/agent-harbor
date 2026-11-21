@@ -80,6 +80,7 @@
         playwrightTools
         nativeBuildTools
         dataProcessingTools
+        cloudLauncherValidators
         # Multi-Version-Agent-Compatibility M3: per-version claude-code /
         # codex derivations, keyed by version string, plus a symlinkJoin
         # that exposes bin/{claude,codex}-<ver> alongside the pinned
@@ -229,6 +230,7 @@
         ++ playwrightTools
         ++ nativeBuildTools
         ++ dataProcessingTools
+        ++ cloudLauncherValidators
         ++ pythonCompressionLibs
         ++ [
           rustToolchain

@@ -287,7 +287,7 @@ async fn fleet_teardown(config: &ConfigResult, server: Option<&str>) -> FleetTea
 /// Best-effort `POST /api/v1/auth/signout`. The platform does not implement
 /// this endpoint yet (M2), so any error is swallowed and reported as
 /// "not confirmed".
-async fn best_effort_remote_signout(server: &str, refresh_token: Option<&str>) -> bool {
+pub(crate) async fn best_effort_remote_signout(server: &str, refresh_token: Option<&str>) -> bool {
     let Ok(base) = url::Url::parse(server) else {
         return false;
     };
@@ -295,7 +295,11 @@ async fn best_effort_remote_signout(server: &str, refresh_token: Option<&str>) -
         return false;
     };
     let body = serde_json::json!({ "refreshToken": refresh_token });
-    match reqwest::Client::new().post(url).json(&body).send().await {
+    // Trusts the CA the server's catalog entry names (`ca_cert_file`).
+    let Ok(client) = ah_rest_client::trust::client_builder(server).build() else {
+        return false;
+    };
+    match client.post(url).json(&body).send().await {
         Ok(resp) => resp.status().is_success(),
         Err(_) => false,
     }

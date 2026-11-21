@@ -2277,6 +2277,13 @@
             "additionalProperties": false,
             "description": "The cache algebra declaration; absent means whole-workspace.",
             "properties": {
+              "backend": {
+                "description": "The id of the registered cache backend that implements the cache algebra for this starting point; absent, the backend Agent Harbor ships for the mode.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "mode": {
                 "description": "`composable` or `whole-workspace`; kept as written so that another value is refused with its own reason.",
                 "type": [

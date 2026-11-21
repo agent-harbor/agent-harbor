@@ -363,6 +363,7 @@ export type {
   LaunchCallerKind,
   ContractLlmPolicy,
   ContractContraction,
+  ContractPathFocus,
   ContractRepository,
   ExecutionContract,
   ExecutionContractRecord,

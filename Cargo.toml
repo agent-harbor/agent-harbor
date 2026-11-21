@@ -129,6 +129,7 @@ members = [
   "crates/ah-delegated-agent-session",
   # Workspace template materialization for delegated agents (Phase F.3)
   "crates/ah-delegated-agent-workspace",
+  "crates/ah-desktop-focus",
   # GuiAssert desktop substrate binding: drives the `guiassert` CLI and
   # `guiassert serve` over their frozen JSON contract
   # (specs/Computer-Use/GuiAssert-Substrate.md).
@@ -195,6 +196,7 @@ members = [
   # broker and the Secret Service negative control.
   "crates/ah-key-custody",
   "crates/ah-lib-loader",
+  "crates/ah-link-surface",
   # EP14 cost and cache accounting: one provider usage normaliser, request-side
   # cache directives, prefix fingerprints, cache-hit classification and the
   # versioned price table. Leaf library shared by the proxy, recorder and server.
@@ -306,6 +308,9 @@ members = [
   "crates/ah-remote-session-daemon",
   "crates/ah-repo",
   "crates/ah-repo-providers",
+  # The Reprobuild cache backend: the cache algebra contract over repro's
+  # cache keys (Named Starting Points, NSP8)
+  "crates/ah-reprobuild-cache",
   # Reprobuild project materializer: maps Reprobuild projects, repo-sets,
   # repo fragments and lock records onto the project materializer protocol
   "crates/ah-reprobuild-materializer",
@@ -667,6 +672,7 @@ ah-remote-session = { path = "./crates/ah-remote-session" }
 ah-remote-session-daemon = { path = "./crates/ah-remote-session-daemon" }
 ah-repo = { path = "./crates/ah-repo" }
 ah-repo-providers = { path = "./crates/ah-repo-providers" }
+ah-reprobuild-cache = { path = "./crates/ah-reprobuild-cache" }
 ah-reprobuild-materializer = { path = "./crates/ah-reprobuild-materializer" }
 ah-rest-api-contract = { path = "./crates/ah-rest-api-contract" }
 ah-rest-client = { path = "./crates/ah-rest-client" }
