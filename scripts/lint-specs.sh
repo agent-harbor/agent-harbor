@@ -24,7 +24,14 @@ just md-spell
 # Prose/style linting via Vale (warn-only): our custom style lowers
 # spelling to warnings and uses project vocab so this won't fail commits.
 if command -v vale >/dev/null 2>&1; then
-  vale specs || true
+  # An explicit file list, not `vale specs`: vale's directory walk follows the
+  # `specs/Public -> .` symlink loop and ran for over half an hour; `find`
+  # does not follow symbolic links to directories.
+  spec_files=()
+  while IFS= read -r f; do
+    spec_files+=("$f")
+  done < <(find specs -name '*.md' | LC_ALL=C sort)
+  vale "${spec_files[@]}" || true
 else
   if [ -n "${IN_NIX_SHELL:-}" ]; then
     echo "vale is missing inside Nix dev shell; add pkgs.vale to flake.nix." >&2
