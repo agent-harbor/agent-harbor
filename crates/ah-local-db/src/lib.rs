@@ -297,9 +297,10 @@ pub use llm_proxy_usage_bindings::{ProxyUsageBinding, ProxyUsageBindingStore};
 /// scope a turn falls under, written in one transaction
 /// (specs/Spend-Circuit-Breakers.md).
 pub use spend_ledger::{
-    BudgetApproval, BudgetApprovalOutcome, BudgetCeilingBase, SpendApprovalUnit, SpendLedgerEntry,
-    SpendLedgerStore, SpendRecordOutcome, SpendRollupKey, SpendTurn, SpendTurnScopes,
-    SpendWindowRollup, SpendWindowShare,
+    BudgetAncestorCeiling, BudgetAncestorGap, BudgetAncestorTopUp, BudgetApproval,
+    BudgetApprovalOutcome, BudgetCeilingBase, BudgetRaisedCeiling, SpendApprovalUnit,
+    SpendLedgerEntry, SpendLedgerStore, SpendRecordOutcome, SpendRollupKey, SpendTurn,
+    SpendTurnScopes, SpendWindowRollup, SpendWindowShare, below_hard_threshold, minimum_top_up,
 };
 
 /// Per-session prompt snapshots (specs/Enabled-Practices.md "Prompt assembly").

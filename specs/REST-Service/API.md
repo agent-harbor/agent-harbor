@@ -1,6 +1,6 @@
 ## Agent Harbor REST Service — Purpose and Specification
 
-<!-- cspell:words unenroll underutilization -->
+<!-- cspell:words unenroll underutilization readbacks -->
 <!-- cspell:ignore Awork -->
 
 ### Purpose
@@ -2729,9 +2729,9 @@ roles, each `levels[]` entry with its `people`, the `covering` subset whose spen
 envelope covers the amount and `role_covers`, `notify_level`, and an `outcome` of
 `unrestricted`, `routed`, `envelope_exhausted` or `no_approver`), `status`
 (`pending`, `approved`, `rejected`), the `decision` (`subject`, `person`, `at`,
-`note`, and `credential`: which local-owner proof decided, `approver_token` or
-`gui_token`, absent for a signed-in principal and on decisions recorded before
-it existed), `escalations[]`, and `execution`:
+`note`, and `credential`: which local-owner proof decided, `approver_token`,
+`gui_token` or `webui_session`, absent for a signed-in principal and on
+decisions recorded before it existed), `escalations[]`, and `execution`:
 
 | `execution.state` | Meaning                                                                                                   |
 | ----------------- | --------------------------------------------------------------------------------------------------------- |
@@ -2775,14 +2775,28 @@ rejection needs a non-empty note (`400`). Both answer the updated `Proposal`.
   A multi-tenant server answers `404` whatever is presented. _(Approved
   2026-11-15 by operator, relayed by fm-mgr; this wording agent-proposed,
   approval pending.)_
-- **Not the WebUI's session cookie, pending the operator's ruling.** Decision
-  Q also accepted the `ah_ui_session` cookie, on the condition that no sandbox
-  can reach it, and the browser's cookie store is readable from a Linux sandbox
-  ([issue](../../issues/2026-11-18-the-linux-sandbox-does-not-hide-browser-cookie-stores.org)).
-  So a decision whose only UI credential is the cookie is `403`, with or
-  without `Sec-Fetch-Site: same-origin` and `X-AH-Requested-With: webui`, and
-  changes nothing; the problem's `detail` says the cookie is not accepted for
-  decisions. This stands until the operator rules on that finding.
+- **The WebUI's session cookie, from the WebUI's own page (operator decision
+  Q).** On a single-user server a decision whose only UI credential is the
+  signed-in WebUI's live `ah_ui_session` cookie is also accepted as the local
+  owner's, under the SDS5 CSRF rule for a state-changing cookie request: it
+  must carry `Sec-Fetch-Site: same-origin` (required, not tolerated when
+  absent) and `X-AH-Requested-With: webui`, the custom header that forces a
+  CORS preflight the daemon grants to no other origin. It records
+  `credential: webui_session`. The cookie without both headers (alone, with
+  one of them, on a `same-site` or `cross-site` fetch, with another
+  requested-with value), or an expired or forged cookie, is no credential:
+  without the approver credential the decision is `403`, its `detail` naming
+  the cookie and the rule, and nothing changes. With REST authentication
+  configured the accepted cookie is admitted as the deployment owner's, as
+  the GUI token is. The REST client sends `X-AH-Requested-With: webui` on
+  these two `POST`s. No sandbox can read the cookie from the person's
+  browser: the Linux sandbox hides the browsers' profile directories, which
+  hold their cookie stores
+  ([Local-Sandboxing-on-Linux.md § 5.2](../Sandboxing/Local-Sandboxing-on-Linux.md)).
+  A multi-tenant server answers `404` whatever is presented. _(Operator
+  decision Q approved 2026-11-15 and the cookie-store masking 2026-11-19, by
+  operator, relayed by fm-mgr; this wording agent-proposed, approval
+  pending.)_
 - **Over the envelope is escalation, not approval.** Approving above the caller's
   envelope is `403` and is recorded on the proposal (`escalations[]`); the next
   chain level whose envelope covers the amount is sent a `DraftApproval`
@@ -5138,17 +5152,28 @@ updates. Interventions record consent-aware proposed actions; consented
 ##### Voice Input, TTS, and Calls
 
 - `POST /api/v1/voice/transcriptions` — transcribe raw WAV bytes (`audio/wav` or `audio/x-wav`).
-- `POST /api/v1/voice/transcriptions/json` — transcribe `{ "audioBase64": "...", "contentType": "audio/wav" }`.
+- `POST /api/v1/voice/transcriptions/json` — transcribe `{ "audioBase64": "...", "contentType": "audio/wav" }`. Optional fields: `promptContext`, the identifiers for the ASR prompt ([Voice Transcription](../Voice-Transcription.md)); `gaze`, semantic gaze records for the utterance's span, per [Eye Tracking](../Eye-Tracking.md) (raw coordinates are refused); `readBack: true`, which returns a `ReadBack` ([Voice Read-Back](../Voice-Read-Back.md)) instead of a bare transcript.
+- `POST /api/v1/voice/readbacks/{readBackId}/answer` — an utterance or text answering a pending read-back; returns the amended read-back, or the commit.
+- `POST /api/v1/voice/readbacks/{readBackId}/confirm` — OK, with the committed text; returns the destination's id: a session message, a task or a draft ([Voice Dictation Intents](../Voice-Dictation-Intents.md#what-ok-commits)).
 - `GET /api/v1/voice/tts/backends` — list configured TTS engines, voices, availability, and the default engine.
 - `POST /api/v1/voice/tts/preview` — synthesize a short preview with `backendId`, optional `voiceId`, `text`, and `sampleRateHz`; returns base64 WAV audio plus metadata.
 - `POST /api/v1/voice/always-on` — start a VAD-backed always-on stream and return `streamId` plus sequencing/VAD settings.
 - `POST /api/v1/voice/always-on/{streamId}/chunks` — push WAV chunks as raw bytes or JSON base64; returns accepted sequence, VAD segments, and any transcriptions.
 - `DELETE /api/v1/voice/always-on/{streamId}` — finalize and remove an always-on stream.
-- `POST /api/v1/voice/calls` — start a persistent manager voice call with source/context/consent metadata, VAD options, leader phrase options, TTS options, optional scripted replies, and timeout policy.
+- `POST /api/v1/voice/calls` — start a persistent manager voice call, for the call request or urgent call it answers, with source/context/consent metadata, VAD options, leader phrase options, TTS options, optional scripted replies, and timeout policy.
 - `GET /api/v1/voice/calls/{callId}/context` — return live call context metadata for manager orchestration.
 - `POST /api/v1/voice/calls/{callId}/reconnect` — resume a persistent call and return recent events plus sequencing state.
 - `POST /api/v1/voice/calls/{callId}/chunks` — push a user audio turn and receive user-turn, assistant-audio, and ended events.
 - `DELETE /api/v1/voice/calls/{callId}` — finalize a persistent call and return final events.
+- `POST /api/v1/manager/call-requests` — publish a call request with its brief and questions; returns a request id ([Voice-Channel.md → The Prepared Call](../Voice-Channel.md#the-prepared-call)).
+- `GET /api/v1/manager/call-requests/{requestId}/brief` — the call brief as a context resource.
+- `POST /api/v1/manager/call-requests/{requestId}/accept` — accept a call request; opens the call.
+- `POST /api/v1/manager/call-requests/{requestId}/decline` — decline it, with an optional "later".
+- `POST /api/v1/manager/urgent-call-proposals` — a session proposes an urgent call; the Manager decides ([Voice-Channel.md → Urgent Calls](../Voice-Channel.md#urgent-calls)).
+- `POST /api/v1/manager/urgent-calls` — the Manager places an urgent call with its reason, urgency and brief; refused over budget.
+- `POST /api/v1/manager/urgent-calls/{callId}/respond` — `answer`, `decline`, `later` or `text_me`.
+- `POST /api/v1/manager/urgent-calls/{callId}/mark` — the user's "was this urgent?" mark, yes or no.
+- `GET /api/v1/manager/urgent-calls?since=…` — the urgent-call records.
 
 Voice audio endpoints currently accept WAV input. Chunk uploads support raw WAV
 with sequence headers or JSON base64 payloads. Responses include audio hashes and
@@ -7171,7 +7196,9 @@ by an admin removal), surfaced here from the merged configuration.
     reason.
   - **Which vault entry.** A declared credential is matched as a launch
     matches it. When the manifest declares its `service` (operator decision
-    H, approved 2026-11-19; every `saas-connector` credential declares one),
+    H, approved 2026-11-19; every `saas-connector` credential declares one;
+    this bullet, Department SaaS Connectors M7c text, approved 2026-11-21 by
+    operator, relayed by fm-mgr),
     the match is the vault service credential whose sealed `name` and
     `service` both equal the declared ones; an entry of that name under
     another service is not a match. When it declares none, the match is

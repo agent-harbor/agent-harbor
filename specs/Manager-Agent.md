@@ -3361,6 +3361,13 @@ latency-optimized live responder for spoken turns plus background **manager
 thinking assistants** for exploration, context gathering, and safe intervention
 planning.
 
+A call is always prepared: the Manager, or a session through it, writes a call
+brief, and the call is offered as a call request or, when the Manager judges a
+matter urgent, as an urgent call
+([Voice Channel → The Prepared Call](Voice-Channel.md#the-prepared-call),
+[→ Urgent Calls](Voice-Channel.md#urgent-calls)). Only the Manager decides an
+urgent call (approved 2026-11-21 by Zahary Karadjov).
+
 The live responder inherits the Manager Agent's workspace scope, memory model,
 communication-channel access, and orchestration boundaries, but its prompt is
 optimized for brief real-time speech. It should answer quickly, delegate deeper

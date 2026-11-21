@@ -3267,7 +3267,10 @@ fn session_event_from_spend_signal(
                 limit: data.limit,
                 spent: data.spent,
                 soft_warn_percent: data.soft_warn_percent,
-                timestamp: data.recorded_at_ms / 1_000,
+                // Milliseconds, like every other session-lifecycle event, so
+                // the history keeps the warning in its place
+                // (`specs/Spend-Circuit-Breakers.md` § "`SessionStatus::PausedByBudget`", round E).
+                timestamp: data.recorded_at_ms,
             },
         )),
         1 => Some(SessionEvent::BudgetCircuitBreakerTripped(
@@ -22543,7 +22546,10 @@ mod spend_signal_tests {
                 assert_eq!(event.limit, 300_000);
                 assert_eq!(event.spent, 240_000);
                 assert_eq!(event.soft_warn_percent, 80);
-                assert_eq!(event.timestamp, 1_800_000_000, "ms are recorded in seconds");
+                assert_eq!(
+                    event.timestamp, 1_800_000_000_999,
+                    "a warning's timestamp is its millisecond signal time"
+                );
             }
             other => panic!("expected SpendWarning, got {other:?}"),
         }
@@ -22565,7 +22571,10 @@ mod spend_signal_tests {
                 // A quarter of the cap above what was spent.
                 assert_eq!(pause.suggested_top_up, 400 + 75_000);
                 assert_eq!(event.hard_limit_percent, 100);
-                assert_eq!(event.timestamp, 1_800_000_000, "ms are recorded in seconds");
+                assert_eq!(
+                    event.timestamp, 1_800_000_000_999,
+                    "a trip's timestamp is its millisecond trip time"
+                );
             }
             other => panic!("expected BudgetCircuitBreakerTripped, got {other:?}"),
         }

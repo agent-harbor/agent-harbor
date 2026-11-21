@@ -10,6 +10,7 @@
 //! descriptor plumbing lives here because it needs `libc`, which the
 //! `ah-local-db` crate, also resolved by the platform workspace, does not take.
 
+#[cfg(unix)]
 use std::path::Path;
 
 /// Hand this process's key for `database` to a child about to be spawned by

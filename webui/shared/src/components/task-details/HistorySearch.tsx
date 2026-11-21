@@ -66,6 +66,10 @@ export interface HistorySearchProps {
   toggleTestId?: string;
   /** The advanced toggle's name and tooltip; default "Advanced search". */
   advancedLabel?: string;
+  /** No advanced panel and no toggle (a box whose language is all it offers). */
+  noAdvanced?: boolean;
+  /** The input element, for a view that focuses it from a key (`/`). */
+  inputRef?: (input: HTMLInputElement) => void;
 }
 
 /** A term as the mirror draws it (any language's). */
@@ -254,7 +258,10 @@ export function HistorySearch(props: HistorySearchProps): JSX.Element {
             </span>
           </div>
           <input
-            ref={el => (inputRef = el)}
+            ref={el => {
+              inputRef = el;
+              props.inputRef?.(el);
+            }}
             type="text"
             role="combobox"
             aria-autocomplete="list"
@@ -294,27 +301,29 @@ export function HistorySearch(props: HistorySearchProps): JSX.Element {
               if (canonical !== props.value) props.onChange(canonical);
             }}
           />
-          <button
-            type="button"
-            class={`absolute top-1/2 right-1 -translate-y-1/2 rounded-md p-1 transition-colors ${
-              panelOpen() ? 'bg-brand/15 text-brand' : 'text-muted hover:text-primary'
-            }`}
-            aria-label={props.advancedLabel ?? 'Advanced search'}
-            title={props.advancedLabel ?? 'Advanced search'}
-            aria-expanded={panelOpen()}
-            aria-controls={panelId}
-            data-testid={props.toggleTestId ?? 'history-advanced-toggle'}
-            onClick={() => setPanelOpen(open => !open)}
-          >
-            <svg class="h-3.5 w-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-              <path
-                stroke-linecap="round"
-                stroke-linejoin="round"
-                stroke-width="2"
-                d="M4 6h16M7 12h10M10 18h4"
-              />
-            </svg>
-          </button>
+          <Show when={!props.noAdvanced}>
+            <button
+              type="button"
+              class={`absolute top-1/2 right-1 -translate-y-1/2 rounded-md p-1 transition-colors ${
+                panelOpen() ? 'bg-brand/15 text-brand' : 'text-muted hover:text-primary'
+              }`}
+              aria-label={props.advancedLabel ?? 'Advanced search'}
+              title={props.advancedLabel ?? 'Advanced search'}
+              aria-expanded={panelOpen()}
+              aria-controls={panelId}
+              data-testid={props.toggleTestId ?? 'history-advanced-toggle'}
+              onClick={() => setPanelOpen(open => !open)}
+            >
+              <svg class="h-3.5 w-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                <path
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  stroke-width="2"
+                  d="M4 6h16M7 12h10M10 18h4"
+                />
+              </svg>
+            </button>
+          </Show>
         </div>
         <Show when={popupOpen()}>
           <div
@@ -372,7 +381,7 @@ export function HistorySearch(props: HistorySearchProps): JSX.Element {
           </div>
         </Show>
       </div>
-      <Show when={panelOpen()}>
+      <Show when={panelOpen() && !props.noAdvanced}>
         <Show
           when={props.advancedPanel}
           fallback={

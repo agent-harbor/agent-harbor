@@ -1,0 +1,61 @@
+#+TITLE: Eight daemon_hot_upgrade_m3 scenarios see two events where their replay assertion expects exactly one
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-18
+  :observed_in: agent-harbor spend-otel @ 748910747c6
+  :area: crates/ah-cli/tests/daemon_hot_upgrade_m3.rs (assert_contiguous_events)
+  :END:
+
+* Observed
+
+  On the tree at =748910747c6= with nothing uncommitted, and with the
+  uncommitted Spend-Circuit-Breakers M5 round D change alike, eight scenarios
+  of =ah-cli::daemon_hot_upgrade_m3= fail at the same assertion, after 10 to
+  11 s each:
+  =e2e_hot_upgrade_follower_socket_survives_daemon_handoff=,
+  =e2e_hot_upgrade_multi_session_runner_survival=,
+  =e2e_hot_upgrade_new_sessions_use_new_runner_version=,
+  =e2e_hot_upgrade_old_runner_compatibility_window=,
+  =e2e_hot_upgrade_rest_sse_acp_reconnect_from_cursors=,
+  =e2e_hot_upgrade_rollback_keeps_old_current_on_failed_adoption=,
+  =e2e_public_activate_installed_version_rollback_keeps_old_current_on_failed_adoption=,
+  =e2e_public_activate_installed_version_rolls_back_daemon_on_post_takeover_publication_failure=.
+
+  These are the same eight that
+  =issues/2026-11-05-hot-upgrade-m3-runners-do-not-exit-after-their-stop-file.org=
+  records, but they now fail earlier and differently: the event list the test
+  reads holds two events where =assert_contiguous_events= requires one. Which
+  extra event appears (a duplicated status, or a new event kind) was not read.
+
+* Expected
+
+  The scenarios pass. Their assertion is that event replay across a daemon
+  hand-off is exact, with no gap and no duplicate
+  (=specs/Daemon-Hot-Upgrades.md=, replay from cursors). If a second event is
+  now correct, the test's expected count is stale; if not, the hand-off emits
+  a duplicate.
+
+* Evidence
+
+  =just test-rust-package ah-cli --test-threads 8 --no-fail-fast=, Linux
+  x86_64 (nixos-ci-bare-001), debug build, 2026-11-18:
+
+  #+begin_example
+  panicked at crates/ah-cli/tests/daemon_hot_upgrade_m3.rs:816:5:
+  assertion `left == right` failed: event count must be exact
+    left: 2
+   right: 1
+  #+end_example
+
+* Suggested direction
+
+  Log the event list in the assertion message and compare it with the
+  scenario's expected sequence; then decide between the test and the
+  product.
+
+* Related
+
+  - =issues/2026-11-05-hot-upgrade-m3-runners-do-not-exit-after-their-stop-file.org= (same tests, earlier symptom)
+  - =issues/2026-11-03-two-hot-upgrade-integration-tests-fail-deterministically-on-agents.org=

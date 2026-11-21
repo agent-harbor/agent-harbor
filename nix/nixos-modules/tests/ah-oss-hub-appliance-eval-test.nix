@@ -1,0 +1,195 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Evaluation test of the OSS Hub appliance image configurations
+# (specs/One-Click-Cloud-Launchers.md § Appliance Architecture & Persistent
+# Volume Layout; milestone M6; nix/ah-oss-hub-appliance.nix and
+# nix/ah-oss-hub-images.nix).
+#
+# It evaluates the flake's `nixosConfigurations.ah-oss-hub-*` for both
+# architectures, without booting a VM and without building anything (no
+# derivation is realised; the configurations are evaluated for the values the
+# spec fixes), and checks that:
+#
+#   1. every configuration exists, for x86_64-linux and aarch64-linux, in the
+#      sqlite profile (the default) and the postgresql profile;
+#   2. the root volume is a 20 GiB ext4 file system and the image output is a
+#      UEFI qcow2 disk image of it;
+#   3. `/var/lib/ah` is the ext4 file system labelled `ah-data`, mounted
+#      `nosuid,nodev` (and `nofail`, so a missing device is not an emergency
+#      shell);
+#   4. the hub, its first-boot unit, the internal CA, the load balancer
+#      (nginx), the data-volume discovery unit and the four cloud-init units
+#      exist, and every Agent Harbor unit that touches the volume requires its
+#      mount;
+#   5. the sqlite profile keeps PostgreSQL off and the postgresql profile
+#      enables it, with the hub ordered after it;
+#   6. the firewall opens 22/tcp, 80/tcp, 443/tcp and 9443/udp and nothing
+#      else, sshd refuses passwords, and the boot loader is systemd-boot;
+#   7. the public address the launcher writes to /etc/ah/hub-tls.env reaches
+#      the hub as its executor gateway URL.
+#
+# No stub: the configurations under test are the real ones, with the flake's
+# real `ah` package (an evaluation reads its derivation path and builds none of
+# it). What cannot be seen at evaluation time (that the image builds, boots,
+# mounts the volume and starts the hub) is covered by `nix build` of the image
+# and, once a cloud has run it, by the launcher validation; see the
+# milestone's Known limits.
+#
+# Run this test with:
+#   nix build .#checks.x86_64-linux.ah-oss-hub-appliance-eval-test
+# or, without building anything, print its findings (an empty string passes):
+#   nix eval --raw .#checks.x86_64-linux.ah-oss-hub-appliance-eval-test.EVAL_PROBLEMS
+
+{
+  pkgs ? import <nixpkgs> { },
+  # The flake's nixosConfigurations (attribute name -> nixosSystem).
+  configurations ? { },
+}:
+
+let
+  inherit (pkgs) lib;
+
+  systems = [
+    "x86_64-linux"
+    "aarch64-linux"
+  ];
+  profiles = [
+    "sqlite"
+    "postgresql"
+  ];
+  nameOf =
+    profile: system: "ah-oss-hub-${lib.optionalString (profile != "sqlite") "${profile}-"}${system}";
+
+  check = name: ok: lib.optional (!ok) name;
+
+  perConfiguration =
+    profile: system:
+    let
+      name = nameOf profile system;
+      sys = configurations.${name};
+      config = sys.config;
+      hubCfg = config.services.agent-harbor.fleet-hub;
+      services = config.systemd.services;
+      requires = unit: unit.unitConfig.RequiresMountsFor or [ ];
+      mountsData = unit: lib.elem "/var/lib/ah" (requires unit);
+      data = config.fileSystems."/var/lib/ah";
+      root = config.fileSystems."/";
+      ports = config.networking.firewall;
+      hubAfter = services.ah-fleet-hub.after or [ ];
+      pg = profile == "postgresql";
+      p = msg: "${name}: ${msg}";
+    in
+    if !(configurations ? ${name}) then
+      [ "${name}: the nixosConfiguration does not exist" ]
+    else
+      # -- 2: root volume and image
+      check (p "the root is not ext4") (root.fsType == "ext4")
+      ++ check (p "the root volume is not 20 GiB (virtualisation.diskSize)") (
+        config.virtualisation.diskSize == 20 * 1024
+      )
+      ++ check (p "the image output is not a UEFI qcow2 disk image") (
+        config.image.format == "qcow2" && config.image.efiSupport && config.boot.loader.systemd-boot.enable
+      )
+      ++ check (p "system.build.image does not name a qcow2 file") (
+        lib.hasPrefix "ah-oss-hub-" config.image.fileName && lib.hasSuffix ".qcow2" config.image.fileName
+      )
+      # -- 3: the data volume
+      ++ check (p "/var/lib/ah is not ext4") (data.fsType == "ext4")
+      ++ check (p "/var/lib/ah is not the volume labelled ah-data") (
+        data.device == "/dev/disk/by-label/ah-data"
+      )
+      ++ check (p "/var/lib/ah is not mounted nosuid,nodev") (
+        lib.elem "nosuid" data.options && lib.elem "nodev" data.options
+      )
+      ++ check (p "/var/lib/ah is not nofail") (lib.elem "nofail" data.options)
+      ++ check (p "the hub's stateDir is not /var/lib/ah") (hubCfg.stateDir == "/var/lib/ah")
+      # -- 4: units
+      ++ lib.concatMap (unit: check (p "the unit ${unit} is missing") (services ? ${unit})) [
+        "ah-fleet-hub"
+        "ah-hub-first-boot"
+        "ah-hub-tls-internal"
+        "ah-hub-volume-mount"
+        "ah-hub-gateway-env"
+        "nginx"
+        "cloud-init-local"
+        "cloud-init"
+        "cloud-config"
+        "cloud-final"
+      ]
+      ++
+        lib.concatMap
+          (unit: check (p "${unit} does not require the /var/lib/ah mount") (mountsData services.${unit}))
+          [
+            "ah-fleet-hub"
+            "ah-hub-first-boot"
+          ]
+      ++ check (p "the hub does not require its first-boot unit") (
+        lib.elem "ah-hub-first-boot.service" (services.ah-fleet-hub.requires or [ ])
+      )
+      ++ check (p "the load balancer is not the hub's TLS front end") (
+        config.services.agent-harbor.load-balancer.enable && hubCfg.tls.enable
+      )
+      ++ check (p "the REST listener is not on loopback") (hubCfg.rest.host == "127.0.0.1")
+      ++ check (p "the discovery unit does not run before the hub") (
+        lib.elem "ah-fleet-hub.service" services.ah-hub-volume-mount.before
+      )
+      ++ check (p "cloud-init is not enabled") config.services.cloud-init.enable
+      # -- 5: database profile
+      ++ check (p "the database backend is not ${profile}") (hubCfg.database.backend == profile)
+      ++ check (p "postgresql is ${if pg then "off" else "on"}") (
+        config.services.agent-harbor.postgresql.enable == pg
+      )
+      ++ check (p "the hub is not ordered after postgresql") (
+        pg == lib.elem "postgresql.service" hubAfter
+      )
+      # The cluster lives at /var/lib/ah/postgresql/16; PostgreSQL's own unit
+      # sees it through a bind mount (the volume's root is not traversable by
+      # the postgres account).
+      ++ check (p "the postgresql data directory is not the volume's postgresql/ directory") (
+        !pg
+        || (
+          lib.elem "/var/lib/ah/postgresql:/run/ah-postgresql" (
+            services.postgresql.serviceConfig.BindPaths or [ ]
+          )
+          && lib.hasPrefix "/run/ah-postgresql/" config.services.agent-harbor.postgresql.database.dataDir
+          && mountsData services.postgresql
+        )
+      )
+      # -- 6: access
+      ++ check (p "the firewall TCP ports are not 22, 80, 443") (
+        lib.sort lib.lessThan ports.allowedTCPPorts == [
+          22
+          80
+          443
+        ]
+      )
+      ++ check (p "the firewall UDP ports are not 9443") (ports.allowedUDPPorts == [ 9443 ])
+      ++ check (p "sshd allows passwords") (
+        config.services.openssh.enable && config.services.openssh.settings.PasswordAuthentication == false
+      )
+      # -- 7: the public address reaches the hub
+      ++ check (p "the hub does not read the generated gateway environment") (
+        lib.elem "-/run/ah-hub-gateway/gateway.env" (
+          services.ah-fleet-hub.serviceConfig.EnvironmentFile or [ ]
+        )
+      )
+      ++ check (p "the hub's executor gateway fallback is not on the fleet port") (
+        hubCfg.gatewayUrl == "https://127.0.0.1:9443"
+      );
+
+  evalProblems = lib.concatMap (
+    system: lib.concatMap (profile: perConfiguration profile system) profiles
+  ) systems;
+in
+pkgs.runCommand "ah-oss-hub-appliance-eval-test"
+  {
+    EVAL_PROBLEMS = lib.concatStringsSep "\n" evalProblems;
+  }
+  ''
+    if [ -n "$EVAL_PROBLEMS" ]; then
+      printf '%s\n' "$EVAL_PROBLEMS" >&2
+      exit 1
+    fi
+    touch "$out"
+  ''

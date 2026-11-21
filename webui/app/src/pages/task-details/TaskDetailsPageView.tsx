@@ -356,6 +356,8 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     createTerminalSocket,
     rawLlm,
     rawLlmOpened,
+    showMomentIn,
+    openInRawLlm,
     clientMounted,
     contextFilesGrouped,
     contextFilesTotalCount,
@@ -1486,6 +1488,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                           }
                           onBranch={handleTimelineBranch}
                           onOpenFileLink={handleOpenFileLink}
+                          onOpenInRawLlm={openInRawLlm}
                           verbosity={verbosity()}
                           focusTimestampMs={viewMoment()}
                         />
@@ -1502,7 +1505,11 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                       aria-hidden={centerView() !== 'raw-llm' ? 'true' : undefined}
                       data-testid="center-view-raw-llm"
                     >
-                      <LlmTrafficPanel vm={rawLlm} />
+                      <LlmTrafficPanel
+                        vm={rawLlm}
+                        onGui={ms => showMomentIn('activity', ms)}
+                        onTui={ms => showMomentIn('terminal', ms)}
+                      />
                     </div>
                   </Show>
                   <Show when={terminalOpened()}>

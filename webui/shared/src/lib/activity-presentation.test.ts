@@ -295,6 +295,27 @@ describe('the classification and the time→row index', () => {
     expect(classifyEvent({ type: 'llm_usage' })).toBe('technical');
   });
 
+  it("titles a Codex shell call with Claude Code's verbs, never its raw tool name", () => {
+    const exec = (id: string, cmd: string, output = 'ok') =>
+      call(id, 'exec_command', { cmd }, output);
+    const rows = presentActivity(
+      [
+        ...exec('c1', 'cat "Cargo.toml"', '[package]\nname = "x"\n'),
+        message('next'),
+        ...exec('c2', "sed -n '1,40p' src/lib.rs", 'mod a;\n'),
+        message('then'),
+        ...exec('c3', 'cargo test'),
+      ],
+      2,
+    );
+    const titles = rows.map(row => row.title);
+    expect(titles).toContain('Read(Cargo.toml)');
+    expect(titles).toContain('Read(src/lib.rs)');
+    expect(titles).toContain('Bash(cargo test)');
+    expect(titles.join(' ')).not.toContain('exec_command');
+    expect(rows.find(row => row.title === 'Read(Cargo.toml)')!.detail).toBe('Read 2 lines');
+  });
+
   it('finds the last row at or before a moment', () => {
     const rows = presentActivity([user('a'), message('b'), message('c')], 1);
     const flat = flattenRows(rows, new Set());

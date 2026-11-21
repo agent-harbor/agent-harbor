@@ -3026,6 +3026,7 @@ name = "ah-llm-traffic"
 version = "0.6.17"
 dependencies = [
  "ah-credentials",
+ "ah-llm-cost",
  "ah-rest-api-contract",
  "chrono",
  "serde",
@@ -5044,6 +5045,7 @@ dependencies = [
  "uuid",
  "vt100",
  "which 7.0.3",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]

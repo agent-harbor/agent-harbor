@@ -901,6 +901,7 @@ fn is_real_dir(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "linux")]
     use std::time::Duration;
 
     #[test]

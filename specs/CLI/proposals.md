@@ -234,7 +234,8 @@ OPTIONS
 
 ## ah extensions connector-call (internal)
 
-_(Department SaaS Connectors M7e; agent-proposed, pending approval.)_
+_(Department SaaS Connectors M7e; approved 2026-11-21 by operator, relayed by
+fm-mgr.)_
 
 ```text
 ah extensions connector-call --plan <FILE>

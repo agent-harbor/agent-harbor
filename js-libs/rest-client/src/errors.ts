@@ -14,6 +14,7 @@ import type {
   ContextBreakdownRefusal,
   SpendApprovalErrorCode,
   SpendNextApprover,
+  SpendTopUpGap,
 } from './types.js';
 
 // =============================================================================
@@ -93,15 +94,47 @@ export function readAccountSwitchFailure(error: unknown): AccountSwitchFailure {
  * (`POST /api/v1/sessions/{id}/approve-budget` and
  * `POST /api/v1/tasks/{taskId}/approve-budget`; specs/Spend-Circuit-Breakers.md
  * § "Authority Check and Audit Trail"): the HTTP status, and from the body
- * (`SpendApprovalErrorBody`) its `error` code, `detail` and the
- * `nextApprover` to ask. An error that is not an `ApiClientError` (the
- * request never got an answer) is status `0` with no code.
+ * (`SpendApprovalErrorBody`) its `error` code, `detail`, the
+ * `nextApprover` to ask and, for `spend_ancestor_top_up_required`, the
+ * `topUpGaps` (each level that would trip again and its minimum top-up). An error that is
+ * not an `ApiClientError` (the request never got an answer) is status `0`
+ * with no code.
  */
 export interface SpendApprovalRefusal {
   status: number;
   code?: SpendApprovalErrorCode;
   detail?: string;
   nextApprover?: SpendNextApprover;
+  topUpGaps?: SpendTopUpGap[];
+}
+
+const TOP_UP_LEVELS: ReadonlySet<string> = new Set([
+  'branch',
+  'campaign',
+  'role',
+  'department',
+  'org',
+]);
+
+/** The well-formed entries of a refusal's `topUpGaps`; the rest are dropped. */
+function readTopUpGaps(value: unknown): SpendTopUpGap[] {
+  if (!Array.isArray(value)) return [];
+  const gaps: SpendTopUpGap[] = [];
+  for (const entry of value) {
+    if (!entry || typeof entry !== 'object') continue;
+    const { level, unit, minimum } = entry as Record<string, unknown>;
+    if (
+      typeof level === 'string' &&
+      TOP_UP_LEVELS.has(level) &&
+      (unit === 'usd' || unit === 'tokens') &&
+      typeof minimum === 'number' &&
+      Number.isSafeInteger(minimum) &&
+      minimum > 0
+    ) {
+      gaps.push({ level: level as SpendTopUpGap['level'], unit, minimum });
+    }
+  }
+  return gaps;
 }
 
 /** Reads a budget approval's refusal from `error` ({@link SpendApprovalRefusal}). */
@@ -129,6 +162,8 @@ export function readSpendApprovalRefusal(error: unknown): SpendApprovalRefusal {
       };
     }
   }
+  const gaps = readTopUpGaps(body['topUpGaps']);
+  if (gaps.length > 0) refusal.topUpGaps = gaps;
   return refusal;
 }
 
