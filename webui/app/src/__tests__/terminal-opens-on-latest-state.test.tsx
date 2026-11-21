@@ -285,6 +285,31 @@ describe('createCatchUpGate', () => {
     expect(log).toEqual(['reveal']);
   });
 
+  it('a snapshot without its offset is caught up', () => {
+    const { g, log } = gate();
+    g.target(1000);
+    g.snapshotAt(undefined);
+    expect(log).toEqual(['reveal']);
+  });
+
+  it('a live stream that never reaches the target nor goes quiet is revealed at the deadline', () => {
+    vi.useFakeTimers();
+    try {
+      const { g, log } = gate();
+      g.target(1_000_000);
+      for (let ms = 0; ms < 3900; ms += 100) {
+        g.wrote(10);
+        vi.advanceTimersByTime(100);
+      }
+      expect(log).toEqual([]);
+      g.wrote(10);
+      vi.advanceTimersByTime(100);
+      expect(log).toEqual(['reveal']);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('a stalled stream is revealed anyway', () => {
     vi.useFakeTimers();
     try {

@@ -16,7 +16,13 @@
  *    backlog has drained: no new data for one animation frame after a burst;
  *  - and, so a stalled stream never leaves the view blank, after a quiet
  *    `stallMs` with the latest state painted, or `idleMs` while the latest
- *    state is still on its way (or there is nothing to show).
+ *    state is still on its way (or there is nothing to show);
+ *  - and, for a live terminal, after `maxWaitMs` at most: a stream whose
+ *    offsets cannot be counted from the start (retained frames that begin
+ *    mid-stream) never reaches the target, and a busy agent's output never
+ *    goes quiet, so the painting would stay up, stale, for good.
+ *
+ * A snapshot at an unknown offset is the screen as it is now: caught up.
  *
  * Every reveal waits until the terminal has parsed what was written (`drain`).
  */
@@ -32,6 +38,8 @@ export interface CatchUpGateOptions {
   stallMs?: number;
   /** While the latest state is on its way (or there is none and nothing came), how long to wait. */
   idleMs?: number;
+  /** A live terminal (not `untilEnd`) is revealed after this long at most. */
+  maxWaitMs?: number;
   /** Runs `fn` at the next animation frame; returns its cancel. */
   nextFrame?(fn: () => void): () => void;
 }
@@ -64,6 +72,7 @@ function defaultNextFrame(fn: () => void): () => void {
 export function createCatchUpGate(options: CatchUpGateOptions): CatchUpGate {
   const stallMs = options.stallMs ?? 1500;
   const idleMs = options.idleMs ?? 1000;
+  const maxWaitMs = options.maxWaitMs ?? 4000;
   const nextFrame = options.nextFrame ?? defaultNextFrame;
   let offset = 0;
   let wroteAny = false;
@@ -74,6 +83,7 @@ export function createCatchUpGate(options: CatchUpGateOptions): CatchUpGate {
   let disposed = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let cancelFrame: (() => void) | undefined;
+  let deadline: ReturnType<typeof setTimeout> | undefined;
 
   const clear = () => {
     if (timer !== undefined) clearTimeout(timer);
@@ -85,6 +95,8 @@ export function createCatchUpGate(options: CatchUpGateOptions): CatchUpGate {
     if (revealing || disposed) return;
     revealing = true;
     clear();
+    if (deadline !== undefined) clearTimeout(deadline);
+    deadline = undefined;
     options.drain(() => {
       if (disposed || revealed) return;
       revealed = true;
@@ -102,6 +114,7 @@ export function createCatchUpGate(options: CatchUpGateOptions): CatchUpGate {
     // Nothing yet, or the latest state still on its way: wait for it, a while.
     else timer = setTimeout(finish, idleMs);
   };
+  if (!options.untilEnd) deadline = setTimeout(finish, maxWaitMs);
   evaluate();
 
   return {
@@ -111,7 +124,8 @@ export function createCatchUpGate(options: CatchUpGateOptions): CatchUpGate {
       evaluate();
     },
     snapshotAt(at) {
-      if (at !== undefined) offset = at;
+      // Without its offset, the snapshot still shows the screen as it is now.
+      offset = at ?? Number.POSITIVE_INFINITY;
       wroteAny = true;
       evaluate();
     },
@@ -128,6 +142,8 @@ export function createCatchUpGate(options: CatchUpGateOptions): CatchUpGate {
     dispose() {
       disposed = true;
       clear();
+      if (deadline !== undefined) clearTimeout(deadline);
+      deadline = undefined;
     },
   };
 }
