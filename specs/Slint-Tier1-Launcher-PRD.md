@@ -152,7 +152,7 @@ the audit must also find out why a default launch started the listener. The
 wake phrase, the keyword spotter and the per-workspace names below are
 planned (Manager naming decisions MN-Q1, MN-Q2 and MN-Q8, approved 2026-11-03 by
 Zahary Karadjov;
-[Voice-Channel.md → Manager Name, Wake Detection and Voice Enrollment](Voice-Channel.md#manager-name-and-voice-enrollment)).
+[Voice-Activation.md → Manager Name, Wake Detection and Voice Enrollment](Voice-Activation.md#manager-name-and-voice-enrollment)).
 Today the listener waits for `<leader>, please ...` with the built-in leader
 `Harbor` and transcribes every utterance.
 
@@ -171,7 +171,7 @@ Today the listener waits for `<leader>, please ...` with the built-in leader
 - Each workspace may give its Manager its own name. The listener listens for
   every workspace's name at once and sends an utterance to the Manager of the
   workspace whose name opened it; two workspaces may not share a name
-  ([Voice-Channel.md → Several Manager names](Voice-Channel.md#several-manager-names)).
+  ([Voice-Activation.md → Several Manager names](Voice-Activation.md#several-manager-names)).
 - The system captures from leader-keyword detection until end-of-transmission:
   explicit silence timeout, max-duration bound, user cancellation, or transport
   failure.
@@ -189,7 +189,7 @@ Today the listener waits for `<leader>, please ...` with the built-in leader
   the naming step (Settings → Voice) instead of switching the listener on; the
   mode reports `ModeUnavailable::NoManagerName`, rendered "Name your Manager
   first" (MN-Q14, decided 2026-11-04 by Zahary Karadjov;
-  [Voice-Channel.md → Before a name is chosen](Voice-Channel.md#before-a-name-is-chosen)).
+  [Voice-Activation.md → Before a name is chosen](Voice-Activation.md#before-a-name-is-chosen)).
 - Detection: voice activity splits the microphone stream into utterances. An
   open-vocabulary keyword spotter (sherpa-onnx KWS, the 3.3M-parameter
   gigaspeech model, in the prototypes) checks each utterance for the names, and

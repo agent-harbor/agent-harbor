@@ -2027,7 +2027,7 @@ carries out MN-Q15.
 
 This step asks the user to name their Manager and to set up voice. The rules
 it applies are in
-[Voice-Channel.md → Manager Name, Wake Detection and Voice Enrollment](Voice-Channel.md#manager-name-and-voice-enrollment):
+[Voice-Activation.md → Manager Name, Wake Detection and Voice Enrollment](Voice-Activation.md#manager-name-and-voice-enrollment):
 what the name is used for, the vetting rules, the suggestion pool, the say-it
 check, voice enrollment and several Manager names. This section defines only
 the flow. The decisions referred to as `MN-Q1` to `MN-Q9`, `MN-Q12`, `MN-Q14`,
@@ -2050,7 +2050,7 @@ reaches it through the onboarding REST API
 1. **Choose a name** (required). One screen holds two dropdown menus
    (MN-Q18):
    - **Category** lists the styles of the suggestion pool
-     ([Voice-Channel.md → The suggestion pool](Voice-Channel.md#the-suggestion-pool)):
+     ([Voice-Activation.md → The suggestion pool](Voice-Activation.md#the-suggestion-pool)):
      Classical and stars, Pets and playful, Helpers and scientists, Maritime.
    - **Name** lists the admitted names of the selected category in
      alphabetical order, leaving out names the user already gives another
@@ -2095,7 +2095,7 @@ reaches it through the onboarding REST API
    ([Configuration.md](Configuration.md#configuration-layers-and-precedence)).
    Outside a repository only the user scope is offered. A name that another
    workspace already uses is refused
-   ([Voice-Channel.md → How the listener learns every name](Voice-Channel.md#how-the-listener-learns-every-name)).
+   ([Voice-Activation.md → How the listener learns every name](Voice-Activation.md#how-the-listener-learns-every-name)).
 
 2. **Say it five times** (optional). The user says `{name}, <short request>`
    five times and sees, for each take, whether the name was caught and what was
@@ -2116,7 +2116,7 @@ reaches it through the onboarding REST API
 4. **The always-on offer** (optional). The step offers "Listen for
    '{name}, …' on this computer", unchecked: always-on mode stays off by
    default
-   ([Voice-Channel.md → Desktop Global Audio Entry](Voice-Channel.md#desktop-global-audio-entry)).
+   ([Voice-Activation.md → Desktop Global Audio Entry](Voice-Activation.md#desktop-global-audio-entry)).
    The offer states what turning it on means: the microphone listener runs
    while the computer is on, the tray shows it, and it can be turned off from
    the tray at any time (MN-Q13).
@@ -2170,7 +2170,7 @@ reaches it through the onboarding REST API
   is recorded (`[onboarding].voice = "offered"`) and is not asked again;
   the user can still reach the step directly. Until the user names the
   Manager, always-on listening does not run
-  ([Voice-Channel.md → Before a name is chosen](Voice-Channel.md#before-a-name-is-chosen)).
+  ([Voice-Activation.md → Before a name is chosen](Voice-Activation.md#before-a-name-is-chosen)).
 
 <a id="manager-name-non-interactive"></a>
 
@@ -2214,7 +2214,7 @@ configuration default (MN-Q18), so they never choose a name themselves:
   the user's voice, so neither runs, and always-on is not switched on. Without
   a name `AlwaysOnVoice` reports `NoManagerName`, so always-on voice stays
   unavailable until a name is chosen
-  ([Voice-Channel.md → Before a name is chosen](Voice-Channel.md#before-a-name-is-chosen)).
+  ([Voice-Activation.md → Before a name is chosen](Voice-Activation.md#before-a-name-is-chosen)).
   With a scripted name the say-it check counts as skipped, so always-on is not
   enabled until the user runs the check through
   `ah onboard --step manager-name` or Settings → Voice (MN-Q5).
@@ -2227,7 +2227,7 @@ with "this workspace" chosen. Its suggestions leave out the user's other
 Manager names, and a typed name is checked against them (vetting rule 5). The
 rules for several names, how the one desktop listener learns them and why
 duplicates are refused are in
-[Voice-Channel.md → Several Manager names](Voice-Channel.md#several-manager-names).
+[Voice-Activation.md → Several Manager names](Voice-Activation.md#several-manager-names).
 
 ### Completion screen and saved settings
 
@@ -2254,7 +2254,7 @@ resident-mode key the background process reads
 is not written and is reported the same way. When `voice.desktop.leader` is
 pinned, the step shows the pinned name in place of the choice. The voice
 profile is a sealed vault object, not a configuration value
-([Voice-Channel.md → Voice enrollment](Voice-Channel.md#voice-enrollment)).
+([Voice-Activation.md → Voice enrollment](Voice-Activation.md#voice-enrollment)).
 
 <a id="manager-name-changes-to-approved-text"></a>
 
@@ -2316,7 +2316,7 @@ MN-Q15 was decided 2026-11-04 by Zahary Karadjov, and MN-Q18 was decided
 
 The other questions raised while carrying these out, MN-Q14, MN-Q16 and
 MN-Q17 (decided 2026-11-04 by Zahary Karadjov), are recorded in
-[Voice-Channel.md → Decisions](Voice-Channel.md#manager-name-decisions).
+[Voice-Activation.md → Decisions](Voice-Activation.md#manager-name-decisions).
 
 ---
 
