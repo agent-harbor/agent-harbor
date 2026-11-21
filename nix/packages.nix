@@ -1979,7 +1979,8 @@
       # one to more than three hours on the macOS release runners, which ran
       # `build-macos` past GitHub's six-hour limit in dry run 44565465437.
       # Operator decision C1 (a), Zahary Karadjov, 2026-11-20
-      # (issues/2026-11-20-the-release-macos-job-hits-the-six-hour-default-limit-while-it-builds-codex-from-source.org).
+      # (resolved issue, in git history:
+      # issues/2026-11-20-the-release-macos-job-hits-the-six-hour-default-limit-while-it-builds-codex-from-source.org).
       # The bundle and the dev shell now also run the same codex. One
       # derivation serves every system, so Linux Nix consumers of this
       # package (`agent-harbor-ai-tools`, the `ai-tools` component) get the

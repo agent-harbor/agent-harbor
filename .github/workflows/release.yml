@@ -993,12 +993,15 @@ jobs:
     runs-on: [self-hosted, nix-darwin, aarch64-darwin]
     # Without this the job gets GitHub's default 360 minutes, and dry run
     # 44565465437 was cancelled at that limit while it built codex 0.128.0 from
-    # source (issues/2026-11-20-the-release-macos-job-hits-the-six-hour-default-limit-while-it-builds-codex-from-source.org).
+    # source (resolved issue, in git history:
+    # issues/2026-11-20-the-release-macos-job-hits-the-six-hour-default-limit-while-it-builds-codex-from-source.org).
     # The bundle now takes upstream's prebuilt codex instead (operator decision
     # C1 (a), 2026-11-20; see `ai-coding-agents` in nix/packages.nix), which
     # removes that build. 480 is the slowest passing run seen, 3 h 35 min in
     # dry run 43882771512 (2 h 27 min of it the codex build), plus headroom for
     # a dev-shell rebuild in Setup Nix, which took an hour in 44565465437.
+    # The first pass with the prebuilt codex, dry run 44885723023, still took
+    # 6 h 0 min: Setup Nix rebuilt the dev shell for 2 h 3 min.
     # tests/macos_release_codex_contract.py requires at least 480.
     timeout-minutes: 480
 
