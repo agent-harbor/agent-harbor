@@ -140,6 +140,7 @@ fn discover_local_names() -> Vec<String> {
     names
 }
 
+#[cfg(unix)]
 fn is_link_local(ip: &std::net::IpAddr) -> bool {
     match ip {
         std::net::IpAddr::V4(v4) => v4.is_link_local(),

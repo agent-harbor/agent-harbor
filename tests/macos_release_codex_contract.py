@@ -203,7 +203,7 @@ def staged_violations(target: Path, store_dir: str = "/nix/store") -> list[str]:
         if not path.is_file():
             continue
         data = path.read_bytes()
-        if f"{store_dir}/".encode() in data:
+        if re.search(re.escape(store_dir).encode() + rb"/[0-9a-df-np-sv-z]{32}-", data):
             found.append(f"staged {name} contains a {store_dir} path, so it cannot run without Nix")
         if is_nix_wrapper(data):
             found.append(f"staged {name} is a Nix wrapper, not the executable it wraps")
@@ -233,7 +233,13 @@ def make_fixture(root: Path, store: Path) -> Path:
     (pkg / "bin").mkdir(parents=True)
     (out / "bin").mkdir(parents=True)
     real = pkg / "bin" / ".codex-wrapped"
-    real.write_bytes(b"\x7fELF upstream codex, no store path")
+    # Upstream's release binary has no store path, but its read-only data holds the
+    # literal `/nix/store` right before `/mnt/c/Windows/System32` and other path
+    # literals, so the bytes `<store>/mnt/c/...` occur by adjacency. Modelled here
+    # so the check is held to the real shape: no hash, no store path.
+    real.write_bytes(
+        b"\x7fELF upstream codex, no store path\0" + str(store).encode() + b"/mnt/c/Windows/System32/opt/homebrew/bin\0"
+    )
     (pkg / "bin" / "codex").write_bytes(
         b"\x7fELF makeCWrapper '" + str(real).encode() + b"' --prefix PATH : " + str(store).encode() + b"/rg/bin\0"
     )
@@ -265,6 +271,10 @@ def fixture_violations() -> list[str]:
     def without_code_mode_host(out: Path) -> None:
         (out / "bin" / "codex-code-mode-host").unlink()
 
+    def codex_embedding_a_store_path(out: Path) -> None:
+        pkg = Path(os.readlink(out / "bin" / ".codex-wrapped")).parent.parent
+        (out / "bin" / ".codex-wrapped").write_bytes(b"\x7fELF execv " + str(pkg).encode() + b"/bin/helper\0")
+
     def wrapped_codex_acp(out: Path) -> None:
         (out / "bin" / "codex-acp").unlink()
         (out / "bin" / "codex-acp").write_bytes(b"\x7fELF makeCWrapper '/nix/store/x-codex-acp/bin/.codex-acp-wrapped'")
@@ -272,6 +282,7 @@ def fixture_violations() -> list[str]:
     for name, mutate in (
         ("only the wrapper bin/codex available", without_real_codex),
         ("no codex-code-mode-host", without_code_mode_host),
+        ("a codex embedding a hashed store path", codex_embedding_a_store_path),
         ("a wrapped codex-acp with no .codex-acp-wrapped", wrapped_codex_acp),
     ):
         with tempfile.TemporaryDirectory() as tmp:

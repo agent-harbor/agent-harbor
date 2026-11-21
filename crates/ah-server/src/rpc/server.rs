@@ -756,6 +756,9 @@ pub struct ControlPeer {
     /// Performs `QueueWrite` requests. `None` on a daemon with no notification
     /// queue, which answers them with [`QUEUE_WRITER_UNCONFIGURED`].
     queue_writer: Option<QueueWriter>,
+    /// The primary-dashboard registry (M11, AUL-AREQ2). `None` on a daemon
+    /// that keeps none, which answers `Dashboard` requests `unconfigured`.
+    dashboards: Option<Arc<crate::dashboards::DashboardService>>,
 }
 
 impl ControlPeer {
@@ -770,6 +773,7 @@ impl ControlPeer {
             desktop: None,
             fleet_status: None,
             queue_writer: None,
+            dashboards: None,
         }
     }
 
@@ -785,6 +789,7 @@ impl ControlPeer {
             desktop: None,
             fleet_status: None,
             queue_writer: None,
+            dashboards: None,
         }
     }
 
@@ -859,6 +864,16 @@ impl ControlPeer {
     /// A connection without one answers them [`QUEUE_WRITER_UNCONFIGURED`].
     pub fn with_queue_writer(mut self, writer: Option<QueueWriter>) -> Self {
         self.queue_writer = writer;
+        self
+    }
+
+    /// Serve `Dashboard` requests from `dashboards`, the daemon's one shared
+    /// registry (M11). A connection without one answers them `unconfigured`.
+    pub fn with_dashboards(
+        mut self,
+        dashboards: Option<Arc<crate::dashboards::DashboardService>>,
+    ) -> Self {
+        self.dashboards = dashboards;
         self
     }
 }
@@ -1069,6 +1084,52 @@ async fn answer_desktop(request: &DesktopRequest, control_peer: &ControlPeer) ->
                 .unwrap_or_default();
             refused(request.request_id, refusal.code, grant, refusal.message)
         }
+    }
+}
+
+/// M11 (AUL-AREQ2): one operation on the primary-dashboard registry, for the
+/// peer of this connection. Admission (attested, unsandboxed, same uid) and
+/// the binding of a registration to this connection are the service's.
+fn answer_dashboard(
+    request: &ah_core::control_plane_wire::DashboardRequest,
+    control_peer: &ControlPeer,
+    connection: &mut crate::dashboards::ConnectionDashboards,
+) -> ah_core::control_plane_wire::DashboardResponse {
+    let refused = |refusal: crate::dashboards::DashboardRefusal| {
+        ah_core::control_plane_wire::DashboardResponse {
+            request_id: request.request_id,
+            ok: false,
+            code: refusal.code.as_bytes().to_vec(),
+            message: refusal.message.into_bytes(),
+            result_json: Vec::new(),
+        }
+    };
+    let Some(service) = connection.service() else {
+        return refused(crate::dashboards::DashboardRefusal {
+            code: ah_core::dashboard_wire::CODE_UNCONFIGURED,
+            message: "this daemon keeps no dashboard registry".to_string(),
+        });
+    };
+    let op = match ah_core::dashboard_wire::DashboardOp::from_json(&request.op_json) {
+        Ok(op) => op,
+        Err(error) => {
+            return refused(crate::dashboards::DashboardRefusal::bad_request(format!(
+                "the dashboard operation does not decode: {error}"
+            )));
+        }
+    };
+    let peer = crate::dashboards::caller_of(&control_peer.peer, control_peer.attested);
+    match service.handle(&peer, connection, op) {
+        Ok(result) => ah_core::control_plane_wire::DashboardResponse {
+            request_id: request.request_id,
+            ok: true,
+            code: Vec::new(),
+            message: Vec::new(),
+            result_json: result
+                .map(|value| serde_json::to_vec(&value).unwrap_or_default())
+                .unwrap_or_default(),
+        },
+        Err(refusal) => refused(refusal),
     }
 }
 
@@ -1408,6 +1469,11 @@ async fn serve_control_socket_inner<TM: TaskManager + ?Sized + 'static>(
     // the peer held: a peer that crashes counts down like one that
     // unsubscribes.
     let mut session_subscriptions = SessionSubscriptions::default();
+    // M11: the dashboards this connection registered. Dropped with this frame
+    // however the loop ends, which deregisters them: a dashboard that exits or
+    // crashes stops being primary at once, not when its lease runs out.
+    let mut connection_dashboards =
+        crate::dashboards::ConnectionDashboards::new(control_peer.dashboards.clone());
 
     loop {
         let req = match read_request(&mut reader).await {
@@ -1470,6 +1536,14 @@ async fn serve_control_socket_inner<TM: TaskManager + ?Sized + 'static>(
         if let ControlRequest::MintDesktopCapability(r) = &req {
             let response = mint_desktop_capability(r, &control_peer);
             send(&writer, ControlResponse::MintDesktopCapability(response)).await;
+            continue;
+        }
+        // M11 (AUL-AREQ2): the primary-dashboard registry, answered here
+        // because a registration is bound to this connection and to the
+        // peer's kernel pid.
+        if let ControlRequest::Dashboard(r) = &req {
+            let response = answer_dashboard(r, &control_peer, &mut connection_dashboards);
+            send(&writer, ControlResponse::Dashboard(response)).await;
             continue;
         }
         // Login-First-Onboarding M6: this daemon's own fleet enrollments, from
@@ -1941,6 +2015,11 @@ fn steering_request(req: &ControlRequest) -> Option<(u64, SteeringKind)> {
         | ControlRequest::DesktopGrants(_)
         | ControlRequest::DesktopRequestGrant(_)
         | ControlRequest::MintDesktopCapability(_) => None,
+        // M11: the dashboard registry admits only an attested unsandboxed
+        // client of the daemon's uid ([`crate::dashboards::caller_of`]), a
+        // stricter rule than this gate's, and it is answered before the
+        // dispatcher.
+        ControlRequest::Dashboard(_) => None,
         // Per-connection state: the subscription ids live in this
         // connection's own `SessionSubscriptions`, so a peer can only cancel
         // a subscription it holds, and dropping the connection releases
@@ -2783,6 +2862,21 @@ async fn dispatch<TM: TaskManager + ?Sized + 'static>(
                     session_id: Vec::new(),
                     env_json: Vec::new(),
                     error: b"browser sessions are started only by the connection loop".to_vec(),
+                }),
+            )
+            .await;
+        }
+        ControlRequest::Dashboard(r) => {
+            // Answered by the connection loop, which knows the peer.
+            send(
+                &writer,
+                ControlResponse::Dashboard(ah_core::control_plane_wire::DashboardResponse {
+                    request_id: r.request_id,
+                    ok: false,
+                    code: ah_core::dashboard_wire::CODE_UNCONFIGURED.as_bytes().to_vec(),
+                    message: b"dashboard requests are answered only by the connection loop"
+                        .to_vec(),
+                    result_json: Vec::new(),
                 }),
             )
             .await;

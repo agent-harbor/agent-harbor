@@ -5420,8 +5420,12 @@ mod tests {
     /// @tag cli
     /// @tag unit
     #[test]
-    #[serial_test::parallel(env)]
+    #[serial_test::serial(env)]
     fn test_role_selects_the_registered_system_prompt_and_an_unknown_role_fails_loudly() {
+        let _env = crate::test_env::EnvSnapshot::take();
+        // Resolving a role writes the built-in Extensions' on-disk copies into
+        // `$AH_HOME/cache/builtin-extensions`: this test's own.
+        let _profile = crate::test_env::TestUserProfile::enter();
         let parse = |role: &str| {
             let matches = <ClaudeArgs as clap::Args>::augment_args(clap::Command::new("probe"))
                 .try_get_matches_from(["probe", "--role", role])

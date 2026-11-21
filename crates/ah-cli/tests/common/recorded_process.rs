@@ -69,7 +69,9 @@ impl RecordedProcess {
     }
 
     /// Send `SIGKILL` to the recorded process if it is still running.
-    /// Returns whether a signal was sent.
+    /// Returns whether a signal was sent. Unix only (`kill(2)`); the module
+    /// is also included where only its stat parsing is tested.
+    #[cfg(unix)]
     pub fn kill(&self) -> bool {
         if !self.is_running() {
             return false;

@@ -88,80 +88,188 @@ fn ah_binary_path() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_ah"))
 }
 
+/// A `Command` running the `ah` at `ah` with an Agent Harbor state root that
+/// is not the developer's: the `AH_HOME` the test runner exported
+/// (`scripts/run-test-suite.sh`), else a directory under Cargo's temporary
+/// directory for integration tests. Before it starts its workload, `ah
+/// sandbox` writes the built-in Extensions into
+/// `$AH_HOME/cache/builtin-extensions`, and without `AH_HOME` that is the
+/// developer's own configuration directory.
+fn ah_command(ah: impl AsRef<std::ffi::OsStr>) -> Command {
+    let mut command = Command::new(ah);
+    if std::env::var_os("AH_HOME").is_none_or(|home| home.is_empty()) {
+        let ah_home = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+            .join("sandbox-workspace-agentharborfs-windows-ah-home");
+        std::fs::create_dir_all(&ah_home).expect("create the sandboxes' AH_HOME");
+        command.env("AH_HOME", ah_home);
+    }
+    command
+}
+
 /// Resolve an AgentHarborFS WinFsp control endpoint: the one
 /// `AGENTHARBORFS_CONTROL_PATH` names (e.g. CI's
 /// `start-agentharborfs-winfsp-host-ci.ps1` step), else this test process's
-/// own host ([`process_host`]).
+/// own host ([`process_host`]), which stays up for as long as the returned
+/// value is held.
 ///
 /// Returns `None` only when host-binary location or the WinFsp mount itself
 /// fail — in that case the test prints a clear diagnostic and skips.
-fn resolve_agentharborfs_control_path() -> Option<PathBuf> {
+fn resolve_agentharborfs_control_path() -> Option<ControlPath> {
     if let Ok(p) = std::env::var("AGENTHARBORFS_CONTROL_PATH") {
         let candidate = PathBuf::from(p);
         if candidate.exists() {
-            return Some(candidate);
+            return Some(ControlPath {
+                path: candidate,
+                _host: None,
+            });
         }
     }
-    process_host().map(|host| host.host.control_path())
+    let host = process_host()?;
+    Some(ControlPath {
+        path: host.control_path.clone(),
+        _host: Some(host),
+    })
+}
+
+/// The control path [`resolve_agentharborfs_control_path`] found, holding a
+/// lease on this process's host ([`process_host`]) when it is that host's.
+struct ControlPath {
+    path: PathBuf,
+    _host: Option<std::sync::Arc<ProcessHost>>,
+}
+
+impl std::ops::Deref for ControlPath {
+    type Target = std::path::Path;
+
+    fn deref(&self) -> &std::path::Path {
+        &self.path
+    }
+}
+
+impl AsRef<std::ffi::OsStr> for ControlPath {
+    fn as_ref(&self) -> &std::ffi::OsStr {
+        self.path.as_os_str()
+    }
+}
+
+impl AsRef<std::path::Path> for ControlPath {
+    fn as_ref(&self) -> &std::path::Path {
+        &self.path
+    }
 }
 
 /// The AgentHarborFS host this test process owns: a private host on a mount
 /// point inside a temporary directory of its own, with its session backstore
-/// beside it, started on first use and shared by every test of the process.
+/// beside it, shared by every test of the process that is running at the
+/// time. Started on first use; when the last test holding it (through a
+/// [`ControlPath`]) ends, passed or failed, the host is stopped and the
+/// directory removed, and a later test starts another.
 ///
 /// It used to be a detached host at the per-user default mount point
 /// (`%LOCALAPPDATA%\AgentHarbor\agentharborfs`), which nothing ever
 /// stopped: a plain `cargo test` mounted the developer's own profile, and the
-/// host outlived the run. This one runs in the kill-on-close job object of a
-/// [`WinFspHost`] that this process alone holds (in a `static`, never
-/// dropped), so the operating system stops it when the process exits —
-/// normally, by a panic or killed. Every `ah sandbox` a test starts is handed
-/// its control path (`AGENTHARBORFS_CONTROL_PATH`), and a child given one
-/// neither spawns nor joins a host of its own.
-fn process_host() -> Option<&'static ProcessHost> {
-    static HOST: std::sync::OnceLock<Option<ProcessHost>> = std::sync::OnceLock::new();
-    HOST.get_or_init(|| {
-        let root = match tempfile::Builder::new().prefix("ah-afs-test-host-").tempdir() {
-            Ok(root) => root,
-            Err(e) => {
-                tracing::warn!("[skip] no directory for the test's AgentHarborFS host: {e}");
-                return None;
-            }
-        };
-        // The overlay's lower root the per-user host derived from this
-        // process's working directory: the repository.
-        let workspace = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("..")
-            .canonicalize()
-            .ok()?;
-        let backstore = root.path().join("backstore");
-        let args = [
-            std::ffi::OsString::from("--workspace-root"),
-            workspace.into_os_string(),
-            std::ffi::OsString::from("--backstore-root"),
-            backstore.into_os_string(),
-        ];
-        match ah_fs_snapshots::winfsp_host::WinFspHost::start_with_args(
-            &root.path().join("mount"),
-            ah_fs_snapshots::winfsp_host::DEFAULT_READY_TIMEOUT,
-            &args,
-        ) {
-            Ok(host) => Some(ProcessHost { host, _root: root }),
-            Err(e) => {
-                tracing::warn!("[skip] WinFsp host start failed: {e:#}");
-                None
-            }
+/// host outlived the run. Then it was one host per process, kept in a
+/// `static` that is never dropped: the operating system stopped the host at
+/// the process's exit, but its `ah-afs-test-host-*` directory was left in the
+/// temporary directory by every test process. The host still runs in the
+/// kill-on-close job object of the [`WinFspHost`] this process holds, so a
+/// test process killed outright takes its host with it (only the directory
+/// is then left behind). Every `ah sandbox` a test starts is handed its
+/// control path (`AGENTHARBORFS_CONTROL_PATH`), and a child given one neither
+/// spawns nor joins a host of its own.
+fn process_host() -> Option<std::sync::Arc<ProcessHost>> {
+    static HOST: std::sync::Mutex<std::sync::Weak<ProcessHost>> =
+        std::sync::Mutex::new(std::sync::Weak::new());
+    let mut current = HOST.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(host) = current.upgrade() {
+        return Some(host);
+    }
+    let root = match tempfile::Builder::new().prefix("ah-afs-test-host-").tempdir() {
+        Ok(root) => root,
+        Err(e) => {
+            tracing::warn!("[skip] no directory for the test's AgentHarborFS host: {e}");
+            return None;
         }
-    })
-    .as_ref()
+    };
+    // The overlay's lower root the per-user host derived from this
+    // process's working directory: the repository.
+    let workspace = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .canonicalize()
+        .ok()?;
+    let backstore = root.path().join("backstore");
+    let args = [
+        std::ffi::OsString::from("--workspace-root"),
+        workspace.into_os_string(),
+        std::ffi::OsString::from("--backstore-root"),
+        backstore.into_os_string(),
+    ];
+    match ah_fs_snapshots::winfsp_host::WinFspHost::start_with_args(
+        &root.path().join("mount"),
+        ah_fs_snapshots::winfsp_host::DEFAULT_READY_TIMEOUT,
+        &args,
+    ) {
+        Ok(host) => {
+            let host = std::sync::Arc::new(ProcessHost {
+                control_path: host.control_path(),
+                host: Some(host),
+                root: Some(root),
+            });
+            *current = std::sync::Arc::downgrade(&host);
+            Some(host)
+        }
+        Err(e) => {
+            tracing::warn!("[skip] WinFsp host start failed: {e:#}");
+            None
+        }
+    }
 }
 
 /// [`process_host`]'s host and the directory holding its mount point and
-/// backstore.
+/// backstore. Dropped with the last lease: the host is stopped (its drop
+/// waits for it to exit, which releases the mount) before the directory is
+/// removed.
 struct ProcessHost {
-    host: ah_fs_snapshots::winfsp_host::WinFspHost,
-    _root: tempfile::TempDir,
+    control_path: PathBuf,
+    host: Option<ah_fs_snapshots::winfsp_host::WinFspHost>,
+    root: Option<tempfile::TempDir>,
+}
+
+impl Drop for ProcessHost {
+    fn drop(&mut self) {
+        drop(self.host.take());
+        let Some(root) = self.root.take() else {
+            return;
+        };
+        // A host still serving its mount (one that did not exit when its
+        // drop terminated it) keeps the directory: removing it would walk
+        // into the mounted volume.
+        if self.control_path.exists() {
+            tracing::warn!(
+                "the test's AgentHarborFS host still serves {}; leaving its directory {}",
+                self.control_path.display(),
+                root.keep().display()
+            );
+            return;
+        }
+        // The mount point can outlive the host's exit by a moment while
+        // WinFsp tears the volume down.
+        let root = root.keep();
+        for attempt in 0..50 {
+            match std::fs::remove_dir_all(&root) {
+                Ok(()) => return,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+                Err(error) if attempt == 49 => {
+                    tracing::warn!(
+                        "could not remove the test's AgentHarborFS host directory {}: {error}",
+                        root.display()
+                    );
+                }
+                Err(_) => std::thread::sleep(std::time::Duration::from_millis(100)),
+            }
+        }
+    }
 }
 
 /// Create a fresh git repo in a temp dir and return its absolute path.
@@ -429,7 +537,7 @@ fn run_sandbox_with_env(
     assert_network_posture_matches_probe(bash_cmd, network);
     let bash = resolve_test_bash();
     let script_file = BashScript::new(bash_cmd);
-    let mut cmd = Command::new(ah);
+    let mut cmd = ah_command(ah);
     cmd.args(["sandbox", "--fs-snapshots", provider]);
     cmd.args(network.cli_args());
     cmd.arg("--")
@@ -7358,7 +7466,7 @@ fn e2e_windows_sandbox_interpose_volume_device_spellings_do_not_escape() {
         );
 
         let script_file = BashScript::new(&bash_cmd);
-        let mut cmd = Command::new(&ah);
+        let mut cmd = ah_command(&ah);
         cmd.args(["sandbox", "--fs-snapshots", "agentharborfs-interpose"])
             .arg("--blacklist")
             .arg(blacklist.path())
@@ -7587,7 +7695,7 @@ fn e2e_windows_sandbox_interpose_drive_alias_and_junction_cannot_escape() {
         );
 
         let script_file = BashScript::new(&bash_cmd);
-        let mut cmd = Command::new(&ah);
+        let mut cmd = ah_command(&ah);
         cmd.args(["sandbox", "--fs-snapshots", "agentharborfs-interpose"])
             .arg("--blacklist")
             .arg(blacklist.path())
@@ -7895,7 +8003,7 @@ fn e2e_windows_sandbox_interpose_short_name_spellings_classify_like_long_ones() 
     let ah = ah_binary_path();
     let bash = resolve_test_bash();
     let script_file = BashScript::new(&bash_cmd);
-    let mut cmd = Command::new(&ah);
+    let mut cmd = ah_command(&ah);
     cmd.args(["sandbox", "--fs-snapshots", "agentharborfs-interpose"])
         .arg("--blacklist")
         .arg(&secret)
@@ -9307,7 +9415,7 @@ fn run_link_probe_matrix_with(
             continue;
         }
         let fixture = link_probe_fixture(base);
-        let mut cmd = Command::new(&ah);
+        let mut cmd = ah_command(&ah);
         cmd.args(["sandbox", "--fs-snapshots", provider])
             .arg("--mount-rw")
             .arg(fixture.carveout.path())
@@ -10071,7 +10179,7 @@ fn run_drive_alias_session(
     );
 
     let script_file = BashScript::new(&script);
-    let mut cmd = Command::new(&ah);
+    let mut cmd = ah_command(&ah);
     cmd.args(["sandbox", "--fs-snapshots", session.provider])
         .arg("--mount-rw")
         .arg(fixture.carveout.path())
@@ -10467,7 +10575,7 @@ fn e2e_windows_sandbox_drive_aliases_are_refused_without_the_device_map() {
         ws_a = bash_single_quote(&format!(r"{ws}\a")),
     );
     let script_file = BashScript::new(&script);
-    let mut cmd = Command::new(&ah);
+    let mut cmd = ah_command(&ah);
     cmd.args(["sandbox", "--fs-snapshots", "agentharborfs-interpose"])
         .arg("--")
         .args(script_file.argv(&bash))
@@ -10709,7 +10817,7 @@ fn e2e_windows_sandbox_redirected_drives_report_their_host_volume() {
             probe = bash_single_quote(&path_for_bash(&probe))
         );
         let script_file = BashScript::new(&script);
-        let mut cmd = Command::new(&ah);
+        let mut cmd = ah_command(&ah);
         cmd.args(["sandbox", "--fs-snapshots", provider])
             .arg("--mount-rw")
             .arg(fixture.carveout.path())
@@ -11054,7 +11162,7 @@ fn e2e_windows_sandbox_file_identity_is_the_objects() {
             ws_sub3 = q(&ws_dir.join("sub").join("three.txt")),
         );
         let script_file = BashScript::new(&script);
-        let mut cmd = Command::new(&ah);
+        let mut cmd = ah_command(&ah);
         cmd.args(["sandbox", "--fs-snapshots", provider])
             .arg("--mount-rw")
             .arg(carveout.path());
@@ -11389,7 +11497,7 @@ fn e2e_windows_sandbox_a_passed_handle_reports_its_owners_identity() {
             new = q(&new),
         );
         let script_file = BashScript::new(&script);
-        let mut cmd = Command::new(&ah);
+        let mut cmd = ah_command(&ah);
         cmd.args(["sandbox", "--fs-snapshots", provider, "--"])
             .args(script_file.argv(&bash))
             .env("AGENTHARBORFS_CONTROL_PATH", &control_path)
@@ -11589,7 +11697,7 @@ fn e2e_windows_sandbox_a_link_opened_as_itself_is_the_link_in_every_process_it_i
             items = items.join(" "),
         );
         let script_file = BashScript::new(&script);
-        let mut cmd = Command::new(&ah);
+        let mut cmd = ah_command(&ah);
         cmd.args(["sandbox", "--fs-snapshots", provider])
             .arg("--")
             .args(script_file.argv(&bash))
@@ -11834,7 +11942,7 @@ fn e2e_windows_sandbox_a_handle_given_up_leaves_nothing_at_its_value() {
             other = bash_single_quote(&other.to_string_lossy()),
         );
         let script_file = BashScript::new(&script);
-        let mut cmd = Command::new(&ah);
+        let mut cmd = ah_command(&ah);
         cmd.args(["sandbox", "--fs-snapshots", provider, "--"])
             .args(script_file.argv(&bash))
             .env("AGENTHARBORFS_CONTROL_PATH", &control_path)
@@ -12119,7 +12227,7 @@ fn e2e_windows_sandbox_a_delete_pending_on_a_passed_handle_completes_at_its_last
             dir = bash_single_quote(&workspace.path().to_string_lossy()),
         );
         let script_file = BashScript::new(&script);
-        let mut cmd = Command::new(&ah);
+        let mut cmd = ah_command(&ah);
         cmd.args(["sandbox", "--fs-snapshots", provider, "--"])
             .args(script_file.argv(&bash))
             .env("AGENTHARBORFS_CONTROL_PATH", &control_path)
@@ -12487,7 +12595,7 @@ fn delete_pending_reads_as_on_the_host(test: &str, place: DeletePendingPlace) {
             dir = bash_single_quote(&objects.to_string_lossy()),
         );
         let script_file = BashScript::new(&script);
-        let mut cmd = Command::new(&ah);
+        let mut cmd = ah_command(&ah);
         cmd.args(["sandbox", "--fs-snapshots", provider]);
         if place == DeletePendingPlace::Carveout {
             cmd.arg("--mount-rw").arg(carveout.path());
@@ -12938,7 +13046,7 @@ fn e2e_windows_sandbox_a_link_already_in_the_workspace_is_followed_in_the_branch
             ids = identity_args.join(" "),
         );
         let script_file = BashScript::new(&script);
-        let mut cmd = Command::new(&ah);
+        let mut cmd = ah_command(&ah);
         cmd.args(["sandbox", "--fs-snapshots", provider])
             .arg("--")
             .args(script_file.argv(&bash))
@@ -13259,7 +13367,7 @@ fn e2e_windows_sandbox_a_workspace_directory_is_removed_only_when_empty() {
             probe = bash_single_quote(&path_for_bash(&probe)),
         );
         let script_file = BashScript::new(&script);
-        let mut cmd = Command::new(&ah);
+        let mut cmd = ah_command(&ah);
         cmd.args(["sandbox", "--fs-snapshots", provider])
             .arg("--")
             .args(script_file.argv(&bash))
@@ -13571,7 +13679,7 @@ fn e2e_windows_sandbox_a_removed_workspace_object_stays_removed() {
         let rd = workspace.path().join("rd");
         make_tree(&rd);
         let script_file = BashScript::new(&script(&probe, &rd));
-        let mut cmd = Command::new(&ah);
+        let mut cmd = ah_command(&ah);
         cmd.args(["sandbox", "--fs-snapshots", provider])
             .arg("--")
             .args(script_file.argv(&bash))
@@ -13893,7 +14001,7 @@ fn e2e_windows_sandbox_a_name_taken_from_the_workspace_is_a_new_object() {
         let rd = workspace.path().join("rd");
         make_tree(&rd);
         let script_file = BashScript::new(&script(&probe, &rd));
-        let mut cmd = Command::new(&ah);
+        let mut cmd = ah_command(&ah);
         cmd.args(["sandbox", "--fs-snapshots", provider])
             .arg("--")
             .args(script_file.argv(&bash))
@@ -14174,7 +14282,7 @@ fn e2e_windows_sandbox_a_missing_path_is_told_from_a_missing_name() {
             probe = bash_single_quote(&path_for_bash(&probe)),
         );
         let script_file = BashScript::new(&script);
-        let mut cmd = Command::new(&ah);
+        let mut cmd = ah_command(&ah);
         cmd.args(["sandbox", "--fs-snapshots", provider])
             .arg("--")
             .args(script_file.argv(&bash))
@@ -14346,7 +14454,7 @@ fn e2e_windows_sandbox_roots_on_two_drives_run_like_one() {
             ws_file = q(&format!(r"{ws}\from_sandbox.txt")),
         );
         let script_file = BashScript::new(&script);
-        let mut cmd = Command::new(&ah);
+        let mut cmd = ah_command(&ah);
         cmd.args(["sandbox", "--fs-snapshots", provider])
             .arg("--mount-rw")
             .arg(fixture.carveout.path())
@@ -14428,7 +14536,7 @@ fn e2e_windows_sandbox_roots_on_two_drives_run_like_one() {
     {
         let label = "interpose/blacklist-only/cmd";
         let fixture = drive_alias_fixture(None, Some(second.as_path()));
-        let mut cmd = Command::new(&ah);
+        let mut cmd = ah_command(&ah);
         cmd.args(["sandbox", "--fs-snapshots", "agentharborfs-interpose"])
             .arg("--blacklist")
             .arg(fixture.blacklist.path())
@@ -14717,7 +14825,7 @@ fn e2e_windows_sandbox_replacing_a_file_behaves_as_on_the_host() {
         script.push_str("echo REPLACE_PROBE_DONE");
 
         let script_file = BashScript::new(&script);
-        let mut cmd = Command::new(&ah);
+        let mut cmd = ah_command(&ah);
         cmd.args(["sandbox", "--fs-snapshots", provider])
             .arg("--mount-rw")
             .arg(carveout.path())
@@ -14977,7 +15085,7 @@ fn e2e_windows_sandbox_an_open_reports_what_it_did_as_on_the_host() {
         script.push_str("echo OPEN_PROBE_DONE");
 
         let script_file = BashScript::new(&script);
-        let mut cmd = Command::new(&ah);
+        let mut cmd = ah_command(&ah);
         cmd.args(["sandbox", "--fs-snapshots", provider])
             .arg("--mount-rw")
             .arg(carveout.path())
@@ -15172,7 +15280,7 @@ fn e2e_windows_sandbox_a_crt_open_is_the_open_it_makes_on_the_host() {
             bash_single_quote(&dir.to_string_lossy()),
         );
         let script_file = BashScript::new(&script);
-        let mut cmd = Command::new(&ah);
+        let mut cmd = ah_command(&ah);
         cmd.args(["sandbox", "--fs-snapshots", provider])
             .arg("--")
             .args(script_file.argv(&bash))
@@ -15374,7 +15482,7 @@ fn e2e_windows_sandbox_a_createfile2_open_does_what_its_parameters_ask() {
             bash_single_quote(&dir.to_string_lossy()),
         );
         let script_file = BashScript::new(&script);
-        let mut cmd = Command::new(&ah);
+        let mut cmd = ah_command(&ah);
         cmd.args(["sandbox", "--fs-snapshots", provider])
             .arg("--")
             .args(script_file.argv(&bash))
@@ -15748,7 +15856,7 @@ fn e2e_windows_sandbox_files_report_and_keep_their_attributes() {
         script.push_str("echo ATTR_PROBE_DONE");
 
         let script_file = BashScript::new(&script);
-        let mut cmd = Command::new(&ah);
+        let mut cmd = ah_command(&ah);
         cmd.args(["sandbox", "--fs-snapshots", provider])
             .arg("--mount-rw")
             .arg(carveout.path())
@@ -15958,7 +16066,7 @@ fn e2e_windows_sandbox_an_overlay_cache_open_behaves_as_on_the_host() {
         script.push_str("; echo OPEN_PROBE_DONE");
 
         let script_file = BashScript::new(&script);
-        let mut cmd = Command::new(&ah);
+        let mut cmd = ah_command(&ah);
         cmd.args(["sandbox", "--fs-snapshots", provider])
             .arg("--overlay")
             .arg(cache.path())
@@ -16559,7 +16667,7 @@ fn e2e_windows_sandbox_a_query_by_name_reports_what_the_host_does() {
                 session_items.iter().map(|i| bash_single_quote(i)).collect::<Vec<_>>().join(" "),
         );
         let script_file = BashScript::new(&script);
-        let mut cmd = Command::new(&ah);
+        let mut cmd = ah_command(&ah);
         cmd.args(["sandbox", "--fs-snapshots", provider])
             .arg("--mount-rw")
             .arg(carveout.path())
@@ -17099,7 +17207,7 @@ fn e2e_windows_sandbox_a_directory_is_listed_when_read_not_when_opened() {
             root = q(root),
         );
         let script_file = BashScript::new(&script);
-        let mut cmd = Command::new(&ah);
+        let mut cmd = ah_command(&ah);
         cmd.args(["sandbox", "--fs-snapshots", provider])
             .arg("--")
             .args(script_file.argv(&bash))
@@ -17586,7 +17694,7 @@ fn rename_matrix_against_the_host(test: &str, outside: bool) {
         }
         script.push_str("echo RENAME_PROBE_DONE");
         let script_file = BashScript::new(&script);
-        let mut cmd = Command::new(&ah);
+        let mut cmd = ah_command(&ah);
         cmd.args(["sandbox", "--fs-snapshots", provider])
             .arg("--mount-rw")
             .arg(carveout.path())
@@ -18174,7 +18282,7 @@ fn e2e_windows_sandbox_listings_report_what_an_open_reports() {
             dots_args.iter().map(|a| bash_single_quote(a)).collect::<Vec<_>>().join(" "),
         );
         let script_file = BashScript::new(&script);
-        let mut cmd = Command::new(&ah);
+        let mut cmd = ah_command(&ah);
         cmd.args(["sandbox", "--fs-snapshots", provider])
             .arg("--mount-rw")
             .arg(carveout.path())
@@ -18418,7 +18526,7 @@ fn e2e_windows_sandbox_session_leaves_the_host_workspace_root_untouched() {
             );
             // Joined below, before this guard of the script file goes.
             let script_file = BashScript::new(&script);
-            let mut cmd = Command::new(&ah);
+            let mut cmd = ah_command(&ah);
             cmd.args(["sandbox", "--fs-snapshots", provider])
                 .arg("--mount-rw")
                 .arg(signals.path())

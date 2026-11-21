@@ -24,6 +24,10 @@
       # file for why not all of util-linux).
       flockOnly = import ./flock-only.nix { inherit pkgs; };
 
+      # Pester 5 for the Windows install script's unit tests under pwsh
+      # (tests/install-script-windows); exported as AH_PESTER_MODULE below.
+      pester = import ./pester.nix { inherit pkgs; };
+
       # Use the regular nixpkgs input from nixos-modules for packages that require Swift
       # The current pkgs comes from nixpkgs-unstable which may have versions not in cache
       # See: https://github.com/NixOS/nixpkgs/pull/350674 (mpv Swift requirement)
@@ -659,6 +663,9 @@
         if isLinux then
           ''
             ${detectChromiumRevision}
+            # The Pester module the Windows install script's unit tests
+            # import (just test-install-script-windows-unit; nix/pester.nix).
+            export AH_PESTER_MODULE="${pester}/Pester.psd1"
             export PLAYWRIGHT_LAUNCH_OPTIONS_EXECUTABLE_PATH="${pkgs.playwright-driver.browsers}/chromium-$CHROMIUM_REV/chrome-linux64/chrome"
             export PLAYWRIGHT_CHROMIUM_EXECUTABLE="${pkgs.playwright-driver.browsers}/chromium-$CHROMIUM_REV/chrome-linux64/chrome"
             export PUPPETEER_EXECUTABLE_PATH="${pkgs.chromium}/bin/chromium"

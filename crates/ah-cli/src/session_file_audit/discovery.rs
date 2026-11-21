@@ -49,7 +49,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-use ah_agents::agy_session::source::{AgyDataRoots, AgyResolveOptions};
+use ah_agents::agy_session::source::{AgyDataRoots, AgyResolveOptions, running_agy_data_roots};
 use ah_agents::copilot_chat_session;
 use ah_agents::cursor_session::{self, CursorSourceKind};
 use ah_agents::session_pollution::{PollutionFacts, PollutionRoots, TestPollution};
@@ -88,6 +88,21 @@ pub(crate) struct StoreLocations {
 }
 
 impl StoreLocations {
+    /// The invoking user's own stores, as both `ah session-file audit`
+    /// (without `--root`) and `ah session import` discover them: under the
+    /// native agent store home
+    /// ([`ah_core::user_home::resolve_native_agent_store_home`]: `USERPROFILE`
+    /// on Windows, whatever `HOME` says, and `$HOME` on unix), honoring the
+    /// agents' store-relocating variables.
+    pub(crate) fn of_invoking_user() -> anyhow::Result<Self> {
+        use anyhow::Context as _;
+        Ok(Self {
+            home: ah_core::user_home::resolve_native_agent_store_home()
+                .context("cannot determine the home directory")?,
+            honor_environment: true,
+        })
+    }
+
     /// `variable` from the process environment, when it is honored.
     fn env_var(&self, variable: &str) -> Option<OsString> {
         self.honor_environment.then(|| std::env::var_os(variable)).flatten()
@@ -191,7 +206,16 @@ impl StoreLocations {
 
     fn agy_roots(&self) -> AgyDataRoots {
         if self.honor_environment {
-            AgyDataRoots::for_current_user(&[])
+            // `agy`'s own rule (`gemini_dir_for_current_user`: `GEMINI_DIR`,
+            // else `~/.gemini`), with `~` this discovery's home rather than
+            // the profile's known folder, so every store is read under one
+            // home.
+            let gemini_dir = self
+                .env_var("GEMINI_DIR")
+                .filter(|dir| !dir.is_empty())
+                .map_or_else(|| self.home.join(".gemini"), PathBuf::from);
+            let process_roots = running_agy_data_roots(&gemini_dir);
+            AgyDataRoots::from_parts(Some(&gemini_dir), &[], process_roots)
         } else {
             AgyDataRoots::from_parts(Some(&self.home.join(".gemini")), &[], Vec::new())
         }

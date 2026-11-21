@@ -435,7 +435,7 @@
 
 *** Deliverables
     - [-] Dashboard registry in the daemon (lease, liveness by pid and start time, primary selection, =ah tui --primary=), per user, attested clients only.
-      Done: the registry as a pure state machine (=crates/ah-desktop-focus/src/dashboard_registry.rs=: register, renew, claim, release, reap, primary; clock and process table as parameters). Open: holding it in the daemon, its socket requests, =ah tui --primary=.
+      Done: the registry as a pure state machine (=crates/ah-desktop-focus/src/dashboard_registry.rs=: register, renew, claim, release, deregister, reap, primary; clock and process table as parameters). Held in the daemon (=crates/ah-server/src/dashboards.rs=, one shared =DashboardService=; the =Dashboard= control request with the =register=, =renew=, =claim= and =primary= operations of =crates/ah-core/src/dashboard_wire.rs=): the daemon chooses the id, takes the pid and uid from the connection's kernel peer credentials and the start time from the process table, binds the registration to its connection and drops it when that closes. Each local dashboard registers on its own connection and renews every 3 s (=crates/ah-cli/src/dashboard_lease.rs=); =ah tui --primary= is passed to the dashboard process, which claims. Open: Windows has no start-time reader, so registration there is refused (=process-unknown=).
     - [ ] =OpenTarget= delivery to the dashboard (follow view, limits page, joiner) before any focus.
       Prepared: the Electron parser takes =tuiAvailable= (default =false=, so =surface=tui= still falls back to the app with a notice), and the Rust mirror =crates/ah-link-surface= makes the same surface decision from one shared fixture table. Open: asking the registry and delivering the target.
     - [-] =HostWindowLocator= with macOS, Windows, X11 and compositor-specific Wayland implementations, the tmux-client walk and title beacon; =pid= and =windowId= in the window listing and an =ah desktop focus-window= verb (macOS through the daemon and its grant).
@@ -447,6 +447,10 @@
     - test_name: primary selection
       file: crates/ah-desktop-focus/tests/dashboard_registry.rs
       description: Pure function over a registry table with a fake clock: earliest local live, remote-only, promotion, lease expiry, pid reuse, claims, two uids, unattested claim refused. (Moved from =crates/ah-tui= to the crate the daemon and the TUI both use.)
+      status: passing
+    - test_name: dashboard registry over the control socket
+      file: crates/ah-server/tests/dashboard_registry_rpc.rs, crates/ah-cli/src/dashboard_lease.rs (tests), crates/ah-cli/src/tui.rs (=--primary= tests)
+      description: Real socket, real peer credentials and process table: the first local dashboard is primary with the kernel's pid; local beats an earlier remote; a claim holds until the claimant's connection closes, then the earliest live is primary at once; another connection cannot renew or claim; an unattested peer and a sandboxed process are refused; no registry answers =unconfigured=; an undecodable operation is a bad request. The session kind from the environment; =--primary= parses and reaches the dashboard command.
       status: passing
     - test_name: host window location
       file: crates/ah-desktop-focus/tests/locator_fixtures.rs

@@ -1151,6 +1151,27 @@ test-nsp10-session-guest:
     cargo build -p ah-cli --bin ah
     AH_BIN="${CARGO_TARGET_DIR:-target}/debug/ah" ./tests/nsp10-session-guest/run.sh
 
+# NSP7: a prepared starting point delivered as a bundle to a plain local VM
+# (Ubuntu 24.04 cloud image under QEMU/KVM, nothing of Agent Harbor in it):
+# the Reprobuild backend's delivery bundles, built with the dev shell's
+# packaged `repro` (crates/ah-reprobuild-cache/tests/nsp7_bundle_delivery.rs).
+# Needs /dev/kvm, Nix and the cloud image (~600 MB, cached under the
+# target directory's tmp/nsp7, or AH_NSP7_BASE_IMAGE). The tests run in a
+# transient user service, not under this shell: a build under a preload shim
+# (Agent Harbor's command trace shim re-adds itself to every child) records
+# the shim as an input, and no record made there matches anywhere else.
+# Pass a test name to run one; the tests run one at a time (one VM each).
+[positional-arguments]
+test-nsp7-bundle-delivery *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    env_file="$(mktemp)"
+    trap 'rm -f "$env_file"' EXIT
+    export -p | grep -v -e ' LD_PRELOAD=' >"$env_file"
+    systemd-run --user --pipe --wait --quiet --collect --working-directory="{{root-dir}}" \
+      bash -c '. "$0"; unset LD_PRELOAD; export AH_NSP7_VM_GATE=1; exec just test-rust-package-focused ah-reprobuild-cache -j 1 --test nsp7_bundle_delivery "${@:1}"' \
+      "$env_file" "$@"
+
 # Fleet-Connect M13: the two-machine acceptance gate.
 #
 # Runs the whole story on real components — a real server, two real per-user
@@ -4788,6 +4809,26 @@ test-nix-bundler-release-outputs:
 test-appimage-activation-channel-retired:
     @python3 -I "{{root-dir}}/tests/appimage_activation_channel_retired_test.py"
 
+# The Windows install script, install/install.ps1 (IS-M11): Pester 5 under pwsh
+# on Linux, with the Windows-only commands mocked behind the script's seams.
+# Needs the dev shell (pwsh, and AH_PESTER_MODULE from nix/pester.nix).
+test-install-script-windows-unit:
+    @pwsh -NoProfile -NonInteractive -File "{{root-dir}}/tests/install-script-windows/run-tests.ps1"
+
+# /windows of the bundle is the PowerShell script (IS-M11): the bundler's
+# install.ps1 and _redirects, or, with --base-url URL [--dist DIR], a live
+# deployment. Needs pwsh (the dev shell).
+#   just test-install-script-windows-served
+#   just test-install-script-windows-served --base-url https://install.agent-harbor.com
+test-install-script-windows-served *ARGS:
+    @python3 -I "{{root-dir}}/tests/install_script_windows_served_test.py" {{ARGS}}
+
+# The release's Windows signing gate and the channel 3 upload of the signed
+# MSIs (IS-M11): scripts/windows-signing-gate.sh and
+# scripts/upload-windows-cloudflare.sh, with a fake rclone. No network.
+test-windows-release-publishing:
+    @"{{root-dir}}/tests/windows-release-publishing-test"
+
 # Validate that the install script refuses an Intel Mac and requests the arm64 DMG on Apple Silicon.
 test-install-script-intel-macos:
     @"{{root-dir}}/tests/install-script-intel-macos-test"
@@ -4842,9 +4883,10 @@ test-install-script-nix-route:
 test-install-script-release-contract:
     @"{{root-dir}}/tests/install-script-release-contract-test"
 
-# README.md, the docs site and docs/ name only install routes that exist: no
-# github:agent-harbor/agent-harbor flake, get.agent-harbor.com/sh, Cachix,
-# install-nix.sh, old Homebrew taps, Scoop or Winget (IS-M8). Reads the tree.
+# README.md, llms.txt, llms-full.txt, every public site under apps/ and docs/
+# name only install routes that exist: no github:agent-harbor/agent-harbor
+# flake, get.agent-harbor.com/sh, Cachix, install-nix.sh, old Homebrew taps,
+# Scoop, Winget or the irm line (IS-M8). Reads the tree.
 test-public-pages-stale-routes:
     @python3 -I "{{root-dir}}/tests/public_pages_stale_routes_test.py"
 

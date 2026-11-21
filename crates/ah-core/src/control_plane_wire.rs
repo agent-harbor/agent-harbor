@@ -869,6 +869,30 @@ impl std::fmt::Debug for MintDesktopCapabilityResponse {
     }
 }
 
+/// M11 (AUL-AREQ2): a request about the primary TUI dashboard
+/// (`specs/Handling-AH-URL-Scheme.md` § "The primary dashboard"). `op_json` is
+/// a JSON [`crate::dashboard_wire::DashboardOp`]. A dashboard registers on a
+/// connection of its own and keeps it open: the daemon takes the dashboard's
+/// pid from that connection's kernel peer credentials, and drops the
+/// registration when the connection closes.
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct DashboardRequest {
+    pub request_id: u64,
+    pub op_json: Vec<u8>,
+}
+
+/// Reply to [`DashboardRequest`]. `ok` carries the operation's JSON result in
+/// `result_json` (empty for an operation without one). A refusal carries a
+/// stable `code` (`dashboard_wire::CODE_*`) and a human `message`.
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct DashboardResponse {
+    pub request_id: u64,
+    pub ok: bool,
+    pub code: Vec<u8>,
+    pub message: Vec<u8>,
+    pub result_json: Vec<u8>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
 pub struct SubscribeAckResponse {
     pub request_id: u64,
@@ -943,6 +967,8 @@ pub enum ControlRequest {
     QueueWrite(QueueWriteWireRequest),
     // AQ6: a directly launched sandboxed agent's browser session. Appended.
     MintBrowserSession(MintBrowserSessionRequest),
+    // M11 (AUL-AREQ2): the primary dashboard registry. Appended.
+    Dashboard(DashboardRequest),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
@@ -1003,6 +1029,8 @@ pub enum ControlResponse {
     QueueWrite(QueueWriteWireResponse),
     // AQ6: the reply to `MintBrowserSession`. Appended.
     MintBrowserSession(MintBrowserSessionResponse),
+    // M11 (AUL-AREQ2): the reply to `Dashboard`. Appended.
+    Dashboard(DashboardResponse),
 }
 
 impl ControlRequest {
@@ -1045,6 +1073,7 @@ impl ControlRequest {
             ControlRequest::GetFleetEnrollments(r) => r.request_id,
             ControlRequest::QueueWrite(r) => r.request_id,
             ControlRequest::MintBrowserSession(r) => r.request_id,
+            ControlRequest::Dashboard(r) => r.request_id,
         }
     }
 
@@ -1232,6 +1261,23 @@ mod tests {
     /// AQ6: a direct launch's browser session request round-trips, is
     /// appended after every earlier variant, and its reply never renders the
     /// environment that carries the token.
+    #[tokio::test]
+    async fn dashboard_request_and_response_round_trip() {
+        round_trip_request(ControlRequest::Dashboard(DashboardRequest {
+            request_id: 41,
+            op_json: br#"{"op":"primary"}"#.to_vec(),
+        }))
+        .await;
+        round_trip_response(ControlResponse::Dashboard(DashboardResponse {
+            request_id: 41,
+            ok: false,
+            code: b"not-live".to_vec(),
+            message: b"that dashboard is gone".to_vec(),
+            result_json: Vec::new(),
+        }))
+        .await;
+    }
+
     #[tokio::test]
     async fn mint_browser_session_round_trips_and_debug_redacts_the_env() {
         let request = ControlRequest::MintBrowserSession(MintBrowserSessionRequest {

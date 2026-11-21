@@ -598,8 +598,9 @@ struct WaitBase {
     mark: i64,
 }
 
-/// A session with no wait-state row, for tests that fold a recording alone.
-#[cfg(test)]
+/// A session with no wait-state row, for tests that fold a recording alone
+/// (today only Unix ones, which make a recording unreadable by its mode).
+#[cfg(all(test, unix))]
 const NO_WAIT_ROW: WaitBase = WaitBase {
     version: None,
     mark: 0,
