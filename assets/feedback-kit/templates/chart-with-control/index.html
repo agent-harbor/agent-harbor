@@ -1,0 +1,115 @@
+<!doctype html>
+<!--
+Copyright 2026 Schelling Point Labs Inc
+SPDX-License-Identifier: AGPL-3.0-only
+
+Feedback-kit template: a chart with a control (specs/Agent-Feedback.md § The
+feedback kit). A slider picks a value; the chart marks it and the readout
+follows; "Use this budget" submits the named fields, typed. Start here for
+any "pick a number while seeing its effect" question. Replace the
+measurements and the labels; keep the structure.
+-->
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self' 'unsafe-inline' data: blob: https:; connect-src 'self'; frame-src 'self' https:; form-action 'none'; base-uri 'none'"
+    />
+    <title>Memory budget</title>
+    <link rel="stylesheet" href="/api/v1/feedback-kit.css" />
+    <script src="/api/v1/feedback-client.js"></script>
+  </head>
+  <body>
+    <form class="ah-stack">
+      <div>
+        <h2>How much memory may the indexer use?</h2>
+        <p class="ah-muted">
+          Measured on the staging corpus: more memory caches more of the index, so throughput rises
+          until the working set fits (about 2 GiB), while the cost keeps growing.
+        </p>
+      </div>
+
+      <div id="plot"></div>
+
+      <label>
+        Memory budget: <output id="budget-value">1024 MiB</output>
+        <input
+          id="budget"
+          name="memoryBudgetMb"
+          type="range"
+          min="256"
+          max="4096"
+          step="128"
+          value="1024"
+        />
+      </label>
+
+      <div class="ah-grid" style="--ah-grid-min: 160px">
+        <div class="ah-card">
+          <small>Throughput</small>
+          <div><output id="rate">0</output> docs/s</div>
+        </div>
+        <div class="ah-card">
+          <small>Cost</small>
+          <div>$<output id="cost">0</output> a day</div>
+        </div>
+      </div>
+
+      <label>
+        A note for the agent (optional)
+        <textarea name="note" rows="2" placeholder="e.g. keep it under $15 a day"></textarea>
+      </label>
+
+      <div class="ah-actions">
+        <button type="button" data-ah-cancel>Not now</button>
+        <button type="submit" data-ah-submit>Use this budget</button>
+      </div>
+    </form>
+
+    <script>
+      // The measurements: throughput saturates once the working set fits;
+      // the cost grows with the reserved memory.
+      function throughput(mb) {
+        return Math.round(1800 * (1 - Math.exp(-mb / 700)) + 0.02 * mb);
+      }
+      function cost(mb) {
+        return Math.round((1.2 + mb * 0.0042) * 100) / 100;
+      }
+      var budgets = [];
+      for (var mb = 256; mb <= 4096; mb += 128) budgets.push(mb);
+
+      var slider = document.getElementById('budget');
+      function spec(selected) {
+        return {
+          type: 'line',
+          x: budgets,
+          xLabel: 'memory budget (MiB)',
+          yLabel: 'docs/s · $/day ×100',
+          series: [
+            { name: 'Throughput (docs/s)', values: budgets.map(throughput) },
+            {
+              name: 'Cost ($/day ×100)',
+              values: budgets.map(function (b) {
+                return cost(b) * 100;
+              }),
+              dashed: true,
+            },
+          ],
+          markers: [{ x: selected, label: selected + ' MiB' }],
+        };
+      }
+      var chart = AhFeedback.chart(document.getElementById('plot'), spec(Number(slider.value)));
+      function update() {
+        var selected = Number(slider.value);
+        chart.update(spec(selected));
+        document.getElementById('budget-value').textContent = selected + ' MiB';
+        document.getElementById('rate').textContent = throughput(selected);
+        document.getElementById('cost').textContent = cost(selected).toFixed(2);
+      }
+      slider.addEventListener('input', update);
+      update();
+    </script>
+  </body>
+</html>

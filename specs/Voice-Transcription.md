@@ -1,0 +1,241 @@
+---
+title: Voice Transcription and Correction
+status: Draft
+last_updated: 2026-11-21
+---
+
+# Voice Transcription and Correction
+
+<!-- cspell:words ASR -->
+
+> **Status:** ☐ Planned; the prompt contract (Stage 1) carries the measured findings of the
+> voice prototypes.
+
+## Summary
+
+Turns an utterance into the text the user meant. Speech recognition runs with a **context prompt**
+— the identifiers the user is most likely to say on the surface they are using — and **domain
+correction** then fixes the project terms recognition still gets wrong, recording each change so
+the [read-back](Voice-Read-Back.md) can show it. Every voice surface and every call uses this
+stage; backends are in [Voice Backend System](Voice-Backend-System.md).
+
+_This spec was split out of [Voice Channel](Voice-Channel.md) on 2026-11-21, approved 2026-11-21
+by Zahary Karadjov. Stages 1 and 2 and the provider interface moved here verbatim, apart from the
+approved changes to Stage 1, the contextual pass and gaze ranking._
+
+## Goals
+
+- A context prompt for every surface: a call's brief, a review's visible changes, a dictation's
+  workspace identifiers.
+- Identifier recall measured and reported per correction strategy and per surface prompt.
+- Every correction recorded, so the read-back can show it.
+
+## Non-Goals
+
+- What the utterance is for: see [Voice Dictation Intents](Voice-Dictation-Intents.md).
+- Reading back what was understood: see [Voice Read-Back](Voice-Read-Back.md).
+- The ASR backends themselves: see [Voice Backend System](Voice-Backend-System.md).
+
+<a id="transcription-pipeline"></a>
+
+<a id="stage-1-automatic-speech-recognition-asr"></a>
+
+## Stage 1: Speech Recognition with a Context Prompt
+
+Raw audio to text. The ASR engine produces the best-effort transcription.
+The transcription `prompt`
+([`TranscriptionOptions`](#abstract-transcriptionprovider-trait)) carries the
+identifiers the user is most likely to say: a call's brief, a review's visible
+changes (those under the user's gaze first, [Eye Tracking](Eye-Tracking.md)), a
+dictation's workspace repositories, branches and spec titles, and the
+identifiers on screen when screen context is captured, so that identifiers the
+user reads aloud come back as written. In the voice prototypes the on-screen
+identifiers as the prompt cut the exact-identifier word error rate from 0.74 to 0.49 on
+40 identifier-heavy utterances, with no measurable latency (0.261 s without
+the prompt, 0.262 s with it); identifiers from another screen changed
+nothing. Recall of the identifiers was still 0.27, so Stage 2 remains needed.
+
+_From the voice prototypes' findings (SP5 in `PoC/voice-mode/findings-spec-proposals.md`); approved 2026-11-17 by Zahary Karadjov._
+
+## Stage 2: Domain Error Correction
+
+The key innovation. ASR engines fail on domain-specific terms because they are trained on general language. The correction stage uses the Semantic Index's vocabulary to fix these errors.
+
+### How It Works
+
+```typescript
+interface DomainErrorCorrector {
+  /** Correct domain-specific errors in a transcript. */
+  correct(transcript: string): Promise<CorrectionResult>;
+}
+
+interface CorrectionResult {
+  original: string;
+  corrected: string;
+  corrections: Correction[];
+}
+
+interface Correction {
+  original_span: [number, number];
+  original_text: string;
+  corrected_text: string;
+  confidence: number;
+  source: 'vocabulary' | 'phonetic' | 'context';
+}
+```
+
+### Correction Strategies
+
+**1. Vocabulary Matching**
+
+The Semantic Index maintains a vocabulary table of domain terms. The corrector checks each word/phrase against this vocabulary using:
+
+- Exact match (case-insensitive)
+- Edit distance (Levenshtein ≤ 2)
+- Phonetic similarity (Soundex/Metaphone)
+
+| ASR Output         | Domain Term     | Match Type            |
+| ------------------ | --------------- | --------------------- |
+| "agent office"     | "AgentHarborFS" | Phonetic              |
+| "a seep"           | "ACP"           | Phonetic              |
+| "fuse adapter"     | "FUSE adapter"  | Case correction       |
+| "bee and 25"       | "BM25"          | Phonetic + vocabulary |
+| "cube drant"       | "Qdrant"        | Phonetic              |
+| "sequel light"     | "SQLite"        | Vocabulary            |
+| "sequel light vec" | "sqlite-vec"    | Vocabulary            |
+
+**2. Context-Aware Correction**
+
+When vocabulary matching is ambiguous, the corrector uses the Semantic Index to disambiguate:
+
+```
+ASR: "check the snap shot provider"
+Candidates: "snapshot provider", "FS Snapshot Provider"
+
+Query Semantic Index for "snapshot provider" →
+  Top result: CLI-FS-Snapshot-Provider-Selection.md
+  → Correct to "FS Snapshot Provider"
+```
+
+**3. Compound Term Recognition**
+
+Domain terms are often multi-word. The corrector maintains n-gram patterns from the vocabulary:
+
+- "copy on write" → "Copy-on-Write"
+- "long horizon task" → "Long-Horizon Task"
+- "milestones dot org" → ".milestones.org"
+
+**4. Contextual Correction Pass**
+
+After strategies 1-3, a contextual pass may rewrite the transcript with a language model that is
+given the transcript, the correction candidates, and the surface's context (a call's brief, a
+review's visible changes and gaze context, the workspace identifiers). It returns `Correction`
+records like the other strategies, with `source: 'context'`, and never adds content the user did
+not say. It is off by default (`contextual_pass = false`) until its identifier recall and latency
+against strategies 1-3 are measured.
+
+**Gaze ranking.** With gaze context, a candidate term that occurs in an object the user looked at
+during the utterance ranks above an otherwise equal one ([Eye Tracking](Eye-Tracking.md)),
+weighted by the gaze record's `quality`.
+
+### Building the Domain Dictionary
+
+The domain dictionary is rebuilt whenever the Semantic Index updates:
+
+```
+1. Extract all unique terms from the vocabulary table.
+2. Add known acronyms and their expansions (ACP, AgentHarborFS, FTS5, etc.).
+3. Generate phonetic representations for each term.
+4. Build n-gram index for multi-word terms.
+5. Cache the dictionary for fast lookup during correction.
+```
+
+<a id="abstract-transcriptionprovider-trait"></a>
+
+## Transcription Providers
+
+The `TranscriptionProvider` interface is the pipeline's view of an `AsrBackend`
+([Voice Backend System](Voice-Backend-System.md)); a backend implements the trait, the pipeline
+calls it through the provider interface. Review narration with gaze requires
+`word_timestamps: true` ([Eye Tracking](Eye-Tracking.md)).
+
+```typescript
+interface TranscriptionOptions {
+  language?: string; // BCP-47 language tag
+  prompt?: string; // context hint for the model
+  temperature?: number; // 0.0–1.0
+  word_timestamps?: boolean;
+}
+
+interface TranscriptionResult {
+  text: string;
+  segments: TranscriptionSegment[];
+  language: string;
+  duration_ms: number;
+}
+
+interface TranscriptionSegment {
+  text: string;
+  start_ms: number;
+  end_ms: number;
+  confidence: number;
+}
+
+interface TranscriptionProvider {
+  /** Transcribe audio to text. */
+  transcribe(audio: AudioBuffer, options?: TranscriptionOptions): Promise<TranscriptionResult>;
+
+  /** Check if the provider is available (model loaded, API reachable). */
+  is_available(): Promise<boolean>;
+}
+```
+
+## Built-in Providers
+
+Provider details are intentionally split out into
+[Voice Backend System](Voice-Backend-System.md). The important distinction is
+that browser-backed services can appear in two forms:
+
+- **Browser text chat**: Agent Harbor owns ASR/TTS locally and submits the
+  transcribed text to a provider web UI through the chat-service adapter layer.
+- **Browser voice dialogue**: the provider web UI owns the voice session, so ASR,
+  turn-taking, and TTS may be a single compound `DialogueBackend`.
+
+## Measurements
+
+Each strategy is measured alone against the baseline, then in combination, on the same corpus:
+
+- exact-identifier word error rate;
+- identifier recall;
+- the false-correction rate (a correct word changed);
+- the added latency, at p50 and p90;
+
+per strategy and per surface prompt. The baseline is the prototypes' finding: on-screen
+identifiers as the prompt took the exact-identifier word error rate from 0.74 to 0.49, with recall
+of 0.27.
+
+## Configuration
+
+```toml
+[voice.transcription]
+provider = "whisper_local"     # "whisper_local" | "openai" | "deepgram" | "google"
+model = "large-v3"
+language = "en"
+
+[voice.correction]
+enabled = true
+max_edit_distance = 2
+phonetic_matching = true
+context_disambiguation = true
+contextual_pass = false        # strategy 4; off until measured
+```
+
+## Cross-References
+
+- [Voice Activation](Voice-Activation.md) — how the utterance was captured, and the Manager's name in the dictionary.
+- [Voice Read-Back](Voice-Read-Back.md) — shows the corrections recorded here.
+- [Voice Dictation Intents](Voice-Dictation-Intents.md) — what the corrected text is for.
+- [Voice Channel](Voice-Channel.md) — calls, whose brief is the prompt.
+- [Voice Backend System](Voice-Backend-System.md) — `AsrBackend`.
+- [Semantic Index](Semantic-Index.md) — the vocabulary behind the domain dictionary.
+- [Eye Tracking](Eye-Tracking.md) — prompt order and correction ranking by gaze.

@@ -21,6 +21,7 @@ import { For, Show, onCleanup, onMount, type JSX } from 'solid-js';
 import { Portal } from 'solid-js/web';
 
 import type { ModelSwitchVM } from '../../pages/task-details/session-models';
+import { modelLabel } from '@agent-harbor/webui-shared/lib/model-display-name';
 
 /** The gap between the chip and the dialog, and the least margin to the window's edge (px). */
 const GAP = 6;
@@ -96,9 +97,8 @@ export function ModelSwitchDialog(props: {
                   <p class="text-secondary">
                     The session will be <strong class="text-heading">stopped</strong> and{' '}
                     <strong class="text-heading">resumed under {vm.chosenAgent()?.name}</strong> (
-                    {vm.chosenAgent()?.models.find(m => m.id === vm.modelId())?.name}). Its history
-                    carries over, but some of the tool history may not be reproduced exactly by the
-                    other agent (fidelity).
+                    {modelLabel(vm.modelId())}). Its history carries over, but some of the tool
+                    history may not be reproduced exactly by the other agent (fidelity).
                   </p>
                 </div>
               }
@@ -146,7 +146,15 @@ export function ModelSwitchDialog(props: {
                           onChange={() => vm.chooseModel(model.id)}
                           data-testid={`model-switch-model-${model.id}`}
                         />
-                        <span class="text-primary">{model.name}</span>
+                        <span class="text-primary" title={model.id}>
+                          {modelLabel(model.id)}
+                        </span>
+                        <span
+                          class="font-mono text-[10px] text-muted"
+                          data-testid="model-switch-model-id"
+                        >
+                          {model.id}
+                        </span>
                         <Show
                           when={
                             vm.agentId() === vm.catalog()?.current.agentId &&

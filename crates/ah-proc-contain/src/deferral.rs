@@ -14,7 +14,8 @@
 //!   thread. It is for a *single-threaded* launcher that waits for its
 //!   signals synchronously — the command supervisor, which consumes them with
 //!   `sigtimedwait` (Linux) or `pselect` (Darwin) between child events, and
-//!   learns who sent each one. A mask is per thread: in a process with other
+//!   reads who sent each one (on Darwin only a best effort: see
+//!   [`DeferredSignals::wait_from`]). A mask is per thread: in a process with other
 //!   threads, the kernel delivers a process-directed signal to any thread that
 //!   does not block it, so the deferral would not hold.
 //! - [`TerminationDeferral`] installs a **handler** that only records the
@@ -143,17 +144,33 @@ impl DeferredSignals {
         }
     }
 
-    /// Wait up to `timeout` for a deferred signal that `parent` sent with
+    /// Wait up to `timeout` for a deferred signal that `sender` sent with
     /// `kill(2)`, or a terminal hangup (`SIGHUP` from the kernel). Returns the
     /// signal, or `0` when the wait ended without one — a timeout, a child
-    /// event (`SIGCHLD` is consumed here), or a signal from anybody else,
-    /// which is dropped.
+    /// event (`SIGCHLD` is consumed here), a signal from anybody else, which is
+    /// dropped, or `wake` becoming readable. With `sender` `None`, only a
+    /// terminal hangup is returned: every other signal only ends the wait (a
+    /// caller that learns its requests through `wake` uses signals as a
+    /// doorbell).
     ///
     /// `si_pid` is only the kernel's word for `kill(2)` (`SI_USER`); a queued
     /// signal (`rt_sigqueueinfo`, `SI_QUEUE`) carries whatever its sender
-    /// claims, so it never counts as the parent's.
+    /// claims, so it never counts as `sender`'s.
+    ///
+    /// Linux keeps each pending signal's `siginfo_t`, so the sender of a
+    /// signal that waited while blocked is still its own. But a standard
+    /// signal is pending at most once: one sent while the same signal is
+    /// already pending is discarded, with its sender. Linux does not watch
+    /// `wake` (`sigtimedwait` takes no descriptors); its writer rings a
+    /// deferred signal after writing.
     #[cfg(target_os = "linux")]
-    pub fn wait_from(&self, timeout: Duration, parent: i32) -> io::Result<i32> {
+    pub fn wait_from(
+        &self,
+        timeout: Duration,
+        sender: Option<libc::pid_t>,
+        wake: Option<std::os::fd::BorrowedFd<'_>>,
+    ) -> io::Result<i32> {
+        let _ = wake;
         let timeout = libc::timespec {
             tv_sec: timeout.as_secs() as _,
             tv_nsec: timeout.subsec_nanos() as _,
@@ -171,10 +188,10 @@ impl DeferredSignals {
             };
         }
         // SAFETY: the kernel filled `info` for this signal.
-        let sender = unsafe { info.si_pid() };
+        let from = unsafe { info.si_pid() };
         Ok(
             if signal != libc::SIGCHLD
-                && ((info.si_code == libc::SI_USER && sender == parent)
+                && ((info.si_code == libc::SI_USER && Some(from) == sender)
                     || (signal == libc::SIGHUP && info.si_code == libc::SI_KERNEL))
             {
                 signal
@@ -185,21 +202,57 @@ impl DeferredSignals {
     }
 
     /// See the Linux variant. Darwin has no `sigtimedwait`: `pselect`
-    /// atomically restores the previous mask while asleep, and the
-    /// `SA_SIGINFO` handlers installed by [`Self::new`] authenticate what is
-    /// delivered meanwhile.
+    /// atomically restores the previous mask while asleep (and watches
+    /// `wake`), and the `SA_SIGINFO` handlers installed by [`Self::new`] read
+    /// what is delivered meanwhile.
+    ///
+    /// Darwin does **not** keep a pending signal's sender. It keeps one
+    /// `si_pid` per process, which every signal posted to it overwrites (a
+    /// child's exit, a `kill(2)` from anybody); one of the signals delivered
+    /// together takes it and the others read 0. A signal that waited while
+    /// blocked — the command supervisor works with its signals blocked
+    /// between waits — is therefore reported with the sender of the *last*
+    /// signal posted, not its own: a parent's `SIGTERM` followed by a child's
+    /// exit, or by another process's `SIGUSR1`, reads as sent by that child or
+    /// that process (measured on Darwin 25.5). `sender` is then only a best
+    /// effort, which can drop a stop the parent did send; a parent that can
+    /// hands its requests over `wake` instead
+    /// (`crate::command_supervisor::StopChannel`).
     #[cfg(target_os = "macos")]
-    pub fn wait_from(&self, timeout: Duration, parent: i32) -> io::Result<i32> {
-        MAC_PARENT.store(parent, Ordering::Relaxed);
+    pub fn wait_from(
+        &self,
+        timeout: Duration,
+        sender: Option<libc::pid_t>,
+        wake: Option<std::os::fd::BorrowedFd<'_>>,
+    ) -> io::Result<i32> {
+        use std::os::fd::AsRawFd;
+        // -1 is nobody's si_pid: with no sender, only a hangup is accepted.
+        MAC_PARENT.store(sender.unwrap_or(-1), Ordering::Relaxed);
         let timeout = libc::timespec {
             tv_sec: timeout.as_secs() as _,
             tv_nsec: timeout.subsec_nanos() as _,
         };
-        // SAFETY: no descriptor sets; valid timeout and mask.
+        // A descriptor `select` cannot hold is not watched: the caller polls
+        // it after every wait, which ends within its (short) timeout.
+        let wake = wake
+            .map(|fd| fd.as_raw_fd())
+            .filter(|fd| (0..libc::FD_SETSIZE as libc::c_int).contains(fd));
+        // SAFETY: fd_set is plain data, initialized by FD_ZERO.
+        let mut readable: libc::fd_set = unsafe { std::mem::zeroed() };
+        let readable = wake.map(|fd| {
+            // SAFETY: a valid set and a descriptor below FD_SETSIZE.
+            unsafe {
+                libc::FD_ZERO(&mut readable);
+                libc::FD_SET(fd, &mut readable);
+            }
+            &mut readable as *mut libc::fd_set
+        });
+        // SAFETY: at most one descriptor set, valid for `wake`; valid
+        // timeout and mask.
         let result = unsafe {
             libc::pselect(
-                0,
-                std::ptr::null_mut(),
+                wake.map_or(0, |fd| fd + 1),
+                readable.unwrap_or(std::ptr::null_mut()),
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
                 &timeout,
@@ -263,7 +316,9 @@ extern "C" fn mac_signal(signal: i32, info: *mut libc::siginfo_t, _: *mut libc::
     // SAFETY: the kernel's siginfo for this delivery.
     let info = unsafe { &*info };
     // Darwin has no sigqueue: every si_pid is the kernel's. Still accept only
-    // what kill(2) reports (si_code 0 or SI_USER), never a queued code.
+    // what kill(2) reports (si_code 0 or SI_USER), never a queued code. The
+    // si_pid is that of the last signal posted to this process, not
+    // necessarily this one's (see `DeferredSignals::wait_from`).
     if signal != libc::SIGCHLD
         && ((matches!(info.si_code, 0 | MAC_SI_USER)
             && info.si_pid == MAC_PARENT.load(Ordering::Relaxed))

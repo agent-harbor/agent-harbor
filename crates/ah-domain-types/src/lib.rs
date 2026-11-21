@@ -17,6 +17,7 @@ pub mod agent_harbor_state;
 pub mod agent_version;
 pub mod auto_answer_timing;
 pub mod browser_profile;
+pub mod browser_stores;
 pub mod build_channel;
 pub mod canonical_json;
 pub mod capture_dir;

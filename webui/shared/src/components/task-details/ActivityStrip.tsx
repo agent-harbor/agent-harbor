@@ -69,6 +69,17 @@ export interface ActivityStripProps {
   onLink?: (link: ActivityLink, event: ActivityEvent) => void;
   /** The operator asked to start a new session from a moment that has a snapshot. */
   onCreateBranch?: (event: ActivityEvent) => void;
+  /**
+   * How the strip seeks (`ui.timeline.scrub`, TDP-AREQ7): `click` (the
+   * default) seeks on a click or a drag; `hover` previews the moment under the
+   * pointer, a click commits it, and leaving the strip cancels the preview.
+   * Absent `onScrub`: the strip does not seek.
+   */
+  scrubMode?: 'click' | 'hover';
+  /** A seek: `preview` (hover), `commit` (click or drag), `cancel` (the pointer left). */
+  onScrub?: (ms: number | undefined, phase: 'preview' | 'commit' | 'cancel') => void;
+  /** The operator switched the scrub mode from the popup. */
+  onScrubModeChange?: (mode: 'click' | 'hover') => void;
 }
 
 /** The dot of each kind, in the design tokens' tones (they flip with the theme). */
@@ -137,24 +148,58 @@ export function ActivityStrip(props: ActivityStripProps): JSX.Element {
 
   const visible = () => totalMs() > 0 || props.events.length > 0;
 
+  const scrubMode = () => props.scrubMode ?? 'click';
+  /** The strip's time under the pointer, or null over the popup, the menu or nothing. */
+  const timeAt = (e: PointerEvent): number | null => {
+    const target = e.target as Node | null;
+    if (target && (popup?.contains(target) || menu?.contains(target))) return null;
+    if (!bar) return null;
+    const rect = bar.getBoundingClientRect();
+    if (rect.width === 0) return null;
+    const fraction = Math.min(1, Math.max(0, (e.clientX - rect.left) / rect.width));
+    setPointerPct(fraction * 100);
+    return props.startMs + fraction * totalMs();
+  };
+  let scrubbing = false;
+  let previewing = false;
+
   const onPointerMove = (e: PointerEvent) => {
     // Moving over the popup or the menu (children of the strip) keeps what they show.
-    const target = e.target as Node | null;
-    if (target && (popup?.contains(target) || menu?.contains(target))) return;
-    if (!bar) return;
-    const rect = bar.getBoundingClientRect();
-    if (rect.width === 0) return;
-    const fraction = Math.min(1, Math.max(0, (e.clientX - rect.left) / rect.width));
+    const t = timeAt(e);
+    if (t === null) return;
     setFocusedEvent(null);
-    setPointerPct(fraction * 100);
-    setPointerMs(props.startMs + fraction * totalMs());
+    setPointerMs(t);
     setOpen(true);
+    if (!props.onScrub) return;
+    if (scrubMode() === 'hover') {
+      previewing = true;
+      props.onScrub(t, 'preview');
+    } else if (scrubbing && (e.buttons & 1) === 1) {
+      props.onScrub(t, 'commit');
+    }
+  };
+
+  const onPointerDown = (e: PointerEvent) => {
+    if (!props.onScrub || e.button !== 0) return;
+    // A dot's own click follows its link; the popup and the menu are theirs.
+    if ((e.target as Element | null)?.closest?.('button')) return;
+    const t = timeAt(e);
+    if (t === null) return;
+    scrubbing = true;
+    previewing = false;
+    props.onScrub(t, 'commit');
   };
 
   const close = () => {
     setOpen(false);
     setPointerMs(null);
     setFocusedEvent(null);
+    scrubbing = false;
+    // In hover mode, leaving the strip returns the views to where they were.
+    if (previewing) {
+      previewing = false;
+      props.onScrub?.(undefined, 'cancel');
+    }
   };
 
   /** Left and Right step from event to event; the first press goes to the end or the start. */
@@ -249,6 +294,11 @@ export function ActivityStrip(props: ActivityStripProps): JSX.Element {
         // The popup is a child, so the pointer moving into it is still inside the strip.
         onPointerLeave={close}
         onPointerMove={onPointerMove}
+        onPointerDown={onPointerDown}
+        onPointerUp={() => {
+          scrubbing = false;
+        }}
+        data-scrub-mode={props.onScrub ? scrubMode() : undefined}
         onFocusOut={e => {
           if (!e.currentTarget.contains(e.relatedTarget as Node | null)) close();
         }}
@@ -439,6 +489,32 @@ export function ActivityStrip(props: ActivityStripProps): JSX.Element {
                   </>
                 )}
               </Present>
+              <Show when={props.onScrub && props.onScrubModeChange}>
+                <div
+                  class="mt-1.5 flex items-center gap-1 border-t border-bdr pt-1.5 text-[11px] text-muted"
+                  data-testid="activity-strip-scrub-mode"
+                >
+                  <span>Seek on</span>
+                  <For each={['click', 'hover'] as const}>
+                    {mode => (
+                      <button
+                        type="button"
+                        class="rounded px-1.5 py-0.5"
+                        classList={{
+                          'bg-brand/15 text-brand': scrubMode() === mode,
+                          'hover:text-primary': scrubMode() !== mode,
+                        }}
+                        aria-pressed={scrubMode() === mode}
+                        data-testid={`activity-strip-scrub-${mode}`}
+                        onPointerDown={e => e.stopPropagation()}
+                        onClick={() => props.onScrubModeChange?.(mode)}
+                      >
+                        {mode}
+                      </button>
+                    )}
+                  </For>
+                </div>
+              </Show>
             </div>
           </div>
         </Show>

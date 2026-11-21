@@ -1471,6 +1471,9 @@ mod electron_rpc_timeout_tests {
     /// starts hundreds of fresh test binaries and stand-ins queues the
     /// stand-in's first exec past the client's 10 s wait for `ready`, which
     /// read as the code under test failing.
+    ///
+    /// Every caller is a Unix-only case.
+    #[cfg(unix)]
     pub(super) fn fake_electron(script: &str, args: &[String]) -> ElectronLaunchConfig {
         let mut pre_args = vec![
             "-c".to_string(),
@@ -2098,6 +2101,8 @@ mod site_modes_fail_closed_tests {
     use super::{ensure_rpc_params_site_modes_readable, rpc_params_profile_dirs};
     use serde_json::json;
     use std::path::PathBuf;
+    // Only the Unix-only fake-host case waits.
+    #[cfg(unix)]
     use std::time::Duration;
 
     /// Every field a host request names a profile by is checked, including

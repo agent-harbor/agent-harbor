@@ -18,6 +18,7 @@
  * the key that changed. There is no panel state to fall out of sync.
  */
 
+import { modelLabel } from '../../lib/model-display-name.js';
 import { For, Show, createMemo, type JSX } from 'solid-js';
 
 import type { HistoryFacets, HistoryScopedFacetValue } from '../../lib/history-completion.js';
@@ -47,6 +48,8 @@ interface Option {
   value: string;
   count?: number;
   detail?: string;
+  /** What the option shows, when not its value (a model's name; the value is the tooltip). */
+  label?: string;
 }
 
 /**
@@ -158,7 +161,12 @@ function CheckList(props: {
                 data-testid={`history-panel-${props.name}-${option.value}`}
                 onChange={event => props.onToggle(option.value, event.currentTarget.checked)}
               />
-              <span class="truncate font-mono">{option.value}</span>
+              <span
+                class={`truncate ${option.label ? '' : 'font-mono'}`}
+                title={option.label ? option.value : undefined}
+              >
+                {option.label ?? option.value}
+              </span>
               <Show when={option.detail}>
                 <span class="truncate text-[10px] text-muted">{option.detail}</span>
               </Show>
@@ -195,12 +203,13 @@ export function HistoryAdvancedSearchPanel(props: HistoryAdvancedSearchPanelProp
   const profiles = createMemo(() =>
     withSelected(scopedOptions(props.facets.profiles), filters().profile, true),
   );
+  // A model by its name, the id (the filter's value) in the tooltip.
   const models = createMemo(() =>
     withSelected(
       props.facets.models.map(m => ({ value: m.value, count: m.count })),
       filters().model,
       false,
-    ),
+    ).map(option => ({ ...option, label: modelLabel(option.value) })),
   );
   const includesIgnoringCase = (list: readonly string[], v: string) =>
     list.some(x => x.toLowerCase() === v.toLowerCase());

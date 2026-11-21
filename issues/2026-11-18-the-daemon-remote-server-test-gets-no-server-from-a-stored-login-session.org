@@ -1,0 +1,58 @@
+#+TITLE: resolve_daemon_remote_server returns no server for a configured hub with a stored login session in its unit test
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-18
+  :observed_in: agent-harbor spend-otel @ 748910747c6
+  :area: crates/ah-cli/src/daemon/runtime.rs (resolve_daemon_remote_server and its test)
+  :END:
+
+* Observed
+
+  =ah-cli daemon::runtime::tests::resolve_daemon_remote_server_activates_when_configured_and_logged_in=
+  fails at =runtime.rs:4911=, on the tree at =748910747c6= with nothing
+  uncommitted and with the uncommitted Spend-Circuit-Breakers M5 round D
+  change alike:
+
+  #+begin_example
+  assertion `left == right` failed
+    left: None
+   right: Some("https://agent-harbor.example")
+  #+end_example
+
+  The test writes a user config with =[servers.hub] url =
+  "https://agent-harbor.example"=, points =credentials.storage-path= at a
+  scratch directory, saves a =SessionStore= entry for that server with a
+  platform session (access and refresh token, expiry in an hour), and calls
+  =resolve_daemon_remote_server(None, Some(&cfg))=. Its first step (no
+  session: =None=) passes; with the session stored the function still
+  returns =None=. =resolve_daemon_remote_server= returns =None= when
+  =login::resolve_server= fails or =resolve_server_access= yields no
+  renewal. Which of the two fails here is *not determined*; the test takes
+  its config from =load_config_in_workspace= of the real environment and
+  overrides only some fields, so a host or environment setting may
+  intervene.
+
+* Expected
+
+  An auto-spawned daemon whose user configured a hub and is logged in to it
+  activates the remote uploader with a renewable session (the test's own
+  statement; =specs/Auto-Daemonization.md= for the daemon's server
+  selection).
+
+* Evidence
+
+  =just test-rust-package ah-cli --test-threads 8 --no-fail-fast=, Linux
+  x86_64 (nixos-ci-bare-001), debug build, 2026-11-18; output above. No
+  issue names this test.
+
+* Suggested direction
+
+  Make the test independent of the host's configuration (build the config
+  from the scratch files alone), then see which resolution step returns
+  nothing.
+
+* Related
+
+  None.

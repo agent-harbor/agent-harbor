@@ -1298,8 +1298,9 @@ low-priority = true                    # default
 - `exclude`: native session paths never imported. An entry without `*`, `?`
   or `[` is a path, and excludes it and everything under it; any other entry
   is a glob pattern matched against the whole path (`**` crosses
-  directories). A leading `~/` is the home directory. Excluded files are
-  never read.
+  directories). A leading `~/` is the home directory the import finds the
+  native stores under (on Windows `USERPROFILE`, not `HOME`;
+  Fleet-Session-Archive.md §3 "Bulk import"). Excluded files are never read.
 - `concurrency`: sessions converted and uploaded at once.
 - `max-upload-bytes-per-second`: the rate limit, shared by every session of
   the run, over the bytes of the recording frames sent; one second's worth
@@ -1828,7 +1829,7 @@ drafter = "campaign-manager"       # campaign-manager | fresh-agent
 
 ☐ Planned (approved 2026-11-03 by Zahary Karadjov, Manager naming decisions
 MN-Q1, MN-Q8 and MN-Q10;
-[Voice-Channel.md → Configuration](Voice-Channel.md#manager-name-configuration)).
+[Voice-Activation.md → Configuration](Voice-Activation.md#manager-name-configuration)).
 This section defines the value names only. Like every other setting, each can
 be stored in any writable scope, and the scope is the user's choice: the user
 scope names the Manager of every workspace that does not set its own, and the
@@ -1858,7 +1859,7 @@ leader_suffix = ""      # optional word required after the name; default empty
   is only a starting point in the picker, written only when the user confirms
   the step. Two workspaces
   may not resolve to the same name
-  ([Voice-Channel.md → How the listener learns every name](Voice-Channel.md#how-the-listener-learns-every-name)).
+  ([Voice-Activation.md → How the listener learns every name](Voice-Activation.md#how-the-listener-learns-every-name)).
 - `voice.desktop.leader_suffix`: string, default empty — a word the listener
   requires after the name (`please` makes the phrase `Vega, please …`).
 - `background.always-on-voice`: boolean, default `false` — always-on listening.
@@ -3705,6 +3706,8 @@ Catalog keys are written in `snake_case` (`auth_mode`, `api_key`, `api_key_file`
 `ca_cert_file` (optional, `ca-cert-file` accepted) names a PEM file holding the CA certificate the server's HTTPS endpoint is verified against **in addition to** the system roots (`~` is expanded). `ah login --bootstrap-token` writes it, to `<config dir>/certs/<name>.crt`, when it pinned a hub's internal TLS root (One-Click-Cloud-Launchers.md § "Mode 2"); a hand-written entry may name any CA file. The CLI registers the file when it loads the catalog and the daemon when it reads it, for the entry's `url` and each `fallback_urls` address, so the REST clients (`RestClient`, the session exchange and refresh, the fleet self-enroll mint) built for that origin trust it, and for no other origin. An unreadable or certificate-less file is logged and ignored: the connection then fails the TLS handshake instead of falling back to trusting anything. The fleet QUIC connection is unaffected: it authenticates with the hub's SVID CA, not with this certificate.
 
 `enroll = true` declares that this host's per-user daemon keeps the host signed in to the server and enrolled in its fleet, with no `ah login` (Self-Hosted-Fleet.md §3.2.1, _Headless enrollment through the per-user daemon_). It is valid only together with `auth_mode = "api_key"` and `api_key_file`: an entry that sets it beside an inline `api_key`, without `api_key_file`, with another `auth_mode`, or with a non-boolean value is reported by name (in the daemon log and as the `last_error` of the server's enrollment row in `ah login status`) and not honoured; the message never quotes a value. `enroll = false`, an absent key, and `enabled = false` declare nothing. A declaration is read from the system, managed and user layers only, never from a repository, workspace or environment layer, because it names a key file and a server to send the key to.
+
+`join_vault = true` declares that this host's per-user daemon makes the host a device of the vault the operator's other machines share, through this server's enrollment relay, with no `ah credentials device enroll` run on it (Self-Hosted-Fleet.md §3.2.2, _Declared vault-device enrollment through the per-user daemon_); the approval on a trusted device (`ah credentials device approve <FP>`) stays manual, and `ah login status` shows the fingerprint to approve. At most one entry may set it. It needs a session for the server: an `auth_mode = "api_key"` entry authenticates with its `api_key_file` (an inline `api_key` is refused), any other with the session stored for its `url`. The daemon protects its copy of the vault with its vault passphrase (`AH_VAULT_PASSPHRASE` or `AH_VAULT_PASSPHRASE_FILE`). Two optional keys go with it: `vault_fingerprint`, the vault fingerprint (at least 16 hex digits, as `ah credentials device list` shows it) a grant must carry, and `device_name`, the name the request is posted with (non-empty, at most 64 characters, no control characters; the host name otherwise). Either without `join_vault = true`, a non-boolean `join_vault`, and a malformed pin are reported by name, in the daemon log and in `ah login status`, never quoting a value. Read from the system, managed and user layers only, like `enroll`. `daemon.accept-remote-tasks` does not govern it.
 
 ```toml
 # /etc/agent-harbor/users/<account>.toml, written by a NixOS or Home Manager module

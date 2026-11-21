@@ -10,6 +10,12 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 
+[features]
+# A real HTTPS server behind a throwaway CA (`trust::test_tls`) for the tests of
+# every crate whose client must trust a server's `ca_cert_file`. Enabled by
+# those crates' dev-dependencies only.
+test-tls = ["dep:rcgen", "dep:tokio-rustls", "dep:tempfile"]
+
 [dependencies]
 ah-client-api = { workspace = true }
 ah-domain-types = { workspace = true }
@@ -27,6 +33,7 @@ futures = "0.3"
 # `rustls` and `rustls-native-certs` are a different major version.
 hyper = { version = "0.14", features = ["client", "http1", "http2", "tcp"] }
 hyper-rustls = { version = "0.24", features = ["http2"] }
+rcgen = { workspace = true, optional = true }
 reqwest = { version = "0.12", default-features = false, features = [
   "json",
   "stream",
@@ -37,18 +44,27 @@ reqwest = { version = "0.12", default-features = false, features = [
   # multiplexes its requests and event stream over one HTTP/2 connection.
   "http2",
 ] }
+rustls = { workspace = true, features = ["std", "tls12", "ring"] }
 # The rustls and root-certificate loader of eventsource-client 0.13's
 # hyper-rustls 0.24, for the session-event connector (see `hyper` above).
 rustls-021 = { package = "rustls", version = "0.21" }
+rustls-native-certs = { workspace = true }
 rustls-native-certs-06 = { package = "rustls-native-certs", version = "0.6" }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
+tempfile = { workspace = true, optional = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
+tokio-rustls = { version = "0.26", optional = true, default-features = false, features = [
+  "tls12",
+  "ring",
+] }
 tracing = { workspace = true }
 url = "2.5"
 
 [dev-dependencies]
+# The crate's own tests use its real-TLS fixture (`trust::test_tls`).
+ah-rest-client = { path = ".", features = ["test-tls"] }
 axum = { version = "0.7", features = ["tokio"] }
 chrono = { workspace = true }
 tokio-stream = { version = "0.1", features = ["sync"] }

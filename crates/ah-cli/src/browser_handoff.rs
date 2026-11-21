@@ -2069,7 +2069,13 @@ mod tests {
     /// view's Done, the script's outcome report, then finalize. The
     /// notification store is a real one in a temp directory.
     #[test]
+    #[serial_test::serial(env)]
     fn broker_round_trip_records_timings_in_the_request() {
+        let _env = crate::test_env::EnvSnapshot::take();
+        // The broker pauses the browser instance's idle reaper in the
+        // per-user browser registry (`%LOCALAPPDATA%\agent-harbor\browser-entities`
+        // on Windows): this test's own.
+        let _profile = crate::test_env::TestUserProfile::enter();
         let tmp = tempfile::tempdir().unwrap();
         let broker = HandoffBroker::new(context(&tmp));
         assert!(
@@ -2177,7 +2183,13 @@ mod tests {
     /// forged straight into the store (no proof bound to the view URL) ends
     /// the handoff `failed` with the refusal recorded, never `done`.
     #[test]
+    #[serial_test::serial(env)]
     fn an_answer_without_the_persons_proof_is_not_theirs() {
+        let _env = crate::test_env::EnvSnapshot::take();
+        // The broker pauses the browser instance's idle reaper in the
+        // per-user browser registry (`%LOCALAPPDATA%\agent-harbor\browser-entities`
+        // on Windows): this test's own.
+        let _profile = crate::test_env::TestUserProfile::enter();
         let tmp = tempfile::tempdir().unwrap();
         let broker = HandoffBroker::new(context(&tmp));
         assert!(
@@ -2267,7 +2279,13 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(env)]
     fn an_unfinished_handoff_is_withdrawn_at_the_end_of_the_run() {
+        let _env = crate::test_env::EnvSnapshot::take();
+        // The broker pauses the browser instance's idle reaper in the
+        // per-user browser registry (`%LOCALAPPDATA%\agent-harbor\browser-entities`
+        // on Windows): this test's own.
+        let _profile = crate::test_env::TestUserProfile::enter();
         let tmp = tempfile::tempdir().unwrap();
         let broker = HandoffBroker::new(context(&tmp));
         assert!(
@@ -2434,7 +2452,13 @@ mod tests {
     /// `HANDOFF_RATE_LIMITED` and a message naming the bound, and the run
     /// records the refused handoff as failed.
     #[test]
+    #[serial_test::serial(env)]
     fn a_sessions_handoffs_past_its_bound_are_refused_and_not_raised() {
+        let _env = crate::test_env::EnvSnapshot::take();
+        // The broker pauses the browser instance's idle reaper in the
+        // per-user browser registry (`%LOCALAPPDATA%\agent-harbor\browser-entities`
+        // on Windows): this test's own.
+        let _profile = crate::test_env::TestUserProfile::enter();
         use ah_notification_routing::session_handoff::{
             MAX_OPEN_HANDOFFS_PER_SESSION, RAISED_BY_SESSION_EXTRAS_KEY,
         };

@@ -70,7 +70,10 @@ keeps with an API key, with no `ah login` and no service of its own
 ([Self-Hosted-Fleet.md §3.2.1](../../specs/Self-Hosted-Fleet.md#321-headless-enrollment-through-the-per-user-daemon)):
 the module writes `/etc/agent-harbor/users/<account>.toml` (paths only), turns
 on lingering, and hands the daemon the vault passphrase file through
-`/etc/agent-harbor/users/<account>.env`.
+`/etc/agent-harbor/users/<account>.env`. A server with `joinVault = true` also
+makes the daemon join the account's vault as a new device, waiting only for
+`ah credentials device approve <FP>` on a trusted device
+([§3.2.2](../../specs/Self-Hosted-Fleet.md#322-declared-vault-device-enrollment-through-the-per-user-daemon)).
 
 ```nix
 services.agent-harbor.user-daemon = {
@@ -79,6 +82,7 @@ services.agent-harbor.user-daemon = {
     servers.hub = {
       url = "https://hub.example.com";
       apiKeyFile = "/run/secrets/agent-harbor-hub.key"; # outside the store
+      joinVault = true; # optional: join the vault; needs vaultPassphraseFile
     };
     vaultPassphraseFile = "/run/secrets/agent-harbor-vault-passphrase";
   };
@@ -104,6 +108,23 @@ Production-ready nginx reverse proxy with load balancing across multiple access 
 - TLS 1.2+ only (rejects older versions)
 - Strong cipher suites with forward secrecy
 - Backend connection pooling and keepalive
+
+### OSS Hub appliance image
+
+`nix/ah-oss-hub-appliance.nix` composes `ah-fleet-hub` (with the load balancer
+and PostgreSQL it configures), cloud-init and sshd into the NixOS image the
+one-click cloud launchers boot (20 GiB root, `/var/lib/ah` from the volume
+labelled `ah-data`). `nix/ah-oss-hub-images.nix` exposes it:
+
+```bash
+# x86_64-linux host: the x86_64 UEFI qcow2 image; an aarch64-linux host builds the arm64 one
+nix build .#ah-oss-hub-image
+# the PostgreSQL profile, or another architecture given a builder for it
+nix build .#ah-oss-hub-image-postgresql
+nix build .#nixosConfigurations.ah-oss-hub-aarch64-linux.config.system.build.image
+# evaluation-only check of all four configurations
+nix eval --raw .#checks.x86_64-linux.ah-oss-hub-appliance-eval-test.EVAL_PROBLEMS
+```
 
 ## Quick Start
 

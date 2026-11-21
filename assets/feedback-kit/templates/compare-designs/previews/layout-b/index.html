@@ -1,0 +1,151 @@
+<!doctype html>
+<!--
+Copyright 2026 Schelling Point Labs Inc
+SPDX-License-Identifier: AGPL-3.0-only
+
+Feedback-kit template "compare-designs": candidate design B (a top bar), laid
+out at 1280 x 800 on the kit's stylesheet. One page per candidate, under
+previews/; the index.html beside previews/ shows them side by side.
+-->
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self' 'unsafe-inline' data: blob: https:; connect-src 'self'; frame-src 'self' https:; form-action 'none'; base-uri 'none'"
+    />
+    <title>Layout B: a top bar</title>
+    <link rel="stylesheet" href="/api/v1/feedback-kit.css" />
+    <style>
+      body {
+        width: 1280px;
+        height: 800px;
+        overflow: hidden;
+        padding: 0;
+        font-size: 15px;
+      }
+      .kpi b {
+        display: block;
+        margin-top: 4px;
+        font-size: 28px;
+        color: var(--ah-heading);
+      }
+      .bar {
+        height: 10px;
+        margin: 10px 0;
+        border-radius: 5px;
+        background: var(--ah-inset);
+      }
+      .bar i {
+        display: block;
+        height: 100%;
+        border-radius: 5px;
+        background: var(--ah-chart-1);
+      }
+      nav a {
+        display: block;
+        padding: 8px 12px;
+        border-radius: var(--ah-radius-sm);
+        color: var(--ah-text-secondary);
+        text-decoration: none;
+      }
+      nav a.on {
+        background: var(--ah-brand-light);
+        color: var(--ah-brand);
+      }
+      header {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        padding: 12px 24px;
+        background: var(--ah-card);
+        border-bottom: 1px solid var(--ah-border-subtle);
+      }
+      header nav {
+        display: flex;
+        gap: 4px;
+        margin-left: 24px;
+      }
+      main {
+        display: grid;
+        grid-template-columns: 1.4fr 1fr;
+        gap: 16px;
+        padding: 24px;
+      }
+    </style>
+  </head>
+  <body>
+    <header>
+      <b style="font-size: 18px">Indexer</b>
+      <nav><a class="on">Overview</a><a>Jobs</a><a>Corpora</a><a>Budgets</a><a>Settings</a></nav>
+    </header>
+    <main>
+      <div class="ah-card">
+        <h3>Jobs</h3>
+        <table>
+          <tr>
+            <th>Job</th>
+            <th>State</th>
+            <th class="num">Progress</th>
+            <th class="num">Started</th>
+          </tr>
+          <tr>
+            <td>indexer-1</td>
+            <td>queued</td>
+            <td class="num">37%</td>
+            <td class="num">3 min</td>
+          </tr>
+          <tr>
+            <td>indexer-2</td>
+            <td>failed</td>
+            <td class="num">74%</td>
+            <td class="num">4 min</td>
+          </tr>
+          <tr>
+            <td>indexer-3</td>
+            <td>running</td>
+            <td class="num">11%</td>
+            <td class="num">5 min</td>
+          </tr>
+          <tr>
+            <td>indexer-4</td>
+            <td>done</td>
+            <td class="num">48%</td>
+            <td class="num">6 min</td>
+          </tr>
+          <tr>
+            <td>indexer-5</td>
+            <td>running</td>
+            <td class="num">85%</td>
+            <td class="num">7 min</td>
+          </tr>
+          <tr>
+            <td>indexer-6</td>
+            <td>queued</td>
+            <td class="num">22%</td>
+            <td class="num">8 min</td>
+          </tr>
+          <tr>
+            <td>indexer-7</td>
+            <td>failed</td>
+            <td class="num">59%</td>
+            <td class="num">9 min</td>
+          </tr>
+        </table>
+      </div>
+      <div class="ah-stack">
+        <div class="ah-grid" style="--ah-grid-min: 160px">
+          <div class="ah-card kpi"><small>Docs indexed</small><b>1.28 M</b></div>
+          <div class="ah-card kpi"><small>Throughput</small><b>1,742/s</b></div>
+          <div class="ah-card kpi"><small>Failures</small><b>3</b></div>
+          <div class="ah-card kpi"><small>Cost today</small><b>$5.50</b></div>
+        </div>
+        <div class="ah-card">
+          <h3>Budget</h3>
+          <div class="bar"><i style="width: 62%"></i></div>
+          <small>2.5 of 4 GiB</small>
+        </div>
+      </div>
+    </main>
+  </body>
+</html>

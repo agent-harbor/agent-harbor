@@ -43,6 +43,18 @@ if is_final_removal "$@"; then
       systemctl disable ah-fs-snapshots-daemon 2>/dev/null || true
     fi
   fi
+
+  # The same for the OpenRC service only the .apk installs (IS-M6): stop it,
+  # and take it out of every runlevel, so no runlevel keeps a link to an init
+  # script the removal deletes. apk runs this hook (.pre-deinstall) only on
+  # removal; an upgrade runs .pre-upgrade instead
+  # (https://wiki.alpinelinux.org/wiki/APKBUILD_Reference#install).
+  # AH_NFPM_OPENRC_SERVICE_FILE is test-only (tests/nfpm_openrc_service_test.py).
+  openrc_service_file="${AH_NFPM_OPENRC_SERVICE_FILE:-/etc/init.d/ah-fs-snapshots-daemon}"
+  if [ -f "$openrc_service_file" ] && command -v rc-service >/dev/null 2>&1; then
+    rc-service ah-fs-snapshots-daemon stop 2>/dev/null || true
+    rc-update --all del ah-fs-snapshots-daemon 2>/dev/null || true
+  fi
 fi
 
 # Remove the uninstalling user's per-user login registration.

@@ -1,0 +1,70 @@
+{
+  "$comment": [
+    "The user-facing names of LLM model ids: one table for every UI (the WebUI's",
+    "modelDisplayName in webui/shared/src/lib/model-display-name.ts; the TUI reads",
+    "the same file). The algorithm, which every reader implements the same way:",
+    "1. Trim and lower-case the id. An empty id or one in `notModels` has no name.",
+    "2. Apply each `strip` regex in order, replacing its match with nothing",
+    "   (provider prefixes such as `anthropic/`, Bedrock/Vertex wrappers, date",
+    "   suffixes such as `-20250929`).",
+    "3. If the stripped id is a key of `exceptions`, that value is the name, as is.",
+    "4. Otherwise the first `rules` entry whose `match` regex matches the whole",
+    "   stripped id rewrites it with its `name` template ($1, $2… are the",
+    "   captures; an absent capture is empty). With `\"casing\": \"none\"` the result",
+    "   is the name as is. Otherwise, and when no rule matches (the id itself),",
+    "   the text is split on spaces, `-` and `_` into words and each word is cased:",
+    "   a key of `words` takes its value; a word that starts with a letter gets",
+    "   that letter upper-cased; a size such as `70b` is upper-cased; anything",
+    "   else is kept. The words are joined with one space.",
+    "The UIs show the full id in the name's tooltip. The regexes use the syntax",
+    "JavaScript and Rust's `regex` crate share: no look-around, no back-references."
+  ],
+  "notModels": ["unknown", "none", "null", "default"],
+  "strip": [
+    "^.*/",
+    "^(?:[a-z]{2}\\.)?(?:anthropic|amazon|meta|mistral|cohere|ai21)\\.",
+    "-v\\d+:\\d+$",
+    "@\\d{8}$",
+    "-\\d{8}$",
+    "-\\d{4}-\\d{2}-\\d{2}$",
+    "-latest$"
+  ],
+  "exceptions": {
+    "gpt-4o": "GPT-4o",
+    "gpt-4o-mini": "GPT-4o mini",
+    "chatgpt-4o": "ChatGPT-4o",
+    "gpt-oss-120b": "gpt-oss 120B",
+    "gpt-oss-20b": "gpt-oss 20B",
+    "codex-mini": "Codex mini",
+    "deepseek-chat": "DeepSeek V3",
+    "deepseek-reasoner": "DeepSeek R1"
+  },
+  "rules": [
+    { "family": "Claude", "match": "^claude-(opus|sonnet|haiku|fable)-(\\d+)[-.](\\d{1,2})$", "name": "$1 $2.$3" },
+    { "family": "Claude", "match": "^claude-(opus|sonnet|haiku|fable)-(\\d+)$", "name": "$1 $2" },
+    { "family": "Claude", "match": "^claude-(\\d+)[-.](\\d{1,2})-(opus|sonnet|haiku|fable)$", "name": "$3 $1.$2" },
+    { "family": "Claude", "match": "^claude-(\\d+)-(opus|sonnet|haiku|fable)$", "name": "$2 $1" },
+    { "family": "Claude", "match": "^claude-(opus|sonnet|haiku|fable)$", "name": "$1" },
+    { "family": "GPT", "match": "^gpt-(\\d+(?:\\.\\d+)?)(?:-(.+))?$", "name": "gpt $1 $2" },
+    { "family": "OpenAI o-series", "match": "^(o\\d+(?:-[a-z]+)*)$", "name": "$1", "casing": "none" },
+    { "family": "Gemini", "match": "^gemini-(.+)$", "name": "gemini $1" },
+    { "family": "Grok", "match": "^grok-(.+)$", "name": "grok $1" },
+    { "family": "DeepSeek", "match": "^deepseek-(.+)$", "name": "deepseek $1" },
+    { "family": "Qwen", "match": "^(qwen[\\d.]*)-(.+)$", "name": "$1 $2" },
+    { "family": "Llama", "match": "^(?:meta-)?llama-?([\\d.]+)-(.+)$", "name": "llama $1 $2" },
+    { "family": "Kimi", "match": "^kimi-(.+)$", "name": "kimi $1" },
+    { "family": "GLM", "match": "^glm-(.+)$", "name": "glm $1" }
+  ],
+  "words": {
+    "gpt": "GPT",
+    "glm": "GLM",
+    "deepseek": "DeepSeek",
+    "openai": "OpenAI",
+    "xai": "xAI",
+    "mini": "mini",
+    "nano": "nano",
+    "it": "IT",
+    "vl": "VL",
+    "moe": "MoE"
+  }
+}

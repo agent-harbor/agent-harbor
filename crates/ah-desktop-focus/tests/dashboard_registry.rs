@@ -402,3 +402,42 @@ fn a_registration_must_name_the_uid_of_its_caller() {
         "the uid in the request must not differ from the caller's"
     );
 }
+
+#[test]
+fn deregistering_the_claimant_drops_its_claim_and_promotes_at_once() {
+    let mut registry = DashboardRegistry::new(OWNER_UID);
+    let procs = FakeProcesses::default().with(10, 100).with(20, 200);
+    registry
+        .register(
+            &user_client(),
+            dashboard("early", 10, 100, SessionKind::LocalGui),
+            0,
+        )
+        .unwrap();
+    registry
+        .register(
+            &user_client(),
+            dashboard("claimed", 20, 200, SessionKind::LocalGui),
+            0,
+        )
+        .unwrap();
+    registry.claim_primary(&user_client(), "claimed", 0, &procs).unwrap();
+
+    // The claimant's process is still alive and its lease current: only the
+    // closed connection says it is gone, and that is enough.
+    assert!(registry.deregister("claimed"));
+    assert_eq!(primary_id(&registry, 0, &procs).as_deref(), Some("early"));
+    assert!(
+        !registry.deregister("claimed"),
+        "a second removal finds nothing"
+    );
+    // A later registration under the old id is not the old claimant.
+    registry
+        .register(
+            &user_client(),
+            dashboard("claimed", 20, 200, SessionKind::LocalGui),
+            1,
+        )
+        .unwrap();
+    assert_eq!(primary_id(&registry, 1, &procs).as_deref(), Some("early"));
+}

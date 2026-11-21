@@ -10,6 +10,7 @@
  */
 
 import { Show, onCleanup, onMount, type JSX } from 'solid-js';
+import { modelLabel } from '../../lib/model-display-name.js';
 
 // =============================================================================
 // Types
@@ -94,7 +95,9 @@ export function LlmRequestDetailModal(props: LlmRequestDetailModalProps): JSX.El
           {/* Detail rows */}
           <div class="grid grid-cols-[auto_1fr] gap-x-6 gap-y-2">
             <span class="text-text-muted font-normal text-xs">Model</span>
-            <span class="font-mono text-text-primary font-medium text-sm">{props.model}</span>
+            <span class="font-mono text-text-primary font-medium text-sm" title={props.model}>
+              {modelLabel(props.model)}
+            </span>
 
             <span class="text-text-muted font-normal text-xs">Type</span>
             <span class="text-text-primary font-medium text-sm">

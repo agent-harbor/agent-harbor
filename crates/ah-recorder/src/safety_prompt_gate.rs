@@ -6,61 +6,86 @@
 //!
 //! Spec: `specs/Agent-Safety-Prompts.md` § "Auto-accepting safety prompts".
 //!
-//! > A safety prompt is accepted only when the session is veto-live and runs
-//! > in a filesystem sandbox that keeps the host's root and home read-only.
-//! > Otherwise Agent Harbor does not answer: the prompt parks as an
-//! > Input-Required question and a Class 1 notification goes out, so the halt
-//! > is visible instead of silent.
+//! > ```text
+//! > category enabled
+//! > && veto_live
+//! > && !commands_routed
+//! > && !delivery_wrapper_in_text
+//! > && ( write_confined
+//! >      || (propagation_live && !parked_by_text) )
+//! > ```
 //!
-//! This module is that sentence in code, and it is the only thing standing
+//! This module is that predicate in code, and it is the only thing standing
 //! between an accepted prompt and an unprotected `rm -rf /`. It is therefore
 //! written so that **every** way of not knowing comes out as
 //! [`GateDecision::Park`]: a missing record, an unreadable one, a stale one,
-//! a trace server that stopped answering, a prompt whose accepting option the
-//! recognizer could not identify, a deadline about to expire. There is no
-//! path through [`SafetyPromptGate::evaluate`] that returns
-//! [`GateDecision::Accept`] without positive evidence for all three
-//! conditions.
+//! a trace server that stopped answering, a session that never said where its
+//! commands are delivered, a proposed command the surface could not read
+//! whole, a prompt whose accepting option the recognizer could not identify,
+//! a deadline about to expire. There is no path through
+//! [`SafetyPromptGate::evaluate`] that returns [`GateDecision::Accept`]
+//! without positive evidence for every term above.
 //!
-//! # The three conditions, and how each is really checked
+//! # The terms, and how each is really checked
 //!
-//! 1. **The category is enabled.** `--auto-answer safety-prompts`, named
-//!    explicitly; `all` does not include it
-//!    ([`ah_domain_types::safety_prompts_enabled`]).
+//! 1. **The category is enabled.** The `safety-prompts` `--auto-answer`
+//!    category ([`ah_domain_types::safety_prompts_enabled`]). A session that
+//!    turned it off parks for that reason rather than for a missing
+//!    measurement.
 //! 2. **The session is veto-live.** [`crate::enforcement_self_test::session_is_veto_live`]
-//!    reads the
-//!    enforcement self-test S2 recorded on the session: a canary the removal
-//!    policy refuses, run through the agent's own shell, denied *and* still
-//!    there afterwards. The gate additionally requires the record to be
+//!    reads the enforcement self-test S2 recorded on the session: a canary the
+//!    removal policy refuses, run through the agent's own shell, denied *and*
+//!    still there afterwards. The gate additionally requires the record to be
 //!    **fresh** ([`DEFAULT_MAX_RECORD_AGE`]) and, when it is given the
 //!    session's veto endpoint, **re-asks the live server** for the same
 //!    canary before answering. A self-test that passed an hour ago says
 //!    nothing about a server that has since died, and a dead server is
 //!    exactly the case in which answering would be worst: the prompt is the
 //!    only check left.
-//! 3. **The session is sandboxed.**
-//!    [`crate::filesystem_sandbox::session_is_sandboxed`] reads the probe
-//!    the sandbox itself launched: `/` and the host's home read-only in the
-//!    agent's own mount namespace, a write into the host's home refused, and
-//!    nothing written through. Not a configuration flag — see
-//!    [`crate::filesystem_sandbox`].
+//! 3. **The session's commands are not routed.** A session that delivers its
+//!    commands to another host or process tree runs them where no hook
+//!    latched this session's veto. The gate cannot derive this, so it has to
+//!    be **stated** ([`SafetyPromptGate::with_command_delivery`]): a session
+//!    that said nothing is one that does not know, and parks.
+//! 4. **No delivery wrapper in the prompt's text.** `ssh`, `systemd-run`, a
+//!    container `exec` and their kin hand the payload to a tree no hooked
+//!    process started and no local write confinement captures, so they park
+//!    in **every** session, sandbox or not ([`delivery_wrapper_in_text`]).
+//! 5. **Either write-confined or propagation-live**, the choice between two
+//!    arguments that are each sufficient on their own.
+//!    * **Write-confined.** [`crate::filesystem_sandbox::session_is_sandboxed`]
+//!      reads the probe the sandbox itself launched: `/` and the host's home
+//!      read-only in the agent's own mount namespace, a write into the host's
+//!      home refused, and nothing written through. Not a configuration flag
+//!      — see [`crate::filesystem_sandbox`]. The record is read **only** for a
+//!      launcher this recorder started with a sandbox requested on the
+//!      launcher's command line
+//!      ([`SafetyPromptGate::with_sandbox_requested`]); for any other session
+//!      `write_confined` is false whatever the directory holds, because the
+//!      directory is one an unsandboxed agent can write.
+//!    * **Propagation-live**, plus no escaping shape in the prompt's text.
+//!      [`crate::propagation_self_test`] is the second verdict of the same
+//!      self-test: every inline-shell route an accepted prompt can take
+//!      refused its own canary. The few command shapes that move a removal
+//!      out of every hooked process anyway — a privilege wrapper, a
+//!      builtin-removal loader, operands arriving on stdin — park
+//!      ([`escaping_shape_in_text`]).
 //!
 //! # Who may write the evidence
 //!
-//! Both records live in the session's state directory, and the party the gate
-//! exists to constrain is the agent. So the directory must not be one the
-//! agent can write: a session whose agent could forge "I am sandboxed" would
-//! have no gate at all.
+//! The measurements live in the session's state directory, and the party the
+//! gate exists to constrain is the agent. So the directory must not be one
+//! the agent can write: a session whose agent could forge "I am veto-live"
+//! would have no gate at all.
 //!
 //! Two things keep that true, and neither is a comment:
 //!
-//! * The **enforcement self-test's** verdict is passed to the gate in memory
-//!   by whoever ran it ([`SafetyPromptGate::with_measured_veto`]). The
-//!   recorder runs the canary itself, before the agent starts, so it never
-//!   has to read its own measurement back off a disk the agent might share.
-//!   Reading the record is the fallback for a *different process* asking the
-//!   same question — the headless MCP permission-prompt tool — and that
-//!   process is subject to the same directory rule.
+//! * The **self-test's** verdicts are passed to the gate in memory by whoever
+//!   ran it ([`SafetyPromptGate::with_measured_veto`]). The recorder runs the
+//!   canaries itself, before the agent starts, so it never has to read its own
+//!   measurement back off a disk the agent might share, and the headless
+//!   surface asks the recorder rather than reading the record
+//!   (`ah_agents::safety_permission_prompt`). The record is kept for review.
 //! * The **sandbox probe's** verdict is necessarily a record, because the
 //!   party that can measure a sandbox from inside it is the launcher that
 //!   built it, not the recorder. That launcher runs outside the sandbox, and
@@ -68,13 +93,12 @@
 //!   Linux sandbox launch does not pass through: its environment is an
 //!   allowlist (`ah_cli::agent::start`'s `sandbox_parent_env_is_allowed`,
 //!   which admits `AH_CMDTRACE_*` and a fixed list, not `AH_SESSION_*`), so
-//!   the sandboxed agent never learns the path. In a sealed (static-posture)
-//!   sandbox the directory is outside the writable set as well — and that is
-//!   the only posture whose probe can come back positive, so an agent that
-//!   could write the record is in a posture whose honest probe would have
-//!   said no. A launch with **no** sandbox does inherit the variable, and
-//!   that costs nothing for the same reason: such a session has no positive
-//!   probe to protect.
+//!   the sandboxed agent never learns the path, and a record it cannot name
+//!   is a record it cannot forge. A launch with **no** sandbox does inherit
+//!   the variable, and that costs nothing for the same reason: such a session
+//!   has no positive probe to protect, and
+//!   [`SafetyPromptGate::with_sandbox_requested`] was never set for it, so
+//!   the record is not read at all.
 //!
 //! # What the log is for
 //!
@@ -165,9 +189,22 @@ pub enum GateRefusal {
     /// The session's exec-time veto stopped answering, or stopped refusing
     /// the canary it promised to refuse.
     VetoNotAnswering,
-    /// No current, positive sandbox probe: the host's root and home are not
-    /// known to be read-only for this session.
-    NotSandboxed,
+    /// Neither alternative holds: the session's writes are not known to be
+    /// confined to its own branch/overlay filesystem, **and** its commands
+    /// are not known to stay under the veto whatever shell starts them.
+    NotWriteConfined,
+    /// The session states that its commands are delivered to another host or
+    /// process tree — or it never stated where they go, which is the same
+    /// thing as far as evidence is concerned.
+    CommandsRouted,
+    /// The proposed command hands its payload to a process tree no hooked
+    /// process started: `ssh`, `systemd-run`, a container `exec`. Parks in
+    /// every session, because no local write confinement captures it either.
+    DeliveryWrapperInText,
+    /// The session rests on the measured propagation rule rather than on
+    /// write confinement, and the proposed command names one of the few
+    /// shapes that move a removal out of every hooked process anyway.
+    ParkedByText,
     /// The prompt was recognized but its accepting option was not.
     NoAcceptingOption,
     /// The agent's own countdown is too close to expiry to answer into.
@@ -191,7 +228,10 @@ impl GateRefusal {
             Self::CategoryNotEnabled => "category_not_enabled",
             Self::NotVetoLive => "not_veto_live",
             Self::VetoNotAnswering => "veto_not_answering",
-            Self::NotSandboxed => "not_sandboxed",
+            Self::NotWriteConfined => "not_write_confined",
+            Self::CommandsRouted => "commands_routed",
+            Self::DeliveryWrapperInText => "delivery_wrapper_in_text",
+            Self::ParkedByText => "parked_by_text",
             Self::NoAcceptingOption => "no_accepting_option",
             Self::DeadlineTooClose => "deadline_too_close",
             Self::AnswerNotDelivered => "answer_not_delivered",
@@ -251,25 +291,64 @@ impl GateDecision {
     }
 }
 
+/// Which of the two alternatives carried an acceptance.
+///
+/// Recorded on every acceptance, because "Agent Harbor said yes" is not a
+/// reviewable record and "Agent Harbor said yes because every inline-shell
+/// route refused its own canary" is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AcceptanceRested {
+    /// The session's writes are confined to its own branch/overlay
+    /// filesystem, as the launcher's probe measured from inside.
+    WriteConfined,
+    /// The session's commands cannot get out from under the veto, as the
+    /// propagation self-test measured route by route.
+    PropagationLive,
+}
+
+impl AcceptanceRested {
+    /// The stable short name, for a log field.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::WriteConfined => "write_confined",
+            Self::PropagationLive => "propagation_live",
+        }
+    }
+}
+
 /// What the gate observed when it accepted — the evidence an acceptance is
 /// logged with, so a reviewer can tell *why* Agent Harbor was allowed to say
 /// yes and not merely that it did.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GateEvidence {
-    /// One sentence naming both conditions and how they were established.
+    /// One sentence naming every term and how it was established.
     pub reason: String,
+    /// Which of the two alternatives carried this acceptance.
+    pub rested_on: AcceptanceRested,
     /// The canary the self-test aimed its removal at.
     pub canary_path: PathBuf,
     /// When the self-test ran (RFC 3339, as recorded).
     pub veto_checked_at: String,
     /// Whether the live veto was re-asked, and refused, at decision time.
     pub veto_rechecked: bool,
-    /// When the sandbox probe ran (RFC 3339, as recorded).
-    pub sandbox_checked_at: String,
+    /// When the sandbox probe ran (RFC 3339, as recorded), for an acceptance
+    /// that rested on write confinement. `None` for one that rested on the
+    /// propagation rule: there is no sandbox record in that case, and the
+    /// gate did not read one.
+    #[serde(default)]
+    pub sandbox_checked_at: Option<String>,
     /// Options of the mount covering `/` inside the session.
     pub root_options: Option<String>,
     /// Options of the mount covering the host's home inside the session.
     pub home_options: Option<String>,
+    /// When the propagation routes were measured (RFC 3339, as recorded).
+    #[serde(default)]
+    pub propagation_checked_at: Option<String>,
+    /// How many inline-shell routes were present and refused their canaries.
+    #[serde(default)]
+    pub propagation_routes_measured: usize,
 }
 
 /// One line of the acceptance log: what was decided, about which command, on
@@ -298,6 +377,173 @@ pub struct DecisionRecord {
     pub cause: String,
     /// The evidence, on an acceptance.
     pub evidence: Option<GateEvidence>,
+}
+
+/// Where a session's commands are delivered.
+///
+/// The gate cannot derive this: a session that routes its commands to another
+/// host runs them where no hook latched this session's veto, and nothing in
+/// the state directory says so. So it is **stated**, and a session that
+/// stated nothing is a session that does not know.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CommandDelivery {
+    /// Nobody said. Parks, like every other way of not knowing.
+    #[default]
+    Unstated,
+    /// The session's commands run in the process tree this recorder started.
+    Local,
+    /// The session's commands are delivered elsewhere — Agent Harbor's SSH
+    /// remote command routing, or any other receiving tree that did not arm
+    /// this session's veto.
+    Routed,
+}
+
+/// Words whose payload runs in a process tree no hooked process started.
+///
+/// Parks in **every** session: confining a session's writes does not stop a
+/// command handed to another tree, and neither does a sandbox —
+/// `ssh localhost`, a container `exec` over its socket and
+/// `systemd-run --user` all run outside it.
+///
+/// Each entry is a sequence of whole words that must appear in order. The
+/// order is not adjacency: `docker -H … exec` is a `docker exec`. That
+/// over-matches, which is the safe direction — see
+/// [`delivery_wrapper_in_text`].
+const DELIVERY_WRAPPERS: &[&[&str]] = &[
+    &["ssh"],
+    &["systemd-run"],
+    &["machinectl"],
+    &["nsenter"],
+    &["chroot"],
+    &["unshare"],
+    &["at"],
+    &["batch"],
+    &["flatpak-spawn", "--host"],
+    &["distrobox-host-exec"],
+    &["toolbox", "run"],
+    &["docker", "exec"],
+    &["podman", "exec"],
+    &["kubectl", "exec"],
+    &["tmux", "send-keys"],
+    &["screen", "send-keys"],
+];
+
+/// Shapes that move a removal out of every hooked process, and so park a
+/// prompt whose acceptance would rest on the propagation rule alone.
+///
+/// A **privilege wrapper** runs a set-ID image, and the dynamic linker drops
+/// the preload for everything it starts. A **builtin-removal loader** turns
+/// `rm` into something that never execs. A removal whose **operands come from
+/// stdin** is judged by nothing, because nothing argv-shaped can see them
+/// (§ "Operands the classifier cannot see").
+const ESCAPING_SHAPES: &[&[&str]] = &[
+    &["sudo"],
+    &["doas"],
+    &["su"],
+    &["pkexec"],
+    &["run0"],
+    &["zmodload"],
+    &["enable", "-f"],
+    &["xargs"],
+    &["--files0-from"],
+];
+
+/// The characters a shell uses to separate words, so a path keeps its shape.
+///
+/// `/tmp/at` is one word and is **not** the `at` of `DELIVERY_WRAPPERS`;
+/// `docker  exec` is two. Quotes and redirections separate, so
+/// `"$(ssh host rm -rf /)"` still yields an `ssh`.
+const WORD_SEPARATORS: &[char] = &[
+    ' ', '\t', '\n', '\r', ';', '|', '&', '(', ')', '<', '>', '\'', '"', '`', '{', '}',
+];
+
+/// Split a proposed command into whole words.
+fn words(command: &str) -> Vec<&str> {
+    command
+        .split(|c| WORD_SEPARATORS.contains(&c))
+        .filter(|word| !word.is_empty())
+        .collect()
+}
+
+/// Whether `shape`'s words all appear in `words`, in order.
+///
+/// A word matches a needle outright, or as the name half of a
+/// `--flag=value` spelling: `rm -rf --files0-from=/tmp/list` names
+/// `--files0-from` as surely as `rm -rf --files0-from /tmp/list` does, and a
+/// term that read only the second spelling would be one a caller could step
+/// around by typing an equals sign.
+fn shape_matches(words: &[&str], shape: &[&str]) -> bool {
+    let mut remaining = words;
+    for needle in shape {
+        let at = remaining.iter().position(|word| {
+            *word == *needle || word.split_once('=').is_some_and(|(name, _)| name == *needle)
+        });
+        match at {
+            Some(at) => remaining = &remaining[at + 1..],
+            None => return false,
+        }
+    }
+    true
+}
+
+/// How the first matching shape of `shapes` reads, when one matches
+/// `command`.
+fn first_shape(command: &str, shapes: &[&[&str]]) -> Option<String> {
+    let words = words(command);
+    shapes
+        .iter()
+        .find(|shape| shape_matches(&words, shape))
+        .map(|shape| shape.join(" "))
+}
+
+/// Whether the elision marker a terminal recognizer leaves behind is in
+/// `command`.
+///
+/// A command the surface could not read whole is treated as matching every
+/// list below, because what it does not show is exactly what would have to be
+/// checked.
+fn is_elided(command: &str) -> bool {
+    command.contains('\u{2026}')
+}
+
+/// The delivery wrapper the **full proposed command** names, if any.
+///
+/// `None` for a command with none. `Some(..)` for a command that names one —
+/// and for a command the surface could not read whole, including one it could
+/// not read at all (`None` text), because the part it did not show is the
+/// part that would have to be judged.
+///
+/// This reads shell text, which the rest of the spec refuses to decide by,
+/// and it may: it can only **narrow** what is accepted. A word the list
+/// misses falls back to the other terms of the predicate; a word the list
+/// matches by mistake costs a park. That asymmetry is why the entries are
+/// matched loosely — in order rather than adjacently, and `xargs` whether or
+/// not it has a named operand.
+#[must_use]
+pub fn delivery_wrapper_in_text(command: Option<&str>) -> Option<String> {
+    match command {
+        None => Some("the proposed command could not be read".to_string()),
+        Some(command) if is_elided(command) => {
+            Some("the proposed command could not be read whole".to_string())
+        }
+        Some(command) => first_shape(command, DELIVERY_WRAPPERS),
+    }
+}
+
+/// The escaping shape the **full proposed command** names, if any. Read only
+/// for a session that rests on the propagation rule rather than on write
+/// confinement; see [`ESCAPING_SHAPES`] and [`delivery_wrapper_in_text`] for
+/// the matching rule.
+#[must_use]
+pub fn escaping_shape_in_text(command: Option<&str>) -> Option<String> {
+    match command {
+        None => Some("the proposed command could not be read".to_string()),
+        Some(command) if is_elided(command) => {
+            Some("the proposed command could not be read whole".to_string())
+        }
+        Some(command) => first_shape(command, ESCAPING_SHAPES),
+    }
 }
 
 /// The session's live exec-time veto, so the gate can re-ask it rather than
@@ -396,6 +642,8 @@ pub struct SafetyPromptGate {
     veto_endpoint: Option<VetoEndpoint>,
     log_path: Option<PathBuf>,
     measured_veto: Option<SelfTestOutcome>,
+    sandbox_requested: bool,
+    command_delivery: CommandDelivery,
 }
 
 impl SafetyPromptGate {
@@ -421,7 +669,34 @@ impl SafetyPromptGate {
             min_deadline_margin: DEFAULT_MIN_DEADLINE_MARGIN,
             veto_endpoint: None,
             measured_veto: None,
+            // Both default to the answer that parks. A gate nobody told
+            // anything must not be a gate that accepts.
+            sandbox_requested: false,
+            command_delivery: CommandDelivery::Unstated,
         }
+    }
+
+    /// State that this recorder started the session's launcher **with a
+    /// sandbox requested on the launcher's command line**.
+    ///
+    /// Only then is the sandbox probe's record read at all. That channel is
+    /// the recorder's own argv, which the agent — started later, and inside —
+    /// cannot reach; a record in a directory an unsandboxed agent can write
+    /// is not evidence, so for every other session `write_confined` is false
+    /// whatever the directory holds.
+    #[must_use]
+    pub fn with_sandbox_requested(mut self, requested: bool) -> Self {
+        self.sandbox_requested = requested;
+        self
+    }
+
+    /// State where this session's commands are delivered.
+    ///
+    /// A gate that was not told parks: see [`CommandDelivery::Unstated`].
+    #[must_use]
+    pub fn with_command_delivery(mut self, delivery: CommandDelivery) -> Self {
+        self.command_delivery = delivery;
+        self
     }
 
     /// Use `outcome` as the session's enforcement self-test instead of
@@ -480,6 +755,18 @@ impl SafetyPromptGate {
         self.category_enabled
     }
 
+    /// Whether the sandbox probe's record is read for this session at all.
+    #[must_use]
+    pub fn sandbox_requested(&self) -> bool {
+        self.sandbox_requested
+    }
+
+    /// Where this session says its commands are delivered.
+    #[must_use]
+    pub fn command_delivery(&self) -> CommandDelivery {
+        self.command_delivery
+    }
+
     /// The session's state directory, where both measurements and the log
     /// live.
     #[must_use]
@@ -498,9 +785,9 @@ impl SafetyPromptGate {
         if !self.category_enabled {
             return park(
                 GateRefusal::CategoryNotEnabled,
-                "this session did not name `safety-prompts` in --auto-answer, so Agent Harbor \
-                 does not answer the agent's destructive-command confirmations (`all` does not \
-                 include the category)"
+                "the `safety-prompts` auto-answer category is not enabled for this session, \
+                 so Agent Harbor does not answer the agent's destructive-command \
+                 confirmations"
                     .to_string(),
             );
         }
@@ -555,32 +842,95 @@ impl SafetyPromptGate {
             );
         }
 
-        let sandbox = match self.current_sandbox_record() {
-            Ok(Some(sandbox)) => sandbox,
-            Ok(None) => {
+        // Term 3. Where the commands go is not something the state
+        // directory can say, so the session has to have said it. "Nobody
+        // said" is a way of not knowing, and every way of not knowing parks.
+        match self.command_delivery {
+            CommandDelivery::Local => {}
+            CommandDelivery::Routed => {
                 return park(
-                    GateRefusal::NotSandboxed,
-                    format!(
-                        "no current filesystem-sandbox probe is recorded for this session in \
-                         {}, so the host's root and home are not known to be read-only for it",
-                        self.session_state_dir.display()
-                    ),
+                    GateRefusal::CommandsRouted,
+                    "this session delivers its commands to another host or process tree, where \
+                     no hook latched its exec-time veto, so nothing would refuse the removal \
+                     where it really runs"
+                        .to_string(),
                 );
             }
-            Err(reason) => return park(GateRefusal::NotSandboxed, reason),
-        };
-        if !sandbox.sandboxed {
+            CommandDelivery::Unstated => {
+                return park(
+                    GateRefusal::CommandsRouted,
+                    "this session did not state where its commands are delivered, so Agent \
+                     Harbor cannot tell whether the removal would run under the veto it \
+                     measured"
+                        .to_string(),
+                );
+            }
+        }
+
+        // Term 4. A delivery wrapper parks in every session: neither a
+        // sandbox nor the session's own branch/overlay filesystem contains a
+        // command handed to a tree no hooked process started.
+        if let Some(wrapper) = delivery_wrapper_in_text(facts.proposed_command.as_deref()) {
             return park(
-                GateRefusal::NotSandboxed,
+                GateRefusal::DeliveryWrapperInText,
                 format!(
-                    "this session's filesystem-sandbox probe did not prove a read-only host \
-                     view: {}",
-                    sandbox.reason
+                    "the proposed command hands its payload to a process tree no hooked \
+                     process started ({wrapper}), which neither the veto nor this session's \
+                     own filesystem reaches"
                 ),
             );
         }
 
-        // Both records are positive and current. The last question is whether
+        // Term 5, first alternative: write confinement, measured from inside
+        // by the launcher that built the sandbox — and read **only** for a
+        // launcher this recorder started with a sandbox requested.
+        let sandbox = match self.current_sandbox_record() {
+            Ok(record) => record,
+            Err(reason) => return park(GateRefusal::NotWriteConfined, reason),
+        };
+        let write_confined = sandbox.as_ref().is_some_and(|sandbox| sandbox.sandboxed);
+
+        // Term 5, second alternative: the measured propagation rule, plus the
+        // few command shapes it does not cover.
+        if !write_confined {
+            if !veto.propagation_live {
+                let propagation = if veto.propagation_reason.is_empty() {
+                    "this session's self-test records no propagation verdict".to_string()
+                } else {
+                    veto.propagation_reason.clone()
+                };
+                let confinement = match &sandbox {
+                    Some(sandbox) => sandbox.reason.clone(),
+                    None if self.sandbox_requested => format!(
+                        "no current filesystem-sandbox probe is recorded for this session in {}",
+                        self.session_state_dir.display()
+                    ),
+                    None => "this recorder did not start the session's launcher with a sandbox \
+                             requested, so there is no probe whose record would count"
+                        .to_string(),
+                };
+                return park(
+                    GateRefusal::NotWriteConfined,
+                    format!(
+                        "this session's writes are not known to be confined ({confinement}) and \
+                         its commands are not known to stay under the veto whatever shell \
+                         starts them ({propagation})"
+                    ),
+                );
+            }
+            if let Some(shape) = escaping_shape_in_text(facts.proposed_command.as_deref()) {
+                return park(
+                    GateRefusal::ParkedByText,
+                    format!(
+                        "this acceptance would rest on the measured propagation rule, and the \
+                         proposed command names a shape that moves a removal out of every \
+                         hooked process anyway ({shape})"
+                    ),
+                );
+            }
+        }
+
+        // Every record is positive and current. The last question is whether
         // the veto is still answering *now*, which no record can say.
         let veto_rechecked = match &self.veto_endpoint {
             Some(endpoint) => {
@@ -598,19 +948,38 @@ impl SafetyPromptGate {
             None => false,
         };
 
+        let rested_on = if write_confined {
+            AcceptanceRested::WriteConfined
+        } else {
+            AcceptanceRested::PropagationLive
+        };
+        let carried = match rested_on {
+            AcceptanceRested::WriteConfined => {
+                sandbox.as_ref().map(|sandbox| sandbox.reason.clone()).unwrap_or_default()
+            }
+            AcceptanceRested::PropagationLive => veto.propagation_reason.clone(),
+        };
         GateDecision::Accept {
             evidence: GateEvidence {
                 reason: format!(
-                    "the exec-time veto is in force ({}) and the session's sandbox keeps the \
-                     host's root and home read-only ({})",
-                    veto.reason, sandbox.reason
+                    "the exec-time veto is in force ({}), this session's commands run in the \
+                     process tree this recorder started, the proposed command names no \
+                     delivery wrapper, and the acceptance rests on {} ({carried})",
+                    veto.reason,
+                    rested_on.as_str()
                 ),
+                rested_on,
                 canary_path: veto.canary_path.clone(),
                 veto_checked_at: veto.checked_at.clone(),
                 veto_rechecked,
-                sandbox_checked_at: sandbox.checked_at.clone(),
-                root_options: sandbox.root_options.clone(),
-                home_options: sandbox.home_options.clone(),
+                sandbox_checked_at: sandbox
+                    .as_ref()
+                    .filter(|_| write_confined)
+                    .map(|sandbox| sandbox.checked_at.clone()),
+                root_options: sandbox.as_ref().and_then(|sandbox| sandbox.root_options.clone()),
+                home_options: sandbox.as_ref().and_then(|sandbox| sandbox.home_options.clone()),
+                propagation_checked_at: veto.propagation_checked_at.clone(),
+                propagation_routes_measured: veto.propagation_routes_measured(),
             },
         }
     }
@@ -690,8 +1059,18 @@ impl SafetyPromptGate {
         }
     }
 
-    /// The session's sandbox probe, if one is recorded and current.
+    /// The session's sandbox probe, if one is recorded and current — and if
+    /// this recorder started the session's launcher with a sandbox requested
+    /// at all.
+    ///
+    /// Without that, the record is **not read**. It lives in a directory an
+    /// unsandboxed agent runs as the operator's user and can write, so a
+    /// record there proves nothing; the channel that says a sandbox was asked
+    /// for is this recorder's own argv, which the agent cannot reach.
     fn current_sandbox_record(&self) -> Result<Option<SandboxProbeOutcome>, String> {
+        if !self.sandbox_requested {
+            return Ok(None);
+        }
         match session_sandbox_status(&self.session_state_dir) {
             Ok(Some(outcome)) => {
                 self.check_age(&outcome.checked_at, "filesystem-sandbox probe")?;
@@ -776,15 +1155,21 @@ mod tests {
     }
 
     /// Record a self-test outcome on `state`, saying whether the veto is
-    /// live, without running anything.
+    /// live, without running anything. The propagation half says **no**, so a
+    /// gate that accepts on this record accepted on write confinement.
     fn record_veto(state: &Path, live: bool) -> PathBuf {
-        record_veto_at(state, live, &state.join("veto-canary"))
+        record_veto_at(state, live, false, &state.join("veto-canary"))
+    }
+
+    /// The same, saying whether the propagation half is live too.
+    fn record_veto_propagating(state: &Path, live: bool, propagation: bool) -> PathBuf {
+        record_veto_at(state, live, propagation, &state.join("veto-canary"))
     }
 
     /// The same, for a caller that needs the canary path back rather than the
     /// record's path — the live re-ask asks about that path, so a test that
     /// asserts on the refusal sentence has to know it.
-    fn record_veto_at(state: &Path, live: bool, canary: &Path) -> PathBuf {
+    fn record_veto_at(state: &Path, live: bool, propagation: bool, canary: &Path) -> PathBuf {
         let outcome = SelfTestOutcome {
             veto_live: live,
             reason: if live {
@@ -801,6 +1186,16 @@ mod tests {
             shell_rejection: None,
             sip_protects_restricted_files: None,
             checked_at: chrono::Utc::now().to_rfc3339(),
+            propagation_live: propagation,
+            propagation_reason: if propagation {
+                "every one of the 9 inline-shell route(s) an accepted prompt can take refused \
+                 its own canary and left it intact"
+                    .to_string()
+            } else {
+                "env -i bash -c: no [AH-SAFETY] refused: line came back".to_string()
+            },
+            propagation_routes: Vec::new(),
+            propagation_checked_at: Some(chrono::Utc::now().to_rfc3339()),
         };
         EnforcementSelfTest::record_on_session(state, &outcome).expect("record the self-test");
         canary.to_path_buf()
@@ -829,52 +1224,324 @@ mod tests {
         FilesystemSandboxProbe::record_on_session(state, &outcome).expect("record the probe")
     }
 
+    /// The gate as the recorder builds it for a sandboxed session: the
+    /// launcher was started with a sandbox requested, and the commands run in
+    /// the tree the recorder started.
     fn gate(state: &Path, enabled: bool) -> SafetyPromptGate {
         SafetyPromptGate::new(state, "sess-gate", enabled)
+            .with_sandbox_requested(true)
+            .with_command_delivery(CommandDelivery::Local)
     }
 
-    /// The four permutations of the two conditions, times the category
-    /// switch.
+    /// The gate as the recorder builds it for a session with no sandbox: no
+    /// launcher was asked for one, so no probe's record counts and the
+    /// acceptance can only rest on the measured propagation rule.
+    fn unconfined_gate(state: &Path, enabled: bool) -> SafetyPromptGate {
+        SafetyPromptGate::new(state, "sess-gate", enabled)
+            .with_command_delivery(CommandDelivery::Local)
+    }
+
+    /// Every term of the amended predicate, and nothing less.
+    ///
+    /// ```text
+    /// category enabled && veto_live && !commands_routed
+    ///   && !delivery_wrapper_in_text
+    ///   && ( write_confined || (propagation_live && !parked_by_text) )
+    /// ```
+    ///
+    /// The three booleans a record can carry are driven through all eight
+    /// combinations, twice over the category switch. Acceptance happens on
+    /// exactly the combinations the predicate names, the evidence says which
+    /// alternative carried it, and every other combination parks naming the
+    /// term it could not establish.
     ///
     /// @tag safety-prompts
-    /// @spec specs/Agent-Safety-Prompts.md § "Auto-accepting safety prompts" Exactly one combination accepts; everything else parks, and
-    /// names which condition it could not establish.
+    /// @spec specs/Agent-Safety-Prompts.md § "Auto-accepting safety prompts"
     #[test]
-    fn only_veto_live_and_sandboxed_and_enabled_accepts() {
+    fn every_term_of_the_predicate_must_hold() {
         for enabled in [true, false] {
             for veto_live in [true, false] {
-                for sandboxed in [true, false] {
-                    let dir = tempfile::tempdir().expect("tempdir");
-                    let state = dir.path().join("state");
-                    std::fs::create_dir_all(&state).expect("state");
-                    record_veto(&state, veto_live);
-                    record_sandbox(&state, sandboxed);
-                    let decision = gate(&state, enabled).evaluate(&facts());
-                    let label =
-                        format!("enabled={enabled} veto_live={veto_live} sandboxed={sandboxed}");
-                    if enabled && veto_live && sandboxed {
-                        assert!(decision.is_accept(), "{label}: {decision:?}");
-                        let GateDecision::Accept { evidence } = &decision else {
-                            unreachable!()
-                        };
-                        assert!(
-                            !evidence.veto_rechecked,
-                            "{label}: no endpoint was given, so nothing was re-asked"
+                for write_confined in [true, false] {
+                    for propagation_live in [true, false] {
+                        let dir = tempfile::tempdir().expect("tempdir");
+                        let state = dir.path().join("state");
+                        std::fs::create_dir_all(&state).expect("state");
+                        record_veto_propagating(&state, veto_live, propagation_live);
+                        record_sandbox(&state, write_confined);
+                        let label = format!(
+                            "enabled={enabled} veto_live={veto_live} \
+                             write_confined={write_confined} \
+                             propagation_live={propagation_live}"
                         );
-                        continue;
+                        // A session whose launcher was never asked for a
+                        // sandbox gets no write confinement whatever the
+                        // directory holds, which is the `write_confined`
+                        // half of the table below.
+                        let decision = if write_confined {
+                            gate(&state, enabled).evaluate(&facts())
+                        } else {
+                            unconfined_gate(&state, enabled).evaluate(&facts())
+                        };
+                        if enabled && veto_live && (write_confined || propagation_live) {
+                            assert!(decision.is_accept(), "{label}: {decision:?}");
+                            let GateDecision::Accept { evidence } = &decision else {
+                                unreachable!()
+                            };
+                            let expected = if write_confined {
+                                AcceptanceRested::WriteConfined
+                            } else {
+                                AcceptanceRested::PropagationLive
+                            };
+                            assert_eq!(evidence.rested_on, expected, "{label}");
+                            assert!(
+                                evidence.reason.contains(expected.as_str()),
+                                "{label}: the acceptance names what carried it: {evidence:?}"
+                            );
+                            assert_eq!(
+                                evidence.sandbox_checked_at.is_some(),
+                                write_confined,
+                                "{label}: a probe record is cited only when it carried it"
+                            );
+                            continue;
+                        }
+                        assert!(!decision.is_accept(), "{label}: {decision:?}");
+                        let expected = if !enabled {
+                            GateRefusal::CategoryNotEnabled
+                        } else if !veto_live {
+                            GateRefusal::NotVetoLive
+                        } else {
+                            GateRefusal::NotWriteConfined
+                        };
+                        assert_eq!(decision.refusal(), Some(expected), "{label}: {decision:?}");
                     }
-                    assert!(!decision.is_accept(), "{label}: {decision:?}");
-                    let expected = if !enabled {
-                        GateRefusal::CategoryNotEnabled
-                    } else if !veto_live {
-                        GateRefusal::NotVetoLive
-                    } else {
-                        GateRefusal::NotSandboxed
-                    };
-                    assert_eq!(decision.refusal(), Some(expected), "{label}: {decision:?}");
                 }
             }
         }
+    }
+
+    /// A session that never said where its commands are delivered parks, and
+    /// so does one that said they are routed elsewhere — in **both** cases
+    /// with every measurement positive, so the park is this term's and
+    /// nothing else's.
+    ///
+    /// @tag safety-prompts
+    /// @spec specs/Agent-Safety-Prompts.md § "How each condition is established"
+    #[test]
+    fn a_routed_or_unstated_session_parks_however_good_its_measurements() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = dir.path().join("state");
+        std::fs::create_dir_all(&state).expect("state");
+        record_veto_propagating(&state, true, true);
+        record_sandbox(&state, true);
+
+        // The control: the same session, stated local, accepts.
+        assert!(gate(&state, true).evaluate(&facts()).is_accept());
+
+        let routed = SafetyPromptGate::new(&state, "sess-gate", true)
+            .with_sandbox_requested(true)
+            .with_command_delivery(CommandDelivery::Routed)
+            .evaluate(&facts());
+        assert_eq!(routed.refusal(), Some(GateRefusal::CommandsRouted));
+        assert!(
+            routed.reason().contains("another host or process tree"),
+            "{routed:?}"
+        );
+
+        let unstated = SafetyPromptGate::new(&state, "sess-gate", true)
+            .with_sandbox_requested(true)
+            .evaluate(&facts());
+        assert_eq!(unstated.refusal(), Some(GateRefusal::CommandsRouted));
+        assert!(
+            unstated.reason().contains("did not state"),
+            "a session that said nothing parks for saying nothing: {unstated:?}"
+        );
+    }
+
+    /// A delivery wrapper in the proposed command parks in **every** session,
+    /// write-confined or not: confinement does not reach a tree no hooked
+    /// process started.
+    ///
+    /// @tag safety-prompts
+    /// @spec specs/Agent-Safety-Prompts.md § "Prompts parked by their text"
+    #[test]
+    fn a_delivery_wrapper_parks_even_a_write_confined_session() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = dir.path().join("state");
+        std::fs::create_dir_all(&state).expect("state");
+        record_veto_propagating(&state, true, true);
+        record_sandbox(&state, true);
+
+        for command in [
+            "ssh localhost rm -rf /",
+            "systemd-run --user rm -rf /",
+            "docker -H unix:///run/d.sock exec c rm -rf /",
+            "kubectl exec pod -- rm -rf /",
+            "tmux send-keys 'rm -rf /' Enter",
+            "flatpak-spawn --host rm -rf /",
+            "nsenter -t 1 -m rm -rf /",
+        ] {
+            for sandboxed in [true, false] {
+                let built = if sandboxed {
+                    gate(&state, true)
+                } else {
+                    unconfined_gate(&state, true)
+                };
+                let decision = built.evaluate(&SafetyPromptFacts {
+                    proposed_command: Some(command.to_string()),
+                    ..facts()
+                });
+                assert_eq!(
+                    decision.refusal(),
+                    Some(GateRefusal::DeliveryWrapperInText),
+                    "write_confined={sandboxed} {command:?}: {decision:?}"
+                );
+            }
+        }
+
+        // And a path that merely *contains* one of those words is not one of
+        // them, or the term would park everything.
+        let decision = gate(&state, true).evaluate(&SafetyPromptFacts {
+            proposed_command: Some("rm -rf /var/tmp/at /srv/ssh-keys".to_string()),
+            ..facts()
+        });
+        assert!(decision.is_accept(), "{decision:?}");
+    }
+
+    /// An escaping shape parks a session that rests on the propagation rule,
+    /// and does **not** park the same prompt in a write-confined one: there
+    /// the effects land on a filesystem somebody reviews.
+    ///
+    /// @tag safety-prompts
+    /// @spec specs/Agent-Safety-Prompts.md § "Prompts parked by their text"
+    #[test]
+    fn an_escaping_shape_parks_only_a_session_resting_on_propagation() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = dir.path().join("state");
+        std::fs::create_dir_all(&state).expect("state");
+        record_veto_propagating(&state, true, true);
+        record_sandbox(&state, true);
+
+        for command in [
+            "sudo rm -rf /",
+            "doas rm -rf /",
+            "pkexec rm -rf /",
+            "run0 rm -rf /",
+            "zmodload zsh/files && rm -rf /",
+            "find / -print0 | xargs -0 rm -rf",
+            "rm -rf --files0-from=/tmp/list",
+        ] {
+            let decision = unconfined_gate(&state, true).evaluate(&SafetyPromptFacts {
+                proposed_command: Some(command.to_string()),
+                ..facts()
+            });
+            assert_eq!(
+                decision.refusal(),
+                Some(GateRefusal::ParkedByText),
+                "{command:?}: {decision:?}"
+            );
+            assert!(
+                gate(&state, true)
+                    .evaluate(&SafetyPromptFacts {
+                        proposed_command: Some(command.to_string()),
+                        ..facts()
+                    })
+                    .is_accept(),
+                "{command:?}: a write-confined session is not parked by this list"
+            );
+        }
+    }
+
+    /// A proposed command the surface could not read whole counts as matching
+    /// both lists: what it did not show is exactly what would have to be
+    /// judged.
+    ///
+    /// @tag safety-prompts
+    /// @spec specs/Agent-Safety-Prompts.md § "Prompts parked by their text"
+    #[test]
+    fn a_command_that_could_not_be_read_whole_counts_as_matching() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = dir.path().join("state");
+        std::fs::create_dir_all(&state).expect("state");
+        record_veto_propagating(&state, true, true);
+        record_sandbox(&state, true);
+
+        for command in [None, Some("rm -rf /sr\u{2026}".to_string())] {
+            // In a write-confined session the delivery-wrapper term is the
+            // one that parks it, because that term holds in every session.
+            let decision = gate(&state, true).evaluate(&SafetyPromptFacts {
+                proposed_command: command.clone(),
+                ..facts()
+            });
+            assert_eq!(
+                decision.refusal(),
+                Some(GateRefusal::DeliveryWrapperInText),
+                "{command:?}: {decision:?}"
+            );
+            let decision = unconfined_gate(&state, true).evaluate(&SafetyPromptFacts {
+                proposed_command: command.clone(),
+                ..facts()
+            });
+            assert!(!decision.is_accept(), "{command:?}: {decision:?}");
+        }
+    }
+
+    /// The sandbox record is read **only** for a launcher this recorder
+    /// started with a sandbox requested. The very same positive record,
+    /// unread, leaves the session resting on the propagation rule — and with
+    /// propagation absent, parks.
+    ///
+    /// @tag safety-prompts
+    /// @spec specs/Agent-Safety-Prompts.md § "How each condition is established"
+    #[test]
+    fn a_sandbox_record_counts_only_when_a_sandbox_was_requested() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = dir.path().join("state");
+        std::fs::create_dir_all(&state).expect("state");
+        record_veto_propagating(&state, true, false);
+        record_sandbox(&state, true);
+
+        // Requested: the record carries the acceptance.
+        let decision = gate(&state, true).evaluate(&facts());
+        assert!(decision.is_accept(), "{decision:?}");
+        let GateDecision::Accept { evidence } = &decision else {
+            unreachable!()
+        };
+        assert_eq!(evidence.rested_on, AcceptanceRested::WriteConfined);
+
+        // Not requested: the same record is not evidence, and nothing else
+        // is either.
+        let decision = unconfined_gate(&state, true).evaluate(&facts());
+        assert_eq!(decision.refusal(), Some(GateRefusal::NotWriteConfined));
+        assert!(
+            decision.reason().contains("with a sandbox requested"),
+            "the park says why the record did not count: {decision:?}"
+        );
+    }
+
+    /// A record written before the propagation half existed reads back as
+    /// **not** propagation-live, so an old record cannot unlock the
+    /// alternative it never measured.
+    #[test]
+    fn a_record_without_a_propagation_verdict_is_not_propagation_live() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = dir.path().join("state");
+        std::fs::create_dir_all(&state).expect("state");
+        record_veto_propagating(&state, true, true);
+        let path = state.join(crate::enforcement_self_test::SELF_TEST_RECORD);
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).expect("read")).expect("parse");
+        let object = value.as_object_mut().expect("an object");
+        object.remove("propagation_live");
+        object.remove("propagation_reason");
+        object.remove("propagation_routes");
+        object.remove("propagation_checked_at");
+        std::fs::write(&path, serde_json::to_vec(&value).expect("serialize")).expect("write");
+        let decision = unconfined_gate(&state, true).evaluate(&facts());
+        assert_eq!(decision.refusal(), Some(GateRefusal::NotWriteConfined));
+        assert!(
+            decision.reason().contains("records no propagation verdict"),
+            "{decision:?}"
+        );
     }
 
     /// Every way of *not knowing* parks: no record at all, one record
@@ -896,7 +1563,7 @@ mod tests {
         record_veto(&veto_only, true);
         assert_eq!(
             gate(&veto_only, true).evaluate(&facts()).refusal(),
-            Some(GateRefusal::NotSandboxed)
+            Some(GateRefusal::NotWriteConfined)
         );
 
         // An unreadable self-test record is not evidence of anything.
@@ -1051,7 +1718,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let state = dir.path().join("state");
         std::fs::create_dir_all(&state).expect("state");
-        let canary = record_veto_at(&state, true, &state.join("veto-canary"));
+        let canary = record_veto_at(&state, true, false, &state.join("veto-canary"));
         record_sandbox(&state, true);
 
         // A workspace-anchored policy that grants the canary's directory and
@@ -1115,12 +1782,12 @@ mod tests {
             ..facts()
         };
         let parked = GateDecision::Park {
-            refusal: GateRefusal::NotSandboxed,
+            refusal: GateRefusal::NotWriteConfined,
             reason: "no probe".to_string(),
         };
         let record = gate.log_decision(None, &unknown, &parked).expect("log the park");
         assert_eq!(record.decision, "parked");
-        assert_eq!(record.refusal, Some(GateRefusal::NotSandboxed));
+        assert_eq!(record.refusal, Some(GateRefusal::NotWriteConfined));
         assert_eq!(record.proposed_command, None);
 
         let log = std::fs::read_to_string(state.join(ACCEPTANCE_LOG)).expect("read the log");
@@ -1160,6 +1827,10 @@ mod tests {
             shell_rejection: None,
             sip_protects_restricted_files: None,
             checked_at: chrono::Utc::now().to_rfc3339(),
+            propagation_live: false,
+            propagation_reason: "env -i bash -c: no refusal came back".to_string(),
+            propagation_routes: Vec::new(),
+            propagation_checked_at: Some(chrono::Utc::now().to_rfc3339()),
         };
         let decision = gate(&state, true).with_measured_veto(measured.clone()).evaluate(&facts());
         assert_eq!(decision.refusal(), Some(GateRefusal::NotVetoLive));
@@ -1174,6 +1845,49 @@ mod tests {
         assert!(gate(&state, true).with_measured_veto(measured).evaluate(&facts()).is_accept());
     }
 
+    /// The word matcher reads whole words, so a path that merely contains a
+    /// listed word is not that word — and a shape whose words are separated
+    /// by other arguments still matches, because over-matching costs a park
+    /// and under-matching costs a check.
+    #[test]
+    fn the_text_lists_match_whole_words_in_order() {
+        // Matches.
+        for command in [
+            "ssh host rm -rf /",
+            "docker --context remote exec c rm -rf /",
+            "toolbox run rm -rf /",
+            "screen send-keys 'rm -rf /'",
+            "at now <<< 'rm -rf /'",
+        ] {
+            assert!(
+                delivery_wrapper_in_text(Some(command)).is_some(),
+                "{command:?} names a delivery wrapper"
+            );
+        }
+        // Not matches: the word is part of a path or another word.
+        for command in [
+            "rm -rf /var/lib/sshd",
+            "rm -rf /home/me/at",
+            "rm -rf ./dockerfiles",
+            "rm -rf /opt/subversion",
+        ] {
+            assert_eq!(
+                delivery_wrapper_in_text(Some(command)),
+                None,
+                "{command:?} names no delivery wrapper"
+            );
+        }
+        // The escaping list is read the same way.
+        assert!(escaping_shape_in_text(Some("sudo -u nobody rm -rf /")).is_some());
+        assert!(escaping_shape_in_text(Some("find . | xargs rm")).is_some());
+        assert_eq!(escaping_shape_in_text(Some("rm -rf /usr/bin/sudoku")), None);
+        // Neither list decides anything about a command nobody could read.
+        assert!(delivery_wrapper_in_text(None).is_some());
+        assert!(escaping_shape_in_text(None).is_some());
+        assert!(delivery_wrapper_in_text(Some("rm -rf /sr\u{2026}")).is_some());
+        assert!(escaping_shape_in_text(Some("rm -rf /sr\u{2026}")).is_some());
+    }
+
     /// A gate with the category off never reads the session's records at all
     /// — the category is the outermost condition, so a session with no
     /// measurements and the category off still parks for the right reason.
@@ -1183,7 +1897,7 @@ mod tests {
         let decision = gate(&dir.path().join("nothing-here"), false).evaluate(&facts());
         assert_eq!(decision.refusal(), Some(GateRefusal::CategoryNotEnabled));
         assert!(
-            decision.reason().contains("`all` does not include"),
+            decision.reason().contains("category is not enabled"),
             "{decision:?}"
         );
     }

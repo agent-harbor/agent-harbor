@@ -1,0 +1,36 @@
+#+TITLE: On macOS the command supervisor can take a stray =SIGHUP= for a terminal hangup
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-19
+  :observed_in: agent-harbor =agents=, by reading the code after the Darwin =si_pid= measurement below; not seen failing
+  :area: =crates/ah-proc-contain/src/deferral.rs= (=mac_signal=)
+  :END:
+
+  The command supervisor retires its tree on a terminal hangup. On macOS it
+  reads a =SIGHUP= whose =si_pid= is 0 as the kernel's hangup
+  (=mac_signal=). Darwin keeps one =si_pid= per process: of the signals
+  delivered together, one takes it and the others read 0 (measured on m3,
+  Darwin 25.5, 2026-11-19: a =SIGTERM= and a =SIGUSR1= sent by two children
+  while both were blocked; the =SIGUSR1= read 0). A =SIGHUP= that a process
+  of the tree sends its own process group (=kill -HUP 0=), which the
+  supervisor shares, and which is delivered together with another signal
+  (a =SIGCHLD=, another stray signal) can therefore read 0 and retire the
+  tree.
+
+* Expected
+
+  =ah_proc_contain::command_supervisor= § Stop requests and
+  =specs/CLI/server.md= § "Signals and exit status": a signal a process of
+  the tree sends its own group retires nothing; only the recorder's request
+  or the terminal's hangup does.
+
+* Notes
+
+  - The recorder's own stops no longer depend on =si_pid= (they come
+    through the supervisor's stop channel); only the hangup does.
+  - A hangup could be confirmed from the terminal itself: after the
+    recorder closes the PTY master, the supervisor's controlling terminal
+    reports a hangup (=POLLHUP= on its stdin, or =EIO= from a terminal
+    =ioctl=), which no stray signal can fake.

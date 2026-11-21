@@ -221,6 +221,7 @@ fn route_response(resp: ControlResponse, pending: &Arc<Pending>, events: &Arc<Ev
                 ControlResponse::GetFleetEnrollments(r) => r.request_id,
                 ControlResponse::QueueWrite(r) => r.request_id,
                 ControlResponse::MintBrowserSession(r) => r.request_id,
+                ControlResponse::Dashboard(r) => r.request_id,
                 // This client opens no elevated subscription, so a frame of
                 // one is no reply to anything it waits for.
                 ControlResponse::SessionStreamFrame(_) => return,
@@ -1377,6 +1378,36 @@ pub async fn desktop_on_stream(
             String::from_utf8_lossy(&e.message)
         )),
         other => Err(format!("unexpected reply to Desktop: {other:?}")),
+    }
+}
+
+/// M11 (AUL-AREQ2): one operation on the daemon's primary-dashboard
+/// registry. A dashboard sends `Register`, then `Renew` (and `Claim`) on the
+/// **same** stream, and keeps it open for as long as it runs: the daemon binds
+/// the registration to this connection and removes it when the connection
+/// closes. The reply's `ok`, `code` and `result_json` are the caller's to read.
+pub async fn dashboard_on_stream(
+    stream: &mut BoxedIpcStream,
+    request_id: u64,
+    op: &ah_core::dashboard_wire::DashboardOp,
+) -> std::result::Result<ah_core::control_plane_wire::DashboardResponse, String> {
+    use ah_core::control_plane_wire::DashboardRequest;
+    let req = ControlRequest::Dashboard(DashboardRequest {
+        request_id,
+        op_json: op.to_json(),
+    });
+    req.write_to(stream).await.map_err(|e| format!("write Dashboard: {e}"))?;
+    let resp = ControlResponse::read_from(stream)
+        .await
+        .map_err(|e| format!("read Dashboard response: {e}"))?;
+    match resp {
+        ControlResponse::Dashboard(r) if r.request_id == request_id => Ok(r),
+        ControlResponse::Error(e) => Err(format!(
+            "daemon error (kind={}): {}",
+            e.kind,
+            String::from_utf8_lossy(&e.message)
+        )),
+        other => Err(format!("unexpected reply to Dashboard: {other:?}")),
     }
 }
 

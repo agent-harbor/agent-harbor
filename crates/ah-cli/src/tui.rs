@@ -331,6 +331,18 @@ pub struct TuiArgs {
     )]
     pub(crate) name: Option<String>,
 
+    /// Make this dashboard the primary one (M11, AUL-AREQ2): `surface=tui`
+    /// links go to it until it exits or another dashboard claims.
+    ///
+    /// Without it, the earliest running dashboard with a window on this
+    /// machine is primary (`specs/Handling-AH-URL-Scheme.md` § "The primary
+    /// dashboard").
+    #[arg(
+        long,
+        help = "Make this dashboard the one agent-harbor:// links with surface=tui open in"
+    )]
+    pub(crate) primary: bool,
+
     #[command(subcommand)]
     pub subcommand: Option<TuiSubcommands>,
 }
@@ -362,6 +374,13 @@ pub enum TuiSubcommands {
         /// name even when the dashboard subcommand is invoked directly.
         #[arg(long, help = "Named instance for multi-dashboard isolation")]
         name: Option<String>,
+
+        /// Claim primary (propagated from the parent `tui --primary`).
+        #[arg(
+            long,
+            help = "Make this dashboard the primary one for surface=tui links"
+        )]
+        primary: bool,
     },
     /// Run the ACP client TUI that wraps an external ACP binary
     AcpClient {
@@ -459,6 +478,7 @@ impl SubcommandOverrides for TuiArgs {
                     api_key,
                     bearer_token,
                     name: _,
+                    primary: _,
                 } => {
                     // Dashboard subcommand inherits TUI config path
                     if let Some(ref rs) = remote_server {
@@ -595,6 +615,65 @@ pub fn derive_instance_socket(name: Option<&str>) -> String {
 /// dashboards.
 pub const AH_INSTANCE_NAME_ENV: &str = "AH_INSTANCE_NAME";
 
+/// Whether and how a dashboard registers with the user's daemon (M11,
+/// AUL-AREQ2; [`crate::dashboard_lease`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DashboardRegistration {
+    /// The dashboard uses the local daemon (no `--remote-server`). A
+    /// dashboard of a remote server has no local daemon to register with.
+    local_daemon: bool,
+    /// `--primary` was given.
+    claim_primary: bool,
+}
+
+impl DashboardRegistration {
+    fn new(local_daemon: bool, claim_primary: bool) -> Self {
+        Self {
+            local_daemon,
+            claim_primary,
+        }
+    }
+
+    /// Registers the running dashboard, or logs why it did not. Registration
+    /// never stops the dashboard from starting: it only makes this dashboard a
+    /// target for `surface=tui` links.
+    async fn register(self) -> Option<crate::dashboard_lease::DashboardLease> {
+        if !self.local_daemon {
+            if self.claim_primary {
+                tracing::warn!("--primary has no effect on a dashboard of a remote server");
+            }
+            return None;
+        }
+        let control_sock = ah_server::paths::control_socket_path_from_env_or_default();
+        let session_kind =
+            crate::dashboard_lease::session_kind_from_env(|key| std::env::var(key).ok());
+        // Bounded: the dashboard must not wait on a daemon that does not answer.
+        let attempt = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            crate::dashboard_lease::register(&control_sock, session_kind, self.claim_primary),
+        )
+        .await;
+        match attempt {
+            Ok(Ok(lease)) => {
+                tracing::info!(
+                    dashboard = %lease.current().id,
+                    primary_claimed = self.claim_primary,
+                    "registered the dashboard with the daemon"
+                );
+                Some(lease)
+            }
+            Ok(Err(reason)) => {
+                tracing::warn!(%reason, "the dashboard is not registered with the daemon");
+                None
+            }
+            Err(_) => {
+                tracing::warn!("the daemon did not answer the dashboard registration in 5 s");
+                None
+            }
+        }
+    }
+}
+
 /// Find the next available auto-generated instance name for multi-dashboard
 /// isolation.
 ///
@@ -622,6 +701,7 @@ impl TuiArgs {
             bearer_token: None,
             multiplexer: None,
             name: None,
+            primary: false,
             subcommand: None,
         }
     }
@@ -647,6 +727,7 @@ impl TuiArgs {
                 ref api_key,
                 ref bearer_token,
                 ref name,
+                primary,
             }) => {
                 // If --name was passed (either directly or propagated from the
                 // parent `ah tui --name`), inject the instance isolation env vars
@@ -674,7 +755,11 @@ impl TuiArgs {
                     tui_config,
                 )
                 .await?;
-                Self::run_dashboard_with_tmux_runtime_bindings(deps).await
+                Self::run_dashboard_with_tmux_runtime_bindings(
+                    deps,
+                    DashboardRegistration::new(remote_server.is_none(), primary),
+                )
+                .await
             }
             Some(TuiSubcommands::AcpClient {
                 acp_agent_cmd,
@@ -880,7 +965,11 @@ impl TuiArgs {
                     tui_config,
                 )
                 .await?;
-                Self::run_dashboard_with_tmux_runtime_bindings(deps).await
+                Self::run_dashboard_with_tmux_runtime_bindings(
+                    deps,
+                    DashboardRegistration::new(self.remote_server.is_none(), self.primary),
+                )
+                .await
             }
             (true, MultiplexerChoice::InSupportedTerminal) => {
                 tracing::info!(
@@ -898,7 +987,11 @@ impl TuiArgs {
                     tui_config,
                 )
                 .await?;
-                Self::run_dashboard_with_tmux_runtime_bindings(deps).await
+                Self::run_dashboard_with_tmux_runtime_bindings(
+                    deps,
+                    DashboardRegistration::new(self.remote_server.is_none(), self.primary),
+                )
+                .await
             }
             (true, MultiplexerChoice::UnsupportedEnvironment) => {
                 // Not in a supported environment, create a multiplexer session
@@ -1627,7 +1720,11 @@ controlling TTY is available for tmux.",
             tui_config.clone(),
         )
         .await?;
-        Self::run_dashboard_with_tmux_runtime_bindings(deps).await
+        Self::run_dashboard_with_tmux_runtime_bindings(
+            deps,
+            DashboardRegistration::new(self.remote_server.is_none(), self.primary),
+        )
+        .await
     }
 
     /// Build the command to run the dashboard inside a multiplexer session.
@@ -1675,13 +1772,25 @@ controlling TTY is available for tmux.",
             cmd.push_str(&format!(" --name {}", instance_name));
         }
 
+        // The dashboard process is the one that registers with the daemon
+        // (the daemon takes its pid from the connection), so the claim has to
+        // be made there.
+        if self.primary {
+            cmd.push_str(" --primary");
+        }
+
         cmd
     }
 
-    async fn run_dashboard_with_tmux_runtime_bindings(deps: TuiDependencies) -> Result<()> {
+    async fn run_dashboard_with_tmux_runtime_bindings(
+        deps: TuiDependencies,
+        registration: DashboardRegistration,
+    ) -> Result<()> {
         if let Err(err) = Self::install_tmux_runtime_bindings_for_current_window() {
             tracing::warn!(error = %err, "Failed to install tmux runtime dashboard bindings");
         }
+        // Held for as long as the dashboard runs; dropping it deregisters.
+        let _lease = registration.register().await;
         run_dashboard(deps).await.map_err(|e| anyhow::anyhow!("TUI error: {}", e))
     }
 
@@ -4015,6 +4124,7 @@ exit 0
             bearer_token: bearer_token.map(|s| s.to_string()),
             multiplexer,
             name: None,
+            primary: false,
             subcommand: None,
         }
     }
@@ -4027,6 +4137,7 @@ exit 0
             bearer_token: None,
             multiplexer: None,
             name: name.map(|s| s.to_string()),
+            primary: false,
             subcommand: None,
         }
     }
@@ -4252,6 +4363,39 @@ exit 0
             !cmd.contains("--name"),
             "command must NOT include --name when not set, got: {cmd}"
         );
+    }
+
+    /// M11: `ah tui --primary` reaches the dashboard process, which is the one
+    /// that registers with the daemon and claims.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn build_dashboard_command_propagates_primary_only_when_asked() {
+        let mut args = make_tui_args_with_name(None);
+        let without = args.build_dashboard_command_with_globals(&FsSnapshotsType::Auto, None);
+        assert!(!without.contains("--primary"), "got: {without}");
+        args.primary = true;
+        let with = args.build_dashboard_command_with_globals(&FsSnapshotsType::Auto, None);
+        assert!(with.ends_with(" --primary"), "got: {with}");
+    }
+
+    /// M11: the flag parses on both `ah tui` and `ah tui dashboard`.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn the_primary_flag_parses_on_tui_and_its_dashboard_subcommand() {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct Wrapper {
+            #[command(flatten)]
+            tui: TuiArgs,
+        }
+        let parsed = Wrapper::try_parse_from(["ah", "--primary"]).expect("parse --primary");
+        assert!(parsed.tui.primary);
+        let parsed = Wrapper::try_parse_from(["ah", "dashboard", "--primary"])
+            .expect("parse dashboard --primary");
+        match parsed.tui.subcommand {
+            Some(TuiSubcommands::Dashboard { primary, .. }) => assert!(primary),
+            _ => panic!("expected the dashboard subcommand"),
+        }
     }
 
     // -- auto-generated instance name tests ------------------------------------

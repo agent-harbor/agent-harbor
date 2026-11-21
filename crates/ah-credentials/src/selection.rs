@@ -42,12 +42,13 @@ use chrono::{DateTime, Duration, Utc};
 
 use crate::admission::{
     AccountGateInput, AdmissionConfig, AdmissionDecision, AdmissionOutcome, ConcurrencyBounds,
-    FIVE_HOUR_WINDOW_MS, GateStateRow, SessionForecast, admission_eta, admit, concurrency_bound,
-    join_live_set,
+    FIVE_HOUR_WINDOW_MS, GateStateRow, GatingWindow, SessionForecast, admission_eta, admit,
+    concurrency_bound, join_live_set,
 };
 pub use crate::selection_admission::{
     ADMISSION_DEFERRED_CAUSE, AdmissionInputs, AdmissionWait, AdmittedSelection, LaunchClass,
-    SHIPPED_MAX_CONCURRENT_PER_ACCOUNT, SlotAdmission, gate_input_from_limits,
+    SHIPPED_MAX_CONCURRENT_PER_ACCOUNT, SlotAdmission, WEEKLY_ADMISSION_DEFERRED_CAUSE,
+    gate_input_from_limits,
 };
 
 /// Per-account runtime input to the policy. Pairs registry state with
@@ -853,6 +854,7 @@ impl CandidateGate {
             total_p50: None,
             total_p90: None,
             level: None,
+            duration_ms: None,
         });
         let state = admission.gate_states.get(name).copied();
         Self {
@@ -1030,8 +1032,10 @@ fn run_selection(
         let mut best_assigned: u32 = u32::MAX;
         let mut best_tier: usize = usize::MAX;
         let mut best_score: f64 = f64::NEG_INFINITY;
-        // The accounts stage 2 denies for this slot: (index, load, live, score).
-        let mut denied: Vec<(usize, f64, u32, f64)> = Vec::new();
+        // The accounts stage 2 denies for this slot: (index, load, live,
+        // score, the window whose gate denied it). A weekly denial is a
+        // stage-2 denial like a 5-hour one (`MAS-INV32`).
+        let mut denied: Vec<Denial> = Vec::new();
         // The accounts at their bound come last: none of them can be ranked,
         // and the gate tests them only for its denial.
         for (idx, score) in scored.iter().chain(&at_bound) {
@@ -1052,20 +1056,28 @@ fn run_selection(
             // A denial counts whether or not the account is also at its
             // bound (manager decision 2026-11-16): it goes on the denied
             // list, which no fallback may choose from.
-            if let Some(AdmissionOutcome::Denied { load }) = decision.as_ref().map(|d| d.outcome) {
-                denied.push((*idx, load, live, *score));
+            if let Some(
+                decision @ AdmissionDecision {
+                    outcome: AdmissionOutcome::Denied { load },
+                    ..
+                },
+            ) = decision.as_ref()
+            {
+                denied.push((*idx, *load, live, *score, decision.window));
                 continue;
             }
             if live >= bound_of(decision.as_ref()) {
                 continue;
             }
-            let admitted_as = match decision.as_ref().map(|d| d.outcome) {
-                Some(AdmissionOutcome::Admitted { load }) => Some(SlotAdmission::Admitted { load }),
-                Some(AdmissionOutcome::Unavailable { why }) => {
-                    Some(SlotAdmission::Unavailable { why })
+            let admitted_as = match decision.as_ref().map(|d| (d.outcome, d.window)) {
+                Some((AdmissionOutcome::Admitted { load }, window)) => {
+                    Some(SlotAdmission::Admitted { load, window })
+                }
+                Some((AdmissionOutcome::Unavailable { why }, window)) => {
+                    Some(SlotAdmission::Unavailable { why, window })
                 }
                 // A denial was set aside above.
-                Some(AdmissionOutcome::Denied { .. }) | None => None,
+                Some((AdmissionOutcome::Denied { .. }, _)) | None => None,
             };
             // Stages 3 and 4: rank only what stage 2 left.
             let tier = tier_of(*idx);
@@ -1082,8 +1094,9 @@ fn run_selection(
         if slot == 0 {
             out.denied = denied
                 .iter()
-                .map(|(idx, load, _, _)| (candidates[*idx].account.name.clone(), *load))
+                .map(|(idx, load, _, _, _)| (candidates[*idx].account.name.clone(), *load))
                 .collect();
+            out.denied_windows = denied.iter().map(|denial| denial.4).collect();
         }
         let (picked_idx, admitted_as) = match (best, admission) {
             (Some(picked), _) => picked,
@@ -1092,7 +1105,7 @@ fn run_selection(
             // account passes).
             (None, Some(admission)) if !denied.is_empty() => {
                 if admission.launch_class.is_interactive() {
-                    let &(idx, load, live, _) = denied
+                    let &(idx, load, live, _, window) = denied
                         .iter()
                         .min_by(|a, b| {
                             a.1.total_cmp(&b.1).then(a.2.cmp(&b.2)).then(b.3.total_cmp(&a.3))
@@ -1115,6 +1128,7 @@ fn run_selection(
                             overshoot: load - 1.0,
                             live_sessions: live,
                             eta_ms,
+                            window,
                         }),
                     )
                 } else {
@@ -1153,13 +1167,18 @@ fn run_selection(
     out
 }
 
+/// One account stage 2 denied for a slot: its index, load, live sessions
+/// (with this call's slots), score, and the window whose gate denied it.
+type Denial = (usize, f64, u32, f64, GatingWindow);
+
 /// The wait of a launch nothing admits: the earliest eta among the accounts
 /// the gate denied (`#mas-admission` § When no account passes: "the earliest
-/// instant any permitted account would pass"), never below 1 ms. A denied
+/// instant any permitted account would pass"), never below 1 ms, with the
+/// cause of the gate (5-hour or weekly) that denied that account. A denied
 /// account with no eta (the gate became unavailable on it) waits its binding
 /// window, or one 5-hour window.
 fn earliest_admission(
-    denied: &[(usize, f64, u32, f64)],
+    denied: &[Denial],
     gates: &[Option<CandidateGate>],
     candidates: &[AccountCandidate],
     now_ms: i64,
@@ -1167,8 +1186,8 @@ fn earliest_admission(
 ) -> Option<AdmissionWait> {
     denied
         .iter()
-        .filter_map(|(idx, _, _, _)| {
-            let gate = gates[*idx].as_ref()?;
+        .filter_map(|&(idx, _, _, _, window)| {
+            let gate = gates[idx].as_ref()?;
             let eta_ms = admission_eta(
                 &gate.input,
                 &gate.forecast,
@@ -1182,16 +1201,19 @@ fn earliest_admission(
                     .binding
                     .map_or(FIVE_HOUR_WINDOW_MS, |binding| binding.time_left_ms)
             });
-            Some((eta_ms.max(1), *idx))
+            Some((eta_ms.max(1), idx, window))
         })
         .min_by(|a, b| {
             a.0.cmp(&b.0)
                 .then(candidates[a.1].account.name.cmp(&candidates[b.1].account.name))
         })
-        .map(|(retry_after_ms, idx)| AdmissionWait {
+        .map(|(retry_after_ms, idx, window)| AdmissionWait {
             retry_after_ms,
             account_name: candidates[idx].account.name.clone(),
-            cause: ADMISSION_DEFERRED_CAUSE,
+            cause: match window {
+                GatingWindow::FiveHour => ADMISSION_DEFERRED_CAUSE,
+                GatingWindow::Weekly => WEEKLY_ADMISSION_DEFERRED_CAUSE,
+            },
         })
 }
 
