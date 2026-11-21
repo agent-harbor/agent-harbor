@@ -4897,6 +4897,46 @@ test-nfpm-oq-conflict:
 test-nfpm-openrc-service:
     @python3 "{{root-dir}}/tests/nfpm_openrc_service_test.py"
 
+# Validate that every nFPM package with an install hook runs the same hook on
+# a pacman or apk upgrade (Arch post_upgrade(), apk .post-upgrade; IS-M9 G2).
+# AH_NFPM_UPGRADE_CONTAINER_TEST=1 also upgrades agent-harbor and
+# agent-harbor-cli with the real pacman and apk in containers (needs docker).
+test-nfpm-upgrade-hooks:
+    @python3 "{{root-dir}}/tests/nfpm_upgrade_hooks_test.py"
+
+# Validate that the .deb, .rpm, .apk and Arch package of each nFPM config
+# install the same files with the same modes, and the same /usr/bin
+# launchers with their payloads (IS-M9 G3; real nfpm packages).
+test-nfpm-format-parity:
+    @python3 "{{root-dir}}/tests/nfpm_format_parity_test.py"
+
+# Validate that agent-harbor and agent-harbor-cli declare each other a
+# conflict in every format, with the file takeover from agent-harbor-fs
+# (IS-M9). AH_NFPM_RELATIONS_CONTAINER_TEST=1 also switches variant with the
+# real apt, dnf, pacman and apk in containers (needs docker).
+test-nfpm-package-relations:
+    @python3 "{{root-dir}}/tests/nfpm_package_relations_test.py"
+
+# Validate that the nFPM packages' channel-bearing payloads follow
+# AH_BUILD_CHANNEL and that release.yml builds them before the WebUI embed
+# (IS-M9; no Nix build).
+test-lightweight-packages-release-channel:
+    @python3 "{{root-dir}}/tests/lightweight_packages_release_channel_test.py"
+
+# Refuse the nFPM packages in <dist> unless each is there in all four formats
+# with identical files, agent-harbor and agent-harbor-cli put ah and oq on
+# PATH, pacman and apk upgrades run the activation, and (with
+# --ah-channel=<channel>) the ah payload reports that build channel. release.yml
+# runs it on the packages it built (IS-M9).
+[positional-arguments]
+check-nfpm-packages dist="dist" *options:
+    python3 -I "{{root-dir}}/scripts/check_nfpm_packages.py" "${@:2}" "$1"
+
+# The release check above, on real nfpm packages of the real configs, with
+# each defect it exists for put into the directory (IS-M9).
+test-check-nfpm-packages:
+    @python3 "{{root-dir}}/tests/check_nfpm_packages_test.py"
+
 # Validate that the Nix-bundler agent-harbor-fs .deb and .rpm link the same
 # executables beside the bundler's own link, and that the whole agent-harbor
 # package is refused.
@@ -5027,6 +5067,11 @@ test-verify-fork-package-darwin-contract:
 # musl package's Rust target to its own architecture (evaluation only).
 test-portable-linux-aarch64-eval:
     @bash "{{root-dir}}/tests/portable-linux-aarch64-eval-test"
+
+# Evaluate the dev shells a macOS release job enters, on aarch64-darwin, so a
+# Linux-only package in them fails here and not in a release run.
+test-darwin-devshell-eval:
+    @bash "{{root-dir}}/tests/darwin-devshell-eval-test"
 
 # Pin the memory budget of the three Linux arm64 release jobs (one compiler at a time).
 test-arm64-release-parallelism-contract:

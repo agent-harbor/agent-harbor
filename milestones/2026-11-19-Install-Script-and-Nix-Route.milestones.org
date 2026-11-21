@@ -507,25 +507,85 @@
 
 ** IS-M9: Upgrades activate, the package formats agree, and the packages do not overlap
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
+   :landed: agent-harbor agents (reviewed 2026-11-21; this commit)
    :complexity: medium
    :requires: linux, docker
-   :next_steps: File one issue each for G2, G3 to G5, the file overlap and the dev-channel ah; then write each test first.
+   :next_steps: The operator's approval of the spec text in the IS-M9 spec draft (Packaging.md: the variants' relations, the installer's variant switch, the release check of the built packages, the order of the WebUI embed); a release run to show the release-channel ah in the packages and the new release checks on real packages.
    :END:
 
    Operator answer of 2026-11-20, item 8: file each gap and fix it in this plan,
    test-first.
 
+   No spec was edited. The spec text these fixes need is proposed for approval
+   in the IS-M9 spec draft (=~/.local/state/voice-mgr/bpp-is-m9-spec-draft.md= on home-pc).
+
 *** Deliverables
-    - [ ] G2: an upgrade through pacman or apk activates the new version, as APT and DNF upgrades do.
-    - [ ] G3 to G5: a test that the nFPM formats carry the same files (format parity), and the oq tests running in CI and at release.
-    - [ ] agent-harbor and agent-harbor-cli no longer own the same files.
-    - [ ] The nFPM ah is a release-channel build, not a dev-channel one.
+    - [X] G2: an upgrade through pacman or apk activates the new version, as APT and DNF upgrades do.
+          =packaging/nfpm/agent-harbor.yaml= wires =postinstall.sh= to =archlinux.scripts.postupgrade= and
+          =apk.scripts.postupgrade=, as =agent-harbor-cli.yaml= already did. Issue:
+          =issues/2026-11-19-arch-and-alpine-upgrades-of-the-unified-agent-harbor-package-never-activate-the-new-version.org=.
+    - [X] G3 to G5: a test that the nFPM formats carry the same files (format parity), and the oq tests running in CI and at release.
+          - G3: =tests/nfpm_format_parity_test.py=; issue
+            =issues/2026-11-19-no-test-checks-that-the-four-nfpm-formats-install-the-same-usr-bin-links-and-payloads.org=.
+          - G4: five nFPM test steps in =ci.yml='s =lint= job and the =m5_platform_package_matrix= Rust
+            integration test in the Linux unit-test job, required by =tests/install-script-ci-contract-test=; issue
+            =issues/2026-11-19-no-ci-workflow-runs-the-existing-oq-packaging-tests.org=.
+          - G5: at release, =scripts/check_nfpm_packages.py= checks the sixteen built packages in =build-linux=
+            (parity, =ah= and =oq= on PATH with payloads, upgrade hooks, =ah='s channel), and
+            =build-and-upload-repos= installs from all four built repositories and runs =ah --version= and
+            =oq --version= from the installed package (=scripts/lib/verify-installed-cli.sh=); issue
+            =issues/2026-11-19-the-release-never-checks-oq-in-the-packages-it-ships-and-never-installs-from-the-arch-and-alpine-repositories.org=.
+    - [X] agent-harbor and agent-harbor-cli can no longer be installed together.
+          Each declares the other a conflict in every format (deb also =Replaces:=, so APT switches in one step), and
+          =agent-harbor= takes =agent-harbor-fs='s files over (deb =Replaces:=, apk =replaces=; Arch =conflicts=). No RPM
+          =Obsoletes= or Arch =replaces=, and nothing versioned, so the combined package of G1 (proposed, not approved)
+          can replace them. Issue:
+          =issues/2026-11-21-the-agent-harbor-and-agent-harbor-cli-packages-own-the-same-usr-bin-files-but-declare-no-conflict.org=.
+    - [X] The installer still switches variant with the conflicts declared (found in review, 2026-11-21).
+          Re-run with another =--variant=, DNF, pacman =--noconfirm= and apk refused the conflicting package (on Arch
+          also =agent-harbor-fs= then =--variant agent-harbor=). The plan replaces the installed variant after the
+          repository setup: =dnf swap -y=, =pacman -R --noconfirm=, =apk del=; APT switches by itself
+          (=install/lib/common.sh= =plan_replace_conflicting_variants=). Spec text: item 1a of the IS-M9 spec draft.
+          IS-M3's distro-detection, re-run and verify tests ran in no workflow; =ci.yml='s =lint= job now runs
+          them, required by =tests/install-script-ci-contract-test=.
+    - [X] The nFPM ah is a release-channel build, not a dev-channel one.
+          =scripts/build-lightweight-packages.sh= selects the =-portable-release= outputs of =ah=,
+          =ah-fs-snapshots-daemon= and =llm-api-proxy= when =AH_BUILD_CHANNEL=release= (=scripts/lib/build-channel.sh=,
+          now shared with the two Electron/CLI stagers), and =release.yml='s =build-linux= builds the nFPM packages
+          before its WebUI embed, which dirtied the tree the release outputs refuse. Issue (evidence added, not a
+          second issue):
+          =issues/2026-11-13-the-published-linux-portable-ah-reports-version-dev-and-channel-dev-instead-of-the-release-version-and-channel.org=;
+          its portable and musl tarballs part stays open.
 
 *** Verification
-    - test_name: one test per gap, named when its issue is filed
-      description: Each written first, failing on the current tree.
-      status: pending (not written)
+    - test_name: tests/nfpm_upgrade_hooks_test.py (just test-nfpm-upgrade-hooks; CI lint)
+      description: Every Arch package with post_install() has an identical post_upgrade(), every apk with .post-install an identical .post-upgrade. With AH_NFPM_UPGRADE_CONTAINER_TEST=1, the real pacman and apk upgrade agent-harbor and agent-harbor-cli from 0.6.17 to 0.6.18 and must activate 0.6.18.
+      status: passing (fail first on HEAD (agent-harbor: "'post_upgrade' not found in ['post_install', 'pre_remove']"; containers: "'--version-id 0.6.18 ' not found"), pass after the fix (static and containers, archlinux:latest and alpine:latest))
+    - test_name: tests/nfpm_format_parity_test.py (just test-nfpm-format-parity; CI lint)
+      description: The four formats of each config install the same paths and modes (except packager-only entries), the expected /usr/bin set, the launcher byte for byte and each payload.
+      status: passing (on today's tree (parity held by construction); its negative control (an apk-only contents override without oq) is caught)
+    - test_name: tests/nfpm_package_relations_test.py (just test-nfpm-package-relations; CI lint)
+      description: The relations table read back from the four formats. With AH_NFPM_RELATIONS_CONTAINER_TEST=1, apt (debian:12), dnf (rockylinux:9), pacman and apk switch variant both ways and leave exactly one; a low-level install never leaves both.
+      status: passing (fail first on HEAD configs ("FAILED (failures=20)", including "rpm: agent-harbor-cli and agent-harbor are both installed" and the apk equivalent), pass after the fix (static and containers))
+    - test_name: tests/install-script-rerun-test (the variant switch; CI lint)
+      description: With a conflicting variant installed (fakes), each family's plan replaces it before the install (dnf/yum swap, pacman -R, apk del), after the repository setup, and says so; --dry-run shows it; APT, agent-harbor-fs outside Arch and a host with no variant get no removal. AH_NFPM_RELATIONS_CONTAINER_TEST=1 tests/nfpm_package_relations_test.py runs the same commands with the real managers.
+      status: passing (fail first ("34 of 141 checks failed"), pass ("ok: 141 checks"); containers "Ran 5 tests in 104.945s OK")
+    - test_name: tests/lightweight_packages_release_channel_test.py (just test-lightweight-packages-release-channel; CI lint)
+      description: The packaging script's payload outputs follow AH_BUILD_CHANNEL; build-linux builds the sixteen nFPM packages before its WebUI embed.
+      status: passing (fail first ("FAILED (failures=5)"), pass after the fix. tests/electron_linux_release_channels.py's three workflow cases pass with the new order, its replay evaluating the release outputs at the last nFPM step with real Nix)
+    - test_name: tests/check_nfpm_packages_test.py (just test-check-nfpm-packages; CI lint)
+      description: The release check of the built packages passes on real nFPM packages and refuses a missing format, an apk without oq, an Arch package without post_upgrade and a dev-channel ah.
+      status: passing (new script, written with its test)
+    - test_name: tests/install-script-ci-contract-test (CI lint)
+      description: ci.yml runs the nFPM tests above and the m5_platform_package_matrix integration test.
+      status: passing (fail first ("8 of 54 checks failed", then the Rust step), pass ("ok: 57 checks"); with the IS-M3 distro-detection, re-run and verify steps added in review, "ok: 63 checks". The Rust test passes locally (9 tests))
+    - test_name: tests/release-linux-repo-packages-test (just test-release-linux-repo-packages; CI lint)
+      description: verify-installed-cli.sh with fakes per package manager; the four repository scripts call it; the Arch and Alpine repository installs run in build-and-upload-repos before the upload.
+      status: passing (fail first, pass ("ok: 60 checks"); a docker smoke run of the Arch and Alpine scripts against repositories of stand-in packages passed and failed as intended)
+    - test_name: a release run
+      description: The packaged ah reports channel release; the new release checks pass on the real packages and repositories.
+      status: pending (no release run)
 
 ** IS-M10: Windows: two features behind a temporary build gate await operator answers
    :PROPERTIES:
