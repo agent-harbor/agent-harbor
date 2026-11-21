@@ -170,6 +170,8 @@ export interface ActivityTimelineProps {
    * file-path link in activity text (thought / command output) is clicked.
    */
   onOpenFileLink?: OpenFileLinkHandler;
+  /** The LLM-request card's "Open in RAW LLM" (LTV-AREQ7), with the call's moment (Unix ms). */
+  onOpenInRawLlm?: (atMs: number) => void;
   /** Optional class name for the container */
   class?: string;
   /** Whether to enable virtual scrolling (default: true for large lists) */
@@ -241,6 +243,8 @@ export interface ActivityTimelineViewProps {
   onAnswerQuestion?: (requestId: string, answer: AgentQuestionAnswer) => void | Promise<void>;
   /** Click-to-open handler for detected file-path links in activity text. */
   onOpenFileLink?: OpenFileLinkHandler;
+  /** The LLM-request card's "Open in RAW LLM" (LTV-AREQ7). */
+  onOpenInRawLlm?: (atMs: number) => void;
   /**
    * Focus the first card at or after this moment (Unix milliseconds) once it
    * has arrived: the LLM traffic page's "Show in session timeline" link
@@ -434,6 +438,8 @@ function renderCardContent(
     message?: boolean;
     /** The model serving the session at the row (the presentation's), the sender's name. */
     model?: string | undefined;
+    /** The LLM-request card's "Open in RAW LLM". */
+    onOpenInRawLlm?: ((atMs: number) => void) | undefined;
   } = {},
 ): JSX.Element {
   const timestamp = formatTimestamp(card.timestamp);
@@ -646,6 +652,10 @@ function renderCardContent(
       };
       if (rawTimestamp !== undefined) llmProps.rawTimestamp = rawTimestamp;
       if (isDimmed) llmProps.isDimmed = isDimmed;
+      if (row.onOpenInRawLlm) {
+        const open = row.onOpenInRawLlm;
+        llmProps.onOpenInRawLlm = () => open(card.timestamp.getTime());
+      }
 
       return <LlmRequestCard {...llmProps} />;
     }
@@ -1287,6 +1297,7 @@ export function ActivityTimelineView(props: ActivityTimelineViewProps): JSX.Elem
                 agentModel: props.agentModel,
                 message: row?.category === 'message',
                 model: row?.model,
+                onOpenInRawLlm: props.onOpenInRawLlm,
               },
             ),
           );
@@ -1898,6 +1909,7 @@ export function ActivityTimeline(props: ActivityTimelineProps): JSX.Element {
             ? { onAnswerQuestion: props.onAnswerQuestion }
             : {})}
           {...(props.onOpenFileLink !== undefined ? { onOpenFileLink: props.onOpenFileLink } : {})}
+          {...(props.onOpenInRawLlm !== undefined ? { onOpenInRawLlm: props.onOpenInRawLlm } : {})}
           {...(classValue !== undefined ? { class: classValue } : {})}
           {...(props.enableVirtualScroll !== undefined
             ? { enableVirtualScroll: props.enableVirtualScroll }
