@@ -2868,6 +2868,108 @@ itself proof that the config parses and the filterset compiles.
    is what fails. The worktree was removed afterwards and the host's own
    checkout left on =agents=, untouched.
 
+* Draw 22 (=a09cee922d=): nothing asserted wrong, and three caps expired
+
+  Eight of ten again, and for the first time the two that are not green say
+  nothing about this repository's assertions. =lint= was green -- (25) did not
+  recur -- as were both devshells, all three deploy jobs, =webui= and =Build
+  package \vert{} aarch64-darwin=. The two red cells are both clocks:
+
+  | cell | verdict | ran | cap |
+  |---+---+---+---|
+  | =Rust tests= | FAILURE | its two shards were cancelled, so the rollup had nothing to add up | -- |
+  | =Rust tests \vert{} aarch64-darwin (1/1)= | CANCELLED | 14:52:57Z to 18:56:44Z | 240 |
+  | =Rust tests \vert{} x86_64-linux (1/1)= | CANCELLED | 15:28:48Z to 19:29:30Z | 240 |
+  | =Build package \vert{} x86_64-linux= | CANCELLED | 15:26:23Z to 20:26:56Z | 300 |
+
+  (CI run 44907997394, Nix CI run 44907997388.)
+
+** The linux shard is the first evidence that the fixes hold where they are read
+
+   The draw-20 and draw-22 fixes live in =Run library-unit tests (shard 1/1)=,
+   and that step had never passed on this gate: draw 20 failed it with seven
+   cells, draw 21 with four, and in both the steps after it were skipped. In
+   this draw it *passed, in 83.2 minutes*, and =Run session inspection HTTP
+   regressions= -- where both =session_git= fixes live -- passed after it in
+   17.0 minutes. Everything before the unit tests took 128.8 minutes. That is
+   229 minutes of green, every minute of it measured, and then the cap cut
+   =Run Linux ah-cli integration suites= 11.2 minutes in. That step has still
+   never had a verdict here, in any draw.
+
+   So of the ten cells this commit fixed, the eight that can be read on linux
+   were read and are green; the two darwin-only ones were never reached.
+
+** The darwin shard did not fail a test: the host stopped being itself
+
+   It spent its whole 240 minutes inside one step, =Run complete plugin-host
+   package tests=, and was at 110 of 150 cells when it was cut. 44 of those
+   110 had failed. The same step, same host, one draw earlier: *16.0 minutes,
+   success*. The same step on the linux runner in this same draw: 15.5
+   minutes, success, same commit. Single cells here read =FAIL [ 406.941s]=,
+   =FAIL [ 401.273s]=, =FAIL [ 343.119s]= for tests that normally take
+   seconds, and nextest printed "has been running for over 60 seconds" for
+   cells that passed as well as for cells that failed.
+
+   The host was between 20 and 100 times slower than itself, and the reason is
+   (24), measured again and worse: this PR's own =Build package \vert{}
+   aarch64-darwin= held m3-agent-harbor-001 from 13:32:38Z to 18:23:10Z --
+   4 h 50 min -- and the test shard ran on m3-agent-harbor-002 entirely inside
+   that window. Nothing in the 44 is an assertion this repository can tighten,
+   and widening them to fit a 100x host would be widening them to assert
+   nothing.
+
+   The runner's own cleanup is the other half of the picture: it terminated 14
+   orphaned =ah-plugin-host-*= processes, a =transport_failu...= child, a
+   =cargo-nextest=, two =bash= and a =just= after the kill.
+
+** Why those 44 failures cannot be read, and the one-line reason
+
+   Every one of them panicked with nothing but a path:
+
+   #+begin_example
+   thread '...' panicked at crates/ah-plugin-host/src/test_log.rs:58:13:
+   full log: .../target/test-logs/ah-plugin-host/<test>-<pid>-<ns>.log (378 bytes)
+   #+end_example
+
+   which is the per-test-log convention this repository asks suites to follow,
+   and the two steps that collect and upload those files were both =if:
+   failure()=. *A =timeout-minutes= expiry is reported as a cancellation, and
+   =failure()= is false on a cancelled job*, so both steps were skipped and all
+   44 reasons stayed on the runner's disk under a uid this campaign cannot
+   read. Step 29, =Upload skipped tests report=, ran -- it is =always()= --
+   which is how we know the grace period was there to use: 3.5 minutes of it.
+
+   Both steps are now =if: failure() || cancelled()=, as are the isolation job's
+   upload in =ci.yml= and the distro job's in =nix-ci.yml=, which had the same
+   gap. This is the third time in this campaign that a failure could not be
+   read from the artifact, and the first one whose cause is a condition rather
+   than a path.
+
+** The linux nix build's cap was set when the pool was twice as fast
+
+   =Build package \vert{} x86_64-linux= across the last four draws of this
+   branch, same runner class (=bare-metal=), same package:
+
+   | draw | run | elapsed |
+   |---+---+---|
+   | 19 | 44726569833 | 2 h 57 min |
+   | 20 | 44775166898 | 2 h 12 min |
+   | 21 | 44844931953 | 4 h 52 min |
+   | 22 | 44907997388 | cut at 5 h 00 min 33 s, still building |
+
+   It was progressing when it died: =agent-harbor-background= started building
+   at 18:59:57 and the kill came at 20:26:38. The comment that chose 300 said
+   "the Linux leg on bare metal has finished in about 2h40m, so 300 minutes is
+   ample"; that was true of a pool that is now carrying =Rust tests= and =lint=
+   on the same four machines. The darwin leg of the same job ran 4 h 29 min and
+   4 h 50 min in the last two draws, the second one ten minutes inside its 360.
+
+   Both legs now get 420, and the =Rust tests= shards 420 in place of 240. A
+   cap is not a reservation: it does not shorten a build, it only decides
+   whether five hours of it end in a verdict or in nothing -- and the draw that
+   repeats the work spends the same runner hours a second time. Three of this
+   draw's four red cells are that trade made the wrong way.
+
 * The open questions of this campaign, and who can answer each
 
   Everything below needs a decision or an action *outside* this repository.
@@ -2896,8 +2998,9 @@ itself proof that the config parses and the filterset compiles.
   | (18) | m3's Nix auto-GC contention (=min-free= 64 GiB) | operator | explained |
   | (19) | two CI runners shut down mid-job, 35 minutes apart | operator | open |
   | (23) | on macOS the disk policy has no working way to reclaim =deps/= | operator | new, characterised above: =sweep-cargo-deps= errors out, two tools refuse on Darwin by design, and =deps/= was 96 of 99 GiB |
-  | (24) | this PR's own =Build package \vert{} aarch64-darwin= and =Rust tests \vert{} aarch64-darwin= share m3, the build spanning the whole shard | operator | new, measured in draw 21: a 4 h 29 min nix build beside the 21194-test shard, and six timing failures in it |
+  | (24) | this PR's own =Build package \vert{} aarch64-darwin= and =Rust tests \vert{} aarch64-darwin= share m3, the build spanning the whole shard | operator | *now the largest single cause of a red draw*: draw 21 was a 4 h 29 min build beside the shard and six timing failures; draw 22 was a 4 h 50 min build beside it and a plugin-host step that went from 16.0 minutes to over 190, failing 44 of 150 cells and then expiring. Repository-side nothing is left to widen. Running at most one heavy darwin job on m3 at a time fixes it -- either fewer runners registered to this pool, or a shared job-level =concurrency= group across the two workflows, which I can add on request |
   | (25) | =lint= expired at its 4 h =timeout-minutes= after queueing behind itself on gpu-server-001, and the linux shard queued 6 h 50 min | operator | new, draw 21: a required context lost to a queue, not a defect |
+  | (26) | the =bare-metal= pool is slowing down under its own load: the same nix build took 2 h 12 min in draw 20 and over 5 h in draw 22 on the same four machines, which also carry =Rust tests= and =lint= | operator | new, draw 22, measured above. The caps in this repository have been raised to 420 to stop throwing the work away, but a cap cannot add throughput |
 
   Two findings of this campaign are deliberately left for their own work,
   with their evidence above: the ~70 sites that write per-test logs to

@@ -406,7 +406,33 @@ jobs:
     # measurement has already shown it cannot fit: `timeout-minutes` is a cap,
     # not a reservation, and the darwin leg finishes in 90 minutes under
     # either number.
-    timeout-minutes: 240
+    #
+    # 240 did not hold either, and draw 22 (run 44907997394) says why in both
+    # directions. The Linux leg spent all 240 without a verdict on its last
+    # step, but everything before it is now measured rather than unknown:
+    # 128.8 minutes of setup and package suites, then `Run library-unit tests
+    # (shard 1/1)` PASSED in 83.2 -- the figure the paragraph above could only
+    # bound below at 67.7 -- then `Run session inspection HTTP regressions` in
+    # 17.0. That is 229 minutes of green, and `Run Linux ah-cli integration
+    # suites` was 11.2 minutes into the remainder when the cap cut it. That
+    # step has still never had a verdict on this gate: in draw 21 it was
+    # skipped behind a failing sibling, and here the clock ran out.
+    #
+    # The darwin leg of the same draw spent its 240 inside one step, `Run
+    # complete plugin-host package tests`, which had taken 16.0 minutes on the
+    # same host one draw earlier and 15.5 on the Linux runner in this one.
+    # Co-scheduled under this PR's own `Build package | aarch64-darwin` (4h50m
+    # on m3-agent-harbor-001, 13:32:38Z to 18:23:10Z) it was at 110 of 150
+    # after 190 minutes, with single cells reading 406.9s, 401.3s and 343.1s.
+    # Nothing in that is an assertion this repository can tighten; the host
+    # was between 20 and 100 times slower than itself.
+    #
+    # So the cap binds in two unrelated ways and in neither is it a diagnosis.
+    # 420 for the same reason the paragraph above gives for 240, now with the
+    # second half of the sentence attached: cutting a job that is still making
+    # progress spends the runner time twice, once on the work thrown away and
+    # again on the draw that has to repeat it.
+    timeout-minutes: 420
     continue-on-error: ${{ matrix.allowedToFail }}
 
     # Enable worktree isolation to prevent cross-fire between concurrent CI runs.
@@ -835,8 +861,22 @@ jobs:
       # Bounded on purpose: `*.log`/`*.timing` only, nothing above 8 MiB, and a
       # hard stop at 4000 files, because the same root also holds whole
       # materialised workspaces that must not be uploaded.
+      #
+      # `cancelled()` as well as `failure()`, because a `timeout-minutes`
+      # expiry is a cancellation, and the draw it cost had the most to read of
+      # any so far. In run 44907997394 the aarch64-darwin shard was cut at the
+      # cap with 44 of the 150 `ah-plugin-host` cells already failed -- and
+      # every one of them panicked with nothing but `full log:
+      # .../target/test-logs/ah-plugin-host/<test>-<pid>-<ns>.log (378
+      # bytes)`, because that is the per-test-log convention this repository
+      # asks suites to follow. `failure()` is false on a cancelled job, so
+      # this step and the upload below were skipped and all 44 reasons stayed
+      # on the runner's disk, behind a uid this campaign cannot read. The
+      # collection is bounded and the cancellation grace period held 3.5
+      # minutes in that job, so on a job already being killed the cost is one
+      # bounded copy and the gain is that the next cap expiry can be read.
       - name: Collect per-test logs from the suite's temp root
-        if: failure()
+        if: failure() || cancelled()
         shell: bash
         run: |
           set -uo pipefail
@@ -913,7 +953,8 @@ jobs:
           echo "collected $copied per-test log file(s) from the suite temp root"
 
       - name: Upload test logs
-        if: failure()
+        # Same reason as the collection above: a cap expiry is a cancellation.
+        if: failure() || cancelled()
         uses: actions/upload-artifact@v4
         with:
           name: test-logs-${{ matrix.name }}-${{ matrix.shard }}
@@ -1250,7 +1291,10 @@ jobs:
       # exactly the gap the shards' upload step above records having had. In run
       # 39398329158 eleven failures in this job could not be read at all.
       - name: Upload isolation test logs
-        if: failure()
+        # `cancelled()` too: a `timeout-minutes` expiry is reported as a
+        # cancellation, and `failure()` is false for it, so the shards' own
+        # upload lost 44 readable failures that way in run 44907997394.
+        if: failure() || cancelled()
         uses: actions/upload-artifact@v4
         with:
           name: sandbox-isolation-logs

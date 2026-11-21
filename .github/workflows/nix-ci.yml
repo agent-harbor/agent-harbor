@@ -218,11 +218,21 @@ jobs:
     runs-on: ${{ matrix.runner }}
     # Explicit, because the implicit 360 is how the twelfth draw ended: at
     # 18:32:03, exactly six hours after it began, with no message of its own
-    # and a conclusion of "cancelled" that says nothing about why. The Linux
-    # leg on bare metal has finished in about 2h40m, so 300 minutes is ample
-    # and fails loudly; the darwin leg legitimately took 5h41m on a host also
-    # running two other required checks, so it keeps the full 360.
-    timeout-minutes: ${{ matrix.system == 'x86_64-linux' && 300 || 360 }}
+    # and a conclusion of "cancelled" that says nothing about why. 300 was
+    # ample for the Linux leg while bare metal finished it in about 2h40m, and
+    # then the pool it shares with `Rust tests` and `lint` got busier. The
+    # last four draws of this promotion read 2h57m (run 44726569833), 2h12m
+    # (44775166898), 4h52m (44844931953) and, in 44907997388, a cap expiry at
+    # 5h00m33s with the build still progressing -- `agent-harbor-background`
+    # started at 18:59:57 and the kill came at 20:26:38. The darwin leg ran
+    # 4h29m and 4h50m in the last two of those, the second one ten minutes
+    # inside its 360.
+    #
+    # Both legs now get 420. A cap is not a reservation: it does not shorten
+    # the build, it only decides whether five hours of it end in a verdict or
+    # in nothing, and the draw that has to repeat the work spends the same
+    # runner hours a second time.
+    timeout-minutes: 420
 
     steps:
       # Persistent macOS workspaces can retain read-only generated Nix output
@@ -694,7 +704,10 @@ jobs:
           ./tests/nix-install-test/docker-test.sh --ci $CACHE_FLAG ${{ matrix.distro }}
 
       - name: Upload test logs
-        if: failure()
+        # `cancelled()` too, for the reason ci.yml's shard upload records: a
+        # `timeout-minutes` expiry is a cancellation, not a failure, and the
+        # logs of the run that hit the cap are the ones worth having.
+        if: failure() || cancelled()
         uses: actions/upload-artifact@v4
         with:
           name: test-logs-${{ matrix.safe_name }}
