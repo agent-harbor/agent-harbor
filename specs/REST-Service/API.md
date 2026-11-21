@@ -2729,9 +2729,9 @@ roles, each `levels[]` entry with its `people`, the `covering` subset whose spen
 envelope covers the amount and `role_covers`, `notify_level`, and an `outcome` of
 `unrestricted`, `routed`, `envelope_exhausted` or `no_approver`), `status`
 (`pending`, `approved`, `rejected`), the `decision` (`subject`, `person`, `at`,
-`note`, and `credential`: which local-owner proof decided, `approver_token` or
-`gui_token`, absent for a signed-in principal and on decisions recorded before
-it existed), `escalations[]`, and `execution`:
+`note`, and `credential`: which local-owner proof decided, `approver_token`,
+`gui_token` or `webui_session`, absent for a signed-in principal and on
+decisions recorded before it existed), `escalations[]`, and `execution`:
 
 | `execution.state` | Meaning                                                                                                   |
 | ----------------- | --------------------------------------------------------------------------------------------------------- |
@@ -2775,14 +2775,28 @@ rejection needs a non-empty note (`400`). Both answer the updated `Proposal`.
   A multi-tenant server answers `404` whatever is presented. _(Approved
   2026-11-15 by operator, relayed by fm-mgr; this wording agent-proposed,
   approval pending.)_
-- **Not the WebUI's session cookie, pending the operator's ruling.** Decision
-  Q also accepted the `ah_ui_session` cookie, on the condition that no sandbox
-  can reach it, and the browser's cookie store is readable from a Linux sandbox
-  ([issue](../../issues/2026-11-18-the-linux-sandbox-does-not-hide-browser-cookie-stores.org)).
-  So a decision whose only UI credential is the cookie is `403`, with or
-  without `Sec-Fetch-Site: same-origin` and `X-AH-Requested-With: webui`, and
-  changes nothing; the problem's `detail` says the cookie is not accepted for
-  decisions. This stands until the operator rules on that finding.
+- **The WebUI's session cookie, from the WebUI's own page (operator decision
+  Q).** On a single-user server a decision whose only UI credential is the
+  signed-in WebUI's live `ah_ui_session` cookie is also accepted as the local
+  owner's, under the SDS5 CSRF rule for a state-changing cookie request: it
+  must carry `Sec-Fetch-Site: same-origin` (required, not tolerated when
+  absent) and `X-AH-Requested-With: webui`, the custom header that forces a
+  CORS preflight the daemon grants to no other origin. It records
+  `credential: webui_session`. The cookie without both headers (alone, with
+  one of them, on a `same-site` or `cross-site` fetch, with another
+  requested-with value), or an expired or forged cookie, is no credential:
+  without the approver credential the decision is `403`, its `detail` naming
+  the cookie and the rule, and nothing changes. With REST authentication
+  configured the accepted cookie is admitted as the deployment owner's, as
+  the GUI token is. The REST client sends `X-AH-Requested-With: webui` on
+  these two `POST`s. No sandbox can read the cookie from the person's
+  browser: the Linux sandbox hides the browsers' profile directories, which
+  hold their cookie stores
+  ([Local-Sandboxing-on-Linux.md § 5.2](../Sandboxing/Local-Sandboxing-on-Linux.md)).
+  A multi-tenant server answers `404` whatever is presented. _(Operator
+  decision Q approved 2026-11-15 and the cookie-store masking 2026-11-19, by
+  operator, relayed by fm-mgr; this wording agent-proposed, approval
+  pending.)_
 - **Over the envelope is escalation, not approval.** Approving above the caller's
   envelope is `403` and is recorded on the proposal (`escalations[]`); the next
   chain level whose envelope covers the amount is sent a `DraftApproval`
