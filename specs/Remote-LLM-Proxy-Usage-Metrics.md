@@ -124,6 +124,9 @@ outside `UsageBreakdown` and outside this spec.
   `absent`.
 - _Rationale_: a total shown without its coverage is a guess; the dashboard shows the share beside every
   total.
+- _Note_: `absent` includes every non-2xx answer, so a burst of rate-limit answers lowers the share exactly as a
+  provider's wire-format change does; the state split (`usage`) is what tells them apart, and a consumer shows it
+  beside the share.
 - _Observation_: the ratio of `usage="reported"` to all exchanges; an alert candidate is a flat `reported` counter
   while `requests_total` rises (a provider changed its wire format).
 
@@ -182,6 +185,12 @@ outside `UsageBreakdown` and outside this spec.
   [Remote-LLM-Proxy.md § Metrics](Remote-LLM-Proxy.md#metrics)). With about 21 accounts, 6 models and 6
   types the token family is about 800 series; the proxy keeps the counters in memory and they restart at 0
   with the proxy, which `rate` and `increase` handle.
+  Prometheus's `rate` and `increase` do not see the first increment of a series, so a counter that moves rarely
+  can lose all of what it counted: `usage_unpriced_exchanges_total`, and the `source="provider_reported"` series of
+  the dollar counter, are therefore exported at `0` for every account and allow-listed model the proxy knows at
+  start (about 130 series each), and a series for a pair first seen later is created at `0` before its first
+  increment is added. The token and exchange counters are not pre-created: one lost exchange per new label set
+  is negligible against their volume.
 - _Measure_: [RUM-T-5](#rum-tests): a request naming a thousand different model strings adds one series (`other`);
   with `hash_account_names` set no label contains an account name.
 - _Rationale_: an unbounded label would make the proxy's `/metrics`, and the Prometheus that stores it, grow
@@ -230,15 +239,16 @@ fleet's dashboard does not depend on it.
 
 Each is seen failing against a deliberate break, then passing.
 
-| ID      | Test                                                                                                                                                                                                                                                                     |
-| ------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| RUM-T-1 | One recorded exchange per dialect (Anthropic with cache read and both write tiers, OpenAI Chat, Responses, Gemini) gives the table's counters; `input` is equal for the same underlying request. Break: map OpenAI `input` to `prompt_tokens`.                           |
-| RUM-T-2 | A cut stream counts `estimated` and adds no estimated output; a 429 and a body with no usage count `absent`. Break: count the estimate.                                                                                                                                  |
-| RUM-T-3 | The dollar counter equals `request_cost(...).api_equivalent` for one exchange per dialect; an unknown model raises `unpriced` and not the dollars; `usage.cost` is used verbatim with `source="provider_reported"`. Break: price with a stale table; add 0 for unpriced. |
-| RUM-T-4 | A response with the API-key limit headers sets the three gauges; a subscription response sets none. Break: drop the reset conversion.                                                                                                                                    |
-| RUM-T-5 | A thousand model strings add one `other` series; with `hash_account_names` no label holds an account name; no label is a session, request or device id. Break: label by the raw model string.                                                                            |
-| RUM-T-6 | A body that fails to parse does not change the relayed response, and counts `absent` (RUM-INV1). Break: propagate the parse error.                                                                                                                                       |
-| RUM-T-7 | A real `promtool check metrics` accepts the rendered exposition, including empty families. Break: a family without its `# TYPE` line.                                                                                                                                    |
+| ID      | Test                                                                                                                                                                                                                                                                                 |
+| ------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| RUM-T-1 | One recorded exchange per dialect (Anthropic with cache read and both write tiers, OpenAI Chat, Responses, Gemini) gives the table's counters; `input` is equal for the same underlying request. Break: map OpenAI `input` to `prompt_tokens`.                                       |
+| RUM-T-2 | A cut stream counts `estimated` and adds no estimated output; a 429 and a body with no usage count `absent`. Break: count the estimate.                                                                                                                                              |
+| RUM-T-3 | The dollar counter equals `request_cost(...).api_equivalent` for one exchange per dialect; an unknown model raises `unpriced` and not the dollars; `usage.cost` is used verbatim with `source="provider_reported"`. Break: price with a stale table; add 0 for unpriced.             |
+| RUM-T-4 | A response with the API-key limit headers sets the three gauges; a subscription response sets none. Break: drop the reset conversion.                                                                                                                                                |
+| RUM-T-5 | A thousand model strings add one `other` series; with `hash_account_names` no label holds an account name; no label is a session, request or device id. Break: label by the raw model string.                                                                                        |
+| RUM-T-6 | A body that fails to parse does not change the relayed response, and counts `absent` (RUM-INV1). Break: propagate the parse error.                                                                                                                                                   |
+| RUM-T-7 | A real `promtool check metrics` accepts the rendered exposition, including empty families. Break: a family without its `# TYPE` line.                                                                                                                                                |
+| RUM-T-8 | Right after start, before any exchange, `usage_unpriced_exchanges_total` and the `provider_reported` dollar series exist at 0 for every known account and allow-listed model; one unpriced exchange then reads as an increase of 1. Break: create the series at the first increment. |
 
 <a id="rum-open"></a>
 
