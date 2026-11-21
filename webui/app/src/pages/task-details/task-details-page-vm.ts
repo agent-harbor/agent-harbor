@@ -25,7 +25,11 @@ import {
   type Setter,
 } from 'solid-js';
 import { isServer } from 'solid-js/web';
-import { createModelSwitchVM, type ModelSwitchVMOptions } from './session-models';
+import {
+  createModelSwitchVM,
+  spendByModelFromSummary,
+  type ModelSwitchVMOptions,
+} from './session-models';
 import type { SearchCompletion } from '@agent-harbor/webui-shared/components/task-details/PageTopBar';
 import { isTerminalStatus } from '@agent-harbor/sse-client';
 import { normalizeLinkSpans } from '@agent-harbor/webui-shared/lib/linkify';
@@ -1438,10 +1442,14 @@ export function createTaskDetailsPageVM(
       id => {
         if (!id || !services.models) return;
         void modelSwitch.load();
-        void modelSwitch.loadSpend();
       },
     ),
   );
+  // The spend per model comes from the status row's usage-summary stream (no one-shot read).
+  createEffect(() => {
+    const summary = statusChipsState().summary;
+    modelSwitch.applySpend(summary ? spendByModelFromSummary(summary) : null);
+  });
   /** The activity feed's sender of the agent's rows ("Opus 4.7"), from the session's agent. */
   const agentName = createMemo(() => agentDisplayName(task()?.agent));
   /** The session's model id: the tooltip of the sender when it names that model. */
