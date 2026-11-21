@@ -1705,6 +1705,36 @@ DESCRIPTION
   states only), so the Credentials page shows each credential become "Set up" as this runs.
 ```
 
+### ah credentials passkey
+
+```text
+ah credentials passkey import --source bitwarden --item <ID>... [--json]
+ah credentials passkey policy [--json]
+
+DESCRIPTION
+  The Passkey Credential Importer (specs/Passkey-Credential-Importer.md). Off by default:
+  every subcommand that reads or uses a passkey is refused until the operator's personal
+  configuration enables it, and the refusal names the configuration key.
+
+  import   Imports the passkeys of the selected source items into the vault as hard-factor
+           credentials. Refused with `passkey_import_disabled` unless
+           `credentials.passkey-import.enabled = true`; a refused run starts no source adapter.
+           `--source bitwarden` reads each `--item` through the `bw` CLI item query and never
+           runs `bw export`.
+  policy   Prints the effective policy: whether import is enabled, each provider's
+           `credentials.passkey-unattended.<provider>` key, whether the provider is confirmed
+           to accept passkey sign-in (`confirmed`) or not assumed to (`not-known`), whether the
+           key is effective, and each value ignored because an untrusted configuration layer
+           set it.
+
+  Both keys are honoured only from trusted configuration layers. A repository's
+  `.agents/config.toml` that sets them is ignored, and every passkey command warns on
+  stderr which key and which layer were ignored.
+
+  JSON errors are `{"error": {"code", "message", "configKey"?}}` on stdout, with a non-zero
+  exit. No output carries key material.
+```
+
 ### ah credentials email-forwarding
 
 ```text

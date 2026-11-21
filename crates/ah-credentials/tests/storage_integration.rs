@@ -34,6 +34,7 @@ fn test_config(temp_dir: &TempDir) -> CredentialsConfig {
         proxy_auto_switch: false,
         selection: Default::default(),
         minting: Default::default(),
+        passkey: Default::default(),
         base_config_dir: None,
         ah_home_override: None,
     }
