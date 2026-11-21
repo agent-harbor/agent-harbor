@@ -4958,6 +4958,11 @@ test-verify-fork-package-darwin-contract:
 test-portable-linux-aarch64-eval:
     @bash "{{root-dir}}/tests/portable-linux-aarch64-eval-test"
 
+# notify must not resolve with macos_kqueue for macOS: ah-agents names
+# notify::FsEventWatcher, which kqueue removes (checked from Linux).
+test-notify-macos-backend-contract:
+    @bash "{{root-dir}}/tests/notify-macos-backend-contract"
+
 # Pin the memory budget of the three Linux arm64 release jobs (one compiler at a time).
 test-arm64-release-parallelism-contract:
     @python3 "{{root-dir}}/tests/arm64_release_parallelism_contract.py"
