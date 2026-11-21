@@ -102,7 +102,12 @@ pub async fn run_command(
         LoginCommands::List => crate::enroll::run_list(&paths).await,
         LoginCommands::Status(mut args) => {
             args.json |= json;
-            crate::enroll::run_status(&paths, args).await
+            // Self-Hosted-Fleet.md §3.2.2: the declared vault join's last
+            // pass, read from its status record without the daemon.
+            let vault_join = crate::login::credentials_dir(config)
+                .ok()
+                .and_then(|dir| crate::fleet::vault_join::read_status(&dir));
+            crate::enroll::run_status(&paths, args, vault_join.as_ref()).await
         }
         LoginCommands::Pause(args) => crate::enroll::run_pause(&paths, args).await,
         LoginCommands::Resume(args) => crate::enroll::run_resume(&paths, args).await,
