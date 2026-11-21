@@ -35,16 +35,12 @@ BPP-M2h adds two cases for the regressions release dry run 41732659870 found:
   Building the real bundle takes minutes and network, and only the index
   change reaches the release guard. Staging runs the real recipe.
 
-BPP-M2l adds `docker_amd64_reuses_build_linux_cli`: release.yml's Docker
-amd64 job must wait for build-linux and only receive the image it built, and
-in a snapshot after the same modelled embed, the image's only CLI derivation
-must be `ah-binary`, evaluated from that tree. A second, different modelled
-bundle must change that derivation, which is why the image is built in the
-job that ran the embed. Nix evaluation and Git are real. Since BPP-M2n
-(2026-11-18) build-linux builds no Nix-bundler `agent-harbor` package, which
-compiled `ah-binary` first until then: the image step is the CLI-building
-step, after the embed, and no earlier build-linux step may evaluate
-`ah-binary` again.
+BPP-M2l added `docker_amd64_reuses_build_linux_cli`, which pinned how the
+Docker amd64 job reused build-linux's CLI. The end-user Docker image is
+discontinued (specs/Packaging.md, "Discontinued: the Docker image"; approved by
+Zahary Karadjov, 2026-11-21), its jobs are gone, and so is that case;
+tests/end_user_docker_image_discontinued_test.py now pins that no release job
+builds or pushes it.
 
 BPP-M2m adds two cases. `unified_packages_reuse_electron_linux_x64_app`:
 build-linux must wait for the Electron x64 job, receive the app it built as
@@ -90,9 +86,9 @@ SHIM = "scripts/nix-override-shim.sh"
 RECIPE = "stage-electron-linux-portable-cli-x64"
 WORKFLOW = ".github/workflows/release.yml"
 EMBED_SCRIPT = "scripts/build-webui-csr-embed.sh"
-# Recipes whose step embeds the WebUI (`release-docker-image` depends on the
-# embed) and recipes whose step stages the release portable CLI.
-EMBED_RECIPES = ("build-webui-csr-embed", "release-docker-image")
+# Recipes whose step embeds the WebUI and recipes whose step stages the
+# release portable CLI.
+EMBED_RECIPES = ("build-webui-csr-embed",)
 STAGING_RECIPES = ("build-electron-linux-x64", RECIPE)
 # Recipes whose step evaluates, without building, the release CLI derivations
 # the Electron x64 app carries (BPP-M2m): the producer records them before its
@@ -623,108 +619,6 @@ def electron_x64_recipe_builds_no_glibc_cli(h):
     assert "Unsupported AH_BUILD_CHANNEL:" in failure.stderr, failure.stderr
 
 
-# BPP-M2l: the amd64 Docker image is built by its producer job from the CLI
-# that job already compiled, and the Docker job only receives it.
-DOCKER_JOB = "build-docker-amd64"
-DOCKER_PRODUCER = "build-linux"
-DOCKER_ARTIFACT = "docker-image-amd64"
-DOCKER_RECIPES = ("build-docker-image", "release-docker-image")
-# Recipes whose step evaluates, and so compiles, the dev-channel `ah`
-# (`ah-binary`): the Nix-bundler `agent-harbor` .deb/.rpm (bundled
-# `packages.<system>.agent-harbor`, which requires it) until BPP-M2n removed
-# them, and the Docker image recipes. Since BPP-M2n the image step itself is
-# build-linux's only CLI-building step (specs/Packaging.md, "WebUI embedding
-# and verification", Build contract).
-CLI_BUILDING_RECIPES = ("bundle-deb-nix", "bundle-rpm-nix") + DOCKER_RECIPES
-SYSTEM = "x86_64-linux"
-
-
-def drv_path(h, attribute, environment):
-    result = h.run(["bash", "-euo", "pipefail", "-c", 'nix eval --raw ".#$1.drvPath"', "bpp-m2l-eval", attribute],
-                   env=environment)
-    path = result.stdout.strip()
-    assert path.startswith("/nix/store/") and path.endswith(".drv"), path
-    return path
-
-
-def docker_amd64_reuses_build_linux_cli(h):
-    # Release run 42434308640 (v0.6.17): the Docker amd64 job evaluated its
-    # own `agent-harbor-cli-0.6.17.drv` (56gqj…), not the one build-linux
-    # built (zcngs…), and an ephemeral guest never finished compiling it
-    # within the job's 180 minutes. The Docker job must wait for build-linux,
-    # receive the image as an artifact and compile nothing; build-linux must
-    # build the image after its embed, from the same tree, and the image
-    # step must be its only step that compiles that CLI (BPP-M2n).
-    jobs = release_workflow_jobs((h.snapshot / WORKFLOW).read_text())
-    assert {DOCKER_JOB, DOCKER_PRODUCER} <= set(jobs), sorted(jobs)
-    docker, producer = jobs[DOCKER_JOB], jobs[DOCKER_PRODUCER]
-    assert DOCKER_PRODUCER in docker["needs"], f"{DOCKER_JOB} needs {docker['needs']}, not {DOCKER_PRODUCER}"
-    # Vacuity guard: the reader sees the consumer's steps.
-    assert any("docker-load-and-tag" in step[1] for step in docker["steps"]), docker["steps"]
-    for step in docker["steps"]:
-        text = step[0] + "\n" + step[1]
-        assert not runs_recipe(step, DOCKER_RECIPES + EMBED_RECIPES + STAGING_RECIPES) and "nix build" not in text, \
-            f"{DOCKER_JOB}: {step[0]!r} builds or embeds instead of reusing {DOCKER_PRODUCER}'s image"
-    downloads = [step for step in docker["steps"] if "actions/download-artifact@" in step[0] + step[1]]
-    assert len(downloads) == 1 and f"name: {DOCKER_ARTIFACT}\n" in downloads[0][1], downloads
-
-    def producer_step(description, predicate):
-        found = [index for index, step in enumerate(producer["steps"]) if predicate(step)]
-        assert len(found) == 1, f"{DOCKER_PRODUCER}: expected one {description} step, found {len(found)}"
-        return found[0]
-    embed = producer_step("WebUI embed", lambda step: runs_recipe(step, EMBED_RECIPES))
-    cli = producer_step("CLI-building", lambda step: runs_recipe(step, CLI_BUILDING_RECIPES))
-    image = producer_step("Docker image", lambda step: runs_recipe(step, DOCKER_RECIPES))
-    upload = producer_step("image upload", lambda step: "actions/upload-artifact@" in step[0] + step[1]
-                           and f"name: {DOCKER_ARTIFACT}\n" in step[1])
-    assert "just build-docker-image x86_64" in producer["steps"][image][1], producer["steps"][image]
-    # BPP-M2n: the image step is the one CLI-building step (`producer_step`
-    # found exactly one), so no step before it evaluates `ah-binary`.
-    assert cli == image, f"{DOCKER_PRODUCER}: {producer['steps'][cli][0]!r} compiles the CLI, not the image step"
-    assert embed < image < upload, (embed, image, upload)
-
-    # Evaluate both, as build-linux does at its image step: release channel,
-    # after the embed (modelled by its index effect, as in
-    # release_staging_runs_before_webui_embed).
-    embed_line = next(line.strip() for line in (h.snapshot / EMBED_SCRIPT).read_text().splitlines()
-                      if line.strip().startswith("git add --force "))
-    environment = {**h.environment, "AH_BUILD_CHANNEL": "release"}
-    client = h.snapshot / "webui/app/dist/client"
-    assert not client.exists() and not h.git("status", "--porcelain").stdout
-    try:
-        def embed_bundle(marker):
-            client.mkdir(parents=True, exist_ok=True)
-            (client / "index.html").write_text(f"<!doctype html><title>BPP-M2l embed model {marker}</title>\n")
-            h.run(["bash", "-euo", "pipefail", "-c", embed_line])
-            assert h.git("status", "--porcelain").stdout, "embed model did not change the index"
-        embed_bundle("build-linux")
-        cli_drv = drv_path(h, f"legacyPackages.{SYSTEM}.ah-binary", environment)
-        image_drv = drv_path(h, f"packages.{SYSTEM}.docker-image", environment)
-        cli_name = "-" + cli_drv.split("-", 1)[1]
-        assert cli_name.startswith("-agent-harbor-cli-"), cli_drv
-
-        def cli_builds(derivation):
-            closure = h.run(["nix-store", "--query", "--requisites", derivation]).stdout.splitlines()
-            return sorted({path for path in closure if path.endswith(cli_name)})
-        image_clis = cli_builds(image_drv)
-        h.log.write(f"ah-binary: {cli_drv}\ndocker-image: {image_drv} (CLI builds {image_clis})\n")
-        assert image_clis == [cli_drv], f"the image needs CLI builds {image_clis}, not exactly {cli_drv}"
-
-        # Negative control, the v0.6.17 mechanism: a WebUI bundle built
-        # separately (as the Docker job's own embed did) differs in bytes, and
-        # so does the CLI derivation. Only the producer's own tree yields its CLI.
-        h.git("reset", "--quiet", "--", "webui/app/dist")
-        shutil.rmtree(h.snapshot / "webui/app/dist")
-        embed_bundle("separate build")
-        other_drv = drv_path(h, f"legacyPackages.{SYSTEM}.ah-binary", environment)
-        assert other_drv != cli_drv, "the CLI derivation does not depend on the embedded bundle"
-        h.log.write(f"ah-binary with a separately built bundle: {other_drv}\n")
-    finally:
-        h.git("reset", "--quiet", "--", "webui/app/dist")
-        shutil.rmtree(h.snapshot / "webui/app/dist", ignore_errors=True)
-    assert not h.git("status", "--porcelain").stdout, "the case left the snapshot dirty"
-
-
 def rejects_old_dev_selection(h):
     with h.changed(CHANNEL_LIB, lambda source: source.replace(RELEASE_SUFFIX, DEV_SUFFIX_FOR_RELEASE, 1)):
         selected = h.records(h.inspect("release").stdout)
@@ -794,7 +688,7 @@ def main():
     logs = Path(tempfile.mkdtemp(prefix="electron-linux-release-channels-", dir=log_root))
     cases = (clean_recipe_and_closures, background_helper_follows_channel, rejects_old_dev_selection,
              rejects_unwritten_override, release_platform_source_is_local, release_lock_path_is_canonical,
-             release_staging_runs_before_webui_embed, docker_amd64_reuses_build_linux_cli,
+             release_staging_runs_before_webui_embed,
              unified_packages_reuse_electron_linux_x64_app, electron_x64_recipe_builds_no_glibc_cli,
              rejects_dirty_tree, rejects_missing_revision, rejects_dirty_platform, rejects_wrong_platform_nar,
              rejects_invalid_channel)

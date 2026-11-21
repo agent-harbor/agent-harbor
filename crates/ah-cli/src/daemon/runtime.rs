@@ -3924,9 +3924,11 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     // retry loop runs a pass only while one is unsettled, backing off, and is
     // aborted with the daemon. Only a daemon that started with a declaration
     // runs it; one added later applies at the next start or `ah` poke.
+    // A declared vault join (§3.2.2) runs on the same loop, on its own
+    // schedule (every 30 s while its request waits for an approval).
     let fleet_declared_retry = fleet_context
         .clone()
-        .filter(|ctx| !ctx.declared.entries.is_empty())
+        .filter(|ctx| !ctx.declared.entries.is_empty() || ctx.declared.vault_join.is_some())
         .map(|ctx| tokio::spawn(crate::fleet::declared::maintain(ctx, fleet_pool.clone())));
 
     // Phase 4b: signal the launcher / upgrade coordinator that we are ready.
@@ -4005,6 +4007,19 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     {
         idle_holds.push(crate::daemon::idle::idle_hold(|| async {
             Some("a declared fleet enrollment")
+        }));
+    }
+    // A declared vault join (Self-Hosted-Fleet.md §3.2.2) holds it up until
+    // this host is a device of its vault: the daemon is what checks for the
+    // approval, and nothing restarts a daemon that idled out.
+    if let Some(declared) = fleet_context
+        .as_ref()
+        .filter(|ctx| ctx.declared.vault_join.is_some())
+        .map(|ctx| ctx.declared.clone())
+    {
+        idle_holds.push(crate::daemon::idle::idle_hold(move || {
+            let unsettled = declared.vault_join_unsettled();
+            async move { unsettled.then_some("a declared vault join waiting to complete") }
         }));
     }
     let idle_activity = activity.clone();

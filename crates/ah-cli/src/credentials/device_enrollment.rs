@@ -74,6 +74,14 @@ pub struct JoinOptions {
     pub wait: Duration,
     /// How often to poll for it.
     pub poll_interval: Duration,
+    /// Whether a host that has a `this-device.json` its passphrase does not
+    /// open as its own vault ([`Vault::opens_as_this_device`]) may join like a
+    /// host holding a copy: its vault is moved aside once the grant is
+    /// verified. False for `ah credentials device enroll`, which refuses any
+    /// host that is a device; true for the per-user daemon's declared join
+    /// (`specs/Self-Hosted-Fleet.md` §3.2.2), which is configured once and
+    /// must converge on a host whose vault was deployed rather than enrolled.
+    pub replace_unopenable_device_vault: bool,
 }
 
 /// What a completed join reports. Public, non-secret facts only.
@@ -87,6 +95,9 @@ pub struct JoinReport {
     pub vault_fingerprint: Fingerprint,
     /// How many devices the vault has now.
     pub device_count: usize,
+    /// Where the vault this host held before joining was moved aside
+    /// (`vault/displaced/<stamp>/`), when it held one.
+    pub moved_aside: Option<std::path::PathBuf>,
 }
 
 /// A request waiting for approval, as an approver shows it.
@@ -239,49 +250,114 @@ pub enum RequestOrigin {
     Resumed,
 }
 
-/// Enroll this host as a device of the vault behind `transport`.
+/// What this host holds before it joins, as [`begin_join`] classifies it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostVault {
+    /// No vault: nothing at `vault/umk.json`.
+    Empty,
+    /// This device's own vault under the given passphrase
+    /// ([`Vault::opens_as_this_device`]): there is nothing to join.
+    OwnDevice,
+    /// A vault of which this host is not a device: a copied `umk.json`
+    /// (possibly a symlink), or, when [`JoinOptions::replace_unopenable_device_vault`]
+    /// allows it, a whole vault the passphrase does not open as this
+    /// device's. The fingerprint is that vault's: the only one this host may
+    /// join, and the one moved aside once its grant arrives.
+    Held(Fingerprint),
+}
+
+/// Classify the vault on this host for a join with `options`.
 ///
-/// When the host has a saved pending request (an earlier run that was not
-/// approved in time, or was interrupted), it is resumed: its keypair is opened
-/// with `options.passphrase`, and the relay is asked for it. Otherwise a device
-/// keypair is generated, the request is posted, and the request and keypair are
-/// saved ([`ah_vault::PendingDeviceEnrollment`]) before anything waits on it.
-/// `on_waiting` is called before waiting (the caller shows the fingerprint so
-/// the operator can approve). Leaves `vault` initialized, protected by
-/// `options.passphrase`, and unlocked.
+/// A `umk.json` entry that exists but cannot be read (a dangling symlink into
+/// a secrets mount that is not mounted yet, an unreadable or malformed file)
+/// is an error that changes nothing, never "no vault": joining another vault
+/// over it, or moving it aside, could not be pinned to the vault it holds.
+pub fn classify_host_vault(vault: &Vault, options: &JoinOptions) -> Result<HostVault> {
+    let umk = vault.paths().umk_file();
+    if std::fs::symlink_metadata(&umk).is_err() {
+        return Ok(HostVault::Empty);
+    }
+    let held = vault.vault_fingerprint().map_err(|e| {
+        anyhow!(
+            "the vault key file {} on this host cannot be read ({e}); nothing was changed",
+            umk.display()
+        )
+    })?;
+    // A join moves the held vault's files aside and writes this device's in
+    // their place; through a symlinked `vault/` both would land in the link's
+    // target (a shared mount). Refused before anything is posted.
+    if vault.vault_dir_is_symlink() {
+        bail!(
+            "the vault directory {} on this host is a symlink; joining would move and write \
+             files in its target. Deploy `umk.json` alone, or replace the link with a \
+             directory; nothing was changed",
+            vault.paths().vault_dir().display()
+        );
+    }
+    if !vault.is_device() {
+        return Ok(HostVault::Held(held));
+    }
+    if !options.replace_unopenable_device_vault {
+        bail!("this host already has a vault; use `ah credentials unlock` to open it");
+    }
+    let own = vault.opens_as_this_device(&options.passphrase).map_err(|e| {
+        anyhow!(
+            "the vault on this host ({}) cannot be read ({e}); nothing was changed",
+            vault.paths().vault_dir().display()
+        )
+    })?;
+    Ok(if own {
+        HostVault::OwnDevice
+    } else {
+        HostVault::Held(held)
+    })
+}
+
+/// A request this host has posted (or resumed) and keeps the keypair of,
+/// ready to be checked on the relay ([`poll_grant`]) and finished with its
+/// grant ([`finish_join`]).
+pub struct PreparedJoin {
+    generated: ah_vault::GeneratedDevice,
+    /// The request as posted.
+    pub request: EnrollmentRequest,
+    /// The vault pin saved with the request.
+    saved_pin: Option<String>,
+    /// Whether this run posted it or resumed an earlier one.
+    pub origin: RequestOrigin,
+    /// When the request was posted (Unix milliseconds).
+    pub posted_at_ms: i64,
+    /// The vault this host holds and may join only, if any.
+    pub held: Option<Fingerprint>,
+}
+
+impl std::fmt::Debug for PreparedJoin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The keypair is never printed.
+        f.debug_struct("PreparedJoin")
+            .field("request", &self.request.id)
+            .field("origin", &self.origin)
+            .field("held", &self.held)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Post this host's enrollment request, or resume the one it saved
+/// (`vault/pending-enrollment.json`), and return it ready to be checked. No
+/// waiting and no output: the first half of [`join_vault`], and the whole of
+/// what one pass of the per-user daemon's declared join does before it asks
+/// the relay once (`specs/Self-Hosted-Fleet.md` §3.2.2).
 ///
-/// A host that holds a copy of a vault (`vault/umk.json`) but is not one of
-/// its devices joins **that** vault: the grant must be for the vault the
-/// copy belongs to (as if `options.expect_vault_fingerprint` named it), and
-/// the join replaces the copied `umk.json` with this device's own wrapping
-/// (`specs/Remote-LLM-Proxy-Held-Login-Custody.md` § The proxy host's vault
-/// device, decision Q49).
-///
-/// Writes no vault when the host is already a vault device, when no approval
-/// arrives within `options.wait`, when the request is gone from the relay, or
-/// when the grant fails verification. Running out of time keeps the request
-/// on the relay and the saved copy, so a later run finishes once it is
-/// approved; a request the relay no longer has (expired, or removed by an
-/// approver) and a grant from an unexpected vault remove the saved copy.
-pub async fn join_vault(
+/// Refuses a host whose vault is its own ([`HostVault::OwnDevice`]), a pin
+/// that is not a fingerprint, and a pin that names another vault than the one
+/// the host holds. On a host that holds a vault the request is saved pinned
+/// to it, so that the pin survives the vault being moved aside; an earlier
+/// saved request without that pin is given it. Nothing of the host's vault
+/// is changed here.
+pub async fn begin_join(
     vault: &mut Vault,
     transport: &VaultSyncTransport,
     options: &JoinOptions,
-    on_waiting: &mut dyn FnMut(&EnrollmentRequest, RequestOrigin),
-) -> Result<JoinReport> {
-    if vault.is_initialized() && vault.is_device() {
-        bail!("this host already has a vault; use `ah credentials unlock` to open it");
-    }
-    // The vault a copied `umk.json` belongs to: the only one this host may join.
-    let held_vault = if vault.is_initialized() {
-        Some(
-            vault
-                .vault_fingerprint()
-                .map_err(|e| anyhow!("read the vault this host holds: {e}"))?,
-        )
-    } else {
-        None
-    };
+) -> Result<PreparedJoin> {
     if options.passphrase.is_empty() {
         bail!("a passphrase is required to protect the vault on this device");
     }
@@ -290,6 +366,35 @@ pub async fn join_vault(
     if let Some(pin) = &options.expect_vault_fingerprint {
         check_vault_pin(pin)?;
     }
+    let held = match classify_host_vault(vault, options)? {
+        HostVault::Empty => None,
+        HostVault::OwnDevice => {
+            bail!("this host is already a device of its vault; there is nothing to join")
+        }
+        HostVault::Held(fingerprint) => Some(fingerprint),
+    };
+    if let (Some(pin), Some(held)) = (&options.expect_vault_fingerprint, &held) {
+        if !pin_matches(pin, held) {
+            bail!(
+                "this host holds the vault {}, not the one the vault fingerprint pin names; \
+                 nothing was posted",
+                held.short
+            );
+        }
+    }
+    // The pin a held vault implies: its full digest, the strongest pin.
+    let held_pin = held.as_ref().map(|held| held.digest_hex.clone());
+    // A held vault with a `this-device.json` is one `classify_host_vault`
+    // found is not this device's own (only the daemon's declared join allows
+    // that): the request is saved beside it, which the plain save refuses.
+    let beside_foreign_device = held.is_some() && vault.is_device();
+    let save = |vault: &Vault, pending: &ah_vault::PendingDeviceEnrollment| {
+        if beside_foreign_device {
+            vault.save_pending_enrollment_beside_foreign_vault(pending)
+        } else {
+            vault.save_pending_enrollment(pending)
+        }
+    };
     let saved_path = vault.pending_enrollment_path();
     let saved = vault.pending_enrollment().map_err(|e| {
         anyhow!(
@@ -298,8 +403,8 @@ pub async fn join_vault(
         )
     })?;
 
-    let (generated, request, saved_pin, origin) = match saved {
-        Some(saved) => {
+    match saved {
+        Some(mut saved) => {
             if !same_server(&saved.server, &options.server) {
                 bail!(
                     "this host is waiting for the approval of an enrollment request it posted to \
@@ -319,12 +424,24 @@ pub async fn join_vault(
                     saved_path.display()
                 )
             })?;
-            (
+            if saved.expect_vault_fingerprint.is_none() && held_pin.is_some() {
+                saved.expect_vault_fingerprint = held_pin;
+                save(&*vault, &saved).map_err(|e| {
+                    anyhow!(
+                        "could not pin the pending enrollment at {} to the vault this host \
+                         holds ({e})",
+                        saved_path.display()
+                    )
+                })?;
+            }
+            Ok(PreparedJoin {
                 generated,
-                saved.request,
-                saved.expect_vault_fingerprint,
-                RequestOrigin::Resumed,
-            )
+                request: saved.request,
+                saved_pin: saved.expect_vault_fingerprint,
+                origin: RequestOrigin::Resumed,
+                posted_at_ms: saved.posted_at_ms,
+                held,
+            })
         }
         None => {
             let generated = generate_device();
@@ -338,15 +455,17 @@ pub async fn join_vault(
             // Saved before anything waits on it, so that the approval can
             // happen after this run ends. A request that cannot be saved could
             // only be finished by this run: it is withdrawn instead.
+            let saved_pin = options.expect_vault_fingerprint.clone().or(held_pin);
+            let posted_at_ms = chrono::Utc::now().timestamp_millis();
             let saved = ah_vault::PendingDeviceEnrollment::seal(
                 &generated,
                 &request,
                 &options.server,
-                options.expect_vault_fingerprint.as_deref(),
-                chrono::Utc::now().timestamp_millis(),
+                saved_pin.as_deref(),
+                posted_at_ms,
                 &options.passphrase,
             )
-            .and_then(|saved| vault.save_pending_enrollment(&saved));
+            .and_then(|saved| save(&*vault, &saved));
             if let Err(error) = saved {
                 let _ = transport.delete_enrollment(&request.id).await;
                 bail!(
@@ -355,53 +474,99 @@ pub async fn join_vault(
                     saved_path.display()
                 );
             }
-            (generated, request, None, RequestOrigin::Posted)
-        }
-    };
-    let grant = match await_grant(transport, &request, origin, options, on_waiting).await? {
-        GrantWait::Granted(grant) => *grant,
-        GrantWait::Gone => {
-            let _ = vault.clear_pending_enrollment();
-            bail!(
-                "the enrollment request this host posted (fingerprint {}) is no longer on the \
-                 server: it expired (the server keeps a request for one hour) or was removed. \
-                 Nothing was joined and the saved request was deleted; run `ah credentials \
-                 device enroll` again to post a new one",
-                request.computed_fingerprint().short
-            );
-        }
-        GrantWait::TimedOut => {
-            bail!(
-                "no device approved the enrollment within {} seconds. The request stays on the \
-                 server (for one hour after it was posted) and this host keeps it: approve it \
-                 with `ah credentials device approve {}` on an enrolled device, then run `ah \
-                 credentials device enroll` here again to finish",
-                options.wait.as_secs(),
-                request.computed_fingerprint().short
-            );
-        }
-    };
-    let vault_fingerprint = grant.vault_fingerprint();
-    for expected in [
-        options.expect_vault_fingerprint.as_ref(),
-        saved_pin.as_ref(),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        let expected = normalize_fingerprint(expected);
-        if expected.is_empty() || !vault_fingerprint.digest_hex.starts_with(&expected) {
-            let _ = transport.delete_enrollment(&request.id).await;
-            let _ = vault.clear_pending_enrollment();
-            bail!(
-                "the enrollment was granted by a vault with fingerprint {}, not the expected \
-                 one; nothing was joined. If you did not expect another vault, do not \
-                 trust this server's enrollment relay.",
-                vault_fingerprint.short,
-            );
+            Ok(PreparedJoin {
+                generated,
+                request,
+                saved_pin,
+                origin: RequestOrigin::Posted,
+                posted_at_ms,
+                held,
+            })
         }
     }
-    if let Some(held) = &held_vault {
+}
+
+/// What the relay answered for a request, asked once.
+pub enum GrantPoll {
+    /// An enrolled device approved it (boxed: the grant is far larger than
+    /// the other outcomes).
+    Granted(Box<EnrollmentGrant>),
+    /// It is still waiting for an approval.
+    Pending,
+    /// The relay no longer has it (expired after an hour, or removed).
+    Gone,
+}
+
+/// Ask the relay once about `request`. A relay that cannot be reached is an
+/// error (the saved request is kept for the next attempt).
+pub async fn poll_grant(
+    transport: &VaultSyncTransport,
+    request: &EnrollmentRequest,
+) -> Result<GrantPoll> {
+    let Some(entry) = transport
+        .get_enrollment(&request.id)
+        .await
+        .context("poll for the enrollment approval")?
+    else {
+        return Ok(GrantPoll::Gone);
+    };
+    match entry.grant {
+        Some(grant) => serde_json::from_value(grant)
+            .map(|grant| GrantPoll::Granted(Box::new(grant)))
+            .context("the enrollment grant on the relay is malformed"),
+        None => Ok(GrantPoll::Pending),
+    }
+}
+
+/// Forget a request the relay no longer has: delete the saved copy, and say
+/// so in the terms both callers use.
+pub fn drop_gone_request(vault: &Vault, request: &EnrollmentRequest) -> anyhow::Error {
+    let _ = vault.clear_pending_enrollment();
+    anyhow!(
+        "the enrollment request this host posted (fingerprint {}) is no longer on the \
+         server: it expired (the server keeps a request for one hour) or was removed. \
+         Nothing was joined and the saved request was deleted; run `ah credentials \
+         device enroll` again to post a new one",
+        request.computed_fingerprint().short
+    )
+}
+
+/// Join the vault with `grant`, the second half of [`join_vault`]: check the
+/// grant against every pin (the one given now, the one saved with the
+/// request, and the vault this host holds), then join, moving the vault this
+/// host held aside ([`Vault::join_with_grant_moving_aside`]) and leaving the
+/// joined vault unlocked under `options.passphrase`. A grant from another
+/// vault removes the request from the relay and from the host and writes
+/// nothing.
+pub async fn finish_join(
+    vault: &mut Vault,
+    transport: &VaultSyncTransport,
+    prepared: PreparedJoin,
+    grant: EnrollmentGrant,
+    options: &JoinOptions,
+) -> Result<JoinReport> {
+    let PreparedJoin {
+        generated,
+        request,
+        saved_pin,
+        held,
+        ..
+    } = prepared;
+    let saved_path = vault.pending_enrollment_path();
+    // Another join may have completed while the request waited (an
+    // interactive `ah credentials device enroll` beside the daemon's pass, or
+    // the reverse): a vault that is now this device's own is never moved
+    // aside, and `ah credentials device enroll` still refuses any device.
+    if classify_host_vault(vault, options)? == HostVault::OwnDevice {
+        bail!(
+            "this host became a device of its vault while the request waited; nothing was \
+             changed"
+        );
+    }
+    let vault_fingerprint = grant.vault_fingerprint();
+    // The vault this host holds first, so a refusal names it; then every pin
+    // (the one given now, and the one saved with the request).
+    if let Some(held) = &held {
         if held.digest_hex != vault_fingerprint.digest_hex {
             let _ = transport.delete_enrollment(&request.id).await;
             let _ = vault.clear_pending_enrollment();
@@ -414,13 +579,33 @@ pub async fn join_vault(
             );
         }
     }
-    vault.join_with_grant(generated, &grant, &options.passphrase).map_err(|e| {
-        anyhow!(
-            "join the vault: {e}; the request is kept: run `ah credentials device enroll` again, \
-             or delete {} to start over",
-            saved_path.display()
-        )
-    })?;
+    for expected in [
+        options.expect_vault_fingerprint.as_ref(),
+        saved_pin.as_ref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if !pin_matches(expected, &vault_fingerprint) {
+            let _ = transport.delete_enrollment(&request.id).await;
+            let _ = vault.clear_pending_enrollment();
+            bail!(
+                "the enrollment was granted by a vault with fingerprint {}, not the expected \
+                 one; nothing was joined. If you did not expect another vault, do not \
+                 trust this server's enrollment relay.",
+                vault_fingerprint.short,
+            );
+        }
+    }
+    let moved_aside = vault
+        .join_with_grant_moving_aside(generated, &grant, &options.passphrase)
+        .map_err(|e| {
+            anyhow!(
+                "join the vault: {e}; the request is kept: run `ah credentials device enroll` \
+                 again, or delete {} to start over",
+                saved_path.display()
+            )
+        })?;
     // The grant has served its purpose; the relay copy is ciphertext only, but
     // there is no reason to keep it, nor the saved request.
     let _ = transport.delete_enrollment(&request.id).await;
@@ -433,11 +618,78 @@ pub async fn join_vault(
         device_fingerprint: request.computed_fingerprint(),
         vault_fingerprint,
         device_count: grant.roster.devices.len(),
+        moved_aside,
     })
 }
 
+/// Enroll this host as a device of the vault behind `transport`, waiting up
+/// to `options.wait` for the approval.
+///
+/// When the host has a saved pending request (an earlier run that was not
+/// approved in time, or was interrupted), it is resumed: its keypair is opened
+/// with `options.passphrase`, and the relay is asked for it. Otherwise a device
+/// keypair is generated, the request is posted, and the request and keypair are
+/// saved ([`ah_vault::PendingDeviceEnrollment`]) before anything waits on it
+/// ([`begin_join`]). `on_waiting` is called before waiting (the caller shows
+/// the fingerprint so the operator can approve). Leaves `vault` initialized,
+/// protected by `options.passphrase`, and unlocked ([`finish_join`]).
+///
+/// A host that holds a copy of a vault (`vault/umk.json`) but is not one of
+/// its devices joins **that** vault: the grant must be for the vault the
+/// copy belongs to (as if `options.expect_vault_fingerprint` named it), and
+/// the join moves the copy aside and writes this device's own wrapping in its
+/// place (`specs/Remote-LLM-Proxy-Held-Login-Custody.md` § The proxy host's
+/// vault device, decision Q49; `specs/Self-Hosted-Fleet.md` §3.2.2).
+///
+/// Writes no vault when the host is already a vault device, when no approval
+/// arrives within `options.wait`, when the request is gone from the relay, or
+/// when the grant fails verification. Running out of time keeps the request
+/// on the relay and the saved copy, so a later run finishes once it is
+/// approved; a request the relay no longer has (expired, or removed by an
+/// approver) and a grant from an unexpected vault remove the saved copy.
+pub async fn join_vault(
+    vault: &mut Vault,
+    transport: &VaultSyncTransport,
+    options: &JoinOptions,
+    on_waiting: &mut dyn FnMut(&EnrollmentRequest, RequestOrigin),
+) -> Result<JoinReport> {
+    let prepared = begin_join(vault, transport, options).await?;
+    let deadline = tokio::time::Instant::now() + options.wait;
+    let mut announced = false;
+    let grant = loop {
+        match poll_grant(transport, &prepared.request).await? {
+            GrantPoll::Granted(grant) => break *grant,
+            GrantPoll::Gone => return Err(drop_gone_request(vault, &prepared.request)),
+            GrantPoll::Pending => {}
+        }
+        if !announced {
+            on_waiting(&prepared.request, prepared.origin);
+            announced = true;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            bail!(
+                "no device approved the enrollment within {} seconds. The request stays on the \
+                 server (for one hour after it was posted) and this host keeps it: approve it \
+                 with `ah credentials device approve {}` on an enrolled device, then run `ah \
+                 credentials device enroll` here again to finish",
+                options.wait.as_secs(),
+                prepared.request.computed_fingerprint().short
+            );
+        }
+        tokio::time::sleep(options.poll_interval).await;
+    };
+    finish_join(vault, transport, prepared, grant, options).await
+}
+
+/// Whether `pin` (as typed or saved) names `fingerprint`: a prefix of its
+/// digest. An empty pin names nothing.
+fn pin_matches(pin: &str, fingerprint: &Fingerprint) -> bool {
+    let expected = normalize_fingerprint(pin);
+    !expected.is_empty() && fingerprint.digest_hex.starts_with(&expected)
+}
+
 /// Refuse a `--vault-fingerprint` that cannot name a vault.
-fn check_vault_pin(pin: &str) -> Result<()> {
+pub(crate) fn check_vault_pin(pin: &str) -> Result<()> {
     let digits = normalize_fingerprint(pin);
     if digits.len() < MIN_FINGERPRINT_HEX_DIGITS || !digits.chars().all(|c| c.is_ascii_hexdigit()) {
         bail!(
@@ -449,56 +701,8 @@ fn check_vault_pin(pin: &str) -> Result<()> {
 }
 
 /// Whether two server base URLs name the same server (a trailing `/` aside).
-fn same_server(a: &str, b: &str) -> bool {
+pub(crate) fn same_server(a: &str, b: &str) -> bool {
     a.trim_end_matches('/') == b.trim_end_matches('/')
-}
-
-/// What waiting for an approval ended with.
-enum GrantWait {
-    /// An enrolled device approved the request (boxed: the grant is far
-    /// larger than the other outcomes).
-    Granted(Box<EnrollmentGrant>),
-    /// The relay no longer has the request (expired, or removed).
-    Gone,
-    /// `options.wait` ran out with the request still pending.
-    TimedOut,
-}
-
-/// Poll the relay until the request is granted, is gone, or `options.wait`
-/// runs out. `on_waiting` is called once, before the first wait, and not at
-/// all when the first answer settles it. A relay that cannot be reached is an
-/// error (the saved request is kept for the next run).
-async fn await_grant(
-    transport: &VaultSyncTransport,
-    request: &EnrollmentRequest,
-    origin: RequestOrigin,
-    options: &JoinOptions,
-    on_waiting: &mut dyn FnMut(&EnrollmentRequest, RequestOrigin),
-) -> Result<GrantWait> {
-    let deadline = tokio::time::Instant::now() + options.wait;
-    let mut announced = false;
-    loop {
-        let Some(entry) = transport
-            .get_enrollment(&request.id)
-            .await
-            .context("poll for the enrollment approval")?
-        else {
-            return Ok(GrantWait::Gone);
-        };
-        if let Some(grant) = entry.grant {
-            return serde_json::from_value(grant)
-                .map(|grant| GrantWait::Granted(Box::new(grant)))
-                .context("the enrollment grant on the relay is malformed");
-        }
-        if !announced {
-            on_waiting(request, origin);
-            announced = true;
-        }
-        if tokio::time::Instant::now() >= deadline {
-            return Ok(GrantWait::TimedOut);
-        }
-        tokio::time::sleep(options.poll_interval).await;
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -522,6 +726,22 @@ pub struct EnrollArgs {
     pub pull: bool,
     /// Emit JSON.
     pub json: bool,
+}
+
+/// The name a joining device posts: the one given, else this host's name,
+/// else `this-device`. Shared by `ah credentials device enroll` and the
+/// daemon's declared join.
+pub fn device_name_or_default(given: Option<&str>) -> String {
+    let name = given
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| gethostname::gethostname().to_string_lossy().trim().to_string());
+    if name.is_empty() {
+        "this-device".to_string()
+    } else {
+        name
+    }
 }
 
 fn credentials_dir(config: &CredentialsConfig) -> Result<std::path::PathBuf> {
@@ -555,10 +775,11 @@ pub async fn run_enroll(
         eprintln!(
             "This host holds a copy of the vault {} at {} but is not one of its devices. \
              Enrolling makes it a device of that vault (a grant from any other vault is \
-             refused); its copied key file is replaced by this device's own, protected by the \
-             passphrase given now.",
+             refused); once approved, its copied key file is moved aside (kept under {}) and \
+             replaced by this device's own, protected by the passphrase given now.",
             held.short,
-            credentials_dir.display()
+            credentials_dir.display(),
+            vault.paths().displaced_dir().display()
         );
     }
     let (server, transport) = crate::credentials::sync::sync_transport(
@@ -570,23 +791,14 @@ pub async fn run_enroll(
     // or a prompt supplies it exactly as for `ah credentials init`.
     let passphrase =
         crate::credentials::vault_unlock::resolve_vault_passphrase(args.passphrase.clone())?;
-    let device_name = args
-        .device_name
-        .clone()
-        .filter(|n| !n.trim().is_empty())
-        .unwrap_or_else(|| gethostname::gethostname().to_string_lossy().trim().to_string());
-    let device_name = if device_name.is_empty() {
-        "this-device".to_string()
-    } else {
-        device_name
-    };
     let options = JoinOptions {
         server: server.clone(),
-        device_name,
+        device_name: device_name_or_default(args.device_name.as_deref()),
         passphrase: passphrase.clone(),
         expect_vault_fingerprint: args.vault_fingerprint.clone(),
         wait: args.wait,
         poll_interval: DEFAULT_POLL_INTERVAL,
+        replace_unopenable_device_vault: false,
     };
     let json = args.json;
     let mut announce = |request: &EnrollmentRequest, origin: RequestOrigin| {
@@ -606,6 +818,12 @@ pub async fn run_enroll(
         );
     };
     let report = join_vault(&mut vault, &transport, &options, &mut announce).await?;
+    if let Some(moved) = &report.moved_aside {
+        eprintln!(
+            "The vault this host held was moved aside to {}.",
+            moved.display()
+        );
+    }
     // A copied vault pins the vault itself, so there is nothing to compare.
     if args.vault_fingerprint.is_none() && !copied_vault {
         // Without a pin this device accepted whichever vault the server's relay
@@ -777,6 +995,7 @@ mod tests {
                 expect_vault_fingerprint: Some(pin.to_string()),
                 wait: Duration::from_millis(10),
                 poll_interval: Duration::from_millis(10),
+                replace_unopenable_device_vault: false,
             };
             let error = join_vault(&mut vault, &transport, &options, &mut |_, _| {})
                 .await

@@ -41,26 +41,69 @@ pub fn passphrase_from_environment() -> Option<String> {
     )
 }
 
-/// [`passphrase_from_environment`] over given variable values, so the rules
-/// can be tested without changing the process environment.
-fn passphrase_from(passphrase: Option<OsString>, file: Option<OsString>) -> Option<String> {
+/// The vault passphrase this process's environment supplies, or why it
+/// supplies none, for a caller that has no other unlock method to fall
+/// through to and must report the gap: the per-user daemon joining a vault it
+/// was declared to join (`specs/Self-Hosted-Fleet.md` §3.2.2).
+///
+/// The rules are those of [`passphrase_from_environment`]. The reason names
+/// the variables and, for a passphrase file, the file's path and the kind of
+/// error reading it met; it never contains anything read from the file.
+pub fn require_passphrase_from_environment() -> Result<String, String> {
+    passphrase_or_reason(
+        std::env::var_os(VAULT_PASSPHRASE_ENV),
+        std::env::var_os(VAULT_PASSPHRASE_FILE_ENV),
+    )
+}
+
+/// [`require_passphrase_from_environment`] over given variable values (the
+/// daemon's own environment, or a test's), so the rules can be exercised
+/// without changing the process environment.
+pub fn passphrase_or_reason(
+    passphrase: Option<OsString>,
+    file: Option<OsString>,
+) -> Result<String, String> {
     // A value that is not UTF-8 cannot be a passphrase the vault was created
     // with (the prompt and the flags take UTF-8), so it counts as unset.
     if let Some(pass) = passphrase.and_then(|value| value.into_string().ok()) {
         if !pass.is_empty() {
-            return Some(pass);
+            return Ok(pass);
         }
     }
-    let file = file.filter(|value| !value.is_empty())?;
+    let Some(file) = file.filter(|value| !value.is_empty()) else {
+        return Err(format!(
+            "neither {VAULT_PASSPHRASE_ENV} nor {VAULT_PASSPHRASE_FILE_ENV} is set in this \
+             process's environment"
+        ));
+    };
     read_passphrase_file(Path::new(&file))
 }
 
-/// The passphrase in `path`, its trailing line terminators trimmed; `None`
-/// when the file cannot be read as UTF-8 text or holds nothing else.
-fn read_passphrase_file(path: &Path) -> Option<String> {
-    let raw = zeroize::Zeroizing::new(std::fs::read_to_string(path).ok()?);
+/// [`passphrase_from_environment`] over given variable values, so the rules
+/// can be tested without changing the process environment.
+fn passphrase_from(passphrase: Option<OsString>, file: Option<OsString>) -> Option<String> {
+    passphrase_or_reason(passphrase, file).ok()
+}
+
+/// The passphrase in `path`, its trailing line terminators trimmed, or why
+/// there is none: the file cannot be read as UTF-8 text, or holds nothing
+/// else. The reason names the file and never quotes its contents.
+fn read_passphrase_file(path: &Path) -> Result<String, String> {
+    let raw = zeroize::Zeroizing::new(std::fs::read_to_string(path).map_err(|error| {
+        format!(
+            "{VAULT_PASSPHRASE_FILE_ENV} names '{}', which cannot be read ({})",
+            path.display(),
+            error.kind()
+        )
+    })?);
     let trimmed = raw.trim_end_matches(['\n', '\r']);
-    (!trimmed.is_empty()).then(|| trimmed.to_string())
+    if trimmed.is_empty() {
+        return Err(format!(
+            "{VAULT_PASSPHRASE_FILE_ENV} names '{}', which holds no passphrase",
+            path.display()
+        ));
+    }
+    Ok(trimmed.to_string())
 }
 
 #[cfg(test)]
@@ -137,5 +180,27 @@ mod tests {
         assert_eq!(passphrase_from(None, Some(missing)), None);
         assert_eq!(passphrase_from(None, Some("".into())), None);
         assert_eq!(passphrase_from(None, None), None);
+    }
+
+    /// The reason a caller that must report the gap is given names the
+    /// variables or the file, and never what the file holds.
+    #[test]
+    fn the_reason_names_the_file_and_never_its_contents() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let unset = passphrase_or_reason(None, None).expect_err("nothing is set");
+        assert!(unset.contains(VAULT_PASSPHRASE_FILE_ENV), "{unset}");
+
+        let missing = dir.path().join("absent");
+        let error = passphrase_or_reason(None, Some(missing.clone().into_os_string()))
+            .expect_err("a missing file supplies nothing");
+        assert!(error.contains(&missing.display().to_string()), "{error}");
+        assert!(error.contains("cannot be read"), "{error}");
+
+        let empty = file_with(&dir, "\n");
+        let error = passphrase_or_reason(None, Some(empty)).expect_err("an empty file");
+        assert!(error.contains("holds no passphrase"), "{error}");
+
+        let file = file_with(&dir, &format!("{PASS}\n"));
+        assert_eq!(passphrase_or_reason(None, Some(file)).as_deref(), Ok(PASS));
     }
 }

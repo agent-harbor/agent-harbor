@@ -5,7 +5,7 @@
   :status: open
   :recorded: 2026-10-08
   :observed_in: agent-harbor @ 7bf9c12f5; again in release dry run 41732659870 @ 99132e71e (2026-11-04); release run 42434308640 (v0.6.17 @ e02ab8096, 2026-11-08), whose diagnostic shows OOM kills; fix in metacraft-labs/infra#2349 (BPP-M2k, 2026-11-15)
-  :area: `.github/workflows/release.yml` (build-portable-linux-aarch64, build-electron-linux-arm64, build-docker-arm64); `just build-webui-csr-embed`
+  :area: `.github/workflows/release.yml` (build-portable-linux-aarch64, build-electron-linux-arm64; build-docker-arm64 until 2026-11-21); `just build-webui-csr-embed`
   :END:
 
 * Observed
@@ -608,3 +608,11 @@
     parallelism_contract.py= pins them until then.
   - The next failure is a different defect: the guests have no Docker (see
     [[file:2026-11-16-the-linux-arm64-release-guests-have-no-docker-so-the-portable-verification-and-docker-image-steps-cannot-run.org][the Linux arm64 release guests have no Docker]]).
+
+* 2026-11-21: build-docker-arm64 is gone
+
+  The end-user Docker image is discontinued (specs/Packaging.md, "Discontinued: the Docker image" (D1, approved by Zahary Karadjov, 2026-11-21)), and its arm64 job
+  with it. Two Linux arm64 jobs remain, =build-portable-linux-aarch64= and
+  =build-electron-linux-arm64=; the temporary Yarn diagnostic (BPP-M2j) runs in
+  both, and =tests/arm64_yarn_failure_diagnostics_contract.py= now pins two.
+  The evidence above that names the Docker arm64 job stays as it was observed.

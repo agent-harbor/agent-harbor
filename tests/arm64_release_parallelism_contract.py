@@ -13,13 +13,14 @@ The Linux arm64 release jobs build with one compiler at a time.
 
 Release dry run 43771904139 lost two arm64 jobs to the kernel OOM killer:
 `rustc` for ah_rest_server (signal 9) in build-electron-linux-arm64 and `nix`
-(exit 137) in build-docker-arm64. The guests have 4 vCPUs and ~12 GiB, the
+(exit 137) in build-docker-arm64, a job removed since with the end-user Docker
+image (specs/Packaging.md, "Discontinued: the Docker image"). The guests have 4 vCPUs and ~12 GiB, the
 release build peaks at 15.7 GiB with four rustc at once, and one crate alone
 needs 10.1 GiB (issues/2026-10-08-linux-arm64-release-builds-fail-in-yarns-
 fetch-step.org, "Measured: what the release build needs").
 
 This contract reads the real workflow and Justfile, and pins that each of the
-three Linux arm64 jobs sets CARGO_BUILD_JOBS=1 (cargo, run directly by the
+two Linux arm64 jobs sets CARGO_BUILD_JOBS=1 (cargo, run directly by the
 Electron job, which also sets CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 because
 one rustc at codegen-units=1 was still killed; the Nix jobs get 16 units from
 nix/workspace-rust-platform.nix, checked in portable-linux-aarch64-eval-test) and AH_NIX_ARGS with `--max-jobs 1 --cores 1` (nix builds, run
@@ -41,7 +42,6 @@ ROOT = Path(__file__).resolve().parents[1]
 ARM64_JOBS = (
     "build-portable-linux-aarch64",
     "build-electron-linux-arm64",
-    "build-docker-arm64",
 )
 
 

@@ -51,11 +51,17 @@ import { parseRepo } from './github-graphql.mjs';
  *   status: PanelStatus,
  *   rows: Row[],
  *   refreshedAt: string | null,
+ *   nextRefreshAt: string | null,
  *   message: string | null,
  *   hub: HubReachability,
  *   hubName: string | null,
  *   filter: string | null,
+ *   sessionsKnown: boolean,
  * }} PanelState
+ *   `nextRefreshAt` is when the live panel reads again (null when it does not
+ *   poll, as for a snapshot). `sessionsKnown` is false while owning sessions are not read at all (the
+ *   live panel until PMON-M3 reads them), so the renderers show the session as
+ *   unknown ("—") rather than as "no session".
  */
 
 /** The panel statuses a state can carry. */
@@ -188,10 +194,12 @@ export function toneOf(key) {
  *   rows?: Row[],
  *   status?: PanelStatus,
  *   refreshedAt?: string | null,
+ *   nextRefreshAt?: string | null,
  *   message?: string | null,
  *   hub?: HubReachability,
  *   hubName?: string | null,
  *   filter?: string | null,
+ *   sessionsKnown?: boolean,
  * }} [init]
  * @returns {PanelState}
  */
@@ -204,10 +212,12 @@ export function panelState(init = {}) {
     status,
     rows: byUrgency(init.rows ?? []),
     refreshedAt: init.refreshedAt ?? null,
+    nextRefreshAt: init.nextRefreshAt ?? null,
     message: init.message ?? null,
     hub: init.hub === 'unreachable' ? 'unreachable' : 'reachable',
     hubName: init.hubName ?? null,
     filter: normaliseFilter(init.filter ?? null),
+    sessionsKnown: init.sessionsKnown !== false,
   };
 }
 

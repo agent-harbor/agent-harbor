@@ -229,6 +229,9 @@ export function escapeHtml(s) {
 
 const DASH = '<span class="ahpm-muted">—</span>';
 
+/** The Session cell while owning sessions are not read (`sessionsKnown: false`). */
+const SESSION_UNKNOWN = '<span class="ahpm-muted" title="Owning sessions are not read yet">—</span>';
+
 /**
  * A link that opens in a new tab and, when `action` is given, also tells the
  * plugin it was followed.
@@ -353,6 +356,9 @@ function windowName(name) {
  * @param {PanelState} state
  */
 function session(row, state) {
+  // Owning sessions not read at all (the live panel until PMON-M3): unknown,
+  // not "no session".
+  if (state.sessionsKnown === false) return SESSION_UNKNOWN;
   const s = row.session;
   if (!s) return `<span class="ahpm-muted" title="No session owns this repository">no session</span>`;
   const onHost = s.host ? ` title="on ${escapeHtml(s.host)}"` : '';
@@ -548,6 +554,13 @@ function metaHtml(state) {
       ? `<span class="ahpm-nowrap">refreshed <time datetime="${escapeHtml(state.refreshedAt)}">${escapeHtml(at)}</time></span>`
       : 'not refreshed yet',
   );
+  // The live panel's next read (it polls at the refresh-interval option).
+  const next = formatUtc(state.nextRefreshAt);
+  if (next) {
+    parts.push(
+      `<span class="ahpm-nowrap" data-ah-next-refresh>next <time datetime="${escapeHtml(state.nextRefreshAt)}">${escapeHtml(next.slice(11))}</time></span>`,
+    );
+  }
   return `<span class="ahpm-second">${parts.join(' · ')}</span>`;
 }
 

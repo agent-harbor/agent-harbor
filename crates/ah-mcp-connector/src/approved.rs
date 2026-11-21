@@ -23,11 +23,20 @@
 //! call per process, so a second is refused. Anything else is the tool error
 //! of a write that was not executed.
 //!
+//! The `quickbooks` connector serves its read tools the same way (operator
+//! option 4: the session holds no QuickBooks credential, so every QuickBooks
+//! call is an approved call; `connectors::quickbooks`).
+//!
 //! This is defense in depth, not the consent boundary: the gateway holds every
-//! write a session sends, and the credential a session's connector holds is
-//! read-scoped (only the executor's broker binds the write-scoped
-//! `[[executor_credentials]]`), so a process that set the variable itself
-//! would still reach the provider with read scopes only.
+//! write a session sends. It protects only as far as the session's own
+//! credential is narrower than the executor's write-scoped
+//! `[[executor_credentials]]` (which only the executor's broker binds): a
+//! process that set the variable itself reaches the provider with the
+//! session's credential. QuickBooks' session has none; WordPress.com's one
+//! scope also writes, so there the marker adds nothing beyond the gateway;
+//! for the other connectors it holds as far as their declared session scopes
+//! are read-only (`specs/Department-SaaS-Connectors.md` § Finance connector
+//! handlers, "Approved execution").
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
