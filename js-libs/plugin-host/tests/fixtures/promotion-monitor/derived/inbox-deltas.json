@@ -1,0 +1,92 @@
+{
+  "about": "Synthetic edits of repository nodes of the 2026-11-04 capture, for tests/promotion-monitor-inbox.test.ts (PMON-M3). Nothing here was read from GitHub: each delta names a captured repository and the fields it sets or removes in that repository's node, and says why. Paths are relative to the repository node (the alias's value in the batch's data). See README.md, section derived/inbox-deltas.json.",
+  "capture": "../captured-2026-11-04/index.json",
+  "clock": "2026-11-04T13:07:16Z",
+  "deltas": {
+    "pr-red-quiet": {
+      "repo": "codetracer-launcher",
+      "why": "Adds the head commit date the capture lacks (the reader asks for it since PMON-M3). PR #13's head is the tip of its branch agents-to-dev-2026-10-03, so the value is that tip's committedDate from the same capture. Phase stays pr-red, no push for 9 days.",
+      "edits": [
+        {
+          "op": "set",
+          "path": ["prs", "nodes", 0, "commits", "nodes", 0, "commit", "committedDate"],
+          "value": "2026-10-26T22:22:20Z"
+        }
+      ]
+    },
+    "pr-red-fix-just-pushed": {
+      "repo": "codetracer-launcher",
+      "why": "A fix pushed 20 minutes before the clock whose checks have already failed: the branch tip and PR #13's head move to a new commit dated 12:47:16Z; the rollup stays FAILURE. Phase pr-red, quiet for 20 minutes.",
+      "edits": [
+        {
+          "op": "set",
+          "path": ["a2d", "nodes", 0, "target", "oid"],
+          "value": "0000000000000000000000000000000000f1c5ed"
+        },
+        {
+          "op": "set",
+          "path": ["a2d", "nodes", 0, "target", "committedDate"],
+          "value": "2026-11-04T12:47:16Z"
+        },
+        {
+          "op": "set",
+          "path": ["prs", "nodes", 0, "commits", "nodes", 0, "commit", "committedDate"],
+          "value": "2026-11-04T12:47:16Z"
+        }
+      ]
+    },
+    "pr-red-head-only-fresh": {
+      "repo": "codetracer-launcher",
+      "why": "Only PR #13's head commit date is fresh (20 minutes before the clock); the branch listing keeps its 9-day-old tip. Not a state GitHub would return (the head is the tip); it isolates which field the quiet time is read from.",
+      "edits": [
+        {
+          "op": "set",
+          "path": ["prs", "nodes", 0, "commits", "nodes", 0, "commit", "committedDate"],
+          "value": "2026-11-04T12:47:16Z"
+        }
+      ]
+    },
+    "pr-red-turns-green": {
+      "repo": "codetracer-launcher",
+      "why": "The checks of PR #13 pass: rollup FAILURE -> SUCCESS. Phase pr-green (the pr-red condition clears).",
+      "edits": [
+        {
+          "op": "set",
+          "path": ["prs", "nodes", 0, "commits", "nodes", 0, "commit", "statusCheckRollup", "state"],
+          "value": "SUCCESS"
+        }
+      ]
+    },
+    "pr-closed-unmerged": {
+      "repo": "nim-libvterm",
+      "why": "PR #12 closed without merging: state OPEN -> CLOSED, the edit of derived/pr-closed-unmerged.json. Phase pr-closed-unmerged.",
+      "edits": [{ "op": "set", "path": ["prs", "nodes", 0, "state"], "value": "CLOSED" }]
+    },
+    "pr-closed-branch-retired": {
+      "repo": "nim-libvterm",
+      "why": "After pr-closed-unmerged, the branch agents-to-dev-2026-11-04 is deleted (retired): it leaves the branch listing. Phase to-promote (the condition clears).",
+      "edits": [{ "op": "remove", "path": ["a2d", "nodes", 0] }]
+    },
+    "anomaly-one-retired": {
+      "repo": "nixos-modules",
+      "why": "Of the two unlanded branches, agents-to-dev-2026-11-03 is deleted (retired): it leaves the branch listing; agents-to-dev-2026-11-04-nix-diff keeps its open PR #803 (checks pending). Phase pr-pending (the anomaly clears).",
+      "edits": [{ "op": "remove", "path": ["a2d", "nodes", 0] }]
+    },
+    "step5-merged-back": {
+      "repo": "io-mon",
+      "why": "Step 5 done: dev merged back into agents, so agents lacks no dev commit: dev.compare.behindBy 4 -> 0 (aheadBy stays 0). Phase in-sync (the condition clears).",
+      "edits": [{ "op": "set", "path": ["dev", "compare", "behindBy"], "value": 0 }]
+    },
+    "pr-green": {
+      "repo": "nim-everywhere",
+      "why": "PR #14's rollup FAILURE -> SUCCESS, the edit of derived/pr-green.json. Phase pr-green.",
+      "edits": [
+        {
+          "op": "set",
+          "path": ["prs", "nodes", 0, "commits", "nodes", 0, "commit", "statusCheckRollup", "state"],
+          "value": "SUCCESS"
+        }
+      ]
+    }
+  }
+}

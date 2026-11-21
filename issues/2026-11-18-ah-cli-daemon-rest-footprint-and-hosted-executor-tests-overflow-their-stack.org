@@ -1,0 +1,74 @@
+#+TITLE: Nine more ah-cli tests overflow a stack: daemon_rest's runtime workers, the footprint daemon thread, a hosted-executor test and two unit tests
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-18
+  :observed_in: agent-harbor spend-otel @ 748910747c6
+  :area: crates/ah-cli/tests/daemon_rest.rs, crates/ah-cli/tests/daemon_footprint.rs, crates/ah-cli/tests/hosted_executor_workspace.rs, crates/ah-cli/src/login/enrollment.rs (tests), crates/ah-cli/src/main.rs (tests)
+  :END:
+
+* Observed
+
+  Linux x86_64 (nixos-ci-bare-001), debug build, on the tree at
+  =748910747c6= with nothing uncommitted, 15 =ah-cli= tests abort with "has
+  overflowed its stack" (SIGABRT). They abort the same way with the
+  uncommitted Spend-Circuit-Breakers M5 round D change on top. Six are
+  recorded in =issues/2026-11-14-seven-ah-cli-parse-tests-overflow-the-test-thread-stack-again-at-f8a3b6e7f7.org=
+  (its seventh, =session_cmd::tests::session_list_prints_and_filters_runner_behind=,
+  did not fail here). These nine are not named by any issue, grouped by the
+  thread that overflowed:
+
+  - *a tokio runtime worker* (=thread 'tokio-rt-worker'=), =daemon_rest=:
+    =cli_passphrase_and_audit_commands_drive_the_daemons_step_up=,
+    =daemon_lists_its_credential_registry_on_the_account_limits_endpoint=,
+    =discovery_returns_rest_endpoint_after_cold_spawn=,
+    =webui_credentials_reach_data_endpoints_and_a_sandboxed_peer_gets_none=,
+    =webui_thin_client_prints_url_without_respawning=, each after 50 to 70 s.
+    This is the worker-stack half of the 2026-10-18 class issue, which had
+    no failing test until now.
+  - *a named daemon thread* (=thread 'ah-footprint-daemon'=):
+    =daemon_footprint footprint_command_emits_valid_json=, after 87 s.
+  - *the test thread*:
+    =hosted_executor_workspace hosted_snapshots_seek_and_branches_run_on_the_parents_executor=
+    (29 s; its abort is followed by the =PlatformMigration= cascade in
+    =issues/2026-11-18-ah-cli-hosted-tests-fail-with-platformmigration-after-a-hosted-executor-test-aborts.org=),
+    =login::enrollment::tests::test_login_m6_logout_enrollment_parses= (the
+    same parse-test class as the 2026-11-14 issue, one more of it), and
+    =bin/ah tests::test_first_use_auto_triggers_onboarding_only_for_interactive_ui_entrypoints=.
+
+* Expected
+
+  Each test passes in a debug build. For the =tokio-rt-worker= and
+  =ah-footprint-daemon= aborts the stack that overflows is one the product
+  creates, so a user's debug daemon can abort the same way; the 2026-10-18
+  issue proposes a stated, measured stack budget for server-hosting threads.
+
+* Evidence
+
+  =just test-rust-package ah-cli --test-threads 8 --no-fail-fast=, 2026-11-18:
+
+  #+begin_example
+  SIGABRT [  55.001s] ah-cli::daemon_rest cli_passphrase_and_audit_commands_drive_the_daemons_step_up
+  thread 'tokio-rt-worker' (1660014) has overflowed its stack
+  SIGABRT [  87.118s] ah-cli::daemon_footprint footprint_command_emits_valid_json
+  thread 'ah-footprint-daemon' (1041439) has overflowed its stack
+  SIGABRT [  29.472s] ah-cli::hosted_executor_workspace hosted_snapshots_seek_and_branches_run_on_the_parents_executor
+  thread 'hosted_snapshots_seek_and_branches_run_on_the_parents_executor' (2212908) has overflowed its stack
+  #+end_example
+
+  The nextest log is not durable; the command, tree and list above are the
+  record.
+
+* Suggested direction
+
+  Set =thread_stack_size= on the daemon's runtime and its named threads from a
+  measurement, as =ENTRYPOINT_STACK_BYTES= was measured, then re-check the
+  test-thread cases; the parse tests follow the 2026-10-22 remedies.
+
+* Related
+
+  - =issues/2026-10-18-debug-build-tokio-worker-threads-run-server-tasks-near-their-2-mib-stack.org=
+  - =issues/2026-11-14-seven-ah-cli-parse-tests-overflow-the-test-thread-stack-again-at-f8a3b6e7f7.org=
+  - =issues/2026-10-22-parsing-the-whole-ah-cli-overflows-a-debug-test-threads-2-mib-stack.org=
+  - =issues/2026-11-18-twenty-nine-more-ah-rest-server-tests-overflow-their-test-thread-stack.org=

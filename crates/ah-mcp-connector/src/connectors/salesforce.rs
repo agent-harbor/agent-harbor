@@ -624,7 +624,14 @@ impl ConnectorHandler for SalesforceConnector {
     async fn call_tool(&self, call: ToolCall) -> Result<ToolOutput, ToolError> {
         let arguments = &call.arguments;
         let api = match call.name.as_str() {
-            name if WRITE_TOOLS.contains(&name) => return Err(write_tool_not_executed_here(name)),
+            // A write runs only as an approved execution, and then, like a
+            // read, only once the handler has a client (the tenant host).
+            name if WRITE_TOOLS.contains(&name) => {
+                if call.approved_execution.is_none() {
+                    return Err(write_tool_not_executed_here(name));
+                }
+                self.api.as_ref()
+            }
             "salesforce.soql.query" => {
                 // The query is checked whether or not it can be sent.
                 build_soql(arguments)?;
@@ -649,9 +656,14 @@ impl ConnectorHandler for SalesforceConnector {
                 details: Some(json!({"tool": call.name, "sent": false})),
             });
         };
-        match call.name.as_str() {
-            "salesforce.soql.query" => soql_query(api, arguments).await,
-            _ => pipeline_hygiene(api, arguments).await,
+        match (call.name.as_str(), call.approved_execution.as_deref()) {
+            ("salesforce.soql.query", _) => soql_query(api, arguments).await,
+            ("salesforce.pipeline.hygiene", _) => pipeline_hygiene(api, arguments).await,
+            ("salesforce.opportunities.update_stage", Some(key)) => {
+                update_opportunity_stage(api, arguments, key).await
+            }
+            ("salesforce.notes.create", Some(key)) => create_note(api, arguments, key).await,
+            (other, _) => Err(write_tool_not_executed_here(other)),
         }
     }
 }

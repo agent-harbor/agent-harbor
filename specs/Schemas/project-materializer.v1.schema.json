@@ -263,7 +263,13 @@
               "minItems": 1,
               "uniqueItems": true
             },
-            "isolation": { "const": "focus-only" }
+            "isolation": { "const": "focus-only" },
+            "inputs": {
+              "description": "The build inputs of the prefixes: other directories of the repository the selected paths need to build, sorted and unique, none equal to or below a prefix. A sparse session view holds the prefixes and these. Absent when there are none.",
+              "type": "array",
+              "items": { "$ref": "#/$defs/path_prefix" },
+              "uniqueItems": true
+            }
           },
           "required": ["repository", "prefixes", "isolation"],
           "additionalProperties": false

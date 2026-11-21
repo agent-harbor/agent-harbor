@@ -11,11 +11,12 @@
 //! (NSP-AREQ4).
 
 use crate::digest::{canonical_hex, copy_tree};
-use crate::protocol::Member;
+use crate::protocol::{Difference, Member};
+use crate::reference::store::EntryManifest;
 use ah_process_output::ReliableOutput;
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// What a builder is asked to build.
@@ -52,18 +53,56 @@ pub trait Builder: Send + Sync {
     fn id(&self) -> String;
     /// Build `request` into `outputs` (an empty directory).
     fn build(&self, request: &BuildRequest<'_>, outputs: &Path) -> Result<BuildOutcome, String>;
+
+    /// What the build system itself can say about why two entries differ,
+    /// beyond the inputs the backend compares (tenant, toolchain, revision,
+    /// path, configuration keys): a build system with its own account of
+    /// why two keys differ (Reprobuild's key-difference output) gives it
+    /// here, and `compatible` reports it with the backend's own. `left` and
+    /// `right` are entries the store holds, with the directories holding
+    /// their outputs. The default says nothing more.
+    fn explain(
+        &self,
+        _left: &EntryRef<'_>,
+        _right: &EntryRef<'_>,
+    ) -> Result<Vec<Difference>, String> {
+        Ok(Vec::new())
+    }
 }
 
+/// A stored entry, as [`Builder::explain`] is given it.
+pub struct EntryRef<'a> {
+    /// The entry's manifest.
+    pub manifest: &'a EntryManifest,
+    /// The directory holding its outputs.
+    pub outputs: PathBuf,
+}
+
+/// The file, in the root of each repository's outputs, in which
+/// [`SyntheticBuilder`] names what it built with.
+pub const SYNTHETIC_BUILD_INFO: &str = ".ah-synthetic-build.json";
+
 /// A deterministic builder for tests and the conformance fixture: each
-/// repository's outputs are a copy of its sources (so a marker planted in a
-/// repository is in every byte derived from it) and a `build-info.json`
-/// naming the revision, configuration and toolchain it was built with.
+/// repository's outputs are a copy of its sources, laid out as the
+/// repository is (so a marker planted in a directory of a repository is in
+/// every byte derived from it, at the same relative path), and
+/// [`SYNTHETIC_BUILD_INFO`] in their root naming the revision, configuration
+/// and toolchain it was built with.
+///
+/// The outputs mirror the repository's tree, as the production builder's
+/// (`RepositoryRecipeBuilder`) do, because `contract`'s `paths` (schema
+/// revision 2) keeps the cone of directories of the repository: the reference
+/// backend cuts an entry's outputs by those directories, and the conformance
+/// suite checks the cut by the markers of the fixture's directories.
 #[derive(Clone, Debug, Default)]
 pub struct SyntheticBuilder;
 
 impl Builder for SyntheticBuilder {
     fn id(&self) -> String {
-        "synthetic@1".to_string()
+        // `@2`: the outputs mirror the repository's tree (`@1` kept them
+        // under `sources/`); a store keyed by the old layout holds other
+        // contents under the same inputs, so the builder's id changes.
+        "synthetic@2".to_string()
     }
 
     fn build(&self, request: &BuildRequest<'_>, outputs: &Path) -> Result<BuildOutcome, String> {
@@ -71,7 +110,7 @@ impl Builder for SyntheticBuilder {
         for (id, member) in request.members {
             let source = request.workspace_root.join(&member.path);
             let target = outputs.join(id);
-            copy_tree(&source, &target.join("sources"), &[".git"])
+            copy_tree(&source, &target, &[".git"])
                 .map_err(|error| format!("{}: {error}", source.display()))?;
             let info = serde_json::json!({
                 "repository": id,
@@ -81,7 +120,7 @@ impl Builder for SyntheticBuilder {
                 "configuration_digest": canonical_hex(request.configuration)?,
             });
             let text = serde_json::to_string_pretty(&info).map_err(|error| error.to_string())?;
-            std::fs::write(target.join("build-info.json"), text)
+            std::fs::write(target.join(SYNTHETIC_BUILD_INFO), text)
                 .map_err(|error| format!("{}: {error}", target.display()))?;
             outcome.configurations.insert(id.clone(), request.configuration.clone());
         }

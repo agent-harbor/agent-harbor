@@ -10,9 +10,11 @@
 //! the thin argv + rendering layer.
 
 pub mod commands;
+pub mod connector_call;
 pub mod enablement;
 pub mod gateway;
 pub mod options;
+pub mod site_pack;
 
 pub use commands::{ExtrasArgs, ExtrasCommands};
 pub use options::{OptionsArgs, OptionsScopeArg};

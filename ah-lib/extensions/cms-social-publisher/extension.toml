@@ -71,6 +71,40 @@ kind = "oauth_subscription"
 scopes = ["r_organization_social"]
 inject_as = { env = "LINKEDIN_ACCESS_TOKEN" }
 
+# The write scopes of an approved publication: only the server's
+# approved-call executor receives these, never the session
+# (specs/Department-SaaS-Connectors.md, "The executor's write credential").
+# WordPress.com's one `posts` scope covers reading and writing, so its
+# session sign-in cannot be narrowed to reads; the executor still uses its
+# own.
+[[executor_credentials]]
+name = "wordpress-com-write-oauth"
+service = "wordpress-com"
+kind = "oauth_subscription"
+scopes = ["posts"]
+inject_as = { env = "WORDPRESS_COM_ACCESS_TOKEN" }
+
+[[executor_credentials]]
+name = "webflow-write-token"
+service = "webflow"
+kind = "bearer_token"
+scopes = ["cms:write"]
+inject_as = { env = "WEBFLOW_API_TOKEN" }
+
+[[executor_credentials]]
+name = "x-write-oauth"
+service = "x"
+kind = "oauth_subscription"
+scopes = ["tweet.write"]
+inject_as = { env = "X_ACCESS_TOKEN" }
+
+[[executor_credentials]]
+name = "linkedin-write-oauth"
+service = "linkedin"
+kind = "oauth_subscription"
+scopes = ["w_organization_social"]
+inject_as = { env = "LINKEDIN_ACCESS_TOKEN" }
+
 [[options]]
 key = "access_mode"
 type = "enum"

@@ -126,6 +126,20 @@ pub fn is_valid_broker_ref_component(name: &str) -> bool {
         && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
+/// The prefix of a broker placeholder, the only text a sandbox holds in place
+/// of a connector secret (`specs/Department-SaaS-Connectors.md` § "Vault
+/// Sealing & OAuth2 Flows", item 3).
+pub const BROKER_REF_PREFIX: &str = "ah_broker_ref:";
+
+/// The placeholder `ah_broker_ref:<service>:<credential>`, or `None` when
+/// either name is not a placeholder component
+/// ([`is_valid_broker_ref_component`]). The broker parses exactly this shape
+/// (`ah-credential-broker`'s `BrokerRef::placeholder` renders the same text).
+pub fn broker_placeholder(service: &str, credential: &str) -> Option<String> {
+    (is_valid_broker_ref_component(service) && is_valid_broker_ref_component(credential))
+        .then(|| format!("{BROKER_REF_PREFIX}{service}:{credential}"))
+}
+
 /// How a sealed service credential was stored, as far as its host list is
 /// concerned (`specs/Department-SaaS-Connectors.md` § "Vault Sealing & OAuth2
 /// Flows").

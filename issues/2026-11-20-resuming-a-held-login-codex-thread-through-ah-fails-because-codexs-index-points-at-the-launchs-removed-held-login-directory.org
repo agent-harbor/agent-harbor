@@ -1,0 +1,75 @@
+#+TITLE: Resuming a held-login Codex thread through ah fails: Codex's index points at the launch's temporary held-login sessions directory
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-20
+  :observed_in: nixos-ci-bare-004 (Linux x86_64), ah 0.6.17-dev (channel release) as installed on 2026-11-20, codex-cli 0.165.0 (thread) / 0.167.1 (resume)
+  :area: =crates/ah-agents/src/codex.rs= (the session's =CODEX_HOME=: =prepare_session_codex_home=, and the held-login home), and wherever a held-login launch hands its rollouts back to =~/.codex/sessions=
+  :END:
+
+* Observed
+
+  =ai --ah-lite codex resume 01a19226-b355-71d2-b42b-d8ea9fd135ad=, in
+  nixos-ci-bare-004 tmux window =fix-an-expression-file-tool-use-recompiles-t@agent-upgrades=,
+  fails every time before the TUI starts:
+
+  #+begin_example
+  Resuming session…
+  Error: Failed to resume session from /tmp/agent-harbor/request-capture/codex/b23d8861-2f6f-48b3-9b2a-0aff23ed2bb0/held-login-2f0c4d51273a406bb75f3798fd4e5e0c/sessions/2026/10/31/rollout-2026-10-31T15-29-32-01a19226-b355-71d2-b42b-d8ea9fd135ad.jsonl: thread/resume failed during TUI bootstrap: thread/resume failed: no rollout found for thread id 01a19226-b355-71d2-b42b-d8ea9fd135ad (code -32600)
+  ai: --ah-lite: Agent Harbor launch failed: 'codex --no-sandbox --working-copy in-place --fs-snapshots disable --home-isolation host --description=fix-an-expression-file-tool-use-recompiles-t@agent-upgrades --name=fix-an-expression-file-tool-use-recompiles-t@agent-upgrades -- <8 agent args>' exited with status 1
+  #+end_example
+
+  The thread was started on 2026-10-31 by an =ah= launch on a held login
+  (the launch's =CODEX_HOME= was the held-login directory under
+  =/tmp/agent-harbor/request-capture/codex/b23d8861-…/=). On 2026-11-20:
+
+  - The rollout exists only in the user's own Codex home:
+    =~/.codex/sessions/2026/10/31/rollout-2026-10-31T15-29-32-01a19226-b355-71d2-b42b-d8ea9fd135ad.jsonl=
+    (910,889 bytes, last written 2026-10-31 15:33).
+  - The launch's held-login directory is gone: =/tmp/agent-harbor/request-capture/codex/b23d8861-2f6f-48b3-9b2a-0aff23ed2bb0/=
+    holds only an empty =held-login-2f0c4d51273a406bb75f3798fd4e5e0c= with no =sessions/=.
+  - Codex's thread index, the =threads= table of =~/.codex/state_5.sqlite=,
+    still records the thread's =rollout_path= under that removed directory:
+
+    #+begin_example
+    $ sqlite3 -readonly ~/.codex/state_5.sqlite \
+        "select id, rollout_path from threads where id='01a19226-b355-71d2-b42b-d8ea9fd135ad'"
+    01a19226-b355-71d2-b42b-d8ea9fd135ad|/tmp/agent-harbor/request-capture/codex/b23d8861-2f6f-48b3-9b2a-0aff23ed2bb0/held-login-2f0c4d51273a406bb75f3798fd4e5e0c/sessions/2026/10/31/rollout-2026-10-31T15-29-32-01a19226-b355-71d2-b42b-d8ea9fd135ad.jsonl
+    #+end_example
+
+  It is not one thread. Of the 1,013 threads in that host's index, 54 have a
+  =rollout_path= under =/tmp/agent-harbor/…/held-login-…/=; the path is gone for
+  all 54, and the rollout of each is in =~/.codex/sessions= under the same file
+  name. None of them can be resumed through =ah=.
+
+* Cause
+
+  A held-login launch runs Codex with a temporary =CODEX_HOME= (the held-login
+  directory), so Codex writes the rollout under that directory's =sessions/=
+  and indexes the thread with that path. The index is the user's
+  =~/.codex/state_5.sqlite= (the rows are there). When the launch ends, the
+  rollout survives in =~/.codex/sessions=, but the held-login directory is
+  cleaned up and the index row is not rewritten. A later =codex resume <id>=
+  looks the thread up, opens the recorded path, finds nothing, and fails. It
+  does not fall back to =~/.codex/sessions=.
+
+  Not established here: which step copies or moves the rollout into
+  =~/.codex/sessions=, and whether the index row is written by the held-login
+  Codex directly or merged into =~/.codex= at the end of the launch.
+
+* Expected
+
+  A thread started on a held login can be resumed with =ai --ah-lite codex
+  resume <id>= (and =ah agent start … codex resume <id>=) after its launch
+  has ended, like any other Codex thread. Whatever moves the rollout into
+  =~/.codex/sessions= also leaves Codex's index pointing at it. The threads
+  already indexed under a removed held-login directory (54 on
+  nixos-ci-bare-004) are repaired, or resolved through =~/.codex/sessions=
+  when their recorded path is missing.
+
+* Workaround
+
+  None through =ah=. =ai --no-ah codex resume <id>= does not help on a host
+  whose own Codex is not signed in (nixos-ci-bare-004 opens Codex's sign-in
+  screen), and signing in there is the operator's decision.

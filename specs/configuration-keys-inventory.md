@@ -94,6 +94,8 @@ Configuration keys:
   - **Sources**: Configuration.md (lines 172, 183), CLI.md (line 77)
 - `working-copy` (string: "auto"|"cow-overlay"|"worktree"|"in-place") - Working copy strategy
   - **Sources**: Configuration.md (lines 173, 184), CLI.md (line 78)
+- `execution-environment` (string: "auto"|"host"|"devcontainer"|"vm-guest") - Where Agent Harbor runs; selects the devcontainer or VM-guest provider rules. VM guest images set `vm-guest` at system scope, enforced
+  - **Sources**: Configuration.md (§ Filesystem Snapshots), CLI-FS-Snapshot-Provider-Selection.md (§ Inside a devcontainer, § Inside a VM guest)
 
 **Subsystem Config Types**: `FsSnapshotsConfig`, `SandboxConfig`
 
@@ -652,11 +654,11 @@ Configuration keys:
 
 **Subsystem Config Type**: `TomlLlmProxyConfig` → `ServerConfig::llm_proxy_allow_plain_http`
 
-- `usage-summary.keep-alive-millis` (integer, default `15000`, positive) - How often the
-  usage-summary stream sends a `: keep-alive` comment while it has nothing else to send.
-  `ah-rest-server` reads it from its `--config` TOML file
+- `usage-summary.keep-alive-millis` (integer, default `15000`, positive) - Retained for existing
+  configuration files; it has no effect since the usage-summary stream was removed.
+  `ah-rest-server` still reads it from its `--config` TOML file
   - **Sources**: Configuration.md §"`[usage-summary]` Section (server)", REST-Service/API.md
-    §"The usage-summary stream"
+    §"Session watch streams"
 
 **Subsystem Config Type**: `TomlUsageSummaryConfig` → `ServerConfig::usage_summary_keep_alive_millis`
 

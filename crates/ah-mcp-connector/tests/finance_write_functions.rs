@@ -4,11 +4,12 @@
 //! The finance connectors' write functions (milestone M4): refunds, credit
 //! notes and dispute evidence (Stripe), journal entries, bill categorization
 //! and invoices (QuickBooks Online), draft bills and draft credit notes
-//! (Xero). They are transport-independent: an approved proposal's executor
-//! calls them in process with the proposal id as the idempotency key (which
-//! executor, over which transport, is operator decision I, so nothing here
-//! wires them to an approval). These tests drive them in process exactly that
-//! way.
+//! (Xero). They are transport-independent functions taking the proposal id as
+//! the idempotency key. Each handler runs one only for a call the server
+//! marked as an approved execution (`ToolCall::approved_execution`, set only
+//! in the process the approved-call executor started, for its one call:
+//! `ah_mcp_connector::approved`), passing that key; the last test drives the
+//! handlers that way, and `approved_execution.rs` drives the binary.
 //!
 //! What is a stand-in, and why: **the SaaS APIs are the framework's
 //! fixture-replay server** (`ReplayServer`), reached through the test-only
@@ -24,7 +25,10 @@ mod common;
 
 use ah_mcp_connector::connectors::{BearerCredential, quickbooks, stripe, xero};
 use ah_mcp_connector::test_support::{RecordedRequest, ReplayServer};
-use ah_mcp_connector::{ApiBase, HttpClientConfig, SaasHttpClient, ToolError, ToolOutput};
+use ah_mcp_connector::{
+    AccessMode, ApiBase, ConnectorHandler, HttpClientConfig, SaasHttpClient, ToolCall, ToolError,
+    ToolOutput,
+};
 use common::{TestLog, finance_fixtures};
 use serde_json::{Map, Value, json};
 
@@ -489,4 +493,158 @@ async fn xero_drafts_are_usd_tax_inclusive_and_total_what_was_approved() {
     .await;
     assert!(invalid(&due), "{due:?}");
     assert_eq!(server.requests().len(), before);
+}
+
+/// A handler's write tool as the server hands it over: `approved` is the
+/// approved execution's key, or `None` for any other call.
+fn write_call(tool: &str, arguments: Value, approved: Option<&str>) -> ToolCall {
+    ToolCall {
+        approved_execution: approved.map(str::to_string),
+        ..ToolCall::new(tool, args(arguments))
+    }
+}
+
+/// The tool error of a write that was not executed.
+fn not_executed(result: &Result<ToolOutput, ToolError>) -> bool {
+    matches!(result, Err(ToolError::Failed { details: Some(details), .. }) if details["executed"] == false)
+}
+
+/// Department SaaS Connectors M4 (approved execution): each finance handler
+/// runs a write tool only for a call marked as an approved execution, and
+/// then through its write function with that call's key as the provider's
+/// idempotency key (Stripe's and Xero's `Idempotency-Key`, QuickBooks'
+/// `requestid`, matched exactly by the fixtures' paths and headers). The same
+/// call unmarked is the tool error of a write that was not executed, and
+/// sends nothing.
+#[tokio::test]
+async fn each_finance_handler_runs_a_write_only_as_an_approved_execution() {
+    let mut log = TestLog::new(SUITE, "approved_execution");
+
+    // Stripe: a refund.
+    let server = ReplayServer::start(finance_fixtures("stripe-writes.json")).await.unwrap();
+    let handler = stripe::StripeConnector::new(
+        AccessMode::WriteGated,
+        stripe::StripeApi::new(
+            client(&server, "/"),
+            BearerCredential::new(stripe::CREDENTIAL_ENV, Some("rk_test_placeholder".into())),
+        ),
+    );
+    let refund = json!({"charge": "ch_3MmlLrLkdIwHu7ix0snN0B15", "amount_usd": 150.25, "reason": "requested_by_customer"});
+    let key = "prop_01JE0000000000000000000001";
+    let refused = handler
+        .call_tool(write_call("stripe.refunds.create", refund.clone(), None))
+        .await;
+    note(&mut log, "stripe unmarked", &refused, &server);
+    assert!(not_executed(&refused), "{refused:?}");
+    assert!(
+        server.requests().is_empty(),
+        "an unmarked write sends nothing"
+    );
+    let done = handler.call_tool(write_call("stripe.refunds.create", refund, Some(key))).await;
+    note(&mut log, "stripe approved", &done, &server);
+    let done = done.expect("the approved refund is sent");
+    assert_eq!(
+        done.structured["record"]["source_id"],
+        "re_1Nispe2eZvKYlo2Cd31jOCgZ"
+    );
+    let requests = server.requests();
+    assert_eq!(
+        requests.len(),
+        2,
+        "the currency check and the refund: {requests:#?}"
+    );
+    assert_eq!(requests[1].path, "/v1/refunds");
+    assert_eq!(requests[1].header("idempotency-key"), Some(key));
+
+    // QuickBooks: a journal entry, its key in `requestid`.
+    let server = ReplayServer::start(finance_fixtures("quickbooks-writes.json")).await.unwrap();
+    let handler = quickbooks::QuickBooksConnector::new(
+        AccessMode::WriteGated,
+        quickbooks::QuickBooksApi::new(
+            client(&server, "/v3"),
+            BearerCredential::new(quickbooks::CREDENTIAL_ENV, Some("qbo-placeholder".into())),
+        ),
+    );
+    let entry = json!({
+        "realm_id": REALM, "txn_date": "2026-10-31", "private_note": "Accrue October consulting",
+        "total_usd": 150.25,
+        "lines": [
+            {"posting_type": "Debit", "account_id": "39", "amount_usd": "150.25", "description": "Consulting"},
+            {"posting_type": "Credit", "account_id": "44", "amount_usd": 150.25}
+        ]
+    });
+    let refused = handler
+        .call_tool(write_call(
+            "quickbooks.journal_entries.create",
+            entry.clone(),
+            None,
+        ))
+        .await;
+    note(&mut log, "quickbooks unmarked", &refused, &server);
+    assert!(not_executed(&refused), "{refused:?}");
+    assert!(
+        server.requests().is_empty(),
+        "an unmarked write sends nothing"
+    );
+    let done = handler
+        .call_tool(write_call(
+            "quickbooks.journal_entries.create",
+            entry,
+            Some(key),
+        ))
+        .await;
+    note(&mut log, "quickbooks approved", &done, &server);
+    assert_eq!(
+        done.expect("the approved entry is posted").structured["record"]["source_id"],
+        "227"
+    );
+    assert_eq!(
+        server.requests().last().map(|request| request.path.clone()),
+        Some(format!(
+            "/v3/company/{REALM}/journalentry?minorversion=75&requestid={key}"
+        ))
+    );
+
+    // Xero: a draft bill.
+    let server = ReplayServer::start(finance_fixtures("xero-writes.json")).await.unwrap();
+    let handler = xero::XeroConnector::new(
+        AccessMode::WriteGated,
+        xero::XeroApi::new(
+            client(&server, "/"),
+            BearerCredential::new(xero::CREDENTIAL_ENV, Some("xero-placeholder".into())),
+        ),
+    );
+    let bill = json!({
+        "tenant_id": TENANT, "contact_id": "c6c7b870-bb4d-489a-921e-2f0ee4192ff9",
+        "date": "2026-10-15", "due_date": "2026-10-29", "reference": "RPT445-1", "total_usd": 1250,
+        "line_items": [
+            {"description": "October retainer", "amount_usd": 1000, "account_code": "400", "tax_type": "INPUT"},
+            {"description": "Media buy", "amount_usd": "250.00", "account_code": "400"}
+        ]
+    });
+    let xero_key = "prop_01JE0000000000000000000005";
+    let refused = handler
+        .call_tool(write_call("xero.bills.create_draft", bill.clone(), None))
+        .await;
+    note(&mut log, "xero unmarked", &refused, &server);
+    assert!(not_executed(&refused), "{refused:?}");
+    assert!(
+        server.requests().is_empty(),
+        "an unmarked write sends nothing"
+    );
+    let done = handler
+        .call_tool(write_call("xero.bills.create_draft", bill, Some(xero_key)))
+        .await;
+    note(&mut log, "xero approved", &done, &server);
+    assert_eq!(
+        done.expect("the approved draft is created").structured["record"]["status"],
+        "DRAFT"
+    );
+    assert_eq!(
+        server
+            .requests()
+            .last()
+            .and_then(|request| request.header("idempotency-key").map(str::to_string)),
+        Some(xero_key.to_string())
+    );
 }

@@ -141,9 +141,9 @@ test.describe('Fleet-Connect M6 — the GUI wizard against a real server', () =>
   let auth: { url: string; close: () => void };
 
   test.beforeAll(async () => {
-    platform = await spawnAhServer({ AH_INSECURE_TLS: '1' });
+    platform = await spawnAhServer();
     auth = await startAuthStandIn(platform.url);
-    daemon = await spawnAhServer({ AH_REMOTE_SERVER: auth.url, AH_INSECURE_TLS: '1' });
+    daemon = await spawnAhServer({ AH_REMOTE_SERVER: auth.url });
   });
 
   test.afterAll(async () => {

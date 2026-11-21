@@ -343,6 +343,15 @@ pub enum DesktopOp {
         app: Option<String>,
         path: String,
     },
+    /// `ah desktop focus-window <WINDOW_ID>`: bring a window to the front by
+    /// the id `windows` reports (M11, the dashboard's host window). Input class:
+    /// it changes what the user sees, so an agent needs input rights for it.
+    FocusWindow {
+        /// The window id the window listing reports (`windowId`).
+        window_id: String,
+        #[serde(default)]
+        app: Option<String>,
+    },
     /// `ah desktop tree`, and the tree that `find`, `element`, `text` and
     /// `wait` filter. Observe class.
     Tree {
@@ -401,6 +410,7 @@ impl DesktopOp {
             DesktopOp::Drag { .. } => "drag",
             DesktopOp::Action { .. } => "action",
             DesktopOp::Focus { .. } => "focus",
+            DesktopOp::FocusWindow { .. } => "focus-window",
             DesktopOp::Tree { verb, .. } => verb.name(),
             DesktopOp::Windows { .. } => "windows",
             DesktopOp::ListApps => "list-apps",
@@ -421,7 +431,8 @@ impl DesktopOp {
             | DesktopOp::Scroll { .. }
             | DesktopOp::Drag { .. }
             | DesktopOp::Action { .. }
-            | DesktopOp::Focus { .. } => DesktopClass::Input,
+            | DesktopOp::Focus { .. }
+            | DesktopOp::FocusWindow { .. } => DesktopClass::Input,
             DesktopOp::Tree { .. } | DesktopOp::Windows { .. } | DesktopOp::ListApps => {
                 DesktopClass::Observe
             }
@@ -448,6 +459,7 @@ impl DesktopOp {
             | DesktopOp::Drag { app, .. }
             | DesktopOp::Action { app, .. }
             | DesktopOp::Focus { app, .. }
+            | DesktopOp::FocusWindow { app, .. }
             | DesktopOp::Tree { app, .. }
             | DesktopOp::Windows { app, .. } => app.as_deref(),
             DesktopOp::ListApps
@@ -632,6 +644,13 @@ mod tests {
                     workspace: Some("branch-a".into()),
                 },
                 DesktopClass::Observe,
+            ),
+            (
+                DesktopOp::FocusWindow {
+                    window_id: "w-42".into(),
+                    app: None,
+                },
+                DesktopClass::Input,
             ),
             (DesktopOp::ListApps, DesktopClass::Observe),
             (
@@ -825,5 +844,33 @@ mod grant_request_tests {
         assert_eq!(RequestOutcome::OsSuppressed.as_str(), "os-suppressed");
         assert_eq!(RequestOutcome::NotApplicable.as_str(), "not-applicable");
         assert_eq!(RequestOutcome::Failed.as_str(), "failed");
+    }
+
+    /// The wire shape of `focus-window` (M11): the window id travels in the
+    /// request, the verb is `focus-window`, and the class is input, because
+    /// raising a window changes what is on the user's screen.
+    #[test]
+    fn focus_window_has_the_wire_shape_and_the_input_class() {
+        let op = DesktopOp::FocusWindow {
+            window_id: "w-42".into(),
+            app: Some("Terminal".into()),
+        };
+        assert_eq!(op.verb(), "focus-window");
+        assert_eq!(op.class(), DesktopClass::Input);
+        assert!(op.is_input());
+        let json: serde_json::Value = serde_json::from_slice(&op.to_json()).expect("json");
+        assert_eq!(json["op"], "focus-window");
+        assert_eq!(json["window_id"], "w-42");
+        assert_eq!(json["app"], "Terminal");
+        // The app is optional on the wire, as on the other input verbs.
+        let bare = DesktopOp::from_json(br#"{"op":"focus-window","window_id":"w-7"}"#)
+            .expect("decodes without an app");
+        assert_eq!(
+            bare,
+            DesktopOp::FocusWindow {
+                window_id: "w-7".into(),
+                app: None
+            }
+        );
     }
 }

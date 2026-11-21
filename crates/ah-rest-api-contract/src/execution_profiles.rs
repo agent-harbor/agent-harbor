@@ -844,16 +844,24 @@ pub struct ContractContraction {
     /// selection; when present its keys are exactly `removedRepositories`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub removal_reasons: BTreeMap<String, String>,
+    /// A monorepo path subset the session is focused on: path prefixes of
+    /// one remaining repository (`specs/Named-Starting-Points.md`
+    /// § "Monorepo path subsets (NSP6)"). Focus-only in version 1
+    /// (NSP-AREQ11). Absent: every remaining repository is whole.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focus: Option<ContractPathFocus>,
 }
 
 impl ContractContraction {
-    /// Whether the session keeps the full selection (nothing removed).
+    /// Whether the session keeps the full selection (nothing removed, no
+    /// path focus).
     pub fn is_empty(&self) -> bool {
         self.removed_repositories.is_empty()
             && self.removed_artifacts.is_empty()
             && self.rebuilt_artifacts.is_empty()
             && self.reason.is_none()
             && self.removal_reasons.is_empty()
+            && self.focus.is_none()
     }
 
     /// The record as the CLI, the TUI and the WebUI show it, one line each
@@ -949,6 +957,23 @@ pub struct LaunchNamedStartingPoint {
     /// refused (`reported-accounts-not-held`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub configured_accounts: Option<Vec<PreviewConfiguredAccount>>,
+}
+
+/// The path subset of one repository a contracted session is focused on.
+/// The whole repository is still present in the session (its object store
+/// holds every path), so the subset focuses the agents and does not isolate
+/// them: `isolation` is always `focus-only` (Named Starting Points,
+/// NSP-AREQ11), and a record asking for anything else is refused.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ContractPathFocus {
+    /// The repository (one of the remaining repositories).
+    pub repository: String,
+    /// Path prefixes relative to its root, `/`-separated, sorted and unique.
+    pub prefixes: Vec<String>,
+    /// `focus-only`.
+    pub isolation: String,
 }
 
 /// An admitted execution contract: what the run executes under. Caller-owned

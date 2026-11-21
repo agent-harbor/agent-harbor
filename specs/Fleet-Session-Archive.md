@@ -834,7 +834,8 @@ for each session file:
     up. For a SQLite store, a write to its write-ahead log counts.
   - Paths listed in `[import] exclude` (Configuration.md): a path and
     everything under it, or a glob pattern over the whole path. An excluded
-    file is never read.
+    file is never read. A leading `~` is the native store home (Bulk import
+    below), the directory the run discovers the stores under.
   - Sessions with nothing to import: every record is the agent's own
     non-conversational one, or the store holds no record of the session
     (an _empty session_, Native-Session-Migration.md R2). A Codex session
@@ -857,9 +858,9 @@ for each session file:
   - **Steps.** One run:
     1. resolves the server and its credential (Authentication above);
     2. discovers the native stores as the audit does (§6; Federated-Session-Search.md §4),
-       applying the exclusions above that need no conversion: the quiet
-       period, Agent Harbor's agent homes, `[import] exclude`, and a file the
-       ledger lists by path;
+       under the same native store home, and applies the exclusions above
+       that need no conversion: the quiet period, Agent Harbor's agent
+       homes, `[import] exclude`, and a file the ledger lists by path;
     3. skips without a request a session whose per-file state says the server
        holds it as it is now (Native-file check above);
     4. converts every other session, and leaves out empty sessions (as
@@ -878,6 +879,18 @@ for each session file:
        stored values decide; a `409` of a lost compare-and-set is registered
        again too; an older converter's `409` is final. At most eight
        registrations per session.
+  - **Native store home.** The `~` the stores are found under (unless an
+    agent's own variable, such as `CLAUDE_CONFIG_DIR` or `CODEX_HOME`,
+    relocates its store) and that `[import] exclude` expands. It is where a
+    user's own agents write. On Windows it is `USERPROFILE`, else the
+    profile's known folder (`FOLDERID_Profile`), whatever `HOME` says. Node
+    agents (Claude Code, Gemini CLI, Qwen Code, Copilot) and `agy` take
+    `USERPROFILE`, Codex the known folder, and none of them reads the `HOME`
+    that MSYS2, Cygwin or Git Bash may set. On unix it is `$HOME`, else the
+    passwd entry. `ah session-file audit` without `--root` uses the same home
+    (`ah_core::user_home::resolve_native_agent_store_home`; the internal
+    `_AH_TEST_HOME` test hook overrides it). It is not the home Agent Harbor
+    writes its own state under, which prefers `HOME` on Windows.
   - **Scope.** By default, the sessions whose file changed since the last
     run that completed without an upload failure started, less two
     minutes (the quiet period and clock slack); every session when there
@@ -902,8 +915,11 @@ for each session file:
     not the server, so the server does not depend on them: whatever the hosts'
     `[import]` settings and however many hosts import at once, it rebuilds one
     session's index entry at a time, in bounded transactions (§4 "How a
-    rebuild writes"), and a finalize answers once its rebuild is written, so
-    an importer waits for the index instead of piling work onto it. Appends
+    rebuild writes"). A finalize answers once the finalization is recorded
+    and leaves its session's rebuild to a background task, at most one
+    pending per session, so the index work an importer can queue is one
+    rebuild per finalized session, run one at a time; a retried finalize of
+    a recording already finalized queues none. Appends
     are not limited: an imported session's append writes its frames and one
     small row, and its index work happens at the finalize. Authentication and
     token introspection read through connections no writer holds
@@ -997,9 +1013,29 @@ stores, searches and excerpts entries).
   after the first 4,096 words.
 - **When.** With `ServerConfig::index_recordings_on_upload`:
   - a live session's `recording/append` adds the frames it wrote to the
-    entry, or builds the entry whole when there is none;
-  - every `recording/finalize`, imported or live, rebuilds the entry from the
-    whole `events.ahr`.
+    entry; when there is none it schedules a rebuild of the whole entry
+    in the background, as a finalize does (next item), and answers without
+    waiting for it;
+  - every `recording/finalize`, imported or live, that finalizes the
+    recording schedules a rebuild of the entry from the whole `events.ahr`
+    and answers without waiting for it. The rebuild runs in the background
+    when the server's rebuild turn comes (How a rebuild writes); a session
+    has at most one such rebuild pending, and a finalize that finds its
+    session's rebuild pending, or a recording already finalized (a client
+    retrying a finalize whose answer it never received), schedules none. A
+    finalize folded into a rebuild already running, or a rebuild the server
+    stopped before it ran, leaves the entry as it was: if the recording grew
+    meanwhile the entry is older than it, and the next search's catch-up
+    rebuilds it; if not, the entry keeps its earlier session metadata (its
+    status and times, say) until the session's next rebuild.
+
+  Why the finalize does not wait: on the fleet hub the background catch-up
+  after the SDS3 cutover held the one rebuild turn for minutes at a time.
+  Each finalize waited for the turn, its uploader gave up after 30 s and
+  finalized again, and every retry, answered "already finalized", queued one
+  more whole rebuild of the same recording; a finalize that waited held its
+  session's events lock as well, so its session's appends waited too
+  (2026-11-20).
 
 - **How a rebuild writes (FSA13).** A rebuild never holds the database's
   writer for a whole entry, never runs on the server's async workers, and
@@ -1032,11 +1068,13 @@ stores, searches and excerpts entries).
     deletes the entry and its tokens in its own transaction (Re-import
     below);
   - one rebuild runs at a time per server. A rebuild waits for its turn
-    after it holds its session's events lock, and holds nothing else while
-    it waits. A finalize answers once its rebuild is written, so the turn is
-    the server's admission limit on imports (§3 "Bulk import", Limits):
-    hosts uploading at once take turns on the index, and at most one
-    rendered entry is in memory.
+    holding nothing, then takes its session's events lock, which it holds
+    until its entry is written, so a re-import cannot truncate the
+    recording under it. A rebuild queued behind a long one therefore holds
+    up no upload of its session. No request waits for the turn but a
+    search's or an excerpt's own catch-up (below): finalizes schedule their
+    rebuilds (When, above), so hosts uploading at once take turns on the
+    index, and at most one rendered entry is in memory.
 
   Why: on SQLite a rebuild was one transaction that wrote the whole entry,
   up to 327,680 blind-index rows (in practice 25,000 to 70,000 per session),
@@ -1055,7 +1093,11 @@ stores, searches and excerpts entries).
   than their recording (an entry stores the recording's `acknowledged_seq` it
   was built from, `index_source_seq`): up to 32 of them, most recently
   started first, before answering, and the rest in one background task per
-  tenant. The chat-history routes (`/api/v1/chat-history/*`,
+  tenant. The background task logs at `info` when it starts (`backlog`, the
+  sessions it found), after every 25 sessions and when it ends (`indexed`,
+  `failed`, `left`), so how far a catch-up has come, and roughly when it
+  will end, is in the server's log; after a store cutover the backlog is
+  every session the server holds. The chat-history routes (`/api/v1/chat-history/*`,
   `/api/v1/history/*`) index before answering only the sessions with **no**
   entry, up to 32, which a listing could not show otherwise; an entry that is
   only older than its recording is listed as it is, and the background task

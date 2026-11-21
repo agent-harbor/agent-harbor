@@ -107,8 +107,9 @@ incus launch ah-linux-nixos-base ah-base-smoke && \
   resulting image converted with `tart create --from-ipsw`. The
   SC15 harness's `scripts/build-base-images.sh` does this when
   `--substrate=tart` is passed.
-- **Docker / Kubernetes**: use the existing `pkgs.docker-image`
-  flake output, which already builds an OCI image from the same
-  `pkgs.ah` derivation. Kubernetes / KubeVirt substrates consume it
-  as a `containerDisk` source per the publishing pipeline in
-  `specs/Cloud-VM-Base-Images.md` §4.
+- **Docker / Kubernetes**: the end-user `pkgs.docker-image` output
+  is discontinued (`specs/Packaging.md`, "Discontinued: the Docker
+  image"). Container images are the SC28 devcontainer base images
+  (`nix/sc28-devcontainer-images.nix`); Kubernetes / KubeVirt
+  substrates consume a `containerDisk` source per the publishing
+  pipeline in `specs/Cloud-VM-Base-Images.md` §4.

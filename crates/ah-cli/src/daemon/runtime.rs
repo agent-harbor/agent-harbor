@@ -185,6 +185,16 @@ pub struct UnifiedServerConfig {
     /// when there is none). Cloud launches derive their guests' server TLS
     /// pin from it (`crate::agent::cloud_callbacks`).
     pub fleet_server_leaf: crate::agent::cloud_callbacks::ServerLeafCertificate,
+    /// Set to `true` once this server has written its PID file (and the
+    /// legacy `daemon.pid` shim, when it writes one), so a subsystem of the
+    /// same process that adds to the PID file can wait for that event instead
+    /// of polling the file under a wall-clock deadline. `ah server start`'s
+    /// fleet QUIC listener publishes its endpoint this way
+    /// (`specs/Auto-Daemonization.md` § "Startup: what the PID file waits
+    /// for"): the unified server's startup can take arbitrarily long (a
+    /// recorder slows it by an order of magnitude) and the listener must not
+    /// give up on its own process. `None` when nothing in the process waits.
+    pub pid_file_written: Option<tokio::sync::watch::Sender<bool>>,
 }
 
 pub(crate) fn nonempty_env(name: &str) -> Option<String> {
@@ -484,12 +494,15 @@ enum SocketOccupant {
     /// A listener accepted a connection (its pid, when the kernel says), or
     /// could not be told apart from one: a connection still pending after
     /// [`SOCKET_PROBE_TIMEOUT`] (a full accept queue) or refused for another
-    /// reason (such as permissions).
+    /// reason (such as permissions). Matched everywhere, but only the Unix
+    /// probe finds one (elsewhere [`socket_occupant`] answers `Stale`).
+    #[cfg_attr(not(unix), allow(dead_code))]
     Live { pid: Option<i32> },
 }
 
 /// How long [`socket_occupant`] waits for a connection: a listener with a
 /// full accept queue keeps a blocking connect waiting indefinitely on Linux.
+#[cfg(unix)]
 const SOCKET_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[cfg(unix)]
@@ -1282,6 +1295,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         account_limits_scheduler,
         llm_proxy,
         fleet_server_leaf,
+        pid_file_written,
     } = config;
 
     // Account limits (AL11): the REST refresh routes run on the refresh
@@ -1424,7 +1438,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                 instance_lock = Some(
                     acquire_daemon_instance_lock(
                         &pid_file_path,
-                        ah_server::client::DEFAULT_DAEMON_DISCOVERY_TIMEOUT,
+                        ah_server::client::daemon_discovery_timeout(),
                     )
                     .await?,
                 );
@@ -1448,6 +1462,12 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                 // blocks the upgrade — the reconciler still honours its
                 // configured salvage window, only the extra extension is lost.
                 {
+                    // Not the discovery timeout: this durably widens the
+                    // reconciler's salvage window, during which leases and
+                    // executors that really died are not reaped. A harness
+                    // that raises `AH_DAEMON_DISCOVERY_TIMEOUT` to hours must
+                    // not stretch that window with it, so it stays at the
+                    // 120 s the drain has always been granted.
                     let drain_interval = ah_server::client::DEFAULT_DAEMON_DISCOVERY_TIMEOUT;
                     // An invalid selection stops the start (it would stop it
                     // moments later at the hub database resolution anyway): the
@@ -1528,7 +1548,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         instance_lock = Some(
             acquire_daemon_instance_lock(
                 &pid_file_path,
-                ah_server::client::DEFAULT_DAEMON_DISCOVERY_TIMEOUT,
+                ah_server::client::daemon_discovery_timeout(),
             )
             .await?,
         );
@@ -3350,6 +3370,10 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     // GA7 / DMI-AREQ1: the desktop input service of this daemon, or none when
     // it has no backend. Built once; each connection gets a handle.
     let desktop_service_for_loop = crate::daemon::desktop_input::service_for_this_daemon();
+    // M11 (AUL-AREQ2): the user's registry of TUI dashboards, in memory and
+    // shared by every control connection (`specs/Handling-AH-URL-Scheme.md`
+    // § "The primary dashboard", decision L6).
+    let dashboards_for_loop = ah_server::dashboards::DashboardService::for_this_daemon();
     // SDS5: the handler is given the kernel's account of each peer, so the
     // control socket can mint UI credentials for attested peers only.
     handlers.push(
@@ -3364,6 +3388,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                 let queue_writer = queue_writer.clone();
                 let upstream = upstream_for_control.clone();
                 let desktop = desktop_service_for_loop.clone();
+                let dashboards = dashboards_for_loop.clone();
                 let (ui_credential_minter, session_capability_minter, browser_session_minter) =
                     match credential_minters.clone() {
                         Some((ui, session, browser)) => (Some(ui), Some(session), Some(browser)),
@@ -3375,7 +3400,8 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                         .with_browser_session_minter(browser_session_minter)
                         .with_desktop_service(desktop)
                         .with_fleet_status(Some(fleet_status))
-                        .with_queue_writer(Some(queue_writer));
+                        .with_queue_writer(Some(queue_writer))
+                        .with_dashboards(Some(dashboards));
                 async move {
                     if let Err(err) = ah_server::rpc::server::serve_daemon_control_socket(
                         tm,
@@ -3777,6 +3803,13 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     } else {
         None
     };
+    // Tell the subsystems of this process that add to the PID file (the hub's
+    // fleet listener) that both files exist now. Only after the legacy shim:
+    // a writer that read the shim before this point would have its addition
+    // overwritten by the shim write above.
+    if let Some(pid_file_written) = pid_file_written.as_ref() {
+        pid_file_written.send_replace(true);
+    }
 
     // Legacy `webui.pid` shim — only when REST is enabled, per the spec
     // (no shim should exist if no REST endpoint is being advertised).
@@ -3891,9 +3924,11 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     // retry loop runs a pass only while one is unsettled, backing off, and is
     // aborted with the daemon. Only a daemon that started with a declaration
     // runs it; one added later applies at the next start or `ah` poke.
+    // A declared vault join (§3.2.2) runs on the same loop, on its own
+    // schedule (every 30 s while its request waits for an approval).
     let fleet_declared_retry = fleet_context
         .clone()
-        .filter(|ctx| !ctx.declared.entries.is_empty())
+        .filter(|ctx| !ctx.declared.entries.is_empty() || ctx.declared.vault_join.is_some())
         .map(|ctx| tokio::spawn(crate::fleet::declared::maintain(ctx, fleet_pool.clone())));
 
     // Phase 4b: signal the launcher / upgrade coordinator that we are ready.
@@ -3972,6 +4007,19 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     {
         idle_holds.push(crate::daemon::idle::idle_hold(|| async {
             Some("a declared fleet enrollment")
+        }));
+    }
+    // A declared vault join (Self-Hosted-Fleet.md §3.2.2) holds it up until
+    // this host is a device of its vault: the daemon is what checks for the
+    // approval, and nothing restarts a daemon that idled out.
+    if let Some(declared) = fleet_context
+        .as_ref()
+        .filter(|ctx| ctx.declared.vault_join.is_some())
+        .map(|ctx| ctx.declared.clone())
+    {
+        idle_holds.push(crate::daemon::idle::idle_hold(move || {
+            let unsettled = declared.vault_join_unsettled();
+            async move { unsettled.then_some("a declared vault join waiting to complete") }
         }));
     }
     let idle_activity = activity.clone();
@@ -4987,6 +5035,7 @@ mod tests {
             account_limits_scheduler: false,
             llm_proxy: None,
             fleet_server_leaf: Default::default(),
+            pid_file_written: None,
         };
 
         assert_send(run_unified_server(config));

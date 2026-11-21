@@ -172,7 +172,9 @@ in
     assertions =
       lib.concatLists (
         lib.mapAttrsToList (
-          name: account: managed.secretPathAssertions "${optionPrefix}.accounts.${name}" account
+          name: account:
+          managed.secretPathAssertions "${optionPrefix}.accounts.${name}" account
+          ++ managed.vaultJoinAssertions "${optionPrefix}.accounts.${name}" account
         ) cfg.accounts
       )
       ++ [

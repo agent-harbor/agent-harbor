@@ -712,6 +712,18 @@ nothing, so a hung or foreign daemon cannot hang the check). Issue ids:
 `desktop.dependency-missing.<feature>` (Linux; remedy text, no fix),
 `proxy-trust.<ca>.<problem>`, `daemon.build-mismatch`, `daemon.not-running`, `daemon.unreachable`.
 
+**Inbox wait-state backfill (`inbox`, added 2026-11-18, milestone M16).** The
+`inbox` check reads the running daemon's `GET /api/v1/inbox` (rows only, no
+session history) with a 5-second timeout, and only when the PID file says the
+daemon runs; it starts nothing. While the daemon is still building the
+persisted wait state of its sessions
+([Session-Activity-States.md § The wait state is kept per session](../Session-Activity-States.md#the-wait-state-is-kept-per-session)),
+it reports the `info` finding `inbox.backfill-in-progress`, whose summary is
+the progress line (`inbox backfill: 4380/4612 sessions indexed, 232 not yet
+indexed`); its status stays `ok`. A daemon that does not answer leaves it
+`unknown`, a daemon that is not running `not-applicable`, both without a
+finding.
+
 **Daemon resource pressure (`daemon.fd-pressure`, `daemon.udp-sockets`,
 `daemon.host-udp-pressure`).** The `daemon` check also reports whether the
 daemon is leaking descriptors, so a fleet check-in sees a leak days before it

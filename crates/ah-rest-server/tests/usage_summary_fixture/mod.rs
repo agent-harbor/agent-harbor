@@ -330,6 +330,8 @@ impl Env {
         if let Some(keep_alive) = keep_alive {
             config.usage_summary_keep_alive_millis =
                 u32::try_from(keep_alive.as_millis()).expect("a short keep-alive");
+            config.watch_keep_alive_millis =
+                u32::try_from(keep_alive.as_millis()).expect("a short keep-alive");
         }
         let deps = DefaultServerDependencies::new_read_only(config.clone())
             .await
@@ -591,22 +593,6 @@ impl Env {
         body
     }
 
-    /// Open the session's usage-summary stream. A non-`200` answer is
-    /// returned as it is.
-    pub async fn open_stream(
-        &self,
-        session: &str,
-        authorization: Option<&str>,
-        headers: &[(&str, &str)],
-    ) -> Result<SseReader, StatusCode> {
-        self.open_sse(
-            &format!("/api/v1/sessions/{session}/usage-summary/stream"),
-            authorization,
-            headers,
-        )
-        .await
-    }
-
     /// Open any SSE route.
     pub async fn open_sse(
         &self,
@@ -626,6 +612,22 @@ impl Env {
             return Err(response.status());
         }
         Ok(SseReader::spawn(response))
+    }
+
+    /// Open the session's watch at its detail level, where the usage-summary
+    /// stream's frames now are (`snapshot` first, then `change`).
+    pub async fn open_stream(
+        &self,
+        session: &str,
+        authorization: Option<&str>,
+        headers: &[(&str, &str)],
+    ) -> Result<SseReader, StatusCode> {
+        self.open_sse(
+            &format!("/api/v1/sessions/{session}/watch?level=detail"),
+            authorization,
+            headers,
+        )
+        .await
     }
 }
 
@@ -732,12 +734,13 @@ impl SseReader {
         loop {
             let left = deadline.saturating_duration_since(tokio::time::Instant::now());
             match self.next(left).await {
-                Ok(Some(item)) => {
-                    if let Some(summary) = item.summary() {
-                        return summary.clone();
-                    }
+                // The detail snapshot carries the usage summary under `summary`.
+                Ok(Some(Sse::Event { name, data, .. })) if name == "snapshot" => {
+                    return data["summary"].clone();
                 }
-                other => panic!("no summary frame within {wait:?}: {other:?}"),
+                // Other frames (a keep-alive, a change) are skipped until the snapshot.
+                Ok(Some(_)) => continue,
+                other => panic!("no snapshot frame within {wait:?}: {other:?}"),
             }
         }
     }

@@ -1,0 +1,36 @@
+#+TITLE: Nothing registers the per-user startup service when Agent Harbor is installed on Windows
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-21
+  :observed_in: agent-harbor @ aebe244f32d (bg-packaging, merged with agents); found while drafting IS-M11 (milestones/2026-11-19-Install-Script-and-Nix-Route.milestones.org)
+  :area: =electron-app/build-resources/installer.nsh=, =electron-app/build-resources/msiWinFsp.cjs= (the MSI project hook), =electron-app/electron-builder.yml=; =specs/Packaging.md= (First-Run Onboarding, Installed Services vs. Activated Modes)
+  :END:
+
+* Observed
+
+  Neither Windows installer writes the
+  =HKCU\Software\Microsoft\Windows\CurrentVersion\Run= value =Agent Harbor=.
+  =msiWinFsp.cjs= patches the MSI's WiX project only to add the WinFsp
+  registry search and its warning; =installer.nsh= has no =WriteRegStr= of a
+  =Run= key (=grep -n -i 'Run\|startup\|autostart'= over both finds none).
+  So on Windows the startup service exists only once onboarding has called
+  =ah server autostart enable= or =disable=.
+
+* Expected
+
+  =specs/Packaging.md=, Installed Services vs. Activated Modes: the Windows
+  registration is the =HKCU\...\Run= value =Agent Harbor=, and "deb/rpm,
+  DMG/Homebrew, Windows installer | The package **MUST** register it at
+  install; until each does, the first =ah server autostart enable= or
+  =disable= (onboarding calls one of them) registers it under the user's own
+  profile", and "A package **MUST** register the per-user startup service".
+  For the per-user MSI the value belongs in the MSI itself (a =RegistryValue=
+  under =HKCU= in the patched project), so its uninstall removes it; the
+  per-machine NSIS installer cannot write another user's =HKCU= and needs the
+  spec to say what it does instead.
+
+  This is not the install script's job: the Windows install script installs
+  the MSI and nothing else (=specs/Packaging.md=, "Windows Install Script",
+  Uninstall).

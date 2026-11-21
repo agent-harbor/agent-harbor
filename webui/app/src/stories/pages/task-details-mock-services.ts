@@ -20,6 +20,11 @@
  * to each subscriber, as the SSE manager would deliver them.
  */
 
+import {
+  keyframesFromFrames,
+  type FetchKeyframes,
+  type RecordedKeyframes,
+} from '@agent-harbor/webui-shared/lib/terminal-keyframes';
 import type { AgentSoftware, SessionModelsService } from '../../pages/task-details/session-models';
 import { createFakeWorkspaceSwitcher } from '../fixtures/workspaces';
 import {
@@ -58,6 +63,7 @@ import type {
 } from '../../components/task-details/TerminalPanel';
 import {
   DEFAULT_RECORDING,
+  recordedAgent,
   recordedEventsWithFileEdits,
   recordedFileDiffs,
   recordedTerminalLines,
@@ -153,6 +159,8 @@ export interface TaskDetailsFixture {
    * `EventSource` (which a story has no server for).
    */
   ptyFrames?: RecordedPtyFrame[];
+  /** The terminal's keyframes over `ptyFrames`, built when it was recorded (the TUI's seek). */
+  keyframes?: RecordedKeyframes;
   /**
    * The session's LLM traffic (the RAW LLM view): `GET …/llm-traffic` and
    * each exchange's detail by id. Absent: no traffic recorded.
@@ -446,6 +454,8 @@ export function defaultTaskDetailsFixture(
     // (specs/Prevented-Halts-Metric.md).
     session: {
       ...mockSession,
+      // The session's agent and model are the replayed run's (its meta.json).
+      agent: recordedAgent(recording),
       workspace: { snapshotProvider: 'agentharborfs', mountPath: '/workspaces/core' },
       recent_events: withPreventedHalts(
         ((mockSession as { recent_events?: SessionEvent[] }).recent_events ?? []) as SessionEvent[],
@@ -470,6 +480,7 @@ export function defaultTaskDetailsFixture(
     // session runs) and its LLM traffic (RAW LLM). No hand-written events.
     events: recordedEventsWithFileEdits(recording),
     ptyFrames: recording.ptyFrames,
+    keyframes: recording.keyframes,
     terminalLines: recordedTerminalLines(recording),
     llmTraffic: { list: recording.trafficList, exchanges: recording.trafficExchanges },
     // The OAuth2 branch's diffs (its review categories), and the recorded
@@ -931,7 +942,7 @@ function createMockStatusChips(fixture: TaskDetailsFixture): StatusChipsServices
       const timer = setTimeout(() => {
         for (const summary of fixture.usageSummaries ?? []) {
           if (!active) return;
-          handlers.onSummary(summary);
+          handlers.onSnapshot(summary);
         }
       }, 0);
       return () => {
@@ -942,40 +953,51 @@ function createMockStatusChips(fixture: TaskDetailsFixture): StatusChipsServices
   };
 }
 
+/** The session's agent and model, as the stand-in model service's current choice. */
+function sessionModelOf(session: Session): { current?: { agentId: string; modelId: string } } {
+  const model = session.agent?.settings?.['model'];
+  return typeof model === 'string' && model
+    ? { current: { agentId: session.agent.type, modelId: model } }
+    : {};
+}
+
 /** The stand-in model service of the instructions card's centre group. */
 export function createStandInSessionModels(
-  options: { switchFails?: string; multiModelSpend?: boolean; unavailable?: boolean } = {},
+  options: {
+    switchFails?: string;
+    multiModelSpend?: boolean;
+    unavailable?: boolean;
+    /** What the session runs: the recording's agent and model (`recordedAgent`). */
+    current?: { agentId: string; modelId: string };
+  } = {},
   delayMs = 300,
 ): SessionModelsService & { switches: string[] } {
   const switches: string[] = [];
   const wait = () => new Promise(resolve => setTimeout(resolve, delayMs));
+  // Model ids only: the views name them through the one mapping (modelLabel).
   const agents: AgentSoftware[] = [
     {
       id: 'claude-code',
       name: 'Claude Code',
-      models: [
-        { id: 'claude-opus-4-7', name: 'Opus 4.7' },
-        { id: 'claude-sonnet-4-6', name: 'Sonnet 4.6' },
-        { id: 'claude-haiku-4-5', name: 'Haiku 4.5' },
-      ],
+      models: [{ id: 'claude-opus-4-7' }, { id: 'claude-sonnet-4-6' }, { id: 'claude-haiku-4-5' }],
     },
     {
       id: 'codex',
       name: 'Codex',
-      models: [
-        { id: 'gpt-5.2-codex', name: 'GPT-5.2 Codex' },
-        { id: 'gpt-5.2', name: 'GPT-5.2' },
-      ],
+      models: [{ id: 'gpt-5.2-codex' }, { id: 'gpt-5.2' }],
     },
     {
       id: 'gemini-cli',
       name: 'Gemini CLI',
-      models: [{ id: 'gemini-3-pro', name: 'Gemini 3 Pro' }],
+      models: [{ id: 'gemini-3-pro' }],
     },
   ];
-  let current = { agentId: 'claude-code', modelId: 'claude-opus-4-7' };
-  const nameOf = (modelId: string) =>
-    agents.flatMap(a => a.models).find(m => m.id === modelId)?.name ?? modelId;
+  // The session's own model is in its agent's list, whatever the recording served.
+  let current = options.current ?? { agentId: agents[0]!.id, modelId: agents[0]!.models[0]!.id };
+  const own = agents.find(agent => agent.id === current.agentId);
+  if (own && !own.models.some(model => model.id === current.modelId)) {
+    own.models.unshift({ id: current.modelId });
+  }
   return {
     switches,
     available: () => !options.unavailable,
@@ -996,12 +1018,12 @@ export function createStandInSessionModels(
       options.multiModelSpend
         ? [
             {
-              model: nameOf(current.modelId),
+              model: current.modelId,
               total: '$0.32',
               parts: [{ who: 'Main session', subAgent: false, cost: '$0.32' }],
             },
             {
-              model: 'Haiku 4.5',
+              model: 'claude-haiku-4-5-20251001',
               total: '$0.06',
               parts: [
                 { who: 'Explore: token storage', subAgent: true, cost: '$0.04' },
@@ -1009,14 +1031,14 @@ export function createStandInSessionModels(
               ],
             },
             {
-              model: 'Sonnet 4.6',
+              model: 'claude-sonnet-4-6',
               total: '$0.03',
               parts: [{ who: 'Review: rotation tests', subAgent: true, cost: '$0.03' }],
             },
           ]
         : [
             {
-              model: nameOf(current.modelId),
+              model: current.modelId,
               total: '$0.41',
               parts: [{ who: 'Main session', subAgent: false, cost: '$0.41' }],
             },
@@ -1220,7 +1242,7 @@ export function createMockTaskDetailsServices(
     // The main session's model: a catalog of three agent programs, switches
     // that succeed (or fail, `models.switchFails`) after a short wait, and the
     // spend per model (several, with sub-agents, `models.multiModelSpend`).
-    models: createStandInSessionModels(fixture.models),
+    models: createStandInSessionModels({ ...sessionModelOf(fixture.session), ...fixture.models }),
     // The clipboard: records what was copied (`copied`), or refuses.
     clipboard: createStandInClipboard(fixture.clipboardRefuses ?? false),
     // The sessions terminal links may name; the fixture lists this task's own.
@@ -1259,6 +1281,10 @@ export function createMockTaskDetailsServices(
           terminal: {
             createEventSource: () => createRecordedPtySource(fixture.ptyFrames ?? []),
             createSocket: () => createRecordedTerminalSocket(fixture.ptyFrames ?? []),
+            // The TUI's seek (TDP-AREQ7): the route over the recorded keyframes.
+            ...(fixture.keyframes
+              ? { keyframes: standInKeyframes(fixture.ptyFrames ?? [], fixture.keyframes) }
+              : {}),
           },
         }
       : {}),
@@ -1271,6 +1297,26 @@ export function createMockTaskDetailsServices(
         fixture.changes ??
         createBranchSessionFixture({ sessionId: fixture.session.id, fileDiffs: fixture.fileDiffs }),
     }),
+  };
+}
+
+/**
+ * `GET …/recording/keyframes` over a recording: the frames' byte offsets are
+ * counted once, here, and each request is a lookup (the plugin built the
+ * keyframes when it recorded; nothing is computed while a story renders).
+ */
+function standInKeyframes(
+  frames: RecordedPtyFrame[],
+  keyframes: RecordedKeyframes,
+): (sessionId: string) => FetchKeyframes {
+  const bySession = new Map<string, FetchKeyframes>();
+  return sessionId => {
+    let fetchKeyframes = bySession.get(sessionId);
+    if (!fetchKeyframes) {
+      fetchKeyframes = keyframesFromFrames(sessionId, frames, keyframes);
+      bySession.set(sessionId, fetchKeyframes);
+    }
+    return fetchKeyframes;
   };
 }
 

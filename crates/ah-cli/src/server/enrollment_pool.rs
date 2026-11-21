@@ -1907,7 +1907,10 @@ async fn guest_session_router(
     if let Some(router) = routers.get(name) {
         return router.clone();
     }
+    let (provisioner, _) =
+        crate::server::guest_sessions::production_runtime(runtime, &config).await;
     let mut options = GuestSessionOptions::without_runtime(config);
+    options.provisioner = provisioner;
     options.server_url = Some(entry.remote_server.clone());
     options.recording_tokens = Some(Arc::new(
         crate::server::recording_credentials::FleetRecordingCredentials::new(live),
@@ -2761,14 +2764,20 @@ async fn advertised_features(
     // for nothing else; appended after the manifest merge so a manifest
     // cannot claim a guest runtime the daemon does not run.
     //
-    // Batch K2c-1: a guest-mode host still reports `bare` (it reports `guest`
-    // only from K2c-2, once its runtime is ready), and withdraws what it does
-    // not serve yet.
+    // Batch K2c-2: a guest-mode host reports `guest` only when its guest
+    // runtime is ready (its provisioner's probe passed), and withdraws what
+    // it does not serve yet.
     //
     // This executor also understands `EndSession` (D8), so the gateway
     // delivers it the end of every session placed here (`sessions.end`).
-    let (session_runtime, _) = crate::server::guest_sessions::config::configured();
-    crate::server::guest_sessions::apply_session_runtime_to_hello(&mut features, &session_runtime);
+    let (session_runtime, guest_config) = crate::server::guest_sessions::config::configured();
+    let (_, readiness) =
+        crate::server::guest_sessions::production_runtime(&session_runtime, &guest_config).await;
+    crate::server::guest_sessions::apply_session_runtime_to_hello(
+        &mut features,
+        &session_runtime,
+        readiness.as_ref(),
+    );
     features
 }
 
@@ -4052,18 +4061,18 @@ pub mod production_connector {
     /// endpoint with: the bootstrap redemption and the SVID renewal
     /// (`crate::server::svid_renewal`).
     ///
-    /// Dev-mode: the LR3 image dials a local server on the host which uses a
-    /// self-signed dev cert. Accept invalid TLS only when explicitly opted in
-    /// via `AH_INSECURE_TLS=1` (set by the build script / dev runner);
-    /// production should pin the CA.
-    pub(crate) fn enrollment_http_client() -> Result<reqwest::Client, anyhow::Error> {
-        let mut builder = reqwest::Client::builder()
+    /// It trusts the system roots plus the CA the server's catalog entry names
+    /// (`ca_cert_file`, see `ah_rest_client::trust`) and nothing else: there is
+    /// no switch that disables certificate verification (the former
+    /// `AH_INSECURE_TLS` toggle was removed, operator decision 2026-11-21). A
+    /// hub with an internal or self-signed certificate is trusted by
+    /// registering its CA file in the catalog entry.
+    pub(crate) fn enrollment_http_client(server: &str) -> Result<reqwest::Client, anyhow::Error> {
+        ah_rest_client::trust::client_builder(server)
             .timeout(std::time::Duration::from_secs(30))
-            .connect_timeout(std::time::Duration::from_secs(10));
-        if std::env::var_os("AH_INSECURE_TLS").is_some() {
-            builder = builder.danger_accept_invalid_certs(true);
-        }
-        builder.build().context("build reqwest client")
+            .connect_timeout(std::time::Duration::from_secs(10))
+            .build()
+            .context("build reqwest client")
     }
 
     /// LR4 JWT redemption: read the BI2-staged bootstrap payload,
@@ -4114,7 +4123,7 @@ pub mod production_connector {
         let base = remote_server.trim_end_matches('/');
         let url = format!("{}/api/v1/executors/enroll", base);
 
-        let client = enrollment_http_client()?;
+        let client = enrollment_http_client(base)?;
         let resp = client
             .post(&url)
             .json(&serde_json::json!({

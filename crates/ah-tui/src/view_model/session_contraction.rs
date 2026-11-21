@@ -203,6 +203,7 @@ mod tests {
                     "classified private: hosted agents excluded".to_string(),
                 ),
             ]),
+            focus: None,
         }
     }
 
@@ -263,6 +264,7 @@ mod tests {
             rebuilt_artifacts: vec![],
             reason: None,
             removal_reasons: BTreeMap::new(),
+            focus: None,
         };
         let lines = contraction_lines(&contraction);
         assert!(

@@ -561,7 +561,6 @@ async fn enroll_other_machine(
             .arg("never")
             .env("HOME", &user.home)
             .env("AH_HOME", &user.ah_home)
-            .env("AH_INSECURE_TLS", "1")
             .stdin(Stdio::null())
             .stdout(log.stdio()?)
             .stderr(log.stdio()?)

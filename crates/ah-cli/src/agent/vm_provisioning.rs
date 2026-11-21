@@ -306,6 +306,8 @@ impl AgentStartArgs {
             allow_web_search: false,
             allowed_tools: None,
             read_only_workspace: false,
+            blacklist: Vec::new(),
+            mount_ro: Vec::new(),
             model: None,
             codex_model: None,
             copilot_model: None,
@@ -857,6 +859,7 @@ impl AgentSessionDispatcher for QuicExecuteAgentDispatcher {
             credential_projection: None,
             output_files: args.collect_output_files_as_wire_paths()?,
             prompt_snapshot: None,
+            session_deadline_unix: None,
         };
         tracing::info!(
             vm_id = %vm_id,
@@ -1016,7 +1019,7 @@ pub async fn launch_vm_session_via_rest(
         "{}/api/v1/vm-sessions/launch",
         base_url.trim_end_matches('/')
     );
-    let client = reqwest::Client::builder()
+    let client = ah_rest_client::trust::client_builder(base_url)
         .build()
         .map_err(|e| anyhow!("build REST client: {e}"))?;
     let http = client

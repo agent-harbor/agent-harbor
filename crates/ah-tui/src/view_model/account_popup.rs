@@ -34,8 +34,10 @@ use std::time::{Duration, Instant};
 
 use ah_rest_api_contract::{
     AccountLimitWindow, AccountLimits, AccountLimitsList, AccountPickerItems, AccountRunway,
-    format_span_ms, limit_eta_state,
+    AccountSwitchRefusalReason, AccountSwitchRequest, AccountSwitchResponse, format_span_ms,
+    limit_eta_state,
 };
+use ah_rest_client::AccountSwitchClientError;
 use futures::future::BoxFuture;
 
 use crate::view_model::version_popup::{CHECKING, UNKNOWN, VersionRow};
@@ -84,6 +86,14 @@ pub trait AccountSource: Send + Sync {
         &self,
         agent: &str,
     ) -> BoxFuture<'static, Result<AccountPickerItems, AccountSourceError>>;
+
+    /// `POST /api/v1/sessions/{id}/account-switch`: the operator-initiated
+    /// switch of the session's account (SVSB-AREQ7). Called only after the
+    /// operator confirmed it.
+    fn switch(
+        &self,
+        request: AccountSwitchRequest,
+    ) -> BoxFuture<'static, Result<AccountSwitchResponse, AccountSwitchClientError>>;
 }
 
 /// [`AccountSource`] over the hub's REST API, as the launcher's client reads
@@ -135,6 +145,63 @@ impl AccountSource for RestAccountSource {
                 .map_err(source_error)
         })
     }
+
+    fn switch(
+        &self,
+        request: AccountSwitchRequest,
+    ) -> BoxFuture<'static, Result<AccountSwitchResponse, AccountSwitchClientError>> {
+        let (client, session_id) = (self.client.clone(), self.session_id.clone());
+        Box::pin(async move { client.post_account_switch(&session_id, &request).await })
+    }
+}
+
+/// What the viewer holds of the operator's switch: nothing asked, the request
+/// awaited, the answer, or the refusal in words.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum SwitchState {
+    /// No switch was asked since the popup opened.
+    #[default]
+    Idle,
+    /// The confirmed request is awaited (the proxy may take up to a minute).
+    Sending,
+    /// The hub switched the session: the account it was on and the one its
+    /// next request uses.
+    Switched {
+        /// The account the session was on.
+        previous: String,
+        /// The account the session's next request uses.
+        account: String,
+    },
+    /// The hub refused or did not answer; the session stays on its account.
+    /// The reason, in words ([`switch_failure_words`]).
+    Failed(String),
+}
+
+/// A refused or failed switch in words (§ Account popup, "The confirmation":
+/// a refusal "is shown in words in the popup"). The viewer words each reason
+/// itself, as for [`AccountSourceError`]: it never draws response text. At
+/// most 45 characters, so `Not switched: <reason>` fits the popup's rows.
+pub fn switch_failure_words(error: &AccountSwitchClientError) -> String {
+    let words = match (error.status, error.reason, error.code.as_deref()) {
+        (_, Some(AccountSwitchRefusalReason::Pinned), _) => {
+            "the session was launched with a named account"
+        }
+        (_, Some(AccountSwitchRefusalReason::NoAlternate), _) => {
+            "no other account is permitted and not limited"
+        }
+        (_, Some(AccountSwitchRefusalReason::TargetNotPermitted), _) => {
+            "that account cannot be used now"
+        }
+        (Some(400), _, Some("unknown_strategy")) => "the proxy host does not serve that strategy",
+        (Some(400), _, _) => "the hub refused the request",
+        (Some(429), _, _) => "another switch is in progress, try again",
+        (Some(503), _, _) => "no proxy is serving this session",
+        (Some(504), _, _) => "the proxy did not answer in time",
+        (Some(502), _, _) => "the proxy answered with an error",
+        (Some(status), _, _) => return format!("the hub answered HTTP {status}"),
+        (None, _, _) => "the hub did not answer",
+    };
+    words.to_string()
 }
 
 /// What the viewer holds of the alternates.
@@ -162,10 +229,14 @@ pub struct AccountView {
     pub list_loading: bool,
     /// The alternates.
     pub alternates: AlternatesState,
+    /// The operator's switch.
+    pub switch: SwitchState,
 }
 
 #[derive(Debug, Default)]
 struct Inner {
+    /// The operator's switch ([`AccountModel::switch`]).
+    switch: SwitchState,
     list: Option<Arc<AccountLimitsList>>,
     list_error: Option<AccountSourceError>,
     /// A request for the limits (a poll or an opening) is awaited.
@@ -249,7 +320,65 @@ impl AccountModel {
             list_error: inner.list_error,
             list_loading: inner.list_in_flight && inner.list.is_none(),
             alternates: inner.alternates.clone(),
+            switch: inner.switch.clone(),
         }
+    }
+
+    /// The operator confirmed a switch (SVSB-AREQ7): send `request` to the hub
+    /// on a task of this runtime, and keep the answer for the popup. Nothing
+    /// is sent while another switch awaits its answer. After a switch the
+    /// hub performed, the limits and the alternates of `agent` are asked
+    /// again, so the runway and the popup follow it. A refusal leaves the
+    /// session on its account, and the popup says why.
+    pub fn switch(&self, request: AccountSwitchRequest, agent: Option<&str>) {
+        let Some(source) = self.source.clone() else {
+            return;
+        };
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            self.lock().switch = SwitchState::Failed(AccountSourceError::NoAnswer.reason());
+            return;
+        };
+        {
+            let mut inner = self.lock();
+            if inner.switch == SwitchState::Sending {
+                return;
+            }
+            inner.switch = SwitchState::Sending;
+        }
+        let (inner, changed) = (Arc::clone(&self.inner), Arc::clone(&self.changed));
+        let agent = agent.map(str::to_string);
+        handle.spawn(async move {
+            let result = source.switch(request).await;
+            let state = match &result {
+                Ok(answer) => SwitchState::Switched {
+                    previous: answer.previous_account.clone(),
+                    account: answer.account.clone(),
+                },
+                Err(error) => SwitchState::Failed(switch_failure_words(error)),
+            };
+            inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).switch = state;
+            changed.store(true, Ordering::Release);
+            if result.is_err() {
+                return;
+            }
+            // The switch is done: read the limits and the alternates again,
+            // as an opening of the popup does.
+            let listed = source.limits().await;
+            apply_limits(
+                &mut inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner()),
+                listed,
+            );
+            changed.store(true, Ordering::Release);
+            if let Some(agent) = agent {
+                let alternates = match source.alternates(&agent).await {
+                    Ok(items) => AlternatesState::Ready(Arc::new(items)),
+                    Err(error) => AlternatesState::Failed(error),
+                };
+                inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).alternates =
+                    alternates;
+                changed.store(true, Ordering::Release);
+            }
+        });
     }
 
     /// The session has a known account (`has_account`) and the clock reads
@@ -330,6 +459,10 @@ impl AccountModel {
             inner.opening_in_flight = true;
             inner.last_ask = Some(Instant::now());
             inner.alternates = AlternatesState::Loading;
+            // The last switch's answer belongs to the popup that asked it.
+            if inner.switch != SwitchState::Sending {
+                inner.switch = SwitchState::Idle;
+            }
         }
         self.asks.fetch_add(2, Ordering::AcqRel);
         let (inner, changed) = (Arc::clone(&self.inner), Arc::clone(&self.changed));
@@ -637,6 +770,61 @@ fn alternates_rows(current: &str, state: &AlternatesState, now_ms: i64) -> Vec<V
         }
     }
     rows
+}
+
+/// The Switch Account button's label.
+pub const SWITCH_BUTTON_LABEL: &str = "[ Switch Account ]";
+
+/// Why the button is disabled for a session launched with a named account
+/// (§ Account popup: "shows the button disabled with that reason").
+pub const PINNED_REASON: &str = "pinned";
+
+/// The Switch Account button (§ Account popup).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SwitchButton {
+    /// It opens the account picker.
+    Enabled,
+    /// It does nothing; the reason is drawn beside it.
+    Disabled(&'static str),
+}
+
+/// The agent of the session's account `account`, as the hub's account limits
+/// name it: the agent whose accounts the picker lists.
+pub fn session_agent(account: Option<&str>, view: &AccountView) -> Option<String> {
+    let list = view.list.as_deref()?;
+    find_account(list, &clean(account?)).map(|found| found.agent.clone())
+}
+
+/// The button for the session's account `account`: offered once the hub has
+/// listed the account (the picker needs its agent), disabled with
+/// [`PINNED_REASON`] for a session launched with a named account (`pinned`
+/// of the picker's answer).
+pub fn switch_button(account: Option<&str>, view: &AccountView) -> Option<SwitchButton> {
+    session_agent(account, view)?;
+    match &view.alternates {
+        AlternatesState::Ready(items) if items.pinned => {
+            Some(SwitchButton::Disabled(PINNED_REASON))
+        }
+        _ => Some(SwitchButton::Enabled),
+    }
+}
+
+/// The notes under the button that say what became of the operator's switch:
+/// awaited, done, or refused in words with the session staying on its
+/// account.
+pub fn switch_note_rows(state: &SwitchState) -> Vec<VersionRow> {
+    match state {
+        SwitchState::Idle => Vec::new(),
+        SwitchState::Sending => vec![note("switching\u{2026}")],
+        SwitchState::Switched { account, .. } => vec![note(format!(
+            "Switched to {}: the next request uses it",
+            clean(account)
+        ))],
+        SwitchState::Failed(words) => vec![
+            note(format!("Not switched: {words}")),
+            note("The session stays on its account"),
+        ],
+    }
 }
 
 /// The account popup's rows (§ Account popup), in order: the active account

@@ -1097,11 +1097,26 @@ fn open_authorized_keys_beneath_home(home: &Path) -> Result<fs::File> {
                 home.display()
             )
         })?;
+    // The account whose home this is must own what is written below. This
+    // oneshot runs as root, and sshd reads `authorized_keys` while acting as
+    // the authenticating user, so a root-owned 0600 file is unreadable to it
+    // and key login is refused (the KVM boot check
+    // `ah-oss-hub-appliance-boot-test` reproduces exactly that). The home
+    // directory's own owner is the account the key is for.
+    // https://man.openbsd.org/sshd_config#AuthorizedKeysFile
+    let (owner_uid, owner_gid) = {
+        use std::os::unix::fs::MetadataExt as _;
+        let meta = home_dir
+            .metadata()
+            .with_context(|| format!("inspect home directory {}", home.display()))?;
+        (meta.uid(), meta.gid())
+    };
     let ssh_name = CString::new(".ssh").expect("static .ssh path has no NUL");
     // SAFETY: home_dir is a live directory descriptor and ssh_name is a
     // NUL-terminated single path component.
     let mkdir_result = unsafe { libc::mkdirat(home_dir.as_raw_fd(), ssh_name.as_ptr(), 0o700) };
-    if mkdir_result != 0 {
+    let created_ssh_dir = mkdir_result == 0;
+    if !created_ssh_dir {
         let error = std::io::Error::last_os_error();
         if error.raw_os_error() != Some(libc::EEXIST) {
             return Err(error).with_context(|| format!("create {}/.ssh", home.display()));
@@ -1122,6 +1137,13 @@ fn open_authorized_keys_beneath_home(home: &Path) -> Result<fs::File> {
     }
     // SAFETY: ssh_fd is newly returned and ownership transfers to File once.
     let ssh_dir = unsafe { fs::File::from_raw_fd(ssh_fd) };
+    if created_ssh_dir {
+        // SAFETY: ssh_dir is a live descriptor of the directory just created.
+        if unsafe { libc::fchown(ssh_dir.as_raw_fd(), owner_uid, owner_gid) } != 0 {
+            return Err(std::io::Error::last_os_error())
+                .with_context(|| format!("hand {}/.ssh to its owner", home.display()));
+        }
+    }
 
     let auth_name = CString::new("authorized_keys").expect("static file name has no NUL");
     // SAFETY: ssh_dir is pinned, auth_name is one NUL-terminated component,
@@ -1148,7 +1170,31 @@ fn open_authorized_keys_beneath_home(home: &Path) -> Result<fs::File> {
         });
     }
     // SAFETY: auth_fd is newly returned and ownership transfers to File once.
-    Ok(unsafe { fs::File::from_raw_fd(auth_fd) })
+    let auth_file = unsafe { fs::File::from_raw_fd(auth_fd) };
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let meta = auth_file
+            .metadata()
+            .with_context(|| format!("inspect {}/.ssh/authorized_keys", home.display()))?;
+        // Only a file this process owns and nobody else links to is handed over:
+        // the account's own file is never touched, and handing a file to the
+        // home's owner can only give that account access it was meant to have.
+        // SAFETY: geteuid has no preconditions.
+        let euid = unsafe { libc::geteuid() };
+        if meta.is_file()
+            && meta.nlink() == 1
+            && meta.uid() == euid
+            && (meta.uid() != owner_uid || meta.gid() != owner_gid)
+        {
+            // SAFETY: auth_file is a live descriptor of a regular file.
+            if unsafe { libc::fchown(auth_file.as_raw_fd(), owner_uid, owner_gid) } != 0 {
+                return Err(std::io::Error::last_os_error()).with_context(|| {
+                    format!("hand {}/.ssh/authorized_keys to its owner", home.display())
+                });
+            }
+        }
+    }
+    Ok(auth_file)
 }
 
 #[cfg(unix)]

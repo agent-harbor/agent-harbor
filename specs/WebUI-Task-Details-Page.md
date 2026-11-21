@@ -164,6 +164,13 @@ context indicators and their popups are the status row's chips (WPAR-AREQ1,
 WPAR-AREQ2), moved here from the page status bar. The downloads moved to the
 Share popup's Download section; the view switch has no line of its own.
 
+`[status:proposed]` **Voice input and the read-back.** "Record a voice message" offers click-to-talk and hold-to-talk, and, when enabled in settings, always-on while the page is open (the modes of the retired Input Required Modal, [WebUI-PRD.md](WebUI-PRD.md), defined in [Voice Activation](Voice-Activation.md#activation-modes)). What is said goes through the speech pipeline with the page's visible identifiers as the ASR prompt ([Voice Transcription](Voice-Transcription.md)) and is never sent directly: the card shows the read-back ([Voice Read-Back](Voice-Read-Back.md)) in place of the composer's text, corrections marked and editable, with OK (Enter, or a spoken OK) and Cancel.
+
+- **A session waiting for input, or running** (review narration): the read-back lists the feedback as numbered items, each anchored to what the user was looking at when it was said: a file and line range in the diff, a hunk, a spec section or a paragraph of the report. The anchors come from gaze context when the user enabled it ([Eye Tracking](Eye-Tracking.md)), else from the scroll position, the cursor and the selection, and the read-back says which. OK sends the items as one message; an anchored item is sent as `Regarding "<anchor>": <text>`, the form the review sidebar's Comment uses ([Task-Details-Review-Sidebar.md](Task-Details-Review-Sidebar.md), RS-AREQ11).
+- **A new task, before Go** (spoken specification): the read-back is the corrected prompt and, where the launch options were spoken ("in agent-harbor on agents, with Claude"), the options it set. OK fills the composer and the launch options; Go still launches.
+
+_Voice input and the read-back: approved 2026-11-21 by Zahary Karadjov._
+
 Amended again the same day (operator, 2026-11-19): the views are labelled
 "GUI", "TUI" and "RAW LLM". The spend and the context form one group in the
 centre of the row, as rounded chips: `[ <model> | $<spent> <context pie> ]

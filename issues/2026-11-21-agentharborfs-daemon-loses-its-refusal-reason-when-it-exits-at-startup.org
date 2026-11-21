@@ -1,0 +1,60 @@
+#+TITLE: agentharborfs-daemon loses the reason it refuses to start, so the single-owner test fails
+
+* Issue
+  :PROPERTIES:
+  :status: open (fix landed on agents, verified on Linux; close after macOS and Windows verification)
+  :recorded: 2026-11-21
+  :observed_in: agent-harbor =agents= @ =9ee44eadc44=, Linux, local debug build
+  :area: =crates/agentharborfs-daemon/src/bin/agentharborfs-daemon.rs= (startup refusals); =crates/ah-logging= (queued log writer)
+  :severity: medium (a refused daemon start is unexplained: an operator, a supervisor and a test all see exit status 1 and nothing else)
+  :END:
+
+* Observed
+
+  =agentharborfs-e2e-tests=
+  =tests::interpose_persistent_store_survives_sigkill_and_has_one_owner=
+  fails on every run at =9ee44eadc44=, with and without the changes for
+  [[file:2026-11-21-the-interpose-shim-repeats-namespace-operations-on-the-baseline-without-a-branch-view.org]]:
+
+  #+begin_example
+  the second daemon failed for another reason:
+  #+end_example
+
+  The second daemon on an owned store does refuse to start (exit status
+  1), as the test requires, but its log is empty. By hand, with
+  =--log-dir <d> --log-file s.log=, =s.log= is also empty, and nothing
+  reaches stderr or stdout.
+
+* Expected
+
+  Every refusal reason reaches the log (and stderr where the log is
+  stderr) before the process exits: flush the log queue before each
+  =exit(1)=, or return from =main= with the guard dropped.
+  =specs/Logging-Guidelines.md= applies.
+
+* Evidence
+
+  The existing test is the regression test. Its daemons now log to their
+  own files (=--log-dir=, =--log-file=), because the test runner exports
+  =AH_LOG_FILE=, which sends every daemon's records to one shared file and
+  none to the stderr the test used to read. Red before the flush (empty
+  log), green after.
+
+* Related
+  - [[file:2026-11-21-the-interpose-shim-repeats-namespace-operations-on-the-baseline-without-a-branch-view.org]]
+    (found while running its suites)
+  - =milestones/2026-10-06-Workspace-and-Execution-Profiles.milestones.org= WA3e
+
+* Cause (from reading the code)
+
+  The refusal is logged with =error!= and the process ends with
+  =std::process::exit(1)= right after (for example
+  =agentharborfs-daemon.rs:150-155=, =:184-189=, =:202-208=, =:259-265=,
+  =:274-278=, =:289-296=; the store-lock refusal is the =FsError= from
+  =agentharborfs-core/src/persist.rs:398-404=, "AgentHarborFS store … is
+  owned by another process", reported on one of these paths).
+  =std::process::exit= skips destructors, so the =LoggingGuard= returned by
+  =init_with_default_level= is never dropped, and the records still queued
+  for the background log writer (=tracing_appender::non_blocking=,
+  =ah-logging/src/lib.rs:289=) are lost. ah-logging already has
+  =flush_log_queue= for "the process may end right after" (=lib.rs:150-161=).

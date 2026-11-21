@@ -644,10 +644,51 @@ impl Vault {
         grant: &EnrollmentGrant,
         passphrase: &str,
     ) -> Result<()> {
-        // The identity of a copied vault this host already holds, which the
-        // grant must match.
+        self.join_with_grant_inner(generated, grant, passphrase, false).map(|_| ())
+    }
+
+    /// [`join_with_grant`](Self::join_with_grant) for a host that may hold a
+    /// vault of which it is not (or no longer provably) a device: a copied
+    /// `umk.json`, possibly a symlink into a secrets mount, or a whole vault
+    /// whose `this-device.json` the joining passphrase does not open
+    /// (`specs/Self-Hosted-Fleet.md` §3.2.2).
+    ///
+    /// The grant is verified exactly as by `join_with_grant`, including that
+    /// it is for the vault this host holds when its `umk.json` can be read.
+    /// Only then are the files of this host's membership
+    /// ([`VaultPaths::device_membership_files`]) **moved aside**: renamed,
+    /// together, into a new `vault/displaced/<stamp>/` directory of the same
+    /// vault directory (so the same filesystem), a symlink as the link itself,
+    /// never followed, never written through and never deleted. This device's
+    /// own vault is then written in their place; the sealed objects, the sync
+    /// ledger and the team state stay, since they belong to the same vault. A
+    /// write that fails after the move puts the moved files back.
+    ///
+    /// Returns the directory the files were moved to, or `None` when there
+    /// was nothing to move. Unlike `join_with_grant` it does not refuse a
+    /// host that has a `this-device.json`: the caller decides that the vault
+    /// there is not this device's own ([`Self::opens_as_this_device`]).
+    pub fn join_with_grant_moving_aside(
+        &mut self,
+        generated: GeneratedDevice,
+        grant: &EnrollmentGrant,
+        passphrase: &str,
+    ) -> Result<Option<std::path::PathBuf>> {
+        self.join_with_grant_inner(generated, grant, passphrase, true)
+    }
+
+    fn join_with_grant_inner(
+        &mut self,
+        generated: GeneratedDevice,
+        grant: &EnrollmentGrant,
+        passphrase: &str,
+        move_aside: bool,
+    ) -> Result<Option<std::path::PathBuf>> {
+        // The identity of a vault this host already holds, which the grant
+        // must match. Read through a symlinked `umk.json` (reading is safe;
+        // only writing through one is not).
         let held_identity = if self.is_initialized() {
-            if self.is_device() {
+            if self.is_device() && !move_aside {
                 return Err(VaultError::AlreadyExists);
             }
             let held = self.read_wrapped()?;
@@ -706,18 +747,185 @@ impl Vault {
         let ruk = PassphraseBackend::from_wrapped(&wrapped, passphrase).root_unlock_key()?;
         let (this_device, _keypair) = generated.seal_at_rest(&ruk)?;
 
-        self.ensure_vault_dir()?;
-        self.write_wrapped(&wrapped)?;
-        // A copied vault keeps its ledger: its sealed objects stay, and a
-        // fresh ledger would take every one of them for a new object.
-        if !self.paths.sync_state_file().is_file() {
-            self.write_sync_state(&SyncState::default())?;
+        // Everything is verified: only now is anything on disk changed.
+        let displaced = if move_aside {
+            self.move_membership_aside()?
+        } else {
+            None
+        };
+        let written = (|| -> Result<()> {
+            self.ensure_vault_dir()?;
+            self.write_wrapped(&wrapped)?;
+            // A copied vault keeps its ledger: its sealed objects stay, and a
+            // fresh ledger would take every one of them for a new object.
+            if !self.paths.sync_state_file().is_file() {
+                self.write_sync_state(&SyncState::default())?;
+            }
+            self.write_devices(&grant.roster)?;
+            self.write_this_device(&this_device)
+        })();
+        if let Err(error) = written {
+            if let Some(dir) = &displaced {
+                self.restore_displaced(dir);
+            }
+            return Err(error);
         }
-        self.write_devices(&grant.roster)?;
-        self.write_this_device(&this_device)?;
         self.store_unlocked(unlocked)?;
         self.session_passphrase = Some(passphrase.to_string());
-        Ok(())
+        Ok(displaced)
+    }
+
+    /// Whether the vault on this host is **this device's own** under
+    /// `passphrase`: it has a `umk.json` the passphrase opens, a
+    /// `this-device.json` whose keypair opens under the same Root Unlock Key,
+    /// and a roster that lists that device with those keys.
+    ///
+    /// `Ok(false)` when the host is not a device at all, and when any of the
+    /// three does not open or match: a copied `umk.json` placed over a
+    /// device's own vault, a whole vault copied from another host under
+    /// another passphrase, or a passphrase that is not this vault's. An
+    /// `Err` is a file that cannot be read or parsed, which is not evidence
+    /// either way. Costs one Argon2id derivation.
+    pub fn opens_as_this_device(&self, passphrase: &str) -> Result<bool> {
+        if !self.is_initialized() || !self.is_device() {
+            return Ok(false);
+        }
+        let wrapped = self.read_wrapped()?;
+        let this_device = self.read_this_device()?;
+        let ruk = PassphraseBackend::from_wrapped(&wrapped, passphrase).root_unlock_key()?;
+        match unwrap_umk_with_ruk(&ruk, &wrapped.wrapped_umk) {
+            Ok(_) => {}
+            Err(VaultError::Crypto(_)) => return Ok(false),
+            Err(error) => return Err(error),
+        }
+        match this_device.unlock(&ruk) {
+            Ok(_) => {}
+            Err(VaultError::Crypto(_) | VaultError::Malformed(_)) => return Ok(false),
+            Err(error) => return Err(error),
+        }
+        let roster = self.read_devices()?;
+        Ok(roster.get(&this_device.id).is_some_and(|record| {
+            record.x25519_public == this_device.x25519_public
+                && record.ed25519_public == this_device.ed25519_public
+        }))
+    }
+
+    /// Whether any file of this host's vault membership
+    /// ([`VaultPaths::device_membership_files`]) is present, counting a
+    /// symlink (even a dangling one) as present.
+    pub fn has_membership_files(&self) -> bool {
+        self.paths
+            .device_membership_files()
+            .iter()
+            .any(|path| fs::symlink_metadata(path).is_ok())
+    }
+
+    /// Move the files of this host's vault membership
+    /// ([`VaultPaths::device_membership_files`]) into a new, uniquely named
+    /// `vault/displaced/<stamp>/` directory, and return it (`None` when none
+    /// is present). Each file is moved with one `rename` within the vault
+    /// directory, so a symlink moves as the link (its target is untouched)
+    /// and nothing is copied or deleted. When one rename fails the ones
+    /// already made are undone and the error is returned, so the host is
+    /// left as it was.
+    ///
+    /// Refused, with nothing changed, when there is something to move and the
+    /// vault directory itself is a symlink: every rename and every write of the join would then happen
+    /// in the link's target (a shared mount), which is the copy a join must
+    /// never write through ([`Self::vault_dir_is_symlink`]).
+    pub fn move_membership_aside(&self) -> Result<Option<std::path::PathBuf>> {
+        let present: Vec<std::path::PathBuf> = self
+            .paths
+            .device_membership_files()
+            .into_iter()
+            .filter(|path| fs::symlink_metadata(path).is_ok())
+            .collect();
+        if present.is_empty() {
+            return Ok(None);
+        }
+        if self.vault_dir_is_symlink() {
+            return Err(VaultError::Malformed(
+                "the vault directory is a symlink; a join does not move or write files in its \
+                 target. Deploy `umk.json` alone, or replace the link with a directory",
+            ));
+        }
+        let dir = self.new_displaced_dir()?;
+        let mut moved: Vec<(std::path::PathBuf, std::path::PathBuf)> = Vec::new();
+        for from in present {
+            let Some(name) = from.file_name() else {
+                continue;
+            };
+            let to = dir.join(name);
+            if let Err(error) = fs::rename(&from, &to) {
+                for (back_from, back_to) in moved.iter().rev() {
+                    let _ = fs::rename(back_to, back_from);
+                }
+                let _ = fs::remove_dir(&dir);
+                return Err(VaultError::io(&from, error));
+            }
+            moved.push((from, to));
+        }
+        Ok(Some(dir))
+    }
+
+    /// Whether the vault directory (`vault/`) is itself a symbolic link.
+    pub fn vault_dir_is_symlink(&self) -> bool {
+        fs::symlink_metadata(self.paths.vault_dir()).is_ok_and(|meta| meta.file_type().is_symlink())
+    }
+
+    /// Put the files [`Self::move_membership_aside`] moved into `dir` back,
+    /// replacing whatever a failed join wrote in their place. Best effort: it
+    /// runs on an error path that is already being reported.
+    fn restore_displaced(&self, dir: &Path) {
+        for original in self.paths.device_membership_files() {
+            let Some(name) = original.file_name() else {
+                continue;
+            };
+            let moved = dir.join(name);
+            if fs::symlink_metadata(&moved).is_err() {
+                // Not moved: anything at the original path is what the failed
+                // join wrote, and there was nothing there before it.
+                if fs::symlink_metadata(&original).is_ok_and(|meta| meta.is_file()) {
+                    let _ = fs::remove_file(&original);
+                }
+                continue;
+            }
+            let _ = fs::rename(&moved, &original);
+        }
+        let _ = fs::remove_dir(dir);
+    }
+
+    /// Create a new, owner-only directory under `vault/displaced/`, named by
+    /// the current UTC time (`20261120T101500Z`), with a `-<n>` suffix when
+    /// that name is taken. `create_dir` fails on an existing name, so two
+    /// moves never share a directory.
+    fn new_displaced_dir(&self) -> Result<std::path::PathBuf> {
+        let parent = self.paths.displaced_dir();
+        create_dir_private(&parent)?;
+        let stamp = displaced_stamp(std::time::SystemTime::now());
+        for attempt in 0u32..1000 {
+            let name = if attempt == 0 {
+                stamp.clone()
+            } else {
+                format!("{stamp}-{attempt}")
+            };
+            let dir = parent.join(name);
+            match fs::create_dir(&dir) {
+                Ok(()) => {
+                    create_dir_private(&dir)?;
+                    return Ok(dir);
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(VaultError::io(&dir, error)),
+            }
+        }
+        Err(VaultError::io(
+            &parent,
+            std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "no free name for a displaced vault directory",
+            ),
+        ))
     }
 
     /// Seal `plaintext` for one enrolled device without storing it anywhere:
@@ -2168,6 +2376,19 @@ impl Vault {
         if self.is_initialized() && self.is_device() {
             return Err(VaultError::AlreadyExists);
         }
+        self.save_pending_enrollment_beside_foreign_vault(pending)
+    }
+
+    /// [`save_pending_enrollment`](Self::save_pending_enrollment) for a host
+    /// whose `this-device.json` the caller has found **not** to be this
+    /// device's own ([`Self::opens_as_this_device`] is false): a whole vault
+    /// directory deployed from another host, which the join will move aside
+    /// ([`Self::join_with_grant_moving_aside`], `specs/Self-Hosted-Fleet.md`
+    /// §3.2.2). The request is saved beside it, and nothing of it changes.
+    pub fn save_pending_enrollment_beside_foreign_vault(
+        &self,
+        pending: &PendingDeviceEnrollment,
+    ) -> Result<()> {
         self.ensure_vault_dir()?;
         let json = serde_json::to_vec_pretty(pending)?;
         write_private(&self.paths.pending_enrollment_file(), &json)
@@ -2308,6 +2529,31 @@ fn create_dir_private(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// `YYYYMMDDTHHMMSSZ` for `at`, in UTC: the name of a `vault/displaced/`
+/// directory, sortable and readable. Computed from the Unix time with the
+/// civil-from-days algorithm (<https://howardhinnant.github.io/date_algorithms.html#civil_from_days>),
+/// so the crate needs no calendar dependency.
+fn displaced_stamp(at: std::time::SystemTime) -> String {
+    let secs = at.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let days = i64::try_from(secs / 86_400).unwrap_or(0);
+    let rem = secs % 86_400;
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}{month:02}{day:02}T{:02}{:02}{:02}Z",
+        rem / 3_600,
+        (rem % 3_600) / 60,
+        rem % 60
+    )
+}
+
 /// Atomically write `data` to `path` with owner-only (0600) permissions on Unix
 /// (write to a temp sibling then rename), mirroring `ah-credentials` storage.
 fn write_private(path: &Path, data: &[u8]) -> Result<()> {
@@ -2354,4 +2600,26 @@ fn write_private(path: &Path, data: &[u8]) -> Result<()> {
     }
     fs::rename(&tmp, path).map_err(|e| VaultError::io(path, e))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod displaced_stamp_tests {
+    use super::displaced_stamp;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    /// The name of a `vault/displaced/` directory is the UTC time of the move,
+    /// computed without a calendar dependency: check it on known instants,
+    /// a leap day among them.
+    #[test]
+    fn the_stamp_is_the_utc_time_of_the_move() {
+        assert_eq!(displaced_stamp(UNIX_EPOCH), "19700101T000000Z");
+        assert_eq!(
+            displaced_stamp(UNIX_EPOCH + Duration::from_secs(1_795_169_707)),
+            "20261120T101507Z"
+        );
+        assert_eq!(
+            displaced_stamp(UNIX_EPOCH + Duration::from_secs(951_868_799)),
+            "20000229T235959Z"
+        );
+    }
 }

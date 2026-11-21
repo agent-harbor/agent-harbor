@@ -143,7 +143,6 @@ These are computed at build time and don't need manual updates:
 
 - **Git tags**: `vX.Y.Z` format, created via `just create-version-tag`
 - **Package versions**: Derived from git tags via `git describe --tags`
-- **Docker image tags**: Same as git tag version
 
 ## Version Bump Commands
 

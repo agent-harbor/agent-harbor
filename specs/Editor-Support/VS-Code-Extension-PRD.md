@@ -127,7 +127,7 @@ VS Code-specific affordances:
 
 ### Reply input [status:proposed]
 
-Pinned to the bottom of the sidebar when the focused task is in a state that accepts user replies (`needs input`, `feedback requested`, or `running` with no blocking question). Multiline, with `Cmd/Ctrl+Enter` to submit. Same voice-input modes the WebUI Input Required Modal supports (click-to-talk, hold-to-talk, always-on) — implemented via the webview's `getUserMedia` plus a streaming transcription call back to the daemon. [status:proposed]
+Pinned to the bottom of the sidebar when the focused task is in a state that accepts user replies (`needs input`, `feedback requested`, or `running` with no blocking question). Multiline, with `Cmd/Ctrl+Enter` to submit. Voice input in the modes the WebUI offers (click-to-talk, hold-to-talk, always-on), through the webview's `getUserMedia` and the daemon's transcription endpoint. The ASR prompt and the anchors come from the editor: the identifiers in the visible ranges of the visible editors, and the cursor and selection (`TextEditor.visibleRanges`, `TextEditor.selection`), or gaze context when enabled ([Eye Tracking](../Eye-Tracking.md)). What was understood is shown as a read-back in the reply input, corrections marked, and sent only on OK ([Voice Read-Back](../Voice-Read-Back.md)). (`TextEditor.visibleRanges` and `TextEditor.selection`: <https://code.visualstudio.com/api/references/vscode-api#TextEditor>; approved 2026-11-21 by Zahary Karadjov.) [status:proposed]
 
 ## Task Entry Flow
 

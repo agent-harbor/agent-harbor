@@ -10,7 +10,9 @@
 # managed layer). What it declares is Self-Hosted-Fleet.md §3.2.1: a
 # `[servers.<name>]` entry with `enroll = true`, `auth_mode = "api_key"` and
 # `api_key_file`, plus `[daemon] autostart = true`, which together make the
-# standard per-user daemon sign in and stay enrolled with no `ah login`.
+# standard per-user daemon sign in and stay enrolled with no `ah login`; and,
+# with `join_vault = true` (§3.2.2), join the vault the account's other
+# machines share, waiting only for the approval on a trusted device.
 #
 # The file holds paths only. The API key and the vault passphrase stay in the
 # files those paths name, which the deployment's secret manager provides
@@ -77,6 +79,43 @@ rec {
             Keep this host enrolled with the server as an executor
             (`enroll = true`, Self-Hosted-Fleet.md §3.2.1). When false the entry
             is only a catalog entry that `ah` commands can sign in to.
+          '';
+        };
+
+        joinVault = mkOption {
+          type = types.bool;
+          default = false;
+          description = ''
+            Make this host a device of the vault the account's other machines
+            share, through this server's enrollment relay (`join_vault = true`,
+            Self-Hosted-Fleet.md §3.2.2). The per-user daemon posts the
+            request and shows its fingerprint in `ah login status` and its
+            log; approving it on a trusted device
+            (`ah credentials device approve <FINGERPRINT>`) is the only manual
+            step. At most one server may set it, and it needs
+            `vaultPassphraseFile`: the passphrase this device protects its
+            vault with.
+          '';
+        };
+
+        vaultFingerprint = mkOption {
+          type = types.nullOr types.str;
+          default = null;
+          example = "ABCD:EF01:2345:6789";
+          description = ''
+            The vault fingerprint the grant must carry (`vault_fingerprint`),
+            as `ah credentials device list` shows it on a trusted device. A
+            grant from another vault is then refused. Only with `joinVault`.
+          '';
+        };
+
+        deviceName = mkOption {
+          type = types.nullOr types.str;
+          default = null;
+          example = "builder";
+          description = ''
+            The name this device posts its vault enrollment request with
+            (`device_name`); the host name when null. Only with `joinVault`.
           '';
         };
 
@@ -154,11 +193,24 @@ rec {
       // lib.optionalAttrs (servers != { }) {
         servers = lib.mapAttrs (
           _: server:
-          lib.recursiveUpdate server.settings {
-            inherit (server) url enroll;
-            auth_mode = "api_key";
-            api_key_file = server.apiKeyFile;
-          }
+          lib.recursiveUpdate server.settings (
+            {
+              inherit (server) url enroll;
+              auth_mode = "api_key";
+              api_key_file = server.apiKeyFile;
+            }
+            // lib.optionalAttrs server.joinVault (
+              {
+                join_vault = true;
+              }
+              // lib.optionalAttrs (server.vaultFingerprint != null) {
+                vault_fingerprint = server.vaultFingerprint;
+              }
+              // lib.optionalAttrs (server.deviceName != null) {
+                device_name = server.deviceName;
+              }
+            )
+          )
         ) servers;
       }
     );
@@ -189,6 +241,32 @@ rec {
         problems = secretPathProblems server.apiKeyFile;
       }
     ) declaration.servers;
+
+  /**
+    The assertions on a declaration's vault join (Self-Hosted-Fleet.md
+    §3.2.2), option names prefixed with `prefix`: at most one server joins,
+    a join needs the passphrase file, and the pin and device name are only
+    meaningful with a join.
+  */
+  vaultJoinAssertions =
+    prefix: declaration:
+    let
+      joining = lib.attrNames (lib.filterAttrs (_: server: server.joinVault) declaration.servers);
+    in
+    [
+      {
+        assertion = builtins.length joining <= 1;
+        message = "${prefix}.servers.{${lib.concatStringsSep "," joining}}.joinVault: at most one server may set joinVault; a host joins one vault.";
+      }
+      {
+        assertion = joining == [ ] || declaration.vaultPassphraseFile != null;
+        message = "${prefix}.servers.${lib.concatStringsSep "," joining}.joinVault needs ${prefix}.vaultPassphraseFile: the passphrase this device protects the joined vault with.";
+      }
+    ]
+    ++ lib.mapAttrsToList (name: server: {
+      assertion = server.joinVault || (server.vaultFingerprint == null && server.deviceName == null);
+      message = "${prefix}.servers.${name}.vaultFingerprint and .deviceName apply only with ${prefix}.servers.${name}.joinVault = true.";
+    }) declaration.servers;
 
   /**
     One module assertion per secret path of a declaration: absolute, outside

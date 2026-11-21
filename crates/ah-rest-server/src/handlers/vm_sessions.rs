@@ -1775,6 +1775,7 @@ async fn record_vm_session_state(
                 manager_request: None,
                 provisioned_workspace_cleanup: None,
                 session: Session {
+                    cost: None,
                     id: session_id.to_string(),
                     org_id: tenant_id_for_session_metadata(org_id),
                     project_id: project_id.map(ToString::to_string),
@@ -3311,6 +3312,7 @@ fn execute_agent_request_for_launch(
         credential_projection: None,
         output_files: req.output_files.clone(),
         prompt_snapshot: None,
+        session_deadline_unix: None,
     }
 }
 

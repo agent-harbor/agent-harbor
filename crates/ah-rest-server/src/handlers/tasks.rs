@@ -190,6 +190,7 @@ pub(crate) fn hosted_task_session(
         manager_request: request.manager.clone(),
         provisioned_workspace_cleanup: None,
         session: Session {
+            cost: None,
             id: session_id.clone(),
             org_id: request.org_id.clone(),
             project_id: request.project_id.clone(),
@@ -591,6 +592,7 @@ async fn create_executor_startup_anchor_session(
         manager_request: request.manager.clone(),
         provisioned_workspace_cleanup: None,
         session: Session {
+            cost: None,
             id: session_id.clone(),
             org_id: request.org_id.clone(),
             project_id: request.project_id.clone(),
@@ -1124,23 +1126,60 @@ pub(crate) fn validate_manager_feed(
     Ok(())
 }
 
-/// Refuse a sandbox posture the launch could not enforce: a read-only
-/// workspace for an agent launched as `ah acp client`, whose flags carry no
-/// sandbox posture (`executor::sandbox_posture_cli_args`). Accepting it would
-/// run the agent with a writable workspace the task asked to be read-only.
+/// Refuse a sandbox posture the launch could not enforce. An agent launched
+/// as `ah acp client` gets no sandbox posture from its flags
+/// (`executor::sandbox_posture_cli_args`), so a read-only workspace, a hidden
+/// path or a read-only path would be dropped for it. A hidden path is hidden
+/// by the static posture alone, so `blacklist-paths` needs `mode: static`.
+/// Each `blacklist-paths` and `ro-paths` entry must name one absolute
+/// directory (`ah_config_types::sandbox::sandbox_path_entry_problem`).
+/// Accepting any of these would run the agent with less confinement than the
+/// task asked for.
 pub(crate) fn validate_sandbox_posture(request: &CreateTaskRequest) -> ServerResult<()> {
-    let read_only_workspace = request
-        .sandbox
-        .as_ref()
-        .is_some_and(|sandbox| sandbox.read_only_workspace == Some(true));
-    if !read_only_workspace {
+    let Some(sandbox) = request.sandbox.as_ref() else {
         return Ok(());
+    };
+    for (key, entries) in [
+        ("blacklist-paths", &sandbox.blacklist_paths),
+        ("ro-paths", &sandbox.ro_paths),
+    ] {
+        for entry in entries {
+            if let Some(problem) = ah_config_types::sandbox::sandbox_path_entry_problem(key, entry)
+            {
+                return Err(ServerError::BadRequest(problem));
+            }
+        }
     }
+    if !sandbox.blacklist_paths.is_empty()
+        && sandbox.mode != Some(ah_rest_api_contract::SandboxMode::Static)
+    {
+        return Err(ServerError::BadRequest(
+            "sandbox.blacklist-paths needs sandbox.mode \"static\": the dynamic posture hides nothing"
+                .to_string(),
+        ));
+    }
+    let asked: Vec<&str> = [
+        (
+            sandbox.read_only_workspace == Some(true),
+            "sandbox.read-only-workspace",
+        ),
+        (
+            !sandbox.blacklist_paths.is_empty(),
+            "sandbox.blacklist-paths",
+        ),
+        (!sandbox.ro_paths.is_empty(), "sandbox.ro-paths"),
+    ]
+    .into_iter()
+    .filter_map(|(set, key)| set.then_some(key))
+    .collect();
+    let Some(first) = asked.first() else {
+        return Ok(());
+    };
     if let Some(agent) = request.agents.iter().find(|agent| {
         agent.acp_stdio_launch_command.is_some() || agent.agent.software == AgentSoftware::Acp
     }) {
         return Err(ServerError::BadRequest(format!(
-            "sandbox.read-only-workspace is not supported for agent '{}' launched over ACP",
+            "{first} is not supported for agent '{}' launched over ACP",
             agent.agent.software.cli_arg()
         )));
     }
@@ -3060,8 +3099,14 @@ pub async fn stream_task_events(
     }
 
     let mut history = Vec::new();
+    let mut keys = Vec::new();
     for (session_order, session_id) in session_ids.iter().enumerate() {
-        for event in load_session_events(&state, session_id).await {
+        let events = load_session_events(&state, session_id).await;
+        // Each session's events are ordered by its own history's keys (a
+        // seconds-era budget event is ordered by its millisecond time), then
+        // the sessions are interleaved by them.
+        keys.extend(crate::handlers::sessions::chronological_keys(&events));
+        for event in events {
             history.push(TaskScopedSessionEvent {
                 task_id: task_id.clone(),
                 session_id: session_id.clone(),
@@ -3070,7 +3115,9 @@ pub async fn stream_task_events(
             });
         }
     }
-    history.sort_by_key(|event| (event.event.timestamp(), event.session_order));
+    let mut keyed: Vec<(u64, TaskScopedSessionEvent)> = keys.into_iter().zip(history).collect();
+    keyed.sort_by_key(|(key, event)| (*key, event.session_order));
+    let history: Vec<TaskScopedSessionEvent> = keyed.into_iter().map(|(_, event)| event).collect();
 
     let after = query.get("after").and_then(|value| value.parse::<usize>().ok()).unwrap_or(0);
     let live_cursor = Arc::new(AtomicUsize::new(history.len()));
@@ -6038,6 +6085,75 @@ mod tests {
             validate_sandbox_posture(&request).is_ok(),
             "nothing to enforce"
         );
+    }
+
+    /// `blacklist-paths` and `ro-paths` are accepted only where the launch can
+    /// enforce them: `blacklist-paths` in the static posture (the dynamic one
+    /// hides nothing), neither for an agent launched over ACP, and each entry an
+    /// absolute directory. Before, `blacklist-paths` was accepted whatever it
+    /// held and never reached the sandbox.
+    #[test]
+    fn hidden_and_read_only_paths_are_refused_where_they_could_not_be_enforced() {
+        let static_sandbox =
+            |blacklist: &[&str], ro: &[&str]| ah_rest_api_contract::SandboxConfig {
+                mode: Some(ah_rest_api_contract::SandboxMode::Static),
+                blacklist_paths: blacklist.iter().map(|s| s.to_string()).collect(),
+                ro_paths: ro.iter().map(|s| s.to_string()).collect(),
+                ..Default::default()
+            };
+        let refusal = |request: &CreateTaskRequest| match validate_sandbox_posture(request) {
+            Err(ServerError::BadRequest(message)) => message,
+            other => panic!("expected a 400, got {other:?}"),
+        };
+        let mut request = minimal_create_task_request();
+        request.agents = vec![test_agent_choice(AgentSoftware::Claude)];
+        request.sandbox = Some(static_sandbox(
+            &["/srv/traces", "/home/operator"],
+            &["/srv/traces/own"],
+        ));
+        assert!(
+            validate_sandbox_posture(&request).is_ok(),
+            "the positive control"
+        );
+
+        request.sandbox.as_mut().expect("sandbox").mode =
+            Some(ah_rest_api_contract::SandboxMode::Dynamic);
+        assert!(
+            refusal(&request).contains("static"),
+            "a dynamic posture hides nothing"
+        );
+        request.sandbox.as_mut().expect("sandbox").mode = None;
+        assert!(
+            refusal(&request).contains("static"),
+            "the default posture is dynamic"
+        );
+
+        for (blacklist, ro, expected) in [
+            (&["~/.ssh"][..], &[][..], "not an absolute path"),
+            (&["/srv/../etc"][..], &[][..], "'..'"),
+            (&[][..], &["relative"][..], "sandbox.ro-paths"),
+            (&["/"][..], &[][..], "root directory"),
+        ] {
+            request.sandbox = Some(static_sandbox(blacklist, ro));
+            let message = refusal(&request);
+            assert!(
+                message.contains(expected),
+                "{blacklist:?} {ro:?}: {message}"
+            );
+        }
+
+        request.sandbox = Some(ah_rest_api_contract::SandboxConfig {
+            ro_paths: vec!["/srv/traces/own".to_string()],
+            ..Default::default()
+        });
+        assert!(
+            validate_sandbox_posture(&request).is_ok(),
+            "ro-paths work in either posture"
+        );
+        request.agents = vec![test_agent_choice(AgentSoftware::Acp)];
+        assert!(refusal(&request).contains("sandbox.ro-paths is not supported"));
+        request.sandbox = Some(static_sandbox(&["/srv/traces"], &[]));
+        assert!(refusal(&request).contains("sandbox.blacklist-paths is not supported"));
     }
 
     fn write_matching_task_config(

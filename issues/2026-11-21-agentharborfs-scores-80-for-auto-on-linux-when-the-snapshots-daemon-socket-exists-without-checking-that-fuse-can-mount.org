@@ -1,0 +1,52 @@
+#+TITLE: AgentHarborFS scores 80 for =auto= on Linux when the snapshots daemon socket exists, without checking that FUSE can mount
+
+* Issue
+  :PROPERTIES:
+  :status: open (fix planned in WA3g, milestones/2026-10-06-Workspace-and-Execution-Profiles.milestones.org; filed with the G6 v5 approval of Zahary Karadjov, 2026-11-21)
+  :recorded: 2026-11-21
+  :observed_in: source read at agent-harbor @ origin/agents 2df97e48e4b1; reproduced with release ah 0.6.17 (G6 v1 §2.6)
+  :area: crates/ah-fs-snapshots/src/agentharborfs.rs (detect_capabilities, Linux)
+  :END:
+
+* Observed
+  =AgentHarborFsProvider::detect_capabilities= on Linux, with the experimental
+  flag set and no mount containing the path, scores 80 on
+  =DaemonClient::new().socket_exists()= alone (=agentharborfs.rs:1485-1495=).
+  It does not check =/dev/fuse= or the mount capability. In an unprivileged
+  container with a reachable snapshots daemon, =--fs-snapshots auto= picks
+  AgentHarborFS (FUSE) over Git (10). The session then fails after 15 s with
+  "mount did not become ready".
+
+* Expected
+  FS-Snapshots-Overview.md § Provider Selection (Auto), item 3: AgentHarborFS
+  "scores as preferred when its host can be brought up for the path, and below
+  Git otherwise". The operator's D6 decision states it precisely: 80 only when
+  the daemon is reachable, the FUSE host binary resolves, and the daemon can
+  mount (=/dev/fuse= opens read-write, plus =CAP_SYS_ADMIN= in its user
+  namespace or a working =fusermount3=). Otherwise 5, so =auto= selects Git.
+  The notes say why: "FUSE host cannot be brought up: /dev/fuse missing".
+
+* Fix plan (test first)
+  1. *Unit test first.* Add a =FuseHostReadiness= probe trait with a
+     production implementation and a test implementation, and assert:
+     - daemon reachable, =/dev/fuse= absent → 5, with the note;
+     - daemon reachable, =/dev/fuse= present but not openable → 5;
+     - all three conditions hold → 80;
+     - daemon absent → 5.
+
+     The fake probe is justified in the test header: an unprivileged CI
+     runner cannot add or remove =/dev/fuse= on demand.
+  2. *Integration test.* In an unprivileged container with no =/dev/fuse= and
+     a real daemon socket, on a host, =ah branch create --fs-snapshots auto=
+     selects Git and succeeds, and =ah health= lists AgentHarborFS with the
+     note.
+  3. *Implementation.*
+     - The probe opens =/dev/fuse= =O_RDWR= itself, then asks the daemon
+       whether it can mount. Add that query to the daemon if it has none: the
+       daemon runs with different privileges, so the CLI's view is not enough.
+     - The 15-s wait stays as the error path for a named provider.
+  4. *Interaction.* Inside a devcontainer and a VM guest, the shared selector
+     never asks the FUSE score for =auto=: devcontainers use interpose, Linux
+     guests use Btrfs or ZFS. This fix therefore governs hosts and system
+     containers, which follow the host rules. A named =agentharborfs-fuse=
+     gets the notes in its error.

@@ -268,7 +268,7 @@ a simple, task-focused design with two main areas:
     - **Click to talk**: Press a microphone button to start recording, press again to stop and send
     - **Hold to talk**: Press and hold the microphone button to record, release to stop and send
     - **Always on**: Microphone continuously listens while the modal is open; silence detection auto-segments utterances
-    - The voice mode selector is shown in the modal header. Spoken input is transcribed and sent to the active task as text. The audio goes through the domain error correction pipeline described in [Voice-Channel.md](Voice-Channel.md) — which uses the Semantic Index and the currently visible screen context to improve speech-to-text accuracy.
+    - The voice mode selector is shown in the modal header. Spoken input is transcribed and sent to the active task as text. The audio goes through the domain error correction pipeline described in [Voice Transcription](Voice-Transcription.md) — which uses the Semantic Index and the currently visible screen context to improve speech-to-text accuracy. On the task-details page, which carries this voice input now, it is read back for confirmation before it is sent ([WebUI-Task-Details-Page.md](WebUI-Task-Details-Page.md)).
   - **Level-triggered**: Feedback requests persist until answered or dismissed. They are not transient notifications — they remain visible across page loads and browser sessions.
 
   ##### Task Card Input States
@@ -1293,12 +1293,24 @@ in parts M12a to M12d).
 
 The WebUI offers the features of the TUI session viewer's status row
 ([Session-Viewer-Status-Bar.md](Session-Viewer-Status-Bar.md), SVSB) with
-similar interaction. They are chips in the task details page's info row
-([Header model](WebUI-Task-Details-Page.md#header-model-shared-by-tdp-areq2-5-6-8-9)),
-in the status row's order after the halts and changes chips (cost, spending
-rate, runway, then context); a chip opens a popup anchored to it, which closes
-on `Esc` or a click outside and is operable from the keyboard; the chips wrap
-with the rest of the info row and never overlap (TDP-AREQ9). A requirement here
+similar interaction. They are chips in the centre group of the instructions card's bottom row, in
+the order the group draws them: the model segment, then the cost, the spending
+rate, the runway (when the account service runs) and the context, then the halts
+and changes chips. A chip opens a popup anchored to it, which closes on `Esc` or
+a click outside and is operable from the keyboard. The group is laid out by
+container queries on the card, so the chips give way as the card narrows
+(measured from `InstructionsCard.tsx` and `StatusRowChips.tsx`; the card's width
+is the container's, not the window's):
+
+- **Below 540 px** the whole centre group is not drawn: no cost, rate, runway,
+  context, halts or changes chip shows in the card.
+- **From 540 px** the group is drawn; the spending-rate chip is drawn only from
+  600 px, so between 540 and 599 px the cost, runway and context chips show
+  without it.
+- **From 740 px** the halts chip is drawn, and **from 960 px** the changes chip.
+
+Within the drawn group the chips sit in one row that does not wrap, and no two
+drawn chips overlap where the card is at least 540 px wide. A requirement here
 **references** the SVSB and
 [LLM-Request-Capture.md](LLM-Request-Capture.md) (LRC) requirements for what is
 shown and defines no figure: labels, the `~` mark, thresholds and colors,
@@ -1361,6 +1373,27 @@ section describes; confirming sends
 shows the button disabled with its reason. _Observed_: choosing another account
 and confirming moves the session's next request to it.
 
+How the task details page delivers it (M12c), approved by the operator on
+2026-11-20: the session's account is the `account` of the latest
+`llm_usage` record (by `completedAtMs`) of the session's event stream, as the
+TUI's is of its usage records, and the chip is shown once
+`GET /api/v1/account-limits` lists that account and a window of it has a reset
+ahead. The page reads the limits when the account becomes known, when the popup
+opens, after a switch and every 30 seconds (the interval SVSB § Runway states
+for the viewer; the operator approved this as the one exception to the
+WebUI's no-polling rule, for the limits only, and the page's other chips do
+not poll), keeps the last answer when
+a read fails and says so in the popup, and counts the chip down against the
+browser's clock between reads. Opening the popup also reads
+`GET /api/v1/account-picker?agent=<the account's agent>&sessionId=<id>` for the
+alternates, the picker's items and the `pinned` flag, and opening the picker
+asks for the context breakdown whose cost the confirmation states. The
+confirmation shows the picker's item, the two lines of the TUI's confirmation
+and the actions Confirm and Back, with the focus on Confirm; a refusal is worded
+as the TUI words it and shown under the button. Where the session's account
+comes from is an open question
+([the issue](../issues/2026-11-20-the-webui-learns-the-session-account-of-the-runway-chip-from-replayed-usage-records-because-no-route-serves-it.org)).
+
 <a id="webui-account-picker"></a>
 
 ###### WPAR-AREQ4: The account picker, in Switch Account and at task launch
@@ -1403,7 +1436,7 @@ chip of item 3.
    [`SessionUsageSummary`](REST-Service/API.md#session-usage-summary): once at
    `GET /api/v1/sessions/{id}/usage-summary`, and as it changes over a
    dedicated Server-Sent Events stream,
-   [`GET /api/v1/sessions/{id}/usage-summary/stream`](REST-Service/API.md#session-usage-summary-stream).
+   the `detail` level of [`GET /api/v1/sessions/{id}/watch`](REST-Service/API.md#session-watch-streams).
    The chips and the popup's usage rows are drawn from that stream; the page
    does not poll. The stream is separate from the session event stream: its
    frames are never persisted, never enter the session's AHR recording or any

@@ -424,6 +424,7 @@ timeline:
             }]),
             unstable: None,
             models: None,
+            real_time: None,
         };
 
         let scenario = Scenario {
@@ -465,6 +466,7 @@ timeline:
             }]),
             unstable: None,
             models: None,
+            real_time: None,
         };
 
         let invalid_scenario = Scenario {
@@ -498,6 +500,7 @@ timeline:
             mcp_servers: None,
             unstable: Some(false),
             models: None,
+            real_time: None,
         };
 
         let scenario_without_unstable = Scenario {
@@ -533,6 +536,7 @@ timeline:
             mcp_servers: None,
             unstable: Some(true),
             models: None,
+            real_time: None,
         };
 
         let scenario_with_unstable = Scenario {
@@ -801,6 +805,7 @@ timeline:
             mcp_servers: None,
             unstable: None,
             models: None,
+            real_time: None,
         };
 
         let scenario_with_baseline = Scenario {
@@ -847,6 +852,7 @@ timeline:
             mcp_servers: None,
             unstable: None,
             models: None,
+            real_time: None,
         };
 
         // This should fail - image content in user input without image capability
@@ -938,6 +944,7 @@ timeline:
             }]),
             unstable: None,
             models: None,
+            real_time: None,
         };
 
         let scenario = Scenario {
@@ -978,6 +985,7 @@ timeline:
             }]),
             unstable: None,
             models: None,
+            real_time: None,
         };
 
         let scenario_no_http = Scenario {
@@ -1025,6 +1033,7 @@ timeline:
                 mcp_servers: None,
                 unstable: None,
                 models: None,
+                real_time: None,
             }),
             timeline: vec![],
             rules: None,
@@ -1053,6 +1062,7 @@ timeline:
                 mcp_servers: None,
                 unstable: None,
                 models: None,
+                real_time: None,
             }),
             timeline: vec![
                 TimelineEvent::SessionStart {
@@ -1090,6 +1100,7 @@ timeline:
                 mcp_servers: None,
                 unstable: None,
                 models: None,
+                real_time: None,
             }),
             timeline: vec![
                 TimelineEvent::SessionStart {
@@ -1197,6 +1208,7 @@ timeline:
             mcp_servers: None,
             unstable: Some(true),
             models: None,
+            real_time: None,
         };
 
         // Valid scenario with supported content types in user input
@@ -1309,6 +1321,7 @@ timeline:
                 mcp_servers: None,
                 unstable: None,
                 models: None,
+                real_time: None,
             }),
             timeline: vec![
                 TimelineEvent::LlmResponse {
@@ -1384,6 +1397,7 @@ timeline:
                 mcp_servers: None,
                 unstable: None,
                 models: None,
+                real_time: None,
             }),
             timeline: vec![
                 TimelineEvent::Status {

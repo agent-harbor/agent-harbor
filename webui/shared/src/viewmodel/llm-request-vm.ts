@@ -14,6 +14,7 @@
  */
 
 import type { LlmRequestEvent } from '../api.js';
+import { modelLabel } from '../lib/model-display-name.js';
 
 // =============================================================================
 // Types
@@ -52,36 +53,15 @@ export function getDisplayMode(isSessionTied: boolean): DisplayMode {
 }
 
 /**
- * Extract short model name from full model ID.
+ * The model's name as the card shows it: the one mapping
+ * (`modelLabel`, assets/model-names.json), the full id in the tooltip.
  *
- * Examples:
- * - "claude-opus-4-20250514" → "opus-4"
- * - "claude-3-5-sonnet-20241022" → "3-5-sonnet"
- * - "gpt-4o-2024-08-06" → "gpt-4o"
- * - "unknown-model" → "unknown-model"
+ * - "claude-opus-4-20250514" → "Opus 4"
+ * - "claude-3-5-sonnet-20241022" → "Sonnet 3.5"
+ * - "gpt-4o-2024-08-06" → "GPT-4o"
  */
 export function shortModelName(model: string): string {
-  if (!model) return '';
-
-  // Claude models: strip "claude-" prefix and date suffix
-  const claudeMatch = model.match(/^claude-(.+?)(?:-\d{8})?$/);
-  if (claudeMatch?.[1]) {
-    return claudeMatch[1];
-  }
-
-  // GPT models: strip date suffix but keep "gpt-" prefix
-  const gptMatch = model.match(/^(gpt-.+?)(?:-\d{4}-\d{2}-\d{2})?$/);
-  if (gptMatch?.[1]) {
-    return gptMatch[1];
-  }
-
-  // Other models with date suffix (YYYY-MM-DD or YYYYMMDD)
-  const dateSuffixMatch = model.match(/^(.+?)(?:-\d{4}(?:-\d{2}-\d{2}|\d{4}))?$/);
-  if (dateSuffixMatch?.[1] && dateSuffixMatch[1] !== model) {
-    return dateSuffixMatch[1];
-  }
-
-  return model;
+  return modelLabel(model);
 }
 
 // =============================================================================

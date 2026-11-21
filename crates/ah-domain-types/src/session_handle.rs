@@ -238,9 +238,11 @@ pub fn this_host_qualifier() -> String {
     qualifier_from_device_name(&named.or_else(host_name).unwrap_or_default())
 }
 
-/// The operating system's host name.
+/// The operating system's host name, trimmed; `None` when it is unknown or
+/// empty. Shared by every reader of the bare machine name (the session
+/// handle's `host` qualifier, the TUI's `{local_host}` placeholder).
 #[cfg(unix)]
-fn host_name() -> Option<String> {
+pub fn host_name() -> Option<String> {
     let mut buffer = [0u8; 256];
     // SAFETY: the buffer is valid for its whole length, and gethostname(2)
     // writes at most that many bytes. POSIX leaves termination unspecified on
@@ -258,9 +260,9 @@ fn host_name() -> Option<String> {
 }
 
 /// The operating system's host name (Windows sets `COMPUTERNAME` for every
-/// process).
+/// process). See the Unix variant.
 #[cfg(not(unix))]
-fn host_name() -> Option<String> {
+pub fn host_name() -> Option<String> {
     std::env::var("COMPUTERNAME")
         .ok()
         .map(|name| name.trim().to_string())

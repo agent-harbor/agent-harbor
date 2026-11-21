@@ -9,7 +9,8 @@
  * (`crates/ah-tui/src/view_model/account_picker.rs`), an instance of the
  * picker dialog of specs/TUI-PRD.md (TPK-AREQ1 to TPK-AREQ5): a fuzzy filter
  * at the top, arrows / `j` / `k` / `Enter` / `Esc` and the mouse, disabled
- * items with their reason, and (here, at task launch) no confirm step.
+ * items with their reason, and an optional confirm step (TPK-AREQ5): the launch
+ * options' Account rows have none, the account popup's Switch Account has one.
  *
  * **What lives here and what does not.** The items, their order, the
  * strategies on offer and every reason an account is disabled are the
@@ -286,11 +287,29 @@ export interface AccountPickerConfig {
   onChoose?: (choice: AccountPickerChoice) => void;
   /** The dialog was dismissed without choosing. */
   onClose?: () => void;
+  /**
+   * The confirm step (TPK-AREQ5): the lines of text it shows for the item that
+   * was chosen (the account switch's target and cost). Present: choosing an
+   * item does not complete the choice but shows the item's name, these lines
+   * and the two actions Confirm and Back; only Confirm calls `onChoose`. It is
+   * read each time the confirmation is drawn, so a line that changes while the
+   * confirmation shows (`counting...` becoming a figure) is redrawn
+   * ({@link AccountPickerVM.refresh}). Absent: choosing completes at once
+   * (ACCP-AREQ2).
+   */
+  confirmLines?: (row: AccountPickerRow) => string[];
+}
+
+/** The confirm step as it shows: the chosen row and the text the instance supplies. */
+export interface AccountPickerConfirmation {
+  row: AccountPickerRow;
+  lines: string[];
 }
 
 /**
- * The account picker's state: items, filter, highlight, focus. It has no
- * confirm step (ACCP-AREQ2): choosing completes the choice at once.
+ * The account picker's state: items, filter, highlight, focus, and the confirm
+ * step when its instance has one (`confirmLines`): without it choosing
+ * completes the choice at once (ACCP-AREQ2).
  */
 export class AccountPickerVM {
   private readonly config: AccountPickerConfig;
@@ -303,9 +322,56 @@ export class AccountPickerVM {
   private loadStatus: AccountPickerStatus = 'loading';
   private loadError: string | null = null;
   private pinnedAccount = false;
+  /** The id of the row whose confirm step shows. */
+  private confirmingId: string | null = null;
 
   constructor(config: AccountPickerConfig) {
     this.config = config;
+  }
+
+  // -- The confirm step (TPK-AREQ5) -----------------------------------------
+
+  /** Whether the instance has a confirm step. */
+  get hasConfirmStep(): boolean {
+    return this.config.confirmLines !== undefined;
+  }
+
+  /** The confirm step while it shows: the chosen row and its text; `null` otherwise. */
+  get confirming(): AccountPickerConfirmation | null {
+    if (this.confirmingId === null) return null;
+    const row = this.allRows.find(candidate => candidate.id === this.confirmingId);
+    if (!row) return null;
+    return { row, lines: this.config.confirmLines?.(row) ?? [] };
+  }
+
+  /**
+   * Completes the choice shown in the confirm step: the only way a choice is
+   * reported on an instance with one. Returns whether it was.
+   */
+  confirm(): boolean {
+    const confirmation = this.confirming;
+    if (!confirmation) return false;
+    this.confirmingId = null;
+    this.config.onChoose?.(confirmation.row.choice);
+    this.notify();
+    return true;
+  }
+
+  /**
+   * Back: the list again, with the filter and the highlight as they were
+   * (neither is touched while the confirmation shows). Returns whether the
+   * confirm step was showing.
+   */
+  back(): boolean {
+    if (this.confirmingId === null) return false;
+    this.confirmingId = null;
+    this.notify();
+    return true;
+  }
+
+  /** Redraws: a line of the confirm text changed (the cost arrived). */
+  refresh(): void {
+    this.notify();
   }
 
   // -- Reading --------------------------------------------------------------
@@ -375,14 +441,21 @@ export class AccountPickerVM {
 
   /** The endpoint answered. */
   setItems(items: AccountPickerItems): void {
+    // Items that arrive again (the account switch re-reads them after a switch) keep the
+    // highlighted row, by id, where it still is; the filter is kept as it is.
+    const kept = this.loadStatus === 'ready' ? this.highlightedRow?.id : undefined;
     this.allRows = accountPickerRows(items, (this.config.now ?? Date.now)());
     this.pinnedAccount = items.pinned;
     this.loadStatus = 'ready';
     this.loadError = null;
     this.refilter();
-    const current = this.config.current ? rowIdOfChoice(this.config.current) : undefined;
-    const at = current ? this.visibleRows.findIndex(row => row.id === current) : -1;
+    const wanted = kept ?? (this.config.current ? rowIdOfChoice(this.config.current) : undefined);
+    const at = wanted ? this.visibleRows.findIndex(row => row.id === wanted) : -1;
     this.highlight = at >= 0 ? at : 0;
+    // A confirmation of a row the new items no longer list is gone with it.
+    if (this.confirmingId !== null && !this.allRows.some(row => row.id === this.confirmingId)) {
+      this.confirmingId = null;
+    }
     this.notify();
   }
 
@@ -393,6 +466,7 @@ export class AccountPickerVM {
     this.allRows = [];
     this.visibleRows = [];
     this.highlight = 0;
+    this.confirmingId = null;
     this.notify();
   }
 
@@ -446,17 +520,27 @@ export class AccountPickerVM {
 
   /**
    * Chooses the highlighted row. A disabled row is not chosen (TPK-AREQ4): the
-   * dialog stays open and nothing is reported. Returns whether a choice was made.
+   * dialog stays open and nothing is reported. With a confirm step the row is
+   * not chosen yet either: its confirmation shows and nothing is reported until
+   * {@link confirm} (TPK-AREQ5). Returns whether a choice was made.
    */
   choose(): boolean {
+    if (this.confirmingId !== null) return false;
     const row = this.highlightedRow;
     if (!row || row.disabled) return false;
+    if (this.hasConfirmStep) {
+      this.confirmingId = row.id;
+      this.notify();
+      return false;
+    }
     this.config.onChoose?.(row.choice);
     return true;
   }
 
   /** A click on the row `index`: highlight it and choose it, as `Enter` does. */
   click(index: number): boolean {
+    // While the confirmation shows the list is not on screen: nothing moves.
+    if (this.confirmingId !== null) return false;
     this.setHighlight(index);
     return this.choose();
   }
@@ -486,6 +570,14 @@ export class AccountPickerVM {
    */
   handleKey(event: PickerKeyEvent): boolean {
     if (event.ctrlKey || event.altKey || event.metaKey) return false;
+    // The confirm step (TPK-AREQ5): `Enter` completes the choice, `Esc` is Back (the list as
+    // it was), and the other keys are the browser's (Tab moves between Confirm and Back);
+    // the list and the filter are not on screen, so nothing else moves or types.
+    if (this.confirmingId !== null) {
+      if (event.key === 'Enter') return this.confirm();
+      if (event.key === 'Escape') return this.back();
+      return false;
+    }
     const inList = this.focusedPart === 'list';
     const page = this.config.pageSize ?? 8;
     switch (event.key) {

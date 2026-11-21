@@ -102,7 +102,12 @@ pub async fn run_command(
         LoginCommands::List => crate::enroll::run_list(&paths).await,
         LoginCommands::Status(mut args) => {
             args.json |= json;
-            crate::enroll::run_status(&paths, args).await
+            // Self-Hosted-Fleet.md §3.2.2: the declared vault join's last
+            // pass, read from its status record without the daemon.
+            let vault_join = crate::login::credentials_dir(config)
+                .ok()
+                .and_then(|dir| crate::fleet::vault_join::read_status(&dir));
+            crate::enroll::run_status(&paths, args, vault_join.as_ref()).await
         }
         LoginCommands::Pause(args) => crate::enroll::run_pause(&paths, args).await,
         LoginCommands::Resume(args) => crate::enroll::run_resume(&paths, args).await,
@@ -224,15 +229,15 @@ mod tests {
     //! Parsing of the M6 `ah login` surface, through the real `ah` command
     //! tree (`crate::Cli`), so what is pinned is what a user's argv reaches.
 
-    use clap::Parser as _;
-
     use super::LoginCommands;
-    use crate::{Cli, Commands};
+    use crate::Commands;
 
+    /// `ah login <argv>`, parsed on `ah`'s own parse stack: the whole command
+    /// tree overflows a test thread's on Windows ([`crate::on_ah_main_stack`]).
     fn login(argv: &[&str]) -> Result<crate::login::LoginArgs, clap::Error> {
         let mut full = vec!["ah", "login"];
         full.extend_from_slice(argv);
-        match Cli::try_parse_from(full)?.command {
+        match crate::try_parse_on_ah_main_stack(full)?.command {
             Some(Commands::Login(args)) => Ok(args),
             _ => panic!("`ah login` parsed as another command"),
         }
@@ -470,7 +475,7 @@ mod tests {
         let parse = |argv: &[&str]| {
             let mut full = vec!["ah", "logout"];
             full.extend_from_slice(argv);
-            Cli::try_parse_from(full).map(|cli| match cli.command {
+            crate::try_parse_on_ah_main_stack(full).map(|cli| match cli.command {
                 Some(Commands::Logout(args)) => args,
                 _ => panic!("`ah logout` parsed as another command"),
             })

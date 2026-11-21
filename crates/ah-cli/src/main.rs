@@ -1376,6 +1376,9 @@ async fn run() -> Result<()> {
                     ah_cli::use_cmd::desktop::DesktopCommands::Windows(ref windows_args) => {
                         windows_args.clone().run().await
                     }
+                    ah_cli::use_cmd::desktop::DesktopCommands::FocusWindow(ref args) => {
+                        args.clone().run().await
+                    }
                     ah_cli::use_cmd::desktop::DesktopCommands::Find(ref args) => {
                         args.clone().run().await
                     }

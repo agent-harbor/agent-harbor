@@ -1009,6 +1009,7 @@ async fn e2e_nsp4_whole_workspace_backend_rebuilds_after_contraction() {
         .export(ExportParams {
             artifacts: vec![publication.artifact.clone()],
             destination: bundle.display().to_string(),
+            delivery: None,
         })
         .expect("export the original artifact");
     let bytes = std::fs::read(&bundle).unwrap();

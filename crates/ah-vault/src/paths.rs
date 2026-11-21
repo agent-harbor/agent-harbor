@@ -60,6 +60,11 @@ pub const UNLOCK_CONFIG_FILE: &str = "unlock.json";
 /// Emergency-Kit wrapping of the UMK, the optional Shamir shard policy, the
 /// opt-in org-escrow entry, and the recovery audit trail (milestone M11).
 pub const RECOVERY_CONFIG_FILE: &str = "recovery.json";
+/// Subdirectory a join moves a vault this host holds but is not a device of
+/// into (`vault/displaced/<stamp>/`), so the files are kept, never deleted
+/// ([`VaultPaths::device_membership_files`],
+/// `specs/Self-Hosted-Fleet.md` §3.2.2).
+pub const DISPLACED_DIR: &str = "displaced";
 /// Subdirectory holding per-team membership + wrapped Team Key state
 /// (`vault/teams/<team>/`), milestone M6.
 pub const TEAMS_DIR: &str = "teams";
@@ -156,6 +161,38 @@ impl VaultPaths {
     /// per-member wrapped Team Keys, and the current key epoch (milestone M6).
     pub fn team_state_file(&self, team: &str) -> PathBuf {
         self.team_dir(team).join(TEAM_STATE_FILE)
+    }
+
+    /// Where a join moves a vault aside to (`vault/displaced/`): one
+    /// subdirectory per move, named by when it happened.
+    pub fn displaced_dir(&self) -> PathBuf {
+        self.vault_dir().join(DISPLACED_DIR)
+    }
+
+    /// The files that make this host's **membership** of a vault: the wrapped
+    /// UMK and identity keys (`umk.json`), this device's own keypair
+    /// (`this-device.json`), the roster it joined with (`devices.json`), the
+    /// UMK's further wrappings under this host's unlock backends
+    /// (`unlock.json`) and its recovery wrapping and audit trail
+    /// (`recovery.json`). Each is written for one device by one device, so a
+    /// copy of another host's is not this host's, and a join that replaces a
+    /// vault this host holds moves exactly these aside, together, before it
+    /// writes its own ([`crate::Vault::join_with_grant_moving_aside`]).
+    ///
+    /// Not listed, because they are the **contents** of the vault, sealed
+    /// under its UMK, and stay valid for any device of the same vault (a join
+    /// is pinned to the vault the host held): `objects/`, `sync-state.toml`
+    /// and `teams/`. Nor the files that are not the vault at all: the platform
+    /// session store (`session.json`), the unlock marker, a pending enrollment
+    /// request (which the join consumes) and the join status record.
+    pub fn device_membership_files(&self) -> [PathBuf; 5] {
+        [
+            self.umk_file(),
+            self.this_device_file(),
+            self.devices_file(),
+            self.unlock_config_file(),
+            self.recovery_config_file(),
+        ]
     }
 
     /// True iff a vault has been initialized here (the wrapped UMK exists).

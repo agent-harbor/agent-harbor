@@ -3168,6 +3168,13 @@ pub struct Session {
         skip_serializing_if = "Option::is_none"
     )]
     pub allowed_tools: Option<Vec<String>>,
+    /// The compact cost figure of a list item (`GET /api/v1/sessions`,
+    /// `specs/REST-Service/API.md` § list sessions). Absent on a single
+    /// session, and absent on a list item when the caller may not read its
+    /// usage records or it has no usage source. Refreshed between reloads by
+    /// the card level of the session's watch stream.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost: Option<crate::usage_summary::SessionListCost>,
     pub status: SessionStatus,
     /// Wall-clock time the session record was created.
     ///
@@ -3813,6 +3820,33 @@ pub struct InboxResponse {
     /// through the local daemon"). Empty on a server with no fleet.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub degraded: Vec<InboxDegradedServer>,
+    /// How far the server has come building the persisted wait state of the
+    /// sessions it had before it kept one (`specs/REST-Service/API.md`
+    /// § Inbox, `specs/Session-Activity-States.md` § The wait state is kept
+    /// per session): absent once every session has a complete row, and on a
+    /// server that keeps none. While present, the items list only the
+    /// sessions whose wait is known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backfill: Option<InboxBackfill>,
+    /// How many sessions' wait is not known yet (no row, or a row started by
+    /// a live event that the backfill has not completed): they may wait
+    /// without being listed. Absent when zero.
+    #[serde(default, skip_serializing_if = "is_zero_count")]
+    pub unknown: u64,
+}
+
+/// `GET /api/v1/inbox`'s `backfill`: the sessions whose wait state is
+/// complete (`done`) of all the server knows (`total`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct InboxBackfill {
+    pub done: u64,
+    pub total: u64,
+}
+
+fn is_zero_count(value: &u64) -> bool {
+    *value == 0
 }
 
 /// How often a surface showing a session sends its viewing heartbeat
@@ -6602,7 +6636,9 @@ pub struct SessionSpendWarningEvent {
     pub spent: u64,
     /// The soft threshold that was crossed, 0-100.
     pub soft_warn_percent: u8,
-    /// Unix timestamp.
+    /// When the threshold was crossed: Unix timestamp in milliseconds, like
+    /// the other session-lifecycle events. A warning recorded by an older
+    /// build carries whole seconds.
     pub timestamp: u64,
 }
 
@@ -6694,7 +6730,10 @@ pub struct SessionBudgetCircuitBreakerTrippedEvent {
     pub suggested_top_up: u64,
     /// When the cap tripped (ms since the Unix epoch).
     pub tripped_at_ms: u64,
-    /// Unix timestamp (seconds).
+    /// When the cap tripped: Unix timestamp in milliseconds, equal to
+    /// `tripped_at_ms`, like the other session-lifecycle events. A trip
+    /// recorded by an older build carries whole seconds
+    /// (`tripped_at_ms / 1000`).
     pub timestamp: u64,
 }
 
@@ -6721,7 +6760,7 @@ impl SessionBudgetCircuitBreakerTrippedEvent {
             hard_limit_percent,
             suggested_top_up: BudgetPauseState::suggested_top_up_for(limit, spent),
             tripped_at_ms,
-            timestamp: tripped_at_ms / 1_000,
+            timestamp: tripped_at_ms,
         }
     }
 
@@ -6792,7 +6831,9 @@ pub struct SessionBudgetOverrideApprovedEvent {
         deserialize_with = "session_event_json::deserialize_utf8"
     )]
     pub reason: Vec<u8>,
-    /// Unix timestamp (seconds).
+    /// When the approval was decided: Unix timestamp in milliseconds, like the
+    /// other session-lifecycle events. An approval recorded by an older build
+    /// carries whole seconds.
     pub timestamp: u64,
 }
 

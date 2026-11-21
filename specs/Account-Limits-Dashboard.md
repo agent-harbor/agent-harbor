@@ -128,7 +128,7 @@ wait-out, which today read the merged snapshot.
 | Refresh on view                                         | ☐      | AL53 (AL-AREQ14, operator 2026-11-04; spacing proposed for Open Question 26, which is open), planned: the WebUI and the TUI ask their device's daemon to refresh the no-data, rolled-over and stale rows once per page open (`POST /api/v1/account-limits/refresh:view`, trigger `view`, the stale turn's bounds, `view-refresh-after` 2 minutes), after the table is drawn. See [Refresh on view](#refresh-on-view-al53-planned)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
 | Numeric usage coloured by severity                      | ☐      | AL54 (AL-AREQ15, operator 2026-11-04; Open Questions 27 and 28 open), planned: the 5h and weekly cells print the share coloured by `usage_severity` (75 % amber, 90 % red) with the pace word beside it, and no bar on any surface; supersedes AL44's bars and its "no percentages". See [Numeric usage coloured by severity](#numeric-usage-coloured-by-severity-al54-planned)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
 | Dead accounts                                           | ☐      | AL55 (AL-AREQ16, operator 2026-11-04; device side only, scoped 2026-11-05; Open Questions 29 and 30 open), planned: the surfaces classify `retired` (local views only) and `expired` / `signed_out` for 7 days, and show them in a collapsed "Dead accounts (N)" group with a "Dead" filter and, on the CLI, a footer, `--dead` and `--all`. Accounts no device holds stay listed. See [Dead accounts](#dead-accounts-al55-planned)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
-| Dead accounts on the hub                                | ☐      | AL55-hub (blocked: the operator has yet to assign its owner, escalated 2026-11-05): each roster entry's registry status, `holders` and `dead` on the hub's reads, a reversible forget with its tombstone table, `409 has_live_holder`, `accounts_forgotten` and `holder-gone-after`. See [AL55-hub](#al55-hub-hub-side-dead-account-support-blocked)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| Dead accounts on the hub                                | ☐      | AL55-hub (spec drafted; owner hub-auth, Open Question 31 decided 2026-11-14, Option B; code waits on spec approval): each roster entry's registry status, `holders` and `dead` on the hub's reads, a reversible forget with its tombstone table, `409 has_live_holder`, `accounts_forgotten` and `holder-gone-after`. See [AL55-hub](#al55-hub-hub-side-dead-account-support)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
 
 ## Goals `[status:proposed]`
 
@@ -371,8 +371,8 @@ early when it suits them. Observed: the runway shortens when another device's
 session starts on the same account.
 
 The operator added the next three goals on 2026-11-04. Milestones AL53,
-AL54 and AL55 plan them, and AL55-hub (blocked until the operator assigns
-its owner) plans the hub side of AL-AREQ16; each is ☐ planned, and the
+AL54 and AL55 plan them, and AL55-hub (spec drafted, owner hub-auth; code
+waits on spec approval) plans the hub side of AL-AREQ16; each is ☐ planned, and the
 design sections they point to say what is built today and what changes.
 
 ### AL-AREQ14: Opening the dashboard refreshes what is stale, without waiting for it
@@ -422,7 +422,7 @@ out for 7 days. They are collapsed into one group with a count, and a
 "Dead" filter shows them; the CLI counts them in a one-line footer. The operator scoped AL55 to the device side on 2026-11-05. The shape of the group is Open Question 29, and the dead-after and retired rules are Open Question 30; both are open, and this section drafts them as proposed: accounts that no device holds stay listed
 as today, and the hub-side work (each entry's registry status, holders on
 the hub's reads, a reversible forget of an entry no device holds) is
-AL55-hub, whose ownership the operator has yet to assign. The operator's
+AL55-hub, owned by hub-auth since 2026-11-08. The operator's
 words: "The dashboard should
 by default HIDE or clearly separate dead accounts
 (expired/signed-out/no-holder/retired), so test-pollution and dead entries
@@ -4365,6 +4365,17 @@ out.
 | Remote proxy (`serve-remote`)                | The batch route with a proxy service token, `account-limits:write` (AL17, sink (c))                               | Nothing: the proxy reports windows only                                                |
 | Session proxies of a device (sinks (a), (b)) | Into the device's own store, then pushed by that device's daemon                                                  | Nothing                                                                                |
 
+**Bindings (EWS10, approved by the operator on 2026-11-21).** The remote proxy's batch also carries,
+optionally, the latest binding decision it recorded per account (the reason, and whether the weekly reset
+ordering decided it), so the hub can show it. The batch grows one more optional member,
+`bindings: [{account_id, reason, reset_ordering_decided, at_ms}]`, omitted when empty, accepted **only**
+from a proxy credential (a batch from a device or any other sender that carries it is refused), with at
+most one element per account; the newest `at_ms` wins. The proxy host sends the records it wrote since the
+hub last acknowledged them. The hub keeps one row per account (the latest only, no history) and holds no
+account name beyond the account id it already holds. An older hub ignores the unknown member; an older
+proxy sends none. Deploy order: hub, then proxy host, then WebUI. The plan is EWS10
+(`milestones/2026-11-14-Expiry-Weighted-Selection.milestones.org`).
+
 **What was missing before AL39.** § Batch payload said a batch element carries
 "window or credential-facts fields". As built by AL16 and AL17 a batch carried
 window observations only (`AccountLimitObservationsBatch.observations` and
@@ -4932,8 +4943,8 @@ the dashboard hides retired, expired and signed-out accounts by default,
 in a collapsed group with a filter, and entries that no device holds stay
 listed. The hub side (each roster entry's registry status, holders and
 `dead` on the hub's reads, a reversible forget) is
-[AL55-hub](#al55-hub-hub-side-dead-account-support-blocked), which is
-blocked until the operator assigns its owner.
+[AL55-hub](#al55-hub-hub-side-dead-account-support), which is
+spec drafted, owner hub-auth, code waiting on spec approval.
 
 **How dead entries reach the listing today.** A hub lists the union of
 every device's latest roster (`AccountLimitStore::roster_union` in
@@ -5055,12 +5066,14 @@ dead.
 union, which stays as decided. Every roster still counts. What changes is
 the display.
 
-#### AL55-hub: hub-side dead-account support (blocked)
+#### AL55-hub: hub-side dead-account support
 
-☐ Blocked. **Pending: the operator's assignment of ownership (escalated
-2026-11-05; the same question as the pending orphan test-account purge).**
-Owner: unassigned. Serves: AL-AREQ16. The hub's listing, schema and
-authorization are hub work, and this spec names no owner for them. AL55's
+☐ Proposed: an agent's draft, not approved; it awaits the operator's
+approval. The operator assigned ownership to the hub-auth workspace on
+2026-11-08 (it was escalated 2026-11-05, the same question as the pending
+orphan test-account purge), and decided Open Question 31 on 2026-11-14
+(Option B, below). Open Questions 30 and 32 stay open with it. Owner: hub-auth. Serves:
+AL-AREQ16. No hub code is written until this spec is approved. AL55's
 device side does not wait for it. Once AL55-hub lands, a surface uses the
 served `dead` in place of its own classification. AL55-hub covers:
 
@@ -5114,12 +5127,23 @@ served `dead` in place of its own classification. AL55-hub covers:
    device restates its roster at least every 10 minutes
    (`ROSTER_RESEND_PERIOD_MS`). Open Question 30 proposed 7 days for it as
    well; its value is confirmed with AL55-hub.
-8. **Who may forget.** Open Question 31, open, decided with the ownership.
-   The proposed default is any credential that may read the hub's fleet
-   view in the organization (§ Authorization and scope), a device-bound
-   named key included, because the action is reversible, limited to
-   entries no live device holds, and audited. A proxy service token and an
-   executor identity are refused `403`.
+8. **Who may forget (Open Question 31, decided 2026-11-14: Option B).**
+   Only an operator credential that is not bound to a device may call the
+   forget and undo routes: an `ah login` session, an unbound named key, or
+   the hub host's WebUI cookie. Every other credential is refused `403`
+   with `reason: "forget_requires_operator"` (an agent proposal, Open
+   Question 32). That covers a device-bound
+   named key (AL16), a proxy service token, an executor identity and an
+   agent session token. Those credentials still read the fleet view and
+   its `dead` classification, as before; the device keys stay read-only
+   for the listing. Forgetting is reversible, limited to `no_live_holder`
+   entries (item 5), and audited (item 6).
+   A workstation's `ah account-limits forget` therefore needs `ah login`
+   first. The audit record holds `forgotten_by` (the operator credential's
+   name, or `ui` for the WebUI cookie, an agent proposal, Open Question
+   32), the account id, the time in
+   milliseconds, and the action (`forget` or `undo`). It is one row in the
+   tombstone history and one `accounts_forgotten` event, nothing else.
 
 With AL55-hub, the REST API table gains the forget routes and
 `accounts_forgotten`, and § "Which accounts the hub lists" gains the
@@ -5207,6 +5231,17 @@ server alike:
 | `POST /account-limits/refresh`              | Manual refresh of all accounts, under the same pacing. Always `202 {refresh_id, accounts, skipped: [{account_id, reason, until_ms?, detail?}]}`. AL11                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
 | `POST /account-limits/observations:batch`   | Ingest from devices and proxies (see Multi-device). Answers `{acked_through_seq, clock_skew_ms}`, or `409 {reason: local_seq_conflict, resume_after_seq}` when another observation of the device holds one of the batch's numbers. AL15, AL16                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
 | `GET /account-limits/sync/windows`          | The stored latest rows written after `changed_since` (the server's Unix ms), with each observation's `local_seq`: `{now_ms, windows: [AccountLimitSyncWindow]}`. What a synchronizing device pulls (see Multi-device, "As implemented"). A data endpoint of the `account-limits` source. AL16                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+
+**`latest_binding` (EWS10, approved by the operator on 2026-11-21).** An account entry of `GET /account-limits`
+and `GET /account-limits/{account_id}` carries, optionally, `latest_binding: {reason,
+reset_ordering_decided, at_ms}`: the latest decision by which a new session was bound to the account, as the
+proxy host reported it ([Push](#push-every-collection-point-to-the-hub)). It is omitted by a hub that
+predates it and for an account never bound through a proxy; it follows the same `serde(default,
+skip_serializing_if)` rule as the other optional members, so an older client ignores it. The SSE stream is
+unchanged: the dashboard refetches the snapshot, as it does for pacing. The WebUI shows "ordering decided
+this binding" and the reason next to the weekly reset and the unspent share, and nothing when the field is
+absent. The contract is `crates/ah-rest-api-contract/src/account_limits.rs`; `public-repo/api/openapi.json`
+is regenerated from it.
 
 A fallback's row of `collectors[]` also carries its exercise (AL23, see
 [Collector health](#collector-health)): `last_exercise_outcome` (`agree`,
@@ -6750,8 +6785,7 @@ behaviour differs from the option this spec proposed, the decision says so.
 Items 11, 14 and 15 are decided for now as the current behaviour, with
 their live confirmation still pending. Item 2 was answered and item 7
 decided earlier. Item 6 (facts to confirm) and the capture question of
-item 25 stay open. Items 26 to 31 came with AL53 to AL55 (2026-11-05). Items 26 to 30 each have a proposed option and no committed decision yet, shown below each item. Item 31 stays open with AL55-hub, whose
-ownership the operator has yet to assign.
+item 25 stay open. Items 26 to 31 came with AL53 to AL55 (2026-11-05). Items 26 to 30 each have a proposed option and no committed decision yet, shown below each item. Item 31 was decided 2026-11-14 (Option B, with AL55-hub, owned by hub-auth). Item 32 came with the AL55-hub draft (2026-11-14) and is open.
 
 1. **Decision Needed (SDS owner): the WebUI cookie on the refresh `POST`s.**
    Should the WebUI cookie be accepted for the two refresh `POST`s?
@@ -7314,19 +7348,32 @@ taken; these are the parts it left open.
     **Open.** Option A is proposed: 7 days, so an account expired or signed out for 7 days moves to the dead group, and a fresh sign-in brings it back at once. A retired account is proposed dead at once. `holder-gone-after` belongs to AL55-hub, which confirms
     its value (7 days proposed).
 
-31. **Decision Needed (AL55-hub, with its ownership): who may forget an entry
-    no device holds.** Open. The forget is AL55-hub's, which is blocked until
-    the operator assigns its owner (2026-11-05), and this question is
-    decided with that assignment.
-    - Option A (proposed): any credential that may read the hub's fleet view
-      in the organization, a device-bound named key included, since the
-      action is reversible, limited to `no_live_holder` entries and audited.
-    - Option B: only an operator credential not bound to a device (an
-      `ah login` session, an unbound named key, the hub host's WebUI
-      cookie). `ah account-limits forget` from a workstation then needs
-      `ah login`.
-    - Option C: no forget route. Only the hub host's own CLI, against its
-      database, may forget.
+31. **Who may forget an entry no device holds (AL55-hub). Decided 2026-11-14:
+    Option B.** The operator chose: only an operator credential not bound
+    to a device (an `ah login` session, an unbound named key, the hub host's
+    WebUI cookie) may forget or undo; device keys stay read-only for the
+    listing. The audit record is `forgotten_by`, the account id, the time
+    and the action. Detail is in AL55-hub item 8. The options weighed were:
+    - Option A: any credential that may read the fleet view, device-bound
+      named keys included. Not chosen.
+    - Option B: operator credentials only (chosen).
+    - Option C: no forget route; only the hub host's CLI against its
+      database. Not chosen.
+
+32. **Open (AL55-hub, agent proposals 2026-11-14): two details of Open
+    Question 31's Option B that the operator did not state.** The operator
+    decided who may forget and that the audit record holds `forgotten_by`,
+    the account id, the time and the action. The AL55-hub draft adds two
+    values of its own, which the operator has not confirmed:
+    - (a) the refusal for a credential that may not forget is `403` with
+      `reason: "forget_requires_operator"`. Proposed so a client can tell
+      this refusal from `409 has_live_holder` and from an unauthenticated
+      `401`.
+    - (b) `forgotten_by` is the operator credential's name, and the
+      literal `ui` when the hub host's WebUI cookie made the request,
+      because that cookie names no credential.
+
+    **Open.** Both are proposed as written; neither is decided.
 
 ## Planned Changes
 
@@ -7429,12 +7476,13 @@ the collectors follow:
     collapsed "Dead accounts (N)" group with a "Dead" filter, and on the CLI a footer, `--dead`
     and `--all`; entries no device holds stay listed
     ([Dead accounts](#dead-accounts-al55-planned)); Open Questions 29 and 30, open.
-17. **Dead accounts on the hub (AL55-hub, blocked).** ☐ Each roster entry's registry status,
+17. **Dead accounts on the hub (AL55-hub, spec drafted).** ☐ Each roster entry's registry status,
     `holders` and `dead` on the hub's reads, a reversible forget and undo with its tombstone
     table, the `409 has_live_holder` refusal, the `accounts_forgotten` event and
-    `holder-gone-after`. Pending the operator's assignment of ownership (escalated 2026-11-05);
-    owner unassigned
-    ([AL55-hub](#al55-hub-hub-side-dead-account-support-blocked)); Open Question 31.
+    `holder-gone-after`. Owner hub-auth (assigned 2026-11-08); spec Proposed, not approved;
+    Open Question 31 decided (Option B), Open Questions 30 and 32 open; code waiting on
+    spec approval
+    ([AL55-hub](#al55-hub-hub-side-dead-account-support)).
 
 The 2026-10-23 re-prioritization set the queue after the Claude
 manual-refresh path as AL11b, AL12b, AL19, AL13, AL14, AL24, AL22, AL23,

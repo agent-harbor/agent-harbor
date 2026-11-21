@@ -40,9 +40,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use ah_config_types::execution_profiles::ExecutionProfileBody;
 use ah_domain_types::canonical_json;
 use ah_rest_api_contract::{
-    ContractClosure, ContractContraction, ContractGrants, ContractLaunchSlot, ContractRepository,
-    DiagnosticCode, ExecutionContract, FieldDiagnostic, FieldOrigin, PinnedSandboxProfile,
-    PreviewWorkspace,
+    ContractClosure, ContractContraction, ContractGrants, ContractLaunchSlot, ContractPathFocus,
+    ContractRepository, DiagnosticCode, ExecutionContract, FieldDiagnostic, FieldOrigin,
+    PinnedSandboxProfile, PreviewWorkspace,
 };
 use serde_json::{Map, Value, json};
 
@@ -363,7 +363,9 @@ pub fn contraction_refusals(
         (true, None) | (true, Some("")) => {
             problems.push("it removes repositories without a reason".to_string());
         }
-        (false, Some(_)) => problems.push("it gives a reason but removes nothing".to_string()),
+        (false, Some(_)) if contraction.focus.is_none() => {
+            problems.push("it gives a reason but removes nothing".to_string());
+        }
         _ => {}
     }
     // NSP5: admission's per-repository reasons name exactly the removed
@@ -389,15 +391,22 @@ pub fn contraction_refusals(
     }
     let touches_artifacts =
         !contraction.removed_artifacts.is_empty() || !contraction.rebuilt_artifacts.is_empty();
-    if !removes && touches_artifacts {
+    let focused = contraction.focus.is_some();
+    if !removes && !focused && touches_artifacts {
         problems.push("it removes or rebuilds artifacts but no repository".to_string());
     }
-    if removes && !composable && contraction.rebuilt_artifacts != [contraction.artifact.clone()] {
+    if (removes || focused)
+        && !composable
+        && contraction.rebuilt_artifacts != [contraction.artifact.clone()]
+    {
         problems.push(
             "a whole-workspace contraction that removes repositories rebuilds exactly the \
              starting point's artifact"
                 .to_string(),
         );
+    }
+    if let Some(focus) = &contraction.focus {
+        problems.extend(path_focus_problems(focus, &remaining));
     }
     if let Some(closure) = closure {
         let outside: Vec<&String> = closure
@@ -426,6 +435,57 @@ pub fn contraction_refusals(
             )
         })
         .collect()
+}
+
+/// The isolation a path focus may record: focus-only (NSP-AREQ11).
+const FOCUS_ONLY: &str = "focus-only";
+
+/// Why a contraction's path focus cannot be sealed
+/// (`specs/Named-Starting-Points.md` § "Monorepo path subsets (NSP6)"): its
+/// repository is one the session keeps, its prefixes are sorted, unique paths
+/// inside the repository, and its isolation is `focus-only`. Asking for
+/// enforced isolation over part of a repository is refused with the reason:
+/// version 1 cannot enforce it (NSP-AREQ11).
+fn path_focus_problems(focus: &ContractPathFocus, remaining: &BTreeSet<&String>) -> Vec<String> {
+    let mut problems = Vec::new();
+    if !remaining.contains(&focus.repository) {
+        problems.push(format!(
+            "its path focus is on {}, which the session does not keep",
+            focus.repository
+        ));
+    }
+    if focus.prefixes.is_empty() {
+        problems.push("its path focus names no prefix".to_string());
+    }
+    if !focus.prefixes.windows(2).all(|pair| pair[0] < pair[1]) {
+        problems.push("its path focus prefixes are not sorted and unique".to_string());
+    }
+    let bad: Vec<&String> = focus
+        .prefixes
+        .iter()
+        .filter(|prefix| {
+            prefix.is_empty()
+                || prefix.starts_with('/')
+                || prefix.ends_with('/')
+                || prefix.contains(['\\', '\0'])
+                || prefix.split('/').any(|part| matches!(part, "" | "." | ".." | ".git"))
+        })
+        .collect();
+    if !bad.is_empty() {
+        problems.push(format!(
+            "its path focus prefixes {bad:?} are not paths inside the repository"
+        ));
+    }
+    if focus.isolation != FOCUS_ONLY {
+        problems.push(format!(
+            "its path focus asks for {:?} isolation of part of {}, but a monorepo path subset \
+             is focus-only in version 1 (NSP-AREQ11): the repository's object store holds \
+             every path, so the excluded paths cannot be made unreadable; enforced isolation \
+             applies to whole repositories only",
+            focus.isolation, focus.repository
+        ));
+    }
+    problems
 }
 
 /// Authorize and seal a resolved contract. Refused with every error
@@ -958,7 +1018,81 @@ mod tests {
             },
             reason: removes.then(|| "not admissible on gamma".to_string()),
             removal_reasons: Default::default(),
+            focus: None,
         }
+    }
+
+    /// NSP6: a contraction focused on part of a repository is sealed when it
+    /// is focus-only, and refused, naming NSP-AREQ11 and the object store,
+    /// when it asks for enforced isolation; a malformed focus is refused.
+    #[test]
+    fn path_focus_is_sealed_focus_only_and_enforced_is_refused() {
+        let alpha_beta = closure_of(&["alpha", "beta"]);
+        let focused = |mode: &str, isolation: &str, prefixes: &[&str]| {
+            let mut record = contraction(mode, &["alpha", "beta", "gamma"], &[]);
+            record.focus = Some(ContractPathFocus {
+                repository: "alpha".into(),
+                prefixes: prefixes.iter().map(|p| p.to_string()).collect(),
+                isolation: isolation.into(),
+            });
+            if mode == "whole-workspace" {
+                record.rebuilt_artifacts = vec!["art-full".into()];
+            }
+            record
+        };
+        // Negative controls: focus-only records are sealed, and are not empty.
+        for good in [
+            focused("composable", "focus-only", &["packages/a"]),
+            focused("whole-workspace", "focus-only", &["libs", "packages/a"]),
+        ] {
+            assert!(!good.is_empty());
+            let refusals = contraction_refusals(&good, Some(&alpha_beta));
+            assert!(refusals.is_empty(), "{good:?}: {refusals:?}");
+        }
+        let enforced = focused("composable", "enforced", &["packages/a"]);
+        let refusals = contraction_refusals(&enforced, Some(&alpha_beta));
+        assert!(
+            refusals.iter().any(|d| d.is_error()
+                && d.message.contains("NSP-AREQ11")
+                && d.message.contains("object store")),
+            "{refusals:?}"
+        );
+        let mut bad = Vec::new();
+        let mut elsewhere = focused("composable", "focus-only", &["packages/a"]);
+        elsewhere.focus.as_mut().unwrap().repository = "delta".into();
+        bad.push((elsewhere, "does not keep"));
+        bad.push((focused("composable", "focus-only", &[]), "names no prefix"));
+        bad.push((
+            focused("composable", "focus-only", &["packages/b", "packages/a"]),
+            "not sorted",
+        ));
+        for escape in ["../x", "/abs", "a/.git", "a/", "a//b"] {
+            bad.push((
+                focused("composable", "focus-only", &[escape]),
+                "not paths inside",
+            ));
+        }
+        let mut not_rebuilt = focused("whole-workspace", "focus-only", &["packages/a"]);
+        not_rebuilt.rebuilt_artifacts.clear();
+        bad.push((not_rebuilt, "rebuilds exactly"));
+        for (record, needle) in bad {
+            let refusals = contraction_refusals(&record, Some(&alpha_beta));
+            assert!(
+                refusals.iter().any(|d| d.is_error() && d.message.contains(needle)),
+                "{record:?} must be refused with {needle:?}: {refusals:?}"
+            );
+        }
+        // Sealing refuses the enforced record as a whole.
+        let contract = resolve_contract(&LaunchSettings::default());
+        let sealed = seal(
+            &contract,
+            &SealInputs {
+                contraction: Some(Box::new(enforced)),
+                policy_revision: policy_revision([]),
+                ..SealInputs::default()
+            },
+        );
+        assert!(sealed.is_err(), "an enforced path focus is never sealed");
     }
 
     fn closure_of(ids: &[&str]) -> ContractClosure {

@@ -94,16 +94,12 @@ https://github.com/agent-harbor/nixpkgs.
 
 Options:
   --variant NAME      Package variant: agent-harbor (default), agent-harbor-cli, agent-harbor-fs
-  --full, --cli-only, --fs-only
-                      The same as --variant agent-harbor, agent-harbor-cli, agent-harbor-fs
   --version VERSION   macOS only: the version of the DMG to install (default: latest).
                       Linux installs the repository's current version; any value
                       but latest stops with exit status 2
   --dry-run           Print every command that would change the system, and change nothing
   --yes, -y           Skip confirmation prompts (same as --no-confirm)
   --no-confirm        Skip confirmation prompts (for automation)
-  --skip-verify       Do not run the installed commands afterwards
-  --no-color          Disable colored output
   --verbose, -v       Enable verbose debug output
   -h, --help          Show this help message
   --native, --auto    Former installation methods; accepted, and change nothing
@@ -113,9 +109,8 @@ Environment Variables:
   PACKAGE_VARIANT     Package variant (default: agent-harbor)
   NO_CONFIRM          true: the same as --yes
   DRY_RUN             true: the same as --dry-run
-  SKIP_VERIFY         true: the same as --skip-verify
   VERBOSE             true: the same as --verbose
-  NO_COLOR            true: the same as --no-color
+  NO_COLOR            true: disable colored output
 
 Without bash, the script installs it first on Alpine (apk add bash, confirmed
 like any other change) and stops elsewhere, saying so.
@@ -128,7 +123,7 @@ Examples:
   curl -fsSL https://install.agent-harbor.com | sh -s -- --dry-run
 
   # FUSE filesystem only, no prompts (CI/automation)
-  curl -fsSL https://install.agent-harbor.com | sh -s -- --fs-only --yes
+  curl -fsSL https://install.agent-harbor.com | sh -s -- --variant agent-harbor-fs --yes
 
 EOF
 }
@@ -154,18 +149,6 @@ parse_args() {
         die "--variant requires an argument"
       fi
       ;;
-    --full)
-      PACKAGE_VARIANT="agent-harbor"
-      shift
-      ;;
-    --cli-only)
-      PACKAGE_VARIANT="agent-harbor-cli"
-      shift
-      ;;
-    --fs-only)
-      PACKAGE_VARIANT="agent-harbor-fs"
-      shift
-      ;;
     --version)
       if [[ -n "${2:-}" ]]; then
         VERSION="$2"
@@ -186,14 +169,6 @@ parse_args() {
       NO_CONFIRM="true"
       shift
       ;;
-    --skip-verify)
-      SKIP_VERIFY="true"
-      shift
-      ;;
-    --no-color)
-      NO_COLOR="true"
-      shift
-      ;;
     --verbose | -v)
       VERBOSE="true"
       shift
@@ -203,10 +178,31 @@ parse_args() {
       exit 0
       ;;
     *)
+      refuse_dropped_option "$1"
       die "Unknown option: $1"
       ;;
     esac
   done
+}
+
+# refuse_dropped_option OPTION: when OPTION is one of the aliases dropped on
+# 2026-11-20 (operator decision, Zahary Karadjov; Q8 of the install-script
+# draft), stop with exit status 2 before any change, saying what to use
+# instead (specs/Packaging.md § Installation Method Selection). Any other
+# option returns, and the caller reports it as unknown. They are not case
+# labels of parse_args, so that every label there is an accepted option.
+refuse_dropped_option() {
+  local instead
+  case "$1" in
+  --full) instead="use --variant agent-harbor" ;;
+  --cli-only) instead="use --variant agent-harbor-cli" ;;
+  --fs-only) instead="use --variant agent-harbor-fs" ;;
+  --skip-verify) instead="the installer always verifies what it installs" ;;
+  --no-color) instead="set NO_COLOR=true" ;;
+  *) return 0 ;;
+  esac
+  error "$1 is no longer supported: ${instead}. Nothing was installed."
+  exit 2
 }
 
 # Stop on a variant the repositories do not publish.
@@ -261,7 +257,7 @@ refuse_retired_option() {
 main() {
   parse_args "$@"
   read_install_mode
-  setup_colors # --no-color is known only now
+  setup_colors
   require_known_variant
 
   # An Intel Mac has nothing to install: stop before the banner, the prompts
@@ -313,11 +309,15 @@ main() {
 }
 
 # print_completion_message FAMILY: what to do next. On Linux, the agent-harbor
-# and agent-harbor-cli packages install the snapshot daemon as a
-# socket-activated systemd pair whose socket admits the agent-harbor group,
-# which the package creates empty; the steps are the ones the package's
-# postinstall prints (packaging/nfpm/scripts/postinstall.sh). Alpine runs no
-# systemd, so the step is left out there.
+# and agent-harbor-cli packages install the snapshot daemon as a service whose
+# socket admits the agent-harbor group, which the package creates empty; the
+# steps are the ones the package's postinstall prints
+# (packaging/nfpm/scripts/postinstall.sh). The step follows the init system
+# the family's package ships the service for: the .deb, .rpm and Arch packages
+# carry a socket-activated systemd pair, and the .apk an OpenRC service
+# (packaging/openrc/ah-fs-snapshots-daemon), since Alpine runs OpenRC. Alpine
+# has no gpasswd unless shadow is installed, so it joins the group with
+# busybox addgroup.
 print_completion_message() {
   local family="$1" n=1
   info ""
@@ -335,15 +335,23 @@ print_completion_message() {
     "╰─────────────────────────────────────────╯" \
     "" \
     "Next steps:"
-  if [[ "$family" != "alpine" ]]; then
+  if [[ "$family" == "alpine" ]]; then
+    # shellcheck disable=SC2016 # $USER is for the user's shell to expand
+    printf '%s\n' \
+      "  ${n}. Let yourself use the snapshot daemon, and start it now and at boot:" \
+      '     sudo addgroup "$USER" agent-harbor' \
+      "     sudo rc-update add ah-fs-snapshots-daemon default" \
+      "     sudo rc-service ah-fs-snapshots-daemon start" \
+      ""
+  else
     # shellcheck disable=SC2016 # $USER is for the user's shell to expand
     printf '%s\n' \
       "  ${n}. Let yourself use the snapshot daemon, and enable its socket:" \
       '     sudo gpasswd -a "$USER" agent-harbor' \
       "     sudo systemctl enable --now ah-fs-snapshots-daemon.socket" \
       ""
-    n=$((n + 1))
   fi
+  n=$((n + 1))
   printf '%s\n' \
     "  ${n}. Run onboarding wizard:" \
     "     ah onboard" \

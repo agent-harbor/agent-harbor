@@ -1568,6 +1568,7 @@ mod tests {
             credential_projection: None,
             output_files: Vec::new(),
             prompt_snapshot: None,
+            session_deadline_unix: None,
         };
         let first_client = client.clone();
         let first_request = request.clone();

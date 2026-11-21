@@ -14,9 +14,9 @@
  * `SessionUsageSummary`. Every asserted text below is a literal written here,
  * not computed from the fixture.
  *
- * Mocks, justified. The ViewModel's services are a stub: the usage-summary
- * stream and the user-preferences endpoint are covered against the real server
- * by the Rust suites (`usage_summary`, `usage_summary_stream`,
+ * Mocks, justified. The ViewModel's services are a stub: the detail watch
+ * stream (`level=detail`) and the user-preferences endpoint are covered against
+ * the real server by the Rust suites (`usage_summary`, `session_watch`,
  * `user_preferences`) and against the real routes by the Playwright spec
  * `status-row-parity-cost-context`, so what is tested here is what the
  * ViewModel does with frames and a preference. The stub counts every request
@@ -29,7 +29,7 @@
  */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { SessionUsageSummary, UsageSummaryStreamHandlers } from '@agent-harbor/rest-client';
+import type { SessionUsageSummary } from '@agent-harbor/rest-client';
 import {
   EXPECTED,
   USAGE_FIXTURE_SESSION_ID,
@@ -45,6 +45,7 @@ import {
   formatWindow,
   statusChips,
   type StatusChipsServices,
+  type UsageSummaryHandlers,
 } from '../status-chips-vm';
 
 /** The stub services: records every request and exposes the stream's handlers. */
@@ -55,7 +56,7 @@ function stubServices(stored: boolean | undefined = undefined) {
     streamOpens: [] as string[],
     streamCloses: 0,
   };
-  const streams: UsageSummaryStreamHandlers[] = [];
+  const streams: UsageSummaryHandlers[] = [];
   let failWrites = false;
   const services: StatusChipsServices = {
     readShowRealCost: async () => {
@@ -96,7 +97,7 @@ async function connected(stored: boolean | undefined, first: SessionUsageSummary
   const vm = new StatusChipsVM(stub.services);
   vm.connect(USAGE_FIXTURE_SESSION_ID);
   await settle();
-  if (first) stub.stream().onSummary(first);
+  if (first) stub.stream().onSnapshot(first);
   return { vm, ...stub };
 }
 
@@ -166,11 +167,11 @@ describe('the chips (WPAR-AREQ1, WPAR-AREQ2)', () => {
 
     const busy = replayedSessionSummary();
     busy.context = { ...busy.context!, percent: 91, tokens: 910_000 };
-    stream().onSummary(busy);
+    stream().onSnapshot(busy);
     expect(vm.chips[2]!.text).toBe('91% ctx');
 
     const { context: _gone, ...fresh } = replayedSessionSummary({ requests: 0 });
-    stream().onSummary(fresh as SessionUsageSummary);
+    stream().onSnapshot(fresh as SessionUsageSummary);
     expect(vm.chips[2]!.text).toBe('0% ctx');
   });
 
@@ -198,7 +199,7 @@ describe('the chips (WPAR-AREQ1, WPAR-AREQ2)', () => {
     const next = replayedSessionSummary({ requests: 1 });
     next.cost = { ...next.cost, byModel: [next.cost.byModel[1]!], realMicroUsd: 112_800 };
     delete next.context;
-    stream().onSummary(next);
+    stream().onSnapshot(next);
     expect(vm.state.summary).toEqual(next);
     expect(vm.costPopup?.breakdowns[0]!.rows).toHaveLength(1);
     expect(vm.contextPopup?.compactions).toEqual([]);
@@ -237,7 +238,7 @@ describe('requests (the page does not poll)', () => {
 
     // A simulated hour of fake time, with frames arriving: still nothing is asked.
     for (let minute = 0; minute < 60; minute += 1) {
-      stream().onSummary(replayedSessionSummary({ asOfMs: 1_794_312_000_000 + minute * 60_000 }));
+      stream().onSnapshot(replayedSessionSummary({ asOfMs: 1_794_312_000_000 + minute * 60_000 }));
       await vi.advanceTimersByTimeAsync(60_000);
     }
     expect(JSON.stringify(requests)).toBe(afterConnecting);
@@ -262,7 +263,7 @@ describe('the stream', () => {
     vm.dispose();
     expect(requests.streamCloses).toBe(1);
     expect(vm.chips).toEqual([]);
-    handlers.onSummary(replayedSessionSummary());
+    handlers.onSnapshot(replayedSessionSummary());
     expect(vm.chips).toEqual([]);
   });
 
@@ -271,31 +272,47 @@ describe('the stream', () => {
     const vm = new StatusChipsVM(stub.services);
     vm.connect('ses-a');
     const first = stub.stream();
-    first.onSummary(replayedSessionSummary({ sessionId: 'ses-a' }));
+    first.onSnapshot(replayedSessionSummary({ sessionId: 'ses-a' }));
     vm.connect('ses-b');
     expect(stub.requests.streamOpens).toEqual(['ses-a', 'ses-b']);
     expect(stub.requests.streamCloses).toBe(1);
     expect(vm.chips).toEqual([]);
     // The first session's stream, closed, cannot reach the second's state.
-    first.onSummary(replayedSessionSummary({ sessionId: 'ses-a' }));
+    first.onSnapshot(replayedSessionSummary({ sessionId: 'ses-a' }));
     expect(vm.chips).toEqual([]);
   });
 
-  it('keeps the last summary while reconnecting, ends on the end frame, and says when the browser gave up', async () => {
+  it('keeps the last summary while reconnecting, and says when the browser gave up', async () => {
     const { vm, stream } = await connected(true, replayedSessionSummary());
     stream().onError?.(false);
     expect(vm.state.status).toBe('reconnecting');
     expect(vm.chips).toHaveLength(3);
 
-    stream().onSummary(replayedSessionSummary());
+    stream().onSnapshot(replayedSessionSummary());
     expect(vm.state.status).toBe('live');
-
-    stream().onEnd?.({ reason: 'session_ended' });
-    expect(vm.state.status).toBe('ended');
-    expect(texts(vm)).toEqual(['cost=$0.61', 'rate=$2.49/h', 'context=3% ctx']);
 
     stream().onError?.(true);
     expect(vm.state.status).toBe('closed');
+    expect(texts(vm)).toEqual(['cost=$0.61', 'rate=$2.49/h', 'context=3% ctx']);
+  });
+
+  it('a level=detail change replaces each field it names and keeps the rest', async () => {
+    const { vm, stream } = await connected(true, replayedSessionSummary());
+    const before = vm.state.summary!;
+    stream().onChange({
+      asOfMs: before.asOfMs + 60_000,
+      rate: { ...before.rate, realMicroUsdPerHour: 0, apiEquivalentMicroUsdPerHour: 0 },
+    });
+    expect(vm.state.summary!.cost).toEqual(before.cost);
+    expect(vm.state.summary!.asOfMs).toBe(before.asOfMs + 60_000);
+    expect(texts(vm)).toEqual(['cost=$0.61', 'rate=$0.00/h', 'context=3% ctx']);
+  });
+
+  it('a change before the snapshot has no summary to change and is ignored', async () => {
+    const { vm, stream } = await connected(true, null);
+    stream().onChange({ asOfMs: 1 });
+    expect(vm.state.summary).toBeNull();
+    expect(vm.chips).toEqual([]);
   });
 
   it('shows no chip and does not throw when no stream can be opened', async () => {
@@ -315,10 +332,10 @@ describe('the stream', () => {
     const seen: string[] = [];
     const unsubscribe = vm.subscribe(() => seen.push(vm.state.status));
     vm.connect(USAGE_FIXTURE_SESSION_ID);
-    stub.stream().onSummary(replayedSessionSummary());
+    stub.stream().onSnapshot(replayedSessionSummary());
     expect(seen).toEqual(['connecting', 'live']);
     unsubscribe();
-    stub.stream().onSummary(replayedSessionSummary());
+    stub.stream().onSnapshot(replayedSessionSummary());
     expect(seen).toHaveLength(2);
   });
 });
@@ -345,7 +362,7 @@ describe('the preference write', () => {
     };
     const vm = new StatusChipsVM(stub.services);
     vm.connect(USAGE_FIXTURE_SESSION_ID);
-    stub.stream().onSummary(replayedSessionSummary());
+    stub.stream().onSnapshot(replayedSessionSummary());
     await settle();
     expect(vm.state.showRealCost).toBe(true);
     expect(vm.chips[0]!.text).toBe('$0.61');
@@ -414,9 +431,9 @@ describe('the cost popup (SVSB-AREQ6, SVSB-AREQ10, § Cost popup)', () => {
     const [byModel, byRole, byKind, byAccount] = popup.breakdowns;
     expect(byModel!.heading).toBe('By model');
     expect(byModel!.rows).toEqual([
-      { label: 'claude-haiku-4-5', value: '$0.00' },
-      { label: 'claude-opus-5-5', value: '$0.56' },
-      { label: 'claude-sonnet-5-5', value: '$0.05' },
+      { label: 'Haiku 4.5', title: 'claude-haiku-4-5', value: '$0.00' },
+      { label: 'Opus 5.5', title: 'claude-opus-5-5', value: '$0.56' },
+      { label: 'Sonnet 5.5', title: 'claude-sonnet-5-5', value: '$0.05' },
     ]);
     expect(byRole!.rows).toEqual([
       { label: 'Auxiliary calls', value: '$0.00' },
@@ -481,12 +498,13 @@ describe('the context popup usage rows (SVSB-AREQ3, § Context breakdown)', () =
   it('shows the occupancy against the window, the cached, written and uncached tokens and the compactions', () => {
     const popup = contextUsagePopup(replayedSessionSummary());
     expect(popup.occupancy).toBe('3% of 1M (33,400 tokens)');
-    expect(popup.model).toBe('claude-opus-5-5');
+    expect(popup.model).toBe('Opus 5.5');
+    expect(popup.modelId).toBe('claude-opus-5-5');
     expect(popup.tokens).toEqual([
-      { label: 'Cached', value: '30,000' },
-      { label: 'Written', value: '2,000' },
-      { label: 'Uncached', value: '300' },
-      { label: 'Output', value: '1,100' },
+      { label: 'Cached', value: '30,000 (90%)' },
+      { label: 'Written', value: '2,000 (6%)' },
+      { label: 'Uncached', value: '300 (1%)' },
+      { label: 'Output', value: '1,100 (3%)' },
     ]);
     expect(popup.compactions).toEqual([{ label: '#1', value: '1% → 3%' }]);
     expect(popup.notes).toEqual([]);

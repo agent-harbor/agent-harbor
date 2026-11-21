@@ -183,9 +183,17 @@ export default defineConfig({
         // context chips and popups of the task details page, over the mock's real usage-summary
         // routes with usage records pushed into a seeded session.
         '**/status-row-parity-cost-context.spec.ts',
+        // Status-Row-And-Cost-Meter M12a (WPAR-AREQ1, WUI-AREQ1 exception): the compact cost chip on
+        // a dashboard task card, with usage pushed into one of two seeded sessions and the card's
+        // watch-stream requests counted.
+        '**/status-row-parity-card-chip.spec.ts',
         // Status-Row-And-Cost-Meter M12b (WPAR-AREQ2): the context popup's breakdown rows, with the
         // endpoint's answers and refusals served by the mock control API and the asks counted.
         '**/status-row-parity-context-breakdown.spec.ts',
+        // Status-Row-And-Cost-Meter M12c (WPAR-AREQ3, WPAR-AREQ4): the runway chip, the account
+        // popup, Switch Account and the account picker with its confirm step, with the account
+        // routes served by the mock control API and the switch bodies read from the mock's log.
+        '**/status-row-parity-account-switch.spec.ts',
         // New Task form: no validation messages until an edit or a launch attempt.
         '**/draft-validation-after-interaction.spec.ts',
         '**/complete-rest-m1-task-details.spec.ts',
@@ -239,6 +247,9 @@ export default defineConfig({
         // renders the repo-stats plugin panel with live streamed content + a
         // data-ah-action round-trip; absent + unchanged when the flag is off.
         '**/plugin-panel-live.spec.ts',
+        // PMON-M2: the live promotion monitor panel spans the plugin grid's row
+        // (span "row") at 1280 px while another plugin's panel keeps one column.
+        '**/plugin-promotion-monitor.spec.ts',
         // Plugin-Framework X7b: the dashboard renders plugin inbox-item cards
         // (source-attributed, distinct from agent task cards, action round-trip)
         // behind `experimental.plugins`, and the Analytics screen renders a

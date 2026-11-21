@@ -1,0 +1,52 @@
+#+TITLE: A live append to a large session's index entry rewrites the whole entry inside the append request
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-20
+  :observed_in: agent-harbor pin 24 (d46e96568b) on the fleet hub (macbook-2012); code unchanged on origin/agents @ 2e4a700ea5
+  :area: =crates/ah-local-db/src/history/fts_session_index.rs= (=append_entry=), =crates/ah-rest-server/src/handlers/recording.rs= (=append_live=)
+  :END:
+
+* Observed
+
+  - =append_live= awaits =session_index::index_appended_frames= before it
+    answers. On =history.sqlite= (SDS3) that is =Fts5HistoryStore::append_entry=:
+    it reads the session's whole stored entry, merges the new turns, and
+    writes the whole payload row back with the compare-and-set
+    (=write_entry_row=), plus the new tokens, in one =IMMEDIATE= transaction.
+  - So each append costs the size of the session's entry, not of the frames
+    it adds. A session of hundreds of MB of recording (=051940cb=, 483 MB on
+    the hub) rewrites its entry on every append.
+  - On the hub, 2026-11-20 05:36–05:39Z: =history.sqlite= had a write
+    transaction open in all of 360 half-second samples, its rollback journal
+    swinging between 185 MB and 564 MB every 30–60 s, the file growing about
+    10 MB/min; SQLCipher page encryption (=sha512_block_data_order_avx=,
+    =aesni_cbc_encrypt=) was 8.4% of the hub's CPU and =sqlx-sqlite= threads
+    49.6% of its samples (=~/ah/hub-leak.md=, "Pin 24 after 7.75 h").
+  - The append's answer waits for that write, and every other writer of
+    =history.sqlite= (rebuilds, the catch-up, other appends) waits behind it.
+
+* Expected
+
+  Fleet-Session-Archive.md §4 "Never twice" and "How a rebuild writes": index
+  writes are bounded per transaction and never hold the writer for a whole
+  entry. An append's index work should cost the frames it adds, and an
+  upload should not wait for it.
+
+* Plan
+
+  Not part of the 2026-11-20 hot fix (=fix/hub-append-freeze-and-index-starvation=,
+  which takes the writer reopen off the async workers and the finalize off
+  the rebuild turn). Options, to be specified first:
+  - store an entry's turns in rows of their own, so an append inserts rows
+    instead of rewriting the payload;
+  - or index appends in the background, coalesced per session (one running,
+    the frames that arrive meanwhile merged into one more), so the rewrite
+    happens once per burst instead of once per append and the upload does
+    not wait for it.
+
+* Related
+
+  - =~/ah/hub-leak.md= on the operator's host, sections "Pin 24 after 7.75 h"
+    and "Registration stalls".

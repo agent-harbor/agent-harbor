@@ -432,7 +432,6 @@ export async function enrollExecutor(
     {
       AH_HOME: home,
       HOME: home,
-      AH_INSECURE_TLS: '1',
       PATH: `${binDir}:${process.env.PATH ?? ''}`,
       AH_EXECUTOR_FEATURES_MANIFEST: path.join(root, `${displayId}.features.yaml`),
       AH_EXECUTOR_WORKSPACE_ROOTS: root,

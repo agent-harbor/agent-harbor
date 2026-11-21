@@ -10,7 +10,7 @@
 
 import type { ModelEntry } from '@agent-harbor/webui-shared/components/common/ModelsDropdown';
 import { attachmentsNote, createComposerAttachments } from './composer-attachments';
-import { agentDisplayName } from '../../viewmodel/agent-display-name';
+import { agentDisplayName, agentModelId } from '../../viewmodel/agent-display-name';
 import type { StepUpRequirement } from '../../lib/data-access';
 import {
   createSignal,
@@ -25,13 +25,21 @@ import {
   type Setter,
 } from 'solid-js';
 import { isServer } from 'solid-js/web';
-import { createModelSwitchVM, type ModelSwitchVMOptions } from './session-models';
+import {
+  createModelSwitchVM,
+  spendByModelFromSummary,
+  type ModelSwitchVMOptions,
+} from './session-models';
 import type { SearchCompletion } from '@agent-harbor/webui-shared/components/task-details/PageTopBar';
 import { isTerminalStatus } from '@agent-harbor/sse-client';
 import { normalizeLinkSpans } from '@agent-harbor/webui-shared/lib/linkify';
 import { sessionHandleDisplay } from '@agent-harbor/webui-shared/lib/session-handle';
 import { StatusChipsVM } from '@agent-harbor/webui-shared/viewmodel/status-chips-vm';
 import { ContextBreakdownVM } from '@agent-harbor/webui-shared/viewmodel/context-breakdown-vm';
+import {
+  ACCOUNT_REFRESH_INTERVAL_MS,
+  AccountPopupVM,
+} from '@agent-harbor/webui-shared/viewmodel/account-popup-vm';
 import {
   SPAN_TERMINAL,
   type LinkSpan,
@@ -75,6 +83,17 @@ import {
   sessionFilesErrorText,
 } from '../../lib/session-inspection-errors';
 import { timelineMomentsToSessionEvents } from '../../lib/session-timeline-events';
+import {
+  createKeyframeClient,
+  keyframesUrlFromEventsUrl,
+  restKeyframesAt,
+  type FetchKeyframes,
+} from '@agent-harbor/webui-shared/lib/terminal-keyframes';
+import {
+  readScrubSetting,
+  saveScrubSetting,
+  type ScrubMode,
+} from '@agent-harbor/webui-shared/lib/ui-settings';
 import { useSudoApprovals } from '../../hooks/useSudoApprovals';
 import { useDomainApprovals } from '../../hooks/useDomainApprovals';
 import { useSuggestions } from '../../hooks/useSuggestions';
@@ -86,7 +105,7 @@ import { centerViewFor, sessionHasTerminal, type CenterView } from '../../viewmo
 import { createApiLlmTrafficServices } from '../../components/llm-traffic/llm-traffic-services';
 import {
   createLlmTrafficPageVM,
-  createMemoryTrafficStateStore,
+  type TrafficStateStore,
 } from '../../viewmodel/llm-traffic-page-vm';
 import type { DiffSummaryStats } from '../../viewmodel/task-diff-summary-vm';
 import { MilestoneProgressVM } from '../../viewmodel/milestone-progress-vm';
@@ -779,7 +798,17 @@ export function createTaskDetailsPageVM(
   const switchCenterView = (next: CenterView) => {
     setCenterViewChoice(next);
     services.preferences.writeCenterView(next);
+    // LTV-AREQ7: RAW LLM is kept in the URL (`?view=raw-llm&x=…&llmq=…`).
+    const inUrl = services.router.searchParams()['view'];
+    if ((next === 'raw-llm') !== (inUrl === 'raw-llm')) {
+      services.router.setSearchParams(
+        { view: next === 'raw-llm' ? 'raw-llm' : undefined },
+        { replace: true },
+      );
+    }
   };
+  // A link to RAW LLM (`?view=raw-llm`) opens it, whatever the viewer chose last.
+  if (services.router.searchParams()['view'] === 'raw-llm') setCenterViewChoice('raw-llm');
   const terminalWsUrl = createMemo(() => {
     // Only build the WS URL when the Terminal view is active — avoids opening a
     // socket for sessions the user never inspects, and keeps the memo inert
@@ -935,6 +964,77 @@ export function createTaskDetailsPageVM(
     tick: () => contextBreakdownVm.tick(),
   };
 
+  // WPAR-AREQ3, WPAR-AREQ4: the runway chip, the account popup and Switch Account. The session's
+  // account is the one its latest `llm_usage` record names (the page's own event subscription,
+  // below); the chip and the popup show what `GET /api/v1/account-limits` and
+  // `GET /api/v1/account-picker` serve for it, read when the account is known, when the popup
+  // opens, after a switch, and every ACCOUNT_REFRESH_INTERVAL_MS (SVSB § Runway) while the page is
+  // on screen: the page holds no runway or rate rule of its own. Without the `account` service
+  // there is no chip.
+  const accountPopupVm = services.account
+    ? new AccountPopupVM(services.account, {
+        // The confirmation states the breakdown's cost if cold: opening the picker asks for it
+        // (a breakdown already held is not asked again).
+        coldCost: () => contextBreakdownVm.coldCost(),
+        ask: () => contextBreakdownVm.open(),
+      })
+    : null;
+  const [accountVersion, setAccountVersion] = createSignal(0);
+  if (accountPopupVm) {
+    const unsubscribeAccount = accountPopupVm.subscribe(() => setAccountVersion(v => v + 1));
+    onCleanup(unsubscribeAccount);
+    createEffect(() => {
+      accountPopupVm.setSession(focusedSessionId() ?? null);
+    });
+    // The confirmation's cost line follows the breakdown as it is counted.
+    createEffect(() => {
+      contextBreakdownView();
+      accountPopupVm.costChanged();
+    });
+    // The account of the session's latest request: from the same multiplexed event subscription
+    // the activity timeline uses, so it adds no connection.
+    createEffect(() => {
+      if (isServer) return;
+      const sessionId = liveFocusedSessionId();
+      if (!sessionId) return;
+      // The recent events are replayed to a subscriber that joins a connection the activity
+      // timeline already holds, so the account is known whichever subscribed first.
+      const unsubscribe = services.events(
+        sessionId,
+        event => {
+          if (event.type === 'llm_usage') accountPopupVm.observe(event);
+        },
+        { replayRecentEvents: true },
+      );
+      onCleanup(unsubscribe);
+    });
+    // The limits are read again at the interval the status row states, while this page is the
+    // one on screen; the chip's countdown is redrawn from the viewer's clock at each tick.
+    createEffect(() => {
+      if (isServer || !active() || !liveFocusedSessionId()) return;
+      const timer = setInterval(() => accountPopupVm.refresh(), ACCOUNT_REFRESH_INTERVAL_MS);
+      onCleanup(() => clearInterval(timer));
+    });
+  }
+  /** Reads `read` so that the caller re-runs when the account VM's state changes. */
+  const trackAccount =
+    <T>(read: (vm: AccountPopupVM) => T): (() => T | undefined) =>
+    () => {
+      accountVersion();
+      return accountPopupVm ? read(accountPopupVm) : undefined;
+    };
+  const accountPopup = {
+    /** Whether the page has the account service at all. */
+    available: accountPopupVm !== null,
+    segment: trackAccount(vm => vm.segment()),
+    rows: trackAccount(vm => vm.rows()),
+    button: trackAccount(vm => vm.switchButton()),
+    notes: trackAccount(vm => vm.notes()),
+    picker: trackAccount(vm => vm.switchPicker),
+    open: () => accountPopupVm?.open(),
+    beginSwitch: () => void accountPopupVm?.beginSwitch(),
+  };
+
   // The LLM traffic: the view switch's availability check and the RAW LLM view
   // (TDP-AREQ24) go through the page's services like every other read, so the
   // fake services answer them and nothing reaches the network (WTA-AREQ5).
@@ -947,13 +1047,26 @@ export function createTaskDetailsPageVM(
   createEffect(() => {
     if (centerView() === 'raw-llm') setRawLlmOpened(true);
   });
-  const rawLlmState = createMemoryTrafficStateStore();
+  // The RAW LLM view's query and exchange live in the page URL (LTV-AREQ7):
+  // `?x=<exchange>&llmq=<query>` (`q` is the history sidebar's).
+  const urlParam = (key: string): string => {
+    const value = services.router.searchParams()[key];
+    return typeof value === 'string' ? value : Array.isArray(value) ? (value[0] ?? '') : '';
+  };
+  const rawLlmState: TrafficStateStore = {
+    read: () => ({ query: urlParam('llmq'), selected: urlParam('x') || undefined }),
+    write: (next, options) =>
+      services.router.setSearchParams(
+        { llmq: next.query.trim() || undefined, x: next.selected },
+        { replace: options?.replace ?? false },
+      ),
+  };
   // A selected exchange belongs to its session: another focused session
   // starts on its own newest exchange, its filters kept.
   createEffect(
     on(
       focusedSessionId,
-      () => rawLlmState.write({ filter: rawLlmState.read().filter, selected: undefined }),
+      () => rawLlmState.write({ query: rawLlmState.read().query, selected: undefined }),
       { defer: true },
     ),
   );
@@ -1149,6 +1262,68 @@ export function createTaskDetailsPageVM(
     return Number.isFinite(moment) && moment > 0 ? moment : undefined;
   };
 
+  // The activity strip's scrub (TDP-AREQ7): a committed seek is the URL's
+  // `?at=` (so it survives a reload and can be shared); a hover preview is a
+  // moment of its own that leaving the strip clears. What each view shows is
+  // the preview, else the seek; neither: live.
+  const [scrubMode, setScrubModeSignal] = createSignal<ScrubMode>(readScrubSetting());
+  const setScrubMode = (mode: ScrubMode) => {
+    setScrubModeSignal(mode);
+    saveScrubSetting(mode);
+  };
+  const [previewMs, setPreviewMs] = createSignal<number | undefined>();
+  const viewMoment = () => previewMs() ?? timelineFocusMoment();
+  const commitSeek = (ms: number) => {
+    setPreviewMs(undefined);
+    services.router.setSearchParams({ at: String(Math.round(ms)) }, { replace: true });
+  };
+  const backToLive = () => {
+    setPreviewMs(undefined);
+    services.router.setSearchParams({ at: undefined }, { replace: true });
+  };
+  const scrub = (ms: number | undefined, phase: 'preview' | 'commit' | 'cancel') => {
+    if (phase === 'commit' && ms !== undefined) commitSeek(ms);
+    else if (phase === 'preview') setPreviewMs(ms);
+    else setPreviewMs(undefined);
+  };
+  /** The focused session's terminal keyframes (the TUI view's seek), one client per session. */
+  const terminalKeyframes = createMemo(() => {
+    const sessionId = focusedSessionId();
+    if (!sessionId) return undefined;
+    const standIn = services.terminal?.keyframes?.(sessionId);
+    // The REST route's URL is built when the first seek asks, from the
+    // session's events URL: its base, its session path and its query (the
+    // active team's scoping) all carry over.
+    const fetchKeyframes: FetchKeyframes =
+      standIn ??
+      ((atMs, have) =>
+        restKeyframesAt(keyframesUrlFromEventsUrl(services.api.getSessionEventsUrl(sessionId)))(
+          atMs,
+          have,
+        ));
+    return createKeyframeClient(fetchKeyframes);
+  });
+  /**
+   * RAW LLM's GUI and TUI buttons (LTV-AREQ7): the centre view switches and
+   * seeks to the exchange's moment, without navigating.
+   */
+  const showMomentIn = (view: 'activity' | 'terminal', ms: number) => {
+    switchCenterView(view);
+    commitSeek(ms);
+  };
+  /** The feed's LLM-request card: RAW LLM at that exchange (by id when the card has it). */
+  const openInRawLlm = (ms: number, exchangeId?: string) => {
+    switchCenterView('raw-llm');
+    if (exchangeId) rawLlm.select(exchangeId);
+    else rawLlm.selectAt(ms);
+  };
+  // RAW LLM: a seek selects the exchange of that moment (LTV-AREQ7).
+  createEffect(
+    on([viewMoment, centerView] as const, ([moment, view]) => {
+      if (moment !== undefined && view === 'raw-llm') rawLlm.selectAt(moment);
+    }),
+  );
+
   /**
    * The strip's current-position marker: the moment the files show (a seek),
    * else the `?at=` moment the activity timeline focuses.
@@ -1306,12 +1481,18 @@ export function createTaskDetailsPageVM(
       id => {
         if (!id || !services.models) return;
         void modelSwitch.load();
-        void modelSwitch.loadSpend();
       },
     ),
   );
+  // The spend per model comes from the status row's usage-summary stream (no one-shot read).
+  createEffect(() => {
+    const summary = statusChipsState().summary;
+    modelSwitch.applySpend(summary ? spendByModelFromSummary(summary) : null);
+  });
   /** The activity feed's sender of the agent's rows ("Opus 4.7"), from the session's agent. */
   const agentName = createMemo(() => agentDisplayName(task()?.agent));
+  /** The session's model id: the tooltip of the sender when it names that model. */
+  const agentModel = createMemo(() => agentModelId(task()?.agent));
   // A session restored by prompt replay (`contextReconstruction: "replay"`,
   // specs/Agent-Time-Travel.md) is marked with the server's warning.
   const contextReconstructionHint = createMemo(() =>
@@ -2488,6 +2669,7 @@ export function createTaskDetailsPageVM(
     showSnapshotBrowser,
     statusChips,
     contextBreakdown,
+    accountPopup,
     statusFilter,
     sudoApprovals,
     suggestions,
@@ -2508,6 +2690,8 @@ export function createTaskDetailsPageVM(
     loadLlmTrafficAvailability,
     /** The RAW LLM view's model (the session's LLM traffic). */
     rawLlm,
+    showMomentIn,
+    openInRawLlm,
     rawLlmOpened,
     terminalRecordingUrl,
     /** Opens the recording playback's stream; absent: the browser's `EventSource`. */
@@ -2534,12 +2718,19 @@ export function createTaskDetailsPageVM(
     modelSwitch,
     usagePopup: options.usagePopup,
     agentName,
+    agentModel,
     breadcrumbProgress,
     progressMilestones,
     showTaskProgress,
     setShowTaskProgress,
     handleTerminalTextExport,
     stripViewingMs,
+    scrubMode,
+    setScrubMode,
+    scrub,
+    viewMoment,
+    backToLive,
+    terminalKeyframes,
   };
 }
 

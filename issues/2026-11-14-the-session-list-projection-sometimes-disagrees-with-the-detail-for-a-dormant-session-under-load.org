@@ -32,3 +32,13 @@ tests compare the two without waiting for the projection.
 Make the tests wait for the list projection of the status they wrote (or read it through the
 same consistency point as the detail), and check whether a real list request can observe the
 same lag.
+
+* Additional evidence, 2026-11-21 (=bb7cbe3a2c=, Linux)
+
+  =handlers::sessions::tests::test_ni_od5_a_stopped_or_interrupted_session_waits_or_shows_its_status_in_every_channel=
+  failed once in a review's full =ah-rest-server --lib=
+  run (2,095 tests, under load), at =sessions.rs:20587=: "list:
+  turn-ended-host-died: list awaiting=true state=Some(\"waiting_on_operator\");
+  detail status=\"interrupted\" ...; left: None, right: Some(\"interrupted\")": the list
+  projection lacks the status the detail has, this issue's symptom. Run alone at
+  =bb7cbe3a2c= it passes (1 of 1).

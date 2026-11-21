@@ -402,7 +402,8 @@ pub(crate) mod test_hooks {
     }
 
     /// [`with_hook`] at [`Point::Writes`]: the moment a check-then-write
-    /// implementation is vulnerable.
+    /// implementation is vulnerable. Only the Unix symlink-swap races use it.
+    #[cfg(unix)]
     pub(crate) fn with_before_writes<R>(
         hook: impl FnOnce() + 'static,
         body: impl FnOnce() -> R,

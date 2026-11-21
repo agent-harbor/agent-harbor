@@ -1105,18 +1105,13 @@ DESCRIPTION
 ah session resume <SESSION_ID> [OPTIONS] [-- <AGENT_ARGS>...]
 ah session resume --native <AGENT:NATIVE_ID> --executor <EXECUTOR>
                   --non-interactive --message <TEXT> [OPTIONS]
-ah session resume <SESSION_ID> --approve-budget <DELTA> [--reason <NOTE>]
+ah session resume <SESSION_ID> --approve-budget <DELTA>
+                  [--top-up <LEVEL=DELTA>]... [--reason <NOTE>]
 
 DESCRIPTION
   Without --agent: ask the server to resume a paused or dormant session
   (POST /api/v1/sessions/{id}/resume); --message is then delivered as the
   next turn.
-
-  With --approve-budget: raise the tripped spend ceiling of a session paused
-  by budget and resume it, together with every session paused on the same
-  ceiling (Spend-Circuit-Breakers.md). The approver needs `spend.approve`
-  authority within their `[org.spend]` monthly envelope; --reason is kept in
-  the override's audit row.
 
   With --agent: resume the session's archived recording, imported or
   recorded, on this machine, or with --executor on one of the enrolled
@@ -1199,6 +1194,22 @@ DESCRIPTION
   The executor's other refusals are as above. The command fails naming the
   executor and the code.
 
+  With --approve-budget <DELTA>: raise the tripped spend ceiling of a
+  session paused by budget and resume it, with every session paused on the
+  same ceiling (POST /api/v1/sessions/{id}/approve-budget;
+  Spend-Circuit-Breakers.md § "CLI: ah session resume <id> --approve-budget
+  <delta>"). Without it, a session paused by budget is not resumed, and the
+  refusal names the flag. Each --top-up <LEVEL>=<DELTA> raises the
+  session's other ceilings of one level (branch, campaign, role, department
+  or org) with it: every ceiling of that level in the delta's unit that
+  would trip again, each by the same amount. When raising the tripped
+  ceiling alone would leave any other ceiling tripping again (an
+  ancestor's, a narrower level's, or another window of the tripped level),
+  the approval is refused and names each level's minimum, the largest gap
+  among its ceilings; nothing is ever topped up automatically.
+  The approver needs `spend.approve` authority within their `[org.spend]`
+  monthly envelope; --reason is kept in the override's audit row.
+
 ARGS
   SESSION_ID   The session on the server (not with --native)
 
@@ -1230,6 +1241,13 @@ OPTIONS
                                ceiling, `$150` or `150usd` set it (above what
                                was spent), `+2M-tokens`, `+500k-tokens` or
                                `+20000t` add to a token ceiling
+  --top-up <LEVEL=DELTA>       Raise another ceiling's level with it
+                               (repeatable; needs --approve-budget): LEVEL is
+                               branch, campaign, role, department or org,
+                               DELTA in the --approve-budget grammar
+                               (`campaign=+$50`, `org=+2M-tokens`, or a new
+                               USD ceiling, `org=$150`), at most one per level
+                               and unit
   --reason <NOTE>              The approval's note, kept in the
                                `spend_budget_overrides` audit row; needs
                                --approve-budget
@@ -1507,7 +1525,9 @@ file names or working directories. Options:
 
 - `--agents`: only these formats (comma-separated or repeated); default all.
 - `--root <DIR>`: read the stores under `DIR`, laid out as a home directory
-  (`DIR/.claude/projects`, `DIR/.codex/sessions`, …), instead of the user's;
+  (`DIR/.claude/projects`, `DIR/.codex/sessions`, …), instead of the user's
+  (the native store home of `ah session import`, Fleet-Session-Archive.md §3
+  "Bulk import": on Windows `USERPROFILE`, not `HOME`; on unix `$HOME`);
   `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `COPILOT_HOME`, `GEMINI_DIR`,
   `XDG_DATA_HOME`, `LOCALAPPDATA` and Cursor's `CURSOR_CONFIG_DIR`,
   `XDG_CONFIG_HOME`, `CURSOR_DATA_DIR` and `APPDATA` (which also place the VS

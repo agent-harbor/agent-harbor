@@ -1586,6 +1586,54 @@ async fn hosted_server_refuses_drifted_signed_request_tenant_relation() {
                 names.request
             ),
         ),
+        // FSA12 after SDS3: the content store. `conversations` keeps the
+        // owner policy that also admits the tenant's coding sessions (`''`);
+        // unforced, widened to every row, or narrowed to the strict
+        // predicate (which would hide every coding session), it refuses the
+        // boot. `history_sync_cursors` keeps the strict predicate: given the
+        // `''` arm, it refuses the boot.
+        (
+            "conversations",
+            "ALTER TABLE public.conversations NO FORCE ROW LEVEL SECURITY".to_string(),
+            "ALTER TABLE public.conversations FORCE ROW LEVEL SECURITY".to_string(),
+        ),
+        (
+            "conversations",
+            "ALTER POLICY ah_history_owner ON public.conversations USING (true)".to_string(),
+            format!(
+                "ALTER POLICY ah_history_owner ON public.conversations \
+                 USING (owner_user_id = '' OR owner_user_id = {sec}.current_user_id())",
+                sec = names.sec_schema
+            ),
+        ),
+        (
+            "conversations",
+            format!(
+                "ALTER POLICY ah_history_owner ON public.conversations \
+                 USING (owner_user_id = {sec}.current_user_id()) \
+                 WITH CHECK (owner_user_id = {sec}.current_user_id())",
+                sec = names.sec_schema
+            ),
+            format!(
+                "ALTER POLICY ah_history_owner ON public.conversations \
+                 USING (owner_user_id = '' OR owner_user_id = {sec}.current_user_id()) \
+                 WITH CHECK (owner_user_id = '' OR owner_user_id = {sec}.current_user_id())",
+                sec = names.sec_schema
+            ),
+        ),
+        (
+            "history_sync_cursors",
+            format!(
+                "ALTER POLICY ah_history_owner ON public.history_sync_cursors \
+                 USING (owner_user_id = '' OR owner_user_id = {sec}.current_user_id())",
+                sec = names.sec_schema
+            ),
+            format!(
+                "ALTER POLICY ah_history_owner ON public.history_sync_cursors \
+                 USING (owner_user_id = {sec}.current_user_id())",
+                sec = names.sec_schema
+            ),
+        ),
         // The exact sequence set `login_requests` may hold must still refuse
         // on `events`, whose id sequence nobody may use.
         (

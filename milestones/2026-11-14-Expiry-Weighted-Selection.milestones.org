@@ -3,8 +3,8 @@
 * Document
   :PROPERTIES:
   :manager: @selection-and-accounts
-  :next_steps: Running since 2026-11-14. Manager: the window `management:selection-and-accounts` on m4 (session m4:claude:06bd36cf). State 2026-11-18: EWS1 to EWS4 are done. EWS5 is partially_completed (the WebUI item remains; the local launcher now reads the configured cap, 2026-11-19). EWS8 (the 5-hour gate) steps 1 to 3 are on agents: step 3 (OD-40, an account with no binding window takes the configured cap) and the operator's shipped time constant of 0.5 d landed in 40862eae8bbd7cadee2e4bf11a9e654c3c7702c1; it is partially_completed: its two partial deliverables (windows of 24 hours or less other than the account-wide 5-hour one, and the burn rungs above rung 4) moved to EWS9, because neither the telemetry nor the estimator can feed them today. EWS9 (the proper solution, no time pressure) and the EWS5 remainder run as fresh sessions started 2026-11-18, on top of EWS8's landing commit 2c646422b00e710d220aaebf167cc42a1bb95ce9. EWS6 is partially_completed: its verification test, run on that tree on the branch ews6-areq7-verification-2, meets (b), (c) and (d) and misses (a) (0.195 against at least 0.9), so it stays off agents; EWS9 (MAS-AREQ9, approved 2026-11-17) or an operator decision on (a) is what can turn it green. EWS7 is the manager's and no longer waits for EWS9; agent-upgrades does the pin rollout.
-  :last_updated: 2026-11-18
+  :next_steps: Running since 2026-11-14. Manager: the window `management:selection-and-accounts` on m4 (session m4:claude:06bd36cf). State 2026-11-18: EWS1 to EWS4 are done. EWS5 is partially_completed (the WebUI item remains; the local launcher now reads the configured cap, 2026-11-19). EWS8 (the 5-hour gate) steps 1 to 3 are on agents: step 3 (OD-40, an account with no binding window takes the configured cap) and the operator's shipped time constant of 0.5 d landed in 40862eae8bbd7cadee2e4bf11a9e654c3c7702c1; it is partially_completed: its two partial deliverables (windows of 24 hours or less other than the account-wide 5-hour one, and the burn rungs above rung 4) moved to EWS9, because neither the telemetry nor the estimator can feed them today. EWS9 (the proper solution, no time pressure) and the EWS5 remainder run as fresh sessions started 2026-11-18, on top of EWS8's landing commit 2c646422b00e710d220aaebf167cc42a1bb95ce9. EWS6 is partially_completed: its verification test, run on that tree on the branch ews6-areq7-verification-2, meets (b), (c) and (d) and misses (a) (0.195 against at least 0.9), so it stays off agents; EWS9 (MAS-AREQ9, approved 2026-11-17) or an operator decision on (a) is what can turn it green. EWS7 is the manager's and no longer waits for EWS9; agent-upgrades does the pin rollout. EWS5 is completed: its WebUI item moved to EWS10 (operator, 2026-11-21: Option A, two optional wire fields), a fresh session ews10@selection-and-accounts.
+  :last_updated: 2026-11-21
   :current_milestone: EWS9
   :executive_summary: Accounts whose weekly limit resets sooner are used first, almost always, bounded by admission (MAS-AREQ7, proposed 2026-11-14 after the operator approved MAS-AREQ1..MAS-AREQ6). The shipped scored policy leaves the fleet's load flat across days-to-reset (6.9 live sessions per account-hour with under a day left against 6.4 with four to seven days left, Prometheus 2026-11-02..14, proxy-hosted sessions only). This plan adds the exponential overdue boost (the OD-26 boost, grown exponentially with the time past the N-day depletion target on a scale that dominates the other score terms, so that it yields the weekly-reset order) and the load-fallback tie-break behind one library used by the local launcher and the proxy host, and proves them against the recorded series. Each mechanism ships enforcing; there is no off or advise ladder.
   :END:
@@ -27,6 +27,7 @@
   |--------------------------------+--------------------+---------------------------------------------------------------------------------------------------------------------------------------|
   | ews-a (closed 2026-11-15)      | EWS3, EWS4, EWS5   | the selection-code chain; its host, nixos-ci-bare-004, is now the landing gate's; EWS5's remainder is a fresh session after EWS8 |
   | (fresh session, Linux host)    | EWS9               | MAS-AREQ9, weekly-window admission; launched by the manager after EWS8 lands, on a host that `fleet-campaign capacity` says has room |
+  | (fresh session, Linux host)    | EWS10              | the WebUI binding (Option A, operator 2026-11-21); launched by the manager as ews10@selection-and-accounts                           |
   | nixos-ci-bare-002 (ews-b)      | EWS2, EWS8, EWS6   | the data export, the admission gate (added 2026-11-15) and the backtest; EWS6 reruns once EWS8 is completed                          |
   | (manager)                      | EWS1, EWS7         | spec text; EWS7: the =agents= commit for agent-upgrades, who bump the pin and apply it (operator, 2026-11-14, 2026-11-17)                |
 
@@ -396,7 +397,7 @@
 
 ** EWS5: Metrics and the status surfaces for the reset ordering
    :PROPERTIES:
-   :status: partially_completed
+   :status: completed
    :depends_on: EWS4
    :complexity: small
    :requires: os.linux
@@ -412,11 +413,6 @@
       whether the ordering decided a binding (from the proxy host's
       =account-bindings.json=); the WebUI shows the weekly reset and the unspent
       share.
-    - [ ] The WebUI shows whether the ordering decided a binding. UNRESOLVED:
-      the WebUI reads only the account-limits REST answer, which carries no
-      binding, and the record lives in the proxy host's store; showing it needs a
-      new payload field or route, which the no-wire-change rule forbids (see the
-      2026-11-15 review note).
     - [X] The operator can set the overdue boost's depletion target =N=, time
       constant =τ= and scale =B= per agent, and =N= per account, in
       =[credentials.selection.overdue-boost]= (schema =specs/config.schema.expected.json=
@@ -664,7 +660,11 @@
       - Decision needed from the operator: approve A (then this item becomes an
         implementation slice with the spec and contract edits above), choose B
         or D.
-
+    - 2026-11-21 (manager, operator decision): the WebUI item that stood open here (showing
+      whether the ordering decided a binding) is decided: Option A of the 2026-11-19 proposal,
+      two optional wire fields (the operator's answer, 2026-11-21: "Option A, two optional
+      fields"). It is EWS10's. EWS5's remaining deliverables are all done, so EWS5 reads
+      completed; the WebUI still shows the weekly reset and the unspent share it shows today.
 
 ** EWS6: Backtest and simulation against the MAS-AREQ7 measures
    :PROPERTIES:
@@ -2484,6 +2484,116 @@
       may pass it. The live series show it does not today: up to 143 live sessions on one
       account against a configured 25
       (=issues/2026-11-17-the-fail-safe-cap-of-25-is-not-enforced-on-the-proxys-own-binding-paths.org=).
+
+** EWS10: The WebUI shows whether the expiry ordering decided a binding (Option A: two optional wire fields)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: EWS5
+   :complexity: medium
+   :requires: os.linux
+   :END:
+
+   Added 2026-11-21 for the operator's decision on the last open item of EWS5: "Option A, two optional
+   fields" (the operator's answer to the manager's question; the proposal is in EWS5's Notes, entry
+   2026-11-19). The requirement is approved by the operator (2026-11-21), as is the wire change it needs
+   (the no-wire-change rule of 2026-11-15 asked for an approved spec and contract change; this entry and
+   the paragraphs it points to in =specs/Account-Limits-Dashboard.md= (Push and REST API) and
+   =specs/REST-Service/API.md= (Account Limits) are that approval). Today the decision (the reason, and
+   whether the weekly reset ordering decided it) is written by the proxy host into its own store file
+   =account-bindings.json= (=ah_credentials::record_account_binding=, =ah_account_limits::LatestBinding=:
+   =reason=, =reset_ordering_decided=, =at_ms=), shown by =ah credentials status= on that host and exported
+   as =ah_llm_proxy_account_bindings_total=; the WebUI's only data path is the hub's (or the device daemon's)
+   account-limits answer, which carries no binding. The paths and type names here come from the 2026-11-19
+   proposal and are unverified: the executor audits them against the code before using them.
+
+*** Deliverables
+    - [ ] Upload: =AccountLimitObservationsBatch.bindings: Vec<AccountBindingUpload>= (=account_id= and the three
+      =LatestBinding= members), =#[serde(default, skip_serializing_if = "Vec::is_empty")]=, accepted only from a
+      proxy credential (a batch from any other sender that carries one is refused), at most one element per
+      account, the newest =at_ms= wins. The proxy host sends the records it wrote since the hub last
+      acknowledged them (it already has the batch plumbing: =account-limits:write= service token).
+    - [ ] Serve: an optional =latest_binding: Option<LatestBinding>= on the account entry of
+      =GET /api/v1/account-limits= (and the single-account route), beside =five_hour_limit=, same =serde(default,
+      skip_serializing_if)= rule; omitted by a hub that predates it and for an account never bound through a
+      proxy. The SSE stream is unchanged (the dashboard refetches the snapshot, as it does for pacing).
+    - [ ] Hub: one stored row per account (the latest binding only, no history, no account names beyond the
+      existing account id), with its migration; the =account_limit_observations= history is untouched.
+    - [ ] WebUI: the view model shows "ordering decided this binding" (and the reason) next to the weekly
+      reset and the unspent share; nothing is shown when the field is absent.
+    - [ ] Mixed versions degrade silently: an older hub ignores the unknown batch field (the batch type has
+      no =deny_unknown_fields=); an older client ignores the new answer field; a newer WebUI on an older hub
+      shows nothing for it.
+    - [ ] Specs and contract: =specs/Account-Limits-Dashboard.md= (Push and REST API, one paragraph each, added
+      with this entry), =specs/REST-Service/API.md= (Account Limits, the two fields, added with this entry),
+      =public-repo/api/openapi.json= regenerated from the contract crate, =js-libs/rest-client/src/types.ts=
+      mirrored, the contract round-trip test and an old-payload test (a body without the field parses).
+    - [ ] Deploy order, stated in the final report and in the milestone Notes: hub, then the proxy host, then
+      the WebUI (the manager passes it to agent-upgrades, who do the pin rollout).
+
+*** Verification
+    - test_name: test_binding_fields_round_trip_and_an_old_payload_parses
+      file: crates/ah-rest-api-contract/tests/account_limits_bindings.rs
+      description: A batch with =bindings= and an answer with =latest_binding= round-trip through serde; a batch body and an answer body written without the fields parse (the old shapes).
+      status: pending
+      allowed_mocks: none
+      falsifying_mutation: =#[serde(default)]= is removed from =bindings= or =latest_binding=: the old-payload half is red.
+      vacuity_guard: the test holds one old-shape and one new-shape fixture per type and asserts both were parsed.
+    - test_bindings_are_accepted_only_from_a_proxy_credential
+      file: crates/ah-rest-server/tests/account_limits_bindings.rs
+      description: A batch carrying =bindings= from a proxy service token with =account-limits:write= is accepted; the same batch from a device credential, a user session or a token without the scope is refused and stores nothing.
+      status: pending
+      allowed_mocks: none (the real route and credential check)
+      falsifying_mutation: the sender check is dropped (any authenticated sender may upload): red.
+      vacuity_guard: at least one accepted and three refused senders per run.
+    - test_hub_keeps_one_row_per_account_and_the_newest_wins
+      file: crates/ah-account-limits-hub/tests/latest_binding.rs
+      description: Uploads for several accounts in several orders (including a replay of an older =at_ms=) leave exactly one row per account holding the newest record; no history table grows.
+      status: pending
+      allowed_mocks: none (the real store and migration)
+      falsifying_mutation: the oldest wins, or a row is appended per upload: red.
+      vacuity_guard: at least three accounts, three uploads each, at least one out of order.
+    - test_answer_carries_latest_binding_only_for_a_bound_account
+      file: crates/ah-rest-server/tests/account_limits_bindings.rs
+      description: The list and the single-account answers carry =latest_binding= for an account with a stored row and omit it for an account never bound; the SSE snapshot event matches the list.
+      status: pending
+      allowed_mocks: none
+      falsifying_mutation: the field is always serialized as null, or served for the wrong account: red.
+      vacuity_guard: one bound and one never-bound account in the same answer.
+    - test_mixed_version_matrix_degrades_silently
+      file: crates/ah-account-limits-hub/tests/binding_version_matrix.rs
+      description: New proxy to old hub (the old batch type, unknown field ignored, the rest of the batch stored), old proxy to new hub (no field, nothing stored), new WebUI view model on an old answer (nothing shown), old client on a new answer (field ignored).
+      status: pending
+      allowed_mocks: the old shapes are the committed pre-change fixtures, not rebuilt from the new types
+      falsifying_mutation: =deny_unknown_fields= on the batch type: the new-proxy-to-old-hub row is red.
+      vacuity_guard: all four rows run and each asserts the outcome it names.
+    - test_proxy_sends_the_unacknowledged_bindings
+      file: crates/llm-api-proxy/tests/remote_binding_upload.rs
+      description: The proxy host sends the bindings it wrote since the last acknowledged batch, at most one per account, none already acknowledged, and nothing when none is new.
+      status: pending
+      allowed_mocks: none (the real proxy sender over a fake hub that records batches)
+      falsifying_mutation: the sender resends every record on every batch, or sends two for one account: red.
+      vacuity_guard: at least two accounts, one acknowledged round, one new record after it.
+    - test_webui_shows_the_ordering_decision_beside_the_weekly_reset
+      file: webui/app/src/viewmodel/__tests__/account-limits-vm.test.ts and webui/app/src/components/portal/__tests__/AccountLimitsDashboard.test.tsx
+      description: The view model and the dashboard cell show "ordering decided this binding" and its reason next to the weekly reset and the unspent share for an account whose answer carries the field with =reset_ordering_decided= true, show the reason alone when false, and show nothing when the field is absent.
+      status: pending
+      allowed_mocks: none (the real view model and component over contract-typed fixtures)
+      falsifying_mutation: the cell is shown whenever the field is present regardless of =reset_ordering_decided=, or shown for an absent field: red.
+      vacuity_guard: three fixtures (true, false, absent) per run.
+
+*** Notes
+    - Executor. A fresh session, =ews10@selection-and-accounts=, launched by the manager on a Linux host with
+      room by =fleet-campaign capacity= (not nixos-ci-bare-004, the landing gate's host), queue branch =ews10=
+      (main-manager.md § 1b rule 2: the work is separable from EWS9 and EWS5 is finished). One Rust build at
+      a time on the host (=CARGO_BUILD_JOBS=4=, =NEXTEST_TEST_THREADS=4=, =CARGO_INCREMENTAL=0=), and a
+      check of =free -g= before each: wait while less than 12 GB of RAM is available (another session builds on
+      nixos-ci-bare-001, where out-of-memory kills happened).
+    - Cost, from the proposal: about a day: two contract fields, one hub table and migration, one proxy-side
+      sender (the batch plumbing exists), the view model and a dashboard cell.
+    - Rejected alternatives, from the proposal (for the record, not open): a new route
+      =GET /api/v1/account-limits/bindings= (strictly more surface for the same data: the same upload and table,
+      plus a route, a second request per refresh and an access grant on every client), and the WebUI reading the
+      proxy host directly (a new trust boundary).
 
 * Decisions that shape later campaigns
 

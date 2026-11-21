@@ -104,6 +104,7 @@ mod tests {
                 ("infra".to_string(), "provider not allowed".to_string()),
                 ("platform".to_string(), "private repository".to_string()),
             ]),
+            focus: None,
         };
         let mut vm = SessionContractionViewModel::new("s-1");
         vm.state = SessionContractionState::Loaded(Box::new(contraction));
@@ -145,6 +146,7 @@ mod tests {
             rebuilt_artifacts: vec![],
             reason: None,
             removal_reasons: BTreeMap::new(),
+            focus: None,
         };
         let mut vm = SessionContractionViewModel::new("s-1");
         vm.state = SessionContractionState::Loaded(Box::new(contraction));
