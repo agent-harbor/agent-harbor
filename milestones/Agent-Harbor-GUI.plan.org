@@ -426,8 +426,10 @@
    :END:
 
    Claimed by the credential campaign (2026-11-13). The pure decision core has
-   landed (2026-11-20); the daemon wiring, =OpenTarget= delivery and the live
-   window enumerations are open. Spec: the same section, "The primary
+   landed (2026-11-20), the daemon registry with =ah tui --primary= (land 1,
+   2026-11-20) and =OpenTarget= delivery to the primary dashboard (land 2,
+   2026-11-21); the live window enumerations and the per-OS raise are open
+   (NEEDS-LIVE). Spec: the same section, "The primary
    dashboard", "Finding and focusing the hosting window", "Security of surface
    links". Recorded gaps at the start: =ah desktop windows= has no pid or window id and no raise
    (=windows.rs=, =macos_substrate.rs:1005-1028=), exists only on macOS natively;
