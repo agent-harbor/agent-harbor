@@ -326,6 +326,112 @@ async fn one_failing_remote_does_not_delay_the_others() {
     }
 }
 
+/// Three due remotes on one host with three free slots: `max-per-host` (2)
+/// holds the third round back until one of the first two ends, although
+/// `max-concurrent` (3) would admit it. Every remote is still fetched.
+///
+/// `one_failing_remote_does_not_delay_the_others` spreads six remotes over
+/// two hosts with three slots, where the order the scheduler takes due
+/// remotes in can keep any host under two rounds, so it does not show the
+/// limit holding a round back; here the first pass alone would start three
+/// rounds against the one host without it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn max_per_host_holds_back_a_third_round_against_one_host() {
+    let mut log = TestLog::new("max_per_host_holds_back_a_third_round_against_one_host");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let home = dir.path().join("home");
+    let environment = base_environment(&home, &[]);
+    let global = home.join("gitconfig");
+    let host_dir = dir.path().join("h1");
+    std::fs::create_dir_all(&host_dir).expect("host dir");
+    let mut inputs = SetInputs::default();
+    let names = ["a", "b", "c"];
+    for name in names {
+        let remote = Remote::new(&host_dir, name);
+        let checkout = remote.clone_to(&dir.path().join("ws").join(name));
+        git(
+            &checkout,
+            &[
+                "remote",
+                "set-url",
+                "origin",
+                &format!("https://h1.test/r/{name}.git"),
+            ],
+        );
+        inputs.checkouts.push(checkout_candidate(ORG, &checkout, Some(unix_now())));
+    }
+    git(
+        dir.path(),
+        &[
+            "config",
+            "--file",
+            &global.display().to_string(),
+            &format!("url.{}/.insteadOf", host_dir.display()),
+            "https://h1.test/r/",
+        ],
+    );
+
+    let timing = dir.path().join("timing.log");
+    let wrapper = timing_git(dir.path(), &timing);
+    let config = FetcherConfig {
+        // One round each: the next is an hour away.
+        interval: Duration::from_secs(3600),
+        dormant_interval: Duration::from_secs(3600),
+        ..test_config()
+    };
+    assert_eq!((config.max_concurrent, config.max_per_host), (3, 2));
+    let fetcher = configured_fetcher(
+        database(dir.path()).await,
+        dir.path(),
+        environment,
+        Some(&wrapper),
+        &config,
+        Duration::from_secs(86400),
+    );
+    let source = Arc::new(FixedSource {
+        inputs: std::sync::Mutex::new(inputs),
+    });
+    let service =
+        FetcherService::new(Arc::clone(&fetcher), source, config.clone()).expect("service");
+    let ids: Vec<String> = names
+        .iter()
+        .map(|name| {
+            ah_repository_fetcher::RemoteKey::Canonical(format!("h1.test/r/{name}")).remote_id()
+        })
+        .collect();
+    let task = service.spawn();
+    let fetched = wait_for(Duration::from_secs(20), || {
+        let fetcher = Arc::clone(&fetcher);
+        let ids = ids.clone();
+        async move {
+            for id in &ids {
+                let record = fetcher.remote(ORG, id).await.ok().flatten()?;
+                if record.state != RemoteState::Ok {
+                    return None;
+                }
+            }
+            Some(())
+        }
+    })
+    .await;
+    task.abort();
+    let (overall, per_host) = max_overlap(&timing, config.probe_timeout.as_secs_f64());
+    log.record(format_args!(
+        "overlap: {overall} overall, {per_host:?} per host"
+    ));
+    assert!(
+        fetched.is_some(),
+        "every remote is fetched (log {})",
+        log.path().display()
+    );
+    assert_eq!(
+        per_host.get("h1").copied(),
+        Some(config.max_per_host),
+        "two rounds ran against the host at once, never three (log {})",
+        log.path().display()
+    );
+}
+
 /// Remotes behind a closed loopback port make the fetcher offline; the model
 /// keeps the last tips with their `confirmed_at`; offline failures do not
 /// grow backoff; when the port serves again every overdue remote is fetched
