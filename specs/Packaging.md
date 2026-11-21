@@ -27,7 +27,9 @@ on public release channels. They apply to every channel in
 [Public Release Channels](#public-release-channels). PKG-AREQ5 records the operator's
 decision of 2026-11-17 on the macOS app's Electron runtime. Later milestones cite them
 by ID. PKG-AREQ6 records the operator's decision of 2026-11-18 on release
-metadata for user fleets.
+metadata for user fleets. PKG-AREQ7 records the operator's decision of
+2026-11-21 on signing the fleet's pinned macOS app and moving it to
+Electron 44.
 
 ### Source
 
@@ -151,6 +153,11 @@ the dev shell and the Playwright tests rely on. Electron supports only its three
 newest majors, 43 to 45 as of this date, so 41 (and 42) no longer receive upstream
 security fixes, and every supported major needs 42's work first. Moving on is
 tracked in [the open issue](../issues/2026-11-18-the-app-pins-electron-41-which-upstream-no-longer-supports.org).
+The operator's decision of 2026-11-21 sets the next version: Electron 44.10.2,
+taken once the fleet's app is Developer ID signed, so that the signature
+`UNNotification` needs is present
+([PKG-AREQ7](#pkg-areq7-the-fleets-pinned-macos-app-is-developer-id-signed-and-notarized-in-ci-then-moves-to-electron-44-statusapproved)).
+☐ Not yet moved.
 
 ### PKG-AREQ6: Every release publishes the metadata a fleet needs to roll it out `[status:proposed]`
 
@@ -169,6 +176,83 @@ _Why:_ a fleet that updates automatically acts on a release before any
 person reads its notes, so what the notes say about compatibility must be
 data it can read. _Observed by:_ the channel probe reading the record of the
 latest release, and the release gate failing a release without one.
+
+### PKG-AREQ7: The fleet's pinned macOS app is Developer ID signed and notarized in CI, then moves to Electron 44 `[status:approved]`
+
+☐ Not implemented. No CI job builds the fleet pin's app today: it is built
+from the pin on a fleet Mac when the cache is warmed by hand, and is ad-hoc
+signed ([§ Nix-Built macOS App](#nix-built-macos-app)).
+
+Operator decision of 2026-11-21 (relayed by the campaign manager):
+"App signing (PKG): the fleet's pinned macOS app must be properly signed.
+After the Nix build, the CI that builds the fleet pin signs and notarizes
+Agent Harbor.app with the Developer ID, the same way the release DMG
+pipeline already does, and fleet Macs install that signed copy
+(home-switch's installAgentHarborApp today; the nix-darwin module of the
+infra pin design later). Then move Electron to 44 (44.10.2 from the AH
+nixpkgs fork) and check that notifications show in the signed fleet build."
+And: "The signing key and the Apple notarization credentials belong in CI
+secrets. Do not put them on any host."
+
+It requires, in this order:
+
+1. **Signing in CI.** For every revision that becomes the fleet pin, a CI
+   job builds `agent-harbor-macos-app-release` with Nix and then runs the
+   post-build Developer ID step of
+   [§ Nix-Built macOS App](#nix-built-macos-app) ("Signing") over a copy
+   of the output: the same identity, provisioning profiles, entitlements,
+   hardened runtime, notarization and stapling as the release workflow's
+   `build-macos` job applies to the electron-builder bundle
+   ([§ Code Signing and Notarization](#code-signing-and-notarization)).
+   The same-build CLI record is written in that step or after it, so it
+   describes the signed bundle and the CLI installed beside it
+   ([§ Same-build CLI](#same-build-cli)).
+2. **Secrets stay in CI.** The Developer ID certificate and its password,
+   the provisioning profiles and the App Store Connect notarization key
+   exist only as CI secrets of the job that signs. No fleet host, developer
+   machine or self-hosted runner's persistent state holds them: the job
+   imports them into a temporary keychain or file under the runner's
+   temporary directory and removes them when it ends, as `build-macos`
+   does.
+3. **Fleet Macs install the signed copy.** The fleet's installer copies the
+   signed, stapled bundle of the pinned revision into `/Applications`, not
+   the ad-hoc Nix output: today `installAgentHarborApp` in the dotfiles'
+   Home Manager configuration (`home-switch`), later the nix-darwin module
+   of the infra pin design. The installer takes the bundle by a hash
+   recorded with the pin, so a host installs exactly the bundle CI signed
+   for that revision, and refuses one whose hash or signature does not
+   verify. The same rules as now apply otherwise (a running copy is left
+   alone until the next switch). The operator's installed `/Applications`
+   copy on a development Mac is not replaced by tests of this work.
+4. **Then Electron 44.** Once the signed fleet build is in place, the app
+   moves from Electron 41.10.7
+   ([PKG-AREQ5](#pkg-areq5-the-shipped-macos-app-runs-on-electron-35-or-newer-so-it-can-run-the-workflows-itself-statusapproved))
+   to Electron 44.10.2, the version the decision names from the Agent Harbor
+   nixpkgs fork. The electron-builder DMG and the Nix app move together, from
+   the one version in `electron-app/package.json`, as now. ☐ To confirm when
+   it is implemented: on 2026-11-21 the fork's `agent-harbor` branch
+   (`114b90db26c3`) carries `electron_44-bin` 44.11.3; it carried 44.10.2
+   from `b2d0aba3299d` until `95d5fd355660` moved it to 44.11.2.
+5. **Notifications are checked in the signed fleet build.** Electron 42 and
+   later post macOS notifications through `UNNotification`, which needs a
+   code-signed app (the reason PKG-AREQ5 stopped at 41). On a fleet Mac
+   running the signed Electron 44 build, a notification the app posts
+   appears in Notification Center.
+
+_Why:_ an ad-hoc-signed app has no stable identity. Every pin bump looks
+like a new application to the Keychain and to TCC, so grants and Keychain
+approvals are lost at each update
+([Encrypted-Chat-History-Database.md § Keystore prompts and updates](Encrypted-Chat-History-Database.md#keystore-prompts-and-updates),
+[Computer-Use.md DMI-AREQ1](Computer-Use/Computer-Use.md#dmi-areq1-one-grant-to-agent-harbor-makes-ah-desktop-work-from-anywhere)),
+and Electron 42 and later cannot show notifications without a real
+signature. Signing in CI keeps the key off every host, where any process of
+the user could use it. _Observed by:_ on a fleet Mac after a pin `home-switch`,
+`codesign -dvvv "/Applications/Agent Harbor.app"` naming the team's
+Developer ID and the source revision of the pin
+(`AgentHarborSourceRevision`), `spctl --assess --type execute` and
+`xcrun stapler validate` accepting it, `ELECTRON_RUN_AS_NODE=1` with the app's
+executable printing the Node.js of Electron 44.10.2, and a notification the
+app posts showing in Notification Center.
 
 ## Public Release Channels
 
@@ -1572,6 +1656,9 @@ The DMG uses a drag-to-Applications layout (not `.pkg` installer). Rationale:
 > **Status:** Implemented for `aarch64-darwin` as the flake output
 > `agent-harbor-macos-app` ([`nix/macos-app.nix`](../nix/macos-app.nix)).
 > Not yet built on a Mac in CI; see [Verification](#verification-of-the-nix-built-app).
+> ☐ The fleet's copy is not yet Developer ID signed and notarized in CI
+> ([PKG-AREQ7](#pkg-areq7-the-fleets-pinned-macos-app-is-developer-id-signed-and-notarized-in-ci-then-moves-to-electron-44-statusapproved),
+> "Signing" below); fleet Macs install the ad-hoc-signed store output.
 
 **Problem.** A fleet host that pins this repository's flake by revision gets
 `ah` from that revision, but `Agent Harbor.app` exists only as an
@@ -1600,7 +1687,7 @@ sandbox:
 | `sandbox-tools/`, `ah-lib/`, `daemons/` | The existing `sandbox-tools-portable` derivation, `ah-lib/`, and the LaunchDaemon plist, at the paths `electron-builder.yml` uses.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
 | Branding and Info.plist                 | [`scripts/assemble-macos-app.py`](../scripts/assemble-macos-app.py) does electron-builder's rebranding: renames the executable and the four helper apps, and writes the bundle id, name, version, icon, category, copyright, `agent-harbor://` URL scheme and `extendInfo` keys. It also records the source revision as `AgentHarborSourceRevision`.                                                                                                                                                                                                                                                                                                    |
 | Same-build CLI record                   | `Contents/Resources/cli/same-build-cli`: the exact executable path and cdhash of the standalone `ah` package of the same revision, written by `assemble-macos-app.py --same-build-cli` ([below](#same-build-cli)).                                                                                                                                                                                                                                                                                                                                                                                                                                      |
-| Signature                               | `rcodesign sign` (ad hoc) over the finished bundle, inside out.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| Signature                               | `rcodesign sign` (ad hoc) over the finished bundle, inside out. The fleet's copy is re-signed with the Developer ID after the build, in CI (see "Signing" below).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
 
 The alternatives were rejected for these reasons:
 
@@ -1612,7 +1699,9 @@ The alternatives were rejected for these reasons:
   from the one `electron` version in `electron-app/package.json`. Fetching the
   upstream archive is exactly what nixpkgs' own `electron-bin` does on Darwin,
   at the version the app requires; the Agent Harbor nixpkgs fork carries
-  41.10.7 with the same hash.
+  41.10.7 with the same hash. The next pin is Electron 44.10.2, after the
+  fleet's app is signed
+  ([PKG-AREQ7](#pkg-areq7-the-fleets-pinned-macos-app-is-developer-id-signed-and-notarized-in-ci-then-moves-to-electron-44-statusapproved)).
 - **electron-builder inside the sandbox.** It downloads Electron and its
   helper binaries at build time, and it signs through Apple's `codesign` and
   Keychain. Neither works in a sandboxed build.
@@ -1716,6 +1805,20 @@ These are the steps the release workflow performs on the electron-builder
 output. Running them on the Nix output gives a notarized app that is
 byte-for-byte traceable to a flake revision.
 
+**The fleet's copy is signed in CI**
+([PKG-AREQ7](#pkg-areq7-the-fleets-pinned-macos-app-is-developer-id-signed-and-notarized-in-ci-then-moves-to-electron-44-statusapproved),
+operator decision of 2026-11-21). The CI that builds the fleet pin runs the
+four steps above on `agent-harbor-macos-app-release` of the pinned revision,
+with the credentials of the release workflow's `build-macos` job, which exist
+only as CI secrets and are never placed on a host. Step 3 also writes the
+same-build CLI record ([below](#same-build-cli)) before it seals the bundle's
+resources. The signed, stapled bundle is published with its hash, and fleet
+Macs install that bundle, not the ad-hoc store output (see Installation). The
+ad-hoc store output stays what `nix build` gives a developer. ☐ Not
+implemented: no CI job signs the fleet's app yet, and where the signed bundle
+is published and how the pin records its hash are to be specified with that
+job.
+
 The standalone `ah` package (`packages.aarch64-darwin.ah`) has its own
 post-build step, `just sign-macos-cli <output>`: on the Mac, with the
 developer's `CODESIGN_IDENTITY`, it installs a signed copy outside the store,
@@ -1732,6 +1835,12 @@ nix build github:agent-harbor/agent-harbor/<rev>#agent-harbor-macos-app --out-li
 sudo rm -rf "/Applications/Agent Harbor.app"
 sudo ditto "/tmp/agent-harbor-app/Applications/Agent Harbor.app" "/Applications/Agent Harbor.app"
 ```
+
+Fleet Macs install the CI-signed bundle of the pinned revision the same way,
+by `ditto` into `/Applications`, after checking its recorded hash; the
+commands above and the snippet below show the ad-hoc store output, which is
+what a host without the signed bundle installs ☐ (the fleet's installers
+still copy the store output until PKG-AREQ7 is implemented).
 
 No code in the copied payload loads anything from `/nix/store`, so
 garbage-collecting the app's store path afterwards is safe. The one store
@@ -1848,6 +1957,22 @@ app is built from it), so if the daemon is the standalone `ah`, for example a
 nix-darwin `services.agent-harbor` daemon, it still accepts only itself, and
 the app's bundled CLI is refused credentials by it. A team-signed daemon
 (after Developer ID re-signing) ignores the record and requires its team.
+
+**The signed fleet app**
+([PKG-AREQ7](#pkg-areq7-the-fleets-pinned-macos-app-is-developer-id-signed-and-notarized-in-ci-then-moves-to-electron-44-statusapproved)).
+Re-signing changes the cdhash of every Mach-O file it signs, and the record is
+a sealed resource of the bundle, so a record written by the Nix build would
+not describe what the fleet installs, and editing it afterwards would break
+the bundle's seal. The record of the fleet's app is therefore produced in the
+CI signing step or after it: it is written before the step seals the bundle's
+resources, and names the executable path and cdhash of the CLI as it is
+installed beside the signed app on a fleet Mac. ☐ Not implemented, and open
+until the signing job is specified: the bundled daemon of a team-signed app
+requires its team and ignores the record (above), so the fleet's standalone
+`ah`, which the pin installs ad-hoc signed, is refused by it unless that `ah`
+is signed with the same identity in the same CI step (it then needs no record)
+or the daemon's rule is changed to honour the record next to a team. The
+decision of 2026-11-21 names the app only.
 
 **One version.** The app and the CLI derivations carry the same version,
 the Cargo workspace version (`agentHarborVersion` in

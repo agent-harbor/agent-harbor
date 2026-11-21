@@ -583,7 +583,15 @@ Developer ID and bundle id on every release, with the hardened runtime and the
 entitlements of `electron-app/build-resources/entitlements.mac.plist`;
 a Nix store path or an ad-hoc signature changes with each build and drops the
 grant, so such builds are development-only and `ah health` says so (grants given
-to them do not carry over). The hot-upgrade hand-over
+to them do not carry over). The fleet's pinned app is no longer one of them
+once it is signed: by the operator's decision of 2026-11-21
+([Packaging.md PKG-AREQ7](../Packaging.md#pkg-areq7-the-fleets-pinned-macos-app-is-developer-id-signed-and-notarized-in-ci-then-moves-to-electron-44-statusapproved)),
+CI signs and notarizes it with the Developer ID after its Nix build, and
+fleet Macs install that signed copy at `/Applications/Agent Harbor.app`, so
+it has the stable identity above and its grants survive a pin bump. ☐ Not
+implemented: until then the fleet's app is ad-hoc signed and stays
+development-only. The ad-hoc Nix store output that `nix build` gives a
+developer stays development-only. The hot-upgrade hand-over
 ([Daemon-Hot-Upgrades.md](../Daemon-Hot-Upgrades.md)) starts the successor from
 the same bundle path, so TCC sees the same identity; the old daemon drains
 desktop requests (finishing in-flight events, refusing new ones with a retry
