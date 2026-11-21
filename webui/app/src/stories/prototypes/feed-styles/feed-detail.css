@@ -1,0 +1,600 @@
+/**
+ * Copyright 2026 Schelling Point Labs Inc
+ * SPDX-License-Identifier: AGPL-3.0-only
+ *
+ * The shared building blocks of the feed styles' round 3 (feed-styles.md
+ * §0, FST-21..28): the time slot, the disclosure, the details panel, the raw
+ * event and the pipeline view. Tokens only, both themes. A style restyles
+ * them by overriding the `--fd-*` variables on its scroller
+ * (`[data-feed-style="chat"] { --fd-radius: 10px; }`) or by wrapping them.
+ *
+ * Flat by default (round 3, iteration 2): the details, the raw event and
+ * the pipeline's stage table are hairline-separated sections with no card
+ * of their own. A style re-adds a surface with the block hooks:
+ *   --fd-block-surface  background of DetailPanel / RawEvent / stage table (transparent)
+ *   --fd-block-border   a 1 px frame around them (transparent)
+ *   --fd-block-radius   their radius (0)
+ *   --fd-block-pad      their padding (6px 0 0 for panels; the table keeps its cell padding)
+ *   --fd-rule           the hairline above a panel and between stage rows (--fd-border)
+ *   --fd-pre-surface    a long fact value's (tool input JSON) background (transparent)
+ * `--fd-surface` / `--fd-border` keep their meaning (code / output surfaces,
+ * hairlines) and feed the hooks' defaults.
+ *
+ * Row contract (styles.ts): every row carries `data-feed-row`; its time
+ * (`.fd-time`) is visible while the row is hovered or has focus inside it.
+ * A row must be focusable or contain a focusable element (the disclosure
+ * button is one), so `:focus-within` reveals it from the keyboard.
+ */
+
+[data-feed-proto] {
+  /* Type */
+  --fd-font-mono: var(--font-jetbrains-mono);
+  --fd-time-size: 11px;
+  --fd-label-size: 11px;
+  --fd-value-size: 12px;
+  --fd-code-size: 12px;
+  --fd-code-line: 1.5;
+
+  /* Colour */
+  --fd-time-fg: var(--text-secondary);
+  --fd-label-fg: var(--text-muted);
+  --fd-value-fg: var(--text-primary);
+  --fd-muted-fg: var(--text-muted);
+  --fd-surface: var(--surface-inset);
+  --fd-surface-raised: var(--surface-card);
+  --fd-border: var(--border-subtle);
+  --fd-border-strong: var(--border-default);
+  --fd-focus: var(--brand-primary);
+  --fd-ok: var(--status-success);
+  --fd-fail: var(--status-error);
+  --fd-running: var(--status-active);
+  --fd-skipped: var(--text-muted);
+  --fd-unknown: var(--text-secondary);
+  --fd-pipe: oklch(0.72 0.12 300);
+  --fd-stderr: var(--status-error);
+  --fd-stderr-bg: color-mix(in oklch, var(--status-error) 8%, transparent);
+  --fd-json-key: oklch(0.78 0.1 250);
+  --fd-json-string: oklch(0.8 0.11 150);
+  --fd-json-number: oklch(0.8 0.11 70);
+  --fd-json-literal: oklch(0.76 0.12 320);
+  --fd-json-punct: var(--text-muted);
+
+  /* Block hooks (flat by default; a style may re-add a surface) */
+  --fd-block-surface: transparent;
+  --fd-block-border: transparent;
+  --fd-block-radius: 0;
+  --fd-block-pad: 6px 0 0;
+  --fd-rule: var(--fd-border);
+  --fd-pre-surface: transparent;
+  --fd-link: var(--brand-primary);
+
+  /* Shape and spacing */
+  --fd-radius: 6px;
+  --fd-radius-sm: 4px;
+  --fd-gap: 8px;
+  --fd-pad: 8px 10px;
+  --fd-details-max: 320px;
+  --fd-raw-max: 420px;
+  --fd-disclosure-size: 24px;
+  --fd-fade: 120ms;
+}
+
+:root.light [data-feed-proto] {
+  --fd-pipe: oklch(0.48 0.15 300);
+  --fd-json-key: oklch(0.45 0.13 250);
+  --fd-json-string: oklch(0.45 0.13 150);
+  --fd-json-number: oklch(0.5 0.13 60);
+  --fd-json-literal: oklch(0.45 0.15 320);
+}
+
+/* ---- Time (FST-21/22): a fixed slot, faded until hover / focus ---------- */
+
+.fd-time {
+  font-size: var(--fd-time-size);
+  line-height: 16px;
+  font-variant-numeric: tabular-nums;
+  color: var(--fd-time-fg);
+  white-space: nowrap;
+  opacity: 0;
+  transition: opacity var(--fd-fade) ease-out;
+  user-select: none;
+}
+
+.fd-time[data-newest] {
+  opacity: 1;
+}
+
+[data-feed-row]:hover .fd-time,
+[data-feed-row]:focus-within .fd-time {
+  opacity: 1;
+}
+
+/* A nested row's hover reveals its own time, not its parent's. */
+[data-feed-row]:hover [data-feed-row]:not(:hover):not(:focus-within) .fd-time:not([data-newest]) {
+  opacity: 0;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .fd-time {
+    transition: none;
+  }
+}
+
+/* ---- Disclosure (FST-24) ------------------------------------------------ */
+
+.fd-disclosure {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  min-width: var(--fd-disclosure-size);
+  height: var(--fd-disclosure-size);
+  padding: 0 4px;
+  border-radius: var(--fd-radius-sm);
+  color: var(--fd-muted-fg);
+  background: transparent;
+  cursor: pointer;
+}
+
+.fd-disclosure:hover {
+  color: var(--fd-value-fg);
+  background: var(--surface-hover);
+}
+
+.fd-disclosure:focus-visible,
+.fd-action:focus-visible,
+[data-feed-row]:focus-visible {
+  outline: 2px solid var(--fd-focus);
+  outline-offset: 1px;
+}
+
+.fd-disclosure svg {
+  transition: transform var(--fd-fade) ease-out;
+}
+
+.fd-disclosure[data-level='1'] svg {
+  transform: rotate(90deg);
+}
+
+.fd-disclosure[data-level='2'] svg,
+.fd-disclosure[data-level='3'] svg {
+  transform: rotate(90deg);
+  color: var(--fd-focus);
+}
+
+/* The neutral slot of the time and the disclosure at a row's right. */
+.fd-row-tools {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 2px;
+  flex-shrink: 0;
+  height: var(--fd-disclosure-size);
+  margin-left: 6px;
+}
+
+/* ---- Shared sections: flat, hairline-separated ------------------------ */
+
+.fd-panel {
+  margin-top: var(--fd-gap);
+  padding: var(--fd-block-pad);
+  border-top: 1px solid var(--fd-rule);
+  border-radius: var(--fd-block-radius);
+  background: var(--fd-block-surface);
+  box-shadow: inset 0 0 0 1px var(--fd-block-border);
+  min-width: 0;
+}
+
+.fd-panel-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 18px;
+  font-size: var(--fd-label-size);
+  color: var(--fd-label-fg);
+  letter-spacing: 0.02em;
+}
+
+.fd-panel-title {
+  flex: 1;
+  min-width: 0;
+  text-transform: uppercase;
+  font-weight: 600;
+}
+
+/* A quiet text button: Copy beside a heading or under a fact's label. */
+.fd-link {
+  display: inline-flex;
+  align-items: center;
+  min-height: 24px;
+  padding: 0 4px;
+  border: 0;
+  border-radius: var(--fd-radius-sm);
+  background: none;
+  font-size: var(--fd-label-size);
+  line-height: 16px;
+  color: var(--fd-muted-fg);
+  text-decoration: underline;
+  text-decoration-color: transparent;
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+
+.fd-link:hover {
+  color: var(--fd-value-fg);
+  text-decoration-color: currentColor;
+}
+
+.fd-link:focus-visible {
+  outline: 2px solid var(--fd-focus);
+  outline-offset: 1px;
+}
+
+.fd-action {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: var(--fd-radius-sm);
+  border: 1px solid var(--fd-border);
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: var(--fd-label-size);
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.fd-action:hover {
+  color: var(--fd-value-fg);
+  border-color: var(--fd-border-strong);
+  background: var(--surface-hover);
+}
+
+.fd-action:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+/* ---- Details (FST-25): a two-column definition list -------------------- */
+
+.fd-facts {
+  display: grid;
+  grid-template-columns: minmax(84px, max-content) minmax(0, 1fr);
+  column-gap: 16px;
+  row-gap: 2px;
+  margin: 4px 0 0;
+  padding: 0;
+}
+
+.fd-facts dt {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  font-size: var(--fd-label-size);
+  line-height: 18px;
+  color: var(--fd-label-fg);
+  white-space: nowrap;
+}
+
+.fd-facts dd {
+  margin: 0;
+  min-width: 0;
+  font-size: var(--fd-value-size);
+  line-height: 18px;
+  color: var(--fd-value-fg);
+  overflow-wrap: anywhere;
+}
+
+.fd-mono {
+  font-family: var(--fd-font-mono);
+  font-size: var(--fd-code-size);
+}
+
+/* A long value (tool input JSON, a payload): wrapped, never clipped sideways;
+   its Copy sits top-right in the box's right gutter, so it covers no text. */
+.fd-pre-box {
+  position: relative;
+  margin: 1px 0 2px;
+}
+
+.fd-pre-copy {
+  position: absolute;
+  top: 0;
+  right: 0;
+}
+
+.fd-pre-box .fd-pre {
+  padding-right: 56px;
+}
+
+.fd-pre {
+  margin: 1px 0 2px;
+  max-height: var(--fd-details-max);
+  overflow-x: hidden;
+  overflow-y: auto;
+  padding: 0 0 0 8px;
+  border-left: 2px solid var(--fd-rule);
+  background: var(--fd-pre-surface);
+  font-family: var(--fd-font-mono);
+  font-size: var(--fd-code-size);
+  line-height: var(--fd-code-line);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  color: var(--fd-value-fg);
+}
+
+.fd-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 8px 0 2px;
+}
+
+/* One block per line with a hanging indent (IndentedLines): the inline
+   padding-left is the line's indent + 2ch; the first line pulls back 2ch. */
+.fd-line {
+  display: block;
+  text-indent: -2ch;
+}
+
+/* ---- Raw event: the same flat section, lines wrapped ------------------- */
+
+.fd-raw-body {
+  margin: 4px 0 0;
+  max-height: var(--fd-raw-max);
+  overflow-x: hidden;
+  overflow-y: auto;
+  padding: 0;
+  font-family: var(--fd-font-mono);
+  font-size: var(--fd-code-size);
+  line-height: var(--fd-code-line);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  color: var(--fd-value-fg);
+}
+
+.fd-json-key {
+  color: var(--fd-json-key);
+}
+.fd-json-string {
+  color: var(--fd-json-string);
+}
+.fd-json-number {
+  color: var(--fd-json-number);
+}
+.fd-json-literal {
+  color: var(--fd-json-literal);
+}
+.fd-json-punct {
+  color: var(--fd-json-punct);
+}
+
+/* ---- Pipeline (FST-27/28) ----------------------------------------------- */
+
+.fd-pipeline {
+  font-family: var(--fd-font-mono);
+  font-size: var(--fd-code-size);
+  line-height: var(--fd-code-line);
+  color: var(--fd-value-fg);
+}
+
+.fd-pipeline-inline {
+  padding: 6px 10px;
+  border-radius: var(--fd-radius);
+  background: var(--fd-surface);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* The stage table: one table, hairline row separators, no per-row boxes. */
+.fd-stage-table {
+  width: 100%;
+  border-collapse: collapse;
+  border-radius: var(--fd-block-radius);
+  background: var(--fd-block-surface);
+  box-shadow: inset 0 0 0 1px var(--fd-block-border);
+}
+
+.fd-stage > td {
+  padding: 3px 10px 3px 0;
+  vertical-align: baseline;
+}
+
+.fd-stage > td:last-child {
+  padding-right: 0;
+}
+
+.fd-stage + .fd-stage > td {
+  border-top: 1px solid var(--fd-rule);
+}
+
+.fd-stage[data-status='skipped'] .fd-stage-command {
+  color: var(--fd-skipped);
+  text-decoration: line-through;
+  text-decoration-color: color-mix(in oklch, var(--fd-skipped) 60%, transparent);
+}
+
+.fd-stage-index {
+  width: 1.5em;
+  color: var(--fd-muted-fg);
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+/* The pipe INTO the stage: its operator and the bytes on it. */
+.fd-stage-pipe {
+  width: 1%;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.fd-stage-command {
+  min-width: 0;
+  width: 100%;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.fd-stage-status {
+  width: 1%;
+}
+
+.fd-stage-bytes {
+  width: 1%;
+  white-space: nowrap;
+  color: var(--fd-muted-fg);
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+
+.fd-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: var(--fd-label-size);
+  white-space: nowrap;
+  font-family: var(--font-manrope, inherit);
+}
+
+.fd-status::before {
+  content: '';
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: currentColor;
+}
+
+.fd-status[data-status='success'] {
+  color: var(--fd-ok);
+}
+.fd-status[data-status='failure'] {
+  color: var(--fd-fail);
+}
+.fd-status[data-status='running'] {
+  color: var(--fd-running);
+}
+.fd-status[data-status='skipped'] {
+  color: var(--fd-skipped);
+}
+.fd-status[data-status='skipped']::before {
+  background: transparent;
+  border: 1px solid currentColor;
+}
+.fd-status[data-status='unknown'] {
+  color: var(--fd-unknown);
+}
+.fd-status[data-status='unknown']::before {
+  display: none;
+}
+
+.fd-op {
+  color: var(--fd-pipe);
+  font-weight: 600;
+}
+
+.fd-op-bytes {
+  font-size: 11px; /* FEED-66: no text below 11 px */
+  color: var(--fd-pipe);
+  user-select: none;
+}
+
+.fd-cmd-success {
+  color: var(--fd-ok);
+  font-weight: 600;
+}
+.fd-cmd-failure {
+  color: var(--fd-fail);
+  font-weight: 600;
+}
+.fd-cmd-running {
+  color: var(--fd-running);
+  font-weight: 600;
+}
+.fd-cmd-skipped {
+  color: var(--fd-skipped);
+  font-weight: 600;
+}
+.fd-cmd-unknown {
+  color: var(--fd-value-fg);
+  font-weight: 600;
+}
+
+.fd-pipeline-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 12px;
+  margin-top: 6px;
+  font-family: var(--font-manrope, inherit);
+  font-size: var(--fd-label-size);
+  color: var(--fd-label-fg);
+}
+
+.fd-output {
+  margin-top: 6px;
+  border-radius: var(--fd-radius);
+  background: var(--fd-surface);
+  overflow: hidden;
+}
+
+.fd-output-body {
+  max-height: var(--fd-raw-max);
+  overflow: auto;
+}
+
+.fd-output-line {
+  display: flex;
+  min-width: max-content;
+}
+
+.fd-gutter {
+  width: 14px;
+  flex-shrink: 0;
+  text-align: center;
+  color: var(--fd-stderr);
+  font-weight: 700;
+  user-select: none;
+}
+
+.fd-output-line[data-stderr] {
+  background: var(--fd-stderr-bg);
+}
+
+.fd-output-line[data-stderr] .fd-output-text {
+  color: var(--fd-stderr);
+}
+
+.fd-output-text {
+  padding-right: 10px;
+  white-space: pre;
+  color: var(--text-secondary);
+}
+
+/* `… +N lines` / `less`: a text button — link colour, hover underline, focus ring, 24 px target. */
+.fd-more {
+  display: inline-flex;
+  align-items: center;
+  min-height: 24px;
+  margin: 0 0 2px 10px;
+  padding: 0 4px;
+  border: 0;
+  border-radius: var(--fd-radius-sm);
+  background: none;
+  font-family: var(--font-manrope, inherit);
+  font-size: var(--fd-label-size);
+  color: var(--fd-link);
+  text-decoration: underline;
+  text-decoration-color: transparent;
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+
+.fd-more:hover {
+  text-decoration-color: currentColor;
+}
+
+.fd-more:focus-visible {
+  outline: 2px solid var(--fd-focus);
+  outline-offset: 1px;
+}

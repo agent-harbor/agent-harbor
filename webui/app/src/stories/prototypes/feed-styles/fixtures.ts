@@ -7,7 +7,11 @@
  * two other operators, the agent on a Claude model, a model switch to an
  * OpenAI model, a sub-agent on Haiku with its own tool calls, a failed
  * command with error output, edits with diffs, an answered and an open
- * question, a hidden technical run and a completion.
+ * question, a hidden technical run, shell pipelines and a chain that
+ * report their stages (`pipeline_stages`: a four-stage pipeline with the
+ * bytes on each pipe, a failing middle stage, a chain with a skipped stage)
+ * and a completion. Timestamps increase strictly, ending on a realistic
+ * wall-clock time (the newest entry's time is always shown, FST-21).
  *
  * The events are in the recordings' shapes (target/webui-recordings/*:
  * events.wire.json, plus the normalized feed's `file_edit` and
@@ -23,7 +27,8 @@ type Event = Record<string, unknown>;
 
 const SESSION = 'fixture-authors-and-models';
 const ROOT = '/workspace/harbor-api';
-const T0 = 1795300000000;
+/** 2026-11-20 14:12:05 UTC: a working-day afternoon (the newest entry's time is shown, FST-21). */
+const T0 = 1795183925000;
 const at = (seconds: number) => T0 + Math.round(seconds * 1000);
 const iso = (seconds: number) => new Date(at(seconds)).toISOString();
 
@@ -95,7 +100,7 @@ function llm(seconds: number, model: string, extra: Event = {}): Event[] {
       estimated: false,
       source: 'local-proxy',
       ...extra,
-      timestamp: at(seconds),
+      timestamp: at(seconds + 0.02),
     },
   ];
 }
@@ -246,6 +251,65 @@ const SUMMARY = `Done:
 - The sub-agent checked the 4 call sites of \`send_request\`: none retries on its own, so nothing else changes.
 - Documented the retry budget in the README and added the changelog entry under "Unreleased".`;
 
+/** A wire pipeline stage (SessionToolExecutionEvent `pipeline_stages`, rest-client `PipelineStage`). */
+interface Stage {
+  command: string;
+  exit_code: number | null;
+  output_bytes: number;
+  skipped: boolean;
+}
+
+const bytes = (text: string) => new TextEncoder().encode(text).length;
+
+/**
+ * A shell call whose result reports its stages (`pipeline_stages`) and its
+ * real exit code: what production's RanCard draws per stage (FST-27).
+ */
+function pipelineCall(
+  seconds: number,
+  id: string,
+  command: string,
+  output: string,
+  stages: Stage[],
+  exitCode: number,
+  duration: number,
+): Event[] {
+  const [use, result] = call(seconds, id, 'Bash', { command }, output, { duration });
+  return [use!, { ...result!, exit_code: exitCode, pipeline_stages: stages }];
+}
+
+const TODO_RG = [
+  'src/batch.rs:7:    // TODO: run jobs concurrently once the budget is shared',
+  'src/client.rs:24:    // TODO: honour Retry-After on 503',
+  'src/client.rs:41:    // TODO: jitter the backoff',
+  'src/error.rs:12:    // TODO: map 429 to ApiError::RateLimited',
+  'src/sync.rs:58:        // TODO: page through tenants',
+  'src/sync.rs:71:    // TODO: drop the legacy v0 path',
+].join('\n');
+const TODO_SORTED = TODO_RG; // already in path order
+const TODO_COUNTED = TODO_RG.split('\n')
+  .map(line => `      1 ${line}`)
+  .join('\n');
+const TODO_HEAD = TODO_COUNTED.split('\n').slice(0, 5).join('\n');
+
+const SOURCES_CAT_BYTES = 2911;
+/** grep reads the sources from stdin (`-`) and a file that does not exist: exit 2, its matches still flow on. */
+const GREP_ERROR = 'grep: NOTES.md: No such file or directory';
+const GREP_HITS = [
+  '(standard input):24:    // TODO: honour Retry-After on 503',
+  '(standard input):88:    let mut retry = 0;',
+  '(standard input):93:        if retry >= budget.attempts {',
+  '(standard input):97:        retry += 1;',
+  '(standard input):98:        sleep(budget.backoff(retry)).await;',
+  '(standard input):131:    retry: u32,',
+  '(standard input):93:        if retry >= budget.attempts {',
+].join('\n');
+const GREP_SORTED = [...new Set(GREP_HITS.split('\n'))].sort().join('\n');
+const WC_OUT = String(GREP_SORTED.split('\n').length);
+
+const FEATURE_ERROR =
+  'error: Package `harbor-api v0.3.0` does not have the feature `metrics`\n\nhelp: available features: default, rustls, native-tls';
+
 /** The session's events, in time order (wire events with the feed's file edits). */
 export const AUTHORS_AND_MODELS_EVENTS: Event[] = [
   {
@@ -271,7 +335,7 @@ export const AUTHORS_AND_MODELS_EVENTS: Event[] = [
     'The user wants retries in the client. I should read src/client.rs, find where requests are sent, add a retry loop with backoff, and run cargo test.\n',
     { reasoning: 'session-file:thinking' },
   ),
-  thought(2, "I'll read the client first to see how requests are sent.\n"),
+  thought(2.05, "I'll read the client first to see how requests are sent.\n"),
   ...call(2.1, 'fx-read-client', 'Read', { file_path: `${ROOT}/src/client.rs` }, CLIENT_RS),
   ...call(
     2.6,
@@ -401,6 +465,75 @@ export const AUTHORS_AND_MODELS_EVENTS: Event[] = [
     20,
     'All four call sites go through `send_request` and none retries on its own, so the budget covers them.\n',
   ),
+  // Pipelines and a chain, with the stages the agent reports (FST-27).
+  thought(21, "While I'm here, I'll list the open TODOs in the sources.\n"),
+  ...pipelineCall(
+    21.4,
+    'fx-bash-todo',
+    'rg -n "TODO" src | sort | uniq -c | head -5',
+    `${TODO_HEAD}\n`,
+    [
+      {
+        command: 'rg -n "TODO" src',
+        exit_code: 0,
+        output_bytes: bytes(`${TODO_RG}\n`),
+        skipped: false,
+      },
+      { command: 'sort', exit_code: 0, output_bytes: bytes(`${TODO_SORTED}\n`), skipped: false },
+      {
+        command: 'uniq -c',
+        exit_code: 0,
+        output_bytes: bytes(`${TODO_COUNTED}\n`),
+        skipped: false,
+      },
+      { command: 'head -5', exit_code: 0, output_bytes: bytes(`${TODO_HEAD}\n`), skipped: false },
+    ],
+    0,
+    0.18,
+  ),
+  thought(23, 'Counting the places that look up a retry by hand.\n'),
+  ...pipelineCall(
+    23.3,
+    'fx-bash-grep-fail',
+    "cat src/*.rs | grep -n 'retry' - NOTES.md | sort -u | wc -l",
+    `${GREP_ERROR}\n${WC_OUT}\n`,
+    [
+      { command: 'cat src/*.rs', exit_code: 0, output_bytes: SOURCES_CAT_BYTES, skipped: false },
+      {
+        command: "grep -n 'retry' - NOTES.md",
+        exit_code: 2,
+        output_bytes: bytes(`${GREP_HITS}\n`),
+        skipped: false,
+      },
+      { command: 'sort -u', exit_code: 0, output_bytes: bytes(`${GREP_SORTED}\n`), skipped: false },
+      { command: 'wc -l', exit_code: 0, output_bytes: bytes(`${WC_OUT}\n`), skipped: false },
+    ],
+    0,
+    0.06,
+  ),
+  thought(
+    25,
+    'Six lines mention a retry; there is no NOTES.md. Checking whether the metrics feature builds.\n',
+  ),
+  ...pipelineCall(
+    25.4,
+    'fx-bash-chain',
+    'cargo build --features metrics && cargo test --features metrics || echo failed',
+    `${FEATURE_ERROR}\nfailed\n`,
+    [
+      {
+        command: 'cargo build --features metrics',
+        exit_code: 101,
+        output_bytes: bytes(`${FEATURE_ERROR}\n`),
+        skipped: false,
+      },
+      { command: 'cargo test --features metrics', exit_code: null, output_bytes: 0, skipped: true },
+      { command: 'echo failed', exit_code: 0, output_bytes: bytes('failed\n'), skipped: false },
+    ],
+    0,
+    1.3,
+  ),
+  thought(27, 'There is no metrics feature yet; nothing to build there.\n'),
   // The operator switches the model (the model mark changes with it, FST-9).
   modelSelected(30, CODEX, 'Operator switched the model'),
   userInput(
@@ -444,14 +577,14 @@ export const AUTHORS_AND_MODELS_EVENTS: Event[] = [
     ],
     timestamp: at(36),
   },
-  { type: 'session_awaiting_input', request: 'fx-q-changelog', timestamp: at(36) },
+  { type: 'session_awaiting_input', request: 'fx-q-changelog', timestamp: at(36.01) },
   {
     type: 'session_resumed',
     deliverer: 'human',
     participant_id: ALICE.user_id,
     timestamp: at(48),
   },
-  userInput(48, 'CHANGELOG.md, under Unreleased.', ALICE),
+  userInput(48.05, 'CHANGELOG.md, under Unreleased.', ALICE),
   thought(49, 'Adding the entry under "Unreleased".\n'),
   ...call(
     49.5,
@@ -485,7 +618,7 @@ export const AUTHORS_AND_MODELS_EVENTS: Event[] = [
     ],
     timestamp: at(53),
   },
-  { type: 'session_awaiting_input', request: 'fx-q-release', timestamp: at(53) },
+  { type: 'session_awaiting_input', request: 'fx-q-release', timestamp: at(53.01) },
 ];
 
 /** The synthetic session as the stories load a recording. */

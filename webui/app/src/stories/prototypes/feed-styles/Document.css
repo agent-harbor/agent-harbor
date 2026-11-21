@@ -2,169 +2,321 @@
  * Copyright 2026 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
  *
- * Feed style C, "Document" (feed-styles.md §4, FST-C-1..7): layout and
- * prose rules the Tailwind utilities cannot express (container queries,
- * the markdown body, hover swaps). Tokens only.
+ * Feed style C, "Document" (feed-styles.md §4, FST-C-1..10, round 3):
+ * layout and prose rules the Tailwind utilities cannot express (container
+ * queries, the markdown body, hover swaps, the sticky run label). Tokens only.
  *
- * The margin (FST-C-1): an 88 px left column when the feed column is
- * ≥ 560 px wide (64 px made "SUB-AGENT" / "QUESTION" / names wrap or run
- * into the text); below, it folds into an inline label before the run's
- * first line (`.doc-inline-label`). A label never wraps: it ellipsizes.
+ * Type scale (FST-29): prose 15 / 22.5 (1.5: FST-29's 1.6 put codex over
+ * FEED-59); footnote lines 13 / 20 (verb 500); code 12.5 mono / 18,
+ * footnote output 12 / 16 (FST-C-3); facts and labels 12; times 11.
+ * Spacing on 4 px: 4 between the entries of a turn, 12 between turns,
+ * 8–12 inside surfaces. Radii 6 / 8 / 10 (FST-31).
  *
- * Measure (FEED-63): `ch` is the width of "0", wider than average text, so
- * prose is capped in `em` (29em at 15 px ≈ 435 px: ~64 characters of
- * Manrope, ≤ 72 of the Arial-metric fallback per line).
+ * Runs and labels (FST-C-1): entries come in runs (`.doc-run`), one per
+ * author change. The run's label is one 12 px chip in the author's colour;
+ * in the wide form it is sticky within its run in the margin (FEED-53:
+ * 20 px, `.doc-run-label`), so the author stays named while a long run
+ * scrolls. When the feed column is ≥ 560 px the
+ * label and every entry's time live in an 88 px left margin; below (the
+ * page at 1280), the margin folds: the label sits before the first line (on
+ * an invisible spacer of its own width, `.doc-label--spacer`) and the time
+ * at the right end of each first line, before the mark / disclosure; prose
+ * takes the full width.
+ *
+ * Times (FST-C-8): one `FeedTime` per entry, in the first line's slot; in
+ * the wide form it is absolutely placed in the margin column against
+ * `.doc-row` (nothing positioned in between), at its line's height —
+ * members' times too.
+ *
+ * Measure (FEED-63): prose capped at 29 em (≈ 66 real characters).
  */
 
 .doc-feed {
   container: doc-feed / inline-size;
-  --doc-gap: 4px;
-  --doc-gap-author: 12px;
+  padding: 8px 12px 12px;
+  --doc-margin: 0px;
+  --doc-page: var(--surface-section);
+  --doc-rule: color-mix(in srgb, var(--text-secondary) 24%, transparent);
+  --doc-rule-strong: color-mix(in srgb, var(--text-secondary) 40%, transparent);
+  --doc-hover: color-mix(in srgb, var(--text-primary) 3%, transparent);
+  --doc-icon: color-mix(in srgb, var(--text-secondary) 85%, transparent);
+  --doc-code-bg: color-mix(in srgb, var(--text-primary) 7%, transparent);
+  /* The question's amber (FEED-3 warning), as text: lighter in dark, deeper in light (≥ 4.5:1). */
+  --doc-question-fg: color-mix(in srgb, var(--status-warning) 85%, var(--text-primary));
+
+  /* The shared blocks (feed-detail.css): flat sections on the rail, hairline-ruled. */
+  --fd-surface: color-mix(in srgb, var(--text-primary) 3%, transparent);
+  --fd-surface-raised: color-mix(in srgb, var(--text-primary) 6%, transparent);
+  --fd-border: var(--doc-rule);
+  --fd-border-strong: var(--doc-rule-strong);
+  --fd-rule: var(--doc-rule);
+  --fd-pre-surface: var(--fd-surface);
+  --fd-label-fg: var(--text-secondary);
+  --fd-muted-fg: var(--text-secondary);
+  --fd-time-fg: var(--text-secondary);
+  --fd-radius: 8px;
+  --fd-radius-sm: 6px;
+  --fd-code-size: 12.5px;
+  --fd-value-size: 12px;
+  --fd-pad: 8px 0;
+  --fd-gap: 8px;
 }
 
-/* ---------------------------------------------------------------- rows */
+:root.light .doc-feed {
+  /* Light is designed, not inverted (FST-30): hairlines one step firmer on white. */
+  --doc-question-fg: color-mix(in srgb, var(--status-warning) 68%, var(--text-primary));
+  --doc-rule: color-mix(in srgb, var(--text-secondary) 32%, transparent);
+  --doc-rule-strong: color-mix(in srgb, var(--text-secondary) 50%, transparent);
+  --doc-hover: color-mix(in srgb, var(--text-primary) 3.5%, transparent);
+  --fd-surface: color-mix(in srgb, var(--text-primary) 2.5%, transparent);
+}
+
+@container doc-feed (min-width: 560px) {
+  .doc-run {
+    --doc-margin: 88px;
+    /* Contains the run label's sticky float (no float leaks into the next run). */
+    display: flow-root;
+  }
+}
+
+/* ---------------------------------------------------------------- entries */
+
+.doc-entry {
+  /*
+   * One right edge for everything (prose, boxes, work lines, the mark): the
+   * prose measure (29 em at 15 px) plus the slot. At 1920 the entry ends
+   * where its prose does, the mark beside it, not 250 px away.
+   */
+  max-width: calc(var(--doc-margin) + 435px + 32px);
+  border-radius: 8px;
+  transition: background-color 120ms ease-out;
+}
+
+/* Hover (FST-31): a ≤ 4 % tint bleeding 4 px past the entry, no layout. */
+.doc-entry:hover {
+  background: var(--doc-hover);
+  box-shadow: 0 0 0 4px var(--doc-hover);
+}
 
 .doc-row {
   position: relative;
   min-width: 0;
+  padding-left: var(--doc-margin);
 }
 
-.doc-row--top {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-}
+/* ------------------------------------------------------------ the label */
 
-/* The corner (mark, actions) is reserved on the first line only (FST-6): footnote headers pad, prose floats a spacer. */
-.doc-row--top > .doc-body > .doc-line:first-child,
-.doc-row--top > .doc-body > .doc-question > :first-child {
-  padding-right: 28px;
-}
-
-.doc-spacer {
-  float: right;
-  width: 26px;
-  height: var(--doc-first-line, 20px);
-}
-
-.doc-margin {
-  display: none;
-}
-
-.doc-inline-label {
-  font-style: normal;
-  float: left;
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  height: var(--doc-first-line, 20px);
-  max-width: 45%;
-  margin-right: 8px;
-  white-space: nowrap;
+.doc-label {
+  display: inline-block;
+  max-width: 100%;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: 6px;
   overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  vertical-align: top;
+  font-size: 12px;
+  line-height: 20px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  color: var(--doc-author);
+  /* Opaque, so the label stays legible when it sticks over text. */
+  background: color-mix(in srgb, var(--doc-author) 16%, var(--doc-page));
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--doc-author) 30%, transparent);
 }
 
-/* In a flex line (footnotes) the label is a flex item: keep it from shrinking to nothing. */
-.doc-line > .doc-inline-label {
-  float: none;
-  flex: 0 0 auto;
-  margin-right: 2px;
+.doc-label-short {
+  display: none;
 }
 
 @container doc-feed (min-width: 560px) {
-  .doc-row--top {
-    grid-template-columns: 88px minmax(0, 1fr);
+  .doc-run-label .doc-label-short {
+    display: inline;
   }
+}
 
-  .doc-margin {
-    display: flex;
-    flex-direction: column;
-    align-items: flex-start;
-    min-width: 0;
-    padding-right: 8px;
-  }
+/* The label's place in the first line (folded form): the sticky label covers it at the run's start. */
+.doc-label--spacer {
+  visibility: hidden;
+  flex: 0 0 auto;
+  max-width: 45%;
+  margin-right: 8px;
+}
 
-  .doc-margin > * {
-    max-width: 100%;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
+:is(.doc-message, .doc-quote) > .doc-label--spacer {
+  float: left;
+  margin-top: calc((var(--doc-first-line) - 20px) / 2);
+}
 
-  .doc-inline-label,
-  .doc-box-label {
+.doc-question-head > .doc-label--spacer {
+  margin-right: 8px;
+}
+
+/*
+ * The run's label, no height of its own. Wide: sticky within its run in the
+ * margin (FEED-53, 20 px), where it covers nothing. Folded: it stays at the
+ * run's start (stuck, it would cover the first characters of the text).
+ */
+.doc-run-label {
+  position: relative;
+  top: 0;
+  z-index: 2;
+  height: 0;
+  pointer-events: none;
+}
+
+.doc-run-label > .doc-label {
+  position: relative;
+  top: var(--doc-label-y, 0px);
+  left: var(--doc-label-x, 0px);
+  max-width: 45%;
+  pointer-events: auto;
+}
+
+@container doc-feed (min-width: 560px) {
+  .doc-label--spacer {
     display: none !important;
   }
+
+  /*
+   * A sticky float in the margin, as tall as the chip: it adds no height (the
+   * entries' content starts right of it), and at its run's end the run box
+   * pushes it out — only the innermost run's label is ever stuck (FEED-53:
+   * 20 px), never two stacked.
+   */
+  .doc-run-label {
+    float: left;
+    position: sticky;
+    top: 4px;
+    width: calc(var(--doc-margin) - 4px);
+    height: 20px;
+    margin-top: var(--doc-label-y, 0px);
+  }
+
+  .doc-run-label > .doc-label {
+    top: 0;
+  }
+
+  .doc-run-label .doc-label-full:has(+ .doc-label-short) {
+    display: none;
+  }
+
+  .doc-run-label > .doc-label {
+    left: -2px;
+    max-width: calc(var(--doc-margin) - 6px);
+    padding: 0 5px;
+  }
 }
 
-.doc-role {
-  font-size: 11px;
-  line-height: 14px;
-  font-weight: 600;
-  letter-spacing: 0.04em;
-  text-transform: uppercase;
-}
-
-.doc-margin .doc-role {
-  overflow-wrap: normal;
-  white-space: nowrap;
-}
+/* ----------------------------------------------------------------- times */
 
 .doc-time {
-  font-size: 11px;
-  line-height: 14px;
-  font-variant-numeric: tabular-nums;
-  color: var(--text-secondary);
+  flex: 0 0 auto;
 }
 
-/* The first line's box: the model mark / person mark and the hover actions (FST-6, FEED-46). */
-.doc-corner {
-  position: absolute;
-  top: 0;
-  right: 0;
-  height: var(--doc-first-line, 20px);
-  width: 24px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
+/* Wide: the time in the margin column at its line, under the run label for the run's first entry. */
+@container doc-feed (min-width: 560px) {
+  .doc-slot > .doc-time {
+    position: absolute;
+    left: 0;
+    width: calc(var(--doc-margin) - 8px);
+    align-self: flex-start;
+    margin-top: calc((var(--doc-first-line, 20px) - 16px) / 2);
+  }
+
+  /* The run's first entry: its time has its own 16 px line under the chip; the chip always stays. */
+  [data-labelled] > .doc-row > * > .doc-slot > .doc-time,
+  [data-labelled] > .doc-row > * > * > .doc-slot > .doc-time {
+    transform: translateY(20px);
+  }
 }
 
-.doc-action {
-  position: absolute;
-  inset: auto;
-  top: 50%;
-  left: 50%;
-  width: 24px;
-  height: 24px;
-  margin: -12px 0 0 -12px;
-  display: none;
-  align-items: center;
-  justify-content: center;
-  border-radius: 4px;
-  color: var(--text-secondary);
-  background: var(--surface-page);
-}
+/* ------------------------------------------------------------------ slot */
 
-.doc-action:hover {
-  background: var(--surface-hover);
-  color: var(--text-primary);
-}
-
-.doc-action:focus-visible {
-  outline: 2px solid var(--brand-primary);
-  outline-offset: 0;
-}
-
-.doc-row--top:hover > .doc-corner > .doc-action,
-.doc-row--top:focus-within > .doc-corner > .doc-action {
+/* The first line's right end: the time (folded form), then the mark / disclosure place. */
+.doc-slot {
+  flex: 0 0 auto;
   display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  height: var(--doc-first-line, 20px);
+  margin-left: 8px;
 }
 
-.doc-row--top:hover > .doc-corner > .doc-mark,
-.doc-row--top:focus-within > .doc-corner > .doc-mark {
-  visibility: hidden;
+.doc-slot-button {
+  display: inline-grid;
+  place-items: center;
+  width: 24px;
+  height: 100%;
 }
 
-/* ---------------------------------------------------------- footnotes */
+.doc-slot-button > * {
+  grid-area: 1 / 1;
+}
+
+:is(.doc-message, .doc-quote, .doc-question) > .doc-slot {
+  float: right;
+}
+
+.doc-mark {
+  display: inline-flex;
+  transition: opacity 120ms ease-out;
+}
+
+.doc-feed .doc-disclosure.fd-disclosure {
+  width: 24px;
+  min-width: 24px;
+  height: 24px;
+  padding: 0;
+  border-radius: 6px;
+  color: var(--text-secondary);
+  opacity: 0;
+  transition:
+    opacity 120ms ease-out,
+    background-color 120ms ease-out;
+}
+
+[data-feed-row]:hover .doc-disclosure,
+[data-feed-row]:focus-within .doc-disclosure {
+  opacity: 1;
+}
+
+[data-feed-row]:hover [data-feed-row]:not(:hover):not(:focus-within) .doc-disclosure {
+  opacity: 0;
+}
+
+.doc-feed .doc-disclosure:not([data-level='0']),
+.doc-feed .doc-disclosure:focus-visible {
+  opacity: 1;
+}
+
+.doc-feed .doc-disclosure:not([data-level='0']) {
+  color: var(--brand-primary);
+}
+
+.doc-feed .doc-disclosure.fd-disclosure:hover {
+  color: var(--text-primary);
+  background: color-mix(in oklch, var(--text-primary) 8%, transparent);
+}
+
+/* The mark yields its place to the disclosure (FST-9; the disclosure's tooltip names the model). */
+.doc-entry:hover .doc-mark,
+.doc-entry:focus-within .doc-mark,
+.doc-slot:has(.doc-disclosure:not([data-level='0'])) .doc-mark {
+  opacity: 0;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .doc-entry,
+  .doc-mark,
+  .doc-label,
+  .doc-feed .doc-disclosure.fd-disclosure {
+    transition: none;
+  }
+}
+
+/* ------------------------------------------------------------- footnotes */
 
 .doc-line {
   display: flex;
@@ -175,6 +327,7 @@
   font-size: 13px;
   line-height: 20px;
   color: var(--text-secondary);
+  cursor: pointer;
 }
 
 .doc-line--failed {
@@ -183,6 +336,7 @@
 
 .doc-glyph {
   flex: 0 0 auto;
+  color: var(--doc-icon);
   width: 14px;
   height: 14px;
   display: inline-flex;
@@ -196,21 +350,16 @@
   color: var(--text-primary);
 }
 
+.doc-line--quiet .doc-verb {
+  color: inherit;
+}
+
 .doc-verb--name {
   flex: 0 1 auto;
   min-width: 2ch;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-}
-
-.doc-line .doc-verb {
-  color: inherit;
-}
-
-.doc-line--failed .doc-verb,
-.doc-line:not(.doc-line--quiet) .doc-verb {
-  color: var(--text-primary);
 }
 
 .doc-subject {
@@ -235,12 +384,31 @@
 
 .doc-code {
   font-family: var(--font-jetbrains-mono);
-  font-size: 12px;
+  font-size: 12.5px;
+  color: var(--text-primary);
+}
+
+.doc-group-subject {
+  flex: 0 3 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.doc-answer {
+  flex: 0 1 auto;
+  min-width: 4ch;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 500;
 }
 
 .doc-detail {
   margin-left: auto;
-  flex: 0 1 auto;
+  /* The facts keep their width (≤ 60 %); the subject truncates first. */
+  flex: 0 0 auto;
   max-width: 60%;
   min-width: 0;
   padding-left: 8px;
@@ -249,7 +417,6 @@
   gap: 8px;
   white-space: nowrap;
   overflow: hidden;
-  text-overflow: ellipsis;
   font-size: 12px;
   font-variant-numeric: tabular-nums;
   color: var(--text-secondary);
@@ -259,6 +426,10 @@
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.doc-detail--failed {
+  color: var(--status-error);
 }
 
 /* One line of facts: what does not fit wraps out of sight, lowest priority first (never cut mid-word). */
@@ -284,75 +455,153 @@
   padding: 0 0.4em;
 }
 
-.doc-detail > button,
-.doc-detail > .doc-flag {
+.doc-detail > .doc-keep,
+.doc-detail > .doc-flag,
+.doc-detail > .doc-more-text,
+.doc-detail > .doc-counts {
   flex: 0 0 auto;
 }
 
-/* An inline text button (`+N lines`, `less`): 24 px hit area without growing the 20 px line. */
+.doc-flag {
+  color: var(--status-error);
+  font-weight: 600;
+}
+
+.doc-more-text {
+  flex: 0 0 auto;
+  white-space: nowrap;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.doc-line:hover .doc-more-text {
+  color: var(--text-primary);
+}
+
+.doc-counts {
+  display: inline-flex;
+  gap: 6px;
+}
+
+.doc-add {
+  color: var(--proto-diff-add-fg);
+}
+
+.doc-del {
+  color: var(--proto-diff-del-fg);
+}
+
+/* Inline pipeline (FST-27 at rest): production's grammar on one line. */
+.doc-pipe-line > .doc-head {
+  min-width: 0;
+}
+
+.doc-pipe-op {
+  color: var(--fd-pipe);
+  font-weight: 600;
+}
+
+.doc-pipe-bytes {
+  margin-left: 4px;
+  font-family: var(--font-manrope, inherit);
+  font-size: 11px;
+  color: var(--fd-pipe);
+  font-variant-numeric: tabular-nums;
+}
+
+.doc-pipe-cmd {
+  font-weight: 600;
+}
+
+.doc-pipe-skipped {
+  opacity: 0.55;
+  text-decoration: line-through;
+}
+
+/* An inline text button (`… +N lines`, `Show less`): link colour, underline on hover, 24 px hit area, no extra height. */
 .doc-more {
   position: relative;
-  flex: 0 0 auto;
+  display: inline-block;
+  margin-top: 2px;
   font-size: 12px;
   line-height: 20px;
-  color: var(--text-secondary);
-  text-decoration: underline;
-  text-decoration-color: color-mix(in oklch, var(--text-secondary) 50%, transparent);
-  text-underline-offset: 2px;
+  font-weight: 500;
+  color: var(--brand-primary);
   font-variant-numeric: tabular-nums;
+  cursor: pointer;
 }
 
 .doc-more::before {
   content: '';
   position: absolute;
-  inset: -2px -4px;
+  inset: -4px -6px;
 }
 
 .doc-more:hover {
-  color: var(--text-primary);
-}
-
-.doc-more:focus-visible,
-.doc-expander:focus-visible,
-.doc-hidden:focus-visible {
-  outline: 2px solid var(--brand-primary);
-  outline-offset: 1px;
-  border-radius: 3px;
-}
-
-.doc-expander {
-  position: relative;
-  display: flex;
-  width: 100%;
-  min-width: 0;
-  text-align: left;
-  cursor: pointer;
-  border-radius: 3px;
-}
-
-/* 24 px hit area for the 20 px line (FEED-75). */
-.doc-expander::before {
-  content: '';
-  position: absolute;
-  inset: -2px 0;
-}
-
-.doc-expander:hover .doc-verb {
+  color: var(--brand-hover);
   text-decoration: underline;
   text-underline-offset: 2px;
 }
 
-.doc-chevron {
-  flex: 0 0 auto;
-  color: var(--text-secondary);
-  transition: transform 120ms ease;
+.doc-feed :is(.doc-more, .doc-choice, .doc-input, .doc-output, .doc-diff):focus-visible {
+  outline: 2px solid var(--brand-primary);
+  outline-offset: 1px;
+  border-radius: 4px;
 }
 
-/* Output: 12 px mono, 16 px lines, under a quiet result connector (FST-C-3, FEED-24). */
+/* `… +N lines` at the end of a clamped output's last line (FST-12); `Show less` under a full one. */
+.doc-out-line {
+  display: flex;
+  min-width: 0;
+}
+
+.doc-out-text {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.doc-output--full .doc-out-text {
+  overflow: visible;
+}
+
+.doc-more.doc-more--output {
+  flex: 0 0 auto;
+  margin: 0 0 0 auto;
+  padding-left: 12px;
+  font-family: var(--font-manrope, inherit);
+  line-height: 16px;
+}
+
+.doc-more.doc-more--less {
+  display: block;
+  width: fit-content;
+  margin: -2px 0 2px 6px;
+  padding-left: 13px;
+  border-left: 1px solid var(--doc-rule);
+}
+
+.doc-more.doc-more--less::before {
+  inset: -2px -6px -2px 0;
+}
+
+/* --------------------------------------------------------------- the rail */
+
+/* Under a footnote: output, members, report, levels 1–3, on one hairline continuing the glyph column (FST-C-9). */
+.doc-rail,
 .doc-output {
-  margin: 0 0 2px 7px;
-  padding: 1px 0 1px 13px;
-  border-left: 1px solid var(--border-default);
+  margin-left: 6px;
+  padding-left: 13px;
+  border-left: 1px solid var(--doc-rail, var(--doc-rule));
+}
+
+.doc-output {
+  margin-top: 2px;
+  margin-bottom: 2px;
+  padding-top: 1px;
+  padding-bottom: 1px;
+  margin-right: 28px;
   font-family: var(--font-jetbrains-mono);
   font-size: 12px;
   line-height: 16px;
@@ -360,28 +609,14 @@
   white-space: pre;
 }
 
-/* Clamped output: a line too long for the column ends in an ellipsis (its tooltip has it all). */
-.doc-output > div {
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-/* Full output scrolls inside its block. */
+/* Full output scrolls inside its block (FST-26). */
 .doc-output--full {
   max-height: 400px;
   overflow: auto;
 }
 
-.doc-output--full > div {
-  overflow: visible;
+.doc-output--full > .doc-out-line {
   min-width: max-content;
-}
-
-/* Work blocks keep clear of the mark / action gutter (FST-6): one right edge with the facts. */
-.doc-row--top
-  > .doc-body
-  > :is(.doc-output, .doc-diff, .doc-children, .doc-report, .doc-thought-body) {
-  margin-right: 28px;
 }
 
 .doc-out-line--err {
@@ -393,14 +628,61 @@
   font-weight: 700;
 }
 
-/* Inline diff (Detailed, FEED-26). */
-.doc-diff {
-  margin: 2px 0 2px 20px;
-  border: 1px solid var(--border-subtle);
-  border-radius: 4px;
-  font-family: var(--font-jetbrains-mono);
+.doc-children {
+  margin-top: 4px;
+  margin-bottom: 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.doc-ladder {
+  padding-top: 0;
+  padding-bottom: 4px;
+  margin-right: 28px;
+}
+
+.doc-ladder > :first-child {
+  margin-top: 8px;
+}
+
+/* Prose entries: the rail starts under the paragraph, at the body's edge. */
+[data-prose] > .doc-row > .doc-ladder,
+[data-prose] > .doc-ladder {
+  margin-left: 0;
+}
+
+.doc-report {
+  margin-top: 2px;
+  margin-bottom: 2px;
+  margin-right: 28px;
+}
+
+.doc-answered {
+  margin-top: 4px;
+  font-size: 13px;
+  color: var(--text-secondary);
+}
+
+.doc-choices-list {
+  margin: 4px 0 0;
+  padding-left: 16px;
+  list-style: disc;
+}
+
+.doc-answered-by {
+  margin-top: 4px;
   font-size: 12px;
-  line-height: 16px;
+}
+
+/* Inline diff (Detailed, FEED-26; any level once open). */
+.doc-diff {
+  margin: 4px 28px 4px 20px;
+  border: 1px solid var(--doc-rule);
+  border-radius: 6px;
+  font-family: var(--font-jetbrains-mono);
+  font-size: 12.5px;
+  line-height: 18px;
   overflow-x: auto;
   white-space: pre;
 }
@@ -438,24 +720,7 @@
   color: var(--proto-diff-del-fg);
 }
 
-.doc-add {
-  color: var(--proto-diff-add-fg);
-}
-
-.doc-del {
-  color: var(--proto-diff-del-fg);
-}
-
-.doc-children {
-  margin: 2px 0 2px 6px;
-  padding-left: 12px;
-  border-left: 1px solid var(--border-default);
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-
-/* ------------------------------------------------------------- prose */
+/* -------------------------------------------------------------- prose */
 
 .doc-prose {
   max-width: 29em;
@@ -466,7 +731,12 @@
 }
 
 .doc-prose--report {
-  max-width: 29em;
+  font-size: 13px;
+  line-height: 20px;
+  color: var(--text-secondary);
+}
+
+.doc-prose--small {
   font-size: 14px;
   line-height: 22px;
 }
@@ -479,33 +749,46 @@
   margin-top: 8px;
 }
 
-.doc-prose h1,
-.doc-prose h2,
-.doc-prose h3,
-.doc-prose h4,
-.doc-prose h5,
-.doc-prose h6 {
+.doc-prose :is(h1, h2, h3, h4, h5, h6) {
   font-size: 15px;
   line-height: 22.5px;
   font-weight: 600;
 }
 
-.doc-prose h1,
-.doc-prose h2 {
+.doc-prose :is(h1, h2) {
   font-size: 16px;
 }
 
-.doc-prose ul,
-.doc-prose ol {
+.doc-prose :is(ul, ol) {
   padding-left: 20px;
 }
 
 .doc-prose ul {
-  list-style: disc;
+  list-style: none;
+}
+
+/* Bullets: a 5 px round mark on the text's x-height, quieter than the text. */
+.doc-prose ul > li {
+  position: relative;
+}
+
+.doc-prose ul > li::before {
+  content: '';
+  position: absolute;
+  left: -13px;
+  top: calc(0.75em - 2px);
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: color-mix(in srgb, var(--text-secondary) 70%, transparent);
 }
 
 .doc-prose ol {
   list-style: decimal;
+}
+
+.doc-prose li::marker {
+  color: var(--text-secondary);
 }
 
 .doc-prose li + li {
@@ -522,19 +805,19 @@
 
 .doc-prose code {
   font-family: var(--font-jetbrains-mono);
-  font-size: 0.85em;
-  padding: 0 3px;
-  border-radius: 3px;
-  background: var(--surface-card);
+  font-size: 0.84em;
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: var(--doc-code-bg);
 }
 
 .doc-prose pre {
   max-width: none;
-  padding: 6px 8px;
-  border: 1px solid var(--border-subtle);
-  border-radius: 4px;
-  background: var(--surface-inset);
-  font-size: 12px;
+  padding: 8px 12px;
+  border: 1px solid var(--doc-rule);
+  border-radius: 6px;
+  background: var(--fd-surface);
+  font-size: 12.5px;
   line-height: 18px;
   overflow-x: auto;
 }
@@ -542,7 +825,7 @@
 .doc-prose pre code {
   padding: 0;
   background: transparent;
-  font-size: 12px;
+  font-size: 12.5px;
 }
 
 .doc-prose a {
@@ -552,8 +835,8 @@
 }
 
 .doc-prose blockquote {
-  padding-left: 10px;
-  border-left: 2px solid var(--border-default);
+  padding-left: 12px;
+  border-left: 2px solid var(--doc-rule-strong);
   color: var(--text-secondary);
 }
 
@@ -562,30 +845,49 @@
   border-collapse: collapse;
 }
 
-.doc-prose th,
-.doc-prose td {
+.doc-prose :is(th, td) {
   padding: 2px 8px;
-  border: 1px solid var(--border-default);
+  border: 1px solid var(--doc-rule);
 }
 
-/* A label floated into the first line of the prose (completion "Done"). */
-.doc-float {
+/* The completion: a quiet "Done" floated into the first line. */
+.doc-done {
   float: left;
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  gap: 6px;
   height: 22.5px;
   margin-right: 8px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--status-success);
 }
 
-.doc-thought {
+/* ------------------------------------------------------------ thoughts */
+
+.doc-thought-text {
+  min-width: 0;
+  flex: 1 1 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.doc-thought-label {
+  font-weight: 500;
+  color: var(--text-secondary);
+}
+
+.doc-thought-first {
+  margin-left: 6px;
   font-style: italic;
 }
 
 .doc-thought-body {
   max-width: 30em;
-  margin: 0 0 2px 20px;
-  font-size: 13.5px;
+  margin-top: 2px;
+  margin-bottom: 2px;
+  font-size: 13px;
   line-height: 20px;
   font-style: italic;
   color: var(--text-secondary);
@@ -593,30 +895,80 @@
   overflow-wrap: anywhere;
 }
 
-/* --------------------------------------------------------- user quote */
+/* ------------------------------------------------------------ technical */
 
-.doc-quote {
-  padding: 2px 0 2px 10px;
-  border-left: 3px solid var(--doc-author);
-  border-radius: 0 4px 4px 0;
+.doc-tech {
+  min-width: 0;
+  flex: 1 1 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font-jetbrains-mono);
+  font-size: 12px;
 }
 
-/* ---------------------------------------------------------- question */
+.doc-tech-detail {
+  color: var(--text-secondary);
+}
+
+/* ------------------------------------------------------- human messages */
+
+/* A human's message (FST-C-2, FST-30): a 2 px author rail on a ≤ 6 % tint of their colour. */
+.doc-quote {
+  padding: 6px 12px 6px 12px;
+  border-left: 2px solid var(--doc-author);
+  border-radius: 0 8px 8px 0;
+  background: color-mix(in oklch, var(--doc-author) 6%, transparent);
+}
+
+.doc-quote > .doc-slot {
+  margin-right: -4px;
+}
+
+/* ------------------------------------------------------------ question */
 
 .doc-question {
-  padding: 8px 10px;
-  border: 1px solid var(--proto-question);
-  border-radius: 6px;
+  padding: 8px 12px 12px;
+  border: 1px solid color-mix(in oklch, var(--proto-question) 60%, transparent);
+  border-radius: 10px;
   background: var(--proto-question-bg);
 }
 
+.doc-question > .doc-slot {
+  margin-right: -4px;
+}
+
+.doc-question-head {
+  font-size: 12px;
+  line-height: 20px;
+  font-weight: 500;
+  color: var(--text-secondary);
+}
+
+.doc-question-prompt {
+  margin-top: 2px;
+  font-size: 15px;
+  line-height: 22.5px;
+}
+
+.doc-choices {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 12px;
+}
+
 .doc-choice {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
   min-height: 32px;
   padding: 0 12px;
   border: 1px solid var(--border-interactive);
   border-radius: 6px;
   background: var(--surface-card);
   font-size: 13px;
+  font-weight: 500;
   color: var(--text-primary);
 }
 
@@ -624,10 +976,10 @@
   background: var(--surface-hover);
 }
 
-.doc-choice:focus-visible,
-.doc-input:focus-visible {
-  outline: 2px solid var(--brand-primary);
-  outline-offset: 1px;
+.doc-choice-note {
+  font-size: 11px;
+  font-weight: 400;
+  color: var(--text-secondary);
 }
 
 .doc-input {
@@ -640,62 +992,28 @@
   color: var(--text-primary);
 }
 
-/* ------------------------------------------------------------ hidden */
+/* -------------------------------------------------------------- hidden */
 
 .doc-hidden {
-  position: relative;
-  display: flex;
-  align-items: center;
+  min-height: 16px;
+  line-height: 16px;
   gap: 8px;
-  width: 100%;
-  height: 16px;
   font-size: 11px;
-  line-height: 14px;
-  color: var(--text-secondary);
   font-variant-numeric: tabular-nums;
-  cursor: pointer;
 }
 
-.doc-hidden::before {
-  content: '';
-  position: absolute;
-  inset: -4px 0;
+.doc-hidden-label {
+  flex: 0 0 auto;
 }
 
-.doc-hidden:hover {
+.doc-hidden:hover .doc-hidden-label {
   color: var(--text-primary);
 }
 
 .doc-hairline {
   flex: 1 1 auto;
   height: 0;
-  border-top: 1px solid var(--border-default);
-}
-
-/* A narrow column keeps the footnote's own facts: the inline time goes to the label's tooltip. */
-@container doc-feed (max-width: 420px) {
-  .doc-line > .doc-inline-label > .doc-time {
-    display: none;
-  }
-}
-
-.doc-margin-note {
-  align-self: stretch;
-  text-align: right;
-  font-size: 11px;
-  line-height: 16px;
-  color: var(--text-secondary);
-  font-variant-numeric: tabular-nums;
-}
-
-.doc-hidden-inline {
-  flex: 0 0 auto;
-}
-
-@container doc-feed (min-width: 560px) {
-  .doc-hidden-inline {
-    display: none;
-  }
+  border-top: 1px solid var(--doc-rule);
 }
 
 /* Running (hero): one quiet cue; no motion under reduced motion (FEED-50). */
@@ -713,4 +1031,16 @@
   .doc-running {
     animation: none;
   }
+}
+
+[data-glyph='failed'] {
+  color: var(--status-error);
+}
+
+[data-glyph='running'] {
+  color: var(--brand-primary);
+}
+
+[data-glyph='agent'] {
+  color: var(--author-subagent);
 }

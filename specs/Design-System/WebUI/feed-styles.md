@@ -1,4 +1,4 @@
-<!-- cspell:words AREQ AREQs coalesced deuteranopia protanopia tritanopia achromatopsia monogram OKLCH oklch signifiers -->
+<!-- cspell:words AREQ AREQs coalesced deuteranopia protanopia tritanopia achromatopsia monogram OKLCH oklch signifiers Eveything -->
 
 # The central column's alternative feed styles — design proposals
 
@@ -12,8 +12,9 @@ FEED-65, FEED-66, FEED-70). · **Prototypes:** Storybook
 rendered on the real recordings `claude_code_all_events`,
 `codex_all_events` and `webui_feed_coverage` through the production
 presentation rows (`presentActivity`, AFP-AREQ1..6), behind a
-prototype-only `feedStyle` story arg (`current`, `compact-log`, `chat`,
-`document`). Production (`ActivityTimeline`) is not touched; Phase 2 turns
+prototype-only `feedStyle` story arg (`current`, `chat`, `document`;
+`compact-log` was dropped in round 3, §0), and inside the real task
+details page (`Prototypes/Feed Styles/In Page`, FST-33). Production (`ActivityTimeline`) is not touched; Phase 2 turns
 the chosen style(s) into a `data-feed-style` attribute with tokens and a
 toolbar global / app setting
 ([design campaign](../WebUI-Design-Brief.md#review-groups)).
@@ -27,7 +28,174 @@ example. Color coding can be used to distinguish between user messages and
 agent messages, etc (including different colors for messages sent by other
 operators)."
 
-## 1. Shared foundations (all three styles)
+## 0. Round 3: the operator's review of round 2 (2026-11-21)
+
+### 0.1 The operator's words (verbatim)
+
+"I think the chat and the document are promising directions, but I would
+suggest few things to be visible: 1) the time of the last message should be
+visible without mouse over. The time of the previous entries can be show on
+mouse over. Eveything should be expandable to the nitty gritty details as I
+have requested. The advanced way we show pipelines should be there
+information-wise, when the respective entries are expanded. The designs are
+also perhaps not visually compelling enough. They need to be evaluated in
+the context of the full task details page."
+
+Consequences: style A (compact log, §2) is dropped; styles B (chat, §3) and
+C (document, §4) are developed further. The requirements of the first
+round (the model mark at the event's top-right with its name in the
+tooltip, FST-6..11; colour by author with distinct stable colours for other
+operators, colour-blind safe, FST-1..5; vertical economy, FST-15..17) still
+hold. The requirements below are added; each is testable as its
+_Check:_ line says.
+
+### 0.2 Times
+
+- **FST-21 The newest entry's time is always visible.** The newest entry
+  (the last top-level row that has a time and is not a system row) shows
+  its time without hover, in the format the feed uses for times: the
+  production feed's 24-hour `HH:MM:SS` (`formatTimestamp` in
+  `ActivityTimeline.tsx`; the activity-feed brief sets no other format,
+  only ≥ 11 px and tabular figures, FEED-66/69), `--text-secondary`
+  (≥ 4.5:1), the full local date and time in its tooltip. When a newer
+  entry arrives, the time moves to it.
+  _Check:_ the `rest` capture shows the time on the last entry; in the DOM
+  the newest row's `[data-testid=fd-time]` is visible (opacity 1) with no
+  hover or focus.
+- **FST-22 Earlier entries show their time on hover and on keyboard
+  focus.** The time of every other entry is revealed while the pointer is
+  over the entry and while the entry or anything inside it has keyboard
+  focus (`:focus-within`; every entry is reachable with Tab or the feed's
+  arrow keys, FEED-48). The time sits in a fixed slot that exists at rest
+  (it changes opacity only), so revealing it moves nothing: 0 px layout
+  shift. The reveal fades in ≤ 120 ms, instantly under
+  `prefers-reduced-motion`.
+  _Check:_ the bounding boxes of the entry's text are identical before
+  and during hover; Tab onto an earlier entry shows its time; the `hover`
+  capture shows an earlier entry's time.
+- **FST-23 Where the time sits** is per style (FST-B-8, FST-C-8) and never
+  overlaps the model mark, the hover actions or text.
+
+### 0.3 Full expandability
+
+- **FST-24 Every entry expands, step by step.** Every entry of every kind
+  (group members included) has a disclosure: a real button with a ≥ 24 ×
+  24 px target, `aria-expanded`, Enter / Space to step, Escape to
+  collapse. Each step reveals more, locally to that entry (AFP-AREQ1):
+  1. **rest**: the entry as the level shows it (clamped output, one-line
+     group, one-line thought);
+  2. **open**: the full text: the full message or thought, the full
+     output, the full diff, every member of a group, a pipeline's stages
+     (FST-27);
+  3. **details**: the entry's facts (FST-25) as a compact definition list,
+     with the actions Full output (the production output inspector), Copy
+     and, for LLM requests, Open in RAW LLM;
+  4. **raw**: the raw wire event(s) behind the entry, as formatted JSON,
+     with Copy.
+     The step is visible on the entry (`data-fd-level`, and the disclosure's
+     label says what the next step shows: "Show details", "Show raw event").
+     _Check:_ in each recording, stepping every entry to raw reaches every
+     event of the session (the AFP-AREQ1 completeness test); the `expanded`
+     capture shows one entry at details + raw.
+- **FST-25 Nothing the production feed can reveal becomes unreachable.**
+  The facts of an entry include, whenever the events carry them: the tool
+  name and its full input (formatted JSON), the command, the working
+  directory, the exit code, the duration and the start and end times, the
+  output size in bytes and lines and its stderr lines, the diff in full,
+  the model (friendly name and raw id), the author's identity, the
+  sub-agent's name and id, the source event types and count (production's
+  level-3 list), and for technical rows the LLM request's model, tokens
+  and cost. Everything the production feed shows at its highest verbosity
+  (Everything: technical rows inline, full outputs, source events), in
+  any card, tooltip or modal (the output inspector's full output with
+  stderr marks, byte total and exit code; Copy; Open in RAW LLM; hidden
+  events) is reachable from the entry.
+  _Check:_ for each production card field, a reviewer finds the same fact
+  at some step of the same entry (a checklist per row kind in the review).
+- **FST-26 Expanded content stays in the column.** Long values and JSON
+  scroll inside their own box (details ≤ 320 px high, raw ≤ 420 px), code
+  wraps or scrolls horizontally inside its block, never the page; an
+  expanded entry is visibly one unit (a contained surface or a continuous
+  rail), so the reader sees where it ends.
+
+### 0.4 Pipelines and command chains
+
+- **FST-27 Same information as production's pipeline rendering.** A
+  command that is a shell pipeline or a chain (`|`, `&&`, `||`, `;`)
+  shows, when its entry is open, the information of production's
+  `RanCard` / `PipelineCommandDisplay`
+  (`webui/shared/src/components/task-details/cards/RanCard.tsx`, FEED-23):
+  - every stage's command, syntax-highlighted;
+  - every stage's status in colour **and** text (`ok`, `exit N`,
+    `skipped`, `running`; colour is never the only cue, FEED-1);
+  - the operator between stages;
+  - the bytes on each pipe (`1.2K`, the exact byte count in the tooltip);
+  - skipped stages muted and labelled;
+  - the overall exit code, the output with its stderr marks and
+    `… +N lines`, the full output in the inspector, Copy, and Stop while
+    running.
+    At rest the command is one line coloured per stage, as production's
+    inline grammar; open, one row per stage (index, command, status, bytes).
+    The look may differ from production; no fact may be missing.
+    _Check:_ the `pipeline` capture of the multi-author session shows a
+    four-stage pipeline with bytes, a failing middle stage and a chain with
+    a skipped stage; a reviewer ticks each bullet above.
+- **FST-28 Unreported stages are not invented.** When the agent reports no
+  per-stage results (the three recordings carry no `pipeline_stages`),
+  the stages are parsed from the command, unreported statuses show `—`,
+  the overall exit is shown on the last stage, and one quiet line says
+  "stage results not reported by the agent". The synthetic session carries
+  real per-stage results.
+
+### 0.5 Visually compelling
+
+- **FST-29 A confident hierarchy.** At most three levels of emphasis per
+  entry (primary prose, secondary work lines, tertiary metadata), with
+  one deliberate type scale shared by both styles: prose 15 px / 1.6
+  (document) or 14 px / 1.55 (chat); work-line headers 13 px (verb
+  medium); code and output 12.5 px mono / 1.5; metadata 12 px (11 px only
+  for times and margin labels). Spacing on a 4 px rhythm (4, 8, 12, 16,
+  24): one value between lines of a turn, one between turns, one inside
+  surfaces.
+- **FST-30 Refined author colours and surfaces in both themes.** The
+  author hues (FST-3) are re-tuned on the real page backgrounds; humans'
+  surfaces are tints ≤ 8 % or a raised surface one step above the page,
+  with a 1 px edge ≥ 1.4:1 in light and dark; light is designed, not a
+  dark inversion (FEED-80..82); no author hue reads as a status hue next
+  to warning or error frames (§6 finding: the olive operator hue).
+- **FST-31 Polished details.** Avatars (person marks with legible initials
+  — two initials need ≥ 20 px; model marks per FST-6/7, the small-tier
+  ring visible at ≥ 3:1), rails, bubble and margin treatments, the hover
+  state (a ≤ 4 % row tint and the actions at the top-right, FEED-46), the
+  focus ring (FEED-48) and the expanded state (FST-26) are drawn with the
+  same radii (6 / 10 / 12 px), hairlines and shadows as the rest of the
+  page (task-details.md §4–5).
+- **FST-32 Modern mainstream polish for professional developers**, judged
+  against the feed sets of [benchmarks.md](benchmarks.md) (Claude Code
+  web, Cursor, Windsurf Cascade, Devin, Codex, Linear's activity, Slack
+  threads). Reviewers rate visual appeal explicitly, beside conformance.
+  _Check:_ the review summary rates visual appeal ≥ 8.
+
+### 0.6 Evaluation in the full task details page
+
+- **FST-33 In the page.** Each style is shown and judged inside the real
+  task details page (top bar, instruction card, view switch, right
+  sidebar, status bar) on the real recordings `claude_code_all_events`,
+  `codex_all_events`, `webui_feed_coverage` and the synthetic multi-author
+  session: Storybook `Prototypes/Feed Styles/In Page`, story ids
+  `prototypes-feed-styles-in-page--<style>-<recording>` (`current`,
+  `chat`, `document`). Captures at 1280, 1600 and 1920 wide, both themes,
+  in four states: `rest` (the page at the newest entry), `hover` (an
+  earlier entry's time), `expanded` (one entry at details + raw),
+  `pipeline` (a pipeline open); one full-page composite per style.
+  Reviewers rate the whole page against [task-details.md](task-details.md)
+  and this document, visual appeal included.
+- **FST-34 Prototype-only harness.** The page's feed takes the style from
+  `ActivityFeedOverrideContext`, which only the In Page stories set; with
+  no override the page renders the production `ActivityTimeline`
+  unchanged.
+
+## 1. Shared foundations (both styles)
 
 ### 1.1 Author roles and colours
 
@@ -53,16 +221,22 @@ operators)."
   - `self` 262 (blue);
   - `agent` 250 at chroma 0.03 (a cool neutral: the agent writes most rows,
     so its cue is the mark and the rail, not a hue);
-  - `subagent` 305 (violet);
+  - `subagent` 290 at low chroma (a greyed violet, dark L 0.74 C 0.05,
+    light L 0.48 C 0.05): it is always paired with its own model mark and
+    a dashed rail, which frees the violet band for operators (round 3);
   - `system` neutral (chroma 0), shown only as quieter type (FEED-7);
-  - `operator-0..7`: hues 345, 325, 175, 115, 345, 325, 175, 115 — four
-    hues at two lightness tiers (115 olive replaced 228, which read as the
-    brand cyan in dark and as `self`'s blue in light; text contrast 10.3 /
-    7.2 dark, 5.3 / 8.2 light) (tier 2: L −0.10 in both themes, 0.68 dark / 0.42 light — a lighter light-theme tier fails 4.5:1) so
-    eight operators stay distinct, each paired with its initials (FST-5).
+  - `operator-0..3` (round 3; dark L/C, light L/C): rose 350 (0.76/0.15,
+    0.54/0.18), orchid 312 (0.72/0.17, 0.48/0.19), lilac 295 (0.87/0.07,
+    0.40/0.15), steel blue 235 (0.70/0.11, 0.44/0.09); `operator-4..7` the
+    same hues at the other lightness, used only from a fifth operator on.
+    Every author hue is ≥ 35° from the status hues and brand cyan (olive
+    115 read as warning next to the question callout in round 3); text
+    contrast ≥ 7:1 dark, ≥ 5.6:1 light; the closest pair among `self`,
+    `subagent` and `operator-0..3` is ΔE OK 0.098 dark / 0.084 light (≥
+    0.08 required). Each operator is also paired with initials (FST-5).
 - **FST-4** Other operators' colour index = a stable hash (FNV-1a 32-bit)
   of the operator's identity (account id; the display name only when no id
-  exists) modulo 8; a second operator in the same session that hashes to a
+  exists) modulo 4 (round 3; was 8); a second operator in the same session that hashes to a
   taken index takes the next free one (FEED-4). Same operator, same colour
   on every page and in both themes.
 - **FST-5** Colour is never the only author cue (FEED-1, WCAG 1.4.1): every
@@ -159,6 +333,10 @@ arg:
 
 ## 2. Style A — "Compact log"
 
+**Dropped in round 3** (the operator, 2026-11-21: "the chat and the
+document are promising directions"). Kept for the record; FST-A-\* no
+longer bind, and the prototype no longer renders it.
+
 A dense, single-column log in the spirit of Claude Code's TUI and a CI log,
 for the power user who scans: one line per fact, a left author rail, marks
 at the right.
@@ -223,6 +401,16 @@ in bubbles, the agent answers in open blocks, its work folded into a quiet
 - **FST-B-6 Gaps.** 4 px inside a turn, 12 px between turns / author
   changes (FEED-61).
 - **FST-B-7 Target.** ≤ 55 % of today.
+- **FST-B-8 Time (round 3).** The time sits at the turn's or bubble's
+  top-right, left of the model mark (agent) or inside the bubble's top line
+  (humans), in the FST-21/22 slot.
+- **FST-B-9 Expansion (round 3).** Work-strip lines step through the
+  FST-24 ladder in place; an open line becomes a contained surface inside
+  the strip (raised surface, 8 px radius), details and raw nest inside it.
+- **FST-B-10 Round-2 findings fixed (§6).** An edit of an existing file is
+  never labelled `new` (only a file the session created); the operator hues
+  are re-tuned away from the warning hue (FST-30); output at Default has no
+  line numbers (FEED-24: a gutter only when expanded past the clamp).
 
 ## 4. Style C — "Document"
 
@@ -253,6 +441,24 @@ becomes footnote-sized lines, authors live in a left margin.
 - **FST-C-6 System rows.** Margin-only notes (hidden marker as `· 12 ·` in
   the margin plus a hairline), technical rows as footnote lines.
 - **FST-C-7 Target.** ≤ 60 % of today.
+- **FST-C-8 Time (round 3).** The time sits in the margin under the
+  author label (the run's first entry) or, for later entries of a run, in
+  the margin at the entry's first line, in the FST-21/22 slot.
+- **FST-C-9 Expansion (round 3).** A footnote line steps through the FST-24
+  ladder in place; open, it becomes an indented panel under the line,
+  with a hairline rule on its left continuing the footnote's glyph column.
+- **FST-C-11 Run label (round 3).** Entries are grouped into author runs;
+  the run's label is one style for every author (a 12 px semibold
+  sentence-case chip in the author colour on its tint, beside the 20 px
+  mark). In the wide form (column ≥ 560 px) the label is sticky in the
+  margin while its run scrolls (20 px high, top 4 px: within FEED-53's
+  ≤ 24 px); in the folded form (< 560 px, e.g. 1280) it sits before the
+  run's first line and is not sticky, since it would cover the text.
+- **FST-C-10 Round-2 findings fixed (§6).** A failed tool says its error
+  once (on the result line, not again in the header detail); the inline
+  (narrow) margin label never crowds a sub-agent's task at 1280 (it moves
+  to its own 16 px line or truncates with the full text in the tooltip);
+  hidden markers say "hidden" (`· 12 hidden ·`).
 
 ## 5. Measured vertical economy
 
@@ -282,6 +488,24 @@ kind meets its FEED §3.1 budget in all three (one-line tool, edit, group
 and thought rows 20–26 px against 28; a command with one output line
 39–44 px against 56; hidden markers 16–20 px; the model-name row 0 px).
 
+### Round 3: in the full task details page
+
+Measured in the page (`Prototypes/Feed Styles/In Page`, `measure-page`)
+at 1280 (feed column 492 px), dark, Default verbosity, nothing expanded,
+the feed scroll container's `scrollHeight`; frame-story values (FST-15) in
+brackets, against the frame's `current` 3128 / 3490 / 1454.
+
+| Recording                | current (page) | chat r3                    | document r3                |
+| ------------------------ | -------------- | -------------------------- | -------------------------- |
+| `claude_code_all_events` | 3148           | 1893 (60 %) [1893, 60.5 %] | 1744 (55 %) [1744, 55.8 %] |
+| `codex_all_events`       | 3850           | 2222 (58 %) [2222, 63.7 %] | 2151 (56 %) [2151, 61.6 %] |
+| `webui_feed_coverage`    | 1580           | 888 (56 %) [888, 61.1 %]   | 790 (50 %) [772, 53.1 %]   |
+| multi-author synthetic   | 3068           | 1911 (62 %)                | 1716 (56 %)                |
+
+Both styles pass FEED-59 (≤ 65 %) on every recording with the round-3
+additions (times, disclosures, pipelines at rest); the document style
+folds its margin below 560 px of column (all of 1280).
+
 ## 6. Review
 
 - **FST-18 Group.** `feed-styles` (README catalogue): each style ×
@@ -298,18 +522,53 @@ and thought rows 20–26 px against 28; a command with one output line
 
 ### Review results (rated against activity-feed.md, not ranked)
 
-| Style       | r1   | r2   | Open findings after r2 (for Phase 2)                                                                                                     |
-| ----------- | ---- | ---- | ---------------------------------------------------------------------------------------------------------------------------------------- |
-| compact-log | 6/10 | 7/10 | an answer shown twice (Answered row + the operator's message); a clipped multi-line command header; `−0`, `+1 lines`; codex at 64.7 %    |
-| chat        | 7/10 | 7/10 | an edit of an existing file labelled `new`; the olive operator hue near the warning frame; line numbers in Default output                |
-| document    | 6/10 | 8/10 | failed tools repeat the error in the header detail; the inline margin label crowds the sub-agent task at 1280; `· 12 ·` without "hidden" |
+Rounds 1–2 rated the feed alone in a frame; round 3 rated the whole task
+details page with the style in it (FST-33), visual appeal separately
+(VISUAL), in three iterations; the round-3 stop rule was ≥ 8 or three
+iterations.
 
-Shared findings: the dashed (small-tier) ring is too faint at 40 % to
-separate a Haiku sub-agent from its parent (FEED-15); two initials crowd
-the 18 px person mark; no pipe byte counts (the recordings carry none);
-no 900 px or colour-blind captures yet. Captures and one composite per
-style: `~/.cache/ah/design-captures/feed-styles-r2/composite-<style>.jpg`
-(r1 in `feed-styles-r1/`).
+| Style       | r1   | r2   | r3 it. 1 (visual) | r3 it. 2 (visual) | r3 it. 3 (visual) |
+| ----------- | ---- | ---- | ----------------- | ----------------- | ----------------- |
+| compact-log | 6/10 | 7/10 | dropped           | —                 | —                 |
+| chat        | 7/10 | 7/10 | 7 (6)             | 7 (7)             | 7 (7)             |
+| document    | 6/10 | 8/10 | 7 (7)             | 7 (7)             | 7.5 (7)           |
+
+Round 3 met the operator's asks in both styles: the newest time at rest,
+earlier times on hover and focus with no shift (FST-21/22); every entry
+steps to details and raw (FST-24/25); open pipelines tick every FST-27
+bullet on the synthetic session's wire stages (4-stage failing pipeline
+with bytes on every pipe, a chain with a skipped stage), the recordings
+show the parsed fallback (FST-28). Fixed from §6 of round 2: `new` on
+edits, the olive operator hue (palette re-planned, FST-3), Default line
+numbers, the repeated error, crowded inline labels, `· N hidden events ·`,
+the faint small-tier ring, the 20 px person mark, the answer shown twice.
+
+Open findings after round 3 (for Phase 2):
+
+- **chat:** three right edges at 1600/1920 (prose ≈ 730 px, marks ≈ 750,
+  work-line metadata and pipeline boxes ≈ 1000) leave a ragged band; the
+  `self` bubble reads left-aligned at 1920; the person mark sits apart
+  from an operator's bubble; a recovered chain's `ok · stage 1 failed`
+  in amber is ambiguous; prose and work lines too close in emphasis
+  (FST-29).
+- **document:** at 1920 the text block stops ≈ 250 px short of the column
+  edge (centre it or pin the marks to the column edge); the open stage
+  table shows bytes twice (pipe and output size) and 11 px status text;
+  a failing middle stage under an overall `exit 0` needs an amber note;
+  opened output clips mid-word; an open entry's header scrolls away;
+  "Raw event" does not toggle its label; full names at 1280 vs first
+  names at 1920; the light "Agent" chip edge is weak.
+- **page (production, outside the feed):** the centre column is 492 px at
+  1280 (TDP-17), which folds the document margin and squeezes pipelines;
+  the right sidebar's light theme has dark diff blocks (TDP-42);
+  `OutputInspectionModal` reads `isOpen` once, so RanCard's Inspect never
+  opens (the prototype's details mount it only while open).
+
+Captures (not in git): `~/.cache/ah/design-captures/feed-styles-r3/`
+(`<style>-<recording>-<width>-<theme>-<state>`, 1280/1600/1920 × dark/
+light × rest/hover/expanded/pipeline) and one full-page composite per
+style, `composite-{current,chat,document}.jpg`; round 2 in
+`feed-styles-r2/`.
 
 ## 7. Anti-patterns (in addition to FEED §8)
 

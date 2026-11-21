@@ -2,51 +2,58 @@
  * Copyright 2026 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
  *
- * Feed style `chat` — Chat (style B, FST-B-1..7)
- * (specs/Design-System/WebUI/feed-styles.md §3). A conversation: humans
- * speak in bubbles (`self` right-aligned, other operators left-aligned with
- * their name inline), the agent answers in open prose on the page, and its
- * work between two messages is a quiet strip indented 12 px with a 2 px
- * guide in the author colour (agent neutral, sub-agent violet; a sub-agent's
- * own rows nest one more step). System rows are centred quiet lines like a
- * chat's date dividers. Every row reserves one right gutter (6 + 18 px) for
- * the model / person mark (FST-6, FST-9, FST-10), so the mark adds 0 px of
- * height and never overlaps text. Gaps: 4 px inside a turn, 12 px between
- * turns / author changes (FST-B-6, FEED-61). The renderer contract is in
- * styles.ts.
+ * Feed style `chat` — Chat (style B, feed-styles.md §3, round 3).
+ *
+ * A conversation: humans speak in bubbles (`self` right-aligned, other
+ * operators left-aligned with their name inline, FST-B-1), the agent
+ * answers in open prose on the page (FST-B-2), and its work between two
+ * messages is a quiet strip behind a 2 px guide (agent neutral, sub-agent
+ * violet; FST-B-3). System rows are centred dividers (FST-B-5). The look is
+ * set by Chat.css (type scale, surfaces, rail); this file is structure.
+ *
+ * Round 3:
+ *  - The rail (FST-B-8, FST-21..23): every row ends in the same three
+ *    columns — disclosure, time, mark — so times and marks line up down the
+ *    column. Prose rows float it (their first line gives way, the rest run
+ *    the full measure); line rows end in it; bubbles carry it inside. The
+ *    newest entry's time is always shown, the others on hover / focus, in
+ *    a slot that exists at rest (0 px shift).
+ *  - The ladder (FST-24..26, FST-B-9): the rail's disclosure steps every
+ *    row rest → open → details → raw (a click on a work line's header does
+ *    the same). An open work line becomes one contained surface inside the
+ *    strip; the details panel and the raw event nest inside it.
+ *  - Pipelines (FST-27/28): at rest the command is one line coloured per
+ *    stage (`PipelineView` inline); open, the stages table sits between the
+ *    header and the output.
+ *
+ * The renderer contract is in styles.ts.
  */
 
-import { For, Match, Show, Switch, type JSX } from 'solid-js';
+import { For, Match, Show, Switch, createMemo, type JSX } from 'solid-js';
 
 import { Markdown } from '../../../components/markdown/Markdown';
-import { AuthorMark, PersonMark, authorColor, authorTint } from './marks';
-import type { FeedItem } from './model';
+import './Chat.css';
+import { FeedDisclosure, FeedLadder, feedRowProps } from './FeedLadder';
+import { FeedTime } from './FeedTime';
+import { AuthorMark, PersonMark, authorColor } from './marks';
+import { newestItemId, walkItems, type FeedItem } from './model';
+import { PipelineView } from './PipelineView';
+import { RawEvent } from './RawEvent';
 import type { FeedRendererProps } from './styles';
 import { shownLines, type Expansion } from './useExpansion';
 
-// =============================================================================
-// Layout constants (px)
-// =============================================================================
-
-/** Header line of a work row (FST-B-3): 22 px at 13 px. */
-const LINE = 22;
-/** Output line: 12 px mono, 17 px lines. */
-const OUT = 17;
-/** Prose line: 14 px / 1.5. */
-const PROSE = 21;
-/** Bubble padding (top/bottom) and edge. */
-const BUBBLE_PAD = 5;
-/** Strip indent: 2 px guide + 10 px. */
-const STRIP_PAD = 10;
-const GAP_TURN = 4;
-const GAP_CHANGE = 12;
-const GAP_SYSTEM = 6;
-/** Mark centred on the first text line: (line − 18) / 2. */
-const markTop = (line: number) => Math.round((line - 18) / 2);
-
 interface Ctx {
+  /** FST-9 in a turn: the mark on the turn's first entry and on a model change only. */
+  marked: (item: FeedItem) => boolean;
+  /** The first entry of an agent turn (a stronger first line). */
+  turnStart: (item: FeedItem) => boolean;
+  /** Every item by id (the folded answers, FST-B-4). */
+  byId: Map<string, FeedItem>;
   expansion: Expansion;
   verbosity: number;
+  /** `newestItemId(items)`: the row whose time is always shown (FST-21). */
+  newestId: string;
+  onOpenInRawLlm?: ((atMs: number) => void) | undefined;
 }
 
 // =============================================================================
@@ -71,7 +78,7 @@ const invisible = (item: FeedItem) => item.kind === 'hidden' && !item.marker;
 const isDivider = (item: FeedItem) =>
   item.kind === 'hidden' || (item.kind === 'other' && item.author.role === 'system');
 
-/** A row of the work strip (FST-B-3): agent work, or any row a sub-agent wrote other than its call. */
+/** A row of the work strip (FST-B-3): agent work, or any row a sub-agent wrote other than a question. */
 const isStrip = (item: FeedItem) =>
   !isDivider(item) &&
   (WORK_KINDS.has(item.kind) || (item.author.role === 'subagent' && item.kind !== 'question'));
@@ -83,23 +90,13 @@ function lane(item: FeedItem): string {
   return 'agent';
 }
 
+/** FST-B-6 on the 4 px rhythm: 0 between strip lines, 4 inside a turn, 12 between turns. */
 function gapBefore(item: FeedItem, previous: FeedItem | undefined): number {
   if (!previous) return 0;
-  if (item.kind === 'technical' && previous.kind === 'technical') return 2;
-  if (isDivider(item) || isDivider(previous)) return GAP_SYSTEM;
-  return lane(item) === lane(previous) ? GAP_TURN : GAP_CHANGE;
-}
-
-/** Strip guide colour and indent: the sub-agent's own rows nest one step (FST-B-3). */
-function guide(item: FeedItem): { color: string; indent: number } {
-  if (item.kind === 'technical') return { color: 'transparent', indent: 0 };
-  if (item.author.role === 'subagent') {
-    return {
-      color: authorTint(item.author, 70),
-      indent: item.kind === 'subagent' ? 0 : 12,
-    };
-  }
-  return { color: authorTint({ role: 'agent' }, 45), indent: 0 };
+  if (isDivider(item) || isDivider(previous)) return 8;
+  if (lane(item) !== lane(previous)) return 12;
+  if (isStrip(item) && isStrip(previous)) return 0;
+  return 4;
 }
 
 // =============================================================================
@@ -117,7 +114,7 @@ function formatDuration(ms: number): string {
 const join = (...parts: (string | false | undefined)[]) =>
   parts.filter((p): p is string => typeof p === 'string' && p.length > 0).join(' · ');
 
-/** A shell call, whether the model gave it as a `command` or as a Bash / shell / exec tool (finding 2). */
+/** A shell call, whether the model gave it as a `command` or as a Bash / shell / exec tool. */
 const SHELL_TOOL = /^(bash|shell|sh|exec|exec_command|local_shell|run_shell_command)$/i;
 const isShell = (item: FeedItem) =>
   item.kind === 'command' ||
@@ -154,25 +151,123 @@ function detailRepeats(item: FeedItem): boolean {
   return first.length > 0 && (first.startsWith(d) || d.startsWith(first));
 }
 
+/**
+ * §6 (FST-B-10): `new` only for a file the session created — the events say
+ * so (`new file mode`, a "created" result, apply_patch's `Add File`), not
+ * merely a diff with no removed lines.
+ */
+function createdFile(item: FeedItem): boolean {
+  if (item.diff?.change !== 'added') return false;
+  let raw = '';
+  try {
+    raw = JSON.stringify(item.rawEvents);
+  } catch {
+    return false;
+  }
+  return /new file mode|\bcreated\b|\*\*\* Add File/i.test(raw);
+}
+
+/** A read tool's `cat -n` numbering (`   12→text`, `   12\ttext`): a gutter only when open (FEED-24). */
+const NUMBERED = /^\s*(\d+)(?:→|\t)(.*)$/;
+
 // =============================================================================
 // Small parts
 // =============================================================================
 
-/** A ≥ 24 px hit area on an 17–22 px line without changing its height (FEED-75). */
-const HIT: JSX.CSSProperties = {
-  'padding-top': '4px',
-  'padding-bottom': '4px',
-  'margin-top': '-4px',
-  'margin-bottom': '-4px',
-};
+/** The mark of a row (FST-6, FST-9, FST-10) in the rail's 20 px column. */
+function Mark(props: { item: FeedItem }) {
+  return (
+    <span class="cr-mark">
+      <Show
+        when={props.item.author.role === 'self' || props.item.author.role === 'operator'}
+        fallback={<AuthorMark author={props.item.author} model={props.item.model} />}
+      >
+        <PersonMark author={props.item.author} />
+      </Show>
+    </span>
+  );
+}
+
+/**
+ * The rail (FST-B-8): the disclosure (FST-24; on hover / focus / when open),
+ * the time (FST-21/22) and the mark, in fixed columns.
+ */
+function Rail(props: {
+  item: FeedItem;
+  ctx: Ctx;
+  float?: boolean;
+  noMark?: boolean;
+  /** The time is inside the bubble (FST-B-8): the rail is the corner only. */
+  noTime?: boolean;
+}) {
+  const marked = () => props.ctx.marked(props.item) && !props.noMark;
+  return (
+    <div
+      class="cr-rail"
+      classList={{
+        'cr-rail--float': props.float === true,
+        'cr-rail--corner': props.noTime === true,
+      }}
+    >
+      <Show when={marked()}>
+        <FeedDisclosure item={props.item} expansion={props.ctx.expansion} />
+      </Show>
+      <Show when={!props.noTime}>
+        <span class="cr-time">
+          <FeedTime item={props.item} newest={props.item.id === props.ctx.newestId} />
+        </span>
+      </Show>
+      <span class="cr-corner">
+        <Show
+          when={marked()}
+          fallback={<FeedDisclosure item={props.item} expansion={props.ctx.expansion} />}
+        >
+          <Mark item={props.item} />
+        </Show>
+      </span>
+    </div>
+  );
+}
+
+/** A bubble's time, inside it on its top line (FST-B-8, FST-21/22). */
+function BubbleTime(props: { item: FeedItem; ctx: Ctx }) {
+  return (
+    <span class="cr-bubble-time">
+      <FeedTime item={props.item} newest={props.item.id === props.ctx.newestId} />
+    </span>
+  );
+}
+
+/** The ladder's levels 2–3 (and the stages at 1 unless the row draws them). */
+function Ladder(props: { item: FeedItem; ctx: Ctx; pipeline?: boolean }) {
+  return (
+    <FeedLadder
+      item={props.item}
+      expansion={props.ctx.expansion}
+      pipeline={props.pipeline ?? true}
+      onOpenInRawLlm={props.ctx.onOpenInRawLlm}
+      class="cr-ladder"
+    />
+  );
+}
+
+/** The ladder of a prose row or bubble, in one surface of its own (FST-26). */
+function BoxLadder(props: { item: FeedItem; ctx: Ctx }) {
+  return (
+    <Show when={props.ctx.expansion.level(props.item.id) >= 2}>
+      <div class="cr-box">
+        <Ladder item={props.item} ctx={props.ctx} />
+      </div>
+    </Show>
+  );
+}
 
 function MoreButton(props: { item: FeedItem; ctx: Ctx; more: number; label?: string }) {
   const full = () => props.ctx.expansion.isFull(props.item.id);
   return (
     <button
       type="button"
-      class="ml-2 shrink-0 font-[family-name:var(--font-manrope)] text-[12px] not-italic text-secondary tabular-nums hover:text-primary hover:underline"
-      style={HIT}
+      class="cr-more"
       aria-expanded={full()}
       onClick={event => {
         event.stopPropagation();
@@ -184,57 +279,71 @@ function MoreButton(props: { item: FeedItem; ctx: Ctx; more: number; label?: str
   );
 }
 
-/** The state bullet (FEED-22): shape + colour; failures also say it in text. */
-function Bullet(props: { item: FeedItem; error?: boolean }) {
-  const color = () => {
+/** The state dot (FEED-22): colour plus, on failures, the word on the line. */
+function Dot(props: { item: FeedItem; error?: boolean; group?: boolean; ok?: boolean }) {
+  const state = () => {
     const item = props.item;
-    if (item.state === 'running') return 'var(--brand-primary)';
+    if (props.ok) return 'ok';
+    if (item.state === 'running') return 'running';
     if (
       props.error ||
       item.state === 'failed' ||
       (item.exitCode !== undefined && item.exitCode !== 0) ||
       item.failed > 0
     )
-      return 'var(--status-error)';
-    return 'var(--status-success)';
+      return 'failed';
+    return props.group ? 'group' : 'ok';
   };
   return (
-    <span
-      aria-hidden="true"
-      class="inline-flex w-4 shrink-0 justify-center text-[10px]"
-      classList={{ 'animate-pulse': props.item.state === 'running' }}
-      style={{ color: color() }}
-    >
-      ●
+    <span class="cr-lead" aria-hidden="true">
+      <span class="cr-dot" data-state={state()} />
     </span>
   );
 }
 
 function Glyph(props: { children: JSX.Element; color?: string | undefined }) {
   return (
-    <span
-      aria-hidden="true"
-      class="inline-flex w-4 shrink-0 justify-center text-[13px]"
-      style={{ color: props.color ?? 'var(--text-secondary)' }}
-    >
+    <span class="cr-lead" aria-hidden="true" style={{ color: props.color }}>
       {props.children}
     </span>
   );
 }
 
+const PENCIL = (
+  <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor">
+    <path
+      d="M10.5 2.5 13.5 5.5 5.5 13.5H2.5V10.5Z"
+      stroke-width="1.5"
+      stroke-linejoin="round"
+      stroke-linecap="round"
+    />
+  </svg>
+);
+
+const SPARK = (
+  <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor">
+    <path
+      d="M8 1.5v4M8 10.5v4M1.5 8h4M10.5 8h4M3.4 3.4l2.4 2.4M10.2 10.2l2.4 2.4M12.6 3.4l-2.4 2.4M5.8 10.2l-2.4 2.4"
+      stroke-width="1.4"
+      stroke-linecap="round"
+    />
+  </svg>
+);
+
 /** A subject truncated in the middle (FEED-65): the head shrinks, the tail stays. */
-function MiddleTruncate(props: {
+function Subject(props: {
   text: string;
   title?: string | undefined;
   mono?: boolean;
+  /** Truncate in the middle (paths, commands); else at the end (lists, tasks). */
   middle?: boolean;
 }) {
   const cut = () =>
     props.middle && props.text.length > 28 ? props.text.length - 14 : props.text.length;
   return (
     <span
-      class="flex min-w-0 shrink-[4] overflow-hidden whitespace-pre"
-      classList={{ 'font-mono text-[12px]': props.mono }}
+      class="cr-subject"
+      classList={{ 'cr-mono': props.mono === true }}
       title={props.title ?? props.text}
     >
       <span class="min-w-0 truncate">{props.text.slice(0, cut())}</span>
@@ -243,89 +352,20 @@ function MiddleTruncate(props: {
   );
 }
 
-/** The one-line header of a work row (FST-B-3: A's line grammar at 22 px / 13 px). */
-function HeaderLine(props: {
-  lead: JSX.Element;
-  verb?: string | undefined;
-  verbStyle?: JSX.CSSProperties;
-  subject?: string | undefined;
-  subjectTitle?: string | undefined;
-  mono?: boolean;
-  /** Truncate the subject in the middle (paths, commands); else at the end. */
-  middle?: boolean;
-  right?: JSX.Element;
-  onClick?: () => void;
-  expanded?: boolean;
-}) {
-  const inner = (
-    <>
-      {props.lead}
-      <Show when={props.verb}>
-        <span class="shrink-0 font-medium text-primary" style={props.verbStyle}>
-          {props.verb}
-        </span>
-      </Show>
-      <Show when={props.subject}>
-        {subject => (
-          <MiddleTruncate
-            text={subject()}
-            title={props.subjectTitle}
-            mono={props.mono ?? false}
-            middle={props.middle ?? false}
-          />
-        )}
-      </Show>
-      <span class="min-w-2 flex-1" />
-      {props.right}
-    </>
-  );
-  const cls = 'flex w-full min-w-0 items-center gap-1.5 text-left text-[13px] text-secondary';
-  return (
-    <Show
-      when={props.onClick}
-      fallback={
-        <div class={cls} style={{ height: `${LINE}px` }}>
-          {inner}
-        </div>
-      }
-    >
-      <button
-        type="button"
-        class={`${cls} rounded-sm hover:bg-surface-hover`}
-        style={{ height: `${LINE}px`, 'min-height': '24px', 'margin-bottom': '-2px' }}
-        aria-expanded={props.expanded}
-        onClick={() => props.onClick?.()}
-      >
-        {inner}
-      </button>
-    </Show>
-  );
-}
-
 interface Part {
   text: string;
-  color?: string | undefined;
-  strong?: boolean;
+  cls?: string | undefined;
   /** The separator before this part (default ` · `). */
   sep?: string;
 }
 
-/**
- * The right-side detail (finding 4): parts in priority order; what does not
- * fit wraps onto a clipped second line, so a part is dropped whole, never
- * cut mid-word. The tooltip keeps every part.
- */
+/** The right-side detail: parts in priority order; what does not fit drops whole (tooltip keeps all). */
 function Detail(props: { parts: (Part | false | undefined)[]; title?: string }) {
   const parts = () => props.parts.filter((p): p is Part => !!p && p.text.length > 0);
   return (
     <Show when={parts().length > 0}>
       <span
-        class="flex min-w-[40px] max-w-[60%] shrink flex-wrap content-start justify-end overflow-hidden text-[12px] tabular-nums"
-        style={{
-          height: `${LINE}px`,
-          'line-height': `${LINE}px`,
-          color: 'var(--text-secondary)',
-        }}
+        class="cr-detail"
         title={
           props.title ??
           parts()
@@ -339,13 +379,7 @@ function Detail(props: { parts: (Part | false | undefined)[]; title?: string }) 
               <Show when={i() > 0}>
                 <span class="shrink-0">{part.sep ?? ' · '}</span>
               </Show>
-              <span
-                class="min-w-0 truncate"
-                classList={{ 'font-medium': part.strong }}
-                style={{ color: part.color }}
-              >
-                {part.text}
-              </span>
+              <span class={`min-w-0 truncate ${part.cls ?? ''}`}>{part.text}</span>
             </span>
           )}
         </For>
@@ -354,33 +388,40 @@ function Detail(props: { parts: (Part | false | undefined)[]; title?: string }) 
   );
 }
 
-/** A disclosure chevron: 10 px glyph in a 16 px slot; the whole header line is its ≥ 24 px hit area. */
-function Chevron(props: { open: boolean }) {
+/**
+ * A work line's header (FST-B-3): `lead verb subject … detail | rail`.
+ * A click anywhere on it steps the ladder like the rail's disclosure.
+ */
+function Line(props: {
+  item: FeedItem;
+  ctx: Ctx;
+  lead: JSX.Element;
+  children: JSX.Element;
+  right?: JSX.Element;
+  class?: string;
+}) {
   return (
-    <span aria-hidden="true" class="inline-flex w-4 shrink-0 items-center justify-center">
-      <svg
-        width="10"
-        height="10"
-        viewBox="0 0 10 10"
-        style={{
-          transform: props.open ? 'rotate(90deg)' : undefined,
-          transition: 'transform 120ms',
-        }}
-      >
-        <path
-          d="M3.5 1.5 7 5l-3.5 3.5"
-          fill="none"
-          stroke="currentColor"
-          stroke-width="1.6"
-          stroke-linecap="round"
-          stroke-linejoin="round"
-        />
-      </svg>
-    </span>
+    <div
+      class={`cr-line${props.class ? ` ${props.class}` : ''}`}
+      onClick={event => {
+        if ((event.target as HTMLElement).closest('button, a, input')) return;
+        if (window.getSelection()?.toString()) return;
+        const button = (event.currentTarget as HTMLElement).querySelector<HTMLButtonElement>(
+          '[data-fd-disclosure]',
+        );
+        button?.click();
+      }}
+    >
+      {props.lead}
+      {props.children}
+      <span class="cr-fill" />
+      {props.right}
+      <Rail item={props.item} ctx={props.ctx} />
+    </div>
   );
 }
 
-/** Output under a `⎿` connector (FEED-22/24): mono 12 / 17, stderr marked by `!` (FEED-23). */
+/** Output under a work line (FEED-22/24): 12.5 mono, the connector on line one, stderr marked `!`. */
 function Output(props: {
   item: FeedItem;
   ctx: Ctx;
@@ -392,40 +433,30 @@ function Output(props: {
   const lines = () => props.lines ?? shown().lines;
   const stderr = () => props.stderr ?? shown().stderr;
   const more = () => props.more ?? shown().more;
-  const canCollapse = () => props.ctx.expansion.isFull(props.item.id) && props.item.moreLines > 0;
+  const open = () => props.ctx.expansion.isFull(props.item.id);
+  const canCollapse = () => open() && props.item.moreLines > 0;
+  /** Numbered output: numbers stripped at rest, a gutter once open past the clamp (FEED-24). */
+  const numbered = () => lines().length > 0 && lines().every(line => NUMBERED.test(line));
+  const parse = (line: string) => {
+    const m = numbered() ? NUMBERED.exec(line) : null;
+    return m ? { n: m[1]!, text: m[2]! } : { n: '', text: line };
+  };
   return (
     <Show when={lines().length > 0}>
-      <div
-        class="font-mono text-[12px] text-secondary"
-        style={{ 'line-height': `${OUT}px`, 'padding-left': '6px' }}
-      >
+      <div class="cr-out">
         <For each={lines()}>
           {(line, i) => (
-            <div class="flex min-w-0">
-              <span
-                aria-hidden="true"
-                class="w-4 shrink-0 select-none"
-                style={{ color: 'var(--text-secondary)' }}
-              >
-                {i() === 0 ? '⎿' : ''}
-              </span>
+            <div class="cr-out-line" data-stderr={stderr()[i()] ? '' : undefined}>
               <Show when={stderr()[i()]}>
-                <span
-                  class="w-3 shrink-0 font-semibold select-none"
-                  style={{ color: 'var(--status-error)' }}
-                  title="stderr / error line"
-                >
+                <span class="cr-out-gutter" title="stderr / error line">
                   !
                 </span>
               </Show>
-              <span
-                class="min-w-0 whitespace-pre-wrap"
-                style={{
-                  'overflow-wrap': 'anywhere',
-                  color: stderr()[i()] ? 'var(--text-primary)' : undefined,
-                }}
-              >
-                {line || ' '}
+              <Show when={numbered() && canCollapse()}>
+                <span class="cr-ln">{parse(line).n}</span>
+              </Show>
+              <span class="cr-out-text">
+                {parse(line).text || ' '}
                 <Show when={i() === lines().length - 1 && (more() > 0 || canCollapse())}>
                   <MoreButton item={props.item} ctx={props.ctx} more={more()} />
                 </Show>
@@ -438,27 +469,54 @@ function Output(props: {
   );
 }
 
+/** A line that starts a block of its own (markdown structure): never joined to the line before. */
+const BLOCK_START =
+  /^(\s{4,}|\s*([-*+]|\d+[.)])\s|\s*#{1,6}\s|\s*>|\s*\||\s*(```|~~~)|\s*([-*_])\s*\4\s*\4)/;
+
 /**
- * Agent / human prose (FEED-20, FEED-63): markdown at 14 / 1.5. The cap is
- * 29 em, not 70 ch (`ch` is a "0", wider than average text): ≤ ~67 real
- * characters a line.
+ * The agents hard-wrap their prose at ~60–80 columns; the shared renderer
+ * keeps every line break (`breaks: true`), so a narrower measure leaves
+ * ragged half-lines. Chat reflows a paragraph's single line breaks into
+ * spaces (CommonMark's soft breaks) — the words are unchanged; code
+ * fences, lists, quotes, tables and headings keep their lines. The raw
+ * text stays in the details and the raw event.
  */
-function Prose(props: { source: string; size?: number; italic?: boolean }) {
+function reflow(text: string): string {
+  const out: string[] = [];
+  let fenced = false;
+  let previousJoinable = false;
+  for (const line of text.split('\n')) {
+    const fence = /^\s*(```|~~~)/.test(line);
+    if (fence) fenced = !fenced;
+    const blank = line.trim() === '';
+    const joinable = !fenced && !fence && !blank && !BLOCK_START.test(line);
+    if (joinable && previousJoinable && out.length > 0 && !/ {2}$|\\$/.test(out[out.length - 1]!)) {
+      out[out.length - 1] = `${out[out.length - 1]!.trimEnd()} ${line.trim()}`;
+    } else {
+      out.push(line);
+    }
+    // A list item's own text can take a wrapped continuation; headings and table rows cannot.
+    previousJoinable =
+      !fenced &&
+      !fence &&
+      !blank &&
+      !/^\s*(#{1,6}\s|\||>)/.test(line) &&
+      (joinable || /^\s*([-*+]|\d+[.)])\s/.test(line));
+  }
+  return out.join('\n');
+}
+
+/** Agent / human prose (FEED-20, FEED-63): markdown at 14 / 1.55, ≤ 32 em (≤ 75 real characters). */
+function Prose(props: { source: string; variant?: 'sub' | 'thought' }) {
   return (
     <div
-      class="min-w-0 [&_.ah-markdown_h1]:text-[16px] [&_.ah-markdown_h2]:text-[15px] [&_.ah-markdown_h3]:text-[14px] [&_.ah-markdown_p]:my-1 [&_.ah-markdown_ul]:my-1 [&_.ah-markdown_ol]:my-1 [&_.ah-markdown_ul]:list-disc [&_.ah-markdown_ol]:list-decimal [&_.ah-markdown_:is(ul,ol)]:pl-5 [&_.ah-markdown_:is(h1,h2,h3,h4,h5,h6)]:mt-2 [&_.ah-markdown_:is(h1,h2,h3,h4,h5,h6)]:mb-1 [&_.ah-markdown>:first-child]:mt-0 [&_.ah-markdown>:last-child]:mb-0"
-      style={{
-        '--chat-size': `${props.size ?? 14}px`,
-        'font-size': `${props.size ?? 14}px`,
-        'max-width': '29em',
-        'font-style': props.italic ? 'italic' : undefined,
+      class="cr-prose"
+      classList={{
+        'cr-prose--sub': props.variant === 'sub',
+        'cr-prose--thought': props.variant === 'thought',
       }}
     >
-      <Markdown
-        source={props.source}
-        class="[font-size:var(--chat-size)]! [line-height:1.5]!"
-        testId="chat-prose"
-      />
+      <Markdown source={reflow(props.source)} testId="chat-prose" />
     </div>
   );
 }
@@ -471,64 +529,38 @@ interface RowProps {
   item: FeedItem;
   ctx: Ctx;
   gap: number;
-  /** The previous sibling is a strip row too: the gap goes inside the guide (continuous guide). */
+  /** The previous sibling is a strip row too: the gap goes inside the guide. */
   stripPrev: boolean;
+  /** Inside an open group / hidden run (its container draws the guide). */
   nested: boolean;
 }
 
-/**
- * One row: `[content][6 + 18 px mark gutter]`. The gap above sits on the
- * row itself (margin), or, inside a strip, as padding within the guide.
- */
 function Row(props: RowProps) {
   const item = () => props.item;
-  const strip = () => isStrip(item());
-  const g = () => guide(item());
-  const human = () => item().kind === 'user';
-  const bubble = () => human() || item().kind === 'question';
-  const firstLine = () =>
-    bubble()
-      ? BUBBLE_PAD + 1 + PROSE
-      : item().kind === 'message' || item().kind === 'completed'
-        ? PROSE
-        : LINE;
-  const gutter = () => !props.nested || item().showMark;
+  const strip = () => isStrip(item()) && !props.nested;
   const insideGap = () => (strip() && props.stripPrev ? props.gap : 0);
-  const outsideGap = () => props.gap - insideGap();
   return (
     <div
-      data-row-kind={item().kind}
-      data-row-id={item().id}
+      {...feedRowProps(item(), props.ctx.expansion)}
       data-author={item().author.role}
-      class="flex min-w-0"
-      style={{ 'margin-top': `${outsideGap()}px` }}
+      data-turn-start={props.ctx.turnStart(item()) ? '' : undefined}
+      data-measure={!strip() && !isDivider(item()) ? '' : undefined}
+      class="cr"
+      style={{
+        'margin-top': `${props.gap - insideGap()}px`,
+        '--cr-author': authorColor(item().author),
+      }}
     >
-      <div
-        class="min-w-0 flex-1"
-        style={
-          strip()
-            ? {
-                'margin-left': `${g().indent}px`,
-                'border-left': `2px solid ${g().color}`,
-                'padding-left': `${STRIP_PAD}px`,
-                'padding-top': `${insideGap()}px`,
-              }
-            : { 'padding-top': `${insideGap()}px` }
-        }
-      >
-        <RowBody item={item()} ctx={props.ctx} />
-      </div>
-      <Show when={gutter()}>
+      <Show when={strip()} fallback={<RowBody item={item()} ctx={props.ctx} />}>
         <div
-          class="flex w-[18px] shrink-0 justify-center"
-          style={{
-            'margin-left': '6px',
-            'padding-top': `${insideGap() + markTop(firstLine())}px`,
-          }}
+          class="cr-strip"
+          data-sub={
+            item().author.role === 'subagent' && item().kind !== 'subagent' ? '' : undefined
+          }
+          data-sub-call={item().kind === 'subagent' ? '' : undefined}
+          style={{ 'padding-top': `${insideGap()}px` }}
         >
-          <Show when={item().showMark}>
-            <AuthorMark author={item().author} model={item().model} />
-          </Show>
+          <RowBody item={item()} ctx={props.ctx} />
         </div>
       </Show>
     </div>
@@ -540,6 +572,9 @@ function RowBody(props: { item: FeedItem; ctx: Ctx }) {
     <Switch fallback={<ToolRow item={props.item} ctx={props.ctx} />}>
       <Match when={props.item.kind === 'user'}>
         <UserBubble item={props.item} ctx={props.ctx} />
+      </Match>
+      <Match when={props.item.kind === 'question'}>
+        <QuestionBubble item={props.item} ctx={props.ctx} />
       </Match>
       <Match when={props.item.kind === 'message' || props.item.kind === 'completed'}>
         <MessageBlock item={props.item} ctx={props.ctx} />
@@ -559,9 +594,6 @@ function RowBody(props: { item: FeedItem; ctx: Ctx }) {
       <Match when={props.item.kind === 'subagent'}>
         <SubagentRow item={props.item} ctx={props.ctx} />
       </Match>
-      <Match when={props.item.kind === 'question'}>
-        <QuestionBubble item={props.item} ctx={props.ctx} />
-      </Match>
       <Match when={props.item.kind === 'hidden'}>
         <HiddenDivider item={props.item} ctx={props.ctx} />
       </Match>
@@ -569,7 +601,7 @@ function RowBody(props: { item: FeedItem; ctx: Ctx }) {
         <TechnicalLine item={props.item} ctx={props.ctx} />
       </Match>
       <Match when={props.item.kind === 'other' && props.item.author.role === 'system'}>
-        <SystemDivider item={props.item} />
+        <SystemDivider item={props.item} ctx={props.ctx} />
       </Match>
     </Switch>
   );
@@ -579,124 +611,113 @@ function RowBody(props: { item: FeedItem; ctx: Ctx }) {
 function UserBubble(props: { item: FeedItem; ctx: Ctx }) {
   const self = () => props.item.author.role === 'self';
   /**
-   * The floated name does not count toward the bubble's shrink-to-fit width,
+   * A floated name does not count toward the bubble's shrink-to-fit width,
    * so a short one-line message would wrap early: size the bubble for the
    * name plus the text (≈ 0.56 em a character, capped by the 80 % max).
    */
   const minWidth = () => {
     const text = props.item.text.trim();
     if (self() || text.includes('\n') || text.length > 80) return undefined;
-    return `min(80%, calc(${((props.item.author.name.length * 12) / 14 + text.length + 2) * 0.56}em + 20px))`;
+    return `min(80%, calc(${((props.item.author.name.length * 12) / 14 + text.length + 2) * 0.56}em + 80px))`;
   };
   return (
-    <div class="flex" classList={{ 'justify-end': self() }}>
-      <div
-        class="min-w-0 max-w-[80%]"
-        style={{
-          'min-width': minWidth(),
-          'font-size': '14px',
-          background: authorTint(props.item.author, 8),
-          border: `1px solid ${authorTint(props.item.author, 30)}`,
-          'border-radius': '12px',
-          'border-top-right-radius': self() ? '4px' : '12px',
-          'border-top-left-radius': self() ? '12px' : '4px',
-          padding: `${BUBBLE_PAD}px 10px`,
-        }}
-      >
-        <Show when={!self()}>
-          <span
-            class="float-left mr-1.5 text-[12px] font-semibold"
-            style={{ color: authorColor(props.item.author), 'line-height': `${PROSE}px` }}
-          >
-            {props.item.author.name}
-          </span>
-        </Show>
-        <Prose source={props.item.text} />
+    <>
+      <Rail item={props.item} ctx={props.ctx} float noTime />
+      <div class="cr-bubble-row" data-self={self() ? '' : undefined}>
+        <div class="cr-bubble" style={{ 'min-width': minWidth() }}>
+          <BubbleTime item={props.item} ctx={props.ctx} />
+          <Show when={!self()}>
+            <span class="cr-name">{props.item.author.name}</span>
+          </Show>
+          <Prose source={props.item.text} />
+        </div>
       </div>
-    </div>
+      <BoxLadder item={props.item} ctx={props.ctx} />
+    </>
   );
 }
 
-/** FST-B-2: the agent's prose on the page; FEED-34: the completion summary says "Completed". */
+/** FST-B-2: the agent's prose on the page, the rail floated; FEED-34: the completion says "Completed". */
 function MessageBlock(props: { item: FeedItem; ctx: Ctx }) {
   const shown = () => shownLines(props.item, props.ctx.expansion);
   const source = () => (shown().more > 0 ? shown().lines.join('\n') : props.item.text);
+  const sub = () => props.item.author.role === 'subagent';
   return (
-    <div>
+    <div classList={{ 'cr-card': sub() }}>
+      <Rail item={props.item} ctx={props.ctx} float />
       <Show when={props.item.kind === 'completed'}>
-        <span
-          class="float-left mr-1.5 inline-flex items-center gap-1 text-[12px] font-semibold text-secondary"
-          style={{ 'line-height': `${PROSE}px` }}
-        >
-          <span aria-hidden="true" style={{ color: 'var(--status-success)' }}>
-            ✓
-          </span>
+        <span class="cr-completed">
+          <svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true" fill="none">
+            <path
+              d="M2.5 6.5 5 9l4.5-6"
+              stroke="currentColor"
+              stroke-width="1.7"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            />
+          </svg>
           Completed
         </span>
       </Show>
-      <Prose source={source()} size={props.item.author.role === 'subagent' ? 13 : 14} />
+      <Prose source={source()} {...(sub() ? { variant: 'sub' as const } : {})} />
       <Show when={props.item.moreLines > 0}>
-        <div class="flex h-5 items-center">
+        <div class="flex h-6 items-center">
           <MoreButton item={props.item} ctx={props.ctx} more={shown().more} />
         </div>
+      </Show>
+      <Show when={sub()} fallback={<BoxLadder item={props.item} ctx={props.ctx} />}>
+        <Ladder item={props.item} ctx={props.ctx} />
       </Show>
     </div>
   );
 }
 
-/** FEED-21: a one-line stub, the expander on the same line; expanded, muted italic prose. */
+/** FEED-21: a one-line stub; open, the whole thought in muted italic prose. */
 function ThoughtRow(props: { item: FeedItem; ctx: Ctx }) {
   const full = () => props.ctx.expansion.isFull(props.item.id);
   const first = () => props.item.allLines.find(line => line.trim()) ?? '';
   const multi = () => !full() && props.item.outputLines.length > 1;
   const rest = () => props.item.allLines.length - 1;
   return (
-    <div>
-      <button
-        type="button"
-        class="flex w-full min-w-0 items-center gap-1.5 rounded-sm text-left text-[13px] text-secondary italic hover:bg-surface-hover"
-        style={{ height: `${LINE}px`, 'min-height': '24px', 'margin-bottom': '-2px' }}
-        aria-expanded={full()}
-        title={full() ? 'Collapse thought' : 'Show the whole thought'}
-        onClick={() => props.ctx.expansion.toggleFull(props.item.id)}
+    <div class="cr-card">
+      <Line
+        item={props.item}
+        ctx={props.ctx}
+        lead={<Glyph>{SPARK}</Glyph>}
+        right={<Detail parts={[{ text: !full() && rest() > 0 ? `+${rest()} lines` : '' }]} />}
       >
-        <Glyph>✻</Glyph>
-        <span class="min-w-0 max-w-[29em] truncate">{full() ? 'Thinking' : first()}</span>
-        <span class="min-w-2 flex-1" />
-        <span class="shrink-0 text-[12px] not-italic tabular-nums">
-          {full() ? 'less' : rest() > 0 ? `+${rest()} ${rest() === 1 ? 'line' : 'lines'}` : ''}
+        <span class="min-w-0 truncate italic" title={first()}>
+          {full() ? 'Thinking' : first()}
         </span>
-      </button>
+      </Line>
       <Show when={full() || multi()}>
-        <div class="pl-[22px] text-secondary">
+        <div class="pb-1 pl-5">
           <Prose
             source={(full() ? props.item.allLines : props.item.outputLines.slice(1)).join('\n')}
-            size={13}
-            italic
+            variant="thought"
           />
         </div>
       </Show>
+      <Ladder item={props.item} ctx={props.ctx} />
     </div>
   );
 }
 
-/** FEED-22/27: `● Verb subject   detail`, output under `⎿`. */
+/** FEED-22/27: `● Verb subject   detail`, output under the connector. */
 function ToolRow(props: { item: FeedItem; ctx: Ctx }) {
   const item = () => props.item;
   const said = () => (detailRepeats(item()) ? '' : item().detail);
   const size = () => sizeParts(item(), said());
   return (
-    <div>
-      <HeaderLine
-        lead={<Bullet item={item()} />}
-        verb={item().subject ? item().verb : item().title}
-        subject={item().subject}
-        subjectTitle={item().fullPath ?? item().subject}
-        middle
+    <div class="cr-card">
+      <Line
+        item={item()}
+        ctx={props.ctx}
+        lead={<Dot item={item()} />}
         right={
           <Detail
             parts={[
-              item().state === 'failed' && { text: 'failed', color: 'var(--status-error)' },
+              item().state === 'failed' && { text: 'failed', cls: 'cr-fail' },
               { text: said() },
               { text: size().lines },
               { text: formatDuration(item().durationMs) },
@@ -704,22 +725,58 @@ function ToolRow(props: { item: FeedItem; ctx: Ctx }) {
             ]}
           />
         }
-      />
+      >
+        <span class="cr-verb">{item().subject ? item().verb : item().title}</span>
+        <Show when={item().subject}>
+          <Subject
+            text={item().subject}
+            title={item().fullPath ?? item().subject}
+            middle
+            mono={item().fullPath !== undefined}
+          />
+        </Show>
+      </Line>
       <Output item={item()} ctx={props.ctx} />
+      <Ladder item={item()} ctx={props.ctx} />
     </div>
   );
 }
 
-/** FEED-23: the command once, `$ cmd` in mono, `exit N` in text when non-zero, size on the line. */
+/** FEED-23: the command once (a pipeline coloured per stage), `exit N` in text, size on the line. */
 function CommandRow(props: { item: FeedItem; ctx: Ctx }) {
   const item = () => props.item;
   const command = () => item().command ?? item().subject ?? item().title;
   const firstLine = () => command().split('\n')[0] ?? '';
   const multiline = () => command().includes('\n');
-  const full = () => props.ctx.expansion.isFull(item().id);
-  const code = () => exitOf(item());
-  const bad = () => code() !== undefined && code() !== 0;
-  /** The size, minus the `Exit code N` lines the output no longer shows (their bytes are unknown). */
+  const open = () => props.ctx.expansion.isFull(item().id);
+  /**
+   * FEED-1/23: the OVERALL result leads, at every level — `exit N` and a red
+   * dot when the command failed; a chain that recovered (`… || echo`) stays
+   * green and notes the failed stage in the warning tone.
+   */
+  const failedStage = () => item().pipeline?.stages.find(stage => stage.status === 'failure');
+  const failedIndex = () => (item().pipeline?.stages.indexOf(failedStage()!) ?? -1) + 1;
+  const overall = () => exitOf(item());
+  const bad = () =>
+    overall() !== undefined
+      ? overall() !== 0
+      : failedStage() !== undefined || item().state === 'failed';
+  const recovered = () => !bad() && failedStage() !== undefined;
+  const status = (): Part[] => {
+    if (bad()) {
+      const stage = failedStage();
+      const text =
+        overall() !== undefined
+          ? `exit ${overall()}`
+          : stage
+            ? `stage ${failedIndex()}: exit ${stage.exitCode ?? '?'}`
+            : 'failed';
+      return [{ text, cls: 'cr-fail' }];
+    }
+    if (recovered()) return [{ text: `ok · stage ${failedIndex()} failed`, cls: 'cr-warn' }];
+    return [];
+  };
+  /** The size, minus the `Exit code N` lines the output no longer shows. */
   const size = () => {
     const removed = item().allLines.filter(line => EXIT_LINE.test(line)).length;
     if (!removed) return sizeParts(item());
@@ -741,33 +798,54 @@ function CommandRow(props: { item: FeedItem; ctx: Ctx }) {
       ? item().detail
       : '';
   return (
-    <div>
-      <HeaderLine
-        lead={<Bullet item={item()} error={bad()} />}
-        verb="$"
-        verbStyle={{ 'font-family': 'var(--font-jetbrains-mono)', 'font-size': '12px' }}
-        subject={multiline() && !full() ? `${firstLine()} …` : firstLine()}
-        subjectTitle={command()}
-        mono
-        middle
+    <div class="cr-card">
+      <Line
+        item={item()}
+        ctx={props.ctx}
+        lead={<Dot item={item()} error={bad()} ok={!bad() && item().state !== 'running'} />}
         right={
           <Detail
             parts={[
-              bad() && { text: `exit ${code()}`, color: 'var(--status-error)', strong: true },
+              ...status(),
               { text: size().lines },
-              { text: formatDuration(item().durationMs) },
               { text: size().bytes },
+              { text: formatDuration(item().durationMs) },
             ]}
           />
         }
-      />
-      <Show when={multiline() && full()}>
+      >
+        <span class="cr-verb cr-mono">$</span>
+        <Show
+          when={item().pipeline && !multiline()}
+          fallback={
+            <Subject
+              text={multiline() && !open() ? `${firstLine()} …` : firstLine()}
+              title={command()}
+              mono
+              middle
+            />
+          }
+        >
+          <span class="cr-pipe" title={command()}>
+            <PipelineView item={item()} layout="inline" showOutput={false} />
+          </span>
+        </Show>
+      </Line>
+      <Show when={multiline() && open()}>
         <pre
-          class="font-mono text-[12px] whitespace-pre-wrap text-primary"
-          style={{ 'line-height': `${OUT}px`, 'padding-left': '22px', 'overflow-wrap': 'anywhere' }}
+          class="cr-mono pl-5 whitespace-pre-wrap text-primary"
+          style={{ 'line-height': '18px', 'overflow-wrap': 'anywhere' }}
         >
           {command().split('\n').slice(1).join('\n')}
         </pre>
+      </Show>
+      <Show when={open() && item().pipeline}>
+        <PipelineView
+          item={item()}
+          layout="stages"
+          showOutput={false}
+          class="cr-stages mt-1 mb-2"
+        />
       </Show>
       <Show
         when={output().lines.length > 0}
@@ -791,44 +869,40 @@ function CommandRow(props: { item: FeedItem; ctx: Ctx }) {
           more={output().more}
         />
       </Show>
-      <Show when={multiline() && item().moreLines === 0}>
-        <div class="flex h-[17px] items-center pl-[22px]">
-          <MoreButton item={item()} ctx={props.ctx} more={0} label="show full command" />
-        </div>
-      </Show>
+      <Ladder item={item()} ctx={props.ctx} pipeline={false} />
     </div>
   );
 }
 
-/** FEED-26: `✎ path  +A −D` one line; at Detailed an inline diff ≤ 12 lines. */
+/** FEED-26: `✎ path  +A −D` one line; Detailed adds the diff ≤ 12 lines, open shows it whole. */
 function EditRow(props: { item: FeedItem; ctx: Ctx }) {
   const item = () => props.item;
   const diff = () => item().diff;
-  const full = () => props.ctx.expansion.isFull(item().id);
+  const open = () => props.ctx.expansion.isFull(item().id);
   const lines = () => diff()?.lines ?? [];
-  const showDiff = () => props.ctx.verbosity >= 2 && lines().length > 0;
-  const shown = () => (full() ? lines() : lines().slice(0, 12));
+  const showDiff = () => (open() || props.ctx.verbosity >= 2) && lines().length > 0;
+  const shown = () => (open() ? lines() : lines().slice(0, 12));
   const more = () => lines().length - shown().length;
   return (
-    <div>
-      <HeaderLine
+    <div class="cr-card">
+      <Line
+        item={item()}
+        ctx={props.ctx}
         lead={
-          <Glyph color={item().state === 'failed' ? 'var(--status-error)' : undefined}>✎</Glyph>
+          <Glyph color={item().state === 'failed' ? 'var(--status-error)' : undefined}>
+            {PENCIL}
+          </Glyph>
         }
-        verb={item().verb || 'Edit'}
-        subject={diff()?.path ?? item().subject}
-        subjectTitle={item().fullPath ?? item().subject}
-        middle
         right={
           <Detail
             parts={
               diff()
                 ? [
-                    diff()!.change === 'added' && { text: 'new' },
-                    { text: `+${diff()!.added}`, color: 'var(--proto-diff-add-fg)' },
+                    createdFile(item()) && { text: 'new' },
+                    { text: `+${diff()!.added}`, cls: 'cr-add' },
                     diff()!.change !== 'added' && {
                       text: `−${diff()!.removed}`,
-                      color: 'var(--proto-diff-del-fg)',
+                      cls: 'cr-del',
                       sep: ' ',
                     },
                   ]
@@ -836,41 +910,26 @@ function EditRow(props: { item: FeedItem; ctx: Ctx }) {
             }
           />
         }
-      />
+      >
+        <span class="cr-verb">{item().verb || 'Edit'}</span>
+        <Subject
+          text={diff()?.path ?? item().subject}
+          title={item().fullPath ?? item().subject}
+          middle
+          mono
+        />
+      </Line>
       <Show when={showDiff()}>
-        <div
-          class="mt-0.5 mb-0.5 overflow-hidden rounded-sm font-mono text-[12px]"
-          style={{ 'line-height': `${OUT}px`, 'margin-left': '22px' }}
-        >
+        <div class="cr-diff">
           <For each={shown()}>
             {(line, i) => (
-              <div
-                class="flex min-w-0"
-                style={{
-                  background:
-                    line.type === '+'
-                      ? 'var(--proto-diff-add-bg)'
-                      : line.type === '-'
-                        ? 'var(--proto-diff-del-bg)'
-                        : 'transparent',
-                  color:
-                    line.type === '+'
-                      ? 'var(--proto-diff-add-fg)'
-                      : line.type === '-'
-                        ? 'var(--proto-diff-del-fg)'
-                        : 'var(--proto-diff-ctx-fg)',
-                }}
-              >
-                <span aria-hidden="true" class="w-4 shrink-0 text-center select-none">
+              <div class="cr-diff-line" data-type={line.type}>
+                <span class="cr-diff-sign" aria-hidden="true">
                   {line.type === ' ' ? '' : line.type === '-' ? '−' : '+'}
                 </span>
                 <span class="min-w-0 whitespace-pre-wrap" style={{ 'overflow-wrap': 'anywhere' }}>
                   {line.text || ' '}
-                  <Show
-                    when={
-                      i() === shown().length - 1 && (more() > 0 || (full() && lines().length > 12))
-                    }
-                  >
+                  <Show when={i() === shown().length - 1 && more() > 0}>
                     <MoreButton item={item()} ctx={props.ctx} more={more()} />
                   </Show>
                 </span>
@@ -879,56 +938,52 @@ function EditRow(props: { item: FeedItem; ctx: Ctx }) {
           </For>
         </div>
       </Show>
+      <Ladder item={item()} ctx={props.ctx} />
     </div>
   );
 }
 
-/** FEED-28 / AFP-AREQ3-4: one header line with a chevron; members indented with a guide. */
+/** FEED-28 / AFP-AREQ3-4: one line; open, its members behind a hairline guide. */
 function GroupRow(props: { item: FeedItem; ctx: Ctx }) {
   const item = () => props.item;
   const open = () => props.ctx.expansion.isExpanded(item().id);
-  const right = () => formatDuration(item().durationMs);
   return (
-    <div>
-      <HeaderLine
-        lead={<Chevron open={open()} />}
-        verb={item().verb}
-        subject={item().subject.replace(/\s*·\s*\d+ failed\b/, '')}
-        subjectTitle={item().subject}
+    <div class="cr-card">
+      <Line
+        item={item()}
+        ctx={props.ctx}
+        lead={<Dot item={item()} group />}
         right={
           <Detail
             parts={[
-              item().failed > 0 && {
-                text: `${item().failed} failed`,
-                color: 'var(--status-error)',
-                strong: true,
-              },
-              { text: right() },
+              item().failed > 0 && { text: `${item().failed} failed`, cls: 'cr-fail' },
+              { text: formatDuration(item().durationMs) },
             ]}
           />
         }
-        onClick={() => props.ctx.expansion.toggle(item().id)}
-        expanded={open()}
-      />
+      >
+        <span class="cr-verb">{item().verb}</span>
+        <Show when={item().subject}>
+          <Subject
+            text={item().subject.replace(/\s*·\s*\d+ failed\b/, '')}
+            title={item().subject}
+          />
+        </Show>
+      </Line>
       <Show when={open()}>
-        <div
-          class="mt-0.5 ml-[7px] pl-[11px]"
-          style={{ 'border-left': '1px solid var(--proto-rule)' }}
-        >
+        <div class="cr-members">
           <RowList items={item().children} ctx={props.ctx} nested />
         </div>
       </Show>
+      <Ladder item={item()} ctx={props.ctx} />
     </div>
   );
 }
 
-/**
- * `Done (3 tool uses · 1.8k tokens · 4s)` as parts by priority (finding 4):
- * state, tool uses, duration, then tokens (dropped first).
- */
-function subagentParts(detail: string, color: string | undefined): Part[] {
+/** `Done (3 tool uses · 1.8k tokens · 4s)` as parts: state, tool uses, duration, then tokens. */
+function subagentParts(detail: string, cls: string | undefined): Part[] {
   const m = /^([^(]*?)\s*\((.*)\)\s*$/.exec(detail);
-  if (!m) return [{ text: detail, color }];
+  if (!m) return [{ text: detail, cls }];
   const inner = m[2]!.split(' · ').filter(Boolean);
   const isDuration = (p: string) => /^\d+(\.\d+)?\s*(ms|s|m)$|^\d+m \d+s$/.test(p);
   const isTokens = (p: string) => /\btokens?$/.test(p);
@@ -937,242 +992,281 @@ function subagentParts(detail: string, color: string | undefined): Part[] {
     ...inner.filter(isDuration),
     ...inner.filter(isTokens),
   ];
-  return [{ text: m[1]!, color }, ...order.map(text => ({ text }))];
+  return [{ text: m[1]!, cls }, ...order.map(text => ({ text }))];
 }
 
-/** FEED-31: the sub-agent's call, its state line and its report, in its own (violet) strip. */
+/** FEED-31: the sub-agent's call, its state and its report, in its own violet strip. */
 function SubagentRow(props: { item: FeedItem; ctx: Ctx }) {
   const item = () => props.item;
   const name = () => item().author.name;
   const task = () => item().subagentName ?? item().subject;
   const failed = () => item().state === 'failed';
+  const open = () => props.ctx.expansion.isExpanded(item().id);
   return (
-    <div>
-      <HeaderLine
-        lead={<Bullet item={item()} />}
-        verb={name()}
-        verbStyle={{ color: authorColor(item().author) }}
-        subject={task() && task() !== name() ? task() : undefined}
+    <div class="cr-card">
+      <Line
+        item={item()}
+        ctx={props.ctx}
+        lead={<Dot item={item()} />}
         right={
           <Detail
             title={item().detail}
-            parts={subagentParts(item().detail, failed() ? 'var(--status-error)' : undefined)}
+            parts={subagentParts(item().detail, failed() ? 'cr-fail' : undefined)}
           />
         }
-      />
-      <Show when={item().outputLines.length > 0 || item().children.length > 0}>
-        <div class="pl-[22px]">
-          <Show when={item().outputLines.length > 0}>
-            <div class="text-secondary">
-              <Prose source={shownLines(item(), props.ctx.expansion).lines.join('\n')} size={13} />
+      >
+        <span class="cr-verb" style={{ color: 'var(--cr-author)' }}>
+          {name()}
+        </span>
+        <Show when={task() && task() !== name()}>
+          <Subject text={task()} />
+        </Show>
+      </Line>
+      <Show when={item().outputLines.length > 0}>
+        <div class="pl-5">
+          <Prose source={shownLines(item(), props.ctx.expansion).lines.join('\n')} variant="sub" />
+          <Show when={item().moreLines > 0 && !open()}>
+            <div class="flex h-6 items-center">
+              <MoreButton
+                item={item()}
+                ctx={props.ctx}
+                more={shownLines(item(), props.ctx.expansion).more}
+              />
             </div>
-            <Show when={item().moreLines > 0}>
-              <div class="flex h-5 items-center">
-                <MoreButton
-                  item={item()}
-                  ctx={props.ctx}
-                  more={shownLines(item(), props.ctx.expansion).more}
-                />
-              </div>
-            </Show>
-          </Show>
-          <Show when={item().children.length > 0}>
-            <button
-              type="button"
-              class="text-[12px] text-secondary hover:text-primary hover:underline"
-              style={HIT}
-              aria-expanded={props.ctx.expansion.isExpanded(item().id)}
-              onClick={() => props.ctx.expansion.toggle(item().id)}
-            >
-              {props.ctx.expansion.isExpanded(item().id)
-                ? 'Hide steps'
-                : `Show ${item().children.length} steps`}
-            </button>
-            <Show when={props.ctx.expansion.isExpanded(item().id)}>
-              <RowList items={item().children} ctx={props.ctx} nested />
-            </Show>
           </Show>
         </div>
       </Show>
+      <Show when={item().children.length > 0}>
+        <div class="pl-5">
+          <Show
+            when={open()}
+            fallback={
+              <button
+                type="button"
+                class="cr-more ml-0"
+                aria-expanded="false"
+                onClick={() => props.ctx.expansion.toggle(item().id)}
+              >
+                Show {item().children.length} steps
+              </button>
+            }
+          >
+            <div class="cr-members cr-sub-steps">
+              <RowList items={item().children} ctx={props.ctx} nested />
+            </div>
+          </Show>
+        </div>
+      </Show>
+      <Ladder item={item()} ctx={props.ctx} />
     </div>
   );
 }
 
-/** FST-B-4 / FEED-33: a left bubble with a warning edge, "Question", real buttons ≥ 32 px. */
+/**
+ * The human answer folded into its question (the answer is shown once): a
+ * reply line under the question, the answerer's mark, name and words, and
+ * its time in the rail's time column.
+ */
+function AnswerReply(props: { question: FeedItem; ctx: Ctx }) {
+  const q = () => props.question.question!;
+  const answer = () => {
+    const id = q().answerItemId;
+    return id ? props.ctx.byId.get(id) : undefined;
+  };
+  const who = () => answer()?.author ?? q().answeredBy;
+  const text = () => answer()?.text ?? q().answerText ?? q().answer ?? '';
+  return (
+    <Show when={q().answered && (who() || text())}>
+      <div class="cr-reply" style={{ '--cr-author': who() ? authorColor(who()!) : undefined }}>
+        <span class="cr-reply-elbow" aria-hidden="true" />
+        <div class="cr-reply-bubble">
+          <Show when={who()}>
+            {author => (
+              <span class="cr-mark cr-reply-mark">
+                <PersonMark author={author()} />
+              </span>
+            )}
+          </Show>
+          <span class="cr-reply-text">
+            <Show when={who()}>
+              <span class="cr-name cr-name--inline">
+                {who()!.role === 'self' ? 'You' : who()!.name}
+              </span>
+            </Show>
+            {text() || 'Answered'}
+          </span>
+        </div>
+        <span class="cr-fill" />
+        <span class="cr-time">
+          <Show when={answer()}>
+            {a => <FeedTime item={a()} newest={a().id === props.ctx.newestId} />}
+          </Show>
+        </span>
+      </div>
+    </Show>
+  );
+}
+
+/**
+ * FST-B-4 / FEED-33: open, a left bubble with a warning edge, "Question",
+ * real buttons ≥ 32 px (the chosen one marked); answered, one line with the
+ * answer folded in under it (`AnswerReply`).
+ */
 function QuestionBubble(props: { item: FeedItem; ctx: Ctx }) {
   const q = () => props.item.question;
   const answered = () => q()?.answered ?? false;
   const open = () => !answered() || props.ctx.expansion.isFull(props.item.id);
   const prompt = () => q()?.prompt || props.item.text || props.item.title;
+  const answerItem = () => {
+    const id = q()?.answerItemId;
+    return id ? props.ctx.byId.get(id) : undefined;
+  };
+  const level = () => props.ctx.expansion.level(props.item.id);
   return (
-    <div
-      class="min-w-0"
-      style={{
-        background: 'var(--proto-question-bg)',
-        border: `1px solid ${answered() ? 'color-mix(in oklch, var(--status-warning) 45%, transparent)' : 'var(--proto-question)'}`,
-        'border-radius': '12px',
-        'border-top-left-radius': '4px',
-        padding: `${BUBBLE_PAD}px 10px`,
-        width: answered() && !open() ? '100%' : 'fit-content',
-        'max-width': answered() && !open() ? '100%' : '80%',
-      }}
-    >
+    <>
       <Show
         when={open()}
         fallback={
-          <button
-            type="button"
-            class="flex w-full min-w-0 items-center gap-1.5 text-left text-[13px]"
-            style={{ height: `${PROSE}px`, 'min-height': '24px', margin: '-1.5px 0' }}
-            aria-expanded="false"
-            onClick={() => props.ctx.expansion.toggleFull(props.item.id)}
-          >
-            <QuestionLabel />
-            <span class="min-w-0 flex-1 truncate text-primary">{prompt()}</span>
-            <span
-              class="inline-flex shrink-0 items-center gap-1 text-[12px] font-semibold"
-              style={{
-                color: q()?.answeredBy ? authorColor(q()!.answeredBy!) : 'var(--text-secondary)',
-              }}
+          <div class="cr-card">
+            <Line
+              item={props.item}
+              ctx={props.ctx}
+              lead={<span class="cr-lead cr-qmark" aria-hidden="true" />}
             >
-              ✓ Answered
-              <Show when={q()?.answeredBy}>{by => <PersonMark author={by()} />}</Show>
-            </span>
-          </button>
+              <span class="cr-verb">Asked</span>
+              <span class="min-w-0 truncate" title={prompt()}>
+                {prompt()}
+              </span>
+            </Line>
+            <AnswerReply question={props.item} ctx={props.ctx} />
+          </div>
         }
       >
-        <QuestionLabel float />
-        <Prose source={prompt()} />
-        <Show when={(q()?.choices.length ?? 0) > 0}>
-          <div class="mt-1.5 mb-0.5 flex flex-wrap gap-1.5">
-            <For each={q()!.choices}>
-              {choice => (
-                <button
-                  type="button"
-                  class="min-h-8 rounded-md px-3 py-1 text-left text-[13px] text-primary hover:bg-surface-hover disabled:opacity-80"
+        <div classList={{ 'cr-card': answered() }}>
+          <Rail item={props.item} ctx={props.ctx} float noTime />
+          <div class="cr-bubble-row">
+            <div class="cr-bubble cr-question" data-answered={answered() ? '' : undefined}>
+              <BubbleTime item={props.item} ctx={props.ctx} />
+              <span class="cr-question-label">Question</span>
+              <Prose source={prompt()} />
+              <Show when={(q()?.choices.length ?? 0) > 0}>
+                <div class="cr-choices">
+                  <For each={q()!.choices}>
+                    {(choice, i) => (
+                      <button
+                        type="button"
+                        class="cr-choice"
+                        data-recommended={choice.recommended ? '' : undefined}
+                        data-chosen={q()?.answerChoice === i() ? '' : undefined}
+                        title={choice.description}
+                        disabled={answered()}
+                      >
+                        {choice.label}
+                        <Show when={choice.recommended}>
+                          <span class="ml-1 text-[12px] text-secondary">(recommended)</span>
+                        </Show>
+                        <Show when={q()?.answerChoice === i()}>
+                          <span class="ml-1 text-[12px] font-semibold">· chosen</span>
+                        </Show>
+                      </button>
+                    )}
+                  </For>
+                </div>
+              </Show>
+              <Show when={(q()?.choices.length ?? 0) === 0 && !answered()}>
+                <input
+                  type="text"
+                  aria-label="Your answer"
+                  placeholder="Type an answer…"
+                  class="mt-2 mb-1 h-8 w-full rounded-md px-2 text-[13px] text-primary"
                   style={{
-                    border: `1px solid ${choice.recommended ? 'var(--proto-question)' : 'var(--border-popup)'}`,
-                    background: 'var(--surface-page)',
+                    border: '1px solid var(--cr-edge-strong)',
+                    background: 'var(--surface-input)',
                   }}
-                  title={choice.description}
-                  disabled={answered()}
-                >
-                  {choice.label}
-                  <Show when={choice.recommended}>
-                    <span class="ml-1 text-[12px] text-secondary">(recommended)</span>
-                  </Show>
-                </button>
-              )}
-            </For>
+                />
+              </Show>
+            </div>
           </div>
-        </Show>
-        <Show when={(q()?.choices.length ?? 0) === 0 && !answered()}>
-          <input
-            type="text"
-            aria-label="Your answer"
-            placeholder="Type an answer…"
-            class="mt-1.5 mb-0.5 h-8 w-full rounded-md px-2 text-[13px] text-primary"
-            style={{ border: '1px solid var(--border-popup)', background: 'var(--surface-input)' }}
-          />
-        </Show>
-        <Show when={answered()}>
-          <div class="flex h-6 items-center gap-2 text-[12px]">
-            <span
-              class="font-semibold"
-              style={{
-                color: q()?.answeredBy ? authorColor(q()!.answeredBy!) : 'var(--text-secondary)',
-              }}
-            >
-              ✓ Answered{q()?.answeredBy ? ` by ${q()!.answeredBy!.name}` : ''}
-              {q()?.answer ? `: ${q()!.answer}` : ''}
-            </span>
-            <MoreButton item={props.item} ctx={props.ctx} more={0} />
-          </div>
-        </Show>
+          <AnswerReply question={props.item} ctx={props.ctx} />
+        </div>
       </Show>
-    </div>
+      <Show when={level() >= 2}>
+        <div class="cr-box">
+          <Ladder item={props.item} ctx={props.ctx} />
+          <Show when={level() >= 3 && answerItem()}>
+            {a => <RawEvent events={a().rawEvents} />}
+          </Show>
+        </div>
+      </Show>
+    </>
   );
 }
 
-function QuestionLabel(props: { float?: boolean }) {
-  return (
-    <span
-      class="mr-1.5 inline-flex shrink-0 items-center gap-1 text-[12px] font-semibold text-primary"
-      classList={{ 'float-left': props.float }}
-      style={{ 'line-height': `${PROSE}px`, height: `${PROSE}px` }}
-    >
-      <span
-        aria-hidden="true"
-        class="inline-flex h-3.5 w-3.5 items-center justify-center rounded-full text-[11px] leading-none font-bold"
-        style={{ background: 'var(--proto-question)', color: 'var(--surface-page)' }}
-      >
-        ?
-      </span>
-      Question
-    </span>
-  );
-}
-
-/** FST-B-5 / FEED-29: `· N hidden ·`, centred, quiet, focusable; expands into its technical rows. */
+/** FST-B-5 / FEED-29: `N hidden events`, centred; open, its technical rows. */
 function HiddenDivider(props: { item: FeedItem; ctx: Ctx }) {
   const open = () => props.ctx.expansion.isExpanded(props.item.id);
+  const count = () => props.item.hiddenCount ?? props.item.children.length;
   return (
-    <div>
-      <div class="flex justify-center">
-        <button
-          type="button"
-          class="rounded-sm px-2 text-[12px] text-secondary tabular-nums hover:text-primary"
-          style={{ height: '26px', ...HIT }}
-          aria-expanded={open()}
-          title={open() ? 'Hide these events' : `Show ${props.item.hiddenCount ?? 0} hidden events`}
-          onClick={() => props.ctx.expansion.toggle(props.item.id)}
-        >
-          <span class="inline-flex items-center">
-            · {props.item.hiddenCount ?? props.item.children.length} hidden{' '}
-            <Show when={open()} fallback="·">
-              <Chevron open />
-            </Show>
-          </span>
-        </button>
+    <>
+      <div class="flex items-center">
+        <span class="w-[84px] shrink-0" />
+        <div class="cr-divider min-w-0 flex-1">
+          <button
+            type="button"
+            class="cr-divider-label"
+            aria-expanded={open()}
+            title={open() ? 'Hide these events' : `Show ${count()} hidden events`}
+            onClick={() => props.ctx.expansion.toggle(props.item.id)}
+          >
+            {count()} hidden {count() === 1 ? 'event' : 'events'}
+          </button>
+        </div>
+        <Rail item={props.item} ctx={props.ctx} noMark />
       </div>
       <Show when={open()}>
-        <RowList items={props.item.children} ctx={props.ctx} nested />
+        <div class="cr-members">
+          <RowList items={props.item.children} ctx={props.ctx} nested />
+        </div>
       </Show>
-    </div>
+      <Ladder item={props.item} ctx={props.ctx} />
+    </>
   );
 }
 
-/** FEED-30: one muted mono line ≤ 20 px, never styled like an authored event. */
+/** FEED-30: one muted mono line, never styled like an authored event. */
 function TechnicalLine(props: { item: FeedItem; ctx: Ctx }) {
   const full = () => props.ctx.expansion.isFull(props.item.id);
   const text = () => join(props.item.title, props.item.detail);
   return (
-    <button
-      type="button"
-      class="block w-full min-w-0 text-left font-mono text-[11px] text-secondary hover:text-primary"
-      classList={{ truncate: !full(), 'whitespace-pre-wrap': full() }}
-      style={{ 'line-height': '18px', 'min-height': '18px', 'overflow-wrap': 'anywhere' }}
-      title={text()}
-      aria-expanded={full()}
-      onClick={() => props.ctx.expansion.toggleFull(props.item.id)}
-    >
-      · {full() && props.item.text ? `${text()}\n${props.item.text}` : text()}
-    </button>
+    <div class="cr-card">
+      <Line item={props.item} ctx={props.ctx} lead={<Glyph>·</Glyph>} class="cr-tech">
+        <span class="cr-tech-text" title={text()}>
+          {text()}
+        </span>
+      </Line>
+      <Show when={full() && props.item.text}>
+        <pre class="cr-out pl-5 whitespace-pre-wrap" style={{ 'overflow-wrap': 'anywhere' }}>
+          {props.item.text}
+        </pre>
+      </Show>
+      <Ladder item={props.item} ctx={props.ctx} />
+    </div>
   );
 }
 
-function SystemDivider(props: { item: FeedItem }) {
+function SystemDivider(props: { item: FeedItem; ctx: Ctx }) {
   const text = () => join(props.item.title, props.item.detail);
   return (
-    <div
-      class="flex items-center gap-2 text-[12px] text-secondary"
-      style={{ height: '18px' }}
-      title={props.item.text || text()}
-    >
-      <span class="h-px flex-1" style={{ background: 'var(--proto-rule)' }} />
-      <span class="max-w-[80%] truncate">{text()}</span>
-      <span class="h-px flex-1" style={{ background: 'var(--proto-rule)' }} />
-    </div>
+    <>
+      <div class="flex items-center">
+        <span class="w-[84px] shrink-0" />
+        <div class="cr-divider min-w-0 flex-1" title={props.item.text || text()}>
+          <span class="cr-divider-label">{text()}</span>
+        </div>
+        <Rail item={props.item} ctx={props.ctx} noMark />
+      </div>
+      <Ladder item={props.item} ctx={props.ctx} />
+    </>
   );
 }
 
@@ -1181,7 +1275,11 @@ function SystemDivider(props: { item: FeedItem }) {
 // =============================================================================
 
 function RowList(props: { items: FeedItem[]; ctx: Ctx; nested?: boolean }) {
-  const visible = () => props.items.filter(item => !invisible(item));
+  /** A user message that answers a question is shown inside that question (once). */
+  const folded = (item: FeedItem) =>
+    item.answerOf !== undefined &&
+    props.ctx.byId.get(item.answerOf)?.question?.answerItemId === item.id;
+  const visible = () => props.items.filter(item => !invisible(item) && !folded(item));
   return (
     <For each={visible()}>
       {(item, i) => {
@@ -1201,14 +1299,67 @@ function RowList(props: { items: FeedItem[]; ctx: Ctx; nested?: boolean }) {
 }
 
 export function ChatFeed(props: FeedRendererProps) {
+  const newestId = createMemo(() => newestItemId(props.items));
+  const byId = createMemo(() => {
+    const map = new Map<string, FeedItem>();
+    walkItems(props.items, item => map.set(item.id, item));
+    return map;
+  });
+  /**
+   * FST-9 per turn: the model marks the first entry of every run of the same
+   * author and model, so a turn whose work strips interleave with a
+   * sub-agent's restarts the agent's run each time. Chat keeps the mark on
+   * the turn's first agent entry and on a real model change (the agent's,
+   * or a sub-agent's own), not on every return from a strip.
+   */
+  const turns = createMemo(() => {
+    const marks = new Set<string>();
+    const starts = new Set<string>();
+    let current = '';
+    let agentKey = '';
+    let subKey = '';
+    for (const item of props.items) {
+      if (invisible(item) || item.answerOf !== undefined) continue;
+      const l = lane(item);
+      if (l !== current) {
+        current = l;
+        agentKey = '';
+        subKey = '';
+        if (l === 'agent') starts.add(item.id);
+      }
+      if (!item.showMark) continue;
+      if (item.author.role === 'agent') {
+        const key = item.model?.id ?? '';
+        if (key !== agentKey) marks.add(item.id);
+        agentKey = key;
+      } else if (item.author.role === 'subagent') {
+        const key = `${item.author.name}|${item.model?.id ?? ''}`;
+        if (key !== subKey) marks.add(item.id);
+        subKey = key;
+      } else marks.add(item.id);
+    }
+    return { marks, starts };
+  });
+  const topLevel = createMemo(() => new Set(props.items.map(item => item.id)));
   const ctx: Ctx = {
+    marked: item => (topLevel().has(item.id) ? turns().marks.has(item.id) : item.showMark),
+    turnStart: item => turns().starts.has(item.id),
     expansion: props.expansion,
+    get byId() {
+      return byId();
+    },
     get verbosity() {
       return props.verbosity;
     },
+    get newestId() {
+      return newestId();
+    },
+    get onOpenInRawLlm() {
+      return props.onOpenInRawLlm;
+    },
   };
   return (
-    <div class="flex flex-col px-3 py-3" data-testid="proto-chat-feed">
+    <div class="cr-feed" data-testid="proto-chat-feed">
       <RowList items={props.items} ctx={ctx} />
     </div>
   );

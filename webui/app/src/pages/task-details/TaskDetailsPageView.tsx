@@ -23,6 +23,7 @@ import {
   onCleanup,
   runWithOwner,
   untrack,
+  useContext,
   type JSX,
 } from 'solid-js';
 import {
@@ -34,6 +35,7 @@ import { OpenedFileReadonly } from '../../components/task-details/OpenedFileRead
 import { ChangesSidebar } from '../../components/changes-sidebar/ChangesSidebar';
 import { ChangedFilesPanel } from '../../components/changes-sidebar/ChangedFilesPanel';
 import { ActivityTimeline } from '../../components/task-details/ActivityTimeline';
+import { ActivityFeedOverrideContext } from '../../components/task-details/activity-feed-override';
 import { StartingPointCard } from '../../components/task-details/cards/StartingPointCard';
 import { TerminalPanel } from '../../components/task-details/TerminalPanel';
 import { LlmTrafficPanel } from '../../components/llm-traffic/LlmTrafficPanel';
@@ -338,6 +340,9 @@ function hiddenWhen(hidden: () => boolean): (element: HTMLElement) => void {
   return element => createEffect(() => element.toggleAttribute('inert', hidden()));
 }
 export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
+  // Prototype-only (FST-34): a Storybook story may render another feed in the
+  // feed's place, with the same props; the app never sets the context.
+  const ActivityFeed = useContext(ActivityFeedOverrideContext) ?? ActivityTimeline;
   const {
     api,
     answerQuestion,
@@ -1453,7 +1458,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                   >
                     <Show when={focusedSessionId()} keyed>
                       {ownerSessionId => (
-                        <ActivityTimeline
+                        <ActivityFeed
                           agentName={agentName()}
                           agentModel={agentModel()}
                           sessionId={ownerSessionId}

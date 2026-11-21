@@ -1,0 +1,951 @@
+/**
+ * Copyright 2026 Schelling Point Labs Inc
+ * SPDX-License-Identifier: AGPL-3.0-only
+ *
+ * Feed style `chat` (feed-styles.md §3, round 3). Scoped to the chat
+ * scroller (`[data-feed-style='chat']`); tokens only, both themes.
+ *
+ * Type scale (FST-29): prose 14 / 1.55 at ≤ 31 em (≤ 75 real characters); work-line headers 13 px (verb
+ * medium) on 24 px lines; code and output 12.5 px mono / 1.5; metadata
+ * 12 px; times 11 px. Spacing on 4 px: 4 inside a turn, 12 between turns,
+ * 8 inside surfaces. Radii (FST-31): 6 (chips, actions), 8 (open lines,
+ * panels), 12 (bubbles).
+ *
+ * One right line (FST-B-8): every row ends in the same rail — the time
+ * (48 px, the newest always shown) and a 24 px corner (the mark; on rows
+ * without one, the disclosure) — and the whole conversation is capped at
+ * the prose measure + 24 px + the rail, so prose, bubbles, work-line
+ * metadata, times and marks share one right edge at every width. Prose and
+ * bubble rows float the rail (on a narrow column only their first line
+ * gives way); work lines end in it. The person mark sits in the rail,
+ * outside the bubble.
+ *
+ * One surface per open entry (FST-26, FST-B-9): the header, output,
+ * stages, details and raw event are hairline sections of one card.
+ */
+
+[data-feed-proto][data-feed-style='chat'] {
+  /* The shared blocks, chat's way (feed-detail.css). */
+  --fd-radius: 8px;
+  --fd-radius-sm: 6px;
+  --fd-code-size: 12.5px;
+  --fd-code-line: 1.5;
+  --fd-label-size: 11px;
+  --fd-value-size: 12px;
+  --fd-gap: 8px;
+  --fd-surface: var(--cr-surface);
+  --fd-surface-raised: var(--cr-surface-2);
+  --fd-border: var(--cr-edge);
+  --fd-border-strong: var(--cr-edge-strong);
+  --fd-label-fg: var(--text-secondary);
+  --fd-muted-fg: var(--text-secondary);
+  --fd-rule: var(--cr-edge);
+  --fd-block-surface: transparent;
+  --fd-block-border: transparent;
+  --fd-block-pad: 8px 0 0;
+  --fd-pre-surface: transparent;
+  --fd-details-max: 240px;
+  --fd-raw-max: 280px;
+
+  /* The conversation's geometry: prose measure, gap, rail. */
+  --cr-measure: 31em;
+  --cr-rail: 76px;
+  /* Work-line metadata: one right-aligned tabular column. */
+  --cr-meta: 132px;
+
+  /* Chat's own surfaces: one step above the page, a hairline ≥ 1.4:1. */
+  --cr-surface: color-mix(in oklch, var(--text-primary) 3.5%, transparent);
+  --cr-surface-2: color-mix(in oklch, var(--text-primary) 6%, transparent);
+  --cr-edge: color-mix(in oklch, var(--text-primary) 13%, transparent);
+  --cr-edge-strong: color-mix(in oklch, var(--text-primary) 22%, transparent);
+  --cr-hover: color-mix(in oklch, var(--text-primary) 3.5%, transparent);
+  --cr-guide: color-mix(in oklch, var(--text-secondary) 26%, transparent);
+  --cr-output: color-mix(in oklch, var(--text-secondary) 92%, var(--text-primary));
+  --cr-dot-ok: var(--status-success);
+}
+
+:root.light [data-feed-proto][data-feed-style='chat'] {
+  --cr-surface: color-mix(in oklch, var(--text-primary) 2.5%, transparent);
+  --cr-surface-2: color-mix(in oklch, var(--text-primary) 4%, var(--surface-page));
+  --cr-edge: color-mix(in oklch, var(--text-primary) 15%, transparent);
+  --cr-edge-strong: color-mix(in oklch, var(--text-primary) 26%, transparent);
+  --cr-hover: color-mix(in oklch, var(--text-primary) 3%, transparent);
+  --cr-guide: color-mix(in oklch, var(--text-secondary) 30%, transparent);
+  --cr-output: var(--text-secondary);
+}
+
+/* ---- The feed ------------------------------------------------------------ */
+
+.cr-feed {
+  display: flex;
+  flex-direction: column;
+  /*
+   * One right edge: prose measure + 24 px + the rail. TDP-22: 12 px in, so
+   * the feed's text starts where the composer's does.
+   */
+  padding: 12px 12px 16px;
+  container-type: inline-size;
+  font-size: 14px;
+  color: var(--text-primary);
+}
+
+/* ---- Rows ---------------------------------------------------------------- */
+
+.cr {
+  position: relative;
+  display: flow-root;
+  min-width: 0;
+  /* The hover tint reaches 8 px past the text on both sides; the text stays put. */
+  margin-inline: -8px;
+  padding-inline: 8px;
+  border-radius: 8px;
+  transition: background-color var(--fd-fade) ease-out;
+}
+
+.cr:hover:not(:has(.cr:hover)) {
+  background: var(--cr-hover);
+}
+
+.cr .cr {
+  margin-inline: -8px;
+}
+
+.cr:focus-visible {
+  outline: 2px solid var(--fd-focus);
+  outline-offset: 2px;
+  border-radius: 6px;
+}
+
+/* ---- The rail: disclosure, time, mark ----------------------------------- */
+
+.cr-rail {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-shrink: 0;
+  height: 24px;
+  margin-left: 8px;
+}
+
+.cr-rail--float {
+  float: right;
+  min-width: var(--cr-rail);
+  /* Prose lines are 21.7 px: centre the rail's 24 px on the first one. */
+  margin-top: -1px;
+  margin-bottom: -2px;
+}
+
+.cr-rail .fd-disclosure {
+  min-width: 24px;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border-radius: 6px;
+  color: var(--text-secondary);
+  opacity: 0;
+  transition: opacity var(--fd-fade) ease-out;
+}
+
+/* The disclosure shows while its row is hovered or focused, and while open. */
+[data-feed-row]:hover > * .fd-disclosure,
+[data-feed-row]:focus-within > * .fd-disclosure,
+.cr-rail .fd-disclosure:not([data-level='0']) {
+  opacity: 1;
+}
+
+/* …but a nested row's hover shows its own, not its parent's. */
+[data-feed-row]:hover
+  [data-feed-row]:not(:hover):not(:focus-within)
+  .fd-disclosure[data-level='0'] {
+  opacity: 0;
+}
+
+.cr-rail .fd-disclosure:not([data-level='0']) {
+  color: var(--brand-primary);
+}
+
+.cr-rail .fd-disclosure[data-level='2'] svg,
+.cr-rail .fd-disclosure[data-level='3'] svg {
+  color: inherit;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cr-rail .fd-disclosure {
+    transition: none;
+  }
+}
+
+.cr-time {
+  width: 48px;
+  flex-shrink: 0;
+  text-align: right;
+}
+
+.cr-time .fd-time {
+  display: inline-block;
+  line-height: 24px;
+}
+
+.cr-corner,
+.cr-mark {
+  display: inline-flex;
+  width: 24px;
+  height: 24px;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: center;
+}
+
+.cr-corner {
+  margin-left: 4px;
+}
+
+/* FST-31 / §6: the ring at ≥ 3:1, so the small tier's dashes read (FEED-15). */
+.cr-mark [data-testid='proto-model-mark'] {
+  border-color: color-mix(
+    in oklch,
+    var(--cr-author, var(--author-agent)) 78%,
+    transparent
+  ) !important;
+}
+.cr-mark [data-testid='proto-model-mark'][data-tier='large'] {
+  box-shadow:
+    0 0 0 1px var(--surface-page),
+    0 0 0 2px color-mix(in oklch, var(--cr-author, var(--author-agent)) 78%, transparent) !important;
+}
+.cr-mark [data-testid='proto-model-mark'][data-tier='small'] {
+  border-width: 1.5px !important;
+}
+
+/* Two initials need 20 px (FST-31). */
+.cr-mark [data-testid='proto-person-mark'] {
+  width: 20px !important;
+  height: 20px !important;
+  min-width: 20px !important;
+  letter-spacing: -0.02em !important;
+  border-color: color-mix(in oklch, var(--cr-author) 55%, transparent) !important;
+}
+
+/* ---- Prose (agent turns, FST-B-2) ---------------------------------------- */
+
+.cr-prose {
+  max-width: var(--cr-measure);
+  font-size: 14px;
+}
+
+.cr-prose .ah-markdown {
+  font-size: 14px !important;
+  line-height: 1.55 !important;
+}
+
+.cr-prose--sub,
+.cr-prose--sub .ah-markdown {
+  font-size: 13px !important;
+  color: var(--text-secondary);
+}
+
+.cr-prose--thought .ah-markdown {
+  font-size: 13px !important;
+  font-style: italic;
+  color: var(--text-secondary);
+}
+
+.cr-prose .ah-markdown h1 {
+  font-size: 16px;
+}
+.cr-prose .ah-markdown h2 {
+  font-size: 15px;
+}
+.cr-prose .ah-markdown h3 {
+  font-size: 14px;
+}
+.cr-prose .ah-markdown :is(p, ul, ol) {
+  margin-top: 4px;
+  margin-bottom: 4px;
+}
+.cr-prose .ah-markdown ul {
+  list-style: disc;
+}
+.cr-prose .ah-markdown ol {
+  list-style: decimal;
+}
+.cr-prose .ah-markdown :is(ul, ol) {
+  padding-left: 20px;
+}
+.cr-prose .ah-markdown :is(h1, h2, h3, h4, h5, h6) {
+  margin-top: 8px;
+  margin-bottom: 4px;
+}
+.cr-prose .ah-markdown > :first-child {
+  margin-top: 0;
+}
+.cr-prose .ah-markdown > :last-child {
+  margin-bottom: 0;
+}
+
+.cr-completed {
+  float: left;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 21.7px;
+  margin-right: 8px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--status-success);
+}
+
+/* ---- Bubbles (FST-B-1, FST-B-4) ------------------------------------------ */
+
+.cr-bubble-row {
+  display: flex;
+  max-width: var(--cr-measure);
+}
+
+.cr-bubble-row[data-self] {
+  justify-content: flex-end;
+}
+
+.cr-bubble {
+  display: flow-root;
+  min-width: 0;
+  /* 80 % of the column (FST-B-1), not of the row beside the floated rail. */
+  max-width: min(80cqw, 100%);
+  padding: 6px 12px;
+  border-radius: 12px;
+  border-top-left-radius: 4px;
+  background: color-mix(in oklch, var(--cr-author) 8%, transparent);
+  border: 1px solid color-mix(in oklch, var(--cr-author) 32%, transparent);
+}
+
+.cr-bubble-row[data-self] .cr-bubble {
+  border-top-left-radius: 12px;
+  border-top-right-radius: 4px;
+}
+
+.cr-bubble-body {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.cr-bubble .cr-prose {
+  max-width: none;
+}
+
+.cr-name {
+  float: left;
+  margin-right: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  height: 21px;
+  line-height: 21.7px;
+  color: var(--cr-author);
+}
+
+.cr-question {
+  background: color-mix(in oklch, var(--status-warning) 6%, transparent);
+  border-color: color-mix(in oklch, var(--status-warning) 45%, transparent);
+}
+
+.cr-question[data-answered] {
+  border-color: color-mix(in oklch, var(--status-warning) 30%, transparent);
+}
+
+.cr-question-label {
+  float: left;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 21.7px;
+  margin-right: 8px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.cr-question-label::before {
+  content: '?';
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
+  border-radius: 999px;
+  background: var(--status-warning);
+  color: var(--surface-page);
+  font-size: 11px;
+  font-weight: 800;
+  line-height: 1;
+}
+
+.cr-choices {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 8px 0 4px;
+}
+
+.cr-choice {
+  min-height: 32px;
+  padding: 4px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--cr-edge-strong);
+  background: var(--cr-surface-2);
+  font-size: 13px;
+  color: var(--text-primary);
+  text-align: left;
+}
+
+.cr-choice[data-recommended] {
+  border-color: color-mix(in oklch, var(--status-warning) 70%, transparent);
+}
+
+.cr-choice:not(:disabled):hover {
+  background: var(--cr-hover);
+}
+
+.cr-choice:disabled {
+  opacity: 0.75;
+}
+
+.cr-answered {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 24px;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+/* ---- Work strip (FST-B-3) ------------------------------------------------ */
+
+.cr-strip {
+  margin-left: 2px;
+  padding-left: 12px;
+  border-left: 2px solid var(--cr-guide);
+}
+
+.cr-strip[data-sub] {
+  margin-left: 14px;
+  border-left-color: color-mix(in oklch, var(--author-subagent) 55%, transparent);
+}
+
+.cr-strip[data-sub-call] {
+  border-left-color: color-mix(in oklch, var(--author-subagent) 70%, transparent);
+}
+
+/* A line row: a 24 px header, then what it shows. */
+.cr-card {
+  border-radius: 8px;
+  margin: 0 -8px;
+  padding: 0 8px;
+}
+
+.cr-line {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  height: 24px;
+  font-size: 13px;
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+
+/* FST-B-9: an open line is one contained surface; details and raw nest in it. */
+.cr:not([data-fd-level='0']) > .cr-strip > .cr-card,
+.cr:not([data-fd-level='0']) > .cr-card {
+  background: var(--cr-surface);
+  box-shadow: inset 0 0 0 1px var(--cr-edge);
+  padding-bottom: 8px;
+  margin-top: 2px;
+  margin-bottom: 2px;
+}
+
+/* An open prose row or bubble: its ladder is the one surface. */
+.cr-box {
+  margin: 6px -8px 2px;
+  padding: 0 8px 8px;
+  border-radius: 8px;
+  background: var(--cr-surface);
+  box-shadow: inset 0 0 0 1px var(--cr-edge);
+}
+
+.cr-box:empty {
+  display: none;
+}
+
+.cr-lead {
+  display: inline-flex;
+  width: 14px;
+  height: 24px;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-secondary);
+}
+
+.cr-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--cr-dot-ok);
+}
+
+.cr-dot[data-state='failed'] {
+  background: var(--status-error);
+}
+
+.cr-dot[data-state='running'] {
+  background: var(--brand-primary);
+  box-shadow: 0 0 0 3px color-mix(in oklch, var(--brand-primary) 22%, transparent);
+  animation: cr-pulse 1.4s ease-in-out infinite;
+}
+
+.cr-dot[data-state='group'] {
+  background: transparent;
+  border: 1.5px solid var(--text-secondary);
+}
+
+@keyframes cr-pulse {
+  50% {
+    opacity: 0.45;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cr-dot[data-state='running'] {
+    animation: none;
+  }
+}
+
+.cr-verb {
+  flex-shrink: 0;
+  font-weight: 560;
+  color: var(--text-primary);
+}
+
+.cr-subject {
+  display: flex;
+  min-width: 0;
+  flex-shrink: 4;
+  overflow: hidden;
+  white-space: pre;
+}
+
+.cr-mono {
+  font-family: var(--font-jetbrains-mono);
+  font-size: 12.5px;
+}
+
+.cr-subject.cr-mono {
+  color: color-mix(in oklch, var(--text-secondary) 85%, var(--text-primary));
+}
+
+/* The completion closes the session: a hairline above it, the summary below. */
+[data-row-kind='completed'] {
+  margin-top: 4px !important;
+  padding-top: 8px;
+  border-top-left-radius: 0;
+  border-top-right-radius: 0;
+  background-image: linear-gradient(var(--cr-edge), var(--cr-edge));
+  background-size: calc(100% - 16px) 1px;
+  background-position: 8px 0;
+  background-repeat: no-repeat;
+}
+
+.cr-line > .truncate {
+  flex-shrink: 4;
+}
+
+.cr-fill {
+  flex: 1;
+  min-width: 8px;
+}
+
+.cr-detail {
+  display: flex;
+  flex-shrink: 0;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  align-content: flex-start;
+  width: var(--cr-meta);
+  height: 24px;
+  overflow: hidden;
+  font-size: 12px;
+  line-height: 24px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-secondary);
+}
+
+.cr-add {
+  color: var(--proto-diff-add-fg);
+}
+.cr-del {
+  color: var(--proto-diff-del-fg);
+}
+.cr-fail {
+  color: var(--status-error);
+  font-weight: 600;
+}
+
+/* Output under the header: 12.5 mono / 1.5, the connector on the first line. */
+.cr-out {
+  padding: 0 0 2px 20px;
+  font-family: var(--font-jetbrains-mono);
+  font-size: 12.5px;
+  line-height: 18px;
+  color: var(--cr-output);
+}
+
+.cr-out-line {
+  position: relative;
+  display: flex;
+  min-width: 0;
+}
+
+.cr-out-line:first-child::before {
+  content: '';
+  position: absolute;
+  left: -13px;
+  top: 0;
+  width: 8px;
+  height: 9px;
+  border-left: 1.5px solid var(--cr-guide);
+  border-bottom: 1.5px solid var(--cr-guide);
+  border-bottom-left-radius: 4px;
+}
+
+.cr-out-text {
+  min-width: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.cr-out-line[data-stderr] .cr-out-text {
+  color: var(--status-error);
+}
+
+.cr-out-gutter {
+  width: 12px;
+  flex-shrink: 0;
+  color: var(--status-error);
+  font-weight: 700;
+  user-select: none;
+}
+
+.cr-ln {
+  width: 3.2ch;
+  margin-right: 8px;
+  flex-shrink: 0;
+  text-align: right;
+  color: var(--text-muted);
+  user-select: none;
+}
+
+.cr-more {
+  margin-left: 8px;
+  padding: 4px 0;
+  margin-top: -4px;
+  margin-bottom: -4px;
+  font-family: var(--font-manrope, inherit);
+  font-size: 12px;
+  font-style: normal;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.cr-more:hover {
+  color: var(--text-primary);
+  text-decoration: underline;
+}
+
+/* Diffs (Detailed, or open). */
+.cr-diff {
+  margin: 2px 0 2px 20px;
+  border-radius: 6px;
+  overflow: hidden;
+  font-family: var(--font-jetbrains-mono);
+  font-size: 12.5px;
+  line-height: 18px;
+  border: 1px solid var(--cr-edge);
+}
+
+.cr-diff-line {
+  display: flex;
+  min-width: 0;
+  color: var(--proto-diff-ctx-fg);
+}
+
+.cr-diff-line[data-type='+'] {
+  background: var(--proto-diff-add-bg);
+  color: var(--proto-diff-add-fg);
+}
+
+.cr-diff-line[data-type='-'] {
+  background: var(--proto-diff-del-bg);
+  color: var(--proto-diff-del-fg);
+}
+
+.cr-diff-sign {
+  width: 18px;
+  flex-shrink: 0;
+  text-align: center;
+  user-select: none;
+}
+
+/* Pipelines at rest: one line, coloured per stage (production's inline grammar). */
+.cr-pipe {
+  min-width: 0;
+  flex-shrink: 4;
+  overflow: hidden;
+}
+
+.cr-pipe .fd-pipeline {
+  font-size: 12.5px;
+  line-height: 24px;
+}
+
+.cr-pipe .fd-pipeline-inline {
+  padding: 0;
+  background: none;
+  border-radius: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.cr-pipe .fd-pipeline-inline > [aria-hidden='true']:first-child,
+.cr-pipe .fd-pipeline-foot {
+  display: none;
+}
+
+[data-feed-style='chat'] .fd-op-bytes {
+  font-family: var(--font-manrope, inherit);
+  font-size: 11px;
+  opacity: 1;
+}
+
+/* The ladder inside an open line, or under a prose row / bubble. */
+.cr-ladder > :first-child {
+  margin-top: 8px;
+}
+
+.cr-stages {
+  margin: 4px 0 8px;
+}
+
+.cr-sub-steps {
+  margin-top: 2px;
+}
+
+.cr-members {
+  margin: 2px 0 0 6px;
+  padding-left: 10px;
+  border-left: 1px solid var(--cr-edge);
+}
+
+/* ---- Dividers (FST-B-5) -------------------------------------------------- */
+
+.cr-divider {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 24px;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.cr-divider::before,
+.cr-divider::after {
+  content: '';
+  flex: 1;
+  height: 1px;
+  background: var(--cr-edge);
+}
+
+.cr-divider-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 70%;
+  min-height: 24px;
+  padding: 0 8px;
+  border-radius: 999px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-variant-numeric: tabular-nums;
+}
+
+button.cr-divider-label:hover {
+  background: var(--cr-hover);
+  color: var(--text-primary);
+}
+
+.cr-tech {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 20px;
+  font-family: var(--font-jetbrains-mono);
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+.cr-line.cr-tech {
+  height: 20px;
+}
+
+.cr-tech .cr-rail {
+  margin-top: -2px;
+  margin-bottom: -2px;
+}
+
+.cr-tech-text {
+  min-width: 0;
+  flex: 0 1 auto;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.cr-qmark::before {
+  content: '?';
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
+  border-radius: 999px;
+  border: 1.5px solid var(--status-warning);
+  color: var(--status-warning);
+  font-size: 11px;
+  font-weight: 800;
+  line-height: 1;
+}
+
+/* ---- A question's folded answer (FST-B-4: the answer once) --------------- */
+
+.cr-reply {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  min-width: 0;
+  padding: 2px 0 4px;
+}
+
+.cr-reply-elbow {
+  flex-shrink: 0;
+  width: 10px;
+  height: 12px;
+  margin: 0 0 0 6px;
+  border-left: 1.5px solid var(--cr-guide);
+  border-bottom: 1.5px solid var(--cr-guide);
+  border-bottom-left-radius: 6px;
+}
+
+.cr-reply-bubble {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  min-width: 0;
+  max-width: calc(var(--cr-measure) - 22px);
+  padding: 3px 12px 3px 3px;
+  border-radius: 14px;
+  background: color-mix(in oklch, var(--cr-author) 8%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in oklch, var(--cr-author) 28%, transparent);
+  font-size: 13px;
+  line-height: 22px;
+  color: var(--text-primary);
+}
+
+.cr-reply-mark {
+  width: 22px;
+  height: 22px;
+}
+
+.cr-reply-text {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.cr-name--inline {
+  float: none;
+  display: inline;
+  height: auto;
+  line-height: inherit;
+  margin-right: 6px;
+}
+
+.cr-reply .cr-time .fd-time {
+  line-height: 28px;
+}
+
+.cr-choice[data-chosen] {
+  border-color: var(--status-success);
+  color: var(--text-primary);
+  opacity: 1;
+}
+
+/* ---- Iteration 3: geometry ----------------------------------------------- */
+
+/*
+ * Prose, bubbles and questions: the turn box is the prose measure + 24 px,
+ * and its time and mark sit on that box's right edge (FST-B-8), not on the
+ * column's. Work lines (the strips) use the whole column, so they truncate
+ * only against the real width.
+ */
+@container (min-width: 500px) {
+  .cr[data-measure] {
+    max-width: calc(var(--cr-measure) + 24px + 16px);
+  }
+}
+
+@container (max-width: 520px) {
+  .cr {
+    --cr-meta: 112px;
+  }
+}
+
+.cr-rail--corner {
+  min-width: 0;
+}
+
+/* A bubble's time sits inside it, on its top line (FST-B-8). */
+.cr-bubble-time {
+  float: right;
+  display: flex;
+  align-items: center;
+  height: 21.7px;
+  margin-left: 12px;
+}
+
+.cr-bubble-time .fd-time {
+  line-height: 21.7px;
+}
+
+/* The overall result leads; a recovered chain's failed stage is a note. */
+.cr-warn {
+  color: color-mix(in oklch, var(--status-warning) 72%, var(--text-primary));
+  font-weight: 600;
+}
+
+/* Bytes live on the pipe (as production); each stage's own size is in details. */
+.cr-card .fd-stage-bytes {
+  display: none;
+}
+
+/* An agent turn opens with a slightly stronger first line. */
+.cr[data-turn-start] > .cr-prose .ah-markdown > :first-child,
+.cr[data-turn-start] .cr-prose:first-of-type .ah-markdown > :first-child {
+  color: var(--text-heading);
+  font-weight: 520;
+}
+
+@container (min-width: 640px) {
+  .cr {
+    --cr-meta: 184px;
+  }
+}

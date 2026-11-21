@@ -22,17 +22,9 @@ import type { Meta, StoryObj } from 'storybook-solidjs-vite';
 import { expect, userEvent, within } from 'storybook/test';
 
 import { richFeedbackRequests } from '../fixtures/feedback';
-import { AppFrame } from '../../components/layout/AppFrame';
-import { createTaskDetailsPageVM } from '../../pages/task-details/task-details-page-vm';
-import type { TaskDetailsPageOptions } from '../../pages/task-details/task-details-page-vm';
 import { TaskDetailsPageView } from '../../pages/task-details/TaskDetailsPageView';
-import { StorybookProviders } from '../MockProviders';
-import { FakeInboxProvider } from '../fixtures/inbox';
-import {
-  createMockTaskDetailsServices,
-  defaultTaskDetailsFixture,
-  type TaskDetailsFixture,
-} from './task-details-mock-services';
+import { defaultTaskDetailsFixture, type TaskDetailsFixture } from './task-details-mock-services';
+import { page } from './task-details-page';
 import { recordedTaskDetailsFixture } from './recorded-task-details';
 import { RecordedScenario, scenarioPicker, type ScenarioArgs } from './scenario-picker';
 import {
@@ -53,22 +45,6 @@ export default meta;
 type Story = StoryObj<typeof meta>;
 /** A story over a recording, with the scenario picker. */
 type RecordedStory = StoryObj<ScenarioArgs>;
-
-/** The page over a fixture, in the app frame. One place builds it, so every story is the same page. */
-function page(fixture: TaskDetailsFixture, options: TaskDetailsPageOptions = {}) {
-  return (
-    <StorybookProviders>
-      {/* The top bar's inbox (‹ Prev, bell, Next ›) and the priority light's level. */}
-      <FakeInboxProvider>
-        <AppFrame>
-          <TaskDetailsPageView
-            vm={createTaskDetailsPageVM(createMockTaskDetailsServices(fixture), options)}
-          />
-        </AppFrame>
-      </FakeInboxProvider>
-    </StorybookProviders>
-  );
-}
 
 /**
  * A task with `count` live agents (the live-agents pill): the implementation

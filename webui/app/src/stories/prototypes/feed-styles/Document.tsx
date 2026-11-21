@@ -4,24 +4,51 @@
  *
  * Feed style `document` — Document (style C, FST-C) (specs/Design-System/WebUI/feed-styles.md §4).
  *
- * A prose-first document: the agent's messages read as paragraphs
- * (15 px / 24 px, ≤ 66 ch), tool work becomes footnote-sized lines (13 px,
- * 20 px) under the paragraph they follow, outputs 12 px mono 16 px lines,
- * failures switch to `--text-primary` with the error glyph and `exit N`.
- * Authors live in a 64 px left margin (role word / name and time) when the
- * column is ≥ 560 px; below, the margin folds into an inline label before
- * the run's first line (FST-C-1). The model mark (or a human's person mark)
- * floats in the first line's box at the top-right (FST-6, FST-10) and gives
- * way to the hover actions (FEED-46). Renderer contract: styles.ts.
+ * A prose-first document. The agent's messages read as paragraphs
+ * (15 px / 22.5 px, ≤ 29 em), tool work becomes footnote lines (13 px / 20 px)
+ * under the paragraph they follow, outputs 12 px mono / 16 px on a quiet
+ * rail. Failures switch the line to `--text-primary` with the error glyph
+ * and `exit N`.
+ *
+ * The margin (FST-C-1, FST-C-8, round 3): every top-level entry is a grid
+ * of [margin | body]. The margin holds the author label of a run's first
+ * entry and every entry's time at its first line (FST-21/22: the newest
+ * always, the others on hover / focus, in a slot that exists at rest; a
+ * labelled entry's time takes the label's place while revealed).
+ * Members of a group / sub-agent / hidden run put their time in the same
+ * margin column (absolutely positioned against the entry, so they keep
+ * their vertical place). At ≥ 560 px the margin is 88 px; below (the page
+ * at 1280), it narrows to a 56 px time gutter and the author label becomes
+ * a byline of its own above the run (FST-C-10: it never crowds the first
+ * line).
+ *
+ * The slot (FST-6, FST-9, FST-24): the right end of every entry's first
+ * line is a 24 px slot. At rest it holds the model mark / person mark (the
+ * run's first entry); on hover or focus, and while the entry is open, the
+ * disclosure takes it (the ladder rest → open → details → raw). A footnote
+ * line is also a click target for the same step. Levels 1–3 open under the
+ * line as one unit on the footnote's rail (FST-C-9, FST-26).
+ * Renderer contract: styles.ts.
  */
 
 import { For, Match, Show, Switch, createMemo, type JSX } from 'solid-js';
 
+import { tokenizeCommand } from '@agent-harbor/webui-shared/utils/commandSyntaxHighlight';
+
 import { renderMarkdownToSafeHtml } from '../../../components/markdown/render-markdown';
 
 import './Document.css';
-import { AuthorMark, authorColor } from './marks';
-import type { FeedAuthor, FeedItem } from './model';
+import { FeedDisclosure, FeedLadder, feedRowProps, nextLevel } from './FeedLadder';
+import { FeedTime } from './FeedTime';
+import { ModelMark, PersonMark, authorColor, authorTint, modelTier } from './marks';
+import {
+  exactBytes,
+  formatBytes,
+  newestItemId,
+  type FeedAuthor,
+  type FeedItem,
+  type FeedPipeline,
+} from './model';
 import type { FeedRendererProps } from './styles';
 import { shownLines, type Expansion } from './useExpansion';
 
@@ -32,21 +59,13 @@ import { shownLines, type Expansion } from './useExpansion';
 interface RowCtx {
   expansion: Expansion;
   verbosity: number;
+  /** `newestItemId(items)`: the row whose time is always shown (FST-21). */
+  newestId: string;
+  onOpenInRawLlm?: ((atMs: number) => void) | undefined;
 }
 
-const TIME = new Intl.DateTimeFormat('en-GB', {
-  hour: '2-digit',
-  minute: '2-digit',
-  second: '2-digit',
-  hour12: false,
-});
-
-function timeOf(ms: number): string {
-  return Number.isFinite(ms) && ms > 0 ? TIME.format(new Date(ms)) : '';
-}
-
-/** The role word or name of the margin label (FST-C-1). */
-function roleWord(author: FeedAuthor, kind: FeedItem['kind']): string {
+/** The run label's text (FST-C-1): one style for roles and names; the tooltip has the identity. */
+function labelText(author: FeedAuthor, kind: FeedItem['kind']): string {
   if (kind === 'question') return 'Question';
   switch (author.role) {
     case 'agent':
@@ -56,8 +75,7 @@ function roleWord(author: FeedAuthor, kind: FeedItem['kind']): string {
     case 'self':
       return 'You';
     case 'operator':
-      // The margin holds a first name (FST-C-1); the full name is the tooltip.
-      return author.name.split(/\s+/)[0] || author.name;
+      return author.name;
     default:
       return '';
   }
@@ -65,57 +83,48 @@ function roleWord(author: FeedAuthor, kind: FeedItem['kind']): string {
 
 const isHuman = (author: FeedAuthor) => author.role === 'self' || author.role === 'operator';
 
-/** Plain state glyphs (no emoji): done dot, failed cross, running ring, pen, thought. */
-function Glyph(props: {
-  kind: 'ok' | 'failed' | 'running' | 'edit' | 'thought' | 'agent' | 'tech';
-}) {
+/** Prose kinds: the slot floats into the first line of a paragraph instead of ending a flex line. */
+const isProse = (item: FeedItem) =>
+  item.kind === 'message' ||
+  item.kind === 'completed' ||
+  item.kind === 'user' ||
+  (item.kind === 'question' && !item.question?.answered);
+
+type GlyphKind =
+  | 'ok'
+  | 'failed'
+  | 'running'
+  | 'read'
+  | 'search'
+  | 'command'
+  | 'edit'
+  | 'tool'
+  | 'group'
+  | 'thought'
+  | 'agent'
+  | 'tech';
+
+/** 14 px line icons, 1.3 px strokes in the line's colour (no emoji): what a footnote did. */
+const GLYPH_PATHS: Record<Exclude<GlyphKind, 'running' | 'tech'>, string> = {
+  ok: 'M3.5 7.2l2.3 2.3 4.7-5',
+  failed: 'M4.5 4.5l5 5M9.5 4.5l-5 5',
+  read: 'M4 2h4.2L11 4.8V12H4zM8 2v3h3M5.8 7.5h3.4M5.8 9.5h3.4',
+  search: 'M6.2 2.6a3.6 3.6 0 1 1 0 7.2 3.6 3.6 0 0 1 0-7.2zM8.8 8.8l2.7 2.7',
+  command: 'M2.5 4.2 5.3 7l-2.8 2.8M7 10.5h4.5',
+  edit: 'M2.5 11.5l.6-2.6 6.3-6.3 2 2-6.3 6.3zM8.4 3.6l2 2',
+  tool: 'M8.6 2.4a3 3 0 0 0-2.9 3.9L2.6 9.4a1.2 1.2 0 0 0 1.7 1.7l3.1-3.1a3 3 0 0 0 3.9-2.9l-1.7 1-1.4-.4-.4-1.4z',
+  group: 'M3 4h8M3 7h8M3 10h5',
+  thought:
+    'M7 2.5v2M7 9.5v2M2.5 7h2M9.5 7h2M3.9 3.9l1.3 1.3M8.8 8.8l1.3 1.3M10.1 3.9 8.8 5.2M5.2 8.8l-1.3 1.3',
+  agent: 'M4 2.5v5a2 2 0 0 0 2 2h4.5M8.5 7.5l2 2-2 2',
+};
+
+/** A footnote's icon (FST-C-3), in the line's colour; failures in the error colour. */
+function Glyph(props: { kind: GlyphKind }) {
   return (
-    <span class="doc-glyph" aria-hidden="true">
-      <Switch>
-        <Match when={props.kind === 'ok'}>
-          <svg width="14" height="14" viewBox="0 0 14 14">
-            <circle cx="7" cy="7" r="2.75" fill="var(--status-success)" />
-          </svg>
-        </Match>
-        <Match when={props.kind === 'failed'}>
-          <svg
-            width="14"
-            height="14"
-            viewBox="0 0 14 14"
-            stroke="var(--status-error)"
-            stroke-width="2"
-            stroke-linecap="round"
-          >
-            <path d="M4 4l6 6M10 4l-6 6" />
-          </svg>
-        </Match>
-        <Match when={props.kind === 'running'}>
-          <svg
-            class="doc-running"
-            width="14"
-            height="14"
-            viewBox="0 0 14 14"
-            fill="none"
-            stroke="var(--brand-primary)"
-            stroke-width="1.75"
-          >
-            <circle cx="7" cy="7" r="3.5" />
-          </svg>
-        </Match>
-        <Match when={props.kind === 'edit'}>
-          <svg
-            width="14"
-            height="14"
-            viewBox="0 0 14 14"
-            fill="none"
-            stroke="currentColor"
-            stroke-width="1.4"
-            stroke-linejoin="round"
-          >
-            <path d="M2.5 11.5l.6-2.6 6.3-6.3 2 2-6.3 6.3zM8.4 3.6l2 2" />
-          </svg>
-        </Match>
-        <Match when={props.kind === 'thought'}>
+    <span class="doc-glyph" data-glyph={props.kind} aria-hidden="true">
+      <Switch
+        fallback={
           <svg
             width="14"
             height="14"
@@ -124,22 +133,23 @@ function Glyph(props: {
             stroke="currentColor"
             stroke-width="1.3"
             stroke-linecap="round"
+            stroke-linejoin="round"
           >
-            <path d="M7 2.5v9M2.5 7h9M3.8 3.8l6.4 6.4M10.2 3.8l-6.4 6.4" />
+            <path d={GLYPH_PATHS[props.kind as keyof typeof GLYPH_PATHS]} />
           </svg>
-        </Match>
-        <Match when={props.kind === 'agent'}>
+        }
+      >
+        <Match when={props.kind === 'running'}>
           <svg
+            class="doc-running"
             width="14"
             height="14"
             viewBox="0 0 14 14"
             fill="none"
-            stroke="var(--author-subagent)"
-            stroke-width="1.5"
-            stroke-linecap="round"
-            stroke-linejoin="round"
+            stroke="currentColor"
+            stroke-width="1.6"
           >
-            <path d="M4 2.5v5a2 2 0 0 0 2 2h4.5M8.5 7.5l2 2-2 2" />
+            <circle cx="7" cy="7" r="4" stroke-dasharray="18 7" stroke-linecap="round" />
           </svg>
         </Match>
         <Match when={props.kind === 'tech'}>
@@ -152,10 +162,17 @@ function Glyph(props: {
   );
 }
 
-function stateGlyph(item: FeedItem): 'ok' | 'failed' | 'running' {
+/** A footnote's icon: its failure or run state first, else what it did. */
+function workGlyph(item: FeedItem): GlyphKind {
   if (item.state === 'running') return 'running';
-  if (item.state === 'failed' || item.failed > 0) return 'failed';
-  return 'ok';
+  if (item.state === 'failed' || item.failed > 0 || (item.exitCode ?? 0) !== 0) return 'failed';
+  if (item.kind === 'group' || item.kind === 'summary') return 'group';
+  if (item.kind === 'subagent') return 'agent';
+  if (item.kind === 'edit') return 'edit';
+  if (isShell(item)) return 'command';
+  if (item.category === 'read') return 'read';
+  if (item.category === 'search') return 'search';
+  return 'tool';
 }
 
 /** Shell tools a model may call instead of a `command` (one grammar for both, FEED-23). */
@@ -168,7 +185,15 @@ function isShell(item: FeedItem): boolean {
   );
 }
 
-/** `62 B · 2 lines` → the facts in priority order: lines before bytes (finding 4). */
+function isFailed(item: FeedItem): boolean {
+  return (
+    item.state === 'failed' ||
+    item.failed > 0 ||
+    (item.exitCode !== undefined && item.exitCode !== 0)
+  );
+}
+
+/** `62 B · 2 lines` → the facts in priority order: lines before bytes. */
 function sizeFacts(label: string): string[] {
   const parts = label ? label.split(' · ') : [];
   return [...parts.filter(p => /line/.test(p)), ...parts.filter(p => !/line/.test(p))];
@@ -181,6 +206,23 @@ function detailFacts(detail: string): string[] {
     ? [match[1]!, ...match[2]!.split(' · ')].filter(Boolean)
     : detail.split(' · ').filter(Boolean);
   return [...parts.filter(p => !/token/.test(p)), ...parts.filter(p => /token/.test(p))];
+}
+
+const squash = (text: string) => text.replace(/\s+/g, ' ').trim().toLowerCase();
+
+/**
+ * FST-C-10: a failed call says its error once. The result line keeps the
+ * facts that are not the error itself (the error is in the output below, or
+ * in `failed` / `exit N`).
+ */
+function withoutError(item: FeedItem, parts: string[]): string[] {
+  if (!isFailed(item)) return parts;
+  const said = squash(`${item.output}\n${item.allLines.join('\n')}`);
+  return parts.filter(part => {
+    const p = squash(part);
+    if (/^(?:error|failed|failure)\b/.test(p)) return false;
+    return !(p.length > 8 && said.includes(p.replace(/^error:\s*/, '')));
+  });
 }
 
 /**
@@ -224,28 +266,57 @@ function Subject(props: { text: string; title?: string | undefined; code?: boole
   );
 }
 
-/** The disclosure chevron of groups and answered questions. */
-function Chevron(props: { open: boolean }) {
+/**
+ * A pipeline / chain at rest (FST-27): one line in production's inline
+ * grammar — each stage's command name in its status colour, the operators in
+ * the pipe colour, the bytes on each pipe (exact count in the tooltip).
+ */
+function InlinePipeline(props: { pipeline: FeedPipeline; command: string }) {
   return (
-    <svg
-      class="doc-chevron"
-      width="10"
-      height="10"
-      viewBox="0 0 10 10"
-      fill="none"
-      stroke="currentColor"
-      stroke-width="1.5"
-      stroke-linecap="round"
-      stroke-linejoin="round"
-      aria-hidden="true"
-      style={{ transform: props.open ? 'rotate(90deg)' : undefined }}
-    >
-      <path d="M3.5 2l3 3-3 3" />
-    </svg>
+    <span class="doc-subject doc-code doc-pipe-line" title={props.command}>
+      <span class="doc-head">
+        <For each={props.pipeline.stages}>
+          {(stage, i) => {
+            const before = () => props.pipeline.stages[i() - 1];
+            return (
+              <>
+                <Show when={stage.op}>
+                  {' '}
+                  <span class="doc-pipe-op">{stage.op}</span>
+                  <Show when={stage.op === '|' && before()?.outputBytes}>
+                    {bytes => (
+                      <span
+                        class="doc-pipe-bytes"
+                        title={`${exactBytes(bytes())} through the pipe`}
+                      >
+                        {formatBytes(bytes())}
+                      </span>
+                    )}
+                  </Show>{' '}
+                </Show>
+                <span
+                  data-status={stage.status}
+                  classList={{ 'doc-pipe-skipped': stage.skipped }}
+                  data-testid="doc-pipe-stage"
+                >
+                  {tokenizeCommand(stage.command).map(token =>
+                    token.type === 'command' ? (
+                      <span class={`doc-pipe-cmd fd-cmd-${stage.status}`}>{token.value}</span>
+                    ) : (
+                      token.value
+                    ),
+                  )}
+                </span>
+              </>
+            );
+          }}
+        </For>
+      </span>
+    </span>
   );
 }
 
-/** `… +N lines` / `less`: toggles the item's full text (FST-12). */
+/** `… +N lines` / `less` under prose (FST-12); footnote lines say it as text (the line steps). */
 function MoreToggle(props: { item: FeedItem; expansion: Expansion; count?: number }) {
   const count = () => props.count ?? props.item.moreLines;
   return (
@@ -259,77 +330,121 @@ function MoreToggle(props: { item: FeedItem; expansion: Expansion; count?: numbe
           props.expansion.toggleFull(props.item.id);
         }}
       >
-        {props.expansion.isFull(props.item.id) ? 'less' : `… +${count()} lines`}
+        {props.expansion.isFull(props.item.id) ? 'Show less' : `… +${count()} lines`}
       </button>
     </Show>
   );
 }
 
-/** The inline (narrow) form of the margin label: role word / name and time. */
-function InlineLabel(props: { item: FeedItem }) {
+/**
+ * The run label (FST-C-1): a 12 px chip in the author's colour on a quiet
+ * tint of it. `spacer` renders the same chip invisibly in the first line,
+ * the place the sticky label covers at the run's start in the narrow column.
+ */
+function AuthorLabel(props: { item: FeedItem; spacer?: boolean }) {
+  const author = () => props.item.author;
+  const question = () => props.item.kind === 'question';
+  const tooltip = () =>
+    [
+      author().name,
+      author().id,
+      author().role === 'subagent' ? props.item.subagentName : '',
+      props.item.model ? `${props.item.model.friendly} (${props.item.model.id})` : '',
+    ]
+      .filter(Boolean)
+      .join('\n');
   return (
-    <span class="doc-inline-label" data-testid="doc-inline-label">
-      <Label item={props.item} inline />
+    <span
+      class="doc-label"
+      classList={{ 'doc-label--spacer': props.spacer === true }}
+      style={{
+        '--doc-author': question() ? 'var(--doc-question-fg)' : authorColor(author()),
+      }}
+      title={props.spacer ? undefined : tooltip()}
+      aria-hidden={props.spacer ? 'true' : undefined}
+      data-testid={props.spacer ? undefined : 'doc-label'}
+    >
+      <span class="doc-label-full">{labelText(author(), props.item.kind)}</span>
+      {/* The 88 px margin names an operator by first name (the tooltip has the full name). */}
+      <Show when={author().role === 'operator' && props.item.kind !== 'question'}>
+        <span class="doc-label-short">{author().name.split(/\s+/)[0] || author().name}</span>
+      </Show>
     </span>
   );
 }
 
-function Label(props: { item: FeedItem; inline?: boolean }) {
+/** The mark of the run's first entry (FST-6/10): 20 px, a filled tint, the tier ring legible (FST-31). */
+function Mark(props: { item: FeedItem }) {
   const author = () => props.item.author;
-  const color = () =>
-    props.item.kind === 'question' ? 'var(--text-primary)' : authorColor(author());
-  const human = () => isHuman(author()) && props.item.kind !== 'question';
+  const box = {
+    width: '20px',
+    height: '20px',
+    'min-width': '20px',
+  };
   return (
-    <>
-      <span
-        class={human() ? undefined : 'doc-role'}
-        style={{
-          color: color(),
-          ...(human()
-            ? {
-                'font-size': '12px',
-                'line-height': '14px',
-                'font-weight': '600',
-                overflow: 'hidden',
-                'text-overflow': 'ellipsis',
-                'max-width': '100%',
-              }
-            : {}),
-        }}
-        title={[author().name, author().id, timeOf(props.item.startMs)].filter(Boolean).join('\n')}
-      >
-        {roleWord(author(), props.item.kind)}
-      </span>
-      <Show when={timeOf(props.item.startMs)}>
-        {time => <span class="doc-time">{time()}</span>}
-      </Show>
-    </>
+    <Switch>
+      <Match when={isHuman(author())}>
+        <PersonMark
+          author={author()}
+          style={{
+            ...box,
+            // Two initials need ≥ 20 px (FST-31); 11 px type, tightened.
+            'font-size': '11px',
+            'letter-spacing': author().initials.length > 1 ? '-0.03em' : '0',
+            'border-color': authorTint(author(), 55),
+            background: authorTint(author(), 16),
+          }}
+        />
+      </Match>
+      <Match when={props.item.model}>
+        {model => (
+          <ModelMark
+            model={model()}
+            author={author()}
+            style={{
+              ...box,
+              // FST-31: the tier ring visible at ≥ 3:1 (the dashed small tier needed it most).
+              'border-color': authorTint(author(), modelTier(model().id) === 'small' ? 85 : 55),
+              background: 'color-mix(in srgb, var(--text-primary) 6%, transparent)',
+              color: 'var(--text-primary)',
+            }}
+          />
+        )}
+      </Match>
+    </Switch>
   );
 }
 
-/** Copies a row's text (the hover / focus action, FEED-46). */
-function CopyAction(props: { text: string }) {
+/**
+ * The slot at the right end of an entry's first line: the time (in the
+ * margin when there is one, here when the margin is folded), then the mark
+ * at rest (the run's first entry) and the disclosure on hover / focus /
+ * while open, in one 24 px place.
+ */
+function Slot(props: { item: FeedItem; ctx: RowCtx; mark: boolean; newest: boolean }) {
   return (
-    <button
-      type="button"
-      class="doc-action"
-      aria-label="Copy"
-      title="Copy"
-      onClick={() => void navigator.clipboard?.writeText(props.text).catch(() => undefined)}
-    >
-      <svg
-        width="14"
-        height="14"
-        viewBox="0 0 14 14"
-        fill="none"
-        stroke="currentColor"
-        stroke-width="1.3"
-        aria-hidden="true"
-      >
-        <rect x="4.5" y="4.5" width="7" height="7" rx="1.2" />
-        <path d="M9.5 4.5V3.2c0-.66-.54-1.2-1.2-1.2H3.2C2.54 2 2 2.54 2 3.2v5.1c0 .66.54 1.2 1.2 1.2h1.3" />
-      </svg>
-    </button>
+    <span class="doc-slot" classList={{ 'doc-slot--mark': props.mark }}>
+      <FeedTime item={props.item} newest={props.newest} class="doc-time" />
+      <span class="doc-slot-button">
+        <Show when={props.mark}>
+          <span class="doc-mark">
+            <Mark item={props.item} />
+          </span>
+        </Show>
+        <FeedDisclosure item={props.item} expansion={props.ctx.expansion} class="doc-disclosure">
+          <svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true">
+            <path
+              d="M4.5 2.5 8 6l-3.5 3.5"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.5"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            />
+          </svg>
+        </FeedDisclosure>
+      </span>
+    </span>
   );
 }
 
@@ -367,12 +482,15 @@ function Markdown(props: { text: string; class?: string }) {
   return <div class={`doc-prose ${props.class ?? ''}`} innerHTML={html()} />;
 }
 
-/** FST-C-3: at most 3 output lines at Summary/Default; the rest folds into `… +N lines`. */
-const FOOTNOTE_LINES = 3;
+/**
+ * FST-C-3: at most 3 output lines at Summary/Default — the document keeps 2,
+ * a footnote's teaser (FEED-59); the rest folds into `… +N lines`.
+ */
+const FOOTNOTE_LINES = 2;
 
 const EXIT_LINE = /^\s*(?:Exit code|Process exited with code) -?\d+\s*$/;
 
-/** The item's shown lines without the `Exit code N` line: the header says it (FEED-23). */
+/** The item's shown lines without the `Exit code N` line: the line says it (FEED-23). */
 function withoutExitLine(item: FeedItem, expansion: Expansion) {
   const shown = shownLines(item, expansion);
   if (item.exitCode === undefined || !shown.lines.some(line => EXIT_LINE.test(line))) return shown;
@@ -398,23 +516,56 @@ function clamped(item: FeedItem, expansion: Expansion, verbosity: number) {
 
 function Output(props: { item: FeedItem; expansion: Expansion; verbosity: number }) {
   const shown = () => clamped(props.item, props.expansion, props.verbosity);
+  const full = () => props.expansion.isFull(props.item.id);
+  const toggle = (event: MouseEvent) => {
+    event.stopPropagation();
+    props.expansion.toggleFull(props.item.id);
+  };
+  const last = () => shown().lines.length - 1;
   return (
     <Show when={shown().lines.length > 0}>
       <div
         class="doc-output"
-        classList={{ 'doc-output--full': props.expansion.isFull(props.item.id) }}
+        classList={{ 'doc-output--full': full() }}
+        tabindex={full() ? 0 : undefined}
       >
         <For each={shown().lines}>
           {(line, i) => (
             <div
+              class="doc-out-line"
               classList={{ 'doc-out-line--err': shown().stderr[i()] === true }}
               title={line.length > 60 ? line : undefined}
             >
-              {line || ' '}
+              <span class="doc-out-text">{line || ' '}</span>
+              {/* FST-12: the clamp says `… +N lines` on the last shown line; a press opens it all (step 1). */}
+              <Show when={i() === last() && shown().more > 0}>
+                <button
+                  type="button"
+                  class="doc-more doc-more--output"
+                  aria-expanded="false"
+                  onClick={toggle}
+                >
+                  … +{shown().more} lines
+                </button>
+              </Show>
             </div>
           )}
         </For>
       </div>
+      <Show when={full() && props.item.allLines.length > FOOTNOTE_LINES}>
+        <button type="button" class="doc-more doc-more--less" aria-expanded="true" onClick={toggle}>
+          Show less
+        </button>
+      </Show>
+    </Show>
+  );
+}
+
+/** `+N lines` inside a footnote line: plain text (the line itself steps to "open"). */
+function MoreText(props: { count: number; open: boolean }) {
+  return (
+    <Show when={props.count > 0 && !props.open}>
+      <span class="doc-more-text">+{props.count} lines</span>
     </Show>
   );
 }
@@ -426,8 +577,42 @@ function Output(props: { item: FeedItem; expansion: Expansion; verbosity: number
 interface BodyProps {
   item: FeedItem;
   ctx: RowCtx;
-  /** Show the inline (narrow) author label before the first line. */
-  label: boolean;
+  /** The first line's slot (time, mark / disclosure). */
+  slot: JSX.Element;
+  /** The run label's place in the first line (the sticky label sits on it at the run's start). */
+  lead: JSX.Element;
+}
+
+/**
+ * A footnote line: a flex line that steps the ladder on click (a mouse
+ * convenience; the slot's disclosure is the real button), the slot last.
+ */
+function Line(props: {
+  item: FeedItem;
+  ctx: RowCtx;
+  slot: JSX.Element;
+  lead?: JSX.Element;
+  class?: string;
+  failed?: boolean;
+  children: JSX.Element;
+}) {
+  const ex = () => props.ctx.expansion;
+  return (
+    <div
+      class={`doc-line ${props.class ?? ''}`}
+      classList={{ 'doc-line--failed': props.failed === true }}
+      onClick={event => {
+        const target = event.target as Element;
+        if (target.closest('button, a, input, [data-no-step]')) return;
+        if (window.getSelection()?.toString()) return;
+        ex().setLevel(props.item.id, nextLevel(props.item, ex().level(props.item.id)));
+      }}
+    >
+      {props.lead}
+      {props.children}
+      {props.slot}
+    </div>
+  );
 }
 
 function MessageBody(props: BodyProps) {
@@ -439,13 +624,11 @@ function MessageBody(props: BodyProps) {
     return item.text || item.allLines.join('\n');
   };
   return (
-    <div>
-      <span class="doc-spacer" aria-hidden="true" />
-      <Show when={props.label}>
-        <InlineLabel item={props.item} />
-      </Show>
+    <div class="doc-message">
+      {props.slot}
+      {props.lead}
       <Show when={props.item.kind === 'completed'}>
-        <span class="doc-float" data-testid="doc-done">
+        <span class="doc-done" data-testid="doc-done">
           <svg
             width="14"
             height="14"
@@ -460,7 +643,7 @@ function MessageBody(props: BodyProps) {
             <path d="M2.5 7.5l3 3 6-7" />
           </svg>
           <Show when={!/^\s*(?:done|completed)\b/i.test(props.item.text)}>
-            <span class="text-[12px] font-semibold text-secondary">Done</span>
+            <span>Done</span>
           </Show>
         </span>
       </Show>
@@ -475,17 +658,9 @@ function MessageBody(props: BodyProps) {
 function UserBody(props: BodyProps) {
   const author = () => props.item.author;
   return (
-    <div
-      class="doc-quote"
-      style={{
-        '--doc-author': authorColor(author()),
-        background: `color-mix(in oklch, ${authorColor(author())} 5%, transparent)`,
-      }}
-    >
-      <span class="doc-spacer" aria-hidden="true" />
-      <Show when={props.label}>
-        <InlineLabel item={props.item} />
-      </Show>
+    <div class="doc-quote" style={{ '--doc-author': authorColor(author()) }}>
+      {props.slot}
+      {props.lead}
       <Markdown text={props.item.text || props.item.allLines.join('\n')} />
     </div>
   );
@@ -500,75 +675,67 @@ function ThoughtBody(props: BodyProps) {
   const open = () => (stub() ? ex().isFull(props.item.id) : true);
   return (
     <>
-      <div class="doc-line doc-line--quiet doc-thought">
-        <Show when={props.label}>
-          <InlineLabel item={props.item} />
-        </Show>
+      <Line
+        item={props.item}
+        ctx={props.ctx}
+        slot={props.slot}
+        lead={props.lead}
+        class="doc-line--quiet doc-thought"
+      >
         <Glyph kind="thought" />
-        <span class="min-w-0 flex-1 truncate" title={stub() ? props.item.text : undefined}>
-          <Show when={!open()} fallback={<span class="text-secondary">thinking</span>}>
-            <span class="text-secondary">thinking: </span>
-            {first()}
+        <span class="doc-thought-text" title={stub() ? props.item.text : undefined}>
+          <span class="doc-thought-label">Thinking</span>
+          <Show when={!open()}>
+            <span class="doc-thought-first">{first()}</span>
           </Show>
         </span>
-        <Show when={stub()} fallback={<MoreToggle item={props.item} expansion={ex()} />}>
-          <MoreToggle item={props.item} expansion={ex()} count={rest()} />
-        </Show>
-      </div>
-      <Show when={open() && (stub() ? rest() > 0 : body().length > 0)}>
-        <div class="doc-thought-body">{body().join('\n')}</div>
+        <MoreText
+          count={stub() ? rest() : props.item.moreLines}
+          open={ex().isFull(props.item.id)}
+        />
+      </Line>
+      <Show when={open() && (stub() ? props.item.allLines.length > 0 : body().length > 0)}>
+        <div class="doc-thought-body doc-rail">{body().join('\n')}</div>
       </Show>
     </>
   );
 }
 
-/** Tool, command, technical, other: one footnote line and its clamped output. */
+/** Tool, command, other: one footnote line and its clamped output. */
 function WorkBody(props: BodyProps) {
   const item = () => props.item;
-  const failed = () =>
-    item().state === 'failed' ||
-    item().failed > 0 ||
-    (item().exitCode !== undefined && item().exitCode !== 0);
+  const failed = () => isFailed(item());
   const isCommand = () => isShell(item());
   const subject = () => (isCommand() ? item().command || item().subject : item().subject);
-  const facts = () => (isCommand() ? sizeFacts(item().sizeLabel) : detailFacts(item().detail));
+  const facts = () =>
+    withoutError(item(), isCommand() ? sizeFacts(item().sizeLabel) : detailFacts(item().detail));
   return (
     <>
-      <div class="doc-line" classList={{ 'doc-line--failed': failed() }}>
-        <Show when={props.label}>
-          <InlineLabel item={item()} />
+      <Line item={item()} ctx={props.ctx} slot={props.slot} lead={props.lead} failed={failed()}>
+        <Glyph kind={workGlyph(item())} />
+        <Show when={!isCommand()}>
+          <span class="doc-verb">{item().verb || item().title}</span>
         </Show>
-        <Glyph kind={stateGlyph(item())} />
         <Show
-          when={isCommand()}
-          fallback={<span class="doc-verb">{item().verb || item().title}</span>}
+          when={isCommand() && item().pipeline}
+          fallback={
+            <Show when={subject()}>
+              <Subject text={subject()} title={item().fullPath ?? subject()} code={isCommand()} />
+            </Show>
+          }
         >
-          <span class="doc-code doc-verb" aria-label="Command">
-            $
-          </span>
-        </Show>
-        <Show when={subject()}>
-          <Subject text={subject()} title={item().fullPath ?? subject()} code={isCommand()} />
+          {pipeline => <InlinePipeline pipeline={pipeline()} command={subject()} />}
         </Show>
         <span class="doc-detail">
           <Facts parts={facts()} />
           <Show when={failed() && item().exitCode !== undefined && item().exitCode !== 0}>
-            <span class="doc-flag" style={{ color: 'var(--status-error)' }}>
-              exit {item().exitCode}
-            </span>
+            <span class="doc-flag">exit {item().exitCode}</span>
           </Show>
           <Show when={failed() && item().exitCode === undefined}>
-            <span class="doc-flag" style={{ color: 'var(--status-error)' }}>
-              failed
-            </span>
+            <span class="doc-flag">failed</span>
           </Show>
-          <MoreToggle
-            item={item()}
-            expansion={props.ctx.expansion}
-            count={clamped(item(), props.ctx.expansion, props.ctx.verbosity).more}
-          />
         </span>
-      </div>
+      </Line>
       <Output item={item()} expansion={props.ctx.expansion} verbosity={props.ctx.verbosity} />
     </>
   );
@@ -576,18 +743,21 @@ function WorkBody(props: BodyProps) {
 
 function TechnicalBody(props: BodyProps) {
   return (
-    <div class="doc-line doc-line--quiet" style={{ 'min-height': '18px', 'line-height': '18px' }}>
+    <Line
+      item={props.item}
+      ctx={props.ctx}
+      slot={props.slot}
+      lead={props.lead}
+      class="doc-line--quiet doc-line--tech"
+    >
       <Glyph kind="tech" />
-      <span
-        class="doc-code min-w-0 flex-1 truncate"
-        title={`${props.item.rawTitle} ${props.item.detail}`}
-      >
+      <span class="doc-tech" title={`${props.item.rawTitle} ${props.item.detail}`}>
         {props.item.title}
         <Show when={props.item.detail}>
-          <span> · {props.item.detail}</span>
+          <span class="doc-tech-detail"> · {props.item.detail}</span>
         </Show>
       </span>
-    </div>
+    </Line>
   );
 }
 
@@ -599,8 +769,10 @@ function EditBody(props: BodyProps) {
   const diff = () => item().diff;
   const lines = () => diff()?.lines ?? [];
   const limit = 12;
-  const showDiff = () => props.ctx.verbosity >= 2 && lines().length > 0;
-  const shown = () => (ex().isFull(item().id) ? lines() : lines().slice(0, limit));
+  const open = () => ex().isFull(item().id);
+  /** Detailed shows the diff clamped (FEED-26); "open" shows it in full at any level. */
+  const showDiff = () => lines().length > 0 && (props.ctx.verbosity >= 2 || open());
+  const shown = () => (open() ? lines() : lines().slice(0, limit));
   const failed = () => item().state === 'failed';
   /** `Created` / `Deleted` for a whole-file write; an in-place edit keeps its own verb. */
   const verb = () => {
@@ -612,13 +784,8 @@ function EditBody(props: BodyProps) {
   };
   return (
     <>
-      <div class="doc-line" classList={{ 'doc-line--failed': failed() }}>
-        <Show when={props.label}>
-          <InlineLabel item={item()} />
-        </Show>
-        <Show when={failed() || item().state === 'running'} fallback={<Glyph kind="edit" />}>
-          <Glyph kind={stateGlyph(item())} />
-        </Show>
+      <Line item={item()} ctx={props.ctx} slot={props.slot} lead={props.lead} failed={failed()}>
+        <Glyph kind={workGlyph(item())} />
         <span class="doc-verb">{verb()}</span>
         <Subject text={diff()?.path ?? item().subject} title={item().fullPath} />
         <span class="doc-detail">
@@ -631,22 +798,19 @@ function EditBody(props: BodyProps) {
             }
           >
             {d => (
-              <span title={`${d().added} added, ${d().removed} removed`}>
+              <span class="doc-counts" title={`${d().added} added, ${d().removed} removed`}>
                 <span class="doc-add">+{d().added}</span>
                 <Show when={d().change !== 'added'}>
-                  {' '}
                   <span class="doc-del">−{d().removed}</span>
                 </Show>
               </span>
             )}
           </Show>
-          <Show when={showDiff() && lines().length > limit}>
-            <MoreToggle item={item()} expansion={ex()} count={lines().length - limit} />
-          </Show>
+          <MoreText count={showDiff() ? lines().length - shown().length : 0} open={open()} />
         </span>
-      </div>
+      </Line>
       <Show when={showDiff()}>
-        <div class="doc-diff" aria-label={`Diff of ${diff()?.path ?? ''}`}>
+        <div class="doc-diff" aria-label={`Diff of ${diff()?.path ?? ''}`} tabindex="0">
           <For each={shown()}>
             {line => (
               <div
@@ -667,46 +831,50 @@ function EditBody(props: BodyProps) {
   );
 }
 
+function Children(props: { item: FeedItem; ctx: RowCtx; class?: string }) {
+  return (
+    <div class={`doc-children doc-rail ${props.class ?? ''}`}>
+      <For each={props.item.children}>{child => <Row item={child} ctx={props.ctx} nested />}</For>
+    </div>
+  );
+}
+
+function formatSeconds(ms: number): string {
+  const seconds = ms / 1000;
+  return seconds < 60 ? `${seconds.toFixed(1)} s` : `${Math.round(seconds / 60)} min`;
+}
+
 function GroupBody(props: BodyProps) {
   const item = () => props.item;
-  const ex = () => props.ctx.expansion;
-  const open = () => ex().isExpanded(item().id);
-  const seconds = () => item().durationMs / 1000;
+  const open = () => props.ctx.expansion.isExpanded(item().id);
   return (
     <>
-      <button
-        type="button"
-        class="doc-expander doc-line"
-        classList={{ 'doc-line--failed': item().failed > 0 }}
-        aria-expanded={open()}
-        onClick={() => ex().toggle(item().id)}
+      <Line
+        item={item()}
+        ctx={props.ctx}
+        slot={props.slot}
+        lead={props.lead}
+        failed={item().failed > 0}
       >
-        <Show when={props.label}>
-          <InlineLabel item={item()} />
-        </Show>
-        <Glyph kind={stateGlyph(item())} />
+        <Glyph kind={workGlyph(item())} />
         <span class="doc-verb">{item().verb || item().title}</span>
         <Show when={item().subject}>
-          <span class="min-w-0 shrink-[3] truncate" title={item().subject}>
+          <span class="doc-group-subject" title={item().subject}>
             {item().subject}
           </span>
         </Show>
         <span class="doc-detail">
           <Show when={item().failed > 0}>
-            <span style={{ color: 'var(--status-error)' }}>{item().failed} failed</span>
+            <span class="doc-flag doc-keep">{item().failed} failed</span>
           </Show>
-          <Show when={seconds() >= 1}>
-            <span>
-              {seconds() < 60 ? `${seconds().toFixed(1)} s` : `${Math.round(seconds() / 60)} min`}
-            </span>
+          {/* A summary's title already says its time ("Worked 3s"). */}
+          <Show when={item().durationMs >= 1000 && !/\d\s?(?:ms|s|min|h)\b/.test(item().verb)}>
+            <span class="doc-keep">{formatSeconds(item().durationMs)}</span>
           </Show>
-          <Chevron open={open()} />
         </span>
-      </button>
+      </Line>
       <Show when={open()}>
-        <div class="doc-children">
-          <For each={item().children}>{child => <Row item={child} ctx={props.ctx} nested />}</For>
-        </div>
+        <Children item={item()} ctx={props.ctx} />
       </Show>
     </>
   );
@@ -717,15 +885,11 @@ function SubagentBody(props: BodyProps) {
   const ex = () => props.ctx.expansion;
   const failed = () => item().state === 'failed';
   const report = () => shownLines(item(), ex()).lines.join('\n');
+  const steps = () => item().children.length;
   return (
     <>
-      <div class="doc-line" classList={{ 'doc-line--failed': failed() }}>
-        <Show when={props.label}>
-          <InlineLabel item={item()} />
-        </Show>
-        <Show when={item().state === 'ok'} fallback={<Glyph kind={stateGlyph(item())} />}>
-          <Glyph kind="agent" />
-        </Show>
+      <Line item={item()} ctx={props.ctx} slot={props.slot} lead={props.lead} failed={failed()}>
+        <Glyph kind={workGlyph(item())} />
         <span
           class="doc-verb doc-verb--name"
           style={{ color: authorColor(item().author) }}
@@ -733,35 +897,21 @@ function SubagentBody(props: BodyProps) {
         >
           {item().subagentName ?? item().author.name}
         </span>
-        <span class="doc-detail" style={failed() ? { color: 'var(--status-error)' } : {}}>
-          <Facts parts={detailFacts(item().detail)} />
-          <MoreToggle item={item()} expansion={ex()} />
-          <Show when={item().children.length > 0}>
-            <button
-              type="button"
-              class="doc-more"
-              aria-expanded={ex().isExpanded(item().id)}
-              onClick={() => ex().toggle(item().id)}
-            >
-              {ex().isExpanded(item().id) ? 'hide steps' : `${item().children.length} steps`}
-            </button>
+        <span class="doc-detail" classList={{ 'doc-detail--failed': failed() }}>
+          <Facts parts={withoutError(item(), detailFacts(item().detail))} />
+          <Show when={steps() > 0 && !ex().isExpanded(item().id)}>
+            <span class="doc-more-text">{steps()} steps</span>
           </Show>
+          <MoreText count={item().moreLines} open={ex().isFull(item().id)} />
         </span>
-      </div>
+      </Line>
       <Show when={report()}>
-        <div
-          class="doc-report mb-0.5 ml-[7px] pl-[13px]"
-          style={{
-            'border-left': `1px solid color-mix(in oklch, ${authorColor(item().author)} 45%, transparent)`,
-          }}
-        >
+        <div class="doc-report doc-rail" style={{ '--doc-rail': authorTint(item().author, 50) }}>
           <Markdown text={report()} class="doc-prose--report" />
         </div>
       </Show>
-      <Show when={item().children.length > 0 && ex().isExpanded(item().id)}>
-        <div class="doc-children">
-          <For each={item().children}>{child => <Row item={child} ctx={props.ctx} nested />}</For>
-        </div>
+      <Show when={steps() > 0 && ex().isExpanded(item().id)}>
+        <Children item={item()} ctx={props.ctx} />
       </Show>
     </>
   );
@@ -777,71 +927,74 @@ function QuestionBody(props: BodyProps) {
       when={!q()?.answered}
       fallback={
         <>
-          <button
-            type="button"
-            class="doc-expander doc-line"
-            aria-expanded={ex().isExpanded(item().id)}
-            onClick={() => ex().toggle(item().id)}
-          >
-            <Show when={props.label}>
-              <InlineLabel item={item()} />
-            </Show>
+          <Line item={item()} ctx={props.ctx} slot={props.slot} lead={props.lead}>
             <Glyph kind="ok" />
-            <span class="doc-verb">Answered:</span>
-            <span
-              class="min-w-0 truncate font-medium"
-              style={{
-                color: q()?.answeredBy ? authorColor(q()!.answeredBy!) : 'var(--text-primary)',
-              }}
-              title={q()?.answeredBy?.name}
+            <span class="doc-verb">Answered</span>
+            {/* The answer once: when a human message below carries it, the line names who answered. */}
+            <Show
+              when={!q()?.answerItemId}
+              fallback={
+                <Show when={q()?.answeredBy}>
+                  {by => (
+                    <span class="doc-answer" style={{ color: authorColor(by()) }} title={by().id}>
+                      by {by().name}
+                    </span>
+                  )}
+                </Show>
+              }
             >
-              {q()?.answer || '(resumed)'}
+              <span
+                class="doc-answer"
+                style={{
+                  color: q()?.answeredBy ? authorColor(q()!.answeredBy!) : 'var(--text-primary)',
+                }}
+                title={q()?.answeredBy?.name}
+              >
+                {q()?.answerText || q()?.answer || '(resumed)'}
+              </span>
+            </Show>
+            <span class="doc-group-subject" title={prompt()}>
+              {prompt()}
             </span>
-            <span class="min-w-0 flex-1 truncate" title={prompt()}>
-              · {prompt()}
-            </span>
-            <Chevron open={ex().isExpanded(item().id)} />
-          </button>
+          </Line>
           <Show when={ex().isExpanded(item().id)}>
-            <div class="doc-children text-[13px] text-secondary">
-              <Markdown text={prompt()} class="doc-prose--report" />
-              <For each={q()?.choices ?? []}>
-                {choice => (
-                  <div>
-                    · {choice.label}
-                    <Show when={choice.description}> — {choice.description}</Show>
-                  </div>
-                )}
-              </For>
-              <Show when={q()?.answeredBy}>{by => <div>Answered by {by().name}</div>}</Show>
+            <div class="doc-rail doc-answered">
+              <Markdown text={prompt()} class="doc-prose--small" />
+              <Show when={(q()?.choices.length ?? 0) > 0}>
+                <ul class="doc-choices-list">
+                  <For each={q()?.choices ?? []}>
+                    {choice => (
+                      <li>
+                        {choice.label}
+                        <Show when={choice.description}> — {choice.description}</Show>
+                      </li>
+                    )}
+                  </For>
+                </ul>
+              </Show>
+              <Show when={q()?.answeredBy}>
+                {by => <div class="doc-answered-by">Answered by {by().name}</div>}
+              </Show>
             </div>
           </Show>
         </>
       }
     >
-      <div class="doc-question" style={{ '--doc-first-line': '20px' }}>
-        <div class="flex items-center gap-2 text-[11px] leading-[20px]">
-          <Show when={props.label}>
-            <span class="doc-role doc-box-label inline-flex items-center gap-1.5 text-primary">
-              <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true">
-                <path d="M5 0.5 9.5 5 5 9.5 0.5 5Z" fill="var(--proto-question)" />
-              </svg>
-              Question
-            </span>
-          </Show>
-          <span class="text-[12px] text-secondary">
-            {q()?.questionKind === 'confirmation' ? 'Approval needed' : 'Waiting for your answer'}
-          </span>
+      <div class="doc-question">
+        {props.slot}
+        <div class="doc-question-head">
+          {props.lead}
+          {q()?.questionKind === 'confirmation' ? 'Approval needed' : 'Waiting for your answer'}
         </div>
-        <Markdown text={prompt()} class="doc-prose--report" />
+        <Markdown text={prompt()} class="doc-prose--small doc-question-prompt" />
         <Show when={(q()?.choices.length ?? 0) > 0}>
-          <div class="mt-2 flex flex-wrap gap-2">
+          <div class="doc-choices">
             <For each={q()?.choices ?? []}>
               {choice => (
                 <button type="button" class="doc-choice" title={choice.description}>
                   {choice.label}
                   <Show when={choice.recommended}>
-                    <span class="ml-1.5 text-[11px] text-secondary">(recommended)</span>
+                    <span class="doc-choice-note">recommended</span>
                   </Show>
                 </button>
               )}
@@ -849,7 +1002,7 @@ function QuestionBody(props: BodyProps) {
           </div>
         </Show>
         <Show when={q()?.questionKind === 'free_form' || (q()?.choices.length ?? 0) === 0}>
-          <div class="mt-2 flex gap-2">
+          <div class="doc-choices">
             <input
               class="doc-input min-w-0 flex-1"
               placeholder="Type an answer…"
@@ -871,20 +1024,15 @@ function HiddenBody(props: BodyProps) {
   const count = () => item().hiddenCount ?? item().children.length;
   return (
     <>
-      <button
-        type="button"
-        class="doc-hidden"
-        aria-expanded={ex().isExpanded(item().id)}
-        aria-label={`${count()} hidden events: ${ex().isExpanded(item().id) ? 'hide' : 'show'}`}
-        onClick={() => ex().toggle(item().id)}
-      >
-        <span class="doc-hidden-inline">· {count()} hidden ·</span>
+      <Line item={item()} ctx={props.ctx} slot={props.slot} lead={props.lead} class="doc-hidden">
         <span class="doc-hairline" />
-      </button>
+        <span class="doc-hidden-label">
+          · {count()} hidden {count() === 1 ? 'event' : 'events'} ·
+        </span>
+        <span class="doc-hairline" />
+      </Line>
       <Show when={ex().isExpanded(item().id)}>
-        <div class="doc-children">
-          <For each={item().children}>{child => <Row item={child} ctx={props.ctx} nested />}</For>
-        </div>
+        <Children item={item()} ctx={props.ctx} />
       </Show>
     </>
   );
@@ -894,25 +1042,21 @@ function HiddenBody(props: BodyProps) {
 // Rows
 // =============================================================================
 
-/** The first line's height per kind: the corner's and the inline label's box. */
-function firstLine(item: FeedItem): number {
+/** The first line's height per kind: the slot's box and where the margin's time sits. */
+function firstLine(item: FeedItem): { height: number; top: number } {
   switch (item.kind) {
     case 'message':
     case 'completed':
+      return { height: 22.5, top: 0 };
     case 'user':
-      return 22.5;
-    case 'technical':
-      return 18;
+      return { height: 22.5, top: 6 };
     case 'hidden':
-      return 16;
+      return { height: 16, top: 0 };
+    case 'question':
+      return item.question?.answered ? { height: 20, top: 0 } : { height: 20, top: 9 };
     default:
-      return 20;
+      return { height: 20, top: 0 };
   }
-}
-
-function copyText(item: FeedItem): string {
-  if (item.kind === 'command') return item.command || item.subject;
-  return item.text || item.allLines.join('\n') || item.title;
 }
 
 function Body(props: BodyProps) {
@@ -949,73 +1093,133 @@ function Body(props: BodyProps) {
   );
 }
 
+/** Levels 1–3 under an entry, on its rail: pipeline stages, details, raw (FST-C-9). */
+function Ladder(props: { item: FeedItem; ctx: RowCtx }) {
+  const level = () => props.ctx.expansion.level(props.item.id);
+  // Level 1 adds a block here only for a pipeline (its stages); the rest of "open" is in the body.
+  return (
+    <Show when={level() >= 2 || (level() >= 1 && props.item.pipeline !== undefined)}>
+      <FeedLadder
+        item={props.item}
+        expansion={props.ctx.expansion}
+        onOpenInRawLlm={props.ctx.onOpenInRawLlm}
+        class="doc-ladder doc-rail"
+      />
+    </Show>
+  );
+}
+
+/** A top-level entry that starts a run: its author changed, or it is a question (FST-C-1). */
+function startsRun(item: FeedItem): boolean {
+  return (
+    item.kind !== 'hidden' &&
+    item.author.role !== 'system' &&
+    (item.authorChange || item.kind === 'question')
+  );
+}
+
 function Row(props: { item: FeedItem; ctx: RowCtx; nested?: boolean; gap?: number }) {
   const item = () => props.item;
-  const labelled = () =>
-    !props.nested &&
-    item().kind !== 'hidden' &&
-    item().author.role !== 'system' &&
-    (item().authorChange || item().kind === 'question');
-  const human = () => isHuman(item().author);
-  const corner = () => item().showMark || human();
-  const style = (): JSX.CSSProperties => ({
-    '--doc-first-line': `${firstLine(item())}px`,
-    ...(props.gap !== undefined ? { 'margin-top': `${props.gap}px` } : {}),
+  const labelled = () => !props.nested && startsRun(item());
+  const mark = () =>
+    !props.nested && item().kind !== 'hidden' && (item().showMark || isHuman(item().author));
+  const newest = () => item().id === props.ctx.newestId;
+  const line = () => firstLine(item());
+  const vars = (): JSX.CSSProperties => ({
+    '--doc-first-line': `${line().height}px`,
+    '--doc-first-top': `${line().top}px`,
   });
   const hiddenMarker = () => item().kind === 'hidden' && item().marker === false;
+  const slot = () => <Slot item={item()} ctx={props.ctx} mark={mark()} newest={newest()} />;
+  const lead = () => (labelled() ? <AuthorLabel item={item()} spacer /> : undefined);
   return (
     <Show
       when={!hiddenMarker()}
       fallback={<div data-row-kind={item().kind} data-row-id={item().id} hidden />}
     >
-      <div
-        data-row-kind={item().kind}
-        data-row-id={item().id}
-        data-author={item().author.role}
-        data-state={item().state}
-        class="doc-row"
-        classList={{ 'doc-row--top': !props.nested }}
-        style={style()}
-      >
-        <Show when={!props.nested}>
-          <div class="doc-margin" aria-hidden={item().kind === 'hidden' ? undefined : 'true'}>
-            <Show when={item().kind === 'hidden'}>
-              <span class="doc-margin-note">
-                · {item().hiddenCount ?? item().children.length} ·
-              </span>
-            </Show>
-            <Show when={labelled()}>
-              <Label item={item()} />
-            </Show>
-          </div>
-        </Show>
-        <div class="doc-body min-w-0">
-          <Body item={item()} ctx={props.ctx} label={labelled()} />
-        </div>
-        <Show when={!props.nested && item().kind !== 'hidden' && item().kind !== 'technical'}>
+      <Show
+        when={!props.nested}
+        fallback={
           <div
-            class="doc-corner"
-            style={
-              item().kind === 'question' && !item().question?.answered
-                ? { top: '9px', right: '9px' }
-                : {}
-            }
+            {...feedRowProps(item(), props.ctx.expansion)}
+            class="doc-nested"
+            data-author={item().author.role}
+            data-prose={isProse(item()) ? '' : undefined}
+            style={vars()}
           >
-            <Show when={corner()}>
-              <span class="doc-mark inline-flex">
-                <AuthorMark author={item().author} model={item().model} />
-              </span>
-            </Show>
-            <CopyAction text={copyText(item())} />
+            <Body item={item()} ctx={props.ctx} slot={slot()} lead={undefined} />
+            <Ladder item={item()} ctx={props.ctx} />
           </div>
-        </Show>
-      </div>
+        }
+      >
+        <div
+          {...feedRowProps(item(), props.ctx.expansion)}
+          class="doc-entry"
+          data-author={item().author.role}
+          data-state={item().state}
+          data-prose={isProse(item()) ? '' : undefined}
+          data-labelled={labelled() ? '' : undefined}
+          data-newest-entry={newest() ? '' : undefined}
+          style={{
+            ...vars(),
+            ...(props.gap !== undefined ? { 'margin-top': `${props.gap}px` } : {}),
+          }}
+        >
+          <div class="doc-row">
+            <Body item={item()} ctx={props.ctx} slot={slot()} lead={lead()} />
+            <Ladder item={item()} ctx={props.ctx} />
+          </div>
+        </div>
+      </Show>
     </Show>
+  );
+}
+
+interface Run {
+  /** The entry that starts the run (its label is the run's), or none before the first. */
+  head?: FeedItem;
+  /** Indices into `items`. */
+  indices: number[];
+}
+
+/** The entries in runs: a run starts at each labelled entry (FST-C-1). */
+function runsOf(items: readonly FeedItem[]): Run[] {
+  const runs: Run[] = [];
+  items.forEach((item, index) => {
+    if (startsRun(item) || runs.length === 0) {
+      runs.push(startsRun(item) ? { head: item, indices: [index] } : { indices: [index] });
+    } else {
+      runs[runs.length - 1]!.indices.push(index);
+    }
+  });
+  return runs;
+}
+
+/**
+ * The run's label, sticky within the run (FEED-53, ≤ 24 px): at the run's
+ * start it sits on its first entry's first line (in the margin, or on the
+ * invisible spacer of the folded form); while the run scrolls past, it stays
+ * at the top so the author is always named. It adds no height.
+ */
+function RunLabel(props: { head: FeedItem }) {
+  const line = () => firstLine(props.head);
+  const x = () => (props.head.kind === 'user' ? 14 : line().top > 0 ? 13 : 0);
+  return (
+    <div
+      class="doc-run-label"
+      style={{
+        '--doc-label-y': `${line().top + (line().height - 20) / 2}px`,
+        '--doc-label-x': `${x()}px`,
+      }}
+    >
+      <AuthorLabel item={props.head} />
+    </div>
   );
 }
 
 /** Style C (FST-C): the renderer. */
 export function DocumentFeed(props: FeedRendererProps) {
+  const newestId = createMemo(() => newestItemId(props.items));
   const ctx: RowCtx = {
     get expansion() {
       return props.expansion;
@@ -1023,23 +1227,44 @@ export function DocumentFeed(props: FeedRendererProps) {
     get verbosity() {
       return Number(props.verbosity);
     },
+    get newestId() {
+      return newestId();
+    },
+    get onOpenInRawLlm() {
+      return props.onOpenInRawLlm;
+    },
   };
-  /** FEED-61: 2–4 px within a run, 10 px on an author change; hidden markers 2 px. */
+  /** FST-29: 4 px between the entries of a turn, 12 px between turns; hidden / technical 2 px. */
   const gapOf = (index: number): number => {
     if (index === 0) return 0;
     const item = props.items[index]!;
     if (item.kind === 'hidden' || item.kind === 'technical') return 2;
     const prev = props.items[index - 1]!;
-    if (item.authorChange && item.author.role !== 'system') return 10;
-    if (prev.kind === 'user' || item.kind === 'question') return 10;
-    // Footnotes sit tight under the paragraph they follow (FST-C-3); a paragraph after work gets 4 px.
-    const prose = (kind: FeedItem['kind']) => kind === 'message' || kind === 'completed';
-    return prose(item.kind) ? 4 : 2;
+    if (item.authorChange && item.author.role !== 'system') return 12;
+    if (prev.kind === 'user' || item.kind === 'question') return 12;
+    // Footnotes under footnotes sit as a tight list (FST-C-3); prose and its first footnote 4 px.
+    const prose = (kind: FeedItem['kind']) =>
+      kind === 'message' || kind === 'completed' || kind === 'user';
+    return prose(item.kind) || prose(prev.kind) ? 4 : 2;
   };
+  const runs = createMemo(() => runsOf(props.items));
   return (
-    <div class="doc-feed px-3 py-2" data-testid="proto-document">
-      <For each={props.items}>
-        {(item, index) => <Row item={item} ctx={ctx} gap={gapOf(index())} />}
+    <div class="doc-feed" data-testid="proto-document">
+      <For each={runs()}>
+        {run => (
+          <section
+            class="doc-run"
+            style={{ 'margin-top': `${gapOf(run.indices[0]!)}px` }}
+            data-author={run.head?.author.role}
+          >
+            <Show when={run.head}>{head => <RunLabel head={head()} />}</Show>
+            <For each={run.indices}>
+              {(index, i) => (
+                <Row item={props.items[index]!} ctx={ctx} gap={i() === 0 ? 0 : gapOf(index)} />
+              )}
+            </For>
+          </section>
+        )}
       </For>
     </div>
   );

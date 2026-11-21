@@ -16,47 +16,12 @@ import type { Meta, StoryObj } from 'storybook-solidjs-vite';
 
 import type { Verbosity } from '@agent-harbor/webui-shared/lib/activity-presentation';
 
-import {
-  CLAUDE_CODE_ALL_EVENTS,
-  CODEX_ALL_EVENTS,
-  WEBUI_FEED_COVERAGE,
-  recordedEventsWithFileEdits,
-  recordedModel,
-  type RecordedFixture,
-} from '../../fixtures/recorded';
-import { AUTHORS_AND_MODELS } from './fixtures';
 import { Frame } from './Frame';
 import { MarkVariantContext, type MarkVariant } from './marks';
-import { toFeedItems, type FeedOptions } from './model';
-import { FEED_STYLES, FEED_STYLE_IDS, type FeedSource, type FeedStyleId } from './styles';
+import { toFeedItems } from './model';
+import { RECORDINGS, type RecordingId } from './recordings';
+import { FEED_STYLES, FEED_STYLE_IDS, type FeedStyleId } from './styles';
 import { createExpansion } from './useExpansion';
-
-export type RecordingId = 'claude-code' | 'codex' | 'feed-coverage' | 'authors-and-models';
-
-interface Recording extends FeedSource {
-  options: FeedOptions;
-}
-
-function fromRecorded(recorded: RecordedFixture): () => Recording {
-  return () => ({
-    sessionId: recorded.meta.sessionId,
-    events: recordedEventsWithFileEdits(recorded),
-    agentModel: recordedModel(recorded),
-    options: {},
-  });
-}
-
-const RECORDINGS: Record<RecordingId, () => Recording> = {
-  'claude-code': fromRecorded(CLAUDE_CODE_ALL_EVENTS),
-  codex: fromRecorded(CODEX_ALL_EVENTS),
-  'feed-coverage': fromRecorded(WEBUI_FEED_COVERAGE),
-  'authors-and-models': () => ({
-    sessionId: AUTHORS_AND_MODELS.sessionId,
-    events: AUTHORS_AND_MODELS.events,
-    agentModel: AUTHORS_AND_MODELS.model,
-    options: { self: AUTHORS_AND_MODELS.self },
-  }),
-};
 
 interface FeedStylesArgs {
   feedStyle: FeedStyleId;
@@ -137,11 +102,6 @@ export const CurrentClaudeCode: Story = story('current', 'claude-code');
 export const CurrentCodex: Story = story('current', 'codex');
 export const CurrentFeedCoverage: Story = story('current', 'feed-coverage');
 export const CurrentAuthorsAndModels: Story = story('current', 'authors-and-models');
-
-export const CompactLogClaudeCode: Story = story('compact-log', 'claude-code');
-export const CompactLogCodex: Story = story('compact-log', 'codex');
-export const CompactLogFeedCoverage: Story = story('compact-log', 'feed-coverage');
-export const CompactLogAuthorsAndModels: Story = story('compact-log', 'authors-and-models');
 
 export const ChatClaudeCode: Story = story('chat', 'claude-code');
 export const ChatCodex: Story = story('chat', 'codex');

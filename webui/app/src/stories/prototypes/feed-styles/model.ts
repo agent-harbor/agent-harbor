@@ -116,8 +116,51 @@ export interface FeedQuestion {
   answered: boolean;
   /** Who answered: the author of the first human input after it, else the resuming participant. */
   answeredBy?: FeedAuthor;
-  /** The answer's text (that human input), when known. */
+  /** The answer's text (that human input), when known. Same as `answerText` (kept for round-2 renderers). */
   answer?: string;
+  /** The answer's text, when known (the human input that released the question). */
+  answerText?: string;
+  /**
+   * The id of the user item that carries the answer (its text equals
+   * `answerText`); that item has `answerOf` = this question's id. A renderer
+   * shows the answer once: in the question (and skips or folds the user
+   * item), or as the user item (and the question only says "answered").
+   */
+  answerItemId?: string;
+  /** The index in `choices` the answer picks (its label or id starts the answer), when one does. */
+  answerChoice?: number;
+}
+
+/** One fact of an entry's details panel (level 2, FST-25). */
+export interface FeedFact {
+  label: string;
+  value: string;
+  /** Show the value in the mono face (commands, ids, JSON). */
+  mono?: boolean;
+  /** The exact value behind a formatted one (`1,234 bytes` behind `1.2KB`): the value's tooltip. */
+  title?: string;
+}
+
+/** How a pipeline stage ended (FST-27); `unknown` when the agent did not report it (FST-28). */
+export type FeedStageStatus = 'success' | 'failure' | 'skipped' | 'running' | 'unknown';
+
+export interface FeedPipelineStage {
+  /** The stage's command text. */
+  command: string;
+  /** The operator BEFORE this stage (`null` for the first). */
+  op: '|' | '&&' | '||' | ';' | null;
+  exitCode: number | null;
+  /** Bytes this stage wrote (on the pipe after it); null when unreported. */
+  outputBytes: number | null;
+  skipped: boolean;
+  status: FeedStageStatus;
+}
+
+/** A shell pipeline or command chain (FST-27/28). */
+export interface FeedPipeline {
+  stages: FeedPipelineStage[];
+  /** `wire`: the event's own `pipeline_stages`; `parsed`: split from the command, statuses unreported. */
+  source: 'wire' | 'parsed';
 }
 
 export interface FeedItem {
@@ -179,7 +222,7 @@ export interface FeedItem {
   failed: number;
   /** Nesting depth in the tree (0 top level). */
   depth: number;
-  /** `62 B · 2 lines` for a call's output, minus what `detail` already says (AFP-AREQ3b); '' when none. */
+  /** `62B · 2 lines` for a call's output, minus what `detail` already says (AFP-AREQ3b); '' when none. */
   sizeLabel: string;
   /** `hidden`: whether the production feed shows its marker at this level. */
   marker?: boolean;
@@ -193,6 +236,24 @@ export interface FeedItem {
   children: FeedItem[];
   /** The production row (every fact of today). */
   row: ActivityRow;
+  /** `HH:MM:SS` (24 h, the production feed's `formatTimestamp`) of `startMs`; '' when unknown (FST-21). */
+  timeLabel: string;
+  /** The full local date and time of `startMs`, plus the duration when > 0; '' when unknown. */
+  timeTitle: string;
+  /** The source wire event(s), exactly as received: a call and its result, a group's members' (FST-24 step 4). */
+  rawEvents: unknown[];
+  /** The details panel's facts, in order (FST-25). */
+  facts: FeedFact[];
+  /** A shell pipeline or chain (≥ 2 stages) (FST-27). */
+  pipeline?: FeedPipeline;
+  /** A call's full output as the event carried it (the output inspector's text); '' when none. */
+  output: string;
+  /**
+   * A user item that answers a question: the question item's id (its
+   * `question.answerItemId` is this item's id, `question.answerText` this
+   * item's text). Lets a renderer show the answer once.
+   */
+  answerOf?: string;
 }
 
 export interface FeedOptions {
@@ -298,21 +359,32 @@ function linesOf(text: string): string[] {
   return text.replace(/\n+$/, '').split('\n');
 }
 
-function formatSize(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+/**
+ * Production's `formatBytes` (RanCard.tsx, OutputInspectionModal.tsx):
+ * `512B`, `1.2KB`, `3.4MB`. The one byte format of the prototype: stage
+ * rows, pipe labels, `sizeLabel`, the facts; the exact count goes in the
+ * tooltip (`exactBytes`).
+ */
+export function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes}B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)}KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)}MB`;
+}
+
+/** The exact byte count for a tooltip: `1,234 bytes`. */
+export function exactBytes(bytes: number): string {
+  return `${bytes.toLocaleString('en-US')} byte${bytes === 1 ? '' : 's'}`;
 }
 
 /**
- * `62 B · 2 lines` for a call's output, each fact once (AFP-AREQ3b): a part
+ * `62B · 2 lines` for a call's output, each fact once (AFP-AREQ3b): a part
  * the row's detail already states (`Read 8 lines`, `1.2 KB`) is left out.
  */
 function sizeLabelOf(output: string, detail: string): string {
   const count = linesOf(output).length;
   const parts: string[] = [];
   if (!/\d(?:\.\d+)?\s?(?:B|KB|MB)\b/.test(detail)) {
-    parts.push(formatSize(new TextEncoder().encode(output).length));
+    parts.push(formatBytes(new TextEncoder().encode(output).length));
   }
   if (!/\d+ lines?\b/.test(detail)) parts.push(`${count} line${count === 1 ? '' : 's'}`);
   return parts.join(' · ');
@@ -321,6 +393,11 @@ function sizeLabelOf(output: string, detail: string): string {
 /** A line that reads as an error or a warning (compilers, test runners, shells). */
 const STDERR_LINE =
   /^\s*(?:error(?:\[\w+\])?:|warning:|fatal:|panicked|thread '.*' panicked|Error:|ERROR\b|FAILED\b|-->\s|\^+|Exit code [1-9]|.*: (?:command )?not found|.*No such file or directory)/;
+
+/** Whether an output line reads as stderr (the heuristic of `stderrLines`; the events carry no stream split). */
+export function isStderrLine(line: string): boolean {
+  return STDERR_LINE.test(line);
+}
 
 /** The exit code a call reported: its own field, else what its output says. */
 function exitCodeOf(events: AnyEvent[]): number | undefined {
@@ -435,6 +512,440 @@ function diffOf(events: AnyEvent[], path: string, root: string): FeedDiff | unde
 }
 
 // =============================================================================
+// Times (FST-21/22)
+// =============================================================================
+
+/** The production feed's `formatTimestamp` (ActivityTimeline.tsx): 24 h `HH:MM:SS`. */
+const TIME_FORMAT = new Intl.DateTimeFormat('en-US', {
+  hour12: false,
+  hour: '2-digit',
+  minute: '2-digit',
+  second: '2-digit',
+});
+
+const DATE_TIME_FORMAT = new Intl.DateTimeFormat('en-US', {
+  weekday: 'short',
+  year: 'numeric',
+  month: 'short',
+  day: 'numeric',
+  hour12: false,
+  hour: '2-digit',
+  minute: '2-digit',
+  second: '2-digit',
+});
+
+/** `HH:MM:SS`, or '' for an unknown time (0). */
+export function timeLabelOf(ms: number): string {
+  return ms > 0 ? TIME_FORMAT.format(new Date(ms)) : '';
+}
+
+/** The full local date and time, with milliseconds: `Sun, Nov 22, 2026, 14:13:20.512`. */
+export function fullTimeOf(ms: number): string {
+  if (!(ms > 0)) return '';
+  return `${DATE_TIME_FORMAT.format(new Date(ms))}.${String(Math.floor(ms) % 1000).padStart(3, '0')}`;
+}
+
+/** A duration at millisecond precision: `840 ms`, `2.400 s`, `2 m 05.120 s`. */
+export function formatMs(ms: number): string {
+  const n = Math.max(0, Math.round(ms));
+  if (n < 1000) return `${n} ms`;
+  if (n < 60_000) return `${(n / 1000).toFixed(3)} s`;
+  const minutes = Math.floor(n / 60_000);
+  return `${minutes} m ${((n % 60_000) / 1000).toFixed(3).padStart(6, '0')} s`;
+}
+
+function timeTitleOf(startMs: number, durationMs: number): string {
+  if (!(startMs > 0)) return '';
+  const when = DATE_TIME_FORMAT.format(new Date(startMs));
+  return durationMs > 0 ? `${when} · took ${formatMs(durationMs)}` : when;
+}
+
+/**
+ * The newest entry (FST-21): the id of the last top-level item that has a
+ * time and is not a system row or a hidden run. Its time is always visible;
+ * every other entry's shows on hover and focus. '' when none.
+ */
+export function newestItemId(items: readonly FeedItem[]): string {
+  for (let i = items.length - 1; i >= 0; i--) {
+    const item = items[i]!;
+    if (item.startMs > 0 && item.author.role !== 'system' && item.kind !== 'hidden') return item.id;
+  }
+  return '';
+}
+
+// =============================================================================
+// Pipelines and chains (FST-27/28)
+// =============================================================================
+
+type StageOp = FeedPipelineStage['op'];
+
+/**
+ * A shell command split on its top-level `|`, `&&`, `||`, `;` (and line
+ * breaks, as `;`), respecting quotes, escapes, `$(…)`, `(…)`, `{…}` and
+ * backquotes; `|&` is a pipe, `>|` and `;;` are not operators. A here-doc
+ * (`<<`) is not split. One element when the command is not a pipeline.
+ */
+export function splitCommand(command: string): { command: string; op: StageOp }[] {
+  if (/<</.test(command)) return [{ command: command.trim(), op: null }];
+  const out: { command: string; op: StageOp }[] = [];
+  let current = '';
+  let op: StageOp = null;
+  let quote: string | null = null;
+  let depth = 0;
+  const push = (next: StageOp) => {
+    const text = current.trim();
+    if (text) {
+      out.push({ command: text, op: out.length ? op : null });
+      op = next;
+    } else if (next && next !== ';') {
+      op = next;
+    }
+    current = '';
+  };
+  for (let i = 0; i < command.length; i++) {
+    const c = command[i]!;
+    if (quote) {
+      current += c;
+      if (c === '\\' && quote !== "'" && i + 1 < command.length) current += command[++i];
+      else if (c === quote) quote = null;
+      continue;
+    }
+    if (c === '\\' && i + 1 < command.length) {
+      current += c + command[++i];
+      continue;
+    }
+    if (c === '"' || c === "'" || c === '`') {
+      quote = c;
+      current += c;
+      continue;
+    }
+    if (c === '(' || c === '{') depth++;
+    else if ((c === ')' || c === '}') && depth > 0) depth--;
+    else if (depth === 0) {
+      const two = command.slice(i, i + 2);
+      if (two === '&&' || two === '||') {
+        push(two);
+        i++;
+        continue;
+      }
+      if (c === '|' && command[i - 1] !== '>') {
+        push('|');
+        if (command[i + 1] === '&') i++;
+        continue;
+      }
+      if (c === ';') {
+        if (command[i + 1] === ';') {
+          current += ';;';
+          i++;
+          continue;
+        }
+        push(';');
+        continue;
+      }
+      if (c === '\n') {
+        push(';');
+        continue;
+      }
+    }
+    current += c;
+  }
+  push(null);
+  return out.length ? out : [{ command: command.trim(), op: null }];
+}
+
+/** A stage's status as text, so status is never colour only (FEED-1): `ok`, `exit 1`, `skipped`, `running`, `—`. */
+export function stageStatusLabel(stage: Pick<FeedPipelineStage, 'status' | 'exitCode'>): string {
+  switch (stage.status) {
+    case 'success':
+      return 'ok';
+    case 'failure':
+      return `exit ${stage.exitCode ?? '?'}`;
+    case 'skipped':
+      return 'skipped';
+    case 'running':
+      return 'running';
+    default:
+      return '—';
+  }
+}
+
+function wireStagesOf(events: AnyEvent[]): AnyEvent[] | undefined {
+  for (const event of events) {
+    const stages = event['pipeline_stages'];
+    if (Array.isArray(stages) && stages.length) return stages as AnyEvent[];
+  }
+  return undefined;
+}
+
+function pipelineOf(
+  command: string,
+  events: AnyEvent[],
+  exitCode: number | undefined,
+  state: ActivityRowState,
+): FeedPipeline | undefined {
+  const parsed = splitCommand(command);
+  const wire = wireStagesOf(events);
+  if (wire) {
+    const aligned = parsed.length === wire.length;
+    const stages = wire.map((stage, i): FeedPipelineStage => {
+      const code = typeof stage['exit_code'] === 'number' ? stage['exit_code'] : null;
+      const skipped = stage['skipped'] === true;
+      const bytes = typeof stage['output_bytes'] === 'number' ? stage['output_bytes'] : null;
+      return {
+        command: aligned ? parsed[i]!.command : str(stage['command']),
+        op: aligned ? parsed[i]!.op : i === 0 ? null : '|',
+        exitCode: code,
+        outputBytes: bytes,
+        skipped,
+        status: skipped
+          ? 'skipped'
+          : code === null
+            ? state === 'running'
+              ? 'running'
+              : 'unknown'
+            : code === 0
+              ? 'success'
+              : 'failure',
+      };
+    });
+    return stages.length > 1 ? { stages, source: 'wire' } : undefined;
+  }
+  if (parsed.length < 2) return undefined;
+  const last = parsed.length - 1;
+  const stages = parsed.map((stage, i): FeedPipelineStage => {
+    // Only the overall exit is known; it belongs to the last stage (FST-28).
+    const code = i === last && exitCode !== undefined ? exitCode : null;
+    return {
+      command: stage.command,
+      op: stage.op,
+      exitCode: code,
+      outputBytes: null,
+      skipped: false,
+      status:
+        code !== null
+          ? code === 0
+            ? 'success'
+            : 'failure'
+          : i === last && state === 'running'
+            ? 'running'
+            : 'unknown',
+    };
+  });
+  return { stages, source: 'parsed' };
+}
+
+// =============================================================================
+// Facts (FST-25)
+// =============================================================================
+
+/** Every source event of a row: its own, and its members' (recursively), in order. */
+function eventIndicesOf(row: ActivityRow): number[] {
+  const all = new Set<number>(row.events);
+  const walk = (rows: readonly ActivityRow[]) => {
+    for (const member of rows) {
+      for (const index of member.events) all.add(index);
+      walk(member.members);
+    }
+  };
+  walk(row.members);
+  return [...all].sort((a, b) => a - b);
+}
+
+const json = (value: unknown): string => {
+  try {
+    return JSON.stringify(value, null, 2) ?? '';
+  } catch {
+    return String(value);
+  }
+};
+
+const byteLength = (text: string) => new TextEncoder().encode(text).length;
+
+const plural = (n: number, word: string) =>
+  `${n.toLocaleString('en-US')} ${word}${n === 1 ? '' : 's'}`;
+
+function cwdOf(events: AnyEvent[]): string {
+  for (const event of events) {
+    const args = toolArgs(event);
+    const cwd =
+      str(event['cwd']) ||
+      str(event['workdir']) ||
+      str(args['cwd']) ||
+      str(args['workdir']) ||
+      str(args['working_directory']);
+    if (cwd) return cwd;
+  }
+  return '';
+}
+
+/** The usage and request facts of LLM events (technical rows): model, tokens, cost. */
+function llmFacts(events: AnyEvent[], add: (label: string, value: string, mono?: boolean) => void) {
+  for (const event of events) {
+    const type = str(event['type']);
+    if (!/^(?:llm_|turn_complete|usage)/.test(type)) continue;
+    const parts: string[] = [];
+    const model = str(event['model']);
+    if (model) parts.push(`model ${model}`);
+    for (const [key, value] of Object.entries(event)) {
+      if (typeof value !== 'number' && typeof value !== 'boolean') continue;
+      if (/token|cost|count|price|usd|estimated|has/i.test(key))
+        parts.push(`${key} ${String(value)}`);
+    }
+    for (const key of ['role', 'source', 'stop_reason', 'responseSummary']) {
+      const value = str(event[key]);
+      if (value) parts.push(`${key} ${value}`);
+    }
+    if (parts.length) add(type, parts.join(' · '), true);
+  }
+}
+
+function factsOf(item: FeedItem, raw: AnyEvent[], own: AnyEvent[]): FeedFact[] {
+  const facts: FeedFact[] = [];
+  const add = (label: string, value: string, mono = false, title = '') => {
+    if (!value) return;
+    const fact: FeedFact = { label, value };
+    if (mono) fact.mono = true;
+    if (title) fact.title = title;
+    facts.push(fact);
+  };
+  const { row, author } = item;
+  add(
+    'Entry',
+    [
+      item.kind,
+      item.category !== item.kind && item.category,
+      item.pipeline && pipelineKindOf(item.pipeline),
+      row.kind !== 'event' && row.kind,
+    ]
+      .filter(Boolean)
+      .join(' · '),
+  );
+  add('Row id', item.id, true);
+  add('Status', item.failed ? `${item.state} · ${plural(item.failed, 'failed call')}` : item.state);
+  if (author.role === 'subagent') {
+    add('Sub-agent', `${author.name}${author.id ? ` · ${author.id}` : ''}`);
+    if (item.subagentName && item.subagentName !== author.name) add('Task', item.subagentName);
+  } else {
+    add('Author', `${author.name}${author.id ? ` · ${author.id}` : ''} (${author.role})`);
+  }
+  if (item.model) {
+    add(
+      'Model',
+      item.model.friendly !== item.model.id
+        ? `${item.model.friendly} · ${item.model.id}`
+        : item.model.id,
+    );
+  }
+  if (row.model && row.model !== item.model?.id) add('Row model', row.model, true);
+  add('Tool', item.tool ?? '', true);
+  add('Command', item.command ?? '', true);
+  add('Working directory', cwdOf(own), true);
+  add('Path', item.fullPath ?? '', true);
+  if (item.exitCode !== undefined) add('Exit code', String(item.exitCode), true);
+  else if (own.some(e => e['exit_code'] === NO_EXIT_CODE)) add('Exit code', 'not reported');
+  add('Started', fullTimeOf(item.startMs));
+  if (item.endMs > item.startMs) add('Ended', fullTimeOf(item.endMs));
+  if (item.durationMs > 0) add('Duration', formatMs(item.durationMs));
+  if (item.output) {
+    const lines = linesOf(item.output).length;
+    const n = byteLength(item.output);
+    add('Output', `${formatBytes(n)} · ${plural(lines, 'line')}`, false, exactBytes(n));
+  }
+  const stderr = item.stderrLines.filter(Boolean).length;
+  if (stderr) add('Stderr', `${plural(stderr, 'line')} (marked: the events carry no stream split)`);
+  for (const event of own) {
+    const metrics = event['output_metrics'];
+    if (metrics && typeof metrics === 'object') {
+      const m = metrics as Record<string, unknown>;
+      const keys = ['bytes', 'lines', 'tokens', 'stderr_bytes'].filter(
+        key => typeof m[key] === 'number',
+      );
+      add(
+        'Output metrics',
+        keys
+          .map(key => {
+            const n = m[key] as number;
+            return key === 'bytes'
+              ? formatBytes(n)
+              : key === 'stderr_bytes'
+                ? `stderr ${formatBytes(n)}`
+                : `${key} ${n.toLocaleString('en-US')}`;
+          })
+          .join(' · '),
+        false,
+        keys
+          .filter(key => /bytes/.test(key))
+          .map(key => `${key.replace('_', ' ')}: ${exactBytes(m[key] as number)}`)
+          .join('\n'),
+      );
+    }
+  }
+  if (item.pipeline) {
+    add(
+      pipelineKindOf(item.pipeline) === 'pipeline' ? 'Pipeline' : 'Chain',
+      `${plural(item.pipeline.stages.length, 'stage')} · ${
+        item.pipeline.source === 'wire'
+          ? 'stage results reported by the agent'
+          : 'parsed from the command; stage results not reported'
+      }`,
+    );
+  }
+  if (item.diff) {
+    const change = item.diff.change ? ` · ${item.diff.change}` : '';
+    add('Diff', `${item.diff.path} · +${item.diff.added} −${item.diff.removed}${change}`, true);
+  }
+  if (item.question) {
+    const q = item.question;
+    add('Question', `${q.questionKind} · ${plural(q.choices.length, 'choice')}`);
+    add('Request', str(own[0]?.['request']), true);
+    add(
+      'Answered',
+      q.answered
+        ? [q.answeredBy && `by ${q.answeredBy.name}`, q.answerText && `“${q.answerText}”`]
+            .filter(Boolean)
+            .join(' ') || 'yes'
+        : 'no (open)',
+    );
+  }
+  if (item.kind === 'user' || item.kind === 'message' || item.kind === 'thought') {
+    add(
+      'Text',
+      `${plural(item.allLines.length, 'line')} · ${plural(item.text.length, 'character')}`,
+    );
+  }
+  for (const event of own) {
+    if (str(event['type']) !== 'user_input') continue;
+    add('Input type', str(event['input_type']));
+    add('User id', str(event['user_id']), true);
+    add('User name', str(event['user_name']));
+  }
+  for (const event of own) {
+    if (str(event['type']) !== 'orchestration') continue;
+    add(
+      'Orchestration',
+      [str(event['kind']), str(event['description'])].filter(Boolean).join(' · '),
+    );
+    if (event['payload'] !== undefined) add('Payload', json(event['payload']), true);
+  }
+  if (item.children.length) add('Members', plural(item.children.length, 'row'));
+  if (item.kind === 'hidden') add('Hidden', plural(item.hiddenCount ?? 0, 'event'));
+  llmFacts(item.kind === 'technical' ? raw : own, add);
+  const types = raw.map(event => str(event['type']) || '?');
+  add(
+    'Source events',
+    `${(item.sources ?? [...new Set(types)]).join(', ')} · ${plural(raw.length, 'event')}`,
+    true,
+  );
+  const call =
+    own.find(event => str(event['type']) === 'tool_use') ?? own.find(e => e['tool_args']);
+  if (call) {
+    const args = call['tool_args'] ?? call['args'];
+    if (args !== undefined) add('Tool input', typeof args === 'string' ? args : json(args), true);
+  }
+  return facts;
+}
+
+// =============================================================================
 // Building
 // =============================================================================
 
@@ -450,6 +961,8 @@ interface Context {
   operatorIndex: Map<string, number>;
   /** Sub-agent call id → the model its events name. */
   subagentModels: Map<string, string>;
+  /** An answered question → the index of the user input carrying its answer (linked after building). */
+  answerEvents: Map<FeedQuestion, number>;
 }
 
 const SYSTEM: FeedAuthor = { role: 'system', name: 'System', initials: 'S' };
@@ -498,8 +1011,10 @@ function operatorAuthor(id: string, name: string, ctx: Context): FeedAuthor {
   let index = ctx.operatorIndex.get(id);
   if (index === undefined) {
     const taken = new Set(ctx.operatorIndex.values());
-    index = fnv1a(id) % 8;
-    // A second operator on a taken index takes the next free one (FEED-4).
+    // The first tier (0..3, tokens.css) by hash; a second operator on a taken
+    // index takes the next free one (FEED-4), and only a fifth operator and up
+    // reaches the second tier (4..7).
+    index = fnv1a(id) % 4;
     for (let step = 0; step < 8 && taken.has(index); step++) index = (index + 1) % 8;
     ctx.operatorIndex.set(id, index);
   }
@@ -557,6 +1072,19 @@ function kindOf(row: ActivityRow): FeedKind {
   }
 }
 
+/** The choice an answer picks: its label or id starts the answer (case-insensitive); -1 when none. */
+function choiceOf(choices: readonly FeedQuestionChoice[], answer: string): number {
+  const text = answer.trim().toLowerCase();
+  return choices.findIndex(choice =>
+    [choice.label, choice.id ?? ''].some(key => {
+      const k = key.trim().toLowerCase();
+      return (
+        k !== '' && (text === k || (text.startsWith(k) && !/[\w]/.test(text.charAt(k.length))))
+      );
+    }),
+  );
+}
+
 function questionOf(row: ActivityRow, ctx: Context): FeedQuestion {
   const event = ctx.events[row.primary]!;
   const options = Array.isArray(event['options']) ? (event['options'] as AnyEvent[]) : [];
@@ -580,7 +1108,14 @@ function questionOf(row: ActivityRow, ctx: Context): FeedQuestion {
     if (type === 'user_input' && !subagentCallOf(later)) {
       question.answered = true;
       question.answeredBy = humanAuthor(later, ctx);
-      question.answer = str(later['content']);
+      const text = str(later['content']);
+      if (text) {
+        question.answer = text;
+        question.answerText = text;
+        const choice = choiceOf(question.choices, text);
+        if (choice >= 0) question.answerChoice = choice;
+        ctx.answerEvents.set(question, i);
+      }
       break;
     }
     if (type === 'session_resumed' || (type === 'status' && str(later['status']) === 'completed')) {
@@ -629,6 +1164,7 @@ function buildItem(row: ActivityRow, ctx: Context, depth: number): FeedItem {
   const children = row.members.map(member => buildItem(member, ctx, depth + 1));
   const author = authorOf(row, ctx, children);
   const events = row.events.map(i => ctx.events[i]!);
+  const raw = eventIndicesOf(row).map(i => ctx.events[i]!);
   const kind = kindOf(row);
   const title = row.path ? row.title.split(row.path).join(relative(row.path, ctx.root)) : row.title;
   const isAggregate = row.kind === 'group' || row.kind === 'summary' || row.kind === 'hidden';
@@ -669,6 +1205,13 @@ function buildItem(row: ActivityRow, ctx: Context, depth: number): FeedItem {
     sizeLabel: isCall && rawOutput ? sizeLabelOf(rawOutput, row.detail) : '',
     children,
     row,
+    timeLabel: timeLabelOf(row.startMs),
+    timeTitle: timeTitleOf(row.startMs, Math.max(0, row.endMs - row.startMs)),
+    rawEvents: raw,
+    facts: [],
+    output: isCall
+      ? (events.map(e => str(e['tool_output']) || str(e['output'])).find(Boolean) ?? '')
+      : '',
   };
   const model = modelOf(row, author, ctx);
   if (model) item.model = model;
@@ -690,7 +1233,49 @@ function buildItem(row: ActivityRow, ctx: Context, depth: number): FeedItem {
     item.marker = row.marker ?? false;
     item.hiddenCount = row.members.reduce((n, member) => n + member.events.length, 0);
   }
+  if (item.command && row.kind === 'event') {
+    const pipeline = pipelineOf(item.command, events, item.exitCode, row.state);
+    if (pipeline) {
+      item.pipeline = pipeline;
+      // A pipeline or chain is a command entry, whatever its first stage is
+      // (production files `rg … | sort` under `search`, `cat … | wc` under `read`).
+      item.kind = 'command';
+      item.category = 'command';
+    }
+  }
+  item.facts = factsOf(item, raw, events);
   return item;
+}
+
+/**
+ * The answer shown once: a question answered by a human input points at the
+ * user item carrying it (`question.answerItemId`), and that item back at the
+ * question (`answerOf`), when the item's text is the answer.
+ */
+function linkAnswers(items: FeedItem[], ctx: Context): void {
+  if (ctx.answerEvents.size === 0) return;
+  const users = new Map<number, FeedItem>();
+  const questions: FeedItem[] = [];
+  walkItems(items, item => {
+    if (item.kind === 'user' && item.row.kind === 'event') users.set(item.row.primary, item);
+    if (item.question) questions.push(item);
+  });
+  for (const item of questions) {
+    const q = item.question!;
+    const index = ctx.answerEvents.get(q);
+    const user = index === undefined ? undefined : users.get(index);
+    if (!user || user.text.trim() !== (q.answerText ?? '').trim()) continue;
+    q.answerItemId = user.id;
+    user.answerOf = item.id;
+    user.facts.push({ label: 'Answers', value: item.question!.prompt || item.id });
+  }
+}
+
+/** `pipeline` when every operator is `|`, else `chain` (`&&`, `||`, `;`). */
+export function pipelineKindOf(pipeline: FeedPipeline): 'pipeline' | 'chain' {
+  return pipeline.stages.every(stage => stage.op === null || stage.op === '|')
+    ? 'pipeline'
+    : 'chain';
 }
 
 /** The key of a run (FST-9): who and on which model. */
@@ -750,8 +1335,10 @@ export function toFeedItems(
     models: sessionModels(list),
     operatorIndex: new Map(),
     subagentModels: subagentModels(list),
+    answerEvents: new Map(),
   };
   const items = rows.map(row => buildItem(row, ctx, 0));
+  linkAnswers(items, ctx);
   markRuns(items);
   markCompletion(items);
   return items;

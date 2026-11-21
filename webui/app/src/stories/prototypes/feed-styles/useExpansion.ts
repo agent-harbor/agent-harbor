@@ -2,67 +2,95 @@
  * Copyright 2026 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
  *
- * The expand/collapse state every feed-style renderer shares (FST-12):
- * a group, turn summary or hidden run expands into its children on click;
- * a clamped output's `… +N lines` toggles the full text.
+ * The expand/collapse state every feed-style renderer shares: the expansion
+ * ladder of FST-24. Every item steps
+ *
+ *   0 rest     as the level shows it (clamped output, one-line group);
+ *   1 open     the full text / output / diff, a group's members, a
+ *              pipeline's stages;
+ *   2 details  the facts panel (`DetailPanel`, FST-25);
+ *   3 raw      the raw wire event(s) (`RawEvent`).
+ *
+ * The round-1/2 API maps onto the ladder: `isExpanded` and `isFull` are
+ * "level ≥ 1" (a group's members and a text's `… +N lines` are both step
+ * 1), `toggle` and `toggleFull` go 0 ⇄ 1 (from 2 or 3 they collapse to 0).
+ * Keyboard (FeedLadder.tsx): Enter / Space on the row's disclosure steps,
+ * Escape on the row collapses to 0.
  */
 
 import { createSignal } from 'solid-js';
 
 import type { FeedItem } from './model';
 
+/** The ladder's steps (FST-24). */
+export type ExpansionLevel = 0 | 1 | 2 | 3;
+
+export const LEVEL_NAMES = ['rest', 'open', 'details', 'raw'] as const;
+
 export interface Expansion {
-  /** Whether an item's children are shown (group, summary, hidden). */
+  /** The item's step on the ladder (0 when never touched). */
+  level(id: string): ExpansionLevel;
+  setLevel(id: string, level: number): void;
+  /** One step forward; from 3 back to 0. */
+  step(id: string): void;
+  /** Whether an item's children are shown (group, summary, hidden): level ≥ 1. */
   isExpanded(id: string): boolean;
+  /** 0 → 1, else → 0. */
   toggle(id: string): void;
-  /** Whether an item's text is shown in full (its `+N lines` toggled). */
+  /** Whether an item's text is shown in full (its `+N lines` toggled): level ≥ 1. */
   isFull(id: string): boolean;
+  /** Same as `toggle` (one ladder). */
   toggleFull(id: string): void;
-  /** Expand every expandable item in the tree (and show every text in full when `full`). */
+  /** Open (level ≥ 1) every expandable item in the tree, and every clamped text when `full`. */
   expandAll(items: readonly FeedItem[], full?: boolean): void;
   collapseAll(): void;
 }
 
-/** A fresh expansion state (one per rendered feed); nothing expanded. */
+const clampLevel = (n: number): ExpansionLevel =>
+  (Number.isFinite(n) ? Math.min(3, Math.max(0, Math.trunc(n))) : 0) as ExpansionLevel;
+
+/** A fresh expansion state (one per rendered feed); everything at rest. */
 export function createExpansion(): Expansion {
-  const [expanded, setExpanded] = createSignal<ReadonlySet<string>>(new Set());
-  const [full, setFull] = createSignal<ReadonlySet<string>>(new Set());
-  const flip = (set: ReadonlySet<string>, id: string) => {
-    const next = new Set(set);
-    if (next.has(id)) next.delete(id);
-    else next.add(id);
-    return next;
-  };
+  const [levels, setLevels] = createSignal<ReadonlyMap<string, ExpansionLevel>>(new Map());
+  const level = (id: string): ExpansionLevel => levels().get(id) ?? 0;
+  const setLevel = (id: string, n: number) =>
+    setLevels(map => {
+      const next = new Map(map);
+      const value = clampLevel(n);
+      if (value === 0) next.delete(id);
+      else next.set(id, value);
+      return next;
+    });
+  const toggle = (id: string) => setLevel(id, level(id) === 0 ? 1 : 0);
   return {
-    isExpanded: id => expanded().has(id),
-    toggle: id => setExpanded(set => flip(set, id)),
-    isFull: id => full().has(id),
-    toggleFull: id => setFull(set => flip(set, id)),
+    level,
+    setLevel,
+    step: id => setLevel(id, (level(id) + 1) % 4),
+    isExpanded: id => level(id) >= 1,
+    toggle,
+    isFull: id => level(id) >= 1,
+    toggleFull: toggle,
     expandAll: (items, showFull = false) => {
-      const groups = new Set<string>();
-      const texts = new Set<string>();
+      const next = new Map<string, ExpansionLevel>();
       const walk = (list: readonly FeedItem[]) => {
         for (const item of list) {
-          if (item.children.length) groups.add(item.id);
-          if (item.moreLines > 0) texts.add(item.id);
+          if (item.children.length || (showFull && item.moreLines > 0)) {
+            next.set(item.id, Math.max(1, level(item.id)) as ExpansionLevel);
+          }
           walk(item.children);
         }
       };
       walk(items);
-      setExpanded(groups);
-      if (showFull) setFull(texts);
+      setLevels(next);
     },
-    collapseAll: () => {
-      setExpanded(new Set<string>());
-      setFull(new Set<string>());
-    },
+    collapseAll: () => setLevels(new Map()),
   };
 }
 
 /** Alias for components: `const expansion = useExpansion();`. */
 export const useExpansion = createExpansion;
 
-/** The lines an item shows now: clamped, or all of them once its `+N lines` is toggled. */
+/** The lines an item shows now: clamped, or all of them once it is open (level ≥ 1). */
 export function shownLines(
   item: FeedItem,
   expansion: Expansion,

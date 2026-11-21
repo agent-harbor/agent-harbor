@@ -4,20 +4,42 @@
  *
  * The feed-style prototypes' tokens (specs/Design-System/WebUI/feed-styles.md
  * §1.1, FST-2/FST-3), scoped to the prototype frame ([data-feed-proto]).
- * OKLCH, one lightness per theme so the hues read equally strong:
- *   dark:  L 0.78 C 0.13 (operators' second tier L 0.68);
- *   light: L 0.52 C 0.15 (operators' second tier L 0.42 — FST-3 says +0.10,
- *          but L 0.62 is only 3.2–3.9:1 on white, below the 4.5:1 FST-2
- *          asks of name text, so the second tier goes darker instead).
- * Contrast as text on --surface-page (computed, sRGB-clipped):
- *   dark  #05070d: self 9.8, agent 10.1, subagent 9.6, system 10.1,
- *                  operator-0..3 9.5/9.5/10.7/10.3, operator-4..7 6.6/6.6/7.5/7.2;
- *   light #ffffff: self 5.6, agent 5.5, subagent 5.9, system 5.5,
- *                  operator-0..3 6.0/6.0/4.8/5.3, operator-4..7 9.2/9.2/7.1/8.2;
- *   diff text: add 11.4 / 5.5, del 8.5 / 6.1 (dark / light).
- * Hues avoid the status hues (success ~145, active ~50, warning ~90, error
- * ~25) and the brand cyan (~200); operator hue 115 (olive) replaced 228,
- * which read as the brand cyan in dark and as self's blue in light.
+ *
+ * Author palette (round 3, iteration 2). Rules:
+ *  - no author hue within ~25° of a status hue (error ~25, running ~50,
+ *    warning ~90, success ~145) or the brand cyan (~200): the chromatic
+ *    authors live in 230..355;
+ *  - self, the sub-agent and operator-0..3 pairwise ΔE OK ≥ 0.08 in each
+ *    theme; operators are told apart by hue AND lightness tier, since five
+ *    chromatic hues do not fit 230..355 at one lightness;
+ *  - the sub-agent is desaturated (C 0.05, a greyed violet): it always
+ *    carries its own model mark and a dashed rail, which frees the violet
+ *    band for operators;
+ *  - name text ≥ 4.5:1 on --surface-page.
+ * Operators take index fnv1a(id) % 4 (the next free one on a collision),
+ * so the first four operators of a session use 0..3; 4..7 (the same hues
+ * at the other lightness) only serve a fifth operator and up (model.ts).
+ *
+ *               hue  dark L/C    light L/C   contrast d/l   name
+ *   self        262  0.78/0.13   0.52/0.15    9.8 / 5.6     blue (the viewer)
+ *   agent       250  0.78/0.03   0.52/0.03   10.1 / 5.5     grey-blue
+ *   subagent    290  0.74/0.05   0.48/0.05    8.6 / 6.6     greyed violet
+ *   system        -  0.78/0      0.52/0      10.1 / 5.5     grey
+ *   operator-0  350  0.76/0.15   0.54/0.18    8.8 / 5.6     rose
+ *   operator-1  312  0.72/0.17   0.48/0.19    7.6 / 7.3     orchid
+ *   operator-2  295  0.87/0.07   0.40/0.15   13.4 / 9.9     lilac (pale / deep)
+ *   operator-3  235  0.70/0.11   0.44/0.09    7.7 / 7.6     steel blue
+ *   operator-4  350  0.64/0.15   0.42/0.15    5.5 / 9.2
+ *   operator-5  312  0.62/0.16   0.32/0.13    5.1 / 13.5
+ *   operator-6  290  0.66/0.13   0.56/0.13    6.2 / 4.9
+ *   operator-7  235  0.58/0.09   0.34/0.07    4.8 / 11.6
+ * Min ΔE OK over {self, subagent, operator-0..3}: dark 0.098 (self ~
+ * subagent), light 0.084 (subagent ~ operator-3); every operator-0..3 pair
+ * ≥ 0.11 (dark) / 0.10 (light); rose ~ steel blue (the synthetic session's
+ * Bogdan ~ Alice) 0.23 / 0.25. Tier 4..7 vs self/subagent ≥ 0.08, among
+ * themselves ≥ 0.07. (sRGB contrast, OKLab ΔE; computed by script.)
+ * Retired: olive 115 (read as warning beside the question callout), violet
+ * 305 for the sub-agent, teal 175 (between success and brand cyan).
  *
  * Tints: color-mix(in oklch, var(--author-x) 6%, transparent) and so on
  * (≤ 8 % behind text, FEED-8; 14 % for a person mark's disc, FST-10).
@@ -27,16 +49,16 @@
 [data-feed-proto] {
   --author-self: oklch(0.78 0.13 262);
   --author-agent: oklch(0.78 0.03 250);
-  --author-subagent: oklch(0.78 0.13 305);
+  --author-subagent: oklch(0.74 0.05 290);
   --author-system: oklch(0.78 0 0);
-  --author-operator-0: oklch(0.78 0.13 345);
-  --author-operator-1: oklch(0.78 0.13 325);
-  --author-operator-2: oklch(0.78 0.13 175);
-  --author-operator-3: oklch(0.78 0.13 115);
-  --author-operator-4: oklch(0.68 0.13 345);
-  --author-operator-5: oklch(0.68 0.13 325);
-  --author-operator-6: oklch(0.68 0.13 175);
-  --author-operator-7: oklch(0.68 0.13 115);
+  --author-operator-0: oklch(0.76 0.15 350);
+  --author-operator-1: oklch(0.72 0.17 312);
+  --author-operator-2: oklch(0.87 0.07 295);
+  --author-operator-3: oklch(0.7 0.11 235);
+  --author-operator-4: oklch(0.64 0.15 350);
+  --author-operator-5: oklch(0.62 0.16 312);
+  --author-operator-6: oklch(0.66 0.13 290);
+  --author-operator-7: oklch(0.58 0.09 235);
 
   /* Diffs: the status hues, a quiet background and a readable sign/text. */
   --proto-diff-add-fg: oklch(0.8 0.15 150);
@@ -59,16 +81,16 @@
 :root.light [data-feed-proto] {
   --author-self: oklch(0.52 0.15 262);
   --author-agent: oklch(0.52 0.03 250);
-  --author-subagent: oklch(0.52 0.15 305);
+  --author-subagent: oklch(0.48 0.05 290);
   --author-system: oklch(0.52 0 0);
-  --author-operator-0: oklch(0.52 0.15 345);
-  --author-operator-1: oklch(0.52 0.15 325);
-  --author-operator-2: oklch(0.52 0.15 175);
-  --author-operator-3: oklch(0.52 0.15 115);
-  --author-operator-4: oklch(0.42 0.15 345);
-  --author-operator-5: oklch(0.42 0.15 325);
-  --author-operator-6: oklch(0.42 0.15 175);
-  --author-operator-7: oklch(0.42 0.15 115);
+  --author-operator-0: oklch(0.54 0.18 350);
+  --author-operator-1: oklch(0.48 0.19 312);
+  --author-operator-2: oklch(0.4 0.15 295);
+  --author-operator-3: oklch(0.44 0.09 235);
+  --author-operator-4: oklch(0.42 0.15 350);
+  --author-operator-5: oklch(0.32 0.13 312);
+  --author-operator-6: oklch(0.56 0.13 290);
+  --author-operator-7: oklch(0.34 0.07 235);
 
   --proto-diff-add-fg: oklch(0.5 0.15 150);
   --proto-diff-add-bg: oklch(0.6 0.15 150 / 0.1);

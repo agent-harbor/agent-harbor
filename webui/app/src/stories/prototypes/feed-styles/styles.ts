@@ -31,6 +31,66 @@
  *    `authorTint` (marks.tsx) for authors, and only tokens (no raw hex)
  *    so dark and light both work;
  *  - logs nothing to the console.
+ *
+ * Round 3 (feed-styles.md §0, FST-21..28): times, the expansion ladder,
+ * pipelines. Building blocks: `FeedTime` (FeedTime.tsx), `FeedDisclosure`,
+ * `FeedLadder`, `feedRowProps` (FeedLadder.tsx), `DetailPanel`, `RawEvent`,
+ * `PipelineView`; their look is set by the `--fd-*` variables of
+ * feed-detail.css, which a style overrides on its scroller. A renderer
+ *  - spreads `feedRowProps(item, expansion)` on the outermost element of
+ *    every row (members too): `data-feed-row`, `data-row-id`,
+ *    `data-row-kind`, `data-fd-level` (the row's ladder step 0..3),
+ *    `data-pipeline` (`wire` | `parsed`, on rows with `item.pipeline`), and
+ *    Escape collapsing the row;
+ *  - gives every row a disclosure button carrying `data-fd-disclosure`
+ *    (`FeedDisclosure`) that steps the ladder: 0 rest → 1 open (full text,
+ *    output, diff, members, pipeline stages; `expansion.isFull` /
+ *    `isExpanded`) → 2 details (`DetailPanel`) → 3 raw (`RawEvent`) → 0.
+ *    The button makes the row focusable, so `:focus-within` reveals its
+ *    time; a row without one needs `tabindex="0"`;
+ *  - renders `FeedTime` on every row that has a time, `newest` on the row
+ *    whose id is `newestItemId(props.items)` (always visible; the others
+ *    on hover / focus, in a slot that exists at rest: no layout shift);
+ *  - renders `FeedLadder` (or the blocks themselves) under the row for
+ *    levels 1–3.
+ * The capture script (dc-fst/shoot-page.mjs) relies on exactly these
+ * attributes and test ids (`fd-time`, `fd-details`, `fd-raw`,
+ * `fd-pipeline`, `fd-pipeline-stage`), plus `data-pipeline-kind`
+ * (`pipeline` | `chain`), `data-pipeline-failed` and `data-pipeline-skipped`
+ * on pipeline rows (all from `feedRowProps`).
+ *
+ * Round 3, iteration 2 (shared fixes):
+ *  - The answer shown once. An answered question whose answer arrived as a
+ *    human input carries `question.answerText` (the text), `answeredBy`,
+ *    `answerItemId` (the user item carrying it) and `answerChoice` (the
+ *    index of the choice the answer picks, when one does); that user item
+ *    has `answerOf` = the question's id. A renderer shows the answer once:
+ *    inside the question (and skips or folds the `answerOf` user item —
+ *    its time and author are those of `answeredBy`), or as the user item
+ *    (and the question only says "answered by …"). `question.answer` stays
+ *    as an alias of `answerText`.
+ *  - A shell pipeline or chain is a `command` entry (`kind` and `category`
+ *    `command`, whatever its first stage is; production files `rg … | sort`
+ *    under `search`). Facts: `Entry: command · pipeline` / `· chain`.
+ *  - One byte format: `formatBytes` (model.ts, production's: `512B`,
+ *    `1.2KB`) everywhere — `sizeLabel`, stage rows, pipe labels, facts —
+ *    with the exact count (`exactBytes`) in the tooltip (`FeedFact.title`
+ *    for facts). `PipelineView` puts the bytes stage i wrote into stage i+1
+ *    ON THE PIPE (the stage table's pipe column, before the command; the
+ *    inline layout after `|`), and a stage's terminal output (the last
+ *    stage, or one before `&&` / `||` / `;`) at the row's end.
+ *  - Flat blocks: `DetailPanel`, `RawEvent` and the stage table have no card
+ *    of their own (a hairline above, a two-column definition list, long
+ *    values wrapped); `--fd-block-surface` / `--fd-block-border` /
+ *    `--fd-block-radius` / `--fd-block-pad` / `--fd-rule` /
+ *    `--fd-pre-surface` re-add a surface (feed-detail.css).
+ *  - FST-8 reachable: on a row that shows a model mark, `FeedDisclosure`'s
+ *    accessible name adds the model's friendly name and its tooltip the
+ *    mark's tooltip (`disclosureText(item, level)` for a style's own button).
+ *  - Author palette re-planned (tokens.css): operators by hue and lightness
+ *    in 230..355, the sub-agent desaturated; operators take index
+ *    `fnv1a(id) % 4` first, so 4..7 only serve a fifth operator. Use
+ *    `authorColor` / `authorTint`; do not override `--author-*`.
  */
 
 import type { Component } from 'solid-js';
@@ -38,20 +98,14 @@ import type { Component } from 'solid-js';
 import type { Verbosity } from '@agent-harbor/webui-shared/lib/activity-presentation';
 
 import { ChatFeed } from './Chat';
-import { CompactLogFeed } from './CompactLog';
 import { CurrentFeed } from './Current';
 import { DocumentFeed } from './Document';
 import type { FeedItem } from './model';
 import type { Expansion } from './useExpansion';
 
-export type FeedStyleId = 'current' | 'compact-log' | 'chat' | 'document';
+export type FeedStyleId = 'current' | 'chat' | 'document';
 
-export const FEED_STYLE_IDS: readonly FeedStyleId[] = [
-  'current',
-  'compact-log',
-  'chat',
-  'document',
-];
+export const FEED_STYLE_IDS: readonly FeedStyleId[] = ['current', 'chat', 'document'];
 
 /** The session a feed shows, for the renderers that need more than the items (`current`). */
 export interface FeedSource {
@@ -70,6 +124,8 @@ export interface FeedRendererProps {
   /** The feed's expand/collapse state (one per rendered feed). */
   expansion: Expansion;
   source: FeedSource;
+  /** Open the RAW LLM view at a moment (the details panel's action; the page passes its own). */
+  onOpenInRawLlm?: ((atMs: number) => void) | undefined;
 }
 
 export const FEED_STYLES: Record<
@@ -77,7 +133,6 @@ export const FEED_STYLES: Record<
   { label: string; render: Component<FeedRendererProps> }
 > = {
   current: { label: 'Current (production)', render: CurrentFeed },
-  'compact-log': { label: 'Compact log (A)', render: CompactLogFeed },
   chat: { label: 'Chat (B)', render: ChatFeed },
   document: { label: 'Document (C)', render: DocumentFeed },
 };
