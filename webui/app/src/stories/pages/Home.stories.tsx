@@ -15,6 +15,7 @@
 
 import { createSignal } from 'solid-js';
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
+import { expect, userEvent, within } from 'storybook/test';
 
 import { AppFrame } from '../../components/layout/AppFrame';
 import type { ChangesApi } from '../../components/changes-sidebar/changes-api';
@@ -132,6 +133,20 @@ function manyInitiatives(n: number): Initiative[] {
 
 /** The app's start page: a new conversation (WHOME-AREQ1). */
 export const NewConversation: Story = { render: () => page() };
+
+/**
+ * The new conversation's Advanced Launch dialog, opened from the composer's
+ * ≡ button (the design review's `popups` group).
+ */
+export const AdvancedLaunchOpen: Story = {
+  render: () => page(),
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    await userEvent.click(await within(canvasElement).findByTestId('options-button'));
+    await expect(
+      await within(canvasElement.ownerDocument.body).findByTestId('launch-options-apply'),
+    ).toBeVisible();
+  },
+};
 
 /** A Manager conversation with turns from two forks (TDP-AREQ17). */
 export const Conversation: Story = { render: () => page({ conversationId: 'conv-areq-ledger' }) };
