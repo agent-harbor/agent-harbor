@@ -102,7 +102,9 @@ const LIST_CALL_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long past its own timeout a run may take to answer (the helper's
 /// Electron start-up and shutdown, the daemon's relay).
 const RUN_ANSWER_MARGIN: Duration = Duration::from_secs(120);
-/// How long a helper asked to stop has before it is killed.
+/// How long a helper asked to stop has before it is killed (after `SIGTERM`,
+/// Unix only).
+#[cfg(unix)]
 const HELPER_STOP_GRACE: Duration = Duration::from_secs(10);
 /// The exit status of `ah browser` when the profile already has an alive
 /// instance (`EX_TEMPFAIL`).
@@ -883,6 +885,8 @@ impl DaemonBrowserHosts {
         &self,
         caller: &BrowserHostCaller,
     ) -> std::result::Result<(tokio::process::Command, HelperKeyHandoff), BrowserHostError> {
+        // `mut` only for the Unix handoff below; a `cfg` would duplicate the binding.
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut command = self.command(caller);
         #[cfg(unix)]
         let handoff = ah_core::daemon_db_key_handoff::hand_daemon_database_key_to_child(
@@ -947,6 +951,8 @@ impl DaemonBrowserHosts {
         let mut child = command.args(args).spawn().map_err(|error| {
             BrowserHostError::Unavailable(format!("starting ah browser: {error}"))
         })?;
+        // Off Unix the handoff is `()` (`HelperKeyHandoff`); on Unix this drop closes our read end.
+        #[cfg_attr(not(unix), allow(dropping_copy_types))]
         drop(key_handoff);
         let (read_out, read_err) = read_helper_output(&mut child);
         let status = child.wait().await.map_err(|error| {
@@ -1209,6 +1215,8 @@ impl SessionBrowserHosts for DaemonBrowserHosts {
             .map_err(|error| {
                 BrowserHostError::Unavailable(format!("starting ah browser: {error}"))
             })?;
+        // Off Unix the handoff is `()` (`HelperKeyHandoff`); on Unix this drop closes our read end.
+        #[cfg_attr(not(unix), allow(dropping_copy_types))]
         drop(key_handoff);
         if let Some(mut stdin) = child.stdin.take() {
             stdin

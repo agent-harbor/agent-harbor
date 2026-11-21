@@ -962,11 +962,16 @@ enum ExecutionTarget {
 struct StdioTarget {
     /// What the server's `ah extensions connector-call` runs, planned from
     /// this server's own Extension store.
+    // Read only by `stdio_attempt`'s Unix body; off Unix the call is refused as
+    // `NotSent`, but the target is still planned so a connector that cannot be
+    // planned is refused (`422`) before anything is claimed, as on Unix.
+    #[cfg_attr(not(unix), allow(dead_code))]
     plan: ApprovedCallPlan,
     /// The tool's rule declares the connector's server idempotent for it.
     idempotent: bool,
     /// Where each attempt's run directory is made: `calls/` inside the
-    /// connector proposal directory ([`stdio_run_dir`]).
+    /// connector proposal directory (`stdio_run_dir`, Unix only).
+    #[cfg_attr(not(unix), allow(dead_code))] // as `plan`
     calls_dir: PathBuf,
 }
 
@@ -1270,17 +1275,15 @@ const STDIO_CALLS_DIR_NAME: &str = "calls";
 /// Agent Harbor home, which a session can reach. The call's own sandbox hides
 /// the directory too, and carries the run directory, its only writable mount,
 /// across that cover.
+///
+/// Unix only, like its one caller, `stdio_attempt`'s sandboxed body.
+#[cfg(unix)]
 fn stdio_run_dir(base: &FsPath) -> std::io::Result<PathBuf> {
+    use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
     let dir = base.join(uuid::Uuid::new_v4().to_string());
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
-        std::fs::DirBuilder::new().mode(0o700).recursive(true).create(base)?;
-        std::fs::set_permissions(base, std::fs::Permissions::from_mode(0o700))?;
-        std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
-    }
-    #[cfg(not(unix))]
-    std::fs::create_dir_all(&dir)?;
+    std::fs::DirBuilder::new().mode(0o700).recursive(true).create(base)?;
+    std::fs::set_permissions(base, std::fs::Permissions::from_mode(0o700))?;
+    std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
     Ok(dir)
 }
 
