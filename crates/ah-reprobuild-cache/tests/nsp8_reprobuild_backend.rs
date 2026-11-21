@@ -32,7 +32,7 @@
 mod support;
 
 use ah_cache_algebra::conformance::{CheckOutcome, ConformanceReport, ProcessFactory, checks, run};
-use ah_cache_algebra::protocol::CacheMode;
+use ah_cache_algebra::protocol::{CacheMode, SCHEMA_VERSION};
 use ah_reprobuild_cache::declaration::{DeclarationWork, declare_cache_mode};
 use ah_reprobuild_cache::repro::ReproCli;
 use std::collections::BTreeMap;
@@ -224,7 +224,7 @@ fn e2e_nsp8_reprobuild_backend_passes_the_cache_algebra_conformance_suite() {
         &work.path().join("suite-composable"),
     );
     log.line(report_text(&composable));
-    let expected = checks::for_mode(CacheMode::Composable);
+    let expected = checks::expected(CacheMode::Composable, SCHEMA_VERSION, false);
     assert_eq!(
         composable.backend.as_ref().map(|b| (b.name.as_str(), b.mode)),
         Some(("reprobuild", CacheMode::Composable)),
@@ -239,9 +239,11 @@ fn e2e_nsp8_reprobuild_backend_passes_the_cache_algebra_conformance_suite() {
     );
     assert_eq!(
         expected.len(),
-        14,
-        "the composable suite has fourteen cases"
+        18,
+        "the composable suite of revision 3 over a fixture without a path subset has eighteen \
+         cases"
     );
+    assert_eq!(composable.expected, expected);
     assert!(
         composable.passed(),
         "the suite fails the backend:\n{}",
@@ -266,7 +268,7 @@ fn e2e_nsp8_reprobuild_backend_passes_the_cache_algebra_conformance_suite() {
     log.line(report_text(&whole));
     assert_eq!(
         whole.checks.len(),
-        checks::for_mode(CacheMode::WholeWorkspace).len(),
+        checks::expected(CacheMode::WholeWorkspace, SCHEMA_VERSION, false).len(),
         "{}",
         report_text(&whole)
     );
@@ -338,7 +340,7 @@ fn e2e_nsp8_path_dependent_project_cannot_declare_composable() {
     log.line(report_text(&report));
     assert_eq!(
         report.checks.len(),
-        checks::for_mode(CacheMode::Composable).len(),
+        checks::expected(CacheMode::Composable, SCHEMA_VERSION, false).len(),
         "vacuity: the suite ran its full case count\n{}",
         report_text(&report)
     );

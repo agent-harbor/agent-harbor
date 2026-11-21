@@ -18,6 +18,10 @@
 //! The Manager's decision is delivered back into the leaf, typed into its
 //! terminal, and the leaf runs its second turn.
 //!
+//! The same case runs again in the `ah` UI style, where the Manager is the
+//! long-lived ACP host on claude-code-acp (`FM-AREQ37`). The leaf stays a
+//! native TUI session in both runs.
+//!
 //! Case 1 is an ended turn, continued. The cases of a blocking question and a
 //! permission request are not here yet:
 //! - a task-launched session, the only kind that carries the Manager's
@@ -52,7 +56,7 @@ use acp_client_runs_scenario::agent_types::AgentType;
 use acp_client_runs_scenario::orchestrator::TestOrchestrator;
 use acp_client_runs_scenario::workspace_binaries::{resolve_or_build_binary, workspace_root};
 use ah_core::agent_selection::ManagerAgentChoice;
-use ah_domain_types::AgentSoftware;
+use ah_domain_types::{AgentSoftware, AgentUiStyle};
 use ah_manager_agent::seed::JournalWindow;
 use ah_manager_agent::spawn::ManagerContextSource;
 use ah_rest_server::cache_warmth::ManualWarmthClock;
@@ -251,6 +255,38 @@ where
     }
 }
 
+/// How the server makes the Manager's sessions (`specs/Manager-Agent.md`
+/// § Mechanism selection follows the session UI style).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ManagerUi {
+    /// The default UI style: native TUI Claude Code on the proxy-fed
+    /// baseline.
+    Native,
+    /// The `ah` UI style: the long-lived ACP host, running claude-code-acp.
+    Acp,
+}
+
+/// Run `body` on a thread with the entrypoint stack, in a runtime whose
+/// workers have it too.
+///
+/// The in-process server is built on this thread, and in an unoptimized
+/// build its router's layer stack (`Server::build_app`) moves the whole
+/// service by value through each layer: it overflows a test thread's default
+/// 2 MiB stack
+/// (`issues/2026-11-21-rest-task-harness-tests-overflow-their-stack-in-the-servers-router-layering.org`).
+fn on_entrypoint_stack(ui: ManagerUi) -> Result<()> {
+    ah_core::async_entrypoint::run_on_entrypoint_stack("manager-full-loop", move || {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .thread_stack_size(ah_core::async_entrypoint::ENTRYPOINT_STACK_BYTES)
+            .enable_all()
+            .build()
+            .context("build the test's runtime")?
+            .block_on(Box::pin(ended_turn_continued(ui)))
+    })
+    .context("start the test's thread")?
+}
+
 /// Case 1: the leaf ends its first turn, the native Manager continues it,
 /// and the leaf runs its second turn with the Manager's instruction. The
 /// Manager's sessions are the baseline's start, with its evaluation fork
@@ -260,26 +296,31 @@ where
 /// @spec specs/Manager-Agent.md#mechanism-selection-follows-the-session-ui-style
 #[test]
 fn an_ended_turn_is_continued_by_the_native_manager() -> Result<()> {
-    // The in-process server is built on this thread, and in an unoptimized
-    // build its router's layer stack (`Server::build_app`) moves the whole
-    // service by value through each layer: it overflows a test thread's
-    // default 2 MiB stack. The loop therefore runs on a thread with the
-    // entrypoint stack, and so do the runtime's workers.
-    ah_core::async_entrypoint::run_on_entrypoint_stack("manager-full-loop", || {
-        tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(4)
-            .thread_stack_size(ah_core::async_entrypoint::ENTRYPOINT_STACK_BYTES)
-            .enable_all()
-            .build()
-            .context("build the test's runtime")?
-            .block_on(Box::pin(ended_turn_continued()))
-    })
-    .context("start the test's thread")?
+    on_entrypoint_stack(ManagerUi::Native)
 }
 
-/// The body of [`an_ended_turn_is_continued_by_the_native_manager`].
-async fn ended_turn_continued() -> Result<()> {
+/// Case 1 in the ACP mode: the same leaf, but the server's UI style is `ah`,
+/// so the Manager is the long-lived ACP host on claude-code-acp. The host
+/// holds the baseline in one process and forks it with `session/fork`. Its
+/// Manager session and forks are recorded the same way, so the nesting is
+/// asserted the same way.
+///
+/// @tag inbox-prioritization
+/// @spec specs/Manager-Agent.md#the-long-lived-acp-agent-host
+#[test]
+#[ignore = "claude-code-acp refuses its capture proxy's CA: \
+            issues/2026-11-21-the-acp-mode-managers-claude-code-acp-refuses-its-capture-proxys-ca.org"]
+fn an_ended_turn_is_continued_by_the_acp_manager() -> Result<()> {
+    on_entrypoint_stack(ManagerUi::Acp)
+}
+
+/// The body of both cases.
+async fn ended_turn_continued(ui: ManagerUi) -> Result<()> {
     let claude = require_binary("claude")?;
+    let acp_command = match ui {
+        ManagerUi::Native => None,
+        ManagerUi::Acp => Some(path(&require_binary("claude-code-acp")?)),
+    };
     let proxy_bin = resolve_or_build_binary("llm-api-proxy").context("the llm-api-proxy binary")?;
     let temp = tempfile::Builder::new().prefix("manager-full-loop-").tempdir()?;
     let dir = temp.path().to_path_buf();
@@ -407,7 +448,12 @@ async fn ended_turn_continued() -> Result<()> {
         // a failure.
         .preserve_ah_home()
         .server_config(move |config| {
-            // The native Manager on Claude Code, in the default UI style.
+            // The Manager on Claude Code: in the default UI style its native
+            // TUI, in the `ah` style claude-code-acp under the ACP host.
+            if let Some(command) = &acp_command {
+                config.manager_agent_ui_style = AgentUiStyle::Ah;
+                config.manager_acp_command = Some(command.clone());
+            }
             config.manager_agent = Some(Ok(ManagerAgentChoice {
                 agent: AgentSoftware::Claude,
                 model: Some(MODEL.to_string()),

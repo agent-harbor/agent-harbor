@@ -20,7 +20,7 @@
 
 use ah_domain_types::egress_host::{SealedCredentialShape, credential_release_hosts};
 use ah_extensions::builtin::InstalledWithBuiltins;
-use ah_extensions::schema::{CredentialKind, ExtraManifest};
+use ah_extensions::schema::ExtraManifest;
 use ah_rest_api_contract::connector_catalog::{
     CredentialOAuthStatus, CredentialVaultState, DeclaredCredentialState, DeclaredCredentialStatus,
     ExtensionCredentialStatusResponse,
@@ -48,15 +48,6 @@ fn is_extension_name(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
-/// The manifest spelling of a credential kind.
-fn kind_name(kind: CredentialKind) -> &'static str {
-    match kind {
-        CredentialKind::ApiKey => "api_key",
-        CredentialKind::OauthSubscription => "oauth_subscription",
-        CredentialKind::BearerToken => "bearer_token",
-    }
-}
-
 /// The status of one matched vault entry: its service, its OAuth facts and,
 /// for a connector, the hosts the broker would release it to.
 fn sealed_status(
@@ -74,7 +65,7 @@ fn sealed_status(
     };
     DeclaredCredentialStatus {
         name: declared.name.clone(),
-        kind: kind_name(declared.kind).to_string(),
+        kind: declared.kind.as_str().to_string(),
         state: DeclaredCredentialState::Sealed,
         service: Some(entry.service.clone()),
         oauth: entry.oauth.as_ref().map(|oauth| CredentialOAuthStatus {
@@ -130,7 +121,7 @@ pub fn credential_status(
         .map(|declared| {
             let unmatched = |state| DeclaredCredentialStatus {
                 name: declared.name.clone(),
-                kind: kind_name(declared.kind).to_string(),
+                kind: declared.kind.as_str().to_string(),
                 state,
                 service: None,
                 oauth: None,
