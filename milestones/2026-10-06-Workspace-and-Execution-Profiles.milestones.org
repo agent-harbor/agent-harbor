@@ -759,6 +759,65 @@
     - =specs/Sandboxing/Sandbox-Spec.md= (=FilesystemPolicy= is spec-only, path-class row of the capability matrix, SBP-M4's "measure" cells).
     - =milestones/Session-Starting-Points.plan.org= audit of partial milestones (M7, M8, M15, M23, M52).
 
+** WA3e: Interpose keeps every mutation in the branch, with or without a branch view
+   :PROPERTIES:
+   :status: in_progress
+   :depends_on: WA3
+   :complexity: large
+   :requires: os.linux
+   :END:
+
+   Operator decisions D5 (a) (Zahary Karadjov, 2026-11-21): on Linux the
+   AgentHarborFS branch view is an optional safety net, and anything unhooked
+   is refused rather than reaching the baseline
+   (=specs/AgentHarborFS/AgentHarborFS-Persistence.md= § The interpose
+   transport, item 2). And (same day): interpose is a thin layer over the
+   shared core, so every backstore mode (HostFs, InMemory, Persistent) keeps
+   every mutation in the branch exactly as FUSE, FSKit and WinFsp do; the
+   write-through paths are fixed, not disabled. The refusal of HostFs and
+   InMemory without a bind (=ERR baseline-unprotected=) was a temporary guard
+   while the fixes landed; it lands removed with them, so it never ships.
+
+   *Release concern (macOS).* =auto= picks interpose on macOS where FSKit is
+   not available, with a HostFs core and no bind, so the write-through
+   defects reach the baseline of every such macOS session until this
+   milestone's fixes are verified on a macOS host. *Windows* follows WA3d
+   (the Windows interpose parity work); the shared core fixes apply there too.
+
+   Issues: =issues/2026-11-21-the-interpose-shim-repeats-namespace-operations-on-the-baseline-without-a-branch-view.org=,
+   =issues/2026-11-21-linux-interpose-runs-only-over-a-fuse-branch-view.org=,
+   =issues/2026-11-21-agentharborfs-daemon-loses-its-refusal-reason-when-it-exits-at-startup.org=,
+   =issues/2026-11-21-a-hostfs-interpose-branch-lists-the-backstores-blobs-directory-after-a-hard-link.org=,
+   =issues/2026-11-21-over-the-fuse-branch-view-a-write-through-a-new-hard-link-to-a-baseline-file-is-not-seen-through-its-other-name.org=.
+
+*** Deliverables
+    - [X] The shim repeats a namespace operation on the caller's path only where that path is the bound path-mirrored upper (=mirror_to_host=); =renameat2= hooked.
+    - [X] The core never writes the workspace path: =mkdir= persists to the upper; =link= copies a lower-only file up and links the upper's copy, so both names share it; an open that may write copies the lower file up first; =O_CREAT= with a missing parent is =ENOENT= (no parent walk on the lower root); =chmod= and =utimensat= reach only the upper; an InMemory interpose core keeps a private on-disk upper; an empty backstore root yields no path.
+    - [X] Interpose without a branch view: exec of a workspace file runs a private copy of the branch's file (never staged in the branch), with the branch file's permission bits less set-user-ID, set-group-ID and sticky; a forked child reconnects; created files get =mode & ~umask=; directories of a store are served by the daemon through a placeholder descriptor.
+    - [X] macOS =renameatx_np= has a daemon handler (=RENAME_EXCL=; =RENAME_SWAP= refused).
+    - [ ] Supervisor FUSE probe; =execveat= on the core's descriptor (D5 item 2); static exec refused unless hybrid interception is armed; the remaining issues (=ld.so=/=dlopen=, =io_uring=, =/proc/self/fd= names, fortified =readlink=).
+    - [ ] Verified on a macOS host and a Windows host.
+    - [ ] CI runs the AgentHarborFS interpose suites on macOS and Windows: =agentharborfs-e2e-tests= and the =agentharborfs= =shared_fs_tests= are excluded from the PR unit shards (=RUST_TEST_UNIT_FILTER= in the Justfile excludes =package(agentharborfs-e2e-tests)=; =test-rust-unit-shard= runs =--lib= only, so =shared_fs_tests= under =tests/= never runs there). Windows CI's =test-rust-shard= runs both, but the mutation suite is Linux-only. Add a job on the =aarch64-darwin= runner pool that runs both, and macOS and Windows variants of the mutation suite (BSD =stat= and =touch= on macOS).
+    - [ ] The HostFs backstore keeps its content blobs apart from the path-mirrored upper, so a branch never lists =blobs= (issue above).
+    - [ ] A write through a new hard link to a baseline file is seen through its other name over the FUSE branch view too (issue above); then the mutation suite checks it through both names.
+
+*** Verification
+    - test_name: branch_mutations_never_reach_the_baseline
+      description: Edits, create (and a create under a missing directory, which fails), rm, mv, mkdir, rmdir, rm -r, links (a write through a new hard link to a baseline file in a subdirectory), chmod, utimes and exec in a branch, over interpose with no view and no sandbox (InMemory, HostFs, Persistent) and over the FUSE branch view; the baseline is unchanged byte for byte (kind, mode, content, modification time) and the branch shows every change.
+      file: crates/agentharborfs-e2e-tests/src/lib.rs
+      status: passing (Linux, 2026-11-21)
+    - test_name: interpose_end_to_end_file_operations
+      description: The interpose matrix (=interpose_end_to_end_*= in InMemory, HostFs and Persistent, and =remote_fs_*=) in its original backstore modes; formerly vacuous cases such as this one assert success.
+      file: crates/agentharborfs-e2e-tests/src/lib.rs
+      status: passing (Linux, 2026-11-21)
+    - test_name: test_namespace_ops
+      description: The agentharborfs shared file-system tests (=fs_test!=) over interpose (=case::interpose=, InMemory backstore), this one among them.
+      file: crates/agentharborfs/tests/shared_fs_tests.rs
+      status: passing (Linux, 2026-11-21)
+    - test_name: macOS and Windows runs
+      description: =agentharborfs-e2e-tests= and =shared_fs_tests= are excluded from the PR unit shards (=RUST_TEST_UNIT_FILTER=, =--lib=); they run in =just test-rust= / =test-rust-shard= (Windows CI) and on a macOS host by hand. The mutation suite is Linux-only (GNU coreutils); a macOS variant is pending.
+      status: pending
+
 ** WA4: Shared execution-profile schema and revisions
    :PROPERTIES:
    :status: completed

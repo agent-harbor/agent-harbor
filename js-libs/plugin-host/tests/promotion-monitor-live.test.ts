@@ -21,13 +21,23 @@
  *    computed for it (the capture's `index.json` `expected`, not this plugin's
  *    output), in promotion-status's urgency order, and every pull request it
  *    names as an `https` link with `data-ah-action="open-pr:<repo>"`; the
- *    frame carries `span: "row"`; the Session column shows "—" (owning
- *    sessions arrive in PMON-M3);
+ *    frame carries `span: "row"`; the Session column shows "—" (the plugin
+ *    has no read of the session list yet: PMON-M3's blocker);
  * 2. the plugin schedules its next read 10 min out (the header's
  *    `next <time datetime>`, which the poller's armed delay sets);
  * 3. a `plugin/options` line setting `refresh-interval = "1m"` reschedules it
  *    1 min out, in the same worker: no new `activate` (no loading frame), no
- *    new read (the refresh time unchanged).
+ *    new read (the refresh time unchanged);
+ * 4. (PMON-M3; its own test, "promotion-monitor inbox lines from the live
+ *    host", in a host started at a 1 h refresh interval) the host writes an `inbox/upsert` line for the
+ *    `promotion-monitor:promotion-needs` contribution per repository that
+ *    needs someone: one per repository promotion-status put in
+ *    anomaly-several-open, step5-owed or pr-closed-unmerged, and one per
+ *    pr-red repository whose quiet time passed (the capture has no head commit
+ *    date, so the branch age decides at the default 6 h; none for the 35
+ *    stale-stabilising rows, whose owners are unknown); `pr-red-quiet = "1m"`
+ *    raises every pr-red repository's item and `pr-red-quiet = "365d"`
+ *    retracts exactly those, with an `inbox/retract` line each, no new read.
  */
 
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
@@ -53,6 +63,7 @@ vi.setConfig({ testTimeout: 120_000 });
 
 const TENANT = 'tenant-live';
 const PANEL = 'promotion-monitor:promotions';
+const INBOX = 'promotion-monitor:promotion-needs';
 const FIXTURES = fileURLToPath(new URL('./fixtures/promotion-monitor', import.meta.url));
 const RECORDING_DIR = join(FIXTURES, 'live');
 const CLOCK_MS = Date.parse(
@@ -99,12 +110,16 @@ afterEach(() => {
 // ---- the live host ------------------------------------------------------------
 
 type WebFrame = { html: string; span?: unknown };
+type InboxLine =
+  | { op: 'upsert'; tenant?: string; item: Record<string, unknown> }
+  | { op: 'retract'; tenant?: string; itemId: string };
 
 /** The real `serve.ts` over the reference plugins, the monitor enabled for {@link TENANT}. */
 function serveMonitor(options: Record<string, unknown>): {
   child: ChildProcessWithoutNullStreams;
   web: WebFrame[];
   tui: string[];
+  inbox: InboxLine[];
   ready: Promise<void>;
   send: (msg: unknown) => void;
 } {
@@ -134,6 +149,7 @@ function serveMonitor(options: Record<string, unknown>): {
   child.stderr.on('data', (d: Buffer) => log(`stderr: ${d.toString().trimEnd()}`));
   const web: WebFrame[] = [];
   const tui: string[] = [];
+  const inbox: InboxLine[] = [];
   const ready = new Promise<void>((resolve, reject) => {
     child.on('exit', code => reject(new Error(`serve.ts exited with ${code} before ready`)));
     createInterface({ input: child.stdout }).on('line', line => {
@@ -147,6 +163,14 @@ function serveMonitor(options: Record<string, unknown>): {
         web.push({ html: String(msg.params['html']), span: msg.params['span'] });
       } else if (msg.params?.['contributionId'] === PANEL && msg.method === 'panel/tui/frame') {
         tui.push(String(msg.params['ansi']));
+      } else if (msg.params?.['contributionId'] === INBOX && msg.method === 'inbox/upsert') {
+        inbox.push({
+          op: 'upsert',
+          tenant: msg.tenant,
+          item: msg.params['item'] as Record<string, unknown>,
+        });
+      } else if (msg.params?.['contributionId'] === INBOX && msg.method === 'inbox/retract') {
+        inbox.push({ op: 'retract', tenant: msg.tenant, itemId: String(msg.params['itemId']) });
       } else if (msg.method === 'ready') {
         resolve();
       }
@@ -156,7 +180,7 @@ function serveMonitor(options: Record<string, unknown>): {
     log(`stdin: ${JSON.stringify(msg)}`);
     child.stdin.write(`${JSON.stringify(msg)}\n`);
   };
-  return { child, web, tui, ready, send };
+  return { child, web, tui, inbox, ready, send };
 }
 
 async function until(pred: () => boolean, what: string, ms = 90_000): Promise<void> {
@@ -230,7 +254,7 @@ describe('promotion-monitor panel renders on web', () => {
         ),
       );
     }
-    // The owning session is unknown until PMON-M3: "—", never "no session".
+    // The owning session is unknown (no sessions read yet): "—", never "no session".
     for (const r of rows) {
       expect(r.markup, r.repo).toContain('title="Owning sessions are not read yet">—</span>');
       expect(r.markup, r.repo).not.toContain('no session');
@@ -272,5 +296,106 @@ describe('promotion-monitor panel renders on web', () => {
     }
     // The TUI frame follows the same state (its minSize box: no box was reported).
     expect(host.tui.length).toBeGreaterThan(0);
+  });
+});
+
+describe('promotion-monitor inbox lines from the live host', () => {
+  it('upserts an item per repository that needs someone and retracts it when pr-red-quiet clears it', async () => {
+    const host = serveMonitor({ repos: REPOS, 'refresh-interval': '1h' });
+    await host.ready;
+    await until(() => host.web.some(loaded), 'the loaded web frame');
+
+    // 4. Inbox items (PMON-M3), expected from promotion-status's phases.
+    const inPhase = (...phases: string[]) =>
+      REPOS.filter(r => phases.includes(INDEX.expected[r]!.phase)).map(
+        r => `${INDEX.expected[r]!.phase}:${r}`,
+      );
+    const sessionFree = inPhase('anomaly-several-open', 'step5-owed', 'pr-closed-unmerged');
+    const redIds = inPhase('pr-red');
+    // Vacuity guard: the capture has items of both kinds to raise and to retract.
+    expect(sessionFree.length).toBeGreaterThanOrEqual(6);
+    expect(redIds.length).toBeGreaterThanOrEqual(10);
+    const upserted = (lines: InboxLine[]) =>
+      lines.flatMap(l => (l.op === 'upsert' ? [String(l.item['id'])] : []));
+    // The read's items are sent right after its frame, in one burst; then
+    // nothing more arrives (no further read at a 1 h interval).
+    await until(
+      () => sessionFree.every(id => upserted(host.inbox).includes(id)),
+      'the session-free items',
+      30_000,
+    );
+    await new Promise(r => setTimeout(r, 1000));
+    log(`inbox lines after the first read: ${JSON.stringify(host.inbox)}`);
+    const firstIds = upserted(host.inbox);
+    expect(host.inbox.every(l => l.op === 'upsert' && l.tenant === TENANT)).toBe(true);
+    expect(new Set(firstIds).size).toBe(firstIds.length);
+    // Every session-free condition's item, and no item but those and pr-red's
+    // (stale-stabilising waits for sessions to be known).
+    expect(firstIds.filter(id => !id.startsWith('pr-red:')).sort()).toEqual(
+      [...sessionFree].sort(),
+    );
+    expect(redIds).toEqual(expect.arrayContaining(firstIds.filter(id => id.startsWith('pr-red:'))));
+    expect(firstIds.some(id => id.startsWith('pr-red:'))).toBe(true);
+    for (const l of host.inbox) {
+      const item = (l as { item: Record<string, unknown> }).item;
+      const [condition, repo] = String(item['id']).split(':') as [string, string];
+      expect(item, String(item['id'])).toMatchObject({
+        kind: `promotion.${condition}`,
+        state: 'pending',
+      });
+      const href = String((item['actions'] as { href: string }[])[0]!.href);
+      const pr = INDEX.expected[repo]!.pr;
+      expect(href, String(item['id'])).toMatch(
+        pr === null
+          ? new RegExp(`^https://github\\.com/metacraft-labs/${repo}/`)
+          : new RegExp(`^https://github\\.com/metacraft-labs/${repo}/pull/${pr}$`),
+      );
+    }
+
+    // A 1-minute quiet time raises every red pull request's item, at once.
+    // The refresh interval stays 1 h so no timed read can stand in for the
+    // option applying live.
+    const sendQuiet = (quiet: string) =>
+      host.send({
+        method: 'plugin/options',
+        tenant: TENANT,
+        params: {
+          plugin: 'promotion-monitor',
+          tenant: TENANT,
+          options: { repos: REPOS, 'refresh-interval': '1h', 'pr-red-quiet': quiet },
+        },
+      });
+    const framesBeforeQuiet = host.web.length;
+    const raised = host.inbox.length;
+    sendQuiet('1m');
+    const missingRed = redIds.filter(id => !firstIds.includes(id));
+    await until(
+      () => upserted(host.inbox.slice(raised)).length >= missingRed.length,
+      'the pr-red items under a 1-minute quiet time',
+      30_000,
+    );
+    if (missingRed.length > 0) {
+      expect(upserted(host.inbox.slice(raised)).sort()).toEqual([...missingRed].sort());
+    }
+    const allIds = new Set(upserted(host.inbox));
+    expect([...allIds].sort()).toEqual([...sessionFree, ...redIds].sort());
+
+    // A one-year quiet time: every red pull request's item is retracted, the
+    // session-free ones stay.
+    const beforeRetract = host.inbox.length;
+    sendQuiet('365d');
+    await until(
+      () => host.inbox.length - beforeRetract >= redIds.length,
+      'the pr-red retractions under a one-year quiet time',
+      30_000,
+    );
+    const retracts = host.inbox.slice(beforeRetract);
+    log(`inbox lines after pr-red-quiet = 365d: ${JSON.stringify(retracts)}`);
+    expect(retracts.every(l => l.op === 'retract' && l.tenant === TENANT)).toBe(true);
+    expect(retracts.map(l => (l as { itemId: string }).itemId).sort()).toEqual([...redIds].sort());
+    // Neither change read GitHub again: every frame since keeps the first read's time.
+    for (const f of host.web.slice(framesBeforeQuiet)) {
+      expect(refreshedAt(f.html)).toBe(new Date(CLOCK_MS).toISOString());
+    }
   });
 });
