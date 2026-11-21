@@ -12,8 +12,11 @@
  * spend envelope and, on a pending card, **Approve & Execute** / **Reject
  * with Feedback** (operator decision Q).
  *
- * The catalog is read-only. Not built yet: the **Configure Credentials**
- * wizard (decisions H and F).
+ * Each connector card opens its **Configure Credentials** wizard
+ * (`components/portal/ConfigureCredentialsWizard.tsx`, decision H): the
+ * `ah credentials add` command of every declared credential and a Re-check
+ * that reloads the badge. The catalog is read-only and the page seals
+ * nothing.
  */
 
 import { createResource, createSignal, For, Show } from 'solid-js';
@@ -39,6 +42,7 @@ import {
   type GetExtensionCredentialStatus,
 } from '~/viewmodel/connector-credential-health-vm';
 import { ConnectorProposalCardView } from './ConnectorProposalCard';
+import { ConfigureCredentialsWizard } from '../portal/ConfigureCredentialsWizard';
 
 /** What the tab reads and sends; the default is the live REST client. */
 export interface DepartmentConnectorsTabServices extends DepartmentConnectorsServices {
@@ -91,7 +95,12 @@ const BADGE_CLASS: Record<CredentialHealthBadge, string> = {
 };
 
 /** The vault credential health badge, or why there is none. */
-function CredentialHealthView(props: { name: string; health: CredentialHealth | undefined }) {
+function CredentialHealthView(props: {
+  name: string;
+  health: CredentialHealth | undefined;
+  /** How many executor credentials the manifest declares (the status reports none). */
+  executorCredentials: number;
+}) {
   const badge = () => (props.health?.kind === 'badge' ? props.health.badge : undefined);
   const reason = () => (props.health?.kind === 'unavailable' ? props.health.reason : undefined);
   const rows = () =>
@@ -103,8 +112,17 @@ function CredentialHealthView(props: { name: string; health: CredentialHealth | 
       <Show when={props.health === undefined || props.health.kind === 'loading'}>
         <span class="text-muted">Checking credentials…</span>
       </Show>
-      <Show when={props.health?.kind === 'none-declared'}>
+      {/* The status lists session credentials only, so an empty answer is
+          "nothing to set up" only when no executor credential is declared
+          either (QuickBooks, operator option 4, declares only one). */}
+      <Show when={props.health?.kind === 'none-declared' && props.executorCredentials === 0}>
         <span class="text-muted">No credentials needed</span>
+      </Show>
+      <Show when={props.health?.kind === 'none-declared' && props.executorCredentials > 0}>
+        <span class="text-muted" data-testid={`credential-executor-only-${props.name}`}>
+          No session credentials; executor credentials to seal (status not reported): see Configure
+          Credentials
+        </span>
       </Show>
       <Show when={badge()}>
         {current => (
@@ -153,10 +171,11 @@ function ConnectorCardView(props: {
   getCredentialStatus: GetExtensionCredentialStatus;
 }) {
   const card = () => props.card;
-  const [health] = createResource(
+  const [health, { refetch }] = createResource(
     () => card().name,
     name => loadCredentialHealth(props.getCredentialStatus, name),
   );
+  const [wizardOpen, setWizardOpen] = createSignal(false);
   const mode = () => card().accessMode;
   const titleId = () => `connector-${card().name}-title`;
   return (
@@ -189,7 +208,30 @@ function ConnectorCardView(props: {
         </span>
       </div>
       <p class="mt-1 text-xs text-secondary">{card().description}</p>
-      <CredentialHealthView name={card().name} health={health()} />
+      <CredentialHealthView
+        name={card().name}
+        health={health.latest}
+        executorCredentials={card().executorCredentials.length}
+      />
+      <button
+        type="button"
+        class="mt-2 rounded border border-cyan-400/40 px-2 py-1 text-xs text-cyan-300 hover:bg-cyan-500/10 focus-visible:ring-2 focus-visible:ring-cyan-400"
+        aria-expanded={wizardOpen()}
+        aria-controls={`configure-credentials-${card().name}`}
+        onClick={() => setWizardOpen(open => !open)}
+        data-testid={`configure-credentials-open-${card().name}`}
+      >
+        Configure Credentials
+      </button>
+      <Show when={wizardOpen()}>
+        <ConfigureCredentialsWizard
+          card={card()}
+          health={health.latest}
+          rechecking={health.loading}
+          onRecheck={() => void refetch()}
+          onClose={() => setWizardOpen(false)}
+        />
+      </Show>
       <dl class="mt-2 space-y-1.5 text-xs">
         <div>
           <dt class="text-muted">Allowed egress hosts</dt>

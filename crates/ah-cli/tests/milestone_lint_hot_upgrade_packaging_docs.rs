@@ -177,6 +177,21 @@ fn known_platform_and_interpose_payloads_map_to_documented_components() {
     );
     assert_known_component("ah-migrate", "nix/packages.nix", "`ah-migrate`");
     for (component, source) in [
+        ("agentharborfs-fuse-host", "nix/packages.nix"),
+        ("agentharborfs-fuse-host-portable", "nix/packages.nix"),
+    ] {
+        assert_known_component(
+            component,
+            source,
+            "`agentharborfs-fuse` / `agentharborfs-fuse-host`",
+        );
+    }
+    assert_known_component(
+        "codex-code-mode-host",
+        "electron-app/electron-builder.yml",
+        "Bundled AI tools",
+    );
+    for (component, source) in [
         ("ah-background", "electron-app/electron-builder.yml"),
         ("ah-background.exe", "electron-app/electron-builder.yml"),
         ("ah-background-portable", "nix/packages.nix"),
@@ -836,7 +851,11 @@ fn requirement_for(component: &str) -> Option<ComponentRequirement> {
             canonical: "`ah-lib` runtime assets",
             aliases: &["`ah-lib` runtime assets"],
         },
-        "codex" | "codex-acp" => ComponentRequirement {
+        // `codex-code-mode-host` ships beside `codex` (the macOS app's
+        // cli/ payload) because codex spawns it from the directory of its own
+        // executable, so it shares the bundled AI tools row (Packaging.md,
+        // "macOS App Bundle Structure", "Bundled AI agents").
+        "codex" | "codex-acp" | "codex-code-mode-host" => ComponentRequirement {
             canonical: "Bundled AI tools",
             aliases: &["bundled ai tools", "`codex`, `codex-acp`"],
         },
@@ -844,10 +863,12 @@ fn requirement_for(component: &str) -> Option<ComponentRequirement> {
             canonical: "`claude-code-acp` and npm payload",
             aliases: &["`claude-code-acp`"],
         },
-        "agentharborfs-fuse" | "agentharborfs-fuse-musl" => ComponentRequirement {
-            canonical: "`agentharborfs-fuse` / `agentharborfs-fuse-host`",
-            aliases: &["`agentharborfs-fuse`"],
-        },
+        "agentharborfs-fuse" | "agentharborfs-fuse-musl" | "agentharborfs-fuse-host" => {
+            ComponentRequirement {
+                canonical: "`agentharborfs-fuse` / `agentharborfs-fuse-host`",
+                aliases: &["`agentharborfs-fuse`", "`agentharborfs-fuse-host`"],
+            }
+        }
         "agentharborfs-winfsp-host" => ComponentRequirement {
             canonical: "`agentharborfs-winfsp-host.exe`",
             aliases: &["`agentharborfs-winfsp-host.exe`"],

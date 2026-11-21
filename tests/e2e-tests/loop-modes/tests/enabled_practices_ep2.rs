@@ -964,7 +964,6 @@ impl ExecutorHub {
             .arg(root.join("enroll.pid"))
             .env_clear()
             .envs(h.t.agent_process_env(&executor_home, &executor_sockets))
-            .env("AH_INSECURE_TLS", "1")
             // The executor serves this test's workspace, where the placed
             // session runs (`specs/Executor-Enrollment.md` §6.9); by default
             // it would serve only its HOME.

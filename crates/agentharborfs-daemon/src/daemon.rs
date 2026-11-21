@@ -5799,6 +5799,47 @@ pub fn handle_client_connection_with_options(
                                     }
                                 }
                             }
+                            // macOS `renameatx_np(2)` (the shim's `renameatx_np`
+                            // hook; Apple's `rename(2)` man page,
+                            // <https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/rename.2.html>).
+                            // The shim resolves both paths. `RENAME_EXCL` fails
+                            // with EEXIST when the new name exists, checked and
+                            // applied under one core lock; `RENAME_SWAP` and any
+                            // other flag are not supported (ENOTSUP). The rename
+                            // itself is the core's, as for `renameat`, so it
+                            // lands in the branch.
+                            Request::RenameatxNp((_version, req)) => {
+                                const RENAME_SWAP: u32 = 0x0000_0002;
+                                const RENAME_EXCL: u32 = 0x0000_0004;
+                                let pid = get_client_pid_helper(&daemon, client_pid);
+                                let old_path = String::from_utf8_lossy(&req.old_path).to_string();
+                                let new_path = String::from_utf8_lossy(&req.new_path).to_string();
+                                let result = {
+                                    let daemon_guard = daemon.lock().unwrap();
+                                    let core = daemon_guard.core.lock().unwrap();
+                                    if req.flags & !(RENAME_SWAP | RENAME_EXCL) != 0
+                                        || req.flags & RENAME_SWAP != 0
+                                    {
+                                        Err(agentharborfs_core::error::FsError::Unsupported)
+                                    } else if req.flags & RENAME_EXCL != 0
+                                        && core.lstat(&pid, new_path.as_ref()).is_ok()
+                                    {
+                                        Err(agentharborfs_core::error::FsError::AlreadyExists)
+                                    } else {
+                                        core.rename(&pid, old_path.as_ref(), new_path.as_ref())
+                                    }
+                                };
+                                match result {
+                                    Ok(()) => send_response(&mut stream, &Response::renameatx_np()),
+                                    Err(e) => send_response(
+                                        &mut stream,
+                                        &Response::error(
+                                            format!("renameatx_np failed: {}", e),
+                                            Some(fs_error_to_errno(&e)),
+                                        ),
+                                    ),
+                                }
+                            }
                             Request::Link((_version, link_req)) => {
                                 let pid = get_client_pid_helper(&daemon, client_pid);
                                 let old_path =

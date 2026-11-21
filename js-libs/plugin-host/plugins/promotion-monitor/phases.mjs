@@ -111,6 +111,41 @@ export function checksOf(pr) {
 }
 
 /**
+ * The committer date of a pull request's head commit (ISO-8601), or null when
+ * the facts do not carry it (the recorded 2026-11-04 capture predates the
+ * field; see `REPO_FIELDS` in `github-graphql.mjs`).
+ *
+ * @param {any} pr a `PullRequest` node
+ * @returns {string | null}
+ */
+export function headCommittedAtOf(pr) {
+  const date = pr?.commits?.nodes?.[0]?.commit?.committedDate;
+  return typeof date === 'string' ? date : null;
+}
+
+/**
+ * How long a pull request's head has gone without a push, in hours: the age of
+ * its head commit's committer date, bounded by the date in its branch's name
+ * (a branch cut today from an older `agents` tip was pushed today, although its
+ * tip commit is days old: the same bound `tipAgeHours` uses). Null when the
+ * facts carry no head commit date, so the caller can tell "unknown" from "old".
+ *
+ * GitHub no longer serves a commit's push time (`Commit.pushedDate`), so the
+ * committer date is the closest the forge offers: a new commit pushed, or a
+ * rebase, sets it to the time of that work.
+ *
+ * @param {any} pr a `PullRequest` node
+ * @param {number} nowMs
+ * @returns {number | null}
+ */
+export function prQuietHours(pr, nowMs) {
+  const head = headCommittedAtOf(pr);
+  if (head === null) return null;
+  const branch = typeof pr?.headRefName === 'string' ? pr.headRefName : '';
+  return Math.min(hoursSince(head, nowMs), hoursSince(nameDate(branch), nowMs));
+}
+
+/**
  * The phase a single open pull request puts its repository in.
  *
  * @param {string | null} checks
@@ -178,6 +213,9 @@ export function classify(repo, facts, nowMs) {
           state: pr.state,
           url: pr.url,
           checks: checksOf(pr),
+          // Hours since the head's last push (null when the facts lack the
+          // head commit date); the inbox's pr-red condition waits on it.
+          quietHours: prQuietHours(pr, nowMs),
         },
       };
     });

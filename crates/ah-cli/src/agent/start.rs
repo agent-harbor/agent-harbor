@@ -19810,18 +19810,13 @@ pub(crate) async fn render_host_sse_session_events(
         base_url.trim_end_matches('/'),
         session_id
     );
-    // The same insecure-TLS toggle the rest of the in-VM pool honors —
-    // SC8 demos against the dev REST server use `AH_INSECURE_TLS=1`,
-    // and the SSE endpoint runs on the same listener as
-    // `vm-sessions/launch`, so reusing the toggle keeps the demo
-    // ergonomic without leaking the option into production builds.
-    // Trusts the CA the server's catalog entry names (`ca_cert_file`); the
-    // toggle below stays for dev servers and is off in production.
-    let mut builder = ah_rest_client::trust::client_builder(base_url)
+    // Trusts the CA the server's catalog entry names (`ca_cert_file`) and
+    // nothing else: there is no switch that turns certificate verification
+    // off (the former `AH_INSECURE_TLS` toggle was removed, operator decision
+    // 2026-11-21). A hub with an internal or self-signed certificate is
+    // trusted by registering its CA file in the catalog entry.
+    let builder = ah_rest_client::trust::client_builder(base_url)
         .connect_timeout(std::time::Duration::from_secs(5));
-    if std::env::var_os("AH_INSECURE_TLS").is_some() {
-        builder = builder.danger_accept_invalid_certs(true);
-    }
     let client = builder.build().context("build SSE reqwest client")?;
 
     tracing::debug!(url = %url, session_id, "SC8: opening host SSE session-events stream");
