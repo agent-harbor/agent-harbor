@@ -16,7 +16,7 @@
 
   #+begin_src sh
   printf 'void _start(void){ __asm__ volatile("mov $60,%%eax; xor %%edi,%%edi; syscall"); }\n' > np.c
-  cc -O1 -nostdlib -pie -fPIE -fno-stack-protector -o np np.c   # clang 21.1.7, codetracer-native-recorder dev shell
+  cc -O1 -nostdlib -pie -fPIE -fno-stack-protector -o np np.c   # clang 21.1.7, a native-code recorder's dev shell
   ./np;                  echo $?   # 139 (SIGSEGV)
   env -u LD_PRELOAD ./np; echo $?  # 0
   #+end_src
@@ -30,11 +30,10 @@
 
 * Impact
 
-  codetracer-native-recorder's premain tests rebuild their fixtures as
-  =-nostdlib -pie= and run them natively first.
-  =ct_cli/tests/test_premain_robust_list_exit_linux.nim= failed with "rl01
+  A native-code recorder's premain tests rebuild their fixtures as
+  =-nostdlib -pie= and run them natively first. One of them failed with "rl01
   exited 139 natively" when an agent ran it, and passed with =LD_PRELOAD=
-  unset (2026-11-08, codetracer-native-recorder =agents= f562b8b1b). The
+  unset (2026-11-08). The
   failure reads as a defect in the program under test.
 
 * Expected
