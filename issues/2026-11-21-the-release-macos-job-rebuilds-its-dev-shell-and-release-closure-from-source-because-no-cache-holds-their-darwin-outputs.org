@@ -1,0 +1,213 @@
+#+TITLE: The release macOS job rebuilds its dev shell and release closure from source because no cache holds their darwin outputs
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-21
+  :observed_in: release dry run 44885723023 (=agents= @ =cd3160e0325=), job "Build macOS app" on =m3-agent-harbor-002= (host =m3=), 08:52:36Z to 14:52:45Z on 2026-11-21; compared with dry run 44565465437 and Nix CI runs 44844931953 and 44907997388 on the same host
+  :area: =.github/workflows/nix-ci.yml= (=build-devshell=, =build-package=); =scripts/nix-pkg-build.sh= =build=; =.github/workflows/release.yml= =build-macos=; =nix/packages.nix= (=oq=, =rustWorkspaceSourceWithoutWebui=, =sandbox-tools-portable=, =onnxruntime-portable=); =nix/devshell.nix=; =scripts/lib/nix-gc-roots.sh=
+  :END:
+
+* Observed
+
+  "Build macOS app" passed in 360 min 9 s against its 480-minute
+  =timeout-minutes=. Two steps took 4 h 10 min of that:
+
+  | Step / phase                                                   | Start     | Duration     |
+  |----------------------------------------------------------------+-----------+--------------|
+  | Setup Nix: =nix print-dev-env .#default= (dev shell build)     | 08:53:59Z | 1 h 54 min 45 s |
+  | Setup Nix: activating the dev shell (direnv)                   | 10:48:44Z | 7 min 43 s   |
+  | Build Electron App (=just build-macos-electron-app=)           | 11:01:51Z | 2 h 07 min 20 s |
+  | Package macOS CLI tarball (=just package-macos-cli-tarball=)   | 13:27:42Z | 42 min 51 s  |
+
+** What Setup Nix built from source
+
+   The private Attic substituter was configured and answering: the substituter
+   preflight printed =OK= for it and for =cache.nixos.org=, it served 28 paths
+   (crate tarballs, =fuser-342cb46=) and =cache.nixos.org= served 118. The job
+   logged no substitution error. It still built 67 derivations. Nix prints
+   only when a build starts, so the end of each is bounded by the next
+   dependent's start or by =nix-shell-env= at 10:48:15Z:
+
+   | Derivation                                    | Started   | Duration (bound)                                    |
+   |-----------------------------------------------+-----------+-----------------------------------------------------|
+   | (evaluation, flake fetch of runquota/reprobuild) | 08:53:59Z | 6 min 41 s to the first copy                     |
+   | =ah-rust-workspace-src-no-webui=              | 09:00:40Z | at most 8 min (=oq= starts 09:08:39Z)                |
+   | 59 crate unpack derivations for the vendor dir (=windows-core-0.51.1= ... =ratatui-0.28.1=) | 09:01:42Z to 09:03:34Z | about 2 min together |
+   | =reprobuild-0.2.29= (the =repro-pin= flake input) | 09:05:13Z | not bounded; ended before 10:48:15Z              |
+   | =source= (=7307q78b...=)                      | 09:05:17Z | not bounded                                         |
+   | =packer-1.15.3-go-modules=                    | 09:06:19Z | up to 51 min 51 s (=packer= starts 09:58:10Z)       |
+   | =cargo-vendor-dir=                            | 09:06:20Z | up to 2 min 19 s (=oq= starts 09:08:39Z)            |
+   | =oq-0.1.0=                                    | 09:08:39Z | ended before 10:48:15Z; 39 min 40 s in dry run 44565465437 |
+   | =packer-1.15.3=                               | 09:58:10Z | up to 50 min 05 s                                   |
+   | =nix-shell-env=                               | 10:48:15Z | 29 s                                                |
+
+   The critical path is =packer-1.15.3-go-modules= then =packer-1.15.3=:
+   09:06:19Z to 10:48:15Z, 1 h 42 min, with =oq= built alongside. Between
+   10:30Z and 10:42Z the log prints =SQLite database ... is busy= sixteen
+   times (two more at 09:04Z), so another process on the host was using the same Nix store.
+
+** What Build Electron App spent 2 h 07 min on
+
+   | Phase                                                        | Start     | Duration     |
+   |--------------------------------------------------------------+-----------+--------------|
+   | WebUI build, =ah-lib= runtime staging                        | 11:01:51Z | 1 min 23 s   |
+   | =cargo build --release= (=ah-cli=, =ah-fs-snapshots-daemon=, =llm-api-proxy=, =ah-mcp-connector=, ...) | 11:03:14Z | 30 min 33 s |
+   | =cargo build --release --package ah-background=              | 11:33:48Z | 19 min 18 s  |
+   | bundled =oq= (=cargo install=, cached), CLI staging          | 11:53:07Z | 6 s          |
+   | evaluating =.#ai-coding-agents=                              | 11:53:28Z | 6 min 57 s   |
+   | building =ai-coding-agents= (no codex build; prebuilt 0.154.0) | 12:00:42Z | 2 min 14 s |
+   | evaluating =.#sandbox-tools-portable=                        | 12:03:15Z | 1 min 57 s   |
+   | building =sandbox-tools-portable=                            | 12:05:33Z | 21 min 53 s  |
+   | evaluating =.#onnxruntime-portable=                          | 12:27:30Z | 2 min 20 s   |
+   | building =onnxruntime-portable=                              | 12:30:08Z | 34 min 35 s  |
+   | FSKit extension                                              | 13:05:09Z | 1 min 38 s   |
+   | electron-builder (packaging; signing is a later step)        | 13:08:24Z | 47 s         |
+
+   No automatic GC ran in this step. The yarn install is a separate step
+   (10:56:30Z, 41 s). The Rust release builds take about 50 minutes, as in
+   earlier dry runs (24 + 14, 25 + 14 and 21 + 12 minutes,
+   resolved issue
+   =issues/2026-11-20-the-release-macos-job-hits-the-six-hour-default-limit-while-it-builds-codex-from-source.org=,
+   in git history). The rest is Nix: 11 min 14 s of flake evaluation, repeated
+   for each =nix build=, and 58 min 42 s building three derivations.
+
+   =sandbox-tools-portable= and =onnxruntime-portable= are =runCommand=
+   derivations that copy dylibs and run =install_name_tool= and =otool=. 22
+   and 35 minutes are far more than that work should take. The log prints
+   nothing during either build.
+
+   The next step built =onnxruntime-portable= again, the same
+   =ar5brwcad0zss5msmdjhv70djizn644k= derivation, from 13:30:30Z to
+   14:08:35Z. That run included 11 min 51 s waiting for the GC lock
+   (=running auto-GC to free 17322520576 bytes=, 13:45:02Z) and the
+   collection itself. The 13:04Z output was gone by 13:30Z.
+   =ah_nix_build_rooted= (=scripts/lib/nix-gc-roots.sh=) roots an output only
+   until the recipe that built it exits. =scripts/build-macos-electron-app.sh=
+   copies the output into =nix-out/onnxruntime/=, and that copy does not keep
+   the store path alive.
+
+** None of these outputs is in a binary cache
+
+   The checks below were run on 2026-11-21 after the job. The Attic results
+   are against =cache.metacraft-labs.com/metacraft-private-infrastructure=
+   with the read credential. As a positive control, a crate tarball the job
+   fetched from Attic (=k3njgpiq...-crate-arboard-3.6.1.tar.gz=) answers 200.
+
+   | Output (aarch64-darwin)                                | Attic | cache.nixos.org |
+   |--------------------------------------------------------+-------+-----------------|
+   | =0sr1rixx...-packer-1.15.3= (drv =dj5pc5nv...=, as built) | 404 | 404             |
+   | =fa7mqyb4...-ai-coding-agents=                         | 404   | 404             |
+   | =z9cjymfq...-sandbox-tools-portable=                   | 404   | 404             |
+   | =w15y3s0c...-onnxruntime-portable=                     | 404   | 404             |
+
+   =packer= is unfree (BUSL), so Hydra does not build it and =cache.nixos.org=
+   will never have it. The x86_64-linux =packer= from the same nixpkgs
+   (=77d8j82a...-packer-1.15.3=) *is* in Attic. The darwin one is not.
+
+   The m3 host had the whole darwin dev shell a few hours earlier. On Nix CI
+   run 44844931953, "Build devshell | aarch64-darwin" ran on
+   =m3-agent-harbor-002= at 02:24Z. Its Setup Nix built and copied nothing,
+   and finished in under two minutes. That commit, =18a942fc4364=, locks the
+   same nixpkgs (=549bd84d6279=), so the dev shell needed the same =packer=
+   derivation that the release rebuilt at 09:58Z. Between 02:24Z and 08:53Z
+   the host's store lost it.
+
+* Expected
+
+  - [[file:../specs/Packaging.md::17][specs/Packaging.md:17]] lists macOS
+    (.dmg app bundle, Homebrew) as an active platform. The release produces
+    it in =build-macos=, whose comment in =.github/workflows/release.yml=
+    gives the reasoning for =timeout-minutes: 480=. That budget assumes the
+    dev shell is substituted. A dev-shell rebuild costs 1 to 2 hours on this
+    host and eats the headroom.
+  - [[file:../specs/Packaging.md::805][specs/Packaging.md:805-811]] notes
+    that release jobs hold only the pull credential of the binary cache, so
+    whatever a release job needs from the cache must be published by a job
+    that holds the push credential. =tests/attic_workflow_contract.py= limits
+    =ATTIC_TOKEN= to the two =nix-ci.yml= publishers.
+  - The shared CI dev-env policy
+    (=metacraft-dev-guidelines/policies/ci-shared-dev-env.md= § 4.2, "Cache
+    substitution instead of rebuilds") says a realization published to the
+    shared binary cache is fetched rather than rebuilt on every other
+    machine, CI runners included. For the darwin dev shell's own inputs that
+    holds only while the outputs happen to survive in the host's local
+    store.
+  - =metacraft-dev-guidelines/policies/ci-workflow-standards.md= § "No CI on
+    =agents=" forbids running workflows on =agents=. The fix therefore cannot
+    be "build on every =agents= push". It has to come from the publishers that
+    already run (promotion PRs, =dev=), plus outputs that stay the same across
+    commits.
+
+* Cause
+
+  Known:
+  - *The dev-shell publisher pushes the wrong closure.* =nix-ci.yml=
+    "Build and push devshell to Attic" runs
+    =scripts/nix-pkg-build.sh build .#devShells.aarch64-darwin.default=. That
+    builds and pushes the =nix-shell= *output* and its runtime references. On
+    run 44907997388 that was =lf3vp9mv...-nix-shell=: "918 already cached".
+    Attic's narinfo for that path lists no =packer=, =oq=, =reprobuild= or
+    =ah-rust-workspace-src= reference. Those are build inputs of the shell,
+    and Setup Nix's =nix print-dev-env= needs them, but they are not in the
+    output's runtime closure. The job then substitutes the output from Attic
+    and builds none of the inputs. It reports "Built and pushed to Attic"
+    while publishing none of the inputs that a cold host needs.
+  - *No job publishes the macOS release closure.* =build-package= pushes
+    =.#packages.aarch64-darwin.default= (=ah-binary=) and =ah-agents=.
+    =ai-coding-agents=, =sandbox-tools-portable= and =onnxruntime-portable=
+    are built only inside =release.yml=, which holds the pull token.
+  - *=oq= changes with every commit to the Rust workspace.* =oq='s =src= is
+    =rustWorkspaceSourceWithoutWebui= (=nix/packages.nix=, "ordinary
+    workspace Rust packages", operator decision 2026-11-19). Its
+    =cargoLock= is the whole workspace lock, which is why the dev shell
+    builds 59 crate unpack derivations and a =cargo-vendor-dir=. The dev
+    shell includes =self'.packages.oq= (=nix/devshell.nix=). So the dev shell
+    of any commit that touches the Rust workspace needs a new =oq=. Even a
+    correct publisher on promotion PRs could not have cached the one for
+    =cd3160e0325=.
+  - *The m3 host's store keeps outputs only until the next auto-GC.* The
+    m3 runners share one Nix store. Nothing roots the dev shell's inputs or
+    the portable release outputs between jobs. =packer= was present at 02:24Z
+    and gone by 08:53Z. =onnxruntime-portable= was gone 26 minutes after it
+    was built.
+  - Nix CI's darwin =build-devshell= runs only on =pull_request= and
+    =merge_group= into =dev= (=if: github.event_name != 'push'=). On
+    2026-11-17 to 21 that meant the promotion PR =agents-to-dev-2026-10-29=,
+    most of whose runs were cancelled or failed.
+
+  Unknown:
+  - Why =sandbox-tools-portable= and =onnxruntime-portable= take 22 and 35
+    minutes. The =SQLite ... busy= warnings point to contention with the
+    other m3 runner, but that was not measured.
+  - What evicted =packer= between 02:24Z and 08:53Z: an auto-GC from a job on
+    either m3 runner, or the host's scheduled collection. The m3 host's GC
+    log was not read.
+  - Whether =reprobuild-0.2.29= (the =repro-pin= input) is published for
+    aarch64-darwin anywhere. Its output path was not evaluated.
+
+* Suggested direction
+
+  - Make the dev-shell publisher push what =nix print-dev-env= needs, not
+    just the shell output. For example, build and push
+    =.#devShells.<system>.default.inputDerivation= (or the closure of
+    =nix print-dev-env='s =nix-shell-env= derivation) in =nix-ci.yml=
+    "Build and push devshell to Attic", for both systems. Extend
+    =tests/attic_workflow_contract.py= to pin the installable, so the
+    publisher cannot regress to the output-only push.
+  - Push the macOS release closure from the darwin =build-package= leg:
+    =.#ai-coding-agents=, =.#sandbox-tools-portable= and
+    =.#onnxruntime-portable= for aarch64-darwin. None of them depends on
+    the workspace source, so a promotion-PR or =dev= build stays valid for
+    every later release dry run at the same nixpkgs.
+  - Take =oq= out of the per-commit set. Build the dev shell's =oq= from the
+    =agent-harbor/oq= revision that Cargo.lock pins (the =gitDeps= source
+    hash is already there), or from a fileset limited to what
+    =org-query-cli= compiles, instead of from the whole workspace source.
+    Then its output is reused until the pin moves. This revisits part of
+    the 2026-11-19 operator decision, so it needs the operator.
+  - Keep the release's own =onnxruntime-portable= alive across its recipes,
+    so =package-macos-cli-tarball= does not rebuild it. One way is to root
+    it for the job rather than for the recipe.
+  - Do not disable Nix's automatic GC on m3 to get past this. It is a shared
+    build host (shared agent instructions § Shared Build Hosts).

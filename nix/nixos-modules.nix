@@ -20,6 +20,8 @@
 # - checks.ah-oss-hub-appliance-eval-test: evaluation test of the OSS Hub appliance
 #   image configurations (nix/ah-oss-hub-images.nix), both architectures
 # - checks.ah-fleet-hub-volume-test: NixOS VM test of the hub's appliance mode (separate data volume)
+# - checks.ah-oss-hub-appliance-boot-test: NixOS VM test that boots the OSS Hub appliance
+#   configuration on a launcher's cloud-init document and a blank data volume
 
 { inputs, self, ... }:
 {
@@ -96,6 +98,16 @@
           # ah-fleet-hub-volume-eval-test). `just test-nixos-fleet-hub-volume`
           # runs the same test against a local build.
           ah-fleet-hub-volume-test = import ./nixos-modules/tests/ah-fleet-hub-volume-test.nix {
+            inherit pkgs system;
+            ahPackage = self'.packages.ah;
+          };
+        }
+        // pkgs.lib.optionalAttrs (self'.packages ? ah) {
+          # One-Click-Cloud-Launchers M6: the appliance configuration booted
+          # with cloud-init on the launchers' documents and a second disk (the
+          # evaluation counterpart is ah-oss-hub-appliance-eval-test).
+          # `just test-nixos-oss-hub-appliance` runs it against a local build.
+          ah-oss-hub-appliance-boot-test = import ./nixos-modules/tests/ah-oss-hub-appliance-boot-test.nix {
             inherit pkgs system;
             ahPackage = self'.packages.ah;
           };

@@ -205,8 +205,16 @@ pub fn data_volume_discovery_glob(platform: Platform) -> Option<&'static str> {
 /// Where the discovery-and-mount script is written in the guest.
 pub const VOLUME_MOUNT_SCRIPT_PATH: &str = "/etc/ah/ah-hub-volume-mount.sh";
 
-/// Where the unit that runs it is written in the guest.
-pub const VOLUME_MOUNT_UNIT_PATH: &str = "/etc/systemd/system/ah-hub-volume-mount.service";
+/// Where the unit that runs it is written in the guest. Not
+/// `/etc/systemd/system`: NixOS generates that directory read-only, so
+/// cloud-init's `write_files` fails there on the NixOS appliance image and takes
+/// its first stage down with it. `/usr/local/lib/systemd/system` is on systemd's
+/// unit search path
+/// (<https://www.freedesktop.org/software/systemd/man/latest/systemd.unit.html#Unit%20File%20Load%20Path>),
+/// so Ubuntu loads the unit from it, and it is writable on NixOS, where the
+/// image's own unit of the same name in `/etc/systemd/system` takes precedence.
+pub const VOLUME_MOUNT_UNIT_PATH: &str =
+    "/usr/local/lib/systemd/system/ah-hub-volume-mount.service";
 
 /// The script `ah-hub-volume-mount.service` runs: find the volume, format it
 /// only when it holds no file system, mount it at [`DATA_VOLUME_MOUNT`]. The

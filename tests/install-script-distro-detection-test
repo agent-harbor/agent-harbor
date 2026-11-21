@@ -77,7 +77,10 @@ expect_unsupported() { # expect_unsupported WHAT
   expect_rc "$1" 1
   expect_no_changes "$1"
   expect_contains "$1" "$out" "https://downloads.agent-harbor.com/linux/latest/agent-harbor-portable-latest-x86_64-linux.tar.gz"
-  expect_contains "$1" "$out" "ghcr.io/agent-harbor/agent-harbor"
+  # The end-user Docker image is discontinued (specs/Packaging.md,
+  # "Discontinued: the Docker image"), so it is no route to offer.
+  expect_lacks "$1" "$out" "ghcr.io/agent-harbor/agent-harbor"
+  expect_lacks "$1" "$out" "docker pull"
   expect_contains "$1" "$out" "Nothing was installed"
   expect_lacks "$1" "$out" "agent-harbor-public"
 }

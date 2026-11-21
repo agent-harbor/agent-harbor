@@ -1,7 +1,7 @@
 ---
 title: 1-Click Cloud Launchers & IaC Modules (Self-Hosted OSS Edition)
 status: Draft
-last_updated: 2026-11-14
+last_updated: 2026-11-21
 ---
 
 # 1-Click Cloud Launchers & IaC Modules (Self-Hosted OSS Edition)
@@ -124,6 +124,12 @@ Every cloud image and 1-click stack provisions two storage volumes:
 "postgresql"` the hub's own state lives in that PostgreSQL, through the explicitly selected
   **single-owner PostgreSQL** deployment mode described below. (The 2026-11-14 text said the hub's
   state stayed on SQLite pending this decision.)
+
+_Amended 2026-11-21 (M6; decision A):_ on the appliance image the choice between these two profiles
+is made at boot from `AH_DATABASE_BACKEND` in `/etc/ah/hub-launcher.env` (absent means `sqlite`),
+not at image build time, and one image serves both; an operator's own NixOS configuration still sets
+`database.backend` as before. The rules, including what a volume that already holds the other
+database's data does, are in § Runtime Selection of TLS Mode and Database (Appliance Image) §2.
 
 #### Single-owner PostgreSQL mode
 
@@ -256,6 +262,17 @@ module turns it on in front of the loopback REST listener
 (`rest.host = "127.0.0.1"`, which the module requires with TLS), so HTTPS is the
 only way in.
 
+_Amended 2026-11-21 (M6; decision A):_ the paragraph above describes the module
+configured at build time, which stays true for an operator's own NixOS
+configuration. On the appliance image the mode is **not** an option fixed when
+the image is built: the image carries all three modes, and a first-boot unit of
+the hub module resolves the mode, by the same precedence, from
+`/etc/ah/hub-launcher.env` at boot and records it on the volume. The inputs,
+rules, ordering and failure behaviour are specified in § Runtime Selection of
+TLS Mode and Database (Appliance Image) below. In Mode 2, "on first boot
+`ah-hub-tls-internal.service` ..." therefore applies when, and only when, that
+selection resolved to the internal CA.
+
 ### Mode 1: Public Domain with Automatic ACME (`tls_mode = "acme"`)
 
 Activated whenever the operator provides a public DNS hostname (`AH_PUBLIC_DOMAIN=ah.example.com`)
@@ -306,6 +323,242 @@ Activated when TLS certificate and private key PEM paths or cloud secret ARNs ar
 stack parameters. The files are handed to nginx as systemd credentials (they may be readable by
 root only), and the certificate is served as given. No CA is generated and the bootstrap token
 carries no `_fp_` suffix; the operator's certificate must be trusted by the clients' system store.
+
+## Runtime Selection of TLS Mode and Database (Appliance Image)
+
+_Amended 2026-11-21 (M6; decision A; approval pending):_ the section is new. The operator decided
+on 2026-11-21 (relayed by fm-mgr) that the OSS Hub appliance is **one image per architecture**,
+and that a first-boot unit of the hub module reads `/etc/ah/hub-launcher.env` and selects, at
+boot, the TLS mode (ACME, operator certificate, internal CA) and the database (SQLite or
+PostgreSQL). This section states the behaviour; how NixOS units, nginx configuration and the
+PostgreSQL cluster achieve it is the implementer's choice (see the open questions in the
+milestone file's Implementation Notes). The words MUST, MUST NOT and MAY are normative. The
+sections above (Mode selection, Modes 1 to 3, Database Profile Selection) say what each mode and
+each profile _is_; this section says _when and how one is chosen on the image_. A hub module
+configured directly by a NixOS operator (`tls.mode`, `database.backend` set in the operator's own
+configuration, as in `nix/nixos-modules/README.md`) is unchanged: those options remain build-time
+choices of that configuration, and nothing in this section applies to it.
+
+### 1. Input contract
+
+The selection inputs are the launcher document's two environment files, written by cloud-init
+(`render_launcher_cloud_config`, `crates/ah-cloud-bootstrap/src/launcher.rs`):
+
+- `/etc/ah/hub-launcher.env` (root-owned, `0644`; carries no secret, only a domain, an email
+  address and file paths) is the **selection input**. Its keys are:
+
+  | Key                       | Allowed values                                                      | Absent or empty means |
+  | ------------------------- | ------------------------------------------------------------------- | --------------------- |
+  | `AH_TLS_MODE`             | `auto`, `acme`, `internal-ca`, `custom`                             | `auto`                |
+  | `AH_PUBLIC_DOMAIN`        | a DNS name: ASCII letters, digits, `.`, `-`; at most 253 characters | no domain             |
+  | `AH_ACME_EMAIL`           | one address: ASCII letters, digits and `@ . + _ -`, exactly one `@` | no email              |
+  | `AH_TLS_CUSTOM_CERT_FILE` | an absolute path: ASCII letters, digits and `/ . - _`               | no certificate        |
+  | `AH_TLS_CUSTOM_KEY_FILE`  | an absolute path, same characters                                   | no key                |
+  | `AH_DATABASE_BACKEND`     | `sqlite`, `postgresql`                                              | `sqlite`              |
+
+- `/etc/ah/hub-tls.env` carries `AH_TLS_SANS` (comma-separated addresses and names, ASCII letters,
+  digits and `. : - _`). It is **not** a selection input and is not part of the recorded choice (§5):
+  it names the addresses the internal-CA certificate must cover and the address the hub advertises
+  to executors, so it is read again on every boot by the certificate unit, as today. The selector
+  reads it only to check its characters and refuses a malformed value in the same way as §6.
+
+What the launcher document guarantees: it writes `hub-launcher.env` in every launch, with the five
+TLS keys always present (a parameter the user did not give is written as an empty value, and
+`AH_TLS_MODE` as `auto` when no mode was forced), one `KEY=value` per line, each value restricted to
+the characters above so that no value can inject a line or a variable. It refuses, before any
+instance exists, what the selector refuses: ACME without both a domain and an email, a certificate
+without a key or the reverse, a relative path. `AH_DATABASE_BACKEND` is a new key of this contract.
+The launcher of this repository does not write it yet (the launcher gains a `database_backend`
+parameter, written as one of the two values; this is implementation work recorded in the milestone),
+so the selector MUST treat its absence as `sqlite`, which is what every launcher document written
+before the key existed means. The file format the selector accepts is strict: blank lines and
+lines starting with `#` are ignored; every other line is `KEY=value` with no quoting, no `export`
+and no whitespace around `=`; a malformed line, a duplicate key or a key not listed above is a
+refusal (§6), because a newer launcher's key that this image does not understand must not be
+silently dropped.
+
+Valid combinations. The selector first resolves the mode as § Mode selection says: `AH_TLS_MODE`
+forces a mode unless it is `auto`; with `auto` the mode is **custom** when a certificate and key
+are given, else **acme** when a public domain is given, else **internal-ca**. Then:
+
+- `acme` needs `AH_PUBLIC_DOMAIN` and `AH_ACME_EMAIL`.
+- `custom` needs `AH_TLS_CUSTOM_CERT_FILE` and `AH_TLS_CUSTOM_KEY_FILE`. `AH_PUBLIC_DOMAIN` is
+  optional and, when given, is the name nginx answers to.
+- `internal-ca` needs nothing from this file.
+- A certificate without a key, or a key without a certificate, is invalid in every mode.
+- A parameter that does not belong to the resolved mode (a domain or an email in `internal-ca`, an
+  email in `custom`, certificate files when a mode other than `custom` is forced) is not an error:
+  as in the module, a forced mode wins, and the selector logs each ignored parameter and records it
+  (§5). This is deliberate: a launcher must not be refused for sending its full parameter set.
+- `AH_DATABASE_BACKEND` combines with every TLS mode.
+
+### 2. Selection rules
+
+- **TLS mode precedence** is exactly the one in § Mode selection: custom files, else a public
+  domain, else the internal CA; `AH_TLS_MODE` other than `auto` forces one.
+- **Database**: `sqlite` is the default; `postgresql` only when `AH_DATABASE_BACKEND=postgresql`.
+  Both are the profiles of § Database Profile Selection, unchanged.
+- **What the database choice implies on `/var/lib/ah`.** With `sqlite`, the hub's own state is
+  `/var/lib/ah/db/daemon.sqlite` (WAL) with the hourly snapshot timer under `db/backups/`; no
+  PostgreSQL process runs and no `postgresql/16` directory is created or populated. With
+  `postgresql`, PostgreSQL 16 data lives under `/var/lib/ah/postgresql/16/` (`0700`,
+  `postgres:postgres`), the hub runs in single-owner PostgreSQL mode (§ Single-owner PostgreSQL
+  mode), `db/daemon.sqlite` holds only the per-host state that section keeps on SQLite, and the
+  SQLite snapshot timer is not active (pgBackRest keeps the PostgreSQL backups).
+- **What the TLS choice implies on `/var/lib/ah`.** `internal-ca` creates and renews
+  `identity/tls-internal/`; `acme` populates `acme/certificates/`; `custom` creates neither. A mode
+  that is not selected leaves its directory absent or untouched (an `identity/tls-internal/` that a
+  previous choice left on a retained volume is not deleted and not served).
+- **A volume that already holds data.** If the volume holds hub data for a database other than the
+  one the file requests (a non-empty `db/daemon.sqlite` carrying hub state while `postgresql` is
+  requested, or `postgresql/16/PG_VERSION` while `sqlite` is requested) and no recorded choice
+  exists (§5), the selector refuses (§6). It never starts an empty database next to existing data,
+  and it never migrates data between backends. A volume that was used by an image that predates this
+  section has no record; its data decides the only acceptable database, and the TLS mode is chosen
+  freely.
+
+### 3. Observable outcomes
+
+Per TLS mode:
+
+|                                | `acme`                                                                                                                                                               | `custom`                                                                               | `internal-ca`                                                                      |
+| ------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------- |
+| Port `443` certificate         | issued by the ACME directory for `AH_PUBLIC_DOMAIN`                                                                                                                  | the operator's certificate chain, served as given                                      | the server certificate under the hub's own root (`server-chain.crt`)               |
+| Port `80`                      | answers the HTTP-01 challenge path, and `308` to `https://<domain>` for everything else                                                                              | `308` to HTTPS                                                                         | `308` to HTTPS                                                                     |
+| Certificate source and renewal | an ACME client (§ Mode 1 names NixOS's ACME module; see the milestone's open question on a domain known only at boot); its renewal timer is active only in this mode | the files named by the two paths, read at each nginx start; the operator replaces them | `ah-hub-tls-internal.service`, renewed weekly by `ah-hub-tls-internal-renew.timer` |
+| Initial bootstrap token        | no `_fp_` suffix                                                                                                                                                     | no `_fp_` suffix                                                                       | `_fp_<sha256>` of `root-ca.crt`                                                    |
+| `ah server status`             | `tls: acme`, the domain and the certificate's expiry                                                                                                                 | `tls: custom`, the certificate's subject and expiry                                    | `tls: internal-ca`, the root's fingerprint and expiry                              |
+
+In `acme` mode, while issuance is pending or has failed, port `443` MUST NOT serve a certificate of
+the internal CA or of any other mode; a clearly placeholder certificate that no client trusts MAY be
+served (NixOS's ACME module does this so nginx can start), so a client either verifies the ACME
+certificate or fails to verify, never connects to a weaker mode. A failed issuance is not a
+selection failure (§6): the mode was validly selected, and the ACME unit's own failure is reported
+by `ah server status` and the journal.
+
+Per database: `ah server status` confirms connectivity to the selected database only (SQLite file
+integrity for `sqlite`; a connection over the local socket as the hub's role for `postgresql`) and
+reports `database: sqlite` or `database: postgresql`. `GET /api/v1/health` keeps the shape in
+§ Health Check & Operational Verification: this section adds no field to an unauthenticated
+endpoint, and the endpoint answers only when the hub runs, which (§4, §6) it does only after a
+successful selection. `ah server status` also prints the recorded choice, its source (the launcher
+document, or a volume adopted without a record) and any drift (§5).
+
+### 4. Ordering
+
+Selection runs **once per boot of an instance** as one oneshot unit of the hub module (proposed
+name `ah-hub-selection.service`), and the choice is made on the first boot that has a valid input:
+
+1. After `/var/lib/ah` is mounted: the unit carries `RequiresMountsFor=/var/lib/ah`, is ordered
+   after `ah-hub-volume-mount.service` and after cloud-init's config stage (the unit that writes
+   `hub-launcher.env`), and, like every hub unit, refuses to run unless `/var/lib/ah` is a
+   mountpoint of its own.
+2. Before everything that depends on the choice, each of which `Requires=` it so that its failure
+   stops them: nginx and the ACME units and timers, `ah-hub-tls-internal.service` and its renewal
+   timer, PostgreSQL and its data-directory unit (`ah-hub-postgres-dir.service`) and its backup
+   timers, the SQLite snapshot timer, `ah-hub-first-boot.service`, `ah-fleet-hub.service`,
+   `ah-enrollment-daemon.service`, and
+3. before `ah-bootstrap-from-carrier.service`, the consumer of the bootstrap payload: the payload
+   enrolls over loopback and carries no TLS pin, so it does not depend on the mode, but the consumer
+   must not start in a boot whose selection was refused, and the first-boot token's `_fp_` suffix
+   depends on the mode.
+
+### 5. Idempotence, reboot and late changes
+
+- **Recorded on the volume.** A successful selection writes its result to a file under
+  `/var/lib/ah/config/` (proposed `hub-selection.toml`; `0600`, owned by the hub's account), written
+  atomically (temporary file, `fsync`, rename) as the **last** step of the unit, so a crash leaves
+  either no record or a complete one. The record holds a schema version, the resolved TLS mode, the
+  domain, email and certificate and key paths that mode uses, the parameters it ignored, the database
+  backend, the time, and a digest of the normalised input. It holds no secret. Because it lives on the
+  volume, it follows a retained volume to a new instance.
+- **A recorded choice is authoritative.** On every later boot the unit reads the record and applies
+  it; it does not resolve the inputs again, so a reboot never changes the TLS mode or the database.
+  A record that cannot be read, has an unknown schema or holds a value outside §1 makes the unit fail
+  closed (§6): it never re-selects from the env file in its place.
+- **A changed env file after first boot is ignored, with a logged reason** (proposal; the operator
+  reviews the wording). Every boot compares the input's digest with the record's; when they differ
+  the unit logs, at warning level and in the journal, which keys differ and that the recorded choice
+  stays in force, `ah server status` shows the drift, and the unit succeeds. An env file that is
+  invalid at that point is likewise ignored and logged, not refused. The reasons: (a) refusing would
+  turn a harmless edit, or a retained volume attached to a new instance whose launcher sent other
+  parameters, into the outage of a hub that is serving owners and executors; (b) silently applying
+  would orphan the database or invalidate the clients that pinned the old root; (c) ignoring with a
+  visible reason is safe because the recorded state is complete and valid by construction. Changing
+  the choice on purpose is an explicit operator action that the logged message names: with the hub
+  stopped, remove the record (the exact command is the implementer's; it MUST refuse to run while the
+  hub runs), after which the next boot selects again under §2, including the rule that data of
+  another database refuses the choice. The database is never migrated by this path.
+- **What is not frozen.** The contents of the custom certificate and key files (read at each nginx
+  start), `AH_TLS_SANS` (the internal-CA certificate is re-issued when the machine's addresses
+  change, as § Mode 2 says), and the ACME certificate (renewed by its timer).
+
+### 6. Failure behaviour
+
+The selection unit MUST fail closed, and the unit exits non-zero with a message that names the key
+and the problem, on the journal and the serial console (so a cloud console log shows it), when:
+
+- `hub-launcher.env` does not exist after cloud-init's config stage (an operator who wants the
+  defaults writes an empty file; the absence of the document is not read as a request for the
+  weakest mode), or is unreadable, has a malformed line, a duplicate key or an unknown key;
+- a value is outside §1 (an unknown mode or database, a character that is not allowed, a domain
+  longer than 253 characters, a relative path);
+- `acme` resolves without a domain or an email; `custom` resolves without both files; only one of
+  the two files is given in any mode;
+- in `custom` mode a file is missing, empty or unreadable by root, the certificate file holds no PEM
+  certificate, the key file holds no PEM private key, or the key does not belong to the first
+  certificate of the chain (checked at selection, so a mismatch is found at first boot rather than as
+  a failed nginx start);
+- `AH_TLS_SANS` is malformed;
+- the volume holds data for another database than the requested one and no record exists (§2), or
+  the record is unusable (§5).
+
+While the unit has failed: nothing listens on `80`, `443`, `9443` or the PostgreSQL socket; the hub,
+nginx, the ACME and certificate units, PostgreSQL and the bootstrap consumer do not start; no
+PostgreSQL cluster is initialised, no certificate or CA is created, no bootstrap token is generated
+and no record is written. sshd and cloud-init are unaffected, so the operator can log in as `admin`
+and read the message (`ah server status` also prints it). There is no fallback to `internal-ca`,
+`sqlite` or any other weaker or different choice. The failure is repeated on every boot until the
+input is corrected, because no record was written. After correcting the file the operator restarts
+the unit or reboots.
+
+### 7. Launchers and the release pipeline
+
+A launcher passes the document it already renders (the payload and the two environment files, §
+First-boot UserData) plus `AH_DATABASE_BACKEND` once the launcher gains the parameter. It chooses no
+image by TLS mode or database: **one image per architecture** serves every launch, so the release
+manifest has one row per provider and architecture (as `image-manifest.json` already has) and the
+release job builds exactly two Nix outputs, the `x86_64-linux` and `aarch64-linux` UEFI images. The
+separate PostgreSQL image variant (`ah-oss-hub-postgresql-<system>` configurations and
+`ah-oss-hub-image-postgresql` packages) is **retired by this spec**. No hard reason to keep it is
+known; the candidates the implementer must check before deleting it are listed as open questions in
+the milestone, and the decision to keep it is not the implementer's: a reason that holds is reported
+to the operator, and until then no document, manifest row or launcher refers to such an image.
+
+### 8. Test obligations
+
+Each is a NixOS VM test that boots the one image configuration (the appliance module with test
+instrumentation, as `ah-oss-hub-appliance-boot-test` does) with a NoCloud seed holding a real
+launcher document, and asserts the observable outcomes of §3:
+
+- **acme**, against pebble (the ACME test server shipped with nixpkgs) as the ACME directory, with a
+  test DNS name resolving to the instance: the certificate on `443` is the one pebble issued, port
+  `80` redirects with `308` and still answers the challenge path, no internal-CA files exist;
+- **custom**, with a test-generated certificate and key delivered by the seed: nginx serves that
+  certificate byte for byte, no CA and no ACME unit exists, the token has no `_fp_` suffix;
+- **internal-ca** (also the default of an empty document): the root and server certificate exist, the
+  token carries the root's fingerprint, and `ah login` pins it;
+- **sqlite** and **postgresql**, each combined with at least one TLS mode: the backend of §2 runs
+  and the other does not, the directories of §2 are as stated, and `ah server status` reports it;
+- **idempotence**: a reboot keeps the choice; an env file changed between boots is ignored, logged
+  and reported as drift; a record on a retained volume wins over a new instance's file;
+- **refusals** (§6), each asserting the message, that no listener and no hub unit started and that no
+  record, cluster, CA or token exists: ACME without an email, ACME without a domain, custom with a
+  missing certificate, custom with a mismatched key, a lone certificate, an unknown mode, an unknown
+  database, an unknown key, an absent file, and a volume holding the other database's data.
+
+An evaluation-only check (as `ah-oss-hub-appliance-eval-test` is) additionally asserts that the
+appliance has one configuration per architecture and no PostgreSQL-profile configuration.
 
 ---
 
@@ -479,9 +732,13 @@ writes:
 - `/etc/ah/hub-launcher.env` (`AH_TLS_MODE`, `AH_PUBLIC_DOMAIN`, `AH_ACME_EMAIL`,
   `AH_TLS_CUSTOM_CERT_FILE`, `AH_TLS_CUSTOM_KEY_FILE`): the stack parameters that become
   `tls.mode`, `tls.publicDomain`, `tls.acmeEmail` and `tls.custom.*`
-  (`LauncherParams::nixos_tls_options` is the one place that mapping lives). The image's
-  first-boot unit must read this file to apply the TLS options; that unit is image work
-  not yet done, so today the file is the launcher's half of the contract.
+  (`LauncherParams::nixos_tls_options` is the one place that mapping lives).
+  _Amended 2026-11-21 (M6; decision A):_ the image's first-boot selection unit reads this file
+  and applies the TLS options and the database choice at boot; the contract (the keys and their
+  values, the new optional `AH_DATABASE_BACKEND`, what the document guarantees) is § Runtime
+  Selection of TLS Mode and Database (Appliance Image) §1. (The earlier text said the unit was
+  image work not yet done and that the file was only the launcher's half of the contract; the
+  unit is specified here and is still not implemented.)
 - `fs_setup` for the data volume: an `ext4` file system labelled `ah-data` on the attached
   device, created only when the device holds no file system, so a retained volume re-attached to
   a new instance keeps its contents. Hetzner and DigitalOcean name no device in advance (a
@@ -667,14 +924,23 @@ _Amended 2026-11-21 (M6; approval pending):_ the NixOS appliance image is a Nix 
 repository. `nix/ah-oss-hub-appliance.nix` composes `ah-fleet-hub.nix` (which configures the load
 balancer and PostgreSQL), cloud-init and sshd on a 20 GiB ext4 root, with `/var/lib/ah` mounted from
 the volume labelled `ah-data` (`nosuid,nodev`, and an absent device does not stop the boot). `nix/ah-oss-hub-images.nix` exposes
-`nixosConfigurations.ah-oss-hub-<system>` (the default `sqlite` profile) and
-`ah-oss-hub-postgresql-<system>` for `x86_64-linux` and `aarch64-linux`, and
-`packages.<system>.ah-oss-hub-image[-postgresql]`, a UEFI qcow2 disk image, which the release job
-builds with `nix build .#ah-oss-hub-image` on a host of the image's architecture. The image has
-one database profile (chosen at build time, not by the first-boot parameters) and one TLS mode, the
-internal CA, so it does not yet read `/etc/ah/hub-launcher.env`; its fleet URL for executors is the
-first address of `AH_TLS_SANS`. Conversion to each provider's import format (raw, fixed VHD, GCE
-tarball) is not built.
+`nixosConfigurations.ah-oss-hub-<system>` for `x86_64-linux` and `aarch64-linux`, and
+`packages.<system>.ah-oss-hub-image`, a UEFI qcow2 disk image, which the release job
+builds with `nix build .#ah-oss-hub-image` on a host of the image's architecture. Its fleet URL for
+executors is the first address of `AH_TLS_SANS`. Conversion to each provider's import format (raw,
+fixed VHD, GCE tarball) is not built.
+
+_Amended 2026-11-21 (M6; decision A):_ this paragraph previously said that the image has one
+database profile (chosen at build time, not by the first-boot parameters) and one TLS mode, the
+internal CA, that it therefore does not read `/etc/ah/hub-launcher.env`, and that
+`ah-oss-hub-postgresql-<system>` configurations and `ah-oss-hub-image-postgresql` packages exist
+beside it. Those statements become false when decision A lands and are replaced by the following.
+There is **one image per architecture** (the two outputs above and nothing else). The image carries
+every TLS mode and both database profiles, and its selection unit reads `/etc/ah/hub-launcher.env`
+at first boot and chooses among them (§ Runtime Selection of TLS Mode and Database (Appliance
+Image) §1 to §6). The PostgreSQL variant is retired (§7 of that section). Until the implementation
+lands the repository's image is still the one the earlier text described (milestone M6, Implementation
+Notes, RUNTIME TLS/DB SELECTOR).
 
 `README.md` and `docs/guides/self-hosted-cloud-launchers.md` carry a launch link per cloud
 (AWS Launch Stack, Google Cloud Shell, Deploy to Azure, Deploy to Oracle Cloud; Hetzner and
@@ -692,3 +958,9 @@ Every deployed appliance exposes:
 - `ah server status` (run locally on the appliance): verifies that `/var/lib/ah` is a separate
   mountpoint, checks SVID CA certificate validity, confirms SQLite/PostgreSQL connectivity, and
   reports connected fleet executors.
+
+_Amended 2026-11-21 (M6; decision A):_ on the appliance image `ah server status` reports the
+selection (the resolved TLS mode and its certificate expiry, the database backend, the recorded
+choice and any drift of the env file, or the message of a refused selection) and checks
+connectivity to the selected database only. `GET /api/v1/health` is unchanged. See § Runtime
+Selection of TLS Mode and Database (Appliance Image) §3.
