@@ -20,7 +20,8 @@ of the 12 situations:
 
 It writes <export>.json (every brief, summary, answer and grading, the
 model's identity and the pre-registration hashes), <export>.md (the table,
-check_coverage.markdown) and <export>-briefs/<id>.md (each brief, to read).
+check_coverage.markdown) and <export>-briefs/<id>.md (each brief with its
+summary, to read; not committed, see .gitignore).
 check_coverage.py recomputes the score from the JSON.
 
 Nothing is played aloud; there is no audio in this measurement.

@@ -161,6 +161,14 @@ def test_hand_edited_markdown_fails():
     assert any("Markdown table" in p for p in problems(e, md))
 
 
+def test_markdown_reformatted_by_prettier_still_matches():
+    e = make_export()
+    md = cc.markdown(e)
+    padded = md.replace("| S01 | call_request |", "| S01       | call_request |").replace(
+        "| --------- |", "| ------------- |") + "\n\n"
+    assert padded != md and problems(e, padded) == []
+
+
 def test_unknown_verdict_fails():
     e = make_export()
     e["situations"][0]["primary"][1]["grader"]["verdict"] = "mostly"

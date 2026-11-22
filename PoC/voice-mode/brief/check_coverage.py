@@ -222,7 +222,7 @@ def markdown(export: dict) -> str:
         f"# vuc_c1_brief_coverage, {m['date']}",
         "",
         f"Host {m['host']}; model `{m['props_start'].get('model_path')}` "
-        f"(llama.cpp {m['props_start'].get('build_info')}) at {m['endpoint']}, temperature 0, seed {m['seed']}. "
+        f"(llama.cpp {m['props_start'].get('build_info')}) at `{m['endpoint']}`, temperature 0, seed {m['seed']}. "
         f"Export: `{m['export_name']}`; check: `python3 check_coverage.py results/{m['export_name']}`.",
         "",
         "| situation | kind | answered (of 5) | grader correct | summary tokens | brief tokens | "
@@ -245,7 +245,7 @@ def markdown(export: dict) -> str:
         f"{len(s['per_situation'])}** (median {st['median']}, p10 {st['p10']}, p90 {st['p90']}, max {st['max']}; "
         "MiniCPM-o 4.5 tokenizer, the talker's system item).",
         f"- Brief size: median {bt['median']} tokens (p10 {bt['p10']}, p90 {bt['p90']}, max {bt['max']}).",
-        f"- Scorings: grader correct {s['grader_correct']} of {s['questions']}; exact check passed "
+        f"- Grader and exact check: grader correct {s['grader_correct']} of {s['questions']}; exact check passed "
         f"{s['exact_passed']} of the {s['exact_applies']} where it applies; agreement {a['agree']} of {a['n']} "
         f"({pct(a['share'])}), Cohen's kappa "
         f"{'n/a' if a['kappa'] is None else format(a['kappa'], '.2f')}; grader replies unparsed: "
@@ -255,6 +255,19 @@ def markdown(export: dict) -> str:
         f"- **Verdict: {'PASS' if s['passed'] else 'FAIL'}** against the pre-registered threshold.",
     ]
     return "\n".join(lines) + "\n"
+
+
+def layout_insensitive(md: str) -> str:
+    """Markdown with the layout prettier and markdownlint may change on
+    commit removed: table cell padding, separator-row dash runs, trailing
+    spaces and blank-line runs. The words and figures must still match."""
+    lines = []
+    for line in md.splitlines():
+        line = re.sub(r" {2,}", " ", line.strip())
+        if re.fullmatch(r"\|( ?:?-+:? ?\|)+", line):
+            line = re.sub(r"-+", "-", line)
+        lines.append(line)
+    return re.sub(r"\n{2,}", "\n\n", "\n".join(lines)).strip()
 
 
 def _close(a, b) -> bool:
@@ -317,7 +330,7 @@ def check(export: dict, md_text: str | None, situations: list[dict] | None = Non
     if not _close(again, export.get("summary")):
         diff = [k for k in again if not _close(again[k], export.get("summary", {}).get(k))]
         problems.append(f"the summary differs from a recomputation in: {', '.join(diff) or 'its keys'}")
-    if md_text is not None and md_text != markdown(dict(export, summary=again)):
+    if md_text is not None and layout_insensitive(md_text) != layout_insensitive(markdown(dict(export, summary=again))):
         problems.append("the Markdown table is not markdown(export): regenerate it, do not edit it")
     return problems
 
