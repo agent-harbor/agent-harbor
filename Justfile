@@ -4821,6 +4821,10 @@ test-portable-linux-tarball-contents:
 test-assert-webui-ps1:
     @"{{root-dir}}/tests/assert-webui-ps1-test"
 
+# Validate the Linux/macOS WebUI release check's timing, fail-fast and diagnostics.
+test-assert-webui-sh:
+    @"{{root-dir}}/tests/assert-webui-sh-test"
+
 # Validate that the release dev shell carries the package verifier's extractors.
 test-release-shell-tools:
     @"{{root-dir}}/tests/release-shell-tools-test"
