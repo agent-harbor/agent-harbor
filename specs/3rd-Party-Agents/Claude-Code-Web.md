@@ -34,7 +34,8 @@ Headers: `Authorization: Bearer <access token>`, `anthropic-version: 2023-06-01`
 | `GET /v1/code/sessions/{id}`                                     | the same, plus `session_url`, `requires_action_details[_list]` (the pending approval), `post_turn_summary`, `connection_status`                                                                                                                                                                                                                                                                                                                                                                                     |
 | `GET /v1/code/sessions/{id}/events?sort_order=asc\|desc&cursor=` | `{data:[{sequence_num, event_type, payload, created_at, source, sent_by_account_id, event_id}], next_cursor}`. Payload types seen: `user`, `assistant`, `system` (`task_started`, `task_updated`, `task_notification`, `background_tasks_changed`), `control_request` (`can_use_tool`: a pending tool approval), `rate_limit_event`, `env_manager_log`                                                                                                                                                              |
 | `POST /v1/code/sessions/{id}/events` `{events:[…]}`              | queues a user message (what `claude -p … --cloud <id>` does); the CLI answers a `control_request` with a `control_response` event through the same call (**answering an approval this way is unverified**, CLD-M2)                                                                                                                                                                                                                                                                                                  |
-| `GET /v1/code/sessions/watch`                                    | present in the binary; its shape is unverified                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| `GET /v1/code/sessions/watch` | a `text/event-stream` resumed with `Last-Event-ID` (read from the binary on 2026-11-23); not called live |
+| `POST /v1/code/sessions/{id}/archive` `{}` | archives the session (read from the binary on 2026-11-23); not called live |
 
 The `rate_limit_event` payload carries `rate_limit_info.unifiedWindows.{five_hour,seven_day,seven_day_overage_included}` with `utilization` (0 to 1), `resetsAt` (epoch seconds) and `status`: **per-account usage headroom, read from any live session of the account, with no hub involved**.
 
@@ -43,7 +44,7 @@ The `rate_limit_event` payload carries `rate_limit_info.unifiedWindows.{five_hou
 ### What still needs the web UI
 
 1. The first interactive login of an account (until CLD-M1 shows a refresh-token route), and the GitHub connection of an account (`/api/oauth/organizations/<org>/sync/github/auth` and `…/code/repos` exist in the CLI; whether they complete the connection without the browser is unverified).
-2. Archiving or deleting a session, if no endpoint exists (none found in the CLI).
+2. Deleting a session. Archiving has an endpoint in the binary (`POST …/archive`, see [Design](#request-shapes-read-from-the-21322-binary)); it is still to be called live.
 3. Anything the endpoints above turn out not to expose, found by CLD-M2; only then does `ah browser` drive claude.ai.
 
 ## Requirements: `ah cloud` (CLD-AREQ)
@@ -63,6 +64,142 @@ Operator decisions of 2026-11-19 are marked (operator).
 - **CLD-AREQ11 Waiting states.** `waiting-limit` sessions get a follow-up (`send "resume after the limit"`) once the reset time passed; `finished` sessions are archived after `land` succeeded, if archiving is available (CLD-M2); `waiting-approval` sessions are surfaced with the pending command, answered by `approve` under the policy, or handed to fleet-attention.
 - **CLD-AREQ12 Web fallback.** Where the API lacks something CLD-M2 lists, `ah browser` with the account's managed profile reads or does it, through the `ah ask --service claude --browser-profile` machinery of [Browser-Session-Migration.md](../Browser-Session-Migration.md); no scraping is used for anything in the table above.
 - **CLD-AREQ13 Credentials stay put.** The cloud-session API is not added to the remote LLM proxy's path allowlist: devices never hold an account's cloud-session power; launching executors read the login from the vault under the same single-holder lock and journal as other held logins.
+
+## Design: API client, states, registry, `list` / `status` / `log` / `send` (CLD-M2)
+
+How CLD-AREQ1 to CLD-AREQ3 are built for `list`, `status`, `log` and `send`. The CLD-M2 driver wrote this section on 2026-11-23. A requirement it does not settle is marked **open**. The answer goes to `cloud-mgr`.
+
+### Request shapes read from the 2.1.322 binary
+
+These shapes were read from the 2.1.322 bundle on 2026-11-23. They are **binary-verified only**: none of them was called live unless the endpoint table above says so.
+
+- **Headers.** Every call sends `Authorization: Bearer <access token>`, `Content-Type: application/json`, `anthropic-version: 2023-06-01`, `anthropic-client-platform: cli` and a `User-Agent`. No `anthropic-beta` header is sent.
+- **Session ids** match `^(?:session|cse)_[A-Za-z0-9_-]+$`. The client refuses any other id before it makes a request, so an id is never interpolated unchecked into a path.
+- **List** is `GET /v1/code/sessions?limit=100[&statuses=<s>…][&cursor=<c>]`. The client follows `next_cursor` until it is absent, and drops an id it has already seen. The CLI does the same, stopping after 10 pages.
+- **Get** answers the session object either bare or wrapped as `{"session": {…}}` or `{"response_shape": {…}}`. The client accepts all three. Answers: 404 means not found, 401 means the login expired, and 400 means an invalid session id.
+- **Events** is `GET …/events?sort_order=asc|desc[&limit=n][&cursor=c]`.
+  - A page lists its events in the requested order.
+  - The `cursor` value comes from the previous page's `next_cursor`, and the listing ends when `next_cursor` is absent.
+  - `sequence_num` grows by one per event in a session. A client resuming from a recorded `last_event_seq` reads in ascending order and skips any event at or below it.
+- **Sending a user message** is `POST …/events` with the body `{"events": [{"payload": P}]}`.
+  - `P` is `{"uuid", "session_id", "type": "user", "parent_tool_use_id": null, "message": {"role": "user", "content": <text>}}`.
+  - The answer is 200 or 201 with `{"results": [{"sequence_num", "duplicate"?}]}`.
+  - `uuid` is a fresh v4 UUID per send. `duplicate: true` means the server already held that uuid, so a retry of the same send is safe.
+  - A session bound to a device answers 403 to an unsigned event, and the CLI then re-sends it signed. `ah cloud send` does not sign. It reports that 403 as `device_bound_session`.
+- **Archiving** is `POST /v1/code/sessions/{id}/archive` with the body `{}`. It is present in the binary, which corrects "none found in the CLI" under [What still needs the web UI](#what-still-needs-the-web-ui). It is not called live; that waits for the cleared account.
+- **Watching** is `GET /v1/code/sessions/watch?include_trigger_sessions=true&exclude_tags=-`. It is a `text/event-stream` (server-sent events) answer that resumes from `Last-Event-ID`. It is not called live.
+- **Answering an approval** sends a `control_response` event the same way: `{"type": "control_response", "response": {"subtype": "success", "request_id", "response": {"behavior": "allow"|"deny", …}}}`. That is CLD-M4 (`approve`) and is not called live.
+
+### Fields the state mapping reads
+
+| Field | Values seen in the binary |
+| --- | --- |
+| `status` | `active`, `archived`, `paused`, `failed` |
+| `worker_status` | `running`, `idle`, `requires_action`, absent or `WORKER_STATUS_UNSPECIFIED` |
+| `status_bucket` | `working`, `blocked`, `completed`, `failed` |
+| `connection_status` | `disconnected` |
+| `external_metadata.pending_action` | `{tool_name, request_id}` |
+| `external_metadata.rate_limit_info.status` | `allowed`, `allowed_warning`, `rejected` |
+| `external_metadata.current_branches` | the branches the session has pushed |
+
+### Access token
+
+The client takes an access token from a `TokenSource`:
+
+- the `CLAUDE_CODE_OAUTH_TOKEN` environment variable;
+- or `<config dir>/.credentials.json` → `claudeAiOauth.accessToken`, where the config dir is `--claude-config-dir`, else `CLAUDE_CONFIG_DIR`, else `~/.claude`.
+
+A token past its `expiresAt` is refused with `login_expired` before any request. A 401 maps to `login_expired` too. **The client never refreshes a login.** Refreshing rotates the refresh token, which belongs to the holder (CLD-AREQ6 and CLD-AREQ13; the vault route is CLD-M1). The token never appears in `Debug` output, logs, errors or the registry.
+
+### States (CLD-AREQ2)
+
+`ah_claude_cloud::state::derive_state(session, latest_rate_limit)` is a pure function. Its input is the session object plus the newest `rate_limit_event` read from the events, when the caller has one; otherwise `external_metadata.rate_limit_info` is used. It returns a state, the pending action (tool name, request id, and the command where a `control_request` gives one) and, for `unknown`, the field and value that caused it. The rules are checked in this order:
+
+| # | Condition | State |
+| --- | --- | --- |
+| 1 | `status = archived` | `archived` |
+| 2 | `status = failed`, or `status_bucket = failed` while `worker_status` is not `running` | `failed` |
+| 3 | `worker_status = requires_action` and the pending action is the repository-attach approval | `waiting-github` |
+| 4 | `worker_status = requires_action` (any `status`, `paused` included) | `waiting-approval` |
+| 5 | `worker_status = running` | `running`; `connection_status = disconnected` is kept on the record, and CLD-M4 turns it into a silent-session event |
+| 6 | `worker_status` absent or `WORKER_STATUS_UNSPECIFIED`, with `status` `active` | `running` (a session that is still starting, as the CLI treats it) |
+| 7 | `worker_status = idle` and the rate-limit `status` is neither `allowed` nor `allowed_warning` | `waiting-limit` |
+| 8 | `worker_status = idle` and `current_branches` is not empty | `finished` |
+| 9 | `worker_status = idle` (`status` `active` or `paused`) | `idle` |
+| 10 | anything else: an unlisted `status`, `worker_status` or `rate_limit_info.status` value, or `status_bucket = blocked` with no pending action | `unknown` |
+
+`allowed_warning` counts as allowed in rule 7: it warns, and it does not stop the turn. Rule 7 needs an idle worker because a rejected window while the worker runs is not yet a stopped session.
+
+**Open (provisional until live captures):**
+
+- The repository-attach approval of rule 3 has not been captured. Until it is, an approval counts as repository-attach when its tool name or request text mentions attaching a repository or push access. The classifier is the one place that rule lives.
+- Rule 8 treats a pushed branch as the delivered outcome. A task that declares a non-branch outcome (`config.outcomes`) stays `idle` until a capture shows how such an outcome looks when delivered.
+
+An `unknown` state is recorded with its cause. Raising the fleet-attention item for it is CLD-M4's watcher.
+
+### Registry (CLD-AREQ1)
+
+- **One record per session.** A record is keyed by the session id and holds:
+
+  | Group | Fields |
+  | --- | --- |
+  | Identity | `session_id`, `url`, `account` |
+  | Repository | `repo`, `revision`, `branches` |
+  | Batch | `batch_id`, `task_key`, `launch_host` |
+  | State | `state`, `state_detail` (the pending action or the cause of `unknown`), `worker_status`, `status_line`, `title` |
+  | Times | `created_at_ms`, `last_event_at_ms`, `observed_at_ms` (when this record's facts were read from the API) |
+  | Events | `last_event_seq` |
+
+- **Types.** The type and its merge rule live in `ah-domain-types::cloud_session`, beside the account standings, and both stores use them.
+- **Local store.** The local fallback is a table, `cloud_sessions`, in the CLI's own `ah-local-db` database (`Database::default_path()`). Every command that reads a session writes its record there first.
+- **Hub store.** The hub keeps the same table in its database and serves it through three routes:
+  - `GET /api/v1/cloud-sessions` takes `account`, `batch_id` and `state` filters.
+  - `GET /api/v1/cloud-sessions/{id}` returns one record.
+  - `POST /api/v1/cloud-sessions` takes a batch of records, at most 500. It merges them and returns the merged records.
+
+  The routes use the server's normal authentication.
+- **Merge.**
+  - Launch facts (`account`, `batch_id`, `task_key`, `launch_host`, `repo`, `revision`) are set once: a non-empty value is never replaced by an empty one, and never replaced by a different one.
+  - Observed facts come from the record with the higher `(last_event_seq, observed_at_ms)`.
+  - `branches` is the union of both sides.
+- **Reaching the hub.** The hub is the `[servers.<name>]` entry named by `cloud.registry-server`. When the key is empty, the registry is local only.
+  - After a local write, the CLI pushes the record to the hub with a 5-second timeout.
+  - If the hub cannot be reached, the record is marked not yet shared. The next command that reaches the hub sends it again.
+  - `list --registry` reads the hub when one is configured, and the local table otherwise. Its answer carries `view: hub|local` and, for the local table, its age. Nothing is kept only in a text file.
+
+### Commands (`list`, `status`, `log`, `send`)
+
+Every command takes `--json`, `--account <label>` (recorded on the record; default: the `oauthAccount.emailAddress` of the config dir's `.claude.json`, else `default`) and `--claude-config-dir <dir>`.
+
+| Command | Reads | Prints |
+| --- | --- | --- |
+| `ah cloud list [--all] [--state S] [--registry]` | the list (or, with `--registry`, only the registry) | one row per session: id, state, title, repository, branch, last event; `--all` includes archived sessions |
+| `ah cloud status <id>` | get, plus the newest events page | the state, the pending tool and command, the `status_line`, the branches, the URL and the rate-limit windows |
+| `ah cloud log <id> [--since SEQ] [--follow] [--raw]` | the events in ascending order | the user and assistant text, the tool calls with their command, the tool results (capped at 2000 characters unless `--raw`) and the system and rate-limit lines. `--follow` polls every 5 seconds (`--interval`) until the session is `archived` or `failed`. `--json` prints one event per line (NDJSON). The highest sequence seen is stored as `last_event_seq` |
+| `ah cloud send <id> (<text> \| -)` | posts one user message | the `sequence_num` and `duplicate`. An archived session is refused before the request is sent |
+
+Exit codes:
+
+| Code | Meaning |
+| --- | --- |
+| 0 | success |
+| 2 | usage error |
+| 3 | `login_missing` or `login_expired` |
+| 4 | `not_found` |
+| 5 | another API or transport error |
+| 6 | `device_bound_session` |
+
+The JSON error form is `{"error": {"code", "message"}}`.
+
+### Test fixtures
+
+The client's tests serve fixtures from a real HTTP server bound to localhost, so the reqwest, TLS-off and JSON paths that production uses all run. The fixtures live in `crates/ah-claude-cloud/tests/fixtures/`.
+
+- The first set is **hand-made** in the shapes above, and is marked so in `fixtures/README.md`.
+- Scrubbed captures of real responses replace or join it once the read-only account is valid again. On 2026-11-23 the approved account's access token had expired, and a refresh would touch that login, so `cloud-mgr` is asking the operator.
+- The scrubber (`scripts/scrub-cloud-fixture.py`) keeps keys, numbers, booleans, timestamps and the values listed in [Fields the state mapping reads](#fields-the-state-mapping-reads).
+  - It replaces every id, title, repository name, branch name, URL, e-mail address, token and free text with a stable placeholder.
+  - It refuses to write output that still holds a `sk-ant-` token, a JWT-looking string or an e-mail address.
 
 ## Related documents
 

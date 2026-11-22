@@ -2,7 +2,7 @@
 
 * Document
   :PROPERTIES:
-  :last_updated: 2026-11-19
+  :last_updated: 2026-11-23
   :current_milestone: CLD-M1
   :manager: @cloud-mgr
   :executive_summary: Agent Harbor runs, watches and lands batches of Claude Code cloud sessions on any account without the operator: a session registry with fixed states, a preflight per account, vault-held full logins, a launcher with a depletion policy, and landing from a fleet host.
@@ -20,7 +20,7 @@
    | Milestone | Executor (host:window@manager) | Workspace | Depends on |
    |-----------+--------------------------------+-----------+------------|
    | CLD-M1 login | to launch: login-driver@cloud-mgr | ~/ah/cloud-login | none |
-   | CLD-M2 API client + registry | to launch: registry-driver@cloud-mgr | ~/ah/cloud-registry | none |
+   | CLD-M2 API client + registry | nixos-ci-bare-002:cld-registry@cloud-mgr | ~/ah/fixes/cld-registry | none |
    | CLD-M3 preflight + launcher + depletion | after M1 and M2 | | M1, M2 |
    | CLD-M4 events + waiting states | after M2 | | M2 |
    | CLD-M5 land + multi-repo | after M2 | | M2 |
@@ -51,7 +51,7 @@
 
 ** CLD-M2: Cloud API client, registry, `list` / `status` / `log` / `send`
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on:
    :complexity: large
    :END:
@@ -68,6 +68,22 @@
       status: planned
     - test_name: events_cursor_roundtrip
       description: pagination over a fixture returns every event once, in order
+      status: planned
+    - test_name: client_refuses_expired_token_without_refresh
+      description: an expired credentials file fails with login_expired before any request; a 401 maps to login_expired; the token never appears in errors or Debug output
+      status: planned
+    - test_name: send_posts_one_user_event
+      description: the POST body is the binary-verified user payload with a fresh uuid; sequence_num and duplicate are returned; an archived session is refused without a request
+      status: planned
+    - test_name: registry_merge_rules
+      description: launch facts are set once, observed facts follow (last_event_seq, observed_at_ms), branches are unioned; the hub and the local store apply the same rule
+      status: planned
+    - test_name: registry_falls_back_to_local_when_hub_unreachable
+      description: list --registry answers from the local table marked view local, and the unshared record is sent at the next contact
+      status: planned
+    - test_name: cloud_cli_json_outputs
+      description: ah cloud list, status, log and send against the fixture server print the documented JSON and exit codes
+      status: planned
 
 ** CLD-M3: Preflight, launcher, depletion policy
    :PROPERTIES:
