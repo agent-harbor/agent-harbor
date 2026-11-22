@@ -123,3 +123,12 @@
 
   - [[file:2026-11-12-the-windows-x64-release-job-also-builds-and-publishes-arm64-installers-whose-cli-binaries-are-x64.org][The Windows x64 release job also builds arm64 installers whose CLI binaries are x64]]:
     its "Still open" part depends on this job completing.
+  - [[file:2026-11-22-the-windows-release-jobs-pin-repro-0-2-10-which-cannot-read-the-v3-repro-lock-so-windows-arm64-builds-without-an-arm64-std.org][The Windows release jobs pin repro 0.2.10, which cannot read the v3 repro.lock]]:
+    the same failure, recorded independently from the same job. It finds a first
+    cause before this one: repro 0.2.10 cannot read the schema-v3 =repro.lock=, so
+    the =rustc= binding is not resolved at all and the build uses the guest's
+    ambient =rustc=. Moving the pin past 0.2.10 fixes that, and then this issue's
+    cause applies: every Windows =rustc= option reprobuild declares is an x86_64
+    host archive, and only an x86_64 Windows engine is published, so the resolved
+    =rustc= still has no =aarch64-pc-windows-msvc= std. Both must be fixed for the
+    arm64 job to build.
