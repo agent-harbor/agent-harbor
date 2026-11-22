@@ -1704,6 +1704,41 @@ The local path stays unmeasured: m1-mini's swap was already near full
 terms (another host, or m1-mini with swap headroom), so VMP-M11's findings
 table gives the local row as not measured, with this reason.
 
+## VUC-T1: the surface prompts (corpus frozen; baseline not run)
+
+VUC-T1 of `milestones/2026-11-21-Voice-Use-Cases.milestones.org` measures
+each surface's context prompt (Voice-Transcription.md § Stage 1) on one
+frozen corpus: `vuc_t1_corpus.py` defines 40 identifier-heavy utterances in
+each of three contexts (call brief, review page, dictation), each with its
+expected identifiers and its context's prompt material (the brief's lines,
+the screen's OCR lines, the workspace vocabulary). The review page is
+`stt_prompt_bench.SCREENS` and `utterances()` themselves, imported, so its
+own-prompt condition can reproduce the STT prompt bench above (F8: exact
+WER 0.49, identifier recall 0.27). Every WAV's sha256, text, context and
+expected identifiers are in
+[corpora/vuc-t1-manifest.json](corpora/vuc-t1-manifest.json), committed
+before any run; the WAVs are in `~/vuc-work.noindex/t1/wavs`
+(`VUC_T1_WAVS`; `python3 vuc_t1_corpus.py --restore` re-makes them and
+checks their hashes).
+
+`vuc_t1_bench.py` runs each context under three conditions (no prompt, its
+own prompt, the next context's prompt) with stt_prompt_bench's scoring;
+`--dry-run` checks the corpus against the manifest and opens no connection,
+and a run refuses (exit 3) while voice-stt does not answer; it starts no
+service. Pre-registered threshold (approved 2026-11-22 by Zahary
+Karadjov): 40 utterances per context × 3, and the review page's own prompt
+within ±0.05 of F8's WER and recall. `check_vuc_t1_results.py` checks an
+export (exit 0: valid and F8 reproduced; 2: valid, F8 not reproduced).
+
+```sh
+./run.sh vuc-t1 --dry-run
+./run.sh vuc-t1 --repeat 3 --export results/<date>-m4-vuc-t1
+python3 check_vuc_t1_results.py results/<date>-m4-vuc-t1.json
+```
+
+Not run yet: voice-stt on gpu-server-002 is down pending the operator's
+decision (2026-11-22).
+
 ## Next
 
 1. Done on m4 (above): on an idle conductor host the talker is the wait.
