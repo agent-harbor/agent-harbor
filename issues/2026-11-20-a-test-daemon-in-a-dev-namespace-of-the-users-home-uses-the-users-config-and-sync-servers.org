@@ -1,0 +1,70 @@
+#+TITLE: A test daemon in a dev-mode namespace of the user's home uses the user's configuration and sync servers
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-20
+  :observed_in: agent-harbor =0bd3050c547= (=session-migration=), m3 (macOS), =launcher-commands-e2e::launcher_session_priority= =e2e_cli_local_task_priority_is_stored_and_changeable=, runs of 2026-11-19
+  :area: =crates/ah-server/src/primary_state_guard.rs= (worktree-namespace exemption); =scripts/check-test-daemons.sh= (=in_primary_state=); =crates/ah-core/src/local_task_manager.rs= (=build_pane_env_vars=, =HOME= from =resolve_real_user_home=); the daemon's configuration and =[servers.*]= pool
+  :related: found while fixing the ACP client's daemon-client route (that defect is resolved: the client now reports to its launch's daemon, =specs/ACP.md= § "Which daemon a recorded launch reports to")
+  :END:
+
+* Observed
+
+  A daemon started under the test harness (=AH_TEST_SUITE_RUN_ID=,
+  =NEXTEST_*= in its environment) with the developer's real =HOME=, no
+  =AH_HOME= and a dev build ran in a dev-mode worktree namespace of the
+  developer's own state roots:
+
+  - =~/Library/Application Support/agent-harbor/repo-75cb4d66/= (=daemon.sqlite=,
+    =state.db=, =sandbox-capability.key=, =recordings/=),
+  - =~/Library/Logs/agent-harbor/repo-75cb4d66/agent-harbor.log=,
+  - =~/Library/Caches/io.agentharbor/repo-75cb4d66/=.
+
+  Neither =ah_server::primary_state_guard= nor =check-test-daemons.sh= refused
+  it: both exempt a =<name>-<8 hex>= namespace inside the primary root, the
+  directory dev mode gives a worktree. The namespace here was the test
+  fixture's repository (=repo=), not a worktree of the developer's.
+
+  The daemon read the developer's user configuration
+  (=~/Library/Application Support/agent-harbor/config.toml=), connected to its
+  configured sync server and replicated two test sessions there:
+  =recordings/<id>/upstream/<server>.json= reads
+  ={"acked":8,"finalized":false,"reregistrations":0}=. The content was the
+  fixture's mock scenario (prompt "priority probe"), but the sessions were
+  registered on the developer's hub under the developer's device.
+
+  On m3 on 2026-11-20 the developer's =Application Support/agent-harbor= held
+  59 =repo-<hash>= directories (13 recordings with an =upstream/= cursor, in 8
+  of them), =~/Library/Logs/agent-harbor= 187 and =~/Library/Caches/io.agentharbor=
+  43, dated 2026-10-10 to 2026-11-20. Not all of them need be from this test:
+  any fixture repository named =repo= gets one. They were left in place.
+
+  The test was one route there: a local task window runs with the user's real
+  =HOME= (=build_pane_env_vars= takes it from =resolve_real_user_home=, past
+  the caller's =HOME=, honouring only =_AH_TEST_HOME=), and the window's ACP
+  client started a daemon at its default. That route is closed (the client
+  uses its launch's daemon, and the test sets =_AH_TEST_HOME=), but any other
+  test process that ends up with the developer's =HOME= and no =AH_HOME= is
+  admitted the same way.
+
+* Expected
+
+  A daemon under the test harness never uses the developer's state, logs,
+  configuration or servers (=specs/Local-State-Channels.md= § "Test
+  processes", DBISO-AREQ4: a test process gets no default state root at all).
+  The worktree-namespace exemption should hold only outside the harness, or
+  only for a namespace whose worktree is not under a test's temporary
+  directory, and a test daemon should not connect to =[servers.*]= it read
+  from the user's own configuration.
+
+* Suggested direction
+
+  Under the harness, refuse a daemon whose state, log or configuration
+  resolves under the real user's home (=resolve_real_user_home=, not =HOME=)
+  whether namespaced or not, and teach =check-test-daemons.sh= the same rule.
+  Separately, decide whether =build_pane_env_vars= should forward the real
+  =HOME= into a task window whose task manager runs under an explicit
+  =AH_HOME= or the test harness. The leftover =repo-*= directories and the
+  replicated test sessions on the hub need an operator's decision; nothing
+  was deleted.

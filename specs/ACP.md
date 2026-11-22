@@ -482,6 +482,80 @@ This is **preferred over PTY parsing** for ACP-compliant agents because:
 - All ACP message types are preserved
 - Event ordering is guaranteed
 
+### Which daemon a recorded launch reports to
+
+A recorded ACP launch (`ah agent record … -- ah agent start --agent acp …`,
+or `ah acp client …` in a local task window) has two producers of session
+events: the recorder, and the Harbor ACP wrapper (`ah tui acp-client`) below
+`ah agent start`. Both must reach the **same** daemon: the one the recorder
+reports to, which the launch's environment names (`AH_DAEMON_PID_FILE`,
+`AH_DAEMON_CONTROL_SOCK`, else the platform defaults of its `AH_HOME` or
+`HOME`). And only the recorder may be a **sequenced** producer of the
+session: the daemon numbers a session's frames per producer connection, so a
+second sequenced producer's frames are dropped as replays of the recorder's
+("Dropping duplicate SessionEventSeq frame"), and its re-registration can
+leave the session's status where the wrapper last put it. The wrapper's
+events therefore go to the daemon's task-manager socket as frames without a
+sequence number, which join the recorder's recording.
+
+`ah agent start` decides the wrapper's route before it removes `AH_HOME` and
+the `AH_DAEMON_*` coordinates from its environment (`INTERNAL_ENV_VARS`), and
+hands the wrapper what the route needs:
+
+| Route                             | When                                                                                                 | What the wrapper is handed                                                                                                                                                                                                               |
+| --------------------------------- | ---------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Direct, as requested              | The caller set `AH_TASK_MANAGER_DIRECT_SOCKET=1` (the REST executor, a harness that owns the socket) | Nothing more; the caller owns the socket                                                                                                                                                                                                 |
+| Direct to the daemon              | The recorder's task-manager socket is the daemon's own                                               | `AH_TASK_MANAGER_DIRECT_SOCKET=1` and the daemon's PID file (`AH_TASK_MANAGER_DIRECT_SOCKET_DAEMON_PID_FILE`), so it waits for a socket the daemon is still binding                                                                      |
+| Direct to the daemon's own socket | The recorder's socket is another one, e.g. the short-lived one of a local `ah task create`           | The same two variables, and the daemon's own socket as its `--task-manager-socket` in place of the recorder's: the one the daemon's PID file publishes, or, while no daemon has published one, the one the recorder's daemon start binds |
+| Daemon-client                     | The daemon runs and publishes no task-manager socket                                                 | The daemon's PID file and control socket (`AH_ACP_CLIENT_DAEMON_PID_FILE`, `AH_ACP_CLIENT_DAEMON_CONTROL_SOCK`), which the wrapper's daemon discovery uses instead of its own environment                                                |
+
+Requirements:
+
+- **The scrub stays.** `AH_HOME`, `AH_DAEMON_PID_FILE`,
+  `AH_DAEMON_CONTROL_SOCK`, `AH_DAEMON_DB_PATH` and `AH_SOCKET_DIR` are not
+  restored for the wrapper. Only what the route needs is passed, in
+  variables of its own or as the wrapper's `--task-manager-socket`.
+- **Never the agent's.** All of the variables in the table are listed in
+  `ACP_AGENT_FORBIDDEN_ENV_KEYS`, which the wrapper strips from the vendor
+  agent's environment twice (its override filter and the vendor spawn).
+  `ah agent start` removes inherited values before it decides, so a nested
+  launch never forwards its enclosing session's daemon, and
+  `AcpAgent::prepare_launch` takes them only from `ah agent start`'s own
+  environment, never from generic agent environment overrides.
+- **The wrapper never starts a daemon on a direct route.** It waits for the
+  daemon's socket only while the named daemon is running or being started,
+  and fails promptly, naming the daemon, once it is gone.
+- **Daemon-client: both or neither.** A wrapper given one coordinate without
+  the other uses its own discovery, which is what an unrecorded wrapper
+  does. If the launch's daemon is not running when the wrapper's first event
+  is sent, the wrapper's discovery asks the session's recorder to start it,
+  over the spawn route the recorder advertised for that same PID file
+  ([Live-Upgrades.md § OD-6](Live-Upgrades.md#od-6-daemon-spawn-from-inside-an-agent-tree)),
+  so the daemon runs with the recorder's environment (its `AH_HOME`) and
+  outside the supervised tree. Windows has no spawn route yet (LU-W1); there
+  the wrapper starts the daemon itself, at the launch's PID file and control
+  socket, with its own environment.
+
+Why. Before 2026-11-20 a recorder socket that was not the daemon's left the
+wrapper on the daemon-client route with nothing handed to it: it resolved a
+daemon from the environment left after the scrub, the platform default of
+its `HOME`. A launch under an isolated `AH_HOME` had the wrapper report to,
+and start, a second daemon at that default. In a local task window, whose
+`HOME` is the user's real one (`GenericLocalTaskManager::build_pane_env_vars`
+resolves it past `HOME`), that daemon ran in the user's own state root with
+the user's configuration, its sync servers included; started from inside the
+agent's supervised tree, it was retired with the session only when the tree
+walk found it. A launch without `AH_HOME` resolved the same default as its
+recorder, and there the wrapper was the second sequenced producer described
+above. Tests: `recorded_acp_event_route_reports_an_explicit_direct_route_as_direct`
+(`crates/ah-cli/src/agent/start_tests.rs`),
+`acp_wrapper_is_handed_the_daemon_of_its_launch_on_the_daemon_client_route`
+(`crates/ah-agents/src/acp.rs`),
+`the_daemon_client_route_reports_to_the_daemon_its_launch_named`
+(`crates/ah-tui/src/acp_client.rs`), and end to end
+`e2e_cli_local_task_priority_is_stored_and_changeable`
+(`tests/e2e-tests/launcher-commands/tests/launcher_session_priority.rs`).
+
 ---
 
 ## Open Items / Future Work

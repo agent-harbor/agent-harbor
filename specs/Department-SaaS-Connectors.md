@@ -282,14 +282,30 @@ Every built-in connector with write-gated tools declares one (M4/M5; the
 list is agent-proposed, pending approval): `stripe-write-key`,
 `qbo-write-oauth` (`com.intuit.quickbooks.accounting`), `xero-write-oauth`
 (`accounting.transactions`), `hubspot-write-oauth`, and one per provider of
-`cms-social-publisher`. **QuickBooks is the exception to "the session's
-credential stays read-only":** Intuit offers no narrower scope than
+`cms-social-publisher`.
+
+**QuickBooks gives the session no credential** (operator decision on the M4
+QuickBooks question, option 4, approved 2026-11-21 by operator, relayed by
+fm-mgr; this text pending approval). Intuit offers no scope narrower than
 `com.intuit.quickbooks.accounting`
-(<https://developer.intuit.com/app/developer/qbo/docs/learn/scopes>), so
-the session's `qbo-oauth` carries the same grant as `qbo-write-oauth`. How
-to treat that is an open operator question (milestone M4, Outstanding
-Tasks); until it is answered, the gateway holding every write a session
-sends is QuickBooks' only barrier.
+(<https://developer.intuit.com/app/developer/qbo/docs/learn/scopes>), so no
+QuickBooks credential a session could hold would be read-only.
+`quickbooks-accounting` therefore declares no `[[credentials]]` at all:
+`qbo-write-oauth` is its only credential, and only the executor of an
+approved call binds it. Every QuickBooks tool, the reads included, is in
+`write_gated_tools`, so every QuickBooks call a session makes is held as a
+proposal and runs, once approved, in the executor's sandbox with that
+credential (§ Finance connector handlers, "QuickBooks: every call is an
+approved call"). No session broker binds anything for QuickBooks, so no
+request a session sends, through the gateway or around it, carries a
+QuickBooks grant. The sentence above about a sandbox escape holding only
+read scopes holds for QuickBooks because it holds nothing. For the other
+connectors that declare an executor credential it holds only as far as
+their declared session scopes are read-only, and it does not hold for
+WordPress.com, whose one scope `posts` also writes (§ Marketing and CRM
+connector handlers): that session credential stays write-capable, and no
+operator decision covers it yet (the QuickBooks decision does not extend to
+it; M5, Outstanding Tasks).
 
 ### The connector server (`ah-mcp-connector`)
 
@@ -399,17 +415,19 @@ behaviour is shared by every connector:
 ### Finance connector handlers
 
 > **Status (M4; approved 2026-11-21 by operator, relayed by fm-mgr, except the
-> approved-execution text, pending approval: "Approved execution" below and
-> the sentences of "Modes" and "Write functions" that rest on it):** ✓
+> approved-execution text, pending approval: "Approved execution" and
+> "QuickBooks: every call is an approved call" below, and the sentences of
+> "Modes", "Credentials" and "Write functions" that rest on them):** ✓
 > the read tools of
 > the four finance connectors and their write functions; ✓ the stdio
 > executor that runs an approved call in a fresh sandbox (M7e, decision I);
 > ✓ the server running an approved write through its write functions
 > ("Approved execution" below; agent-proposed, pending approval), with an
 > executor credential for Stripe, QuickBooks and Xero (§ The executor's
-> write credential); ☐ a read-only session credential for QuickBooks, which
-> Intuit's scopes do not allow (an open operator question, M4); ☐ webhook
-> and polling triggers (decisions
+> write credential); ✓ no session credential for QuickBooks, whose every
+> call, reads included, runs only as an approved call (operator option 4,
+> approved 2026-11-21 by operator, relayed by fm-mgr; this text pending
+> approval); ☐ webhook and polling triggers (decisions
 > L, N). ✓ The `finance-suite` preset and the `accounting-operations`
 > practice (decision K, § Department Preset Bundles).
 
@@ -425,7 +443,10 @@ manifests are the reference for the lists. What every finance handler does:
   server **executes a write tool only as an approved execution** (next item):
   any other call of one is a tool error (`isError`, `executed: false`) that
   sends nothing. The treasury connector has no write tool in either mode, and
-  its manifest fixes `--mode read-only`.
+  its manifest fixes `--mode read-only`. The `quickbooks` handler has no read
+  tier: its read tools are served like write tools ("QuickBooks: every call
+  is an approved call" below), so in `read-only` mode it lists nothing, and
+  its manifest fixes `--mode write-gated`.
 - **Approved execution** _(M4/M5; agent-proposed, pending approval)_. A call
   of a write tool is an approved proposal's execution, and runs the tool's
   write function, only when all of these hold: the process was started with
@@ -445,21 +466,49 @@ manifests are the reference for the lists. What every finance handler does:
   with, so a value the session's own environment carries (an operator shell
   that exported it, a task's environment, an agent that set it for its MCP
   servers) never reaches the server. This is defense in depth, not the
-  consent boundary: the gateway holds every write a session sends, and a
-  session's connector holds only the read-scoped `[[credentials]]`, so a
-  process that set the variable itself would still reach the provider
-  without the executor's write scopes. The mode still applies: a connector
-  whose resolved `--mode` is `read-only` lists no write tool, so its approved
+  consent boundary: the gateway holds every write a session sends. It
+  protects only as far as the session's own credential is narrower than the
+  executor's: a process that set the variable itself reaches the provider
+  with the session's `[[credentials]]`. QuickBooks' session has none;
+  WordPress.com's is write-capable (§ The executor's write credential), so
+  there the marker adds nothing beyond the gateway; for the other
+  connectors it protects as far as their declared session scopes are
+  read-only. The mode still
+  applies: a connector whose resolved `--mode` is `read-only` lists no write
+  tool, so its approved
   call is an unknown tool (`-32602`), which the executor records as
   `execution_failed`. A write function's result is the tool result the
   executor records as `executed`; its refusal is `execution_failed`
   (`-32602` for arguments it rejects, `isError` for a provider's or the
   currency check's refusal).
+- **QuickBooks: every call is an approved call** _(operator option 4,
+  approved 2026-11-21 by operator, relayed by fm-mgr; this text pending
+  approval)_. Because no QuickBooks credential can be read-only (§ The
+  executor's write credential), `quickbooks-accounting` declares no
+  `[[credentials]]` and lists its six read tools in `write_gated_tools`, each
+  with `approval_category = "spend.approve"` (the category its writes use;
+  reads move no money, so they name no `amount_field`), `artifact_dir =
+"departments/finance/inbox/quickbooks/reads"` and `idempotent = true` (a
+  read sent again changes nothing at Intuit, so the executor may re-send one
+  whose answer was lost). The Connector Tool Gateway therefore holds a read
+  as it holds a write: nothing is forwarded to the session's connector
+  server, the agent receives the `proposal_queued` result, and an approver
+  decides it. The handler runs a read tool only as an approved execution,
+  under the same three conditions as a write function (the read needs no
+  idempotency key at Intuit and sends none); any other call of a read tool
+  is the not-executed tool error and sends nothing. The approved read runs in
+  the executor's sandbox with `qbo-write-oauth`, the only QuickBooks
+  credential, and its records reach the session through the proposal's
+  execution receipt (§ Approval Proposals, "What the session receives").
+  Every QuickBooks read is therefore a decision of a person in the
+  `spend.approve` chain, made one call at a time.
 - **Credentials.** A handler reads its credential from the environment
   variable its manifest's `[[credentials]] inject_as` names (`STRIPE_API_KEY`,
-  `QUICKBOOKS_ACCESS_TOKEN`, `XERO_ACCESS_TOKEN`, `MERCURY_API_TOKEN`,
-  `BREX_API_TOKEN`) and sends it only as a bearer header value. A missing
-  credential is a tool error naming the variable, and nothing is sent; the
+  `XERO_ACCESS_TOKEN`, `MERCURY_API_TOKEN`, `BREX_API_TOKEN`), or, for
+  QuickBooks, which has no `[[credentials]]`, the variable its
+  `[[executor_credentials]]` entry names (`QUICKBOOKS_ACCESS_TOKEN`, set only
+  in the executor's sandbox), and sends it only as a bearer header value. A
+  missing credential is a tool error naming the variable, and nothing is sent; the
   server still starts and lists its tools. The treasury connector's two
   credentials are independent: one bank's tools work without the other's.
 - **Company and tenant.** QuickBooks tools take `realm_id` (the numeric
@@ -864,6 +913,14 @@ resolved host exactly.
   writes no file and no keychain entry. Two executor credentials do not share
   a variable; one may share its variable with a session credential, since the
   two are never given to the same process.
+- A connector may declare executor credentials and no `[[credentials]]`
+  (`quickbooks-accounting`, whose tools are all write-gated). Validation does
+  not refuse a `[[credentials]]` entry on a connector with no read tier,
+  although nothing a session's server runs for it would use one: decision
+  L's trigger-adapter `credential` names a `[[credentials]]` entry, which
+  such a connector may still need, so the rule would not generalize. That
+  QuickBooks declares none is the package's own property, held by its tests.
+  _(M4, operator option 4; this item pending approval.)_
 
 **`AH_CONNECTOR_APPROVED_CALL` is the executor's** (M4/M5; agent-proposed,
 pending approval). No `[[mcp_servers]]` entry may set it in `env`, and no
@@ -931,7 +988,7 @@ two CLI flows and the WebUI **Credentials → Service Connectors** panel:
 2. **Interactive OAuth2 PKCE / Device-Code Acquisition (`oauth_subscription`):**
 
    ```text
-   ah credentials add --service quickbooks --credential qbo-oauth --kind oauth_subscription --client-id <ID>
+   ah credentials add --service quickbooks --credential qbo-write-oauth --kind oauth_subscription --client-id <ID>
    ah credentials add --service hubspot --credential hubspot-oauth --kind oauth_subscription --client-id <ID>
    ah credentials add --service salesforce --credential sf-oauth --kind oauth_subscription --client-id <ID> --egress-host acme.my.salesforce.com
    ```
@@ -1388,6 +1445,12 @@ classification in `[connector_policy]`:
    outputs are written to the workspace's versioned artifact inbox (e.g.,
    `departments/finance/inbox/`, `departments/marketing/inbox/`,
    `departments/legal/msas/`) so `@coordinator` and `@spec-index` can index them.
+   A tool that only reads is still listed in `write_gated_tools` when the
+   connector may give the session no credential for it: `quickbooks-accounting`
+   lists all six of its reads there, because no QuickBooks credential can be
+   read-only (operator option 4, approved 2026-11-21 by operator, relayed by
+   fm-mgr; this sentence pending approval; § Finance connector handlers,
+   "QuickBooks: every call is an approved call").
 2. **`write_gated_tools` (Intercepted → Approval Proposal):**
    Tools that mutate external state or send outward communications are
    **structurally blocked from direct execution** through the connector's MCP
@@ -1891,9 +1954,10 @@ rules and effect log:
   `[[credentials]]`, and gives the server only their placeholders, in their
   declared variables, with the broker's proxy and CA, and the plan's key, the
   proposal id, in `AH_CONNECTOR_APPROVED_CALL`, which a built-in connector
-  requires before it executes a write (§ Finance connector handlers,
-  "Approved execution"; M4/M5, agent-proposed, pending approval). The server
-  writes that key into the plan from the proposal it approved; a plan whose
+  requires before it executes a write, and QuickBooks before it executes any
+  tool (§ Finance connector handlers, "Approved execution" and "QuickBooks:
+  every call is an approved call"; M4/M5, agent-proposed, pending approval).
+  The server writes that key into the plan from the proposal it approved; a plan whose
   key is not a proposal id is refused. The vault passphrase
   reaches the command on a descriptor, as a server's task launch receives it
   (`ah_proc_contain::launch_secrets`), never in an environment. A connector
@@ -1924,6 +1988,28 @@ effect is `ambiguous` and is not re-sent, and approving it again sends nothing.
 A call that could not be written whole (the server closed its input first)
 was never received, so it is `dispatch_failed`. The `status` of a stdio
 receipt is absent.
+
+**What the session receives** _(M4, for QuickBooks' approved reads, operator
+option 4 approved 2026-11-21 by operator, relayed by fm-mgr; this text
+pending approval)_. The receipt's `response` is the connector server's whole
+JSON-RPC answer to the call, so an executed tool's `result` (its
+`structuredContent` and text content) is in it, and the session reaches it
+through the two surfaces that already carry a receipt, with no new one: the
+`## Execution receipt` section appended to the proposal artifact at the
+`artifact_path` the `proposal_queued` result named, in the session's own
+workspace (the answer truncated to its first 16 KiB of characters), and the
+`Proposal` that `GET /api/v1/proposals/{id}` and `ah proposals show <id>
+--json` return, whose `execution.receipt.response` is the whole answer. A
+held call's result therefore reaches the agent only after a person approved
+it, and only when the agent looks: nothing is pushed into the session, and
+the gateway's answer to the held call stays `proposal_queued`. The answer is
+the connector's tool output; the executor credential is never in it (the
+server sends a credential only as a bearer header to its provider, and holds
+only the broker's placeholder), nor in the plan, the artifact or the
+`Proposal`. The connector's data reaches the session's LLM only through the
+session's LLM proxy, which applies the connectors' `shield_patterns` to
+whatever the agent read it from
+([Where the patterns run](#where-the-patterns-run-the-sessions-llm-proxy)).
 
 **The claim.** Each claim of an effect carries a random claim token and a
 **lease**: how long it is held before another approval may take it over. The
@@ -2386,6 +2472,14 @@ Then:
 | `xero-accounting`       | Xero Accounting       | `oauth_subscription` (Xero OAuth2)    | Bank transactions, multi-currency FX ledger, aged payables/receivables, tracking categories, tax summary reports       | Draft bill creation, bank rule match proposals, draft credit notes                                     | `x-xero-signature` HMAC webhook (`INVOICE.UPDATED`, `BANKTRANSACTION.CREATED`)                                       |
 | `mercury-brex-treasury` | Mercury & Brex        | `bearer_token` (read-only API tokens) | Checking/treasury account balances, daily settlement statements, corporate card receipts, burn rate & runway telemetry | **None** (`forbidden_tools = ["*"]` for all wire/ACH/transfer mutations; strictly read-only by design) | Scheduled `0 5 * * *` statement export into `departments/finance/inbox/` + large-debit alert trigger                 |
 
+QuickBooks' read capabilities are not immediate: the session holds no
+QuickBooks credential, so each read is held for `spend.approve` and runs only
+as an approved call (M4, operator option 4, approved 2026-11-21 by operator,
+relayed by fm-mgr; this note pending approval; § Finance connector handlers,
+"QuickBooks: every call is an approved call"). Its scheduled poll therefore
+has no read-only tool to name (decision N requires one) and needs its own
+answer when the polling adapters are built.
+
 ### 2. Marketing, Growth & CRM Connectors (`--with marketing-suite`)
 
 | Connector ID                      | External System                     | Auth Kind (`ah credentials`)              | Read-Only Capabilities (Default)                                                                                                 | Write-Gated Capabilities (`publication.approve`)                                                            | Webhook / Polling Triggers                                                                                  |
@@ -2649,8 +2743,54 @@ page". A decided card offers neither.
   is registered for the tool) and `400`. The card stays pending and can be
   decided again.
 
-Not built, because an open operator decision governs it: the **Configure
-Credentials** wizard (decisions H and F).
+◐ The **Configure Credentials** wizard, built in M6 on operator decision H
+(approved 2026-11-19: each credential is sealed under its declared
+`service`) without in-browser sealing (this wording agent-proposed, pending
+human approval). No endpoint lets a browser seal a service credential: the
+vault is passphrase-locked and only `ah credentials add` seals one
+([Vault Sealing & OAuth2 Flows](#vault-sealing--oauth2-flows-ah-credentials)).
+Whether the WebUI should seal secrets itself (an endpoint that accepts a
+secret or the vault passphrase, or that starts the provider sign-in on the
+server) is an open operator question; until it is decided the wizard
+guides the operator to the CLI and seals nothing:
+
+- Each connector card has a **Configure Credentials** action that opens the
+  wizard on the card. It lists every credential the manifest declares: the
+  session credentials (`[[credentials]]`) and then the executor credentials
+  (`[[executor_credentials]]`, "The executor's write credential" in
+  [Extension Manifest Schema](#extension-manifest-schema-connector_policy--trigger_adapters)),
+  each labelled with its role; an executor credential is shown as
+  executor-only and write-scoped, used by the approved-call executor and
+  never by a session. The declarations come from the connector catalog,
+  whose entries carry them ([REST: Extensions](REST-Service/API.md#extensions)).
+- For each credential the wizard shows the exact `ah credentials add`
+  command that seals it, with a copy button, its declared scopes and how
+  the command obtains the secret: an `oauth_subscription` credential runs
+  the provider sign-in with the operator's registered `--client-id` where
+  the CLI has a sign-in profile for the service, and otherwise prompts for
+  a token obtained elsewhere; an `api_key` or `bearer_token` credential is
+  prompted for in the terminal. The command is the catalog's, generated by
+  the same function as the `ah workspace init --with` setup hint
+  ([Workspace Templates](Workspace-Templates.md)), so the two surfaces word
+  it identically: `--service` is the declared service, never the
+  Extension's name, and `--client-id <ID>` is printed for every
+  `oauth_subscription` credential, as the hint prints it (whether to print
+  it only for services with a sign-in profile is an open operator question,
+  recorded in the issue on connector hints and `--client-id`). The page has
+  no field for a secret.
+- Each session credential's state is the credential status the badge reads
+  (decision R, above). That status reports session credentials only, so an
+  executor credential's state is shown as not reported by the server
+  (whether it should report them is an open operator question, recorded in
+  the issue on the credential status and executor credentials). A
+  connector that declares only executor credentials (QuickBooks, under the
+  operator's option 4) therefore still has its steps; "nothing to set up"
+  is said only when the manifest declares no credential of either role, and
+  its card says that it has executor credentials to seal instead of "No
+  credentials needed".
+- **Re-check** reloads the credential status, and the card's badge with it.
+  The server reuses one vault read for up to 15 seconds, so a credential
+  sealed just before may show on a later re-check.
 
 ## Cross-References
 
@@ -2690,6 +2830,7 @@ and M6, and the department presets; the triggers are later):
 - The finance and marketing presets and their practices (decision K): [`ah-lib/extensions/finance-suite/`](../ah-lib/extensions/finance-suite/), [`marketing-suite/`](../ah-lib/extensions/marketing-suite/), [`accounting-operations/`](../ah-lib/extensions/accounting-operations/) and [`marketing-operations/`](../ah-lib/extensions/marketing-operations/); each practice's skill is a copy of its `ah-lib/skills/` file with the links re-rooted
 - The Department Connector catalog (M6): [`crates/ah-rest-server/src/handlers/connector_catalog.rs`](../crates/ah-rest-server/src/handlers/connector_catalog.rs) (served by `list_extensions` in `workspace_templates.rs`), its wire types in [`crates/ah-rest-api-contract/src/connector_catalog.rs`](../crates/ah-rest-api-contract/src/connector_catalog.rs); the WebUI tab in [`webui/app/src/components/marketplace/DepartmentConnectors.tsx`](../webui/app/src/components/marketplace/DepartmentConnectors.tsx) and `ConnectorProposalCard.tsx`, over the view-models `department-connectors-vm.ts` and `connector-proposal-card-vm.ts` in `webui/app/src/viewmodel/`
 - The credential status (M6, decision R): [`crates/ah-rest-server/src/handlers/connector_credentials.rs`](../crates/ah-rest-server/src/handlers/connector_credentials.rs) (the projection and the handler), the secret-free vault read and its cache in [`crates/ah-rest-server/src/service_credential_status.rs`](../crates/ah-rest-server/src/service_credential_status.rs), the release rule it shares with the broker binding in [`crates/ah-domain-types/src/egress_host.rs`](../crates/ah-domain-types/src/egress_host.rs) (`credential_release_hosts`); the badges in `connector-credential-health-vm.ts` and the role spend envelope in `connector-proposal-card-vm.ts` (`spendEnvelope`)
+- The Configure Credentials wizard (M6, decision H; no in-browser sealing): the shared command in [`crates/ah-extensions/src/schema.rs`](../crates/ah-extensions/src/schema.rs) (`Credential::add_command`, also the `ah workspace init --with` hint's), the catalog's declared credentials in [`crates/ah-rest-server/src/handlers/connector_catalog.rs`](../crates/ah-rest-server/src/handlers/connector_catalog.rs) (`declared_credentials`) and their wire type `ConnectorDeclaredCredentialNode`; the wizard in [`webui/app/src/components/portal/ConfigureCredentialsWizard.tsx`](../webui/app/src/components/portal/ConfigureCredentialsWizard.tsx) over `webui/app/src/viewmodel/configure-credentials-vm.ts`, opened from each card of `DepartmentConnectors.tsx`
 - The stdio interceptor and `ah proposals`: [`crates/ah-cli/src/extras/gateway.rs`](../crates/ah-cli/src/extras/gateway.rs), [`crates/ah-cli/src/proposals_cmd.rs`](../crates/ah-cli/src/proposals_cmd.rs); launch wiring: [`crates/ah-extensions/src/gateway_launch.rs`](../crates/ah-extensions/src/gateway_launch.rs)
 - Where a connector's server is found (decision S): `resolve_connector_server` in [`crates/ah-extensions/src/gateway_launch.rs`](../crates/ah-extensions/src/gateway_launch.rs), called by the gateway (`load_connector`, `connector_server_program` in `gateway.rs`) with the origin `LayeredExtensionStore::resolve` reports ([`crates/ah-extensions/src/builtin.rs`](../crates/ah-extensions/src/builtin.rs)). Shipping it beside `ah`: the `ah` derivations and `ah-mcp-connector-portable` in [`nix/packages.nix`](../nix/packages.nix), [`nix/macos-app.nix`](../nix/macos-app.nix), the stagers and packagers under [`scripts/`](../scripts/), the nfpm and Homebrew manifests under [`packaging/`](../packaging/) and [`electron-app/electron-builder.yml`](../electron-app/electron-builder.yml); the production-build check in [`scripts/verify-package-completeness.sh`](../scripts/verify-package-completeness.sh)
 
@@ -2698,12 +2839,12 @@ and M6, and the department presets; the triggers are later):
 - [`service_credentials.rs`](../crates/ah-cli/src/credentials/service_credentials.rs) `test_service_credential_oauth_bundle_seals_and_refreshes_in_broker`: PKCE sign-in against a loopback mock issuer, sealing, out-of-process refresh of an expired token with rotation re-sealed, and no refresh token in anything the sandbox is given
 - [`destination.rs`](../crates/ah-credential-broker/src/destination.rs) `test_egress_broker_refuses_credential_substitution_on_non_allowlisted_host`, and the SNI/Host, case, trailing-dot, punycode, userinfo and redirect tables beside it
 - [`connector_egress_broker.rs`](../crates/llm-api-proxy/tests/connector_egress_broker.rs) `e2e_connector_broker_releases_the_secret_only_to_an_allowlisted_host_over_tls`, `a_placeholder_outside_header_values_is_refused_by_the_running_broker`, `the_broker_does_not_carry_the_credential_through_an_off_host_redirect`, `the_broker_verifies_the_upstream_certificate`, `a_connect_to_a_host_no_connector_allows_is_refused`, `a_tunnel_carries_requests_to_its_connect_host_only`: the real broker in front of loopback HTTPS servers, driven by a client given only the proxy, the per-session CA and the placeholder. The allowlisted host receives the sealed secret and nothing else does; placeholders outside header values, SNI/`Host` disagreement and a trailing-dot `Host` are refused locally with the lock's id; an off-host redirect (sibling, protocol-relative, unrelated, the same host on another port) is withheld while a same-host one passes; inside a tunnel every request, with or without a placeholder and on every request of a kept-alive connection, must name the `CONNECT` host in its SNI, its one `Host` and any absolute-form target, and the upstream receives the broker's own framing (`Content-Length`, never the client's `Transfer-Encoding`); an upstream certificate from an untrusted root or from the per-session CA is refused before any request; a `CONNECT` to an unlisted host, an IP literal or another port is refused without dialling
-- [`connector_broker_vault.rs`](../crates/ah-cli/tests/connector_broker_vault.rs) `the_broker_refreshes_an_expired_oauth_token_and_reseals_it` (M7c, decision H): the built-in `quickbooks-accounting` credential, sealed in a real temporary vault with an expired access token, is bound under its declared service (not a same-named entry sealed under the Extension's name) and served by the running broker; the first request makes one refresh to a loopback mock issuer, the API receives the new access token, the rotated grant is re-sealed before the request is released, a second request makes no second refresh, and no token reaches the client
+- [`connector_broker_vault.rs`](../crates/ah-cli/tests/connector_broker_vault.rs) `the_broker_refreshes_an_expired_oauth_token_and_reseals_it` (M7c, decision H): the built-in `xero-accounting` session credential (`quickbooks-accounting`'s until QuickBooks stopped declaring one under operator option 4), sealed in a real temporary vault with an expired access token, is bound under its declared service (not a same-named entry sealed under the Extension's name) and served by the running broker; the first request makes one refresh to a loopback mock issuer, the API receives the new access token, the rotated grant is re-sealed before the request is released, a second request makes no second refresh, and no token reaches the client
 - [`connector_broker_launch.rs`](../crates/ah-cli/tests/connector_broker_launch.rs) `e2e_brokered_connector_session_holds_only_placeholders`, `the_sandbox_calling_the_saas_host_directly_gets_only_the_placeholder` (M7d): `ah claude` in the real sandbox with a write-gated connector whose static key and OAuth bundle are sealed in a real vault launches; the agent's environment, the connector server's `/proc/self/environ`, the injected file, the session keychain and the MCP configuration hold placeholders and no secret in any encoding of the leak oracle; the connector's read-only call reaches a loopback mock SaaS with the real secrets through the broker, and a direct call from the sandbox carries only the placeholder
 - [`extras_launch.rs`](../crates/ah-cli/src/agent/extras_launch.rs) `test_write_gated_connector_with_brokered_credential_is_launched`, `a_brokered_credential_that_cannot_be_bound_is_refused_at_launch`, `handed_off_connectors_are_brokered_by_the_launch`, `test_write_gated_connector_with_cleartext_credential_is_refused_at_launch`, and [`task_create_extras_consume.rs`](../crates/ah-rest-server/tests/task_create_extras_consume.rs) `a_write_gated_connector_with_a_brokered_credential_is_materialized_at_task_launch`, `a_write_gated_connector_with_a_cleartext_credential_is_refused_at_task_launch` (M7d, decision C lifted): placeholders in the env, file and keychain targets and the broker's proxy and CA on the connector's server; a credential missing from the vault, an empty host intersection and a broker that cannot start each refuse the launch naming the connector and credential; a launch without a broker, and a REST role set, still refuse the cleartext credential
 - [`connector_proposals.rs`](../crates/ah-rest-server/tests/connector_proposals.rs) `approving_a_proposal_for_a_stdio_connector_runs_the_call_once`, `a_stdio_connector_that_dies_after_the_call_is_ambiguous_and_never_resent`, `an_approval_with_no_action_and_no_stdio_server_is_refused_unclaimed` (M7e): with no integration action registered, an approval starts the store's command (never the workspace's copy) through the server's `ah extensions connector-call` with a plan carrying the session's sandbox profile, sends one `tools/call` keyed by the proposal id, and refuses a replay; a concurrent double approval runs once; a server that reads the call and exits is `ambiguous` and never started again, unless the tool is declared `idempotent` (three sends); one that never answers `initialize` is `dispatch_failed` and retried by approving again; an `http`-only connector is refused unclaimed
 - [`connector_approved_call.rs`](../crates/ah-cli/tests/connector_approved_call.rs) `the_stdio_executor_starts_only_the_store_declared_command_with_brokered_credentials`, `an_approved_write_uses_the_executor_write_credential`, and [`connector_broker_launch.rs`](../crates/ah-cli/tests/connector_broker_launch.rs) `the_session_never_sees_the_executor_write_credential` (M7e): the real `ah` runs the approved call's server in a new sandbox (the approver credential hidden, the host's processes invisible, a private home) with only the executor credential's placeholder and the call's broker, and the loopback mock SaaS receives the write key; the session's broker substitutes the read key and refuses the executor credential's placeholder; a real brokered session launch carries the executor credential nowhere
-- [`connector_builtin_approved_call.rs`](../crates/ah-cli/tests/connector_builtin_approved_call.rs) (M4/M5): approving a call held for the built-in `stripe-finance`, `quickbooks-accounting`, `xero-accounting`, `hubspot-crm` or `cms-social-publisher` runs it through the real executor and the production `ah-mcp-connector` beside `ah`: the loopback mock SaaS receives the write once with the executor credential, Stripe's refund and Xero's draft bill with the proposal id as their `Idempotency-Key` and QuickBooks' journal entry with it as `requestid`; [`connector_gateway_cli.rs`](../crates/ah-cli/tests/connector_gateway_cli.rs) `the_gateway_never_passes_the_approved_call_variable_to_the_server`: a gateway whose own environment carries `AH_CONNECTOR_APPROVED_CALL` starts the connector's server without it; [`approved_execution.rs`](../crates/ah-mcp-connector/tests/approved_execution.rs): the binary runs a write only in a process started with `AH_CONNECTOR_APPROVED_CALL`, for the one call carrying that key in `params._meta`, so a session-side call carrying the key is refused and sends nothing; `each_finance_handler_runs_a_write_only_as_an_approved_execution` and `each_marketing_handler_runs_a_write_only_as_an_approved_execution` in [`finance_write_functions.rs`](../crates/ah-mcp-connector/tests/finance_write_functions.rs) and [`marketing_write_functions.rs`](../crates/ah-mcp-connector/tests/marketing_write_functions.rs)
+- [`connector_builtin_approved_call.rs`](../crates/ah-cli/tests/connector_builtin_approved_call.rs) (M4/M5): approving a call held for the built-in `stripe-finance`, `quickbooks-accounting`, `xero-accounting`, `hubspot-crm` or `cms-social-publisher` runs it through the real executor and the production `ah-mcp-connector` beside `ah`: the loopback mock SaaS receives the write once with the executor credential, Stripe's refund and Xero's draft bill with the proposal id as their `Idempotency-Key` and QuickBooks' journal entry with it as `requestid`; `approving_a_held_quickbooks_read_runs_it_once_and_returns_the_records` (M4, operator option 4): an approved QuickBooks read reaches Intuit once, as one `GET` with the executor's `qbo-write-oauth`, and its normalised records are in the REST `Proposal`'s receipt and the artifact's `## Execution receipt` in the session's workspace, with no token in either; [`finance_gateway_policy.rs`](../crates/ah-mcp-connector/tests/finance_gateway_policy.rs) `the_packaged_quickbooks_policy_holds_every_read_and_sends_nothing`: through the production gateway with the packaged policy, a session's QuickBooks reads are held as pending `spend.approve` proposals with nothing sent to Intuit; `the_builtin_quickbooks_connector_launches_with_no_credential` in [`extras_launch.rs`](../crates/ah-cli/src/agent/extras_launch.rs): a launch with the built-in `quickbooks-accounting` binds, materializes and injects no QuickBooks credential and starts no broker; `a_session_side_quickbooks_read_is_not_executed` and `the_executors_keyed_quickbooks_read_runs_once` in [`approved_execution.rs`](../crates/ah-mcp-connector/tests/approved_execution.rs); [`connector_gateway_cli.rs`](../crates/ah-cli/tests/connector_gateway_cli.rs) `the_gateway_never_passes_the_approved_call_variable_to_the_server`: a gateway whose own environment carries `AH_CONNECTOR_APPROVED_CALL` starts the connector's server without it; [`approved_execution.rs`](../crates/ah-mcp-connector/tests/approved_execution.rs): the binary runs a write only in a process started with `AH_CONNECTOR_APPROVED_CALL`, for the one call carrying that key in `params._meta`, so a session-side call carrying the key is refused and sends nothing; `each_finance_handler_runs_a_write_only_as_an_approved_execution` and `each_marketing_handler_runs_a_write_only_as_an_approved_execution` in [`finance_write_functions.rs`](../crates/ah-mcp-connector/tests/finance_write_functions.rs) and [`marketing_write_functions.rs`](../crates/ah-mcp-connector/tests/marketing_write_functions.rs)
 - [`connector_gateway_cli.rs`](../crates/ah-cli/tests/connector_gateway_cli.rs) `e2e_proposals_approve_executes_against_a_stdio_connector` (M7e): the gateway holds a refund and `ah proposals approve` runs it once against the stdio connector the server starts in a fresh sandbox, with the receipt appended to the artifact
 - [`connector_egress_broker.rs`](../crates/llm-api-proxy/tests/connector_egress_broker.rs) `the_broker_admits_only_a_client_holding_the_session_proxy_secret` (M7d): without the session's proxy secret every `CONNECT`, to an allowed host or not, is answered `407` and nothing is dialled
 - [`escape.rs`](../crates/ah-credential-broker/src/escape.rs) `test_department_shield_patterns_tokenize_iban_ein_and_crm_pii`: department data is tokenized before the outbound LLM request and cannot be rehydrated in a `third_party_no_store` session
@@ -2738,6 +2879,6 @@ and M6, and the department presets; the triggers are later):
 - [`legal_docusign_in_process.rs`](../crates/ah-mcp-connector/tests/legal_docusign_in_process.rs): the DocuSign listing sends exactly the documented request and pages by position, refusals send nothing, and a handler given a DocuSign client lists and runs no write tool
 - [`legal_gateway_policy.rs`](../crates/ah-mcp-connector/tests/legal_gateway_policy.rs): the production gateway proxy with the packaged `docusign-pandadoc-legal` policy in front of the binary passes a read, refuses a deletion, and refuses an unclassified draft and send with no proposal held on a real server
 - [`builtin.rs`](../crates/ah-extensions/src/builtin.rs) `legal_connector_tests`: the three packages and `legal-suite` validate, all three connectors are read-only with a fixed mode and no catch-all, the decision-O tools are unclassified, egress hosts are the fixed hosts, shield patterns resolve, `--with` expands each and the preset, and decision C lets each launch
-- [`connector_catalog.rs`](../crates/ah-rest-server/tests/connector_catalog.rs): over a real server and the real `ah-rest-client`, the connector catalog lists every built-in connector with its manifest's policy and access mode, the preset catalog lists `legal-suite` with its members, the template listing keeps its shape, and an unserved category is `400`
+- [`connector_catalog.rs`](../crates/ah-rest-server/tests/connector_catalog.rs): over a real server and the real `ah-rest-client`, the connector catalog lists every built-in connector with its manifest's policy, access mode and declared session and executor credentials (each with the `ah credentials add` command the `ah workspace init --with` hint prints; QuickBooks with only its executor sign-in), the preset catalog lists `legal-suite` with its members, the template listing keeps its shape, and an unserved category is `400`
 - [`connector_credentials.rs`](../crates/ah-rest-server/tests/connector_credentials.rs) `test_credential_status_reports_sealed_credentials_without_any_secret`: over a real server and a real vault holding an OAuth bundle and a static key sealed with known secrets, the credential status reports each declared credential as sealed or missing, the OAuth expiry and refresh-token presence, and the hosts both the sealed list and the manifest name, and no sealed secret, token or client secret appears in any response body; `test_credential_status_refusals_and_a_locked_vault`: a vault the daemon cannot unlock leaves every credential unknown, an unknown Extension is `404`, a malformed name `400`, and a server with no device vault `404`
-- [`marketplace-connectors.test.tsx`](<../webui/app/src/routes/(app)/__tests__/marketplace-connectors.test.tsx>): the Marketplace route's Department Connectors tab groups the catalog by department with each card's mode, hosts, tiers and vault credential health badge (`Connected`, `Token Expired`, `Needs Setup`, or none with the reason), and renders held proposals read-only (parameters, authority, role spend envelope, route, decision, receipt) with no decision control
+- [`marketplace-connectors.test.tsx`](<../webui/app/src/routes/(app)/__tests__/marketplace-connectors.test.tsx>): the Marketplace route's Department Connectors tab groups the catalog by department with each card's mode, hosts, tiers and vault credential health badge (`Connected`, `Token Expired`, `Needs Setup`, or none with the reason), and renders held proposals read-only (parameters, authority, role spend envelope, route, decision, receipt) with no decision control; each card's Configure Credentials wizard lists the session and the executor-only credentials with their commands and states, copies a command, and re-checks the status, refreshing the badge

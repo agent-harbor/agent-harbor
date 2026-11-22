@@ -188,6 +188,19 @@ impl LivePluginPanels {
         out
     }
 
+    /// Forget which boxes were reported, so [`take_box_reports`] reports every
+    /// contribution with a frame again at its current box. The feed calls this
+    /// when its frame stream (re)connects: the server it now talks to may be a
+    /// new process that never received a box (a restarted `ah-rest-server` keeps
+    /// no box across the restart), and the plugin would otherwise render for its
+    /// `minSize` until the box next changes. Within one connection an unchanged
+    /// box is still sent once.
+    ///
+    /// [`take_box_reports`]: LivePluginPanels::take_box_reports
+    pub fn forget_box_reports(&mut self) {
+        self.reported.clear();
+    }
+
     /// Render the container: the tab strip plus the focused panel's latest frame,
     /// composited into the content `Rect`. No-op (nothing drawn) when disabled.
     pub fn render(&self, enabled: bool, buf: &mut Buffer, default_bg: Color) {

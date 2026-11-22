@@ -310,3 +310,139 @@ async fn a_sandboxed_process_cannot_register_a_dashboard() {
     let mut query = connect(&socket).await;
     assert_eq!(primary(&mut query).await, None);
 }
+
+// ---------------------------------------------------------------------------
+// OpenTarget delivery (M11 land 2)
+// ---------------------------------------------------------------------------
+
+use ah_core::dashboard_wire::{CODE_BAD_TARGET, OpenOutcome, OpenTarget};
+
+async fn open(stream: &mut BoxedIpcStream, target: OpenTarget) -> OpenOutcome {
+    let reply = op(stream, DashboardOp::Open { target }).await;
+    assert!(reply.ok, "open refused: {}", text(&reply.message));
+    serde_json::from_slice(&reply.result_json).expect("an OpenOutcome")
+}
+
+/// The next push on a registration connection, within a bound.
+async fn next_push(stream: &mut BoxedIpcStream) -> (String, OpenTarget) {
+    let frame = tokio::time::timeout(Duration::from_secs(5), ControlResponse::read_from(stream))
+        .await
+        .expect("a push within 5 s")
+        .expect("a frame");
+    match frame {
+        ControlResponse::DashboardPush(push) => (
+            text(&push.dashboard_id),
+            serde_json::from_slice(&push.target_json).expect("a target"),
+        ),
+        other => panic!("expected a dashboard push, got {other:?}"),
+    }
+}
+
+fn limits() -> OpenTarget {
+    OpenTarget::Portal {
+        page: "account-limits".into(),
+    }
+}
+
+#[tokio::test]
+async fn a_target_is_pushed_to_the_primary_dashboard_only() {
+    let (_dir, socket) = daemon(true).await;
+    let mut primary_conn = connect(&socket).await;
+    let primary_id = register(&mut primary_conn, DashboardSessionKind::LocalGui).await;
+    let mut other_conn = connect(&socket).await;
+    register(&mut other_conn, DashboardSessionKind::LocalGui).await;
+
+    let mut handler = connect(&socket).await;
+    let target = OpenTarget::Task {
+        task_id: "01JTASK".into(),
+    };
+    match open(&mut handler, target.clone()).await {
+        OpenOutcome::Delivered { dashboard } => assert_eq!(dashboard.id, primary_id.id),
+        OpenOutcome::NoPrimary => panic!("a dashboard is primary"),
+    }
+    assert_eq!(
+        next_push(&mut primary_conn).await,
+        (primary_id.id.clone(), target)
+    );
+
+    // The other dashboard got nothing: its next frame is the reply to its
+    // own request, not a push.
+    let renewed = op(&mut other_conn, DashboardOp::Primary).await;
+    assert!(renewed.ok);
+
+    // Pushes arrive between replies on the same connection, and replies still
+    // match their requests.
+    open(&mut handler, limits()).await;
+    assert_eq!(next_push(&mut primary_conn).await.1, limits());
+    let reply = op(&mut primary_conn, DashboardOp::Renew { id: primary_id.id }).await;
+    assert!(reply.ok, "{}", text(&reply.message));
+}
+
+#[tokio::test]
+async fn with_no_dashboard_nothing_is_sent_and_the_handler_is_told() {
+    let (_dir, socket) = daemon(true).await;
+    let mut handler = connect(&socket).await;
+    assert_eq!(open(&mut handler, limits()).await, OpenOutcome::NoPrimary);
+}
+
+#[tokio::test]
+async fn a_closed_primary_is_skipped_for_the_next_live_dashboard() {
+    let (_dir, socket) = daemon(true).await;
+    let mut first = connect(&socket).await;
+    register(&mut first, DashboardSessionKind::LocalGui).await;
+    let mut second = connect(&socket).await;
+    let second_id = register(&mut second, DashboardSessionKind::LocalGui).await;
+    drop(first);
+    let mut handler = connect(&socket).await;
+    // Whether or not the daemon has noticed the closed connection yet, the
+    // target goes to the live dashboard.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        match open(&mut handler, limits()).await {
+            OpenOutcome::Delivered { dashboard } if dashboard.id == second_id.id => break,
+            other => assert!(
+                tokio::time::Instant::now() < deadline,
+                "the target never reached the live dashboard: {other:?}"
+            ),
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(next_push(&mut second).await.1, limits());
+}
+
+#[tokio::test]
+async fn an_invalid_target_is_refused_before_any_dashboard_sees_it() {
+    let (_dir, socket) = daemon(true).await;
+    let mut dashboard = connect(&socket).await;
+    register(&mut dashboard, DashboardSessionKind::LocalGui).await;
+    let mut handler = connect(&socket).await;
+    for target in [
+        OpenTarget::Task {
+            task_id: "x; rm -rf ~".into(),
+        },
+        OpenTarget::Portal {
+            page: "calendar".into(),
+        },
+        OpenTarget::Shared {
+            session_id: "s".into(),
+            share_token: "t".into(),
+            host: Some("file:///etc".into()),
+        },
+    ] {
+        let reply = op(&mut handler, DashboardOp::Open { target }).await;
+        assert!(!reply.ok);
+        assert_eq!(text(&reply.code), CODE_BAD_TARGET);
+    }
+    // Nothing was pushed: the dashboard's next frame answers its own request.
+    let reply = op(&mut dashboard, DashboardOp::Primary).await;
+    assert!(reply.ok);
+}
+
+#[tokio::test]
+async fn an_unattested_handler_cannot_send_a_target() {
+    let (_dir, socket) = daemon(false).await;
+    let mut handler = connect(&socket).await;
+    let reply = op(&mut handler, DashboardOp::Open { target: limits() }).await;
+    assert!(!reply.ok);
+    assert_eq!(text(&reply.code), CODE_NOT_AUTHORIZED);
+}

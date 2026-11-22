@@ -2025,6 +2025,7 @@ dependencies = [
  "ah-execution-profiles",
  "ah-fs-snapshots-traits",
  "ah-ipc",
+ "ah-link-surface",
  "ah-llm-cost",
  "ah-local-db",
  "ah-proc-contain",
@@ -3414,12 +3415,15 @@ name = "ah-named-starting-points"
 version = "0.6.17"
 dependencies = [
  "ah-cache-algebra",
+ "ah-cloud-bootstrap",
+ "ah-cloud-vm",
  "ah-config-types",
  "ah-domain-types",
  "ah-process-output",
  "ah-project-materializer",
  "ah-rest-api-contract",
  "ah-session-view",
+ "ah-vm",
  "hex",
  "jsonschema 0.29.1",
  "nix 0.30.1",
@@ -3642,6 +3646,7 @@ dependencies = [
  "hmac",
  "jsonschema 0.29.1",
  "ratatui 0.29.0",
+ "regex",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -4000,14 +4005,20 @@ name = "ah-reprobuild-cache"
 version = "0.6.17"
 dependencies = [
  "ah-cache-algebra",
+ "ah-cloud-bootstrap",
+ "ah-cloud-vm",
  "ah-domain-types",
  "ah-named-starting-points",
  "ah-process-output",
  "ah-reprobuild-materializer",
+ "ah-vm",
+ "base64 0.22.1",
+ "chrono",
  "clap",
  "serde",
  "serde_json",
  "tempfile",
+ "url",
 ]
 
 [[package]]
@@ -4688,6 +4699,7 @@ dependencies = [
  "gethostname 0.5.0",
  "orgize",
  "proc-macro2",
+ "proptest",
  "regex",
  "rowan 0.15.18",
  "serde",

@@ -212,18 +212,33 @@ def find_packages(dist: Path) -> tuple[dict[str, dict[str, Path]], list[str]]:
     return found, problems
 
 
-def channel_problems(packager: str, package: Path, payload: str, channel: str) -> list[str]:
-    """Whether the package's `ah` payload reports `channel <channel>` in `--version`."""
-    with tempfile.TemporaryDirectory(prefix="nfpm-ah-") as temporary:
-        ah = Path(temporary) / "ah"
-        ah.write_bytes(member(packager, package, payload))
-        ah.chmod(0o755)
-        result = subprocess.run([str(ah), "--version"], capture_output=True, text=True, timeout=60)
+def ah_channel_problems(ah: bytes, label: str, channel: str) -> list[str]:
+    """Whether the `ah` executable `ah` reports `channel <channel>` in `--version`.
+
+    `label` names it in the problem. Shared with scripts/check_tarball_ah_channel.py,
+    so every published `ah` is held to one rule: `--version` exits 0 and names the
+    channel (crates/ah-domain-types/build.rs; a dev build prints
+    "ah <version>-dev (channel dev, checkout <id>)").
+    """
+    with tempfile.TemporaryDirectory(prefix="published-ah-") as temporary:
+        path = Path(temporary) / "ah"
+        path.write_bytes(ah)
+        path.chmod(0o755)
+        try:
+            result = subprocess.run([str(path), "--version"], capture_output=True, text=True, timeout=60)
+        except (OSError, subprocess.TimeoutExpired) as error:
+            # A binary of another architecture (ENOEXEC) or one that hangs is a
+            # refusal with its reason, not a traceback.
+            return [f"{label} --version cannot run: {error}"]
     reported = (result.stdout + result.stderr).strip()
     if result.returncode or f"channel {channel}" not in reported:
-        return [f"{package.name}: {payload} --version reports {reported!r} (exit {result.returncode}), "
-                f"not channel {channel}"]
+        return [f"{label} --version reports {reported!r} (exit {result.returncode}), not channel {channel}"]
     return []
+
+
+def channel_problems(packager: str, package: Path, payload: str, channel: str) -> list[str]:
+    """Whether the package's `ah` payload reports `channel <channel>` in `--version`."""
+    return ah_channel_problems(member(packager, package, payload), f"{package.name}: {payload}", channel)
 
 
 def check(dist: Path, root: Path = ROOT, ah_channel: str | None = None) -> list[str]:

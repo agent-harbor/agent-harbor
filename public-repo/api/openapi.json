@@ -7849,6 +7849,13 @@
               }
             ]
           },
+          "credentials": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ConnectorDeclaredCredentialNode"
+            },
+            "description": "A connector's session credentials (`[[credentials]]`), in manifest\norder; omitted when it declares none, and for a preset."
+          },
           "dependsOn": {
             "type": "array",
             "items": {
@@ -7859,6 +7866,13 @@
           "description": {
             "type": "string",
             "description": "One-line description."
+          },
+          "executorCredentials": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ConnectorDeclaredCredentialNode"
+            },
+            "description": "A connector's executor credentials (`[[executor_credentials]]`): the\nwrite-scoped credentials only the server's executor of an approved\ncall binds, never a session; in manifest order, omitted when none."
           },
           "name": {
             "type": "string",
@@ -7902,6 +7916,44 @@
               "type": "string"
             },
             "description": "One line per Extension whose manifest could not be read (reported,\nnever dropped)."
+          }
+        }
+      },
+      "ConnectorDeclaredCredentialNode": {
+        "type": "object",
+        "description": "One credential a connector's manifest declares (`[[credentials]]` or\n`[[executor_credentials]]`), as written, with the command that seals it.\nThe manifest's facts only: nothing here is read from the vault, and the\ndeclaration holds no secret.",
+        "required": [
+          "name",
+          "kind",
+          "scopes",
+          "addCommand"
+        ],
+        "properties": {
+          "addCommand": {
+            "type": "string",
+            "description": "The `ah credentials add` command that seals it: the same text the\n`ah workspace init --with` setup hint prints. It carries no secret."
+          },
+          "kind": {
+            "type": "string",
+            "description": "`api_key`, `oauth_subscription` or `bearer_token` (`--kind`)."
+          },
+          "name": {
+            "type": "string",
+            "description": "The credential name (`--credential`)."
+          },
+          "scopes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The scopes the manifest declares for it, in manifest order."
+          },
+          "service": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The vault service it is sealed under (`--service`, operator decision\nH); absent only outside `saas-connector`s, which always declare one."
           }
         }
       },
@@ -20941,7 +20993,7 @@
             "items": {
               "type": "string"
             },
-            "description": "List of blocked/hidden paths (for static mode).\n\nIn static mode, these paths are inaccessible from within the sandbox.\nTypically used for sensitive directories like `.ssh`, `.gnupg`, etc.\n\nCLI: `--blacklist <PATH>` (repeatable)\nEnv: `AH_SANDBOX_BLACKLIST_PATHS` (colon-separated)\n\nDefault: [~/.ssh, ~/.gnupg, cloud credential directories]"
+            "description": "List of blocked/hidden paths (for static mode).\n\nIn static mode, these paths are inaccessible from within the sandbox:\na directory is covered by an empty one and a file by an empty file, so\nnothing under it can be read. A sandbox mount inside a hidden path\nkeeps its class: an `rw-paths` entry, an `ro-paths` entry or the\nworkspace below a hidden directory stays reachable, readable and (for\n`rw-paths`) writable, while everything else under it is hidden\n(`specs/Sandboxing/Local-Sandboxing-on-Linux.md`, \"Path classes nested\nin a hidden path\"). Typically used for sensitive directories like\n`.ssh`, `.gnupg`, etc.\n\nCLI: `--blacklist <PATH>` (repeatable; `ah sandbox` and `ah agent start`)\nEnv: `AH_SANDBOX_BLACKLIST_PATHS` (colon-separated)\n\nA REST task's entries must be absolute and need `mode: static`; the\ndynamic posture hides nothing it names, so such a task is refused.\n\nDefault: [~/.ssh, ~/.gnupg, cloud credential directories]"
           },
           "containers": {
             "type": [
@@ -21017,6 +21069,13 @@
               "null"
             ],
             "description": "Mount the session's workspace read-only inside the sandbox.\n\nThe workspace is bound read-only onto itself after the writable areas\nare opened (`readonly-bind-mounts`), so nothing the agent runs can\nchange it; `rw-paths` outside it stay writable, which is where an\nagent that only reports writes its report. Meant for a session that\nreads a repository and changes nothing in it (an investigation). With\n`mode: static` (default-deny for writes) the agent then writes only to\nits `rw-paths`, the private `/tmp` and its own managed home.\n\nCLI: `--read-only-workspace`\n\nDefault: false"
+          },
+          "ro-paths": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "List of read-only path carve-outs.\n\nEach path is bound read-only onto itself, sealed after the writable\nareas are opened, so nothing the sandboxed process runs can change it\neven where a writable area contains it. Below a `blacklist-paths`\nentry it stays readable while its siblings are hidden, which is how a\nsession is shown one directory of a root that holds other sessions'\ndata.\n\nCLI: `--mount-ro <PATH>` (repeatable; `ah agent start`)\n\nA REST task's entries must be absolute. Linux sandbox only.\n\nA per-launch setting, not a configuration-file key: below a hidden path\na read-only carve-out re-exposes what the hiding covered, so a lower\nscope adding one would weaken a higher scope's `blacklist-paths`, which\nthe monotonic policy lattice (`specs/Configuration.md`, security-critical\nkeys) does not model. Left out of the configuration schema, a\nconfiguration file that sets it fails validation as an unknown key\nrather than being applied or silently ignored; REST bodies, decoded by\nserde, carry it.\n\nDefault: []"
           },
           "rw-paths": {
             "type": "array",

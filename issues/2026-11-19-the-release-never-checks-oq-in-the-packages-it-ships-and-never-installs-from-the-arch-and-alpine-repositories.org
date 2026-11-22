@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open (fix landed on agents (IS-M9); close after the next release dry run's Linux jobs pass)
+  :status: open (the package half is proven: release dry run 44977765846 passed check-nfpm-packages on the sixteen built packages. The repository half is not: a dry run skips build-and-upload-repos, so close after a release run (or a republish_tag run) passes its four repository installs)
   :recorded: 2026-11-19
   :observed_in: agent-harbor @ 3e4f6aad817 (bg-packaging, which contains origin/agents 9abc4915f75; the cited steps read the same on both)
   :area: =.github/workflows/release.yml= (=verify-linux-packages=, =build-and-upload-repos=); =scripts/verify-apt-repo.sh=, =scripts/verify-yum-repo.sh=, =scripts/verify-{deb,rpm,arch,alpine}-install.sh=
@@ -167,11 +167,32 @@
     script; the script did not exist before, so there was no earlier run.
     Pass: "Ran 5 tests in 2.132s OK".
 
+* 2026-11-22: release dry run 44977765846 proves the package half only
+
+  Dry run 44977765846 (=agents= @ =d5682cdb09ca=, which contains
+  =becde4386d2=) passed every Linux job.
+
+  - *Proven, the built packages:* in "Build Linux packages" (job
+    137120347269), =just check-nfpm-packages dist --ah-channel=release= ran
+    on the sixteen real nFPM packages (07:43:28 to 07:46:55 UTC) and printed
+    "nFPM packages in dist: four formats each, identical files, oq on PATH,
+    upgrade hooks, ah channel release". So =agent-harbor= and
+    =agent-harbor-cli= carry =/usr/bin/ah= and =/usr/bin/oq= with their
+    payloads in all four formats.
+  - *Not proven, the repository installs:* =build-and-upload-repos= was
+    skipped. Its =if:= (=.github/workflows/release.yml:2224=) starts with
+    =!inputs.dry_run=, so no dry run ever runs the four "Verify ... repository
+    installation" steps or =scripts/lib/verify-installed-cli.sh=. The old
+    close condition ("the next release dry run's Linux jobs pass") could not
+    test them; it is amended in the status line above. "Verify Linux
+    packages in containers" (job 137223116242) still installs only
+    =agent-harbor-fs= (.deb on Ubuntu, .rpm on Fedora), which has no =oq=.
+
 * Related
 
   - =2026-11-19-the-yum-repository-serves-two-different-agent-harbor-0-6-17-1-x86-64-packages-and-electron-builders-installs-no-usr-bin-ah.org=
   - =2026-11-19-the-arch-repository-serves-no-agent-harbor-db-so-pacman-cannot-sync-it-and-the-channel-probe-does-not-notice.org=
-  - =2026-11-19-no-ci-workflow-runs-the-existing-oq-packaging-tests.org=
+  - =2026-11-19-no-ci-workflow-runs-the-existing-oq-packaging-tests.org= (resolved, in git history)
   - =2026-11-12-the-arch-and-alpine-repositories-are-unsigned-x86-64-only-and-their-documented-key-urls-answer-404.org=
   - =2026-10-23-verify-linux-packages-downloads-the-whole-11-gb-artifact-to-check-three-files.org=
     (the same job, a different defect).

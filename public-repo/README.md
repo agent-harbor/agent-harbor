@@ -66,19 +66,6 @@ nix profile install github:agent-harbor/agent-harbor
 
 > **Note:** Make sure you have enabled [flake support](https://wiki.nixos.org/wiki/Flakes#Setup).
 
-#### Docker
-
-```bash
-# Pull the image
-docker pull ghcr.io/agent-harbor/agent-harbor-public:latest
-
-# Run ah --version
-docker run --rm ghcr.io/agent-harbor/agent-harbor-public --version
-
-# Start the WebUI on port 3000
-docker run -d -p 3000:3000 ghcr.io/agent-harbor/agent-harbor-public webui --host 0.0.0.0
-```
-
 ### Launch the TUI Dashboard
 
 ```bash

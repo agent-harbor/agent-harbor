@@ -24,9 +24,14 @@
 #     address also becomes the fleet URL executors are given (see
 #     `ah-hub-gateway-env` below).
 #
+# `/var/lib/ah/bootstrap.json`, the hub's own first-boot payload, is consumed by
+# `ah-bootstrap-from-carrier.service` (`ah server bootstrap-from-carrier`,
+# Cloud-VM-Bootstrap-Wire.md sections 4 and 9), which also writes the operator's
+# key for the break-glass user `admin`.
+#
 # Not done here (recorded in milestone M6, "Known limits"): the TLS mode is
 # fixed at build time to the internal CA, so `/etc/ah/hub-launcher.env` is not
-# read; `/var/lib/ah/bootstrap.json` is not consumed.
+# read.
 
 {
   config,
@@ -64,10 +69,24 @@ let
     esac
     printf 'AH_EXECUTOR_GATEWAY_URL=https://%s:%s\n' "$host" ${lib.escapeShellArg fleetPort} > "$out"
   '';
+
+  # Removes /var/lib/ah/bootstrap.json from the ROOT file system underneath the
+  # data volume's mount (see ah-bootstrap-from-carrier below).
+  dropStrayPayload = pkgs.writeShellScript "ah-hub-drop-stray-payload" ''
+    set -euo pipefail
+    view=$(${pkgs.coreutils}/bin/mktemp -d)
+    trap '${pkgs.util-linux}/bin/umount "$view" 2>/dev/null || true; rmdir "$view"' EXIT
+    ${pkgs.util-linux}/bin/mount --bind / "$view"
+    rm -f -- "$view${hub.dataVolume.path}/bootstrap.json"
+  '';
 in
 {
   imports = [
     ./nixos-modules/ah-fleet-hub.nix
+    # Only for the `ah-enroll` account and groups `ah server
+    # bootstrap-from-carrier` chowns the staged payload to; the daemon unit is
+    # installed dormant (`enable = false`, no wantedBy).
+    ./nixos-modules/ah-enrollment-daemon.nix
     # A UEFI disk image of this configuration as `system.build.image`
     # (qcow2; systemd-boot; root grown to the disk on first boot).
     "${modulesPath}/virtualisation/disk-image.nix"
@@ -133,8 +152,14 @@ in
   # here so that a retained volume is found again.
   systemd.services.ah-hub-volume-mount = {
     description = "Agent Harbor hub data volume (attach, format when blank, mount)";
+    # After the config stage: cloud-init's `disk_setup` (the fs_setup of the AWS,
+    # GCP, Azure and OCI documents) runs there, and the systemd mount of the
+    # `ah-data` label starts as soon as it has formatted the volume. Started any
+    # earlier, this unit finds the label too and mounts the volume a second
+    # time on top of systemd's own mount (observed: two stacked mounts).
     after = [
       "cloud-init.service"
+      "cloud-config.service"
       "local-fs.target"
     ];
     before = [
@@ -149,6 +174,7 @@ in
       pkgs.e2fsprogs
       pkgs.gnugrep
       pkgs.util-linux
+      config.systemd.package # udevadm
     ];
     environment.AH_DATA_VOLUME_GLOB = "/dev/disk/by-id/scsi-0HC_Volume_* /dev/disk/by-id/scsi-0DO_Volume_*";
     serviceConfig = {
@@ -167,6 +193,92 @@ in
   services.cloud-init = {
     enable = true;
     network.enable = true;
+    # The host keys belong to NixOS's `sshd-keygen.service`. cloud-init's `ssh`
+    # module deletes and regenerates them by default, which raced with sshd-keygen
+    # (`Failed generating key type rsa`; observed once as a failed
+    # sshd-keygen.service on a first boot, with sshd then without keys).
+    settings = {
+      ssh_deletekeys = false;
+      ssh_genkeytypes = [ ];
+    };
+  };
+
+  # -- The launcher's first-boot payload ------------------------------------------
+
+  services.agent-harbor.enrollment-daemon = {
+    package = hub.package;
+    stateDir = "/var/lib/ah/enrollment-daemon";
+  };
+
+  # `ah server bootstrap-from-carrier` ends by starting the enrollment daemon
+  # (Cloud-VM-Bootstrap-Wire.md section 9, step 8). On the hub that daemon is not
+  # wanted: the hub's own enrollment over loopback is not designed yet, and the
+  # daemon cannot reach its state below the hub's private /var/lib/ah (observed:
+  # started three times, none staying up). The consumer is therefore told not to
+  # trigger it (`AH_BOOTSTRAP_SKIP_DAEMON_TRIGGER`, read by
+  # crates/ah-cli/src/server/bootstrap_from_carrier.rs), which also keeps systemd
+  # from logging a refused start on every boot. The unit is still refused a manual
+  # start, so an operator's `systemctl start` cannot bring up a daemon that is
+  # known not to stay up, and the unit stays dormant as the module intends.
+  systemd.services.ah-enrollment-daemon.unitConfig.RefuseManualStart = true;
+
+  # The break-glass account the payload names (`creator.ssh_user = "admin"`).
+  # Key-only: no password, and the key is written by `ah-bootstrap-from-carrier`
+  # from the payload. `sudo` without a password is what
+  # `ssh admin@host sudo ah server bootstrap-token` needs
+  # (specs/One-Click-Cloud-Launchers.md § Initial Admin Bootstrap Token).
+  users.users.admin = {
+    isNormalUser = true;
+    description = "Agent Harbor hub break-glass administrator";
+    extraGroups = [ "wheel" ];
+    hashedPassword = "!";
+  };
+  security.sudo.wheelNeedsPassword = false;
+
+  # Consumes the hub's own `BootstrapPayload` (Cloud-VM-Bootstrap-Wire.md
+  # sections 4 and 9). cloud-init writes /var/lib/ah/bootstrap.json before it
+  # formats the data volume, so on a first boot the file lands on the root file
+  # system and the mount hides it; the consumer then reads the same payload from
+  # cloud-init's instance cache (lookup order 1 of section 4). The hidden copy is
+  # removed through a bind mount of `/` so that no payload is left on the
+  # replaceable root volume.
+  systemd.services.ah-bootstrap-from-carrier = {
+    description = "Agent Harbor hub first-boot bootstrap pickup";
+    wantedBy = [ "multi-user.target" ];
+    after = [
+      "cloud-init.service"
+      "cloud-config.service"
+      "ah-hub-volume-mount.service"
+    ];
+    before = [
+      "ah-fleet-hub.service"
+      "ah-enrollment-daemon.service"
+    ];
+    unitConfig.RequiresMountsFor = [ hub.dataVolume.path ];
+    path = [
+      pkgs.coreutils
+      pkgs.util-linux
+    ];
+    environment = {
+      AH_BOOTSTRAP_JSON_PATH = "${hub.dataVolume.path}/enrollment-daemon/bootstrap.json";
+      AH_BOOTSTRAP_ENROLLMENTS_TOML_PATH = "${hub.dataVolume.path}/enrollment-daemon/enrollments.toml";
+      HOME = "${hub.dataVolume.path}/enrollment-daemon/bootstrap-runtime";
+      # See the enrollment daemon's RefuseManualStart above.
+      AH_BOOTSTRAP_SKIP_DAEMON_TRIGGER = "1";
+    };
+    serviceConfig = {
+      Type = "oneshot";
+      RemainAfterExit = true;
+      # `+`: as root without the unit's other restrictions. The daemon's state
+      # directory is created on the mounted volume here (systemd-tmpfiles runs
+      # before the mount, so a rule would land on the root file system).
+      ExecStartPre = [
+        "+${dropStrayPayload}"
+        "+${pkgs.coreutils}/bin/install -d -m 0700 -o ah-enroll -g ah-enroll ${hub.dataVolume.path}/enrollment-daemon ${hub.dataVolume.path}/enrollment-daemon/bootstrap-runtime"
+      ];
+      ExecStart = "${hub.package}/bin/ah server bootstrap-from-carrier";
+      SyslogIdentifier = "ah-bootstrap";
+    };
   };
 
   # -- Access ---------------------------------------------------------------------
@@ -176,7 +288,8 @@ in
     settings = {
       PasswordAuthentication = false;
       KbdInteractiveAuthentication = false;
-      PermitRootLogin = "prohibit-password";
+      # Cloud-VM-Bootstrap-Wire.md section 6: the break-glass account is `admin`.
+      PermitRootLogin = "no";
     };
   };
   networking.firewall = {
@@ -204,6 +317,23 @@ in
     "console=tty0"
   ];
   boot.loader.timeout = lib.mkDefault 1;
+  # The ESP (`disk-image.nix` mounts it at /boot by label, vfat) is mounted
+  # without access for other users: systemd-boot's `bootctl` warns that the ESP
+  # and its random seed are world accessible under vfat's default umask.
+  fileSystems."/boot" = lib.mkIf config.image.efiSupport {
+    options = [ "umask=0077" ];
+  };
+  # The EC2 udev rules. On AWS Nitro an EBS volume is `/dev/nvme1n1` to the
+  # kernel and the `/dev/sdf` name the AWS launcher's cloud-init `fs_setup`
+  # formats exists only through these rules (they call `ebsnvme-id`). They match
+  # EBS's identity and are inert on every other provider. nixpkgs wires them in
+  # `virtualisation/amazon-image.nix`, which is not imported here: it brings an
+  # SSM agent, `amazon-init` and EC2-specific networking into every provider's
+  # image.
+  services.udev.packages = [ pkgs.amazon-ec2-utils ];
+  # `cloud-init status --long` and friends for operators; the module only puts
+  # the package on its own units' PATH.
+  environment.systemPackages = [ pkgs.cloud-init ];
   networking.hostName = lib.mkDefault "ah-hub";
   networking.useNetworkd = true;
   networking.useDHCP = false;

@@ -21,9 +21,13 @@
 //! - [`delivery`]: a target's declaration of whether it offers reusable
 //!   images, the delivery path that follows, and delivering a session's
 //!   starting point as a bundle to a target that offers none (NSP7).
+//! - [`aws_delivery`]: an AWS session's starting point: the session base
+//!   image where the account and region hold it, a plain base image and a
+//!   bundle where they do not (NSP10).
 
 #![deny(missing_docs)]
 
+pub mod aws_delivery;
 pub mod catalog;
 pub mod contraction;
 pub mod definition;

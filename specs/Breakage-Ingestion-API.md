@@ -1183,7 +1183,7 @@ Serves: BI-AREQ4, BI-AREQ8.
 - A duplicate counts against the per-installation hourly and daily limits
   like any other request, so resending cannot be used to probe for free.
 - A report refused by the hourly or daily limit changes no counter (its
-  transaction rolls back), so the full window stays exactly full until it
+  counter transaction rolls back), so the full window stays exactly full until it
   ends, and `Retry-After` is the time to the end of that hour or day of the
   service clock (the day when both are full). A report refused by the
   new-group limit still counts as a request, like a duplicate: otherwise a
@@ -1403,15 +1403,38 @@ destroyed, and the installation table holds no group reference.
   unambiguous. Both functions take only validated values, and the golden
   vectors in `tests/fingerprint.rs` pin them: changing either regroups every
   breakage.
-- **Accepting a report** runs in one transaction: the per-installation
-  counters; the insert into `breakage_reports` (a conflict on the primary
-  key is `duplicate`, and the transaction then changes nothing else but the
-  counters); the upsert of the group (`occurrences += n`, `reports += 1`,
-  `first_seen_at` and `last_seen_at` from `window_start`); the upsert of the
-  daily row; the insert of the reporter row (`ON CONFLICT DO NOTHING`); and
-  the regression rule below. The reporter hash uses the key of the epoch
-  that contains `window_start`. No stored time is finer than an hour, except
-  the maintainers' own status and note times.
+- **Accepting a report** runs in two transactions. The first holds only the
+  per-installation request counters. The second holds everything else: the
+  insert into `breakage_reports` (a conflict on the primary key is
+  `duplicate`, and the transaction then changes nothing else); the upsert of
+  the group (`occurrences += n`, `reports += 1`, `first_seen_at` and
+  `last_seen_at` from `window_start`); the upsert of the daily row; the
+  insert of the reporter row (`ON CONFLICT DO NOTHING`); the new-group
+  counter; and the regression rule below. The reporter hash uses the key of
+  the epoch that contains `window_start`. No stored time is finer than an
+  hour, except the maintainers' own status and note times.
+
+  The counters are a transaction of their own because their `UPDATE` takes
+  the installation row's lock, and Postgres holds a row lock until `COMMIT`.
+  In one transaction every concurrent report from an installation therefore
+  queued behind the first for the whole accept, and the concurrency the
+  limits declare was never actually served. Two consequences follow, and
+  both are deliberate:
+  - A request is counted when it is admitted, not when its report is
+    stored. If the second transaction fails -- a lost connection, a
+    Postgres error, a crash -- the request stays counted with nothing
+    stored. A rate limit may overcount the truth but must never undercount
+    it, so this is the safe direction; the alternative is the serialization
+    above.
+  - The new-group limit is enforced by the `UPDATE` of `new_groups_in_day`
+    itself, which carries the limit in its `WHERE`, and not by the count
+    the first transaction read. Postgres serializes concurrent writers on
+    that single statement, so the cap stays exact with no lock spanning the
+    accept. When the `UPDATE` matches no row the second transaction rolls
+    back, so the group it had just created does not survive, while the
+    first transaction's request counters remain -- which is what the
+    no-free-oracle rule above already requires of a new-group refusal.
+
 - **Occurrence sums** are sums of lower bounds (each report contributes a
   power of ten), so the triage surface labels them "at least".
 - **Distinct reporters** of a group are the reporter rows of the current and
