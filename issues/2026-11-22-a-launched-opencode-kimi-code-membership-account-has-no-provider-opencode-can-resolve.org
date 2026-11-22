@@ -1,0 +1,144 @@
+#+TITLE: A launched OpenCode Kimi Code membership account is sealed under the member =kimi-code=, which OpenCode's catalogue does not list and no launch synthesises, so OpenCode cannot resolve the provider
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-22
+  :observed_in: agent-harbor @ 2aacafb485 (=origin/agents=, code reading); the subscription-credential population session on m1-mini (the launch symptom: =ah …opencode… --ah-account <a kimi account>= answered "Provider not found")
+  :area: crates/ah-credentials/src/onboarding.rs (=KeyPlan::opencode_member=, =payload_member=); crates/ah-agents/src/opencode.rs (=auth_content_from_account=, =is_native_auth_entry=, the =local= provider synthesis, =provider_env_keys=); crates/ah-agents/src/native_model_policy.rs (=opencode_policy_model_for_provider=); crates/ah-cli/src/agent/start.rs (OpenCode credential projection)
+  :END:
+
+* Observed
+
+  Moonshot sells two Kimi products, and Agent Harbor onboards them as two
+  providers (OB7): =kimi-platform= (the pay-as-you-go Kimi API Platform,
+  aliases =moonshot= / =moonshotai=) and =kimi= (the Kimi Code membership).
+  Their OpenCode account payloads are keyed by the member id
+  =KeyPlan::opencode_member= returns (=onboarding.rs=):
+
+  - =KimiPlatform= → =moonshotai=
+  - =Zai= → =zai-coding-plan=
+  - =Minimax= → =minimax=
+  - =Kimi= (the membership) → =kimi-code=
+
+  The first three are **models.dev provider ids**; the membership's
+  =kimi-code= is **not** — the spec says so in as many words (Expected). When
+  an OpenCode launch selects such an account, =ah= projects the sealed
+  payload verbatim into OpenCode's =auth.json=
+  (=start.rs= → =ah_agents::opencode::auth_content_from_account=, which keeps
+  a native ={"type":"api","key":…}= entry unchanged, =is_native_auth_entry=),
+  so =auth.json= gets ={"kimi-code": {…}}=. Nothing then teaches OpenCode what
+  =kimi-code= is:
+
+  1. *OpenCode resolves providers only through its models.dev catalogue.*
+     =provider_env_keys='s doc states it: "OpenCode takes each provider's key
+     variables from the models.dev catalogue … Listed are the providers Agent
+     Harbor can name for OpenCode". =moonshotai=, =zai-coding-plan= and
+     =minimax= are in that catalogue; =kimi-code= is not.
+  2. *No provider block is synthesised for =kimi-code=.* =opencode.rs=
+     synthesises a provider block (=provider.local=, =@ai-sdk/openai-compatible=,
+     with =options.baseURL=) **only** for a custom =--llm-api= endpoint whose
+     model has no =provider/= prefix. A normal account launch passes the model
+     through unchanged and relies on the catalogue. So a =kimi-code= account
+     reaches OpenCode as a key under a provider id OpenCode does not know and
+     was never told the base URL (=https://api.kimi.ai/coding=, Anthropic-
+     compatible) for.
+  3. *No pinned model names it either.* =opencode_policy_model_for_provider=
+     pins a model only for =openai=, =anthropic=, =google= and =xai=; it
+     returns =None= for =kimi-code= (and, symmetrically, for =moonshotai= /
+     =zai-coding-plan= / =minimax=).
+
+  The result is that a launch using a Kimi Code **membership** account cannot
+  resolve its provider — the "Provider not found" the session saw. The Kimi
+  **API Platform** (=moonshotai=), Z.ai (=zai-coding-plan=) and MiniMax
+  (=minimax=) accounts do not hit this, because each of those member ids is a
+  real models.dev provider.
+
+  (The session's original framing — that =moonshotai=/=moonshotai-cn=/
+  =kimi-for-coding= all fail while =zai=/=minimax= work — does not match the
+  code: the launch path treats all four coding-plan members symmetrically,
+  =moonshotai= is a models.dev id handled exactly like =zai-coding-plan=, and
+  =kimi-for-coding= is a model name, not a provider. The real break is the
+  membership member =kimi-code=.)
+
+* Expected
+
+  - [[file:../specs/Account-Onboarding.md][Account-Onboarding.md]] § "Kimi, Z.ai and MiniMax are providers, not agents":
+    their keys are "sealed as an **OpenCode** account payload keyed by
+    models.dev provider id (=moonshotai=, =zai-coding-plan=, =minimax=) — and,
+    for the Kimi Code membership, **which models.dev does not list**, by the
+    member =kimi-code=". OB7: "The membership's key is sealed under the
+    OpenCode member =kimi-code=, read as its own credential family". The spec
+    settles the *sealing* and the *limit collector* (AL32, the =kimi_code=
+    collector against =api.kimi.ai/coding=), and the NEEDS-LIVE note records
+    the membership base URL =https://api.kimi.ai/coding= and model
+    =kimi-for-coding= from Moonshot's Claude Code docs.
+  - What the spec does **not** settle is the OpenCode *launch* of a membership
+    account: because =kimi-code= is deliberately not a models.dev id, an
+    OpenCode launch that is handed only ={"kimi-code": …}= in =auth.json= has
+    no provider definition (base URL, model, npm adapter) to run against, and
+    §"Kimi, Z.ai and MiniMax are providers, not agents" does not say the
+    launcher must supply one. A sealed, =active= membership account should be
+    launchable, or refused on the device with a message naming the kind and
+    the way out, rather than reaching OpenCode as an unresolvable provider id.
+    This is the same "a vault-active account cannot actually be launched"
+    shape as the hub side in Related, one layer down (the direct =auth.json=
+    read rather than the proxy).
+
+* Evidence
+
+  Code reading at =2aacafb485=:
+  - =onboarding.rs= =KeyPlan::opencode_member=: =Kimi => "kimi-code"=,
+    =KimiPlatform => "moonshotai"=, =Zai => "zai-coding-plan"=,
+    =Minimax => "minimax"=; =payload_member= writes
+    ={"<member>": {"type":"api","key":…}}=.
+  - =opencode.rs=: =auth_content_from_account= keeps a native =api= entry
+    unchanged (=is_native_auth_entry=); the only synthesised =provider= block
+    is =local=, gated on a custom =--llm-api= endpoint with a bare model;
+    =provider_env_keys= lists only openai/anthropic/google/xai/openrouter/
+    opencode and documents the models.dev-catalogue dependency.
+  - =native_model_policy.rs= =opencode_policy_model_for_provider=: a model is
+    pinned only for openai/anthropic/google/xai.
+  - The exact OpenCode error string was not reproduced from Agent Harbor
+    code: "Provider not found" is OpenCode's own (the only in-tree occurrence,
+    =crates/ah-core/src/repository.rs=, is about git providers). Whether
+    OpenCode's shipped catalogue truly carries =moonshotai= / =zai-coding-plan=
+    / =minimax= and lacks =kimi-code= was not read off models.dev here; the
+    conclusion rests on the spec's and =provider_env_keys='s own assertions
+    that the first three are models.dev ids and =kimi-code= is not, plus the
+    session's observed "Provider not found".
+
+* Suggested direction
+
+  Synthesise a provider for a coding-plan member OpenCode does not catalogue,
+  the way the =--llm-api= =local= block already is: when a projected
+  =auth.json= member is not a models.dev provider (=kimi-code= today),
+  inject an =OPENCODE_CONFIG_CONTENT= =provider.kimi-code= block naming the
+  Anthropic-compatible base =https://api.kimi.ai/coding= and the model
+  =kimi-for-coding= (an Anthropic-compatible adapter, not =@ai-sdk/
+  openai-compatible=), and reference the model as =kimi-code/kimi-for-coding=.
+  The base URL, model and =x-api-key= header are the NEEDS-LIVE values the
+  onboarding spec already records, so this reuses them. Confirm against a live
+  membership key whether the gateway wants =x-api-key= or
+  =Authorization: Bearer= (the same open question the onboarding probe's
+  NEEDS-LIVE note carries). Alternatively, if a launch cannot serve the
+  membership, refuse the account on the device before launch, naming the
+  member kind and the remedy, as the hub refusal in Related now does for the
+  proxy path.
+
+* Related
+
+  - [[file:2026-11-14-the-hub-refuses-every-opencode-vault-account-as-an-unsupported-credential.org]]:
+    the *proxy* side of serving coding-plan OpenCode keys — the hub refuses
+    every =kimi-code= / =zai-coding-plan= / =minimax= / =moonshotai= capture
+    session (=CODING_PLAN_OPENCODE_MEMBERS=, Anthropic-compatible keys it will
+    not present as Anthropic's), resolved only by making the 403 name what it
+    refused; actually serving them is left to "a later milestone of the
+    credential-acquisition campaign". This issue is the direct-launch
+    counterpart (OpenCode reads =auth.json= itself), where the member must be
+    resolvable by OpenCode rather than by the proxy.
+  - [[file:../specs/Account-Onboarding.md][Account-Onboarding.md]] OB7, AL32, and the NEEDS-LIVE membership-probe note.
+  - Archive search: =git grep -li 'kimi\|moonshot' -- issues/= finds only
+    =2026-10-24-the-breakage-ingestion-account-limits-handoff-describes-the-collectors-before-al22.org=
+    (account-limits, not the launch path) and the hub-refusal issue above;
+    none covers the OpenCode-launch provider resolution of =kimi-code=.

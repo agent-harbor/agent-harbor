@@ -1,0 +1,110 @@
+#+TITLE: No command renames an account label, and a browser import bakes the Chrome profile's display name into a label that is then a stable policy key
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-22
+  :observed_in: agent-harbor @ 2aacafb485 (=origin/agents=, code reading); the subscription-credential population session on m1-mini (imported accounts such as =chatgpt-03-21-00-zahary-gmail-com=)
+  :area: crates/browser-credentials-migration/src/import.rs (=unique_slug=, =sanitize_token=); crates/ah-cli/src/credentials/import_browser.rs (=Account::new(target.slug…)=, =token_account_name=, =ImportFromBrowserArgs=); crates/ah-cli/src/credentials/commands.rs (=CredentialCommands=, =DeviceCommands::Rename=); crates/ah-cli/src/accounts.rs (=AccountsCommand=)
+  :END:
+
+* Observed
+
+  An account's label is fixed when the account is created and cannot be
+  changed afterwards, and =ah credentials import --from-browser= gives no way
+  to choose it: it is derived from the browser profile.
+
+  1. *The browser-import label is the profile slug.* =unique_slug= builds
+     =<provider>-<base>=, where =base= is the first non-empty =sanitize_token=
+     of the profile's **display name**, then its signed-in email's local part,
+     then its directory name. =sanitize_token= lowercases and joins
+     alphanumeric runs with =-=. A Chrome profile whose display name carries a
+     timestamp and an address therefore yields a label such as
+     =chatgpt-03-21-00-zahary-gmail-com=. =import_browser.rs= stores exactly
+     that slug as the account (=Account::new(target.slug.clone(), agent)=), and
+     a minted CLI token becomes its own account =token_account_name(slug)= =
+     =<slug>-token=.
+  2. *Browser import takes no label override.* =ImportFromBrowserArgs= has
+     =selector=, =all_profiles=, =provider=, =refresh=, =browser_home=,
+     =vault_passphrase=, =dry_run=, =mint_tokens=, =mint_cdp= and =json= — and
+     no =--account= / =--name=. So a bad auto-slug cannot be avoided at import
+     time either, unlike =ah credentials add [NAME]= and =ah accounts add
+     --label=, which do accept a chosen name.
+  3. *Nothing renames an account.* The =CredentialCommands= tree has =Add=,
+     =Import=, =List=, =Status=, =Remove=, =Verify=, =Refresh=, =Share=,
+     =Sync=, =Push=, =Pull=, =Device=, … but no =Rename= for an account; the
+     only =Rename= is =DeviceCommands::Rename= (=ah credentials device rename
+     <ID> <NAME>=, metadata only). The =ah accounts= front door
+     (=AccountsCommand=) has =List=, =Show=, =Remove= and =Add= — no rename.
+     So a label, once set, is permanent short of =remove= + re-acquire, which
+     for a browser session or a minted token is a re-login / re-mint.
+  4. *The label is load-bearing, not cosmetic.* It is the key the operator
+     types into =--account= and into the selection policy. So an ugly or
+     accidental label is carried into configuration and command lines for the
+     life of the account.
+
+* Expected
+
+  - [[file:../specs/Credential-Minting-and-Sync.md][Credential-Minting-and-Sync.md]] § Browser Scan / import defines the account
+    name *as* the slug: "The minted token becomes its own registry account
+    =<slug>-token=" and "the =BrowserSession= account =<slug>= is never
+    overwritten". The slug is the identity, and the spec gives no step for
+    curating it.
+  - [[file:../specs/Credentials-Management.md][Credentials-Management.md]] § (session policy) uses account labels as
+    policy keys: =preferred-accounts= is "an ordered list of account labels",
+    and labels resolve within their scope. =ah accounts add='s =--label= is
+    documented as "a policy key: keep it stable". A label is therefore a
+    stable identifier the operator must be able to set to something they will
+    be content to keep — yet the one path that creates the most accounts at
+    once, browser import, assigns it with no choice, and no path edits it
+    later.
+  - [[file:../specs/CLI/credentials.md][CLI/credentials.md]] documents =--account <NAME>= for the keyed add/import
+    paths and =ah credentials device rename= for devices, but no account
+    rename and no naming control for =import --from-browser=. The asymmetry
+    (a device can be renamed; an account cannot; a device/add can be named;
+    a browser-imported account cannot) is not stated as intended.
+
+  Not specified, so proposed: =import --from-browser= accepts a label
+  (per profile, e.g. =--account <BROWSER:PROFILE>=<NAME>= or an interactive
+  confirm of each proposed slug), and an account can be relabelled after the
+  fact. Because the label is a stable policy key, a rename must be a
+  deliberate, policy-aware operation (rewrite the label in the registry, the
+  vault account entries and the sealed object id mapping, and warn that
+  =preferred-accounts= and any pinned =--account= references must be updated),
+  not a silent alias.
+
+* Evidence
+
+  Code reading at =2aacafb485=:
+  - =import.rs= =unique_slug= / =sanitize_token=: =base= = first non-empty
+    sanitised token of (display name, email local part, directory); the label
+    is =<provider>-<base>=.
+  - =import_browser.rs=: =Account::new(target.slug.clone(), agent)=;
+    =token_account_name(slug) = format!("{slug}-token")=; =ImportFromBrowserArgs=
+    has no name/account field.
+  - =commands.rs= =CredentialCommands=: no account =Rename=; =DeviceCommands::
+    Rename= is device-only. =accounts.rs= =AccountsCommand=: =List=/=Show=/
+    =Remove=/=Add= only; =Add='s =--label= doc: "a policy key: keep it stable".
+  - Archive search: =git grep -li 'rename an account\|account rename\|relabel\|
+    profile slug\|token_account_name' -- issues/= finds no earlier issue;
+    =2026-11-14-ah-codex-cannot-name-a-fleet-codex-account-…= is a different
+    defect (a launch's =--account= cannot *resolve* a hub Codex account at
+    all, not the label's spelling).
+
+* Suggested direction
+
+  - *Import.* Add a per-profile label option to =import --from-browser= (and
+    print the proposed slug in the dry-run so it can be corrected before the
+    real import), so the operator never has to accept
+    =chatgpt-03-21-00-…= silently.
+  - *Rename.* Add =ah accounts rename <account> <new-label>= (or
+    =ah credentials rename=) that rewrites the label everywhere it is an
+    identity — registry entry, the vault's account entries, the sealed
+    object's account mapping — within one unlock, refuses a label already in
+    use for the agent (=is_name_available_for_agent=), and reports that
+    =preferred-accounts= / pinned =--account= references must be updated. It is
+    the account counterpart of the existing =ah credentials device rename=.
+  - *Tests.* Browser import with a label override lands the chosen name (and
+    its =<name>-token= token account); a rename moves the registry entry, the
+    vault entries and the object mapping together and leaves the credential
+    usable; a rename onto an occupied label is refused.
