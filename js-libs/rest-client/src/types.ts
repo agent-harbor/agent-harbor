@@ -10111,6 +10111,24 @@ export interface ConnectorAccessModeNode {
   values: string[];
 }
 
+/**
+ * One credential a connector declares (`[[credentials]]` or
+ * `[[executor_credentials]]`), as written, with the command that seals it.
+ * Manifest facts only: no state, and never a secret.
+ */
+export interface ConnectorDeclaredCredentialNode {
+  /** `--credential` */
+  name: string;
+  /** `--service`, the vault service it is sealed under (operator decision H) */
+  service?: string;
+  /** `api_key`, `oauth_subscription` or `bearer_token` */
+  kind: string;
+  /** The scopes the manifest declares, in manifest order */
+  scopes: string[];
+  /** The `ah credentials add` command, the same text as the `ah workspace init --with` hint */
+  addCommand: string;
+}
+
 /** A `saas-connector` or `department-preset` Extension. */
 export interface ConnectorCatalogExtension {
   name: string;
@@ -10124,6 +10142,10 @@ export interface ConnectorCatalogExtension {
   /** Present for a `saas-connector` */
   connectorPolicy?: ConnectorPolicyNode;
   accessMode?: ConnectorAccessModeNode;
+  /** A connector's session credentials; omitted when none */
+  credentials?: ConnectorDeclaredCredentialNode[];
+  /** A connector's executor credentials (approved calls only, never a session); omitted when none */
+  executorCredentials?: ConnectorDeclaredCredentialNode[];
 }
 
 /** `GET /api/v1/extensions?category=saas-connector|department-preset`. */

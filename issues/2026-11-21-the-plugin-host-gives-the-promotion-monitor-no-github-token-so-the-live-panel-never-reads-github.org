@@ -1,0 +1,108 @@
+#+TITLE: The plugin host gives the promotion monitor no GitHub token, so the live panel never reads GitHub
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-21
+  :observed_in: agent-harbor @ a6988ad6d8 (origin/agents, pmon-m4 worktree), Linux x86_64 (NixOS), Node 22.22.2
+  :area: js-libs/plugin-host/src/live-services.ts (startConsumer), js-libs/plugin-host/src/serve.ts (secret wiring), js-libs/plugin-host/plugins/promotion-monitor (PMON-M1 forge-access choice)
+  :END:
+
+* Observed
+
+  Found by the PMON-M4 field check
+  (=milestones/2026-11-04-Promotion-Monitor.milestones.org=). The real plugin
+  host (=src/serve.ts=), started as the server's supervisor starts it with
+  =promotion-monitor= enabled for one tenant, its campaign map in the
+  enablement file's =options=, and no =AH_PLUGIN_HTTP_FIXTURES=, pushes this
+  web frame and nothing else (2026-11-21T18:44Z):
+
+  #+begin_src text
+  Promotions  not refreshed yet  The github_token secret is not granted.
+  #+end_src
+
+  Two independent causes, either of which is enough:
+
+  1. =promotion-monitor= declares no =provides=, so =serve.ts= starts it with
+     =LiveServiceHost.startConsumer=, which spawns the worker with no secrets
+     at all (=live-services.ts:495=, the ='consumer', {}= argument). Its
+     =ctx.secret('github_token')= is =undefined= although its manifest
+     declares =secrets: ["github_token"]= and the grant is installed.
+  2. Even a provider worker gets no real credential: =serve.ts:368= stores
+     the placeholder =`${name}_provider_only_secret`= for every declared
+     secret, and nothing in =ah-rest-server= projects a tenant secret to the
+     plugin host (=plugin_tenancy.rs= passes options only; the supervisor
+     scrubs server secrets from the host's environment). So the "host secret
+     store" of =specs/Plugin-Framework.md= § Host Capabilities has no real
+     backing in the live host.
+
+  The PMON-M2 and PMON-M3 live tests did not catch it: under
+  =AH_PLUGIN_HTTP_FIXTURES= the monitor builds its reader over the recording
+  and never asks for the secret (=index.mjs= =refresh=).
+
+* Expected
+
+  With =experimental.plugins= on and the monitor installed with its
+  capabilities granted, the panel reads GitHub and shows the campaign (the
+  PMON-M2 deliverable, and the field check PMON-M4 needs on the hub).
+
+  =specs/Plugin-Framework.md= § Trust and Security Model says "Secrets are held by the
+  provider that declares them; consumers reach data only through
+  host-brokered service calls", while PMON-M1 chose a direct GitHub GraphQL
+  reader under =network= + =secrets= in a plugin that is not a provider
+  (PMON-M1 Implementation Details, "Forge access"), because
+  =forge.provider@1= has no refs, ref comparisons or check rollups. The two
+  decisions contradict each other; the spec's rule wins today, so the
+  monitor cannot run live.
+
+* Evidence
+
+  #+begin_src sh
+  # PMON-M4 driver (scratchpad, not committed): serve.ts with the enablement
+  # file { tenants: { fieldcheck: [promotion-monitor] },
+  #        options: { fieldcheck: { promotion-monitor: { campaigns, refresh-interval: 1h } } } }
+  AH_PLUGIN_HOST_PLUGINS_DIR=js-libs/plugin-host/plugins \
+  AH_PLUGIN_HOST_ENABLEMENT_FILE=$dir/enablement.json \
+    node_modules/.bin/tsx js-libs/plugin-host/src/serve.ts
+  # first panel/web/frame: "The github_token secret is not granted."
+  #+end_src
+
+  With the host's =gh= token handed to the monitor worker's =secrets= (a
+  preload wrapping =LiveServiceHost.spawn= for =promotion-monitor= only,
+  standing in for the missing secret store), the same host read all 83
+  repositories of the 2026-11-04 campaign and matched =promotion-status
+  --json= on every compared field (PMON-M4).
+
+* Suggested direction
+
+  An operator decision, since either way changes the framework or the
+  Forge-CI contracts (PMON's rule: no framework change without one). Two
+  options:
+
+  1. Real secret delivery from the server to the plugin host, and granting a
+     plugin the secrets it declares. The server projects each tenant's
+     granted secrets to the host through the =HostPlan= environment, the
+     channel =specs/Plugin-Framework.md= already names as the only one for
+     owner configuration or credentials (§ "=HostPlan= / =HostPlanBuilder= /
+     =ChildSpec="), and =serve.ts= calls =setSecret= with those values
+     instead of the placeholder; a plugin then receives the secrets its
+     manifest declares and its grant allows, consumer or provider (the
+     spec's § Trust and Security Model "Credential isolation" is read as
+     keeping a provider's secrets from its consumers, not a plugin from its
+     own grant).
+  2. Extend =forge.provider@1= (=specs/Forge-CI-Provider-Contracts.md= §
+     Interface) with branch listing, ref comparison (ahead/behind,
+     containment) and pull-request head check rollups, implement them in
+     the =github= provider, and have the monitor consume the contract
+     instead of reading GraphQL itself (PMON-M1 open question (2)), so the
+     token lives only in the provider.
+
+  Recommendation: (1). Option (2) alone does not make the monitor work
+  live: the provider would still receive only the placeholder from
+  =serve.ts:368=, so without (1) no live provider (X9c's =github= and
+  =gitlab= included) works on a real server either. (2) can follow later
+  as a contract question of its own.
+
+  Either way, a live test should start the host without
+  =AH_PLUGIN_HTTP_FIXTURES= and assert the monitor gets past the secret check
+  (e.g. against a local HTTP stub of the GraphQL endpoint).

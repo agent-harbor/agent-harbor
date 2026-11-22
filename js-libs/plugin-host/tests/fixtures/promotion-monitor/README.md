@@ -110,3 +110,26 @@ clock the phases are computed at, the last batch's capture time
 (`2026-11-04T13:07:16Z`). Used by `tests/promotion-monitor-live.test.ts`,
 `crates/ah-tui/tests/tui_dashboard_pty_promotion_monitor.rs` and
 `webui/e2e-tests/tests/plugin-promotion-monitor.spec.ts` (PMON-M2).
+
+## `field-check-2026-11-21/`: the PMON-M4 field check
+
+Evidence for PMON-M4, read by no test. Two reads of the 83 repositories of the
+2026-11-04 campaign map (`~/.local/state/promotions/campaigns.json` on
+high-mem-server, its bare names as `metacraft-labs/<name>`), taken back to
+back on 2026-11-21:
+
+- `promotion-status.json`: dotfiles `bin/promotion-status --json` (dotfiles
+  `babfae2`), unedited, run from 18:46:00Z to 18:48:13Z, with the campaign
+  file's owning sessions from the hub's read-only `ah session list`.
+- `panel-rows.json`: the rows of the monitor's web frame from the real plugin
+  host (`src/serve.ts`, live GitHub reads) read just before (frame
+  18:45:59Z) and just after (frame 18:48:46Z) it, as repository, phase,
+  agents ahead, dev ahead, the stabilisation branches shown, the pull request
+  (number, state, checks verdict) and the Session cell; and each read's
+  comparison with `promotion-status.json` (no difference in either).
+
+The host has no secret store that reaches the monitor (see
+`issues/2026-11-21-the-plugin-host-gives-the-promotion-monitor-no-github-token-so-the-live-panel-never-reads-github.org`),
+so for these reads the host's `gh` token was handed to the monitor worker's
+`secrets` by a preload wrapping `LiveServiceHost.spawn`; nothing else was
+changed.

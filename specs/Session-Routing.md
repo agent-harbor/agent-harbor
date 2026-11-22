@@ -180,10 +180,8 @@ user's free text).
 
 ## Relation to the CodeTracer composer
 
-CodeTracer specifies a routing agent of the same shape for its omnibox
-(`codetracer-pm` `spec/DeepReview/Agentic-Coding-Integration.md` ACI-AREQ3 and
-§ 8.1): it enriches an instruction with a short description of what is on
-screen, picks one of three local targets (a UI-action agent, the window's
+CodeTracer specifies a routing agent of the same shape for its omnibox:
+it enriches an instruction with a short description of what is on screen, picks one of three local targets (a UI-action agent, the window's
 active session, or Agent Harbor's manager agent), cites on-screen context only
 when relevant, and shows its decision so the operator can redirect it. When
 it hands work to Agent Harbor's manager agent, hub selection is this

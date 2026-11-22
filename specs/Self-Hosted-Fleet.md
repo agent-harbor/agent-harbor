@@ -1805,8 +1805,7 @@ server starts, like its own secrets, and handed only to a launch that shields se
 (`AH_SECRET_SHIELD_MODE` `on` or `strict`, which stays in the environment): `--print-launch-secret-needs`
 answers `shield`, and the values go on the same one-shot descriptor as the passphrase and the token.
 Before 2026-11-17 they stayed in the server's environment for `ah`, so every child inherited them: the
-plugin host, the server's Git and the tools it runs, found by the L0 dispatch gate's exec trace
-(codetracer-observability-e2e, HS-M4 unit U5). A person running `ah agent start` with them in their
+plugin host, the server's Git and the tools it runs, found by an end-to-end dispatch test's exec trace. A person running `ah agent start` with them in their
 own environment is unchanged: `ah` reads its environment first, then what it was handed.
 
 Left to the child by name, because `ah` needs it and it opens nothing of the server's:
