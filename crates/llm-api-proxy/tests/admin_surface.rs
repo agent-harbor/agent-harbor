@@ -1552,6 +1552,89 @@ fn plain_get(path: &str, headers: &[(&str, &str)]) -> String {
     format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nconnection: close\r\n{extra}\r\n")
 }
 
+/// `text` without its ANSI SGR sequences (`ESC [ ... m`): the proxy colours
+/// its log even when it writes to a file.
+fn strip_ansi(text: &str) -> String {
+    let mut plain = String::with_capacity(text.len());
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            for c in chars.by_ref() {
+                if c == 'm' {
+                    break;
+                }
+            }
+        } else {
+            plain.push(c);
+        }
+    }
+    plain
+}
+
+/// specs/Fleet-Observability.md § 3.5: the forwarding proxy logs
+/// `llm_proxy_started` with its mode and address, and `llm_proxy_exposed` at
+/// WARN only when it listens beyond loopback, since it serves its provider key
+/// to any client. Its log is everything the process wrote.
+#[tokio::test]
+async fn the_proxy_logs_its_start_and_warns_only_when_its_key_is_exposed() {
+    let mut log = TestLog::new("proxy_logs_its_start_and_exposure");
+    let logged = |dir: &Path| {
+        let read = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap_or_default();
+        strip_ansi(&format!(
+            "{}\n{}",
+            read("proxy.stdout"),
+            read("proxy.stderr")
+        ))
+    };
+    let wait_for_start = |dir: &Path| {
+        let dir = dir.to_path_buf();
+        async move {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            loop {
+                let text = logged(&dir);
+                if text.contains("llm_proxy_started") || tokio::time::Instant::now() > deadline {
+                    return text;
+                }
+                sleep(Duration::from_millis(50)).await;
+            }
+        }
+    };
+
+    let loopback = tempfile::tempdir().expect("tempdir");
+    let _quiet = ForwardingProxy::start(&mut log, loopback.path(), &[]).await;
+    let text = wait_for_start(loopback.path()).await;
+    let started: Vec<&str> =
+        text.lines().filter(|line| line.contains("llm_proxy_started")).collect();
+    log.line(format!("loopback start: {started:?}"));
+    log.check(started.len() == 1, "the start is logged once");
+    log.check(
+        started.iter().all(|line| {
+            line.contains("INFO") && line.contains("mode=\"proxy\"") && line.contains("127.0.0.1:")
+        }),
+        "the start names the mode and the address",
+    );
+    log.check(
+        !text.contains("llm_proxy_exposed"),
+        "a loopback proxy is not exposed",
+    );
+
+    let open = tempfile::tempdir().expect("tempdir");
+    let _open =
+        ForwardingProxy::start(&mut log, open.path(), &["--host".into(), "0.0.0.0".into()]).await;
+    let text = wait_for_start(open.path()).await;
+    let exposed: Vec<&str> =
+        text.lines().filter(|line| line.contains("llm_proxy_exposed")).collect();
+    log.line(format!("open start: {exposed:?}"));
+    log.check(
+        exposed.len() == 1 && exposed[0].contains("WARN") && exposed[0].contains("0.0.0.0:"),
+        "a proxy listening beyond loopback with a provider key is warned about once",
+    );
+    log.check(
+        !text.contains("invented-unused-default-provider-key"),
+        "the provider key is not logged",
+    );
+}
+
 #[tokio::test]
 async fn proxy_admin_surface_fails_closed_by_default_and_health_is_public() {
     let mut log = TestLog::new("proxy_admin_surface_fails_closed_by_default");

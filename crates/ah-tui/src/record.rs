@@ -13069,7 +13069,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
         terminal::setup_terminal(config)
             .map_err(|e| anyhow::anyhow!("Failed to setup terminal: {}", e))?;
         let (relay, terminal_output) =
-            crate::live_relay::LiveRelay::start(pty_input_status.clone());
+            crate::live_relay::LiveRelay::start(pty_input_status.clone(), args.session_id.clone());
         live_relay = Some(relay);
         let backend = ratatui::backend::CrosstermBackend::new(terminal_output);
         debug!("Creating terminal");
