@@ -1,0 +1,43 @@
+#+TITLE: Read-only REST server dependencies start the wait-state backfill, so two read-only tests fail
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-22
+  :observed_in: agent-harbor on =nsp-pickup= (=ab627932d01= plus NSP10 deliverable 5, which does not touch =ah-rest-server=), nixos-ci-bare-003, debug build; not rerun on a clean worktree
+  :area: crates/ah-rest-server/src/dependencies.rs (=new_read_only=, the end of state construction), crates/ah-rest-server/src/wait_state.rs (=start_backfill=)
+  :END:
+
+* Observed
+
+  #+begin_src sh
+  just test-rust-package-focused ah-rest-server -j 4 \
+    -E 'kind(lib) & test(/read_only_dependencies_do_not_start_executor_or_task_controller|read_only_file_backed_dependencies_do_not_start_executor_or_layer4_commands/)'
+  #+end_src
+
+  Both fail at "read-only dependencies should not start executor background
+  tasks" (=dependencies.rs= lines 7094 and 7121): =into_state_with_abort_handles=
+  returns a non-empty list for =DefaultServerDependencies::new_read_only=.
+
+  Reading the code: at the end of state construction, =wait_state::start_backfill=
+  (added by =4cc8b197421=, 2026-11-18, "read the persisted row everywhere,
+  backfill it") spawns the backfill loop and its abort handle is pushed onto
+  =background_abort_handles= whatever the dependencies' mode, whenever
+  =history_source= finds a history source. The backfill writes wait-state rows,
+  which a read-only server should not do.
+
+  Not reproduced on a clean worktree of =agents=: =ah-rest-server='s tests
+  depend on =ah-cli=, so that would have been a second full build on a host
+  over its disk budget. The tree observed changes nothing on this path.
+
+* Expected
+
+  The two tests' own statement: read-only dependencies start no background
+  task. Either =start_backfill= is skipped for read-only dependencies (as the
+  executor and the task controller are), or the tests say which background
+  work a read-only server may run.
+
+* Reproduce
+
+  The command above, in the dev shell, on =agents= at or after =4cc8b197421=
+  (expected; shown here only on the tree named above).

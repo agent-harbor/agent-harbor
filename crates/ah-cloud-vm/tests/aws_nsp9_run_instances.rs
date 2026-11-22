@@ -238,6 +238,7 @@ fn e2e_nsp9_run_instances_request_carries_every_parameter() {
         architecture: Some("arm64".into()),
         require_imdsv2: Some(true),
         associate_public_ip: Some(true),
+        plain_base_ah_binary: None,
     };
 
     // ---- Launch A: configured parameters + per-launch overrides. ----
