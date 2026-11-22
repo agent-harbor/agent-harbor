@@ -9368,11 +9368,11 @@
     "platform": {
       "flake": false,
       "locked": {
-        "lastModified": 1795360294,
-        "narHash": "sha256-lL/jk2Gkxor4dq3wIv7FCrY3OBR4CKqnFgDGk0aZSnM=",
+        "lastModified": 1795361348,
+        "narHash": "sha256-E6EsWhy7xXtvVzzg7FLU/U2++EtNN2acrmb72Rv/5Fg=",
         "owner": "agent-harbor",
         "repo": "platform",
-        "rev": "293f610e87177b9d22e5a3450fc1d94cadbc96e0",
+        "rev": "fab1eb83c00732c18639f2e7181e3da61bf51dee",
         "type": "github"
       },
       "original": {
