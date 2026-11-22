@@ -1,7 +1,7 @@
 ---
 title: Voice Channel
 status: Draft
-last_updated: 2026-11-21
+last_updated: 2026-11-22
 ---
 
 # Voice Channel
@@ -571,8 +571,8 @@ Milestone VMC1 - Prompt And Call-State Foundation:
 - Add call-state models for source, lifecycle, backend ids, consent scope,
   transcript, TTS playback, and assistant-report summary.
 - Tests:
-  - Prompt snapshot tests cover WebUI, Telegram, desktop push-to-talk, and
-    always-on leader wake sources.
+  - Prompt snapshot tests cover WebUI, Telegram, desktop push-to-talk, an
+    accepted call request and an answered urgent call.
   - Prompt tests assert brief-response, low/deep-reasoning controls where
     supported, delegation, interruption, and consent clauses.
   - Call-state serialization tests cover reconnect, interruption, and end
@@ -632,8 +632,8 @@ Milestone VMC4 - Persistent Streaming Call Behavior:
 
 Milestone VMC5 - WebUI And Desktop Surfaces:
 
-- Add WebUI controls for push-to-talk, hold-to-talk, always-on audio mode, TTS
-  engine/voice selection, transcript, assistant findings, and call state.
+- Add WebUI controls for push-to-talk, hold-to-talk, TTS engine/voice
+  selection, transcript, assistant findings, and call state.
 - Add desktop disclosure surfaces for active microphone capture and
   screen-context capture.
 - Tests:
@@ -654,7 +654,7 @@ Milestone VMC6 - End-To-End Synthetic Audio Calls:
     gathers project state, live responder answers briefly, and TTS emits audio.
   - E2E Telegram call: voice stream carries Telegram origin metadata and
     redacts channel history without consent.
-  - E2E desktop call: always-on leader starts the call, desktop context is
+  - E2E desktop call: the desktop answers an urgent call, desktop context is
     disclosed, screen capture requires explicit activation, and hang-up ends the
     session.
   - E2E intervention: assistant proposes pausing a task, live responder asks for
@@ -683,7 +683,9 @@ Milestone VMC8 - Urgent Calls:
   delivery within one second; no capture opens before an answer; every call
   leaves a record with reason, sinks tried, outcome and the optional mark.
 
-_VMC1 and VMC4's changes, VMC7 and VMC8: approved 2026-11-21 by Zahary Karadjov._
+_VMC1 and VMC4's changes, VMC7 and VMC8: approved 2026-11-21 by Zahary Karadjov. VMC1's
+wake-source list, VMC5's controls and VMC6's desktop case: approved 2026-11-22 by Zahary
+Karadjov._
 
 This section is a planning contract. It does not claim that the real-time
 Manager call implementation is complete.
