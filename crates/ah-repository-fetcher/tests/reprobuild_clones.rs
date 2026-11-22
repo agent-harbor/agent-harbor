@@ -688,3 +688,73 @@ async fn reprobuild_clone_cache_mode_uses_only_a_matching_pool_and_waits_for_its
         MirrorKind::ReprobuildPool
     );
 }
+
+/// Whether `pool` holds a commit-graph (a single file or a chain;
+/// <https://git-scm.com/docs/commit-graph#_chains>).
+fn has_commit_graph(pool: &Path) -> bool {
+    let info = pool.join("objects/info");
+    info.join("commit-graph").exists() || info.join("commit-graphs").exists()
+}
+
+/// Rule 1: the fetcher writes no commit-graph into a pool, even one that
+/// does not set `fetch.writeCommitGraph=false` itself while the user's
+/// configuration sets it to `true`. A round's fetch, a keep's copy and a
+/// lazy read each fetch a pack, and Git writes a commit-graph after every
+/// fetch that does unless `-c fetch.writeCommitGraph=false` says otherwise.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_fetcher_writes_no_commit_graph_into_a_pool_whatever_the_users_configuration() {
+    let mut log = TestLog::new("the_fetcher_writes_no_commit_graph_into_a_pool");
+    let fx = Fixture::new();
+    fx.forge.git(&fx.pool, &["config", "--unset", "fetch.writeCommitGraph"]);
+    let mut global = std::fs::read_to_string(&fx.forge.global).expect("global config");
+    global.push_str("[fetch]\n\twriteCommitGraph = true\n");
+    std::fs::write(&fx.forge.global, global).expect("global config");
+    assert!(
+        !has_commit_graph(&fx.pool),
+        "the fixture starts without one"
+    );
+    let before = pool_state(&fx.forge, &fx.pool);
+    let db = database(&fx.root).await;
+    let fetcher = fx.fetcher(Arc::clone(&db), Duration::from_secs(30));
+    let id = fetcher
+        .register_checkout(ORG, &fx.leaf, "origin", None, None)
+        .await
+        .expect("register")
+        .remote_id;
+    // Two rounds, the second fetching a pack the pool lacks.
+    recorded(fetcher.run_round(ORG, &id).await.expect("round"));
+    fx.upstream.commit("graph-work");
+    fx.upstream.push("main");
+    let round = recorded(fetcher.run_round(ORG, &id).await.expect("round"));
+    log.record(format_args!("round: {round:?}"));
+    assert_eq!(round.record.state, RemoteState::Ok, "{round:?}");
+    // A keep copying a commit of the leaf's.
+    std::fs::write(fx.leaf.join("graph.txt"), "graph\n").expect("write");
+    fx.forge.git(&fx.leaf, &["add", "graph.txt"]);
+    fx.forge.git(&fx.leaf, &["commit", "-q", "-m", "graph"]);
+    let local = fx.forge.git(&fx.leaf, &["rev-parse", "HEAD"]);
+    assert_eq!(
+        fetcher
+            .keep(ORG, &id, "badges", &local, "pr-9", Some(&fx.leaf))
+            .await
+            .expect("keep"),
+        KeepOutcome::CopiedFromCheckout
+    );
+    // A lazy read fetching the blobs the blob-less pool lacks.
+    let root_commit = fx.forge.git(
+        &fx.upstream.bare,
+        &["rev-list", "--max-parents=0", "refs/heads/main"],
+    );
+    let ids = fetcher
+        .mirror_reader(ORG, &id)
+        .expect("reader")
+        .fetching_missing_objects(true)
+        .patch_ids(&["diff-tree", "-p", "--root", &root_commit])
+        .expect("patch id");
+    assert_eq!(ids.len(), 1, "{ids:?}");
+    assert!(
+        !has_commit_graph(&fx.pool),
+        "the fetcher wrote a commit-graph into the pool"
+    );
+    assert_eq!(pool_state(&fx.forge, &fx.pool), before);
+}

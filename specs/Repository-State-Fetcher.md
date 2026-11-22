@@ -352,7 +352,12 @@ marked **(operator)**:
    `repro/` directory (borrower registry, retention hook, refill state) or
    hooks. Every git process it runs in a pool carries `-c gc.auto=0
 -c maintenance.auto=false` and `--no-auto-gc --no-auto-maintenance` where
-   the command takes them. Its daily mirror maintenance and
+   the command takes them. As implemented (amended in the RSF-M1 stage 3
+   review, pending operator review), every process it runs under the pool's
+   lock also carries `-c fetch.writeCommitGraph=false`: a fetch, and the
+   lazy fetch a read starts, otherwise write a commit-graph into a pool
+   whose own configuration does not set the key while the user's sets it to
+   `true` (measured on git 2.54.0). Its daily mirror maintenance and
    `mirror-retention` apply only to daemon-owned mirrors.
 2. **The fetcher fetches only refs it owns (operator).** In a pool its
    namespace is `N = refs/agent-harbor/rsf/<fetcher-id>`, where

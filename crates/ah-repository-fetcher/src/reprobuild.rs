@@ -17,8 +17,10 @@
 //!   `multi-pack-index` in a pool, deletes a pack, the pool or its lock file,
 //!   or writes the pool's configuration, `repro/` directory or hooks. Every
 //!   Git process carries `-c gc.auto=0 -c maintenance.auto=false`
-//!   ([`GitRunner::command`]) and the fetch also `--no-auto-gc
-//!   --no-auto-maintenance`. Retention deletes only the fetcher's own refs.
+//!   ([`GitRunner::command`]), every one under the pool's lock also `-c
+//!   fetch.writeCommitGraph=false` ([`POOL_PROCESS_CONFIG`]), and the
+//!   fetches also `--no-auto-gc --no-auto-maintenance`. Retention deletes
+//!   only the fetcher's own refs.
 //! * **Only the fetcher's refs.** Its namespace in a pool is
 //!   `refs/agent-harbor/rsf/<fetcher-id>/<org>` ([`ReprobuildClones::namespace`]):
 //!   branches at `<N>/heads/*`, retained commits at `<N>/keep/…`. The fetch
@@ -106,6 +108,17 @@ pub const POOL_TERMINATION_GRACE: Duration = Duration::from_secs(3);
 /// configuration when none is set.
 pub const POOL_LAZY_FETCH_CONFIG: &str = "remote.origin.partialclonefilter=blob:none";
 
+/// The configuration every process the fetcher runs under a pool's lock
+/// declares (§ "Reprobuild clone-cache mode", rule 1): a fetch, and the lazy
+/// fetch a read starts, otherwise write a commit-graph into the pool when the
+/// user's own configuration sets `fetch.writeCommitGraph` and the pool's does
+/// not override it (measured on Git 2.54.0;
+/// <https://git-scm.com/docs/git-config#Documentation/git-config.txt-fetchwriteCommitGraph>).
+/// Reprobuild's pools set it to `false` themselves (`SharedBareSafetyConfig`
+/// in Reprobuild's `shared_clones.nim`), but the fetcher does not depend on
+/// a pool having been configured that way.
+pub const POOL_PROCESS_CONFIG: &[&str] = &["fetch.writeCommitGraph=false"];
+
 /// The file in the daemon's fetcher directory holding the fetcher id.
 const FETCHER_ID_FILE: &str = ".fetcher-id";
 
@@ -115,10 +128,17 @@ const POOL_REGISTRY_DIR: &str = ".reprobuild-pools";
 
 /// `runner` for a process the fetcher runs while it holds a pool's lock:
 /// limited to [`POOL_HOLD_LIMIT`] (or less, when the runner's own limit is
-/// shorter) and ended gracefully ([`POOL_TERMINATION_GRACE`]).
+/// shorter), ended gracefully ([`POOL_TERMINATION_GRACE`]) and declaring
+/// [`POOL_PROCESS_CONFIG`].
 pub fn in_pool(runner: GitRunner) -> GitRunner {
     let limit = runner.timeout().map_or(POOL_HOLD_LIMIT, |own| own.min(POOL_HOLD_LIMIT));
-    runner.with_timeout(limit).with_termination_grace(POOL_TERMINATION_GRACE)
+    let mut runner = runner.with_timeout(limit).with_termination_grace(POOL_TERMINATION_GRACE);
+    for option in POOL_PROCESS_CONFIG {
+        if !runner.extra_config().iter().any(|declared| declared == option) {
+            runner = runner.with_config(*option);
+        }
+    }
+    runner
 }
 
 /// [`in_pool`] when `mirror` is a pool, else `runner` unchanged.
@@ -836,6 +856,47 @@ mod tests {
             resolve_clones_root(env(&[("XDG_CACHE_HOME", "")]), false),
             None
         );
+    }
+
+    /// Every process under a pool's lock is capped at 60 s (or its own
+    /// shorter limit), ended with `SIGTERM` and a 3 s grace, and declares
+    /// the pool process configuration once; a daemon-owned mirror's runner
+    /// is left as it is.
+    #[test]
+    fn a_process_under_a_pool_lock_is_bounded_and_writes_no_commit_graph() {
+        let pool_mirror = |kind| Mirror {
+            path: PathBuf::from("/c/forge.test/acme/widget.git"),
+            namespace: "refs/agent-harbor/rsf/0123456789abcdef/org-a".to_string(),
+            kind,
+        };
+        for (own, expected) in [
+            (None, POOL_HOLD_LIMIT),
+            (Some(Duration::from_secs(10)), Duration::from_secs(10)),
+            (Some(Duration::from_secs(600)), POOL_HOLD_LIMIT),
+        ] {
+            let mut runner = GitRunner::inherited("git");
+            if let Some(own) = own {
+                runner = runner.with_timeout(own);
+            }
+            let bounded = for_mirror(in_pool(runner), &pool_mirror(MirrorKind::ReprobuildPool));
+            assert_eq!(bounded.timeout(), Some(expected), "{own:?}");
+            assert_eq!(bounded.termination_grace(), Some(POOL_TERMINATION_GRACE));
+            assert_eq!(bounded.extra_config(), POOL_PROCESS_CONFIG, "declared once");
+            let command = bounded.command(None, &["fetch"]);
+            let args: Vec<String> =
+                command.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
+            assert!(
+                args.windows(2).any(|pair| pair == ["-c", "fetch.writeCommitGraph=false"]),
+                "{args:?}"
+            );
+        }
+        let daemon = for_mirror(
+            GitRunner::inherited("git").with_timeout(Duration::from_secs(600)),
+            &pool_mirror(MirrorKind::Daemon),
+        );
+        assert_eq!(daemon.timeout(), Some(Duration::from_secs(600)));
+        assert_eq!(daemon.termination_grace(), None);
+        assert!(daemon.extra_config().is_empty());
     }
 
     #[test]

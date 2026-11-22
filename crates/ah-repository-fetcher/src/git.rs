@@ -308,6 +308,9 @@ pub struct GitRunner {
     /// End a process at its limit with `SIGTERM` and this grace before the
     /// `SIGKILL` ([`Self::with_termination_grace`]).
     termination_grace: Option<Duration>,
+    /// `-c` options given to every process after the runner's own
+    /// ([`Self::with_config`]).
+    extra_config: Vec<String>,
 }
 
 /// Why a Git process failed.
@@ -357,6 +360,7 @@ impl GitRunner {
             extra_env: Vec::new(),
             low_priority: false,
             termination_grace: None,
+            extra_config: Vec::new(),
         }
     }
 
@@ -462,6 +466,28 @@ impl GitRunner {
         self.timeout
     }
 
+    /// The grace a process of this runner gets between `SIGTERM` and
+    /// `SIGKILL` at its limit, when it has one
+    /// ([`Self::with_termination_grace`]).
+    pub fn termination_grace(&self) -> Option<Duration> {
+        self.termination_grace
+    }
+
+    /// The same runner, passing `-c <option>` (`key=value`) to every process
+    /// after the options of its own. Configuration given with `-c` outranks
+    /// every configuration file and reaches the Git processes Git itself
+    /// starts (a lazy fetch among them) through `GIT_CONFIG_PARAMETERS`
+    /// (<https://git-scm.com/docs/git#Documentation/git.txt--cltnamegtltvaluegt>).
+    pub fn with_config(mut self, option: impl Into<String>) -> Self {
+        self.extra_config.push(option.into());
+        self
+    }
+
+    /// The `-c` options [`Self::with_config`] added.
+    pub fn extra_config(&self) -> &[String] {
+        &self.extra_config
+    }
+
     /// The same runner, setting `name` to `value` on every process (after
     /// every other layer).
     pub fn with_env(mut self, name: impl Into<OsString>, value: impl Into<OsString>) -> Self {
@@ -504,6 +530,9 @@ impl GitRunner {
         // No automatic gc: abandoned tips must stay available as boundaries.
         // https://git-scm.com/docs/git-config#Documentation/git-config.txt-gcauto
         command.args(["-c", "gc.auto=0", "-c", "maintenance.auto=false"]);
+        for option in &self.extra_config {
+            command.arg("-c").arg(option);
+        }
         match &self.environment {
             GitEnvironment::Inherited => {
                 for variable in REDIRECTING_VARIABLES {
