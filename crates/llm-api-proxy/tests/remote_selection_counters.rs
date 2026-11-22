@@ -1201,3 +1201,478 @@ async fn test_admission_and_cap_counters_end_to_end() {
         format!("the cap in force stays the shipped cap: {caps:?}"),
     );
 }
+
+// ---------------------------------------------------------------------------
+// Limit events and interrupted sessions (T7, T8)
+// ---------------------------------------------------------------------------
+
+use llm_api_proxy::remote::selection::{LIMIT_EVENT_WINDOWS, LimitCause};
+
+/// Anthropic's unified headers of one response: the weekly window `weekly`
+/// (`allowed` or `rejected`), and the 5-hour one when `five_hour` is set.
+fn unified(weekly: &str, five_hour: Option<&str>, reset_secs: i64) -> Vec<(String, String)> {
+    let reset = reset_secs.to_string();
+    let mut headers = vec![
+        (
+            "anthropic-ratelimit-unified-7d-status".to_string(),
+            weekly.to_string(),
+        ),
+        (
+            "anthropic-ratelimit-unified-7d-utilization".to_string(),
+            if weekly == "rejected" { "1.00" } else { "0.50" }.to_string(),
+        ),
+        (
+            "anthropic-ratelimit-unified-7d-reset".to_string(),
+            reset.clone(),
+        ),
+    ];
+    if let Some(status) = five_hour {
+        headers.extend([
+            (
+                "anthropic-ratelimit-unified-5h-status".to_string(),
+                status.to_string(),
+            ),
+            (
+                "anthropic-ratelimit-unified-5h-utilization".to_string(),
+                if status == "rejected" { "1.00" } else { "0.10" }.to_string(),
+            ),
+            ("anthropic-ratelimit-unified-5h-reset".to_string(), reset),
+        ]);
+    }
+    headers
+}
+
+/// `test_limit_events_count_transitions_by_window_and_cause` (EWS11 T7): the
+/// limit book enters a window once per limit episode, whichever way it learns
+/// of it (a limited reading, a provider limit answer), by window (`weekly`,
+/// `rolling_5h`, `other` for an answer that names none); the repeats while it
+/// stays limited enter nothing, and a new limit after a reading that shows the
+/// window not limited enters again. The cause follows MAS-AREQ2: `forced` only
+/// for named and `five_hour_override` sessions, `placed` for every other one
+/// (affinity and associated included) and whenever one placed session is live,
+/// `outside` with none. The listener counting both runs end to end in
+/// `test_weekly_limit_interrupted_sessions_by_five_hour_state`.
+///
+/// Falsified by counting every limited reading or answer (no transition), or
+/// by counting affinity as forced (MUT M7).
+#[test]
+fn test_limit_events_count_transitions_by_window_and_cause() {
+    let book = LimitBook::default();
+    let now_ms = NOW_SECS * 1000;
+    let reset = NOW_SECS + 24 * HOUR;
+    let read = |headers: Vec<(String, String)>, at_ms: i64| {
+        let observations = book.observe_headers(
+            AgentSoftware::Claude,
+            "account-A",
+            headers.iter().map(|(n, v)| (n.as_str(), v.as_str())),
+            at_ms,
+        );
+        book.limit_entries_of_readings(AgentSoftware::Claude, "account-A", &observations, at_ms)
+    };
+
+    // Vacuity guard: the readings are parsed at all.
+    assert_eq!(
+        read(unified("allowed", Some("allowed"), reset), now_ms),
+        Vec::<&str>::new()
+    );
+    assert_eq!(
+        read(unified("rejected", Some("allowed"), reset), now_ms),
+        ["weekly"]
+    );
+    for repeat in 1..=3 {
+        assert!(
+            read(unified("rejected", Some("allowed"), reset), now_ms + repeat).is_empty(),
+            "repeat {repeat} of the same limit"
+        );
+    }
+    // The provider's 429 for the same window is the same limit.
+    assert_eq!(
+        book.limit_entry_of_answer(
+            AgentSoftware::Claude,
+            "account-A",
+            Some("weekly"),
+            reset * 1000,
+            now_ms + 10
+        ),
+        None
+    );
+    // Recovery, then a new limit.
+    assert!(read(unified("allowed", Some("allowed"), reset), now_ms + 20).is_empty());
+    assert_eq!(
+        read(unified("rejected", Some("allowed"), reset), now_ms + 30),
+        ["weekly"]
+    );
+    // The 5-hour window is its own episode.
+    assert_eq!(
+        read(unified("rejected", Some("rejected"), reset), now_ms + 40),
+        ["rolling_5h"]
+    );
+    // An answer naming no window while an episode is open is that episode.
+    assert_eq!(
+        book.limit_entry_of_answer(
+            AgentSoftware::Claude,
+            "account-A",
+            None,
+            reset * 1000,
+            now_ms + 50
+        ),
+        None
+    );
+    // Both windows recover: an unnamed answer enters `other`, once.
+    assert!(read(unified("allowed", Some("allowed"), reset), now_ms + 60).is_empty());
+    assert_eq!(
+        book.limit_entry_of_answer(
+            AgentSoftware::Claude,
+            "account-A",
+            None,
+            now_ms + 5_000,
+            now_ms + 70
+        ),
+        Some("other")
+    );
+    assert_eq!(
+        book.limit_entry_of_answer(
+            AgentSoftware::Claude,
+            "account-A",
+            None,
+            now_ms + 5_000,
+            now_ms + 80
+        ),
+        None
+    );
+    // That episode ends at its `until`: a later unnamed answer enters again.
+    assert_eq!(
+        book.limit_entry_of_answer(
+            AgentSoftware::Claude,
+            "account-A",
+            None,
+            now_ms + 99_000,
+            now_ms + 6_000
+        ),
+        Some("other")
+    );
+    // Another account's limit is its own.
+    assert_eq!(
+        book.limit_entry_of_answer(
+            AgentSoftware::Claude,
+            "account-B",
+            Some("rolling_5h"),
+            reset * 1000,
+            now_ms
+        ),
+        Some("rolling_5h")
+    );
+    assert!(LIMIT_EVENT_WINDOWS.contains(&"other"));
+
+    // The cause.
+    assert_eq!(
+        LimitCause::of_live(1, 3),
+        LimitCause::Placed,
+        "one placed session decides"
+    );
+    assert_eq!(LimitCause::of_live(0, 2), LimitCause::Forced);
+    assert_eq!(LimitCause::of_live(0, 0), LimitCause::Outside);
+    let forced: Vec<&str> = SelectionReason::ALL
+        .into_iter()
+        .filter(|reason| reason.is_forced())
+        .map(SelectionReason::as_str)
+        .collect();
+    assert_eq!(forced, ["named", "five_hour_override"]);
+}
+
+/// What the T8 provider answers one account's requests with.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Answer {
+    /// 200 with an allowed weekly window.
+    Allowed,
+    /// 429 with the weekly window rejected.
+    WeeklyRejected,
+    /// One 429 that reports a usage limit in its body and names no window
+    /// (no limit headers), then [`Answer::Allowed`]. (A bare 429 with only
+    /// `retry-after` is the fleet's capacity throttle, not an account limit.)
+    UsageLimitOnce,
+}
+
+/// The T8 accounts: (name, key, whether its responses carry a 5-hour window).
+const T8_ACCOUNTS: [(&str, &str, bool); 3] = [
+    ("account-A", "sk-ant-test-t8-a", true),
+    ("account-B", "sk-ant-test-t8-b", true),
+    ("account-C", "sk-ant-test-t8-c", false),
+];
+
+/// `test_weekly_limit_interrupted_sessions_by_five_hour_state` (EWS11 T8, and
+/// T7 through the listener): through `serve-remote`, with three named sessions
+/// live on `account-A` (responses with a 5-hour window: `present`), its weekly
+/// window entering a limit counts one `weekly`/`forced` event and adds the 3
+/// live sessions under `present`; the two repeats add nothing; after a reading
+/// that shows it allowed, a second limit adds one event and 3 sessions again.
+/// An associated-account session on `account-C` (responses with no 5-hour
+/// window: `unknown`) entering its weekly limit counts `weekly`/`placed` and
+/// one session under `unknown`; a usage-limit 429 naming no window on `account-B` counts
+/// `other`/`placed` and no interrupted session. Before any of it every
+/// series is at 0.
+///
+/// Falsified by adding 1 per entry instead of the live sessions, reading
+/// another account's 5-hour state (MUT M8), or counting the repeats (MUT M7).
+#[tokio::test]
+async fn test_weekly_limit_interrupted_sessions_by_five_hour_state() {
+    let mut log = TestLog::new("test_weekly_limit_interrupted_sessions_by_five_hour_state");
+    let work = tempfile::tempdir().expect("tempdir");
+    let answers: Arc<std::sync::Mutex<BTreeMap<String, Answer>>> = Arc::new(std::sync::Mutex::new(
+        T8_ACCOUNTS
+            .iter()
+            .map(|(_, key, _)| (key.to_string(), Answer::Allowed))
+            .collect(),
+    ));
+    let start = chrono::Utc::now().timestamp();
+    let provider = {
+        let answers = Arc::clone(&answers);
+        ProviderSim::start_with(
+            work.path(),
+            Arc::new(move |request: &ObservedRequest| {
+                let mut response = SimResponse::ok();
+                let key = request.header_values("x-api-key").into_iter().next().unwrap_or_default();
+                let Some((_, _, five_hour)) = T8_ACCOUNTS.iter().find(|(_, k, _)| *k == key) else {
+                    return response;
+                };
+                let mut answers = answers.lock().expect("answers");
+                let answer = answers.get(&key).copied().unwrap_or(Answer::Allowed);
+                let weekly = match answer {
+                    Answer::Allowed => "allowed",
+                    Answer::WeeklyRejected => {
+                        response.status = 429;
+                        "rejected"
+                    }
+                    Answer::UsageLimitOnce => {
+                        answers.insert(key.clone(), Answer::Allowed);
+                        response.status = 429;
+                        response.body = br#"{"type":"error","error":{"type":"rate_limit_error","message":"usage limit reached"}}"#.to_vec();
+                        return response;
+                    }
+                };
+                response.headers.extend(unified(
+                    weekly,
+                    five_hour.then_some("allowed"),
+                    start + 24 * HOUR,
+                ));
+                response
+            }),
+        )
+        .await
+    };
+    let mut setup = ProxySetup::bare(work.path()).with_provider(&provider);
+    for (name, key, _) in T8_ACCOUNTS {
+        setup
+            .add_account(
+                AgentSoftware::Claude,
+                name,
+                serde_json::json!({ "ANTHROPIC_API_KEY": key }),
+            )
+            .await;
+    }
+    let hashes = work.path().join("admin-token-hashes");
+    std::fs::write(
+        &hashes,
+        format!(
+            "# throwaway admin token\n{} ops\n",
+            DeviceToken::new(ADMIN_TOKEN).sha256_hex()
+        ),
+    )
+    .expect("write admin hashes");
+    setup.extra_args.extend([
+        "--admin-auth".to_string(),
+        format!("token-hashes:{}", hashes.display()),
+    ]);
+    let proxy = setup.start(&mut log, "selmetrics-t8").await;
+    let ca_pem = setup.ca_pem();
+    let set = |key: &str, answer: Answer| {
+        answers.lock().expect("answers").insert(key.to_string(), answer);
+    };
+
+    const EVENTS: &str = "ah_llm_proxy_account_limit_events_total";
+    const INTERRUPTED: &str = "ah_llm_proxy_account_weekly_limit_interrupted_sessions_total";
+    let before = scrape(&proxy, &ca_pem).await;
+    let zero = samples(&before, EVENTS);
+    log.check(
+        zero.len() == LIMIT_EVENT_WINDOWS.len() * LimitCause::ALL.len()
+            && zero.iter().all(|(_, v)| *v == 0.0),
+        format!("every window x cause of claude at 0: {zero:?}"),
+    );
+    let zero = samples(&before, INTERRUPTED);
+    log.check(
+        zero.len() == 3 * 3 && zero.iter().all(|(_, v)| *v == 0.0),
+        format!("every 5-hour state of the three accounts at 0: {zero:?}"),
+    );
+
+    // A request through an open session, whatever it is answered.
+    let send = |session: String| {
+        let addr = proxy.addr();
+        let ca_pem = ca_pem.clone();
+        async move {
+            fetch(
+                addr,
+                &ca_pem,
+                &post(
+                    &format!("/p/{PROVIDER_HOST}/v1/messages"),
+                    Some(&session),
+                    r#"{"model":"test-model","messages":[{"role":"user","content":"hi"}]}"#,
+                ),
+            )
+            .await
+            .status
+        }
+    };
+    let open = |body: serde_json::Value| {
+        let addr = proxy.addr();
+        let ca_pem = ca_pem.clone();
+        async move {
+            let response = open_capture_session(addr, &ca_pem, VALID_TOKEN, &body).await;
+            assert_eq!(response.status, 201, "{body}: {}", response.body_text());
+            basic(&capture_session_id(&response), VALID_TOKEN)
+        }
+    };
+    // Read `family` with `with` until it reaches `expected` (an entry seen in
+    // a response's readings is counted by a task), or give up after 10 s.
+    let settle = |family: &'static str, with: Vec<(&'static str, &'static str)>, expected: f64| {
+        let proxy = &proxy;
+        let ca_pem = ca_pem.clone();
+        async move {
+            let mut value = f64::NAN;
+            for _ in 0..50 {
+                value = total(&scrape(proxy, &ca_pem).await, family, &with);
+                if value == expected {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            }
+            value
+        }
+    };
+
+    // Three named sessions live on account-A.
+    let mut named = Vec::new();
+    for index in 0..3 {
+        let session = open(serde_json::json!({
+            "ah_session_id": format!("t8-named-{index}"), "agent": "claude", "account": "account-A"
+        }))
+        .await;
+        log.check(
+            send(session.clone()).await == 200,
+            "account-A answers while allowed",
+        );
+        named.push(session);
+    }
+    set("sk-ant-test-t8-a", Answer::WeeklyRejected);
+    for session in &named {
+        let status = send(session.clone()).await;
+        log.line(format!("account-A while limited: {status}"));
+    }
+    let weekly_forced = vec![
+        ("agent", "claude"),
+        ("window", "weekly"),
+        ("cause", "forced"),
+    ];
+    let a_present = vec![("account", "account-A"), ("five_hour_state", "present")];
+    log.check(
+        settle(EVENTS, weekly_forced.clone(), 1.0).await == 1.0,
+        "the first weekly limit of account-A is one forced event; the two repeats add none",
+    );
+    log.check(
+        settle(INTERRUPTED, a_present.clone(), 3.0).await == 3.0,
+        "it interrupts the 3 live sessions, under present",
+    );
+    // Recovery, then a second limit.
+    set("sk-ant-test-t8-a", Answer::Allowed);
+    log.check(send(named[0].clone()).await == 200, "account-A recovers");
+    set("sk-ant-test-t8-a", Answer::WeeklyRejected);
+    send(named[1].clone()).await;
+    log.check(
+        settle(EVENTS, weekly_forced.clone(), 2.0).await == 2.0,
+        "a limit after a recovery is a new event",
+    );
+    log.check(
+        settle(INTERRUPTED, a_present.clone(), 6.0).await == 6.0,
+        "and interrupts the 3 sessions again",
+    );
+
+    // An associated-account session on account-C (no 5-hour window).
+    let on_c = open(serde_json::json!({
+        "ah_session_id": "t8-c", "agent": "claude", "associated_account": "account-C"
+    }))
+    .await;
+    log.check(
+        send(on_c.clone()).await == 200,
+        "account-C answers while allowed",
+    );
+    set("sk-ant-test-t8-c", Answer::WeeklyRejected);
+    send(on_c).await;
+    log.check(
+        settle(
+            EVENTS,
+            vec![
+                ("agent", "claude"),
+                ("window", "weekly"),
+                ("cause", "placed"),
+            ],
+            1.0,
+        )
+        .await
+            == 1.0,
+        "an associated-account session is placed",
+    );
+    log.check(
+        settle(
+            INTERRUPTED,
+            vec![("account", "account-C"), ("five_hour_state", "unknown")],
+            1.0,
+        )
+        .await
+            == 1.0,
+        "account-C's weekly limit interrupts its one session, under unknown",
+    );
+
+    // A usage-limit 429 naming no window on account-B: `other`, placed,
+    // nothing interrupted.
+    let on_b = open(serde_json::json!({
+        "ah_session_id": "t8-b", "agent": "claude", "associated_account": "account-B"
+    }))
+    .await;
+    log.check(
+        send(on_b.clone()).await == 200,
+        "account-B answers while allowed",
+    );
+    set("sk-ant-test-t8-b", Answer::UsageLimitOnce);
+    let status = send(on_b).await;
+    log.line(format!("account-B after a usage-limit 429: {status}"));
+    log.check(
+        settle(
+            EVENTS,
+            vec![
+                ("agent", "claude"),
+                ("window", "other"),
+                ("cause", "placed"),
+            ],
+            1.0,
+        )
+        .await
+            == 1.0,
+        "a 429 naming no window is an `other` event",
+    );
+
+    let after = scrape(&proxy, &ca_pem).await;
+    log.line(format!("metrics after:\n{after}"));
+    log.check(
+        total(&after, EVENTS, &[("agent", "claude")]) == 4.0,
+        "four limit events in all: two forced weekly, one placed weekly, one other",
+    );
+    log.check(
+        total(&after, EVENTS, &[("window", "rolling_5h")]) == 0.0
+            && total(&after, EVENTS, &[("cause", "outside")]) == 0.0,
+        "no 5-hour limit and nothing outside",
+    );
+    log.check(
+        total(&after, INTERRUPTED, &[]) == 7.0
+            && total(&after, INTERRUPTED, &[("account", "account-B")]) == 0.0,
+        "7 interrupted sessions in all, none on account-B",
+    );
+}

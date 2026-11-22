@@ -656,6 +656,14 @@ impl RemoteStatus {
                 .map(|(agent, _)| agent.cli_arg().to_string())
                 .chain(statuses.iter().map(|status| status.agent.clone())),
         );
+        accounts.selection_counters.seed_accounts(
+            served
+                .iter()
+                .map(|(agent, name)| (agent.cli_arg().to_string(), name.clone()))
+                .chain(
+                    statuses.iter().map(|status| (status.agent.clone(), status.account.clone())),
+                ),
+        );
         // The cap in force of every account served: the bound the admission
         // stage applied at its latest selection, else the configured cap.
         let settings = accounts.source.settings();
@@ -797,9 +805,9 @@ pub fn render_cold_cache_loss(text: &mut PrometheusText, snapshot: &ColdCacheLos
 /// # Cardinality (LOSS-INV3)
 ///
 /// Labels are the agent, as `account_bindings_total` writes it, and closed
-/// sets: per agent 4 reset-order, 30 admission and 9 over-cap series; the cap
-/// gauge has one series per account served. No session id, prompt, model or
-/// path.
+/// sets: per agent 4 reset-order, 30 admission, 9 over-cap and 9 limit-event
+/// series; per account served one cap series and 3 interrupted-session series.
+/// No session id, prompt, model or path.
 #[derive(Debug, Default)]
 pub struct SelectionCounters {
     inner: std::sync::Mutex<SelectionCounts>,
@@ -823,7 +831,22 @@ struct SelectionCounts {
     >,
     /// Bindings over the cap by (agent, reason spelling).
     over_cap: std::collections::BTreeMap<(String, &'static str), u64>,
+    /// Every (agent, account) whose per-account closed sets are exported:
+    /// grow-only.
+    accounts: std::collections::BTreeSet<(String, String)>,
+    /// Limit entries by (agent, window label, cause).
+    limit_events:
+        std::collections::BTreeMap<(String, &'static str, super::selection::LimitCause), u64>,
+    /// Sessions interrupted by a weekly limit by (agent, account, 5-hour state).
+    interrupted: std::collections::BTreeMap<(String, String, &'static str), u64>,
 }
+
+/// The closed `five_hour_state` label set (AL48-SEL).
+const FIVE_HOUR_STATES: [ah_account_limits::FiveHourLimitState; 3] = [
+    ah_account_limits::FiveHourLimitState::Present,
+    ah_account_limits::FiveHourLimitState::Absent,
+    ah_account_limits::FiveHourLimitState::Unknown,
+];
 
 impl SelectionCounters {
     fn counts(&self) -> std::sync::MutexGuard<'_, SelectionCounts> {
@@ -843,6 +866,45 @@ impl SelectionCounters {
         counts.agents.insert(agent.to_string());
         let count = counts.reset_order.entry((agent.to_string(), outcome)).or_insert(0);
         *count = count.saturating_add(1);
+    }
+
+    /// Export the per-account sets of `accounts` ((agent, name)) at 0 from now
+    /// on. An account is never taken back.
+    pub fn seed_accounts(&self, accounts: impl IntoIterator<Item = (String, String)>) {
+        self.counts().accounts.extend(accounts);
+    }
+
+    /// Count one limit `window` (a limit-event label) an account of `agent`
+    /// entered, for `cause` (`account_limit_events_total`).
+    pub fn record_limit_event(
+        &self,
+        agent: &str,
+        window: &'static str,
+        cause: super::selection::LimitCause,
+    ) {
+        let mut counts = self.counts();
+        counts.agents.insert(agent.to_string());
+        let count = counts.limit_events.entry((agent.to_string(), window, cause)).or_insert(0);
+        *count = count.saturating_add(1);
+    }
+
+    /// Add `sessions` interrupted by a weekly limit `account` of `agent`
+    /// entered in 5-hour state `five_hour_state`
+    /// (`account_weekly_limit_interrupted_sessions_total`).
+    pub fn record_interrupted(
+        &self,
+        agent: &str,
+        account: &str,
+        five_hour_state: &'static str,
+        sessions: u32,
+    ) {
+        let mut counts = self.counts();
+        counts.accounts.insert((agent.to_string(), account.to_string()));
+        let count = counts
+            .interrupted
+            .entry((agent.to_string(), account.to_string(), five_hour_state))
+            .or_insert(0);
+        *count = count.saturating_add(u64::from(sessions));
     }
 
     /// Count one capture-session opening of `agent` decided as `decision`
@@ -924,11 +986,51 @@ impl SelectionCounters {
                 })
             })
             .collect();
+        let limit_events = counts
+            .agents
+            .iter()
+            .flat_map(|agent| {
+                super::selection::LIMIT_EVENT_WINDOWS.into_iter().flat_map(move |window| {
+                    super::selection::LimitCause::ALL
+                        .into_iter()
+                        .map(move |cause| (agent, window, cause))
+                })
+            })
+            .map(|(agent, window, cause)| LimitEventCount {
+                agent: agent.clone(),
+                window,
+                cause: cause.as_str(),
+                count: counts
+                    .limit_events
+                    .get(&(agent.clone(), window, cause))
+                    .copied()
+                    .unwrap_or(0),
+            })
+            .collect();
+        let interrupted = counts
+            .accounts
+            .iter()
+            .flat_map(|(agent, account)| {
+                FIVE_HOUR_STATES.into_iter().map(move |state| (agent, account, state.as_str()))
+            })
+            .map(|(agent, account, state)| InterruptedCount {
+                agent: agent.clone(),
+                account: account.clone(),
+                five_hour_state: state,
+                sessions: counts
+                    .interrupted
+                    .get(&(agent.clone(), account.clone(), state))
+                    .copied()
+                    .unwrap_or(0),
+            })
+            .collect();
         SelectionSnapshot {
             reset_order,
             admission,
             over_cap,
             caps: Vec::new(),
+            limit_events,
+            interrupted,
         }
     }
 }
@@ -945,6 +1047,37 @@ pub struct SelectionSnapshot {
     /// `account_max_concurrent_sessions`, per account served (filled by
     /// [`RemoteStatus::collect`], which knows the accounts and the settings).
     pub caps: Vec<CapInForce>,
+    /// `account_limit_events_total`, per agent, window and cause.
+    pub limit_events: Vec<LimitEventCount>,
+    /// `account_weekly_limit_interrupted_sessions_total`, per account and
+    /// 5-hour state.
+    pub interrupted: Vec<InterruptedCount>,
+}
+
+/// The limits one agent's accounts entered in one window for one cause.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LimitEventCount {
+    /// The accounts' agent.
+    pub agent: String,
+    /// `weekly`, `rolling_5h` or `other`.
+    pub window: &'static str,
+    /// `placed`, `forced` or `outside`.
+    pub cause: &'static str,
+    /// Limit entries since the start.
+    pub count: u64,
+}
+
+/// The sessions weekly limits of one account interrupted in one 5-hour state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InterruptedCount {
+    /// The account's agent.
+    pub agent: String,
+    /// The account's name, as every `account_*` family writes it.
+    pub account: String,
+    /// `present`, `absent` or `unknown` (AL48-SEL).
+    pub five_hour_state: &'static str,
+    /// Sessions live at the weekly limits it entered, since the start.
+    pub sessions: u64,
 }
 
 /// The openings of one agent decided as one decision for one cause.
@@ -1035,6 +1168,40 @@ pub fn render_selection_counters(text: &mut PrometheusText, snapshot: &Selection
                     ("account", cap.account.clone()),
                 ],
                 f64::from(cap.cap),
+            )
+        }),
+    );
+    text.family(
+        "account_limit_events_total",
+        MetricKind::Counter,
+        "Limits the agent's accounts entered (a window going from not limited to limited), by \
+         window (weekly, rolling_5h, other) and cause (placed: at least one live session was \
+         placed by Agent Harbor; forced: every live session was a named account or a \
+         five_hour_override; outside: no live session).",
+        snapshot.limit_events.iter().map(|count| {
+            (
+                vec![
+                    ("agent", count.agent.clone()),
+                    ("window", count.window.to_string()),
+                    ("cause", count.cause.to_string()),
+                ],
+                count.count as f64,
+            )
+        }),
+    );
+    text.family(
+        "account_weekly_limit_interrupted_sessions_total",
+        MetricKind::Counter,
+        "Sessions live on the account when its weekly window entered a limit, by the \
+         account's 5-hour limit state at that instant (present, absent, unknown).",
+        snapshot.interrupted.iter().map(|count| {
+            (
+                vec![
+                    ("agent", count.agent.clone()),
+                    ("account", count.account.clone()),
+                    ("five_hour_state", count.five_hour_state.to_string()),
+                ],
+                count.sessions as f64,
             )
         }),
     );
@@ -1762,6 +1929,7 @@ mod tests {
                         "ah_llm_proxy_account_reset_order_bindings_total{",
                         "ah_llm_proxy_admission_decisions_total{",
                         "ah_llm_proxy_account_over_cap_bindings_total{",
+                        "ah_llm_proxy_account_limit_events_total{",
                     ]
                     .iter()
                     .any(|family| line.starts_with(family))

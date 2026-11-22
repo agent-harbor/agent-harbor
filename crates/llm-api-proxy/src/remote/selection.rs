@@ -408,6 +408,63 @@ struct BookInner {
     /// account to at the latest selection that weighed it (OBS-AREQ17, the
     /// cap in force). Reported only; no selection reads it back.
     bounds: HashMap<String, u32>,
+    /// (`<agent>:<name>`, limit-event window label) -> until when (Unix ms)
+    /// the account-window is in its current limit episode (OBS-AREQ17,
+    /// `account_limit_events_total`): an episode opens when the window enters
+    /// a limit and ends when a reading shows it not limited, or at its
+    /// `until`. Reported only; no selection reads it.
+    limit_episodes: HashMap<(String, &'static str), i64>,
+}
+
+/// The `window` label of a limit event (`account_limit_events_total`) for an
+/// account-wide window of `kind`.
+pub fn limit_event_window(kind: WindowKind) -> &'static str {
+    match kind {
+        WindowKind::Rolling5h => LIMIT_WINDOW_ROLLING_5H,
+        WindowKind::Weekly => LIMIT_WINDOW_WEEKLY,
+        _ => LIMIT_WINDOW_OTHER,
+    }
+}
+
+/// The `window` label of a limit event for the window a provider's limit
+/// answer named ([`ah_credentials::limit_reset::LimitReset::limiting_window`]).
+pub fn limit_event_window_of(window: &ah_credentials::limit_reset::LimitWindow) -> &'static str {
+    match window {
+        ah_credentials::limit_reset::LimitWindow::FiveHour => LIMIT_WINDOW_ROLLING_5H,
+        ah_credentials::limit_reset::LimitWindow::SevenDay => LIMIT_WINDOW_WEEKLY,
+        ah_credentials::limit_reset::LimitWindow::Other(_) => LIMIT_WINDOW_OTHER,
+    }
+}
+
+/// The weekly window's limit-event label.
+pub const LIMIT_WINDOW_WEEKLY: &str = "weekly";
+/// The 5-hour window's limit-event label.
+pub const LIMIT_WINDOW_ROLLING_5H: &str = "rolling_5h";
+/// Every other window's (and an unnamed one's) limit-event label.
+pub const LIMIT_WINDOW_OTHER: &str = "other";
+/// The closed `window` label set of `account_limit_events_total`.
+pub const LIMIT_EVENT_WINDOWS: [&str; 3] = [
+    LIMIT_WINDOW_WEEKLY,
+    LIMIT_WINDOW_ROLLING_5H,
+    LIMIT_WINDOW_OTHER,
+];
+
+/// Open the limit episode of `key` until `until_ms`: whether it is a new one
+/// (none was open at `now_ms`). An open episode is extended, never shortened.
+fn open_limit_episode(
+    episodes: &mut HashMap<(String, &'static str), i64>,
+    key: (String, &'static str),
+    until_ms: i64,
+    now_ms: i64,
+) -> bool {
+    let open = episodes.get(&key).is_some_and(|until| *until > now_ms);
+    let until = episodes.entry(key).or_insert(until_ms);
+    *until = if open {
+        (*until).max(until_ms)
+    } else {
+        until_ms
+    };
+    !open
 }
 
 impl LimitBook {
@@ -603,6 +660,73 @@ impl LimitBook {
             entry.insert((values.window_kind, values.scope.clone()), values);
         }
         observations
+    }
+
+    /// The account-wide windows of `name` of `agent` that `observations` (one
+    /// response's readings, [`Self::observe_headers`]) show entering a limit
+    /// at `now_ms`, by limit-event label, each once: a window read as limited
+    /// opens an episode until its reset (no reset: until a reading shows it
+    /// not limited), and a window read as not limited ends its episode, so
+    /// the repeats while it stays limited enter nothing (OBS-AREQ17). Scoped
+    /// windows (one model's) do not hold the account and are not read.
+    pub fn limit_entries_of_readings(
+        &self,
+        agent: AgentSoftware,
+        name: &str,
+        observations: &[WindowObservation],
+        now_ms: i64,
+    ) -> Vec<&'static str> {
+        let id = account_id(agent, name);
+        let mut inner = self.lock();
+        let mut entered = Vec::new();
+        for values in observations.iter().map(|o| &o.values).filter(|v| v.scope.is_empty()) {
+            let label = limit_event_window(values.window_kind);
+            let key = (id.clone(), label);
+            if values.status == ah_account_limits::WindowStatus::Limited {
+                let until = values.reset_at_ms.unwrap_or(i64::MAX);
+                if open_limit_episode(&mut inner.limit_episodes, key, until, now_ms)
+                    && !entered.contains(&label)
+                {
+                    entered.push(label);
+                }
+            } else {
+                inner.limit_episodes.remove(&key);
+            }
+        }
+        entered
+    }
+
+    /// The limit-event label `name` of `agent` enters at `now_ms` with a
+    /// provider limit answer (a `429` that held it back until `until_ms`),
+    /// `window` being the window the answer named: `None` when that window's
+    /// episode was already open (the response's own readings opened it, or an
+    /// earlier answer did). An answer that names no window enters `other`, and
+    /// only when no episode of the account is open at all.
+    pub fn limit_entry_of_answer(
+        &self,
+        agent: AgentSoftware,
+        name: &str,
+        window: Option<&'static str>,
+        until_ms: i64,
+        now_ms: i64,
+    ) -> Option<&'static str> {
+        let id = account_id(agent, name);
+        let mut inner = self.lock();
+        let label = match window {
+            Some(label) => label,
+            None => {
+                let any_open = inner
+                    .limit_episodes
+                    .iter()
+                    .any(|((account, _), until)| *account == id && *until > now_ms);
+                if any_open {
+                    return None;
+                }
+                LIMIT_WINDOW_OTHER
+            }
+        };
+        open_limit_episode(&mut inner.limit_episodes, (id, label), until_ms, now_ms)
+            .then_some(label)
     }
 
     /// What the book holds now, for the admin surface
@@ -922,7 +1046,56 @@ impl AdmissionCause {
     }
 }
 
+/// Why an account entered a limit (`account_limit_events_total{cause}`,
+/// `MAS-AREQ2`'s Observation), from the sessions live on it at that instant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum LimitCause {
+    /// At least one live session was bound by Agent Harbor's choice.
+    Placed,
+    /// Every live session was forced: a named account or a
+    /// `five_hour_override`.
+    Forced,
+    /// No live session: spending outside Agent Harbor.
+    Outside,
+}
+
+impl LimitCause {
+    /// Every cause, in exposition order: the closed label set.
+    pub const ALL: [Self; 3] = [Self::Placed, Self::Forced, Self::Outside];
+
+    /// The `cause` label.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Placed => "placed",
+            Self::Forced => "forced",
+            Self::Outside => "outside",
+        }
+    }
+
+    /// The cause of a limit entered with `placed` and `forced` sessions live.
+    pub fn of_live(placed: u32, forced: u32) -> Self {
+        if placed > 0 {
+            Self::Placed
+        } else if forced > 0 {
+            Self::Forced
+        } else {
+            Self::Outside
+        }
+    }
+}
+
 impl SelectionReason {
+    /// Whether a session bound for this reason was forced on its account, as
+    /// `MAS-AREQ2`'s Measure counts forced launches: a named account or an
+    /// explicit override after a warning. Every other reason is Agent
+    /// Harbor's placement, affinity and associated accounts included (they
+    /// continue a placement it made or follow its repository policy; counting
+    /// them as forced would flatter the selection in the measure that audits
+    /// it, the manager's decision of 2026-11-22).
+    pub fn is_forced(self) -> bool {
+        matches!(self, Self::Named | Self::FiveHourOverride)
+    }
+
     /// Whether a binding made for this reason is chosen by the scored
     /// selection or the load fallback, the bindings `MAS-AREQ7` measure (a)
     /// covers. A named account, a session or native-session affinity, an

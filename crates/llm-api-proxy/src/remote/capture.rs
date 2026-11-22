@@ -1137,6 +1137,27 @@ impl CaptureSessions {
         bindings
     }
 
+    /// Every live session at `now` as ((its agent, its bound account), the
+    /// reason it was bound for): what the limit-event cause reads at the
+    /// instant an account enters a limit (OBS-AREQ17). `None` for a session
+    /// whose record carries no reason.
+    pub fn live_reasons(
+        &self,
+        now: DateTime<Utc>,
+    ) -> Vec<(
+        (AgentSoftware, String),
+        Option<super::selection::SelectionReason>,
+    )> {
+        self.lock()
+            .values()
+            .filter_map(|session| {
+                let account =
+                    session.live_account_at(now, super::selection::LIVE_SESSION_WINDOW)?;
+                Some(((session.agent, account), session.binding().reason))
+            })
+            .collect()
+    }
+
     /// When each account was last used by a session of this proxy host: the
     /// latest `last_used` of the open sessions bound to it (the
     /// `round-robin` strategy's "least recently used first",

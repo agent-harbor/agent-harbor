@@ -2734,7 +2734,7 @@
       status: pending
       allowed_mocks: none
       falsifying_mutation: M8, add 1 per entry instead of the live sessions, or read the state of another account: red
-      vacuity_guard: entries with 0, 1 and 3 live sessions and at least two five_hour_state values
+      vacuity_guard: entries with 1 and 3 live sessions, the five_hour_state values present and unknown (absent needs a usage-API or page marker the proxy's own readings never write), and a non-weekly entry that adds nothing
     - test_name: test_selection_counters_exported_at_zero_before_the_first_event
       file: crates/llm-api-proxy/tests/remote_selection_counters.rs
       description: T9 (item 5): before any event every family is present at 0 for its whole closed set (12 reset-order, 90 admission, 27 limit-event series for three agents; three five_hour_state series per account; over-cap per reason); the first event then reads 0 to 1; no series disappears when an account leaves.
@@ -2781,6 +2781,11 @@
       The proxy tells them apart: each capture session keeps the =SelectionReason= it was issued with
       (=CaptureSessions::issue=, =remote/server.rs=); a runtime switch rewrites it to =switched=, which is
       Agent Harbor's choice and counts as =placed=.
+    - *Limit events at the proxy (S3).* The proxy learns of a limit only from the answer to a request, so a
+      session is live at every entry it sees and =cause="outside"= is exported at 0 and stays there; a
+      request detoured to an account counts as one placed session on it; scoped windows (one model's) are
+      not counted. A limit seen in a response's readings is counted by a task (the reading hook is
+      synchronous and the account mapping is not); the sessions are read at the instant of the entry.
     - *Honest limits.* Proxy-hosted sessions only. =five_hour_state= reads what the proxy's snapshot knows;
       where the usage-API and page markers have not reached it, an account reads =present= or =unknown=,
       not =absent=. A provider 429 without window headers is =other=. Counters restart at 0 with the proxy.

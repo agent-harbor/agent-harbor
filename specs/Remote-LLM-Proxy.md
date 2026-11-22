@@ -739,7 +739,13 @@ session id, prompt, model or path.
   `outside` when none is live (spending outside Agent Harbor). Affinity and
   associated bindings count as placed because they continue a placement Agent
   Harbor made or follow its repository policy; counting them as forced would make
-  the selection look better in the measure that audits it.
+  the selection look better in the measure that audits it. A request detoured to
+  the account (decision Q95) counts as one placed session on it. Only account-wide
+  windows count (a scoped window, one model's, does not hold the account back),
+  and the sessions are mapped to accounts as `account_live_sessions` maps them.
+  The proxy sees a limit only in the answer to a request, whose session is then
+  live, so `outside` is exported at `0` and stays there while the proxy is the
+  only observer; spending outside Agent Harbor is measured elsewhere.
 - `account_weekly_limit_interrupted_sessions_total{agent,account,five_hour_state}`
   adds, when an account's account-wide weekly window enters a limit, the number of
   sessions live on the account at that instant. `five_hour_state` (`present`,
