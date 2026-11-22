@@ -1902,6 +1902,16 @@ fn test_a_progressing_command_gets_its_deadline_extended() {
     let mut log = TestLog::new("test_a_progressing_command_gets_its_deadline_extended");
     let fixture = FixtureCommand::new("progress_download")
         .stdin(FixtureStdin::Null)
+        // Two thousand 4 KiB chunks, 50 ms apart: a hundred seconds of
+        // writing instead of the default two and a half. The diagnosis this
+        // test waits for took 6.1 s to conclude on a loaded x86_64-linux
+        // shard (run 44948279554, job 136998688276) and read the fixture as
+        // `recvfrom -> blocked on network I/O` -- which it was, because its
+        // sender had finished and closed the stream seconds earlier. A
+        // progress verdict needs a process that is still progressing when
+        // the engine looks, and the fixture's own length is no place to put
+        // that bound.
+        .env("AH_FIXTURE_DOWNLOAD_CHUNKS", "2000")
         .spawn_ready(Duration::from_secs(15))
         .unwrap_or_else(|error| panic!("fixture: {error}"));
     let evidence = tempfile::tempdir().expect("evidence dir");

@@ -34,6 +34,36 @@ use std::net::{TcpListener, TcpStream};
 use std::thread;
 use std::time::Duration;
 
+/// How many 4 KiB chunks the simulated server sends, 50 ms apart; read from
+/// `AH_FIXTURE_DOWNLOAD_CHUNKS` when it parses.
+///
+/// The default 50 is 2.5 seconds of transfer, and that is also the entire
+/// lifetime of this fixture's progress: the sender then closes the stream,
+/// the download loop sees EOF, and the process exits 0.
+/// `test_progress_download_completes` waits for exactly that, so the default
+/// has to stay where it is.
+///
+/// A caller that must still be making progress when a *diagnosis* finally
+/// samples it cannot fit inside 2.5 seconds on a loaded host.
+/// `ah-command-trace-server`'s
+/// `test_a_progressing_command_gets_its_deadline_extended` is that caller:
+/// in run 44948279554 (job 136998688276) it confirmed two file writes, slept
+/// 150 ms, and got `Kill` -- the bundle reads `recvfrom -> blocked on
+/// network I/O`, `L0 overran its 200ms budget before this reading was taken
+/// (host load)`, `degraded: true`, and a conclusion at L2 `stalled_for:
+/// 6.136523537s`. Six seconds is past the end of a 2.5-second download, so
+/// the engine was sampling a fixture whose work was over. Such a caller sets
+/// this variable instead of racing it.
+const CHUNKS_ENV: &str = "AH_FIXTURE_DOWNLOAD_CHUNKS";
+
+/// The chunk count for this run.
+fn total_chunks() -> usize {
+    std::env::var(CHUNKS_ENV)
+        .ok()
+        .and_then(|value| value.trim().parse().ok())
+        .unwrap_or(50)
+}
+
 /// Write an error message to stderr without using eprintln! macro.
 fn write_error(msg: &str) {
     let _ = std::io::stderr().write_all(msg.as_bytes());
@@ -69,6 +99,7 @@ fn main() {
     };
 
     // Spawn a "server" thread that sends data slowly (simulating download)
+    let chunks = total_chunks();
     thread::spawn(move || {
         let (mut stream, _peer_addr) = match listener.accept() {
             Ok(conn) => conn,
@@ -77,7 +108,7 @@ fn main() {
 
         // Send data in chunks, with delays to simulate network latency
         let chunk_size = 4096;
-        let total_chunks = 50; // ~200KB total
+        let total_chunks = chunks; // 4 KiB each, 50 ms apart
 
         for chunk_num in 0..total_chunks {
             // Generate some data for this chunk

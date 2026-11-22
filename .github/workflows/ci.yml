@@ -875,8 +875,23 @@ jobs:
       # collection is bounded and the cancellation grace period held 3.5
       # minutes in that job, so on a job already being killed the cost is one
       # bounded copy and the gain is that the next cap expiry can be read.
+      #
+      # And bounded in TIME as well as in files, which the first version of
+      # this was not. On a cancelled job the grace period is the whole budget:
+      # GitHub closed the aarch64-darwin shard of run 44948279554 at 02:43:51
+      # and this step, started at 02:39:14, walked those roots until 05:04:33
+      # -- 2 h 25 min for its 4000 files, on a host whose disk the rest of the
+      # draw was saturating -- so the upload after it got `403 Forbidden: job
+      # is completed` and the collection was again worth nothing. A deadline
+      # is what makes this step honest: whatever it has copied when the clock
+      # runs out is what the upload gets, and the upload is the part that has
+      # to fit inside the grace period.
       - name: Collect per-test logs from the suite's temp root
         if: failure() || cancelled()
+        # Belt as well as braces: the loop's own deadline below is what
+        # normally stops it, and this bounds a `find` that is wedged in a
+        # single unresponsive directory instead of returning slowly.
+        timeout-minutes: 4
         shell: bash
         run: |
           set -uo pipefail
@@ -887,6 +902,12 @@ jobs:
           mkdir -p "$dest"
           copied=0
           capped=0
+          # Seconds this step may spend walking, counted from now. See the
+          # 2 h 25 min walk cited above: the cap on files is not a cap on
+          # time, because `find` over a persistent runner's temp roots on a
+          # saturated disk is slow per entry, not per match.
+          deadline=$((SECONDS + 150))
+          out_of_time() { ((SECONDS >= deadline)); }
           # CAREFUL (1): the per-root directory below drops the leading dot of
           # `.aht-<hash>`. `upload-artifact` runs with
           # `include-hidden-files: false`, which skips a hidden directory and
@@ -909,7 +930,7 @@ jobs:
             # $1: directory to walk; $2: how deep.
             local f rel out
             while IFS= read -r -d '' f; do
-              if ((copied >= 4000)); then
+              if ((copied >= 4000)) || out_of_time; then
                 capped=1
                 return
               fi
@@ -950,6 +971,10 @@ jobs:
             ((capped)) || collect "$CARGO_TARGET_DIR/tmp" 20
           fi
           ((capped)) && echo "::warning::stopped collecting at 4000 files"
+          if out_of_time; then
+            echo "::warning::the per-test log collection stopped at its 150 s deadline" \
+              "with $copied file(s); the upload below carries what it had"
+          fi
           echo "collected $copied per-test log file(s) from the suite temp root"
 
       - name: Upload test logs

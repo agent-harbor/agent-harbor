@@ -744,6 +744,19 @@ mod tests {
         /// bound has to stay clear of a quadratic pass's ~16x, and the way
         /// to a truer ratio is a truer minimum on both sizes.
         const REPS: u32 = 5;
+        /// Independent attempts at a whole case before its growth is
+        /// reported. `REPS` takes the minimum *inside* one measurement
+        /// window, which cannot help when the host is slow for the whole
+        /// window: on the x86_64-linux shard of run 44948279554 (job
+        /// 136998688276) the "bare ampersands" case read "75000 bytes took
+        /// 31.013793ms and 300000 bytes took 765.607004ms -- growth 24.7x",
+        /// in a suite whose Postgres checkpoints were writing for 52.7 s and
+        /// 82.6 s. Load only ever ADDS time, so three attempts, each with
+        /// its own pair of minima, make a false reading need the host to be
+        /// slow across all fifteen conversions of the larger input, while a
+        /// quadratic pass fails all three. The loop stops at the first
+        /// attempt inside the bound, so a healthy host pays for one.
+        const ATTEMPTS: usize = 3;
         /// A quadratic regression has to FAIL here rather than run until
         /// nextest's per-test cap kills the cell, which would report a
         /// timeout instead of a cause. No linear pass over these inputs
@@ -822,8 +835,27 @@ mod tests {
             // proved safe (no deeper nesting, no bigger allocation) and the
             // two sizes still differ by the factor the growth bound assumes.
             let small_input = build(reps / 8);
-            let (small, _) = measure(convert, &small_input);
-            if small > SMALL_CEILING {
+            let large_input = build(reps / 2);
+            // Every attempt's pair of readings, so a failure reports the
+            // whole measurement rather than its best line.
+            let mut readings: Vec<(Duration, Duration, f64)> = Vec::new();
+            let mut over_ceiling = None;
+            let mut output_len = 0;
+            for _ in 0..ATTEMPTS {
+                let (small, _) = measure(convert, &small_input);
+                if small > SMALL_CEILING {
+                    over_ceiling = Some(small);
+                    break;
+                }
+                let (large, len) = measure(convert, &large_input);
+                output_len = len;
+                let growth = large.as_secs_f64() / small.as_secs_f64().max(f64::EPSILON);
+                readings.push((small, large, growth));
+                if growth <= MAX_GROWTH {
+                    break;
+                }
+            }
+            if let Some(small) = over_ceiling {
                 failures.push(format!(
                     "{name}: {small:?} for {} bytes, over the {SMALL_CEILING:?} ceiling; \
                      too slow to measure growth against",
@@ -831,17 +863,25 @@ mod tests {
                 ));
                 continue;
             }
-
-            let large_input = build(reps / 2);
-            let (large, output_len) = measure(convert, &large_input);
-            let growth = large.as_secs_f64() / small.as_secs_f64().max(f64::EPSILON);
-            if growth > MAX_GROWTH {
+            let best = readings.iter().map(|(_, _, growth)| *growth).fold(f64::INFINITY, f64::min);
+            if best > MAX_GROWTH {
+                let attempts = readings
+                    .iter()
+                    .map(|(small, large, growth)| {
+                        format!(
+                            "{} bytes took {small:?} and {} bytes took {large:?} -- growth \
+                             {growth:.1}x",
+                            small_input.len(),
+                            large_input.len()
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("; ");
                 failures.push(format!(
-                    "{name}: {} bytes took {small:?} and {} bytes took {large:?} -- growth \
-                     {growth:.1}x over {MAX_GROWTH}x for {:.1}x the input",
-                    small_input.len(),
-                    large_input.len(),
-                    large_input.len() as f64 / small_input.len().max(1) as f64
+                    "{name}: best growth {best:.1}x over {MAX_GROWTH}x for {:.1}x the input, \
+                     in {} attempt(s): {attempts}",
+                    large_input.len() as f64 / small_input.len().max(1) as f64,
+                    readings.len()
                 ));
             }
             if output_len > large_input.len() * 8 + 64 {

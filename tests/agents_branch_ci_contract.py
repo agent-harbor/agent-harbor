@@ -381,7 +381,12 @@ class Contract:
             "annotations, selected by the recipe's prefix (the recipe shell prints the dev-shell banner on stdout)",
         )
         upload = step(isolation, ISOLATION_UPLOAD_STEP)
-        require(upload.get("if") == "failure()", "isolation logs upload on failure")
+        require(
+            upload.get("if") == "failure() || cancelled()",
+            "isolation logs upload on failure AND on cancellation: a `timeout-minutes` expiry is reported as "
+            "`cancelled`, for which `failure()` is false, and that is how the aarch64-darwin shard of run "
+            "44907997394 uploaded none of the 44 per-test logs it had already written",
+        )
         paths = upload["with"]["path"].split()
         for junit in ISOLATION_JUNIT:
             require(junit in paths, f"isolation logs upload must collect {junit} (the sandboxed session suites write the `single` profile)")

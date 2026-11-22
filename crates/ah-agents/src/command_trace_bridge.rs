@@ -1762,10 +1762,33 @@ mod tests {
             let socket = sockets.path().join("b.sock");
             let (recorded_tx, mut recorded) = mpsc::unbounded_channel::<RecordedSessionEvent>();
             let (event_tx, _) = broadcast::channel(256);
-            // Progress extends a deadline here (up to 100 times).
+            // Progress extends a deadline here (up to 100 times), and the
+            // diagnosis is given time to ask the progress question at all.
+            //
+            // `fast_config`'s 2 s diagnostic budget is what failed this test
+            // on the x86_64-linux shard of run 44948279554 (job
+            // 136998688276), and the bundle it left says so in one line:
+            // `"degradation_reasons": ["the 2000 ms diagnosis budget ran out
+            // at L0 (quick)"]`, beside `"L0 overran its 200ms budget before
+            // this reading was taken (host load)"`. The busy command -- a
+            // shell rewriting 64 KiB in a loop -- was concluded `BusyLoop` at
+            // L0 with confidence 0.5, so a SECOND line was published and the
+            // assertion below read `left: 2, right: 1`. The ladder never
+            // reached L1, where a process executing system calls is read as
+            // progressing and the deadline is extended instead.
+            //
+            // A budget is a cap, not a wait: the stalled `sleep 600` is still
+            // concluded as fast as its levels take, well inside the 40 s
+            // `eventually` below. What 20 s buys is that "no progress
+            // observed" means the engine looked, which is the premise of
+            // every assertion in this test.
             let config = fast_config(evidence.path())
                 .with_max_timeout_extensions(100)
-                .with_extension_increment(Duration::from_millis(500));
+                .with_extension_increment(Duration::from_millis(500))
+                .with_diagnostics(ah_command_trace_server::anti_halting::DiagnosticsConfig {
+                    budget: Duration::from_secs(20),
+                    ..Default::default()
+                });
             let setup = LiveAntiHaltingSetup::new(config, "ses_concurrent")
                 .with_channel(database.channel())
                 .with_session_events(recorded_tx);

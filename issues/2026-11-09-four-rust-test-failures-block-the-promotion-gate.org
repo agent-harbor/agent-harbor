@@ -2970,6 +2970,110 @@ itself proof that the config parses and the filterset compiles.
    repeats the work spends the same runner hours a second time. Three of this
    draw's four red cells are that trade made the wrong way.
 
+* Draw 23 (=6f7fbb03bb=): the caps held, the logs arrived, and the host spoke in the bundles
+
+  Eight of ten once more, and this draw is the first one that can be read
+  from its own artifacts. Both =Build package= legs finished inside the new
+  420 (x86_64-linux 2 h 47 min, aarch64-darwin 3 h 47 min -- on the same pool
+  that had been cut at 5 h 00 min the day before, which is the variance item
+  (26) is about). =lint= and =Rust tests= were red.
+
+** =lint= was mine, and the contract is right to have caught it
+
+   =tests/agents_branch_ci_contract.py:384= asserts the isolation job's log
+   upload verbatim: =require(upload.get("if") == "failure()")=. Draw 22's fix
+   made it =failure() || cancelled()=, so the contract failed in 18.4 minutes
+   with =ContractError: isolation logs upload on failure=. The contract is
+   doing its job -- the condition on that step is a decision this repository
+   wants to notice -- so the fix is to state the new intent there, with the
+   run that justifies it, rather than to loosen the assertion.
+
+   It could not be verified locally: the contract imports =yaml=, which this
+   host's python does not have, and inside the devshell it gets as far as
+   =FileNotFoundError: /proc/self/cgroup=. That is the darwin unrunnability
+   already recorded as a residual, now with its second cause.
+
+** The linux shard: three cells, and all three bundles name the host
+
+   22142 tests in 1413.189 s, 12 slow, *three* failures -- and every one of
+   them a test that had PASSED in draw 22 at code identical in every byte
+   that matters (draw 23 touched =.github/= and an =.org= file only).
+
+   | test | what it reported |
+   |---+---|
+   | =ah-agents command_trace_bridge::tests::anti_halting::test_live_monitor_tracks_concurrent_commands_independently= | =left: 2, right: 1= -- a second stall line, for the command that was working |
+   | =ah-command-trace-server anti_halting::tests::test_a_progressing_command_gets_its_deadline_extended= | =last action Some(Kill)= |
+   | =ah-history-adapters markdown::tests::hostile_markup_converts_in_linear_time= | =75000 bytes took 31.013793ms and 300000 bytes took 765.607004ms -- growth 24.7x over 10x= |
+
+   The per-test logs *were in the artifact this time*, which is what the log
+   work of draws 21 and 22 was for, and two of the three say in their own
+   words that the host decided the verdict:
+
+   #+begin_example
+   "diagnostic_level": "L0",
+   "degraded": true,
+   "degradation_reasons": ["the 2000 ms diagnosis budget ran out at L0 (quick)"],
+   "evidence": [..., "L0 overran its 200ms budget before this reading was taken (host load)"]
+   #+end_example
+
+   That bundle is for the =busy= command of the first test -- a shell
+   rewriting 64 KiB in a loop, concluded =BusyLoop= at L0 with confidence 0.5.
+   The ladder never reached L1, where a process executing system calls is read
+   as progressing and its deadline extended. The budget is the test's own
+   =fast_config= value, so this is a bound this repository sets: it now gets
+   20 s in that test, which is a cap and not a wait, and the stalled
+   =sleep 600= beside it is still concluded well inside the test's 40 s.
+
+   The second test's bundle reads =recvfrom -> blocked on network I/O=,
+   =degraded: true=, =stalled_for: 6.136523537s=, concluded at L2. Six seconds
+   is *past the end of the fixture*: =progress_download= sends 50 chunks of
+   4 KiB 50 ms apart -- two and a half seconds -- and then closes the stream
+   and exits. The test confirmed two file writes, slept 150 ms, and asked for
+   a verdict; on a loaded host the diagnosis arrived after the download was
+   over. A fixture's own length is no place to put that bound, so the chunk
+   count is now read from =AH_FIXTURE_DOWNLOAD_CHUNKS= (default 50, so
+   =test_progress_download_completes= still completes) and this test asks for
+   2000 of them: a hundred seconds of writing.
+
+   The third has no bundle to quote, and I could not measure it: m3 was at
+   =load average: 151.29= while this was being diagnosed, which is no
+   instrument for a timing ratio. Its reading is 24.7x growth for 4x the
+   input, where a quadratic pass would be about 16x -- so the number is not
+   even the shape of the defect it guards against. =REPS= already takes the
+   best of five conversions, but the minimum of five cannot help when the
+   host is slow for the whole window, and this suite's own Postgres
+   checkpoints were writing for 52.7 s and 82.6 s in it. The case is now
+   attempted up to three times, each attempt with its own pair of minima, and
+   reported only if every attempt is over the bound: load only ever adds time,
+   so a false reading needs the host to be slow across all fifteen
+   conversions of the larger input, while a quadratic pass fails all three.
+   =MAX_GROWTH= stays at 10.
+
+** The darwin shard: the same co-scheduling, and then the host left the network
+
+   =Run complete plugin-host package tests= failed again, after 170 minutes
+   (22:28:18Z to 01:19:09Z, exit 100), while =Build package | aarch64-darwin=
+   held the sibling runner from 20:49:15Z to 00:36:37Z. That is item (24) for
+   the third draw running, and this time I had predicted the build would be an
+   Attic hit, because the commit touched no file in the Nix fileset. It was
+   not: 3 h 47 min of it. The package carries the commit, so every draw pays
+   this.
+
+   Then at *02:39:14Z* the job was cancelled mid-=Run library-unit tests=,
+   4 h 41 min in -- not at any cap. 02:39 UTC is 04:39 local, and the fleet's
+   own notice puts m3's loss of the home network, the LLM proxy and the hub at
+   "about 04:40". So a required context was lost to a host network event, and
+   the shards' last three steps ran in the wreckage: =Collect per-test logs=
+   started at 02:39:14 and ran until *05:04:33* -- 2 h 25 min for its 4000
+   files, on a saturated disk -- by which time GitHub had closed the job at
+   02:43:51 and both uploads got =403 Forbidden: job is completed=.
+
+   So draw 22's collection fix delivered nothing here, and the lesson is that
+   on a cancelled job the grace period is the entire budget. The collection
+   now carries a 150-second deadline of its own and the step a
+   =timeout-minutes: 4=; whatever it has copied when the clock runs out is
+   what the upload gets, because the upload is the part that has to fit.
+
 * The open questions of this campaign, and who can answer each
 
   Everything below needs a decision or an action *outside* this repository.
@@ -2998,9 +3102,10 @@ itself proof that the config parses and the filterset compiles.
   | (18) | m3's Nix auto-GC contention (=min-free= 64 GiB) | operator | explained |
   | (19) | two CI runners shut down mid-job, 35 minutes apart | operator | open |
   | (23) | on macOS the disk policy has no working way to reclaim =deps/= | operator | new, characterised above: =sweep-cargo-deps= errors out, two tools refuse on Darwin by design, and =deps/= was 96 of 99 GiB |
-  | (24) | this PR's own =Build package \vert{} aarch64-darwin= and =Rust tests \vert{} aarch64-darwin= share m3, the build spanning the whole shard | operator | *now the largest single cause of a red draw*: draw 21 was a 4 h 29 min build beside the shard and six timing failures; draw 22 was a 4 h 50 min build beside it and a plugin-host step that went from 16.0 minutes to over 190, failing 44 of 150 cells and then expiring. Repository-side nothing is left to widen. Running at most one heavy darwin job on m3 at a time fixes it -- either fewer runners registered to this pool, or a shared job-level =concurrency= group across the two workflows, which I can add on request |
+  | (24) | this PR's own =Build package \vert{} aarch64-darwin= and =Rust tests \vert{} aarch64-darwin= share m3, the build spanning the whole shard | operator | *now the largest single cause of a red draw*: draw 21 was a 4 h 29 min build beside the shard and six timing failures; draw 22 was a 4 h 50 min build beside it and a plugin-host step that went from 16.0 minutes to over 190, failing 44 of 150 cells and then expiring; draw 23 was a 3 h 47 min build beside it and the same step failing after 170 minutes. Three draws, three times this cause, and the build is not cacheable between draws because the package carries the commit. Repository-side nothing is left to widen. Running at most one heavy darwin job on m3 at a time fixes it -- either fewer runners registered to this pool, or a shared job-level =concurrency= group across the two workflows, which I can add on request |
   | (25) | =lint= expired at its 4 h =timeout-minutes= after queueing behind itself on gpu-server-001, and the linux shard queued 6 h 50 min | operator | new, draw 21: a required context lost to a queue, not a defect |
   | (26) | the =bare-metal= pool is slowing down under its own load: the same nix build took 2 h 12 min in draw 20 and over 5 h in draw 22 on the same four machines, which also carry =Rust tests= and =lint= | operator | new, draw 22, measured above. The caps in this repository have been raised to 420 to stop throwing the work away, but a cap cannot add throughput |
+  | (27) | m3 left the home network at about 04:40 local on 22 Nov, and a required =Rust tests \vert{} aarch64-darwin= was cancelled at 02:39:14Z mid-step because of it | operator | new, draw 23; the fleet notice already reports the outage and the recovery at about 20:00. Recorded so the cancellation is not read as a cap or a defect |
 
   Two findings of this campaign are deliberately left for their own work,
   with their evidence above: the ~70 sites that write per-test logs to
