@@ -20,6 +20,20 @@
 //!   (<https://git-scm.com/docs/git#Documentation/git.txt-GITALTERNATEOBJECTDIRECTORIES>)
 //!   and written to neither repository's configuration, so the mirror never
 //!   depends on the checkout's objects.
+//! * A **patch id** (`git patch-id --stable`,
+//!   <https://git-scm.com/docs/git-patch-id>) reads a diff on its stdin, so
+//!   it is not one of the commands a reader runs alone:
+//!   [`MirrorReader::patch_ids`] runs a reading diff command in the mirror
+//!   and pipes its output into `patch-id`, the one pipeline a reader runs.
+//!
+//! In a Reprobuild pool a reader that fetches missing objects holds the
+//! pool's lock for each command, which runs limited and ended as
+//! [`crate::reprobuild::in_pool`] says, and declares
+//! `-c remote.origin.partialclonefilter=blob:none` on its command line
+//! ([`crate::reprobuild::POOL_LAZY_FETCH_CONFIG`]), so Git's lazy fetch has
+//! nothing to record in the pool's configuration
+//! (`specs/Repository-State-Fetcher.md` § "Reprobuild clone-cache mode",
+//! rule 7).
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -31,7 +45,10 @@ use tokio::sync::broadcast;
 
 use crate::fetcher::{RepositoryEvent, RepositoryFetcher, effective_ssh_command};
 use crate::git::GitRunner;
+use ah_local_db::MirrorKind;
+
 use crate::mirror::{LockOutcome, Mirror, MirrorLocation};
+use crate::reprobuild::{POOL_LAZY_FETCH_CONFIG, for_mirror};
 
 /// One organization's view of the published model.
 #[derive(Clone)]
@@ -147,6 +164,10 @@ fn refused_option(arg: &str) -> bool {
         && REFUSED_OPTIONS.iter().any(|option| option.starts_with(name))
 }
 
+/// The commands whose output [`MirrorReader::patch_ids`] pipes into
+/// `git patch-id`.
+const PATCH_DIFF_COMMANDS: &[&str] = &["diff", "diff-tree", "log", "show"];
+
 /// Lazy fetching of missing objects for one reader.
 #[derive(Debug, Clone)]
 struct LazyFetch {
@@ -226,7 +247,43 @@ impl MirrorReader {
             LockOutcome::Acquired(lock) => lock,
             LockOutcome::Deferred(reason) => anyhow::bail!("{reason}"),
         };
+        if self.mirror.kind == MirrorKind::ReprobuildPool {
+            let mut declared: Vec<&str> = vec!["-c", POOL_LAZY_FETCH_CONFIG];
+            declared.extend_from_slice(args);
+            return self.lazy.runner.bytes(Some(&self.mirror.path), &declared);
+        }
         self.lazy.runner.bytes(Some(&self.mirror.path), args)
+    }
+
+    /// The stable patch ids (<https://git-scm.com/docs/git-patch-id>) of the
+    /// diff `diff_args` prints: a reading diff command (`diff`, `diff-tree
+    /// -p`, `log -p`, `show`), checked like [`Self::bytes`] and run in the
+    /// mirror with `--no-ext-diff --no-textconv --no-color` (the diff Git
+    /// itself computes), whose output is piped into `git patch-id --stable`.
+    /// Answers `(patch id, commit id)` pairs in Git's order; the commit id
+    /// is all zeros for a diff not of a commit. With
+    /// [`Self::fetching_missing_objects`] the diff may fetch the blobs it
+    /// needs (under the mirror's lock); `patch-id` reads only its stdin.
+    pub fn patch_ids(&self, diff_args: &[&str]) -> anyhow::Result<Vec<(String, String)>> {
+        let command = diff_args.first().copied().unwrap_or_default();
+        if !PATCH_DIFF_COMMANDS.contains(&command) {
+            anyhow::bail!("{command:?} is not a diff command a patch id is computed from");
+        }
+        let mut args = vec![command, "--no-ext-diff", "--no-textconv", "--no-color"];
+        args.extend_from_slice(&diff_args[1..]);
+        let diff = self.bytes(&args)?;
+        let ids = self.runner.bytes_with_input(
+            Some(&self.mirror.path),
+            &["patch-id", "--stable"],
+            diff,
+        )?;
+        Ok(String::from_utf8_lossy(&ids)
+            .lines()
+            .filter_map(|line| {
+                let (patch, commit) = line.trim().split_once(' ')?;
+                Some((patch.to_string(), commit.to_string()))
+            })
+            .collect())
     }
 
     /// [`Self::bytes`], as trimmed text.
@@ -274,7 +331,7 @@ impl RepositoryFetcher {
     /// It does not fetch missing objects unless
     /// [`MirrorReader::fetching_missing_objects`] keeps that enabled.
     pub fn mirror_reader(&self, org_id: &str, remote_id: &str) -> anyhow::Result<MirrorReader> {
-        let mirror = self.location.mirror_for(org_id, remote_id)?;
+        let mirror = self.current_mirror(org_id, remote_id)?;
         if !mirror.path.join("HEAD").is_file() {
             anyhow::bail!("remote {remote_id} has no mirror yet");
         }
@@ -282,7 +339,10 @@ impl RepositoryFetcher {
         let runner = base.clone().with_env("GIT_NO_LAZY_FETCH", "1");
         let ssh = effective_ssh_command(&runner, &mirror.path);
         let lazy = LazyFetch {
-            runner: base.with_ssh_command(&ssh).with_timeout(self.settings.fetch_timeout),
+            runner: for_mirror(
+                base.with_ssh_command(&ssh).with_timeout(self.settings.fetch_timeout),
+                &mirror,
+            ),
             location: self.location.clone(),
             lock_wait: self.settings.probe_timeout,
         };

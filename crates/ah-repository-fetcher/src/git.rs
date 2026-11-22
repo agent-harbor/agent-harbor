@@ -305,6 +305,9 @@ pub struct GitRunner {
     /// Run every process at reduced CPU and I/O priority (no-prompt runners
     /// only; [`Self::at_low_priority`]).
     low_priority: bool,
+    /// End a process at its limit with `SIGTERM` and this grace before the
+    /// `SIGKILL` ([`Self::with_termination_grace`]).
+    termination_grace: Option<Duration>,
 }
 
 /// Why a Git process failed.
@@ -353,6 +356,7 @@ impl GitRunner {
             timeout: None,
             extra_env: Vec::new(),
             low_priority: false,
+            termination_grace: None,
         }
     }
 
@@ -439,6 +443,23 @@ impl GitRunner {
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = Some(timeout);
         self
+    }
+
+    /// The same runner, ending a process that outlives its limit with
+    /// `SIGTERM` (its whole process group on Linux and macOS) and `grace` to
+    /// exit before the `SIGKILL`, so Git removes the lock files it holds
+    /// instead of leaving them for the next writer to trip over
+    /// ([`ah_proc_contain::bounded_output::BoundedRun::termination_grace`]).
+    /// The repository state fetcher's writes in a repository another tool
+    /// owns (a Reprobuild pool) use it.
+    pub fn with_termination_grace(mut self, grace: Duration) -> Self {
+        self.termination_grace = Some(grace);
+        self
+    }
+
+    /// The limit a process of this runner gets, when it has one.
+    pub fn timeout(&self) -> Option<Duration> {
+        self.timeout
     }
 
     /// The same runner, setting `name` to `value` on every process (after
@@ -528,20 +549,33 @@ impl GitRunner {
     /// a limit, bounded otherwise, and detached from any terminal under the
     /// no-prompt layer.
     fn execute<S: AsRef<str>>(&self, command: Command, args: &[S]) -> anyhow::Result<Vec<u8>> {
+        self.execute_with_input(command, args, None)
+    }
+
+    /// [`Self::execute`], writing `input` (when given) to the process's
+    /// stdin. A process with input always runs bounded.
+    fn execute_with_input<S: AsRef<str>>(
+        &self,
+        command: Command,
+        args: &[S],
+        input: Option<Vec<u8>>,
+    ) -> anyhow::Result<Vec<u8>> {
         let shown = || args.iter().map(AsRef::as_ref).collect::<Vec<&str>>().join(" ");
-        let output = match (self.no_prompt, self.timeout) {
-            (false, None) => run_git(command, args)?.into(),
-            (no_prompt, limit) => {
+        let unbounded = !self.no_prompt
+            && self.timeout.is_none()
+            && input.is_none()
+            && self.termination_grace.is_none();
+        let output = match (unbounded, self.no_prompt, self.timeout) {
+            (true, _, _) => run_git(command, args)?.into(),
+            (false, no_prompt, limit) => {
                 let limit = limit.unwrap_or(DETACHED_DEFAULT_LIMIT);
-                let bounded = if no_prompt && self.low_priority {
-                    ah_proc_contain::bounded_output::output_within_detached_at_low_priority(
-                        command, limit,
-                    )
-                } else if no_prompt {
-                    ah_proc_contain::bounded_output::output_within_detached(command, limit)
-                } else {
-                    ah_proc_contain::bounded_output::output_within(command, limit)
+                let run = ah_proc_contain::bounded_output::BoundedRun {
+                    detached: no_prompt,
+                    low_priority: no_prompt && self.low_priority,
+                    input,
+                    termination_grace: self.termination_grace,
                 };
+                let bounded = ah_proc_contain::bounded_output::output_with(command, limit, &run);
                 match bounded {
                     Ok(output) => Executed::Output(output),
                     Err(ah_proc_contain::bounded_output::BoundedOutputError::TimedOut(_)) => {
@@ -581,6 +615,18 @@ impl GitRunner {
     /// The stdout of a local Git command.
     pub fn bytes(&self, dir: Option<&Path>, args: &[&str]) -> anyhow::Result<Vec<u8>> {
         self.execute(self.command(dir, args), args)
+    }
+
+    /// The stdout of a local Git command that reads `input` on its stdin
+    /// (`git patch-id`). The process runs bounded (the runner's limit, or the
+    /// default one).
+    pub fn bytes_with_input(
+        &self,
+        dir: Option<&Path>,
+        args: &[&str],
+        input: Vec<u8>,
+    ) -> anyhow::Result<Vec<u8>> {
+        self.execute_with_input(self.command(dir, args), args, Some(input))
     }
 
     /// The trimmed stdout of a local Git command.

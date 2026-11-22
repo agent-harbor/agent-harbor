@@ -20,10 +20,14 @@ use tracing::warn;
 
 use crate::egress::{Egress, remote_target};
 use crate::git::{GitRunner, RepositoryUrlPolicy};
+use ah_local_db::MirrorKind;
+
+use crate::egress::RemoteTarget;
 use crate::mirror::{LockOutcome, Mirror, MirrorLocation, transport_settings};
 use crate::remote::{
     CheckoutRemoteUrl, RemoteKey, is_ssh_url, read_checkout_remote, without_password,
 };
+use crate::reprobuild::in_pool;
 use crate::round::{Probe, classify, mirror_tips, missing_agent_reason, parse_probe};
 
 /// How the fetcher runs its rounds. [`FetcherSettings::daemon`] has the
@@ -102,6 +106,10 @@ pub struct RemoteSpec {
     pub key: RemoteKey,
     /// The URLs to fetch from, in the order they were first seen.
     pub fetch_urls: Vec<String>,
+    /// The URLs as the checkouts write them (`remote.<name>.url`, before any
+    /// `insteadOf`), in the order they were first seen: what a Reprobuild
+    /// pool is named after (§ "Reprobuild clone-cache mode", rule 3).
+    pub written_urls: Vec<String>,
     /// The checkouts naming it, in path order.
     pub checkouts: Vec<PathBuf>,
 }
@@ -239,6 +247,9 @@ impl RoundObservation {
     }
 }
 
+/// One remote's keep guard ([`RepositoryFetcher::keep_guard`]).
+pub(crate) type KeepGuard = Arc<tokio::sync::Mutex<()>>;
+
 /// The repository state fetcher (one per daemon or server).
 pub struct RepositoryFetcher {
     pub(crate) db: Arc<Database>,
@@ -246,6 +257,11 @@ pub struct RepositoryFetcher {
     pub(crate) settings: FetcherSettings,
     pub(crate) events: broadcast::Sender<RepositoryEvent>,
     pub(crate) known: Mutex<BTreeMap<(String, String), RemoteSpec>>,
+    /// One guard per `(org, remote)` that `keep`, `release` and a round's
+    /// re-pinning of kept commits hold for their whole run, store and mirror
+    /// together, so the store's keeps and the mirror's pins cannot disagree
+    /// (`crate::keeps`).
+    pub(crate) keep_guards: Mutex<BTreeMap<(String, String), KeepGuard>>,
 }
 
 impl std::fmt::Debug for RepositoryFetcher {
@@ -287,7 +303,52 @@ impl RepositoryFetcher {
             settings,
             events,
             known: Mutex::new(BTreeMap::new()),
+            keep_guards: Mutex::new(BTreeMap::new()),
         }
+    }
+
+    /// The keep guard of `(org_id, remote_id)` (field documentation).
+    pub(crate) fn keep_guard(&self, org_id: &str, remote_id: &str) -> KeepGuard {
+        let mut guards = self.keep_guards.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        Arc::clone(guards.entry((org_id.to_string(), remote_id.to_string())).or_default())
+    }
+
+    /// The mirror a registered remote uses now: chosen afresh from its spec
+    /// when this fetcher knows it ([`MirrorLocation::select`]), else the
+    /// location's last choice. Reads only; blocks on Git.
+    pub(crate) fn current_mirror(&self, org_id: &str, remote_id: &str) -> anyhow::Result<Mirror> {
+        match self.spec(org_id, remote_id) {
+            Some(spec) => {
+                let local = self
+                    .base_runner()
+                    .with_timeout(self.settings.probe_timeout)
+                    .with_env("GIT_NO_LAZY_FETCH", "1");
+                self.location.select(&local, &spec)
+            }
+            None => self.location.mirror_for(org_id, remote_id),
+        }
+    }
+
+    /// [`Self::current_mirror`] from an asynchronous context, for a remote
+    /// known in this process or stored by an earlier one.
+    pub(crate) async fn current_mirror_async(
+        &self,
+        org_id: &str,
+        remote_id: &str,
+    ) -> anyhow::Result<Mirror> {
+        let spec = self.spec_or_stored(org_id, remote_id).await?;
+        let location = self.location.clone();
+        let local = self
+            .base_runner()
+            .with_timeout(self.settings.probe_timeout)
+            .with_env("GIT_NO_LAZY_FETCH", "1");
+        let (org, remote) = (org_id.to_string(), remote_id.to_string());
+        tokio::task::spawn_blocking(move || match spec {
+            Some(spec) => location.select(&local, &spec),
+            None => location.mirror_for(&org, &remote),
+        })
+        .await
+        .map_err(|error| anyhow::anyhow!("git worker failed: {error}"))?
     }
 
     /// Change notifications, from now on.
@@ -358,11 +419,15 @@ impl RepositoryFetcher {
                     remote_id: remote_id.clone(),
                     key: read.key.clone(),
                     fetch_urls: Vec::new(),
+                    written_urls: Vec::new(),
                     checkouts: Vec::new(),
                 }
             });
             if !spec.fetch_urls.contains(&read.effective_url) {
                 spec.fetch_urls.push(read.effective_url.clone());
+            }
+            if !spec.written_urls.contains(&read.configured_url) {
+                spec.written_urls.push(read.configured_url.clone());
             }
             if !spec.checkouts.contains(&read.checkout) {
                 spec.checkouts.push(read.checkout.clone());
@@ -407,11 +472,15 @@ impl RepositoryFetcher {
                     remote_id,
                     key,
                     fetch_urls: Vec::new(),
+                    written_urls: Vec::new(),
                     checkouts: Vec::new(),
                 }
             });
             if !spec.fetch_urls.iter().any(|known| known == url) {
                 spec.fetch_urls.push(url.to_string());
+            }
+            if !spec.written_urls.iter().any(|known| known == url) {
+                spec.written_urls.push(url.to_string());
             }
             spec.clone()
         };
@@ -419,8 +488,27 @@ impl RepositoryFetcher {
         Ok(spec)
     }
 
+    /// Store `spec`'s registration, with the mirror location the remote uses
+    /// now.
     async fn store_spec(&self, spec: &RemoteSpec) -> anyhow::Result<RemoteRecord> {
-        let mirror = self.location.mirror_for(&spec.org_id, &spec.remote_id)?;
+        let location = self.location.clone();
+        let local = self
+            .base_runner()
+            .with_timeout(self.settings.probe_timeout)
+            .with_env("GIT_NO_LAZY_FETCH", "1");
+        let selecting = spec.clone();
+        let mirror = tokio::task::spawn_blocking(move || location.select(&local, &selecting))
+            .await
+            .map_err(|error| anyhow::anyhow!("git worker failed: {error}"))??;
+        self.store_spec_with(spec, mirror.kind).await
+    }
+
+    /// Store `spec`'s registration with mirror location `kind`.
+    async fn store_spec_with(
+        &self,
+        spec: &RemoteSpec,
+        kind: MirrorKind,
+    ) -> anyhow::Result<RemoteRecord> {
         let redacted: Vec<String> = spec
             .fetch_urls
             .iter()
@@ -435,7 +523,7 @@ impl RepositoryFetcher {
                     canonical_remote: spec.key.canonical(),
                     display_url: &display,
                     fetch_urls: &redacted,
-                    mirror_kind: mirror.kind,
+                    mirror_kind: kind,
                     tier: RemoteTier::Active,
                 },
             )
@@ -450,9 +538,10 @@ impl RepositoryFetcher {
             .unwrap_or_default()
     }
 
-    /// The mirror of a remote.
+    /// The mirror of a remote (the one it uses now, for a remote this
+    /// fetcher knows). Blocks on Git when the location must look.
     pub fn mirror(&self, org_id: &str, remote_id: &str) -> anyhow::Result<Mirror> {
-        self.location.mirror_for(org_id, remote_id)
+        self.current_mirror(org_id, remote_id)
     }
 
     /// Run one round of a registered remote: probe, fetch when the probe
@@ -463,7 +552,10 @@ impl RepositoryFetcher {
         self.record_observation(observation).await
     }
 
-    /// The Git half of a round ([`Self::run_round`]), recording nothing.
+    /// The Git half of a round ([`Self::run_round`]), recording nothing but
+    /// the mirror location the round used, and re-pinning the commits the
+    /// remote keeps when that mirror lacks their pins
+    /// ([`Self::repin_kept_commits`]).
     pub(crate) async fn observe_round(
         &self,
         org_id: &str,
@@ -479,12 +571,13 @@ impl RepositoryFetcher {
         let store = RepositoryFetcherStore::new(self.db.pool());
         let record = store.remote(org_id, remote_id).await?;
         let tier = record.as_ref().map_or(RemoteTier::Active, |record| record.tier);
+        let stored_kind = record.as_ref().map(|record| record.mirror_kind);
         let last_url = record.and_then(|record| record.last_fetch_url);
         let location = self.location.clone();
         let settings = self.settings.clone();
         let base = self.base_runner();
         let blocking_spec = spec.clone();
-        let observed = tokio::task::spawn_blocking(move || {
+        let (observed, mirror) = tokio::task::spawn_blocking(move || {
             observe(
                 &*location,
                 &settings,
@@ -495,6 +588,17 @@ impl RepositoryFetcher {
         })
         .await
         .map_err(|error| anyhow::anyhow!("git worker failed: {error}"))??;
+        if let Some(mirror) = &mirror {
+            // A pool adopted, or given up, since the last round.
+            if stored_kind.is_some_and(|kind| kind != mirror.kind) {
+                self.store_spec_with(&spec, mirror.kind).await?;
+            }
+            if matches!(observed, Observed::Success { .. }) {
+                if let Err(error) = self.repin_kept_commits(org_id, remote_id, mirror).await {
+                    warn!(remote = %remote_id, "repository fetcher: cannot re-pin kept commits: {error:#}");
+                }
+            }
+        }
         Ok(RoundObservation {
             org_id: org_id.to_string(),
             remote_id: remote_id.to_string(),
@@ -640,10 +744,12 @@ impl RepositoryFetcher {
     ) -> anyhow::Result<Vec<String>> {
         let location = self.location.clone();
         let (org, keep_ids) = (org_id.to_string(), keep.clone());
-        let retired =
-            tokio::task::spawn_blocking(move || location.retire_unused(&org, &keep_ids, retention))
-                .await
-                .map_err(|error| anyhow::anyhow!("git worker failed: {error}"))??;
+        let git = self.base_runner().with_timeout(self.settings.probe_timeout);
+        let retired = tokio::task::spawn_blocking(move || {
+            location.retire_unused(&git, &org, &keep_ids, retention)
+        })
+        .await
+        .map_err(|error| anyhow::anyhow!("git worker failed: {error}"))??;
         let store = RepositoryFetcherStore::new(self.db.pool());
         for remote_id in &retired {
             store.delete_remote(org_id, remote_id).await?;
@@ -785,14 +891,15 @@ fn naming_without_password(runner: GitRunner, url: &str) -> (GitRunner, String) 
     }
 }
 
-/// The blocking half of a round (module documentation of [`crate::round`]).
+/// The blocking half of a round (module documentation of [`crate::round`]),
+/// with the mirror it used (`None` when it reached none).
 fn observe(
     location: &dyn MirrorLocation,
     settings: &FetcherSettings,
     base: GitRunner,
     spec: &RemoteSpec,
     last_url: Option<&str>,
-) -> anyhow::Result<Observed> {
+) -> anyhow::Result<(Observed, Option<Mirror>)> {
     let (base, _anonymous_home) = match settings.url_policy {
         RepositoryUrlPolicy::AnyUrl => (base, None),
         RepositoryUrlPolicy::NetworkOnly => {
@@ -816,10 +923,27 @@ fn observe(
         }
     }
     if urls.is_empty() {
-        return Ok(Observed::Failure {
-            state: RemoteState::Error,
-            reason: "the remote has no URL to fetch from".to_string(),
-        });
+        return Ok((
+            Observed::Failure {
+                state: RemoteState::Error,
+                reason: "the remote has no URL to fetch from".to_string(),
+            },
+            None,
+        ));
+    }
+    let local = base
+        .clone()
+        .with_timeout(settings.probe_timeout)
+        .with_env("GIT_NO_LAZY_FETCH", "1");
+    // Chosen at every round: a pool that appeared since is adopted (reads
+    // only; a daemon-owned mirror is not created by choosing it).
+    let mirror = location.select(&local, spec)?;
+    if mirror.kind == MirrorKind::ReprobuildPool {
+        if settings.url_policy != RepositoryUrlPolicy::AnyUrl {
+            anyhow::bail!("a multi-tenant fetcher never uses a Reprobuild clone cache");
+        }
+        let observed = observe_pool(location, settings, &base, &local, &mirror)?;
+        return Ok((observed, Some(mirror)));
     }
     let label = spec
         .key
@@ -837,17 +961,12 @@ fn observe(
         }
     }
     if targets.is_empty() {
-        return Ok(failure(&failures, &urls, &base));
+        return Ok((failure(&failures, &urls, &base), None));
     }
-    let mirror = location.mirror_for(&spec.org_id, &spec.remote_id)?;
     let _lock = match location.lock(&mirror, settings.probe_timeout)? {
         LockOutcome::Acquired(lock) => lock,
-        LockOutcome::Deferred(reason) => return Ok(Observed::Deferred(reason)),
+        LockOutcome::Deferred(reason) => return Ok((Observed::Deferred(reason), Some(mirror))),
     };
-    let local = base
-        .clone()
-        .with_timeout(settings.probe_timeout)
-        .with_env("GIT_NO_LAZY_FETCH", "1");
     // A multi-tenant server lends tenants nothing of a checkout's.
     let transport = match settings.url_policy {
         RepositoryUrlPolicy::AnyUrl => transport_settings(&local, &spec.checkouts),
@@ -887,7 +1006,7 @@ fn observe(
         }
     }
     let Some((url, target, probe)) = chosen else {
-        return Ok(failure(&failures, &urls, &base));
+        return Ok((failure(&failures, &urls, &base), Some(mirror)));
     };
 
     let prefix = mirror.heads_prefix();
@@ -903,7 +1022,7 @@ fn observe(
         );
         let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
         if let Err(error) = fetch_runner.remote(&mirror.path, &target, &arg_refs) {
-            return Ok(failure(&[(url, error)], &urls, &base));
+            return Ok((failure(&[(url, error)], &urls, &base), Some(mirror)));
         }
         tips = mirror_tips(&local, &mirror.path, &prefix)?;
     }
@@ -911,11 +1030,72 @@ fn observe(
         // Maintenance is best effort; the round's result stands.
         warn!(mirror = %mirror.path.display(), "repository fetcher: mirror upkeep failed: {error:#}");
     }
+    Ok((
+        Observed::Success {
+            probe,
+            tips,
+            fetched,
+            url,
+        },
+        Some(mirror),
+    ))
+}
+
+/// A round in a Reprobuild pool (§ "Reprobuild clone-cache mode", rules 2, 5
+/// and 6): the probe asks the pool's own `origin` (no lock: a reader), and
+/// only when its tips differ from the fetcher's `<N>/heads/*` is the pool's
+/// lock taken — waiting at most `probe-timeout`, else the round is deferred —
+/// for one fetch of `origin` into `<N>/heads/*`, limited and ended as every
+/// process under a pool's lock is ([`in_pool`]). The URLs the checkouts name
+/// are not tried; a failure is reported against the pool's URL, user info
+/// removed. Nothing in the pool is created or configured.
+fn observe_pool(
+    location: &dyn MirrorLocation,
+    settings: &FetcherSettings,
+    base: &GitRunner,
+    local: &GitRunner,
+    mirror: &Mirror,
+) -> anyhow::Result<Observed> {
+    let pool = &mirror.path;
+    let pool_url = local.text(Some(pool), &["config", "--get", "remote.origin.url"])?;
+    let urls = [pool_url.clone()];
+    let target = RemoteTarget::unvetted(&pool_url);
+    let remote = base.clone().with_ssh_command(&effective_ssh_command(local, pool));
+    let probe = match remote.clone().with_timeout(settings.probe_timeout).remote(
+        pool,
+        &target,
+        &["ls-remote", "--symref", "origin", "HEAD", "refs/heads/*"],
+    ) {
+        Ok(listed) => parse_probe(&listed),
+        Err(error) => return Ok(failure(&[(pool_url, error)], &urls, base)),
+    };
+    let prefix = mirror.heads_prefix();
+    let mut tips = mirror_tips(local, pool, &prefix)?;
+    let fetched = probe.tips != tips;
+    if fetched {
+        let _lock = match location.lock(mirror, settings.probe_timeout)? {
+            LockOutcome::Acquired(lock) => lock,
+            LockOutcome::Deferred(reason) => return Ok(Observed::Deferred(reason)),
+        };
+        let args = location.fetch_args(local, mirror, &pool_url)?;
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        // No lazy fetch inside the fetch: one would record a filter in the
+        // pool's configuration (rule 7).
+        let fetch_runner =
+            in_pool(remote.with_timeout(settings.fetch_timeout).with_env("GIT_NO_LAZY_FETCH", "1"));
+        if let Err(error) = fetch_runner.remote(pool, &target, &arg_refs) {
+            return Ok(failure(&[(pool_url, error)], &urls, base));
+        }
+        tips = mirror_tips(local, pool, &prefix)?;
+    }
+    if let Err(error) = location.after_round(local, mirror) {
+        warn!(mirror = %pool.display(), "repository fetcher: clone-cache upkeep failed: {error:#}");
+    }
     Ok(Observed::Success {
         probe,
         tips,
         fetched,
-        url,
+        url: pool_url,
     })
 }
 

@@ -122,7 +122,13 @@ pub fn probe_output(command: Command, timeout: Duration) -> Result<Output, Probe
 ///
 /// `command`'s stdio and, on Unix, process group are overridden.
 pub fn output_within(command: Command, timeout: Duration) -> Result<Output, BoundedOutputError> {
-    run_bounded(command, timeout, Isolation::OwnGroup, Priority::Inherited)
+    run_bounded(
+        command,
+        timeout,
+        Isolation::OwnGroup,
+        Priority::Inherited,
+        &Extras::default(),
+    )
 }
 
 /// [`output_within`] for a command that must not reach a terminal: on Unix
@@ -142,7 +148,13 @@ pub fn output_within_detached(
     command: Command,
     timeout: Duration,
 ) -> Result<Output, BoundedOutputError> {
-    run_bounded(command, timeout, Isolation::NewSession, Priority::Inherited)
+    run_bounded(
+        command,
+        timeout,
+        Isolation::NewSession,
+        Priority::Inherited,
+        &Extras::default(),
+    )
 }
 
 /// [`output_within_detached`] at reduced CPU and I/O priority, for background
@@ -166,7 +178,74 @@ pub fn output_within_detached_at_low_priority(
     command: Command,
     timeout: Duration,
 ) -> Result<Output, BoundedOutputError> {
-    run_bounded(command, timeout, Isolation::NewSession, Priority::Low)
+    run_bounded(
+        command,
+        timeout,
+        Isolation::NewSession,
+        Priority::Low,
+        &Extras::default(),
+    )
+}
+
+/// How [`output_with`] runs a bounded command: the choices of
+/// [`output_within`], [`output_within_detached`] and
+/// [`output_within_detached_at_low_priority`] together, plus two of its own.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BoundedRun {
+    /// A session of its own, no controlling terminal
+    /// ([`output_within_detached`]); otherwise a process group of its own.
+    pub detached: bool,
+    /// Reduced CPU and I/O priority
+    /// ([`output_within_detached_at_low_priority`]).
+    pub low_priority: bool,
+    /// Bytes written to the command's stdin, which is then closed; `None`
+    /// gives it `/dev/null`. The write runs on a helper thread, so a command
+    /// that reads nothing cannot block the caller (the write fails once the
+    /// command is gone).
+    pub input: Option<Vec<u8>>,
+    /// At the time limit, end the command with `SIGTERM` (to its whole
+    /// process group on Linux and macOS) and allow it this long to exit
+    /// before the `SIGKILL`; `None` kills at once. A program that holds lock
+    /// files (Git: `packed-refs.lock`, a ref's `.lock`) removes them on
+    /// `SIGTERM` (<https://git-scm.com/docs/api-lockfile>, Git's
+    /// `tempfile` cleanup runs on fatal signals), and a `SIGKILL` leaves
+    /// them behind. Windows has no `SIGTERM`: the command is killed at once.
+    pub termination_grace: Option<Duration>,
+}
+
+/// Run `command` as `run` says (each field of [`BoundedRun`]), with stdout
+/// and stderr captured, and return its [`Output`] if it exits and closes
+/// both streams within `timeout`; past it, end it as [`output_within`] does
+/// (gracefully first when `run.termination_grace` is set) and return
+/// [`BoundedOutputError::TimedOut`].
+pub fn output_with(
+    command: Command,
+    timeout: Duration,
+    run: &BoundedRun,
+) -> Result<Output, BoundedOutputError> {
+    let isolation = if run.detached {
+        Isolation::NewSession
+    } else {
+        Isolation::OwnGroup
+    };
+    let priority = if run.low_priority {
+        Priority::Low
+    } else {
+        Priority::Inherited
+    };
+    let extras = Extras {
+        input: run.input.clone(),
+        termination_grace: run.termination_grace,
+    };
+    run_bounded(command, timeout, isolation, priority, &extras)
+}
+
+/// What [`BoundedRun`] adds to a bounded command beyond its isolation and
+/// priority.
+#[derive(Debug, Clone, Default)]
+struct Extras {
+    input: Option<Vec<u8>>,
+    termination_grace: Option<Duration>,
 }
 
 /// The scheduling priority of a bounded command.
@@ -221,8 +300,15 @@ fn run_bounded(
     timeout: Duration,
     isolation: Isolation,
     priority: Priority,
+    extras: &Extras,
 ) -> Result<Output, BoundedOutputError> {
-    command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let stdin = if extras.input.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    };
+    command.stdin(stdin).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let grace = extras.termination_grace;
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt as _;
@@ -279,6 +365,24 @@ fn run_bounded(
     let deadline = Instant::now() + timeout;
     let mut child = command.spawn().map_err(BoundedOutputError::Spawn)?;
 
+    // Feed stdin on a thread of its own and close it, so the command sees
+    // the end of its input. A command that never reads blocks only this
+    // thread, which ends once the command is gone (the write then fails).
+    if let (Some(input), Some(mut stdin)) = (extras.input.clone(), child.stdin.take()) {
+        let spawned = std::thread::Builder::new().name("bounded-output-writer".to_string()).spawn(
+            move || {
+                use std::io::Write as _;
+                // A command that exits without reading all of it is not an
+                // error of the writer: its exit status says what happened.
+                let _ = stdin.write_all(&input);
+            },
+        );
+        if let Err(error) = spawned {
+            end_and_reap(&mut child, grace);
+            return Err(BoundedOutputError::Spawn(error));
+        }
+    }
+
     // Drain both pipes on helper threads so a chatty child cannot block on a
     // full pipe. A reader ends when every holder of its pipe has closed it;
     // after a group kill that is everyone but a member that left the group.
@@ -302,7 +406,7 @@ fn run_bounded(
         match spawned {
             Ok(_) => pending += 1,
             Err(error) => {
-                kill_and_reap(&mut child);
+                end_and_reap(&mut child, grace);
                 return Err(BoundedOutputError::Spawn(error));
             }
         }
@@ -317,7 +421,7 @@ fn run_bounded(
                 pending -= 1;
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                kill_and_reap(&mut child);
+                end_and_reap(&mut child, grace);
                 return Err(BoundedOutputError::TimedOut(timeout));
             }
             // Every reader has reported (or died); nothing more will arrive.
@@ -336,16 +440,64 @@ fn run_bounded(
                 });
             }
             Ok(None) if Instant::now() >= deadline => {
-                kill_and_reap(&mut child);
+                end_and_reap(&mut child, grace);
                 return Err(BoundedOutputError::TimedOut(timeout));
             }
             Ok(None) => std::thread::sleep(EXIT_POLL_INTERVAL),
             Err(error) => {
-                kill_and_reap(&mut child);
+                end_and_reap(&mut child, grace);
                 return Err(BoundedOutputError::Wait(error));
             }
         }
     }
+}
+
+/// End `child` at its time limit: gracefully when `grace` is set
+/// ([`BoundedRun::termination_grace`]), else at once ([`kill_and_reap`]).
+fn end_and_reap(child: &mut Child, grace: Option<Duration>) {
+    if let Some(grace) = grace {
+        terminate_group(child, grace);
+    }
+    kill_and_reap(child);
+}
+
+/// Send `SIGTERM` to `child`'s process group and wait up to `grace` for the
+/// leader to exit, without reaping it (`waitid` with `WNOWAIT`;
+/// <https://man7.org/linux/man-pages/man2/waitid.2.html>), so its PID keeps
+/// naming the group for the `SIGKILL` [`kill_and_reap`] sends after it to
+/// whatever is left (a member still cleaning up). Elsewhere a no-op.
+fn terminate_group(child: &Child, grace: Duration) {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if let Ok(leader) = libc::pid_t::try_from(child.id()) {
+        if leader > 1 {
+            // SAFETY: as in `kill_and_reap`: `leader` is this process's
+            // unreaped child and its group's leader.
+            unsafe {
+                libc::kill(-leader, libc::SIGTERM);
+            }
+            let deadline = Instant::now() + grace;
+            while Instant::now() < deadline {
+                // SAFETY: `waitid` writes only into `info`, which lives on
+                // this frame; `WNOWAIT` leaves the child unreaped.
+                let exited = unsafe {
+                    let mut info: libc::siginfo_t = std::mem::zeroed();
+                    libc::waitid(
+                        libc::P_PID,
+                        leader as libc::id_t,
+                        &mut info,
+                        libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+                    ) == 0
+                        && info.si_pid() != 0
+                };
+                if exited {
+                    return;
+                }
+                std::thread::sleep(EXIT_POLL_INTERVAL);
+            }
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let _ = (child, grace);
 }
 
 /// Kill `child` — on Unix its whole process group first — and reap it.
@@ -567,6 +719,59 @@ mod tests {
         let child = niceness(&String::from_utf8_lossy(&output.stdout));
         assert_eq!(child, (parent + 10).min(19), "parent niceness {parent}");
         assert_eq!(ioprio >> 13, 3, "the idle I/O class (ioprio {ioprio})");
+    }
+
+    /// `BoundedRun::input` reaches the command's stdin, which is then closed
+    /// (so `cat` ends); a command that reads none of a large input neither
+    /// blocks the caller nor fails.
+    #[test]
+    #[serial_test::parallel(process_state)]
+    fn bounded_input_reaches_stdin_and_is_closed() {
+        let run = BoundedRun {
+            detached: true,
+            input: Some(b"diff --git a/x b/x\n".to_vec()),
+            ..BoundedRun::default()
+        };
+        let output = output_with(shell("cat"), Duration::from_secs(30), &run).expect("cat answers");
+        assert_eq!(output.stdout, b"diff --git a/x b/x\n");
+        let unread = BoundedRun {
+            input: Some(vec![b'x'; 4 * 1024 * 1024]),
+            ..BoundedRun::default()
+        };
+        let output = output_with(shell("exit 0"), Duration::from_secs(30), &unread)
+            .expect("a command that reads nothing still answers");
+        assert!(output.status.success());
+    }
+
+    /// With a termination grace, a command at its limit gets `SIGTERM` and
+    /// removes its lock file before it is killed; without one it is killed
+    /// at once and the lock file stays (what a `SIGKILL`ed Git leaves).
+    #[test]
+    #[serial_test::parallel(process_state)]
+    fn a_termination_grace_lets_a_timed_out_command_remove_its_lock_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        for (grace, expect_removed) in [(Some(Duration::from_secs(5)), true), (None, false)] {
+            let lock = dir.path().join(format!("held-{expect_removed}.lock"));
+            let script = format!(
+                "trap 'rm -f \"{lock}\"; exit 143' TERM; : > \"{lock}\"; sleep 30 & wait",
+                lock = lock.display()
+            );
+            let run = BoundedRun {
+                detached: true,
+                termination_grace: grace,
+                ..BoundedRun::default()
+            };
+            let started = Instant::now();
+            let error = output_with(shell(&script), Duration::from_millis(500), &run)
+                .expect_err("the command hangs");
+            assert!(matches!(error, BoundedOutputError::TimedOut(_)), "{error}");
+            assert!(
+                started.elapsed() < Duration::from_secs(10),
+                "{:?}",
+                started.elapsed()
+            );
+            assert_eq!(!lock.exists(), expect_removed, "grace {grace:?}");
+        }
     }
 
     #[test]
