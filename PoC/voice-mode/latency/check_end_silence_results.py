@@ -20,7 +20,7 @@ It checks that:
 - every corpus has at least the registered number of counted runs, each run
   covers its corpus exactly once with events for every value, and records
   m1-mini's load and memory pressure before and after;
-- the rows, the determinism table, the load summary and the pick equal a
+- the corpus checks, the rows, the determinism table, the load summary and the pick equal a
   recomputation from the runs' raw VAD events (end_silence_bench's
   analysis), and the pick is also recomputed here independently from the
   rows by the threshold's own words (the smallest value with at most
@@ -148,6 +148,10 @@ def check(export: dict, prereg: dict, prereg_sha: str, md: str | None, latency_r
     for key in ("rows", "determinism", "pick", "load"):
         if _norm(export.get(key)) != _norm(rebuilt.get(key)):
             problems.append(f"{key}: not equal to a recomputation from the runs")
+    corpora = export.get("corpora") or {}
+    want_checks = {c: es.corpus_check(prereg, c, corpora.get(c) or []) for c in es.CORPORA}
+    if _norm(export.get("corpus_checks")) != _norm(want_checks):
+        problems.append("corpus_checks: not equal to a recomputation from the corpora")
     th = prereg["threshold"]
     mine = independent_pick(rebuilt["rows"].get("turn") or {}, prereg["values_ms"], th["max_early"])
     if mine != rebuilt["pick"].get("value_ms"):

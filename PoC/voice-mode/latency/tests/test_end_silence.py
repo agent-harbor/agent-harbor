@@ -282,7 +282,8 @@ def synth_export(tmp_path=None):
                          "records": [ideal_record(u["id"], c, u["labels"]) for u in corpora[c]],
                          "feed_lag_max": 0.01, "process_max": 0.003})
     sha = es.prereg_sha256()
-    ex = es.build_export(runs, corpora, copy.deepcopy(PREREG), sha, {"stamp": "s", "host": "m1-mini"}, {})
+    checks = {c: es.corpus_check(PREREG, c, corpora[c]) for c in es.CORPORA}
+    ex = es.build_export(runs, corpora, copy.deepcopy(PREREG), sha, {"stamp": "s", "host": "m1-mini"}, checks)
     return json.loads(json.dumps(ex)), sha
 
 
@@ -314,6 +315,7 @@ def test_a_complete_export_passes(log):
     (lambda ex: ex["corpora"]["turn"][0].update(text="something else"), "turn corpus is not the registered"),
     (lambda ex: ex["runs"][0]["records"][0]["events"]["1000"].insert(
         1, {"kind": "pause", "t": 1000.1, "frame": 26, "eos": 999.0}), "rows: not equal"),
+    (lambda ex: ex["corpus_checks"]["dictation"].update(sha256_match=0), "corpus_checks"),
     (lambda ex: ex.update(schema="x"), "schema"),
 ])
 def test_each_mutation_fails(mutation, expected, log):

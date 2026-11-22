@@ -716,6 +716,7 @@ def make_corpus(args) -> int:
                         p["start"], p["secs"] = g["start"], g["secs"]
                     ru["natural_pauses"] = len(u["labels"]["natural"])
                 Path(args.prereg).write_text(json.dumps(prereg, indent=1, ensure_ascii=False) + "\n")
+                checks[corpus] = corpus_check(prereg, corpus, utts)
                 print(f"dictation: frozen into {args.prereg}")
     (OUT / "corpus-checks.json").write_text(json.dumps(checks, indent=1))
     return 0
@@ -786,9 +787,9 @@ def export(args) -> int:
     for c in CORPORA:
         for u in utts[c]:
             u.pop("wav", None)
-    checks = json.loads((OUT / "corpus-checks.json").read_text())
-    for c in checks.values():
-        c.pop("per_utterance_paths", None)
+    # Recomputed here from the corpora (their sha256 are the WAVs' own, which `run` verified against the
+    # pre-registration before the first run), so a check made before --freeze cannot go stale.
+    checks = {c: corpus_check(prereg, c, utts[c]) for c in CORPORA}
     meta = {"stamp": args.stamp, "host": os.uname().nodename.split(".")[0],
             "generated": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "versions": versions(),
             "frame_secs": FRAME_SECS, "lead_secs": LEAD_SECS, "tail_margin_secs": TAIL_MARGIN_SECS,
