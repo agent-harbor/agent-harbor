@@ -1,7 +1,7 @@
 ---
 title: Voice Read-Back and Confirmation
 status: Draft
-last_updated: 2026-11-22
+last_updated: 2026-11-21
 ---
 
 # Voice Read-Back and Confirmation
@@ -108,12 +108,6 @@ What is measured so far, in the voice prototypes:
 - Turn end: 0.62 s.
 - STT: 0.26 s.
 
-And the end of input (VUC-R2, on m1-mini under its everyday load, 2026-11-22): with the conductor's
-VAD, a silence of 1500 ms ended the input at none of the prototypes' 44 mid-sentence pauses of
-300-1200 ms (1000 and 1250 ms ended it at all 11 pauses of 1200 ms), and the input ended 1.53 s after
-the true end of speech (p10 1.51, p90 1.58). In dictation with thinking pauses of 1-3 s, 64 of 80
-pauses ended the input at 1500 ms, and 16 still did at 3000 ms.
-
 Correction, the read-back shown and the read-back spoken are unmeasured. The metrics, all run on
 the [Voice Backend System](Voice-Backend-System.md) benchmark harness:
 
@@ -129,7 +123,7 @@ the [Voice Backend System](Voice-Backend-System.md) benchmark harness:
 spoken = "auto"                # "auto" (spoken when no screen) | "always" | "never"
 confirm_words = ["ok", "yes", "correct", "send it"]
 low_confidence_asks = true
-end_silence_ms = 1500          # VUC-R2: no mid-sentence pause of up to 1.2 s ends the input
+end_silence_ms = 2000          # an initial guess; to be measured
 ```
 
 ## Acceptance Gates
