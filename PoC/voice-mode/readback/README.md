@@ -1,0 +1,37 @@
+# Read-back answers (VUC-R3)
+
+<!-- cspell:ignore reanchor -->
+
+The answer-pattern parser of
+[Voice-Read-Back.md § Answering a Read-Back](../../../specs/Voice-Read-Back.md#answering-a-read-back),
+milestone VUC-R3 of `milestones/2026-11-21-Voice-Use-Cases.milestones.org`.
+
+- `answers.py`: `parse(transcript, readback, config)` returns one typed
+  answer: `Confirm`, `Replace` ("not X, Y", "change X to Y", "it's Y" for the
+  last marked word), `Spell` ("spell it: B M two five"), `DropItem` and
+  `ReanchorItem` (feedback items), `Scratch` ("scratch that", then new text),
+  `Cancel`, `Ambiguous` (asked about once) or `NoMatch` (to the model
+  fallback, VUC-R4). `apply(readback, answer)` gives the next read-back. The
+  decisions the spec leaves open are listed in its docstring.
+- `r3_corpus.py`: about 100 scripted answers to six pending read-backs, every
+  form plus near misses and ambiguous answers, each with its expected parse
+  and the rounds to OK it implies, and the pre-registered scoring rules.
+  [corpus/manifest.json](corpus/manifest.json) holds every WAV's sha256 and
+  was committed before any run; the WAVs (`say -o`) are in
+  `~/vuc-work.noindex/r3/wavs` (`VUC_R3_WAVS`; `--restore` re-makes them).
+- `r3_bench.py`: scores the parser on the scripted text (`--text`, the upper
+  bound) or on the answers read through voice-stt, T1's STT (the threshold's
+  run; it refuses, exit 3, while voice-stt does not answer, and starts no
+  service).
+
+Threshold (approved 2026-11-22 by Zahary Karadjov): on the spoken run, at
+least 90 % parsed right and a median of at most 1 round to OK.
+
+```sh
+python3 r3_bench.py --text --export results/<date>-r3-text
+../latency/run.sh vuc-r3 --dry-run
+../latency/run.sh vuc-r3 --export results/<date>-m4-r3-spoken
+```
+
+Tests (standard library and pytest only):
+`python3 -m pytest -c tests/pytest.ini tests/`.
