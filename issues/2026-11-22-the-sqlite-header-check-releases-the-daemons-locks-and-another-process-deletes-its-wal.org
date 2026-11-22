@@ -1,0 +1,74 @@
+#+TITLE: The SQLite header check releases the daemon's locks, and another process deletes its write-ahead log
+
+* Issue
+  :PROPERTIES:
+  :status: resolved
+  :recorded: 2026-11-22
+  :resolved: 2026-11-22
+  :observed_in: agent-harbor nsp5 @ 432f5223568 (agents 4c62edff81e merged); the defect is on agents since 0b0ab693916
+  :area: crates/ah-local-db/src/connection.rs (sqlite_file_is_plaintext, SDS3)
+  :END:
+
+* Observed
+
+  =wa5_admission_e2e= =e2e_wa5_cli_workflow_task_names_the_enrolled_workspace=
+  failed on every run with "task … has no execution contract": after two
+  =ah exec= runs against the auto-started local daemon, the daemon's
+  =daemon.sqlite= held no task, no session and no execution contract at all,
+  although both runs had created their tasks.
+
+  - The daemon's descriptors showed =daemon.sqlite-wal (deleted)= and
+    =daemon.sqlite-shm (deleted)=: it kept writing to a write-ahead log no
+    other process could see.
+  - =strace= named the process that deleted them: the =ah exec= client, when
+    it closed its own connection after reading the local workspace catalog.
+    SQLite deletes the log on close only when it gets the exclusive lock, so
+    at that moment the daemon held no lock on the file.
+  - =/proc/locks=, sampled during the test: the daemon's read lock on the
+    SQLite SHARED range appeared once its pool opened and disappeared about
+    0.15 s later. On a build without the header check (below) the daemon held
+    it for the whole test.
+  - =strace -k= (stack traces) of the opens of =daemon.sqlite= in the daemon:
+    every open that is not SQLite's own (=O_RDONLY|O_CLOEXEC=, without
+    SQLite's =O_NOFOLLOW=) is =ah_local_db::connection::sqlite_file_is_plaintext=,
+    called through =refuse_unkeyed_open_of_encrypted_file= from =Database::open_until=
+    (=HubDatabase::open=, =DefaultServerDependencies::build=) after the
+    daemon's first pool was already open.
+
+* Cause
+
+  SQLite locks a database file with POSIX advisory (=fcntl=) locks, and POSIX
+  releases every lock a process holds on a file when the process closes any
+  descriptor of that file
+  (<https://www.sqlite.org/howtocorrupt.html>, § 2.2.1;
+  <https://pubs.opengroup.org/onlinepubs/9799919799/functions/fcntl.html>).
+  =sqlite_file_is_plaintext= (SDS3, =0b0ab693916=) read the header through a
+  =std::fs::File= it then closed. Called while connections of the same process
+  had the file open, it silently released their locks; the next process to
+  close a connection (here =ah exec=) found no other holder, checkpointed what
+  it could see and deleted the log and its index. Everything the daemon wrote
+  afterwards was lost to every other process.
+
+  The defect is on =agents=, not in NSP5. The "clean =agents=" comparisons of
+  NSP5's review rounds passed only because the driver checkout's =debug/ah= was
+  built on 2026-11-17, before =0b0ab693916=; no test rebuilds =ah=. With =ah=
+  rebuilt at =agents= =0ab8878fc5d=, the test fails there too (see the NSP5
+  plan, fix round 5).
+
+* Resolution
+
+  =sqlite_file_is_plaintext= reads the header through a descriptor the process
+  keeps open, one per file, as SQLite keeps its own; a kept descriptor is
+  closed only once its file has no name left (=st_nlink == 0=). Windows locks
+  belong to a handle, so there the descriptor is closed as before. The unit
+  test =a_header_check_keeps_the_locks_of_the_processs_open_connections=
+  (=ah-local-db=, Linux) holds a WAL connection open, reads the header twice,
+  and checks with an open-file-description lock query that the connection's
+  SHARED lock is still held; it fails against the previous implementation.
+
+* Remaining gap
+
+  Any other code that opens and closes =daemon.sqlite= (or another SQLite file
+  with live connections in the same process) outside SQLite has the same
+  effect. The traces above found no other such open in the daemon or the
+  CLI on this path.
