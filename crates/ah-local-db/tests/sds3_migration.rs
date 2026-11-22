@@ -566,3 +566,78 @@ async fn a_target_minting_with_another_key_refuses_the_migration() {
         "nothing copied"
     );
 }
+
+/// Hot fix (SDS3 online end step): the first open copies the legacy history
+/// into `history.sqlite` but must NOT drop the legacy tables or `VACUUM`
+/// `daemon.sqlite` (on a 44 GB database the DROP held the write lock for over
+/// an hour and every write failed). It records the completed copy in a marker
+/// so the next open does not copy again.
+#[tokio::test]
+async fn open_migrates_without_dropping_legacy_tables_and_records_a_marker() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let daemon = dir.path().join("daemon.sqlite");
+    let history = ah_local_db::history::history_database_path_beside(&daemon);
+    let marker = dir.path().join("history.sqlite.sds3-migrated");
+
+    let (legacy, originals) = populate(&daemon).await;
+    drop(legacy);
+
+    let db = Database::open_sqlite_path(&daemon, &PoolConfig::default())
+        .await
+        .expect("open daemon.sqlite");
+    let sync = EncryptedChatHistoryStore::open_with_master_key(
+        db.pool().clone(),
+        SymmetricKey::from_bytes(MASTER_KEY),
+    )
+    .await
+    .expect("open chat store");
+    let backend = ah_local_db::history::open_history_backend(sync)
+        .await
+        .expect("first open migrates");
+    drop(backend);
+
+    // The legacy tables are still there, with their rows.
+    let legacy_rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM history_conversations")
+        .fetch_one(db.pool())
+        .await
+        .expect("history_conversations must still exist: the open must not DROP it");
+    assert_eq!(
+        legacy_rows,
+        originals.len() as i64,
+        "the legacy rows are untouched"
+    );
+    assert!(
+        marker.exists(),
+        "the completed copy is recorded in a marker"
+    );
+
+    // The copy happened.
+    let target = Fts5HistoryStore::open(
+        &history,
+        ah_local_db::history::history_database_key(&SymmetricKey::from_bytes(MASTER_KEY)),
+    )
+    .await
+    .expect("open target");
+    assert_eq!(
+        target.conversation_count().await.expect("count"),
+        originals.len() as u64
+    );
+    drop(target);
+
+    // With the marker, the legacy tables no longer trigger a migration: a
+    // second open (a new process, modelled by a fresh store) takes no
+    // migration lock and copies nothing.
+    let lock = dir.path().join("history.sqlite.migrate.lock");
+    std::fs::remove_file(&lock).ok();
+    let sync = EncryptedChatHistoryStore::open_with_master_key(
+        db.pool().clone(),
+        SymmetricKey::from_bytes(MASTER_KEY),
+    )
+    .await
+    .expect("reopen chat store");
+    ah_local_db::history::open_history_backend(sync).await.expect("second open");
+    assert!(
+        !lock.exists(),
+        "a recorded migration is not run (or locked) again"
+    );
+}
