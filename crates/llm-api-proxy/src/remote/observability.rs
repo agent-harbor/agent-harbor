@@ -854,9 +854,12 @@ impl SelectionCounters {
     }
 
     /// Export `agents` (the `cli_arg` spelling) at 0 from now on. An agent is
-    /// never taken back.
+    /// never taken back, so an empty name (a health record whose id names no
+    /// agent, `split_account_id`) is ignored rather than seeded for good.
     pub fn seed_agents(&self, agents: impl IntoIterator<Item = String>) {
-        self.counts().agents.extend(agents);
+        self.counts()
+            .agents
+            .extend(agents.into_iter().filter(|agent| !agent.is_empty()));
     }
 
     /// Count one new binding made for `agent` with reset-order `outcome`
@@ -869,9 +872,14 @@ impl SelectionCounters {
     }
 
     /// Export the per-account sets of `accounts` ((agent, name)) at 0 from now
-    /// on. An account is never taken back.
+    /// on. An account is never taken back, so one with an empty agent or name
+    /// is ignored.
     pub fn seed_accounts(&self, accounts: impl IntoIterator<Item = (String, String)>) {
-        self.counts().accounts.extend(accounts);
+        self.counts().accounts.extend(
+            accounts
+                .into_iter()
+                .filter(|(agent, account)| !agent.is_empty() && !account.is_empty()),
+        );
     }
 
     /// Count one limit `window` (a limit-event label) an account of `agent`
@@ -1938,6 +1946,32 @@ mod tests {
                 .collect()
         };
         assert_eq!(others(&text), others(&plain));
+    }
+
+    /// EWS11, the S1 review: an empty agent or account name (a health record
+    /// whose id has no `<agent>:` part) seeds nothing, since a seeded series is
+    /// never taken back.
+    #[test]
+    fn an_empty_name_seeds_no_series() {
+        let counters = SelectionCounters::default();
+        counters.seed_agents([String::new(), "claude".to_string()]);
+        counters.seed_accounts([
+            (String::new(), "orphan".to_string()),
+            ("claude".to_string(), String::new()),
+            ("claude".to_string(), "work".to_string()),
+        ]);
+        let mut status = status();
+        status.selection = counters.snapshot();
+        let text = render_metrics(&status);
+        assert!(!text.contains("agent=\"\""), "{text}");
+        assert!(!text.contains("account=\"\""), "{text}");
+        assert!(!text.contains("orphan"), "{text}");
+        assert!(text.contains(
+            "ah_llm_proxy_account_reset_order_bindings_total{agent=\"claude\",outcome=\"earliest\"} 0"
+        ));
+        assert!(text.contains(
+            "ah_llm_proxy_account_weekly_limit_interrupted_sessions_total{agent=\"claude\",account=\"work\",five_hour_state=\"absent\"} 0"
+        ));
     }
 
     /// EWS11 T11 (the admission, cap and over-cap families): described with no

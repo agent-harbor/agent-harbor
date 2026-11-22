@@ -671,15 +671,16 @@ fn test_selection_counters_exported_at_zero_before_the_first_event() {
     let before = samples(&render(&counters), RESET_ORDER);
     // Vacuity guard: the expected size comes from the closed set, not from
     // the exposition.
-    assert_eq!(before.len(), 2 * ResetOrderOutcome::ALL.len(), "{before:?}");
+    // The closed set as OBS-AREQ17 item 1 writes it, not as the code lists
+    // it: an outcome dropped from `ResetOrderOutcome::ALL` is caught here.
+    const OUTCOMES: [&str; 4] = ["earliest", "blocked", "other", "not_applicable"];
+    assert_eq!(before.len(), 2 * OUTCOMES.len(), "{before:?}");
     for agent in ["claude", "codex"] {
-        for outcome in ResetOrderOutcome::ALL {
+        for outcome in OUTCOMES {
             let found = before
                 .iter()
-                .find(|(labels, _)| {
-                    labels["agent"] == agent && labels["outcome"] == outcome.as_str()
-                })
-                .unwrap_or_else(|| panic!("{agent}/{} missing: {before:?}", outcome.as_str()));
+                .find(|(labels, _)| labels["agent"] == agent && labels["outcome"] == outcome)
+                .unwrap_or_else(|| panic!("{agent}/{outcome} missing: {before:?}"));
             assert_eq!(found.1, 0.0);
         }
     }
@@ -1064,20 +1065,7 @@ async fn test_reset_order_outcomes_partition_the_bindings() {
             &[("agent", "claude"), ("outcome", name)],
         )
     };
-    // Vacuity guard: 24 Claude bindings, of which named and affinity ones
-    // (not applicable) and measured ones.
-    log.check(
-        bindings.get("claude") == Some(&24.0),
-        format!("24 Claude bindings counted: {bindings:?}"),
-    );
-    log.check(
-        outcome("not_applicable") >= 4.0,
-        format!("the named and affinity bindings are not applicable: {reset_order:?}"),
-    );
-    log.check(
-        outcome("earliest") >= 1.0,
-        format!("at least one measured binding went to the earliest reset: {reset_order:?}"),
-    );
+    // The property first, so that a binding left uncounted fails here.
     for (agent, count) in &bindings {
         log.check(
             reset_order.get(agent) == Some(count),
@@ -1086,6 +1074,20 @@ async fn test_reset_order_outcomes_partition_the_bindings() {
             ),
         );
     }
+    // Vacuity guard: 24 Claude bindings, of which exactly the two named and
+    // the two affinity ones are not applicable, and measured ones.
+    log.check(
+        bindings.get("claude") == Some(&24.0),
+        format!("24 Claude bindings counted: {bindings:?}"),
+    );
+    log.check(
+        outcome("not_applicable") == 4.0,
+        format!("the named and affinity bindings are not applicable: {reset_order:?}"),
+    );
+    log.check(
+        outcome("earliest") >= 1.0,
+        format!("at least one measured binding went to the earliest reset: {reset_order:?}"),
+    );
     log.check(
         reset_order.get("codex") == Some(&0.0),
         format!("codex keeps its zero series: {reset_order:?}"),
