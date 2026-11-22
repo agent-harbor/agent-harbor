@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: First wave run 2026-11-22. R2 and E5 completed; E1 partially completed (FES-M16's REST delivery waits on FES-M5 and FES-M13). Waiting on the operator (~/.local/state/voice-mgr/vuc-first-wave-questions-2026-11-22.md): Q1 gpu-server-002 (voice containers down, llm-serve holds the GPUs; T1 and R3 blocked, and with them T2-T6, R1, R4, R5, I1, I2, I4); Q2 C1's FAIL (45 of 60 against 48; re-run with a corrected grader recommended); Q3 the end rule for dictation (no end_silence_ms in 1000-3000 works); Q4 spec gaps found. E4 waits on the webcam library choice (vuc-e4-run-brief-2026-11-22.md) and per-run approval; R5's recording script is with the operator (vuc-r5-recording-script-2026-11-22.md).
+  :next_steps: First wave run 2026-11-22: R2, E5, T1 and R3 completed; E1 partially completed (FES-M16's REST delivery waits on FES-M5 and FES-M13); C1 failing (45 of 60 against 48), its re-run the operator's decision (Q2). gpu-server-002 holds the VMP-M10 arrangement again since 2026-11-22 22:22 (operator's Q1 answer); infra PR metacraft-labs/infra#2463 makes it survive reboots. Next, with no open dependency now: T2-T5, R1, I1, I2, I4 (thresholds for R1 and I1-I4 to be proposed first); R4 after R3. Waiting on the operator (~/.local/state/voice-mgr/vuc-first-wave-questions-2026-11-22.md): Q2 C1, Q3 the end rule for dictation, Q4 spec gaps; Q5 (m4's Nix GC lock) is with main-manager. E4 waits on the webcam library choice and per-run approval; R5's recording script is with the operator.
   :last_updated: 2026-11-22
   :current_milestone: C1
-  :executive_summary: Voice re-shaped around three use cases (prepared calls, review narration, spoken specification); 12 of 12 spec milestones applied; first wave: R2 and E5 completed, E1 partial, C1 failing, T1 and R3 blocked on gpu-server-002
+  :executive_summary: Voice re-shaped around three use cases (prepared calls, review narration, spoken specification); 12 of 12 spec milestones applied; first wave: R2, E5, T1 and R3 completed, E1 partial, C1 failing
   :END:
 
 * Introduction
@@ -633,7 +633,7 @@
 
 ** VUC-T1: Corpus and baseline (Voice-Transcription.md)
    :PROPERTIES:
-   :status: blocked
+   :status: completed
    :depends_on: 
    :complexity: medium
    :END:
@@ -642,10 +642,10 @@
     - [x] A frozen, hashed corpus: say -o utterances × the call-brief, review-page and dictation contexts, with expected identifiers
 
 *** Verification
-    - test_name: vuc_t1_baseline_reproduces_f8
+    - test_name: python3 PoC/voice-mode/latency/check_vuc_t1_results.py PoC/voice-mode/latency/results/2026-11-22-m1-mini-vuc-t1.json --host-mode m1-mini
       description: Reproduces the prototypes' baseline (exact-identifier WER 0.49 and recall 0.27 with the on-screen prompt) within the pre-registered spread, and records each surface prompt's own baseline. Corpus pre-registered in bfb014501bd (PoC/voice-mode/latency/corpora/vuc-t1-manifest.json: 120 WAVs, the review page being the prototypes' own 40 utterances over 10 screens); bench =latency/run.sh vuc-t1=, checker =latency/check_vuc_t1_results.py=
       threshold: 40 utterances per context × 3 contexts; the on-screen-prompt condition reproduces exact-identifier WER 0.49 and identifier recall 0.27 within ±0.05 each; approved 2026-11-22 by Zahary Karadjov (relayed by voice-mgr), as a starting point revisable by evidence in VUC-F1
-      status: pending: BLOCKED 2026-11-22, voice-stt on gpu-server-002 is down (the host rebooted at 04:55, its voice containers exited and llm-serve holds both GPUs; VMP-M10's arrangement is not current); the bench refuses to run (exit 3) while voice-stt does not answer. The operator decides (vuc-first-wave-questions-2026-11-22.md Q1)
+      status: passing 2026-11-22 from m1-mini under its everyday load (everyday-use figures; m1-mini load 4.7-11.7, gpu-server-002 load 95-161, recorded, not gated), voice-stt on gpu-server-002 restored by the operator's Q1 answer: review page, own prompt, exact WER 0.486 (95 % CI 0.368-0.611) and identifier recall 0.268, F8 reproduced (PASS); per context, no prompt → own prompt, exact WER: call brief 0.555 → 0.344, review page 0.743 → 0.486, dictation 0.451 → 0.216; identifier recall: 0.06 → 0.38, 0 → 0.27, 0.17 → 0.62; 0 of 1080 transcripts differed between rounds
 
 *** Outstanding Tasks
     - [x] Pre-register the threshold in this file before the run; the operator approves it (approved 2026-11-22 by Zahary Karadjov)
@@ -775,7 +775,7 @@
 
 ** VUC-R3: Answer patterns (Voice-Read-Back.md, Q-B3)
    :PROPERTIES:
-   :status: blocked
+   :status: completed
    :depends_on: 
    :complexity: medium
    :END:
@@ -784,10 +784,11 @@
     - [x] The pattern parser for OK, replacements, spelling, item operations, scratch that, cancel
 
 *** Verification
-    - test_name: vuc_r3_answer_pattern_accuracy
+    - test_name: python3 PoC/voice-mode/readback/check_r3_results.py PoC/voice-mode/readback/results/2026-11-22-m1-mini-r3-spoken.json
       description: On a scripted corpus read through T1's STT: the share parsed right and the rounds to OK. Corpus pre-registered in b56ed27c442 (PoC/voice-mode/readback/corpus/manifest.json, 101 answers to 6 read-backs); parser =PoC/voice-mode/readback/answers.py=. On the scripted text (an upper bound, not the threshold): 101 of 101, rounds to OK median 1 (p10 0, p90 1)
+      negative_control: tests/test_check_r3_results.py: an edited transcript, a flipped verdict, a dropped or reworded row, another corpus hash, a loosened threshold and an inflated summary each fail the checker; an honest export below 90 % exits 2
       threshold: at least 90 % of answers parsed right; median rounds to OK at most 1; approved 2026-11-22 by Zahary Karadjov (relayed by voice-mgr), as a starting point revisable by evidence in VUC-F1
-      status: pending: BLOCKED 2026-11-22, needs voice-stt (as VUC-T1)
+      status: passing 2026-11-22 from m1-mini, voice-stt on gpu-server-002: 92 of 101 parsed right (91.1 %), rounds to OK median 1 (p10 0, p90 2), none failed (PASS); by kind: replacements 26 of 32, spellings 8 of 10, ambiguous 5 of 6, every other kind all right. The 9 misses: 8 are the STT mishearing the new word itself, which the answer's ASR prompt (the read-back text and its marked words) does not contain; 1 is a sentence split by a full stop. check_r3_results.py re-parses every stored transcript and recomputes the summary
 
 *** Outstanding Tasks
     - [x] Pre-register the threshold in this file before the run; the operator approves it (approved 2026-11-22 by Zahary Karadjov)
