@@ -944,10 +944,7 @@ fn run_selection(
     let now_ms = now.timestamp_millis();
     let n_cap = weights.max_concurrent_per_account;
     let cfg = admission.map(|a| a.config).unwrap_or_default();
-    let bounds = admission.map(|a| ConcurrencyBounds {
-        no_telemetry_cap: a.no_telemetry_cap.map_or(n_cap, |cap| cap.min(n_cap)),
-        fail_safe_cap: n_cap,
-    });
+    let bounds = admission.map(|a| concurrency_bounds_for(a, n_cap));
     // Stage 2's inputs, one per candidate, built from the telemetry before
     // any score is read.
     let mut gates: Vec<Option<CandidateGate>> = candidates
@@ -1180,6 +1177,130 @@ fn run_selection(
         })
         .collect();
     out
+}
+
+/// The two caps of a selection under `admission` whose configured
+/// `max-concurrent-per-account` is `n_cap`: the shipped cap (the smaller of
+/// `n_cap` and [`AdmissionInputs::no_telemetry_cap`]) while an account's gate
+/// is unavailable, and `n_cap` itself, the fail-safe, while it decides. The
+/// one place both [`run_selection`] and [`new_binding_bound`] read them, so
+/// the scored selection and every other binding path bound alike.
+fn concurrency_bounds_for(admission: &AdmissionInputs, n_cap: u32) -> ConcurrencyBounds {
+    ConcurrencyBounds {
+        no_telemetry_cap: admission.no_telemetry_cap.map_or(n_cap, |cap| cap.min(n_cap)),
+        fail_safe_cap: n_cap,
+    }
+}
+
+/// The concurrency bound of a NEW binding on `candidate`: the most live
+/// sessions it may hold before another session is bound to it, under the
+/// gate decision the scored selection's first slot takes on it
+/// ([`concurrency_bound`]: the configured `max-concurrent-per-account`, 25 on
+/// the fleet, while its 5-hour or weekly gate decides; the smaller of that and
+/// 2 while the gate is unavailable; `OD-10`, `OD-40`). It is the same decision
+/// [`select_assignments_admitted`] takes on the same inputs, so the fail-safe
+/// cap of the scored selection is the cap of every other path that binds a
+/// new session: the proxy host's affinity and hint bindings and its step-5
+/// load fallback, and the local launcher's fallbacks (the manager's direction
+/// of 2026-11-17, `specs/Credentials-Management.md` § Five-hour admission,
+/// "Every binding path"). A session that is already live on the account is
+/// not a new binding and is never measured against it.
+///
+/// Pure: the candidate's own limits and live count, `admission` and `now`.
+pub fn new_binding_bound(
+    candidate: &AccountCandidate,
+    weights: &PolicyWeights,
+    admission: &AdmissionInputs,
+    now: DateTime<Utc>,
+) -> u32 {
+    let n_cap = weights.max_concurrent_per_account;
+    let decision = CandidateGate::new(candidate, admission, n_cap)
+        .decide(now.timestamp_millis(), &admission.config);
+    concurrency_bound(&decision.outcome, &concurrency_bounds_for(admission, n_cap))
+}
+
+/// Whether `candidate` may take a NEW binding: its live sessions are below
+/// [`new_binding_bound`].
+pub fn within_new_binding_bound(
+    candidate: &AccountCandidate,
+    weights: &PolicyWeights,
+    admission: &AdmissionInputs,
+    now: DateTime<Utc>,
+) -> bool {
+    candidate.concurrent_sessions < new_binding_bound(candidate, weights, admission, now)
+}
+
+/// The `cause` of a wait because every permitted account is at its
+/// concurrency bound (and none was refused by the gate).
+pub const CONCURRENCY_CAP_DEFERRED_CAUSE: &str = "concurrency_cap";
+
+/// How long a launch that waits for a concurrency bound is told to wait: one
+/// minute, the period at which a waiting request is re-tested
+/// (`#mas-admission` § When no account passes). A session ending is not
+/// predictable from the readings, so no eta is computed; the next attempt
+/// re-reads the live load.
+pub const CONCURRENCY_CAP_RETRY_MS: i64 = 60_000;
+
+/// The outcome of `OD-25` for a launch that no account can take within its
+/// concurrency bound ([`bound_exhausted_outcome`]).
+#[derive(Debug, Clone, PartialEq)]
+pub enum BoundExhausted {
+    /// An interactive launch is never refused: it goes above the bound of
+    /// the account at `index` (of the candidates passed), with the reasoned
+    /// override ([`SlotAdmission::CapOverridden`]) and its warning.
+    Override {
+        /// The index of the account into the candidates passed.
+        index: usize,
+        /// The override, with the account's live sessions and its bound.
+        admission: SlotAdmission,
+    },
+    /// Any other launch waits ([`CONCURRENCY_CAP_DEFERRED_CAUSE`], retry in
+    /// [`CONCURRENCY_CAP_RETRY_MS`]).
+    Wait(AdmissionWait),
+}
+
+/// What a launch does when every permitted account it could still be bound to
+/// is at its concurrency bound ([`new_binding_bound`]) and none of them was
+/// refused by the gate: the outcome of `OD-25`, the same at both sites
+/// (`MAS-CON1`). `candidates` are those accounts (the caller has already
+/// excluded every account the gate refused, `MAS-INV2`), `limited` and
+/// `tiers` as for [`rank_load_fallback`], whose order chooses the account (not
+/// limited first, fewest live sessions, tier, earliest weekly reset, name).
+///
+/// - An interactive launch is overridden onto that account, above its bound
+///   ([`BoundExhausted::Override`]): the only way past the fail-safe cap,
+///   reasoned and with a warning (the manager's answer of 2026-11-17).
+/// - Any other launch waits ([`BoundExhausted::Wait`]), naming that account.
+///
+/// `None` when `candidates` is empty.
+pub fn bound_exhausted_outcome(
+    candidates: &[AccountCandidate],
+    limited: &[bool],
+    tiers: &[usize],
+    weights: &PolicyWeights,
+    admission: &AdmissionInputs,
+    now: DateTime<Utc>,
+) -> Option<BoundExhausted> {
+    let (index, _) = rank_load_fallback(candidates, limited, tiers, weights).into_iter().next()?;
+    let candidate = &candidates[index];
+    if !admission.launch_class.is_interactive() {
+        return Some(BoundExhausted::Wait(AdmissionWait {
+            retry_after_ms: CONCURRENCY_CAP_RETRY_MS,
+            account_name: candidate.account.name.clone(),
+            cause: CONCURRENCY_CAP_DEFERRED_CAUSE,
+        }));
+    }
+    let n_cap = weights.max_concurrent_per_account;
+    let decision = CandidateGate::new(candidate, admission, n_cap)
+        .decide(now.timestamp_millis(), &admission.config);
+    Some(BoundExhausted::Override {
+        index,
+        admission: SlotAdmission::CapOverridden {
+            live_sessions: candidate.concurrent_sessions,
+            bound: concurrency_bound(&decision.outcome, &concurrency_bounds_for(admission, n_cap)),
+            window: decision.window,
+        },
+    })
 }
 
 /// One account stage 2 denied for a slot: its index, load, live sessions
