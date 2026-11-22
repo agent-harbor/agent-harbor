@@ -270,7 +270,7 @@ async fn provider_with_limit_headers(dir: &Path) -> (ProviderSim, i64) {
 
 /// Every family `serve-remote` exports (`specs/Remote-LLM-Proxy.md`
 /// § Metrics), without the prefix.
-const SERVE_REMOTE_FAMILIES: [&str; 35] = [
+const SERVE_REMOTE_FAMILIES: [&str; 36] = [
     "requests_total",
     "active_requests",
     "request_duration_seconds",
@@ -278,6 +278,8 @@ const SERVE_REMOTE_FAMILIES: [&str; 35] = [
     "rate_limit_wait_seconds_total",
     "account_healthy",
     "account_health_state",
+    // OBS-AREQ17 (EWS11): the selection and admission counters.
+    "account_reset_order_bindings_total",
     // MAS-AREQ7 (EWS5): new bindings by decision reason and days to the weekly reset.
     "account_bindings_total",
     // RLP-AREQ7: an account its organization refuses and the re-checks of it.

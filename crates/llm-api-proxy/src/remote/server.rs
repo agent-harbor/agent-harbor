@@ -818,6 +818,7 @@ impl RemoteProxyServer {
             coordinator: super::switch_coordinator::SwitchCoordinator::default(),
             traffic: Default::default(),
             bindings: Default::default(),
+            selection_counters: Default::default(),
             usage: std::sync::OnceLock::new(),
             context: std::sync::OnceLock::new(),
             cold_cache: open_cold_cache_feed(&capture_root),
