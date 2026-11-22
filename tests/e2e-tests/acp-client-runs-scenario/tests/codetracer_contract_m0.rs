@@ -432,6 +432,12 @@ async fn e2e_codetracer_m7_worktree_scenario_runs_ct_agent_evidence_command() ->
 /// which the bridge used to mistake for the response to its `session/prompt`,
 /// leaving the session running forever.
 ///
+/// The agent's prompt turn ends with a `stopReason`, which is a wait for the
+/// operator and never a completion (Agent Session Supervision SS-11, operator
+/// decision 2026-11-21): the bridge parks the session as awaiting input and
+/// keeps the agent running, so the test waits for that park, not for a final
+/// status.
+///
 /// @tag codetracer
 /// @tag e2e
 /// @tag integration
@@ -547,15 +553,18 @@ async fn e2e_codetracer_m7_real_agent_server_runs_runcmd_in_git_worktree() -> Re
     let response = client.create_task(&request).await?;
     let session_id = response.session_ids.first().context("task returned no session")?.clone();
 
+    // The turn end parks the session (SS-11); a final status before it would
+    // be the agent failing, which the assertions below report.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
     let session = loop {
         let session = client.get_session(&session_id).await?;
-        if session.status.is_terminal() {
+        if session.activity.awaiting_input || session.status.is_terminal() {
             break session;
         }
         if tokio::time::Instant::now() > deadline {
             bail!(
-                "session {session_id} did not finish; last status {:?}",
+                "session {session_id} neither awaited input after its turn nor ended; last status \
+                 {:?}",
                 session.status
             );
         }
@@ -575,10 +584,13 @@ async fn e2e_codetracer_m7_real_agent_server_runs_runcmd_in_git_worktree() -> Re
         .reliable_output();
     server_task.abort();
 
-    assert_eq!(
+    assert!(
+        session.status == ah_rest_api_contract::SessionStatus::Running
+            && session.activity.awaiting_input,
+        "once the agent answers session/prompt the session must wait for the operator, still \
+         running and never completed (SS-11): status {:?}, awaiting input {}",
         session.status,
-        ah_rest_api_contract::SessionStatus::Completed,
-        "the session must complete once the agent answers session/prompt"
+        session.activity.awaiting_input
     );
     assert_ne!(
         worktree, repo,
