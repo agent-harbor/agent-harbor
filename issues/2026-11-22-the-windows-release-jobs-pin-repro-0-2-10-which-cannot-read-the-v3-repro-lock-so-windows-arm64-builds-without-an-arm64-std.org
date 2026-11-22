@@ -1,0 +1,78 @@
+#+TITLE: The Windows release jobs pin repro 0.2.10, which cannot read the v3 repro.lock, so Windows arm64 builds with a rustc that has no arm64 std
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-22
+  :observed_in: release dry run 44977765846, job "Build Windows installers (arm64)", agents @ d5682cdb09c
+  :area: .github/workflows/release.yml (=repro-version: v0.2.10=), =repro.lock= (schema v3), the llm-agent catalog's fingerprints
+  :END:
+
+* Observed
+
+  The Windows arm64 job ran for 8 h 47 min (03:03Z to 11:50Z, no lost runner this
+  time), got through setup, JS install and the MSVC checks, and failed in
+  =just build-cli-windows-arm64= at the first target crate:
+
+  #+begin_example
+  Compiling serde_core v1.0.228
+  error[E0463]: can't find crate for `std`
+    = note: the `aarch64-pc-windows-msvc` target may not be installed
+  error: could not compile `serde_core` (lib) due to 1 previous error
+  #+end_example
+
+  Its dev-environment step had warned, repeatedly, from 04:17Z on:
+
+  #+begin_example
+  repro dev-env: warning: cross-repo producer "rustc" is declared in uses: but is
+  not pinned in this environment -- its binding could not be resolved: unsupported
+  lock schema 'reprobuild.solved-graph-lock.v3' (expected
+  reprobuild.solved-graph-lock.v2); regenerate with `repro lock refresh`
+  `rustc` is not on the ambient PATH either.
+  #+end_example
+
+  =repro.lock= was committed as schema v3 on 2026-11-19 (849b2576b65). The Windows
+  release jobs install =repro-version: v0.2.10= (=.github/workflows/release.yml=,
+  four places, =.github/workflows/ci.yml= likewise), which expects v2. So the CLI
+  cannot resolve the =rustc= binding from the lock and the build runs with whatever
+  =rustc= the guest has. That one has no =aarch64-pc-windows-msvc= std.
+
+  The commit message of 849b2576b65 says v3 "is read by every reprobuild in use in
+  the workspace (0.2.17, 0.2.24, 0.2.27)". The Windows release and CI jobs use
+  0.2.10, which is not in that list. The same message says the lock records "the
+  43 packages the recipe resolves for amd64-linux": it pins nothing for
+  Windows, on either architecture.
+
+* Expected
+
+  The Windows arm64 release job builds with a =rustc= that has the
+  =aarch64-pc-windows-msvc= std, as the 2026-11-13 release did (it had no
+  =repro.lock=, so the CLI resolved =rustc= from the catalog).
+
+* Why it is not changed here
+
+  The obvious fix, raising =repro-version=, is the one the CI note in
+  =ci.yml= (about =test-rust-windows=) says breaks the Windows dev environment:
+  releases up to v0.2.10 hash interface fingerprints at EnvelopeVersion 20 (the
+  version the llm-agent catalog's fingerprints were computed at), newer ones at 29,
+  so a newer CLI "refuses a contribution whose pin is CORRECT". Regenerating the
+  lock at v2 with 0.2.10 would instead break the 0.2.17+ CLIs that the Linux and
+  macOS dev shells run. Choosing between these (re-pin the catalog at a newer
+  EnvelopeVersion, a second lock for the Windows jobs, or no committed lock for
+  them) belongs to whoever owns the catalog and the lock; it is a design decision,
+  not a one-line release fix.
+
+* What would settle it
+
+  A =repro= release whose lock reader accepts v2 and v3, or a Windows-side lock
+  that 0.2.10 can read and that pins =rustc= for =aarch64-pc-windows-msvc=. The
+  check: the =warning: cross-repo producer "rustc" ... not pinned= line is gone
+  from the Windows arm64 job's dev-env step, and =just build-cli-windows-arm64=
+  gets past =serde_core=.
+
+* Not yet known
+
+  Whether Windows x64 is affected the same way: it resolves its =rustc= the same
+  (unresolvable) way but its guest's ambient =rustc= has the x64 host std, so it
+  compiled in the runs that reached the build. Release dry runs 44996473048 and
+  45014008381 will show.
