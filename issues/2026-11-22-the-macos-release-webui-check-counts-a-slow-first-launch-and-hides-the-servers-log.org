@@ -1,0 +1,134 @@
+#+TITLE: The macOS release WebUI check spends an unmeasured first launch before its 30 s, and hides the server's log
+
+* Issue
+  :PROPERTIES:
+  :status: fixed in working tree, pending review; confirm on the next macOS release job
+  :recorded: 2026-11-22
+  :observed_in: agent-harbor @ d5682cdb09ca (release dry run 44977765846, macOS job on m3-agent-harbor-001); also 44996473048 (m3-agent-harbor-002)
+  :area: scripts/assert-ah-webui-embedded.sh; .github/workflows/release.yml ("Verify macOS ah serves the embedded WebUI")
+  :END:
+
+* Observed
+
+  The macOS step "Verify macOS ah serves the embedded WebUI" failed in two
+  consecutive release dry runs and passed slowly before them:
+
+  | run         | runner              | "Starting server" to result | result |
+  |-------------+---------------------+-----------------------------+--------|
+  | 44977765846 | m3-agent-harbor-001 | 73.5 s                      | FAIL   |
+  | 44996473048 | m3-agent-harbor-002 | 62.3 s                      | FAIL   |
+  | 44885723023 | m3-agent-harbor-002 | 68.4 s                      | PASS   |
+  | (2026-11-16, job log macos-133353794838) | m3-agent-harbor-002 | 45.4 s | PASS |
+
+  #+begin_example
+  10:36:46.22 [assert-webui] Starting server on 127.0.0.1:46580 (embedded assets; AH_WEBUI_DIR unset)...
+  10:37:59.77 --- ah webui output ---
+  10:37:59.97 [assert-webui] FAIL: server did not become reachable at http://127.0.0.1:46580 within 30s
+  #+end_example
+
+  The Linux check of the portable `ah` (Build Linux packages, job
+  136508364235) takes 4.8 s for the same script.
+
+* Expected
+
+  The check proves that the shipped binary serves its embedded CSR bundle
+  (specs/Packaging.md, "Verification contract"). Its readiness wait should
+  measure the server's own start-up, from the server's spawn, against a
+  budget the product itself would accept, and a failure should show enough to
+  be diagnosed from the job log. The Windows counterpart
+  (scripts/assert-ah-webui-embedded.ps1) already allows 120 s, which is
+  =ah_server::client::DEFAULT_DAEMON_DISCOVERY_TIMEOUT=, and prints the
+  server's own log.
+
+* Cause
+
+  Known, from the script and the logs:
+
+  - The "Starting server" line was printed *before* =ah server start --help=,
+    the probe that picks how the server is started. That probe is the first
+    execution of =ah-macos-arm64/ah=: package-macos-cli-tarball.sh rewrote
+    and re-signed it (ad hoc) about three minutes earlier and nothing ran it
+    since (verify-macos-cli-tarball only inspects the tarball). The probe was
+    neither timed nor bounded, and the 30 s deadline started after it. So the
+    wall time in the table is probe + readiness wait. With the 30 s wait
+    elapsed in both failures, the probe took about 43 s (44977765846) and
+    32 s (44996473048). The pass after 69 s was a probe of that order plus a
+    server that answered inside the remaining 30 s: the pass narrowly won,
+    it was not measured wrongly in its favour.
+  - =--help= exits in clap's argument parsing in =main=, after only
+    environment reads and building a Tokio runtime. A 30-40 s =--help= is
+    therefore a cost paid before =ah= runs any code of its own.
+  - The server's output was empty because =ah server start= logs to a file,
+    not to stdout or stderr (=main.rs= forces file logging for =Server=), in
+    the test home the script deletes on exit, and the script printed only
+    stdout and stderr.
+  - Each readiness poll ran two =curl --max-time 5= probes, so against a
+    listener that accepts and never answers the wait could overrun its budget
+    by up to 10 s.
+  - The server inherits =RUST_LOG= and =AH_LOG_FILE= from the caller, either
+    of which can silence its log or move it out of the test home.
+
+  Not known:
+
+  - What the first-launch cost is. The likeliest cause is macOS assessing a
+    new executable on its first launch (syspolicyd / XProtect, on a large,
+    ad-hoc-signed, not notarized binary). Not confirmed: no log captured it, and
+    dyld loading the bundled dylibs for the first time is not ruled out.
+  - How long the server itself takes to answer on macOS. In the passing
+    runs it was at most 30 s after the probe; whether the second launch is
+    also slow for the same reason, or the server's own start-up is slow on
+    macOS, cannot be read from these logs. The diagnostics added in
+    921fb52e3ada (process state, lsof, =sample=) and the server's own log
+    now printed on failure (which carries =daemon startup step finished=
+    lines with =elapsed_ms=) will answer it on the next failure, and the
+    "Server answered after N s" line on every pass.
+
+* Fix (working tree, pending review)
+
+  scripts/assert-ah-webui-embedded.sh:
+
+  - The first launch (=server start --help=) is timed, reported ("First
+    launch took N s") and bounded on its own
+    (=AH_WEBUI_FIRST_LAUNCH_MAX_SECS=, default 180 s, about four times the
+    longest observed), and stopped if it overruns; a comment says why it is
+    kept apart from the server's budget and what is and is not known.
+  - The readiness budget runs from the server's spawn, defaults to 120 s
+    (=DEFAULT_DAEMON_DISCOVERY_TIMEOUT=, the same as the Windows check), is
+    reported on every pass ("Server answered after N s"), and each probe is
+    capped at the time left.
+  - A server that exits fails at once with its exit status.
+  - The server is given =--log-file= in the test home, =RUST_LOG= and
+    =AH_LOG_FILE= are unset for it, and a server that exits or does not
+    answer in time has its stdout and stderr, every log file under the test
+    home, and its process state printed.
+  - Launches go through =env= directly, so the PID the script stops is the
+    binary's own.
+
+  tests/assert-webui-sh-test (=just test-assert-webui-sh=, wired into
+  ci.yml next to the Windows check's test) runs the script against stub
+  servers: one that answers in 3 s, a 5 s first launch followed by a server
+  that answers within a 3 s budget, a server too slow for its budget, one
+  that exits with status 3, a listener that never answers, a first launch
+  that never ends, the fallback page, and the two scripts' default budgets.
+  Against the previous script it reports 12 failed checks; against the fixed
+  one it passes. The fixed script also passes against a real Linux =ah=
+  (0.6.17-dev) and, with a 1 s budget, fails showing that server's log.
+
+  specs/Packaging.md, "Verification contract", now describes what the check
+  starts, its budgets and its failure output.
+
+  Confirm on the next macOS release job: the step passes, and its "First
+  launch took" and "Server answered after" lines give the two durations
+  separately.
+
+* Suggested direction (not done)
+
+  If the first launch is confirmed to be a macOS assessment of the new
+  binary, the same cost reaches users of the CLI tarball and Homebrew on
+  their first =ah= run, which notarizing the CLI binary would address. That
+  is a release-process decision, not part of this fix.
+
+* Related
+
+  - 921fb52e3ada (ci(release): make a silent WebUI server hang diagnosable)
+  - tests/assert-webui-ps1-test, the Windows check's equivalent test

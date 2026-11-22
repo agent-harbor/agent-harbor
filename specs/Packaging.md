@@ -771,12 +771,17 @@ former `AH_WEBUI_DIST`/`WEBUI_EMBED_DIR` variables were no-ops and were removed.
 Build contract:
 
 - The CSR bundle MUST be built (and, for Nix, `git add`-ed) **before** the `ah`
-  binary is compiled. The release pipeline runs `just build-webui-csr-embed`
-  before the portable/musl builds; the
+  binary is compiled. The
   macOS/Windows Electron builds run the CSR build before compiling `ah`. The
-  Linux packages job builds its nFPM packages before its embed, because their
-  `ah`, `ah-fs-snapshots-daemon` and `llm-api-proxy` are the
-  `*-portable-release` outputs (next bullet).
+  Linux packages job builds its nFPM packages and the binaries of its
+  portable and musl static tarballs before its embed, and the aarch64
+  portable tarball job runs no embed, because their `ah`,
+  `ah-fs-snapshots-daemon` and `llm-api-proxy` are release-channel outputs
+  (`*-portable-release`, and `ah-musl-release` for the static tarball; next
+  bullet). Each job runs the `ah` of its own tarballs and refuses one whose
+  `--version` does not report `channel release`
+  (`scripts/check_tarball_ah_channel.py`), as the Linux packages job does for
+  the nFPM packages' `ah`.
 - `git add`-ing the bundle dirties the tree, and the release-channel Nix
   outputs refuse a dirty tree, already at evaluation ([Local-State-Channels.md
   § Build channels](Local-State-Channels.md#build-channels)). A release job
@@ -788,7 +793,10 @@ Build contract:
   (`webuiClientDir` in `nix/packages.nix`). The nFPM packages' release-channel
   payloads are the same derivations as the Electron x64 app's, and they embed
   the same flake-built bundle. `scripts/build-lightweight-packages.sh` selects
-  them when `AH_BUILD_CHANNEL=release`.
+  them when `AH_BUILD_CHANNEL=release`, and so does
+  `scripts/build-channel-output.sh`, through which the tarballs'
+  `just build-portable-*` and `just build-musl-ah` recipes build theirs; both
+  take the suffix from `scripts/lib/build-channel.sh`.
 - The Linux packages job does not build the Electron app. It reuses the app
   the Electron x64 job built, and so starts only when that job has finished.
   Besides its AppImage, `.deb` and `.rpm`, the Electron x64 job uploads the
@@ -818,11 +826,22 @@ Verification contract (post-build/post-install, proves the bundle is _served_):
 
 - `scripts/verify-webui-embed.sh` — preflight: the source CSR bundle exists and
   is usable (`just verify-webui-embed`).
-- `scripts/assert-ah-webui-embedded.sh` (+ `.ps1` for Windows) — starts
-  `ah webui`, fetches `/`, and FAILS if it is the "WebUI not available" fallback
-  rather than the real SPA. Wired into the release jobs: the Linux portable
-  binary, the macOS `ah`, and the Windows `ah.exe` each run it. `just
-verify-webui-served <binary>`.
+- `scripts/assert-ah-webui-embedded.sh` (+ `.ps1` for Windows) — starts the
+  server in the foreground (`ah server start --no-access-point-loop`, with its
+  log in the check's own directory), fetches `/`, and FAILS if it is the "WebUI
+  not available" fallback rather than the real SPA. Wired into the release jobs:
+  the Linux portable binary, the macOS `ah`, and the Windows `ah.exe` each run
+  it. `just verify-webui-served <binary>`. The server gets 120 s to answer,
+  counted from its spawn (the time `ah`'s own clients allow a daemon,
+  `DEFAULT_DAEMON_DISCOVERY_TIMEOUT`). The `.sh` check first runs the binary
+  once (`server start --help`), timed and bounded on its own, because the first
+  launch of a freshly signed macOS binary is slow before any `ah` code runs. A
+  server that exits fails the check at once. When the server exits or does not
+  answer in time, the check prints the server's output, its log and its exit
+  status or process state; a server that answers with the wrong page fails on
+  what it served.
+  `just test-assert-webui-sh` and `just test-assert-webui-ps1` hold this
+  contract.
 - The distro install verifiers (`scripts/verify-{deb,rpm,alpine,arch}-install.sh`)
   fetch `/` and reject the fallback page for any package that ships `ah`
   (previously they accepted "responds but no assets" as a pass).

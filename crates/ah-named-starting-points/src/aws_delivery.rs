@@ -666,10 +666,19 @@ fn mint_ed25519(path: &Path, comment: &str) -> Result<String, AwsDeliveryError> 
 }
 
 fn create_private_dir(dir: &Path) -> Result<(), AwsDeliveryError> {
-    use std::os::unix::fs::PermissionsExt as _;
-    std::fs::create_dir_all(dir)
-        .and_then(|()| std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)))
-        .map_err(|e| AwsDeliveryError::Access(format!("{}: {e}", dir.display())))
+    let created = std::fs::create_dir_all(dir);
+    // Owner-only mode bits exist on Unix only (`std::os::unix`), and the
+    // Windows build compiles this crate too: a missing `unix` module there
+    // failed the Windows x64 release job (release dry run 44977765846,
+    // "could not find `unix` in `os`"). On Windows the directory keeps the ACL
+    // it inherits from its parent, which is how every Windows per-user
+    // directory is protected.
+    #[cfg(unix)]
+    let created = created.and_then(|()| {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+    });
+    created.map_err(|e| AwsDeliveryError::Access(format!("{}: {e}", dir.display())))
 }
 
 /// The instance's address once EC2 reports it running: the public IPv4
@@ -743,5 +752,37 @@ fn wait_for_ssh(
             });
         }
         std::thread::sleep(Duration::from_secs(5));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::create_private_dir;
+
+    /// The directory is created with its parents, and creating it again (the
+    /// work directory of a second delivery) succeeds.
+    #[test]
+    fn private_dir_is_created_with_parents_and_is_idempotent() {
+        let root = tempfile::tempdir().expect("scratch directory");
+        let dir = root.path().join("a").join("b");
+        create_private_dir(&dir).expect("first creation");
+        assert!(dir.is_dir());
+        create_private_dir(&dir).expect("second creation of the same directory");
+    }
+
+    /// On Unix the directory is owner-only whatever the umask, including when it
+    /// already existed with wider permissions. Windows has no mode bits, which is
+    /// why the permission step is gated to Unix.
+    #[cfg(unix)]
+    #[test]
+    fn private_dir_is_owner_only_on_unix() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = tempfile::tempdir().expect("scratch directory");
+        let dir = root.path().join("keys");
+        std::fs::create_dir(&dir).expect("pre-existing directory");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).expect("widen");
+        create_private_dir(&dir).expect("create_private_dir");
+        let mode = std::fs::metadata(&dir).expect("metadata").permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
     }
 }

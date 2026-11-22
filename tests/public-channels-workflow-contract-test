@@ -87,13 +87,22 @@ check(not re.search(r"^    (concurrency|timeout-minutes|runs-on):", g, re.M),
 check(re.search(r"^    permissions:\n      contents: read\n", g, re.M), "the gate job is read-only")
 check("write" not in gc, "the gate job has no write permission")
 
-# It waits for every publishing job: the four that publish, found by what they
-# do, plus the docker manifest.
+# It waits for every publishing job, found by what they do. There are exactly
+# five since the end-user Docker image was discontinued (specs/Packaging.md,
+# "Discontinued: the Docker image"; approved by Zahary Karadjov, 2026-11-21):
+# its create-docker-manifest job is gone. "docker manifest" stays a publishing
+# token, so a job that pushes the image again is a sixth publishing job and
+# fails the exact set below (tests/end_user_docker_image_discontinued_test.py
+# rejects the image itself).
 PUBLISHING_TOKENS = ("rclone", "wrangler", "just upload-repos", "gh release create", "gh release upload", "-cloudflare.sh",
                      "HOMEBREW_TAP", "docker manifest", "nixpkgs-package-bump.yml")
+EXPECTED_PUBLISHING = ["build-and-upload-repos", "generate-install-script", "nixpkgs-package-bump", "publish",
+                       "stage-homebrew-tap-release-assets"]
 publishing = sorted(n for n, b in rjobs.items() if n != "public-channels-gate"
                     and any(t in code(b) for t in PUBLISHING_TOKENS))
-check(len(publishing) >= 6, f"expected at least six publishing jobs, found {publishing}")
+check(publishing == EXPECTED_PUBLISHING,
+      f"expected exactly the publishing jobs {EXPECTED_PUBLISHING}, found {publishing}; a new publishing job "
+      "needs this list and the gate's `needs`, and the discontinued Docker image must not come back")
 check("nixpkgs-package-bump" in publishing, "the nixpkgs bump job must be recognised as a publishing job")
 needs = re.findall(r"[a-z0-9-]+", key(g, "needs"))
 for n in publishing:

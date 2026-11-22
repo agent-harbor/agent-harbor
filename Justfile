@@ -4842,6 +4842,10 @@ test-portable-linux-tarball-contents:
 test-assert-webui-ps1:
     @"{{root-dir}}/tests/assert-webui-ps1-test"
 
+# Validate the Linux/macOS WebUI release check's timing, fail-fast and diagnostics.
+test-assert-webui-sh:
+    @"{{root-dir}}/tests/assert-webui-sh-test"
+
 # Validate that the release dev shell carries the package verifier's extractors.
 test-release-shell-tools:
     @"{{root-dir}}/tests/release-shell-tools-test"
@@ -5028,9 +5032,10 @@ test-nfpm-format-parity:
 test-nfpm-package-relations:
     @python3 "{{root-dir}}/tests/nfpm_package_relations_test.py"
 
-# Validate that the nFPM packages' channel-bearing payloads follow
-# AH_BUILD_CHANNEL and that release.yml builds them before the WebUI embed
-# (IS-M9; no Nix build).
+# Validate that every published ah (the nFPM packages' and the portable and
+# musl tarballs') follows AH_BUILD_CHANNEL, that release.yml builds them
+# before the WebUI embed and checks each tarball's channel (IS-M9; no Nix
+# build).
 test-lightweight-packages-release-channel:
     @python3 "{{root-dir}}/tests/lightweight_packages_release_channel_test.py"
 
@@ -5042,6 +5047,13 @@ test-lightweight-packages-release-channel:
 [positional-arguments]
 check-nfpm-packages dist="dist" *options:
     python3 -I "{{root-dir}}/scripts/check_nfpm_packages.py" "${@:2}" "$1"
+
+# Refuse each Linux tarball (portable or musl static) whose bin/ah does not
+# report the given build channel in `ah --version`. release.yml runs it on the
+# tarballs of the runner's own architecture before they are uploaded.
+[positional-arguments]
+check-tarball-ah-channel channel +tarballs:
+    python3 -I "{{root-dir}}/scripts/check_tarball_ah_channel.py" --channel "$1" "${@:2}"
 
 # The release check above, on real nfpm packages of the real configs, with
 # each defect it exists for put into the directory (IS-M9).
@@ -5199,6 +5211,13 @@ test-notify-macos-backend-contract:
 test-arm64-release-parallelism-contract:
     @python3 "{{root-dir}}/tests/arm64_release_parallelism_contract.py"
 
+# Every Rust target a Windows release job builds must be carried by the rustc
+# its Reprobuild dev env realizes for that runner. Reads the sibling reprobuild
+# checkout (REPROBUILD_SOURCE_ROOT or ../reprobuild); not in CI's lint job,
+# which has no reprobuild checkout.
+test-windows-rust-target-std-contract:
+    @python3 "{{root-dir}}/tests/windows_rust_target_std_contract.py"
+
 # Pin the macOS release to the prebuilt codex and an explicit job time limit
 # (evaluates the aarch64-darwin bundle; builds nothing).
 test-macos-release-codex-contract:
@@ -5245,14 +5264,6 @@ test-publish-release-workflow-contract:
 # (release_workflow_checks_ancestry_against_release_refs).
 test-release-channel-ancestry-contract:
     @bash "{{root-dir}}/tests/release-channel-ancestry-contract-test"
-
-# BPP-M2j (temporary): release.yml's three Linux arm64 jobs print the memory,
-# cgroup and kernel-log facts of a failed Yarn install only after it fails,
-# without changing the job's result
-# (issues/2026-10-08-linux-arm64-release-builds-fail-in-yarns-fetch-step.org).
-# Executes the step's script with failing and working stubbed tools.
-test-arm64-yarn-failure-diagnostics-contract:
-    @bash "{{root-dir}}/tests/arm64-yarn-failure-diagnostics-contract-test"
 
 # DBISO-M5: the migration gates of specs/Database-Promotion-Gates.md in
 # synthetic repositories: the range check of the promotion gate (renumber,
@@ -8354,9 +8365,11 @@ verify-portable-agentharborfs-fuse binary_path="result-agentharborfs-fuse-portab
 #   just verify-portable-ah
 #   # Tests the binary in an Ubuntu container without Nix
 
-# Build portable ah CLI binary via musl static linking in Nix (Linux only)
+# Build portable ah CLI binary via musl static linking in Nix (Linux only).
+# AH_BUILD_CHANNEL=release (the release jobs) builds `.#ah-portable-release`;
+# see scripts/build-channel-output.sh.
 build-portable-ah:
-    {{nix}} build .#ah-portable -o result-ah-portable
+    ./scripts/build-channel-output.sh ah-portable result-ah-portable
     @echo "Portable ah binary built: result-ah-portable/bin/ah"
     @echo "Test with: ./result-ah-portable/bin/ah --version"
 
@@ -8405,8 +8418,9 @@ build-portable-ah-mcp-connector:
 # The capture proxy (static musl, the build the native packages ship) for the
 # portable tarball: `ah agent start` looks for it beside its own executable,
 # and the agent-harbor/nixpkgs package installs it from there (IS-M2).
+# AH_BUILD_CHANNEL=release builds its `-release` output.
 build-portable-llm-api-proxy:
-    {{nix}} build .#llm-api-proxy-portable -o result-llm-api-proxy-portable
+    ./scripts/build-channel-output.sh llm-api-proxy-portable result-llm-api-proxy-portable
     @echo "Portable llm-api-proxy binary built: result-llm-api-proxy-portable/bin/llm-api-proxy"
 
 # The shipped connector server is a production build: it refuses the test-only
@@ -8414,9 +8428,10 @@ build-portable-llm-api-proxy:
 verify-portable-ah-mcp-connector binary_path="result-ah-mcp-connector-portable/bin/ah-mcp-connector":
     ./scripts/verify-package-completeness.sh --connector-server "{{binary_path}}"
 
-# Build portable ah-fs-snapshots-daemon binary via musl static linking in Nix (Linux only)
+# Build portable ah-fs-snapshots-daemon binary via musl static linking in Nix (Linux only).
+# AH_BUILD_CHANNEL=release builds its `-release` output.
 build-portable-ah-fs-snapshots-daemon:
-    {{nix}} build .#ah-fs-snapshots-daemon-portable -o result-ah-fs-snapshots-daemon-portable
+    ./scripts/build-channel-output.sh ah-fs-snapshots-daemon-portable result-ah-fs-snapshots-daemon-portable
     @echo "Portable ah-fs-snapshots-daemon binary built: result-ah-fs-snapshots-daemon-portable/bin/ah-fs-snapshots-daemon"
     @echo "Test with: ./result-ah-fs-snapshots-daemon-portable/bin/ah-fs-snapshots-daemon --version"
 
@@ -8532,9 +8547,10 @@ build-musl-agentharborfs-fuse:
     @file result-agentharborfs-fuse-musl/bin/agentharborfs-fuse
     @ls -lh result-agentharborfs-fuse-musl/bin/agentharborfs-fuse
 
-# Build musl-static ah CLI binary
+# Build musl-static ah CLI binary. AH_BUILD_CHANNEL=release builds
+# `.#ah-musl-release`; see scripts/build-channel-output.sh.
 build-musl-ah:
-    {{nix}} build .#ah-musl -o result-ah-musl
+    ./scripts/build-channel-output.sh ah-musl result-ah-musl
     @echo "Musl static ah built: result-ah-musl/bin/ah"
     @file result-ah-musl/bin/ah
     @ls -lh result-ah-musl/bin/ah

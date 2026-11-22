@@ -17,7 +17,7 @@ those only from `archlinux.scripts.postupgrade` and `apk.scripts.postupgrade`
 § "Package Script Rules": "nFPM configs must use format-specific upgrade
 hooks where the package format exposes them, especially APK and Arch."
 
-Issue: issues/2026-11-19-arch-and-alpine-upgrades-of-the-unified-agent-harbor-package-never-activate-the-new-version.org.
+Issue (resolved, in git history): issues/2026-11-19-arch-and-alpine-upgrades-of-the-unified-agent-harbor-package-never-activate-the-new-version.org.
 
 Checked here, on real nFPM packages built from every packaging/nfpm config:
 
