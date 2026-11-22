@@ -707,19 +707,25 @@ session id, prompt, model or path.
   cap, with `cause` `max_concurrent`: the path on which the cap is not enforced.
   `unavailable` is a binding whose account's gate could not decide (`cause` its
   window), `admitted` one the gate admitted (`cause` `none`), and `denied` an
-  opening refused with no account and no wait (`cause` `max_concurrent` when every
-  candidate past the hard exclusions was at its bound, `other` otherwise).
-  `entitlement_unknown` belongs to the closed set and is exported at `0`; no code
-  path produces it yet.
+  unnamed opening refused with no account and no wait (`cause` `max_concurrent`
+  when every candidate past the hard exclusions was at its bound, `other`
+  otherwise). A `load_fallback` binding below the cap (every candidate limited or
+  backed off) is `overridden` with `cause` `other`. Two pairs belong to the closed
+  set and are exported at `0` although no code path produces them yet:
+  `entitlement_unknown` (no entitlement check refuses an account today), and
+  `denied` with `max_concurrent` (an opening whose candidates are all at their cap
+  is bound by the load fallback, so the cap never refuses one).
 - `account_max_concurrent_sessions{agent,account}` is the per-account cap in
   force: the bound the admission stage applied at the account's latest selection,
-  else the configured `max-concurrent-per-account`, so
+  else the configured `max-concurrent-per-account`, for every account the proxy
+  host serves, so
   `account_live_sessions > on (agent, account) account_max_concurrent_sessions`
   finds accounts over their cap.
   `account_over_cap_bindings_total{agent,reason}` counts a new binding made while
-  the account's live sessions were already at or above that cap, by the binding's
-  `reason` (the `account_bindings_total` spelling), which shows how an account
-  goes over its cap.
+  the account's live sessions on this proxy host (the sessions
+  `account_live_sessions` counts) were already at or above that cap, by the
+  binding's `reason` (the `account_bindings_total` spelling, every reason exported
+  at `0`), which shows how an account goes over its cap.
 - `account_limit_events_total{agent,window,cause}` counts one event when an
   account's window goes from not limited to limited (a provider `429` that marks
   it, or a header reading whose status becomes `limited`; the repeats while it

@@ -137,6 +137,20 @@ pub enum SelectionReason {
 }
 
 impl SelectionReason {
+    /// Every reason, in declaration order: the closed `reason` label set of
+    /// the binding families.
+    pub const ALL: [Self; 9] = [
+        Self::Named,
+        Self::SessionAffinity,
+        Self::NativeSessionAffinity,
+        Self::AssociatedAccount,
+        Self::OnlyAccount,
+        Self::Policy,
+        Self::LoadFallback,
+        Self::Switched,
+        Self::FiveHourOverride,
+    ];
+
     /// The wire spelling.
     pub fn as_str(self) -> &'static str {
         match self {
@@ -390,6 +404,10 @@ struct BookInner {
     /// `specs/Credentials-Management.md` § Five-hour admission). No row is
     /// open, so a restart only forgets the hysteresis.
     gate_states: HashMap<String, GateStateRow>,
+    /// `<agent>:<name>` -> the concurrency bound the admission stage held the
+    /// account to at the latest selection that weighed it (OBS-AREQ17, the
+    /// cap in force). Reported only; no selection reads it back.
+    bounds: HashMap<String, u32>,
 }
 
 impl LimitBook {
@@ -476,6 +494,28 @@ impl LimitBook {
                 Some((name.to_string(), *row))
             })
             .collect()
+    }
+
+    /// Keep the concurrency bounds a selection applied
+    /// ([`AdmittedOrder::bounds`]), by account name; `agent_of` gives an
+    /// account's own agent, and a name it does not know is skipped.
+    pub fn store_bounds(
+        &self,
+        bounds: &[(String, u32)],
+        agent_of: impl Fn(&str) -> Option<AgentSoftware>,
+    ) {
+        let mut inner = self.lock();
+        for (name, bound) in bounds {
+            if let Some(agent) = agent_of(name) {
+                inner.bounds.insert(account_id(agent, name), *bound);
+            }
+        }
+    }
+
+    /// The bound of `name` of `agent` at its latest selection, if one weighed
+    /// it since the process started.
+    pub fn bound(&self, agent: AgentSoftware, name: &str) -> Option<u32> {
+        self.lock().bounds.get(&account_id(agent, name)).copied()
     }
 
     /// Keep the closed-state rows a selection returned: a row replaces the
@@ -703,6 +743,10 @@ pub struct AdmittedOrder {
     /// reset-order outcome of whichever account the opening binds
     /// ([`ResetOrderFacts::outcome`], OBS-AREQ17). It decides nothing.
     pub reset_order: ResetOrderFacts,
+    /// The concurrency bound the admission stage held each candidate past the
+    /// hard exclusions to, by account name (the library's
+    /// [`ah_credentials::AdmittedSelection::bounds`]); empty without the stage.
+    pub bounds: Vec<(String, u32)>,
 }
 
 /// What `rank_candidates` collects beside the order.
@@ -714,6 +758,7 @@ struct RankNotes {
     deferred: Option<AdmissionWait>,
     gate_states: Vec<(String, Option<GateStateRow>)>,
     reset_order: ResetOrderFacts,
+    bounds: Vec<(String, u32)>,
 }
 
 // --- The reset-order outcome of a binding (OBS-AREQ17 § 4.9 item 1, EWS11). ---
@@ -766,6 +811,113 @@ impl ResetOrderOutcome {
             Self::Blocked => "blocked",
             Self::Other => "other",
             Self::NotApplicable => "not_applicable",
+        }
+    }
+}
+
+// --- Admission decisions per opening (OBS-AREQ17 § 4.9 item 2, EWS11). ---
+
+/// The decision recorded for one capture-session opening
+/// (`ah_llm_proxy_admission_decisions_total{decision}`): the outcome names of
+/// `specs/Credentials-Management.md` § Five-hour admission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum AdmissionDecision {
+    /// The gate admitted the bound account.
+    Admitted,
+    /// The opening was refused with no account and no wait.
+    Denied,
+    /// The opening was answered `409 remote_proxy_admission_deferred`.
+    Deferred,
+    /// The opening was bound over a refusal: a `five_hour_override`, or the
+    /// load fallback.
+    Overridden,
+    /// The bound account's gate could not decide (the shipped cap applied).
+    Unavailable,
+}
+
+impl AdmissionDecision {
+    /// Every decision, in exposition order: the closed label set.
+    pub const ALL: [Self; 5] = [
+        Self::Admitted,
+        Self::Denied,
+        Self::Deferred,
+        Self::Overridden,
+        Self::Unavailable,
+    ];
+
+    /// The `decision` label.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Admitted => "admitted",
+            Self::Denied => "denied",
+            Self::Deferred => "deferred",
+            Self::Overridden => "overridden",
+            Self::Unavailable => "unavailable",
+        }
+    }
+}
+
+/// Why an opening was decided as it was
+/// (`ah_llm_proxy_admission_decisions_total{cause}`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum AdmissionCause {
+    /// The 5-hour gate.
+    FiveHour,
+    /// The weekly gate (`MAS-AREQ9`).
+    Weekly,
+    /// The concurrency cap.
+    MaxConcurrent,
+    /// An account whose model entitlement is unknown (`MAS-INV17`). No code
+    /// path produces it yet; it is in the closed set so that the series exists
+    /// at 0 from the start.
+    EntitlementUnknown,
+    /// Anything else.
+    Other,
+    /// No refusal (`admitted`).
+    None,
+}
+
+impl AdmissionCause {
+    /// Every cause, in exposition order: the closed label set.
+    pub const ALL: [Self; 6] = [
+        Self::FiveHour,
+        Self::Weekly,
+        Self::MaxConcurrent,
+        Self::EntitlementUnknown,
+        Self::Other,
+        Self::None,
+    ];
+
+    /// The `cause` label.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::FiveHour => "five_hour",
+            Self::Weekly => "weekly",
+            Self::MaxConcurrent => "max_concurrent",
+            Self::EntitlementUnknown => "entitlement_unknown",
+            Self::Other => "other",
+            Self::None => "none",
+        }
+    }
+
+    /// The cause of a gate decision on `window`.
+    pub fn of_window(window: ah_credentials::admission::GatingWindow) -> Self {
+        match window {
+            ah_credentials::admission::GatingWindow::FiveHour => Self::FiveHour,
+            ah_credentials::admission::GatingWindow::Weekly => Self::Weekly,
+        }
+    }
+
+    /// The cause of a deferred opening from its wait's `cause`
+    /// ([`ah_credentials::ADMISSION_DEFERRED_CAUSE`],
+    /// [`ah_credentials::WEEKLY_ADMISSION_DEFERRED_CAUSE`]).
+    pub fn of_deferral(cause: &str) -> Self {
+        if cause == ah_credentials::ADMISSION_DEFERRED_CAUSE {
+            Self::FiveHour
+        } else if cause == ah_credentials::WEEKLY_ADMISSION_DEFERRED_CAUSE {
+            Self::Weekly
+        } else {
+            Self::Other
         }
     }
 }
@@ -904,6 +1056,30 @@ pub struct BindingDecision {
     /// ([`ResetOrderFacts::outcome`]); `NotApplicable` unless the ranking
     /// that produced it measured it ([`Self::with_reset_order`]).
     pub reset_order: ResetOrderOutcome,
+    /// How the admission stage passed the account (`None`: the stage did not
+    /// rank it: a named, affinity or hint binding, the load fallback).
+    pub admission: Option<SlotAdmission>,
+    /// The account's live sessions and its cap in force when it was bound,
+    /// when the site that built the decision read them ([`Self::with_load`]).
+    pub load: Option<AccountLoad>,
+}
+
+/// An account's live sessions and the concurrency cap in force for it at one
+/// binding (OBS-AREQ17: `account_over_cap_bindings_total`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AccountLoad {
+    /// Live sessions bound to it before this binding.
+    pub live: u32,
+    /// The cap in force: the bound the admission stage applied, else the
+    /// configured `max-concurrent-per-account`.
+    pub cap: u32,
+}
+
+impl AccountLoad {
+    /// Whether the account was already at or above its cap.
+    pub fn at_or_over_cap(self) -> bool {
+        self.live >= self.cap
+    }
 }
 
 impl BindingDecision {
@@ -914,6 +1090,8 @@ impl BindingDecision {
             reset_ordering_decided: ranked.reset_ordering_decided,
             weekly_expiry: ranked.weekly_expiry,
             reset_order: ResetOrderOutcome::NotApplicable,
+            admission: ranked.admission,
+            load: None,
         }
     }
 
@@ -937,6 +1115,67 @@ impl BindingDecision {
             reset_ordering_decided: false,
             weekly_expiry,
             reset_order: ResetOrderOutcome::NotApplicable,
+            admission: None,
+            load: None,
+        }
+    }
+
+    /// This decision with the account's `load` at the binding.
+    pub fn with_load(self, load: AccountLoad) -> Self {
+        Self {
+            load: Some(load),
+            ..self
+        }
+    }
+
+    /// The admission decision this binding records
+    /// (`admission_decisions_total`, `specs/Remote-LLM-Proxy.md` § Selection
+    /// and admission counters), or `None` for a binding made without admission
+    /// (`MAS-INV5`: named, affinity and associated bindings; a switch is no
+    /// opening) and for one of a ranking without the stage.
+    ///
+    /// - `five_hour_override`: `overridden`, with the window whose gate denied
+    ///   the account.
+    /// - `load_fallback`: `overridden`; the cause is `max_concurrent` when the
+    ///   account was at or above its cap (the path on which the cap is not
+    ///   enforced), `other` otherwise (every candidate was backed off or
+    ///   limited).
+    /// - `policy` and `only_account`: the account's own gate outcome:
+    ///   `admitted` (cause `none`) or `unavailable` (cause its window).
+    pub fn admission_decision(&self) -> Option<(AdmissionDecision, AdmissionCause)> {
+        match self.reason {
+            SelectionReason::Named
+            | SelectionReason::SessionAffinity
+            | SelectionReason::NativeSessionAffinity
+            | SelectionReason::AssociatedAccount
+            | SelectionReason::Switched => None,
+            SelectionReason::FiveHourOverride => Some((
+                AdmissionDecision::Overridden,
+                self.admission.map_or(AdmissionCause::Other, |a| {
+                    AdmissionCause::of_window(a.window())
+                }),
+            )),
+            SelectionReason::LoadFallback => Some((
+                AdmissionDecision::Overridden,
+                if self.load.is_some_and(AccountLoad::at_or_over_cap) {
+                    AdmissionCause::MaxConcurrent
+                } else {
+                    AdmissionCause::Other
+                },
+            )),
+            SelectionReason::Policy | SelectionReason::OnlyAccount => match self.admission? {
+                SlotAdmission::Admitted { .. } => {
+                    Some((AdmissionDecision::Admitted, AdmissionCause::None))
+                }
+                SlotAdmission::Unavailable { window, .. } => Some((
+                    AdmissionDecision::Unavailable,
+                    AdmissionCause::of_window(window),
+                )),
+                SlotAdmission::Overridden { window, .. } => Some((
+                    AdmissionDecision::Overridden,
+                    AdmissionCause::of_window(window),
+                )),
+            },
         }
     }
 
@@ -1109,6 +1348,7 @@ fn explain(
         deferred: notes.deferred,
         gate_states: notes.gate_states,
         reset_order: notes.reset_order,
+        bounds: notes.bounds,
     })
 }
 
@@ -1247,6 +1487,7 @@ fn rank_candidates(
                 if first_pass {
                     denied.extend(selection.denied.iter().map(|(name, _)| name.clone()));
                     bounds.extend(selection.bounds.iter().cloned());
+                    notes.bounds = selection.bounds.clone();
                     notes.gate_states = selection.gate_states.clone();
                 }
                 if let Some(wait) = selection.deferred {

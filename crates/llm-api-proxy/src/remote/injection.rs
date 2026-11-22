@@ -128,7 +128,7 @@ use futures::future::BoxFuture;
 
 use super::capture::{AccountEventLine, CaptureSession, CaptureSessionRequest, CaptureSessions};
 use super::selection::{
-    BACKOFF_WITHOUT_RESET, BindingDecision, LimitBook, OrderInputs, SelectionReason,
+    AccountLoad, BACKOFF_WITHOUT_RESET, BindingDecision, LimitBook, OrderInputs, SelectionReason,
     SelectionSettings, candidate_order_admitted, candidate_order_explained, replay_bound,
 };
 use super::switch_coordinator::{PassOnCause, SwitchReason};
@@ -1434,6 +1434,8 @@ enum Ranked {
     Named {
         config: CredentialsConfig,
         account: Box<Account>,
+        /// Its live sessions on this host and its cap in force (OBS-AREQ17).
+        load: AccountLoad,
     },
     /// The accounts to try, in order, each with why.
     Order {
@@ -1737,7 +1739,11 @@ impl RegistryCredentialSource {
     ) -> Result<SelectedCredential, InjectionError> {
         let agent = request.agent;
         let (config, order) = match self.ranked(request, book, true).await? {
-            Ranked::Named { config, account } => {
+            Ranked::Named {
+                config,
+                account,
+                load,
+            } => {
                 // A named account is ranked by nobody, but its weekly window
                 // is still the one the binding metric buckets by.
                 let weekly = ah_credentials::weekly_expiry(
@@ -1750,7 +1756,7 @@ impl RegistryCredentialSource {
                 let credential = self.resolve_account(config, *account).await?;
                 return Ok(SelectedCredential::new(
                     credential,
-                    BindingDecision::unranked(SelectionReason::Named, weekly),
+                    BindingDecision::unranked(SelectionReason::Named, weekly).with_load(load),
                 ));
             }
             Ranked::Order { config, order } => (config, order),
@@ -1842,9 +1848,20 @@ impl RegistryCredentialSource {
                 }
                 _ => {}
             }
+            // OBS-AREQ17: a named binding counts over the cap like any other.
+            let load = AccountLoad {
+                live: live_load(std::slice::from_ref(&account), &all, &request.live)
+                    .get(&account.name)
+                    .copied()
+                    .unwrap_or(0),
+                cap: book.bound(account.agent, &account.name).unwrap_or_else(|| {
+                    self.selection_settings().weights_for(&agent).max_concurrent_per_account
+                }),
+            };
             return Ok(Ranked::Named {
                 config,
                 account: Box::new(account),
+                load,
             });
         }
 
@@ -1942,6 +1959,9 @@ impl RegistryCredentialSource {
                 .map(|account| account.name.clone()),
         );
         let mut live = live_load(&agent_accounts, &all, &request.live);
+        // This host's own live sessions, before the other devices' load: what
+        // `account_live_sessions` exports, for the over-cap count (OBS-AREQ17).
+        let local_live = live.clone();
         add_other_devices_load(&mut live, &agent_accounts, view.as_ref(), now);
         // The operator's overdue-boost `N`, `τ` and `B` for this agent
         // (`MAS-AREQ7`); the per-account targets reach the candidates through
@@ -1968,6 +1988,7 @@ impl RegistryCredentialSource {
         // The reset ordering's population at this opening (OBS-AREQ17): only
         // the admission-gated ranking of an opening measures it.
         let mut reset_order = super::selection::ResetOrderFacts::default();
+        let mut bounds: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
         let order = if gated {
             let admission = ah_credentials::AdmissionInputs {
                 gate_states: book.gate_states(
@@ -1989,9 +2010,12 @@ impl RegistryCredentialSource {
             };
             let admitted = candidate_order_admitted(&inputs, &admission)
                 .map_err(|error| policy_error(error.to_string()))?;
-            book.store_gate_states(&admitted.gate_states, |name| {
+            let agent_of = |name: &str| {
                 agent_accounts.iter().find(|account| account.name == name).map(|a| a.agent)
-            });
+            };
+            book.store_gate_states(&admitted.gate_states, agent_of);
+            book.store_bounds(&admitted.bounds, agent_of);
+            bounds.extend(admitted.bounds.iter().cloned());
             if let Some(wait) = admitted.deferred {
                 return Err(InjectionError::AdmissionDeferred {
                     agent: agent.cli_arg().to_string(),
@@ -2031,9 +2055,17 @@ impl RegistryCredentialSource {
                     .iter()
                     .find(|account| account.name == ranked.name)
                     .map(|account| {
+                        let load = AccountLoad {
+                            live: local_live.get(&account.name).copied().unwrap_or(0),
+                            cap: bounds
+                                .get(&account.name)
+                                .copied()
+                                .or_else(|| book.bound(account.agent, &account.name))
+                                .unwrap_or(weights.max_concurrent_per_account),
+                        };
                         (
                             account.clone(),
-                            BindingDecision::of_admitted(&ranked, &reset_order),
+                            BindingDecision::of_admitted(&ranked, &reset_order).with_load(load),
                         )
                     })
             })
@@ -2994,7 +3026,38 @@ impl RemoteAccounts {
             strategy: request.strategy(),
             recency: self.sessions.last_used_by_account(),
         };
-        self.source.select(&selection, &self.book).await
+        let selected = self.source.select(&selection, &self.book).await;
+        self.record_admission(agent, request.account.is_some(), &selected);
+        selected
+    }
+
+    /// Count the admission decision of one capture-session opening of `agent`
+    /// (OBS-AREQ17, `admission_decisions_total`): the decision of the account
+    /// it bound ([`BindingDecision::admission_decision`]), `deferred` for the
+    /// `409` wait, `denied` for an unnamed opening refused otherwise. A named
+    /// opening is bound (or refused) without admission (`MAS-INV5`) and counts
+    /// nothing; so do affinity and associated bindings.
+    fn record_admission(
+        &self,
+        agent: AgentSoftware,
+        named: bool,
+        selected: &Result<SelectedCredential, InjectionError>,
+    ) {
+        use super::selection::{AdmissionCause, AdmissionDecision};
+        let decision = match selected {
+            Ok(selected) => selected.decision.admission_decision(),
+            Err(InjectionError::AdmissionDeferred { cause, .. }) => Some((
+                AdmissionDecision::Deferred,
+                AdmissionCause::of_deferral(cause),
+            )),
+            // An opening whose candidates are all at the cap is bound by the
+            // load fallback, so no refusal is the cap's in today's code.
+            Err(_) if !named => Some((AdmissionDecision::Denied, AdmissionCause::Other)),
+            Err(_) => None,
+        };
+        if let Some((decision, cause)) = decision {
+            self.selection_counters.record_admission(agent.cli_arg(), decision, cause);
+        }
     }
 
     /// Count a new binding of `credential`'s account (`MAS-AREQ7`) and record
@@ -3014,6 +3077,11 @@ impl RemoteAccounts {
         // agent as `account_bindings_total`, so the four outcomes add up to it.
         self.selection_counters
             .record_reset_order(agent.cli_arg(), decision.reset_order);
+        // OBS-AREQ17 item 2: a binding made while the account already held as
+        // many live sessions as its cap, by the binding's reason.
+        if decision.load.is_some_and(AccountLoad::at_or_over_cap) {
+            self.selection_counters.record_over_cap(agent.cli_arg(), decision.reason);
+        }
         let Some(dir) = self.source.health_store() else {
             return;
         };

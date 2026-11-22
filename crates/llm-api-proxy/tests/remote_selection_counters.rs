@@ -36,8 +36,8 @@ use chrono::{DateTime, Utc};
 use llm_api_proxy::admin::PrometheusText;
 use llm_api_proxy::remote::observability::{SelectionCounters, render_selection_counters};
 use llm_api_proxy::remote::selection::{
-    AdmittedOrder, BindingDecision, LimitBook, OrderInputs, ResetOrderOutcome, SelectionReason,
-    SelectionSettings, candidate_order_admitted,
+    AccountLoad, AdmissionCause, AdmissionDecision, AdmittedOrder, BindingDecision, LimitBook,
+    OrderInputs, ResetOrderOutcome, SelectionReason, SelectionSettings, candidate_order_admitted,
 };
 
 #[path = "support/remote_proxy.rs"]
@@ -70,6 +70,9 @@ struct Spec {
     weekly_reset_secs: i64,
     /// Live sessions bound to it.
     live: u32,
+    /// Whether the limit book read its windows (an unread account's gate
+    /// cannot decide).
+    read: bool,
 }
 
 impl Spec {
@@ -82,7 +85,15 @@ impl Spec {
             weekly_used,
             weekly_reset_secs,
             live: 0,
+            read: true,
         }
+    }
+
+    /// An account whose windows the limit book never read.
+    const fn unread(name: &'static str) -> Self {
+        let mut spec = Self::weekly(name, 0, 0);
+        spec.read = false;
+        spec
     }
 
     const fn live(mut self, live: u32) -> Self {
@@ -104,12 +115,20 @@ struct Fleet {
     accounts: Vec<Account>,
     book: LimitBook,
     live: LiveSessionCounts,
+    /// The configured `max-concurrent-per-account`.
+    cap: u32,
 }
 
 impl Fleet {
+    /// This fleet with a configured cap of `cap`.
+    fn with_cap(mut self, cap: u32) -> Self {
+        self.cap = cap;
+        self
+    }
+
     fn record(specs: &[Spec]) -> Self {
         let book = LimitBook::default();
-        for spec in specs {
+        for spec in specs.iter().filter(|spec| spec.read) {
             let five_reset = (NOW_SECS + spec.five_reset_secs).to_string();
             let weekly_reset = (NOW_SECS + spec.weekly_reset_secs).to_string();
             let five_used = format!("{:.2}", f64::from(spec.five_used) / 100.0);
@@ -149,14 +168,20 @@ impl Fleet {
                 .collect(),
             book,
             live: specs.iter().map(|spec| (spec.name.to_string(), spec.live)).collect(),
+            cap: FLEET_CAP,
         }
     }
 
     /// The order the listener's admission-gated selection gives an opening on
     /// this fleet, with the hints `hints` sets.
     fn open(&self, hints: Hints<'_>) -> AdmittedOrder {
+        self.open_as(hints, LaunchClass::Interactive)
+    }
+
+    /// [`Fleet::open`] for an opening of launch class `class`.
+    fn open_as(&self, hints: Hints<'_>, class: LaunchClass) -> AdmittedOrder {
         let weights: PolicyWeights = SelectionSettings {
-            max_concurrent_per_account: FLEET_CAP,
+            max_concurrent_per_account: self.cap,
             ..SelectionSettings::default()
         }
         .weights();
@@ -168,7 +193,7 @@ impl Fleet {
         let admission = AdmissionInputs {
             // As the listener passes it (`RemoteAccounts::ranked`).
             no_telemetry_cap: Some(ah_credentials::SHIPPED_MAX_CONCURRENT_PER_ACCOUNT),
-            ..AdmissionInputs::new(LaunchClass::Interactive)
+            ..AdmissionInputs::new(class)
         };
         candidate_order_admitted(
             &OrderInputs {
@@ -404,6 +429,188 @@ fn test_reset_order_blocked_and_other() {
     );
 }
 
+/// The decision an opening's first account records, with the load the
+/// listener attaches (`RemoteAccounts::ranked`: the account's live sessions
+/// and the bound the admission stage applied, else the configured cap).
+fn recorded(fleet: &Fleet, order: &AdmittedOrder) -> Option<(AdmissionDecision, AdmissionCause)> {
+    let first = order.ranked.first().expect("a candidate");
+    let cap = order
+        .bounds
+        .iter()
+        .find(|(name, _)| *name == first.name)
+        .map_or(fleet.cap, |(_, bound)| *bound);
+    let live = fleet.live.get(&first.name).copied().unwrap_or(0);
+    BindingDecision::of_admitted(first, &order.reset_order)
+        .with_load(AccountLoad { live, cap })
+        .admission_decision()
+}
+
+/// `test_admission_decisions_by_decision_and_cause` (EWS11 T5), on the
+/// production admission-gated ranking: an admitted opening records
+/// (admitted, none); an account whose gate cannot read its window
+/// (unavailable, five_hour); an interactive opening nothing admits
+/// (overridden, five_hour); the same opening of an automated launch waits,
+/// and its wait's cause is five_hour; an opening whose candidates are all at
+/// their cap is bound by the load fallback (overridden, max_concurrent); a
+/// named, affinity or associated binding records nothing. The listener-side
+/// recording (one count per opening, named openings and switches excluded,
+/// denied) runs end to end in `test_admission_and_cap_counters_end_to_end`.
+///
+/// Falsified by recording a decision with the wrong cause, or counting a
+/// named or affinity binding (MUT M5).
+#[test]
+fn test_admission_decisions_by_decision_and_cause() {
+    // Admitted.
+    let fleet = Fleet::record(&two_apart());
+    let order = fleet.open(Hints::default());
+    assert_eq!(
+        recorded(&fleet, &order),
+        Some((AdmissionDecision::Admitted, AdmissionCause::None))
+    );
+
+    // Unavailable: no window read, the gate cannot decide.
+    let fleet = Fleet::record(&[Spec::unread("account-A")]);
+    let order = fleet.open(Hints::default());
+    assert_eq!(
+        recorded(&fleet, &order),
+        Some((AdmissionDecision::Unavailable, AdmissionCause::FiveHour)),
+        "{:?}",
+        order.ranked
+    );
+
+    // Nothing admits: every account has spent 95% of its 5-hour window with
+    // 4 h left and holds a live session.
+    let denied_all = Fleet::record(&[
+        Spec::weekly("account-A", 50, 24 * HOUR).five_hour(95, 4 * HOUR).live(1),
+        Spec::weekly("account-B", 50, 96 * HOUR).five_hour(95, 4 * HOUR).live(1),
+    ]);
+    let order = denied_all.open(Hints::default());
+    assert_eq!(order.ranked[0].reason, SelectionReason::FiveHourOverride);
+    assert_eq!(
+        recorded(&denied_all, &order),
+        Some((AdmissionDecision::Overridden, AdmissionCause::FiveHour))
+    );
+    let waiting = denied_all.open_as(Hints::default(), LaunchClass::Automated);
+    let wait = waiting.deferred.expect("an automated opening waits");
+    assert_eq!(
+        AdmissionCause::of_deferral(wait.cause),
+        AdmissionCause::FiveHour
+    );
+    assert_eq!(
+        AdmissionCause::of_deferral(ah_credentials::WEEKLY_ADMISSION_DEFERRED_CAUSE),
+        AdmissionCause::Weekly
+    );
+
+    // Every candidate at its cap (2, which the gate admits two sessions
+    // under): the load fallback binds over it.
+    let full = Fleet::record(&[
+        Spec::weekly("account-A", 50, 24 * HOUR).live(2),
+        Spec::weekly("account-B", 50, 96 * HOUR).live(2),
+    ])
+    .with_cap(2);
+    let order = full.open(Hints::default());
+    assert_eq!(order.ranked[0].reason, SelectionReason::LoadFallback);
+    assert_eq!(
+        recorded(&full, &order),
+        Some((AdmissionDecision::Overridden, AdmissionCause::MaxConcurrent))
+    );
+    // A load fallback below the cap (every candidate limited or backed off)
+    // is overridden for another cause.
+    let below = BindingDecision::of(&order.ranked[0]).with_load(AccountLoad { live: 3, cap: 25 });
+    assert_eq!(
+        below.admission_decision(),
+        Some((AdmissionDecision::Overridden, AdmissionCause::Other))
+    );
+
+    // Bindings made without admission record nothing.
+    let fleet = Fleet::record(&two_apart());
+    for hints in [
+        Hints {
+            session_affinity: Some("account-B"),
+            ..Hints::default()
+        },
+        Hints {
+            native_session_affinity: Some("account-B"),
+            ..Hints::default()
+        },
+        Hints {
+            associated_account: Some("account-B"),
+            ..Hints::default()
+        },
+    ] {
+        let order = fleet.open(hints);
+        assert_eq!(recorded(&fleet, &order), None, "{:?}", order.ranked[0]);
+    }
+    assert_eq!(
+        BindingDecision::unranked(SelectionReason::Named, None)
+            .with_load(AccountLoad { live: 0, cap: 2 })
+            .admission_decision(),
+        None
+    );
+}
+
+/// `test_cap_gauge_and_over_cap_bindings` (EWS11 T6), on the production
+/// ranking: the bound the admission stage reports per account is the
+/// configured cap for an account its gate decided and the shipped cap of 2
+/// for one it could not (the fail-safe, `OD-10`): the value the cap gauge
+/// exports. A binding at or above the cap is over it, one below is not. The
+/// live counts by reason run end to end in
+/// `test_admission_and_cap_counters_end_to_end`.
+///
+/// Falsified by comparing strictly above the cap (MUT M6).
+#[test]
+fn test_cap_gauge_and_over_cap_bindings() {
+    let fleet = Fleet::record(&[
+        Spec::weekly("account-A", 50, 24 * HOUR),
+        Spec::unread("account-B"),
+    ]);
+    let order = fleet.open(Hints::default());
+    let bound = |name: &str| {
+        order
+            .bounds
+            .iter()
+            .find(|(bound_name, _)| bound_name == name)
+            .map(|(_, bound)| *bound)
+    };
+    assert_eq!(bound("account-A"), Some(FLEET_CAP), "{:?}", order.bounds);
+    assert_eq!(
+        bound("account-B"),
+        Some(ah_credentials::SHIPPED_MAX_CONCURRENT_PER_ACCOUNT),
+        "{:?}",
+        order.bounds
+    );
+
+    for (live, over) in [
+        (FLEET_CAP - 1, false),
+        (FLEET_CAP, true),
+        (FLEET_CAP + 13, true),
+    ] {
+        assert_eq!(
+            AccountLoad {
+                live,
+                cap: FLEET_CAP
+            }
+            .at_or_over_cap(),
+            over,
+            "{live} live against a cap of {FLEET_CAP}"
+        );
+    }
+
+    // The limit book keeps the latest bound of each account, which the gauge
+    // reads; an account no selection weighed has none.
+    let book = LimitBook::default();
+    book.store_bounds(&order.bounds, |_| Some(AgentSoftware::Claude));
+    assert_eq!(
+        book.bound(AgentSoftware::Claude, "account-A"),
+        Some(FLEET_CAP)
+    );
+    assert_eq!(book.bound(AgentSoftware::Claude, "account-C"), None);
+    book.store_bounds(&[("account-A".to_string(), 2)], |_| {
+        Some(AgentSoftware::Claude)
+    });
+    assert_eq!(book.bound(AgentSoftware::Claude, "account-A"), Some(2));
+}
+
 // ---------------------------------------------------------------------------
 // The exposition of the counters (T9, T10: the reset-order family)
 // ---------------------------------------------------------------------------
@@ -496,6 +703,65 @@ fn test_selection_counters_exported_at_zero_before_the_first_event() {
     counters.record_reset_order("goose", ResetOrderOutcome::Other);
     let grown = samples(&render(&counters), RESET_ORDER);
     assert_eq!(grown.len(), 3 * ResetOrderOutcome::ALL.len(), "{grown:?}");
+
+    // The admission and over-cap families: the whole closed sets of every
+    // known agent, at 0 until counted (every decision x cause pair).
+    let text = render(&counters);
+    let admission = samples(&text, "ah_llm_proxy_admission_decisions_total");
+    assert_eq!(
+        admission.len(),
+        3 * AdmissionDecision::ALL.len() * AdmissionCause::ALL.len(),
+        "{admission:?}"
+    );
+    for agent in ["claude", "codex", "goose"] {
+        for decision in AdmissionDecision::ALL {
+            for cause in AdmissionCause::ALL {
+                assert!(
+                    admission.iter().any(|(labels, value)| labels["agent"] == agent
+                        && labels["decision"] == decision.as_str()
+                        && labels["cause"] == cause.as_str()
+                        && *value == 0.0),
+                    "{agent}/{}/{} missing",
+                    decision.as_str(),
+                    cause.as_str()
+                );
+            }
+        }
+    }
+    let over_cap = samples(&text, "ah_llm_proxy_account_over_cap_bindings_total");
+    assert_eq!(
+        over_cap.len(),
+        3 * SelectionReason::ALL.len(),
+        "{over_cap:?}"
+    );
+    assert!(over_cap.iter().all(|(_, value)| *value == 0.0));
+    counters.record_admission("codex", AdmissionDecision::Deferred, AdmissionCause::Weekly);
+    counters.record_over_cap("codex", SelectionReason::LoadFallback);
+    let text = render(&counters);
+    let value = |family: &str, pairs: &[(&str, &str)]| {
+        samples(&text, family)
+            .into_iter()
+            .find(|(labels, _)| pairs.iter().all(|(name, v)| labels[*name] == *v))
+            .map(|(_, value)| value)
+    };
+    assert_eq!(
+        value(
+            "ah_llm_proxy_admission_decisions_total",
+            &[
+                ("agent", "codex"),
+                ("decision", "deferred"),
+                ("cause", "weekly")
+            ]
+        ),
+        Some(1.0)
+    );
+    assert_eq!(
+        value(
+            "ah_llm_proxy_account_over_cap_bindings_total",
+            &[("agent", "codex"), ("reason", "load_fallback")]
+        ),
+        Some(1.0)
+    );
 }
 
 /// `test_selection_counter_labels_are_bounded` (EWS11 T10, OBS-AREQ17 item 5,
@@ -517,6 +783,42 @@ fn test_selection_counter_labels_are_bounded() {
         let names: Vec<&str> = labels.keys().map(String::as_str).collect();
         assert_eq!(names, ["agent", "outcome"], "{labels:?}");
         assert!(closed.contains(labels["outcome"].as_str()), "{labels:?}");
+    }
+
+    // The admission and over-cap families: exactly their labels, every value
+    // in its closed set.
+    for decision in AdmissionDecision::ALL {
+        for cause in AdmissionCause::ALL {
+            counters.record_admission("claude", decision, cause);
+        }
+    }
+    for reason in SelectionReason::ALL {
+        counters.record_over_cap("claude", reason);
+    }
+    let text = render(&counters);
+    let decisions: HashSet<&str> = AdmissionDecision::ALL.iter().map(|d| d.as_str()).collect();
+    let causes: HashSet<&str> = AdmissionCause::ALL.iter().map(|c| c.as_str()).collect();
+    let admission = samples(&text, "ah_llm_proxy_admission_decisions_total");
+    assert_eq!(admission.len(), decisions.len() * causes.len());
+    for (labels, _) in &admission {
+        let names: BTreeMap<&str, ()> = labels.keys().map(|k| (k.as_str(), ())).collect();
+        assert_eq!(
+            names.keys().copied().collect::<Vec<_>>(),
+            ["agent", "cause", "decision"],
+            "{labels:?}"
+        );
+        assert!(
+            decisions.contains(labels["decision"].as_str())
+                && causes.contains(labels["cause"].as_str())
+        );
+    }
+    let reasons: HashSet<&str> = SelectionReason::ALL.iter().map(|r| r.as_str()).collect();
+    let over_cap = samples(&text, "ah_llm_proxy_account_over_cap_bindings_total");
+    assert_eq!(over_cap.len(), reasons.len());
+    for (labels, _) in &over_cap {
+        let names: Vec<&str> = labels.keys().map(String::as_str).collect();
+        assert_eq!(names, ["agent", "reason"], "{labels:?}");
+        assert!(reasons.contains(labels["reason"].as_str()), "{labels:?}");
     }
 }
 
@@ -623,18 +925,15 @@ fn per_agent(text: &str, family: &str) -> BTreeMap<String, f64> {
     sums
 }
 
-/// `test_reset_order_outcomes_partition_the_bindings` (EWS11 T1, OBS-AREQ17
-/// item 5), with T9 on the live exposition: before any session every agent the
-/// registry holds is exported at 0 for every outcome; after a recorded binding
-/// set (named, session-affinity and unnamed openings on a fleet whose weekly
-/// resets the ordering tells apart), per agent, `earliest + blocked + other +
-/// not_applicable` equals the bindings `account_bindings_total` counted.
-///
-/// Falsified by skipping the reset-order count on one binding path (MUT M1),
-/// and (the zero series) by creating a series at its first increment (MUT M9).
-#[tokio::test]
-async fn test_reset_order_outcomes_partition_the_bindings() {
-    let mut log = TestLog::new("test_reset_order_outcomes_partition_the_bindings");
+/// The expositions before and after the recorded binding set every
+/// end-to-end test reads: a real `serve-remote` with Claude `account-A` and
+/// `account-B` (the shipped cap of 2) and Codex `account-C`; then two named
+/// openings (which bring both weekly windows into the limit book), 20 unnamed
+/// openings each of a new AH session, two reopenings of the first (session
+/// affinity), one named opening of an account the host does not have
+/// (refused, without admission) and one unnamed opening of an agent no
+/// account serves (refused: `denied`).
+async fn recorded_fleet(log: &mut TestLog, run: &str) -> (String, String) {
     let work = tempfile::tempdir().expect("tempdir");
     let provider = weekly_provider(work.path()).await;
     let mut setup = ProxySetup::bare(work.path()).with_provider(&provider);
@@ -667,18 +966,10 @@ async fn test_reset_order_outcomes_partition_the_bindings() {
         "--admin-auth".to_string(),
         format!("token-hashes:{}", hashes.display()),
     ]);
-    let proxy = setup.start(&mut log, "selmetrics").await;
+    let proxy = setup.start(log, run).await;
     let ca_pem = setup.ca_pem();
 
-    // T9: before any session, both agents of the registry at 0.
     let before = scrape(&proxy, &ca_pem).await;
-    let zero = samples(&before, RESET_ORDER);
-    log.check(
-        zero.len() == 2 * ResetOrderOutcome::ALL.len() && zero.iter().all(|(_, v)| *v == 0.0),
-        format!("every outcome of claude and codex at 0 before a binding: {zero:?}"),
-    );
-
-    // The weekly windows reach the limit book through named sessions.
     for (name, _, _) in E2E_CLAUDE {
         open_and_use(
             &proxy,
@@ -687,8 +978,6 @@ async fn test_reset_order_outcomes_partition_the_bindings() {
         )
         .await;
     }
-    // Unnamed openings, each a new AH session; then a reopened AH session
-    // (session affinity, decision Q34).
     for index in 0..20 {
         open_and_use(
             &proxy,
@@ -705,17 +994,75 @@ async fn test_reset_order_outcomes_partition_the_bindings() {
         )
         .await;
     }
-
+    for (body, what) in [
+        (
+            serde_json::json!({ "ah_session_id": "named-missing", "agent": "claude", "account": "account-Z" }),
+            "a named account the host does not have",
+        ),
+        (
+            serde_json::json!({ "ah_session_id": "no-account", "agent": "goose" }),
+            "an agent no account serves",
+        ),
+    ] {
+        let response = open_capture_session(proxy.addr(), &ca_pem, VALID_TOKEN, &body).await;
+        log.check(
+            response.status >= 400,
+            format!(
+                "{what} is refused: {} {}",
+                response.status,
+                response.body_text()
+            ),
+        );
+    }
     let after = scrape(&proxy, &ca_pem).await;
     log.line(format!("metrics after:\n{after}"));
-    let bindings = per_agent(&after, "ah_llm_proxy_account_bindings_total");
+    (before, after)
+}
+
+/// The sum of `family`'s samples whose labels include every pair of `with`.
+fn total(text: &str, family: &str, with: &[(&str, &str)]) -> f64 {
+    samples(text, family)
+        .into_iter()
+        .filter(|(labels, _)| {
+            with.iter()
+                .all(|(name, value)| labels.get(*name).map(String::as_str) == Some(*value))
+        })
+        .map(|(_, value)| value)
+        .sum()
+}
+
+const BINDINGS: &str = "ah_llm_proxy_account_bindings_total";
+const ADMISSION: &str = "ah_llm_proxy_admission_decisions_total";
+const OVER_CAP: &str = "ah_llm_proxy_account_over_cap_bindings_total";
+const CAP: &str = "ah_llm_proxy_account_max_concurrent_sessions";
+
+/// `test_reset_order_outcomes_partition_the_bindings` (EWS11 T1, OBS-AREQ17
+/// item 5), with T9 on the live exposition: before any session every agent the
+/// registry holds is exported at 0 for every outcome; after the recorded
+/// binding set ([`recorded_fleet`]), per agent, `earliest + blocked + other +
+/// not_applicable` equals the bindings `account_bindings_total` counted.
+///
+/// Falsified by skipping the reset-order count on one binding path (MUT M1),
+/// and (the zero series) by creating a series at its first increment (MUT M9).
+#[tokio::test]
+async fn test_reset_order_outcomes_partition_the_bindings() {
+    let mut log = TestLog::new("test_reset_order_outcomes_partition_the_bindings");
+    let (before, after) = recorded_fleet(&mut log, "selmetrics-t1").await;
+
+    let zero = samples(&before, RESET_ORDER);
+    log.check(
+        zero.len() == 2 * ResetOrderOutcome::ALL.len() && zero.iter().all(|(_, v)| *v == 0.0),
+        format!("every outcome of claude and codex at 0 before a binding: {zero:?}"),
+    );
+
+    let bindings = per_agent(&after, BINDINGS);
     let reset_order = per_agent(&after, RESET_ORDER);
     let outcome = |name: &str| {
-        samples(&after, RESET_ORDER)
-            .into_iter()
-            .filter(|(labels, _)| labels["agent"] == "claude" && labels["outcome"] == name)
-            .map(|(_, value)| value)
-            .sum::<f64>()
+        total(
+            &after,
+            RESET_ORDER,
+            &[("agent", "claude"), ("outcome", name)],
+        )
     };
     // Vacuity guard: 24 Claude bindings, of which named and affinity ones
     // (not applicable) and measured ones.
@@ -742,5 +1089,115 @@ async fn test_reset_order_outcomes_partition_the_bindings() {
     log.check(
         reset_order.get("codex") == Some(&0.0),
         format!("codex keeps its zero series: {reset_order:?}"),
+    );
+}
+
+/// `test_admission_and_cap_counters_end_to_end` (EWS11 T5, T6 and T9 through
+/// the listener): before any opening every decision x cause pair and every
+/// over-cap reason of both registry agents is at 0 and the cap gauge shows
+/// the configured cap of every account; after the recorded binding set
+/// ([`recorded_fleet`]) each of the 20 unnamed openings counts one decision
+/// and nothing else does (named, affinity and refused named openings count
+/// none); each decision agrees with the binding reasons
+/// `account_bindings_total` counted (admitted = policy + only_account,
+/// overridden five_hour = five_hour_override, overridden max_concurrent =
+/// load_fallback, all of them over the shipped cap of 2); the opening of an
+/// agent no account serves is `denied`; every `load_fallback` binding and both
+/// affinity reopenings (of an account far over its cap) count over the cap,
+/// and the named bindings (made on idle accounts) do not.
+///
+/// Falsified by counting a named or affinity opening (MUT M5), or by
+/// comparing strictly above the cap (MUT M6).
+#[tokio::test]
+async fn test_admission_and_cap_counters_end_to_end() {
+    let mut log = TestLog::new("test_admission_and_cap_counters_end_to_end");
+    let (before, after) = recorded_fleet(&mut log, "selmetrics-t5").await;
+
+    // T9 for these families: the whole closed sets, at 0.
+    let zero = samples(&before, ADMISSION);
+    log.check(
+        zero.len() == 2 * AdmissionDecision::ALL.len() * AdmissionCause::ALL.len()
+            && zero.iter().all(|(_, v)| *v == 0.0),
+        format!(
+            "every decision x cause of claude and codex at 0: {} series",
+            zero.len()
+        ),
+    );
+    let zero = samples(&before, OVER_CAP);
+    log.check(
+        zero.len() == 2 * SelectionReason::ALL.len() && zero.iter().all(|(_, v)| *v == 0.0),
+        format!("every over-cap reason of claude and codex at 0: {zero:?}"),
+    );
+    let caps = samples(&before, CAP);
+    log.check(
+        caps.len() == 3 && caps.iter().all(|(_, v)| *v == 2.0),
+        format!("the configured cap of the three accounts: {caps:?}"),
+    );
+
+    let claude = |family: &str, with: &[(&str, &str)]| {
+        let mut with = with.to_vec();
+        with.push(("agent", "claude"));
+        total(&after, family, &with)
+    };
+    let admitted = claude(ADMISSION, &[("decision", "admitted"), ("cause", "none")]);
+    let override_5h = claude(
+        ADMISSION,
+        &[("decision", "overridden"), ("cause", "five_hour")],
+    );
+    let fallback = claude(
+        ADMISSION,
+        &[("decision", "overridden"), ("cause", "max_concurrent")],
+    );
+    log.line(format!(
+        "admitted {admitted}, five-hour overrides {override_5h}, fallbacks {fallback}"
+    ));
+    log.check(
+        claude(ADMISSION, &[]) == 20.0,
+        "the 20 unnamed openings count one decision each, and nothing else counts",
+    );
+    log.check(
+        admitted
+            == claude(BINDINGS, &[("reason", "policy")])
+                + claude(BINDINGS, &[("reason", "only_account")]),
+        "admitted openings are the policy and only-account bindings",
+    );
+    log.check(
+        override_5h == claude(BINDINGS, &[("reason", "five_hour_override")]),
+        "five-hour overrides are the five_hour_override bindings",
+    );
+    log.check(
+        fallback == claude(BINDINGS, &[("reason", "load_fallback")]) && fallback >= 1.0,
+        "the load fallback over the cap is overridden for max_concurrent (vacuity: at least one)",
+    );
+    log.check(
+        total(
+            &after,
+            ADMISSION,
+            &[
+                ("agent", "goose"),
+                ("decision", "denied"),
+                ("cause", "other"),
+            ],
+        ) == 1.0,
+        "the opening of an agent no account serves is denied",
+    );
+
+    log.check(
+        claude(OVER_CAP, &[("reason", "load_fallback")])
+            == claude(BINDINGS, &[("reason", "load_fallback")]),
+        "every load-fallback binding (made at or over the cap) counts over the cap",
+    );
+    log.check(
+        claude(OVER_CAP, &[("reason", "session_affinity")]) == 2.0,
+        "both affinity reopenings bind an account over its cap",
+    );
+    log.check(
+        claude(OVER_CAP, &[("reason", "named")]) == 0.0,
+        "the named bindings were made on idle accounts",
+    );
+    let caps = samples(&after, CAP);
+    log.check(
+        caps.iter().all(|(_, v)| *v == 2.0),
+        format!("the cap in force stays the shipped cap: {caps:?}"),
     );
 }

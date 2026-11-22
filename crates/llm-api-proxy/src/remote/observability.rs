@@ -649,15 +649,28 @@ impl RemoteStatus {
         let statuses: Vec<AccountStatus> = by_id.into_values().collect();
         // OBS-AREQ17: every agent the proxy serves is exported at 0 for its
         // closed label sets before its first event.
+        let served = accounts.source.served_accounts().await;
         accounts.selection_counters.seed_agents(
-            accounts
-                .source
-                .served_accounts()
-                .await
+            served
                 .iter()
                 .map(|(agent, _)| agent.cli_arg().to_string())
                 .chain(statuses.iter().map(|status| status.agent.clone())),
         );
+        // The cap in force of every account served: the bound the admission
+        // stage applied at its latest selection, else the configured cap.
+        let settings = accounts.source.settings();
+        let mut caps: Vec<CapInForce> = served
+            .iter()
+            .map(|(agent, name)| CapInForce {
+                agent: agent.cli_arg().to_string(),
+                account: name.clone(),
+                cap: accounts
+                    .book
+                    .bound(*agent, name)
+                    .unwrap_or_else(|| settings.weights_for(agent).max_concurrent_per_account),
+            })
+            .collect();
+        caps.sort_by(|a, b| (&a.agent, &a.account).cmp(&(&b.agent, &b.account)));
         let loss = sources
             .loss
             .collect(&super::loss_metrics::LossInputs {
@@ -694,7 +707,10 @@ impl RemoteStatus {
             verifier: sources.verifier.clone(),
             cold_cache_loss: accounts.cold_cache.snapshot(),
             loss,
-            selection: accounts.selection_counters.snapshot(),
+            selection: SelectionSnapshot {
+                caps,
+                ..accounts.selection_counters.snapshot()
+            },
         }
     }
 }
@@ -781,7 +797,9 @@ pub fn render_cold_cache_loss(text: &mut PrometheusText, snapshot: &ColdCacheLos
 /// # Cardinality (LOSS-INV3)
 ///
 /// Labels are the agent, as `account_bindings_total` writes it, and closed
-/// sets: 4 reset-order series per agent. No session id, prompt, model or path.
+/// sets: per agent 4 reset-order, 30 admission and 9 over-cap series; the cap
+/// gauge has one series per account served. No session id, prompt, model or
+/// path.
 #[derive(Debug, Default)]
 pub struct SelectionCounters {
     inner: std::sync::Mutex<SelectionCounts>,
@@ -794,6 +812,17 @@ struct SelectionCounts {
     agents: std::collections::BTreeSet<String>,
     /// New bindings by (agent, reset-order outcome).
     reset_order: std::collections::BTreeMap<(String, super::selection::ResetOrderOutcome), u64>,
+    /// Openings by (agent, decision, cause).
+    admission: std::collections::BTreeMap<
+        (
+            String,
+            super::selection::AdmissionDecision,
+            super::selection::AdmissionCause,
+        ),
+        u64,
+    >,
+    /// Bindings over the cap by (agent, reason spelling).
+    over_cap: std::collections::BTreeMap<(String, &'static str), u64>,
 }
 
 impl SelectionCounters {
@@ -816,8 +845,33 @@ impl SelectionCounters {
         *count = count.saturating_add(1);
     }
 
+    /// Count one capture-session opening of `agent` decided as `decision`
+    /// for `cause` (`admission_decisions_total`).
+    pub fn record_admission(
+        &self,
+        agent: &str,
+        decision: super::selection::AdmissionDecision,
+        cause: super::selection::AdmissionCause,
+    ) {
+        let mut counts = self.counts();
+        counts.agents.insert(agent.to_string());
+        let count = counts.admission.entry((agent.to_string(), decision, cause)).or_insert(0);
+        *count = count.saturating_add(1);
+    }
+
+    /// Count one new binding of an account of `agent` that already held as many
+    /// live sessions as its cap, made for `reason`
+    /// (`account_over_cap_bindings_total`).
+    pub fn record_over_cap(&self, agent: &str, reason: super::selection::SelectionReason) {
+        let mut counts = self.counts();
+        counts.agents.insert(agent.to_string());
+        let count = counts.over_cap.entry((agent.to_string(), reason.as_str())).or_insert(0);
+        *count = count.saturating_add(1);
+    }
+
     /// The counters now, every known agent with its whole closed sets.
     pub fn snapshot(&self) -> SelectionSnapshot {
+        use super::selection::{AdmissionCause, AdmissionDecision, SelectionReason};
         let counts = self.counts();
         let reset_order = counts
             .agents
@@ -836,7 +890,46 @@ impl SelectionCounters {
                 })
             })
             .collect();
-        SelectionSnapshot { reset_order }
+        let admission = counts
+            .agents
+            .iter()
+            .flat_map(|agent| {
+                AdmissionDecision::ALL.into_iter().flat_map(move |decision| {
+                    AdmissionCause::ALL.into_iter().map(move |cause| (agent, decision, cause))
+                })
+            })
+            .map(|(agent, decision, cause)| AdmissionCount {
+                agent: agent.clone(),
+                decision: decision.as_str(),
+                cause: cause.as_str(),
+                count: counts
+                    .admission
+                    .get(&(agent.clone(), decision, cause))
+                    .copied()
+                    .unwrap_or(0),
+            })
+            .collect();
+        let over_cap = counts
+            .agents
+            .iter()
+            .flat_map(|agent| {
+                SelectionReason::ALL.into_iter().map(|reason| OverCapCount {
+                    agent: agent.clone(),
+                    reason: reason.as_str(),
+                    count: counts
+                        .over_cap
+                        .get(&(agent.clone(), reason.as_str()))
+                        .copied()
+                        .unwrap_or(0),
+                })
+            })
+            .collect();
+        SelectionSnapshot {
+            reset_order,
+            admission,
+            over_cap,
+            caps: Vec::new(),
+        }
     }
 }
 
@@ -845,6 +938,49 @@ impl SelectionCounters {
 pub struct SelectionSnapshot {
     /// `account_reset_order_bindings_total`, per agent and outcome.
     pub reset_order: Vec<ResetOrderCount>,
+    /// `admission_decisions_total`, per agent, decision and cause.
+    pub admission: Vec<AdmissionCount>,
+    /// `account_over_cap_bindings_total`, per agent and reason.
+    pub over_cap: Vec<OverCapCount>,
+    /// `account_max_concurrent_sessions`, per account served (filled by
+    /// [`RemoteStatus::collect`], which knows the accounts and the settings).
+    pub caps: Vec<CapInForce>,
+}
+
+/// The openings of one agent decided as one decision for one cause.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdmissionCount {
+    /// The opening's agent.
+    pub agent: String,
+    /// `admitted`, `denied`, `deferred`, `overridden` or `unavailable`.
+    pub decision: &'static str,
+    /// `five_hour`, `weekly`, `max_concurrent`, `entitlement_unknown`,
+    /// `other` or `none`.
+    pub cause: &'static str,
+    /// Openings since the start.
+    pub count: u64,
+}
+
+/// The bindings over the cap of one agent's accounts for one reason.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OverCapCount {
+    /// The bound account's agent.
+    pub agent: String,
+    /// The binding's reason (the `selection_reason` spelling).
+    pub reason: &'static str,
+    /// Bindings since the start.
+    pub count: u64,
+}
+
+/// The concurrency cap in force for one account.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CapInForce {
+    /// The account's agent.
+    pub agent: String,
+    /// The account's name, as every `account_*` family writes it.
+    pub account: String,
+    /// The most live sessions it may hold.
+    pub cap: u32,
 }
 
 /// The new bindings of one agent with one reset-order outcome.
@@ -862,6 +998,61 @@ pub struct ResetOrderCount {
 /// writes its `# HELP` and `# TYPE` lines even with no sample (no agent known
 /// yet), as every family of the exposition does.
 pub fn render_selection_counters(text: &mut PrometheusText, snapshot: &SelectionSnapshot) {
+    text.family(
+        "admission_decisions_total",
+        MetricKind::Counter,
+        "Capture-session openings that reached the admission stage, by decision (admitted, \
+         denied, deferred, overridden, unavailable) and cause (five_hour, weekly, \
+         max_concurrent, entitlement_unknown, other, none). Named, affinity and associated \
+         bindings are made without admission and not counted. No code path produces \
+         entitlement_unknown yet, nor denied with max_concurrent (the load fallback binds \
+         an opening whose candidates are all at the cap).",
+        snapshot.admission.iter().map(|count| {
+            (
+                vec![
+                    ("agent", count.agent.clone()),
+                    ("decision", count.decision.to_string()),
+                    ("cause", count.cause.to_string()),
+                ],
+                count.count as f64,
+            )
+        }),
+    );
+    // The `account` label is written exactly as every existing `account_*`
+    // family writes it, so `account_live_sessions > on (agent, account)` this
+    // gauge joins byte-equal (OBS-AREQ17 § 4.9 says "through the function the
+    // existing series use (hash_account_names honoured)"; no `/metrics` family
+    // hashes today, and a fleet-wide hash switch is a separate change).
+    text.family(
+        "account_max_concurrent_sessions",
+        MetricKind::Gauge,
+        "The concurrency cap in force for the account: the bound the admission stage applied \
+         at its latest selection, else the configured max-concurrent-per-account.",
+        snapshot.caps.iter().map(|cap| {
+            (
+                vec![
+                    ("agent", cap.agent.clone()),
+                    ("account", cap.account.clone()),
+                ],
+                f64::from(cap.cap),
+            )
+        }),
+    );
+    text.family(
+        "account_over_cap_bindings_total",
+        MetricKind::Counter,
+        "New capture-session bindings made while the account already held as many live \
+         sessions as its cap in force, or more, by the binding's reason.",
+        snapshot.over_cap.iter().map(|count| {
+            (
+                vec![
+                    ("agent", count.agent.clone()),
+                    ("reason", count.reason.to_string()),
+                ],
+                count.count as f64,
+            )
+        }),
+    );
     text.family(
         "account_reset_order_bindings_total",
         MetricKind::Counter,
@@ -1567,12 +1758,69 @@ mod tests {
         let others = |text: &str| -> Vec<String> {
             text.lines()
                 .filter(|line| {
-                    !line.starts_with("ah_llm_proxy_account_reset_order_bindings_total{")
+                    ![
+                        "ah_llm_proxy_account_reset_order_bindings_total{",
+                        "ah_llm_proxy_admission_decisions_total{",
+                        "ah_llm_proxy_account_over_cap_bindings_total{",
+                    ]
+                    .iter()
+                    .any(|family| line.starts_with(family))
                 })
                 .map(str::to_string)
                 .collect()
         };
         assert_eq!(others(&text), others(&plain));
+    }
+
+    /// EWS11 T11 (the admission, cap and over-cap families): described with no
+    /// sample, then exactly their closed sets (30 admission and 9 over-cap
+    /// series per agent, one cap series per account), the account label as
+    /// the other `account_*` families write it.
+    #[test]
+    fn the_admission_and_cap_families_have_their_closed_sets() {
+        let mut status = status();
+        let plain = render_metrics(&status);
+        for family in [
+            "admission_decisions_total counter",
+            "account_max_concurrent_sessions gauge",
+            "account_over_cap_bindings_total counter",
+        ] {
+            assert!(
+                plain.contains(&format!("# TYPE ah_llm_proxy_{family}")),
+                "{family}"
+            );
+        }
+        let counters = SelectionCounters::default();
+        counters.seed_agents(["claude".to_string()]);
+        status.selection = SelectionSnapshot {
+            caps: vec![CapInForce {
+                agent: "claude".to_string(),
+                account: "work".to_string(),
+                cap: 25,
+            }],
+            ..counters.snapshot()
+        };
+        let text = render_metrics(&status);
+        let count = |prefix: &str| text.lines().filter(|line| line.starts_with(prefix)).count();
+        assert_eq!(
+            count("ah_llm_proxy_admission_decisions_total{agent=\"claude\","),
+            30,
+            "{text}"
+        );
+        assert_eq!(
+            count("ah_llm_proxy_account_over_cap_bindings_total{agent=\"claude\","),
+            9,
+            "{text}"
+        );
+        assert!(
+            text.lines().any(|line| line
+                == "ah_llm_proxy_account_max_concurrent_sessions{agent=\"claude\",account=\"work\"} 25"),
+            "{text}"
+        );
+        // The same account label as `account_live_sessions`.
+        assert!(
+            text.contains("ah_llm_proxy_account_live_sessions{agent=\"claude\",account=\"work\"}")
+        );
     }
 
     #[test]

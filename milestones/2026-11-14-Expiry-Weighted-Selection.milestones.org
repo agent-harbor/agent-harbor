@@ -2645,10 +2645,11 @@
       (=cause= =five_hour= or =weekly= from the wait); =overridden= a binding as =five_hour_override= (=cause=
       the override's window) or a =load_fallback= binding of an account at or above its cap (=cause=
       =max_concurrent=); =unavailable= the bound account's admission =Unavailable= (=cause= its window);
-      =admitted= the bound account's =Admitted=, =cause= =none=; =denied= an opening refused with no account
-      and no wait (=cause= =max_concurrent= when every candidate past the hard exclusions was at its bound,
-      =other= otherwise). =entitlement_unknown= is in the closed set and exported at 0; no code path produces
-      it yet. 3 x 5 x 6 = 90 series at most.
+      =admitted= the bound account's =Admitted=, =cause= =none=; =denied= an unnamed opening refused with no
+      account and no wait (=cause= =max_concurrent= when every candidate past the hard exclusions was at its
+      bound, =other= otherwise). =entitlement_unknown=, and =denied= with =max_concurrent= (the load fallback
+      binds an opening whose candidates are all at the cap), are in the closed set and exported at 0; no code
+      path produces them yet. 3 x 5 x 6 = 90 series at most.
     - [ ] *S2, cap.* The gauge =account_max_concurrent_sessions{agent,account}=, the per-account cap in force:
       the bound the admission stage applied at the account's latest selection (=concurrency_bound=, returned by
       the library), else the configured =max-concurrent-per-account=.
@@ -2712,7 +2713,7 @@
       status: pending
       allowed_mocks: none
       falsifying_mutation: M5, a decision recorded with the wrong cause, or a named opening counted: red
-      vacuity_guard: at least one opening per decision and both windows for deferred
+      vacuity_guard: at least one opening per decision the code can produce (admitted, deferred, overridden for five_hour and max_concurrent, unavailable, denied) and both deferral causes; the listener-side recording runs end to end in test_admission_and_cap_counters_end_to_end (crates/llm-api-proxy/tests/remote_selection_counters.rs), where each of 20 unnamed openings counts once and every decision agrees with the bindings by reason
     - test_name: test_cap_gauge_and_over_cap_bindings
       file: crates/llm-api-proxy/tests/remote_selection_counters.rs
       description: T6: the gauge is the cap in force per account (the configured cap, and the fail-safe bound while the gate is unavailable); a binding of an account at or above it counts once under its reason (named, session_affinity, load_fallback); a binding below it counts nothing.
