@@ -1,0 +1,14 @@
+Below is a call brief. Write the summary of it that the fast voice on the call gets as its only context: it speaks with the user and may answer only from this summary, so it must not need to guess.
+
+Rules:
+- Plain text for a voice: short sentences, no Markdown, no bullet characters, no headings.
+- Start with why the call is happening{why_now_hint}.
+- Then each decision the user must make: the options with their cost, the recommendation and its reason.
+- Then the facts the user is most likely to ask about: keep identifiers (branch names, commit hashes, PR and issue numbers, session ids, file names, versions) and figures exactly as the brief writes them.
+- End with what is not known.
+- Use only facts in the brief. Never invent anything.
+- At most {max_words} words.
+
+=== CALL BRIEF ===
+{brief}
+=== END OF CALL BRIEF ===
