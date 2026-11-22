@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open (the nFPM .deb/.rpm/.apk/Arch packages: fix landed on agents (IS-M9), close after the next release dry run's Linux jobs pass; the portable and musl tarballs: open)
+  :status: open (the nFPM .deb/.rpm/.apk/Arch packages: fixed, proven by release dry run 44977765846; the portable x86_64 and aarch64 and the musl tarballs: open, the same run shows them reporting channel dev)
   :recorded: 2026-11-13
   :observed_in: downloads.agent-harbor.com linux/v0.6.17 and linux/v0.6.16 portable x86_64 tarballs
   :area: release.yml Linux portable tarball build; crates/ah-domain-types/build.rs (AH_BUILD_CHANNEL)
@@ -124,3 +124,29 @@
   =agentharborfs-daemon= have no =-release= output, and whether they link the
   build channel was not checked.
 
+* 2026-11-22: release dry run 44977765846: the nFPM part is fixed, the tarballs are not
+
+  Dry run 44977765846 (=agents= @ =d5682cdb09ca=, which contains
+  =becde4386d2=) passed every Linux job.
+
+  - *nFPM packages, fixed:* in "Build Linux packages" (job 137120347269),
+    =just check-nfpm-packages dist --ah-channel=release= ran the packaged
+    =ah --version= and passed: "nFPM packages in dist: four formats each,
+    identical files, oq on PATH, upgrade hooks, ah channel release". The
+    script runs the =ah= of each =agent-harbor= and =agent-harbor-cli= .deb;
+    =scripts/build-lightweight-packages.sh= takes every format's =ah= from
+    the same flake output (=payload_attribute=, chosen by
+    =AH_BUILD_CHANNEL=, which =build-linux= sets for all sixteen steps). The
+    .rpm, Arch and .apk =ah= were not run separately.
+  - *Portable and musl tarballs, still dev:* the same run's verifications
+    print
+    #+begin_example
+    ah 0.6.17-dev (channel dev, checkout 084f50e9d704)
+    #+end_example
+    for the x86_64 portable =ah= (job 137120347269, "Testing ah --version",
+    12:57:34Z), the musl =ah= on =alpine:latest= (same job,
+    =just verify-musl-alpine=, 12:57:50Z) and the aarch64 portable =ah= (job
+    137073472007, 06:25:02Z). The original proposal above still applies to
+    them.
+  - *Docker image:* discontinued (=19179fda70c=, specs/Packaging.md,
+    "Discontinued: the Docker image"), so it is no longer part of this issue.
