@@ -5182,6 +5182,13 @@ test-notify-macos-backend-contract:
 test-arm64-release-parallelism-contract:
     @python3 "{{root-dir}}/tests/arm64_release_parallelism_contract.py"
 
+# Every Rust target a Windows release job builds must be carried by the rustc
+# its Reprobuild dev env realizes for that runner. Reads the sibling reprobuild
+# checkout (REPROBUILD_SOURCE_ROOT or ../reprobuild); not in CI's lint job,
+# which has no reprobuild checkout.
+test-windows-rust-target-std-contract:
+    @python3 "{{root-dir}}/tests/windows_rust_target_std_contract.py"
+
 # Pin the macOS release to the prebuilt codex and an explicit job time limit
 # (evaluates the aarch64-darwin bundle; builds nothing).
 test-macos-release-codex-contract:
