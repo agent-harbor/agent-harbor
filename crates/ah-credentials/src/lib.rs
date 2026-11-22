@@ -194,6 +194,10 @@ pub use selection::{
     select_assignments_with_repo_policy, select_assignments_with_tiers, select_permitted_fallback,
     weekly_expiry,
 };
+pub use selection::{
+    BoundExhausted, CONCURRENCY_CAP_DEFERRED_CAUSE, CONCURRENCY_CAP_RETRY_MS,
+    bound_exhausted_outcome, new_binding_bound, within_new_binding_bound,
+};
 pub use standing::{AccountStanding, StandingSource, StandingState};
 pub use two_factor::{
     AuthenticatorChallengeHook, AutonomyLevel, AutonomyPolicy, FactorMetadata, LoginRequest,

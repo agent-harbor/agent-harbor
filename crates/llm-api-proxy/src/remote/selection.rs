@@ -60,7 +60,8 @@ use ah_credentials::{
     reset_ordering_decided_with_tiers, select_assignments_with_tiers,
 };
 use ah_credentials::{
-    AdmissionInputs, AdmissionWait, SlotAdmission, admission::GateStateRow,
+    AdmissionInputs, AdmissionWait, SlotAdmission,
+    admission::{GateStateRow, GatingWindow},
     reset_ordering_decided_admitted, select_assignments_admitted,
 };
 use ah_domain_types::AgentSoftware;
@@ -134,6 +135,16 @@ pub enum SelectionReason {
     /// never refused (an interactive one, or a runtime re-bind): the account
     /// with the lowest gate load (`#mas-admission` § When no account passes).
     FiveHourOverride,
+    /// As [`SelectionReason::FiveHourOverride`], when the gate that denied the
+    /// account is its weekly one (`MAS-AREQ9`, `#mas-weekly-admission`): the
+    /// library's `weekly_override`.
+    WeeklyOverride,
+    /// No account could take the opening within its concurrency bound (the
+    /// fail-safe cap), none was refused by the gate, and the opening is
+    /// interactive: the account the library chose, above its bound
+    /// (`cap_override`, the reasoned override of the fail-safe; the
+    /// manager's answer of 2026-11-17).
+    CapOverride,
 }
 
 impl SelectionReason {
@@ -149,6 +160,8 @@ impl SelectionReason {
             Self::LoadFallback => "load_fallback",
             Self::Switched => "switched",
             Self::FiveHourOverride => "five_hour_override",
+            Self::WeeklyOverride => "weekly_override",
+            Self::CapOverride => "cap_override",
         }
     }
 
@@ -164,6 +177,8 @@ impl SelectionReason {
             Self::LoadFallback,
             Self::Switched,
             Self::FiveHourOverride,
+            Self::WeeklyOverride,
+            Self::CapOverride,
         ]
         .into_iter()
         .find(|reason| reason.as_str() == text)
@@ -627,6 +642,14 @@ pub struct OrderInputs<'a> {
     pub default_account: Option<&'a str>,
     /// The proxy's affinity record for the session's AH session id.
     pub session_affinity: Option<&'a str>,
+    /// The AH session still has a live capture session on the
+    /// [`Self::session_affinity`] account (used within
+    /// [`LIVE_SESSION_WINDOW`]): the opening continues a session already
+    /// live there (a relay that reopens it, crash restore, `switch-os`), so it
+    /// is no new binding and is never refused by the account's concurrency
+    /// bound or its gate. `false` makes the affinity a new binding like any
+    /// other hint.
+    pub session_affinity_live: bool,
     /// The proxy's record of the agent conversation the session continues.
     pub native_session_affinity: Option<&'a str>,
     /// The device's `associated_account` hint.
@@ -885,13 +908,13 @@ fn explain(
                     account = %first.name,
                     admission = outcome.as_str(),
                     %warning,
-                    "remote proxy: no account passes the five-hour admission gate; overriding"
+                    "remote proxy: no account passes admission or has room under its concurrency cap; overriding"
                 ),
                 None => tracing::info!(
                     agent = inputs.agent.cli_arg(),
                     account = %first.name,
                     admission = outcome.as_str(),
-                    "remote proxy: the five-hour admission stage passed the session's account"
+                    "remote proxy: the admission stage passed the session's account"
                 ),
             }
         }
@@ -902,7 +925,7 @@ fn explain(
             retry_after_ms = wait.retry_after_ms,
             eta_account = %wait.account_name,
             cause = wait.cause,
-            "remote proxy: no account passes the five-hour admission gate; the opening waits"
+            "remote proxy: no account passes admission or has room under its concurrency cap; the opening waits"
         );
     }
     if let Some(first) = ranked.first().filter(|first| first.reset_ordering_decided) {
@@ -976,8 +999,10 @@ fn rank_candidates(
     // below (a last resort). With no free account, they still lead.
     let any_free = permitted.iter().any(|c| !inputs.limited.contains(&c.account.name));
     let hint_applies = |name: &str| !(any_free && inputs.limited.contains(name));
-    if !inputs.alternates_only {
-        for (hint, reason) in [
+    let hints: Vec<(&str, SelectionReason)> = if inputs.alternates_only {
+        Vec::new()
+    } else {
+        [
             (inputs.session_affinity, SelectionReason::SessionAffinity),
             (
                 inputs.native_session_affinity,
@@ -987,12 +1012,14 @@ fn rank_candidates(
                 inputs.associated_account,
                 SelectionReason::AssociatedAccount,
             ),
-        ] {
-            if let Some(name) = hint.filter(|name| is_permitted(name) && hint_applies(name)) {
-                push(&mut order, name, reason);
-            }
-        }
-    }
+        ]
+        .into_iter()
+        .filter_map(|(hint, reason)| {
+            hint.filter(|name| is_permitted(name) && hint_applies(name))
+                .map(|name| (name, reason))
+        })
+        .collect()
+    };
 
     // The scored selection, repeated to rank every eligible candidate.
     let mut pool: Vec<AccountCandidate> = permitted
@@ -1016,8 +1043,62 @@ fn rank_candidates(
         },
         ..admission.clone()
     });
-    // The accounts stage 2 denied: never ranked, never a load fallback.
+    // The admission of a NEW binding outside the scored selection: the hints
+    // and the load fallback bind no account at its concurrency bound, and no
+    // account stage 2 refused (the manager's direction of 2026-11-17,
+    // `#mas-admission` § Every binding path). Not for a runtime switch, which
+    // moves a live session and never fails (`alternates_only`), and not
+    // without the stage (the shipped order, which binds nothing:
+    // `candidate_order_explained` lists what a session may use).
+    let new_binding = admission.as_ref().filter(|_| !inputs.alternates_only);
+    let within_bound = |candidate: &AccountCandidate| match new_binding {
+        Some(admission) => ah_credentials::within_new_binding_bound(
+            candidate,
+            inputs.weights,
+            admission,
+            inputs.now,
+        ),
+        None => true,
+    };
+    // Whether the hint of `reason` to `name` may bind the opening, given the
+    // accounts stage 2 refused: the AH session's own continuing affinity
+    // always (it is no new session, `MAS-INV5`); any other hint only below
+    // its account's bound and when stage 2 did not refuse it.
+    let honoured = |name: &str, reason: SelectionReason, denied: &HashSet<String>| -> bool {
+        if new_binding.is_none()
+            || (reason == SelectionReason::SessionAffinity && inputs.session_affinity_live)
+        {
+            return true;
+        }
+        !denied.contains(name)
+            && permitted.iter().find(|c| c.account.name == name).is_some_and(&within_bound)
+    };
+    // The accounts stage 2 denied: never ranked, never a hint, never a load
+    // fallback.
     let mut denied: HashSet<String> = HashSet::new();
+    // The hints go first. Without the stage they need no refusal to be
+    // known; with it they are placed after the first pass, which tells which
+    // accounts stage 2 refused.
+    let mut hints_placed = false;
+    let place_hints = |order: &mut Vec<(String, SelectionReason)>, denied: &HashSet<String>| {
+        for (name, reason) in &hints {
+            if honoured(name, *reason, denied) {
+                push(order, name, *reason);
+            } else {
+                tracing::info!(
+                    agent = inputs.agent.cli_arg(),
+                    account = %name,
+                    hint = reason.as_str(),
+                    "remote proxy: the hint's account is at its concurrency bound or refused by \
+                     admission; the opening spills to the scored selection"
+                );
+            }
+        }
+    };
+    if new_binding.is_none() {
+        place_hints(&mut order, &denied);
+        hints_placed = true;
+    }
     let mut first_pass = true;
     let mut admitted_any = false;
     while !pool.is_empty() {
@@ -1053,6 +1134,10 @@ fn rank_candidates(
                 if first_pass {
                     denied.extend(selection.denied.iter().map(|(name, _)| name.clone()));
                     notes.gate_states = selection.gate_states.clone();
+                }
+                if !hints_placed {
+                    place_hints(&mut order, &denied);
+                    hints_placed = true;
                 }
                 if let Some(wait) = selection.deferred {
                     // Nothing passed: an opening with an account already in
@@ -1099,14 +1184,19 @@ fn rank_candidates(
             notes.scored_by_reset.insert(first.account_name.clone());
         }
         let reason = match admitted_as {
-            Some(SlotAdmission::Overridden { .. }) => {
+            Some(SlotAdmission::Overridden { window, .. }) => {
                 // An override is the fail-open of a launch nothing admits;
                 // once the gate admitted an account, the accounts it denied
                 // are not alternates of it.
                 if admitted_any {
                     break;
                 }
-                SelectionReason::FiveHourOverride
+                // The reason names the window whose gate refused, as the
+                // library's outcome does (`MAS-AREQ9`).
+                match window {
+                    GatingWindow::FiveHour => SelectionReason::FiveHourOverride,
+                    GatingWindow::Weekly => SelectionReason::WeeklyOverride,
+                }
             }
             Some(_) => {
                 admitted_any = true;
@@ -1120,6 +1210,11 @@ fn rank_candidates(
         push(&mut order, &first.account_name, reason);
         pool.retain(|candidate| candidate.account.name != first.account_name);
     }
+    // With an empty pool (every permitted account limited) no pass ran: no
+    // account was refused, and the hints are placed now.
+    if !hints_placed {
+        place_hints(&mut order, &denied);
+    }
 
     // What the scored selection excluded (at the cap, backed off, limited).
     // An account the gate denied is not among them (`MAS-INV2`): it is
@@ -1130,6 +1225,22 @@ fn rank_candidates(
         .filter(|candidate| !denied.contains(&candidate.account.name))
         .cloned()
         .collect();
+    // Step 5 binds a new session only below its account's bound (the
+    // fail-safe cap holds at every binding path); what is at its bound is
+    // kept for the outcome of `OD-25` below.
+    let (mut rest, at_bound): (Vec<AccountCandidate>, Vec<AccountCandidate>) =
+        rest.into_iter().partition(|candidate| within_bound(candidate));
+    // A held (limited) account is a last resort for a new session only while
+    // no account that is not held is merely at its bound: binding a session
+    // to an account that cannot serve it (FC10, Q98) is no way around the
+    // cap, and its first request would only switch it onto that account.
+    if new_binding.is_some()
+        && at_bound
+            .iter()
+            .any(|candidate| !inputs.limited.contains(&candidate.account.name))
+    {
+        rest.retain(|candidate| !inputs.limited.contains(&candidate.account.name));
+    }
     let limited: Vec<bool> = rest
         .iter()
         .map(|candidate| inputs.limited.contains(&candidate.account.name))
@@ -1150,6 +1261,38 @@ fn rank_candidates(
         };
         notes.decided.insert(candidate.account.name.clone(), decider);
         push(&mut order, &candidate.account.name, reason);
+    }
+
+    // Every account the opening could still be bound to is at its bound, and
+    // none was refused (a refusal took the gate's own outcome above): the
+    // outcome of `OD-25`, decided by the library both sites call
+    // (`MAS-CON1`). An interactive opening goes above the bound with the
+    // reasoned `cap_override`; any other waits (`concurrency_cap`).
+    if let Some(admission) = new_binding.filter(|_| order.is_empty() && !at_bound.is_empty()) {
+        let limited: Vec<bool> = at_bound
+            .iter()
+            .map(|candidate| inputs.limited.contains(&candidate.account.name))
+            .collect();
+        let tiers: Vec<usize> = at_bound.iter().map(|candidate| tier(&candidate.account)).collect();
+        match ah_credentials::bound_exhausted_outcome(
+            &at_bound,
+            &limited,
+            &tiers,
+            inputs.weights,
+            admission,
+            inputs.now,
+        ) {
+            Some(ah_credentials::BoundExhausted::Override { index, admission }) => {
+                let name = at_bound[index].account.name.clone();
+                notes.admission.insert(name.clone(), admission);
+                push(&mut order, &name, SelectionReason::CapOverride);
+            }
+            Some(ah_credentials::BoundExhausted::Wait(wait)) => {
+                notes.deferred = Some(wait);
+                return Ok(Vec::new());
+            }
+            None => {}
+        }
     }
     Ok(order)
 }
@@ -1316,6 +1459,7 @@ mod tests {
                 policy,
                 default_account,
                 session_affinity: None,
+                session_affinity_live: false,
                 native_session_affinity: None,
                 associated_account: None,
                 exclude: &[],

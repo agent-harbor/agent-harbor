@@ -2374,7 +2374,7 @@
 
 ** EWS9: Weekly-window admission for accounts with no 5-hour limit (MAS-AREQ9)
    :PROPERTIES:
-   :status: planned
+   :status: partially_completed
    :depends_on: EWS8
    :complexity: large
    :requires: os.linux
@@ -2421,6 +2421,23 @@
     - [ ] Burn inputs above ladder rung 4: a measured per-session burn (rung 3 or better) fed to the
       gate at both sites, the piece EWS8 step 2 named as missing (moved from EWS8).
 
+*** Spec Changes
+    - spec: specs/Credentials-Management.md
+      sections: Five-hour admission (Availability and the concurrency cap; Every binding path; When no account passes; What the gate does not touch); Weekly-window admission; Authoritative invariants (MAS-INV5, MAS-INV31)
+      summary: S1: an account whose 5-hour limit is not present and that reports no window of 24 h or less (absent, or unknown with no rolling_5h row but a weekly reading) is decided by the weekly gate, at the configured cap while it decides and the smaller of it and 2 while it is Unavailable, never left to the configured cap untested; the weekly rule's reading details (percent-only row as capacity 100, a 1e-9 tolerance toward admission, a passed reset read as a fresh window). S2: the concurrency bound holds at every path that binds a new session (hints that start a new session, the proxy's load fallback, the local launcher's implicit choices) and no such path binds an account the gate refused; a hint that would is not honoured and the launch spills to the scored selection; with every account at its bound an interactive launch takes cap_override with a warning and any other waits with cause concurrency_cap; a weekly override is reported as weekly_override; the affinity of an AH session still live on its account stays outside the bound (MAS-INV5). Status: not yet implemented in the local launcher's non-balanced strategies and its account resolution.
+      commits: 696ad7fb410 (S2: the commit that adds this entry, sha to be appended on landing)
+      approval: pending
+    - spec: specs/Remote-LLM-Proxy-Account-Selection.md
+      sections: Which account a session gets (steps 2, 3 and 5); the 201 answer's selection_reason
+      summary: S2: a session-affinity record of an AH session no longer live, the conversation record and the associated_account hint bind only an account below its concurrency bound that admission did not refuse, else the opening spills to step 4; step 5 binds only below the bound, a limited account only while no unlimited account is merely at its bound; with every account at its bound an interactive opening takes cap_override and any other is answered 409 remote_proxy_admission_deferred (cause concurrency_cap, retry 60 s); selection_reason adds five_hour_override, weekly_override and cap_override.
+      commits: (S2: the commit that adds this entry, sha to be appended on landing)
+      approval: pending
+    - spec: specs/Account-Selection-Test-Strategy.md
+      sections: Mutation list (MUT-115 to MUT-118, MUT-120); test catalog (SEL-T-125, SEL-T-126, SEL-T-133, SEL-T-135, SEL-T-136)
+      summary: S1: SEL-T-126 and SEL-T-135 and MUT-115 to MUT-118 test the weekly gate deciding unknown and absent accounts with no window of 24 h or less instead of the interim configured cap. S2: SEL-T-136 and MUT-120 test the concurrency bound and the refusal at each binding path; SEL-T-125 and SEL-T-133 no longer expect a fallback above the cap.
+      commits: 696ad7fb410 (S2: the commit that adds this entry, sha to be appended on landing)
+      approval: pending
+
 *** Verification
     - test_name: test_weekly_gate_window_is_derived
       file: crates/ah-credentials/tests/weekly_admission.rs
@@ -2439,7 +2456,7 @@
     - test_name: test_weekly_gate_only_admits_in_stage_2
       file: crates/llm-api-proxy/tests/remote_account_selection_weekly.rs
       description: SEL-T-129, SEL-P-S32, SEL-P-L24: an excluded candidate stays excluded, the boost never chooses a refused one, refuse-all applies the outcome of OD-25, no fallback binds a refused account, and the local launcher and the proxy host decide alike (SEL-T-132).
-      status: pending
+      status: passing 2026-11-21 on ews9-s2 (red before the fix; MUT-110 at the load fallback and before the boost each red)
       allowed_mocks: none (the production proxy ordering and library)
       falsifying_mutation: MUT-110, the refusal lost before the boost or at the load fallback: red
       vacuity_guard: at least 50 decisions with a weekly refusal and 20 refuse-all decisions
@@ -2484,6 +2501,47 @@
       may pass it. The live series show it does not today: up to 143 live sessions on one
       account against a configured 25
       (=issues/2026-11-17-the-fail-safe-cap-of-25-is-not-enforced-on-the-proxys-own-binding-paths.org=).
+    - 2026-11-22, S2 (the fail-safe cap at every binding path, the weekly reason spelling): landed
+      with one comparison open. Verified: =just test-rust-package ah-credentials= 864/864; the
+      llm-api-proxy package fails only in tests that fail on the S1 base too; each per-path mutation
+      and MUT-110 turns its test red. Remaining, follow-up S2b: the ah-cli package run failed 272
+      tests; 239 of them fail on the base (origin/agents) too; the following failed with S2 and passed
+      once on the base (host load 100 to 300) and are not yet compared by focused reruns on each side:
+      - =ah-cli::account_limits_cli_hub e2e_al45_weekly_depleted_accounts_print_in_weekly_reset_order=
+      - =ah-cli::account_limits_hub_view e2e_al40_relayed_and_fallback_answers_carry_no_secret=
+      - =ah-cli::daemon_hot_upgrade_m3 e2e_public_activation_reaps_runner_references_whose_process_is_gone=
+      - =ah-cli::daemon_hot_upgrade_m3 session_list_marks_and_filters_the_sessions_whose_runner_is_behind=
+      - =ah-cli::daemon_lifecycle sigterm_triggers_graceful_shutdown=
+      - =ah-cli::daemon_reconnect events_ahr_contiguous_after_daemon_restart=
+      - =ah-cli::declared_enrollment_e2e test_declared_enrollment_signs_in_and_enrolls_without_ah_login=
+      - =ah-cli::direct_sessions_reach_hub_m20 direct_launch_files_file_and_file_diff_are_answered_through_the_hub=
+      - =ah-cli::fleet_connect_m4_e2e e2e_autostart_registers_and_starts_on_login=
+      - =ah-cli::fleet_connect_m4_e2e e2e_both_modes_off_preserves_every_local_feature=
+      - =ah-cli::fleet_connect_m4_e2e e2e_remote_tasks_disable_keeps_fleet_access=
+      - =ah-cli::fleet_connect_m4_e2e test_a_scoped_daemon_never_rewrites_the_real_users_registration=
+      - =ah-cli::fleet_connect_m4_e2e test_daemon_start_heals_a_stale_autostart_registration=
+      - =ah-cli::fleet_connect_m4_e2e test_remote_tasks_does_not_touch_operator_rows=
+      - =ah-cli::fleet_failure_never_fails_command_e2e e2e_enrollment_failure_never_fails_the_user_command=
+      - =ah-cli::guest_session_host_fs guest_session_host_filesystem_is_untouched=
+      - =ah-cli::live_recorder_lineage_e2e the_live_recorder_resolves_the_lineage_of_a_status_line_report=
+      - =ah-cli::login_api_key_e2e test_login_reuses_a_running_daemon_of_another_build=
+      - =ah-cli::login_api_key_e2e test_login_self_enrolls_executor_on_single_user_server=
+      - =ah-cli::login_bootstrap_token_e2e test_bootstrap_token_tls_fingerprint_pinning_on_ip_endpoint=
+      - =ah-cli::login_bootstrap_token_e2e test_login_with_bootstrap_token_enrolls_workstation=
+      - =ah-cli::login_enroll_m6 test_login_m6_an_enrollment_outlives_the_sign_in=
+      - =ah-cli::recorder_daemon_channel tmux_areq2_view_first_content_under_1s_private_tmux=
+      - =ah-cli::remote_llm_proxy_e2e e2e_remote_proxy_account_switch_refuses_pinned_and_unpermitted=
+      - =ah-cli::sandbox_jobs_cloud_vm t_ah_cloud_no_leak_controller_killed_mid_provision=
+      - =ah-cli::sandbox_jobs_cloud_vm t_ah_cloud_no_leak_controller_never_returns=
+      - =ah-cli::sandbox_jobs_cloud_vm t_ah_cloud_no_leak_normal_lifecycle=
+      - =ah-cli::sandbox_jobs_cloud_vm t_ah_cloud_no_leak_state_lost_quarantine_reclaims=
+      - =ah-cli::sandbox_jobs_rest t_ah_rest_direct_launch_fs_isolation=
+      - =ah-cli::sandbox_jobs_rest t_ah_rest_direct_launch_isolation=
+      - =ah-cli::sandbox_jobs_rest t_ah_rest_job_launcher_runs_with_its_daemons_identity=
+      - =ah-cli::stl_m3_tray_idle_e2e e2e_daemon_idles_out_with_a_resident_tray_client=
+      - =ah-cli::stl_m3_tray_idle_e2e e2e_daemon_stays_up_with_an_ordinary_stream_client=
+      Also open: the local launcher's non-balanced strategies and its account resolution keep no
+      bound (the issue above, in progress).
 
 ** EWS10: The WebUI shows whether the expiry ordering decided a binding (Option A: two optional wire fields)
    :PROPERTIES:
@@ -2538,42 +2596,42 @@
       allowed_mocks: none
       falsifying_mutation: =#[serde(default)]= is removed from =bindings= or =latest_binding=: the old-payload half is red.
       vacuity_guard: the test holds one old-shape and one new-shape fixture per type and asserts both were parsed.
-    - test_bindings_are_accepted_only_from_a_proxy_credential
+    - test_name: test_bindings_are_accepted_only_from_a_proxy_credential
       file: crates/ah-rest-server/tests/account_limits_bindings.rs
       description: A batch carrying =bindings= from a proxy service token with =account-limits:write= is accepted; the same batch from a device credential, a user session or a token without the scope is refused and stores nothing.
       status: pending
       allowed_mocks: none (the real route and credential check)
       falsifying_mutation: the sender check is dropped (any authenticated sender may upload): red.
       vacuity_guard: at least one accepted and three refused senders per run.
-    - test_hub_keeps_one_row_per_account_and_the_newest_wins
+    - test_name: test_hub_keeps_one_row_per_account_and_the_newest_wins
       file: crates/ah-account-limits-hub/tests/latest_binding.rs
       description: Uploads for several accounts in several orders (including a replay of an older =at_ms=) leave exactly one row per account holding the newest record; no history table grows.
       status: pending
       allowed_mocks: none (the real store and migration)
       falsifying_mutation: the oldest wins, or a row is appended per upload: red.
       vacuity_guard: at least three accounts, three uploads each, at least one out of order.
-    - test_answer_carries_latest_binding_only_for_a_bound_account
+    - test_name: test_answer_carries_latest_binding_only_for_a_bound_account
       file: crates/ah-rest-server/tests/account_limits_bindings.rs
       description: The list and the single-account answers carry =latest_binding= for an account with a stored row and omit it for an account never bound; the SSE snapshot event matches the list.
       status: pending
       allowed_mocks: none
       falsifying_mutation: the field is always serialized as null, or served for the wrong account: red.
       vacuity_guard: one bound and one never-bound account in the same answer.
-    - test_mixed_version_matrix_degrades_silently
+    - test_name: test_mixed_version_matrix_degrades_silently
       file: crates/ah-account-limits-hub/tests/binding_version_matrix.rs
       description: New proxy to old hub (the old batch type, unknown field ignored, the rest of the batch stored), old proxy to new hub (no field, nothing stored), new WebUI view model on an old answer (nothing shown), old client on a new answer (field ignored).
       status: pending
       allowed_mocks: the old shapes are the committed pre-change fixtures, not rebuilt from the new types
       falsifying_mutation: =deny_unknown_fields= on the batch type: the new-proxy-to-old-hub row is red.
       vacuity_guard: all four rows run and each asserts the outcome it names.
-    - test_proxy_sends_the_unacknowledged_bindings
+    - test_name: test_proxy_sends_the_unacknowledged_bindings
       file: crates/llm-api-proxy/tests/remote_binding_upload.rs
       description: The proxy host sends the bindings it wrote since the last acknowledged batch, at most one per account, none already acknowledged, and nothing when none is new.
       status: pending
       allowed_mocks: none (the real proxy sender over a fake hub that records batches)
       falsifying_mutation: the sender resends every record on every batch, or sends two for one account: red.
       vacuity_guard: at least two accounts, one acknowledged round, one new record after it.
-    - test_webui_shows_the_ordering_decision_beside_the_weekly_reset
+    - test_name: test_webui_shows_the_ordering_decision_beside_the_weekly_reset
       file: webui/app/src/viewmodel/__tests__/account-limits-vm.test.ts and webui/app/src/components/portal/__tests__/AccountLimitsDashboard.test.tsx
       description: The view model and the dashboard cell show "ordering decided this binding" and its reason next to the weekly reset and the unspent share for an account whose answer carries the field with =reset_ordering_decided= true, show the reason alone when false, and show nothing when the field is absent.
       status: pending

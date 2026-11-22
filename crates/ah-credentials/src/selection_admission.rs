@@ -178,6 +178,21 @@ pub enum SlotAdmission {
         /// The window whose gate denied the account.
         window: GatingWindow,
     },
+    /// No account could take the slot within its concurrency bound (the
+    /// configured cap while its gate decides, the smaller of it and 2 while
+    /// the gate is unavailable), none was refused by the gate, and the launch
+    /// is never refused: the slot was placed above the bound of the account
+    /// [`crate::selection::bound_exhausted_outcome`] chose (`cap_override`,
+    /// the reasoned override of the fail-safe cap; the manager's answer of
+    /// 2026-11-17).
+    CapOverridden {
+        /// The live sessions on the account before the slot.
+        live_sessions: u32,
+        /// The account's concurrency bound, which the slot goes above.
+        bound: u32,
+        /// The window that gates the account (`MAS-INV31`).
+        window: GatingWindow,
+    },
 }
 
 impl SlotAdmission {
@@ -191,6 +206,8 @@ impl SlotAdmission {
             (Self::Admitted { .. }, GatingWindow::Weekly) => "weekly_admitted",
             (Self::Unavailable { .. }, GatingWindow::Weekly) => "weekly_unavailable",
             (Self::Overridden { .. }, GatingWindow::Weekly) => "weekly_override",
+            // The fail-safe cap is not a window's: one spelling for both.
+            (Self::CapOverridden { .. }, _) => "cap_override",
         }
     }
 
@@ -199,15 +216,29 @@ impl SlotAdmission {
         match self {
             Self::Admitted { window, .. }
             | Self::Unavailable { window, .. }
-            | Self::Overridden { window, .. } => *window,
+            | Self::Overridden { window, .. }
+            | Self::CapOverridden { window, .. } => *window,
         }
     }
 
     /// The warning an override carries (`#mas-admission` § When no account
     /// passes): by how much the projected spend exceeds the capacity, how
     /// many live sessions share the account, and the earliest admission
-    /// time. `None` for every other outcome.
+    /// time; for a [`SlotAdmission::CapOverridden`], the account's cap and
+    /// its live sessions. `None` for every other outcome.
     pub fn warning(&self) -> Option<String> {
+        if let Self::CapOverridden {
+            live_sessions,
+            bound,
+            ..
+        } = self
+        {
+            return Some(format!(
+                "no account can take another session within its concurrency cap: this account's \
+                 cap is {bound} and {live_sessions} running session(s) share it, so this session \
+                 goes above the cap"
+            ));
+        }
         let Self::Overridden {
             overshoot,
             live_sessions,
