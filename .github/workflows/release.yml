@@ -649,6 +649,15 @@ jobs:
       - name: Check the tarball's ah is a release-channel build
         run: just check-tarball-ah-channel release "agent-harbor-portable-${GITHUB_REF_NAME#v}-aarch64-linux.tar.gz"
 
+      # As in build-linux: prove the `ah` this tarball ships serves the WebUI
+      # from its embedded CSR bundle, not the "WebUI not available" fallback.
+      # That embed is the WebUI Nix builds itself (nix/packages.nix
+      # webuiClientDir), here on aarch64-linux, so this is the only check that
+      # an aarch64 build of it reached the shipped binary. Pinned by
+      # tests/lightweight_packages_release_channel_test.py.
+      - name: Verify portable ah serves the embedded WebUI
+        run: ./scripts/assert-ah-webui-embedded.sh result-ah-portable/bin/ah
+
       - name: Upload portable binaries
         uses: actions/upload-artifact@v4
         with:
