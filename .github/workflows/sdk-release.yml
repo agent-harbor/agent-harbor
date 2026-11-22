@@ -6,8 +6,21 @@
 # M13 shipped the decision and measurement layer for the embed SDK's release
 # supply chain and nothing that RAN it: no job built `js-libs/embed`, fed the
 # resulting `dist/` through the bundler, or published the record the deployment
-# plan reads. This workflow is that job. `just sdk-release` is the whole of it,
-# so the local and the CI invocation are the same invocation.
+# plan reads. This workflow is that job. `just sdk-release` is the whole of the
+# MEASUREMENT, here and locally, and it is the same invocation in both places.
+# A `workflow_dispatch` run brackets it with two steps a developer cannot run
+# -- the fetch and the publish, which need R2 credentials -- and that bracket
+# is the only difference: the measurer, the log file it reads and appends to,
+# and the gate that decides whether a head may be published are identical on
+# both sides.
+#
+# The bracket is on `workflow_dispatch` ONLY, and this is not an omission. The
+# `pull_request` leg must not touch the served log in either direction: it
+# would fetch on every PR push, and a PR's measurement is not a release. With
+# both steps skipped the measurer finds no log file, which `load_log` reads as
+# an empty log -- correct for a PR, and the reason the fetch marker exists, so
+# that a PRODUCTION publish can tell a skipped fetch from a completed one
+# instead of inheriting the PR leg's silence.
 #
 # WHAT THIS JOB CANNOT DO YET, stated here rather than discovered at run time:
 #
@@ -28,11 +41,39 @@
 #     `channel: production` therefore FAILS with `ManifestNotSigned` /
 #     `TreeHeadNotSigned`, which is the measurement of what is missing rather
 #     than a green job that shipped nothing.
-#   * It does not append to a PERSISTENT log. `--log` exists and the job
-#     captures the head it extended, but there is no deployed log store to read
-#     the previous entries from, so each run starts an empty log and publishes a
-#     tree head with no earlier head to be consistent with. Serving the log is a
-#     deployment, not a workflow.
+#
+# WHAT CHANGED, so the bullet above is not read as the whole story: this job DOES
+# now append to a persistent log. `log.agent-harbor.com` is provisioned and
+# serving out of the `agent-harbor-transparency-log` R2 bucket (infra PR #545),
+# declared as `TRANSPARENCY_LOG_HOST` in the platform crate's `origins.rs`, so
+# the entries have somewhere to live between runs. `scripts/publish-sdk-transparency-log.sh
+# fetch` downloads them before the measurer runs and `... publish` uploads the
+# new head and the new log state after it, which is what gives a run a PREVIOUS
+# head to prove consistency against. Two properties of that script are
+# load-bearing rather than incidental:
+#
+#     - It REFUSES to upload an unsigned tree head, by consulting
+#       `ah-sdk-release --check-publishable`. A document served at a
+#       transparency-log URL with no signature claims an assurance that does not
+#       exist, which is this campaign's own defect family inverted.
+#     - It never conflates an empty log with a failed fetch. Emptiness is read
+#       out of a bucket listing that SUCCEEDED, and only when that listing holds
+#       NEITHER key: a served head with no log state is a head committing to
+#       entries this run cannot reconstruct, not a first release. A listing that
+#       failed aborts the job. Inferring "empty" from a network error would reset
+#       the log and destroy the append-only property.
+#
+# Both are statements about what must NEVER happen, so no green run of this
+# workflow demonstrates either one. `just test-publish-sdk-transparency-log`
+# (ci.yml) is what does, by running the script against a fake `rclone` and a
+# fake gate: the failed listing, the refused head, the preview that uploads
+# nothing, and a fetch marker whose VALUE is read rather than whose existence
+# is checked. Read it before changing the script.
+#
+# So the two blockers are not symmetrical any more: the log store is deployed
+# and wired, and the ES256 key is not. Until it is minted, the production path
+# measures, refuses, and uploads nothing -- which is the correct outcome and not
+# a gap in this workflow.
 #
 # The `pull_request` leg is the part that is real today: it proves the SDK
 # builds, that every file the build emits is a declared bundle input, and that
@@ -62,6 +103,8 @@ on:
       - js-libs/embed/**
       - platform/crates/ah-platform-api/src/third_party/sdk/**
       - platform/crates/ah-platform-api/src/bin/ah-sdk-release.rs
+      - platform/crates/ah-platform-api/src/sdk_release_job.rs
+      - scripts/publish-sdk-transparency-log.sh
       - .github/workflows/sdk-release.yml
 
 concurrency:
@@ -115,8 +158,25 @@ jobs:
       - name: Install JS deps
         run: yarn install --immutable
 
+      # BEFORE the measurer, so `--log` has the previous entries to append to and
+      # the previous head to prove consistency against. Read-only against the
+      # bucket. Deliberately NOT `continue-on-error`: a fetch that failed must
+      # stop the job rather than let the measurer start a fresh tree, because a
+      # head published over a reset log is consistent with nothing an auditor
+      # already holds.
+      - name: Fetch the served transparency log
+        if: ${{ github.event_name == 'workflow_dispatch' }}
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: |
+          nix develop --accept-flake-config -c \
+            ./scripts/publish-sdk-transparency-log.sh fetch \
+            --log target/sdk-release/sdk-log.txt
+
       - name: Build the SDK and measure the bundle
-        run: just sdk-release target/sdk-release ${{ inputs.channel || 'preview' }} '${{ inputs.release-id }}'
+        run: just sdk-release target/sdk-release ${{ inputs.channel || 'preview' }} '${{ inputs.release-id }}' target/sdk-release/sdk-log.txt
 
       - name: Upload the release record, tree head and bundle
         uses: actions/upload-artifact@v4
@@ -124,3 +184,27 @@ jobs:
           name: sdk-release
           path: target/sdk-release/
           if-no-files-found: error
+
+      # AFTER the artifact upload, so a refused publish still leaves the
+      # measured record, the head and the log state downloadable for an operator
+      # to read. The GitHub artifact is where the bytes are KEPT; this step is
+      # where they reach the public origin, and the two are not interchangeable
+      # -- an auditor cannot fetch a workflow artifact.
+      #
+      # The script decides, not this step: it publishes nothing on a non-production
+      # channel, and refuses outright unless `--check-publishable` admits the
+      # head. Today that refusal is reached in neither channel, because the
+      # measurer itself already exits 3 on `production` for want of an ES256
+      # key -- which is the honest state, and the one remaining operator action.
+      - name: Publish the signed tree head to the transparency-log origin
+        if: ${{ github.event_name == 'workflow_dispatch' }}
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: |
+          nix develop --accept-flake-config -c \
+            ./scripts/publish-sdk-transparency-log.sh publish \
+            --out target/sdk-release \
+            --log target/sdk-release/sdk-log.txt \
+            --channel '${{ inputs.channel || 'preview' }}'
