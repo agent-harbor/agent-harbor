@@ -927,8 +927,22 @@ the volume labelled `ah-data` (`nosuid,nodev`, and an absent device does not sto
 `nixosConfigurations.ah-oss-hub-<system>` for `x86_64-linux` and `aarch64-linux`, and
 `packages.<system>.ah-oss-hub-image`, a UEFI qcow2 disk image, which the release job
 builds with `nix build .#ah-oss-hub-image` on a host of the image's architecture. Its fleet URL for
-executors is the first address of `AH_TLS_SANS`. Conversion to each provider's import format (raw,
-fixed VHD, GCE tarball) is not built.
+executors is the first address of `AH_TLS_SANS`.
+
+_Amended 2026-11-22 (M6; approval pending):_ the sentence "Conversion to each provider's import
+format (raw, fixed VHD, GCE tarball) is not built" is replaced by the following. The provider
+disk formats are plain file conversions of that one qcow2 (`nix/image-formats.nix`), with no second
+evaluation of the NixOS configuration, so there is still one image per architecture: AWS the raw
+disk, Azure a fixed VHD whose virtual size is a whole number of MiB, GCP a gzip tarball whose one
+member is named `disk.raw`, OCI the qcow2 itself and Hetzner the raw disk compressed with xz. They
+are `packages.<system>.ah-oss-hub-image-{aws,azure,gce,oci,hetzner}`, and
+`packages.<system>.ah-oss-hub-images-release` collects all five and a `SHA256SUMS` in one directory
+under the names `ah-oss-hub-<x86_64|arm64>.{raw,vhd,tar.gz,qcow2,raw.xz}`, which are the names
+`publish-images.sh --dry-run` prints. The conversions are checked on a 64 MiB synthetic disk
+(`checks.<system>.ah-oss-hub-image-formats-test`); that a provider accepts and boots the files is
+not checked offline. AWS documents no ARM64 and no NixOS support for `import-image` and OCI
+documents BIOS boot for custom Linux images while the appliance boots by UEFI, so those two routes
+may refuse the image (milestone M6, Implementation Notes, PROVIDER DISK FORMATS).
 
 _Amended 2026-11-21 (M6; decision A):_ this paragraph previously said that the image has one
 database profile (chosen at build time, not by the first-boot parameters) and one TLS mode, the

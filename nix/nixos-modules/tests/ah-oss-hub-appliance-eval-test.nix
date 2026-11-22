@@ -37,7 +37,14 @@
 #      EC2 udev rules (`amazon-ec2-utils`, which name an NVMe volume `/dev/sdf`
 #      on AWS Nitro), `cloud-init` on the system PATH, the ESP mounted without
 #      world access (`umask=0077`) and the payload consumer told not to start
-#      the enrollment daemon (`AH_BOOTSTRAP_SKIP_DAEMON_TRIGGER`).
+#      the enrollment daemon (`AH_BOOTSTRAP_SKIP_DAEMON_TRIGGER`);
+#  10. the provider disk formats (nix/image-formats.nix, milestone M6): for
+#      both architectures `packages.<system>` carries the AWS raw disk, the
+#      Azure fixed VHD, the GCE tarball, the OCI qcow2, the Hetzner raw.xz and
+#      the release directory, each named `ah-oss-hub-<x86_64|arm64>.<ext>`
+#      (the names publish-images.sh prints); their derivations are evaluated
+#      only (aarch64-linux is never built on an x86_64 host). Their conversions
+#      are run by checks.ah-oss-hub-image-formats-test.
 #
 # No stub: the configurations under test are the real ones, with the flake's
 # real `ah` package (an evaluation reads its derivation path and builds none of
@@ -55,6 +62,8 @@
   pkgs ? import <nixpkgs> { },
   # The flake's nixosConfigurations (attribute name -> nixosSystem).
   configurations ? { },
+  # The flake's `packages` (system -> attribute name -> derivation).
+  packages ? { },
 }:
 
 let
@@ -72,6 +81,58 @@ let
     profile: system: "ah-oss-hub-${lib.optionalString (profile != "sqlite") "${profile}-"}${system}";
 
   check = name: ok: lib.optional (!ok) name;
+
+  imageFormats = import ../../image-formats.nix { inherit lib pkgs; };
+
+  # -- 10: package attribute -> provider (the release directory is checked
+  # separately).
+  formatPackages = {
+    ah-oss-hub-image-aws = "aws";
+    ah-oss-hub-image-azure = "azure";
+    ah-oss-hub-image-gce = "gce";
+    ah-oss-hub-image-oci = "oci";
+    ah-oss-hub-image-hetzner = "hetzner";
+  };
+  # The published file name each provider's file must have, spelled out here
+  # (not computed by image-formats.nix) so that a rename there is noticed.
+  expectedFiles = {
+    x86_64-linux = {
+      aws = "ah-oss-hub-x86_64.raw";
+      azure = "ah-oss-hub-x86_64.vhd";
+      gce = "ah-oss-hub-x86_64.tar.gz";
+      oci = "ah-oss-hub-x86_64.qcow2";
+      hetzner = "ah-oss-hub-x86_64.raw.xz";
+    };
+    aarch64-linux = {
+      aws = "ah-oss-hub-arm64.raw";
+      azure = "ah-oss-hub-arm64.vhd";
+      gce = "ah-oss-hub-arm64.tar.gz";
+      oci = "ah-oss-hub-arm64.qcow2";
+      hetzner = "ah-oss-hub-arm64.raw.xz";
+    };
+  };
+
+  perSystemFormats =
+    system:
+    let
+      pk = packages.${system} or { };
+      p = msg: "${system}: ${msg}";
+    in
+    check (p "the packages of the system do not exist") (packages ? ${system})
+    ++ check (p "ah-oss-hub-image (the qcow2 every format derives from) is missing") (
+      pk ? ah-oss-hub-image
+    )
+    ++ check (p "ah-oss-hub-images-release is missing") (pk ? ah-oss-hub-images-release)
+    ++ lib.concatMap (
+      attr:
+      let
+        provider = formatPackages.${attr};
+      in
+      check (p "${attr} is missing") (pk ? ${attr})
+      ++ check (p "${attr}: the published file name is not ${expectedFiles.${system}.${provider}}") (
+        imageFormats.fileName system provider == expectedFiles.${system}.${provider}
+      )
+    ) (lib.attrNames formatPackages);
 
   perConfiguration =
     profile: system:
@@ -234,9 +295,9 @@ let
         hubCfg.gatewayUrl == "https://127.0.0.1:9443"
       );
 
-  evalProblems = lib.concatMap (
-    system: lib.concatMap (profile: perConfiguration profile system) profiles
-  ) systems;
+  evalProblems =
+    lib.concatMap (system: lib.concatMap (profile: perConfiguration profile system) profiles) systems
+    ++ lib.concatMap perSystemFormats systems;
 in
 pkgs.runCommand "ah-oss-hub-appliance-eval-test"
   {
