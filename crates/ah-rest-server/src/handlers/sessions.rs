@@ -5161,7 +5161,23 @@ pub async fn list_sessions(
             .saturating_add(appended_legacy)
             .saturating_add(appended_fleet)
     };
-    let (start, end, next_page) = session_list_page_window(&filters, total)?;
+    let (mut start, mut end, mut next_page) = session_list_page_window(&filters, total)?;
+    let mut total = total;
+    // `total` comes from the store's count and the reconciliation's
+    // bookkeeping, the rows from separate reads. When they disagree (seen
+    // under load on a test daemon whose reads also failed:
+    // `issues/2026-11-21-a-test-daemons-database-reads-fail-with-sqlite-short-read-and-its-session-list-can-panic.org`)
+    // slicing by the count panicked the request. The rows collected are what
+    // the page can show, so the count follows them.
+    if end > filtered_sessions.len() {
+        tracing::warn!(
+            counted = total,
+            collected = filtered_sessions.len(),
+            "the session list counted more sessions than it collected; listing those collected"
+        );
+        total = filtered_sessions.len();
+        (start, end, next_page) = session_list_page_window(&filters, total)?;
+    }
     let listed_from = filters.offset.map(|_| start);
     filtered_sessions = filtered_sessions[start..end].to_vec();
     if !full_reconciliation {
