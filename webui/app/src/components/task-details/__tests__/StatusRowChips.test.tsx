@@ -18,7 +18,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen } from '@solidjs/testing-library';
 import { createSignal } from 'solid-js';
-import type { UsageSummaryStreamHandlers } from '@agent-harbor/rest-client';
+import type { UsageSummaryHandlers } from '@agent-harbor/webui-shared/viewmodel/status-chips-vm';
 import {
   replayedSessionSummary,
   planSessionSummary,
@@ -29,7 +29,7 @@ import { StatusChipsVM } from '@agent-harbor/webui-shared/viewmodel/status-chips
 
 /** The component over a real ViewModel; `push` delivers a frame like the stream. */
 function mountChips() {
-  let handlers: UsageSummaryStreamHandlers | undefined;
+  let handlers: UsageSummaryHandlers | undefined;
   const writes: boolean[] = [];
   const vm = new StatusChipsVM({
     readShowRealCost: async () => undefined,
@@ -65,8 +65,8 @@ function mountChips() {
   return {
     vm,
     writes,
-    push: (summary: Parameters<UsageSummaryStreamHandlers['onSummary']>[0]) =>
-      handlers!.onSummary(summary),
+    push: (summary: Parameters<UsageSummaryHandlers['onSnapshot']>[0]) =>
+      handlers!.onSnapshot(summary),
   };
 }
 
@@ -255,7 +255,7 @@ describe('split chips and the cost popup extra (the instructions card, operator 
       readShowRealCost: async () => undefined,
       writeShowRealCost: async () => undefined,
       openStream: (_id, handlers) => {
-        if (summary) queueMicrotask(() => handlers.onSummary(summary));
+        if (summary) queueMicrotask(() => handlers.onSnapshot(summary));
         return () => undefined;
       },
     });

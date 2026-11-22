@@ -40,12 +40,17 @@ ah-domain-types = { workspace = true }
 # (`tests/wa3_contract_preparation.rs`), with the contract types it reads.
 ah-execution-profiles = { workspace = true }
 ah-fs-snapshots-daemon = { workspace = true }
+# NSP4: a contracted session's contract is stored and read back as admission
+# persists it (`tests/nsp4_contraction_e2e.rs`).
+ah-local-db = { workspace = true }
 # NSP1: named starting-point definitions resolved through this adapter's
 # binary (`tests/nsp1_named_starting_points_e2e.rs`).
 ah-named-starting-points = { workspace = true }
 ah-repo = { workspace = true }
 ah-rest-api-contract = { workspace = true }
 ah-session-view = { workspace = true }
+# NSP4: contracted images are built by the local image adapter.
+ah-starting-point = { workspace = true }
 # Locates `ah-materializer-conformance`, the suite's runner built by
 # `ah-project-materializer` (another package's binary).
 ah-test-paths = { workspace = true }

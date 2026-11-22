@@ -57,6 +57,21 @@ scopes = [
 ]
 inject_as = { env = "HUBSPOT_ACCESS_TOKEN" }
 
+# The write scopes of an approved stage change, note, task or sequence
+# enrolment: only the server's approved-call executor receives this
+# sign-in, never the session (specs/Department-SaaS-Connectors.md, "The
+# executor's write credential").
+[[executor_credentials]]
+name = "hubspot-write-oauth"
+service = "hubspot"
+kind = "oauth_subscription"
+scopes = [
+  "crm.objects.deals.write",
+  "crm.objects.contacts.write",
+  "automation.sequences.enrollments.write",
+]
+inject_as = { env = "HUBSPOT_ACCESS_TOKEN" }
+
 [[options]]
 key = "access_mode"
 type = "enum"

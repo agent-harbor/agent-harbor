@@ -35,7 +35,9 @@ describe('ConversationTurnCard', () => {
     ).toBe('user');
     expect(card.querySelector('[data-testid="activity-card"]')!.className).not.toContain('border');
     expect(card.textContent).toContain('user');
-    expect(card.textContent).toContain('gpt-5');
+    // The model by its name, the id in the tooltip.
+    expect(card.textContent).toContain('GPT 5');
+    expect(card.querySelector('[title="gpt-5"]')).not.toBeNull();
     expect(card.textContent).toContain('08:00');
     expect(screen.getByTestId('chat-conversation-turn-content').textContent).toContain('Hello');
     expect(screen.getAllByTestId('citation-chip')).toHaveLength(1);

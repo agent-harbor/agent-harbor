@@ -1,0 +1,118 @@
+#+TITLE: check_brain_results.check_doc crashes with a traceback on a minimal export instead of reporting its problems
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-19
+  :observed_in: agent-harbor =agents= =71b3e3b3ee=, =PoC/voice-mode/latency/check_brain_results.py= (=check_doc=, =check=, =main=) and =brain_bench.py= (=summary=, =spoken_summary=, =measure=), on home-pc (Linux x86_64, Python 3.13.13)
+  :area: voice PoC latency bench, the brain results checker (=check_brain_results.py=)
+  :END:
+
+* Expected
+
+  The checker reports what is wrong with an export and never crashes. Its
+  docstring says it "fails (exit 1, one line per problem) unless" each
+  listed condition holds, and every condition is phrased as something the
+  export must carry ("the export must name that browser talker", "A
+  browser export must record its pacing range (=pace=) and each run's
+  pause (=paused_s=)"), so an export that lacks one is a problem to report.
+  =check= already turns an unreadable or non-JSON file into a reported
+  problem rather than an exception, and =check_pace= and =check_route= read
+  every field with =.get= for the same reason. The latency README ("Brain
+  on the browser voice paths") says of =paused_s= and =pace= that "the
+  checker requires them", which is a reported problem when they are
+  missing, not a traceback.
+
+* Observed
+
+  Found while landing the pace check (=3857e7580b=): the provider tests in
+  =tests/test_brain_browser.py= call =check_pace= directly, because
+  =check_doc= crashes on a minimal export outside the pace code. Reproduced
+  at =71b3e3b3ee= on home-pc.
+
+  The pacing records alone, as =paced_doc= in =tests/test_brain_browser.py=
+  builds them:
+
+  #+begin_src json
+  {"pace": [60, 180],
+   "runs": [{"name": "t-brain-early-facts-branch-r1", "paused_s": 0.0,
+             "load_before": {"loadavg": [1.0, 1.0, 1.0], "ncpu": 8, "at": 1000.0}}],
+   "rejected": []}
+  #+end_src
+
+  =python3 check_brain_results.py minimal.json --host-mode m1-mini --browser chatgpt --variants early-facts --repeat 3=
+  exits 1 with a traceback and prints no problem lines:
+
+  #+begin_example
+  Traceback (most recent call last):
+    File ".../latency/check_brain_results.py", line 645, in <module>
+      sys.exit(main())
+    File ".../latency/check_brain_results.py", line 600, in main
+      problems = check(args.results, args.repeat, args.readme, args.host_mode, args.cloud, variants, args.browser)
+    File ".../latency/check_brain_results.py", line 575, in check
+      return check_doc(doc, repeat, host_mode, cloud, variants, browser, path.stem) + check_markdown(
+    File ".../latency/check_brain_results.py", line 523, in check_doc
+      if doc.get("summary") != brain_bench.summary(doc.get("runs", [])):
+    File ".../latency/brain_bench.py", line 758, in summary
+      rs = [r for r in runs if r["variant"] == variant and r["utt"] == utt]
+  KeyError: 'variant'
+  #+end_example
+
+  =check_runs= itself survives that run (its key is =(None, None, None)=,
+  so it is reported as "not a case of the checked cases" and skipped); the
+  crash comes afterwards, when =check_doc= recomputes the summaries from the
+  raw runs with =brain_bench='s exporters, which index the run records
+  directly because the bench wrote them.
+
+  Starting instead from the committed, passing export
+  =results/2026-11-19-m1-mini-chatgpt-brain-b.json= (=check_doc= returns no
+  problems) and removing one field, or setting it to =null=, at a time, the
+  checker crashes on these (every other top-level and per-run field
+  removed alone is reported as a problem, or is not required):
+
+  | Input change                                 | Exception                                         | Raised at                                                                  |
+  |----------------------------------------------+---------------------------------------------------+----------------------------------------------------------------------------|
+  | every run without =variant= (or =utt=)       | =KeyError: 'variant'= (='utt'=)                   | =brain_bench.spoken_summary=, line 793 (=summary=, line 758, without =spoken=) |
+  | every run without =brain_requests=, or one run with =brain_requests: null= | =TypeError: 'NoneType' object is not iterable= | =brain_bench.measure=, line 566, via =measurement_reasons= from =check_runs= line 323 |
+  | one run without =measured=                   | =KeyError: 'measured'=                            | =brain_bench.summary=, line 767, from =check_doc= line 523                  |
+  | one run with =measured: null=                | =TypeError: 'NoneType' object is not subscriptable= | =brain_bench.summary=, line 767                                          |
+  | =runs: null=                                 | =TypeError: 'NoneType' object is not iterable=    | =brain_bench.spoken_summary=, line 793 (=doc.get("runs", [])= returns the =None=) |
+
+  So the triggering fields are a run's =variant= / =utt=, =measured= and
+  =brain_requests=, and a =null= =runs=. Any of them makes the CLI exit 1
+  with a traceback instead of the =FAIL= lines and the "N problem(s)" line,
+  and the problems the earlier checks had already found are lost with it.
+
+  The test gap: no test runs a provider export (=--browser chatgpt= or
+  =grok=) through =check_doc= or =check=. The provider pace tests
+  (=test_brain_browser.py=, =test_a_well_paced_provider_export_passes_the_pace_check=
+  to =test_the_local_test_page_is_exempt_from_the_provider_pace=, and
+  =test_a_resumed_provider_bench_paces_its_first_conversation=) call
+  =check_pace= on pacing records only; the full-export tests through
+  =check= and =main= (the =check= helper of =test_brain_browser.py=) run =local-test=
+  exports, and the one with =browser="grok"= checks only that a =local-test=
+  export is refused as grok. =check_doc= calls =check_pace= for a provider,
+  but that call path has no test, and no test gives the checker a malformed
+  or incomplete export to show it reports rather than crashes.
+
+* Proposed fix
+
+  - Make =check_doc= total over its input: check the shape of =runs= and
+    =rejected= (lists of objects) and of each run's =variant=, =utt=,
+    =measured= and =brain_requests= first, report each missing or
+    mistyped one as a problem naming the run, and recompute the summaries
+    (=summary=, =spoken_summary=) and the measurement (=measure=) only from
+    runs that passed it; or guard those recomputations and report
+    "cannot recompute ... from the runs" when they raise.
+  - Tests, written first: a provider export through =check_doc= and =check=
+    (a full one passing, so the =check_pace= call path is covered there,
+    and one with no pauses failing on the pace), and the minimal export
+    above plus each row of the table, each required to return problems and
+    not to raise.
+
+* Evidence
+
+  Reproduced on home-pc from a fresh clone at =71b3e3b3ee=, with
+  =check_doc= called directly on the trimmed copies (=repeat=3,
+  host_mode="m1-mini", variants=["early-facts"], browser="chatgpt"=) and
+  the CLI on the minimal export; the full traceback above is the CLI's.

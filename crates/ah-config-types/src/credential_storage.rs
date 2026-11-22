@@ -462,6 +462,34 @@ pub struct CredentialsConfig {
     /// in an existing account).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub minting: Option<CredentialMintingConfig>,
+
+    /// `[credentials.passkey-import]`: whether the operator may import passkeys
+    /// into the vault (`specs/Passkey-Credential-Importer.md` § Policy). Off by
+    /// default; honoured only from trusted layers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passkey_import: Option<PasskeyImportConfig>,
+
+    /// `[credentials.passkey-unattended]`: per provider (`chatgpt = true`),
+    /// whether the vault-backed authenticator may sign an unattended login
+    /// (`specs/Passkey-Credential-Importer.md` § Policy, decision 5). Every
+    /// provider is off by default and there is no key for all providers at
+    /// once; honoured only from trusted layers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passkey_unattended: Option<std::collections::BTreeMap<String, bool>>,
+}
+
+/// `[credentials.passkey-import]`.
+#[derive(
+    Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize, schemars::JsonSchema,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct PasskeyImportConfig {
+    /// Whether `ah credentials passkey import` may run (default `false`).
+    ///
+    /// Key: `credentials.passkey-import.enabled`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
 }
 
 /// `[credentials.auto-verify]`.

@@ -52,6 +52,8 @@
 mod failure_log;
 #[path = "common/history_db.rs"]
 mod history_db;
+#[path = "common/import_child_env.rs"]
+mod import_child_env;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -615,6 +617,9 @@ async fn an_import_under_load_leaves_token_introspection_responsive() {
         .env("TMPDIR", &tmpdir)
         .env("RUST_LOG", "warn")
         .env("NO_COLOR", "1");
+    // On Windows the stores are found through the profile, not `HOME`: without
+    // this the import uploaded the developer's own sessions.
+    import_child_env::isolate_windows_profile(&mut command, &home, &tmpdir);
     let import_started = started.elapsed();
     let output = tokio::task::spawn_blocking(move || command.reliable_output())
         .await

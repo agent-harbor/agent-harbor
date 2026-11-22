@@ -418,6 +418,67 @@ describe('the time left', () => {
   });
 });
 
+describe('the cost of the next request after an account switch (M12c)', () => {
+  // The four forms of SVSB § Account popup, "The confirmation": the TUI's `SwitchCost::from_endpoint`.
+  it('is unknown until the breakdown is asked for, counting while it is counted, then the cost if cold', async () => {
+    const { endpoint, vm } = setup();
+    expect(vm.coldCost()).toEqual({ kind: 'unknown' });
+    vm.open();
+    expect(vm.coldCost()).toEqual({ kind: 'counting' });
+    await endpoint.answer(answer('req_main-1', false));
+    expect(vm.coldCost()).toEqual({ kind: 'warm', microUsd: 79_240 });
+  });
+
+  it('is unknown when the breakdown is refused or serves no cost, and before any request completed', async () => {
+    const refused = setup();
+    refused.vm.open();
+    await refused.endpoint.refuse(refusal(503, { code: 'holder_unreachable' }));
+    expect(refused.vm.coldCost()).toEqual({ kind: 'unknown' });
+
+    const free = setup();
+    free.vm.open();
+    const unpriced = answer('req_main-1', false);
+    delete unpriced.costIfColdMicroUsd;
+    await free.endpoint.answer(unpriced);
+    expect(free.vm.coldCost()).toEqual({ kind: 'unknown' });
+
+    expect(setup(null).vm.coldCost()).toEqual({ kind: 'unknown' });
+  });
+
+  it('is expired when the cache flag says so, or once its time left is counted down, even with a cost', async () => {
+    const flagged = setup();
+    flagged.vm.open();
+    const gone = answer('req_main-1', false);
+    // The flag alone: the time left it carries is still positive, so only the flag says expired.
+    gone.cache = { ...gone.cache, expired: true, expiresInMs: 184_900 };
+    await flagged.endpoint.answer(gone);
+    expect(gone.costIfColdMicroUsd).toBe(79_240);
+    expect(flagged.vm.coldCost()).toEqual({ kind: 'expired' });
+
+    // 184.9 s left at the answer: warm at 184 s, expired from 185 s on the viewer's clock.
+    const { endpoint, vm } = setup();
+    vm.open();
+    await endpoint.answer(answer('req_main-1', false));
+    endpoint.clock += 184_000;
+    expect(vm.coldCost()).toEqual({ kind: 'warm', microUsd: 79_240 });
+    endpoint.clock += 1_000;
+    expect(vm.coldCost()).toEqual({ kind: 'expired' });
+    // The clock asks nothing.
+    expect(vm.asks).toBe(1);
+  });
+
+  it('prices an answer that describes an earlier request, and counts again while a newer one is asked', async () => {
+    const { endpoint, vm } = setup();
+    vm.open();
+    await endpoint.answer(answer('req_main-1', false));
+    vm.setLatestRequestId('req_main-2');
+    // Stale, nothing asked for the new request: the cached prefix it priced is still the holder's.
+    expect(vm.coldCost()).toEqual({ kind: 'warm', microUsd: 79_240 });
+    vm.refresh();
+    expect(vm.coldCost()).toEqual({ kind: 'counting' });
+  });
+});
+
 describe('each refusal is shown in words, in place of the rows', () => {
   const cases: Array<[string, ApiClientError | Error, string]> = [
     [

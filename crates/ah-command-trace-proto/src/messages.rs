@@ -265,7 +265,7 @@ impl CommandEnd {
     /// (https://man7.org/linux/man-pages/man7/signal-safety.7.html).
     /// `command_end_frame_matches_the_ssz_encoding` keeps it in step with
     /// the derived encoding.
-    /// @spec specs/Command-Execution-Tracing.md § "8. Signal-context safety"
+    /// @spec specs/Command-Execution-Tracing.md § "9. Signal-context safety"
     #[must_use]
     pub fn encode_request_frame(&self) -> [u8; COMMAND_END_FRAME_LEN] {
         let mut frame = [0u8; COMMAND_END_FRAME_LEN];
@@ -354,7 +354,7 @@ mod union_compatibility_tests {
 
     /// The stack-built `CommandEnd` frame is byte-for-byte the derived SSZ
     /// encoding behind the client's `u32` length prefix.
-    /// @spec specs/Command-Execution-Tracing.md § "8. Signal-context safety"
+    /// @spec specs/Command-Execution-Tracing.md § "9. Signal-context safety"
     #[test]
     fn command_end_frame_matches_the_ssz_encoding() {
         for end in [

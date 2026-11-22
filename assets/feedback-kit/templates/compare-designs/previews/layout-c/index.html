@@ -1,0 +1,113 @@
+<!doctype html>
+<!--
+Copyright 2026 Schelling Point Labs Inc
+SPDX-License-Identifier: AGPL-3.0-only
+
+Feedback-kit template "compare-designs": candidate design C (cards), laid
+out at 1280 x 800 on the kit's stylesheet. One page per candidate, under
+previews/; the index.html beside previews/ shows them side by side.
+-->
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self' 'unsafe-inline' data: blob: https:; connect-src 'self'; frame-src 'self' https:; form-action 'none'; base-uri 'none'"
+    />
+    <title>Layout C: cards</title>
+    <link rel="stylesheet" href="/api/v1/feedback-kit.css" />
+    <style>
+      body {
+        width: 1280px;
+        height: 800px;
+        overflow: hidden;
+        padding: 0;
+        font-size: 15px;
+      }
+      .kpi b {
+        display: block;
+        margin-top: 4px;
+        font-size: 28px;
+        color: var(--ah-heading);
+      }
+      .bar {
+        height: 10px;
+        margin: 10px 0;
+        border-radius: 5px;
+        background: var(--ah-inset);
+      }
+      .bar i {
+        display: block;
+        height: 100%;
+        border-radius: 5px;
+        background: var(--ah-chart-1);
+      }
+      nav a {
+        display: block;
+        padding: 8px 12px;
+        border-radius: var(--ah-radius-sm);
+        color: var(--ah-text-secondary);
+        text-decoration: none;
+      }
+      nav a.on {
+        background: var(--ah-brand-light);
+        color: var(--ah-brand);
+      }
+    </style>
+  </head>
+  <body>
+    <main class="ah-stack" style="padding: 28px">
+      <div>
+        <h1>Indexer</h1>
+        <p class="ah-muted">Every job is a card; the busiest first.</p>
+      </div>
+      <div class="ah-grid" style="--ah-grid-min: 360px">
+        <div class="ah-card">
+          <h3>indexer-1</h3>
+          <small>queued · 3 min</small>
+          <div class="bar"><i style="width: 37%"></i></div>
+        </div>
+        <div class="ah-card">
+          <h3>indexer-2</h3>
+          <small>failed · 4 min</small>
+          <div class="bar"><i style="width: 74%"></i></div>
+        </div>
+        <div class="ah-card">
+          <h3>indexer-3</h3>
+          <small>running · 5 min</small>
+          <div class="bar"><i style="width: 11%"></i></div>
+        </div>
+        <div class="ah-card">
+          <h3>indexer-4</h3>
+          <small>done · 6 min</small>
+          <div class="bar"><i style="width: 48%"></i></div>
+        </div>
+        <div class="ah-card">
+          <h3>indexer-5</h3>
+          <small>running · 7 min</small>
+          <div class="bar"><i style="width: 85%"></i></div>
+        </div>
+        <div class="ah-card">
+          <h3>indexer-6</h3>
+          <small>queued · 8 min</small>
+          <div class="bar"><i style="width: 22%"></i></div>
+        </div>
+        <div class="ah-card">
+          <h3>indexer-7</h3>
+          <small>failed · 9 min</small>
+          <div class="bar"><i style="width: 59%"></i></div>
+        </div>
+        <div class="ah-card">
+          <h3>indexer-8</h3>
+          <small>running · 10 min</small>
+          <div class="bar"><i style="width: 96%"></i></div>
+        </div>
+        <div class="ah-card">
+          <h3>indexer-9</h3>
+          <small>done · 11 min</small>
+          <div class="bar"><i style="width: 33%"></i></div>
+        </div>
+      </div>
+    </main>
+  </body>
+</html>

@@ -47,7 +47,8 @@ pub mod research;
 use ah_rest_api_contract::{
     BadgeForgeKind, BadgePullRequestState, SessionEvent, SessionGitCommitAttributedEvent,
     SessionGitCommitMessageDigestEvent, SessionGitCommitPatchIdEvent,
-    SessionPullRequestAttributedEvent, SessionRepoInventorySampleEvent,
+    SessionPullRequestAttributedEvent, SessionPullRequestBaseBranchEvent,
+    SessionRepoInventorySampleEvent,
 };
 use std::path::Path;
 
@@ -241,6 +242,31 @@ pub fn pull_request_event(
         state: request.state,
         observed_at: observed_at.into_bytes(),
         timestamp,
+    })
+}
+
+/// A `SessionPullRequestBaseBranch` event: the base (target) branch the
+/// command that produced `request`'s event named for it
+/// (`specs/Public-Telemetry-Badges.md` § "Merges observed in Git", "Target
+/// branch"), emitted right after that request event. `None` for a name that
+/// is not a [plain ref name](ah_rest_api_contract::is_plain_ref_name): such a
+/// base is never recorded, and the request's merge is then decided by the
+/// default branch.
+pub fn pull_request_base_branch_event(
+    session_id: &str,
+    request: &PullRequestAttribution,
+    base_branch: &str,
+    timestamp: u64,
+) -> Option<SessionEvent> {
+    ah_rest_api_contract::is_plain_ref_name(base_branch).then(|| {
+        SessionEvent::SessionPullRequestBaseBranch(SessionPullRequestBaseBranchEvent {
+            session_id: session_id.as_bytes().to_vec(),
+            repo_fingerprint: request.repo_fingerprint.as_bytes().to_vec(),
+            forge_kind: request.forge_kind,
+            pr_number: request.number,
+            base_branch: base_branch.as_bytes().to_vec(),
+            timestamp,
+        })
     })
 }
 

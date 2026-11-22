@@ -1,0 +1,61 @@
+#+TITLE: Two live launches that share a capture directory break the earlier one's TLS
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-21
+  :observed_in: agent-harbor =inbox6-acp-stdio= at =d2f6a80124=, Claude Code 2.1.322, Linux x86_64 (nixos-ci-bare-003)
+  :area: =crates/llm-api-proxy= (=raw-tls-mitm-launch=, =mitm::write_ca_cert_to_dir=); =crates/ah-domain-types/src/capture_dir.rs= (=session_out_dir=)
+  :END:
+
+* Expected
+
+  A launch's output directory is its own: =$AH_REQUEST_CAPTURE_OUT_DIR=, else
+  =$TMPDIR/agent-harbor/request-capture/<agent>/<session>/=
+  (=specs/Remote-LLM-Proxy-Launch.md= § "The relay's tunnel log"). The
+  environment variable is one directory for every launch that inherits it.
+  When a second launch starts while the first still runs, either the
+  directory is refused as in use, or each launch's files stay its own. Either
+  way the first launch keeps working.
+
+* Observed
+
+  Each capture wrapper generates a fresh CA, writes its certificate to
+  =<out-dir>/ca.pem= and keeps the key in memory
+  (=mitm::write_ca_cert_to_dir=). The intercepted agent trusts that file
+  through =NODE_EXTRA_CA_CERTS= / =SSL_CERT_FILE=. A second launch with the
+  same =AH_REQUEST_CAPTURE_OUT_DIR= overwrites =ca.pem= with its own CA.
+  Thereafter the first agent's new TLS connections to its own proxy fail. Its
+  proxy still signs with the first key, but the agent's trust has moved:
+
+  #+begin_example
+  API Error: Unable to connect to API: Self-signed certificate detected
+  (SELF_SIGNED_CERT_IN_CHAIN)
+  #+end_example
+
+  The proxy logs =raw TLS MITM connection failed … error=accept MITM TLS=.
+  =launcher.json=, =captures.ndjson=, =plaintext/NNNN.*= and
+  =synthesized-turns.jsonl= are shared the same way. The later launch's
+  =launcher.json= replaces the earlier one's, and the plaintext numbering
+  restarts.
+
+  Found in the Manager full-loop e2e. It had set one directory for an
+  interactive leaf and for the Manager's later launches. The leaf's first
+  turn worked; its second, after the Manager's launches, failed as above.
+  The test now leaves the variable unset, so each launch gets its own
+  default directory.
+
+  An operator who exports =AH_REQUEST_CAPTURE_OUT_DIR= in a shell and starts
+  two sessions from it hits the same failure, with no hint at the cause.
+
+* Plan
+
+  The capture wrapper takes an exclusive lock on its output directory
+  (=launcher.json.lock=, held for its lifetime). It either refuses a
+  directory another live launch holds, naming that launch, or, better, puts
+  each launch in a per-session subdirectory whenever the directory came from
+  the environment. The second changes where the Manager's feed ledger is read
+  (=CaptureDirLedger= uses =session_out_dir=), so both sides must change
+  together. Add a test: two launches with one =AH_REQUEST_CAPTURE_OUT_DIR=,
+  then the first one's next request still succeeds (or the second is refused
+  with the holder's name).

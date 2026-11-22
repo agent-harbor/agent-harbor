@@ -356,6 +356,10 @@ pub struct ReconcileReport {
     /// (K2, decision D5): their goal set to `terminated` and their SVIDs
     /// revoked. Reaping the resource follows the `desired=terminated` rule.
     pub deadline_expired: Vec<String>,
+    /// Hosted sessions found past their hard deadline this pass whose
+    /// executor was told the session ended (`EndSession`; Batch K2c-2, D5
+    /// and D8), whether or not they have a `session_instance` lease.
+    pub sessions_ended_at_deadline: Vec<String>,
     /// `creating` leases marked `failed`.
     pub failed: Vec<String>,
     /// Hosts driven to observed `stopped`.
@@ -743,6 +747,7 @@ impl Reconciler {
         //     `session_instance` lease is torn down and its SVIDs revoked,
         //     before (and whatever) the inventory below finds. ---
         self.enforce_session_deadlines(&mut report).await;
+        self.end_hosted_sessions_past_deadline(&mut report).await;
 
         for (orchestrator_id, adapter) in &self.orchestrators {
             // --- Lease gate for an orchestrator nobody configured (§3). ---
@@ -1053,6 +1058,51 @@ impl Reconciler {
                     "K2b: session instance reached its deadline; terminating it and revoking its SVIDs"
                 );
                 report.deadline_expired.push(lease.lease_id.clone());
+            }
+        }
+    }
+
+    /// Batch K2c-2 (D5, D8): tell the executor of every hosted session past
+    /// its hard deadline ([`ah_local_db::hosted_session_deadline`]: placed plus
+    /// the maximum session lifetime, the deadline the server sent in its
+    /// `ExecuteAgent`) that the session ended, so a guest-mode host destroys
+    /// its guest. A session needs no `session_instance` lease for this: a
+    /// session placed on a managed host has none. Idempotent: one
+    /// `EndSession` per session, and a session whose end is already enqueued
+    /// is not listed again. The executor's own deadline sweep is the backstop
+    /// when no command reaches it.
+    async fn end_hosted_sessions_past_deadline(&self, report: &mut ReconcileReport) {
+        let now = match ah_local_db::db_now(&self.pool).await {
+            Ok(now) => now,
+            Err(error) => {
+                warn!(error = %error, "K2c: reading database time for the session deadline failed");
+                return;
+            }
+        };
+        let store = ah_local_db::HostedExecutorAssignmentStore::new(&self.pool);
+        let max_lifetime = self.config.max_session_lifetime.as_secs();
+        let past = match store.list_past_deadline(&now, max_lifetime).await {
+            Ok(past) => past,
+            Err(error) => {
+                warn!(error = %error, "K2c: listing hosted sessions past their deadline failed");
+                return;
+            }
+        };
+        for placement in past {
+            match store.end_session(&placement.session_id).await {
+                Ok(true) => {
+                    info!(
+                        session_id = %placement.session_id,
+                        executor_id = %placement.executor_id,
+                        assigned_at = %placement.assigned_at,
+                        "K2c: hosted session reached its deadline; telling its executor it ended"
+                    );
+                    report.sessions_ended_at_deadline.push(placement.session_id);
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    warn!(session_id = %placement.session_id, error = %error, "K2c: telling the session's executor it ended failed");
+                }
             }
         }
     }

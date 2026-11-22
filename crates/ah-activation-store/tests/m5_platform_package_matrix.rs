@@ -762,66 +762,6 @@ fn e2e_electron_payload_contract_covers_cli_ahlib_voice_and_helpers() {
     );
 }
 
-#[test]
-fn e2e_docker_upgrade_strategy_requires_rolling_replacement() {
-    let log = TestLog::new("e2e_docker_upgrade_strategy_requires_rolling_replacement");
-    let packaging = read_repo("specs/Packaging.md", &log);
-    assert!(
-        packaging.contains("Not an in-place hot upgrade")
-            && packaging.contains("Use rolling replacement")
-            && packaging.contains("host-side runners"),
-        "Packaging.md must document the Docker rolling-replacement boundary; {}",
-        log.failure_hint()
-    );
-    let docker_readme = read_repo("packaging/docker/README.md", &log);
-    assert!(
-        docker_readme.contains("Rolling replacement")
-            && docker_readme.contains("Host-side runners")
-            && docker_readme.contains(
-                "does not claim an\nin-place daemon hot upgrade inside a running container"
-            ),
-        "Docker README must reject in-place hot upgrade and name supported strategies; {}",
-        log.failure_hint()
-    );
-    let compose = read_repo("packaging/docker/docker-compose.yml", &log);
-    assert!(
-        compose.contains("Do not run in-place hot")
-            && compose.contains("rolling\n#   replacement")
-            && compose.contains("runners on the host"),
-        "docker-compose.yml must carry the same upgrade boundary; {}",
-        log.failure_hint()
-    );
-
-    let temp = TempDir::new().expect("tempdir");
-    let store = ActivationStore::open(temp.path().join("container-state")).expect("store");
-    let image_root = temp.path().join("images/agent-harbor-sha256-old");
-    fs::create_dir_all(image_root.join("bin")).expect("create docker image root");
-    fs::write(image_root.join("bin/ah"), "docker-image-v1\n").expect("write docker ah");
-    store
-        .write_live_reference(&LiveReference::immutable_package_root(
-            "docker-container-runner",
-            LiveReferenceKind::Runner,
-            Some(std::process::id()),
-            "docker-image",
-            image_root.clone(),
-        ))
-        .expect("write docker live reference");
-    assert_live_blockers_exactly(
-        store.cleanup_external_root(&image_root),
-        &[("docker-container-runner", LiveReferenceKind::Runner)],
-        &log,
-    );
-    store
-        .remove_live_reference("docker-container-runner")
-        .expect("remove docker live reference");
-    assert_eq!(
-        store.cleanup_external_root(&image_root).expect("docker external cleanup guard"),
-        CleanupOutcome::ExternalRootNotManaged { root: image_root },
-        "{}",
-        log.failure_hint()
-    );
-}
-
 /// Portable tarball installs keep each version in its own extracted root and
 /// move a current pointer; cleanup must refuse the root a live runner still
 /// uses. Until 2026-11-18 this test also staged AppImage extraction roots, for

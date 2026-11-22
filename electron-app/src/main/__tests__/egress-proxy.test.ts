@@ -23,7 +23,12 @@ import {
   type EgressRefusal,
   type EgressResolver,
 } from '../browser-automation/egress-proxy';
-import { explicitSiteRuleFor, parseSiteModesConfig } from '../browser-automation/site-modes';
+import {
+  explicitSiteRuleFor,
+  parseSiteModesConfig,
+  sitePackPolicy,
+} from '../browser-automation/site-modes';
+import { TunnelTickets, sessionTunnelRefusal } from '../browser-automation/side-channels';
 
 const NONE = new Set<string>();
 
@@ -501,6 +506,48 @@ test.describe('the proxy', () => {
           expect(lookups).toBe(0);
         },
         host => (host === 'admitted.localhost' ? null : 'no ticket'),
+      );
+    } finally {
+      site.server.close();
+    }
+  });
+
+  test("a running site pack's tunnels stay inside its domains although the session holds a ticket", async () => {
+    const site = await fixtureSite();
+    let connections = 0;
+    site.server.on('connection', () => {
+      connections += 1;
+    });
+    // The session's request gate admitted a request of another instance to
+    // the fixture (a ticket), while a pack declaring only shop.localhost runs.
+    const tickets = new TunnelTickets();
+    tickets.issue(`http://127.0.0.1:${site.port}/`);
+    tickets.issue(`https://shop.localhost:${site.port}/`);
+    let packPolicy: ReturnType<typeof sitePackPolicy> | undefined = sitePackPolicy(undefined, {
+      name: 'tools/shop',
+      domains: ['shop.localhost'],
+      defaultMode: 'agent',
+    });
+    try {
+      await withProxy(
+        policy({ network: 'host' }),
+        async () => ['127.0.0.1'],
+        async (port, refusals) => {
+          const refused = await connectThrough(port, `127.0.0.1:${site.port}`);
+          expect(refused.status).toContain(' 403 ');
+          expect(refusals).toHaveLength(1);
+          expect(refusals[0].reason).toContain('outside the domains site pack tools/shop declares');
+          expect(connections).toBe(0);
+          // Inside the pack's domains the ticket opens the tunnel.
+          const admitted = await connectThrough(port, `shop.localhost:${site.port}`);
+          expect(admitted.status).toContain(' 200 ');
+          expect(connections).toBe(1);
+          // Once the run ends, the ticket alone decides again.
+          packPolicy = undefined;
+          const after = await connectThrough(port, `127.0.0.1:${site.port}`);
+          expect(after.status).toContain(' 200 ');
+        },
+        (host, tunnelPort) => sessionTunnelRefusal(tickets, packPolicy, host, tunnelPort),
       );
     } finally {
       site.server.close();

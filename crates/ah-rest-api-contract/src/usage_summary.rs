@@ -2,14 +2,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! Wire contract of a session's usage summary
-//! (`specs/REST-Service/API.md` § "Session Usage Summary" and "The
-//! usage-summary stream"; `specs/LLM-Request-Capture.md` LRC-AREQ2 and
+//! (`specs/REST-Service/API.md` § "Session Usage Summary"; `specs/LLM-Request-Capture.md` LRC-AREQ2 and
 //! LRC-AREQ3; milestone M12a of
 //! `milestones/2026-11-04-Status-Row-And-Cost-Meter.milestones.org`).
 //!
-//! `GET /api/v1/sessions/{id}/usage-summary` and each `summary` frame of
-//! `GET /api/v1/sessions/{id}/usage-summary/stream` carry one
-//! [`SessionUsageSummary`]: the figures of the session's status row (its cost,
+//! `GET /api/v1/sessions/{id}/usage-summary` and the `detail` level of
+//! `GET /api/v1/sessions/{id}/watch` carry one [`SessionUsageSummary`]: the figures of the session's status row (its cost,
 //! spending rate and context occupancy) for a client that holds no price
 //! table and no ledger rules. The server computes them with `ah_llm_cost`
 //! from the session's usage records; this module only names the wire shape.
@@ -20,17 +18,6 @@
 //! record's text.
 
 use serde::{Deserialize, Serialize};
-
-/// The SSE event name of a frame that carries a complete
-/// [`SessionUsageSummary`].
-pub const USAGE_SUMMARY_SSE_EVENT: &str = "summary";
-
-/// The SSE event name of the frame that ends the stream of a session in a
-/// terminal status (its data is [`UsageSummaryEnd`]).
-pub const USAGE_SUMMARY_END_SSE_EVENT: &str = "end";
-
-/// The `reason` of the `end` frame of a finished session.
-pub const USAGE_SUMMARY_END_REASON_SESSION_ENDED: &str = "session_ended";
 
 /// The default width of the spending-rate window, minutes
 /// (`ah_llm_cost::session_cost::MAX_RATE_WINDOW_MINUTES`).
@@ -236,6 +223,16 @@ pub struct SessionUsageContext {
     pub cache_write_default_tokens: u64,
     /// Output tokens.
     pub output_tokens: u64,
+    /// The cache-read share of `tokens`, whole percent (the TUI's `Cached` row).
+    pub cache_read_percent: u8,
+    /// The cache-write share of `tokens` over all three lifetimes, whole percent
+    /// (the TUI's `Written` row).
+    pub cache_write_percent: u8,
+    /// The uncached input share of `tokens`, whole percent (the TUI's `Uncached` row).
+    pub uncached_input_percent: u8,
+    /// The output share of `tokens`, whole percent (the TUI's `Output` row). Each
+    /// share is rounded alone, so the four need not sum to 100.
+    pub output_percent: u8,
     /// The session's compactions in the order they completed.
     pub compactions: Vec<SessionUsageCompaction>,
 }
@@ -270,13 +267,56 @@ pub struct SessionUsageCompaction {
     pub after_percent: Option<u8>,
 }
 
-/// The data of the `end` frame of the usage-summary stream.
+/// The SSE event name of the first frame of a watch stream
+/// (`GET /api/v1/sessions/{id}/watch`): the complete object at its level.
+pub const WATCH_SNAPSHOT_SSE_EVENT: &str = "snapshot";
+
+/// The SSE event name of a later frame of a watch stream.
+pub const WATCH_CHANGE_SSE_EVENT: &str = "change";
+
+/// The `level` query value of the card watch.
+pub const WATCH_LEVEL_CARD: &str = "card";
+
+/// The `level` query value of the detail watch.
+pub const WATCH_LEVEL_DETAIL: &str = "detail";
+
+/// A session's compact cost figure, the `cost` of each item of
+/// `GET /api/v1/sessions` (`specs/REST-Service/API.md` § list sessions, and
+/// § Session watch streams). The three fields are those of
+/// [`SessionUsageCost`] for the same usage records, with the same names,
+/// units and meaning.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
-pub struct UsageSummaryEnd {
-    /// Always [`USAGE_SUMMARY_END_REASON_SESSION_ENDED`].
-    pub reason: String,
+pub struct SessionListCost {
+    /// `SessionUsageCost::api_equivalent_micro_usd`.
+    pub api_equivalent_micro_usd: u64,
+    /// `SessionUsageCost::real_micro_usd`.
+    pub real_micro_usd: u64,
+    /// `SessionUsageCost::real_approximate` (the `~` mark of the real figure).
+    pub real_approximate: bool,
+}
+
+/// The card of a session's watch stream at `level=card`
+/// (`specs/REST-Service/API.md` § Session watch streams): the figures a task
+/// card or list row shows for the session. The stream's `data` is this object
+/// with the stream's `sessionId` and `level` added.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct SessionWatchCard {
+    /// The session's status, as its list item carries it. Absent for a session
+    /// this hub holds no row for (its usage records are bound to the caller
+    /// by a remote proxy), which has no status here to report.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<crate::types::SessionStatus>,
+    /// Whether the session is waiting for user input (`activity.awaitingInput`).
+    pub awaits_input: bool,
+    /// The compact cost figure. Absent when the caller may not read the
+    /// session's usage records or the session has no usage source, so a card
+    /// shows no chip.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost: Option<SessionListCost>,
 }
 
 #[cfg(test)]
@@ -296,7 +336,8 @@ mod tests {
             "window": {"tokens": 3, "source": "catalog"}, "estimated": false,
             "uncachedInputTokens": 0, "cacheReadTokens": 0, "cacheWrite5mTokens": 4,
             "cacheWrite1hTokens": 5, "cacheWriteDefaultTokens": 0, "outputTokens": 0,
-            "compactions": [],
+            "cacheReadPercent": 0, "cacheWritePercent": 0, "uncachedInputPercent": 0,
+            "outputPercent": 0, "compactions": [],
         });
         let parsed: SessionUsageContext = serde_json::from_value(context.clone()).unwrap();
         assert_eq!(

@@ -861,6 +861,7 @@ pub fn request_of(verb: &str, payload: Option<&str>) -> Option<PullRpcRequest> {
                 credential_projection: None,
                 output_files: string_array("output_files"),
                 prompt_snapshot: None,
+                session_deadline_unix: None,
             })
         }
         "get_session_diff" => Some(PullRpcRequest::GetSessionDiff {

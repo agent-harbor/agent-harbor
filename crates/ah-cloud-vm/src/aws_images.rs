@@ -89,6 +89,12 @@ pub struct Ec2Image {
     pub deprecation_time: Option<String>,
     /// `tagSet`.
     pub tags: BTreeMap<String, String>,
+    /// `name`.
+    pub name: Option<String>,
+    /// `imageOwnerId`: the account that owns the image.
+    pub owner_id: Option<String>,
+    /// `imageState` (`available`, `pending`, …).
+    pub state: Option<String>,
 }
 
 /// What a launch asks of the AH base image.
@@ -328,6 +334,62 @@ fn candidate_line(image: &Ec2Image, why: &str) -> String {
     )
 }
 
+/// What the session base image lookup found in an account and region.
+///
+/// `Absent` is an answer, not a failure: `DescribeImages` succeeded and no
+/// image matches the request. It is what makes a launcher declare the target
+/// as offering no reusable images (`specs/Cloud-VM-Adapters.md` § "Targets
+/// without a session image"). A failed request is an error, never `Absent`,
+/// so a lookup that could not be made never turns into a fallback.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionImageLookup {
+    /// The image the request launches.
+    Found(Ec2Image),
+    /// No image matches; `reason` lists every candidate and why it was
+    /// passed over.
+    Absent {
+        /// The refusal [`select_base_image`] would report.
+        reason: String,
+    },
+}
+
+/// The lookup of `request` among `images` at `now`: the image it launches,
+/// or why none matches ([`SessionImageLookup::Absent`]).
+pub fn lookup_base_image_at(
+    request: &BaseImageRequest,
+    images: Vec<Ec2Image>,
+    now: DateTime<Utc>,
+) -> SessionImageLookup {
+    let mut matching = Vec::new();
+    let mut passed_over = Vec::new();
+    for image in images {
+        match mismatch(request, &image, now) {
+            None => matching.push(image),
+            Some(why) => passed_over.push((image, why)),
+        }
+    }
+    matching.sort_by(newest_first);
+    if let Some(image) = matching.into_iter().next() {
+        return SessionImageLookup::Found(image);
+    }
+    passed_over.sort_by(|(a, _), (b, _)| a.image_id.cmp(&b.image_id));
+    let candidates = if passed_over.is_empty() {
+        "DescribeImages returned no image tagged ah-name in this account and region".to_string()
+    } else {
+        let lines: Vec<String> =
+            passed_over.iter().map(|(image, why)| candidate_line(image, why)).collect();
+        format!("candidates:\n{}", lines.join("\n"))
+    };
+    SessionImageLookup::Absent {
+        reason: format!(
+            "no AH base image matches {}; {candidates}. Publish the session base image \
+             (infra/packer/aws-session-base.pkr.hcl) to this account and region, or launch an \
+             explicit `ami-…` id.",
+            request.describe()
+        ),
+    }
+}
+
 /// The image `request` launches from among `images` (a `DescribeImages`
 /// answer), or an error that lists every candidate and why it was passed
 /// over. Deprecation is judged against the current time
@@ -345,31 +407,121 @@ pub fn select_base_image_at(
     images: Vec<Ec2Image>,
     now: DateTime<Utc>,
 ) -> Result<Ec2Image, VmError> {
+    match lookup_base_image_at(request, images, now) {
+        SessionImageLookup::Found(image) => Ok(image),
+        SessionImageLookup::Absent { reason } => Err(VmError::OperationFailed(reason)),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The plain base image (NSP10's fallback)
+// ---------------------------------------------------------------------------
+
+/// The account that publishes the plain base image: Canonical's
+/// (<https://documentation.ubuntu.com/aws/en/latest/aws-how-to/instances/find-ubuntu-images/>),
+/// the owner the session base image template builds from
+/// (`infra/packer/aws-session-base.pkr.hcl`, `source_ami_filter`).
+pub const PLAIN_BASE_OWNER: &str = "099720109477";
+
+/// The plain base image's default administrator account: cloud-init's
+/// default user on Canonical's Ubuntu images, with passwordless `sudo`. The
+/// launcher's key is authorized for it, and it runs the session's builds.
+pub const PLAIN_BASE_ADMIN_USER: &str = "ubuntu";
+
+/// The prefix of the plain base image's `name` for `arch` (`x86_64` or
+/// `aarch64`, AH's vocabulary): Ubuntu 24.04 LTS (noble), HVM, gp3 SSD, the
+/// series the session base image template builds from. A release's name
+/// continues with its serial (`20261017`, or `20261017.1`).
+pub fn plain_base_name_prefix(arch: &str) -> String {
+    let ubuntu_arch = if arch == "aarch64" { "arm64" } else { "amd64" };
+    format!("ubuntu/images/hvm-ssd-gp3/ubuntu-noble-24.04-{ubuntu_arch}-server-")
+}
+
+/// Why `image` is not a plain base image for `arch` at `now`, or `None`
+/// when it is. The request's server-side filters say the same; the image is
+/// checked again here, so a lax answer never launches another image.
+fn plain_mismatch(arch: &str, image: &Ec2Image, now: DateTime<Utc>) -> Option<String> {
+    match image.owner_id.as_deref() {
+        Some(PLAIN_BASE_OWNER) => {}
+        Some(owner) => return Some(format!("owned by {owner}, not {PLAIN_BASE_OWNER}")),
+        None => return Some("EC2 reports no owner".to_string()),
+    }
+    let prefix = plain_base_name_prefix(arch);
+    let serial = image.name.as_deref().and_then(|name| name.strip_prefix(prefix.as_str()));
+    let well_formed = serial.is_some_and(|serial| {
+        let mut parts = serial.split('.');
+        let date = parts.next().unwrap_or("");
+        let rest: Vec<&str> = parts.collect();
+        date.len() == 8
+            && date.bytes().all(|b| b.is_ascii_digit())
+            && rest.len() <= 1
+            && rest.iter().all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+    });
+    if !well_formed {
+        return Some(format!(
+            "name {:?} is not {prefix}<serial>",
+            image.name.as_deref().unwrap_or("")
+        ));
+    }
+    match image.architecture.as_deref().map(ah_architecture) {
+        Some(found) if found == arch => {}
+        Some(found) => return Some(format!("EC2 reports architecture `{found}`, not `{arch}`")),
+        None => return Some("EC2 reports no architecture".to_string()),
+    }
+    match image.state.as_deref() {
+        Some("available") => {}
+        Some(state) => return Some(format!("state `{state}`, not `available`")),
+        None => return Some("EC2 reports no state".to_string()),
+    }
+    deprecated_reason(image, now)
+}
+
+/// The plain base image for `arch` among `images` (a `DescribeImages`
+/// answer) at `now`: the newest `creationDate` among the well-formed,
+/// available, non-deprecated images of Canonical's noble series for the
+/// architecture (Packer's `most_recent`, which the session base image
+/// template uses for the same filter), ties ordered by image id. Nothing is
+/// guessed: with no such image the launch is refused, listing every
+/// candidate and why it was passed over.
+pub fn select_plain_base_image_at(
+    arch: &str,
+    images: Vec<Ec2Image>,
+    now: DateTime<Utc>,
+) -> Result<Ec2Image, VmError> {
     let mut matching = Vec::new();
     let mut passed_over = Vec::new();
     for image in images {
-        match mismatch(request, &image, now) {
+        match plain_mismatch(arch, &image, now) {
             None => matching.push(image),
             Some(why) => passed_over.push((image, why)),
         }
     }
-    matching.sort_by(newest_first);
+    matching.sort_by(|a, b| {
+        b.creation_date.cmp(&a.creation_date).then_with(|| a.image_id.cmp(&b.image_id))
+    });
     if let Some(image) = matching.into_iter().next() {
         return Ok(image);
     }
     passed_over.sort_by(|(a, _), (b, _)| a.image_id.cmp(&b.image_id));
-    let candidates = if passed_over.is_empty() {
-        "DescribeImages returned no image tagged ah-name in this account and region".to_string()
-    } else {
-        let lines: Vec<String> =
-            passed_over.iter().map(|(image, why)| candidate_line(image, why)).collect();
-        format!("candidates:\n{}", lines.join("\n"))
-    };
+    let lines: Vec<String> = passed_over
+        .iter()
+        .map(|(image, why)| {
+            format!(
+                "  {} ({}): {why}",
+                image.image_id,
+                image.name.as_deref().unwrap_or("-")
+            )
+        })
+        .collect();
     Err(VmError::OperationFailed(format!(
-        "no AH base image matches {}; {candidates}. Publish the session base image \
-         (infra/packer/aws-session-base.pkr.hcl) to this account and region, or launch an \
-         explicit `ami-…` id.",
-        request.describe()
+        "no plain base image ({PLAIN_BASE_OWNER}'s {}<serial>, {arch}, available, not \
+         deprecated) in this region; {}",
+        plain_base_name_prefix(arch),
+        if lines.is_empty() {
+            "DescribeImages returned none".to_string()
+        } else {
+            format!("candidates:\n{}", lines.join("\n"))
+        }
     )))
 }
 
@@ -463,5 +615,163 @@ mod tests {
         assert!(parse_version("2026.10.01") > parse_version("2026.09.30"));
         assert_eq!(parse_version("2026.06"), None);
         assert_eq!(parse_version("2026.06.1x"), None);
+    }
+
+    fn plain(id: &str, owner: &str, name: &str, arch: &str, created: &str) -> Ec2Image {
+        Ec2Image {
+            image_id: id.to_string(),
+            architecture: Some(arch.to_string()),
+            creation_date: Some(created.to_string()),
+            name: Some(name.to_string()),
+            owner_id: Some(owner.to_string()),
+            state: Some("available".to_string()),
+            ..Ec2Image::default()
+        }
+    }
+
+    /// NSP10: the plain base image is Canonical's newest available,
+    /// non-deprecated noble image of the architecture, whatever order EC2
+    /// lists them in; every lookalike is passed over with its reason, and
+    /// with none left the launch is refused rather than guessed.
+    #[test]
+    fn the_plain_base_image_is_the_declared_series_newest_first() {
+        let now: DateTime<Utc> = "2026-11-21T00:00:00Z".parse().unwrap();
+        let amd = |serial: &str| format!("{}{serial}", plain_base_name_prefix("x86_64"));
+        let mut deprecated = plain(
+            "ami-deprecated",
+            PLAIN_BASE_OWNER,
+            &amd("20261115"),
+            "x86_64",
+            "2026-11-15T00:00:00.000Z",
+        );
+        deprecated.deprecation_time = Some("2026-11-20T00:00:00.000Z".to_string());
+        let mut pending = plain(
+            "ami-pending",
+            PLAIN_BASE_OWNER,
+            &amd("20261119"),
+            "x86_64",
+            "2026-11-19T00:00:00.000Z",
+        );
+        pending.state = Some("pending".to_string());
+        let catalog = vec![
+            plain(
+                "ami-old",
+                PLAIN_BASE_OWNER,
+                &amd("20260901"),
+                "x86_64",
+                "2026-09-01T00:00:00.000Z",
+            ),
+            plain(
+                "ami-new",
+                PLAIN_BASE_OWNER,
+                &amd("20261017"),
+                "x86_64",
+                "2026-10-17T00:00:00.000Z",
+            ),
+            plain(
+                "ami-new-tie",
+                PLAIN_BASE_OWNER,
+                &amd("20261017.1"),
+                "x86_64",
+                "2026-10-17T00:00:00.000Z",
+            ),
+            plain(
+                "ami-impostor",
+                "123456789012",
+                &amd("20261120"),
+                "x86_64",
+                "2026-11-20T00:00:00.000Z",
+            ),
+            plain(
+                "ami-arm",
+                PLAIN_BASE_OWNER,
+                &format!("{}20261118", plain_base_name_prefix("aarch64")),
+                "arm64",
+                "2026-11-18T00:00:00.000Z",
+            ),
+            plain(
+                "ami-minimal",
+                PLAIN_BASE_OWNER,
+                "ubuntu-minimal/images/hvm-ssd-gp3/ubuntu-noble-24.04-amd64-minimal-20261118",
+                "x86_64",
+                "2026-11-18T00:00:00.000Z",
+            ),
+            plain(
+                "ami-bad-serial",
+                PLAIN_BASE_OWNER,
+                &amd("daily"),
+                "x86_64",
+                "2026-11-18T00:00:00.000Z",
+            ),
+            deprecated,
+            pending,
+        ];
+        let mut reversed = catalog.clone();
+        reversed.reverse();
+        for images in [catalog.clone(), reversed] {
+            let picked = select_plain_base_image_at("x86_64", images, now).unwrap();
+            assert_eq!(
+                picked.image_id, "ami-new",
+                "newest, then the lower image id"
+            );
+        }
+        let arm = select_plain_base_image_at("aarch64", catalog.clone(), now).unwrap();
+        assert_eq!(arm.image_id, "ami-arm");
+
+        let only_lookalikes: Vec<Ec2Image> = catalog
+            .into_iter()
+            .filter(|i| {
+                !["ami-old", "ami-new", "ami-new-tie", "ami-arm"].contains(&i.image_id.as_str())
+            })
+            .collect();
+        let err = select_plain_base_image_at("x86_64", only_lookalikes, now)
+            .unwrap_err()
+            .to_string();
+        for why in [
+            "ami-impostor",
+            "owned by 123456789012",
+            "ami-minimal",
+            "ami-bad-serial",
+            "ami-deprecated",
+            "deprecated since",
+            "state `pending`",
+        ] {
+            assert!(err.contains(why), "{why}: {err}");
+        }
+    }
+
+    /// The lookup's absence is an answer naming the candidates, and its
+    /// presence is the image `select_base_image` launches.
+    #[test]
+    fn the_session_image_lookup_reports_absence_as_an_answer() {
+        let now: DateTime<Utc> = "2026-11-21T00:00:00Z".parse().unwrap();
+        let request = BaseImageRequest::from_image_ref("default", None).unwrap();
+        match lookup_base_image_at(&request, vec![], now) {
+            SessionImageLookup::Absent { reason } => {
+                assert!(
+                    reason.contains("returned no image tagged ah-name"),
+                    "{reason}"
+                )
+            }
+            found => panic!("{found:?}"),
+        }
+        let image = Ec2Image {
+            image_id: "ami-ah".to_string(),
+            architecture: Some("x86_64".to_string()),
+            tags: [
+                (TAG_AH_NAME, "agent-harbor-base-x86_64"),
+                (TAG_AH_ARCH, "x86_64"),
+                (TAG_AH_CHANNEL, "stable"),
+                (TAG_AH_VERSION, "2026.11.01"),
+            ]
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect(),
+            ..Ec2Image::default()
+        };
+        assert_eq!(
+            lookup_base_image_at(&request, vec![image.clone()], now),
+            SessionImageLookup::Found(image)
+        );
     }
 }

@@ -43,7 +43,10 @@
 //! stops the daemon the namespace's pid file names. It is the pattern of
 //! `private_tmux.rs`'s owner watchdog, for a server the test cannot attach a
 //! job to. `tests/private_daemon_owner_death.rs` kills a holder of a
-//! namespace with `SIGKILL` and checks that its daemon goes too.
+//! namespace with `SIGKILL` and checks that its daemon goes too. On Windows
+//! there is no watchdog, and `Drop` terminates the daemon and the processes it
+//! started (`stop_windows_daemon`); a test process killed outright still
+//! leaves its daemon running there.
 
 #![allow(dead_code)] // each test binary uses the part it needs
 
@@ -189,9 +192,13 @@ impl PrivateDaemon {
 
     /// Stop the daemon this namespace started, if it did and it is still
     /// running. The PID file outlives its daemon (an earlier `stop`, or a
-    /// teardown that already killed it), so its PID is signalled only while
-    /// it names this namespace's daemon (see [`is_namespace_daemon`]): a test
-    /// kills only the PIDs it started, never one reused since.
+    /// teardown that already killed it), so its PID is acted on only while it
+    /// names this namespace's daemon: a test kills only the PIDs it started,
+    /// never one reused since. On Unix with `SIGTERM`, its graceful shutdown,
+    /// then `SIGKILL` after five seconds, each only while
+    /// [`is_namespace_daemon`]; on Windows by terminating it and every process
+    /// it started, after the same check made while its PID is pinned
+    /// (`stop_windows_daemon`).
     pub fn stop(&self) {
         let Ok(raw) = std::fs::read_to_string(self.pid_file()) else {
             return;
@@ -203,31 +210,253 @@ impl PrivateDaemon {
         let Some(pid) = pid else {
             return;
         };
-        if !is_namespace_daemon(pid, &self.home) {
-            return;
-        }
-        let signal = |args: &[String]| {
-            Command::new("kill")
-                .args(args)
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .is_ok_and(|status| status.success())
-        };
-        signal(&[pid.to_string()]);
-        // Checked again before every later signal: once the daemon has exited
-        // (its environment then reads empty, so a zombie no longer matches
-        // either) its PID may be reused, and the new process is left alone.
-        for _ in 0..100 {
-            if !is_namespace_daemon(pid, &self.home)
-                || !signal(&["-0".to_string(), pid.to_string()])
-            {
+        #[cfg(unix)]
+        {
+            if !is_namespace_daemon(pid, &self.home) {
                 return;
             }
-            std::thread::sleep(std::time::Duration::from_millis(50));
+            let signal = |args: &[String]| {
+                Command::new("kill")
+                    .args(args)
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .is_ok_and(|status| status.success())
+            };
+            signal(&[pid.to_string()]);
+            // Checked again before every later signal: once the daemon has exited
+            // (its environment then reads empty, so a zombie no longer matches
+            // either) its PID may be reused, and the new process is left alone.
+            for _ in 0..100 {
+                if !is_namespace_daemon(pid, &self.home)
+                    || !signal(&["-0".to_string(), pid.to_string()])
+                {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            if is_namespace_daemon(pid, &self.home) {
+                signal(&["-9".to_string(), pid.to_string()]);
+            }
         }
-        if is_namespace_daemon(pid, &self.home) {
-            signal(&["-9".to_string(), pid.to_string()]);
+        #[cfg(windows)]
+        if let Ok(pid) = u32::try_from(pid) {
+            stop_windows_daemon(pid, &self.home);
+        }
+    }
+}
+
+/// Stop the Windows daemon `pid` of the namespace `home`, with every process
+/// it started.
+///
+/// There is no graceful stop to ask for. The daemon's shutdown arm answers
+/// console control events (`ShutdownSignals` in
+/// `crates/ah-cli/src/daemon/runtime.rs`), but an auto-started daemon is
+/// spawned `DETACHED_PROCESS` (`crates/ah-server/src/spawn.rs`): it has no
+/// console, and `GenerateConsoleCtrlEvent` reaches only processes sharing
+/// the caller's. The POSIX `kill` this used to run is not a Windows command,
+/// so every such daemon outlived its test.
+///
+/// The pid is taken from the namespace's pid file, so before anything is
+/// terminated it is opened ([`PinnedProcess`]: while the handle is open,
+/// Windows gives the pid to no other process) and checked as the owner
+/// watchdog and `is_namespace_daemon` check it on Unix: it is this
+/// namespace's daemon only when its environment holds exactly
+/// `AH_HOME=<home>`, which [`PrivateDaemon::configure`] sets and the
+/// auto-daemonization spawner passes on. A pid the system has since given to
+/// another process, or one whose environment cannot be read, is left alone.
+/// The daemon is then terminated through that handle, and its descendants
+/// after it ([`terminate_windows_tree`]).
+#[cfg(windows)]
+fn stop_windows_daemon(pid: u32, home: &Path) {
+    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+
+    let Some(daemon) = PinnedProcess::open(pid) else {
+        return;
+    };
+    // Read while the pid is pinned, so the environment is the pinned
+    // process's. An environment that cannot be read is empty here.
+    let mut system = System::new();
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&[Pid::from_u32(pid)]),
+        true,
+        ProcessRefreshKind::new().with_environ(UpdateKind::Always),
+    );
+    let mut marker = std::ffi::OsString::from("AH_HOME=");
+    marker.push(home);
+    let owned = system
+        .process(Pid::from_u32(pid))
+        .is_some_and(|process| process.environ().contains(&marker));
+    if !owned {
+        return;
+    }
+    terminate_windows_tree(daemon, &running_processes_with_parents);
+}
+
+/// A process held open (`PROCESS_TERMINATE`, `SYNCHRONIZE`,
+/// `PROCESS_QUERY_LIMITED_INFORMATION`): while the handle is open, Windows
+/// gives its pid to no other process, so whatever is decided about the pid
+/// holds for this process, and terminating it through the handle can reach no
+/// other.
+#[cfg(windows)]
+pub struct PinnedProcess {
+    pid: u32,
+    handle: std::os::windows::io::OwnedHandle,
+    /// Its creation time (`GetProcessTimes`), in 100 ns units since 1601.
+    created: u64,
+}
+
+#[cfg(windows)]
+impl PinnedProcess {
+    /// Open `pid`. `None` when it is not running, cannot be opened, or is the
+    /// System Idle process, the System process or this test process, which
+    /// are never terminated.
+    pub fn open(pid: u32) -> Option<Self> {
+        use std::os::windows::io::FromRawHandle as _;
+        use windows_sys::Win32::Foundation::FILETIME;
+        use windows_sys::Win32::System::Threading::{
+            GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+            PROCESS_TERMINATE,
+        };
+
+        if pid <= 4 || pid == std::process::id() {
+            return None;
+        }
+        // SAFETY: plain FFI call; a null handle is checked below.
+        let raw = unsafe {
+            OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | PROCESS_SYNCHRONIZE,
+                0,
+                pid,
+            )
+        };
+        if raw.is_null() {
+            return None;
+        }
+        // SAFETY: `raw` is a process handle this call opened and nothing
+        // else owns.
+        let handle = unsafe { std::os::windows::io::OwnedHandle::from_raw_handle(raw) };
+        let zero = FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        };
+        let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
+        // SAFETY: `raw` is open (owned by `handle`) and the out-pointers are
+        // valid for the call.
+        let ok = unsafe { GetProcessTimes(raw, &mut created, &mut exited, &mut kernel, &mut user) };
+        if ok == 0 {
+            return None;
+        }
+        Some(Self {
+            pid,
+            handle,
+            created: (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime),
+        })
+    }
+
+    pub fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    /// Its creation time (`GetProcessTimes`), in 100 ns units since 1601.
+    pub fn created(&self) -> u64 {
+        self.created
+    }
+
+    /// Whether it has exited.
+    pub fn has_exited(&self) -> bool {
+        use std::os::windows::io::AsRawHandle as _;
+        use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+        use windows_sys::Win32::System::Threading::WaitForSingleObject;
+
+        // SAFETY: the handle is open for as long as `self` is.
+        unsafe { WaitForSingleObject(self.handle.as_raw_handle(), 0) == WAIT_OBJECT_0 }
+    }
+
+    /// Terminate it, and wait until it has exited or `deadline` has passed.
+    fn terminate(&self, deadline: std::time::Instant) {
+        use std::os::windows::io::AsRawHandle as _;
+        use windows_sys::Win32::System::Threading::{TerminateProcess, WaitForSingleObject};
+
+        let raw = self.handle.as_raw_handle();
+        let wait = deadline.saturating_duration_since(std::time::Instant::now());
+        let wait = u32::try_from(wait.as_millis()).unwrap_or(u32::MAX);
+        // SAFETY: `raw` is open for as long as `self` is. A process that has
+        // already exited fails `TerminateProcess` harmlessly.
+        unsafe {
+            TerminateProcess(raw, 1);
+            WaitForSingleObject(raw, wait);
+        }
+    }
+}
+
+/// Whether a process created at `child_created` can be a child of the process
+/// created at `parent_created` (both `GetProcessTimes`, 100 ns units). A
+/// process records its parent's pid when it is created, so one created before
+/// (or at the same instant as) the current holder of that pid is a child of
+/// the pid's former owner: only one created strictly later can be the
+/// holder's.
+#[cfg(windows)]
+pub fn created_after_parent(child_created: u64, parent_created: u64) -> bool {
+    child_created > parent_created
+}
+
+/// Every running process's pid and its parent's pid, as the system reports
+/// them now.
+#[cfg(windows)]
+pub fn running_processes_with_parents() -> Vec<(u32, u32)> {
+    use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System};
+
+    let mut system = System::new();
+    system.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::new());
+    system
+        .processes()
+        .iter()
+        .filter_map(|(pid, process)| Some((pid.as_u32(), process.parent()?.as_u32())))
+        .collect()
+}
+
+/// Terminate `root` and then its descendants, as `processes` (pid, parent
+/// pid) reports them, each through a handle held from before it is judged
+/// until all are done. Each is waited for (up to ten seconds in all) before
+/// its own children are looked for, so that none starts another unseen.
+///
+/// A process is taken as a child of a terminated tree member when, after it
+/// has been opened ([`PinnedProcess::open`]: its pid can no longer pass to
+/// another process), `processes` still names that member as its parent, and
+/// it was created strictly after that member ([`created_after_parent`]).
+/// Every tree member stays open until the end, so its pid is not reused
+/// either. Creation times are compared at the full resolution
+/// `GetProcessTimes` reports.
+#[cfg(windows)]
+pub fn terminate_windows_tree(root: PinnedProcess, processes: &dyn Fn() -> Vec<(u32, u32)>) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    root.terminate(deadline);
+    let mut tree = vec![root];
+    let mut next = 0;
+    while next < tree.len() {
+        let (parent_pid, parent_created) = (tree[next].pid, tree[next].created);
+        next += 1;
+        let candidates: Vec<PinnedProcess> = processes()
+            .into_iter()
+            .filter(|&(pid, parent)| {
+                parent == parent_pid && !tree.iter().any(|member| member.pid == pid)
+            })
+            .filter_map(|(pid, _)| PinnedProcess::open(pid))
+            .collect();
+        if candidates.is_empty() {
+            continue;
+        }
+        // Read again now that the candidates are open: before, a pid could
+        // have passed to another process.
+        let now = processes();
+        for child in candidates {
+            let still_its_child =
+                now.iter().any(|&(pid, parent)| pid == child.pid && parent == parent_pid);
+            if still_its_child && created_after_parent(child.created, parent_created) {
+                child.terminate(deadline);
+                tree.push(child);
+            }
         }
     }
 }
@@ -284,12 +513,6 @@ fn holds_environment_entry(ps_output: &str, wanted: &str) -> bool {
         let after_ok = line[at + wanted.len()..].chars().next().is_none_or(char::is_whitespace);
         before_ok && after_ok
     })
-}
-
-/// No process environments to read off Unix: the PID file is trusted there.
-#[cfg(not(unix))]
-fn is_namespace_daemon(_pid: u64, _home: &Path) -> bool {
-    true
 }
 
 /// The owner watchdog's `sh` program, run as

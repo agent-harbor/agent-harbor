@@ -67,8 +67,9 @@ pub use ah_domain_types::{
 pub use approvals::*;
 pub use bindings::*;
 pub use budget_approval::{
-    ApproveBudgetRequest, ApproveBudgetResponse, BudgetDeltaError, BudgetResumedSession,
-    BudgetTopUpMode, BudgetTopUpUnit, SpendApprovalErrorBody, SpendNextApprover,
+    ApproveBudgetRequest, ApproveBudgetResponse, BudgetAncestorLevel, BudgetAncestorTopUp,
+    BudgetDeltaError, BudgetRaisedAncestor, BudgetResumedSession, BudgetTopUpFlagError,
+    BudgetTopUpMode, BudgetTopUpUnit, SpendApprovalErrorBody, SpendNextApprover, SpendTopUpGap,
 };
 pub use channels::*;
 pub use compute_orders::*;
@@ -229,6 +230,7 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             SessionGitCommitMessageDigestEvent,
             SessionPullRequestAttributedEvent,
             SessionPullRequestMergeObservedEvent,
+            SessionPullRequestBaseBranchEvent,
             SessionRepoInventorySampleEvent,
             SessionDeepResearchCompletedEvent,
             BadgeForgeKind,
@@ -279,10 +281,15 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             BudgetResumedSession,
             BudgetTopUpMode,
             BudgetTopUpUnit,
+            BudgetAncestorLevel,
+            BudgetAncestorTopUp,
+            BudgetRaisedAncestor,
+            SpendTopUpGap,
             SpendApprovalErrorBody,
             SpendNextApprover,
             InboxResponse,
             InboxDegradedServer,
+            InboxBackfill,
             CreateProposalRequest,
             CreateProposalResponse,
             DecideProposalRequest,
@@ -364,6 +371,8 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             ContractGrants,
             ContractLaunchSlot,
             ContractLlmPolicy,
+            ContractContraction,
+            ContractPathFocus,
             ExecutionContract,
             ExecutionContractRecord,
             PutBindingBudgetRequest,
@@ -491,6 +500,7 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             connector_catalog::ConnectorWriteGatedToolNode,
             connector_catalog::ConnectorPolicyNode,
             connector_catalog::ConnectorAccessModeNode,
+            connector_catalog::ConnectorDeclaredCredentialNode,
             connector_catalog::ConnectorCatalogExtension,
             connector_catalog::ConnectorCatalogResponse,
             connector_catalog::ExtensionCategoryCatalogResponse,
@@ -922,7 +932,8 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             usage_summary::SessionUsageContext,
             usage_summary::SessionUsageContextWindow,
             usage_summary::SessionUsageCompaction,
-            usage_summary::UsageSummaryEnd,
+            usage_summary::SessionListCost,
+            usage_summary::SessionWatchCard,
             account_limits::AccountLimitWindowUpdated,
             account_limits::AccountCredentialsUpdated,
             account_limits::AccountLimitObservationsBatch,

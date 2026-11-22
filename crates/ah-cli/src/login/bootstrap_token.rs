@@ -42,7 +42,7 @@ use crate::login::tls_pin::PinnedTrust;
 /// What the hub returns for a successful redemption: the session of the
 /// API-key exchange plus the durable key.
 #[derive(Deserialize)]
-struct RedeemResponse {
+pub(crate) struct RedeemResponse {
     api_key: String,
     #[serde(flatten)]
     session: SessionResponse,
@@ -270,7 +270,7 @@ pub(crate) async fn claim(
 
 /// `POST /api/v1/auth/bootstrap-token/redeem`, with fixed CLI messages for the
 /// statuses an operator can act on (the server's prose is never echoed).
-async fn redeem(
+pub(crate) async fn redeem(
     url: &str,
     token: &str,
     device_name: &str,
@@ -280,7 +280,9 @@ async fn redeem(
     let timeout = Duration::from_secs(30);
     let client = match pin {
         Some(pin) => pin.http_client(timeout)?,
-        None => reqwest::Client::builder()
+        // First contact without a pin: a catalog CA registered for this address
+        // (a re-login to a hub that already pinned one) is still trusted.
+        None => ah_rest_client::trust::client_builder(url)
             .timeout(timeout)
             .build()
             .context("build the bootstrap-token HTTP client")?,

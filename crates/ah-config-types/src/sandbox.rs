@@ -293,15 +293,52 @@ pub struct SandboxConfig {
 
     /// List of blocked/hidden paths (for static mode).
     ///
-    /// In static mode, these paths are inaccessible from within the sandbox.
-    /// Typically used for sensitive directories like `.ssh`, `.gnupg`, etc.
+    /// In static mode, these paths are inaccessible from within the sandbox:
+    /// a directory is covered by an empty one and a file by an empty file, so
+    /// nothing under it can be read. A sandbox mount inside a hidden path
+    /// keeps its class: an `rw-paths` entry, an `ro-paths` entry or the
+    /// workspace below a hidden directory stays reachable, readable and (for
+    /// `rw-paths`) writable, while everything else under it is hidden
+    /// (`specs/Sandboxing/Local-Sandboxing-on-Linux.md`, "Path classes nested
+    /// in a hidden path"). Typically used for sensitive directories like
+    /// `.ssh`, `.gnupg`, etc.
     ///
-    /// CLI: `--blacklist <PATH>` (repeatable)
+    /// CLI: `--blacklist <PATH>` (repeatable; `ah sandbox` and `ah agent start`)
     /// Env: `AH_SANDBOX_BLACKLIST_PATHS` (colon-separated)
+    ///
+    /// A REST task's entries must be absolute and need `mode: static`; the
+    /// dynamic posture hides nothing it names, so such a task is refused.
     ///
     /// Default: [~/.ssh, ~/.gnupg, cloud credential directories]
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub blacklist_paths: Vec<String>,
+
+    /// List of read-only path carve-outs.
+    ///
+    /// Each path is bound read-only onto itself, sealed after the writable
+    /// areas are opened, so nothing the sandboxed process runs can change it
+    /// even where a writable area contains it. Below a `blacklist-paths`
+    /// entry it stays readable while its siblings are hidden, which is how a
+    /// session is shown one directory of a root that holds other sessions'
+    /// data.
+    ///
+    /// CLI: `--mount-ro <PATH>` (repeatable; `ah agent start`)
+    ///
+    /// A REST task's entries must be absolute. Linux sandbox only.
+    ///
+    /// A per-launch setting, not a configuration-file key: below a hidden path
+    /// a read-only carve-out re-exposes what the hiding covered, so a lower
+    /// scope adding one would weaken a higher scope's `blacklist-paths`, which
+    /// the monotonic policy lattice (`specs/Configuration.md`, security-critical
+    /// keys) does not model. Left out of the configuration schema, a
+    /// configuration file that sets it fails validation as an unknown key
+    /// rather than being applied or silently ignored; REST bodies, decoded by
+    /// serde, carry it.
+    ///
+    /// Default: []
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(skip)]
+    pub ro_paths: Vec<String>,
 
     /// Size limit for isolated `/tmp` tmpfs mount.
     ///
@@ -627,6 +664,7 @@ pub fn stable_test_sandbox_config() -> SandboxConfig {
         allow_escape: Some(true),
         sudo: None,
         read_only_workspace: None,
+        ro_paths: Vec::new(),
     }
 }
 
@@ -742,9 +780,74 @@ fn validate_cpu_max(s: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Why a `blacklist-paths` or `ro-paths` entry cannot be applied, or `None`.
+///
+/// The entry names a host path the sandbox hides or binds read-only, so it must
+/// mean one directory whatever the launcher's working directory or `HOME`:
+/// absolute, without a `.` or `..` component (which could name a directory
+/// other than the one the caller checked), and not `/` itself (hiding the root
+/// would hide everything, and binding it read-only is the static posture's
+/// default already). A `~` is not expanded: the sandboxed process's home is a
+/// managed directory, not the caller's, so `~/.ssh` would not name what the
+/// caller meant.
+pub fn sandbox_path_entry_problem(key: &str, entry: &str) -> Option<String> {
+    let path = std::path::Path::new(entry);
+    if entry.is_empty() || entry.contains('\0') {
+        return Some(format!(
+            "sandbox.{key}: an entry is empty or holds a NUL byte"
+        ));
+    }
+    if !path.is_absolute() {
+        return Some(format!(
+            "sandbox.{key}: '{entry}' is not an absolute path (a '~' is not expanded)"
+        ));
+    }
+    if path.components().any(|c| {
+        matches!(
+            c,
+            std::path::Component::ParentDir | std::path::Component::CurDir
+        )
+    }) || entry.split('/').any(|segment| segment == "." || segment == "..")
+    {
+        return Some(format!(
+            "sandbox.{key}: '{entry}' has a '.' or '..' component"
+        ));
+    }
+    if path.parent().is_none() {
+        return Some(format!("sandbox.{key}: '{entry}' names the root directory"));
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Each form that could name another directory than the one written is
+    /// refused, with the key and the entry named; plain absolute paths pass.
+    #[test]
+    fn a_sandbox_path_entry_must_name_one_absolute_directory() {
+        for entry in [
+            "",
+            "~/.ssh",
+            "relative/dir",
+            "/a/../b",
+            "/a/./b",
+            "/",
+            "/a\0b",
+        ] {
+            let problem = sandbox_path_entry_problem("blacklist-paths", entry)
+                .unwrap_or_else(|| panic!("{entry:?} must be refused"));
+            assert!(problem.starts_with("sandbox.blacklist-paths:"), "{problem}");
+        }
+        for entry in ["/home/user", "/srv/traces/0f3e", "/a/b..c/d"] {
+            assert_eq!(
+                sandbox_path_entry_problem("ro-paths", entry),
+                None,
+                "{entry}"
+            );
+        }
+    }
 
     /// Verifies that the default sandbox mode is `Dynamic`.
     #[test]
@@ -993,6 +1096,7 @@ mod tests {
             rw_paths: vec!["/home/user/project".to_string()],
             overlay_paths: vec!["/usr/local".to_string()],
             blacklist_paths: vec!["/home/user/.ssh".to_string()],
+            ro_paths: Vec::new(),
             tmpfs_size: Some("512m".to_string()),
             mmap_exec_policy: Some(MmapExecPolicy::Allow),
             mmap_exec_allowlist: Vec::new(),

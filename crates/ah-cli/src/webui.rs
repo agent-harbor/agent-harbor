@@ -211,7 +211,7 @@ async fn ensure_daemon_url(
         // Generous: a cold daemon start under load runs migrations + binds its
         // sockets and can take tens of seconds while still making progress;
         // giving up early would fail to reach a healthy daemon in the field.
-        overall_timeout: ah_server::client::DEFAULT_DAEMON_DISCOVERY_TIMEOUT,
+        overall_timeout: ah_server::client::daemon_discovery_timeout(),
     };
 
     let stream = ah_server::ensure_daemon_running(opts)

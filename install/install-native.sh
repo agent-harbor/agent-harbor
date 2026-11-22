@@ -97,6 +97,7 @@ repo_gpgcheck=${gpg_check}
 gpgkey=${YUM_REPO_URL}/gpg-key.asc
 metadata_expire=1h
 type=rpm-md"
+  plan_replace_conflicting_variants "$pm"
   # `install` installs what is missing and leaves an installed package as it
   # is; `upgrade` then brings the variant to the repository's release.
   as_root "$pm" install -y "$PACKAGE_VARIANT" tmux
@@ -122,6 +123,7 @@ Server = ${ARCH_REPO_URL}/"'$arch'
   # partial upgrades
   # (https://wiki.archlinux.org/title/System_maintenance#Partial_upgrades_are_unsupported),
   # and this upgrades an installed variant with the rest of the system.
+  plan_replace_conflicting_variants pacman
   as_root pacman -Syu --needed --noconfirm "$PACKAGE_VARIANT" tmux
 }
 
@@ -141,6 +143,7 @@ plan_apk() {
     write_root_file --append /etc/apk/repositories "$repo_line"
   fi
   as_root apk update ${untrusted:+"$untrusted"}
+  plan_replace_conflicting_variants apk
   # --upgrade: an installed variant is upgraded, not left as it is.
   as_root apk add --upgrade ${untrusted:+"$untrusted"} "$PACKAGE_VARIANT" tmux
 }
@@ -360,6 +363,11 @@ run_native_install_internal() {
   info "Platform: $(detect_platform)"
   info "Distribution: $(describe_os) (${family})"
   info "Package variant: $PACKAGE_VARIANT"
+  local conflicting
+  conflicting="$(conflicting_variants "$(detect_package_manager "$family")")"
+  if [[ -n "$conflicting" ]]; then
+    info "${PACKAGE_VARIANT} replaces the installed ${conflicting}: the packages conflict, so only one is installed."
+  fi
 
   if ! install_native; then
     error "Native installation failed"

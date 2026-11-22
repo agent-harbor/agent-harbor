@@ -716,7 +716,9 @@ fn test_footer_omits_target_branch() {
     // shown whenever a usage source is).
     vm.attach_usage_source();
 
-    let buffer = render_buffer(&vm, 80, 24, &theme);
+    // Wide enough for the full labels beside `? All shortcuts`
+    // (SVSB-AREQ14).
+    let buffer = render_buffer(&vm, 160, 24, &theme);
 
     assert!(
         find_text(&buffer, "Target: main").is_none(),

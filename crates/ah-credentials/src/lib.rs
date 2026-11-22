@@ -57,6 +57,9 @@ pub mod loss_backtest;
 pub mod onboarding;
 pub mod opencode_login;
 pub mod outbound_guard;
+pub mod passkey;
+pub mod pool_admission;
+pub mod pool_claim;
 pub mod profile_safe;
 pub mod projection;
 pub mod provider_headers;
@@ -178,8 +181,8 @@ pub use reset::{HttpResetAdapter, ResetAction, ResetOutcome};
 pub use rotation::{RotationState, advance_and_save, load_rotation_state, save_rotation_state};
 pub use selection::{
     ADMISSION_DEFERRED_CAUSE, AdmissionInputs, AdmissionWait, AdmittedSelection, LaunchClass,
-    SHIPPED_MAX_CONCURRENT_PER_ACCOUNT, SlotAdmission, gate_input_from_limits,
-    reset_ordering_decided_admitted, select_assignments_admitted,
+    SHIPPED_MAX_CONCURRENT_PER_ACCOUNT, SlotAdmission, WEEKLY_ADMISSION_DEFERRED_CAUSE,
+    gate_input_from_limits, reset_ordering_decided_admitted, select_assignments_admitted,
     select_assignments_admitted_with_repo_policy,
 };
 pub use selection::{

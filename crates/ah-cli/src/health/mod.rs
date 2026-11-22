@@ -19,6 +19,7 @@ mod formatters;
 mod fs_snapshot;
 pub(crate) mod grant_fix;
 pub(crate) mod grants;
+mod inbox_check;
 mod key_custody;
 #[cfg(unix)]
 mod leaks;

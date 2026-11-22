@@ -135,7 +135,7 @@ Navigation keys:
 
 A persistent floating window pinned over the bottom of the panel, two lines tall by default. Press `i` (or `<leader>ar`) to enter insert mode; `<CR>` in normal mode submits, `<Esc>` cancels. For multi-line composition, `<leader>am` opens a dedicated split (a regular modifiable buffer with `filetype=agent-harbor-reply`); `:w` in that buffer submits, `:q!` cancels.
 
-Voice input modes (click-to-talk, hold-to-talk, always-on) are exposed via `:AgentHarborVoice <mode>`; like the Emacs spec, this depends on an external recorder (`sox` / `arecord` / Windows equivalent) plus a daemon transcription endpoint.
+Voice input modes (click-to-talk, hold-to-talk, always-on) are exposed via `:AgentHarborVoice <mode>`; like the Emacs spec, this depends on an external recorder (`sox` / `arecord` / Windows equivalent) plus a daemon transcription endpoint. The transcript returns as a read-back in the reply window, corrections marked, and is sent only on `<CR>` or a spoken OK; the ASR prompt and the anchors come from the visible windows' lines and the cursor ([Voice Read-Back](../Voice-Read-Back.md)). (Approved 2026-11-21 by Zahary Karadjov.) [status:proposed]
 
 ## Task Entry Flow [status:proposed]
 

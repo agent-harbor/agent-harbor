@@ -41,6 +41,50 @@
   Measure it by running one build through the relay with a known output size and sampling the
   wrapper's RSS before and after.
 
+* Update (2026-11-21, 12:30): a second session shows it
+
+  The same wrapper (=.ah-wrapped=, the outer =ah claude= process) of another session on
+  nixos-ci-bare-002, =credacq-m11@subs-mgr= (pid 1753852, started about 85 minutes earlier,
+  launched with a long prompt and running builds), held 50.4 GB resident at 12:25 EET with a
+  peak (VmHWM) of 68.7 GB, and was falling from 49.2 GB to 47.3 GB over a minute, i.e. it
+  grows and releases in large steps. At that moment the host had 4 GB free, memory pressure
+  =some avg10=25=, a load average of 116 to 168 and no OOM kill yet. The first observation
+  (sup-core, 86 GB, killed by the kernel at 04:04 on 2026-11-19) is therefore not a one-off,
+  and it is not tied to a cold workspace: this session had been running for 85 minutes.
+  A third wrapper on the host (pid 2091470, 25 hours) held 4.7 GB and the sup-core wrapper
+  7.5 GB after two days, so the growth is not proportional to the session's age either.
+  The wrapper's own code is what to measure; the manager does not touch another manager's
+  session.
+
+* Update (2026-11-21, 15:55): the second session was killed by the kernel too
+
+  The wrapper of =credacq-m11@subs-mgr= on nixos-ci-bare-002 (pid 1753852) was killed
+  by the kernel at 15:44 EET (=global_oom=, =task=.ah-wrapped=, anon-rss 76.5 GB,
+  total-vm 153 GB), about 3 h 15 min after the 12:25 sample (50 GB, peak 68.7 GB) and
+  4 h 10 min after it started. Between those two points it had fallen to 8.6 GB, so the
+  wrapper grows and releases in steps of tens of GB and the last growth went past what
+  the host could give. It is the second wrapper killed this way in three days (the
+  first: sup-core, 86 GB, 2026-11-19 04:04) and both ran =ah claude= for a long
+  agentic session with long prompts and builds. The host was also loaded (load 95,
+  other sessions compiling), so the kill landed on the largest process, as the kernel
+  does. A per-session memory cap (the =systemctl --user set-property --runtime=
+  scope limit sup-core runs under) would have confined the failure to the wrapper's own
+  scope; credacq-m11 had none.
+
+* Update (2026-11-21, 17:00): a third wrapper, killed by the kernel within 70 minutes of the second
+
+  =passkey-importer-land@subs-mgr= on nixos-ci-bare-002 (pid 3051136, uncapped scope,
+  2 h after its start) read 4 GB at 15:55 and 76 GB at 16:57, growing 76 to 82 GB in 30
+  seconds, with memory pressure =some avg10=80=, 9 GB available, a load average of 79
+  and every other session on the host slowed. The kernel killed it a few minutes later
+  (one more =Out of memory= entry after 16:50). That is three wrappers killed in
+  three days on the same host (sup-core 2026-11-19, credacq-m11 15:44 and this one
+  about 17:00 on 2026-11-21); the two killed today were uncapped, and the one that was
+  capped (sup-core, 50 GB) survived its recovery. The growth is fast (tens of GB in
+  minutes), so a monitor that samples every few minutes cannot act in time; only a
+  scope limit set at launch can. Whether the cap belongs to the =ah claude= launch
+  itself is for the specification of the supervisor's launch capsule.
+
 * Expected
 
   The wrapper's memory is bounded by something that does not scale with the files a build

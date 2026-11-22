@@ -3571,6 +3571,20 @@ impl SearchProbes {
             query.limit,
         )
     }
+
+    /// The hits among `candidates`, verified and ranked, with no filter of
+    /// their own: the structured search's ranking, whose filters the caller
+    /// applied (the PostgreSQL content store, `history::pg_store`).
+    pub(crate) fn rank_all(
+        &self,
+        candidates: &[DecryptedChatSession],
+        limit: usize,
+    ) -> Vec<ChatSearchHit> {
+        if candidates.is_empty() {
+            return Vec::new();
+        }
+        rank_decrypted_candidates(candidates, &self.query_words, &self.query_lower, limit)
+    }
 }
 
 /// Check an upsert request against the rules every chat-session store
@@ -3725,8 +3739,10 @@ struct PreparedUpsert {
 mod scope;
 pub(crate) use scope::BindHistoryScope;
 pub use scope::{
-    HOSTED_HISTORY_OWNER_POLICY, HistoryScope, SINGLE_OWNER_PRINCIPAL, SINGLE_USER_OWNER,
-    SYNC_STATE_TABLES, hosted_history_owner_predicate,
+    HISTORY_CONTENT_TABLES, HOSTED_HISTORY_OWNER_POLICY, HistoryScope, SINGLE_OWNER_PRINCIPAL,
+    SINGLE_USER_OWNER, SYNC_STATE_TABLES, TENANT_WIDE_OWNER, history_relation_holds_tenant_rows,
+    hosted_history_owner_predicate, hosted_history_owner_predicate_deparsed,
+    hosted_history_owner_predicate_of, is_hosted_history_owner_relation,
 };
 
 // Per-conversation sync state (HBR6), kept in its own file.

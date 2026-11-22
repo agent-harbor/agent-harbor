@@ -8,39 +8,48 @@
 # Connector Tool Gateway. Every tool names the company (`realm_id`); how a
 # session learns it without the agent passing it is an open item of M4.
 #
+# The session gets no QuickBooks credential (operator option 4, approved
+# 2026-11-21): Intuit offers no scope narrower than
+# `com.intuit.quickbooks.accounting`
+# (https://developer.intuit.com/app/developer/qbo/docs/learn/scopes), so any
+# QuickBooks sign-in a session held could write. There is therefore no
+# [[credentials]] entry, every tool, the reads included, is write-gated, and
+# each call runs only as an approved proposal's execution, in the server's
+# executor with `qbo-write-oauth` (specs/Department-SaaS-Connectors.md,
+# "QuickBooks gives the session no credential" and Finance connector
+# handlers, "QuickBooks: every call is an approved call").
+#
 # Not declared yet: [[trigger_adapters]] for the Intuit webhook and the
-# uncategorized-transaction poll (decisions L and N). There is no `broker_only` field: every
-# connector credential is brokered (decision G). A launch refuses this
-# connector until credential brokering lands (operator decision C).
+# uncategorized-transaction poll (decisions L and N; the poll has no
+# read-only tool to name now).
 name = "quickbooks-accounting"
 version = "1.0.0"
 title = "QuickBooks Online Accounting Connector"
-description = "Read-only QuickBooks Online chart of accounts, vendor bills, balance sheet, profit and loss, general ledger and trial balance, and write-gated journal-entry, bill-categorization and invoice proposals."
+description = "QuickBooks Online chart of accounts, vendor bills, balance sheet, profit and loss, general ledger and trial balance, and journal entries, bill categorizations and invoices, each call held for approval and run by the server: the agent's session holds no QuickBooks credential."
 readme = "README.md"
 categories = ["saas-connector"]
 
 [[skills]]
 path = "skills/quickbooks-bookkeeping.md"
 
+# Always write-gated: the handler has no read tier, so `read-only` would
+# serve nothing.
 [[mcp_servers]]
 name = "quickbooks"
 type = "stdio"
 command = "ah-mcp-connector"
-args = ["quickbooks", "--mode", "${options.access_mode}"]
+args = ["quickbooks", "--mode", "write-gated"]
 
-[[credentials]]
-name = "qbo-oauth"
+# The only QuickBooks credential: the sign-in an approved call (a read, a
+# journal entry, a bill categorization or an invoice) runs with. Only the
+# server's approved-call executor receives it, never the session
+# (specs/Department-SaaS-Connectors.md, "The executor's write credential").
+[[executor_credentials]]
+name = "qbo-write-oauth"
 service = "quickbooks"
 kind = "oauth_subscription"
 scopes = ["com.intuit.quickbooks.accounting"]
 inject_as = { env = "QUICKBOOKS_ACCESS_TOKEN" }
-
-[[options]]
-key = "access_mode"
-type = "enum"
-enum = ["read-only", "write-gated"]
-default = "write-gated"
-label = "Connector access policy mode"
 
 [[options]]
 key = "artifact_inbox_dir"
@@ -48,19 +57,21 @@ type = "string"
 default = "departments/finance/inbox/quickbooks"
 label = "Workspace directory for ingested QuickBooks reports and bills"
 
+# The reads route to `spend.approve`, the category the writes use, with no
+# amount (a read moves no money), their proposals (and, once approved, the
+# records in each one's execution receipt) under the QuickBooks inbox, and
+# are `idempotent`: a read sent again changes nothing at Intuit.
 [connector_policy]
 department = "finance"
 allowed_egress_hosts = ["quickbooks.api.intuit.com"]
 shield_patterns = ["tax_id_ein_ssn", "routing_number", "crm_contact_pii"]
-read_only_tools = [
-  "quickbooks.accounts.list",
-  "quickbooks.bills.list",
-  "quickbooks.reports.balance_sheet",
-  "quickbooks.reports.profit_and_loss",
-  "quickbooks.reports.general_ledger",
-  "quickbooks.reports.trial_balance",
-]
 write_gated_tools = [
+  { tool = "quickbooks.accounts.list", approval_category = "spend.approve", artifact_dir = "departments/finance/inbox/quickbooks/reads", idempotent = true },
+  { tool = "quickbooks.bills.list", approval_category = "spend.approve", artifact_dir = "departments/finance/inbox/quickbooks/reads", idempotent = true },
+  { tool = "quickbooks.reports.balance_sheet", approval_category = "spend.approve", artifact_dir = "departments/finance/inbox/quickbooks/reads", idempotent = true },
+  { tool = "quickbooks.reports.profit_and_loss", approval_category = "spend.approve", artifact_dir = "departments/finance/inbox/quickbooks/reads", idempotent = true },
+  { tool = "quickbooks.reports.general_ledger", approval_category = "spend.approve", artifact_dir = "departments/finance/inbox/quickbooks/reads", idempotent = true },
+  { tool = "quickbooks.reports.trial_balance", approval_category = "spend.approve", artifact_dir = "departments/finance/inbox/quickbooks/reads", idempotent = true },
   { tool = "quickbooks.journal_entries.create", approval_category = "spend.approve", amount_field = "$.total_usd", artifact_dir = "departments/finance/outbox/journal-entries" },
   { tool = "quickbooks.bills.categorize", approval_category = "spend.approve", artifact_dir = "departments/finance/outbox/bill-categorizations" },
   { tool = "quickbooks.invoices.create", approval_category = "spend.approve", artifact_dir = "departments/finance/outbox/invoices" },
@@ -75,4 +86,3 @@ forbidden_tools = [
 [requires]
 mcp = true
 skills = true
-credentials = true

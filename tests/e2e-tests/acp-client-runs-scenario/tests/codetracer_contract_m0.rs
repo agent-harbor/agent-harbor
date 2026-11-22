@@ -556,10 +556,16 @@ async fn e2e_codetracer_m7_real_agent_server_runs_runcmd_in_git_worktree() -> Re
     // The turn end parks the session (SS-11); a final status before it would
     // be the agent failing, which the assertions below report.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
+    // The session's changed files while it runs, as CodeTracer's Agent
+    // Workspace lists them: measured from the session's Git launch baseline.
+    let mut changed_while_running: Vec<Vec<String>> = Vec::new();
     let session = loop {
         let session = client.get_session(&session_id).await?;
         if session.activity.awaiting_input || session.status.is_terminal() {
             break session;
+        }
+        if let Ok(files) = client.list_session_files(&session_id, None).await {
+            changed_while_running.push(files.items.into_iter().map(|file| file.path).collect());
         }
         if tokio::time::Instant::now() > deadline {
             bail!(
@@ -573,6 +579,14 @@ async fn e2e_codetracer_m7_real_agent_server_runs_runcmd_in_git_worktree() -> Re
     let worktree = PathBuf::from(&session.workspace.mount_path);
     let history = client.get_session_events_history(&session_id, Some(200)).await?;
     let history_text = decoded_history_text(&history).join("\n");
+    // A finished session's changed files, as CodeTracer lists them once it
+    // ends: answered from the session's frozen end, which the server records
+    // when the session reaches its terminal status.
+    let changed_after_end = client
+        .list_session_files(&session_id, None)
+        .await
+        .map(|files| files.items.into_iter().map(|file| file.path).collect::<Vec<_>>())
+        .map_err(|error| error.to_string());
 
     let feature = fs::read_to_string(worktree.join("src/feature.nim"));
     let source = fs::read_to_string(repo.join("src/feature.nim"))?;
@@ -609,6 +623,24 @@ async fn e2e_codetracer_m7_real_agent_server_runs_runcmd_in_git_worktree() -> Re
     assert!(
         history_text.contains("feature value computed 42"),
         "the command's real output must reach the session history; history={history:#}"
+    );
+    // The launch baseline is the worktree as provisioned, before the agent
+    // ran: recorded after the agent had started, it already held the edit,
+    // and `src/feature.nim` was missing from the session's changes.
+    assert!(
+        changed_while_running
+            .iter()
+            .any(|files| files.iter().any(|path| path == "src/feature.nim")),
+        "the running session's changed files must include the agent's edit; \
+         lists seen while it ran: {changed_while_running:?}"
+    );
+    let changed_after_end = changed_after_end.map_err(|error| {
+        anyhow::anyhow!("the finished session's changed files must be listed: {error}")
+    })?;
+    assert!(
+        changed_after_end.iter().any(|path| path == "src/feature.nim"),
+        "the finished session's changed files must include the agent's edit; \
+         files={changed_after_end:?}"
     );
     Ok(())
 }

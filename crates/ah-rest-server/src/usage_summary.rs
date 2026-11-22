@@ -14,12 +14,10 @@
 //! ledger or occupancy rule of its own, so the figures equal the TUI's for
 //! the same records.
 //!
-//! [`SummaryStreamer`] decides *when* a stream sends a frame (the coalescing
-//! rules of the spec). It reads a stream of the session's events, never
-//! writes one: a summary is derived at the moment it is sent and is never
-//! published on the session's event broadcaster, passed to the
-//! `AhrEventWriterRegistry` or kept in any store. Both types are free of
-//! HTTP, so a library consumer can drive them directly.
+//! The frames of the watch streams (`crate::watch`) decide when a figure is
+//! sent. A summary is derived at the moment it is sent and is never published
+//! on the session's event broadcaster, passed to the `AhrEventWriterRegistry`
+//! or kept in any store. This module is free of HTTP.
 
 use std::time::Duration;
 
@@ -29,14 +27,11 @@ use ah_llm_cost::occupancy::{self, WindowBasis};
 use ah_llm_cost::session_cost::{CostChoice, CostPair, RealCostBasis, SessionCost};
 use ah_llm_usage::LedgerExt as _;
 use ah_rest_api_contract::{
-    SessionEvent, SessionUsageCompaction, SessionUsageContext, SessionUsageContextWindow,
-    SessionUsageCost, SessionUsageCostByBasis, SessionUsageCostByKind, SessionUsageCostRow,
-    SessionUsageRate, SessionUsageRateHistory, SessionUsageSummary,
+    SessionEvent, SessionListCost, SessionUsageCompaction, SessionUsageContext,
+    SessionUsageContextWindow, SessionUsageCost, SessionUsageCostByBasis, SessionUsageCostByKind,
+    SessionUsageCostRow, SessionUsageRate, SessionUsageRateHistory, SessionUsageSummary,
     USAGE_SUMMARY_RATE_WINDOW_MINUTES,
 };
-use futures::StreamExt as _;
-use futures::stream::BoxStream;
-use tokio::time::Instant;
 
 /// At most one `summary` frame per this interval per stream, and the
 /// recomputation period while a rate is not zero (API.md § The usage-summary
@@ -165,6 +160,20 @@ impl UsageSummaryState {
                 cache_write1h_tokens: breakdown.cache_write_1h,
                 cache_write_default_tokens: breakdown.cache_write_default,
                 output_tokens: breakdown.output,
+                // The TUI's shares: each part over the occupied tokens (its `share`).
+                cache_read_percent: occupancy::occupancy_percent(
+                    breakdown.cache_read,
+                    occupied.tokens,
+                ),
+                cache_write_percent: occupancy::occupancy_percent(
+                    breakdown.cache_write(),
+                    occupied.tokens,
+                ),
+                uncached_input_percent: occupancy::occupancy_percent(
+                    breakdown.uncached_input,
+                    occupied.tokens,
+                ),
+                output_percent: occupancy::occupancy_percent(breakdown.output, occupied.tokens),
                 compactions: compactions
                     .iter()
                     .map(|compaction| SessionUsageCompaction {
@@ -226,6 +235,19 @@ impl UsageSummaryState {
     }
 }
 
+/// The compact cost figure of `summary`: the `cost` of a list item and of a
+/// card (`SessionListCost`, `specs/REST-Service/API.md` § list sessions). Absent
+/// when no usage source is attached, so a client shows no chip. The three
+/// figures are the summary's own, never a second calculation.
+pub fn list_cost(summary: &SessionUsageSummary) -> Option<SessionListCost> {
+    // The figures are plain copies, so building them eagerly costs nothing.
+    summary.usage_source.then_some(SessionListCost {
+        api_equivalent_micro_usd: summary.cost.api_equivalent_micro_usd,
+        real_micro_usd: summary.cost.real_micro_usd,
+        real_approximate: summary.cost.real_approximate,
+    })
+}
+
 /// Whether a rate is not zero in `summary`, the condition under which the
 /// stream recomputes every [`SUMMARY_INTERVAL`].
 pub fn rate_is_running(summary: &SessionUsageSummary) -> bool {
@@ -243,17 +265,21 @@ fn without_trailing_empty(history: &[u64]) -> &[u64] {
 /// equal, a history's trailing empty buckets not counting. A frame whose
 /// figures equal the last one sent is not sent.
 pub fn same_figures(left: &SessionUsageSummary, right: &SessionUsageSummary) -> bool {
-    let normalized = |summary: &SessionUsageSummary| {
-        let mut copy = summary.clone();
-        copy.as_of_ms = 0;
-        let history = &mut copy.rate.history;
-        history.api_equivalent_micro_usd_per_hour =
-            without_trailing_empty(&history.api_equivalent_micro_usd_per_hour).to_vec();
-        history.real_micro_usd_per_hour =
-            without_trailing_empty(&history.real_micro_usd_per_hour).to_vec();
-        copy
-    };
-    normalized(left) == normalized(right)
+    normalized_figures(left) == normalized_figures(right)
+}
+
+/// `summary` with `asOfMs` zeroed and each rate history's trailing empty
+/// buckets dropped: the form in which two summaries are compared
+/// ([`same_figures`]), and the form a watch stream's detail frame diffs.
+pub fn normalized_figures(summary: &SessionUsageSummary) -> SessionUsageSummary {
+    let mut copy = summary.clone();
+    copy.as_of_ms = 0;
+    let history = &mut copy.rate.history;
+    history.api_equivalent_micro_usd_per_hour =
+        without_trailing_empty(&history.api_equivalent_micro_usd_per_hour).to_vec();
+    history.real_micro_usd_per_hour =
+        without_trailing_empty(&history.real_micro_usd_per_hour).to_vec();
+    copy
 }
 
 /// The wall clock in Unix milliseconds.
@@ -263,178 +289,6 @@ pub fn now_ms() -> u64 {
         .map_or(0, |elapsed| {
             u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
         })
-}
-
-/// What a [`SummaryStreamer`] hands its transport.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum UsageSummaryFrame {
-    /// A complete summary: the client's whole state.
-    Summary(Box<SessionUsageSummary>),
-    /// The final frame of a finished session; the response closes after it.
-    End,
-}
-
-enum Phase {
-    First,
-    Running,
-    /// The final `summary` was sent; `end` is next.
-    Ending,
-    Done,
-}
-
-/// The frames of one usage-summary stream, under the coalescing rules of
-/// API.md § The usage-summary stream:
-///
-/// - the first frame is a `summary`, at once;
-/// - a change is a difference from the last frame sent in any field but
-///   `asOfMs`; the summary is recomputed when a record is counted and, while
-///   either rate is not zero, every [`SUMMARY_INTERVAL`]; once both rates are
-///   zero nothing is recomputed until the next record;
-/// - at most one `summary` per [`SUMMARY_INTERVAL`]: a change found inside it
-///   is sent when it ends with the figures of that moment, so the latest wins
-///   and none is queued;
-/// - a session in a terminal status gets `end` after its final `summary`.
-pub struct SummaryStreamer {
-    session_id: String,
-    state: UsageSummaryState,
-    /// The session's events as they happen, read-only: the stream is never
-    /// a writer of them.
-    sources: Option<BoxStream<'static, SessionEvent>>,
-    sources_done: bool,
-    price_table: &'static PriceTable,
-    phase: Phase,
-    last_sent: Option<SessionUsageSummary>,
-    last_sent_at: Instant,
-    last_check: Instant,
-    /// A record was counted since the last computation.
-    dirty: bool,
-    /// The last computation found a rate that is not zero.
-    ticking: bool,
-}
-
-impl SummaryStreamer {
-    /// A stream of `session_id` starting from `state` (the records the caller
-    /// may read now) and following `sources` (`None`: nothing will be
-    /// followed). `price_table` prices the records.
-    pub fn new(
-        session_id: impl Into<String>,
-        state: UsageSummaryState,
-        sources: Option<BoxStream<'static, SessionEvent>>,
-        price_table: &'static PriceTable,
-    ) -> Self {
-        let now = Instant::now();
-        Self {
-            session_id: session_id.into(),
-            state,
-            sources,
-            sources_done: false,
-            price_table,
-            phase: Phase::First,
-            last_sent: None,
-            last_sent_at: now,
-            last_check: now,
-            dirty: false,
-            ticking: false,
-        }
-    }
-
-    fn compute(&mut self) -> SessionUsageSummary {
-        let summary = self.state.summary(&self.session_id, now_ms(), self.price_table);
-        self.last_check = Instant::now();
-        self.ticking = rate_is_running(&summary);
-        self.dirty = false;
-        summary
-    }
-
-    fn sent(&mut self, summary: &SessionUsageSummary) -> UsageSummaryFrame {
-        self.last_sent = Some(summary.clone());
-        self.last_sent_at = Instant::now();
-        self.phase = if self.state.ended() {
-            Phase::Ending
-        } else {
-            Phase::Running
-        };
-        UsageSummaryFrame::Summary(Box::new(summary.clone()))
-    }
-
-    /// When the next computation is due, if one is.
-    fn due(&self) -> Option<Instant> {
-        let not_before = self.last_sent_at + SUMMARY_INTERVAL;
-        if self.dirty {
-            Some(not_before)
-        } else if self.ticking {
-            Some((self.last_check + SUMMARY_INTERVAL).max(not_before))
-        } else {
-            None
-        }
-    }
-
-    /// The next frame; `None` when the response is to close (after `end`, or
-    /// when everything the stream followed ended without the session ending,
-    /// as when a remote proxy's binding was removed: the client reconnects
-    /// and is admitted afresh, or refused).
-    pub async fn next_frame(&mut self) -> Option<UsageSummaryFrame> {
-        match self.phase {
-            Phase::First => {
-                let summary = self.compute();
-                return Some(self.sent(&summary));
-            }
-            Phase::Ending => {
-                self.phase = Phase::Done;
-                return Some(UsageSummaryFrame::End);
-            }
-            Phase::Done => return None,
-            Phase::Running => {}
-        }
-        loop {
-            let due = self.due();
-            let following = self.sources.is_some() && !self.sources_done;
-            if !following && due.is_none() {
-                // Nothing can change the summary any more. A stream that
-                // followed something which has ended closes; one that never
-                // had a source stays open (its keep-alive tells it is alive).
-                if self.sources.is_some() {
-                    self.phase = Phase::Done;
-                    return None;
-                }
-                futures::future::pending::<()>().await;
-            }
-            tokio::select! {
-                event = async {
-                    match self.sources.as_mut() {
-                        Some(sources) => sources.next().await,
-                        None => futures::future::pending().await,
-                    }
-                }, if following => match event {
-                    Some(event) => {
-                        if self.state.fold(&event) {
-                            self.dirty = true;
-                        }
-                    }
-                    None => self.sources_done = true,
-                },
-                () = async {
-                    match due {
-                        Some(at) => tokio::time::sleep_until(at).await,
-                        None => futures::future::pending().await,
-                    }
-                }, if due.is_some() => {
-                    let summary = self.compute();
-                    let changed = self
-                        .last_sent
-                        .as_ref()
-                        .is_none_or(|sent| !same_figures(sent, &summary));
-                    if changed {
-                        return Some(self.sent(&summary));
-                    }
-                    if self.state.ended() {
-                        self.phase = Phase::Done;
-                        return Some(UsageSummaryFrame::End);
-                    }
-                }
-            }
-        }
-    }
 }
 
 #[cfg(test)]

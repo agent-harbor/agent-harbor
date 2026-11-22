@@ -414,8 +414,10 @@ produces a tarball with no system-wide install.
 
 ### 1.4.3 Linux containers — GHCR images
 
-`packaging/docker/` + `packaging/devcontainers/` produce the OCI
-images published to `ghcr.io/agent-harbor/...`. The full inventory
+`packaging/devcontainers/` produces the OCI images published to
+`ghcr.io/agent-harbor/...`. The end-user image built from
+`packaging/docker/` is discontinued, and the directory is gone
+([`Packaging.md`](../specs/Packaging.md#discontinued-the-docker-image)). The full inventory
 (VM bases, devcontainer bases, KubeVirt container-disk images) is
 documented in [`Cloud-VM-Base-Images.md`](../specs/Cloud-VM-Base-Images.md)
 and [`Nix-Devcontainer/Devcontainer-Design.md`](../specs/Nix-Devcontainer/Devcontainer-Design.md).
@@ -855,8 +857,10 @@ relay), `crates/ah-acp-bridge/`, `crates/ah-agents/src/acp.rs`,
 `ah` CLI commands discover an already-running server via the PID
 file. If no PID file exists (or the recorded PID is stale), they
 spawn the hidden `ah daemon serve --daemon-child` (with `--rest-host …`
-where a caller needs one), wait up to `DEFAULT_DAEMON_DISCOVERY_TIMEOUT` for the
-new server's PID file to materialize, and proceed.
+where a caller needs one), wait up to the daemon discovery timeout (120 s;
+`AH_DAEMON_DISCOVERY_TIMEOUT` overrides it, see
+[Auto-Daemonization.md](../specs/Auto-Daemonization.md)) for the new
+server's PID file to materialize, and proceed.
 
 Discovery is read-only for observer commands (`ah session list`, `ah
 session show`) — they connect if a server is already running but do
@@ -3157,8 +3161,8 @@ described in Part 1.4.2.
 
 ## 14.2 Container images (GHCR)
 
-`packaging/docker/`, `packaging/devcontainers/`,
-`packaging/sc27-base-images/` produce:
+`packaging/devcontainers/` and `packaging/sc27-base-images/`
+produce:
 
 - `ghcr.io/agent-harbor/cloud-vm-base-<arch>` — Family A and Family
   B Layer-2 VM bases (also serves as KubeVirt containerDisk source).

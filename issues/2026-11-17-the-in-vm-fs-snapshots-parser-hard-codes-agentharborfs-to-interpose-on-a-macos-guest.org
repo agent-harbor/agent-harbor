@@ -2,8 +2,9 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: resolved
   :recorded: 2026-11-17
+  :resolved: 2026-11-20
   :observed_in: source read at agent-harbor @ origin/agents f6e88ccdba
   :area: crates/ah-cli/src/server/in_vm_local_services.rs (parse_agentharborfs_request)
   :END:
@@ -46,3 +47,36 @@
   - document in the parser and the provider-selection spec that the in-VM
     AgentHarborFS path targets Linux/Windows guests only, so a reader does not
     expect the macOS-15.4+ FSKit default inside a macOS guest.
+
+* Resolution
+
+  Fixed on =agents= (branch =fix/macos-fs-snapshot-provider-selection=), taking
+  the first option of the suggested direction: the =auto= / =agentharborfs= ->
+  =Interpose= mapping is OS-gated, and a macOS guest falls through to =Auto= so
+  it defers to the provider's =effective_mode()=.
+
+  =parse_agentharborfs_request=
+  (=crates/ah-cli/src/server/in_vm_local_services.rs=) no longer hard-codes
+  =Interpose= for the bare =auto= / =agentharborfs= values. It now routes them
+  through a new =in_vm_default_agentharborfs_mode(std::env::consts::OS)=:
+
+  - a **macOS** guest resolves to =AgentHarborFsMode::Auto=, so the provider's
+    =effective_mode()= decides — FSKit on macOS 15.4+ with the extension
+    registered, interpose otherwise — exactly as the host =--fs-snapshots auto=
+    / =agentharborfs= path does (=AgentHarborFsProvider::new()= also builds an
+    =Auto= provider). The in-VM default no longer silently diverges from the
+    host default on a macOS target.
+  - a **Linux** or **Windows** guest keeps =AgentHarborFsMode::Interpose=,
+    because its VM/devcontainer base exposes an =agentharborfs-daemon=
+    interpose socket at boot rather than a pre-mounted FUSE/FSKit workspace
+    (and =Auto= would otherwise resolve to FUSE, which only works once a
+    separate mount has placed the workspace under =.agentharborfs/control=).
+
+  =specs/CLI-FS-Snapshot-Provider-Selection.md= gains a Notes bullet stating
+  that in-VM resolution follows the guest OS and matches the host default for
+  that OS. A regression test
+  (=sc31_in_vm_default_agentharborfs_mode_is_os_gated=) asserts macOS -> =Auto=
+  and Linux/Windows -> =Interpose=, and the existing
+  =sc31_parse_agentharborfs_request_recognises_canonical_values= now derives the
+  expected bare-value mode from the same helper so it can never silently revert
+  to the unconditional =Interpose=.

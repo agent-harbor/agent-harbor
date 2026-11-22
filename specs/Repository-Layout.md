@@ -474,7 +474,8 @@ Production artifacts produced from this workspace:
 - **AppImage** — the Linux AppImage is the Electron app's (see the Electron GUI bullet above); nothing in `packaging/` builds an AppImage. The CLI AppImage activation channel and its tests were retired on 2026-11-18.
 - **NixOS modules** — `nix/nixos-modules/` exposes reusable modules (vm-recipes, test isolation, …) via the flake.
 - **Emacs package** — `packaging/melpa/` for MELPA submission; `ide-plugins/emacs/` contains the package source, published to the `agent-harbor/agent-harbor.el` mirror that the recipe points at (see `ide-plugins/mirrors/`).
-- **Docker** — `packaging/docker/` and `deploy/docker/` for production container images; `deploy/{helm,kubernetes}` for orchestrated deployments; `deploy/postgres/` for the production DB.
+- **Deployment** — `deploy/docker/` (the PostgreSQL compose file) and `deploy/kubernetes/` for the production DB; `deploy/postgres/` for its configuration. `deploy/helm/agent-harbor` is unpublished and does not run ([Packaging.md § Discontinued: the Docker image](Packaging.md#discontinued-the-docker-image)).
+  <!-- Amended for the end-user Docker image discontinuation (D1–D3), approved by Zahary Karadjov, 2026-11-21. -->
 
 ### Test harnesses and fixtures
 

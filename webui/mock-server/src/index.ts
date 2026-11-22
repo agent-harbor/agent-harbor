@@ -11,6 +11,7 @@
  * - A fallback mock HTML page for basic testing
  * - /api/health endpoint for readiness checks
  * - the account limits dashboard reads, with a request log (account-limits.ts)
+ * - the feedback kit's three files at /api/v1/ (feedback-kit.ts)
  *
  * Environment variables:
  * - PORT: Server port (default: 3001)
@@ -23,6 +24,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { handleAccountLimitsRoute } from './account-limits.js';
+import { handleFeedbackKitRoute } from './feedback-kit.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -156,6 +158,11 @@ const server = http.createServer((req, res) => {
 
   // Account limits dashboard reads (AL21 Electron test) and their request log.
   if (handleAccountLimitsRoute(req, res, pathname)) {
+    return;
+  }
+
+  // The feedback kit: its stylesheet, the custom-form helper and its reference.
+  if (handleFeedbackKitRoute(req, res, pathname)) {
     return;
   }
 

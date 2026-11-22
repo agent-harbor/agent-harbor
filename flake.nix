@@ -74,6 +74,7 @@
         ./nix/sc27-base-images.nix
         ./nix/sc28-devcontainer-images.nix
         ./nix/sc15-role-images.nix
+        ./nix/ah-oss-hub-images.nix
       ];
 
       # Re-export bundler functions directly on the flake output.
@@ -114,6 +115,23 @@
     # (`nix flake update repro-pin`); the adapter's tests refuse a `repro`
     # older than the minimum they name.
     repro-pin.url = "github:metacraft-labs/devops-modules/88e4d74b07f58f341be48f2c4ddc0a28991a9028";
+
+    # NSP8 (the Reprobuild cache backend) runs `repro cache key`, `repro cache
+    # explain` and `repro cache sharing`, which Reprobuild landed on its
+    # `agents` branch on 2026-11-20 (RBC4 and RBC5 of its cache-sharing
+    # campaign). The `devops-modules` revision above pins Reprobuild
+    # 84b459ad (0.2.24 + 67 commits), which has none of them, and no
+    # `devops-modules` revision carries a Reprobuild that has `sharing` yet.
+    # So the Reprobuild input of that pin is moved to an `agents` revision.
+    # It is `d1937f1181` (0.2.31 + 57 commits) because that revision also
+    # carries `ad5041e85e`: a workspace bundle's captured shell no longer
+    # gives every activation a fresh temporary directory, which NSP7's
+    # delivered builds need to hit the cache after a restore (before it,
+    # `ah-activate.sh` had to pin TMPDIR). The override goes once
+    # `devops-modules` takes a Reprobuild at or past this revision (the
+    # backend's tests refuse a `repro` older than 0.2.29; the NSP7 delivery
+    # tests fail on one without the bundle fix, as a compile misses).
+    repro-pin.inputs.reprobuild.url = "github:metacraft-labs/reprobuild/d1937f118118c1e60d90328086af3f0c27acf028";
 
     nixpkgs.follows = "nixos-modules/nixpkgs-unstable";
 

@@ -20,6 +20,7 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from '@solidjs/te
 import { MemoryRouter, Route, createMemoryHistory } from '@solidjs/router';
 import { Suspense, createSignal } from 'solid-js';
 import type { SessionEvent } from '@agent-harbor/rest-client';
+import { modelDisplayName } from '@agent-harbor/webui-shared/lib/model-display-name';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { StorybookProviders } from '../../stories/MockProviders';
@@ -314,7 +315,12 @@ describe('the task details top bar', () => {
 
 describe('the April chat-style activity feed (specs/WebUI-PRD.md, restored 2026-11-19)', () => {
   it("heads the agent's rows with its name and the operator's with You, flush, every other row tinted", async () => {
-    renderPage({ ...defaultTaskDetailsFixture(), centerView: 'activity' });
+    const fixture = defaultTaskDetailsFixture();
+    renderPage({ ...fixture, centerView: 'activity' });
+    // The sender is the recorded session's model, by its name ("GPT 5.1 Codex").
+    const sessionModel = fixture.session.agent.settings?.['model'] as string;
+    const sender = modelDisplayName(sessionModel);
+    expect(sender).not.toBe('');
     const feed = await screen.findByTestId('activity-timeline-scroll-container');
     await waitFor(() =>
       expect(within(feed).getAllByTestId('activity-card').length).toBeGreaterThan(3),
@@ -328,11 +334,14 @@ describe('the April chat-style activity feed (specs/WebUI-PRD.md, restored 2026-
     const senders = cards.map(
       card => card.querySelector('[data-testid="card-sender"]')?.textContent,
     );
-    expect(senders).toContain('Opus 4.7');
+    expect(senders).toContain(sender);
     // The fallback type label (EDITED · …) is gone from the agent's rows.
     for (const card of cards) {
       if (['thought', 'ran', 'edited', 'read'].includes(card.getAttribute('data-card-type')!)) {
-        expect(card.querySelector('[data-testid="card-sender"]')?.textContent).toBe('Opus 4.7');
+        const head = card.querySelector('[data-testid="card-sender"]');
+        expect(head?.textContent).toBe(sender);
+        // The full id is the tooltip.
+        expect(head?.getAttribute('title')).toBe(sessionModel);
       }
     }
     // Alternating tint (as in c09a6c019): by the card's index in the
@@ -512,7 +521,7 @@ describe("the instructions card's bottom row (operator, 2026-11-19)", () => {
     const popup = await screen.findByTestId('cost-popup');
     const rows = await within(popup).findAllByTestId('spend-by-model-row');
     expect(rows.map(row => row.textContent)).toEqual([
-      expect.stringContaining('Opus 4.7'),
+      expect.stringContaining('GPT 5.1 Codex'),
       expect.stringContaining('Haiku 4.5'),
       expect.stringContaining('Sonnet 4.6'),
     ]);
@@ -537,54 +546,62 @@ describe("the instructions card's bottom row (operator, 2026-11-19)", () => {
     renderPage(defaultTaskDetailsFixture(), services => {
       holder.switches = (services.models as unknown as { switches: string[] }).switches;
     });
+    // The recorded session's agent and model: Codex, gpt-5.1-codex.
     const model = await screen.findByTestId('usage-model');
-    await waitFor(() => expect(model.textContent).toBe('Opus 4.7'));
+    await waitFor(() => expect(model.textContent).toBe('GPT 5.1 Codex'));
+    expect(model.getAttribute('title')).toContain('gpt-5.1-codex');
     fireEvent.click(model);
     const dialog = await screen.findByTestId('model-switch-dialog');
-    // The session's agent software first, its models listed.
+    // The session's agent software first, its models listed by name, the id beside.
     expect(
-      within(dialog).getByTestId('model-switch-agent-claude-code').getAttribute('aria-checked'),
+      within(dialog).getByTestId('model-switch-agent-codex').getAttribute('aria-checked'),
     ).toBe('true');
-    fireEvent.click(within(dialog).getByTestId('model-switch-model-claude-sonnet-4-6'));
+    expect(
+      within(dialog)
+        .getAllByTestId('model-switch-model-id')
+        .map(id => id.textContent),
+    ).toContain('gpt-5.1-codex');
+    fireEvent.click(within(dialog).getByTestId('model-switch-model-gpt-5.2'));
     expect(within(dialog).getByTestId('model-switch-apply').textContent).toBe('Switch model');
     fireEvent.click(within(dialog).getByTestId('model-switch-apply'));
     await waitFor(() => expect(screen.queryByTestId('model-switch-dialog')).toBeNull(), {
       timeout: 3000,
     });
-    expect(holder.switches).toEqual(['model:claude-sonnet-4-6']);
-    await waitFor(() => expect(screen.getByTestId('usage-model').textContent).toBe('Sonnet 4.6'));
+    expect(holder.switches).toEqual(['model:gpt-5.2']);
+    await waitFor(() => expect(screen.getByTestId('usage-model').textContent).toBe('GPT 5.2'));
 
     // Another agent software: a confirmation, then the stop-and-resume.
     fireEvent.click(screen.getByTestId('usage-model'));
     const again = await screen.findByTestId('model-switch-dialog');
-    fireEvent.click(within(again).getByTestId('model-switch-agent-codex'));
+    fireEvent.click(within(again).getByTestId('model-switch-agent-claude-code'));
     expect(within(again).getByTestId('model-switch-agent-note')).toBeTruthy();
     fireEvent.click(within(again).getByTestId('model-switch-apply'));
     const confirm = await within(again).findByTestId('model-switch-confirm');
     expect(confirm.textContent).toContain('stopped');
-    expect(confirm.textContent).toContain('resumed under Codex');
+    expect(confirm.textContent).toContain('resumed under Claude Code');
+    expect(confirm.textContent).toContain('(Opus 4.7)');
     expect(confirm.textContent).toContain('fidelity');
     expect(holder.switches).toHaveLength(1);
     fireEvent.click(within(again).getByTestId('model-switch-apply'));
     await waitFor(() => expect(screen.queryByTestId('model-switch-dialog')).toBeNull(), {
       timeout: 3000,
     });
-    expect(holder.switches).toEqual(['model:claude-sonnet-4-6', 'agent:codex/gpt-5.2-codex']);
+    expect(holder.switches).toEqual(['model:gpt-5.2', 'agent:claude-code/claude-opus-4-7']);
   });
 
   it('keeps the model dialog open and says why when the switch fails', async () => {
     renderPage({ ...defaultTaskDetailsFixture(), models: { switchFails: 'the agent refused' } });
     const model = await screen.findByTestId('usage-model');
-    await waitFor(() => expect(model.textContent).toBe('Opus 4.7'));
+    await waitFor(() => expect(model.textContent).toBe('GPT 5.1 Codex'));
     fireEvent.click(model);
     const dialog = await screen.findByTestId('model-switch-dialog');
-    fireEvent.click(within(dialog).getByTestId('model-switch-model-claude-haiku-4-5'));
+    fireEvent.click(within(dialog).getByTestId('model-switch-model-gpt-5.2-codex'));
     fireEvent.click(within(dialog).getByTestId('model-switch-apply'));
     const alert = await within(dialog).findByTestId('model-switch-error', undefined, {
       timeout: 3000,
     });
     expect(alert.textContent).toContain('the agent refused');
-    expect(screen.getByTestId('usage-model').textContent).toBe('Opus 4.7');
+    expect(screen.getByTestId('usage-model').textContent).toBe('GPT 5.1 Codex');
   });
 
   it('attaches picked files and recorded voice clips as chips, and sends them with the message', async () => {
@@ -1023,9 +1040,7 @@ describe('the RAW LLM view (TDP-AREQ24)', () => {
     expect(tab.getAttribute('aria-selected')).toBe('true');
     // The recorded exchanges, listed by the shared traffic view.
     await waitFor(() =>
-      expect(
-        within(center).getByLabelText('Exchanges').querySelectorAll('li').length,
-      ).toBeGreaterThan(1),
+      expect(within(center).queryAllByTestId('llm-traffic-row').length).toBeGreaterThan(1),
     );
     expect(within(center).queryByTestId('llm-traffic-empty')).toBeNull();
     expect(screen.getByTestId('center-view-activity-host').hasAttribute('inert')).toBe(true);

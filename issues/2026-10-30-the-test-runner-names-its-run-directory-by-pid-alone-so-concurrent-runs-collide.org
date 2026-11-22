@@ -21,8 +21,7 @@
   namespace such as =unshare=, so they can draw the same PID. The second run
   then deletes the first run's live tree at start-up. The age sweep can also
   delete a live run that has been going for more than four hours. Found while
-  running the focused suites several times in parallel for Self-Healing-Pipeline
-  HS-M4 unit U3; several =~/.aht-<hash>= trees were left behind afterwards and
+  running the focused suites several times in parallel; several =~/.aht-<hash>= trees were left behind afterwards and
   had to be removed by hand.
 
 * Expected

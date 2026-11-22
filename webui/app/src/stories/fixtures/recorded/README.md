@@ -24,14 +24,17 @@ import { scenarios, loaders } from 'ah-recording:index'; // the scenario picker
 
 The Vite plugin `ah-recording` (`webui/app/vite/ah-recording-plugin.ts`, used by
 both Storybook and Vitest) resolves the import to the JSON bundle of the
-recording: `meta`, `wireEvents`, `feedEvents`, `ptyFrames`, `trafficList` and
-`trafficExchanges` (`types.ts`). On a cache miss it runs
+recording: `meta`, `wireEvents`, `feedEvents`, `ptyFrames`, `trafficList`,
+`trafficExchanges` and `keyframes` (`types.ts`). On a cache miss it runs
 `just record-webui-fixtures <name>` once, under a lock so parallel workers do
 not race, and keeps the result in `target/webui-recordings/<name>-<key>/`
 (gitignored, with the run's log beside it). The key hashes the scenario file,
-`scripts/ahr-to-webui-fixtures.py`, `scripts/record-webui-fixtures.sh`, and the
-`--version` of `ah` and of the agent CLI, so a change to any of them records
-again. Later renders, story switches and test runs only read the cache.
+`scripts/ahr-to-webui-fixtures.py`, `scripts/record-webui-fixtures.sh`, the
+interactive driver (`tests/webui_recording.rs`) and the native-TUI runner it is
+built on (`src/native_tui_harness.rs`, both in
+`tests/e2e-tests/acp-client-runs-scenario/`), and the `--version` of `ah` and of
+the agent CLI, so a change to any of them records again. In Vitest's global
+setup a recording that fails fails only the tests that import it. Later renders, story switches and test runs only read the cache.
 
 A machine without the recorder's tools (`ah`, `codex` or `claude`, `curl`,
 `git`, `python3` with PyYAML) fails the import with a message naming the recipe and
@@ -56,9 +59,9 @@ of the WebUI mock server) are not recordable and are not listed.
 
 | Scenario                 | File                                                                                            | Agent                     |
 | ------------------------ | ----------------------------------------------------------------------------------------------- | ------------------------- |
-| `codex_all_events`       | `tests/e2e-tests/acp-client-runs-scenario/scenarios/session_format/codex_all_events.yaml`       | Codex CLI (`codex exec`)  |
-| `claude_code_all_events` | `tests/e2e-tests/acp-client-runs-scenario/scenarios/session_format/claude_code_all_events.yaml` | Claude Code (`claude -p`) |
-| `webui_feed_coverage`    | `tests/scenarios/webui-state/webui_feed_coverage.yaml`                                          | Claude Code (`claude -p`) |
+| `codex_all_events`       | `tests/e2e-tests/acp-client-runs-scenario/scenarios/session_format/codex_all_events.yaml`       | Codex CLI (interactive)   |
+| `claude_code_all_events` | `tests/e2e-tests/acp-client-runs-scenario/scenarios/session_format/claude_code_all_events.yaml` | Claude Code (interactive) |
+| `webui_feed_coverage`    | `tests/scenarios/webui-state/webui_feed_coverage.yaml`                                          | Claude Code (interactive) |
 
 The two `*_all_events` scenarios are the session-export parity scenarios. Their
 coverage contract is `session_format/EVENT-COVERAGE.md`.
@@ -77,16 +80,24 @@ This writes to `target/webui-recordings/manual/<name>/` (set
 `WEBUI_RECORDING_OUT=<dir>` for one scenario to write elsewhere; the plugin does
 this). It runs `scripts/record-webui-fixtures.sh`, which uses the prebuilt `ah`
 and its bundled `llm-api-proxy`. It needs no cargo build and no provider
-credentials. Each run takes 10 to 30 seconds and works as follows:
+credentials. Each run takes about a minute and works as follows:
 
 1. `llm-api-proxy test-server --scenario-file <scenario>` serves the scenario
    as a mock LLM.
 2. `llm-api-proxy proxy --record-llm-traffic-in-ahr --capture-all-llm-requests`
    is the forwarding proxy. It sends every request and response, redacted, to
    the recorder.
-3. `ah agent record --headless -- codex exec … | claude -p …` runs the real
-   agent CLI in a scratch git workspace, with a scratch `HOME`, `AH_HOME` and
-   `CODEX_HOME`. The agent's key is the placeholder `test-key-main_agent`.
+3. The repository's native-TUI runner (`NativeTuiHarness`, driven by the
+   `webui_recording` test of `tests/e2e-tests/acp-client-runs-scenario`) runs
+   the real agent's interactive TUI (`codex`, `claude`) in a PTY under
+   `ah agent record`, in a scratch git workspace that is also its `HOME`, with
+   the first-run prompts (trust, onboarding) pre-accepted. It types each of the
+   scenario's `userInputs` into the composer at its `relativeTime`, waits for
+   each turn, and quits the agent with its own command (`/quit`, `/exit`) after
+   the last one. The recorder keeps the proxy's traffic too, so the GUI, TUI
+   and RAW LLM come from one run. The agent's key is the runner's placeholder,
+   which the forwarding proxy maps to `test-key-main_agent`. The first run
+   compiles that test crate.
 4. `ah session import` converts the agent's native session file to AHR, which
    gives the conversation events that a bare `ah agent record` does not fuse
    (user input, thoughts, tool use and result).
@@ -102,15 +113,16 @@ that directory without recording again.
 
 ## Files in each recording
 
-| File                         | Mode    | Shape (consumer)                                                                                                                                                                                                                                                                                                                                                  |
-| ---------------------------- | ------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `pty-sse.json`               | TUI     | Array of the `data` payloads of the `event: pty` frames that `GET /api/v1/sessions/{id}/pty` streams: `{type:"terminal",encoding:"base64",data,timestamp}` and `{type:"terminal_resize",cols,rows,timestamp}`. `TerminalPanel`'s `playRecording()` reads `type`, `data`, `cols` and `rows`. Records written within 50 ms are joined into one frame.               |
-| `terminal.cast`              | TUI     | The same bytes as asciicast v2, for asciinema-player or eyeballing.                                                                                                                                                                                                                                                                                               |
-| `events.feed.json`           | GUI     | `SessionEvent[]` in the TypeScript union of `js-libs/rest-client/src/types.ts` (`thinking`, `tool_execution`, `file_edit`, `diff`, `file_read`, `user_input`, `llm_request`, `sub_agent`, `log`, `orchestration`, `turn_complete`, `status`). This is what `convertSessionEventToCard` renders today, and it is a drop-in for `TaskDetailsFixture.events`.        |
-| `events.wire.json`           | GUI     | The same session as the server publishes it on `GET /api/v1/sessions/{id}/events` (SSE `event: session`): the AHR session-event payloads, with `timestamp` in ms as `public_session_event_json` sets it. Its types are `thought`, `tool_use`, `tool_result`, `llm_request`, `llm_usage`, `user_input`, `log`, `orchestration` and `session_activity_observation`. |
-| `llm-traffic.list.json`      | RAW LLM | `LlmTrafficList`, the response of `GET …/llm-traffic`, produced by the production assembler (`ah session traffic --ahr --list`). It includes `availability` (`LlmTrafficAvailability`).                                                                                                                                                                           |
-| `llm-traffic.exchanges.json` | RAW LLM | `{ [exchangeId]: LlmTrafficExchangeDetail }`, the responses of `GET …/llm-traffic/exchanges/{id}`, with `summary`, `request` and `response` (`headers` and `body`). `conversation` and `responseContent` are left out because the server parses those and no prebuilt CLI emits them.                                                                             |
-| `meta.json`                  | all     | The scenario, agent and `ah` versions, a tally of event types, the files edited, the trims applied, and the size of every file.                                                                                                                                                                                                                                   |
+| File                         | Mode    | Shape (consumer)                                                                                                                                                                                                                                                                                                                                                                      |
+| ---------------------------- | ------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `pty-sse.json`               | TUI     | Array of the `data` payloads of the `event: pty` frames that `GET /api/v1/sessions/{id}/pty` streams: `{type:"terminal",encoding:"base64",data,timestamp}` and `{type:"terminal_resize",cols,rows,timestamp}`. `TerminalPanel`'s `playRecording()` reads `type`, `data`, `cols` and `rows`. Records written within 50 ms are joined into one frame.                                   |
+| `terminal.cast`              | TUI     | The same bytes as asciicast v2, for asciinema-player or eyeballing.                                                                                                                                                                                                                                                                                                                   |
+| `keyframes.json`             | TUI     | The terminal's keyframes over `pty-sse.json` (a screen every 2 s or 64 KB, `crates/ah-recorder/src/bin/ahr_keyframes.rs`): the stand-in's `GET …/recording/keyframes` for the strip's scrub (TDP-AREQ7).                                                                                                                                                                              |
+| `events.feed.json`           | GUI     | `SessionEvent[]` in the TypeScript union of `js-libs/rest-client/src/types.ts` (`thinking`, `tool_execution`, `file_edit`, `diff`, `file_read`, `user_input`, `llm_request`, `sub_agent`, `log`, `orchestration`, `turn_complete`, `status`). This is what `convertSessionEventToCard` renders today, and it is a drop-in for `TaskDetailsFixture.events`.                            |
+| `events.wire.json`           | GUI     | The same session as the server publishes it on `GET /api/v1/sessions/{id}/events` (SSE `event: session`): the AHR session-event payloads, with `timestamp` in ms as `public_session_event_json` sets it. Its types are `thought`, `tool_use`, `tool_result`, `llm_request`, `llm_usage`, `user_input`, `log`, `orchestration` and `session_activity_observation`.                     |
+| `llm-traffic.list.json`      | RAW LLM | `LlmTrafficList`, the response of `GET …/llm-traffic`, produced by the production assembler (`ah session traffic --ahr --list`). It includes `availability` (`LlmTrafficAvailability`).                                                                                                                                                                                               |
+| `llm-traffic.exchanges.json` | RAW LLM | `{ [exchangeId]: LlmTrafficExchangeDetail }`, the responses of `GET …/llm-traffic/exchanges/{id}`, with `summary`, `request` and `response` (`headers` and `body`), and the parsed `conversation` and `responseContent` the real assembler builds at record time (`ah --json session traffic --ahr … --list --details`; an `ah` without `--details` leaves them out, with a warning). |
+| `meta.json`                  | all     | The scenario, agent and `ah` versions, a tally of event types, the files edited, the trims applied, and the size of every file.                                                                                                                                                                                                                                                       |
 
 ### What was trimmed or changed
 
@@ -142,9 +154,10 @@ that directory without recording again.
 
 ### Known thin spots
 
-- **Claude's terminal:** `claude -p` prints only its final answer, so the
-  Claude fixtures' `pty-sse.json` is a few hundred bytes. `codex_all_events`
-  has the rich transcript (exec blocks, output, warnings and errors).
+- **The terminal is the interactive TUI:** each recording shows the agent's
+  welcome screen, the prompt typed into its composer, the streaming turn, the
+  tool calls and the scrollback, and ends with `/quit` (Codex) or `/exit`
+  (Claude Code) and the agent's goodbye.
 - **Claude Code 2.1.310's tools:** in print mode it declares no `TodoWrite`,
   `Grep`, `Glob` or `AskUserQuestion`. In `claude_code_all_events`, the
   scripted Grep and Glob calls are therefore real "No such tool" failures,
@@ -222,9 +235,10 @@ one not recorded yet shows a loading state while it records.
 - **RAW LLM:** the `raw-llm` centre view renders `LlmTrafficView` through the
   page services' `llmTraffic` (`LlmTrafficServices`), the same view model as
   the `/traffic/{id}` page. The stand-in serves `llm-traffic.list.json` and
-  `llm-traffic.exchanges.json`. The details have no `conversation` or
-  `responseContent` (see above), so the Conversation tab says the request has
-  no parsable body; the Request and Response tabs show the recorded bodies.
+  `llm-traffic.exchanges.json`, whose details carry the assembler's parsed
+  `conversation` and `responseContent` (see above), so the Turn and
+  Conversation tabs can be reviewed; the summaries carry its `promptDelta` and
+  `costUsd`.
 
 `__tests__/recorded-fixtures.test.ts` checks WTA-AREQ13: no recording is
 committed, each recording's `meta.json` names the scenario file that produced

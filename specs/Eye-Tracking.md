@@ -1,0 +1,288 @@
+---
+title: Eye Tracking
+status: Draft
+last_updated: 2026-11-21
+---
+
+# Eye Tracking
+
+<!-- cspell:words Tobii WebGazer visionOS ARKit iPadOS TrueDepth PolySpatial dwelled -->
+
+> **Status:** ☐ Planned. Nothing is implemented. The REST delivery of gaze
+> records is planned as FES-M16
+> ([Front-End Surfaces](../milestones/2026-11-03-Front-End-Surfaces.milestones.org)).
+> This spec was approved 2026-11-21 by Zahary Karadjov.
+
+## Summary
+
+When the user speaks feedback on what they are looking at — a diff, a spec,
+an agent's report — the words and the place belong together. A front-end
+that can see where the user looks turns it into **gaze context**:
+timestamped records of the semantic object under the gaze (a file and line,
+a diff hunk, a spec section, a UI element), each with a quality measure.
+Agent Harbor pairs each utterance with the gaze context of its moment, and
+uses it to transcribe and correct the utterance better and to anchor the
+feedback to the object it is about.
+
+Agent Harbor adapts to the hardware it finds: a dedicated eye tracker, a
+webcam, or a platform's own gaze input. Where there is none, the same
+consumers fall back to the selection, the cursor and the viewport. Gaze
+never leaves the front-end as coordinates or camera frames.
+
+## Authoritative Requirements
+
+- **FES-AREQ8** (stated by the developer on 2026-11-04; reworded and confirmed
+  2026-11-21 by Zahary Karadjov): "while the user speaks to Agent Harbor (any
+  voice input mode), voice input is correlated with eye-tracking data, so the
+  user can comment on what they are currently looking at or scrolling
+  through." (As first stated it began "in continuous-listening mode", which
+  limited it to always-on listening.)
+- **EYE-AREQ1** (stated by the operator, Zahary Karadjov, on 2026-11-20):
+  "Eye tracking data can help for the review case as it can pair what the
+  operator is saying with what the operator is looking at the screen." and
+  "The eye tracking support should be its very own spec."
+- **EYE-AREQ2** (stated by the operator, Zahary Karadjov, on 2026-11-20):
+  "Agent harbor should be able to adapt to the available hardware".
+
+## Goals [status:proposed]
+
+- Pair every utterance of review narration with the objects the user looked
+  at while saying it.
+- Use that pairing to order the ASR prompt, rank correction candidates, and
+  anchor each feedback item to its file, line range, hunk, spec section or
+  UI element.
+- Adapt to the available hardware: detect every gaze source a front-end can
+  read, pick the best, and degrade gracefully to no gaze.
+- One record format for every source, with a quality measure that the
+  consumers weight by.
+- Keep gaze private: opt-in, disclosed, stoppable in one click, and reduced
+  to semantic records inside the front-end.
+
+## Non-Goals
+
+- Controlling the UI by gaze (selecting, scrolling or clicking by looking).
+- Attention analytics, or any use of gaze outside an utterance's span.
+- Recording or transmitting camera frames or raw gaze coordinates.
+- Diagnosing or measuring the user (reading speed, fatigue, health).
+- Working around a platform's gaze privacy restrictions.
+
+## Terms
+
+- **Gaze source**: anything that yields gaze samples to a front-end: a
+  tracker SDK, a webcam estimator, an OS gaze API.
+- **Gaze sample**: a timestamped point on the screen, with the source's
+  own confidence where it gives one. Front-end only.
+- **Fixation**: a run of samples that stays on one place long enough to
+  count as looking at it. Front-end only.
+- **Semantic object**: something the front-end shows that the user can
+  refer to, with a stable reference: `file:line-range`, a hunk id, a spec
+  section anchor, a report paragraph, a UI element id, or a resource URI.
+- **Gaze record**: one fixation mapped to a semantic object, with a quality
+  (below).
+- **Gaze context**: the gaze records of one utterance's span.
+- **Quality**: a number in [0, 1] estimating the probability that the
+  record's object is the one the user was looking at.
+
+## Architecture
+
+```text
+sources ─► detection ─► chosen source(s) ─► adapter: samples → fixations
+                                              │ hit-test → semantic object
+                                              │ quality per record
+                                              ▼
+                    ring buffer (memory only, a few seconds)
+                                              │ when an utterance starts and ends
+                                              ▼
+                        gaze context for [start − lead, end]
+                                              │ with the utterance
+                                              ▼
+      Agent Harbor: ASR prompt order → correction ranking → anchoring
+                                              ▼
+            read-back shows each item's anchor and its source
+```
+
+### Source detection and selection
+
+At start-up, when a device appears or disappears, and when the user opens
+the gaze settings, the front-end asks each adapter it carries whether its
+source is available. Each adapter answers with:
+
+- `available`;
+- the source's **class**;
+- whether it needs **calibration**, and whether calibration is current;
+- the **permission** it needs (camera, the vendor runtime, an OS
+  entitlement);
+- its **expected quality**, from the source's measured accuracy (see
+  Measurements), or the class default until measured.
+
+The front-end uses the available source with the highest expected quality
+(Q-C2). The user may pin a source or turn gaze off. With no source, it
+uses the **baseline** below. The choice, and why, is shown in the gaze
+settings.
+
+### Source classes
+
+| Class                             | Adapter reads                                                             | Calibration                                                    | Quality basis                                       |
+| --------------------------------- | ------------------------------------------------------------------------- | -------------------------------------------------------------- | --------------------------------------------------- |
+| `dedicated_tracker` (Tobii-class) | the vendor SDK, through a native helper the front-end talks to            | vendor calibration                                             | the vendor's accuracy for the device, then measured |
+| `webcam`                          | a face and iris landmark model on camera frames, in the front-end process | a short click-target calibration, refined by the user's clicks | measured; expected lower                            |
+| `os_gaze`                         | a platform gaze API where one gives apps a gaze point                     | the platform's                                                 | the platform's, then measured                       |
+| `baseline` (no gaze)              | the selection, the cursor or caret, the viewport, the last scroll target  | none                                                           | fixed low values per signal, then measured          |
+
+### Capture and hit-testing (front-end)
+
+The adapter turns samples into fixations and maps each fixation to the
+semantic object under it, because only the front-end knows what it shows:
+
+- **WebUI:** elements that represent semantic objects carry their
+  reference (for example a `data-ah-ref` attribute on diff lines, hunks
+  and spec sections), and a fixation is mapped by a hit test of the
+  viewport point (`Document.elementFromPoint`, see
+  <https://developer.mozilla.org/docs/Web/API/Document/elementFromPoint>),
+  after converting from screen to viewport coordinates.
+- **Editor extension:** the editor maps it, to the line under the point in
+  a visible editor.
+- **Terminal front-end:** it maps a point to a cell, and the cell to the
+  object it draws. Whether that is accurate enough is unmeasured.
+
+Fixations are kept in a ring buffer in memory, long enough to cover the
+lead before an utterance, and are discarded as they age out. Only the
+records of an utterance's span leave the front-end.
+
+### The gaze record
+
+```typescript
+interface GazeRecord {
+  start_ms: number; // wall clock, the same clock as the audio
+  end_ms: number;
+  ref: string; // file:line-range, hunk id, spec#anchor, ui:<id>, or a resource URI
+  kind: 'code' | 'diff_hunk' | 'spec_section' | 'report' | 'ui_element' | 'other';
+  label: string; // short, for the read-back ("call.rs 120-134")
+  dwell_ms: number;
+  scrolled: boolean; // the object moved under the gaze (scrolling)
+  source: 'dedicated_tracker' | 'webcam' | 'os_gaze' | 'selection' | 'cursor' | 'viewport';
+  quality: number; // [0, 1]: P(the record's object is the one looked at)
+}
+```
+
+**How quality is computed.** It is the source's measured hit rate for an
+object of that size, scaled by the record's own evidence:
+
+- **The hit rate:** the share of fixations on a known target that land on
+  the right object, by object height in lines. It is measured per source
+  (Measurements); until then the class default applies (guesses):
+  - `dedicated_tracker` 0.8;
+  - `webcam` 0.4;
+  - `os_gaze` 0.6;
+  - `selection` 0.7, `cursor` 0.5, `viewport` 0.2.
+- **The evidence:** the dwell, the sample confidence where the source gives
+  one, and whether calibration is current.
+
+Agent Harbor refuses a record that carries coordinates or an image, or a
+`ref` it cannot resolve for the session or page in question.
+
+### Pairing utterances with gaze
+
+Each utterance's gaze context covers its span plus a **lead** before it,
+because people look at a thing before and while they name it. The lead and
+the alignment rule are to be measured, not assumed. Words are aligned with
+records by the ASR's word timestamps (`word_timestamps: true`), so that
+each of these can be matched to the record of its moment:
+
+- a deictic word ("this", "here", "that line");
+- an item boundary ("next", "also", "and on the test").
+
+## Consumers
+
+Each consumer weights a record by its `quality`, so the same code serves a
+tracker, a webcam and the baseline.
+
+1. **ASR prompt.** The identifiers in the span's objects lead the
+   transcription prompt, ordered by dwell × quality, followed by the rest
+   of the screen's ([Voice Transcription](Voice-Transcription.md), Stage 1).
+2. **Correction ranking.** A candidate term that occurs in an object of the
+   span ranks above an otherwise equal candidate, by the record's quality
+   (Stage 2).
+3. **Anchoring.** Each feedback item is anchored to the best-scoring object
+   of its moment ([Voice Dictation Intents → Anchoring Feedback](Voice-Dictation-Intents.md#anchoring-feedback)).
+   The read-back shows the anchor and its source; an anchor below
+   `min_anchor_quality` is offered as a choice instead of applied.
+4. **Context for agents.** In a prepared call, and in what a session
+   receives, gaze context is delivered with the transcript
+   ([Voice Channel](Voice-Channel.md)).
+
+## Privacy and Consent
+
+- Off by default, enabled per front-end and per source by the user, with a
+  disclosure of what is captured and what leaves the front-end.
+- While enabled, a visible indicator, and a one-click stop separate from the
+  microphone's and from screen-context capture's.
+- A webcam source shows the camera indicator of the platform, and frames
+  are processed in memory and never stored.
+- Camera frames, gaze samples, fixations and coordinates never leave the
+  front-end process. Calibration data stays on the device.
+- Only the gaze records of an utterance's span are sent, and only with that
+  utterance. They are retained with the utterance under the
+  artifact-retention policy, and deleted with it.
+- A source whose licence terms forbid this use is not offered (Platforms
+  and Hardware).
+- A front-end that cannot meet these rules does not offer eye tracking.
+
+## Platforms and Hardware
+
+What each source class can do, as public sources state it (read
+2026-11-20). None of it has been tried in Agent Harbor.
+
+| Source                                      | Platforms                                                                                                                                                             | What it gives an app                                                                                                                                                                                                                                                                                                                                                                                | Licence and other limits                                                                                                                                                                                                                                                                                                                                   | Status                                                                        |
+| ------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------- |
+| **Tobii Pro SDK** (research-grade trackers) | Windows 10/11 64-bit, macOS 13/14 (x86_64 and ARM64), Ubuntu 22.04 ([Tobii Pro SDK platforms](https://developer.tobiipro.com/tobiiprosdk/platform-and-language.html)) | gaze samples from Tobii Pro trackers, in Python, C and .NET                                                                                                                                                                                                                                                                                                                                         | free for analytical use with Tobii Pro trackers; with a consumer Tobii device it needs a special licence key, and medical or high-risk uses need one too ([Tobii Pro SDK](https://www.tobii.com/products/software/applications-and-developer-kits/tobii-pro-sdk))                                                                                          | unverified on our hardware                                                    |
+| **Tobii consumer trackers** (gaming class)  | Windows (vendor runtime)                                                                                                                                              | gaze through the vendor's consumer SDKs                                                                                                                                                                                                                                                                                                                                                             | per Tobii, other SDKs "do not include a license for analytical use" ([Tobii Pro SDK](https://www.tobii.com/products/software/applications-and-developer-kits/tobii-pro-sdk)). Whether pairing gaze with speech counts as analytical use is a **question for Tobii** (Q-C7)                                                                                 | not offered until licensed                                                    |
+| **Windows gaze input**                      | Windows 10 and later, with a supported tracker                                                                                                                        | the `Windows.Devices.Input.Preview` gaze input API                                                                                                                                                                                                                                                                                                                                                  | from memory, **to verify**                                                                                                                                                                                                                                                                                                                                 | unverified                                                                    |
+| **Webcam, face and iris landmarks**         | any front-end with camera access (browser `getUserMedia`, native)                                                                                                     | an estimated gaze point                                                                                                                                                                                                                                                                                                                                                                             | WebGazer.js: about 100 px accuracy, self-calibrating from clicks, client-side only, GPL ([WebGazer](https://github.com/brownhci/WebGazer); [coverage](https://readabilitymatters.org/articles/webgazer-scalable-webcam-eye-tracking-using-user-interactions)). A permissively licensed landmark model is the alternative (Q-C6); which one is to be chosen | unverified; expected accurate to a hunk or section rather than a line (guess) |
+| **visionOS**                                | Apple Vision Pro                                                                                                                                                      | **no continuous gaze**: hover effects are applied by the system outside the app process, and an app sees gaze only at the start of a pinch ([Apple forums 748912](https://developer.apple.com/forums/thread/748912), [835881](https://developer.apple.com/forums/thread/835881); [Unity PolySpatial](https://docs.unity3d.com/Packages/com.unity.polyspatial.visionos@1.0/manual/HoverEffect.html)) | Apple's privacy design                                                                                                                                                                                                                                                                                                                                     | **not available**; re-checked each visionOS release (Q-C5)                    |
+| **ARKit face tracking** (iPhone, iPad)      | iOS and iPadOS 12+, TrueDepth or Neural Engine devices                                                                                                                | `ARFaceAnchor.lookAtPoint` and the eye transforms: a gaze direction in face space, which the app projects to the screen ([ARKit `lookAtPoint`](https://developer.apple.com/documentation/arkit/arfaceanchor/lookatpoint))                                                                                                                                                                           | developers report that the projection is hard and drifts ([Apple forums 675755](https://developer.apple.com/forums/thread/675755), [803872](https://developer.apple.com/forums/thread/803872))                                                                                                                                                             | no Agent Harbor app on these platforms; deferred (Q-C5)                       |
+| **macOS, Linux**                            | —                                                                                                                                                                     | no platform gaze API is known to this draft (**guess**); trackers through vendor SDKs, webcams through the webcam adapter                                                                                                                                                                                                                                                                           | —                                                                                                                                                                                                                                                                                                                                                          | —                                                                             |
+
+How accurate each source is on the anchoring and correction measures below
+is decided by measurement, one milestone per source.
+
+## Measurements
+
+For each available source (VUC-E2 to VUC-E4) and the baseline (VUC-I4), on the
+same utterances and fixture pages:
+
+- **Hit rate by object height:** the share of fixations on a known target
+  that land on the right object, for 1, 3, 10 and 30-line objects. This
+  gives the source's quality curve.
+- **Anchoring accuracy:** the share of feedback items anchored to the
+  intended object.
+- **Correction accuracy:** exact-identifier WER and identifier recall,
+  against the baseline.
+- **Timing:** the lead and the alignment window.
+- **Cost:** added latency from the end of speech to the read-back, and
+  the front-end's CPU while capturing.
+
+## Configuration
+
+```toml
+[eye_tracking]
+enabled = false                 # per front-end; the user opts in
+source = "auto"                 # "auto" | "dedicated_tracker" | "webcam" | "os_gaze" | "off"
+min_anchor_quality = 0.5        # initial guess; below it an anchor is offered as a choice
+lead_ms = 800                   # initial guess; measured in VUC-E2
+```
+
+## Open Questions
+
+- Which source the first front-end uses first (the operator's hardware).
+- The lead before an utterance (to be measured).
+- Whether a terminal front-end's cell mapping is accurate enough.
+
+## Cross-References
+
+- [Voice Transcription](Voice-Transcription.md): the ASR prompt and the correction that consume gaze context.
+- [Voice Dictation Intents](Voice-Dictation-Intents.md): anchoring feedback.
+- [Voice Read-Back](Voice-Read-Back.md): showing the anchor and its source.
+- [Voice Channel](Voice-Channel.md): prepared calls, which may carry gaze context.
+- [WebUI-Task-Details-Page.md](WebUI-Task-Details-Page.md), [Task-Details-Review-Sidebar.md](Task-Details-Review-Sidebar.md), [Editor-Support/VS-Code-Extension-PRD.md](Editor-Support/VS-Code-Extension-PRD.md): the review surfaces that use it.
+- [REST-Service/API.md](REST-Service/API.md): `gaze` on the transcription request.

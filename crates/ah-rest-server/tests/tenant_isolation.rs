@@ -684,6 +684,7 @@ async fn insert_poisoned_task_session_with_branch(
     let session_id = uuid::Uuid::new_v4().to_string();
     let now = chrono::Utc::now();
     let session = Session {
+        cost: None,
         id: session_id.clone(),
         org_id: Some(org_id.to_string()),
         project_id: None,

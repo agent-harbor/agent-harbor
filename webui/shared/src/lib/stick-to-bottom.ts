@@ -53,6 +53,8 @@ export interface StickToBottom {
   contentChanged: (behavior?: ScrollBehavior) => void;
   /** Follows again (a "Jump to latest"), and scrolls to the bottom. */
   resume: (behavior?: ScrollBehavior) => void;
+  /** Stops following without a scroll of the user's: a seek to a moment (TDP-AREQ7). */
+  pause: () => void;
 }
 
 const UP_KEYS = new Set(['ArrowUp', 'PageUp', 'Home']);
@@ -249,5 +251,6 @@ export function createStickToBottom(options: StickToBottomOptions = {}): StickTo
       setFollowing(true);
       scrollToBottom(behavior);
     },
+    pause: () => setFollowing(false),
   };
 }

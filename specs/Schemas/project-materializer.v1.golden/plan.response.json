@@ -71,7 +71,10 @@
       "prefixes": [
         "src"
       ],
-      "isolation": "focus-only"
+      "isolation": "focus-only",
+      "inputs": [
+        "libs/core"
+      ]
     }
   }
 }

@@ -40,6 +40,17 @@
 //! server: the registry holds the operator's credentials
 //! (`crate::handlers::operations::performs_integrations`).
 //!
+//! With no action registered for the tool, the call runs against the
+//! connector's own stdio MCP server (Department SaaS Connectors M7e, operator
+//! decision I; [`perform_stdio`]): the command this server's own Extension
+//! store declares for the connector ([`stdio_target`], never one from the
+//! request or the workspace), started for each attempt by this server's `ah`
+//! (`ah extensions connector-call`) in a new sandbox with the requesting
+//! session's sandbox profile, its executor credentials (never the session's)
+//! only through a broker started for the call, and `initialize` plus one
+//! `tools/call` with the proposal id as idempotency key
+//! ([`operation_effects::call_stdio_connector`]).
+//!
 //! # Who may decide
 //!
 //! The authenticated principal is mapped to an org person through the merged
@@ -52,19 +63,20 @@
 //! requesting agent from performing the effect itself, and the agent reaches
 //! this API unauthenticated, so deciding as the local owner needs a secret in the
 //! sandbox-hidden connector proposal directory that the agent does not hold.
-//! On a single-user server the person's GUI token is a second proof
-//! (operator decision Q; [`crate::data_auth::proposal_decision_gui_token`]),
-//! which the daemon mints only for an unsandboxed peer. The WebUI's
-//! `ah_ui_session` cookie is refused for decisions while a sandboxed agent can
-//! read it from the browser's cookie store, pending the operator's ruling
-//! (`issues/2026-11-18-the-linux-sandbox-does-not-hide-browser-cookie-stores.org`).
-//! The decision records which proof was presented (`credential`). An
+//! On a single-user server the person's UI credentials are further proofs
+//! (operator decision Q; [`crate::data_auth::proposal_decision_ui_credential`]):
+//! the GUI token, which the daemon mints only for an unsandboxed peer, and the
+//! signed-in WebUI's `ah_ui_session` cookie from the WebUI's own page (the
+//! SDS5 CSRF rule), which no sandbox can read because the Linux sandbox hides
+//! the browsers' profile directories. The decision records which proof was
+//! presented (`credential`). An
 //! approval over the caller's envelope is refused (`403`) and escalated: the
 //! next chain level that covers the amount is notified and the attempt is
 //! recorded on the proposal.
 
 use std::path::{Path as FsPath, PathBuf};
 
+use ah_extensions::approved_call::{self, ApprovedCallPlan, ApprovedCallSandbox};
 use ah_extensions::builtin::InstalledWithBuiltins;
 use ah_extensions::proposal::{
     self, Approver, ApproverCredentialDir, CredentialDirError, DecisionError, DraftApprovalNotice,
@@ -86,10 +98,10 @@ use serde_json::{Value, json};
 
 use crate::ServerResult;
 use crate::config::DeploymentMode;
-use crate::data_auth::UiCredentialId;
+use crate::data_auth::ProposalDecisionUiCredential;
 use crate::error::ServerError;
 use crate::middleware::tenant::RequestPrincipal;
-use crate::operation_effects::{self, LookupOutcome, SendOutcome};
+use crate::operation_effects::{self, LookupOutcome, SendOutcome, StdioCallOutcome};
 use crate::operation_registry::RegisteredIntegrationAction;
 use crate::proposal_store::{ProposalStore, ProposalStoreError};
 use crate::state::AppState;
@@ -331,17 +343,20 @@ async fn org_context(
 }
 
 /// The proof of the local owner a decision carried, if any: the approver
-/// credential, or (operator decision Q) the person's GUI token
-/// ([`crate::data_auth::proposal_decision_gui_token`]). The value is what the
-/// decision records as its `credential`.
+/// credential, or (operator decision Q) the person's GUI token or WebUI
+/// session cookie ([`crate::data_auth::proposal_decision_ui_credential`]). The
+/// value is what the decision records as its `credential`.
 fn owner_credential(
     holds_approver_token: bool,
-    gui_token: Option<UiCredentialId>,
+    ui_credential: Option<&ProposalDecisionUiCredential>,
 ) -> Option<&'static str> {
     if holds_approver_token {
         return Some(proposal::OWNER_CREDENTIAL_APPROVER_TOKEN);
     }
-    gui_token.map(|_| proposal::OWNER_CREDENTIAL_GUI_TOKEN)
+    ui_credential.map(|credential| match credential {
+        ProposalDecisionUiCredential::GuiToken(_) => proposal::OWNER_CREDENTIAL_GUI_TOKEN,
+        ProposalDecisionUiCredential::WebuiSession(_) => proposal::OWNER_CREDENTIAL_WEBUI_SESSION,
+    })
 }
 
 /// Who is calling, and the org context their decision is checked against.
@@ -352,8 +367,8 @@ fn owner_credential(
 /// the context is the unrestricted one, **when it proves it**
 /// (`owner_credential`, from [`owner_credential`]); the third value is that
 /// proof, which the decision records. `presents_webui_cookie` only changes the
-/// refusal's reason, for a caller whose sole UI credential is the WebUI's
-/// cookie.
+/// refusal's reason, for a caller whose sole UI credential is a WebUI cookie
+/// the server did not accept.
 fn approver_for(
     principal: &RequestPrincipal,
     tenant: &TenantContext,
@@ -377,29 +392,28 @@ fn approver_for(
             // The requesting agent reaches this API unauthenticated too, so
             // being unauthenticated is not enough to be the owner: a
             // credential only the owner's own tools hold is (the approver
-            // credential, or the person's GUI token, which the daemon mints
-            // only for an unsandboxed peer).
+            // credential, the person's GUI token, which the daemon mints only
+            // for an unsandboxed peer, or the WebUI's session cookie, which
+            // the sandbox hides with the browser's profile).
             let Some(credential) = owner_credential else {
                 if presents_webui_cookie {
-                    // Operator decision Q accepted the WebUI's cookie on the
-                    // condition that no sandbox can reach it; a sandboxed
-                    // agent can read it from the browser's cookie store, so it
-                    // decides nothing until the operator rules
-                    // (issues/2026-11-18-the-linux-sandbox-does-not-hide-browser-cookie-stores.org).
+                    // A cookie the server did not accept: expired, or sent
+                    // without the WebUI's proof of its own page, as a
+                    // cross-site page's request would be (the SDS5 CSRF rule).
                     return Err(ServerError::Forbidden(
-                        "the WebUI session cookie (`ah_ui_session`) is not accepted for proposal \
-                         decisions: a sandboxed agent can read it from the browser's cookie store, \
-                         and deciding with it awaits the operator's ruling on that finding; \
-                         decide from the Agent Harbor desktop app, or with `ah proposals approve|reject`"
+                        "the WebUI session cookie (`ah_ui_session`) decides a proposal only when \
+                         the session is live and the request comes from the WebUI's own page \
+                         (Sec-Fetch-Site: same-origin and X-AH-Requested-With: webui); sign in \
+                         again with `ah webui --open`, or decide with `ah proposals approve|reject`"
                             .to_string(),
                     ));
                 }
                 return Err(ServerError::Forbidden(format!(
                     "deciding a proposal without signing in needs the local approver credential \
                      (the `{APPROVER_HEADER}` header, which `ah proposals approve|reject` reads \
-                     from {APPROVER_TOKEN_FILE} in the connector proposal directory) or the \
-                     Electron GUI's token; a sandboxed agent holds neither, so it cannot approve \
-                     its own proposal"
+                     from {APPROVER_TOKEN_FILE} in the connector proposal directory), the \
+                     Electron GUI's token or the signed-in WebUI's session; a sandboxed agent \
+                     holds none of them, so it cannot approve its own proposal"
                 )));
             };
             (
@@ -931,13 +945,149 @@ impl From<Refusal> for ServerError {
     }
 }
 
-/// The integration action registered for `tool`: the proposal's executor.
-fn registered_action(state: &AppState, tool: &str) -> ServerResult<RegisteredIntegrationAction> {
-    state.config.operations.integration_actions.get(tool).cloned().ok_or_else(|| {
-        ServerError::UnprocessableEntity(format!(
-            "no integration action is registered for tool '{tool}', so an approval could not \
-             run it; the operator registers it as [operations.integration-actions.\"{tool}\"]"
-        ))
+/// What an approval runs its held call against: the integration action
+/// registered under the tool's name when there is one, otherwise the
+/// connector's own stdio MCP server, started by this server for the call
+/// (`specs/Department-SaaS-Connectors.md` § "Approval Proposals",
+/// "Execution").
+#[derive(Clone)]
+enum ExecutionTarget {
+    Action(RegisteredIntegrationAction),
+    Stdio(StdioTarget),
+}
+
+/// The connector server an approval runs its call against when no action is
+/// registered for the tool (M7e; [`crate::operation_effects::call_stdio_connector`]).
+#[derive(Clone)]
+struct StdioTarget {
+    /// What the server's `ah extensions connector-call` runs, planned from
+    /// this server's own Extension store.
+    // Read only by `stdio_attempt`'s Unix body; off Unix the call is refused as
+    // `NotSent`, but the target is still planned so a connector that cannot be
+    // planned is refused (`422`) before anything is claimed, as on Unix.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    plan: ApprovedCallPlan,
+    /// The tool's rule declares the connector's server idempotent for it.
+    idempotent: bool,
+    /// Where each attempt's run directory is made: `calls/` inside the
+    /// connector proposal directory (`stdio_run_dir`, Unix only).
+    #[cfg_attr(not(unix), allow(dead_code))] // as `plan`
+    calls_dir: PathBuf,
+}
+
+/// How long the stdio executor waits for a connector's server to answer
+/// `initialize` (its sandbox and broker are started first).
+const STDIO_START_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// How long the stdio executor waits for the answer to the call.
+const STDIO_ANSWER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// The execution target of `record`'s tool: its registered integration
+/// action, else its connector's stdio server ([`stdio_target`]). Refused
+/// (`422`) when there is neither, before anything is claimed.
+async fn execution_target(
+    state: &AppState,
+    tenant: &TenantContext,
+    record: &ProposalRecord,
+) -> ServerResult<ExecutionTarget> {
+    if let Some(action) = state.config.operations.integration_actions.get(&record.tool) {
+        return Ok(ExecutionTarget::Action(action.clone()));
+    }
+    stdio_target(state, tenant, record)
+        .await
+        .map(ExecutionTarget::Stdio)
+        .map_err(|why| {
+            ServerError::UnprocessableEntity(format!(
+                "no integration action is registered for tool '{tool}' (the operator registers one \
+             as [operations.integration-actions.\"{tool}\"]), and its connector's own server \
+             cannot run it: {why}",
+                tool = record.tool
+            ))
+        })
+}
+
+/// Plan the stdio call of `record` (M7e, operator decision I).
+///
+/// The command is the one **this server's own Extension store** declares for
+/// the proposal's connector: the store [`connector_policy`] reads, never the
+/// request, the proposal record or the session's workspace, so an agent
+/// cannot choose what an approval runs. The sandbox profile is the requesting
+/// session's, as this server recorded it ([`session_sandbox_profile`]).
+async fn stdio_target(
+    state: &AppState,
+    tenant: &TenantContext,
+    record: &ProposalRecord,
+) -> Result<StdioTarget, String> {
+    let name = record.extension.clone();
+    if !is_extension_name(&name) {
+        return Err(format!("'{name}' is not an Extension name"));
+    }
+    let resolved = blocking(move || {
+        InstalledWithBuiltins::with_default_ah_lib(ah_extensions::store::extensions_store_roots())
+            .layered()
+            .resolve(&name)
+            .map_err(|err| format!("{err:#}"))
+    })
+    .await
+    .map_err(|err| err.to_string())??;
+    let (manifest, source) =
+        resolved.ok_or_else(|| format!("Extension '{}' is not installed", record.extension))?;
+    let builtin = matches!(source, ah_extensions::builtin::ExtensionSource::Builtin(_));
+    let sandbox = session_sandbox_profile(state, tenant, record.session_id.as_deref()).await;
+    let plan = approved_call::plan_approved_call(
+        &record.extension,
+        &record.id,
+        &manifest,
+        builtin,
+        sandbox,
+    )
+    .map_err(|err| err.to_string())?;
+    let calls_dir = proposal_dir(state).map_err(|err| err.to_string())?.join(STDIO_CALLS_DIR_NAME);
+    Ok(StdioTarget {
+        idempotent: approved_call::tool_is_idempotent(&manifest, &record.tool),
+        plan,
+        calls_dir,
+    })
+}
+
+/// The requesting session's sandbox profile as the call's sandbox applies it:
+/// its recorded posture and container and KVM settings. A session this server
+/// does not know (any more), or one that recorded no sandbox configuration,
+/// gets the local default profile: the dynamic posture, no containers, no KVM.
+/// The call runs in a sandbox either way.
+async fn session_sandbox_profile(
+    state: &AppState,
+    tenant: &TenantContext,
+    session_id: Option<&str>,
+) -> ApprovedCallSandbox {
+    let Some(session_id) = session_id else {
+        return ApprovedCallSandbox::default();
+    };
+    let session = state
+        .session_store
+        .get_session_for_tenant(
+            session_id,
+            tenant.org_id().as_ref(),
+            state.config.deployment_mode == DeploymentMode::SingleUser,
+        )
+        .await;
+    let config = match session {
+        Ok(Some(session)) => session.session.sandbox,
+        Ok(None) => None,
+        Err(err) => {
+            tracing::warn!(
+                session_id,
+                error = %err,
+                "the requesting session could not be read; the approved call runs in the default \
+                 sandbox profile"
+            );
+            None
+        }
+    };
+    config.map_or_else(ApprovedCallSandbox::default, |config| ApprovedCallSandbox {
+        static_mode: config.mode == Some(ah_rest_api_contract::SandboxMode::Static),
+        allow_containers: config.containers.unwrap_or(false),
+        allow_kvm: config.allow_kvm.unwrap_or(false),
     })
 }
 
@@ -1107,6 +1257,213 @@ async fn perform(
     }
 }
 
+/// The directory, inside the connector proposal directory, that holds the
+/// stdio executor's run directories.
+const STDIO_CALLS_DIR_NAME: &str = "calls";
+
+/// The run directory of one stdio attempt: a fresh owner-only directory
+/// `<connector proposal directory>/calls/<uuid>` (`base` is its `calls/`),
+/// holding the plan, the sandbox's home and temporary directory and the
+/// server's stderr.
+///
+/// It is inside the connector proposal directory because every sandbox hides
+/// that directory (`ah_domain_types::agent_harbor_state`), and every launcher
+/// creates it before any sandbox starts: no session can read the plan or the
+/// connector's stderr, or rewrite the plan between the moment this server
+/// writes it and the moment its `ah extensions connector-call` reads it, or
+/// plant files in the connector's home. Not the session's workspace or the
+/// Agent Harbor home, which a session can reach. The call's own sandbox hides
+/// the directory too, and carries the run directory, its only writable mount,
+/// across that cover.
+///
+/// Unix only, like its one caller, `stdio_attempt`'s sandboxed body.
+#[cfg(unix)]
+fn stdio_run_dir(base: &FsPath) -> std::io::Result<PathBuf> {
+    use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+    let dir = base.join(uuid::Uuid::new_v4().to_string());
+    std::fs::DirBuilder::new().mode(0o700).recursive(true).create(base)?;
+    std::fs::set_permissions(base, std::fs::Permissions::from_mode(0o700))?;
+    std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
+    Ok(dir)
+}
+
+/// The command that starts one attempt's connector server: this server's own
+/// `ah` (`ah_core::agent_executor::ah_full_path`), running
+/// `ah extensions connector-call --plan <run dir>/plan.json`, without the
+/// server's secrets in its environment, and with the vault passphrase on the
+/// launch-secrets descriptor when the plan binds a credential
+/// (`ah_proc_contain::launch_secrets`). The returned descriptor must be kept
+/// until the command has been spawned.
+#[cfg(unix)]
+fn connector_call_command(
+    plan: &ApprovedCallPlan,
+    plan_file: &FsPath,
+    run_dir: &FsPath,
+) -> Result<(std::process::Command, Option<std::os::fd::OwnedFd>), String> {
+    use ah_proc_contain::launch_secrets::{self, LaunchSecretNeeds, LaunchSecrets};
+    let ah = ah_core::agent_executor::ah_full_path()
+        .map_err(|why| format!("this server's `ah` cannot be found: {why}"))?;
+    let mut command = std::process::Command::new(ah);
+    command
+        .args(["extensions", "connector-call", "--plan"])
+        .arg(plan_file)
+        .current_dir(run_dir);
+    ah_proc_contain::server_secrets::scrub_std(&mut command);
+    let secrets = LaunchSecrets::from_server_environment(LaunchSecretNeeds {
+        vault_passphrase: !plan.credentials.is_empty(),
+        platform_token: false,
+        shield: false,
+    });
+    let descriptor = if secrets.is_empty() {
+        None
+    } else {
+        let read = launch_secrets::open_descriptor(&secrets)
+            .map_err(|err| format!("the vault passphrase could not be handed over: {err}"))?;
+        launch_secrets::attach_descriptor(&mut command, &read);
+        Some(read)
+    };
+    Ok((command, descriptor))
+}
+
+/// One attempt of a stdio call: a fresh run directory and plan, the server's
+/// `ah extensions connector-call` (which starts the new sandbox and the
+/// call's broker), and the MCP exchange
+/// ([`operation_effects::call_stdio_connector`]). The run directory is removed
+/// when the attempt ends.
+async fn stdio_attempt(record: &ProposalRecord, target: &StdioTarget) -> StdioCallOutcome {
+    #[cfg(unix)]
+    {
+        let run_dir = match stdio_run_dir(&target.calls_dir) {
+            Ok(dir) => dir,
+            Err(err) => {
+                return StdioCallOutcome::NotSent(format!(
+                    "the approved call's run directory could not be created: {err}"
+                ));
+            }
+        };
+        let outcome = async {
+            let plan_file = run_dir.join("plan.json");
+            let plan = serde_json::to_vec_pretty(&target.plan)
+                .map_err(|err| format!("the call's plan could not be encoded: {err}"))?;
+            std::fs::write(&plan_file, plan)
+                .map_err(|err| format!("the call's plan could not be written: {err}"))?;
+            let stderr = std::fs::File::create(run_dir.join("stderr.log"))
+                .map(std::process::Stdio::from)
+                .unwrap_or_else(|_| std::process::Stdio::null());
+            let (command, descriptor) = connector_call_command(&target.plan, &plan_file, &run_dir)?;
+            let call =
+                approved_call::tool_call_request(&record.id, &record.tool, &record.arguments);
+            let outcome = operation_effects::call_stdio_connector(
+                command,
+                stderr,
+                &call,
+                STDIO_START_TIMEOUT,
+                STDIO_ANSWER_TIMEOUT,
+            )
+            .await;
+            drop(descriptor);
+            Ok::<_, String>(outcome)
+        }
+        .await
+        .unwrap_or_else(StdioCallOutcome::NotSent);
+        if !matches!(outcome, StdioCallOutcome::Answered { .. }) {
+            let log = std::fs::read_to_string(run_dir.join("stderr.log")).unwrap_or_default();
+            let tail: String =
+                log.chars().rev().take(4000).collect::<Vec<_>>().into_iter().rev().collect();
+            tracing::warn!(
+                proposal_id = %record.id,
+                connector = %record.extension,
+                outcome = ?outcome,
+                stderr_tail = %tail,
+                "an approved call's connector server gave no answer"
+            );
+        }
+        if let Err(err) = std::fs::remove_dir_all(&run_dir) {
+            tracing::warn!(dir = %run_dir.display(), error = %err, "could not remove an approved call's run directory");
+        }
+        outcome
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (record, target);
+        StdioCallOutcome::NotSent(
+            "the approved-call executor runs a connector only in a Linux sandbox".to_string(),
+        )
+    }
+}
+
+/// Run the held call against the connector's stdio server and classify what
+/// came back (`specs/Department-SaaS-Connectors.md` § "Approval Proposals",
+/// "The stdio executor").
+///
+/// A stdio server has no reconciliation lookup, so a lost answer is re-sent
+/// (in a new sandbox, under the same key, up to [`MAX_SEND_ATTEMPTS`] sends)
+/// only when the tool's rule declares the server idempotent; otherwise it is
+/// [`ExecutionState::Ambiguous`] and **nothing is sent**. `may_have_sent` is
+/// true when an earlier claim may already have reached the server; the call
+/// is then sent only to an idempotent server.
+async fn perform_stdio(
+    record: &ProposalRecord,
+    target: &StdioTarget,
+    mut attempts: u32,
+    may_have_sent: bool,
+) -> ExecutionState {
+    let ambiguous = |reason: String, attempts: u32| ExecutionState::Ambiguous {
+        since: proposal::rfc3339(Utc::now()),
+        reason,
+        attempts,
+    };
+    let may_resend = |attempts: u32| target.idempotent && attempts < MAX_SEND_ATTEMPTS;
+    if may_have_sent && !may_resend(attempts) {
+        return ambiguous(
+            "an earlier attempt may have reached the connector's server, which does not declare \
+             this call idempotent, so it is not sent again"
+                .to_string(),
+            attempts,
+        );
+    }
+    loop {
+        match stdio_attempt(record, target).await {
+            StdioCallOutcome::Answered { response } => {
+                let ok = !tool_reported_failure(&response);
+                let outcome = if ok {
+                    "effect_performed"
+                } else {
+                    "execution_failed"
+                };
+                let receipt = receipt(record, outcome, None, response, attempts);
+                return if ok {
+                    ExecutionState::Executed { receipt }
+                } else {
+                    ExecutionState::Failed {
+                        receipt,
+                        retryable: false,
+                    }
+                };
+            }
+            StdioCallOutcome::NotSent(reason) => {
+                return ExecutionState::Failed {
+                    receipt: receipt(
+                        record,
+                        "dispatch_failed",
+                        None,
+                        Value::String(reason),
+                        attempts,
+                    ),
+                    retryable: true,
+                };
+            }
+            StdioCallOutcome::Ambiguous(reason) => {
+                if may_resend(attempts) {
+                    attempts += 1;
+                    continue;
+                }
+                return ambiguous(reason, attempts);
+            }
+        }
+    }
+}
+
 fn require_note(verdict: Verdict, note: Option<&str>) -> ServerResult<()> {
     if verdict == Verdict::Reject && note.is_none_or(|note| note.trim().is_empty()) {
         return Err(ServerError::BadRequest(
@@ -1133,11 +1490,11 @@ async fn decide(
     // The record names the workspace whose org context decides who may act.
     let known = store.get(&id).await.map_err(store_error)?;
     let org = org_context(&state, &tenant, &known.workspace_root).await?;
-    // Operator decision Q: the person's GUI token also proves the local owner
-    // (checked here, not only by the data-auth middleware, so that a handler
-    // called without it still refuses a forged token). The WebUI's cookie
-    // does not, pending the operator's ruling (`approver_for`).
-    let gui_token = crate::data_auth::proposal_decision_gui_token(&state, &headers);
+    // Operator decision Q: the person's GUI token, or the WebUI's cookie from
+    // the WebUI's own page, also proves the local owner (checked here, not
+    // only by the data-auth middleware, so that a handler called without it
+    // still refuses a forged credential).
+    let ui_credential = crate::data_auth::proposal_decision_ui_credential(&state, &headers);
     let presents_webui_cookie = crate::data_auth::presents_only_webui_session_cookie(&headers);
     let holds_approver_token =
         blocking(move || presents_approver_token(&headers, &credential_dir)).await?;
@@ -1145,7 +1502,7 @@ async fn decide(
         &principal,
         &tenant,
         org,
-        owner_credential(holds_approver_token, gui_token),
+        owner_credential(holds_approver_token, ui_credential.as_ref()),
         presents_webui_cookie,
     )?;
 
@@ -1159,13 +1516,13 @@ async fn decide(
         (proposal::ProposalStatus::Approved, _) => true,
         (proposal::ProposalStatus::Rejected, _) => false,
     };
-    let action = if verdict == Verdict::Approve && needs_action {
-        Some(registered_action(&state, &known.tool)?)
+    let target = if verdict == Verdict::Approve && needs_action {
+        Some(execution_target(&state, &tenant, &known).await?)
     } else {
         None
     };
     // The claim is held at least as long as this executor can take to finish.
-    let lease = action
+    let lease = target
         .as_ref()
         .map_or(proposal::EXECUTION_CLAIM_LEASE_SECONDS, claim_lease_seconds);
 
@@ -1278,9 +1635,9 @@ async fn decide(
                 ),
                 _ => unreachable!("matched above"),
             };
-            let action = action.ok_or_else(|| {
+            let target = target.ok_or_else(|| {
                 ServerError::Internal(
-                    "an approval was claimed without a registered action".to_string(),
+                    "an approval was claimed without an execution target".to_string(),
                 )
             })?;
             let (attempts, first_claim, token) = match &record.execution {
@@ -1296,7 +1653,14 @@ async fn decide(
             // The effect first: the proposal store, not the workspace
             // artifact, is authoritative, so nothing the agent can do to its
             // artifact may delay or fail the call an approver approved.
-            let finished = perform(&record, &action, attempts, may_have_sent).await;
+            let finished = match &target {
+                ExecutionTarget::Action(action) => {
+                    perform(&record, action, attempts, may_have_sent).await
+                }
+                ExecutionTarget::Stdio(stdio) => {
+                    perform_stdio(&record, stdio, attempts, may_have_sent).await
+                }
+            };
             let recorded = store
                 .record_execution(&id, &token, finished.clone())
                 .await
@@ -1344,10 +1708,25 @@ const ARTIFACT_APPEND_TIMEOUT: std::time::Duration = std::time::Duration::from_s
 /// a reconciliation lookup after each, and one before the first when an
 /// earlier claim may have sent), each bounded by the action's timeout, plus a
 /// margin. A claim younger than this is never taken over.
-fn claim_lease_seconds(action: &RegisteredIntegrationAction) -> i64 {
+///
+/// For the stdio executor ([`perform_stdio`]) a step is one attempt: its start
+/// wait and its answer wait, up to [`MAX_SEND_ATTEMPTS`] of them (there is no
+/// lookup).
+fn claim_lease_seconds(target: &ExecutionTarget) -> i64 {
     const MARGIN_SECONDS: i64 = 60;
-    let per_step = i64::try_from(action.timeout.as_secs()).unwrap_or(i64::MAX / 16) + 1;
-    let steps = 2 * i64::from(MAX_SEND_ATTEMPTS) + 1;
+    let seconds = |timeout: std::time::Duration| {
+        i64::try_from(timeout.as_secs()).unwrap_or(i64::MAX / 16) + 1
+    };
+    let (per_step, steps) = match target {
+        ExecutionTarget::Action(action) => (
+            seconds(action.timeout),
+            2 * i64::from(MAX_SEND_ATTEMPTS) + 1,
+        ),
+        ExecutionTarget::Stdio(_) => (
+            seconds(STDIO_START_TIMEOUT) + seconds(STDIO_ANSWER_TIMEOUT),
+            i64::from(MAX_SEND_ATTEMPTS),
+        ),
+    };
     per_step
         .saturating_mul(steps)
         .saturating_add(MARGIN_SECONDS)
@@ -1390,7 +1769,7 @@ async fn append_to_artifact(record: &ProposalRecord, section: String) {
         (status = 403, description = "The caller may not approve it, or the amount exceeds their spend envelope (escalated)"),
         (status = 404, description = "No such proposal"),
         (status = 409, description = "Already decided, executed or being executed"),
-        (status = 422, description = "No integration action is registered for the tool")
+        (status = 422, description = "No integration action is registered for the tool, and its connector declares no stdio server this server can start")
     ),
     tag = "proposals"
 )]

@@ -390,8 +390,6 @@ The platform package tests prove the component stance from `Packaging.md`:
 - Windows NSIS/MSI: installer source under `resources` activates into
   `%ProgramData%` or `%LOCALAPPDATA%`; locked EXE/DLL/model files are not
   overwritten; WinFsp detection remains enforced.
-- Docker: the in-place hot-upgrade command reports that Docker deployments need
-  rolling replacement or host-side runners.
 
 M5 makes the local contract matrix executable in
 `crates/ah-activation-store/tests/m5_platform_package_matrix.rs`. Each test
@@ -438,13 +436,6 @@ package execution model above.
   and Windows voice models. This test is intentionally structural rather than
   substring-only: each required `to:` path must appear in the correct platform
   block.
-- `e2e_docker_upgrade_strategy_requires_rolling_replacement` verifies Docker
-  packaging is documented as immutable-image replacement, not in-place daemon
-  hot upgrade. The test checks `Packaging.md`, `packaging/docker/README.md`,
-  and `docker-compose.yml` for the rolling replacement or host-side runner
-  stance, then simulates a container image root as an immutable external
-  payload: cleanup can be blocked by live references, but Agent Harbor does not
-  manage an in-place current pointer inside a running container.
 - `e2e_portable_side_by_side_upgrade` stages portable tarball extraction roots
   side by side, records live runner references against N, moves a current
   pointer to N+1, and proves cleanup refuses the active N root. It also

@@ -46,12 +46,14 @@ import {
   createMemo,
   onCleanup,
   on,
+  untrack,
   For,
   Show,
   type Accessor,
   type JSX,
 } from 'solid-js';
 
+import { modelDisplayName, modelLabel } from '../../lib/model-display-name.js';
 import { createStickToBottom } from '../../lib/stick-to-bottom.js';
 import { useActivityTimeline, type SSEConnectionState } from '../../hooks/useActivityTimeline.js';
 import type { SessionEventSubscriber } from '../../lib/sse-manager.js';
@@ -70,7 +72,26 @@ import {
   generateCardAriaLabel,
   generateNewActivityAnnouncement,
 } from '../../hooks/useAccessibility.js';
-import { useVirtualScroll } from '../../hooks/useVirtualScroll.js';
+import { createRowVirtualizer } from '../../hooks/createRowVirtualizer.js';
+import {
+  presentActivity,
+  rowEvents,
+  rowIndexAtOrAfter,
+  type ActivityRow,
+  type Verbosity,
+} from '../../lib/activity-presentation.js';
+import { Present } from '../common/Present.js';
+import {
+  ActivityCompactRow,
+  ActivityGroupHeader,
+  ActivityHiddenMarker,
+  ActivityPlainRow,
+  ActivitySubAgentRow,
+  ActivityRowMenu,
+  ActivityTechnicalRow,
+  isClamped,
+  type ActivityRowMenuItem,
+} from './ActivityRows.js';
 import type {
   ActivityTimelineVM,
   ActivityCard as ActivityCardType,
@@ -114,9 +135,12 @@ export interface ActivityTimelineProps {
    * agent's rows: the April chat-style feed (specs/WebUI-PRD.md, "Cards use a
    * chat-style layout with sender avatar and name"), "Opus 4.7 · edited 3
    * files". Absent: each row is headed by its type label (EDITED, RAN).
-   * The operator's rows are "You".
+   * The operator's rows are "You". A row whose event names the model that
+   * produced it (a sub-agent on another model) is headed by that model.
    */
   agentName?: string | undefined;
+  /** The session's model id: the tooltip of `agentName` when it names that model. */
+  agentModel?: string | undefined;
   /** Session ID to subscribe to for SSE events; explicit undefined clears route ownership. */
   sessionId?: string | undefined;
   /** Authoritative REST status. Terminal sessions render without live SSE or stop actions. */
@@ -146,6 +170,8 @@ export interface ActivityTimelineProps {
    * file-path link in activity text (thought / command output) is clicked.
    */
   onOpenFileLink?: OpenFileLinkHandler;
+  /** The LLM-request card's "Open in RAW LLM" (LTV-AREQ7), with the call's moment (Unix ms). */
+  onOpenInRawLlm?: (atMs: number) => void;
   /** Optional class name for the container */
   class?: string;
   /** Whether to enable virtual scrolling (default: true for large lists) */
@@ -153,7 +179,9 @@ export interface ActivityTimelineProps {
   /** Threshold for enabling virtual scrolling (default: 50 cards) */
   virtualScrollThreshold?: number;
   /** Focus the first card at or after this moment (Unix ms); see the view's prop. */
-  focusTimestampMs?: number;
+  focusTimestampMs?: number | undefined;
+  /** The verbosity the feed presents the session's events at (AFP-AREQ4). */
+  verbosity?: Verbosity;
   /** An event that leads the timeline (the view's `leading`). */
   leading?: JSX.Element;
 }
@@ -164,6 +192,8 @@ export interface ActivityTimelineProps {
 export interface ActivityTimelineViewProps {
   /** The sender of the agent's rows (see ActivityTimelineProps). */
   agentName?: string | undefined;
+  /** The session's model id, the sender's tooltip (see ActivityTimelineProps). */
+  agentModel?: string | undefined;
   /** Session ID represented by this timeline; explicit undefined denotes no focused session. */
   sessionId?: string | undefined;
   /** The timeline ViewModel instance */
@@ -213,14 +243,23 @@ export interface ActivityTimelineViewProps {
   onAnswerQuestion?: (requestId: string, answer: AgentQuestionAnswer) => void | Promise<void>;
   /** Click-to-open handler for detected file-path links in activity text. */
   onOpenFileLink?: OpenFileLinkHandler;
+  /** The LLM-request card's "Open in RAW LLM" (LTV-AREQ7). */
+  onOpenInRawLlm?: (atMs: number) => void;
   /**
    * Focus the first card at or after this moment (Unix milliseconds) once it
    * has arrived: the LLM traffic page's "Show in session timeline" link
    * (`/tasks/{id}?at=<ms>`, `specs/LLM-Traffic-Visualizer.md` § "WebUI page").
    */
-  focusTimestampMs?: number;
+  focusTimestampMs?: number | undefined;
   /** Whether branching is disabled (e.g., during processing) */
   branchingDisabled?: boolean;
+  /** A seek (`focusTimestampMs`) landed: the moment and the row it put at the top. */
+  onSeeked?: (moment: number, rowKey: string | undefined) => void;
+  /**
+   * The session's events at a verbosity: the feed shows their rows
+   * (coalesced, hidden, merged; AFP). Absent: one row per card.
+   */
+  presentation?: FeedPresentation | undefined;
   /**
    * An event that leads the timeline, before the session's own events: the
    * task page's starting point (STARTED), which no session event carries.
@@ -237,11 +276,34 @@ export interface ActivityTimelineViewProps {
 /** Default threshold for enabling virtual scrolling */
 const DEFAULT_VIRTUAL_SCROLL_THRESHOLD = 200;
 
-/** Estimated height of an activity card in pixels */
-const ESTIMATED_CARD_HEIGHT = 120;
+/**
+ * The session's events and the level the feed presents them at
+ * (specs/Activity-Feed-Presentation.md): the feed renders their rows, each
+ * fact with its card where it has one.
+ */
+export interface FeedPresentation {
+  /** The session's events, in order. */
+  events: readonly SessionEvent[];
+  /** The card an event made or was merged into (by the event's index), if any. */
+  cardIdOf: (eventIndex: number) => string | undefined;
+  /** The verbosity, 0–3 (AFP-AREQ4). */
+  verbosity: Verbosity;
+}
 
-/** Number of cards to render beyond viewport for smooth scrolling */
-const VIRTUAL_SCROLL_OVERSCAN = 5;
+/** One item of the feed's list: a row (with its card, when it has one) or a card. */
+interface FeedItem {
+  key: string;
+  depth: number;
+  row?: ActivityRow;
+  card?: ActivityCardType;
+  /** The card's index in the timeline's cards; -1 for none. */
+  cardIndex: number;
+  resolved: boolean;
+  /** The hidden run right after this row: what "Show hidden events here" reveals. */
+  hiddenNext?: ActivityRow;
+  /** The item is the hero card (the last active card). */
+  hero?: boolean;
+}
 
 // =============================================================================
 // Helper Functions
@@ -267,13 +329,17 @@ export function cardIndexAtMoment(
   return index === -1 ? undefined : index;
 }
 
+// One formatter: `toLocaleTimeString` builds one per call, which a seek that
+// renders a screenful of rows pays for every row.
+const TIME_FORMAT = new Intl.DateTimeFormat('en-US', {
+  hour12: false,
+  hour: '2-digit',
+  minute: '2-digit',
+  second: '2-digit',
+});
+
 function formatTimestamp(date: Date): string {
-  return date.toLocaleTimeString('en-US', {
-    hour12: false,
-    hour: '2-digit',
-    minute: '2-digit',
-    second: '2-digit',
-  });
+  return TIME_FORMAT.format(date);
 }
 
 /**
@@ -322,7 +388,8 @@ function getCardSummary(card: ActivityCardType, questionsResolved = false): stri
       return entries.length > 1 ? `${first} (+${entries.length - 1} more)` : first;
     }
     case 'llm-request': {
-      const model = (content['model'] as string) ?? 'LLM';
+      // Spoken and announced: the model's name, never its raw id.
+      const model = modelLabel(content['model'] as string | undefined) || 'LLM';
       const inputTokens = (content['inputTokens'] as number) ?? 0;
       const outputTokens = (content['outputTokens'] as number) ?? 0;
       return `${model} (${(inputTokens + outputTokens).toLocaleString()} tokens)`;
@@ -363,13 +430,29 @@ function renderCardContent(
   onAnswerQuestion?: (requestId: string, answer: AgentQuestionAnswer) => void | Promise<void>,
   onOpenFileLink?: OpenFileLinkHandler,
   questionsResolved?: boolean,
-  row: { index?: number; agentName?: string | undefined } = {},
+  row: {
+    index?: number;
+    agentName?: string | undefined;
+    agentModel?: string | undefined;
+    /** The presentation's row is the agent's message (AFP-AREQ5): an agent row, not a thought. */
+    message?: boolean;
+    /** The model serving the session at the row (the presentation's), the sender's name. */
+    model?: string | undefined;
+    /** The LLM-request card's "Open in RAW LLM". */
+    onOpenInRawLlm?: ((atMs: number) => void) | undefined;
+  } = {},
 ): JSX.Element {
   const timestamp = formatTimestamp(card.timestamp);
   // The chat-style row: the agent's name heads its rows, and every other row
-  // gets a faint tint, so the feed reads as a transcript (April design).
+  // gets a faint tint, so the feed reads as a transcript (April design). The
+  // sender is the model that produced the event when the event names one (a
+  // sub-agent on another model), else the session's; its tooltip, the full id.
   const index = row.index;
-  const sender = row.agentName;
+  const ownModel = modelDisplayName(card.model) || modelDisplayName(row.model);
+  const ownModelId = modelDisplayName(card.model) ? card.model : row.model;
+  // An agent message always names its sender: the model, else the agent.
+  const sender = ownModel || row.agentName || (row.message ? 'Agent' : undefined);
+  const senderTitle = ownModel ? ownModelId : row.agentModel;
   const content = card.content as Record<string, unknown>;
   const linkSpans = content['linkSpans'] as LinkSpan[] | undefined;
 
@@ -382,7 +465,9 @@ function renderCardContent(
         isDimmed,
         index,
       };
+      if (row.message) thoughtProps.message = true;
       if (sender !== undefined) thoughtProps.senderName = sender;
+      if (senderTitle !== undefined) thoughtProps.senderTitle = senderTitle;
       if (linkSpans !== undefined) thoughtProps.linkSpans = linkSpans;
       if (onOpenFileLink !== undefined) thoughtProps.onOpenFileLink = onOpenFileLink;
       return <ThoughtCard {...thoughtProps} />;
@@ -411,6 +496,7 @@ function renderCardContent(
         index,
       };
       if (sender !== undefined) ranProps.senderName = sender;
+      if (senderTitle !== undefined) ranProps.senderTitle = senderTitle;
       if (output) ranProps.output = output;
       if (exitCode !== undefined) ranProps.exitCode = exitCode;
       if (pipelineStages !== undefined) ranProps.pipelineStages = pipelineStages;
@@ -440,6 +526,7 @@ function renderCardContent(
           isDimmed={isDimmed}
           index={index}
           {...(sender !== undefined ? { senderName: sender } : {})}
+          {...(senderTitle !== undefined ? { senderTitle } : {})}
         />
       );
     }
@@ -462,6 +549,7 @@ function renderCardContent(
           isDimmed={isDimmed}
           index={index}
           {...(sender !== undefined ? { senderName: sender } : {})}
+          {...(senderTitle !== undefined ? { senderTitle } : {})}
         />
       );
     }
@@ -475,6 +563,7 @@ function renderCardContent(
           isDimmed={isDimmed}
           index={index}
           senderName={sender}
+          senderTitle={senderTitle}
         />
       );
     }
@@ -563,6 +652,10 @@ function renderCardContent(
       };
       if (rawTimestamp !== undefined) llmProps.rawTimestamp = rawTimestamp;
       if (isDimmed) llmProps.isDimmed = isDimmed;
+      if (row.onOpenInRawLlm) {
+        const open = row.onOpenInRawLlm;
+        llmProps.onOpenInRawLlm = () => open(card.timestamp.getTime());
+      }
 
       return <LlmRequestCard {...llmProps} />;
     }
@@ -705,7 +798,116 @@ export function ActivityTimelineView(props: ActivityTimelineViewProps): JSX.Elem
     politeness: 'polite',
   });
 
-  // Card count for focus management
+  // The feed's items: with a presentation, the rows of the session's events at
+  // the verbosity (AFP-AREQ1..4), expanded as the reader expanded them; else
+  // one item per card.
+  const [expanded, setExpanded] = createSignal<ReadonlySet<string>>(new Set());
+  const [showAll, setShowAll] = createSignal<ReadonlySet<string>>(new Set());
+  const toggleIn = (
+    setter: (fn: (set: ReadonlySet<string>) => ReadonlySet<string>) => void,
+    key: string,
+    on?: boolean,
+  ) =>
+    setter(set => {
+      const next = new Set(set);
+      if (on ?? !next.has(key)) next.add(key);
+      else next.delete(key);
+      return next;
+    });
+  const rows = createMemo<ActivityRow[]>(() => {
+    // The events and the level only: a card's update (the VM's trigger) does
+    // not re-run the rules over the whole session.
+    const presentation = props.presentation;
+    if (!presentation) return [];
+    return presentActivity(presentation.events, presentation.verbosity);
+  });
+  // The VM's cards, as a value that changes only when a card does: the VM
+  // signals every change of its own (a scroll, the follow state) through the
+  // same trigger, and the feed's items need not be rebuilt for those.
+  const cardsNow = createMemo(
+    () => {
+      void props.updateTrigger;
+      return [...props.timeline.cards];
+    },
+    [] as ActivityCardType[],
+    {
+      equals: (a, b) => a.length === b.length && a.every((card, index) => card === b[index]),
+    },
+  );
+  const items = createMemo<FeedItem[]>(previous => {
+    answerVersion();
+    const cards = cardsNow();
+    const resolved = props.questionsResolved ?? false;
+    const presentation = props.presentation;
+    let next: FeedItem[];
+    if (!presentation) {
+      next = cards.map((card, cardIndex) => ({
+        key: card.id,
+        depth: 0,
+        card,
+        cardIndex,
+        resolved,
+      }));
+    } else {
+      const indexById = new Map(cards.map((card, index) => [card.id, index]));
+      const open = expanded();
+      next = [];
+      const walk = (list: readonly ActivityRow[], depth: number) => {
+        list.forEach((row, position) => {
+          const following = list[position + 1];
+          const hiddenNext = following?.kind === 'hidden' ? following : undefined;
+          // A hidden run with no marker takes no item until it is revealed.
+          if (row.kind === 'hidden' && !row.marker && !open.has(row.id)) {
+            return;
+          }
+          let cardIndex = -1;
+          if (row.kind === 'event') {
+            // The richest form of the row's facts (AREQ3b): an edit's diff
+            // over the call that made it, else the row's main event's card.
+            for (const event of [row.primary, ...row.events]) {
+              const id = presentation.cardIdOf(event);
+              const index = id === undefined ? undefined : indexById.get(id);
+              if (index === undefined) continue;
+              if (cardIndex === -1) cardIndex = index;
+              const type = cards[index]!.type;
+              if (type === 'edited' || type === 'deleted') {
+                cardIndex = index;
+                break;
+              }
+            }
+          }
+          const item: FeedItem = { key: row.id, depth, row, cardIndex, resolved };
+          if (cardIndex >= 0) item.card = cards[cardIndex]!;
+          if (hiddenNext) item.hiddenNext = hiddenNext;
+          next.push(item);
+          if (row.members.length && open.has(row.id)) walk(row.members, depth + 1);
+        });
+      };
+      walk(rows(), 0);
+    }
+    // An item that did not change is the same object, so the list keeps its
+    // DOM (and a pending question keeps the answer being typed).
+    const previousByKey = new Map(previous?.map(item => [item.key, item]));
+    const heroId = props.heroCardId;
+    for (const item of next) item.hero = item.card !== undefined && item.card.id === heroId;
+    return next.map(item => {
+      const existing = previousByKey.get(item.key);
+      return existing &&
+        existing.row === item.row &&
+        existing.card === item.card &&
+        existing.depth === item.depth &&
+        existing.cardIndex === item.cardIndex &&
+        existing.resolved === item.resolved &&
+        existing.hiddenNext === item.hiddenNext &&
+        existing.hero === item.hero
+        ? existing
+        : item;
+    });
+  });
+  const itemCount = createMemo(() => items().length);
+  const itemIndex = createMemo(() => new Map(items().map((item, index) => [item, index])));
+
+  // Card count for the container's data attribute (the cards the VM holds).
   const cardCount = createMemo(() => {
     void props.updateTrigger;
     answerVersion();
@@ -714,29 +916,45 @@ export function ActivityTimelineView(props: ActivityTimelineViewProps): JSX.Elem
   const isTimelineEmpty = createMemo(() => {
     void props.updateTrigger;
     answerVersion();
-    return props.timeline.isEmpty;
+    return props.timeline.isEmpty && (props.presentation?.events.length ?? 0) === 0;
+  });
+
+  // The virtual list (only the rows near the viewport are in the DOM).
+  const [listRef, setListRef] = createSignal<HTMLElement>();
+  const virtualScrollThreshold = props.virtualScrollThreshold ?? DEFAULT_VIRTUAL_SCROLL_THRESHOLD;
+  const shouldVirtualScroll = createMemo(
+    () => props.enableVirtualScroll !== false && itemCount() > virtualScrollThreshold,
+  );
+  const virtual = createRowVirtualizer({
+    keys: createMemo(() => items().map(item => item.key)),
+    container: scrollContainerRef,
+    list: listRef,
+    enabled: shouldVirtualScroll,
   });
 
   // Focus management for keyboard navigation
   const focusManager = useFocusManagement({
-    itemCount: cardCount,
+    itemCount,
     wrap: false, // Don't wrap at boundaries for better UX
     initialIndex: -1,
     onFocusChange: index => {
-      // Scroll to focused card
-      const cards = props.timeline.cards;
-      const card = cards[index];
-      if (card) {
-        const element = document.querySelector(`[data-card-id="${card.id}"]`);
-        if (typeof element?.scrollIntoView === 'function') {
-          element.scrollIntoView({
-            behavior: prefersReducedMotion() ? 'auto' : 'smooth',
-            block: 'nearest',
-          });
-        }
+      const item = items()[index];
+      if (!item) return;
+      const element = document.querySelector(`[data-row-key="${CSS.escape(item.key)}"]`);
+      if (element && typeof element.scrollIntoView === 'function') {
+        element.scrollIntoView({
+          behavior: prefersReducedMotion() ? 'auto' : 'smooth',
+          block: 'nearest',
+        });
+      } else {
+        virtual.scrollToIndex(index, { align: 'center' });
       }
     },
   });
+
+  const toggleRow = (item: FeedItem) => {
+    if (item.row?.members.length) toggleIn(setExpanded, item.key);
+  };
 
   // Keyboard navigation
   const { handleKeyDown } = useKeyboardNavigation(
@@ -746,13 +964,11 @@ export function ActivityTimelineView(props: ActivityTimelineViewProps): JSX.Elem
       onFirst: () => focusManager.focusFirst(),
       onLast: () => focusManager.focusLast(),
       onSelect: () => {
-        // Expand/select the focused card
-        const index = focusManager.focusedIndex();
-        const cards = props.timeline.cards;
-        const card = cards[index];
-        if (card) {
-          props.onEventSelect?.(card.id);
-        }
+        // Expand a group, else select the focused card.
+        const item = items()[focusManager.focusedIndex()];
+        if (!item) return;
+        if (item.card) props.onEventSelect?.(item.card.id);
+        else toggleRow(item);
       },
       onCancel: () => {
         // Blur the timeline
@@ -771,34 +987,6 @@ export function ActivityTimelineView(props: ActivityTimelineViewProps): JSX.Elem
     },
   );
 
-  // Virtual scrolling (only enabled when card count exceeds threshold)
-  const virtualScrollThreshold = props.virtualScrollThreshold ?? DEFAULT_VIRTUAL_SCROLL_THRESHOLD;
-  const shouldVirtualScroll = createMemo(() => {
-    return props.enableVirtualScroll !== false && cardCount() > virtualScrollThreshold;
-  });
-
-  const virtualScroll = useVirtualScroll({
-    itemCount: cardCount,
-    estimatedItemHeight: ESTIMATED_CARD_HEIGHT,
-    overscan: VIRTUAL_SCROLL_OVERSCAN,
-    containerRef: scrollContainerRef,
-  });
-
-  // `?at=<ms>`: focus (and scroll to) the first card at or after the moment,
-  // once one has arrived. Applied once per moment, so later events do not
-  // pull the view back.
-  let focusedMoment: number | undefined;
-  createEffect(() => {
-    void props.updateTrigger;
-    const moment = props.focusTimestampMs;
-    if (moment === undefined || focusedMoment === moment) return;
-    const index = cardIndexAtMoment(props.timeline.cards, moment);
-    if (index === undefined) return;
-    focusedMoment = moment;
-    focusManager.setFocusedIndex(index);
-    virtualScroll.scrollToIndex(index, 'auto');
-  });
-
   // Follow-the-bottom (the operator, 2026-11-19): only the user's scroll up
   // turns it off, the very bottom turns it on, and the feed's own scrolls and
   // its growth never touch it (the shared createStickToBottom).
@@ -812,6 +1000,69 @@ export function ActivityTimelineView(props: ActivityTimelineViewProps): JSX.Elem
     if (!container) return;
     onCleanup(stick.attach(container));
   });
+  // `?at=<ms>` and the activity strip's seek (TDP-AREQ7): the first row at or
+  // after the moment goes to the top, outlined briefly, once one has arrived.
+  // Applied once per moment, so later events do not pull the view back. The
+  // time→row index is a binary search over the rows' start times; the rows
+  // around it are all the list renders. A seek stops following the bottom.
+  const [seekKey, setSeekKey] = createSignal<string>();
+  let seekOutline: ReturnType<typeof setTimeout> | undefined;
+  onCleanup(() => clearTimeout(seekOutline));
+  let focusedMoment: number | undefined;
+  // The view before the first seek of a series: what a seek's end (a hover
+  // preview left without a click, Back to live) returns to (TDP-AREQ7).
+  let beforeSeek: { following: boolean; scrollTop: number } | undefined;
+  createEffect(() => {
+    void props.updateTrigger;
+    const moment = props.focusTimestampMs;
+    if (moment === undefined) {
+      // No moment any more: back to where the reader was, or to the bottom
+      // when the feed was following it. The next seek, even to the same
+      // moment, seeks again.
+      focusedMoment = undefined;
+      const before = beforeSeek;
+      beforeSeek = undefined;
+      if (!before) return;
+      setSeekKey(undefined);
+      if (before.following) stick.resume('auto');
+      else {
+        const container = untrack(scrollContainerRef);
+        if (container) container.scrollTop = before.scrollTop;
+        virtual.update();
+      }
+      return;
+    }
+    if (focusedMoment === moment) return;
+    const list = items();
+    let index: number | undefined;
+    if (props.presentation) {
+      index = rowIndexAtOrAfter(
+        list.map(item => ({ row: item.row! })),
+        moment,
+      );
+    } else {
+      index = cardIndexAtMoment(props.timeline.cards, moment);
+    }
+    if (index === undefined) return;
+    focusedMoment = moment;
+    beforeSeek ??= {
+      following: stick.following(),
+      scrollTop: untrack(scrollContainerRef)?.scrollTop ?? 0,
+    };
+    stick.pause();
+    setSeekKey(list[index]?.key);
+    clearTimeout(seekOutline);
+    seekOutline = setTimeout(() => setSeekKey(undefined), 1500);
+    virtual.scrollToIndex(index);
+    // The rows it brought into view are measured on the next frame and the
+    // ones above it may differ from their estimate: land on it again.
+    const landed = index;
+    requestAnimationFrame(() => {
+      if (focusedMoment === moment) virtual.scrollToIndex(landed);
+    });
+    props.onSeeked?.(moment, list[index]?.key);
+  });
+
   // The page asked to follow again (Jump to latest).
   createEffect(
     on(
@@ -822,10 +1073,51 @@ export function ActivityTimelineView(props: ActivityTimelineViewProps): JSX.Elem
     ),
   );
 
+  // The reader's place: the first event of the row at the top of the viewport
+  // and how far that row is scrolled past. A change of the verbosity puts the
+  // row that now holds that event back in the same place (AFP-AREQ4).
+  let anchor: { event: number; delta: number } | undefined;
+  const recordAnchor = () => {
+    const top = virtual.topRow();
+    const row = top ? items()[top.index]?.row : undefined;
+    anchor = row && top ? { event: rowEvents(row)[0] ?? row.primary, delta: top.delta } : undefined;
+  };
+  createEffect(
+    on(
+      () => props.presentation?.verbosity,
+      () => {
+        const kept = anchor;
+        if (!kept || stick.following()) return;
+        const list = items();
+        let found = -1;
+        for (let i = 0; i < list.length; i++) {
+          const row = list[i]!.row;
+          if (!row) continue;
+          const covered = rowEvents(row);
+          if (covered.includes(kept.event)) {
+            found = i;
+            // A deeper row (an expanded member) is the closer match.
+            if (row.events.includes(kept.event)) break;
+          } else if (found === -1 && covered.length && covered[0]! > kept.event) {
+            found = Math.max(0, i - 1);
+            break;
+          }
+        }
+        if (found < 0) return;
+        const restore = () => virtual.scrollToIndex(found, { delta: kept.delta });
+        restore();
+        // Once the new rows are measured, again.
+        requestAnimationFrame(restore);
+      },
+      { defer: true },
+    ),
+  );
+
   // Handle scroll events
   const handleScroll = (e: Event) => {
     const target = e.target as HTMLDivElement;
-    virtualScroll.updateVisibleRange();
+    virtual.update();
+    recordAnchor();
     props.onScroll(target.scrollTop, target.scrollHeight, target.clientHeight);
   };
 
@@ -866,53 +1158,263 @@ export function ActivityTimelineView(props: ActivityTimelineViewProps): JSX.Elem
     previousCardCount = currentCount;
   });
 
-  // Auto-scroll to bottom when auto-following and new cards arrive.
-  // This effect watches the card count and, when auto-follow is active,
-  // smoothly scrolls the container to ensure the latest event is visible.
-  let previousAutoScrollCardCount = props.timeline.cards.length;
+  // Auto-scroll to bottom when auto-following and new rows arrive.
+  let previousAutoScrollCount = itemCount();
   createEffect(() => {
     void props.updateTrigger;
-    const currentCount = props.timeline.cards.length;
-    const virtualizedTotalHeight = shouldVirtualScroll() ? virtualScroll.totalHeight() : 0;
-    const addedCardCount = Math.max(0, currentCount - previousAutoScrollCardCount);
-    previousAutoScrollCardCount = currentCount;
-    // Only while following the bottom, and there are cards.
+    const currentCount = itemCount();
+    const virtualized = shouldVirtualScroll();
+    const added = Math.max(0, currentCount - previousAutoScrollCount);
+    previousAutoScrollCount = currentCount;
+    // Only while following the bottom, and there are rows.
     if (stick.following() && !props.isAutoFollowPaused && currentCount > 0) {
-      // After the DOM has the new card, scroll to the bottom: the feed's own
+      // After the DOM has the new row, scroll to the bottom: the feed's own
       // scroll, which never turns following off.
       requestAnimationFrame(() => {
         const behavior: ScrollBehavior =
-          prefersReducedMotion() || addedCardCount > 1 || virtualizedTotalHeight > 0
-            ? 'auto'
-            : 'smooth';
+          prefersReducedMotion() || added > 1 || virtualized ? 'auto' : 'smooth';
         stick.contentChanged(behavior);
-        virtualScroll.updateVisibleRange();
+        virtual.update();
       });
     }
   });
 
-  // Keep pending question components mounted across selection and SSE updates;
-  // recreating every wrapper object would erase the answer while it is typed.
-  const cardsToRender = createMemo<
-    Array<{ card: ActivityCardType; index: number; resolved: boolean }>
-  >(previous => {
-    answerVersion();
-    void props.updateTrigger;
-    const cards = props.timeline.cards;
-    const resolved = props.questionsResolved ?? false;
-    const previousByCard = new Map(previous?.map(entry => [entry.card, entry]));
-    const indices = shouldVirtualScroll()
-      ? virtualScroll.visibleIndices()
-      : cards.map((_, index) => index);
-    return indices.map(index => {
-      const card = cards[index]!;
-      const existing = previousByCard.get(card);
-      return card.type === 'agent-question' &&
-        existing?.index === index &&
-        existing.resolved === resolved
-        ? existing
-        : { card, index, resolved };
+  // The row menu (`⋯` or right click): "Show hidden events here (N)", expand
+  // or collapse, show all (AFP-AREQ2, AFP-AREQ1).
+  const [menu, setMenu] = createSignal<{ item: FeedItem; x: number; y: number }>();
+  const menuItems = (item: FeedItem): ActivityRowMenuItem[] => {
+    const out: ActivityRowMenuItem[] = [];
+    const hidden = item.hiddenNext;
+    if (hidden) {
+      const count = rowEvents(hidden).length;
+      const open = expanded().has(hidden.id);
+      out.push({
+        id: 'hidden',
+        label: open
+          ? `Hide the hidden events here (${count})`
+          : `Show hidden events here (${count})`,
+        run: () => toggleIn(setExpanded, hidden.id, !open),
+      });
+    }
+    if (item.row?.members.length) {
+      const open = expanded().has(item.key);
+      out.push({ id: 'expand', label: open ? 'Collapse' : 'Expand', run: () => toggleRow(item) });
+    }
+    if (item.row && isClamped(item.row)) {
+      const full = showAll().has(item.key);
+      out.push({
+        id: 'show-all',
+        label: full ? 'Shorten' : 'Show all',
+        run: () => toggleIn(setShowAll, item.key, !full),
+      });
+    }
+    return out;
+  };
+  const openMenu = (item: FeedItem, x: number, y: number) => {
+    if (menuItems(item).length) setMenu({ item, x, y });
+  };
+
+  const renderItem = (item: FeedItem, index: Accessor<number>): JSX.Element => {
+    const isFocused = () => focusManager.isFocused(index());
+    const row = item.row;
+    const card = item.card;
+    const isDimmed = () => (card ? dimmedCardIds().has(card.id) : false);
+    const ariaLabel = () =>
+      card
+        ? generateCardAriaLabel(
+            card.type === 'thought' && row?.category === 'message' ? 'message' : card.type,
+            getCardSummary(card, props.questionsResolved),
+            formatTimestamp(card.timestamp),
+            index() + 1,
+            itemCount(),
+          )
+        : `${row?.title ?? ''}${row?.detail ? `, ${row.detail}` : ''}, ${index() + 1} of ${itemCount()}`;
+
+    // What the row shows, re-chosen only when its own state changes (a
+    // pending question's card is never rebuilt by another row's expansion).
+    const mode = createMemo(() => {
+      if (row && (row.kind === 'group' || row.kind === 'summary')) return 'group';
+      if (row?.kind === 'hidden') return 'hidden';
+      if (row?.kind === 'technical') return 'technical';
+      // A sub-agent's call, its prompt and its report are one row (AREQ3b).
+      if (row?.kind === 'event' && row.category === 'subagent' && row.tool !== undefined)
+        return 'subagent';
+      // A thought is a one-line stub wherever its level clamps thoughts
+      // (AFP-AREQ5, adopted: "thinking as a one-line stub").
+      if (
+        row?.kind === 'event' &&
+        row.category === 'thought' &&
+        row.clampLines !== null &&
+        !showAll().has(item.key)
+      )
+        return 'compact';
+      if (row && card?.type !== 'agent-question' && isClamped(row) && !showAll().has(item.key))
+        return 'compact';
+      if (card) return 'card';
+      return row ? 'plain' : 'none';
     });
+    const body = (): JSX.Element => {
+      switch (mode()) {
+        case 'group':
+          return (
+            <ActivityGroupHeader
+              row={row!}
+              expanded={expanded().has(item.key)}
+              reducedMotion={prefersReducedMotion()}
+              onToggle={() => toggleRow(item)}
+            />
+          );
+        case 'hidden':
+          return (
+            <ActivityHiddenMarker
+              row={row!}
+              expanded={expanded().has(item.key)}
+              onToggle={() => toggleRow(item)}
+            />
+          );
+        case 'technical':
+          return <ActivityTechnicalRow row={row!} />;
+        case 'compact':
+          return (
+            <ActivityCompactRow
+              row={row!}
+              reducedMotion={prefersReducedMotion()}
+              onShowAll={() => toggleIn(setShowAll, item.key, true)}
+            />
+          );
+        case 'card':
+          return untrack(() =>
+            renderCardContent(
+              card!,
+              isDimmed(),
+              props.onEventSelect,
+              props.onAnswerQuestion ? handleAnswerQuestion : undefined,
+              props.onOpenFileLink,
+              props.questionsResolved,
+              {
+                index: item.cardIndex,
+                agentName: props.agentName,
+                agentModel: props.agentModel,
+                message: row?.category === 'message',
+                model: row?.model,
+                onOpenInRawLlm: props.onOpenInRawLlm,
+              },
+            ),
+          );
+        case 'plain':
+          return <ActivityPlainRow row={row!} reducedMotion={prefersReducedMotion()} />;
+        case 'subagent':
+          return (
+            <ActivitySubAgentRow
+              row={row!}
+              reducedMotion={prefersReducedMotion()}
+              showAll={showAll().has(item.key)}
+              onShowAll={() => toggleIn(setShowAll, item.key, true)}
+            />
+          );
+        default:
+          return null;
+      }
+    };
+
+    const element = (
+      <div
+        ref={el => virtual.measure(item.key, el)}
+        data-row-key={item.key}
+        data-row-kind={row?.kind}
+        data-card-id={card?.id}
+        role="article"
+        aria-label={ariaLabel()}
+        aria-posinset={index() + 1}
+        aria-setsize={itemCount()}
+        tabIndex={isFocused() ? 0 : -1}
+        onClick={() => {
+          if (card) props.onEventSelect?.(card.id);
+          focusManager.setFocusedIndex(index());
+        }}
+        onFocus={() => focusManager.setFocusedIndex(index())}
+        onContextMenu={event => {
+          if (!props.presentation) return;
+          const items = menuItems(item);
+          if (!items.length) return;
+          event.preventDefault();
+          openMenu(item, event.clientX, event.clientY);
+        }}
+        class={`group/row relative cursor-pointer ${prefersReducedMotion() ? '' : 'transition-opacity duration-200'}`}
+        classList={{
+          'opacity-50': isDimmed(),
+          'ring-2 ring-cyan-400/50 ring-offset-2 ring-offset-surface-page rounded-lg': isFocused(),
+          'outline outline-2 outline-offset-2 outline-amber-400/80 rounded-lg':
+            seekKey() === item.key,
+        }}
+        style={item.depth ? { 'margin-left': `${item.depth * 1.25}rem` } : undefined}
+      >
+        {body()}
+        <Show when={props.presentation && menuItems(item).length > 0}>
+          <button
+            type="button"
+            class="absolute right-1 top-1 rounded px-1 text-muted opacity-0 hover:text-primary focus:opacity-100 group-hover/row:opacity-100"
+            aria-label="Row menu"
+            aria-haspopup="menu"
+            data-testid="activity-row-menu-button"
+            onClick={event => {
+              event.stopPropagation();
+              const box = (event.currentTarget as HTMLElement).getBoundingClientRect();
+              openMenu(item, box.right - 224, box.bottom + 2);
+            }}
+          >
+            ⋯
+          </button>
+        </Show>
+      </div>
+    );
+
+    // The hero (the last active card) is wrapped; an item that becomes or
+    // stops being the hero is a new item (FeedItem.hero).
+    const finalElement = () => {
+      if (!item.hero) return element;
+      // Build HeroCard props, only adding onStop when defined
+      // (exactOptionalPropertyTypes forbids passing undefined)
+      const heroProps: import('./HeroCard.js').HeroCardProps = {
+        get elapsedMs() {
+          return props.heroElapsedMs ?? 0;
+        },
+        get isRunning() {
+          return props.heroIsRunning ?? false;
+        },
+        children: element,
+      };
+      if (props.onHeroStop !== undefined) heroProps.onStop = props.onHeroStop;
+      return <HeroCard {...heroProps} />;
+    };
+    return (
+      <>
+        {/* Branch insertion point before this card (except the first) */}
+        <Show when={card && item.depth === 0 && item.cardIndex > 0 && props.onBranch}>
+          {(() => {
+            // Build props object to handle exactOptionalPropertyTypes:
+            // only include `disabled` when branchingDisabled is defined.
+            const bipProps: import('./BranchInsertionPoint.js').BranchInsertionPointProps = {
+              position: item.cardIndex,
+              onBranch: position => {
+                const forkPosition = Math.max(0, position - 1);
+                props.onBranch?.(position, props.timeline.cards[forkPosition]?.id);
+              },
+            };
+            if (props.branchingDisabled !== undefined) {
+              bipProps.disabled = props.branchingDisabled;
+            }
+            return <BranchInsertionPoint {...bipProps} />;
+          })()}
+        </Show>
+        {untrack(finalElement)}
+      </>
+    );
+  };
+
+  const windowItems = createMemo(() => {
+    const { start, end } = virtual.range();
+    return items().slice(start, end + 1);
   });
 
   return (
@@ -999,170 +1501,21 @@ export function ActivityTimelineView(props: ActivityTimelineViewProps): JSX.Elem
           </div>
         </Show>
 
-        {/* Virtual scroll container wrapper */}
-        <Show when={shouldVirtualScroll()}>
-          <div
-            style={{
-              height: `${virtualScroll.totalHeight()}px`,
-              position: 'relative',
-            }}
-            aria-hidden="true"
-          >
-            <For each={cardsToRender()}>
-              {({ card, index }) => {
-                const isDimmed = dimmedCardIds().has(card.id);
-                const isFocused = focusManager.isFocused(index);
-                const timestamp = formatTimestamp(card.timestamp);
-                const ariaLabel = generateCardAriaLabel(
-                  card.type,
-                  getCardSummary(card, props.questionsResolved),
-                  timestamp,
-                  index + 1,
-                  cardCount(),
-                );
-
-                return (
-                  <div
-                    ref={el => virtualScroll.registerItem(index, el)}
-                    data-card-id={card.id}
-                    role="article"
-                    aria-label={ariaLabel}
-                    aria-posinset={index + 1}
-                    aria-setsize={cardCount()}
-                    tabIndex={isFocused ? 0 : -1}
-                    onClick={() => {
-                      props.onEventSelect?.(card.id);
-                      focusManager.setFocusedIndex(index);
-                    }}
-                    onFocus={() => focusManager.setFocusedIndex(index)}
-                    class={`
-                      absolute w-full cursor-pointer
-                      ${prefersReducedMotion() ? '' : 'transition-opacity duration-200'}
-                    `}
-                    classList={{
-                      'opacity-50': isDimmed,
-                      'ring-2 ring-cyan-400/50 ring-offset-2 ring-offset-surface-page rounded-lg':
-                        isFocused,
-                    }}
-                    style={{
-                      top: `${virtualScroll.getItemOffset(index)}px`,
-                      left: '0',
-                      right: '0',
-                    }}
-                  >
-                    {renderCardContent(
-                      card,
-                      isDimmed,
-                      props.onEventSelect,
-                      props.onAnswerQuestion ? handleAnswerQuestion : undefined,
-                      props.onOpenFileLink,
-                      props.questionsResolved,
-                      { index, agentName: props.agentName },
-                    )}
-                  </div>
-                );
-              }}
-            </For>
-          </div>
-        </Show>
-
-        {/* Non-virtual scroll rendering */}
-        <Show when={!shouldVirtualScroll()}>
-          <For each={cardsToRender()}>
-            {({ card, index }) => {
-              const isDimmed = dimmedCardIds().has(card.id);
-              const isFocused = focusManager.isFocused(index);
-              const isHero = props.heroCardId === card.id;
-              const timestamp = formatTimestamp(card.timestamp);
-              const ariaLabel = generateCardAriaLabel(
-                card.type,
-                getCardSummary(card, props.questionsResolved),
-                timestamp,
-                index + 1,
-                cardCount(),
-              );
-
-              const cardElement = (
-                <div
-                  data-card-id={card.id}
-                  role="article"
-                  aria-label={ariaLabel}
-                  aria-posinset={index + 1}
-                  aria-setsize={cardCount()}
-                  tabIndex={isFocused ? 0 : -1}
-                  onClick={() => {
-                    focusManager.setFocusedIndex(index);
-                    props.onEventSelect?.(card.id);
-                  }}
-                  onFocus={() => focusManager.setFocusedIndex(index)}
-                  class={`
-                    cursor-pointer
-                    ${prefersReducedMotion() ? '' : 'transition-opacity duration-200'}
-                  `}
-                  classList={{
-                    'opacity-50': isDimmed,
-                    'ring-2 ring-cyan-400/50 ring-offset-2 ring-offset-surface-page rounded-lg':
-                      isFocused,
-                  }}
-                >
-                  {renderCardContent(
-                    card,
-                    isDimmed,
-                    props.onEventSelect,
-                    props.onAnswerQuestion ? handleAnswerQuestion : undefined,
-                    props.onOpenFileLink,
-                    props.questionsResolved,
-                    { index, agentName: props.agentName },
-                  )}
-                </div>
-              );
-
-              // Wrap in HeroCard if this is the hero (last active card)
-              let finalElement: JSX.Element;
-              if (isHero) {
-                // Build HeroCard props, only adding onStop when defined
-                // (exactOptionalPropertyTypes forbids passing undefined)
-                const heroProps: import('./HeroCard.js').HeroCardProps = {
-                  elapsedMs: props.heroElapsedMs ?? 0,
-                  isRunning: props.heroIsRunning ?? false,
-                  children: cardElement,
-                };
-                if (props.onHeroStop !== undefined) {
-                  heroProps.onStop = props.onHeroStop;
-                }
-
-                finalElement = <HeroCard {...heroProps} />;
-              } else {
-                finalElement = cardElement;
-              }
-
-              return (
-                <>
-                  {/* Branch insertion point before this card (except first) */}
-                  <Show when={index > 0 && props.onBranch}>
-                    {(() => {
-                      // Build props object to handle exactOptionalPropertyTypes:
-                      // only include `disabled` when branchingDisabled is defined.
-                      const bipProps: import('./BranchInsertionPoint.js').BranchInsertionPointProps =
-                        {
-                          position: index,
-                          onBranch: position => {
-                            const forkPosition = Math.max(0, position - 1);
-                            props.onBranch?.(position, props.timeline.cards[forkPosition]?.id);
-                          },
-                        };
-                      if (props.branchingDisabled !== undefined) {
-                        bipProps.disabled = props.branchingDisabled;
-                      }
-                      return <BranchInsertionPoint {...bipProps} />;
-                    })()}
-                  </Show>
-                  {finalElement}
-                </>
-              );
-            }}
+        {/* The rows: in a virtual list (TDP-AREQ25, AFP): only the rows near the
+            viewport are in the DOM, between two spacers. */}
+        <div
+          ref={setListRef}
+          data-testid="activity-feed-rows"
+          data-row-count={itemCount()}
+          data-seek-row={seekKey()}
+          data-window={`${virtual.range().start}-${virtual.range().end}`}
+        >
+          <div style={{ height: `${virtual.topPad()}px` }} aria-hidden="true" />
+          <For each={windowItems()}>
+            {item => renderItem(item, () => itemIndex().get(item) ?? -1)}
           </For>
-        </Show>
+          <div style={{ height: `${virtual.bottomPad()}px` }} aria-hidden="true" />
+        </div>
 
         {/* Fork point indicator */}
         <Show when={props.timeline.hasFork}>
@@ -1183,44 +1536,34 @@ export function ActivityTimelineView(props: ActivityTimelineViewProps): JSX.Elem
         </Show>
       </div>
 
-      {/* Auto-follow paused indicator -- subtle top-right badge shown when
-          the user has scrolled away from the bottom of the timeline. */}
-      <Show when={props.isAutoFollowPaused && !isTimelineEmpty()}>
-        <div
-          class={`
-            absolute top-2 left-1/2 -translate-x-1/2 z-10
-            flex items-center gap-1.5
-            px-2.5 py-1 rounded-full
-            bg-surface-hover/90 border border-bdr
-            text-secondary text-xs font-medium
-            ${prefersReducedMotion() ? '' : 'transition-opacity duration-200'}
-            backdrop-blur-sm
-          `}
-          role="status"
-          aria-label="Auto-follow paused"
-          data-testid="auto-follow-paused-indicator"
-        >
-          <span class="h-1.5 w-1.5 rounded-full bg-yellow-500" aria-hidden="true" />
-          Auto-follow paused
-        </div>
-      </Show>
+      <Present when={menu()}>
+        {open => (
+          <ActivityRowMenu
+            x={open().x}
+            y={open().y}
+            items={menuItems(open().item)}
+            onClose={() => setMenu(undefined)}
+          />
+        )}
+      </Present>
 
-      {/* Jump to latest button (shown when auto-follow is paused).
-          Positioned at bottom-center of the timeline container.
-          Shows unseen event count when new events arrived while paused. */}
+      {/* Jump to latest (shown while auto-follow is off): the only sign that
+          the feed is not following (the operator, 2026-11-19: "The button is
+          enough to signify that auto-follow is not enabled"); a click
+          resumes following. Opaque, on the popup surface, so text behind it
+          never shows through. Shows the unseen event count. */}
       <Show when={props.isAutoFollowPaused && !isTimelineEmpty()}>
         <button
           onClick={props.onJumpToLatest}
           class={`
             absolute bottom-4 left-1/2 -translate-x-1/2 z-10
             flex items-center gap-2
-            px-4 py-2 rounded-lg
-            bg-cyan-500/20 border border-cyan-400/50
+            px-4 py-2 rounded-lg popup-surface
+            border border-cyan-400/60
             text-brand-primary text-sm font-medium
-            hover:bg-cyan-500/30 hover:border-cyan-400
+            hover:border-cyan-400
             focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400
             ${prefersReducedMotion() ? '' : 'transition-all duration-200'}
-            shadow-lg shadow-cyan-500/20
           `}
           aria-label={
             props.unseenEventCount > 0
@@ -1539,6 +1882,7 @@ export function ActivityTimeline(props: ActivityTimelineProps): JSX.Element {
       <div class="flex-1 min-h-0">
         <ActivityTimelineView
           agentName={props.agentName}
+          agentModel={props.agentModel}
           sessionId={props.sessionId}
           leading={props.leading}
           timeline={timeline()}
@@ -1565,6 +1909,7 @@ export function ActivityTimeline(props: ActivityTimelineProps): JSX.Element {
             ? { onAnswerQuestion: props.onAnswerQuestion }
             : {})}
           {...(props.onOpenFileLink !== undefined ? { onOpenFileLink: props.onOpenFileLink } : {})}
+          {...(props.onOpenInRawLlm !== undefined ? { onOpenInRawLlm: props.onOpenInRawLlm } : {})}
           {...(classValue !== undefined ? { class: classValue } : {})}
           {...(props.enableVirtualScroll !== undefined
             ? { enableVirtualScroll: props.enableVirtualScroll }
