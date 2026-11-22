@@ -281,6 +281,9 @@ struct LineAnchors {
     current: TextFingerprint,
     /// Where the escape-sequence scanner is in the stream.
     scan: EscapeScan,
+    /// A bare carriage return was seen and no text has followed it yet: the
+    /// next printed byte starts the line's text over.
+    rewrite_pending: bool,
 }
 
 impl Default for LineAnchors {
@@ -292,6 +295,7 @@ impl Default for LineAnchors {
             printed: VecDeque::new(),
             current: TextFingerprint::new(),
             scan: EscapeScan::Ground,
+            rewrite_pending: false,
         }
     }
 }
@@ -400,7 +404,17 @@ impl LineAnchors {
             if !self.scan.step(*byte) {
                 continue;
             }
-            if *byte == b'\n' {
+            if *byte == b'\r' {
+                // A carriage return moves the cursor to column 0, so what is
+                // printed next overwrites the line's start. Only text that
+                // follows it is the line's text then (a `\r\n` ending is not
+                // a rewrite: the `\n` clears the flag). If the new text is
+                // shorter, the grid keeps the old tail and the fingerprints
+                // differ, so such a line is not anchored, which is the safe
+                // answer.
+                self.rewrite_pending = true;
+            } else if *byte == b'\n' {
+                self.rewrite_pending = false;
                 self.newlines += 1;
                 self.starts.push_back(self.bytes + i as u64 + 1);
                 self.printed.push_back(self.current.0);
@@ -410,6 +424,9 @@ impl LineAnchors {
                     self.printed.pop_front();
                 }
             } else {
+                if std::mem::take(&mut self.rewrite_pending) {
+                    self.current = TextFingerprint::new();
+                }
                 self.current.push(*byte);
             }
         }

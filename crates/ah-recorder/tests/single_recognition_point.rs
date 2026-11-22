@@ -29,7 +29,9 @@
 //! 3. **ah-tui's viewers recognize nothing.** Only the recorder that ah-tui
 //!    builds (`src/record.rs`, `ah agent record`) and the recorder stand-in
 //!    of the TUI click-to-open E2E (`src/bin/click_to_open_harness.rs`) call
-//!    the stage; no ah-tui source uses the identifier crate.
+//!    the stage, and so does the test module of that recorder
+//!    (`src/record/native_event_annotation_tests.rs`); no ah-tui source uses
+//!    the identifier crate.
 //! 4. **The WebUI.** No WebUI source scans text with an identifier-shaped
 //!    regular expression (a global regex holding a URL scheme, hex digits, a
 //!    file extension, a path run or a requirement id), except the terminal
@@ -146,6 +148,11 @@ const TUI_STAGE_HOSTS: &[(&str, &str)] = &[
     (
         "crates/ah-tui/src/bin/click_to_open_harness.rs",
         "the recorder stand-in of the click-to-open E2E",
+    ),
+    (
+        "crates/ah-tui/src/record/native_event_annotation_tests.rs",
+        "the tests of the recorder's native-event annotation, which build the \
+         stage the recorder (`record.rs`) hosts",
     ),
 ];
 

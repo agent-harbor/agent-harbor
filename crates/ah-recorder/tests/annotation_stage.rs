@@ -464,6 +464,16 @@ fn test_anchor_names_the_line_the_stream_printed_and_no_other() {
         redrawn.anchor_byte, UNKNOWN_ANCHOR_BYTE,
         "a redrawn line has no anchor"
     );
+
+    // A carriage return rewrites the line in place: the text the grid shows
+    // is the text printed after the return, so the line is the stream's own
+    // and keeps its anchor (a progress line, an agent's status redraw).
+    let rewritten = first_terminal_link(dir.path(), 6, b"decoy\rsee src/lib.rs\r\n");
+    assert_eq!(rewritten.line, 0);
+    assert_eq!(
+        rewritten.anchor_byte, 0,
+        "a line rewritten after a carriage return is anchored"
+    );
 }
 
 /// A terminal line below the cursor (a TUI's status row) has no newline
