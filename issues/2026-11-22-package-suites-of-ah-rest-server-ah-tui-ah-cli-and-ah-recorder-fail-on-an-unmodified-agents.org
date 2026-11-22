@@ -39,7 +39,7 @@
   - =dependencies::tests::read_only_file_backed_dependencies_do_not_start_executor_or_layer4_commands=
   - =executor::tests::a_resumed_session_relaunches_under_its_tasks_stored_launch_envelope=
   - =handlers::sessions::tests::test_ni_od6_a_parent_in_another_team_is_told_nothing=
-    (500 on =DELETE a-child as team A=; passes on 231089187b, cause not found)
+    (500 on =DELETE a-child as team A= in the full run; passes alone on the CLK2 tree and on 231089187b, so it depends on the other tests' state; cause not found)
   - =server::tests::server_new_owns_and_aborts_dependency_tasks_on_drop=
     (passes on 231089187b: 25c7b40994 expects the wait-state backfill's dependency task)
   - =spawn_audit::tests::every_server_spawn_is_scrubbed_or_explained=
