@@ -1043,6 +1043,17 @@ jobs:
           attic-token: ${{ secrets.ATTIC_PULL_TOKEN }}
           trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
           substituters: ${{ vars.ATTIC_SUBSTITUTER }}
+          # The flake's `platform` input is a private (internal) repository.
+          # Without a GitHub token in nix.conf Nix falls back to the anonymous
+          # github.com/.../archive URL, which answers 404 for it, so the dev shell
+          # builds only while the pinned `platform` source is already in the
+          # persistent runner's Nix store and fails the first time a pin moves
+          # (release dry run 45039081892: "unable to download
+          # https://github.com/agent-harbor/platform/archive/<rev>.tar.gz:
+          # HTTP error 404", Setup Nix, m3-agent-harbor-001). The same token the
+          # checkout above uses reads it; access-point-vm-ci.yml passes it the
+          # same way.
+          nix-github-token: ${{ steps.submodule-token.outputs.token }}
           devshell: default
 
       - name: Reclaim runner disk space
