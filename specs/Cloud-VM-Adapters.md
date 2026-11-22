@@ -5,7 +5,7 @@
 
 title: Cloud VM Adapters — pluggable backends for public and local clouds
 status: Draft, Needs-Implementation
-last_updated: 2026-11-16
+last_updated: 2026-11-22
 
 ---
 
@@ -45,14 +45,15 @@ A cloud VM works transparently like a local one:
 
 <!-- provenance: operator -->
 
-These requirements record the operator's decisions of 2026-11-15 (made for
-milestone NSP10 of
-[the Named Starting Points campaign](../milestones/2026-11-13-Named-Starting-Points.milestones.org)).
+These requirements record the operator's decisions of 2026-11-15
+(CVA-AREQ1, CVA-AREQ2) and 2026-11-22 (CVA-AREQ3), made for milestone NSP10
+of
+[the Named Starting Points campaign](../milestones/2026-11-13-Named-Starting-Points.milestones.org).
 They are authoritative: the design in this document follows them and may
-not relax them. The operator may reverse either decision later; until the
-operator does, changing one needs the operator's approval, not only a spec
-review. Each states the outcome, why it matters, and how satisfaction is
-observed.
+not relax them. The operator may reverse any of these decisions later; until
+the operator does, changing one needs the operator's approval, not only a
+spec review. Each states the outcome, why it matters, and how satisfaction
+is observed.
 
 ### CVA-AREQ1: Automatic starting-point selection never picks a cloud VM image
 
@@ -90,6 +91,38 @@ planted operator account file, exported key or Extras entitlement token
 appears in any request EC2 received, in the decoded user data or in the
 guest's request; a Claude session without a provider of its own, and a task
 that requests Extras, are refused with zero EC2 requests and a diagnostic.
+
+### CVA-AREQ3: A session whose image is absent falls back to the plain base image and a bundle
+
+Decided by the operator on 2026-11-22. Both the REST `cloud-vm-image` route
+and `POST /api/v1/vm-sessions/launch` must be able to reach the
+plain-base-image-plus-bundle fallback
+([Targets without a session image](#targets-without-a-session-image-nsp7-nsp10))
+when the session image is absent in the account or region, instead of
+refusing the launch at the image lookup. The session's agent then runs on
+the plain base instance
+([Running a session on a plain base instance](#running-a-session-on-a-plain-base-instance-cva-areq3)).
+CVA-AREQ1 still holds: automatic selection never picks a cloud VM image, and
+only an exact selection launches one; the fallback changes what an exactly
+selected or explicitly requested launch boots, never what is selected.
+CVA-AREQ2's credential rule holds on the plain base instance as on the
+image: the instance gets only the session's own provider key, through the
+task executor's mapping, never in `UserData`, and a launch whose agent needs
+a credential that cannot be carried this way is refused before
+`RunInstances`.
+_Why:_ a session should not fail only because its account or region holds
+no session image (a new region, or an account the image was never published
+to); the bundle transport of NSP-AREQ7 exists for such targets. Cost safety
+and credential privacy stay with CVA-AREQ1 and CVA-AREQ2.
+_Observed (planned, milestone NSP10 deliverable 5):_
+`e2e_nsp10_rest_cloud_image_route_falls_back_to_plain_ami_bundle` and
+`e2e_nsp10_vm_sessions_launch_falls_back_to_plain_ami_bundle`. With no tagged
+image in the recorded account, each route launches the declared plain base
+image. The session's agent runs on the local VM standing in for the
+instance, and its exit code and output reach the session's records. No byte
+of the provider key appears in the `UserData`. With a tagged image present,
+the image path is taken and no bundle is made. A failed lookup launches
+nothing. Automatic selection still never picks a cloud image.
 
 ## Why external executables (not in-tree backends)
 
@@ -685,22 +718,162 @@ The AWS launcher (`ah_named_starting_points::aws_delivery`,
   `RunInstances`) launched nothing; either way the launch's directory keeps
   no bundle, key or pin.
 
-**Open scope question, for a human (not decided here).** The fallback is
-the AWS launcher's library path (`launch_aws_session`); nothing in the
-daemon calls it yet. The REST `cloud-vm-image` route and
-`vm-sessions/launch` still launch only the image path (an enrolled guest):
-the route launches its artifact's own AMI, and a launch naming the session
-image (`default`, `agent-harbor-base-…`) in an account or region that holds
-none is refused at the lookup ([Base image lookup](#base-image-lookup))
-rather than falling back. Reaching the fallback
-from them needs a way to run the session's agent on a plain base instance,
-which runs no enrollment agent: an agent runner reached over this SSH
-channel, or installing the enrollment agent from the bundle. No
-requirement or milestone specifies either. NSP-AREQ7's observable (a plain
-base target receives, verifies, unpacks and uses the bundle without
-rebuilding) is met by the launcher; whether REST sessions must reach the
-fallback, and by which runner, is a product decision bearing on
-NSP-AREQ9.
+**The REST routes reach the fallback
+([CVA-AREQ3](#cva-areq3-a-session-whose-image-is-absent-falls-back-to-the-plain-base-image-and-a-bundle)).**
+The operator decided on 2026-11-22 that the REST `cloud-vm-image` route and
+`vm-sessions/launch` must reach this fallback when the session image is
+absent, instead of refusing at the lookup ([Base image
+lookup](#base-image-lookup)). Until that is implemented (NSP10 deliverable
+5), both still launch only the image path: the route launches its artifact's
+own AMI, and a launch naming the session image (`default`,
+`agent-harbor-base-…`) where the account and region hold none is refused at
+the lookup. The fallback is reached only through the library path
+(`launch_aws_session`). The next section designs how the session's agent
+runs on the plain base instance.
+
+### Running a session on a plain base instance (CVA-AREQ3)
+
+**Status: design, not implemented.** It is blocked on the open question at
+the end of this section. A plain base image runs no enrollment agent, so a
+session launched on one first needs a way to run its agent there. The design
+reuses the enrolled-guest path rather than adding a second agent protocol.
+Over the pinned SSH channel, the launcher turns the plain base instance into
+what the session image is (the same series, provisioned by the same
+scripts). It then hands the instance its BI1 payload through the canonical
+transient handoff. From then on the session is an enrolled guest. The
+`vm-sessions/launch` handler waits for its enrollment, sends `ExecuteAgent`
+over its QUIC connection and records the outcome, exactly as for the image
+path.
+
+- **How a launch decides.** The operations worker's AWS create asks the
+  session image lookup first (`declare_aws_target`, which wraps
+  `find_session_image`). A match, or an explicit `ami-…`, declares
+  `reusable_images = true` and takes the image path, unchanged. An answer
+  that no image matches declares `false`, and `choose_delivery` then answers
+  the bundle path, which runs the rest of this section. A failed lookup stays
+  an error: nothing is launched and no fallback is tried. Selection is
+  untouched (CVA-AREQ1). The REST route is still reached only by an exact
+  selection, its artifact's reference is what the lookup is asked about, and
+  `vm-sessions/launch` asks about the image its caller named.
+- **Refusals stay before the boot.** Everything that refuses a launch today
+  still refuses it before any EC2 request. That covers the REST backend's
+  credential check (`guest_credentials`, CVA-AREQ2), the server TLS pin, the
+  public address and the 8 KiB `UserData` guard. It also covers the
+  bundle's export (export first, above). The plain path adds one setting it
+  needs before launching anything: the `ah` it installs (next item).
+- **Launching.** `launch_plain_base` launches the declared plain base image
+  with the per-launch access document as its only `UserData`: the client's
+  public key and the host key pair, and no BI1 payload. The instance carries
+  the session's lease tags and idempotency token as every session launch
+  does. Its `InstanceInitiatedShutdownBehavior` is `terminate`, as for a
+  session image, so the in-guest TTL backup still terminates it. The lease,
+  the reconciler and the reaper treat it as any session instance.
+- **Turning it into a session guest, over the pinned channel.** Once the
+  instance is reachable (`wait_for_address`, `wait_for_ssh`, host key pinned,
+  as above), the launcher copies and checks (SHA-256 on both ends) the static
+  Linux `ah` that the host gives plain instances. A new
+  `[cloud.aws] plain-base-ah-binary` setting names it. It is the binary the
+  session base image template installs as `ah_binary`. Then the launcher
+  runs, as root through `sudo`, the template's own provisioning steps:
+  `infra/packer/scripts/install-ah.sh` with `AH_BINARY` set, and
+  `packaging/sc27-base-images/ubuntu/install-ah-session-services.sh`. Those
+  steps create the `agent` account, the sudoers bridge and the bootstrap and
+  enrollment units. `e2e_nsp10_provisioning_script_builds_a_guest_that_enrolls`
+  shows that these scripts, run on this plain series, give a guest that
+  enrolls and runs a session. A launch without the setting is refused before
+  `RunInstances`, naming the setting.
+- **The starting point.** When the session has a bundle (see the open
+  question below), it is delivered next with `deliver`. The channel names the
+  account the enrolled agent runs as (`agent`) as the session account, so the
+  restored roots belong to it as they are written (step 7 of [Transport
+  without
+  images](Named-Starting-Points.md#transport-without-images-serves-nsp-areq7)).
+- **Handing over the enrollment payload.** The launcher renders the session's
+  BI1 payload, the one the image path puts in `UserData`, and writes it to
+  `/var/lib/ah/bootstrap.json` (`GUEST_BOOTSTRAP_JSON_PATH`). The write
+  arrives on the shell's standard input, never on a command line, and the
+  file is created `root:root`, mode `0600`, with one link, as [Cloud VM
+  Bootstrap Wire](Cloud-VM-Bootstrap-Wire.md) §4 step 5 requires of a
+  transient handoff. The launcher then starts
+  `ah-bootstrap-from-carrier.service`. The oneshot stages the payload into
+  the service-owned copy, deletes the handoff and starts the enrollment
+  agent, as on a session image. The payload therefore never appears in
+  `UserData` or the instance metadata service: the plain path exposes the
+  enrollment token less than the image path does. This is an amendment to
+  the AWS note of Bootstrap Wire §3 (an AWS launch's payload travels in band
+  in `UserData`), to be made with the implementation. A plain base launch
+  carries no payload in `UserData`, and its payload travels over the pinned
+  channel.
+- **Running the agent, and the outcome.** From here the plain path is the
+  enrolled path, and nothing in the handler differs. It waits for the
+  enrollment, marks the session running, sends `ExecuteAgent` and records
+  the response (`agent_exited` with the exit code, output and output files)
+  on the child VM session. The REST backend returns it as a delegated VM
+  session, so the task's session takes the child's outcome, as on the image
+  path.
+- **Credentials (CVA-AREQ2).** The session's provider key travels where it
+  does on the image path: in the child session's scoped `credential_env`,
+  over the enrolled guest's QUIC connection, after enrollment. It is never in
+  `UserData`, and never on the SSH channel either, which carries only the
+  `ah` binary, the provisioning scripts, the bundle and the single-use
+  enrollment payload. The in-guest executor holds the key for the agent's
+  run only, as it does on a session image.
+- **Lifecycle and cleanup.** The SSH client key and the host-key pin live in
+  a directory of the launch's own under the daemon's runtime directory
+  (`0700`). They are removed once the payload is handed over (the session
+  needs no SSH afterwards) and on every failure. The bundle on the executor
+  is removed after delivery, as above. Any failure after `RunInstances`
+  terminates the instance: no address, no pinned connection, a failed
+  provisioning step, a refused delivery or a failed handoff. The launch then
+  fails, and the handler fails the session with the reason, as for a create
+  the worker refused. Whatever ends the session tears the instance down
+  through the outbox, as for a session image (`finalize_terminal_vm_session_launch`):
+  an agent exit, a stop, an enrollment that does not happen before the
+  bootstrap token expires, or the lease deadline.
+
+**Open question for the operator (blocks the implementation; not decided
+here).** What starting point does the fallback deliver as a bundle for a
+REST session? The library fallback (`launch_aws_session`) delivers a named
+starting point's delivery bundle: `SessionDelivery::for_session` takes a
+`Publication` and a `PreparedSession`, and the publication's backend must
+deliver. The two REST routes have no such thing today.
+
+- No server or CLI path binds a REST task or a VM session to a named
+  starting point. Nothing outside tests calls `Preparer::start_session`, and
+  [the REST surface](Named-Starting-Points.md#command-line-and-rest--nsp1)
+  of named starting points has read endpoints only.
+- A `cloud-vm-image` artifact is an AMI: its content has no bundle form, and
+  the artifact records no named starting point it was made from.
+- The daemon registers no backend that can deliver. The shipped backends
+  answer `delivery-unsupported`. Only `ah_reprobuild_cache` delivers, and a
+  program that composes Agent Harbor with Reprobuild has to register it
+  (NSP-AREQ3, [Selecting a
+  backend](Named-Starting-Points.md#selecting-a-backend--nsp8)).
+
+The choices:
+
+- **(A) The runtime only, for sessions without a starting point.** A session
+  with no named starting point gets the plain base image plus the session
+  runtime above, and no starting-point bundle. That is what the session image
+  gives it (the session base image holds no starting point either). This
+  reaches the fallback for `vm-sessions/launch` naming `default` or
+  `agent-harbor-base-…`, and for a `cloud-vm-image` artifact whose reference
+  is such a name. An artifact whose AMI holds a starting point would still
+  not fall back: running its task without the starting point would be a
+  silent degradation, so it keeps failing.
+- **(B) Bind sessions to named starting points.** A REST task or a
+  `vm-sessions/launch` request names a named starting point (or a
+  `cloud-vm-image` artifact records the one it was built from). The daemon
+  starts the session from its maintenance worker's preparation state and
+  registers a delivery-capable backend, so the fallback delivers that
+  starting point's bundle and the session builds without recompiling. This
+  adds REST surface and a backend composition that no requirement or
+  milestone specifies yet. It is also the only choice under which an e2e
+  test can show "nothing recompiled".
+
+Either choice keeps CVA-AREQ1 and CVA-AREQ2 as designed above. (A) can be
+built now. (B) needs its REST and composition design specified and approved
+first.
 
 ## Image management
 
