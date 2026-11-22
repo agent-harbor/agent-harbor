@@ -25,7 +25,7 @@ use fs2::FileExt as _;
 use sqlx::Row as _;
 
 use super::fts_store::{Fts5HistoryStore, history_database_key, history_database_path_beside};
-use super::migration::{backup_before_migration, copy_conversations};
+use super::migration::{CopyPacing, backup_before_migration, copy_conversations_paced};
 use super::sessions::{ChatSessionStore, SessionIndexStore};
 use super::{EncryptedHistoryStore, HistoryStore};
 use crate::chat_history::{ChatHistoryError, ChatHistoryResult, EncryptedChatHistoryStore};
@@ -140,6 +140,14 @@ fn migration_recorded(history: &Path) -> bool {
     history.exists() && migrated_marker_path(history).exists()
 }
 
+/// Whether the SDS3 migration recorded a completed copy for the
+/// `daemon.sqlite` at `daemon`: its marker, and the `history.sqlite` beside
+/// it. The offline `drop-legacy-history` step requires it.
+#[must_use]
+pub fn migration_recorded_beside(daemon: &Path) -> bool {
+    migration_recorded(&history_database_path_beside(daemon))
+}
+
 /// Turn the SDS8 store `sync` into the store that serves the history (see
 /// the module documentation), migrating what `daemon.sqlite` still holds on
 /// the first open.
@@ -164,6 +172,12 @@ pub async fn open_history_backend(
     };
     let history_path = history_database_path_beside(&daemon);
     let key = history_database_key(sync.keys().master_key());
+    // A marker whose `history.sqlite` is gone (deleted to migrate again) is
+    // stale: opening would create an empty file that the marker then vouches
+    // for.
+    if !history_path.exists() {
+        let _ = std::fs::remove_file(migrated_marker_path(&history_path));
+    }
     let cache_key = CacheKey::of(&history_path, &key);
     // The legacy check runs on every open until the completed copy is
     // recorded in the marker, so rows an older binary wrote before then are
@@ -289,9 +303,13 @@ async fn migrate_on_first_open(
             .await
             .map_err(|error| ChatHistoryError::DatabaseOpen(error.to_string()))?
             .map_err(into_store_error)?;
-        let report = copy_conversations(&EncryptedHistoryStore::new(sync.clone()), target)
-            .await
-            .map_err(into_store_error)?;
+        let report = copy_conversations_paced(
+            &EncryptedHistoryStore::new(sync.clone()),
+            target,
+            CopyPacing::BACKGROUND,
+        )
+        .await
+        .map_err(into_store_error)?;
         tracing::info!(
             sessions = report.sessions_copied,
             conversations = report.copied,

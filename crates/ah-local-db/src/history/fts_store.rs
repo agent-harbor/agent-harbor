@@ -382,6 +382,45 @@ impl std::fmt::Debug for Fts5HistoryStore {
     }
 }
 
+/// Put `history.sqlite` in WAL mode, as the SDS3 spec requires
+/// (`specs/Encrypted-Chat-History-Database.md` § "Page-level encryption of the
+/// history database": every page is encrypted, "including FTS shadow tables
+/// and the WAL"). It was left in SQLite's default rollback journal, where a
+/// write transaction blocks every reader: the migration, which writes one
+/// record after another, then starved every history read.
+///
+/// WAL is persistent in the file, so the mode is read first and assigned only
+/// when it is not already WAL (assigning it asks for a lock that the busy
+/// handler cannot wait on, see `connection.rs`). The transition needs the
+/// file to itself; if another process holds it, the store stays in the mode
+/// it has and the next open tries again.
+async fn ensure_wal(pool: &AnyPool) {
+    let current: Result<String, _> =
+        sqlx::query_scalar("PRAGMA journal_mode").fetch_one(pool).await;
+    match current {
+        Ok(mode) if mode.eq_ignore_ascii_case("wal") => {}
+        Ok(mode) => match sqlx::query_scalar::<_, String>("PRAGMA journal_mode = WAL")
+            .fetch_one(pool)
+            .await
+        {
+            Ok(applied) if applied.eq_ignore_ascii_case("wal") => {}
+            Ok(applied) => tracing::warn!(
+                previous = %mode,
+                now = %applied,
+                "history.sqlite stayed out of WAL mode"
+            ),
+            Err(error) => tracing::warn!(
+                error = %error,
+                previous = %mode,
+                "history.sqlite could not move to WAL mode; the next open tries again"
+            ),
+        },
+        Err(error) => {
+            tracing::warn!(error = %error, "could not read history.sqlite's journal mode")
+        }
+    }
+}
+
 impl Fts5HistoryStore {
     /// Open (creating if absent) `history.sqlite` at `path`, keyed with `key`
     /// (in production, [`history_database_key`] of the history master key).
@@ -441,6 +480,7 @@ impl Fts5HistoryStore {
             open_report: Arc::default(),
             repair_report: Arc::default(),
         };
+        ensure_wal(&store.pool).await;
         store.ensure_schema().await?;
         Ok(store)
     }

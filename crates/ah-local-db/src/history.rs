@@ -55,7 +55,7 @@ pub use fts_store::{
     Fts5HistoryStore, HISTORY_DATABASE_FILE_NAME, history_database_key,
     history_database_path_beside,
 };
-pub use open::{HistoryBackend, open_history_backend};
+pub use open::{HistoryBackend, migration_recorded_beside, open_history_backend};
 pub use sessions::{ChatSessionStore, ChatSyncState, SearchIndexSummary, SessionIndexStore};
 
 /// The conversation model (`ah_domain_types::conversation`), re-exported so
