@@ -330,6 +330,10 @@ impl Server {
         let mut dependency_tasks = DependencyTaskGuard::new(dependency_abort_handles);
         validate_security_config(&config)?;
         validate_share_origin_at_boot(&config)?;
+        // Open the session index store, and with it migrate the legacy chat
+        // history into `history.sqlite` (SDS3), in the background and once:
+        // no request waits for it, and none has to start it.
+        crate::session_index::start_background_open(&state);
         // Department SaaS Connectors M3: the connector proposal directory and
         // its approver credential exist before this server serves its first
         // request (idempotent; the dependency builder and the daemon do it too).
