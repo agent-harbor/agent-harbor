@@ -1626,6 +1626,14 @@ fn feed_session_file_event_into_fusion(
         session.feed_session_event(tool_use_id.as_deref(), tag, payload, expects_snapshot)
     {
         warn!(%error, "Failed to feed native session event into fusion buffer");
+        return;
+    }
+    // The annotation stage marks the event's text too
+    // (`specs/Clickable-Identifiers.md` § "The annotation stage"). Its batches
+    // name the event by its timestamp, so they stay correlated with it even
+    // when the fusion buffer holds the event for its snapshot.
+    if let Err(error) = session.annotate_event(&event) {
+        warn!(%error, "Failed to write the annotation batches of a native session event");
     }
 }
 
@@ -9971,6 +9979,17 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
                                 continue;
                             }
                         };
+                        // The annotation stage marks the text of this event
+                        // too (`specs/Clickable-Identifiers.md` § "The
+                        // annotation stage"): the batches go right after it, as
+                        // `forward_passthrough_session_event` writes them. They
+                        // belong to no tool call, so they skip the fusion
+                        // correlation.
+                        let batches = feed_tx
+                            .annotation
+                            .as_ref()
+                            .map(|stage| lock_annotation_stage(stage).annotate_event(&event))
+                            .unwrap_or_default();
                         let feed = ah_recorder::passthrough_recorder::SessionEventFeed {
                             tool_use_id,
                             event_kind_tag: tag,
@@ -9979,6 +9998,30 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
                         };
                         if feed_tx.sender.send(feed).await.is_err() {
                             // Recorder finished draining and dropped the receiver.
+                            break;
+                        }
+                        let mut recorder_closed = false;
+                        for batch in batches {
+                            let batch_tag = ah_recorder::format::session_event_kind_tag(&batch);
+                            let payload = match serde_json::to_vec(&batch) {
+                                Ok(p) => p,
+                                Err(error) => {
+                                    warn!(%error, "Failed to serialize an annotation batch for passthrough fusion");
+                                    continue;
+                                }
+                            };
+                            let batch_feed = ah_recorder::passthrough_recorder::SessionEventFeed {
+                                tool_use_id: None,
+                                event_kind_tag: batch_tag,
+                                payload,
+                                expects_snapshot: false,
+                            };
+                            if feed_tx.sender.send(batch_feed).await.is_err() {
+                                recorder_closed = true;
+                                break;
+                            }
+                        }
+                        if recorder_closed {
                             break;
                         }
                     }
