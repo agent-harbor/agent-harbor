@@ -21244,6 +21244,7 @@ mod foreground_resource_sampler_tests {
             account_limits: None,
             inbox: None,
             account_picker: None,
+            open_targets: None,
         }
     }
 

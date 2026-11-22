@@ -1823,6 +1823,18 @@ impl FsSnapshotProvider for AgentHarborFsProvider {
                 }
             };
 
+            // In a devcontainer the entrypoint's daemon is the branch provider
+            // (Devcontainer-Design.md § Requirements on a devcontainer
+            // definition, item 5). When it does not answer, report why
+            // instead of starting a daemon of our own: the entrypoint
+            // restarts it, and after giving up it records the reason.
+            if harness.is_none() && crate::devcontainer_daemon::marked_devcontainer() {
+                if let Some(state) = crate::devcontainer_daemon::DevcontainerDaemonState::from_env()
+                {
+                    return Err(Error::provider(state.unavailable_message()));
+                }
+            }
+
             // If no harness yet, try to query the ah-fs-snapshots-daemon for the interpose socket
             let harness = harness.or_else(|| {
                 // First, determine the daemon socket path

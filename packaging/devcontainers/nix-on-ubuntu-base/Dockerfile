@@ -43,12 +43,15 @@ FROM ${BASE_IMAGE}
 # xz-utils + curl → Nix installer.
 # git, sudo, build-essential, pkg-config → minimum a project devshell needs
 #   to bootstrap before `nix develop` itself is available.
+# socat, util-linux (setpriv, flock) → the entrypoint's daemon supervision.
 RUN apt-get update && apt-get install -y --no-install-recommends \
     curl \
     fuse3 \
     git \
+    socat \
     sudo \
     tini \
+    util-linux \
     xz-utils \
     ca-certificates \
     build-essential \
@@ -143,6 +146,26 @@ RUN mkdir -p \
 USER root
 COPY --chmod=755 scripts/ah-container-entrypoint.sh /usr/local/bin/ah-container-entrypoint.sh
 
+# The shared entrypoint runs the AgentHarborFS branch provider as `agent`
+# with its socket in `ah-enroll-client` (Devcontainer-Design.md
+# § Requirements on a devcontainer definition, items 5 and 6), so the
+# hybrid provides the same accounts as Family B. `ah` and
+# `agentharborfs-daemon` arrive with Layer-3; until then the entrypoint
+# refuses to start, naming the missing daemon (item 8).
+RUN set -eux; \
+    if ! getent group ah-enroll >/dev/null; then groupadd -g 602 ah-enroll; fi; \
+    if ! id ah-enroll >/dev/null 2>&1; then \
+        useradd -u 602 -g 602 -d /var/lib/ah -s /usr/sbin/nologin --no-create-home ah-enroll; \
+    fi; \
+    if ! getent group ah-enroll-admin >/dev/null; then groupadd -g 603 ah-enroll-admin; fi; \
+    if ! getent group ah-enroll-client >/dev/null; then groupadd -g 604 ah-enroll-client; fi; \
+    usermod -a -G ah-enroll-admin,ah-enroll-client ah-enroll; \
+    if ! getent group agent >/dev/null; then groupadd -g 605 agent; fi; \
+    if ! id agent >/dev/null 2>&1; then \
+        useradd -u 605 -g 605 -d /home/agent -m -s /bin/bash agent; \
+    fi; \
+    usermod -a -G ah-enroll-client agent
+
 # ─── 6a. SC17: MITM dev CA + command-trace shim ─────────────────────────────
 # Bake the Agent Harbor MITM dev CA into the guest trust store so the
 # in-VM PassthroughRecorder can redirect the agent's HTTPS LLM API calls
@@ -193,6 +216,8 @@ VOLUME /home/vscode/go/pkg/mod
 ENV NIX_CONFIG="experimental-features = nix-command flakes"
 ENV ZDOTDIR=/home/vscode/.zsh
 ENV AH_CACHE_HOME=/home/vscode/.cache
+ENV AH_EXECUTION_ENVIRONMENT=devcontainer
+ENV AGENTHARBORFS_INTERPOSE_SOCKET=/tmp/agentharborfs-daemon/agentharborfs.sock
 
 WORKDIR /workspaces
 
@@ -200,7 +225,8 @@ WORKDIR /workspaces
 # Per Devcontainer-Design.md §"Layered Images" item 1: a "thin entrypoint
 # that sources the project devshell when present". The shim is generic —
 # it runs the SC10 `bootstrap-from-carrier` once when the carrier env is
-# set, then execs whatever CMD or `ah server enrollment-agent` it was
-# handed. Downstream images may override CMD without losing the supervisor.
+# set, starts the AgentHarborFS branch provider, then runs the given
+# command (see the shared script's header).
+# No CMD: with no command the entrypoint runs the enrollment agent (carrier
+# set), a login shell (on a terminal) or a keep-alive.
 ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/ah-container-entrypoint.sh"]
-CMD ["bash", "-l"]

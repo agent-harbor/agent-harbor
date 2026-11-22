@@ -58,6 +58,174 @@ pub enum DashboardOp {
     Claim { id: String },
     /// Which dashboard is primary. The reply is an `Option<PrimaryDashboard>`.
     Primary,
+    /// Deliver `target` to the primary dashboard (the link handler, `ah tui
+    /// open`). The reply is an [`OpenOutcome`]. The daemon validates the
+    /// target ([`OpenTarget::validate`]) before it reaches any dashboard.
+    Open { target: OpenTarget },
+}
+
+/// Refused: the target does not validate.
+pub const CODE_BAD_TARGET: &str = "bad-target";
+/// Refused: the primary dashboard has not read the targets already sent to it.
+pub const CODE_BUSY: &str = "busy";
+
+/// What a dashboard is asked to show (`specs/Handling-AH-URL-Scheme.md`,
+/// "Allow-list per surface", the TUI column). Every field comes from a link,
+/// so each is checked against a closed alphabet before the daemon forwards
+/// it, and the dashboard never passes one to a shell.
+///
+/// `Debug` is manual and never renders a share token.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum OpenTarget {
+    /// `task/<id>`: the task's window in the dashboard's multiplexer.
+    Task { task_id: String },
+    /// `shared/<id>?st=…[&host=…]`: `ah session join` in the dashboard's
+    /// terminal.
+    Shared {
+        session_id: String,
+        share_token: String,
+        /// The origin of the server that holds the share (`host=`), when the
+        /// link names one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host: Option<String>,
+    },
+    /// `portal/<page>`: a page the TUI has (the `tui` column of
+    /// [`ah_link_surface::PORTAL_PAGES`]).
+    Portal { page: String },
+}
+
+impl std::fmt::Debug for OpenTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            OpenTarget::Task { task_id } => {
+                f.debug_struct("Task").field("task_id", task_id).finish()
+            }
+            OpenTarget::Shared {
+                session_id, host, ..
+            } => f
+                .debug_struct("Shared")
+                .field("session_id", session_id)
+                .field("share_token", &"[REDACTED]")
+                .field("host", host)
+                .finish(),
+            OpenTarget::Portal { page } => f.debug_struct("Portal").field("page", page).finish(),
+        }
+    }
+}
+
+/// The longest id a target may carry.
+const MAX_ID_LEN: usize = 128;
+/// The longest share token a target may carry.
+const MAX_TOKEN_LEN: usize = 1024;
+
+/// An id: ASCII letters, digits, `.`, `_`, `-` and `:`, starting with a letter
+/// or digit, at most [`MAX_ID_LEN`] long. Covers task, session and share ids
+/// (uuids, ulids, prefixed ids) and nothing a shell or a tmux target treats
+/// specially.
+fn valid_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= MAX_ID_LEN
+        && id.as_bytes()[0].is_ascii_alphanumeric()
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':'))
+}
+
+/// A share token: the URL-safe base64 and JWT alphabet (letters, digits, `-`,
+/// `_`, `.`, `~`), at most [`MAX_TOKEN_LEN`] long.
+fn valid_token(token: &str) -> bool {
+    !token.is_empty()
+        && token.len() <= MAX_TOKEN_LEN
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~'))
+}
+
+/// An origin: `http` or `https`, a host, an optional port, and nothing else
+/// (no credentials, path, query or fragment).
+fn valid_origin(origin: &str) -> bool {
+    let Ok(url) = url::Url::parse(origin) else {
+        return false;
+    };
+    matches!(url.scheme(), "http" | "https")
+        && url.host_str().is_some()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.path() == "/"
+        && url.query().is_none()
+        && url.fragment().is_none()
+        && !origin.ends_with('/')
+}
+
+impl OpenTarget {
+    /// Checks every field against its alphabet, and a portal page against the
+    /// TUI column of the page table.
+    pub fn validate(&self) -> Result<(), String> {
+        match self {
+            OpenTarget::Task { task_id } => {
+                if !valid_id(task_id) {
+                    return Err("the task id is not a valid id".to_string());
+                }
+            }
+            OpenTarget::Shared {
+                session_id,
+                share_token,
+                host,
+            } => {
+                if !valid_id(session_id) {
+                    return Err("the shared session id is not a valid id".to_string());
+                }
+                if !valid_token(share_token) {
+                    return Err("the share token is not a valid token".to_string());
+                }
+                if host.as_deref().is_some_and(|host| !valid_origin(host)) {
+                    return Err("the share host is not an http(s) origin".to_string());
+                }
+            }
+            OpenTarget::Portal { page } => match ah_link_surface::portal_page(page) {
+                Some(entry) if entry.tui => {}
+                Some(_) => return Err(format!("the TUI has no {page} page")),
+                None => return Err("the portal page is not in the page table".to_string()),
+            },
+        }
+        Ok(())
+    }
+
+    /// The `agent-harbor://shared/…` link `ah session join` takes for a
+    /// shared target, built from the validated fields (never from link text),
+    /// with each query value percent-encoded. `None` for other targets.
+    pub fn joiner_link(&self) -> Option<String> {
+        let OpenTarget::Shared {
+            session_id,
+            share_token,
+            host,
+        } = self
+        else {
+            return None;
+        };
+        let mut link = url::Url::parse("agent-harbor://shared/").ok()?;
+        link.set_path(&format!("/{session_id}"));
+        {
+            let mut query = link.query_pairs_mut();
+            query.append_pair("st", share_token);
+            if let Some(host) = host {
+                query.append_pair("host", host);
+            }
+        }
+        Some(link.to_string())
+    }
+}
+
+/// The reply to [`DashboardOp::Open`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "kebab-case")]
+pub enum OpenOutcome {
+    /// The primary dashboard was sent the target. Focusing its window is a
+    /// separate, best-effort step.
+    Delivered { dashboard: PrimaryDashboard },
+    /// No dashboard is live: nothing was sent.
+    NoPrimary,
 }
 
 /// How often a dashboard renews its lease, in milliseconds: a third of the
@@ -119,6 +287,117 @@ mod tests {
         assert_eq!(
             DashboardOp::from_json(br#"{"op":"primary"}"#).unwrap(),
             DashboardOp::Primary
+        );
+    }
+
+    #[test]
+    fn targets_have_a_stable_json_shape() {
+        let open = DashboardOp::Open {
+            target: OpenTarget::Task {
+                task_id: "t-1".into(),
+            },
+        };
+        assert_eq!(
+            String::from_utf8(open.to_json()).unwrap(),
+            r#"{"op":"open","target":{"kind":"task","task_id":"t-1"}}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&OpenOutcome::NoPrimary).unwrap(),
+            r#"{"outcome":"no-primary"}"#
+        );
+    }
+
+    #[test]
+    fn ids_tokens_and_hosts_are_held_to_their_alphabets() {
+        let task = |id: &str| OpenTarget::Task {
+            task_id: id.to_string(),
+        };
+        assert!(task("01JABCDEF").validate().is_ok());
+        assert!(task("sess:abc-1_2.3").validate().is_ok());
+        for bad in [
+            "",
+            "-leading-dash",
+            "a b",
+            "a;rm -rf",
+            "a$(x)",
+            "a/b",
+            "a\\b",
+            "\u{202e}x",
+            "é",
+            &"x".repeat(129),
+        ] {
+            assert!(task(bad).validate().is_err(), "{bad:?} was accepted");
+        }
+        let shared = |token: &str, host: Option<&str>| OpenTarget::Shared {
+            session_id: "s1".into(),
+            share_token: token.into(),
+            host: host.map(str::to_string),
+        };
+        assert!(shared("eyJ.abc-_~", None).validate().is_ok());
+        assert!(shared("tok", Some("https://ah.example.com")).validate().is_ok());
+        assert!(shared("tok", Some("http://127.0.0.1:8081")).validate().is_ok());
+        for bad_token in ["", "a b", "a&host=x", "a\nb", "a%20"] {
+            assert!(shared(bad_token, None).validate().is_err(), "{bad_token:?}");
+        }
+        for bad_host in [
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "https://user:pw@ah.example.com",
+            "https://ah.example.com/path",
+            "https://ah.example.com/",
+            "https://ah.example.com?x=1",
+            "ah.example.com",
+        ] {
+            assert!(
+                shared("tok", Some(bad_host)).validate().is_err(),
+                "{bad_host:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_pages_the_tui_has_are_targets() {
+        let page = |name: &str| OpenTarget::Portal {
+            page: name.to_string(),
+        };
+        assert!(page("account-limits").validate().is_ok());
+        assert!(page("calendar").validate().is_err());
+        assert!(page("ACCOUNT-LIMITS").validate().is_err());
+    }
+
+    #[test]
+    fn debug_never_renders_a_share_token() {
+        let target = OpenTarget::Shared {
+            session_id: "s".into(),
+            share_token: "very-secret".into(),
+            host: None,
+        };
+        let rendered = format!(
+            "{target:?} {:?}",
+            DashboardOp::Open {
+                target: target.clone()
+            }
+        );
+        assert!(!rendered.contains("very-secret"), "{rendered}");
+    }
+
+    #[test]
+    fn the_joiner_link_is_rebuilt_from_validated_fields() {
+        let target = OpenTarget::Shared {
+            session_id: "s-1".into(),
+            share_token: "abc.def".into(),
+            host: Some("https://ah.example.com:8443".into()),
+        };
+        assert_eq!(
+            target.joiner_link().as_deref(),
+            Some("agent-harbor://shared/s-1?st=abc.def&host=https%3A%2F%2Fah.example.com%3A8443")
+        );
+        assert_eq!(
+            OpenTarget::Task {
+                task_id: "t".into()
+            }
+            .joiner_link(),
+            None
         );
     }
 
