@@ -417,6 +417,55 @@ fn test_entry_dropped_from_the_full_miss_table_is_not_marked() {
     assert_eq!(add(&mut stage, "file_099.rs"), vec![1099], "kept");
 }
 
+/// The `LinkSpans` span the stage wrote for the first file mark of `bytes`
+/// printed to a fresh grid of `rows` x 60.
+fn first_terminal_link(dir: &Path, rows: u16, bytes: &[u8]) -> ah_rest_api_contract::LinkSpan {
+    let mut stage = AnnotationStage::new(StageConfig::for_workspace(dir)).unwrap();
+    let mut grid = TerminalState::new(rows, 60);
+    grid.process_data(bytes);
+    let events = stage.on_pty_output(bytes, &grid, Instant::now());
+    events
+        .iter()
+        .find_map(|e| match e {
+            SessionEvent::LinkSpans(batch) => batch.spans.first().cloned(),
+            _ => None,
+        })
+        .expect("a LinkSpans batch")
+}
+
+/// A line the stream printed is anchored at the PTY byte its text starts at.
+/// A line a program wrote over (a TUI redrawing a row by cursor addressing)
+/// is shown with text no newline of the stream printed there, so it has no
+/// anchor and is placed by its row: the WebUI terminal would otherwise place
+/// the mark on whatever line the guessed offset names.
+#[test]
+fn test_anchor_names_the_line_the_stream_printed_and_no_other() {
+    let dir = tempfile::tempdir().unwrap();
+    workspace(dir.path(), &["src/lib.rs"]);
+
+    // Control: the lines are printed in order; the second starts at byte 7.
+    let printed = first_terminal_link(
+        dir.path(),
+        6,
+        b"first\r\nsee \x1b[1msrc/lib.rs\x1b[0m here\r\n",
+    );
+    assert_eq!(printed.line, 1);
+    assert_eq!(printed.anchor_byte, 7, "a printed line is anchored");
+
+    // The same two newlines, but the marked row was drawn over by cursor
+    // addressing: the first newline-line printed other text.
+    let redrawn = first_terminal_link(
+        dir.path(),
+        6,
+        b"decoy line\r\nsecond\r\n\x1b[1;1H\x1b[2Ksee src/lib.rs\x1b[3;1H",
+    );
+    assert_eq!(redrawn.line, 0);
+    assert_eq!(
+        redrawn.anchor_byte, UNKNOWN_ANCHOR_BYTE,
+        "a redrawn line has no anchor"
+    );
+}
+
 /// A terminal line below the cursor (a TUI's status row) has no newline
 /// anchor; its `LinkSpans` span is placed by its row.
 #[test]

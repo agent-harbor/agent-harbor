@@ -258,7 +258,14 @@ fn spans_size(spans: &[IdentifierSpan]) -> usize {
 /// Start offsets of the PTY output's newline-separated lines, for the
 /// `LinkSpans` contract's `anchor_byte` (the PTY byte offset of the line's
 /// first byte, which the WebUI terminal maps to its own buffer line).
-#[derive(Debug, Default)]
+///
+/// A line's offset is only an anchor when the line the grid shows is the line
+/// the stream wrote there. A program that addresses the cursor, sets scroll
+/// regions or redraws in place (an agent's TUI) puts text on grid lines that
+/// no newline of the stream corresponds to, so each newline-line also keeps a
+/// fingerprint of the text it printed ([`TextFingerprint`]), and an anchor is
+/// given only when it equals the fingerprint of the grid line it is for.
+#[derive(Debug)]
 struct LineAnchors {
     /// Total bytes seen.
     bytes: u64,
@@ -267,6 +274,121 @@ struct LineAnchors {
     /// Start offsets of the last [`ANCHOR_HISTORY`] newline-lines; the last
     /// is the current line's.
     starts: VecDeque<u64>,
+    /// The fingerprints of the text of the lines before the current one,
+    /// aligned with the front of `starts`.
+    printed: VecDeque<u64>,
+    /// The fingerprint of the text the current line has printed so far.
+    current: TextFingerprint,
+    /// Where the escape-sequence scanner is in the stream.
+    scan: EscapeScan,
+}
+
+impl Default for LineAnchors {
+    fn default() -> Self {
+        Self {
+            bytes: 0,
+            newlines: 0,
+            starts: VecDeque::new(),
+            printed: VecDeque::new(),
+            current: TextFingerprint::new(),
+            scan: EscapeScan::Ground,
+        }
+    }
+}
+
+/// A fingerprint (FNV-1a) of the visible text of a line, ignoring blanks and
+/// control characters, so the text a program printed and the text of the grid
+/// line it ended up as compare equal however the blanks were drawn (erase,
+/// cursor moves, tabs). Hashing the UTF-8 bytes of the characters is the same
+/// over the raw stream and over a line's text.
+/// <https://datatracker.ietf.org/doc/html/draft-eastlake-fnv>
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TextFingerprint(u64);
+
+impl TextFingerprint {
+    const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+
+    fn new() -> Self {
+        Self(Self::OFFSET)
+    }
+
+    /// Take one byte of printed text in; blanks and control bytes are not text.
+    fn push(&mut self, byte: u8) {
+        if byte > 0x20 && byte != 0x7f {
+            self.0 = (self.0 ^ u64::from(byte)).wrapping_mul(Self::PRIME);
+        }
+    }
+
+    /// The fingerprint of a grid line's text.
+    fn of_text(text: &str) -> u64 {
+        let mut fingerprint = Self::new();
+        text.bytes().for_each(|byte| fingerprint.push(byte));
+        fingerprint.0
+    }
+}
+
+/// Where a scan of a terminal byte stream stands, to tell the text a program
+/// printed from the escape sequences it sent
+/// (<https://www.ecma-international.org/publications-and-standards/standards/ecma-48/>).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EscapeScan {
+    /// Printed text.
+    Ground,
+    /// After `ESC`.
+    Escape,
+    /// In a control sequence (`ESC [`), up to its final byte.
+    Csi,
+    /// In an operating-system command or other string (`ESC ]`, `ESC P`...),
+    /// up to `BEL` or the string terminator.
+    String,
+    /// In an `ESC` sequence with intermediate bytes (`ESC ( B`).
+    Intermediate,
+}
+
+impl EscapeScan {
+    /// Take `byte` in; returns whether it is printed text.
+    fn step(&mut self, byte: u8) -> bool {
+        match *self {
+            Self::Ground => {
+                if byte == 0x1b {
+                    *self = Self::Escape;
+                    false
+                } else {
+                    true
+                }
+            }
+            Self::Escape => {
+                *self = match byte {
+                    b'[' => Self::Csi,
+                    b']' | b'P' | b'X' | b'^' | b'_' => Self::String,
+                    0x20..=0x2f => Self::Intermediate,
+                    _ => Self::Ground,
+                };
+                false
+            }
+            Self::Csi => {
+                if (0x40..=0x7e).contains(&byte) {
+                    *self = Self::Ground;
+                }
+                false
+            }
+            Self::String => {
+                match byte {
+                    0x07 => *self = Self::Ground,
+                    0x1b => *self = Self::Escape,
+                    _ => {}
+                }
+                false
+            }
+            Self::Intermediate => {
+                if (0x30..=0x7e).contains(&byte) {
+                    *self = Self::Ground;
+                }
+                false
+            }
+        }
+    }
 }
 
 impl LineAnchors {
@@ -275,22 +397,33 @@ impl LineAnchors {
             self.starts.push_back(self.bytes);
         }
         for (i, byte) in data.iter().enumerate() {
+            if !self.scan.step(*byte) {
+                continue;
+            }
             if *byte == b'\n' {
                 self.newlines += 1;
                 self.starts.push_back(self.bytes + i as u64 + 1);
+                self.printed.push_back(self.current.0);
+                self.current = TextFingerprint::new();
                 if self.starts.len() > ANCHOR_HISTORY {
                     self.starts.pop_front();
+                    self.printed.pop_front();
                 }
+            } else {
+                self.current.push(*byte);
             }
         }
         self.bytes += data.len() as u64;
     }
 
-    /// The start offset of newline-line `index`, while it is kept.
-    fn start_of(&self, index: u64) -> Option<u64> {
+    /// The start offset of newline-line `index`, while it is kept and when
+    /// the text it printed is the text `line_text` shows now: only then is it
+    /// the line's anchor.
+    fn start_of_printing(&self, index: u64, line_text: &str) -> Option<u64> {
         let first = self.newlines + 1 - self.starts.len() as u64;
-        let at = index.checked_sub(first)?;
-        self.starts.get(usize::try_from(at).ok()?).copied()
+        let at = usize::try_from(index.checked_sub(first)?).ok()?;
+        let printed = self.printed.get(at).copied().unwrap_or(self.current.0);
+        (printed == TextFingerprint::of_text(line_text)).then(|| self.starts.get(at).copied())?
     }
 }
 
@@ -995,7 +1128,7 @@ impl AnnotationStage {
             let anchor = (index <= cursor_line)
                 .then(|| self.anchors.newlines.checked_sub((cursor_line - index) as u64))
                 .flatten()
-                .and_then(|n| self.anchors.start_of(n))
+                .and_then(|n| self.anchors.start_of_printing(n, &line.text))
                 .unwrap_or(UNKNOWN_ANCHOR_BYTE);
             let timestamp = self.next_batch_ts();
             let links = link_spans_of(&spans, line, first_abs, anchor);

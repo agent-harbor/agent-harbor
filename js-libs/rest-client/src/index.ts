@@ -182,6 +182,8 @@ export type {
   ContextFilesEvent,
   SessionAgentQuestionEvent,
   LinkSpansEvent,
+  IdentifierSpansEvent,
+  IdentifierSpanWire,
   LinkSpanWire,
   LinkTargetWire,
   ResolvePathRequest,
@@ -983,6 +985,7 @@ export {
   isContextFilesEvent,
   isAgentQuestionEvent,
   isLinkSpansEvent,
+  isIdentifierSpansEvent,
 } from './types.js';
 
 // LLM traffic visualizer (specs/LLM-Traffic-Visualizer.md)

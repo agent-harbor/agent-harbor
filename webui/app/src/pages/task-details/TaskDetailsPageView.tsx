@@ -439,6 +439,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     terminalEnded,
     terminalGrid,
     terminalLinkSpans,
+    terminalTextSpans,
     terminalOpened,
     setTerminalViewerSize,
     setPageRoot,
@@ -1483,6 +1484,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                           onViewerSize={setTerminalViewerSize}
                           inputEnabled={active()}
                           spans={terminalLinkSpans()}
+                          textSpans={terminalTextSpans()}
                           onOpenFileLink={handleOpenTerminalFileLink}
                           linkResolver={terminalLinkResolver}
                           onOpenSession={handleOpenTerminalSession}

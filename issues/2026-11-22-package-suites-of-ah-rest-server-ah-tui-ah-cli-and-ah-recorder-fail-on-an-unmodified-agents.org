@@ -1,0 +1,59 @@
+#+TITLE: Package suites of =ah-rest-server=, =ah-tui=, =ah-cli --lib= and =ah-recorder= fail on an unmodified =origin/agents=
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-22
+  :observed_in: agent-harbor @ 347dcb10d8 (origin/agents), Linux x86_64 (NixOS)
+  :area: crates/ah-rest-server, crates/ah-tui/tests, crates/ah-cli (lib tests), crates/ah-recorder/tests/{claude_code_settings_sources,enforcement_self_test}.rs
+  :END:
+
+* Observed
+
+  The Clickable Identifiers CLK2 campaign ran the package suites with
+  =just test-rust-package-focused <crate>= and found, and the driver reproduced on a clean
+  =origin/agents= 347dcb10d8 with no change of the campaign applied:
+
+  - =ah-rest-server=: 7 tests;
+  - =ah-cli --lib=: 12 tests;
+  - =ah-recorder=: the integration tests =claude_code_settings_sources= and
+    =enforcement_self_test=;
+  - =ah-tui=: =native_question_answer_followups= (4 tests) and
+    =snapshot_indicator_integration= (=snapshot_indicator_claude_code=,
+    =snapshot_indicator_codex_tui=,
+    =snapshot_indicator_cursor_agent_start_transparent_request_capture=,
+    =snapshot_indicator_cursor_transparent_request_capture=; each runs 46 to
+    204 s before it fails), besides the eight model and arena tests of the
+    related record below.
+
+  The names of the =ah-rest-server= and =ah-cli --lib= tests were not kept
+  with this record; they are the failures of
+  =just test-rust-package-focused ah-rest-server --no-fail-fast= and
+  =just test-rust-package-focused ah-cli --no-fail-fast -E 'kind(lib)'= on that
+  commit.
+
+* Expected
+
+  Not specified. Proposed: a package suite on the mainline-bound branch is
+  green, or each failure has its own record with its cause and an owner. The
+  development policy that a task does not weaken or skip a test
+  (=metacraft-dev-guidelines= shared instructions, "Development Process")
+  means the failing tests are to be fixed where their defect lives, not
+  skipped.
+
+* Evidence
+
+  The campaign driver reproduced the counts on a clean =origin/agents=
+  347dcb10d8 with =CARGO_INCREMENTAL=0 AH_CARGO_TARGET_PRUNE_CAP=20G=; they
+  were not re-run for this record. The =ah-tui= list is from the full
+  =ah-tui= run of the CLK2 tree (the run was stopped at 2548 of 2753 tests
+  because of the 46 to 204 s failures): its other failures were not in
+  the Agent Activity view's tests, whose snapshots the CLK2 change leaves as
+  they are.
+
+* Related
+
+  - =issues/2026-11-01-ah-tui-model-and-arena-tests-expect-claude-opus-and-gpt-5-2-codex-but-the-model-defaults-name-claude-fable-and-gpt-6-astra.org=
+  - =issues/2026-11-06-native-question-followups-tests-expect-two-settled-events-but-the-pipe-now-also-reports-the-awaiting-input-kind.org=
+  - =issues/2026-10-31-the-session-viewer-reserves-a-gutter-column-for-retired-snapshot-indicators.org=
+  - =milestones/2026-11-16-Clickable-Identifiers.milestones.org=, CLK2.

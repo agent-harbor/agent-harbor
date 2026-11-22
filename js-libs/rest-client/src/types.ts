@@ -1873,6 +1873,7 @@ export type SessionEvent =
   | SessionRateLimitWaitCompletedEvent
   | SessionAccountSwitchedEvent
   | LinkSpansEvent
+  | IdentifierSpansEvent
   | WireThoughtEvent
   | WireToolUseEvent
   | WireToolResultEvent
@@ -2052,6 +2053,39 @@ export interface LinkSpansEvent {
    * servers and millisecond fixtures.
    */
   timestamp: string | number;
+}
+
+/**
+ * One mark of an {@link IdentifierSpansEvent} (wire shape of
+ * `ah_rest_api_contract::link_map::IdentifierSpan`): `start` and `end` count
+ * Unicode scalar values of the batch's `line_text` (terminal) or of the
+ * annotated event's text (activity).
+ */
+export interface IdentifierSpanWire {
+  kind: number;
+  start: number;
+  end: number;
+  /** `file`, `milestone`, `issue`, `requirement`, `commit`, `session` or `url`. */
+  id_kind: string;
+  targets: LinkTargetWire[];
+}
+
+/**
+ * The annotation stage's marks of identifiers of every kind
+ * (`SessionEvent::IdentifierSpans`, `identifier_spans`). A terminal batch
+ * (`source` `1`) is on the logical line `line_text`; an activity batch is on
+ * the text of the event whose `timestamp` is `event_timestamp`.
+ */
+export interface IdentifierSpansEvent {
+  type: 'identifier_spans';
+  /** `0` = activity text, `1` = terminal grid. */
+  source: number;
+  spans: IdentifierSpanWire[];
+  /** Decimal text (Unix ns) or a number; the `LinkSpans` batch written with it shares it. */
+  timestamp: string | number;
+  line_text?: string;
+  event_timestamp?: string | number | null;
+  retracted?: string[];
 }
 
 /**
@@ -2451,6 +2485,10 @@ export const isAgentQuestionEvent = (e: SessionEvent): e is SessionAgentQuestion
  * the recorder's annotation stage.
  */
 export const isLinkSpansEvent = (e: SessionEvent): e is LinkSpansEvent => e.type === 'link_spans';
+
+/** Type guard for IdentifierSpansEvent. */
+export const isIdentifierSpansEvent = (e: SessionEvent): e is IdentifierSpansEvent =>
+  e.type === 'identifier_spans';
 
 // =============================================================================
 // Log Types

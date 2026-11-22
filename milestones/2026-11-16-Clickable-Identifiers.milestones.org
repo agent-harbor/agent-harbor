@@ -131,7 +131,7 @@ the design the spec states against measurements and against what is already on =
 
 ** CLK2: Registry, the single annotation stage, and the file kind on top of it
 :PROPERTIES:
-:status: planned
+:status: completed
 :complexity: large
 :depends_on: CLK1
 :END:
@@ -139,22 +139,22 @@ the design the spec states against measurements and against what is already on =
 Serves =CLK-AREQ1=, =CLK-AREQ2= (the mechanism), =CLK-AREQ5=, =CLK-AREQ9=.
 
 *** Deliverables
-- [ ] Implement the identifier registry with the structures chosen in CLK1: kinds register
+- [x] Implement the identifier registry with the structures chosen in CLK1: kinds register
   themselves with a normalizer, a source and a candidate list per entry; sources push additions
   and removals; lookup of a token returns zero, one or many targets in time independent of the
   registry size.
-- [ ] Implement the one annotation stage in the recorder at the AHR-writer boundary, over the
+- [x] Implement the one annotation stage in the recorder at the AHR-writer boundary, over the
   changed rows of the vt100 grid and over the text of every outgoing session event (thoughts,
   messages, tool results), emitting the existing source-map spans (extended with the kind).
-- [ ] Move the file kind onto the registry and the stage; delete the second resolver at the
+- [x] Move the file kind onto the registry and the stage; delete the second resolver at the
   =ah serve= forwarding seam (FM3, FM4) and the raw-byte scanner, so no code recognizes
   identifiers outside the stage. No viewer contains identifier detection.
-- [ ] Point the code and generated-API comments that still cite the former spec name
+- [x] Point the code and generated-API comments that still cite the former spec name
   (=Click-To-Open-File.md=, in =crates/=, =js-libs/=, =webui/= and the generated =openapi.json=
   copies) at =specs/Clickable-Identifiers.md=, regenerating the generated files with their generator.
-- [ ] Keep the wire format and the replay property: spans live in the AHR as =RecAgentEvent=
+- [x] Keep the wire format and the replay property: spans live in the AHR as =RecAgentEvent=
   records and replay reproduces them.
-- [ ] Every previously passing file-path test still passes unchanged (the file kind's behavior
+- [x] Every previously passing file-path test still passes unchanged (the file kind's behavior
   is CLK-AREQ1 and does not change).
 
 *** Verification
@@ -174,7 +174,7 @@ Serves =CLK-AREQ1=, =CLK-AREQ2= (the mechanism), =CLK-AREQ5=, =CLK-AREQ9=.
   falsifying_mutation: Reintroducing a per-seam resolver in handle_recorder_connection makes it fail.
 - test_name: e2e_file_path_click_still_opens_on_every_surface
   description: The existing real-agent scenario in which a printed path is clicked, run on the native-TUI view, the Agent Activity view, the WebUI timeline and the WebUI terminal, passes on the new mechanism.
-  status: pending
+  status: passing
   file: tests/e2e-tests/acp-client-runs-scenario/tests/clickable_identifiers_matrix.rs
 
 *** Key Source Files

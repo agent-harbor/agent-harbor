@@ -27,6 +27,7 @@
  */
 
 import { SPAN_TERMINAL, type LinkSpan, type LinkTarget } from './hit-test.js';
+import { readLogicalLine, type BufferLike, type CellRange } from './terminal-buffer-text.js';
 
 /** A clickable terminal link resolved onto one xterm buffer line. */
 export interface TerminalGridLink {
@@ -158,6 +159,62 @@ export function terminalGridLinksForBufferLine(
       targets: span.targets,
       text: span.targets[0]!.path,
     });
+  }
+  return links;
+}
+
+/**
+ * A mark the recorder's annotation stage made on one logical line of the
+ * agent's terminal, placed by the line's text (an `IdentifierSpans` batch of
+ * the terminal source, `specs/Clickable-Identifiers.md` § "Source-map
+ * format"): `start` and `end` count Unicode scalar values of `lineText`.
+ */
+export interface TerminalTextSpan {
+  /** The logical line's text, trailing blanks removed. */
+  lineText: string;
+  start: number;
+  end: number;
+  targets: LinkTarget[];
+}
+
+/** A mark placed on the viewer's own grid by the text of its line. */
+export interface TerminalTextLink {
+  range: CellRange;
+  targets: LinkTarget[];
+  /** Display label, the top-ranked target's path. */
+  text: string;
+}
+
+/**
+ * The marks on the logical line that starts on buffer row `y` (0-based), found
+ * by comparing the line's text on the grid with the text each span was made
+ * for. A terminal that scrolls by region or redraws in place puts a line at a
+ * different absolute row than the recorder's grid did, and at a different PTY
+ * byte, so neither `line` nor `anchor_byte` can place it; the text can.
+ * Nothing is recognized here: a line that no span names has no links, and a
+ * row inside a wrapped line (not its first row) yields none, so each line is
+ * answered once.
+ */
+export function terminalTextLinksOnRow(
+  spans: TerminalTextSpan[],
+  buffer: BufferLike,
+  y: number,
+): TerminalTextLink[] {
+  if (spans.length === 0) return [];
+  const line = readLogicalLine(buffer, y);
+  if (line.startY !== y) return [];
+  const text = line.text.replace(/\s+$/u, '');
+  if (text === '') return [];
+  // Span offsets count scalar values; the line's text is indexed by UTF-16 units.
+  const scalars = Array.from(text);
+  const unitOffset = (scalar: number): number =>
+    scalars.slice(0, scalar).reduce((units, char) => units + char.length, 0);
+  const links: TerminalTextLink[] = [];
+  for (const span of spans) {
+    if (span.lineText !== text || span.targets.length === 0 || span.end <= span.start) continue;
+    const range = line.rangeFor(unitOffset(span.start), unitOffset(span.end));
+    if (!range) continue;
+    links.push({ range, targets: span.targets, text: span.targets[0]!.path });
   }
   return links;
 }

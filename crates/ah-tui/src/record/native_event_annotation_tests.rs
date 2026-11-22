@@ -1,0 +1,258 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The annotation stage marks the text of the events the native
+//! session-file watcher parses (`specs/Clickable-Identifiers.md` § "The
+//! annotation stage", CLK-AREQ4, CLK-AREQ9), on both recorder paths:
+//! the direct path (`feed_session_file_event_into_fusion`) and the
+//! passthrough watcher path (`forward_native_watcher_event`), on the
+//! recording and, for passthrough, on the live event stream the WebUI
+//! timeline reads.
+//!
+//! Nothing is mocked: the stage walks a real temporary workspace, the
+//! direct path writes a real AHR that is read back, and the passthrough
+//! path's channels are the real ones the recorder and the event forwarder
+//! hang on.
+use super::{
+    FusionConfig, HashMap, PassthroughFeed, feed_session_file_event_into_fusion,
+    forward_native_watcher_event, fusion_feed_from_session_file_event,
+};
+use ah_agents::{SessionEntryType, SessionFileEvent};
+use ah_core::observed_events::AgentType;
+use ah_recorder::{AhrEvent, AhrReader, AhrWriter, PtyEvent, RecordingSession, WriterConfig};
+use ah_rest_api_contract::link_map::annotated_event_text;
+use ah_rest_api_contract::{SPAN_ACTIVITY, SessionEvent};
+use tokio::sync::mpsc;
+
+/// The cited file, which exists in the workspace, and a path that names none.
+const CITED: &str = "src/foo.rs";
+const MISSING: &str = "src/missing.rs";
+
+fn workspace() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().expect("a temporary workspace");
+    std::fs::create_dir_all(dir.path().join("src")).unwrap();
+    std::fs::write(dir.path().join(CITED), b"pub fn parse() {}\n").unwrap();
+    dir
+}
+
+fn agent_message(content: &str) -> SessionFileEvent {
+    SessionFileEvent::new(
+        "event-1".into(),
+        SessionEntryType::AgentMessage {
+            content: content.into(),
+            is_thinking: false,
+        },
+        0,
+        AgentType::Codex,
+    )
+}
+
+/// The text each `IdentifierSpans` span of `events` marks, with its target key.
+///
+/// A batch names the event it annotates by its timestamp; that event is
+/// looked up in `corpus` (the live sink carries the batches of an event
+/// that reaches the stream by another route).
+fn marks(events: &[SessionEvent], corpus: &[SessionEvent]) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for event in events {
+        let SessionEvent::IdentifierSpans(batch) = event else {
+            continue;
+        };
+        assert_eq!(batch.source, SPAN_ACTIVITY);
+        let text = corpus
+            .iter()
+            .filter(|candidate| candidate.timestamp() == batch.event_timestamp)
+            .find_map(annotated_event_text)
+            .expect("the batch names an event of the stream, by its timestamp");
+        let chars: Vec<char> = text.chars().collect();
+        for span in &batch.spans {
+            let marked: String = chars[span.start as usize..span.end as usize].iter().collect();
+            let key = span.targets.first().map(|t| t.key_str()).unwrap_or_default();
+            out.push((marked, key));
+        }
+    }
+    out
+}
+
+/// Run `message` through the direct path into a real AHR; returns the
+/// recorded events and what the live sink received.
+fn direct_path(
+    workspace: &std::path::Path,
+    with_stage: bool,
+    message: &str,
+) -> (Vec<SessionEvent>, Vec<SessionEvent>) {
+    let tmp = tempfile::tempdir().unwrap();
+    let ahr_path = tmp.path().join("out.ahr");
+    let writer = AhrWriter::create(&ahr_path, WriterConfig::default()).unwrap();
+    let recorder_handle = std::thread::spawn(|| Ok(()));
+    let (tx, rx) = mpsc::unbounded_channel::<PtyEvent>();
+    drop(tx);
+    let killer = Box::new(super::fm1_recorder_fusion_tests::NoopChildKiller)
+        as Box<dyn portable_pty::ChildKiller + Send + Sync>;
+    let mut session = RecordingSession::new(None, recorder_handle, killer, rx, Some(writer), None);
+    session.enable_fusion_buffer(FusionConfig::default());
+    let (sink, mut live) = mpsc::unbounded_channel::<SessionEvent>();
+    if with_stage {
+        let stage = ah_recorder::shared_stage_for_workspace(workspace).expect("a stage");
+        session.set_annotation_stage(stage, 24, 80);
+        session.set_annotation_sink(sink);
+    }
+    let mut tool_names: HashMap<String, String> = HashMap::new();
+    feed_session_file_event_into_fusion(&mut session, &mut tool_names, &agent_message(message));
+    session.flush_fusion_all().expect("flush the fusion buffer");
+    let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+    runtime.block_on(session.finalize()).expect("finalize the recording");
+
+    let recorded = AhrReader::new(&ahr_path)
+        .unwrap()
+        .read_all_events()
+        .unwrap()
+        .into_iter()
+        .filter_map(|event| match event {
+            AhrEvent::AgentEvent { payload, .. } => {
+                serde_json::from_slice::<SessionEvent>(&payload).ok()
+            }
+            _ => None,
+        })
+        .collect();
+    let mut streamed = Vec::new();
+    while let Ok(event) = live.try_recv() {
+        streamed.push(event);
+    }
+    (recorded, streamed)
+}
+
+#[test]
+fn test_direct_path_marks_the_native_message_in_the_recording_and_on_the_live_sink() {
+    let ws = workspace();
+    let message = format!("The parser is defined in {CITED}, not in {MISSING}.");
+    let (recorded, streamed) = direct_path(ws.path(), true, &message);
+    for (name, events) in [("recording", &recorded), ("live sink", &streamed)] {
+        let marked = marks(events, &recorded);
+        assert!(
+            marked
+                .iter()
+                .any(|(text, key)| text == CITED && key == &format!("file:{CITED}")),
+            "the {name} marks {CITED}: {marked:?}"
+        );
+        assert!(
+            !marked.iter().any(|(text, _)| text.contains("missing.rs")),
+            "the {name} does not mark a path that names no file: {marked:?}"
+        );
+    }
+}
+
+/// Negative controls: a message with nothing to mark, and a recording
+/// made without a stage, carry no `IdentifierSpans`.
+#[test]
+fn test_direct_path_writes_no_marks_without_an_identifier_or_a_stage() {
+    let ws = workspace();
+    let (recorded, streamed) = direct_path(ws.path(), true, "Nothing here to mark.");
+    assert!(
+        recorded.iter().any(|e| matches!(e, SessionEvent::Thought(_))),
+        "the message itself is recorded"
+    );
+    assert!(marks(&recorded, &recorded).is_empty() && marks(&streamed, &recorded).is_empty());
+    assert!(
+        !recorded
+            .iter()
+            .chain(&streamed)
+            .any(|e| matches!(e, SessionEvent::IdentifierSpans(_)))
+    );
+
+    let (recorded, _) = direct_path(ws.path(), false, &format!("See {CITED}."));
+    assert!(
+        recorded.iter().any(|e| matches!(e, SessionEvent::Thought(_))),
+        "the message itself is recorded"
+    );
+    assert!(!recorded.iter().any(|e| matches!(e, SessionEvent::IdentifierSpans(_))));
+}
+
+/// Everything one `forward_native_watcher_event` call sent each way.
+struct Forwarded {
+    recorded: Vec<SessionEvent>,
+    live: Vec<SessionEvent>,
+}
+
+async fn passthrough_path(
+    workspace: &std::path::Path,
+    with_stage: bool,
+    message: &str,
+) -> Forwarded {
+    let (feed_tx, mut feed_rx) = mpsc::channel(16);
+    let mut feed = PassthroughFeed::new(feed_tx, None);
+    if with_stage {
+        feed = feed.with_annotation(ah_recorder::shared_stage_for_workspace(workspace));
+    }
+    let (live_tx, mut live_rx) = mpsc::channel::<SessionEvent>(16);
+    let (event, tag, tool_use_id, expects_snapshot) =
+        fusion_feed_from_session_file_event(&agent_message(message), &mut HashMap::new())
+            .expect("a message is fed to the recording");
+    // The REST projection of the same message: what the live sink gets.
+    let api_event = event.clone();
+    assert!(
+        forward_native_watcher_event(
+            &feed,
+            Some(&live_tx),
+            Some(api_event),
+            &event,
+            tag,
+            tool_use_id,
+            expects_snapshot,
+        )
+        .await
+    );
+    drop(feed);
+    drop(live_tx);
+    let mut recorded = Vec::new();
+    while let Some(fed) = feed_rx.recv().await {
+        recorded.push(serde_json::from_slice(&fed.payload).expect("a session event"));
+    }
+    let mut live = Vec::new();
+    while let Some(event) = live_rx.recv().await {
+        live.push(event);
+    }
+    Forwarded { recorded, live }
+}
+
+#[tokio::test]
+async fn test_passthrough_path_marks_the_native_message_in_the_recording_and_on_the_live_stream() {
+    let ws = workspace();
+    let message = format!("The parser is defined in {CITED}, not in {MISSING}.");
+    let forwarded = passthrough_path(ws.path(), true, &message).await;
+    for (name, events) in [
+        ("recording", &forwarded.recorded),
+        ("live stream", &forwarded.live),
+    ] {
+        assert!(
+            matches!(events.first(), Some(SessionEvent::Thought(_))),
+            "the {name} holds the message first, its batches after it"
+        );
+        let marked = marks(events, events);
+        assert!(
+            marked
+                .iter()
+                .any(|(text, key)| text == CITED && key == &format!("file:{CITED}")),
+            "the {name} marks {CITED}: {marked:?}"
+        );
+        assert!(
+            !marked.iter().any(|(text, _)| text.contains("missing.rs")),
+            "the {name} does not mark a path that names no file: {marked:?}"
+        );
+    }
+}
+
+/// Negative controls: nothing to mark, and a feed without a stage.
+#[tokio::test]
+async fn test_passthrough_path_writes_no_marks_without_an_identifier_or_a_stage() {
+    let ws = workspace();
+    for (with_stage, message) in [
+        (true, "Nothing here to mark.".to_string()),
+        (false, format!("See {CITED}.")),
+    ] {
+        let forwarded = passthrough_path(ws.path(), with_stage, &message).await;
+        assert_eq!(forwarded.recorded.len(), 1, "only the message is recorded");
+        assert_eq!(forwarded.live.len(), 1, "only the message is streamed");
+        assert!(matches!(forwarded.recorded[0], SessionEvent::Thought(_)));
+    }
+}

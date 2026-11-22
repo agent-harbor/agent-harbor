@@ -8896,6 +8896,94 @@ fn lock_annotation_stage(
     stage.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// The batches the annotation stage yields for `event` (none when the feed
+/// has no stage): the marks of its text, and the registry changes it reports.
+fn annotation_batches_of(feed: &PassthroughFeed, event: &SessionEvent) -> Vec<SessionEvent> {
+    feed.annotation
+        .as_ref()
+        .map(|stage| lock_annotation_stage(stage).annotate_event(event))
+        .unwrap_or_default()
+}
+
+/// Record annotation `batches` in the passthrough recording. They belong to no
+/// tool call, so they skip the fusion correlation (`tool_use_id: None`, no
+/// snapshot expected). Returns `false` when the recorder has finished and
+/// dropped its receiver.
+async fn feed_annotation_batches(feed: &PassthroughFeed, batches: Vec<SessionEvent>) -> bool {
+    for batch in batches {
+        let payload = match serde_json::to_vec(&batch) {
+            Ok(p) => p,
+            Err(error) => {
+                warn!(%error, "Failed to serialize an annotation batch for passthrough fusion");
+                continue;
+            }
+        };
+        let batch_feed = ah_recorder::passthrough_recorder::SessionEventFeed {
+            tool_use_id: None,
+            event_kind_tag: ah_recorder::format::session_event_kind_tag(&batch),
+            payload,
+            expects_snapshot: false,
+        };
+        if feed.sender.send(batch_feed).await.is_err() {
+            return false;
+        }
+    }
+    true
+}
+
+/// Deliver one event the native session-file watcher parsed: to the live
+/// event sink (`api_event`, the REST/WebUI projection of it, when it is one
+/// to forward) and to the recording (`event`, into the fusion buffer). The
+/// annotation stage marks the text of both, and the batches go right after
+/// the event they annotate on each route (`specs/Clickable-Identifiers.md`
+/// § "The annotation stage", CLK-AREQ4 and CLK-AREQ9: the live stream carries
+/// the marks the recording does). The batches belong to no tool call, so on
+/// the recording they skip the fusion correlation. Returns `false` when the
+/// recorder has finished and dropped its receiver.
+async fn forward_native_watcher_event(
+    feed: &PassthroughFeed,
+    live: Option<&mpsc::Sender<SessionEvent>>,
+    api_event: Option<SessionEvent>,
+    event: &SessionEvent,
+    event_kind_tag: u8,
+    tool_use_id: Option<String>,
+    expects_snapshot: bool,
+) -> bool {
+    if let (Some(tx), Some(api_event)) = (live, api_event) {
+        // The batches name the event they annotate by its timestamp, so they
+        // are computed from the very event that is sent.
+        let batches = annotation_batches_of(feed, &api_event);
+        if tx.send(api_event).await.is_err() {
+            debug!("Passthrough structured-event receiver closed");
+        } else {
+            for batch in batches {
+                if tx.send(batch).await.is_err() {
+                    debug!("Passthrough structured-event receiver closed");
+                    break;
+                }
+            }
+        }
+    }
+    let payload = match serde_json::to_vec(event) {
+        Ok(p) => p,
+        Err(error) => {
+            warn!(%error, "Failed to serialize native session event for passthrough fusion");
+            return true;
+        }
+    };
+    let batches = annotation_batches_of(feed, event);
+    let fed = feed
+        .sender
+        .send(ah_recorder::passthrough_recorder::SessionEventFeed {
+            tool_use_id,
+            event_kind_tag,
+            payload,
+            expects_snapshot,
+        })
+        .await;
+    fed.is_ok() && feed_annotation_batches(feed, batches).await
+}
+
 async fn forward_passthrough_activity(
     feed: &PassthroughFeed,
     events: Option<&mpsc::Sender<SessionEvent>>,
@@ -9954,74 +10042,33 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
                         else {
                             continue;
                         };
-                        if let Some(tx) = &structured_event_tx {
-                            let api_event = should_forward_native_event_to_api(
+                        let api_event = structured_event_tx.as_ref().and_then(|_| {
+                            should_forward_native_event_to_api(
                                 &structured_agent_type,
                                 &ev,
                                 &mut seen_codex_user_messages,
                             )
                             .then(|| api_projector.project(&ev))
-                            .flatten();
-                            if let Some(api_event) = api_event {
-                                debug!(
-                                    event_kind = native_session_entry_kind(&ev.entry_type),
-                                    "Queueing ownership-proven native event for REST/WebUI delivery"
-                                );
-                                if tx.send(api_event).await.is_err() {
-                                    debug!("Passthrough structured-event receiver closed");
-                                }
-                            }
+                            .flatten()
+                        });
+                        if api_event.is_some() {
+                            debug!(
+                                event_kind = native_session_entry_kind(&ev.entry_type),
+                                "Queueing ownership-proven native event for REST/WebUI delivery"
+                            );
                         }
-                        let payload = match serde_json::to_vec(&event) {
-                            Ok(p) => p,
-                            Err(error) => {
-                                warn!(%error, "Failed to serialize native session event for passthrough fusion");
-                                continue;
-                            }
-                        };
-                        // The annotation stage marks the text of this event
-                        // too (`specs/Clickable-Identifiers.md` § "The
-                        // annotation stage"): the batches go right after it, as
-                        // `forward_passthrough_session_event` writes them. They
-                        // belong to no tool call, so they skip the fusion
-                        // correlation.
-                        let batches = feed_tx
-                            .annotation
-                            .as_ref()
-                            .map(|stage| lock_annotation_stage(stage).annotate_event(&event))
-                            .unwrap_or_default();
-                        let feed = ah_recorder::passthrough_recorder::SessionEventFeed {
+                        if !forward_native_watcher_event(
+                            &feed_tx,
+                            structured_event_tx.as_ref(),
+                            api_event,
+                            &event,
+                            tag,
                             tool_use_id,
-                            event_kind_tag: tag,
-                            payload,
                             expects_snapshot,
-                        };
-                        if feed_tx.sender.send(feed).await.is_err() {
+                        )
+                        .await
+                        {
                             // Recorder finished draining and dropped the receiver.
-                            break;
-                        }
-                        let mut recorder_closed = false;
-                        for batch in batches {
-                            let batch_tag = ah_recorder::format::session_event_kind_tag(&batch);
-                            let payload = match serde_json::to_vec(&batch) {
-                                Ok(p) => p,
-                                Err(error) => {
-                                    warn!(%error, "Failed to serialize an annotation batch for passthrough fusion");
-                                    continue;
-                                }
-                            };
-                            let batch_feed = ah_recorder::passthrough_recorder::SessionEventFeed {
-                                tool_use_id: None,
-                                event_kind_tag: batch_tag,
-                                payload,
-                                expects_snapshot: false,
-                            };
-                            if feed_tx.sender.send(batch_feed).await.is_err() {
-                                recorder_closed = true;
-                                break;
-                            }
-                        }
-                        if recorder_closed {
                             break;
                         }
                     }
@@ -22664,3 +22711,6 @@ mod spend_signal_tests {
         assert!(session_event_from_spend_signal(&signal(7)).is_none());
     }
 }
+
+#[cfg(test)]
+mod native_event_annotation_tests;

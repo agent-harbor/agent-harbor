@@ -1,0 +1,50 @@
+#+TITLE: The Agent Activity timeline counts its window in terminal rows but draws multi-row cards, so the cards above the drawn ones cannot be scrolled to
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-22
+  :observed_in: agent-harbor @ 347dcb10d8 (origin/agents)
+  :area: crates/ah-tui/src/view_model/agent_session_model.rs, crates/ah-tui/src/view/agent_session_view.rs, crates/ah-tui/src/agent_session_loop.rs (build_agent_activity_view_model)
+  :END:
+
+* Observed
+
+  =build_agent_activity_view_model= gives the view model =viewport_rows =
+  terminal_rows - 4= and every scroll step counts in activity entries against
+  that number (=max_scroll = len - viewport_rows=, =visible_indices= is
+  =scroll..scroll + viewport_rows=). =render_agent_session= draws the cards
+  of that range bottom-anchored, and a card is at least four rows tall, so it
+  draws only the last few of them. In a 30-row terminal with twelve entries,
+  =max_scroll= is 0, PageUp leaves =scroll= at 0, and the screen keeps showing
+  the same last five cards; the seven older cards are never drawn and no key
+  reaches them. The CLK2 end-to-end matrix hit this: the card that cites
+  =src/foo.rs= was scrolled out by the recorder's own bookkeeping cards that
+  follow it, and PageUp did not bring it back.
+
+* Expected
+
+  =specs/Clickable-Identifiers.md= CLK-AREQ4 requires a mark on the Agent
+  Activity view to be clickable, and CLK-AREQ6 that what is marked matches
+  what is displayed; a mark on a card that no scroll step can display cannot
+  be clicked. Scrolling a timeline should reach every card.
+
+* Evidence
+
+  =tests/e2e-tests/acp-client-runs-scenario/tests/clickable_identifiers_matrix.rs=
+  (log of a failed run: the screen after PageUp is the screen before it). The
+  matrix now shows the Agent Activity view in a window tall enough for every
+  card, which avoids the defect without fixing it.
+
+* Suggested direction
+
+  Count the window in cards the last draw fitted (the renderer knows how many
+  fit and could report it to the view model) and fill the screen with the
+  cards that end at the window's end. A first attempt changed which cards the
+  existing snapshot tests draw when a render follows another at a different
+  size (=agent_activity= =dimmed=, =hero_card=, =command_trace_e2e=), so the
+  snapshots have to be reviewed with the change.
+
+* Related
+
+  - =milestones/2026-11-16-Clickable-Identifiers.milestones.org=, CLK4.

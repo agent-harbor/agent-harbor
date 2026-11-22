@@ -28,7 +28,7 @@ import { isServer } from 'solid-js/web';
 import { createModelSwitchVM, type ModelSwitchVMOptions } from './session-models';
 import type { SearchCompletion } from '@agent-harbor/webui-shared/components/task-details/PageTopBar';
 import { isTerminalStatus } from '@agent-harbor/sse-client';
-import { normalizeLinkSpans } from '@agent-harbor/webui-shared/lib/linkify';
+import { normalizeLinkSpans, normalizeLinkTarget } from '@agent-harbor/webui-shared/lib/linkify';
 import { sessionHandleDisplay } from '@agent-harbor/webui-shared/lib/session-handle';
 import { StatusChipsVM } from '@agent-harbor/webui-shared/viewmodel/status-chips-vm';
 import { ContextBreakdownVM } from '@agent-harbor/webui-shared/viewmodel/context-breakdown-vm';
@@ -41,7 +41,12 @@ import {
   type LinkSpan,
   type LinkTarget,
 } from '@agent-harbor/webui-shared/lib/hit-test';
-import { ApiClientError, isLinkSpansEvent } from '@agent-harbor/rest-client';
+import {
+  ApiClientError,
+  isIdentifierSpansEvent,
+  isLinkSpansEvent,
+} from '@agent-harbor/rest-client';
+import type { TerminalTextSpan } from '@agent-harbor/webui-shared/lib/terminal-links';
 import type {
   BranchMaintenanceStatusResponse,
   StartingPointImageGcStatusResponse,
@@ -294,6 +299,11 @@ import type { SidebarTabId } from '../../components/changes-sidebar/changes-vm';
  * look the way the page they leave does): the Activity or Terminal view they picked and
  * whether the sessions sidebar is open. Pages kept side by side share one of these.
  */
+/** What makes two text-placed terminal marks the same mark. */
+function textSpanKey(span: TerminalTextSpan): string {
+  return `${span.lineText}\u0000${span.start}\u0000${span.end}\u0000${span.targets[0]?.path ?? ''}`;
+}
+
 export interface TaskDetailsViewerState {
   centerViewChoice: [Accessor<CenterView | null>, Setter<CenterView | null>];
   taskListVisible: [Accessor<boolean>, Setter<boolean>];
@@ -856,17 +866,59 @@ export function createTaskDetailsPageVM(
   // subscription lives at the route (not inside TerminalPanel) so spans keep
   // arriving while the user is on the Rich Text view and are ready when they
   // switch to Terminal.
-  const [terminalLinkSpans, setTerminalLinkSpans] = createSignal<LinkSpan[]>([]);
+  //
+  // The stage writes a terminal batch with file marks twice under one
+  // timestamp: as `LinkSpans` (placed by `anchor_byte` or `line`) and as
+  // `IdentifierSpans` (placed by the line's text). A program that scrolls by
+  // region or redraws in place (an agent's TUI) puts a line where neither the
+  // anchor nor the line index names it on this terminal, so a batch that has
+  // an `IdentifierSpans` twin is placed by its text and its `LinkSpans` is
+  // dropped (specs/Clickable-Identifiers.md, "Source-map format").
+  const [terminalLinkBatches, setTerminalLinkBatches] = createSignal<
+    Array<{ timestamp: string; spans: LinkSpan[] }>
+  >([]);
+  const [terminalTextSpans, setTerminalTextSpans] = createSignal<TerminalTextSpan[]>([]);
+  const [terminalTextBatchTimestamps, setTerminalTextBatchTimestamps] = createSignal<string[]>([]);
+  const terminalLinkSpans = createMemo<LinkSpan[]>(() => {
+    const twinned = new Set(terminalTextBatchTimestamps());
+    return terminalLinkBatches()
+      .filter(batch => !twinned.has(batch.timestamp))
+      .flatMap(batch => batch.spans);
+  });
   createEffect(() => {
     if (isServer) return;
     const sessionId = liveFocusedSessionId();
-    setTerminalLinkSpans([]);
+    setTerminalLinkBatches([]);
+    setTerminalTextSpans([]);
+    setTerminalTextBatchTimestamps([]);
     if (!sessionId) return;
     const unsubscribe = services.events(sessionId, event => {
-      if (!isLinkSpansEvent(event) || event.source !== SPAN_TERMINAL) return;
-      const spans = normalizeLinkSpans(event.spans);
-      if (spans.length === 0) return;
-      setTerminalLinkSpans(prev => [...prev, ...spans]);
+      if (isLinkSpansEvent(event) && event.source === SPAN_TERMINAL) {
+        const spans = normalizeLinkSpans(event.spans);
+        if (spans.length === 0) return;
+        setTerminalLinkBatches(prev => [...prev, { timestamp: String(event.timestamp), spans }]);
+      } else if (isIdentifierSpansEvent(event) && event.source === SPAN_TERMINAL) {
+        const lineText = event.line_text ?? '';
+        const placed: TerminalTextSpan[] = [];
+        for (const span of event.spans) {
+          // The terminal panel acts on file marks; other kinds are placed
+          // by the milestones that give them an action.
+          if (span.id_kind !== 'file' || lineText === '') continue;
+          placed.push({
+            lineText,
+            start: span.start,
+            end: span.end,
+            targets: span.targets.map(normalizeLinkTarget),
+          });
+        }
+        setTerminalTextBatchTimestamps(prev => [...prev, String(event.timestamp)]);
+        if (placed.length === 0) return;
+        // A line the stage marks again after it changed repeats its marks.
+        setTerminalTextSpans(prev => {
+          const seen = new Set(prev.map(textSpanKey));
+          return [...prev, ...placed.filter(span => !seen.has(textSpanKey(span)))];
+        });
+      }
     });
     onCleanup(unsubscribe);
   });
@@ -2540,6 +2592,7 @@ export function createTaskDetailsPageVM(
     terminalEnded,
     terminalGrid,
     terminalLinkSpans,
+    terminalTextSpans,
     terminalOpened,
     terminalReadOnly,
     terminalViewerSize,

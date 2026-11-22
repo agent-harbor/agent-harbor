@@ -497,7 +497,14 @@ reader would attach it to the latest card). In a grid `LinkSpans` batch, a mark 
 is one span per row it covers, and a line the recorder did not see start right after a newline (a
 row a TUI addressed by cursor, the second row of a wrapped line) has the `anchor_byte`
 `UNKNOWN_ANCHOR_BYTE` (`u64::MAX`), which maps to no PTY byte, so a viewer places it by its
-`line`.
+`line`. A line also has no anchor when the text its newline-line printed (the stream's text with
+escape sequences, blanks and control characters removed) differs from the text the grid shows on
+it: a program that redraws rows in place, addresses the cursor or scrolls by region (an agent's
+TUI) puts text on grid lines that no newline of the stream corresponds to, and a guessed offset
+would mark whatever line the viewer's terminal has there. Such a line is placed by the text of its
+`IdentifierSpans` batch, which is the only placement that survives a terminal whose scrolling
+differs from the recorder's grid (the xterm.js buffer and the recorder's vt100 grid count lines
+differently under region scrolls, so `line` does not name the same row on both).
 
 **Recorded spans without line text.** A `LinkSpans` batch with no `IdentifierSpans` batch of the
 same `timestamp` (a recording made before the stage, or a stream from an earlier pin's executor) is
@@ -583,7 +590,12 @@ WebAssembly is an alternative, to be adopted only if measured cheaper than the c
   Spans reach the view on the session-event stream unconverted, beside the converted events the
   cards are built from, because that conversion has no form for a span batch.
 - **WebUI xterm.js terminal**: a link provider offers the stage's spans as links, placed on the
-  viewer's own grid by logical-line text; nothing is written into the byte stream.
+  viewer's own grid by logical-line text; nothing is written into the byte stream. The panel reads
+  the terminal `IdentifierSpans` batches of the session-event stream, finds the logical line of its
+  buffer whose text equals the batch's `line_text` (rows joined across soft wraps, trailing blanks
+  removed) and places each span's characters on that line's cells; it recognizes nothing. A
+  `LinkSpans` batch whose `timestamp` an `IdentifierSpans` batch shares is dropped, so a line is
+  never marked twice or on a row its anchor guessed wrong.
 
 #### The WebUI terminal panel
 

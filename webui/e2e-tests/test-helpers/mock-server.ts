@@ -141,6 +141,18 @@ export function getMockApiBaseUrl(): string {
 }
 
 /**
+ * Recorded events pass through JavaScript numbers on their way to the mock
+ * server, and a number above 2^53 loses precision. The only such value a
+ * session event carries is `UNKNOWN_ANCHOR_BYTE` (`u64::MAX`, the `anchor_byte`
+ * of a terminal mark on a line the recorder did not see start after a
+ * newline), which JavaScript prints as 18446744073709552000, a number the
+ * server's `u64` field refuses. Print it back as the value it stands for.
+ */
+export function restoreUnknownAnchorByte(json: string): string {
+  return json.replace(/\b18446744073709552000\b/g, '18446744073709551615');
+}
+
+/**
  * Mock Server Client
  *
  * Main entry point for test setup. Create test contexts with isolated state.
@@ -471,12 +483,14 @@ export class TestContext {
     const response = await this.fetchWithRetry(`${this.baseUrl}/__mock__/push-events`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        org_id: this.tenantId,
-        project_id: this.projectId,
-        session_id: sessionId,
-        events,
-      }),
+      body: restoreUnknownAnchorByte(
+        JSON.stringify({
+          org_id: this.tenantId,
+          project_id: this.projectId,
+          session_id: sessionId,
+          events,
+        }),
+      ),
     });
     if (!response.ok) {
       const errorText = await response.text();

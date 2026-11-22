@@ -4,7 +4,13 @@
 import { describe, expect, it } from 'vitest';
 
 import { SPAN_ACTIVITY, SPAN_TERMINAL, type LinkSpan } from './hit-test';
-import { TerminalAnchorTracker, terminalGridLinksForBufferLine } from './terminal-links';
+import { modelBuffer } from './__fixtures__/model-terminal-buffer';
+import {
+  TerminalAnchorTracker,
+  terminalGridLinksForBufferLine,
+  terminalTextLinksOnRow,
+  type TerminalTextSpan,
+} from './terminal-links';
 
 const enc = new TextEncoder();
 
@@ -142,5 +148,54 @@ describe('terminalGridLinksForBufferLine', () => {
       write(segment, done);
     });
     expect(tracker.lineFor(5005)).toBe(41);
+  });
+});
+
+describe('terminalTextLinksOnRow (marks placed by the text of their line)', () => {
+  const lineText = '• The parser is defined in src/foo.rs, not in src/missing.rs.';
+  const span: TerminalTextSpan = {
+    lineText,
+    start: 27,
+    end: 37,
+    targets: [{ path: 'src/foo.rs' }],
+  };
+
+  it('places the mark on the row that shows the line, wherever that row is', () => {
+    // The recorder's grid held this line far lower; only its text names it.
+    for (const rows of [
+      [
+        { text: 'banner', cols: 100 },
+        { text: lineText, cols: 100 },
+      ],
+      [
+        { text: 'a', cols: 100 },
+        { text: 'b', cols: 100 },
+        { text: 'c', cols: 100 },
+        { text: lineText, cols: 100 },
+      ],
+    ]) {
+      const buffer = modelBuffer(rows);
+      const y = rows.length - 1;
+      const links = terminalTextLinksOnRow([span], buffer, y);
+      expect(links).toHaveLength(1);
+      expect(links[0]!.text).toBe('src/foo.rs');
+      // 1-based inclusive cells: columns 28..37 of the row.
+      expect(links[0]!.range).toEqual({ start: { x: 28, y: y + 1 }, end: { x: 37, y: y + 1 } });
+    }
+  });
+
+  it('places a mark on a line that wraps, once, from its first row', () => {
+    const buffer = modelBuffer([{ text: lineText, cols: 30 }]);
+    expect(terminalTextLinksOnRow([span], buffer, 1)).toEqual([]);
+    const links = terminalTextLinksOnRow([span], buffer, 0);
+    expect(links).toHaveLength(1);
+    expect(links[0]!.range.start.y).toBe(1);
+    expect(links[0]!.range.end.y).toBe(2);
+  });
+
+  it('places nothing on a line whose text no span was made for (negative control)', () => {
+    const buffer = modelBuffer([{ text: 'see src/foo.rs here', cols: 100 }]);
+    expect(terminalTextLinksOnRow([span], buffer, 0)).toEqual([]);
+    expect(terminalTextLinksOnRow([], modelBuffer([{ text: lineText, cols: 100 }]), 0)).toEqual([]);
   });
 });

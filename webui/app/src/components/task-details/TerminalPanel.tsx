@@ -67,6 +67,8 @@ import type {
 import {
   TerminalAnchorTracker,
   terminalGridLinksForBufferLine,
+  terminalTextLinksOnRow,
+  type TerminalTextSpan,
 } from '@agent-harbor/webui-shared/lib/terminal-links';
 import {
   LocalEchoPredictor,
@@ -205,6 +207,13 @@ export interface TerminalPanelProps {
    * grid by `anchor_byte`; it never detects paths itself (FM4 / M8 deferral).
    */
   spans?: LinkSpan[];
+  /**
+   * The stage's marks on logical lines of the agent's terminal, placed on
+   * the grid by the text of the line (`IdentifierSpans` of the terminal
+   * source). Preferred over `spans` for a batch that has both, because the
+   * text names the line wherever the terminal put it.
+   */
+  textSpans?: TerminalTextSpan[];
   /**
    * Opens a resolved file link in the files/diff sidebar. Reuses the M6
    * sidebar-open path (the same `createFileLinkOpener` handler the activity
@@ -633,9 +642,11 @@ export function TerminalPanel(props: TerminalPanelProps): JSX.Element {
       // span. Links are only ever an overlay: nothing here writes to the
       // terminal (TLINK-AREQ8). Real xterm exposes `registerLinkProvider`;
       // test mocks may not.
-      const spanLinksOn = (absoluteLine: number): ResolvedTerminalLink[] =>
-        terminalGridLinksForBufferLine(props.spans ?? [], absoluteLine, anchorByte =>
-          anchorTracker.lineFor(anchorByte),
+      const spanLinksOn = (absoluteLine: number): ResolvedTerminalLink[] => {
+        const placedByPosition: ResolvedTerminalLink[] = terminalGridLinksForBufferLine(
+          props.spans ?? [],
+          absoluteLine,
+          anchorByte => anchorTracker.lineFor(anchorByte),
         ).map(link => ({
           range: {
             start: { x: link.startCol, y: absoluteLine + 1 },
@@ -644,6 +655,19 @@ export function TerminalPanel(props: TerminalPanelProps): JSX.Element {
           text: link.text,
           action: { kind: 'file', targets: link.targets },
         }));
+        const buffer = term.buffer?.active;
+        const placedByText: ResolvedTerminalLink[] =
+          buffer && typeof buffer.getLine === 'function' && typeof buffer.length === 'number'
+            ? terminalTextLinksOnRow(props.textSpans ?? [], buffer as BufferLike, absoluteLine).map(
+                link => ({
+                  range: link.range,
+                  text: link.text,
+                  action: { kind: 'file', targets: link.targets },
+                }),
+              )
+            : [];
+        return [...placedByPosition, ...placedByText];
+      };
       // The buffer xterm shows now — main or alternate screen (TLINK-AREQ7).
       const activeBuffer = (): BufferLike | undefined => {
         const active = term.buffer?.active;

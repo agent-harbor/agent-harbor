@@ -58,10 +58,15 @@ use tui_testing::TestedTerminalProgram;
 /// The recorder's (and viewer's) terminal size.
 const COLS: u16 = 100;
 const ROWS: u16 = 30;
+/// The window of the Agent Activity view: tall enough for every card of the
+/// recording, which is a dozen cards of up to five rows each.
+const ACTIVITY_ROWS: u16 = 90;
 /// The workspace file the agent cites.
 const CITED: &str = "src/foo.rs";
 /// A path the agent cites that names no file.
 const MISSING: &str = "src/missing.rs";
+/// Text of the last card the Agent Activity view shows for a recording.
+const LAST_CARD: &str = "TurnEnded";
 /// What `src/foo.rs` holds: shown once a click opened the file.
 const FOO_CONTENT: &str = "PARSER-DEFINED-IN-FOO";
 
@@ -218,6 +223,15 @@ async fn click_in_session_viewer(
     ahr: &Path,
     log: &mut TestLog,
 ) -> Result<()> {
+    // The Agent Activity view holds the whole recorded timeline only when its
+    // window is tall enough for every card (a card is several rows tall and
+    // the view keeps the newest in view), so it is shown in a tall window;
+    // the native view is the agent's own screen size.
+    let rows = if view == "activity" {
+        ACTIVITY_ROWS
+    } else {
+        ROWS
+    };
     let mut runner = TestedTerminalProgram::new(viewer.to_string_lossy().into_owned())
         .arg("--view")
         .arg(view)
@@ -228,9 +242,9 @@ async fn click_in_session_viewer(
         .arg("--cols")
         .arg(COLS.to_string())
         .arg("--rows")
-        .arg(ROWS.to_string())
+        .arg(rows.to_string())
         .width(COLS)
-        .height(ROWS)
+        .height(rows)
         .spawn()
         .await
         .context("spawn the session viewer")?;
@@ -239,6 +253,9 @@ async fn click_in_session_viewer(
             .wait_for_text(CITED, Duration::from_secs(30))
             .await
             .context("the citation is on screen")?;
+        if view == "activity" {
+            wait_for_settled_view(&mut runner, log).await?;
+        }
         log.line(format!(
             "[{view}] screen before the click:\n{}",
             runner.screen_text()
@@ -255,6 +272,34 @@ async fn click_in_session_viewer(
     // Quit the viewer; the runner reaps its PTY child when dropped.
     let _ = runner.send("q").await;
     outcome
+}
+
+/// The Agent Activity view turns the recording's events into cards one frame
+/// at a time and keeps the newest card in view, so the card that cites the
+/// path scrolls up as the later cards arrive (the recorder's own bookkeeping
+/// events follow the agent's answer). A click on the citation before the
+/// replay has settled lands on a card that has moved. Wait until the last
+/// recorded card is shown and the screen has stopped changing, then check the
+/// citation is on the settled screen; the click then lands where it was
+/// found.
+async fn wait_for_settled_view(
+    runner: &mut tui_testing::TuiTestRunner,
+    log: &mut TestLog,
+) -> Result<()> {
+    // The last card of every recording is the turn-ended notice.
+    runner
+        .wait_for_text(LAST_CARD, Duration::from_secs(30))
+        .await
+        .context("the replay reached its last card")?;
+    runner.wait_for_render(2_000, 300).await.context("the replay settled")?;
+    if runner.find_text(CITED).is_none() {
+        log.line(format!(
+            "[activity] settled screen:\n{}",
+            runner.screen_text()
+        ));
+        anyhow::bail!("the citation is not on the settled Agent Activity screen");
+    }
+    Ok(())
 }
 
 /// Run the WebUI half: the Playwright spec over the recorded session. Returns
@@ -279,6 +324,9 @@ fn run_webui_surfaces(
             "results": results,
         }))?,
     )?;
+    if let Some(dir) = log.path.parent() {
+        let _ = std::fs::copy(&bundle, dir.join("last-recorded-session.json"));
+    }
     let output_log = scratch.join("webui-test.log");
     let output = std::fs::File::create(&output_log)?;
     let mut child = std::process::Command::new("just")
@@ -385,6 +433,15 @@ async fn e2e_file_path_click_still_opens_on_every_surface() -> Result<()> {
     );
 
     // The recording carries the stage's marks.
+    // Keep what the surfaces are shown beside the log, to replay the
+    // surfaces without running the agent again.
+    if let Some(dir) = log.path.parent() {
+        let kept = dir.join(format!(
+            "{}.session.ahr",
+            log.path.file_stem().and_then(|s| s.to_str()).unwrap_or("run")
+        ));
+        let _ = std::fs::copy(&ahr, kept);
+    }
     let recording = read_recording(&ahr)?;
     log.line(format!("recorded events:\n{:#?}", recording.events));
     check_recorded_marks(&recording).with_context(|| log.hint())?;
