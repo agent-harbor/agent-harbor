@@ -1053,6 +1053,30 @@ jobs:
           echo "=== Disk space after reclamation ==="
           df -h / /nix 2>/dev/null || df -h . || true
 
+      # Keep this job's Nix outputs rooted from the step that builds them to
+      # the last step that stages them. Each recipe otherwise roots its output
+      # only until it exits (scripts/lib/nix-gc-roots.sh), and the m3 runners
+      # share one store whose auto-GC runs whenever any job needs space: dry
+      # run 44885723023 lost the onnxruntime-portable that "Build Electron App"
+      # built and rebuilt it in "Package CLI tarball" for 38 minutes. The
+      # directory is under the checkout, which the Nix daemon can resolve, and
+      # is removed by the job's last step. Pinned by tests/nix_gc_roots_test.py.
+      - name: Hold Nix GC roots for the job
+        shell: bash
+        run: |
+          set -euo pipefail
+          # A symlinked `target` would put the roots, and the last step's
+          # `rm -rf`, outside the checkout.
+          if [[ -L "$GITHUB_WORKSPACE/target" ]]; then
+            echo "::error::$GITHUB_WORKSPACE/target is a symlink" >&2
+            exit 1
+          fi
+          roots="$GITHUB_WORKSPACE/target/ah-job-nix-gc-roots"
+          rm -rf -- "${roots:?}"
+          mkdir -p -- "$roots"
+          roots="$(cd "$roots" && pwd -P)"
+          echo "AH_NIX_JOB_GC_ROOTS_DIR=$roots" >> "$GITHUB_ENV"
+
       # Prepare the Developer ID Application certificate in two forms:
       #   - a PEM bundle for rcodesign (used for the host app and DMG)
       #   - a temporary keychain entry for Apple's codesign (used for the
@@ -1593,6 +1617,25 @@ jobs:
           # Remove provisioning profiles (may not exist if secrets weren't configured)
           rm -f ~/Library/Developer/Xcode/UserData/Provisioning\ Profiles/AgentHarbor.provisionprofile || true
           rm -f ~/Library/Developer/Xcode/UserData/Provisioning\ Profiles/AgentHarborFS.provisionprofile || true
+
+      # Drop the roots "Hold Nix GC roots for the job" made, so the outputs are
+      # collectable once the job is over. Always, so a failed or cancelled job
+      # does not pin them on the shared m3 store.
+      - name: Release the job's Nix GC roots
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          roots="${AH_NIX_JOB_GC_ROOTS_DIR:-}"
+          [[ -n "$roots" ]] || exit 0
+          # Remove only the directory the hold step created, never a value some
+          # later step wrote to GITHUB_ENV.
+          expected="$(cd "$GITHUB_WORKSPACE" && pwd -P)/target/ah-job-nix-gc-roots"
+          if [[ "$roots" != "$expected" ]]; then
+            echo "::error::AH_NIX_JOB_GC_ROOTS_DIR is $roots, expected $expected; not removing it" >&2
+            exit 1
+          fi
+          rm -rf -- "${roots:?}"
 
   # --------------------------------------------------------------------------
   # Windows Electron installers (.exe NSIS + .msi)
