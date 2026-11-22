@@ -605,11 +605,10 @@
 *** Verification
     - test_name: vuc_t1_baseline_reproduces_f8
       description: Reproduces the prototypes' baseline (exact-identifier WER 0.49 and recall 0.27 with the on-screen prompt) within the pre-registered spread, and records each surface prompt's own baseline
-      threshold: 40 utterances per context × 3 contexts (call brief, review page, dictation); the on-screen-prompt condition (the review page's own prompt, on the prototypes' own 40 utterances over 10 screens) reproduces F8's exact-identifier WER 0.49 and identifier recall 0.27 within ±0.05 each. Approved 2026-11-22 by Zahary Karadjov
       status: pending
 
 *** Outstanding Tasks
-    - [X] Pre-register the threshold in this file before the run; the operator approves it
+    - [ ] Pre-register the threshold in this file before the run; the operator approves it
 
 ** VUC-T2: Strategy 1: vocabulary matching (Voice-Transcription.md)
    :PROPERTIES:
@@ -741,11 +740,10 @@
 *** Verification
     - test_name: vuc_r3_answer_pattern_accuracy
       description: On a scripted corpus read through T1's STT: the share parsed right and the rounds to OK
-      threshold: on about 100 scripted answers covering every form, read through T1's STT, at least 90 % parsed right and a median of at most 1 round to OK; the parser's accuracy on the scripted text is reported beside it as the upper bound and does not replace it. Approved 2026-11-22 by Zahary Karadjov
       status: pending
 
 *** Outstanding Tasks
-    - [X] Pre-register the threshold in this file before the run; the operator approves it
+    - [ ] Pre-register the threshold in this file before the run; the operator approves it
 
 ** VUC-R4: Model fallback for answers (Voice-Read-Back.md)
    :PROPERTIES:
