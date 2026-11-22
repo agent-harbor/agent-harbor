@@ -345,6 +345,37 @@ pub trait TargetChannel {
     /// Copy the local file `local` to the absolute path `remote` on the
     /// target (its parent exists), readable by the administrator.
     fn put(&mut self, local: &Path, remote: &str) -> Result<(), DeliveryError>;
+    /// Create (or replace) the file `remote` on the target (its parent
+    /// exists) holding `contents`, readable and writable by the
+    /// administrator only: whatever `remote` named is removed first and the
+    /// file is created new (exclusively, under `umask 077`), so a symbolic
+    /// link left at that path is never followed. The contents travel
+    /// on the channel's standard input, never on a command line, so a
+    /// secret written this way (a session's enrollment payload) is never in
+    /// any process's arguments.
+    fn write(&mut self, contents: &[u8], remote: &str) -> Result<(), DeliveryError>;
+}
+
+/// The SHA-256 of the file `path` on the target, as `sha256:<hex>` (the form
+/// [`ah_cache_algebra::digest::file_address`] gives on the executor), so a
+/// copy is checked where it landed.
+pub fn remote_sha256(target: &mut dyn TargetChannel, path: &str) -> Result<String, DeliveryError> {
+    let digest = target.run(&format!(
+        "set -euo pipefail\nsha256sum {} | cut -d' ' -f1\n",
+        shell_quote(path)
+    ))?;
+    let hex = digest.stdout.trim();
+    if digest.status != 0 || hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(DeliveryError::Channel {
+            target: target.declaration().name.clone(),
+            reason: format!(
+                "sha256sum {path} failed (exit {}): {}",
+                digest.status,
+                last_lines(&format!("{}{}", digest.stdout, digest.stderr), 5)
+            ),
+        });
+    }
+    Ok(format!("sha256:{hex}"))
 }
 
 /// A target reached over SSH: the user logs in with a key and has
@@ -462,14 +493,8 @@ impl TargetChannel for SshTarget {
     fn put(&mut self, local: &Path, remote: &str) -> Result<(), DeliveryError> {
         let file = std::fs::File::open(local)
             .map_err(|error| self.channel_error(format!("{}: {error}", local.display())))?;
-        let mut command = self.ssh();
-        // ssh joins its arguments into one line for the remote login shell:
-        // the inner command is quoted once for `sh -c` and once for that shell.
-        command.arg(format!(
-            "sudo -n sh -c {}",
-            shell_quote(&format!("cat > {}", shell_quote(remote)))
-        ));
-        let output = command
+        let output = self
+            .cat_to(remote, false)
             .stdin(Stdio::from(file))
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -484,6 +509,41 @@ impl TargetChannel for SshTarget {
             )));
         }
         Ok(())
+    }
+
+    fn write(&mut self, contents: &[u8], remote: &str) -> Result<(), DeliveryError> {
+        let output = run_with_stdin(&mut self.cat_to(remote, true), contents)
+            .map_err(|error| self.channel_error(format!("ssh: {error}")))?;
+        if output.status != 0 {
+            return Err(self.channel_error(format!(
+                "writing {remote} failed (exit {}): {}",
+                output.status,
+                output.stderr.trim()
+            )));
+        }
+        Ok(())
+    }
+}
+
+impl SshTarget {
+    /// `ssh … sudo -n sh -c 'cat > remote'`: the command whose standard
+    /// input becomes `remote`. When `private`, whatever `remote` named is
+    /// removed and the file is created owner-only and exclusively
+    /// (`set -C`, POSIX `noclobber`: `O_EXCL`), so root never writes a
+    /// secret through a symbolic link planted in a directory another account
+    /// owns (`/var/lib/ah` belongs to `ah-enroll`).
+    fn cat_to(&self, remote: &str, private: bool) -> Command {
+        let mut command = self.ssh();
+        let quoted = shell_quote(remote);
+        let inner = if private {
+            format!("umask 077 && rm -f -- {quoted} && set -C && cat > {quoted}")
+        } else {
+            format!("cat > {quoted}")
+        };
+        // ssh joins its arguments into one line for the remote login shell:
+        // the inner command is quoted once for `sh -c` and once for that shell.
+        command.arg(format!("sudo -n sh -c {}", shell_quote(&inner)));
+        command
     }
 }
 
@@ -515,6 +575,36 @@ impl TargetChannel for LocalTarget {
             .map_err(|error| DeliveryError::Channel {
                 target: self.declaration.name.clone(),
                 reason: format!("copying {} to {remote}: {error}", local.display()),
+            })
+    }
+
+    fn write(&mut self, contents: &[u8], remote: &str) -> Result<(), DeliveryError> {
+        // The trait's contract: whatever `remote` named goes, and the file is
+        // created new (`create_new` is `O_EXCL`, which never follows a link).
+        match std::fs::remove_file(remote) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                return Err(DeliveryError::Channel {
+                    target: self.declaration.name.clone(),
+                    reason: format!("replacing {remote}: {error}"),
+                });
+            }
+            _ => {}
+        }
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        // Owner-only mode bits exist on Unix only, and this crate is built for
+        // Windows too (where the file keeps the ACL its directory gives it).
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        options
+            .open(remote)
+            .and_then(|mut file| file.write_all(contents))
+            .map_err(|error| DeliveryError::Channel {
+                target: self.declaration.name.clone(),
+                reason: format!("writing {remote}: {error}"),
             })
     }
 }
@@ -670,12 +760,14 @@ pub fn deliver(
         return Err(error);
     }
     // The copy is what is unpacked: its digest is checked on the target.
-    let digest = target.run(&format!(
-        "set -euo pipefail\nsha256sum {} | cut -d' ' -f1\n",
-        shell_quote(&staged)
-    ))?;
-    let found = format!("sha256:{}", digest.stdout.trim());
-    if digest.status != 0 || found != bundle.digest {
+    let found = match remote_sha256(target, &staged) {
+        Ok(found) => found,
+        Err(error) => {
+            let _ = target.run(&cleanup_script(staging));
+            return Err(error);
+        }
+    };
+    if found != bundle.digest {
         let _ = target.run(&cleanup_script(staging));
         return Err(DeliveryError::BundleInvalid {
             reason: format!(

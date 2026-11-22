@@ -2656,7 +2656,7 @@
 
 ** EWS11: Selection and admission counters on the remote proxy (OBS-AREQ17 § 4.9)
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: EWS8
    :complexity: medium
    :requires: os.linux
@@ -2738,11 +2738,11 @@
     slice's review.
     - test_name: test_reset_order_outcomes_partition_the_bindings
       file: crates/llm-api-proxy/tests/remote_selection_counters.rs
-      description: T1 (OBS-AREQ17 item 5): for a recorded binding set made by the real selection, per agent, earliest + blocked + other + not_applicable equals the count of account_bindings_total.
+      description: T1 (OBS-AREQ17 item 5): through the real serve-remote binary, for a recorded binding set (named, session-affinity and unnamed openings), per agent, earliest + blocked + other + not_applicable equals the count of account_bindings_total; with T9 on the live exposition (every registry agent at 0 before a binding).
       status: pending
-      allowed_mocks: none
-      falsifying_mutation: M1, skip the reset-order count on one binding path (named or load_fallback): red
-      vacuity_guard: at least 20 bindings, at least one of each outcome, at least one named and one load_fallback binding
+      allowed_mocks: the loopback provider simulator of tests/support/remote_proxy.rs (no call to a real provider)
+      falsifying_mutation: M1, skip the reset-order count on one binding path (named, or every binding): red
+      vacuity_guard: 24 Claude bindings, of which at least 4 not applicable (named and affinity) and at least one earliest; the outcomes blocked and other are covered by T4
     - test_name: test_reset_order_named_and_affinity_are_never_applicable
       file: crates/llm-api-proxy/tests/remote_selection_counters.rs
       description: T2: a named, a session-affinity, a native-affinity and an associated binding on a fleet where a scored binding would be applicable are each not_applicable.
@@ -2806,9 +2806,9 @@
       allowed_mocks: none
       falsifying_mutation: M10, a session id or model added as a label: red
       vacuity_guard: the fixture's session ids, prompt, model and path appear in the inputs of the openings
-    - test_name: the per-family closed-set tests in remote/observability.rs (unit)
+    - test_name: the_reset_order_family_has_its_closed_set_per_agent
       file: crates/llm-api-proxy/src/remote/observability.rs
-      description: T11: each render function writes its family's # HELP and # TYPE and exactly its closed label set; the pre-existing families are byte-identical.
+      description: T11 (unit; one such test per family as S2 and S3 add them): each render function writes its family's # HELP and # TYPE and exactly its closed label set; every pre-existing line of the exposition is unchanged.
       status: pending
       allowed_mocks: none
       falsifying_mutation: a value renamed or dropped from a closed set: red

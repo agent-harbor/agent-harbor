@@ -315,6 +315,14 @@ pub struct AdmittedSelection {
     /// The closed-state row of every account the gate decided on, as it
     /// stands after the call (`None`: open). The caller stores them.
     pub gate_states: Vec<(String, Option<GateStateRow>)>,
+    /// The concurrency bound each candidate that passed the hard exclusions
+    /// was held to for the first slot, in candidate order: the configured cap,
+    /// or the shipped cap while its gate is unavailable
+    /// ([`crate::admission::concurrency_bound`]; without the admission stage,
+    /// the configured cap). Reported for the proxy's metrics (OBS-AREQ17: the
+    /// reset-order outcome and the per-account cap in force); nothing in the
+    /// selection reads it back.
+    pub bounds: Vec<(String, u32)>,
 }
 
 /// The gate inputs of one account from its account-limits telemetry, and the

@@ -55,6 +55,7 @@
 
 // cspell:ignore AKIANSP noble xvda keygen ahsession
 
+mod nsp10_ec2_support;
 mod nsp7_support;
 
 #[path = "../../ah-cloud-vm/tests/support/mod.rs"]
@@ -75,6 +76,7 @@ use ah_vm::VmCreateOptions;
 use aws_support::{parse_form, requests_for};
 use base64::Engine as _;
 use nsp7_support::*;
+use nsp10_ec2_support::*;
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -83,241 +85,6 @@ use std::time::Duration;
 /// The engine's cache decisions that reuse a carried record instead of
 /// executing the action (as in NSP7's test).
 const REUSED: [&str; 2] = ["cdHit", "cdHybridCutoff"];
-
-/// The account the recording endpoint serves (`Owner=self`).
-const ACCOUNT: &str = "111122223333";
-/// The session image of the negative control.
-const SESSION_IMAGE: &str = "ami-0ahsession20261101";
-/// The plain image the fallback must launch.
-const EXPECTED_PLAIN: &str = "ami-0noble-amd64-20261017";
-
-/// One AMI the endpoint serves.
-#[derive(Clone)]
-struct Ami {
-    id: &'static str,
-    owner: &'static str,
-    name: &'static str,
-    arch: &'static str,
-    created: &'static str,
-    state: &'static str,
-    root_device_type: &'static str,
-    tags: &'static [(&'static str, &'static str)],
-    deprecated: Option<&'static str>,
-}
-
-const fn canonical(
-    id: &'static str,
-    name: &'static str,
-    arch: &'static str,
-    created: &'static str,
-) -> Ami {
-    Ami {
-        id,
-        owner: PLAIN_BASE_OWNER,
-        name,
-        arch,
-        created,
-        state: "available",
-        root_device_type: "ebs",
-        tags: &[],
-        deprecated: None,
-    }
-}
-
-/// Canonical's images in the region, with lookalikes that must not launch:
-/// an older and a deprecated newer one of the series, another architecture,
-/// the minimal flavour, an instance-store build, and an impostor of another
-/// owner with the same name, newest of all.
-fn public_images() -> Vec<Ami> {
-    let mut deprecated = canonical(
-        "ami-0noble-amd64-20261115",
-        "ubuntu/images/hvm-ssd-gp3/ubuntu-noble-24.04-amd64-server-20261115",
-        "x86_64",
-        "2026-11-15T10:00:00.000Z",
-    );
-    deprecated.deprecated = Some("2026-11-20T00:00:00.000Z");
-    let mut instance_store = canonical(
-        "ami-0noble-amd64-instance-store",
-        "ubuntu/images/hvm-ssd-gp3/ubuntu-noble-24.04-amd64-server-20261118",
-        "x86_64",
-        "2026-11-18T10:00:00.000Z",
-    );
-    instance_store.root_device_type = "instance-store";
-    let mut impostor = canonical(
-        "ami-0impostor",
-        "ubuntu/images/hvm-ssd-gp3/ubuntu-noble-24.04-amd64-server-20261120",
-        "x86_64",
-        "2026-11-20T10:00:00.000Z",
-    );
-    impostor.owner = "444455556666";
-    vec![
-        canonical(
-            "ami-0noble-amd64-20260901",
-            "ubuntu/images/hvm-ssd-gp3/ubuntu-noble-24.04-amd64-server-20260901",
-            "x86_64",
-            "2026-09-01T10:00:00.000Z",
-        ),
-        canonical(
-            EXPECTED_PLAIN,
-            "ubuntu/images/hvm-ssd-gp3/ubuntu-noble-24.04-amd64-server-20261017",
-            "x86_64",
-            "2026-10-17T10:00:00.000Z",
-        ),
-        deprecated,
-        canonical(
-            "ami-0noble-arm64-20261118",
-            "ubuntu/images/hvm-ssd-gp3/ubuntu-noble-24.04-arm64-server-20261118",
-            "arm64",
-            "2026-11-18T10:00:00.000Z",
-        ),
-        canonical(
-            "ami-0noble-minimal-20261119",
-            "ubuntu-minimal/images/hvm-ssd-gp3/ubuntu-noble-24.04-amd64-minimal-20261119",
-            "x86_64",
-            "2026-11-19T10:00:00.000Z",
-        ),
-        instance_store,
-        impostor,
-    ]
-}
-
-/// The account's own images: one without an `ah-name` tag (not a session
-/// image), and, with `session_image`, the tagged session base image.
-fn own_images(session_image: bool) -> Vec<Ami> {
-    let mut images = vec![Ami {
-        id: "ami-0self-untagged",
-        owner: ACCOUNT,
-        name: "team-build-box",
-        arch: "x86_64",
-        created: "2026-11-02T10:00:00.000Z",
-        state: "available",
-        root_device_type: "ebs",
-        tags: &[("Name", "team-build-box")],
-        deprecated: None,
-    }];
-    if session_image {
-        images.push(Ami {
-            id: SESSION_IMAGE,
-            owner: ACCOUNT,
-            name: "agent-harbor-base-x86_64-2026.11.01",
-            arch: "x86_64",
-            created: "2026-11-01T10:00:00.000Z",
-            state: "available",
-            root_device_type: "ebs",
-            tags: &[
-                ("ah-name", "agent-harbor-base-x86_64"),
-                ("ah-arch", "x86_64"),
-                ("ah-channel", "stable"),
-                ("ah-version", "2026.11.01"),
-            ],
-            deprecated: None,
-        });
-    }
-    images
-}
-
-/// `name` matches the `DescribeImages` filter value `pattern` (`*` any
-/// run, `?` one character).
-fn glob(pattern: &str, name: &str) -> bool {
-    fn go(p: &[u8], n: &[u8]) -> bool {
-        match (p.first(), n.first()) {
-            (None, None) => true,
-            (Some(b'*'), _) => go(&p[1..], n) || (!n.is_empty() && go(p, &n[1..])),
-            (Some(b'?'), Some(_)) => go(&p[1..], &n[1..]),
-            (Some(a), Some(b)) if a == b => go(&p[1..], &n[1..]),
-            _ => false,
-        }
-    }
-    go(pattern.as_bytes(), name.as_bytes())
-}
-
-/// The images EC2 returns for a parsed `DescribeImages` request.
-fn ec2_filter(images: &[Ami], form: &BTreeMap<String, String>) -> Vec<Ami> {
-    let owners: Vec<String> = (1..)
-        .map_while(|n| form.get(&format!("Owner.{n}")))
-        .map(|o| {
-            if o == "self" {
-                ACCOUNT.to_string()
-            } else {
-                o.clone()
-            }
-        })
-        .collect();
-    let include_deprecated = form.get("IncludeDeprecated").is_some_and(|v| v == "true");
-    let now = chrono::Utc::now();
-    let mut out: Vec<Ami> = images
-        .iter()
-        .filter(|i| owners.is_empty() || owners.iter().any(|o| o == i.owner))
-        .filter(|i| {
-            // Deprecated images: always listed to their owner, to anyone
-            // else only with IncludeDeprecated=true.
-            i.owner == ACCOUNT && owners.iter().any(|o| o == ACCOUNT)
-                || include_deprecated
-                || i.deprecated.is_none_or(|at| {
-                    chrono::DateTime::parse_from_rfc3339(at).expect("fixture time") > now
-                })
-        })
-        .cloned()
-        .collect();
-    for n in 1.. {
-        let Some(name) = form.get(&format!("Filter.{n}.Name")) else {
-            break;
-        };
-        let values: Vec<&str> = (1..)
-            .map_while(|v| form.get(&format!("Filter.{n}.Value.{v}")).map(String::as_str))
-            .collect();
-        out.retain(|i| match name.as_str() {
-            "tag-key" => i.tags.iter().any(|(k, _)| values.contains(k)),
-            "architecture" => values.contains(&i.arch),
-            "name" => values.iter().any(|p| glob(p, i.name)),
-            "state" => values.contains(&i.state),
-            "root-device-type" => values.contains(&i.root_device_type),
-            "virtualization-type" => values.contains(&"hvm"),
-            other => panic!("the recording endpoint does not model filter {other}"),
-        });
-    }
-    out
-}
-
-fn describe_images_xml(images: &[Ami]) -> String {
-    let mut items = String::new();
-    for i in images {
-        let tags: String = i
-            .tags
-            .iter()
-            .map(|(k, v)| format!("<item><key>{k}</key><value>{v}</value></item>"))
-            .collect();
-        let deprecation = i
-            .deprecated
-            .map(|at| format!("<deprecationTime>{at}</deprecationTime>"))
-            .unwrap_or_default();
-        items.push_str(&format!(
-            "<item><imageId>{}</imageId><imageLocation>{}/{}</imageLocation>\
-             <imageState>{}</imageState><imageOwnerId>{}</imageOwnerId><isPublic>{}</isPublic>\
-             <architecture>{}</architecture><imageType>machine</imageType><name>{}</name>\
-             <creationDate>{}</creationDate>{deprecation}<rootDeviceType>{}</rootDeviceType>\
-             <rootDeviceName>/dev/sda1</rootDeviceName><virtualizationType>hvm</virtualizationType>\
-             <tagSet>{tags}</tagSet></item>",
-            i.id,
-            i.owner,
-            i.name,
-            i.state,
-            i.owner,
-            i.owner != ACCOUNT,
-            i.arch,
-            i.name,
-            i.created,
-            i.root_device_type
-        ));
-    }
-    format!(
-        r#"<?xml version="1.0" encoding="UTF-8"?>
-<DescribeImagesResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/">
-  <requestId>59dbff89-35bd-4eac-99ed-be587EXAMPLE</requestId>
-  <imagesSet>{items}</imagesSet>
-</DescribeImagesResponse>"#
-    )
-}
 
 /// What the endpoint knows: the instance it launched and the stand-in VM
 /// booted for it.
@@ -364,36 +131,14 @@ impl RecordingEc2 {
                         note(format!("[nsp10] booting the stand-in instance from the launch's user data ({} bytes)", user_data.len()));
                         state.stand_in = Some(VmProcess::start("nsp10-instance", &user_data, stand_in_port));
                     }
-                    CannedResponse::ok_xml(format!(
-                        r#"<?xml version="1.0" encoding="UTF-8"?>
-<RunInstancesResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/">
-  <reservationId>r-0nsp10</reservationId>
-  <instancesSet><item><instanceId>{id}</instanceId>
-    <instanceState><code>0</code><name>pending</name></instanceState></item></instancesSet>
-</RunInstancesResponse>"#
-                    ))
+                    CannedResponse::ok_xml(run_instances_xml(id))
                 }
                 Some("DescribeInstances") => {
                     let state = state.lock().expect("state");
-                    let item = match &state.instance {
-                        Some((id, image)) => format!(
-                            "<item><instanceId>{id}</instanceId><imageId>{image}</imageId>\
-                             <instanceState><code>16</code><name>running</name></instanceState>\
-                             <architecture>x86_64</architecture>\
-                             <privateIpAddress>10.0.0.5</privateIpAddress><ipAddress>127.0.0.1</ipAddress></item>"
-                        ),
-                        None => String::new(),
-                    };
-                    CannedResponse::ok_xml(format!(
-                        r#"<?xml version="1.0" encoding="UTF-8"?>
-<DescribeInstancesResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/">
-  <reservationSet><item><reservationId>r-0nsp10</reservationId><instancesSet>{item}</instancesSet></item></reservationSet>
-</DescribeInstancesResponse>"#
-                    ))
+                    let listed: Vec<(String, String)> = state.instance.iter().cloned().collect();
+                    CannedResponse::ok_xml(describe_instances_xml(&listed))
                 }
-                Some("TerminateInstances") => CannedResponse::ok_xml(
-                    r#"<?xml version="1.0" encoding="UTF-8"?><TerminateInstancesResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><instancesSet/></TerminateInstancesResponse>"#,
-                ),
+                Some("TerminateInstances") => CannedResponse::ok_xml(TERMINATE_INSTANCES_XML),
                 other => CannedResponse::err(400, format!("unexpected action {other:?}")),
             }
         });
@@ -504,18 +249,6 @@ fn launch(
         started.elapsed()
     ));
     result
-}
-
-fn decoded_user_data(run: &BTreeMap<String, String>) -> String {
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(run.get("UserData").expect("RunInstances carries UserData"))
-        .expect("base64");
-    String::from_utf8(bytes).expect("text")
-}
-
-/// The key field of an OpenSSH public key line.
-fn key_field(line: &str) -> String {
-    line.split_whitespace().nth(1).unwrap_or("").to_string()
 }
 
 /// With no tagged image the launcher requests the plain base image, and the

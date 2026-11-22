@@ -722,6 +722,10 @@ pub struct AdmittedOrder {
     /// The closed-state rows after the decision, by account name (`None`:
     /// open), for the proxy host's in-memory gate state.
     pub gate_states: Vec<(String, Option<GateStateRow>)>,
+    /// The population the weekly reset ordering is measured on, for the
+    /// reset-order outcome of whichever account the opening binds
+    /// ([`ResetOrderFacts::outcome`], OBS-AREQ17). It decides nothing.
+    pub reset_order: ResetOrderFacts,
 }
 
 /// What `rank_candidates` collects beside the order.
@@ -732,6 +736,184 @@ struct RankNotes {
     admission: HashMap<String, SlotAdmission>,
     deferred: Option<AdmissionWait>,
     gate_states: Vec<(String, Option<GateStateRow>)>,
+    reset_order: ResetOrderFacts,
+}
+
+// --- The reset-order outcome of a binding (OBS-AREQ17 § 4.9 item 1, EWS11). ---
+
+/// The least unspent share of its weekly window a candidate must hold to be a
+/// competitor of the reset ordering (`MAS-AREQ7` measure (a): "at least 10%
+/// unspent weekly quota").
+pub const RESET_ORDER_MIN_UNSPENT_SHARE: f64 = 0.10;
+
+/// The rounding a weekly share read from a percentage may carry
+/// ([`reset_competitors`]): far below the 0.01 of one reported percent.
+const RESET_ORDER_SHARE_TOLERANCE: f64 = 1e-9;
+
+/// How far apart two weekly resets must be for the ordering to tell them apart
+/// (`MAS-AREQ7` measure (a): "their weekly resets differ by at least 6 hours").
+pub const RESET_ORDER_MIN_SEPARATION_MS: i64 = 6 * 60 * 60 * 1000;
+
+/// How one new binding stands against the weekly reset ordering
+/// (`ah_llm_proxy_account_reset_order_bindings_total{outcome}`,
+/// `specs/Remote-LLM-Proxy.md` § Selection and admission counters).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ResetOrderOutcome {
+    /// Bound to the competitor with the earliest weekly reset.
+    Earliest,
+    /// Bound elsewhere because admission denied the earliest-reset
+    /// competitor or it was at its concurrency bound (the spill the spec
+    /// allows).
+    Blocked,
+    /// Bound elsewhere with no such refusal: a miss of the ordering.
+    Other,
+    /// Outside the measure: a binding the ordering does not choose (named,
+    /// affinity, associated, only account, switch), or fewer than two
+    /// competitors.
+    NotApplicable,
+}
+
+impl ResetOrderOutcome {
+    /// Every outcome, in exposition order: the closed label set.
+    pub const ALL: [Self; 4] = [
+        Self::Earliest,
+        Self::Blocked,
+        Self::Other,
+        Self::NotApplicable,
+    ];
+
+    /// The `outcome` label.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Earliest => "earliest",
+            Self::Blocked => "blocked",
+            Self::Other => "other",
+            Self::NotApplicable => "not_applicable",
+        }
+    }
+}
+
+impl SelectionReason {
+    /// Whether a binding made for this reason is chosen by the scored
+    /// selection or the load fallback, the bindings `MAS-AREQ7` measure (a)
+    /// covers. A named account, a session or native-session affinity, an
+    /// associated account (`MAS-AREQ4`, `MAS-INV5`), the only account and a
+    /// runtime switch are not: the weekly ordering never chose them. The
+    /// overrides are: the library picks the overridden account among the
+    /// candidates, whether the gate that refused them is the five-hour or the
+    /// weekly one, or every candidate stood at its concurrency bound.
+    pub fn is_ordered_by_selection(self) -> bool {
+        match self {
+            Self::Policy
+            | Self::LoadFallback
+            | Self::FiveHourOverride
+            | Self::WeeklyOverride
+            | Self::CapOverride => true,
+            Self::Named
+            | Self::SessionAffinity
+            | Self::NativeSessionAffinity
+            | Self::AssociatedAccount
+            | Self::OnlyAccount
+            | Self::Switched => false,
+        }
+    }
+}
+
+/// One competitor of the reset ordering at one opening: a candidate that
+/// passed the hard exclusions and holds at least
+/// [`RESET_ORDER_MIN_UNSPENT_SHARE`] of its weekly window.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResetCompetitor {
+    /// The account name.
+    pub name: String,
+    /// When its account-wide weekly window resets (Unix ms).
+    pub reset_at_ms: i64,
+    /// Whether admission denied it, or it was at its concurrency bound, at
+    /// this opening.
+    pub refused: bool,
+}
+
+/// The competitors of the reset ordering at one opening
+/// ([`AdmittedOrder::reset_order`]).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ResetOrderFacts {
+    /// Every competitor, in no particular order.
+    pub competitors: Vec<ResetCompetitor>,
+}
+
+impl ResetOrderFacts {
+    /// The outcome of binding `bound` for `reason`.
+    ///
+    /// The measure applies when the reason is one the selection orders
+    /// ([`SelectionReason::is_ordered_by_selection`]) and some competitor
+    /// resets at least [`RESET_ORDER_MIN_SEPARATION_MS`] after the earliest
+    /// one: two competitors whose resets the ordering can tell apart. A
+    /// competitor within that separation of the earliest reset is not told
+    /// apart from it, so binding any of that leading group is `earliest`; a
+    /// binding outside it is `blocked` when every account of the group was
+    /// refused (by admission or its concurrency bound), and `other` when one
+    /// of them was not.
+    pub fn outcome(&self, bound: &str, reason: SelectionReason) -> ResetOrderOutcome {
+        if !reason.is_ordered_by_selection() {
+            return ResetOrderOutcome::NotApplicable;
+        }
+        let Some(earliest) = self.competitors.iter().map(|c| c.reset_at_ms).min() else {
+            return ResetOrderOutcome::NotApplicable;
+        };
+        let horizon = earliest.saturating_add(RESET_ORDER_MIN_SEPARATION_MS);
+        if !self.competitors.iter().any(|c| c.reset_at_ms >= horizon) {
+            return ResetOrderOutcome::NotApplicable;
+        }
+        let mut leading = self.competitors.iter().filter(|c| c.reset_at_ms < horizon);
+        if leading.clone().any(|c| c.name == bound) {
+            ResetOrderOutcome::Earliest
+        } else if leading.all(|c| c.refused) {
+            ResetOrderOutcome::Blocked
+        } else {
+            ResetOrderOutcome::Other
+        }
+    }
+}
+
+/// The competitors among `permitted` (the candidates the repository policy
+/// permits) at `now`: not held back by the limit book or a known limit,
+/// passing the selection's hard exclusions
+/// ([`ah_credentials::passes_hard_exclusions`]), with a weekly reading that
+/// holds at least [`RESET_ORDER_MIN_UNSPENT_SHARE`] unspent. `refused` is the
+/// admission stage's denial or the concurrency bound the selection applied
+/// (`bounds`, else `default_bound`).
+fn reset_competitors(
+    permitted: &[AccountCandidate],
+    limited: &HashSet<String>,
+    denied: &HashSet<String>,
+    bounds: &HashMap<String, u32>,
+    default_bound: u32,
+    now: DateTime<Utc>,
+) -> ResetOrderFacts {
+    let competitors = permitted
+        .iter()
+        .filter(|candidate| !limited.contains(&candidate.account.name))
+        .filter(|candidate| candidate.limits.limited_until(now).is_none())
+        .filter(|candidate| ah_credentials::passes_hard_exclusions(&candidate.account, now))
+        .filter_map(|candidate| {
+            let expiry = ah_credentials::weekly_expiry(&candidate.limits, now)?;
+            let unspent = expiry.unspent_share?;
+            // The share is `1 - used/100` in binary floating point: a window
+            // reported 90% used reads 0.09999999999999998, and the measure
+            // means it to hold exactly 10%.
+            if unspent + RESET_ORDER_SHARE_TOLERANCE < RESET_ORDER_MIN_UNSPENT_SHARE {
+                return None;
+            }
+            let name = &candidate.account.name;
+            let bound = bounds.get(name).copied().unwrap_or(default_bound);
+            Some(ResetCompetitor {
+                name: name.clone(),
+                reset_at_ms: expiry.reset_at_ms,
+                refused: denied.contains(name) || candidate.concurrent_sessions >= bound,
+            })
+        })
+        .collect();
+    ResetOrderFacts { competitors }
 }
 
 /// How one capture session came to be bound to its account, as the
@@ -748,6 +930,10 @@ pub struct BindingDecision {
     pub reset_ordering_decided: bool,
     /// The account's weekly window at the binding.
     pub weekly_expiry: Option<ah_account_limits::WeeklyExpiry>,
+    /// How the binding stands against the weekly reset ordering
+    /// ([`ResetOrderFacts::outcome`]); `NotApplicable` unless the ranking
+    /// that produced it measured it ([`Self::with_reset_order`]).
+    pub reset_order: ResetOrderOutcome,
 }
 
 impl BindingDecision {
@@ -757,6 +943,16 @@ impl BindingDecision {
             reason: ranked.reason,
             reset_ordering_decided: ranked.reset_ordering_decided,
             weekly_expiry: ranked.weekly_expiry,
+            reset_order: ResetOrderOutcome::NotApplicable,
+        }
+    }
+
+    /// The decision of binding `ranked`, with its reset-order outcome among
+    /// `facts` (the opening's [`AdmittedOrder::reset_order`]).
+    pub fn of_admitted(ranked: &RankedAccount, facts: &ResetOrderFacts) -> Self {
+        Self {
+            reset_order: facts.outcome(&ranked.name, ranked.reason),
+            ..Self::of(ranked)
         }
     }
 
@@ -770,6 +966,7 @@ impl BindingDecision {
             reason,
             reset_ordering_decided: false,
             weekly_expiry,
+            reset_order: ResetOrderOutcome::NotApplicable,
         }
     }
 
@@ -941,6 +1138,7 @@ fn explain(
         ranked,
         deferred: notes.deferred,
         gate_states: notes.gate_states,
+        reset_order: notes.reset_order,
     })
 }
 
@@ -1099,6 +1297,9 @@ fn rank_candidates(
         place_hints(&mut order, &denied);
         hints_placed = true;
     }
+    // The concurrency bound the first pass held each candidate to, for the
+    // reset-order facts (reported by the library, never applied here).
+    let mut bounds: HashMap<String, u32> = HashMap::new();
     let mut first_pass = true;
     let mut admitted_any = false;
     while !pool.is_empty() {
@@ -1133,6 +1334,7 @@ fn rank_candidates(
                 // opening's snapshot; later passes repeat it on fewer.
                 if first_pass {
                     denied.extend(selection.denied.iter().map(|(name, _)| name.clone()));
+                    bounds.extend(selection.bounds.iter().cloned());
                     notes.gate_states = selection.gate_states.clone();
                 }
                 if !hints_placed {
@@ -1215,6 +1417,17 @@ fn rank_candidates(
     if !hints_placed {
         place_hints(&mut order, &denied);
     }
+
+    // The reset ordering's population at this opening (OBS-AREQ17): read
+    // from what the passes above decided, changing none of it.
+    notes.reset_order = reset_competitors(
+        &permitted,
+        inputs.limited,
+        &denied,
+        &bounds,
+        inputs.weights.max_concurrent_per_account,
+        inputs.now,
+    );
 
     // What the scored selection excluded (at the cap, backed off, limited).
     // An account the gate denied is not among them (`MAS-INV2`): it is

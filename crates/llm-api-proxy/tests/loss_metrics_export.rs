@@ -259,6 +259,8 @@ fn exposition(loss: LossStatus, accounts: Vec<AccountStatus>, now_ms: i64) -> St
         // render nothing, so the ULL families are read unchanged.
         cold_cache_loss: Default::default(),
         loss,
+        // EWS11's selection counters: not under test here.
+        selection: Default::default(),
     })
 }
 
