@@ -144,7 +144,7 @@ pub enum KeyHandoffError {
 /// process then holds no key, and its opens of an encrypted file fail
 /// clearly ([`crate::Error::EncryptedWithoutKey`]).
 pub fn install_inherited_daemon_database_key() -> Result<Option<PathBuf>, KeyHandoffError> {
-    let Some(value) = std::env::var_os(DAEMON_DB_KEY_FD_ENV) else {
+    let Some(value) = ah_proc_contain::server_secrets::var_os(DAEMON_DB_KEY_FD_ENV) else {
         return Ok(None);
     };
     // At process start, before other threads exist (the documented

@@ -132,12 +132,10 @@ pub const CHILD_NEEDS_ENV_VARS: &[(&str, &str)] = &[
     // The operator's telemetry vendors' keys (the presets'). The exporters of
     // what a server launches read them from their own environment: the session's
     // `ah`, its recorder and its `llm-api-proxy` processes, whose table names the
-    // variables and which inherit them from the server
-    // (specs/OpenTelemetry-Observability-Export.md § "Exporter Lifecycle"), so
-    // removing them here would end every session's export. The agent itself
-    // exports nothing and needs none; cutting them from its environment, where a
-    // nested `ah` it starts may still need them, is OpenTelemetry export M8 (issue
-    // 2026-11-12-an-agent-inherits-the-operators-telemetry-vendor-keys.org).
+    // variables and which inherit them from the server, so removing them here
+    // would end every session's export. Each place `ah` starts the agent removes
+    // them (specs/OpenTelemetry-Observability-Export.md § "Exporter Lifecycle",
+    // "Vendor credentials stop at the exporters").
     ("DD_API_KEY", "read by the launch's own telemetry exporters"),
     (
         "HONEYCOMB_API_KEY",
@@ -366,6 +364,261 @@ pub fn scrub_tokio(command: &mut tokio::process::Command) {
     }
 }
 
+/// A test's own switch, which guards nothing of a server's: a name with the
+/// word `TEST` or `TESTS` in it (`AH_TEST_HOME`,
+/// `_AH_ALLOW_REAL_CREDENTIAL_STORE_IN_TEST`). A word, not a substring: an
+/// `AH_LATEST_TOKEN` would be a server's secret like any other.
+/// [`take_at_server_start`] leaves these where they are, and the source scans
+/// do not ask for them.
+pub fn is_test_switch(name: &str) -> bool {
+    name.split('_')
+        .any(|word| word.eq_ignore_ascii_case("TEST") || word.eq_ignore_ascii_case("TESTS"))
+}
+
+/// The values [`take_at_server_start`] took out of this process's environment,
+/// as (name, value). Set once; unset in every process that is not a server, and
+/// in a server that left its secrets in place.
+static TAKEN: std::sync::OnceLock<Vec<(OsString, OsString)>> = std::sync::OnceLock::new();
+
+/// Read a variable the way [`std::env::var`] does, except that a server secret
+/// [`take_at_server_start`] took out of the environment is answered from what it
+/// took. Every read of a server secret goes through this or [`var_os`]: in a
+/// server the variable is gone by the time anything reads it lazily, and in any
+/// other process this is [`std::env::var`]. The source scan in this file's tests
+/// refuses a direct read.
+pub fn var(name: impl AsRef<std::ffi::OsStr>) -> Result<String, std::env::VarError> {
+    match var_os(name) {
+        Some(value) => value.into_string().map_err(std::env::VarError::NotUnicode),
+        None => Err(std::env::VarError::NotPresent),
+    }
+}
+
+/// [`var`] for a value that need not be Unicode: [`std::env::var_os`], or what
+/// [`take_at_server_start`] took.
+pub fn var_os(name: impl AsRef<std::ffi::OsStr>) -> Option<OsString> {
+    let name = name.as_ref();
+    TAKEN
+        .get()
+        .and_then(|taken| taken.iter().find(|(held, _)| held == name))
+        .map(|(_, value)| value.clone())
+        .or_else(|| std::env::var_os(name))
+}
+
+/// What [`take_at_server_start`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StartRemoval {
+    /// The secrets set at start-up are out of the environment and out of the
+    /// memory `/proc/<pid>/environ` reads; [`var`] answers them. `names` counts
+    /// them.
+    Removed {
+        /// How many variables were taken.
+        names: usize,
+    },
+    /// No server secret was set.
+    NothingToRemove,
+    /// The secrets stay in the environment, for `reason`, which was reported.
+    /// Every launch site still removes them ([`scrub_std`], [`scrub_tokio`]).
+    LeftInPlace {
+        /// Why they could not be taken.
+        reason: String,
+    },
+}
+
+/// Take the server's secrets out of its own environment, so that nothing it
+/// starts can inherit one, whichever crate builds the command: every variable
+/// set now that [`is_server_secret`] names, except a test's switches
+/// ([`is_test_switch`]). The values stay readable through [`var`]. On Linux the
+/// value bytes are also overwritten where the process started with them, so
+/// `/proc/<pid>/environ`, which shows that memory and not the current
+/// environment, no longer holds them either.
+///
+/// Call it first thing in a server's `main`, before the async runtime, logging
+/// or anything else starts a thread: changing the environment is sound only
+/// while nothing else can read it (`std::env::remove_var` is `unsafe` for that
+/// reason). It checks: a process with another thread, or whose thread count
+/// cannot be read, keeps its secrets and says why on stderr
+/// ([`StartRemoval::LeftInPlace`]). So does every platform but Linux, where the
+/// count is not read. The per-site scrub stays as the second line in every case.
+///
+/// The live-upgrade successor and a relaunched session do not need the server's
+/// environment: the first is started by the activation command, not by the
+/// server, and the second gets what it needs through
+/// [`crate::launch_secrets`], which reads through [`var`].
+pub fn take_at_server_start() -> StartRemoval {
+    take_at_server_start_reporting(&mut std::io::stderr().lock())
+}
+
+/// [`take_at_server_start`], reporting a secret left in place to `report`
+/// instead of stderr. Logging is not set up this early, so the report is the
+/// only record (specs/Logging-Guidelines.md, "Before logging is initialized").
+pub fn take_at_server_start_reporting(report: &mut dyn std::io::Write) -> StartRemoval {
+    let names: Vec<OsString> = std::env::vars_os()
+        .map(|(name, _)| name)
+        .filter(|name| {
+            let name = name.to_string_lossy();
+            is_server_secret(&name) && !is_test_switch(&name)
+        })
+        .collect();
+    if names.is_empty() {
+        return StartRemoval::NothingToRemove;
+    }
+    let left_in_place = |report: &mut dyn std::io::Write, reason: String| {
+        let _ = writeln!(
+            report,
+            "agent harbor: the server's secrets stay in its environment ({reason}); each \
+             launch still removes them"
+        );
+        StartRemoval::LeftInPlace { reason }
+    };
+    #[cfg(target_os = "linux")]
+    {
+        match start_memory::thread_count_settled() {
+            Ok(1) => {}
+            Ok(threads) => {
+                return left_in_place(report, format!("the process already has {threads} threads"));
+            }
+            Err(error) => {
+                return left_in_place(
+                    report,
+                    format!("its thread count could not be read: {error}"),
+                );
+            }
+        }
+        let taken: Vec<(OsString, OsString)> = names
+            .iter()
+            .filter_map(|name| std::env::var_os(name).map(|value| (name.clone(), value)))
+            .collect();
+        // SAFETY: the process has one thread (checked just above), so nothing
+        // else reads or changes the environment while it is rewritten, and
+        // nothing has started that could.
+        unsafe {
+            start_memory::overwrite_values(&names);
+            for name in &names {
+                std::env::remove_var(name);
+            }
+        }
+        let count = taken.len();
+        // A second call finds nothing to take (the variables are gone), so the
+        // first call's values are the ones kept.
+        let _ = TAKEN.set(taken);
+        StartRemoval::Removed { names: count }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        left_in_place(
+            report,
+            "only on Linux does the server check that it has one thread".to_string(),
+        )
+    }
+}
+
+/// The memory a Linux process's environment lives in.
+#[cfg(target_os = "linux")]
+mod start_memory {
+    use std::ffi::{CStr, OsString};
+    use std::os::unix::ffi::OsStrExt as _;
+
+    unsafe extern "C" {
+        /// The C library's environment: an array of `NAME=value` strings, ended
+        /// by a null pointer. <https://man7.org/linux/man-pages/man7/environ.7.html>
+        static mut environ: *mut *mut libc::c_char;
+    }
+
+    /// How many threads this process has: the entries of `/proc/self/task`
+    /// (<https://man7.org/linux/man-pages/man5/proc_pid_task.5.html>).
+    pub(super) fn thread_count() -> std::io::Result<usize> {
+        let mut count = 0;
+        for entry in std::fs::read_dir("/proc/self/task")? {
+            entry?;
+            count += 1;
+        }
+        Ok(count)
+    }
+
+    /// [`thread_count`], given a moment to fall to one: a thread that has just
+    /// been joined (`ah` parses its command line on a thread of its own before
+    /// this runs) leaves `/proc/self/task` shortly after the join returns, not at
+    /// once. Waits at most about 100 ms, and only while more than one is listed.
+    pub(super) fn thread_count_settled() -> std::io::Result<usize> {
+        let mut count = thread_count()?;
+        for _ in 0..50 {
+            if count == 1 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            count = thread_count()?;
+        }
+        Ok(count)
+    }
+
+    /// Zero the value of each of `names`, in place, wherever this process holds
+    /// it: in the strings the C library's `environ` points to now, and in the
+    /// block the kernel copied the environment into at `execve`, which is what
+    /// `/proc/<pid>/environ` shows whatever the current environment says
+    /// (fields `env_start` and `env_end` of `/proc/self/stat`:
+    /// <https://man7.org/linux/man-pages/man5/proc_pid_stat.5.html>). The two
+    /// are usually the same memory; they differ for a variable set after start.
+    ///
+    /// # Safety
+    ///
+    /// No other thread may exist: the environment is read and written without
+    /// the lock `std::env` takes.
+    pub(super) unsafe fn overwrite_values(names: &[OsString]) {
+        let wanted = |entry: &[u8]| -> Option<usize> {
+            let equals = entry.iter().position(|byte| *byte == b'=')?;
+            names
+                .iter()
+                .any(|name| name.as_bytes() == &entry[..equals])
+                .then_some(equals + 1)
+        };
+        // SAFETY: the caller guarantees one thread. `environ` is a valid,
+        // null-terminated array of valid, NUL-terminated strings, and each is
+        // writable memory this process owns (the start-up block or a string
+        // `setenv` allocated); the write stays inside the string, before its NUL.
+        unsafe {
+            let mut entry = std::ptr::addr_of!(environ).read();
+            while !entry.is_null() && !(*entry).is_null() {
+                let string = *entry;
+                let bytes = CStr::from_ptr(string).to_bytes();
+                if let Some(value_at) = wanted(bytes) {
+                    std::ptr::write_bytes(string.add(value_at), 0, bytes.len() - value_at);
+                }
+                entry = entry.add(1);
+            }
+        }
+        let Some((start, end)) = environment_block() else {
+            return;
+        };
+        // SAFETY: `[start, end)` is the environment block of this process's own
+        // stack, mapped readable and writable for its whole life, and nothing
+        // else touches it (one thread). Each write stays inside one entry.
+        unsafe {
+            let block = std::slice::from_raw_parts_mut(start as *mut u8, end - start);
+            let mut at = 0;
+            while at < block.len() {
+                let length =
+                    block[at..].iter().position(|byte| *byte == 0).unwrap_or(block.len() - at);
+                if let Some(value_at) = wanted(&block[at..at + length]) {
+                    block[at + value_at..at + length].fill(0);
+                }
+                at += length + 1;
+            }
+        }
+    }
+
+    /// `env_start` and `env_end` of `/proc/self/stat`: fields 50 and 51, counted
+    /// from 1, after the command name in parentheses, which may itself hold
+    /// spaces and parentheses (so the split is at the last `)`).
+    fn environment_block() -> Option<(usize, usize)> {
+        let stat = std::fs::read_to_string("/proc/self/stat").ok()?;
+        let fields: Vec<&str> = stat[stat.rfind(')')? + 1..].split_whitespace().collect();
+        // The first field after the name is field 3.
+        let start: usize = fields.get(50 - 3)?.parse().ok()?;
+        let end: usize = fields.get(51 - 3)?.parse().ok()?;
+        (start != 0 && end > start).then_some((start, end))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -526,12 +779,223 @@ mod tests {
         (found, has_platform)
     }
 
-    /// A test's own switch, which guards nothing of a server's: a name with the
-    /// word `TEST` or `TESTS` in it (`AH_TEST_HOME`,
-    /// `_AH_ALLOW_REAL_CREDENTIAL_STORE_IN_TEST`). A word, not a substring: an
-    /// `AH_LATEST_TOKEN` would be a server's secret like any other.
-    fn is_test_switch(name: &str) -> bool {
-        name.split('_').any(|word| word == "TEST" || word == "TESTS")
+    /// Every `const` or `static` string in `text` that holds a variable name, as
+    /// (item, name): how a read names a variable it does not spell out.
+    fn name_items(text: &str, found: &mut std::collections::BTreeMap<String, String>) {
+        for keyword in ["const ", "static "] {
+            for (at, _) in text.match_indices(keyword) {
+                let item = &text[at + keyword.len()..];
+                let Some(colon) = item.find(':') else {
+                    continue;
+                };
+                let label = item[..colon].trim();
+                if label.is_empty() || !label.chars().all(is_name_char) {
+                    continue;
+                }
+                let Some(end) = item.find(';') else { continue };
+                let Some((kind, value)) = item[colon..end].split_once('=') else {
+                    continue;
+                };
+                let value = value.trim();
+                if kind.contains("str")
+                    && value.len() >= 2
+                    && value.starts_with('"')
+                    && value.ends_with('"')
+                {
+                    let name = &value[1..value.len() - 1];
+                    if !name.is_empty() && name.chars().all(is_name_char) {
+                        found.insert(label.to_string(), name.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    /// The server secrets `text` reads straight from the environment, past
+    /// [`var`]: `std::env::var` or `var_os` (any path to it, any spacing) of a
+    /// quoted name or of a `const` holding one (`items`). Not claimed: a name
+    /// held in a local, a parameter or built at run time, which a helper such
+    /// as `nonempty_env(name)` passes on; such a helper reads through [`var`]
+    /// itself.
+    fn direct_secret_reads(
+        text: &str,
+        items: &std::collections::BTreeMap<String, String>,
+    ) -> BTreeSet<String> {
+        let mut reads = BTreeSet::new();
+        for marker in ["env::var(", "env::var_os("] {
+            for (at, _) in text.match_indices(marker) {
+                // `server_secrets::var(` ends in `var(` too, but not `env::var(`.
+                let rest = text[at + marker.len()..].trim_start();
+                let name = if let Some(quoted) = rest.strip_prefix('"') {
+                    quoted.split('"').next().map(str::to_string)
+                } else {
+                    let item: String = rest
+                        .trim_start_matches('&')
+                        .chars()
+                        .take_while(|c| is_name_char(*c) || c.is_ascii_lowercase() || *c == ':')
+                        .collect();
+                    let item = item.rsplit("::").next().unwrap_or("").to_string();
+                    items.get(&item).cloned()
+                };
+                if let Some(name) =
+                    name.filter(|name| is_server_secret(name) && !is_test_switch(name))
+                {
+                    reads.insert(name);
+                }
+            }
+        }
+        reads
+    }
+
+    /// `text` with the body of every `#[cfg(test)] mod name { ... }` blanked,
+    /// wherever it is: code after a test module in the middle of a file is
+    /// production code too. The brace matching skips string and character
+    /// literals well enough for this workspace's sources.
+    fn without_test_modules(text: &str) -> String {
+        let bytes = text.as_bytes();
+        let mut kept = bytes.to_vec();
+        let mut from = 0;
+        while let Some(found) = text[from..].find("#[cfg(test)]") {
+            let start = from + found;
+            let after = text[start + "#[cfg(test)]".len()..].trim_start();
+            let after = after
+                .strip_prefix("pub(crate) ")
+                .or_else(|| after.strip_prefix("pub "))
+                .unwrap_or(after);
+            let Some(rest) = after.strip_prefix("mod ") else {
+                from = start + 1;
+                continue;
+            };
+            let Some(open) = rest.find(['{', ';']).filter(|at| rest.as_bytes()[*at] == b'{') else {
+                from = start + 1;
+                continue;
+            };
+            let mut at = text.len() - rest.len() + open;
+            let (mut depth, mut in_string) = (0usize, false);
+            while at < bytes.len() {
+                match bytes[at] {
+                    b'\\' if in_string => at += 1,
+                    b'"' => in_string = !in_string,
+                    b'\'' if !in_string && bytes.get(at + 2) == Some(&b'\'') => at += 2,
+                    b'{' if !in_string => depth += 1,
+                    b'}' if !in_string => {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+                at += 1;
+            }
+            let end = (at + 1).min(bytes.len());
+            for byte in &mut kept[start..end] {
+                if *byte != b'\n' {
+                    *byte = b' ';
+                }
+            }
+            from = end;
+        }
+        String::from_utf8_lossy(&kept).into_owned()
+    }
+
+    /// Every production source of the workspace's crates, without its test
+    /// modules: (path, text). Not `platform/`'s: its binaries are servers of
+    /// their own that do not take their secrets out of their environment.
+    fn production_sources() -> Vec<(std::path::PathBuf, String)> {
+        fn walk(directory: &Path, found: &mut Vec<(std::path::PathBuf, String)>) {
+            for entry in std::fs::read_dir(directory).expect("read a source directory") {
+                let path = entry.expect("read an entry").path();
+                let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("").to_string();
+                if path.is_dir() {
+                    if name != "tests" && name != "benches" && name != "target" {
+                        walk(&path, found);
+                    }
+                } else if name.ends_with(".rs") && !name.contains("test") {
+                    let source = std::fs::read_to_string(&path).expect("read a source file");
+                    found.push((path, without_test_modules(&source)));
+                }
+            }
+        }
+        let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().expect("the crates directory");
+        let mut found = Vec::new();
+        for entry in std::fs::read_dir(crates).expect("read the crates directory") {
+            let source = entry.expect("read an entry").path().join("src");
+            if source.is_dir() {
+                walk(&source, &mut found);
+            }
+        }
+        found
+    }
+
+    /// A server takes its secrets out of its environment at start-up
+    /// ([`take_at_server_start`]), so a read of one straight from the
+    /// environment afterwards finds nothing: every read goes through [`var`],
+    /// which is the environment everywhere else. This scan is what keeps a new
+    /// lazy reader from silently losing its value in a server.
+    #[test]
+    fn every_server_secret_read_goes_through_the_snapshot() {
+        let sources = production_sources();
+        let mut items = std::collections::BTreeMap::new();
+        for (_, text) in &sources {
+            name_items(text, &mut items);
+        }
+        let mut direct = Vec::new();
+        let mut through_var = 0;
+        for (path, text) in &sources {
+            if path.ends_with("ah-proc-contain/src/server_secrets.rs") {
+                continue;
+            }
+            through_var += text.matches("server_secrets::var").count();
+            for name in direct_secret_reads(text, &items) {
+                direct.push(format!("{}: {name}", path.display()));
+            }
+        }
+        assert!(
+            through_var > 10,
+            "vacuity guard: the scan reads the sources that use the snapshot ({through_var})"
+        );
+        assert!(
+            direct.is_empty(),
+            "read these through ah_proc_contain::server_secrets::var / var_os: {direct:#?}"
+        );
+    }
+
+    /// Each way the read scan claims, and the reads it must not count.
+    #[test]
+    fn the_read_scan_finds_each_direct_read() {
+        let mut items = std::collections::BTreeMap::new();
+        name_items(r#"pub const OUR_NAME: &str = "AH_OUR_TOKEN";"#, &mut items);
+        name_items(r#"const NOT_SECRET: &str = "AH_SESSION_ID";"#, &mut items);
+        for source in [
+            r#"std::env::var("AH_OUR_TOKEN")"#,
+            r#"env::var_os( "AH_OUR_TOKEN" )"#,
+            "std::env::var(\n    \"AH_OUR_TOKEN\",\n)",
+            r#"std::env::var(OUR_NAME)"#,
+            r#"std::env::var_os(&crate::names::OUR_NAME)"#,
+            r#"std::env::var("STRIPE_SECRET_KEY")"#,
+        ] {
+            assert!(!direct_secret_reads(source, &items).is_empty(), "{source}");
+        }
+        // A read after a test module in the middle of a file is still found;
+        // one inside it is not.
+        let file = "fn a() {}\n#[cfg(test)]\nmod tests {\n    fn t() { let _ = '{'; std::env::var(\"AH_IN_TEST_TOKEN\"); }\n}\nfn b() { std::env::var(\"AH_AFTER_TOKEN\"); }\n";
+        let reads = direct_secret_reads(&without_test_modules(file), &items);
+        assert_eq!(
+            reads.into_iter().collect::<Vec<_>>(),
+            ["AH_AFTER_TOKEN"],
+            "{file}"
+        );
+        for source in [
+            r#"ah_proc_contain::server_secrets::var("AH_OUR_TOKEN")"#,
+            r#"server_secrets::var_os(OUR_NAME)"#,
+            r#"std::env::var("AH_SESSION_ID")"#,
+            r#"std::env::var(NOT_SECRET)"#,
+            r#"std::env::var("GH_TOKEN")"#,
+            r#"std::env::var("AH_TEST_DAEMON_DB_KEYING")"#,
+        ] {
+            assert!(direct_secret_reads(source, &items).is_empty(), "{source}");
+        }
     }
 
     #[test]

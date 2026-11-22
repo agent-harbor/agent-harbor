@@ -5170,7 +5170,8 @@ impl AgentStartArgs {
     fn direct_browser_profiles(&self) -> Option<Vec<String>> {
         use ah_rest_server::data_auth::SESSION_TOKEN_ENV;
         if !self.sandbox
-            || std::env::var(SESSION_TOKEN_ENV).is_ok_and(|token| !token.trim().is_empty())
+            || ah_proc_contain::server_secrets::var(SESSION_TOKEN_ENV)
+                .is_ok_and(|token| !token.trim().is_empty())
         {
             return None;
         }
@@ -11483,7 +11484,11 @@ impl AgentStartArgs {
                 // slirp uplink, as a per-port exception. The main REST port
                 // never is (its other routes take the tenant-zero path).
                 let daemon_access = sandbox_daemon_session_access(
-                    std::env::var(ah_rest_server::data_auth::SESSION_TOKEN_ENV).ok().as_deref(),
+                    ah_proc_contain::server_secrets::var(
+                        ah_rest_server::data_auth::SESSION_TOKEN_ENV,
+                    )
+                    .ok()
+                    .as_deref(),
                     std::env::var(ah_rest_server::data_auth::SESSION_URL_ENV).ok().as_deref(),
                     egress_plan.allow_internet,
                 );

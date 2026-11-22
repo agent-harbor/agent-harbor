@@ -330,7 +330,7 @@ pub fn is_oauth_sign_in(
         && kind == Some(ServiceKindArg::OauthSubscription)
         && secret.is_none()
         && secret_file.is_none()
-        && std::env::var("AH_SERVICE_SECRET").map_or(true, |v| v.is_empty())
+        && ah_proc_contain::server_secrets::var("AH_SERVICE_SECRET").map_or(true, |v| v.is_empty())
 }
 
 /// The command line the operator would run, for the "run this in a split"

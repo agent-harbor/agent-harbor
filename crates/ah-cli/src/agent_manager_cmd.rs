@@ -285,7 +285,8 @@ fn require_manager_session(command: &str) -> Result<String> {
                 "{SESSION_ID_ENV} is not set, so this is not a session"
             ))
         })?;
-    if std::env::var(SESSION_TOKEN_ENV).map_or(true, |v| v.trim().is_empty()) {
+    if ah_proc_contain::server_secrets::var(SESSION_TOKEN_ENV).map_or(true, |v| v.trim().is_empty())
+    {
         return Err(refuse(format!(
             "{SESSION_TOKEN_ENV} is not set, so the daemon cannot tell which session this is"
         )));
@@ -309,7 +310,9 @@ enum Daemon {
 
 impl Daemon {
     async fn connect(rest: &RestTargetArgs, config: &Config) -> Result<Self> {
-        let token = std::env::var(SESSION_TOKEN_ENV).ok().filter(|v| !v.trim().is_empty());
+        let token = ah_proc_contain::server_secrets::var(SESSION_TOKEN_ENV)
+            .ok()
+            .filter(|v| !v.trim().is_empty());
         let Some(token) = token else {
             return Ok(Daemon::Rest(Box::new(
                 rest.client_or_observe_local_daemon(config).await?,
