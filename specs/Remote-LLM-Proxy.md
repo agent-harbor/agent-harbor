@@ -673,9 +673,10 @@ for every agent (and, per account, every account) the proxy serves, so that
 a series, once exported, is never removed while the process runs, and the
 counters start again at zero with a restart. The `account` label is written
 exactly as every other `account_*` family writes it, so the families join on
-`(agent, account)`. `agent` is the opening's agent for the binding and admission
-families (as in `account_bindings_total`) and the account's agent for the
-per-account families and `account_limit_events_total`. No label carries a
+`(agent, account)`. `agent` is the bound account's agent for the binding
+families (the agent `account_bindings_total` carries), the opening's agent for
+`admission_decisions_total` (a deferred opening binds no account), and the
+account's agent for the per-account families and `account_limit_events_total`. No label carries a
 session id, prompt, model or path.
 
 - `account_reset_order_bindings_total{agent,outcome}` counts each new binding
@@ -691,13 +692,17 @@ session id, prompt, model or path.
   weekly reset, `blocked` bound elsewhere because admission denied that candidate
   or it was at its concurrency bound (the spill the spec allows), and `other`
   bound elsewhere with no such refusal (a miss). Every other binding is
-  `not_applicable`.
+  `not_applicable`. Candidates whose resets fall within 6 hours of the earliest
+  are not told apart from it: binding any of them is `earliest`, and a binding
+  outside that group is `blocked` only when every one of them was refused. A
+  share read from a percentage holds exactly 10% at 90% used (the comparison
+  allows for the floating-point rounding of `1 - 0.90`).
 - `admission_decisions_total{agent,decision,cause}` counts one decision per
   capture-session opening that reaches the admission stage; runtime switches are
   not openings, and named, affinity and associated bindings are bound without
-  admission (`MAS-INV5`) and not counted. `deferred` is the `409
-  remote_proxy_admission_deferred` answer, with `cause` `five_hour` or `weekly`
-  from its wait. `overridden` is a binding as `five_hour_override` (`cause` the
+  admission (`MAS-INV5`) and not counted. `deferred` is the
+  `409 remote_proxy_admission_deferred` answer, with `cause` `five_hour` or
+  `weekly` from its wait. `overridden` is a binding as `five_hour_override` (`cause` the
   override's window), or a `load_fallback` binding of an account at or above its
   cap, with `cause` `max_concurrent`: the path on which the cap is not enforced.
   `unavailable` is a binding whose account's gate could not decide (`cause` its
@@ -708,8 +713,9 @@ session id, prompt, model or path.
   path produces it yet.
 - `account_max_concurrent_sessions{agent,account}` is the per-account cap in
   force: the bound the admission stage applied at the account's latest selection,
-  else the configured `max-concurrent-per-account`, so `account_live_sessions >
-  on (agent, account) account_max_concurrent_sessions` finds accounts over their cap.
+  else the configured `max-concurrent-per-account`, so
+  `account_live_sessions > on (agent, account) account_max_concurrent_sessions`
+  finds accounts over their cap.
   `account_over_cap_bindings_total{agent,reason}` counts a new binding made while
   the account's live sessions were already at or above that cap, by the binding's
   `reason` (the `account_bindings_total` spelling), which shows how an account

@@ -2539,42 +2539,42 @@
       allowed_mocks: none
       falsifying_mutation: =#[serde(default)]= is removed from =bindings= or =latest_binding=: the old-payload half is red.
       vacuity_guard: the test holds one old-shape and one new-shape fixture per type and asserts both were parsed.
-    - test_bindings_are_accepted_only_from_a_proxy_credential
+    - test_name: test_bindings_are_accepted_only_from_a_proxy_credential
       file: crates/ah-rest-server/tests/account_limits_bindings.rs
       description: A batch carrying =bindings= from a proxy service token with =account-limits:write= is accepted; the same batch from a device credential, a user session or a token without the scope is refused and stores nothing.
       status: pending
       allowed_mocks: none (the real route and credential check)
       falsifying_mutation: the sender check is dropped (any authenticated sender may upload): red.
       vacuity_guard: at least one accepted and three refused senders per run.
-    - test_hub_keeps_one_row_per_account_and_the_newest_wins
+    - test_name: test_hub_keeps_one_row_per_account_and_the_newest_wins
       file: crates/ah-account-limits-hub/tests/latest_binding.rs
       description: Uploads for several accounts in several orders (including a replay of an older =at_ms=) leave exactly one row per account holding the newest record; no history table grows.
       status: pending
       allowed_mocks: none (the real store and migration)
       falsifying_mutation: the oldest wins, or a row is appended per upload: red.
       vacuity_guard: at least three accounts, three uploads each, at least one out of order.
-    - test_answer_carries_latest_binding_only_for_a_bound_account
+    - test_name: test_answer_carries_latest_binding_only_for_a_bound_account
       file: crates/ah-rest-server/tests/account_limits_bindings.rs
       description: The list and the single-account answers carry =latest_binding= for an account with a stored row and omit it for an account never bound; the SSE snapshot event matches the list.
       status: pending
       allowed_mocks: none
       falsifying_mutation: the field is always serialized as null, or served for the wrong account: red.
       vacuity_guard: one bound and one never-bound account in the same answer.
-    - test_mixed_version_matrix_degrades_silently
+    - test_name: test_mixed_version_matrix_degrades_silently
       file: crates/ah-account-limits-hub/tests/binding_version_matrix.rs
       description: New proxy to old hub (the old batch type, unknown field ignored, the rest of the batch stored), old proxy to new hub (no field, nothing stored), new WebUI view model on an old answer (nothing shown), old client on a new answer (field ignored).
       status: pending
       allowed_mocks: the old shapes are the committed pre-change fixtures, not rebuilt from the new types
       falsifying_mutation: =deny_unknown_fields= on the batch type: the new-proxy-to-old-hub row is red.
       vacuity_guard: all four rows run and each asserts the outcome it names.
-    - test_proxy_sends_the_unacknowledged_bindings
+    - test_name: test_proxy_sends_the_unacknowledged_bindings
       file: crates/llm-api-proxy/tests/remote_binding_upload.rs
       description: The proxy host sends the bindings it wrote since the last acknowledged batch, at most one per account, none already acknowledged, and nothing when none is new.
       status: pending
       allowed_mocks: none (the real proxy sender over a fake hub that records batches)
       falsifying_mutation: the sender resends every record on every batch, or sends two for one account: red.
       vacuity_guard: at least two accounts, one acknowledged round, one new record after it.
-    - test_webui_shows_the_ordering_decision_beside_the_weekly_reset
+    - test_name: test_webui_shows_the_ordering_decision_beside_the_weekly_reset
       file: webui/app/src/viewmodel/__tests__/account-limits-vm.test.ts and webui/app/src/components/portal/__tests__/AccountLimitsDashboard.test.tsx
       description: The view model and the dashboard cell show "ordering decided this binding" and its reason next to the weekly reset and the unspent share for an account whose answer carries the field with =reset_ordering_decided= true, show the reason alone when false, and show nothing when the field is absent.
       status: pending
@@ -2598,7 +2598,7 @@
 
 ** EWS11: Selection and admission counters on the remote proxy (OBS-AREQ17 § 4.9)
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: EWS8
    :complexity: medium
    :requires: os.linux
@@ -2680,11 +2680,11 @@
     slice's review.
     - test_name: test_reset_order_outcomes_partition_the_bindings
       file: crates/llm-api-proxy/tests/remote_selection_counters.rs
-      description: T1 (OBS-AREQ17 item 5): for a recorded binding set made by the real selection, per agent, earliest + blocked + other + not_applicable equals the count of account_bindings_total.
+      description: T1 (OBS-AREQ17 item 5): through the real serve-remote binary, for a recorded binding set (named, session-affinity and unnamed openings), per agent, earliest + blocked + other + not_applicable equals the count of account_bindings_total; with T9 on the live exposition (every registry agent at 0 before a binding).
       status: pending
-      allowed_mocks: none
-      falsifying_mutation: M1, skip the reset-order count on one binding path (named or load_fallback): red
-      vacuity_guard: at least 20 bindings, at least one of each outcome, at least one named and one load_fallback binding
+      allowed_mocks: the loopback provider simulator of tests/support/remote_proxy.rs (no call to a real provider)
+      falsifying_mutation: M1, skip the reset-order count on one binding path (named, or every binding): red
+      vacuity_guard: 24 Claude bindings, of which at least 4 not applicable (named and affinity) and at least one earliest; the outcomes blocked and other are covered by T4
     - test_name: test_reset_order_named_and_affinity_are_never_applicable
       file: crates/llm-api-proxy/tests/remote_selection_counters.rs
       description: T2: a named, a session-affinity, a native-affinity and an associated binding on a fleet where a scored binding would be applicable are each not_applicable.
@@ -2748,9 +2748,9 @@
       allowed_mocks: none
       falsifying_mutation: M10, a session id or model added as a label: red
       vacuity_guard: the fixture's session ids, prompt, model and path appear in the inputs of the openings
-    - test_name: the per-family closed-set tests in remote/observability.rs (unit)
+    - test_name: the_reset_order_family_has_its_closed_set_per_agent
       file: crates/llm-api-proxy/src/remote/observability.rs
-      description: T11: each render function writes its family's # HELP and # TYPE and exactly its closed label set; the pre-existing families are byte-identical.
+      description: T11 (unit; one such test per family as S2 and S3 add them): each render function writes its family's # HELP and # TYPE and exactly its closed label set; every pre-existing line of the exposition is unchanged.
       status: pending
       allowed_mocks: none
       falsifying_mutation: a value renamed or dropped from a closed set: red

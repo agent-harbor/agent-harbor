@@ -300,6 +300,30 @@ pub fn score_account(
     score_without_cap(candidate, weights, now, preferred_index, candidate_index)
 }
 
+/// Whether `account` passes the scored selection's hard exclusions at `now`
+/// (the account is active, not in a verification back-off and its credential
+/// not expired): the exclusions every score applies before it reads any
+/// window. Exposed so that the proxy's selection metrics count the same
+/// candidates the selection weighs (OBS-AREQ17, `account_reset_order_bindings_total`);
+/// it decides nothing by itself.
+///
+/// Note: it does not call `HealthTelemetry::should_skip_verification` /
+/// `is_known_expired`, because those consult the wall clock and would make
+/// the selection non-deterministic in tests; the explicit `now` is used
+/// throughout instead.
+pub fn passes_hard_exclusions(account: &Account, now: DateTime<Utc>) -> bool {
+    if account.status != AccountStatus::Active {
+        return false;
+    }
+    if account.telemetry.next_verify_after.is_some_and(|next_after| now < next_after) {
+        return false;
+    }
+    if account.telemetry.expires_at.is_some_and(|expires_at| now >= expires_at) {
+        return false;
+    }
+    true
+}
+
 /// [`score_account`] without its concurrency-cap exclusion: the other hard
 /// exclusions, then the score. The admission-aware selection
 /// ([`select_assignments_admitted`]) applies the cap itself, because which
@@ -312,23 +336,8 @@ fn score_without_cap(
     preferred_index: Option<usize>,
     candidate_index: usize,
 ) -> Option<f64> {
-    // -------- Hard exclusions --------
-    // Note: we DON'T call `HealthTelemetry::should_skip_verification` /
-    // `is_known_expired` here because those consult the wall clock and
-    // would make this function non-deterministic in tests. Use the
-    // explicit `now` parameter throughout instead.
-    if candidate.account.status != AccountStatus::Active {
+    if !passes_hard_exclusions(&candidate.account, now) {
         return None;
-    }
-    if let Some(next_after) = candidate.account.telemetry.next_verify_after {
-        if now < next_after {
-            return None;
-        }
-    }
-    if let Some(expires_at) = candidate.account.telemetry.expires_at {
-        if now >= expires_at {
-            return None;
-        }
     }
 
     // -------- AL48-SEL (account-limits AL52) --------
@@ -962,13 +971,18 @@ fn run_selection(
     // counts for the no-pass rule.
     let preferred_index = Some(rotation.peek_next_index(agent, candidates.len()));
     let mut at_bound: Vec<(usize, f64)> = Vec::new();
+    // The bound each candidate past the hard exclusions was held to: reported
+    // to the caller ([`AdmittedSelection::bounds`]), never read back here.
+    let mut bounds_applied: Vec<(String, u32)> = Vec::new();
     let mut scored: Vec<(usize, f64)> = candidates
         .iter()
         .enumerate()
         .filter_map(|(idx, candidate)| {
             let score = score_without_cap(candidate, weights, now, preferred_index, idx)?;
             let decision = gates[idx].as_ref().map(|gate| gate.decide(now_ms, &cfg));
-            if candidate.concurrent_sessions >= bound_of(decision.as_ref()) {
+            let bound = bound_of(decision.as_ref());
+            bounds_applied.push((candidate.account.name.clone(), bound));
+            if candidate.concurrent_sessions >= bound {
                 // An account held at a limit (FC10) is not a candidate for
                 // stage 2 either.
                 if decision.is_some() && candidates[idx].limits.limited_until(now).is_none() {
@@ -986,6 +1000,7 @@ fn run_selection(
             Some((idx, score + bonus))
         })
         .collect();
+    out.bounds = bounds_applied;
     if scored.is_empty() && at_bound.is_empty() {
         return out;
     }
