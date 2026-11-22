@@ -145,7 +145,7 @@ echo ""
 # 5. Check the install script offers exactly the published nfpm variants.
 # (This check used to assert that install.sh never names agent-harbor-cli.
 # agent-harbor-cli is still published, from packaging/nfpm/agent-harbor-cli.yaml,
-# and the one installer offers it as --variant agent-harbor-cli / --cli-only,
+# and the one installer offers it as --variant agent-harbor-cli,
 # so the check now asserts the installer and the nfpm configs agree instead.)
 echo "--- install script variants ---"
 common_file="$REPO_ROOT/install/lib/common.sh"

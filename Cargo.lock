@@ -524,7 +524,7 @@ dependencies = [
  "core-foundation-sys",
  "ethereum_ssz",
  "ethereum_ssz_derive",
- "fsevent-sys",
+ "fsevent-sys 5.2.0",
  "libc",
  "once_cell",
  "rstest",
@@ -966,9 +966,11 @@ dependencies = [
  "fs2",
  "futures",
  "hex",
+ "inotify",
  "libc",
  "llm-api-proxy",
  "md-5",
+ "notify",
  "prost",
  "regex",
  "reqwest 0.12.28",
@@ -1083,6 +1085,7 @@ name = "ah-approval-surface"
 version = "0.6.17"
 dependencies = [
  "ah-approval-surface",
+ "ah-process-output",
  "async-trait",
  "cc",
  "libc",
@@ -1263,6 +1266,7 @@ dependencies = [
 name = "ah-badge-attribution"
 version = "0.6.17"
 dependencies = [
+ "ah-git-remote-identity",
  "ah-proc-contain",
  "ah-process-output",
  "ah-rest-api-contract",
@@ -2021,6 +2025,7 @@ dependencies = [
  "ah-execution-profiles",
  "ah-fs-snapshots-traits",
  "ah-ipc",
+ "ah-link-surface",
  "ah-llm-cost",
  "ah-local-db",
  "ah-proc-contain",
@@ -2246,6 +2251,10 @@ dependencies = [
  "thiserror 1.0.69",
  "tokio",
 ]
+
+[[package]]
+name = "ah-desktop-focus"
+version = "0.6.17"
 
 [[package]]
 name = "ah-desktop-guiassert"
@@ -2716,12 +2725,14 @@ dependencies = [
  "ah-domain-types",
  "ah-execution-profiles",
  "ah-fs-snapshots-daemon",
+ "ah-local-db",
  "ah-named-starting-points",
  "ah-process-output",
  "ah-project-materializer",
  "ah-repo",
  "ah-rest-api-contract",
  "ah-session-view",
+ "ah-starting-point",
  "ah-test-paths",
  "ci-skip-tracker",
  "nix 0.30.1",
@@ -2732,6 +2743,10 @@ dependencies = [
  "tokio",
  "toml 0.8.2",
 ]
+
+[[package]]
+name = "ah-git-remote-identity"
+version = "0.6.17"
 
 [[package]]
 name = "ah-hang-diag"
@@ -2982,6 +2997,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-link-surface"
+version = "0.6.17"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
 name = "ah-llm-cost"
 version = "0.6.17"
 dependencies = [
@@ -3005,6 +3027,7 @@ name = "ah-llm-traffic"
 version = "0.6.17"
 dependencies = [
  "ah-credentials",
+ "ah-llm-cost",
  "ah-rest-api-contract",
  "chrono",
  "serde",
@@ -3237,6 +3260,7 @@ name = "ah-mcp-connector"
 version = "0.6.17"
 dependencies = [
  "ah-cli",
+ "ah-extensions",
  "ah-local-db",
  "ah-mcp-connector",
  "ah-rest-api-contract",
@@ -3391,11 +3415,15 @@ name = "ah-named-starting-points"
 version = "0.6.17"
 dependencies = [
  "ah-cache-algebra",
+ "ah-cloud-bootstrap",
+ "ah-cloud-vm",
  "ah-config-types",
  "ah-domain-types",
  "ah-process-output",
  "ah-project-materializer",
+ "ah-rest-api-contract",
  "ah-session-view",
+ "ah-vm",
  "hex",
  "jsonschema 0.29.1",
  "nix 0.30.1",
@@ -3507,6 +3535,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-outbound-address"
+version = "0.6.17"
+dependencies = [
+ "serial_test",
+ "url",
+]
+
+[[package]]
 name = "ah-output-guard"
 version = "0.6.17"
 dependencies = [
@@ -3610,6 +3646,7 @@ dependencies = [
  "hmac",
  "jsonschema 0.29.1",
  "ratatui 0.29.0",
+ "regex",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -3937,13 +3974,64 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-repository-fetcher"
+version = "0.6.17"
+dependencies = [
+ "ah-git-remote-identity",
+ "ah-local-db",
+ "ah-outbound-address",
+ "ah-proc-contain",
+ "ah-process-output",
+ "ah-test-process-tree",
+ "anyhow",
+ "async-trait",
+ "chrono",
+ "fs2",
+ "glob",
+ "hex",
+ "libc",
+ "nix 0.30.1",
+ "serial_test",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tokio",
+ "tracing",
+ "url",
+]
+
+[[package]]
+name = "ah-reprobuild-cache"
+version = "0.6.17"
+dependencies = [
+ "ah-cache-algebra",
+ "ah-cloud-bootstrap",
+ "ah-cloud-vm",
+ "ah-domain-types",
+ "ah-named-starting-points",
+ "ah-process-output",
+ "ah-reprobuild-materializer",
+ "ah-vm",
+ "base64 0.22.1",
+ "chrono",
+ "clap",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "url",
+]
+
+[[package]]
 name = "ah-reprobuild-materializer"
 version = "0.6.17"
 dependencies = [
+ "ah-cache-algebra",
  "ah-git-materializer",
+ "ah-named-starting-points",
  "ah-process-output",
  "ah-project-materializer",
  "ah-repo",
+ "ah-session-view",
  "ah-test-paths",
  "serde",
  "serde_json",
@@ -3997,6 +4085,7 @@ dependencies = [
  "ah-client-api",
  "ah-domain-types",
  "ah-rest-api-contract",
+ "ah-rest-client",
  "async-stream",
  "async-trait",
  "axum 0.7.9",
@@ -4006,13 +4095,18 @@ dependencies = [
  "futures",
  "hyper 0.14.32",
  "hyper-rustls 0.24.2",
+ "rcgen",
  "reqwest 0.12.28",
  "rustls 0.21.12",
+ "rustls 0.23.40",
  "rustls-native-certs 0.6.3",
+ "rustls-native-certs 0.8.4",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror 1.0.69",
  "tokio",
+ "tokio-rustls 0.26.4",
  "tokio-stream",
  "tokio-test",
  "tracing",
@@ -4119,6 +4213,7 @@ dependencies = [
  "ah-notification-routing",
  "ah-org-context",
  "ah-otel",
+ "ah-outbound-address",
  "ah-passthrough-protocol",
  "ah-platform-api",
  "ah-plugin-protocol",
@@ -4129,6 +4224,7 @@ dependencies = [
  "ah-recorder",
  "ah-recovery-capability",
  "ah-repo",
+ "ah-repository-fetcher",
  "ah-rest-api-contract",
  "ah-rest-client",
  "ah-rest-mock-client",
@@ -4245,6 +4341,7 @@ dependencies = [
  "utoipa-swagger-ui",
  "uuid",
  "validator 0.20.0",
+ "vt100",
  "which 6.0.3",
  "whoami 2.1.2",
  "windows-sys 0.60.2",
@@ -4413,6 +4510,7 @@ dependencies = [
  "ah-domain-types",
  "ah-local-db",
  "ah-rest-api-contract",
+ "ah-rest-client",
  "ah-scheduled-tasks-parser",
  "async-trait",
  "chrono",
@@ -4536,6 +4634,7 @@ dependencies = [
  "ah-config-types",
  "ah-connectivity",
  "ah-core",
+ "ah-desktop-focus",
  "ah-device-id",
  "ah-domain-types",
  "ah-ipc",
@@ -4600,6 +4699,7 @@ dependencies = [
  "gethostname 0.5.0",
  "orgize",
  "proc-macro2",
+ "proptest",
  "regex",
  "rowan 0.15.18",
  "serde",
@@ -4722,10 +4822,13 @@ dependencies = [
  "chrono",
  "ci-skip-tracker",
  "fs-snapshots-test-harness",
+ "hex",
  "serde",
  "serde_json",
  "serial_test",
+ "sha2 0.10.9",
  "sqlx",
+ "tar",
  "tempfile",
  "thiserror 1.0.69",
  "tokio",
@@ -4957,6 +5060,7 @@ dependencies = [
  "uuid",
  "vt100",
  "which 7.0.3",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -5061,6 +5165,7 @@ dependencies = [
 name = "ah-vault-sync-client"
 version = "0.6.17"
 dependencies = [
+ "ah-rest-client",
  "ah-vault",
  "ah-vault-crypto",
  "axum 0.7.9",
@@ -5256,6 +5361,7 @@ dependencies = [
  "ah-domain-types",
  "ah-process-output",
  "ah-repo",
+ "ah-rest-client",
  "ah-rest-server",
  "ah-starting-point",
  "anyhow",
@@ -10188,6 +10294,15 @@ checksum = "42703706b716c37f96a77aea830392ad231f44c9e9a67872fa5548707e11b11c"
 
 [[package]]
 name = "fsevent-sys"
+version = "4.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "76ee7a02da4d231650c7cea31349b889be2f45ddb3ef3032d2ec8185f6313fd2"
+dependencies = [
+ "libc",
+]
+
+[[package]]
+name = "fsevent-sys"
 version = "5.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e90520699e70a2008360ae6259fa3474a8c14fcf2e6b067c71b58eb6b1f53625"
@@ -14070,6 +14185,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4d3d07927151ff8575b7087f245456e549fea62edf0ec4e565a5ee50c8402bc3"
 dependencies = [
  "bitflags 2.13.0",
+ "fsevent-sys 4.1.0",
  "inotify",
  "kqueue",
  "libc",

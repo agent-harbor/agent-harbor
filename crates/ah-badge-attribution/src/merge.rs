@@ -7,11 +7,12 @@
 //!
 //! At a session's finalization `session_git` hands this module the session
 //! owner's still-open requests (each with the latest head the owner's
-//! sessions saw on it) and each workspace repository. A request is merged
-//! when the commit that decides ([`deciding_commit`]: the default branch of
-//! the remote the request's repository fingerprint names) contains it, by
-//! the first of three checks that holds, with `B` the merge base of the head
-//! `H` and that commit `D`:
+//! sessions saw on it, and the latest base branch a command of theirs named
+//! for it) and each workspace repository. A request is merged when the
+//! commit that decides ([`deciding_commit`]: the request's base branch, else
+//! the default branch, of the remote the request's repository fingerprint
+//! names) contains it, by the first of three checks that holds, with `B` the
+//! merge base of the head `H` and that commit `D`:
 //!
 //! 1. **`ancestor`**: `H` is an ancestor of `D` (a merge commit or a
 //!    fast-forward);
@@ -36,13 +37,15 @@
 //! alone sets `require_forge_verified_commits`.
 //!
 //! **Privacy.** Only blinded fingerprints, object ids and the evidence kind
-//! leave this module; remote names, URLs, branch names and patch ids are
-//! read and dropped.
+//! leave this module; remote names, URLs, branch names (the base branch
+//! included, which comes in with the candidate) and patch ids are read and
+//! dropped.
 
 use crate::git::{self, GitError, MAX_ATTRIBUTED_COMMITS};
 use crate::identity::{RepoIdentity, canonicalize_remote, is_object_id};
 use ah_rest_api_contract::{
     BadgeForgeKind, BadgeMergeEvidence, SessionEvent, SessionPullRequestMergeObservedEvent,
+    is_plain_ref_name,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -64,61 +67,83 @@ pub struct MergeCandidate {
     pub number: u64,
     /// The latest head the owner's sessions saw on the request.
     pub head_sha: String,
-}
-
-/// Whether `name` can stand in `refs/remotes/<name>/HEAD` as a plain ref
-/// name component sequence, so the ref read is exactly that ref and never
-/// revision syntax (`^`, `~`, `:`, `..`, `@{`, globs) or an option. A remote
-/// whose name is not one is never read. (Git's own rules,
-/// <https://git-scm.com/docs/git-check-ref-format>, are stricter still; a
-/// name this admits that Git would refuse simply names no ref.)
-fn plain_remote_name(name: &str) -> bool {
-    !name.is_empty()
-        && !name.starts_with(['-', '.', '/'])
-        && !name.ends_with(['/', '.'])
-        && !name.contains("..")
-        && !name.contains("@{")
-        && !name.contains("//")
-        && !name.chars().any(|c| {
-            c.is_ascii_control() || matches!(c, ' ' | '~' | '^' | ':' | '?' | '*' | '[' | '\\')
-        })
+    /// The latest base (target) branch a command of the owner's sessions
+    /// named for the request (`gh pr create|edit --base`, `glab mr
+    /// create|update --target-branch`); `None` when none did, and then the
+    /// default branch decides.
+    pub base_branch: Option<String>,
 }
 
 /// The commit that decides whether a request of the repository whose
-/// fingerprint is `repo_fingerprint` is merged: the commit
-/// `refs/remotes/<remote>/HEAD` names (the default branch as the checkout
-/// last fetched it) for the first remote, `origin` first and then by name,
-/// whose canonical URL gives that fingerprint and that has such a ref.
-/// `None` when no remote of `repo` is the request's repository or none of
-/// those has a remote `HEAD`.
+/// fingerprint is `repo_fingerprint` is merged, `None` when this checkout
+/// cannot decide it.
+///
+/// The request's repository is each remote of `repo`, `origin` first and
+/// then by name, whose canonical URL gives that fingerprint. Of those:
+///
+/// 1. when `base_branch` (the request's target branch, recorded from the
+///    command that opened or edited it) is known, the commit
+///    `refs/remotes/<remote>/<base_branch>` names for the first remote that
+///    has that ref: the target branch as the checkout last fetched it;
+/// 2. otherwise, and also when the base is known but no such remote-tracking
+///    ref exists (the checkout never fetched that branch, or it was deleted
+///    after the merge), the commit `refs/remotes/<remote>/HEAD` names for
+///    the first remote that has one: the default branch, as before the base
+///    was recorded. An absent base ref counts as an unknown base.
+///
+/// A remote or base whose name is not a [plain ref name](is_plain_ref_name)
+/// is never read (a base that is not one counts as unknown), so the only
+/// argument `git` receives is a full `refs/…` name of plain components:
+/// never an option and never revision syntax. Local branches are never
+/// read.
 ///
 /// This is the one place that says which ref decides
-/// (`specs/Public-Telemetry-Badges.md` § "Merges observed in Git", "default
+/// (`specs/Public-Telemetry-Badges.md` § "Merges observed in Git", "Target
 /// branch"): every check is made against the commit it returns.
-pub fn deciding_commit(repo: &Path, repo_fingerprint: &str) -> Result<Option<String>, GitError> {
-    for (name, url) in git::remote_urls(repo) {
-        let Some(canonical) = canonicalize_remote(&url) else {
-            continue;
-        };
-        if RepoIdentity::Remote(canonical).repo_fingerprint() != repo_fingerprint
-            || !plain_remote_name(&name)
-        {
-            continue;
-        }
-        // A full ref name (`refs/…`) of plain components: never an option
-        // and never revision syntax.
-        let reference = format!("refs/remotes/{name}/HEAD^{{commit}}");
-        let output = git::run(
-            repo,
-            &["rev-parse", "--verify", "--quiet", &reference],
-            None,
-        )?;
-        let commit = output.stdout.trim();
-        if output.status.success() && is_object_id(commit) {
-            return Ok(Some(commit.to_string()));
+pub fn deciding_commit(
+    repo: &Path,
+    repo_fingerprint: &str,
+    base_branch: Option<&str>,
+) -> Result<Option<String>, GitError> {
+    let remotes: Vec<String> = git::remote_urls(repo)
+        .into_iter()
+        .filter(|(name, url)| {
+            is_plain_ref_name(name)
+                && canonicalize_remote(url).is_some_and(|canonical| {
+                    RepoIdentity::Remote(canonical).repo_fingerprint() == repo_fingerprint
+                })
+        })
+        .map(|(name, _)| name)
+        .collect();
+    let base_branch = base_branch.filter(|base| is_plain_ref_name(base));
+    let branches = base_branch.into_iter().chain(std::iter::once("HEAD"));
+    for branch in branches {
+        for name in &remotes {
+            if let Some(commit) = remote_tracking_commit(repo, name, branch)? {
+                return Ok(Some(commit));
+            }
         }
     }
     Ok(None)
+}
+
+/// The commit `refs/remotes/<remote>/<branch>` names, `None` when the
+/// checkout has no such ref. Both names are plain ref names
+/// ([`deciding_commit`] checks them), so the argument is a full ref name:
+/// never an option and never revision syntax.
+fn remote_tracking_commit(
+    repo: &Path,
+    remote: &str,
+    branch: &str,
+) -> Result<Option<String>, GitError> {
+    let reference = format!("refs/remotes/{remote}/{branch}^{{commit}}");
+    let output = git::run(
+        repo,
+        &["rev-parse", "--verify", "--quiet", &reference],
+        None,
+    )?;
+    let commit = output.stdout.trim();
+    Ok((output.status.success() && is_object_id(commit)).then(|| commit.to_string()))
 }
 
 /// Whether `repo` has `sha` as a commit object (no lazy fetch: the command
@@ -289,25 +314,32 @@ fn merge_evidence_with(
 /// `repo` that its checkout shows merged ([`deciding_commit`],
 /// [`merge_evidence`]), in the order given. A candidate of another
 /// repository (no remote of `repo` gives its fingerprint) is skipped, as is
-/// one whose repository has no remote `HEAD` in this checkout.
+/// one whose repository has neither its base branch nor a remote `HEAD` in
+/// this checkout.
 pub fn merge_observations(
     session_id: &str,
     repo: &Path,
     candidates: &[MergeCandidate],
     timestamp: u64,
 ) -> Result<Vec<SessionEvent>, GitError> {
-    let mut deciding: HashMap<&str, Option<String>> = HashMap::new();
+    // The deciding commit depends on the repository and the base branch,
+    // and several candidates usually share both.
+    let mut deciding: HashMap<(&str, Option<&str>), Option<String>> = HashMap::new();
     let mut cache = PatchIdCache::default();
     let mut events = Vec::new();
     for candidate in candidates {
         if !is_object_id(&candidate.head_sha) {
             continue;
         }
-        let decided = match deciding.get(candidate.repo_fingerprint.as_str()) {
+        let key = (
+            candidate.repo_fingerprint.as_str(),
+            candidate.base_branch.as_deref(),
+        );
+        let decided = match deciding.get(&key) {
             Some(decided) => decided.clone(),
             None => {
-                let decided = deciding_commit(repo, &candidate.repo_fingerprint)?;
-                deciding.insert(&candidate.repo_fingerprint, decided.clone());
+                let decided = deciding_commit(repo, key.0, key.1)?;
+                deciding.insert(key, decided.clone());
                 decided
             }
         };
@@ -347,16 +379,53 @@ pub fn merge_observed_event(
 mod tests {
     use super::*;
 
+    /// Remote names and base branches share one rule: plain ref names only,
+    /// so neither can reach `git` as an option or as revision syntax.
     #[test]
-    fn only_plain_remote_names_are_read() {
-        for name in ["origin", "upstream", "fork-2", "team/fork", "a.b"] {
-            assert!(plain_remote_name(name), "{name}");
-        }
+    fn only_plain_ref_names_are_read() {
         for name in [
-            "", "-x", ".hidden", "a..b", "a@{1}", "a b", "a^", "a~1", "a:b", "a*", "a?", "a[",
-            "a\\b", "a/", "a//b", "a.", "a\u{7}",
+            "origin",
+            "upstream",
+            "fork-2",
+            "team/fork",
+            "a.b",
+            "main",
+            "release/1.2",
+            "feature_x",
+            "HEAD",
         ] {
-            assert!(!plain_remote_name(name), "{name:?}");
+            assert!(is_plain_ref_name(name), "{name}");
+        }
+        let too_long = "a".repeat(ah_rest_api_contract::MAX_PLAIN_REF_NAME_BYTES + 1);
+        for name in [
+            "",
+            "-x",
+            "--upload-pack=evil",
+            ".hidden",
+            "a/.b",
+            "a..b",
+            "a@{1}",
+            "@",
+            "a b",
+            "a^",
+            "a~1",
+            "a:b",
+            "a*",
+            "a?",
+            "a[",
+            "a\\b",
+            "a/",
+            "/a",
+            "a//b",
+            "a.",
+            "a.lock",
+            "a.lock/b",
+            "a\u{7}",
+            "a\nb",
+            "a\u{7f}",
+            too_long.as_str(),
+        ] {
+            assert!(!is_plain_ref_name(name), "{name:?}");
         }
     }
 }

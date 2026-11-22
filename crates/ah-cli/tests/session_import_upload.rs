@@ -70,6 +70,8 @@
 use ah_process_output::ReliableOutput;
 #[path = "common/failure_log.rs"]
 mod failure_log;
+#[path = "common/import_child_env.rs"]
+mod import_child_env;
 #[cfg(unix)]
 #[path = "common/oss_hub_harness.rs"]
 mod oss_hub_harness;
@@ -339,6 +341,10 @@ impl Host {
             .env("TMPDIR", &self.tmpdir)
             .env("RUST_LOG", "warn")
             .env("NO_COLOR", "1");
+        // The native agent store home and the per-user directories on
+        // Windows: with them cleared, the import read the developer's own
+        // stores.
+        import_child_env::isolate_windows_profile(&mut command, &self.home, &self.tmpdir);
         command
     }
 
@@ -835,6 +841,107 @@ async fn a_dry_run_uploads_nothing_and_then_reports_nothing_left() {
     let after = host.upload(&mut log, &["--all", "--dry-run"]).await;
     assert_eq!(count(&after, "actions", "would-upload"), 0, "{after:#}");
     assert_eq!(result_for(&after, &session)["action"], "unchanged");
+}
+
+/// One `~` for the import's discovery, its `[import] exclude` and the audit:
+/// the native agent store home (Fleet-Session-Archive.md §3 "Bulk import"),
+/// which is `USERPROFILE` on Windows, where the user's agents write, and
+/// `$HOME` on unix. On Windows the run's `HOME` names another directory, as
+/// MSYS2, Cygwin or a customised Git Bash set it, and that directory holds a
+/// store of its own: neither the import nor the audit reads it, and the
+/// exclude `~/.claude/projects/-home-dev-private` still leaves out the session
+/// under the profile. An exclude expanded against any other home (`HOME`, or
+/// the profile's known folder, which is the developer's real profile) leaves
+/// out nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tilde_exclude_and_the_audit_follow_the_home_the_stores_are_under() {
+    let mut log = FailureLog::new(SUITE, "tilde_exclude_store_home");
+    let host = Host::new();
+    // `--dry-run` contacts no server.
+    host.configure(
+        "http://127.0.0.1:9",
+        None,
+        "exclude = [\"~/.claude/projects/-home-dev-private\"]
+",
+    );
+    let kept = host.claude("ffffffff-1111-4111-8111-111111111111", "/home/dev/fsa6", 1);
+    let private_id = "ffffffff-2222-4222-8222-222222222222";
+    let private = host
+        .home
+        .join(".claude/projects/-home-dev-private")
+        .join(format!("{private_id}.jsonl"));
+    write_lines(
+        &private,
+        &claude_lines(private_id, "/home/dev/private", 0, 1, ""),
+    );
+    quiet(&private);
+
+    let posix_home = host.root.join("posix-home");
+    let decoy_id = "ffffffff-3333-4333-8333-333333333333";
+    let decoy = posix_home
+        .join(".claude/projects/-home-dev-private")
+        .join(format!("{decoy_id}.jsonl"));
+    write_lines(&decoy, &claude_lines(decoy_id, "/home/dev/fsa6", 0, 1, ""));
+    quiet(&decoy);
+    let with_posix_home = |mut command: Command| {
+        if cfg!(windows) {
+            command.env("HOME", &posix_home);
+        }
+        command
+    };
+
+    let command = with_posix_home(host.command(&[
+        "session",
+        "import",
+        "--upload",
+        "--server",
+        "test",
+        "--json",
+        "--all",
+        "--dry-run",
+        "--agents",
+        "claude-code",
+    ]));
+    let output = host.run(&mut log, command, "ah session import --dry-run").await;
+    assert!(
+        output.status.success(),
+        "the dry run failed; log {}",
+        log.path().display()
+    );
+    let dry: Value = serde_json::from_slice(&output.stdout).expect("the report is JSON");
+    assert_eq!(
+        count(&dry, "left_out", "excluded-by-config"),
+        1,
+        "the `~` exclude leaves out the session under the store home: {dry:#}"
+    );
+    assert_eq!(result_for(&dry, &kept)["action"], "would-upload", "{dry:#}");
+    assert_eq!(
+        count(&dry, "actions", "would-upload"),
+        1,
+        "only the session under the store home, not the one under HOME: {dry:#}"
+    );
+
+    let command = with_posix_home(host.command(&[
+        "session-file",
+        "audit",
+        "--agents",
+        "claude-code",
+        "--jobs",
+        "1",
+        "--json",
+    ]));
+    let output = host.run(&mut log, command, "ah session-file audit").await;
+    assert!(
+        output.status.success(),
+        "the audit failed; log {}",
+        log.path().display()
+    );
+    let audit: Value = serde_json::from_slice(&output.stdout).expect("the audit is JSON");
+    assert_eq!(
+        audit["totals"]["sessions"].as_u64(),
+        Some(2),
+        "the audit reads the import's two sessions, not the one under HOME: {audit:#}"
+    );
 }
 
 /// FSA8: a session with nothing to import is excluded as `empty`, never

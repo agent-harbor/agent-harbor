@@ -575,8 +575,11 @@ BEHAVIOR:
   that keeps failing is retried every five minutes instead of every ten
   seconds, while a crash of a daemon that ran longer than that is restarted
   at once.
-- When `--server-identity dev` is in effect, dev-mode TLS bypass on the
-  client side is gated by `AH_INSECURE_TLS=1` (see ENVIRONMENT below).
+- No client switch turns certificate verification off. A hub with an
+  internal or self-signed certificate is trusted through the `ca_cert_file`
+  of its `[servers.<name>]` catalog entry (see "Automatic TLS Provisioning" in
+  `specs/One-Click-Cloud-Launchers.md`); the former `AH_INSECURE_TLS=1`
+  variable was removed and is ignored.
 
 Backward-compatible flat form:
 
@@ -592,10 +595,6 @@ ENVIRONMENT (set on the client side):
 
 - `AH_REST_HOST` / `AH_REST_PORT` — REST host/port overrides honoured
   by the `--rest-host` / `--rest-port` flags.
-- `AH_INSECURE_TLS=1` — dev-mode TLS bypass for REST and fleet
-  listeners. Only honoured when the server is started in
-  `--server-identity dev` mode. Used by SC8 demos against the local
-  dev server.
 - `AH_FLEET_SERVER_HOST_HINT` — overrides the hostname embedded in the
   fleet QUIC server's SPIFFE leaf SVID. Useful when the access point
   binds `0.0.0.0` and clients dial it by a non-default name.
@@ -617,7 +616,16 @@ on error.
 OPTIONS
 
 - `--pid-file <PATH>`: Override the PID file path to inspect (defaults to
-  standard `server.pid`).
+  standard `server.pid`). When no `--pid-file`, `AH_DAEMON_PID_FILE` or `AH_HOME`
+  is given and the user's standard `server.pid` does not exist, `status` also
+  looks at the hub's `server.pid` in `$AH_HUB_STATE_DIR` (else `/var/lib/ah`),
+  where a hub started by its service unit writes it. This is how
+  `sudo ah server status` on an appliance finds the hub without any
+  environment. Only `status` reads this fallback; `ah daemon serve` and the
+  other commands keep using the standard location. When that file exists but
+  the caller cannot read it (the state directory is `0700` and owned by the
+  hub's account), `status` reports `PID file <path> is not readable by this
+user (...); run with sudo` and exits 1.
 - `--json`: Output status outcome in machine-readable JSON format:
   `{"status": "running"|"stopped"|"stale", "pid": <PID>, "rest_port": <PORT>}`.
 
@@ -2186,6 +2194,18 @@ OPTIONS
   --read-only-workspace         Bind the workspace read-only in the Linux sandbox
                                  (needs --sandbox); --mount-rw paths outside it stay
                                  writable. Refused without the Linux sandbox.
+  --blacklist <PATH>...         Hide a path in the Linux sandbox; a --mount-rw,
+                                 --mount-ro or workspace path below it keeps its class.
+                                 Needs --sandbox and --sandbox-mode static (the only
+                                 posture that hides); refused otherwise. An absolute
+                                 path without . or .. components. The REST server
+                                 passes a task's `blacklist-paths` here.
+  --mount-ro <PATH>...          Bind a path read-only onto itself in the Linux sandbox
+                                 (needs --sandbox); below a --blacklist path it stays
+                                 readable. An absolute path. The REST server passes a
+                                 task's `ro-paths` here
+                                 ([Local-Sandboxing-on-Linux.md](../Sandboxing/Local-Sandboxing-on-Linux.md),
+                                 "Path classes nested in a hidden path").
   --model <MODEL>               Model to use for the agent (overridable per agent)
   --codex-model <MODEL>         Model for Codex agent (default: gpt-5-codex)
   --claude-model <MODEL>        Model for Claude agent (default: sonnet)
@@ -2451,9 +2471,6 @@ host server otherwise resolves from its in-process fleet inventory:
   `ExecuteAgent` dispatch and session metadata. When unset,
   devcontainer launches use the image `WORKDIR` if available; VM
   launches leave `cwd` unset so the guest uses its provisioned default.
-- `AH_INSECURE_TLS=1` — Bypass TLS verification when dialing the
-  host's REST and fleet listeners. Only honoured by SC8 demos against
-  the dev REST server; never set this in production.
 - `AH_BOOTSTRAP_PAYLOAD_BASE64` — (SC10 carrier) Base64-encoded JSON
   payload the in-container `bootstrap-from-carrier` reads to seed
   the enrollment registry. Set automatically by the unified
@@ -2695,7 +2712,14 @@ What `ah agent start` does when it is sent a stop signal (`SIGTERM`,
     the terminal's Ctrl-C and its hangup alike with `si_code` 0, not
     `SI_USER`, and `si_pid` set to the process that sent the signal, wrote the
     `^C` or closed the terminal; so the sender is read whatever `si_code`
-    says, and only the supervisor's pid tells anything.)
+    says, and only the supervisor's pid tells anything. That holds only for
+    a signal delivered at once. Darwin keeps one `si_pid` per process, which
+    every signal posted to it overwrites: a signal that waits while blocked
+    is reported with the sender of the last signal posted after it, such as
+    a child that exited (measured on Darwin 25.5, 2026-11-19). The launch
+    reads its signals with its handlers installed and unblocked, so the
+    window is short, but it is open:
+    `issues/2026-11-19-on-macos-a-forwarding-launch-can-misread-the-sender-of-a-signal.org`.)
   - **A terminal hangup comes with `SIGCONT`.** When the launch leads its
     session and forwards the terminal's hangup, it also sends the agent the
     `SIGCONT` the kernel pairs a hangup with (Linux), so a stopped agent wakes
@@ -2745,7 +2769,35 @@ What `ah agent start` does when it is sent a stop signal (`SIGTERM`,
   - **The recorder's supervisor gives the tree 5 s.** A stop the recorder
     makes (a `SIGTERM` or `SIGHUP` it received, or `ah session stop`) is sent
     to every process of the recorded tree, and whatever still runs 5 s later
-    is killed (`ah_proc_contain::command_supervisor::GRACE`). The 5 s cover
+    is killed (`ah_proc_contain::command_supervisor::GRACE`). The supervisor
+    shares the recorded tree's process group, so it also receives the stop
+    signals a process of the tree sends its own group (a tool's `kill 0`);
+    those retire nothing. The recorder therefore hands the supervisor a
+    **stop channel**, a FIFO in a private temporary directory named in
+    `AH_COMMAND_SUPERVISOR_STOP_CHANNEL`
+    (`ah_proc_contain::command_supervisor::StopChannel`). For each stop it
+    writes the request there (the signal number) before it signals the
+    supervisor. The supervisor acts on what the channel says and treats a
+    `SIGTERM`, `SIGHUP` or `SIGUSR1` only as a reason to read it, whoever
+    sent it; a terminal hangup (`SIGHUP` from the kernel) still retires the
+    tree. The supervisor removes the variable from its command's environment
+    and keeps the descriptor close-on-exec, so no process of the tree is
+    handed the channel, and once it has opened the FIFO it removes it and its
+    directory, so a recorder that dies leaves nothing in the temporary
+    directory. A supervisor started without a channel accepts a
+    `kill(2)` from its parent, read from `si_pid`. That was the only rule
+    until 2026-11-19, and on macOS it could drop the recorder's stop: the
+    supervisor keeps its signals blocked while it walks its tree, a stop
+    that arrives meanwhile waits, and Darwin then reports it with the sender
+    of whatever signal was posted after it (above). The stop must also be
+    _read_ within the 5 s: on macOS the supervisor observes its tree between
+    signals by descending it (`proc_listchildpids`), not by listing the
+    host's process table, which on a loaded host was measured taking up to
+    13.6 s (load average above 100, 2026-11-19) — long enough that the
+    recorder's stop was read only after the grace, so the agent was never
+    asked and was killed. For the same reason the first graceful signal goes
+    to the members already known before the retirement lists the table. The
+    5 s cover
     the agent's own clean-up and then the launch's settlement and exit:
     settling records the session's Git end before it writes the row, which
     runs several `git` processes. With the 2 s it was before (until

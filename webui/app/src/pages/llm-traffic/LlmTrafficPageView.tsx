@@ -11,11 +11,15 @@ import { Title } from '@solidjs/meta';
 import { LlmTrafficPanel } from '../../components/llm-traffic/LlmTrafficPanel';
 import type { LlmTrafficPageVM } from '../../viewmodel/llm-traffic-page-vm';
 
-export function LlmTrafficPageView(props: { vm: LlmTrafficPageVM }) {
+export function LlmTrafficPageView(props: {
+  vm: LlmTrafficPageVM;
+  /** The task page's feed at an exchange's moment. */
+  onGui?: (atMs: number) => void;
+}) {
   return (
     <>
       <Title>LLM Traffic</Title>
-      <LlmTrafficPanel vm={props.vm} />
+      <LlmTrafficPanel vm={props.vm} onGui={props.onGui} />
     </>
   );
 }

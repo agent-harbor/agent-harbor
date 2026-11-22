@@ -373,6 +373,20 @@ multiplexer (tmux socket, session, window, pane | none), terminalHints
 ITERM_SESSION_ID), titleBeacon, primary }`. The daemon keeps it in memory
   (rebuilt from re-registration after a daemon restart; nothing persisted, so
   nothing stale survives a reboot). It holds no secret.
+- **What the daemon decides, not the client.** The daemon chooses the
+  dashboard's `id` (16 random bytes, hex) and returns it with the title beacon
+  `ah:<id>`; it takes `pid` and `uid` from the registering connection's kernel
+  peer credentials and reads `processStartTime` from the process table itself
+  (Linux: `starttime` of `/proc/<pid>/stat`; macOS: the BSD info start time). So
+  a client registers only itself, and cannot take over another dashboard's
+  entry by naming its id. A registration is **bound to the connection** that
+  made it: only that connection renews it (every 3 s) or claims for it, and
+  closing it removes the dashboard at once. The dashboard keeps that
+  connection open for as long as it runs; the lease covers a dashboard whose
+  connection is somehow left open after it stopped. On a platform where the
+  daemon cannot read a process's start time (Windows, until a reader exists)
+  registration is refused with `process-unknown` rather than admitting a
+  dashboard whose liveness cannot be checked.
 - **Who is primary.** The earliest-registered live dashboard whose
   `sessionKind` is `local-gui` (a dashboard that has a window on this machine);
   if none is local, the earliest live one (its link is delivered but no window is
@@ -404,6 +418,33 @@ ITERM_SESSION_ID), titleBeacon, primary }`. The daemon keeps it in memory
 Delivery comes first and never depends on focus: the daemon sends the dashboard
 `OpenTarget{…}` (it navigates its view and, for tasks, selects the follow view);
 focus is then a best effort whose outcome is reported.
+
+**Delivery as implemented (M11).** The handler runs `ah tui open --task <id>`,
+`--shared <id> --st <token> [--host <origin>]` or `--portal <page>` (an argument
+vector, never a shell line), which sends the daemon an `open` operation on the
+control socket; an attested, unsandboxed client of the user's uid only, as for
+registration. The daemon checks the target against closed alphabets before any
+dashboard sees it: ids are ASCII letters, digits, `.`, `_`, `-` and `:` (at most
+128, starting with a letter or digit), a share token is the URL-safe base64/JWT
+alphabet (at most 1024), a host is a bare `http(s)` origin, and a page must have
+the `tui` flag in the page table. It then pushes the target to the primary
+dashboard on that dashboard's registration connection and answers `delivered`
+(naming the dashboard) or `no-primary`; a primary whose connection has gone is
+deregistered and the next live dashboard is tried. No daemon running is
+`no-primary` (the handler starts no daemon to learn that). A dashboard sixteen
+targets behind is refused `busy`. The dashboard shows each target as follows:
+
+- `task/<id>`: the task's card is selected and its window in the dashboard's
+  multiplexer is brought forward (the dashboard's own "open task window",
+  `tmux switch-client`/`select-pane`), which is the follow view; outside tmux
+  the status bar says it cannot.
+- `task/<id>?feedback=<fid>`: **not in the TUI yet** (the dashboard has no
+  feedback view); the handler opens it in the app with the notice (decision
+  L4).
+- `shared/<id>?st=…`: a new tmux window runs `ah session join` with the link
+  rebuilt from the validated fields; outside tmux the status bar says it cannot.
+- `portal/account-limits`: the limits page (AL43). The page table now marks it
+  `tui`.
 
 The dashboard records, at registration, what it can learn cheaply about its
 host: its process ancestry, its tty, the multiplexer pane (`TMUX`, `TMUX_PANE`)

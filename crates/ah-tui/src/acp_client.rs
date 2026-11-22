@@ -48,6 +48,7 @@ use ah_core::task_manager::{
     SaveDraftResult, SessionEvent as CoreSessionEvent, TaskLaunchParams, TaskLaunchResult,
     TaskManager, TaskStopResult,
 };
+use ah_core::task_manager_wire::AcpClientDaemon;
 use ah_domain_types::task::{TaskInfo, ToolStatus};
 use ah_domain_types::{AcpLaunchCommand, LogLevel, TaskExecution, TaskState};
 use ah_rest_api_contract::types::{
@@ -2048,8 +2049,33 @@ async fn spawn_task_event_forwarder(
 /// auto-starts (and keeps restarting) a daemon itself. A real-agent test cell
 /// that removed its throwaway home found that daemon recreated there
 /// afterwards.
+///
+/// A recorded launch whose daemon publishes no task-manager socket (the one
+/// recorded launch left on this route, `specs/ACP.md` § "Which daemon a
+/// recorded launch reports to") names its daemon ([`AcpClientDaemon`]):
+/// `ah agent start` scrubbed `AH_HOME` and `AH_DAEMON_*` before starting this
+/// client, so this
+/// process's own discovery would resolve the platform default of whatever
+/// `HOME` it runs with. A local task window's launch runs with the user's
+/// real `HOME` (`GenericLocalTaskManager::build_pane_env_vars`), so a launch
+/// under an isolated `AH_HOME` had its client start a second daemon in the
+/// user's own state root, with the user's configuration, which the launch's
+/// supervised tree did not always retire. Unrecorded clients keep their own
+/// discovery.
 fn daemon_route_options() -> ah_server::client::EnsureDaemonOptions {
-    crate::record::recording_daemon_ensure_options()
+    daemon_route_options_for(AcpClientDaemon::from_env())
+}
+
+/// [`daemon_route_options`] for an injected handed-over daemon.
+fn daemon_route_options_for(
+    launch_daemon: Option<AcpClientDaemon>,
+) -> ah_server::client::EnsureDaemonOptions {
+    match launch_daemon {
+        Some(daemon) => {
+            crate::record::recording_daemon_ensure_options_at(daemon.pid_file, daemon.control_sock)
+        }
+        None => crate::record::recording_daemon_ensure_options(),
+    }
 }
 
 /// Open the daemon-client route's session client on `daemon`
@@ -2131,9 +2157,11 @@ const CALLER_SOCKET_CONNECT_BUDGET: Duration = Duration::from_secs(5);
 
 /// Longest a daemon-owned direct socket is waited for while the daemon is
 /// running or being started: the budget the recorder itself grants the same
-/// daemon to come up ([`ah_server::client::DEFAULT_DAEMON_DISCOVERY_TIMEOUT`]),
+/// daemon to come up ([`ah_server::client::daemon_discovery_timeout`]),
 /// since a cold start under load runs the full migration set before it binds.
-const DAEMON_SOCKET_CONNECT_BUDGET: Duration = ah_server::client::DEFAULT_DAEMON_DISCOVERY_TIMEOUT;
+fn daemon_socket_connect_budget() -> Duration {
+    ah_server::client::daemon_discovery_timeout()
+}
 
 /// How long no daemon may be running *or* being started before the wait for
 /// its socket gives up.
@@ -2211,7 +2239,7 @@ impl DirectSocketWait {
     fn new(owner: DirectSocketOwner, started: tokio::time::Instant) -> Self {
         let budget = match owner {
             DirectSocketOwner::Caller => CALLER_SOCKET_CONNECT_BUDGET,
-            DirectSocketOwner::Daemon { .. } => DAEMON_SOCKET_CONNECT_BUDGET,
+            DirectSocketOwner::Daemon { .. } => daemon_socket_connect_budget(),
         };
         Self {
             owner,
@@ -4785,7 +4813,10 @@ mod tests {
                 },
                 tokio::time::Instant::now(),
             )
-            .with_limits(super::DAEMON_SOCKET_CONNECT_BUDGET, Duration::from_secs(1)),
+            .with_limits(
+                super::daemon_socket_connect_budget(),
+                Duration::from_secs(1),
+            ),
         )
         .await;
         let took = started.elapsed();
@@ -4800,7 +4831,7 @@ mod tests {
         assert!(
             took < Duration::from_secs(20),
             "gave up promptly, not after the {:?} budget: took {took:?}; log: {}",
-            super::DAEMON_SOCKET_CONNECT_BUDGET,
+            super::daemon_socket_connect_budget(),
             log.path.display()
         );
         assert!(
@@ -6015,6 +6046,54 @@ mod tests {
             args.get(control_sock_at + 1).map(PathBuf::from),
             Some(options.control_sock_path.clone()),
             "the spawned daemon binds the control socket the client connects to: {args:?}"
+        );
+    }
+
+    /// A recorded launch's client reports to the daemon its launch named
+    /// (`AcpClientDaemon`), not to the one its own environment resolves: the
+    /// options discover, and would start, exactly that PID file and control
+    /// socket. Regression: after `ah agent start` scrubbed `AH_HOME` the
+    /// client resolved the default daemon of its `HOME` — in a local task
+    /// window the user's real one — and started a second daemon there.
+    ///
+    /// @tag acp
+    /// @tag unit
+    /// @spec specs/ACP.md#which-daemon-a-recorded-launch-reports-to
+    #[test]
+    fn the_daemon_client_route_reports_to_the_daemon_its_launch_named() {
+        let launch = AcpClientDaemon {
+            pid_file: PathBuf::from("/launch/ah-home/server.pid"),
+            control_sock: PathBuf::from("/launch/ah-home/control.sock"),
+        };
+        let options = daemon_route_options_for(Some(launch.clone()));
+        let args: Vec<String> = options
+            .spawn_args
+            .iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            (&options.pid_file_path, &options.control_sock_path),
+            (&launch.pid_file, &launch.control_sock),
+            "discovery uses the launch's daemon: {args:?}"
+        );
+        let value_of = |flag: &str| {
+            args.iter()
+                .position(|arg| arg == flag)
+                .and_then(|at| args.get(at + 1))
+                .map(PathBuf::from)
+        };
+        assert_eq!(value_of("--pid-file"), Some(launch.pid_file.clone()));
+        assert_eq!(
+            value_of("--control-sock"),
+            Some(launch.control_sock.clone())
+        );
+
+        let own = daemon_route_options_for(None);
+        let reference = crate::record::recording_daemon_ensure_options();
+        assert_eq!(
+            (own.pid_file_path, own.control_sock_path),
+            (reference.pid_file_path, reference.control_sock_path),
+            "a client no launch named a daemon to keeps the recorder's own discovery"
         );
     }
 

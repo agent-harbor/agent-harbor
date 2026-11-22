@@ -16,6 +16,10 @@
 #      installation is unchanged).
 #   4. A key file in the Nix store, a declaration on Darwin, and an enrollment
 #      with enableDaemon off fail the module's assertions.
+#   5. A server with joinVault (Self-Hosted-Fleet.md §3.2.2) writes
+#      `join_vault` and its pin and turns autostart on; a join without
+#      vaultPassphraseFile, two joining servers, and a device name without
+#      joinVault fail the assertions.
 #
 # Run by managed-config-declares-enrollment.sh; returns "ok" or throws naming
 # the violated contract.
@@ -64,6 +68,39 @@ let
     servers.hub = hub // {
       apiKeyFile = "${builtins.storeDir}/0000000000000000000000000000000-hub.key";
     };
+  };
+  # Self-Hosted-Fleet.md §3.2.2: a declared vault join.
+  joining = evalWith true {
+    enableDaemon = true;
+    servers.hub = hub // {
+      enroll = false;
+      joinVault = true;
+      vaultFingerprint = "ABCD:EF01:2345:6789";
+    };
+    vaultPassphraseFile = passphraseFile;
+  };
+  joiningWithoutPassphrase = evalWith true {
+    enableDaemon = true;
+    servers.hub = hub // {
+      joinVault = true;
+    };
+  };
+  joiningTwice = evalWith true {
+    enableDaemon = true;
+    servers.hub = hub // {
+      joinVault = true;
+    };
+    servers.edge = hub // {
+      joinVault = true;
+    };
+    vaultPassphraseFile = passphraseFile;
+  };
+  pinWithoutJoin = evalWith true {
+    enableDaemon = true;
+    servers.hub = hub // {
+      deviceName = "builder";
+    };
+    vaultPassphraseFile = passphraseFile;
   };
   onDarwin = evalWith false { servers.hub = hub; };
   noDaemon = evalWith true {
@@ -140,6 +177,41 @@ let
     (check "a key file in the Nix store fails the module's assertions" (lib.any (
       m: lib.hasInfix "programs.agent-harbor.servers.hub.apiKeyFile" m && lib.hasInfix "Nix store" m
     ) inStore.failedAssertions) (builtins.toJSON inStore.failedAssertions))
+    (check "a declared vault join writes join_vault and the pin, and runs the daemon at startup"
+      (
+        joining.managedConfig != null
+        &&
+          joining.managedConfig.parsed == {
+            daemon.autostart = true;
+            servers.hub = {
+              url = "https://hub.example.test";
+              auth_mode = "api_key";
+              api_key_file = keyFile;
+              enroll = false;
+              join_vault = true;
+              vault_fingerprint = "ABCD:EF01:2345:6789";
+            };
+          }
+        && hasEnv joining "AH_VAULT_PASSPHRASE_FILE=${passphraseFile}"
+        && joining.failedAssertions == [ ]
+      )
+      (
+        builtins.toJSON [
+          joining.managedConfig
+          joining.failedAssertions
+        ]
+      )
+    )
+    (check "a vault join without vaultPassphraseFile fails the module's assertions" (lib.any
+      (m: lib.hasInfix "joinVault needs programs.agent-harbor.vaultPassphraseFile" m)
+      joiningWithoutPassphrase.failedAssertions
+    ) (builtins.toJSON joiningWithoutPassphrase.failedAssertions))
+    (check "two servers joining a vault fail the module's assertions" (lib.any (
+      m: lib.hasInfix "at most one server may set joinVault" m
+    ) joiningTwice.failedAssertions) (builtins.toJSON joiningTwice.failedAssertions))
+    (check "a device name without joinVault fails the module's assertions" (lib.any (
+      m: lib.hasInfix "apply only with programs.agent-harbor.servers.hub.joinVault" m
+    ) pinWithoutJoin.failedAssertions) (builtins.toJSON pinWithoutJoin.failedAssertions))
     (check "a declaration on Darwin fails the module's assertions"
       (lib.any (lib.hasInfix "Linux/systemd-user only: on Darwin") onDarwin.failedAssertions)
       (builtins.toJSON onDarwin.failedAssertions)

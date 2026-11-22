@@ -90,7 +90,7 @@ use ah_project_materializer::{
     Isolation, PreparerDirs, PreparerOptions, ProjectMaterializerClient,
     ProjectMaterializerPreparer,
 };
-use ah_session_view::{CowProvider, SessionViewStore, ZfsDaemonProvider};
+use ah_session_view::{CowProvider, SessionViewStore};
 use ah_starting_point::branch_maintenance::{BranchMaintenancePolicy, backoff_for_failure};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -108,7 +108,37 @@ pub const STATUS_FILE: &str = "maintenance-status.json";
 /// How long an instance lease of the snapshots provider lasts. The preparer
 /// creates no session instance (sessions do), so this bounds only a crashed
 /// preparation's leftovers, which the daemon's reaper then reclaims.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 const PROVIDER_LEASE_SECS: u64 = 3600;
+
+/// The copy-on-write provider preparation captures baselines with: ZFS
+/// through the snapshots daemon, whose resources `owner` (the deployment id)
+/// owns. ZFS is a Linux provider with experimental macOS support, so only
+/// its daemon client is gated to those two.
+///
+/// Known defect: session views are not yet wired to the platform's real
+/// providers, the `ah_fs_snapshots::provider_for` selection (AgentHarborFS
+/// on all three operating systems through FUSE, WinFsp or FSKit; Btrfs on
+/// Linux; ZFS on Linux with experimental macOS support). Tracked in
+/// `issues/2026-11-20-session-views-select-only-zfs-and-never-agentharborfs-or-btrfs.org`.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn copy_on_write_provider(owner: String) -> Option<Arc<dyn CowProvider>> {
+    Some(Arc::new(ah_session_view::ZfsDaemonProvider::new(
+        ah_fs_snapshots_daemon::client::DaemonClient::new(),
+        owner,
+        PROVIDER_LEASE_SECS,
+    )))
+}
+
+/// Without the ZFS daemon client (Windows included) no provider is wired in
+/// yet, so preparation takes the spec's fallback path, materializing only the
+/// selected closure (`specs/Workspace-Repositories.md` § "Full workspace
+/// starting points and session views"). This is the known defect above, not
+/// the design: AgentHarborFS serves Windows through WinFsp.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn copy_on_write_provider(_owner: String) -> Option<Arc<dyn CowProvider>> {
+    None
+}
 
 /// Why a pass ran.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -671,12 +701,7 @@ impl NamedStartingPointMaintenance {
                     .ok()
                     .filter(|id| !id.is_empty())
                     .unwrap_or_else(|| "ah-local".to_string());
-                let provider: Arc<dyn CowProvider> = Arc::new(ZfsDaemonProvider::new(
-                    ah_fs_snapshots_daemon::client::DaemonClient::new(),
-                    owner,
-                    PROVIDER_LEASE_SECS,
-                ));
-                let views = SessionViewStore::new(state.views_dir(), Some(provider))
+                let views = SessionViewStore::new(state.views_dir(), copy_on_write_provider(owner))
                     .map_err(|error| error.to_string())?;
                 let client = ProjectMaterializerClient::new(materializer)
                     .map_err(|error| format!("cannot use the plain Git materializer: {error}"))?;
@@ -834,6 +859,9 @@ mod tests {
                 commit_map: BTreeMap::new(),
                 tracked_heads: BTreeMap::from([("app:main".to_string(), Some(app.to_string()))]),
             },
+            snapshot_id: None,
+            descriptor: None,
+            focus: None,
         }
     }
 
@@ -992,5 +1020,17 @@ mod tests {
         for bad in ["", ".", "..", "a/b", "../x"] {
             assert!(tenant_root(root, bad).is_err(), "{bad:?}");
         }
+    }
+
+    /// Where the snapshots daemon exists, preparation captures baselines on
+    /// ZFS through it; a `None` here would silently send every Unix
+    /// preparation down the slower fallback path. Constructing the provider
+    /// does not contact the daemon, so this runs on any Linux or macOS host.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn the_unix_copy_on_write_provider_is_zfs_through_the_daemon() {
+        let provider = copy_on_write_provider("o".to_string())
+            .expect("a Unix host has the ZFS copy-on-write provider");
+        assert_eq!(provider.name(), "zfs");
     }
 }

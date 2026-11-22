@@ -14,14 +14,17 @@
  * # What the cards do not show
  *
  * The vault credential health badge is computed per card from a separate
- * request (`connector-credential-health-vm.ts`, operator decision R). The
- * **Configure Credentials** wizard waits on decisions H and F. The catalog is
- * read-only; nothing here enables, configures or installs a connector.
+ * request (`connector-credential-health-vm.ts`, operator decision R), and the
+ * **Configure Credentials** wizard from the card's declared credentials and
+ * that badge's answer (`configure-credentials-vm.ts`). The catalog is
+ * read-only; nothing here enables, configures or installs a connector, and
+ * nothing seals a credential.
  */
 
 import type {
   ConnectorCatalogExtension,
   ConnectorCatalogResponse,
+  ConnectorDeclaredCredentialNode,
   ConnectorWriteGatedToolNode,
 } from '@agent-harbor/rest-client';
 
@@ -88,6 +91,13 @@ export interface ConnectorCard {
   /** The approval categories the write-gated tools route to, deduplicated. */
   approvalCategories: string[];
   shieldPatterns: string[];
+  /** The session credentials the manifest declares (`[[credentials]]`), in manifest order. */
+  credentials: ConnectorDeclaredCredentialNode[];
+  /**
+   * The executor credentials (`[[executor_credentials]]`): write-scoped, bound
+   * only by the server's executor of an approved call, never a session.
+   */
+  executorCredentials: ConnectorDeclaredCredentialNode[];
 }
 
 /** One department-preset card. */
@@ -147,6 +157,8 @@ export function connectorCard(entry: ConnectorCatalogExtension): ConnectorCard |
     forbidsAllOtherTools: policy.forbiddenTools.includes(FORBID_ALL),
     approvalCategories: [...new Set(policy.writeGatedTools.map(tool => tool.approvalCategory))],
     shieldPatterns: policy.shieldPatterns,
+    credentials: entry.credentials ?? [],
+    executorCredentials: entry.executorCredentials ?? [],
   };
 }
 

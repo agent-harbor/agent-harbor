@@ -1510,7 +1510,9 @@ mod finance_connector_tests {
         assert_practice_wraps_skill, assert_preset_expands_to,
     };
     use super::*;
-    use crate::gateway_launch::{GatewayLaunchError, refuse_cleartext_write_gated_credentials};
+    use crate::gateway_launch::{
+        ConnectorCredentialDelivery, GatewayLaunchError, refuse_cleartext_write_gated_credentials,
+    };
     use crate::schema::{FORBID_ALL_TOOLS, SAAS_CONNECTOR_CATEGORY, WriteGatedToolRule};
     use crate::store::DirExtensionStore;
     use crate::with_selection::expand_connector_selection_in;
@@ -1522,6 +1524,16 @@ mod finance_connector_tests {
         ("quickbooks-accounting", "quickbooks"),
         ("xero-accounting", "xero"),
         ("mercury-brex-treasury", "mercury-brex"),
+    ];
+
+    /// QuickBooks' six read tools, which are write-gated (operator option 4).
+    const QUICKBOOKS_READS: [&str; 6] = [
+        "quickbooks.accounts.list",
+        "quickbooks.bills.list",
+        "quickbooks.reports.balance_sheet",
+        "quickbooks.reports.profit_and_loss",
+        "quickbooks.reports.general_ledger",
+        "quickbooks.reports.trial_balance",
     ];
 
     fn catalog() -> (BuiltinCatalog, tempfile::TempDir) {
@@ -1584,11 +1596,13 @@ mod finance_connector_tests {
                 "{name}: the command line is exactly the closed grammar"
             );
 
+            // QuickBooks gives the session no credential (operator option
+            // 4): its one credential is the executor's.
             assert!(
-                !manifest.credentials.is_empty(),
+                !manifest.credentials.is_empty() || name == "quickbooks-accounting",
                 "{name} declares its credential"
             );
-            for credential in &manifest.credentials {
+            for credential in manifest.credentials.iter().chain(&manifest.executor_credentials) {
                 assert!(
                     matches!(credential.inject_as, crate::schema::InjectTarget::Env(_)),
                     "{name}: {} is injected as the environment variable the handler reads",
@@ -1615,6 +1629,94 @@ mod finance_connector_tests {
                     .unwrap_or_else(|e| panic!("{name}: {}: {e}", skill.path));
             }
         }
+    }
+
+    /// Operator option 4 (2026-11-21; `specs/Department-SaaS-Connectors.md` §
+    /// "QuickBooks gives the session no credential"): `quickbooks-accounting`
+    /// declares no session `[[credentials]]`, so a launch has nothing to
+    /// materialize or broker for it; its only credential is the executor's
+    /// `qbo-write-oauth` (service `quickbooks`, Intuit's one accounting scope,
+    /// in `QUICKBOOKS_ACCESS_TOKEN`). It has no read tier: each read is a
+    /// `spend.approve` rule with no amount, its proposal under
+    /// `departments/finance/inbox/quickbooks/reads`, declared `idempotent`
+    /// (a read sent again changes nothing), and the gateway's decision for
+    /// each is "hold". The server is started `write-gated`, with no mode
+    /// option (`read-only` would serve nothing).
+    #[test]
+    fn test_quickbooks_gives_the_session_no_credential_and_holds_every_read() {
+        let (catalog, _cache) = catalog();
+        let manifest = &catalog.get("quickbooks-accounting").unwrap().manifest;
+        assert!(
+            manifest.credentials.is_empty(),
+            "the session gets no QuickBooks credential: {:?}",
+            manifest.credentials
+        );
+        let executor: Vec<(&str, Option<&str>, &[String])> = manifest
+            .executor_credentials
+            .iter()
+            .map(|c| (c.name.as_str(), c.service.as_deref(), c.scopes.as_slice()))
+            .collect();
+        assert_eq!(
+            executor,
+            [(
+                "qbo-write-oauth",
+                Some("quickbooks"),
+                &["com.intuit.quickbooks.accounting".to_string()][..]
+            )]
+        );
+        assert_eq!(
+            manifest.executor_credentials[0].inject_as,
+            crate::schema::InjectTarget::Env("QUICKBOOKS_ACCESS_TOKEN".into())
+        );
+        assert!(
+            !manifest.requires.credentials,
+            "nothing is injected into a session"
+        );
+
+        let policy = policy(&catalog, "quickbooks-accounting");
+        assert!(
+            policy.read_only_tools.is_empty(),
+            "{:?}",
+            policy.read_only_tools
+        );
+        for tool in QUICKBOOKS_READS {
+            let rule = policy
+                .write_gated_tools
+                .iter()
+                .find(|rule| rule.tool == tool)
+                .unwrap_or_else(|| panic!("{tool} is write-gated"));
+            assert_eq!(rule.approval_category, "spend.approve", "{tool}");
+            assert_eq!(rule.amount_field, None, "{tool}");
+            assert_eq!(
+                rule.artifact_dir, "departments/finance/inbox/quickbooks/reads",
+                "{tool}"
+            );
+            assert!(rule.idempotent, "{tool}");
+            assert_eq!(
+                crate::capability::evaluate_connector_tool(policy, tool),
+                crate::capability::ConnectorToolDecision::WriteGated(rule),
+                "{tool}"
+            );
+        }
+        // The writes keep their own rules and are not declared idempotent.
+        assert!(
+            policy
+                .write_gated_tools
+                .iter()
+                .filter(|rule| !QUICKBOOKS_READS.contains(&rule.tool.as_str()))
+                .all(|rule| !rule.idempotent)
+        );
+        assert_eq!(
+            manifest.mcp_servers[0].args.as_deref(),
+            Some(
+                &[
+                    "quickbooks".to_string(),
+                    "--mode".into(),
+                    "write-gated".into()
+                ][..]
+            )
+        );
+        assert!(manifest.option("access_mode").is_none());
     }
 
     /// `mercury-brex-treasury` is read-only at the protocol floor: it forbids
@@ -1667,6 +1769,7 @@ mod finance_connector_tests {
                 approval_category: "spend.approve".into(),
                 amount_field: Some("$.amount_usd".into()),
                 artifact_dir: "departments/finance/outbox/transfers".into(),
+                idempotent: false,
             });
         let error = widened.validate().expect_err("a write tier beside the catch-all").to_string();
         assert!(error.contains("write_gated_tools must be empty"), "{error}");
@@ -1676,6 +1779,9 @@ mod finance_connector_tests {
     /// `spend.approve`; the ones that move money name the amount the spend
     /// envelope is checked against; each writes its proposal under the finance
     /// outbox; and the gateway decision for each is "hold", under that rule.
+    /// QuickBooks' reads are write-gated too (operator option 4), under
+    /// `spend.approve` with no amount, their proposals in the QuickBooks
+    /// inbox.
     #[test]
     fn test_finance_write_tools_route_to_spend_approve_with_amount_fields() {
         let (catalog, _cache) = catalog();
@@ -1693,6 +1799,12 @@ mod finance_connector_tests {
             (
                 "quickbooks-accounting",
                 &[
+                    ("quickbooks.accounts.list", None),
+                    ("quickbooks.bills.list", None),
+                    ("quickbooks.reports.balance_sheet", None),
+                    ("quickbooks.reports.profit_and_loss", None),
+                    ("quickbooks.reports.general_ledger", None),
+                    ("quickbooks.reports.trial_balance", None),
                     ("quickbooks.journal_entries.create", Some("$.total_usd")),
                     ("quickbooks.bills.categorize", None),
                     ("quickbooks.invoices.create", None),
@@ -1720,9 +1832,15 @@ mod finance_connector_tests {
                     "{name}: {}",
                     rule.tool
                 );
+                let expected_dir = if QUICKBOOKS_READS.contains(&rule.tool.as_str()) {
+                    "departments/finance/inbox/quickbooks/reads"
+                } else {
+                    "departments/finance/outbox/"
+                };
                 assert!(
-                    rule.artifact_dir.starts_with("departments/finance/outbox/"),
-                    "{name}: {}",
+                    rule.artifact_dir.starts_with(expected_dir),
+                    "{name}: {}: {}",
+                    rule.tool,
                     rule.artifact_dir
                 );
                 match crate::capability::evaluate_connector_tool(policy, &rule.tool) {
@@ -1806,9 +1924,10 @@ mod finance_connector_tests {
     /// connectors (Xero included) in catalog order and the
     /// `accounting-operations` practice, and nothing else. A connector named
     /// beside it keeps its pin and is not repeated, and requesting the
-    /// practice first puts it first. Until credential brokering (decision C,
-    /// M7d) a launch of the expanded stack is refused by its first
-    /// credentialed write-gated connector.
+    /// practice first puts it first. On a launch path that cannot broker
+    /// (decision C; M7d brokers the local and REST launches) a launch of the
+    /// expanded stack is refused by its first credentialed write-gated
+    /// connector.
     #[test]
     fn test_with_finance_suite_expands_to_the_practice_and_four_connectors() {
         let (catalog, _cache) = catalog();
@@ -1853,29 +1972,34 @@ mod finance_connector_tests {
             .map(|name| (*name, &catalog.get(name).unwrap().manifest))
             .collect();
         assert!(matches!(
-            refuse_cleartext_write_gated_credentials(stack),
+            refuse_cleartext_write_gated_credentials(stack, ConnectorCredentialDelivery::Cleartext),
             Err(GatewayLaunchError::CleartextWriteGatedCredential { extension, .. })
                 if extension == "stripe-finance"
         ));
     }
 
-    /// Operator decision C, as it stands until credential brokering (M7d): a
+    /// Operator decision C on a launch path that cannot broker (M7d brokers
+    /// every connector credential on the local and REST launches): such a
     /// launch refuses every packaged write-gated finance connector because it
     /// declares a credential a launch would put into the sandbox in
     /// cleartext, naming the connector and its credential, while the
     /// read-only treasury connector launches. The refusal does not depend on
     /// the access mode option: it is about the declared write tier.
+    /// QuickBooks, which gives the session no credential (operator option 4),
+    /// has nothing to refuse and launches.
     #[test]
     fn test_decision_c_refuses_each_credentialed_write_gated_finance_connector() {
         let (catalog, _cache) = catalog();
         for (name, credential) in [
             ("stripe-finance", "stripe-restricted-key"),
-            ("quickbooks-accounting", "qbo-oauth"),
             ("xero-accounting", "xero-oauth"),
         ] {
             let manifest = &catalog.get(name).unwrap().manifest;
             assert_eq!(
-                refuse_cleartext_write_gated_credentials([(name, manifest)]),
+                refuse_cleartext_write_gated_credentials(
+                    [(name, manifest)],
+                    ConnectorCredentialDelivery::Cleartext
+                ),
                 Err(GatewayLaunchError::CleartextWriteGatedCredential {
                     extension: name.to_string(),
                     credential: credential.to_string(),
@@ -1883,11 +2007,18 @@ mod finance_connector_tests {
                 "{name}"
             );
         }
+        for name in ["mercury-brex-treasury", "quickbooks-accounting"] {
+            let manifest = &catalog.get(name).unwrap().manifest;
+            assert_eq!(
+                refuse_cleartext_write_gated_credentials(
+                    [(name, manifest)],
+                    ConnectorCredentialDelivery::Cleartext
+                ),
+                Ok(()),
+                "{name}"
+            );
+        }
         let treasury = &catalog.get("mercury-brex-treasury").unwrap().manifest;
-        assert_eq!(
-            refuse_cleartext_write_gated_credentials([("mercury-brex-treasury", treasury)]),
-            Ok(())
-        );
         // In one launch with the treasury connector, the first write-gated one
         // is what refuses it.
         let stripe = &catalog.get("stripe-finance").unwrap().manifest;
@@ -1895,7 +2026,7 @@ mod finance_connector_tests {
             refuse_cleartext_write_gated_credentials([
                 ("mercury-brex-treasury", treasury),
                 ("stripe-finance", stripe),
-            ]),
+            ], ConnectorCredentialDelivery::Cleartext),
             Err(GatewayLaunchError::CleartextWriteGatedCredential { extension, .. })
                 if extension == "stripe-finance"
         ));
@@ -1918,7 +2049,9 @@ mod marketing_connector_tests {
     };
     use super::*;
     use crate::capability::{ConnectorToolDecision, ForbiddenReason, evaluate_connector_tool};
-    use crate::gateway_launch::{GatewayLaunchError, refuse_cleartext_write_gated_credentials};
+    use crate::gateway_launch::{
+        ConnectorCredentialDelivery, GatewayLaunchError, refuse_cleartext_write_gated_credentials,
+    };
     use crate::schema::{FORBID_ALL_TOOLS, SAAS_CONNECTOR_CATEGORY, WriteGatedToolRule};
     use crate::store::DirExtensionStore;
     use crate::with_selection::expand_connector_selection_in;
@@ -2143,6 +2276,7 @@ mod marketing_connector_tests {
                 approval_category: "publication.approve".into(),
                 amount_field: None,
                 artifact_dir: "departments/marketing/outbox/sitemaps".into(),
+                idempotent: false,
             });
         let error = widened.validate().expect_err("a write tier beside the catch-all").to_string();
         assert!(error.contains("write_gated_tools must be empty"), "{error}");
@@ -2356,9 +2490,10 @@ mod marketing_connector_tests {
     /// Decision K: `--with marketing-suite` selects the preset, the three
     /// connectors § Department Preset Bundles names (not `salesforce-crm`)
     /// and the `marketing-operations` practice, and nothing else; naming
-    /// `salesforce-crm` beside it adds it. Until credential brokering
-    /// (decision C, M7d) a launch of the expanded stack is refused by its
-    /// first credentialed write-gated connector.
+    /// `salesforce-crm` beside it adds it. On a launch path that cannot
+    /// broker (decision C; M7d brokers the local and REST launches) a launch
+    /// of the expanded stack is refused by its first credentialed write-gated
+    /// connector.
     #[test]
     fn test_with_marketing_suite_expands_to_the_practice_and_its_connectors() {
         let (catalog, _cache) = catalog();
@@ -2390,13 +2525,14 @@ mod marketing_connector_tests {
         let stack: Vec<(&str, &ExtraManifest)> =
             members.iter().map(|name| (*name, manifest(&catalog, name))).collect();
         assert!(matches!(
-            refuse_cleartext_write_gated_credentials(stack),
+            refuse_cleartext_write_gated_credentials(stack, ConnectorCredentialDelivery::Cleartext),
             Err(GatewayLaunchError::CleartextWriteGatedCredential { extension, .. })
                 if extension == "hubspot-crm"
         ));
     }
 
-    /// Operator decision C, as it stands until credential brokering (M7d): a
+    /// Operator decision C on a launch path that cannot broker (M7d brokers
+    /// every connector credential on the local and REST launches): such a
     /// launch refuses each credentialed write-gated marketing connector,
     /// naming the connector and its first credential, while the read-only
     /// analytics connector launches; combined with it, the write-gated one
@@ -2410,7 +2546,10 @@ mod marketing_connector_tests {
             ("cms-social-publisher", "wordpress-com-oauth"),
         ] {
             assert_eq!(
-                refuse_cleartext_write_gated_credentials([(name, manifest(&catalog, name))]),
+                refuse_cleartext_write_gated_credentials(
+                    [(name, manifest(&catalog, name))],
+                    ConnectorCredentialDelivery::Cleartext
+                ),
                 Err(GatewayLaunchError::CleartextWriteGatedCredential {
                     extension: name.to_string(),
                     credential: credential.to_string(),
@@ -2420,17 +2559,17 @@ mod marketing_connector_tests {
         }
         let analytics = manifest(&catalog, "google-analytics-search-console");
         assert_eq!(
-            refuse_cleartext_write_gated_credentials([(
-                "google-analytics-search-console",
-                analytics
-            )]),
+            refuse_cleartext_write_gated_credentials(
+                [("google-analytics-search-console", analytics)],
+                ConnectorCredentialDelivery::Cleartext
+            ),
             Ok(())
         );
         assert!(matches!(
             refuse_cleartext_write_gated_credentials([
                 ("google-analytics-search-console", analytics),
                 ("hubspot-crm", manifest(&catalog, "hubspot-crm")),
-            ]),
+            ], ConnectorCredentialDelivery::Cleartext),
             Err(GatewayLaunchError::CleartextWriteGatedCredential { extension, .. })
                 if extension == "hubspot-crm"
         ));
@@ -2451,7 +2590,9 @@ mod legal_connector_tests {
 
     use super::*;
     use crate::capability::{ConnectorToolDecision, ForbiddenReason, evaluate_connector_tool};
-    use crate::gateway_launch::refuse_cleartext_write_gated_credentials;
+    use crate::gateway_launch::{
+        ConnectorCredentialDelivery, refuse_cleartext_write_gated_credentials,
+    };
     use crate::schema::{DEPARTMENT_PRESET_CATEGORY, FORBID_ALL_TOOLS, SAAS_CONNECTOR_CATEGORY};
     use crate::store::DirExtensionStore;
     use crate::with_selection::expand_connector_selection_in;
@@ -2795,8 +2936,9 @@ mod legal_connector_tests {
         );
     }
 
-    /// Operator decision C, as it stands until credential brokering (M7d),
-    /// refuses a credentialed connector with a write tier. None of the three
+    /// Operator decision C, on a launch path that cannot broker (M7d brokers
+    /// the local and REST launches), refuses a credentialed connector with a
+    /// write tier. None of the three
     /// legal connectors has one while decision O is open, so each launches,
     /// and so does `legal-suite`'s stack.
     #[test]
@@ -2812,17 +2954,23 @@ mod legal_connector_tests {
         ] {
             assert!(!manifest.credentials.is_empty(), "{name} is credentialed");
             assert_eq!(
-                refuse_cleartext_write_gated_credentials([(name, manifest)]),
+                refuse_cleartext_write_gated_credentials(
+                    [(name, manifest)],
+                    ConnectorCredentialDelivery::Cleartext
+                ),
                 Ok(()),
                 "{name}"
             );
         }
         assert_eq!(
-            refuse_cleartext_write_gated_credentials([
-                ("google-workspace-docs", docs),
-                ("docusign-pandadoc-legal", legal),
-                ("notion-knowledge", notion),
-            ]),
+            refuse_cleartext_write_gated_credentials(
+                [
+                    ("google-workspace-docs", docs),
+                    ("docusign-pandadoc-legal", legal),
+                    ("notion-knowledge", notion),
+                ],
+                ConnectorCredentialDelivery::Cleartext
+            ),
             Ok(())
         );
     }

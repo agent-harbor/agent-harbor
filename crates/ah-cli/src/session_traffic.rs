@@ -67,6 +67,12 @@ pub struct SessionTrafficArgs {
     /// Include non-inference traffic (model lists, telemetry).
     #[arg(long)]
     pub all: bool,
+    /// With `--ahr --list --json`: print every exchange's detail (the detail
+    /// route's shape: the parts, the parsed conversation and response) instead
+    /// of the list. The WebUI's recorded fixtures are made with it, so the
+    /// stand-ins serve what the real assembler produces.
+    #[arg(long, hide = true, requires = "list")]
+    pub details: bool,
 }
 
 impl SessionTrafficArgs {
@@ -115,6 +121,9 @@ async fn run_recording(args: SessionTrafficArgs, path: PathBuf, json: bool) -> R
     });
     let mut view = TrafficView::from_event_list(&events);
     let filter = args.filter();
+    if args.list && args.details {
+        return print_json(&view.details(&filter));
+    }
     if args.list {
         return print_list(
             &view.list(&session_id, &filter, TrafficLinks::default()),
@@ -163,10 +172,15 @@ fn filter_query(filter: &TrafficFilter) -> String {
 
 /// The REST routes of the daemon or server.
 async fn run_rest(config: &Config, args: SessionTrafficArgs, json: bool) -> Result<()> {
+    if args.details {
+        bail!("--details reads a recording; it needs --ahr");
+    }
     let Some(session_id) = args.session_id.clone() else {
         bail!("name a session (`ah session traffic <SESSION_ID>`), or a recording with --ahr");
     };
-    let target = args.rest.client_or_start_local_daemon(config).await?;
+    // Read-only: it observes the daemon and never replaces it
+    // (`specs/Auto-Daemonization.md`).
+    let target = args.rest.client_or_observe_local_daemon(config).await?;
     let filter = args.filter();
     let base = base_path(&session_id);
 

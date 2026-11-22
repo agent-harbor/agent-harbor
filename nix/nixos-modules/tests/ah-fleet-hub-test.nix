@@ -18,7 +18,7 @@
 # on the executor and starts the daemon: the unit's ExecStartPre runs
 # `ah login --bootstrap-token-file … --unless-enrolled` and the daemon
 # redeems the token and connects over QUIC. The executor verifies the hub's
-# certificate against the hub's IP (no AH_INSECURE_TLS), which only works
+# certificate against the hub's IP (no verification bypass exists), which only works
 # because the fleet certificate carries the gateway URL's IP as a SAN. Then:
 #
 # * the hub is restarted (`systemctl restart`, i.e. SIGTERM): the identity

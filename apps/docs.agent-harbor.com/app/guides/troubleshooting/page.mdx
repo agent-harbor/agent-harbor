@@ -14,28 +14,15 @@ The `ah` binary isn't in your PATH.
 # Check if installed
 which ah
 
-# If using Nix, ensure profile is in PATH
-echo $PATH | grep -q nix && echo "Nix in PATH" || echo "Add Nix to PATH"
-
 # Try running directly
-nix run github:agent-harbor/agent-harbor -- --help
+ls -l /usr/bin/ah   # the native packages install ah here
 ```
 
-### Nix Installation Fails
+### The install script stops on my distribution
 
-**Solution:**
-
-```bash
-# Ensure Nix flakes are enabled
-mkdir -p ~/.config/nix
-echo "experimental-features = nix-command flakes" >> ~/.config/nix/nix.conf
-
-# Restart Nix daemon (if using multi-user)
-sudo systemctl restart nix-daemon
-
-# Try again
-nix profile install github:agent-harbor/agent-harbor
-```
+Run it with `--dry-run` to see the commands it would run. On an unsupported distribution or
+architecture it prints the routes that exist (the portable tarball). On NixOS
+it prints the NixOS module configuration and installs nothing.
 
 ## Agent Issues
 

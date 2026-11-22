@@ -1,7 +1,7 @@
 ---
 title: Local Mode Architecture
 status: Implemented
-last_updated: 2026-09-23
+last_updated: 2026-11-21
 ---
 
 # Local Mode Architecture
@@ -111,6 +111,16 @@ The daemon launches and supervises agent processes locally:
 - **ACP Execution**: Via `AcpAgentSession` for agents natively supporting the Agent Client Protocol (e.g. OpenCode, Goose).
 - **Session Continuation**: When a dormant session receives input via `POST /api/v1/sessions/{id}/prompt` or `POST /api/v1/sessions/{id}/deliver`, the local daemon materializes a new agent process, restores filesystem state, and replays history smoothly.
 
+### 3.6 Repository State Fetcher (◐ In progress)
+
+The daemon keeps a model of the remote state of the workspace's repositories (branches, tips, default branch, when each was last confirmed), refreshed by periodic fetching and published to the features that need it (badge merge detection, the workspace feed, starting-point staleness):
+
+- **On by default**: active remotes every 5 minutes, dormant ones hourly, with the user's own git credentials and never a prompt; an unusable credential or SSH agent is reported as `auth_required`.
+- **Mirrors, not checkouts**: remotes are fetched into daemon-owned bare mirrors (or the user's Reprobuild clone caches, when configured); the user's checkouts are never written.
+- **Local data**: the model and the mirrors stay on the machine; rounds do not count as daemon activity for idle shutdown.
+
+See [`Repository-State-Fetcher.md`](Repository-State-Fetcher.md).
+
 ---
 
 ## 4. CLI Interaction in Local Mode
@@ -157,3 +167,4 @@ See [`Remote-Mode.md`](Remote-Mode.md) for details on multi-server enrollment an
 - [`Session-Events.md`](Session-Events.md) — Unified event bus and `SessionEvent` variants.
 - [`ah-agent-record.md`](ah-agent-record.md) — PTY and event stream persistence.
 - [`Remote-Mode.md`](Remote-Mode.md) — Connected enrollment and thin-client remote execution.
+- [`Repository-State-Fetcher.md`](Repository-State-Fetcher.md) — Periodic fetching and the model of the workspace's remotes (planned).

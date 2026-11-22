@@ -47,7 +47,10 @@ OLD_ACTION_PREFIX = "metacraft-labs/nixos-modules/.github/"
 # marker.
 # 59 since IS-M2: release.yml's generate-install-script only bundles install/
 # (bash and sed, no store paths to evaluate) and no longer sets up Nix.
-EXPECTED_SETUP_CALLS = 59
+# 57 since the end-user Docker image was discontinued (19179fda70c3): release.yml
+# lost build-docker-amd64 and build-docker-arm64, one setup-nix call each.
+# Removing calls narrows the reviewed surface; nothing new needs review.
+EXPECTED_SETUP_CALLS = 57
 
 # The runner housekeeping steps reclaim the store through
 # scripts/ci-reclaim-nix-store.sh, which calls `nix-collect-garbage` only when

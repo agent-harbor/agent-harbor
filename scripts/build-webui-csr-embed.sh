@@ -5,8 +5,8 @@
 # Build the WebUI CSR client bundle and make it visible to the Nix flake so it is
 # embedded into the `ah` binary (rust-embed). Flakes only see git-tracked files,
 # so the build output is force-added to the index (it is otherwise .gitignored).
-# Used by the Docker image build, where the embedded webui must exist before the
-# Nix build of the image.
+# Used before the Nix builds of the release CLI, where the embedded webui must
+# exist before the build.
 set -euo pipefail
 
 if [[ -z "${SSL_CERT_FILE:-}" ]]; then

@@ -18,6 +18,7 @@ import { stepUpRequirement } from '../../lib/data-access';
 import { apiClient } from '../../lib/api.js';
 import { createLiveWorkspaceSwitcherServices } from '../../lib/workspace-switcher-live';
 import { subscribeToSession } from '../../lib/sse-manager.js';
+import { detailWatchHandlers } from '@agent-harbor/webui-shared/viewmodel/watch-stream-vm';
 import { createSessionLinkDirectoryStore } from '../../state/session-link-directory-store';
 import {
   readCenterViewPreference,
@@ -136,12 +137,24 @@ export function createLiveTaskDetailsServices(): TaskDetailsServices {
         await apiClient.updateUserPreferences({ show_real_cost: value });
       },
       openStream: (sessionId, handlers) => {
-        const source = apiClient.subscribeToSessionUsageSummary(sessionId, handlers);
+        // The status row's stream is the session's `detail` watch level (REST-Service/API.md
+        // § Session watch streams); the adapter maps its frames to the summary handlers.
+        const source = apiClient.subscribeToSessionWatch(
+          sessionId,
+          'detail',
+          detailWatchHandlers(handlers),
+        );
         return () => source.close();
       },
     },
     contextBreakdown: {
       fetchBreakdown: (sessionId, query) => apiClient.getContextBreakdown(sessionId, query),
+      now: () => Date.now(),
+    },
+    account: {
+      listAccountLimits: () => apiClient.listAccountLimits(),
+      getAccountPicker: query => apiClient.getAccountPicker(query),
+      postAccountSwitch: (sessionId, request) => apiClient.postAccountSwitch(sessionId, request),
       now: () => Date.now(),
     },
     router: {

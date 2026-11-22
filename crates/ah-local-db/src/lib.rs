@@ -27,6 +27,7 @@ pub mod connection;
 pub mod connector_proposals;
 pub mod conversation_dispatches;
 pub mod crash_recovery;
+pub mod credential_pool_claims;
 pub mod daemon_db_key;
 pub mod db_time;
 pub mod delegated_agents;
@@ -72,6 +73,7 @@ pub mod quarantine;
 pub mod rate_limit_parking;
 pub mod recording_generations;
 pub mod recording_summaries;
+pub mod repository_fetcher;
 pub mod resource_intents;
 pub mod safety_action_store;
 pub mod scheduled_tasks;
@@ -85,6 +87,7 @@ pub mod session_handles;
 pub mod session_obligations;
 pub mod session_parentage;
 pub mod session_suggestions;
+pub mod session_wait_state;
 pub mod session_workspace_cleanups;
 pub mod shard_coordinator;
 pub mod shards;
@@ -282,6 +285,10 @@ pub use account_standings::AccountStandingStore;
 /// which the cache-warmth estimate fits a surface's lifetime
 /// (specs/Inbox-Prioritization.md).
 pub use cache_gap_samples::{CacheGapSampleRow, CacheGapSampleStore};
+pub use credential_pool_claims::{
+    CredentialPoolClaimStore, NewPoolClaim, PoolClaim, PoolClaimRelease, PoolClaimState,
+    ReserveOutcome,
+};
 /// The remote proxy's stored usage bindings (LRC-AREQ1, "A binding outlasts a
 /// hub restart").
 pub use llm_proxy_usage_bindings::{ProxyUsageBinding, ProxyUsageBindingStore};
@@ -289,9 +296,10 @@ pub use llm_proxy_usage_bindings::{ProxyUsageBinding, ProxyUsageBindingStore};
 /// scope a turn falls under, written in one transaction
 /// (specs/Spend-Circuit-Breakers.md).
 pub use spend_ledger::{
-    BudgetApproval, BudgetApprovalOutcome, BudgetCeilingBase, SpendApprovalUnit, SpendLedgerEntry,
-    SpendLedgerStore, SpendRecordOutcome, SpendRollupKey, SpendTurn, SpendTurnScopes,
-    SpendWindowRollup, SpendWindowShare,
+    BudgetAncestorCeiling, BudgetAncestorGap, BudgetAncestorTopUp, BudgetApproval,
+    BudgetApprovalOutcome, BudgetCeilingBase, BudgetRaisedCeiling, SpendApprovalUnit,
+    SpendLedgerEntry, SpendLedgerStore, SpendRecordOutcome, SpendRollupKey, SpendTurn,
+    SpendTurnScopes, SpendWindowRollup, SpendWindowShare, below_hard_threshold, minimum_top_up,
 };
 
 /// Per-session prompt snapshots (specs/Enabled-Practices.md "Prompt assembly").
@@ -429,6 +437,12 @@ pub use recording_generations::RecordingGenerations;
 pub use recording_summaries::{
     RecordingSummaries, RecordingSummaryPosition, RecordingSummaryRecord,
 };
+pub use repository_fetcher::{
+    BackoffSettings, BranchMove, CheckoutActivity, CheckoutRemote, InterestRecord, KeepRecord,
+    MirrorKind, RemoteRecord, RemoteRegistration, RemoteState, RemoteTier, RepositoryFetcherStore,
+    RepositoryFetcherStoreError, RepositoryFetcherStoreResult, RoundOutcome, RoundRecorded,
+    backoff_secs,
+};
 pub use session_delivery_operations::{
     NewSessionDelivery, SessionDeliveryAuditEvent, SessionDeliveryClaim, SessionDeliveryCompletion,
     SessionDeliveryEvent, SessionDeliveryFinalization, SessionDeliveryOperation,
@@ -438,6 +452,9 @@ pub use session_delivery_operations::{
 };
 pub use session_suggestions::{
     NewSessionSuggestion, SessionSuggestionRecord, SessionSuggestionStore,
+};
+pub use session_wait_state::{
+    SessionWaitStateRecord, SessionWaitStateStore, StatusDrift, WaitStateOrigin, WaitStateProgress,
 };
 pub use share_grants::{
     HOSTED_SHARE_GRANT_RESOLVER_ARGUMENTS, HOSTED_SHARE_GRANT_RESOLVER_BODY,
@@ -674,7 +691,7 @@ pub use executor_credential_grants::{
 };
 pub use hosted_executor_assignments::{
     END_SESSION_COMMAND_TTL_SECS, HostedExecutorAssignment, HostedExecutorAssignmentStore,
-    NewHostedExecutorAssignment, end_session_command_id,
+    NewHostedExecutorAssignment, end_session_command_id, hosted_session_deadline,
 };
 
 /// Durable startup image-GC reconciliation status, and the read side of the
@@ -704,7 +721,8 @@ pub use command_journal::{
 /// shared-DB event log + per-consumer cursor an SSE/WebSocket consumer resumes
 /// from on reconnect to ANY replica.
 pub use session_events::{
-    ACCOUNT_EVENT_KINDS, SessionEvent, SessionEventError, SessionEventResult, SessionEventStore,
+    ACCOUNT_EVENT_KINDS, AppendedSessionEvent, SessionEvent, SessionEventError, SessionEventHook,
+    SessionEventResult, SessionEventStore, SharedSessionEventHook,
 };
 
 /// Executor event-spool + append-ack contract + data-class drop policy
@@ -919,8 +937,10 @@ pub use chat_history::{
 /// owner policy (FSA12, `specs/Encrypted-Chat-History-Database.md`
 /// "Tenant-scoped history"; `specs/Hosted-Tenant-Isolation.md`).
 pub use chat_history::{
-    HOSTED_HISTORY_OWNER_POLICY, HistoryScope, SINGLE_OWNER_PRINCIPAL, SINGLE_USER_OWNER,
-    SYNC_STATE_TABLES, hosted_history_owner_predicate,
+    HISTORY_CONTENT_TABLES, HOSTED_HISTORY_OWNER_POLICY, HistoryScope, SINGLE_OWNER_PRINCIPAL,
+    SINGLE_USER_OWNER, SYNC_STATE_TABLES, TENANT_WIDE_OWNER, history_relation_holds_tenant_rows,
+    hosted_history_owner_predicate, hosted_history_owner_predicate_deparsed,
+    hosted_history_owner_predicate_of, is_hosted_history_owner_relation,
 };
 
 /// Where the chat history master key lives and how it is loaded (OS store

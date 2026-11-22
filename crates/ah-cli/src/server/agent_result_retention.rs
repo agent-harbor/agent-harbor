@@ -893,6 +893,7 @@ mod tests {
             credential_projection: None,
             output_files: vec!["target/ah-review/report.json".to_string()],
             prompt_snapshot: None,
+            session_deadline_unix: None,
         }
     }
 

@@ -101,6 +101,9 @@ nucleo-matcher = "0.3"
 once_cell = "1.0"
 ratatui = "0.29"
 ratatui-image = { version = "8", features = ["crossterm"] }
+# The model names and the activity presentation rules are regex tables shared
+# with the WebUI (assets/model-names.json, assets/activity-presentation.json).
+regex = "1.0"
 # The Scheduled Tasks view's REST-backed API (`scheduled_tasks::RestScheduledTasksApi`)
 # reads a refusal's body, which the typed client folds into its own error.
 reqwest = { workspace = true }
@@ -151,6 +154,7 @@ ah-otel = { workspace = true, features = ["test-support"] }
 # Which session resource samplers a recorder test started
 # (`ah_recorder::resource_sampler::test_support`, OpenTelemetry M7).
 ah-recorder = { workspace = true, features = ["test-support"] }
+ah-rest-client = { workspace = true, features = ["test-tls"] }
 ah-rest-mock-client = { workspace = true }
 ah-rest-server = { workspace = true }
 ah-server = { workspace = true, features = ["test-support"] }
@@ -176,7 +180,6 @@ insta = { version = "1.40", features = ["json"] }
 nix = { workspace = true, features = ["fs", "ioctl", "term", "process"] }
 portable-pty = "0.8"
 proptest = "1.6"
-regex = "1.0"
 serde_yaml = { workspace = true }
 # `session_safety`'s cwd test moves the process into a directory of its own;
 # nextest already isolates it, and this keeps a plain `cargo test` honest.
@@ -198,3 +201,13 @@ which = { workspace = true }
 # its tmux stand-in without the `ETXTBSY` race.
 [target.'cfg(unix)'.dev-dependencies]
 ah-test-process-tree = { workspace = true }
+
+# `tests/account_limits_page_hub.rs` includes ah-cli's
+# `tests/common/private_daemon.rs`, which on Windows stops a test's daemon
+# through process handles it holds (`OpenProcess`, `GetProcessTimes`,
+# `TerminateProcess`).
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.60", features = [
+  "Win32_Foundation",
+  "Win32_System_Threading",
+] }

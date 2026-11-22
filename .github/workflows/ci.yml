@@ -170,14 +170,45 @@ jobs:
       - name: Verify macOS server plist fileset
         run: just test-macos-server-plist-fileset-contract
 
+      - name: Verify compile-time embeds are in the Nix Rust source
+        run: just test-rust-nix-source-includes
+
       - name: Verify Linux packages reject /nix/store symlinks
         run: just test-package-store-symlinks
+
+      # Real nfpm builds of the packaging/nfpm configs with stand-in payloads,
+      # read back with the dev shell's bsdtar, dpkg-deb and rpm: no
+      # containers, about a second each.
+      - name: Verify the .apk alone ships the snapshot daemon's OpenRC service
+        run: just test-nfpm-openrc-service
+
+      - name: Verify the .apk and Arch packages conflict with the unrelated oq package
+        run: just test-nfpm-oq-conflict
+
+      - name: Verify Arch and apk upgrades of the nFPM packages run the activation
+        run: just test-nfpm-upgrade-hooks
+
+      - name: Verify the four nFPM formats of each package install the same files
+        run: just test-nfpm-format-parity
+
+      - name: Verify agent-harbor and agent-harbor-cli cannot be installed together
+        run: just test-nfpm-package-relations
+
+      # No Nix build: the packaging script's attribute mode and the workflow.
+      - name: Verify the release's nFPM packages carry release-channel binaries
+        run: just test-lightweight-packages-release-channel
+
+      - name: Verify the release's check of the nFPM packages it built
+        run: just test-check-nfpm-packages
 
       - name: Verify the portable Linux tarball carries the polkit policy, oq, ah-mcp-connector and llm-api-proxy
         run: just test-portable-linux-tarball-contents
 
       - name: Verify the Windows WebUI release check
         run: just test-assert-webui-ps1
+
+      - name: Verify the Linux and macOS WebUI release check
+        run: just test-assert-webui-sh
 
       - name: Verify the release shell carries the package extractors
         run: just test-release-shell-tools
@@ -214,6 +245,17 @@ jobs:
       - name: Verify the install script has no Nix route
         run: just test-install-script-nix-route
 
+      - name: Verify the install script's distribution detection
+        run: just test-install-script-distro-detection
+
+      # Includes replacing an installed variant that conflicts with the
+      # requested one (IS-M9).
+      - name: Verify the install script's re-run, upgrade and variant switch
+        run: just test-install-script-rerun
+
+      - name: Verify the install script's per-variant verification
+        run: just test-install-script-verify
+
       - name: Verify the install script's distro harness
         run: just test-install-script-distro-harness
 
@@ -222,6 +264,24 @@ jobs:
 
       - name: Verify CI runs the served install script
         run: just test-install-script-ci-contract
+
+      # The Windows install script (IS-M11): Pester under the dev shell's pwsh,
+      # the /windows rewrite of the bundle, and the release's signing gate and
+      # channel 3 upload. No Windows host, no network.
+      - name: Verify the Windows install script (Pester)
+        run: just test-install-script-windows-unit
+
+      - name: Verify the bundle serves the Windows install script at /windows
+        run: just test-install-script-windows-served
+
+      - name: Verify the Windows signing gate and the channel 3 upload
+        run: just test-windows-release-publishing
+
+      - name: Verify the public pages name only install routes that exist
+        run: just test-public-pages-stale-routes
+
+      - name: Verify the end-user Docker image stays discontinued
+        run: just test-end-user-docker-image-discontinued
 
       - name: Verify the Homebrew cask is staged for Apple Silicon
         run: just test-stage-homebrew-cask
@@ -246,6 +306,18 @@ jobs:
 
       - name: Verify the aarch64 portable packages evaluate
         run: just test-portable-linux-aarch64-eval
+
+      - name: Verify the macOS dev shells evaluate
+        run: just test-darwin-devshell-eval
+
+      - name: Verify the Nix WebUI build source carries the repo-root assets
+        run: just test-webui-csr-assets-contract
+
+      - name: Verify notify keeps its FSEvents backend on macOS
+        run: just test-notify-macos-backend-contract
+
+      - name: Verify the macOS release bundles the prebuilt codex and sets a time limit
+        run: just test-macos-release-codex-contract
 
       - name: Verify the release gate and daily check workflow structure
         run: just test-public-channels-workflow-contract
@@ -811,6 +883,14 @@ jobs:
           export AH_HOME=$(mktemp -d)
           trap 'rm -rf "$AH_HOME"' EXIT
           just test-rust-package-focused ah-rest-server --test complete_rest_m11_session_files
+
+      # IS-M9 (G4): the nFPM package contract (versioned payloads, the polkit
+      # action, /usr/bin/oq through the real launcher) is an integration test
+      # in crates/ah-activation-store/tests, outside the --lib shard above. It
+      # reads packaging/nfpm and runs the launcher with a POSIX shell only.
+      - name: Run the native package matrix (nFPM payloads, oq on PATH)
+        if: matrix.shard == 1 && matrix.name == 'x86_64-linux'
+        run: just test-rust-package-focused ah-activation-store --test m5_platform_package_matrix
 
       # The ah-cli session-reporting, supervisor-endpoint, daemon, recorder
       # and unsandboxed-stop suites are integration tests (crates/ah-cli/tests),
@@ -1916,6 +1996,14 @@ jobs:
       # fail with the remedy before the build does.
       - name: Install a native Windows perl for the vendored OpenSSL build
         uses: ./.github/actions/setup-strawberry-perl
+
+      # A Windows-only compile failure (a Unix-only API used outside a
+      # `#[cfg(unix)]` item) fails here, before the JS install and the WebUI
+      # build, instead of deep inside the installer build. The check shares the
+      # release profile's build-script outputs with that build.
+      - name: Type-check the Windows CLI crates
+        shell: bash
+        run: dev-exec just check-cli-windows-x64
 
       - name: Install JS dependencies
         shell: bash

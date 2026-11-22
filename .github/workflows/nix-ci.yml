@@ -151,6 +151,13 @@ jobs:
 
       # Force Nix to use the authenticated checkout. The locked platform
       # archive is private and cannot be fetched by credential-free Nix.
+      #
+      # The shell's `nix-shell` output references none of its build inputs, but
+      # `nix print-dev-env` (Setup Nix in every job that enters the shell) needs
+      # them: packer, oq, reprobuild and the rest. The inputDerivation's output
+      # references every input, so pushing it publishes them; pushing only the
+      # output let release dry run 44885723023 rebuild them on m3 for 1 h 55 min.
+      # Pinned by tests/attic_workflow_contract.py.
       - name: Build and push devshell to Attic
         env:
           AH_PLATFORM_DIR: ${{ github.workspace }}/platform
@@ -158,7 +165,9 @@ jobs:
           ATTIC_CACHE: ${{ vars.ATTIC_CACHE }}
           ATTIC_ENDPOINT: ${{ vars.ATTIC_ENDPOINT }}
           ATTIC_SUBSTITUTER: ${{ vars.ATTIC_SUBSTITUTER }}
-        run: ./scripts/nix-pkg-build.sh build ".#devShells.${{ matrix.system }}.default"
+        run: |
+          ./scripts/nix-pkg-build.sh build ".#devShells.${{ matrix.system }}.default"
+          ./scripts/nix-pkg-build.sh build ".#devShells.${{ matrix.system }}.default.inputDerivation"
 
       # The shared setup action exports the devshell loader path job-wide. Clear
       # it before JavaScript actions (including post-job steps) so the runner's
@@ -328,6 +337,16 @@ jobs:
             MAIN_PKG=".#packages.${{ matrix.system }}.agent-harbor"
           fi
           ./scripts/nix-pkg-build.sh build "$MAIN_PKG"
+          # The macOS release (release.yml build-macos) builds these through its
+          # recipes but holds only the pull token, so this leg publishes them.
+          # None depends on the workspace source, so a promotion-PR or `dev`
+          # build serves every later release at the same nixpkgs. The list is
+          # derived from the release recipes by tests/attic_workflow_contract.py.
+          if [[ "${{ matrix.system }}" == "aarch64-darwin" ]]; then
+            ./scripts/nix-pkg-build.sh build ".#packages.aarch64-darwin.ai-coding-agents"
+            ./scripts/nix-pkg-build.sh build ".#packages.aarch64-darwin.sandbox-tools-portable"
+            ./scripts/nix-pkg-build.sh build ".#packages.aarch64-darwin.onnxruntime-portable"
+          fi
 
   # ============================================================================
   # Job 3: Build Install Script
@@ -361,9 +380,15 @@ jobs:
         env:
           GIT_COMMIT_SHA: ${{ github.sha }}
           GIT_PR_URL: ${{ github.event.pull_request.html_url }}
+        # A preview always carries the Windows script at /windows (IS-M11); the
+        # bundler checks with pwsh that it parses. _headers serves both scripts
+        # as text/plain, as the production deployment does.
         run: |
           mkdir -p apps/docs.agent-harbor.com/public
-          scripts/bundle-install-script.sh apps/docs.agent-harbor.com/public
+          AH_BUNDLE_REQUIRE_PWSH=1 nix shell --inputs-from . nixpkgs#powershell -c \
+            scripts/bundle-install-script.sh apps/docs.agent-harbor.com/public
+          printf '/*\n  Content-Type: text/plain; charset=utf-8\n  X-Content-Type-Options: nosniff\n' \
+            > apps/docs.agent-harbor.com/public/_headers
 
       - name: Deploy Install Script to Cloudflare Pages
         id: deploy-site
@@ -372,6 +397,16 @@ jobs:
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           command: pages deploy apps/docs.agent-harbor.com/public --project-name=agent-harbor-install --branch=${{ github.head_ref || github.ref_name }} --commit-hash=${{ github.sha }}
+
+      # The preview's /windows, /windows/ and /install.ps1 serve this branch's
+      # install.ps1 byte for byte, and / is still the POSIX bundle (IS-M11).
+      - name: Check that the preview's /windows serves the PowerShell install script
+        env:
+          PREVIEW_URL: ${{ steps.deploy-site.outputs.deployment-url }}
+        run: |
+          nix shell --inputs-from . nixpkgs#python3 nixpkgs#powershell -c \
+            python3 -I tests/install_script_windows_served_test.py \
+            --base-url "$PREVIEW_URL" --dist apps/docs.agent-harbor.com/public
 
       - name: Generate PR comment
         id: pr-comment

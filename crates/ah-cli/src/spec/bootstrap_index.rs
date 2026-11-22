@@ -1945,6 +1945,8 @@ mod tests {
         );
 
         mkdir(&root, "out-dir");
+        // Extended only by the Unix-only symlink case below.
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut refused = vec![
             ("out-dir", "it is not a regular file"),
             (

@@ -20,6 +20,19 @@
 //! with `STARTPOSITION`/`MAXRESULTS` paging. Write functions pass the
 //! proposal id as `requestid`, Intuit's idempotency parameter
 //! (<https://developer.intuit.com/app/developer/qbo/docs/develop/rest-api-features#idempotency>).
+//!
+//! **Every tool runs only as an approved call, the reads included**
+//! (operator option 4, approved 2026-11-21; `specs/Department-SaaS-Connectors.md`
+//! § Finance connector handlers, "QuickBooks: every call is an approved
+//! call"). Intuit has no scope narrower than
+//! `com.intuit.quickbooks.accounting`, so the session holds no QuickBooks
+//! credential: the manifest declares only the executor's `qbo-write-oauth`
+//! and lists every tool in `write_gated_tools`. The handler therefore has no
+//! read tier: in `read-only` mode it lists nothing, and in `write-gated` mode
+//! it lists every tool and runs one, read or write, only as the approved
+//! execution of the process the approved-call executor started
+//! ([`crate::approved`]). A read sends no idempotency key: a `GET` changes
+//! nothing at Intuit.
 
 use std::sync::Arc;
 
@@ -52,7 +65,8 @@ pub const CREDENTIAL_ENV: &str = "QUICKBOOKS_ACCESS_TOKEN";
 /// The minor version every request names.
 pub const MINOR_VERSION: &str = "75";
 
-/// The read tools.
+/// The read tools. Each runs only as an approved execution, like a write
+/// tool (module documentation): none is a read tier.
 pub const READ_TOOLS: &[&str] = &[
     "quickbooks.accounts.list",
     "quickbooks.bills.list",
@@ -162,6 +176,11 @@ impl ConnectorHandler for QuickBooksConnector {
     }
 
     fn tools(&self) -> Vec<ToolDefinition> {
+        // No read tier: every tool is write-gated (module documentation), so
+        // `read-only` mode serves nothing.
+        if self.mode != AccessMode::WriteGated {
+            return Vec::new();
+        }
         let mut tools = vec![
             tool(
                 "quickbooks.accounts.list",
@@ -194,69 +213,78 @@ impl ConnectorHandler for QuickBooksConnector {
                 report_schema(true),
             ),
         ];
-        if self.mode == AccessMode::WriteGated {
-            tools.extend([
-                tool(
-                    "quickbooks.journal_entries.create",
-                    "Post a balanced USD journal entry (debits equal credits equal total_usd). Write-gated: held for spend.approve.",
-                    object_schema(
-                        json!({
-                            "realm_id": realm_schema(),
-                            "txn_date": date_schema("The entry's date (default: today in the company's time zone)."),
-                            "doc_number": {"type": "string", "maxLength": 21},
-                            "private_note": {"type": "string", "maxLength": 4000},
-                            "total_usd": usd_schema("The entry's total: the sum of the debit lines, which must equal the sum of the credit lines."),
-                            "lines": line_schema(json!({
-                                "posting_type": {"type": "string", "enum": ["Debit", "Credit"]},
-                                "account_id": id_schema("The account (Account.Id)."),
-                                "amount_usd": usd_schema("The line amount."),
-                                "description": {"type": "string", "maxLength": 4000},
-                            }), &["posting_type", "account_id", "amount_usd"]),
-                        }),
-                        &["realm_id", "total_usd", "lines"],
-                    ),
+        tools.extend([
+            tool(
+                "quickbooks.journal_entries.create",
+                "Post a balanced USD journal entry (debits equal credits equal total_usd). Write-gated: held for spend.approve.",
+                object_schema(
+                    json!({
+                        "realm_id": realm_schema(),
+                        "txn_date": date_schema("The entry's date (default: today in the company's time zone)."),
+                        "doc_number": {"type": "string", "maxLength": 21},
+                        "private_note": {"type": "string", "maxLength": 4000},
+                        "total_usd": usd_schema("The entry's total: the sum of the debit lines, which must equal the sum of the credit lines."),
+                        "lines": line_schema(json!({
+                            "posting_type": {"type": "string", "enum": ["Debit", "Credit"]},
+                            "account_id": id_schema("The account (Account.Id)."),
+                            "amount_usd": usd_schema("The line amount."),
+                            "description": {"type": "string", "maxLength": 4000},
+                        }), &["posting_type", "account_id", "amount_usd"]),
+                    }),
+                    &["realm_id", "total_usd", "lines"],
                 ),
-                tool(
-                    "quickbooks.bills.categorize",
-                    "Re-point vendor bill expense lines to other accounts. Write-gated: held for spend.approve.",
-                    object_schema(
-                        json!({
-                            "realm_id": realm_schema(),
-                            "bill_id": id_schema("The bill (Bill.Id)."),
-                            "lines": line_schema(json!({
-                                "line_id": id_schema("The bill line (Line.Id)."),
-                                "account_id": id_schema("The account the line is categorized to."),
-                            }), &["line_id", "account_id"]),
-                        }),
-                        &["realm_id", "bill_id", "lines"],
-                    ),
+            ),
+            tool(
+                "quickbooks.bills.categorize",
+                "Re-point vendor bill expense lines to other accounts. Write-gated: held for spend.approve.",
+                object_schema(
+                    json!({
+                        "realm_id": realm_schema(),
+                        "bill_id": id_schema("The bill (Bill.Id)."),
+                        "lines": line_schema(json!({
+                            "line_id": id_schema("The bill line (Line.Id)."),
+                            "account_id": id_schema("The account the line is categorized to."),
+                        }), &["line_id", "account_id"]),
+                    }),
+                    &["realm_id", "bill_id", "lines"],
                 ),
-                tool(
-                    "quickbooks.invoices.create",
-                    "Create an unsent USD customer invoice. Write-gated: held for spend.approve.",
-                    object_schema(
-                        json!({
-                            "realm_id": realm_schema(),
-                            "customer_id": id_schema("The customer (Customer.Id)."),
-                            "txn_date": date_schema("The invoice date."),
-                            "due_date": date_schema("The due date."),
-                            "lines": line_schema(json!({
-                                "item_id": id_schema("The product or service (Item.Id)."),
-                                "amount_usd": usd_schema("The line amount."),
-                                "description": {"type": "string", "maxLength": 4000},
-                            }), &["item_id", "amount_usd"]),
-                        }),
-                        &["realm_id", "customer_id", "lines"],
-                    ),
+            ),
+            tool(
+                "quickbooks.invoices.create",
+                "Create an unsent USD customer invoice. Write-gated: held for spend.approve.",
+                object_schema(
+                    json!({
+                        "realm_id": realm_schema(),
+                        "customer_id": id_schema("The customer (Customer.Id)."),
+                        "txn_date": date_schema("The invoice date."),
+                        "due_date": date_schema("The due date."),
+                        "lines": line_schema(json!({
+                            "item_id": id_schema("The product or service (Item.Id)."),
+                            "amount_usd": usd_schema("The line amount."),
+                            "description": {"type": "string", "maxLength": 4000},
+                        }), &["item_id", "amount_usd"]),
+                    }),
+                    &["realm_id", "customer_id", "lines"],
                 ),
-            ]);
-        }
+            ),
+        ]);
         tools
     }
 
     async fn call_tool(&self, call: ToolCall) -> Result<ToolOutput, ToolError> {
+        let name = call.name.as_str();
+        if !READ_TOOLS.contains(&name) && !WRITE_TOOLS.contains(&name) {
+            return Err(ToolError::failed(format!(
+                "the quickbooks connector has no tool {name}"
+            )));
+        }
+        // Every tool, read or write, runs only as the approved execution of
+        // the process the executor started; any other call sends nothing.
+        let Some(key) = call.approved_execution.as_deref() else {
+            return Err(write_tool_not_executed_here(name));
+        };
         let arguments = &call.arguments;
-        match call.name.as_str() {
+        match name {
             "quickbooks.accounts.list" => accounts(&self.api, arguments).await,
             "quickbooks.bills.list" => bills(&self.api, arguments).await,
             "quickbooks.reports.balance_sheet" => {
@@ -271,10 +299,7 @@ impl ConnectorHandler for QuickBooksConnector {
             "quickbooks.reports.trial_balance" => {
                 report(&self.api, arguments, "TrialBalance", true).await
             }
-            name if WRITE_TOOLS.contains(&name) => Err(write_tool_not_executed_here(name)),
-            other => Err(ToolError::failed(format!(
-                "the quickbooks connector has no tool {other}"
-            ))),
+            write_tool => write(&self.api, write_tool, arguments, key).await,
         }
     }
 }
@@ -667,4 +692,22 @@ pub async fn create_invoice(
         },
         "raw": created,
     })))
+}
+
+/// Run write tool `name` as an approved proposal's execution, under its
+/// idempotency key `key` (the proposal id, [`crate::approved`]). Only
+/// [`ConnectorHandler::call_tool`] calls this, and only for a call the server
+/// marked as the approved execution.
+async fn write(
+    api: &QuickBooksApi,
+    name: &str,
+    arguments: &Map<String, Value>,
+    key: &str,
+) -> Result<ToolOutput, ToolError> {
+    match name {
+        "quickbooks.journal_entries.create" => create_journal_entry(api, arguments, key).await,
+        "quickbooks.bills.categorize" => categorize_bill(api, arguments, key).await,
+        "quickbooks.invoices.create" => create_invoice(api, arguments, key).await,
+        other => Err(write_tool_not_executed_here(other)),
+    }
 }

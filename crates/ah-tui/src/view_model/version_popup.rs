@@ -468,31 +468,14 @@ async fn ask_hubs(pid_file: PathBuf, hubs: Arc<Mutex<HubsState>>, changed: Arc<A
     if urls.is_empty() {
         return;
     }
-    // No redirect is followed: the popup asks only the URLs the daemon
-    // lists, and a redirect answer is its `HTTP <status>`.
-    let client = match reqwest::Client::builder()
-        .timeout(VERSION_REQUEST_TIMEOUT)
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-    {
-        Ok(client) => client,
-        Err(error) => {
-            tracing::warn!(%error, "version popup: cannot build an HTTP client");
-            let mut guard = hubs.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            if let HubsState::Hubs(rows) = &mut *guard {
-                for row in rows {
-                    row.version = HubVersion::Unknown(HubVersionFailure::NoAnswer);
-                }
-            }
-            drop(guard);
-            changed.store(true, Ordering::Release);
-            return;
-        }
-    };
+    // One client per hub: each hub's catalog entry may name its own CA
+    // (`ca_cert_file`), which a client shared by every hub could not trust for
+    // that hub alone. No redirect is followed: the popup asks only the URLs
+    // the daemon lists, and a redirect answer is its `HTTP <status>`.
     let requests = urls.into_iter().enumerate().map(|(index, url)| {
-        let (client, hubs, changed) = (client.clone(), Arc::clone(&hubs), Arc::clone(&changed));
+        let (hubs, changed) = (Arc::clone(&hubs), Arc::clone(&changed));
         async move {
-            let version = hub_version(&client, &url).await;
+            let version = probe_hub_version(&url).await;
             let mut guard = hubs.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             if let HubsState::Hubs(rows) = &mut *guard {
                 if let Some(row) = rows.get_mut(index) {
@@ -529,6 +512,25 @@ async fn list_hubs(pid_file: PathBuf) -> HubsState {
 /// The URL of the version endpoint of the hub at `base_url`.
 pub fn version_endpoint(base_url: &str) -> String {
     format!("{}/api/v1/version", base_url.trim_end_matches('/'))
+}
+
+/// Ask one hub for its version with a client of its own: the hub's catalog
+/// entry may name a CA (`ca_cert_file`), trusted for that hub alone through
+/// [`ah_rest_client::trust`], which a client shared by every hub could not do.
+/// No redirect is followed: the popup asks only the URLs the daemon lists, and
+/// a redirect answer is its `HTTP <status>`.
+pub async fn probe_hub_version(base_url: &str) -> HubVersion {
+    match ah_rest_client::trust::client_builder(base_url)
+        .timeout(VERSION_REQUEST_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+    {
+        Ok(client) => hub_version(&client, base_url).await,
+        Err(error) => {
+            tracing::warn!(%error, "version popup: cannot build an HTTP client");
+            HubVersion::Unknown(HubVersionFailure::NoAnswer)
+        }
+    }
 }
 
 /// Ask the hub at `base_url` for its version: `GET /api/v1/version`, which

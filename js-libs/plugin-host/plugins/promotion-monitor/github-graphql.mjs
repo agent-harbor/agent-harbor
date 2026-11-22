@@ -29,11 +29,17 @@ export const DEFAULT_BATCH = 8;
 export const DEFAULT_OWNER = 'metacraft-labs';
 
 /**
- * The fields read per repository, identical to promotion-status's
- * `REPO_FIELDS`: the `dev...agents` comparison, the `agents` tip, up to 30
- * `agents-to-dev-*` branches with their tip, tip date and containment in `dev`,
- * and the last 5 pull requests into `dev` with the check rollup of their head
- * commit. The recorded fixtures were captured with exactly this selection.
+ * The fields read per repository: promotion-status's `REPO_FIELDS` (the
+ * `dev...agents` comparison, the `agents` tip, up to 30 `agents-to-dev-*`
+ * branches with their tip, tip date and containment in `dev`, and the last 5
+ * pull requests into `dev` with the check rollup of their head commit), plus
+ * one field PMON-M3 added: the head commit's `committedDate`, from which the
+ * inbox's pr-red condition measures the time since the last push (GitHub's
+ * `Commit.pushedDate` is no longer served:
+ * https://docs.github.com/en/graphql/reference/objects#commit). The recorded
+ * fixtures were captured before that field was added, with exactly
+ * promotion-status's selection, so their pull request nodes lack it; the
+ * synthetic deltas in `tests/fixtures/promotion-monitor/derived/` add it.
  */
 export const REPO_FIELDS = `
   dev: ref(qualifiedName:"refs/heads/dev") { compare(headRef:"agents") { aheadBy behindBy } }
@@ -43,7 +49,7 @@ export const REPO_FIELDS = `
             toDev: compare(headRef:"dev") { behindBy } } }
   prs: pullRequests(baseRefName:"dev", first:5, orderBy:{field:CREATED_AT, direction:DESC}) {
     nodes { number headRefName state mergedAt url
-            commits(last:1) { nodes { commit { statusCheckRollup { state } } } } } }
+            commits(last:1) { nodes { commit { committedDate statusCheckRollup { state } } } } } }
 `;
 
 /** An HTTP failure other than the 502 the reader recovers from. */

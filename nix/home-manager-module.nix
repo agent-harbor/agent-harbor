@@ -47,7 +47,7 @@ let
   declaresDaemonSettings =
     cfg.vaultPassphraseFile != null
     || cfg.autostart != null
-    || lib.any (server: server.enroll) (lib.attrValues cfg.servers);
+    || lib.any (server: server.enroll || server.joinVault) (lib.attrValues cfg.servers);
 in
 {
   options.programs.agent-harbor = {
@@ -90,14 +90,19 @@ in
 
     autostart = lib.mkOption {
       type = lib.types.nullOr lib.types.bool;
-      default = if lib.any (server: server.enroll) (lib.attrValues cfg.servers) then true else null;
-      defaultText = lib.literalExpression "true when a server is declared with enroll, null otherwise";
+      default =
+        if lib.any (server: server.enroll || server.joinVault) (lib.attrValues cfg.servers) then
+          true
+        else
+          null;
+      defaultText = lib.literalExpression "true when a server is declared with enroll or joinVault, null otherwise";
       description = ''
         `[daemon] autostart` in the managed configuration file: whether the
         startup service runs the daemon (Self-Hosted-Fleet.md §3.2.1). A
         declared enrollment does not imply it, so it defaults to true exactly
-        when a server is declared with `enroll`. Null leaves it to the user's
-        own setting.
+        when a server is declared with `enroll` or `joinVault` (the daemon is
+        what joins the vault, §3.2.2). Null leaves it to the user's own
+        setting.
       '';
     };
   }
@@ -118,10 +123,11 @@ in
       }
       {
         assertion = !declaresDaemonSettings || !pkgs.stdenv.hostPlatform.isLinux || cfg.enableDaemon;
-        message = "${optionPrefix}.servers with enroll, .vaultPassphraseFile and .autostart reach the daemon through the unit this module installs; set ${optionPrefix}.enableDaemon = true.";
+        message = "${optionPrefix}.servers with enroll or joinVault, .vaultPassphraseFile and .autostart reach the daemon through the unit this module installs; set ${optionPrefix}.enableDaemon = true.";
       }
     ]
-    ++ managed.secretPathAssertions optionPrefix cfg;
+    ++ managed.secretPathAssertions optionPrefix cfg
+    ++ managed.vaultJoinAssertions optionPrefix cfg;
 
     home.packages = [ cfg.package ];
     home.sessionVariables = {

@@ -86,6 +86,9 @@ export default defineConfig(
             // this `just website-lint` fails on the config file itself before it
             // ever reaches the site sources.
             'apps/*/postcss.config.mjs',
+            // The custom-form helper the REST server serves as it stands
+            // (assets/feedback-kit/, specs/Agent-Feedback.md § The feedback kit).
+            'assets/feedback-kit/*.js',
             'scripts/*.ts',
             'scripts/extractors/*.ts',
             'scripts/cloud-agents/*.ts',

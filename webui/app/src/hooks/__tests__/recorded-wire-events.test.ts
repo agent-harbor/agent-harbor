@@ -18,8 +18,19 @@ import {
 } from '../useActivityTimeline';
 import { RECORDED_FIXTURES } from '../../stories/fixtures/recorded';
 
-/** Wire types with no card on purpose (see `convertSessionEventToCard`). */
-const SKIPPED = new Set(['llm_usage', 'session_activity_observation']);
+/**
+ * Wire types with no card on purpose (see `convertSessionEventToCard`): usage,
+ * activity observations, and an interactive session's own state (waiting for
+ * input, resumed, its closing report), which the status row shows.
+ */
+const SKIPPED = new Set([
+  'llm_usage',
+  'session_activity_observation',
+  'session_awaiting_input',
+  'session_awaiting_input_kind',
+  'session_resumed',
+  'agent_session_report',
+]);
 
 describe.each(RECORDED_FIXTURES.map(fixture => [fixture.meta.name, fixture] as const))(
   'recorded fixture %s',
@@ -76,9 +87,13 @@ describe('wire tool calls', () => {
     const read = cards.find(card => card.type === 'read');
     expect((read?.content as { files: Array<{ path: string }> }).files[0]?.path).toBe('src/lib.rs');
     const edited = cards.filter(card => card.type === 'edited');
+    // The Write and the Edit come in one response: their order on the wire is
+    // the recorder's, not the scenario's.
     expect(
-      edited.map(card => (card.content as { files: Array<{ path: string }> }).files[0]?.path),
-    ).toEqual(['src/slug.rs', 'src/lib.rs']);
+      edited
+        .map(card => (card.content as { files: Array<{ path: string }> }).files[0]?.path)
+        .sort(),
+    ).toEqual(['src/lib.rs', 'src/slug.rs']);
   });
 
   it('a codex exec takes the exit code the shell printed', () => {

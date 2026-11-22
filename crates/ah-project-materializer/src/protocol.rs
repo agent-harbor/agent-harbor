@@ -71,6 +71,31 @@ pub struct PlannedPathSelection {
     pub prefixes: Vec<String>,
     /// Always [`PathIsolation::FocusOnly`].
     pub isolation: PathIsolation,
+    /// The build inputs of the prefixes: the other directories of the
+    /// repository the selected paths need to build, sorted and unique, none
+    /// equal to or below a prefix. A sparse session view holds the prefixes
+    /// and these (`specs/Workspace-Repositories.md` § "Path-prefix
+    /// selections"). Empty (and absent on the wire) when they need nothing
+    /// beyond themselves, or the materializer reports none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inputs: Vec<String>,
+}
+
+impl PlannedPathSelection {
+    /// The directories a sparse working tree of this selection holds in
+    /// full: the prefixes and their build inputs, sorted, without a trailing
+    /// `/`.
+    pub fn sparse_directories(&self) -> Vec<String> {
+        let mut directories: Vec<String> = self
+            .prefixes
+            .iter()
+            .chain(&self.inputs)
+            .map(|path| path.strip_suffix('/').unwrap_or(path).to_string())
+            .collect();
+        directories.sort();
+        directories.dedup();
+        directories
+    }
 }
 
 /// One protocol operation.

@@ -1,0 +1,108 @@
+#+TITLE: Session events dated in seconds sort ahead of every millisecond event in a session's history
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-20
+  :observed_in: agent-harbor spend-otel @ 8de5eeec541 (with the uncommitted Spend-Circuit-Breakers M5 round E tree)
+  :area: crates/ah-rest-server/src/handlers/sessions.rs (chronologically_sorted_session_events, chronological_keys), crates/ah-llm-usage, crates/ah-badge-attribution, crates/ah-recorder
+  :END:
+
+* Observed
+
+  A session's history mixes two units in =SessionEvent::timestamp=.
+  The lifecycle events (=Status=, =SessionResumed=, the tool and log events)
+  carry Unix milliseconds. Eight events carry Unix seconds. Spend-Circuit-Breakers
+  M5 round E2 added the last three on 2026-11-21: the two pull-request events
+  came with a merge of =origin/agents=, and the first survey missed
+  =SessionRepoInventorySample=.
+
+  | Event                                | Producer (where =timestamp= is set)                                                                                                                                         |
+  |--------------------------------------+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+  | =LlmUsage= (=SessionLlmUsageEvent=)  | =ah_llm_usage::usage_event= (=crates/ah-llm-usage/src/lib.rs=): =timestamp: completed_at_ms / 1_000=; called by the recorder (=crates/ah-tui/src/record.rs=), the MITM proxy (=crates/llm-api-proxy/src/mitm.rs=) and the remote proxy (=llm-api-proxy/src/remote/injection.rs=) |
+  | =LlmUsageTiming=                     | =SessionEvent::usage_timing_carrier= (=crates/ah-rest-api-contract/src/types.rs=): copies the =LlmUsage= record's seconds                                                   |
+  | =SessionGitCommitAttributed=         | =ah_badge_attribution::commit_event= / =commit_events=, called by =crates/ah-command-trace-server/src/badge_attribution.rs= with =self.end_secs=                          |
+  | =SessionPullRequestAttributed=       | =ah_badge_attribution::pull_request_event=, called by the same file with =self.end_secs=                                                                                    |
+  | =SessionDeepResearchCompleted=       | =SessionEvent::session_deep_research_completed=, called by the recorder's =deep_research_event= (=crates/ah-tui/src/record.rs=) with the =completed_at= seconds =ah ask= sends over the recorder IPC (=crates/ah-cli/src/ask.rs=) |
+  | =SessionRepoInventorySample=        | =ah_badge_attribution::inventory_event=, called by =finalize_repository= (=crates/ah-badge-attribution/src/lib.rs=) with the same =timestamp= as the commit events, i.e. =self.end_secs= |
+  | =SessionPullRequestMergeObserved=    | =ah_badge_attribution::merge_observed_event= / =merge_observations= (=crates/ah-badge-attribution/src/merge.rs=), called by =SessionGit::badge_merge_observations= (=crates/ah-rest-server/src/session_git.rs=) with =ah_badge_attribution::unix_now()=; also =badge_forge_webhook::github_merge= / =gitlab_merge= (=crates/ah-rest-server/src/badge_forge_webhook.rs=) with the forge's =merged_at= or =received_at= seconds |
+  | =SessionPullRequestBaseBranch=       | =ah_badge_attribution::pull_request_base_branch_event= (=crates/ah-badge-attribution/src/lib.rs=), called by =crates/ah-command-trace-server/src/badge_attribution.rs= with =self.end_secs= |
+
+  The server puts a history in time order with
+  =handlers::sessions::chronologically_sorted_session_events=. That function
+  is used by =load_session_history=, the REST history, the inbox and the
+  pause coordinator. Its key is the raw =timestamp=. A value in seconds
+  (about 1.8e9) is smaller than any value in milliseconds (about 1.8e12), so
+  every one of these events sorts ahead of every millisecond event of the
+  session, whenever it actually happened.
+
+  The REST layer already serves each event's =timestamp= converted to
+  milliseconds (=session_event_timestamp_ms=, which reads a value below
+  =10_000_000_000= as seconds). So the served events are not in the order of
+  the times they show.
+
+  What this misorders:
+  - The session feed, =GET /api/v1/sessions/{id}/events/history=. That page
+    takes the last =limit= events of the sorted history and serves them
+    newest first. A usage record or commit from late in a session lands on
+    the oldest page, and =oldest_timestamp= / =before= paging by the
+    normalised time can skip such an event or repeat it.
+  - The SSE replay of the same history, and the task-scoped event stream
+    (=handlers::tasks::stream_task_events=).
+  - The session timeline (=build_timeline_data=). A seconds-dated event is
+    placed before the session's first status, and the snapshot it is matched
+    to follows from that position.
+
+  Spend-Circuit-Breakers M5 round E found the same defect in that campaign's
+  own events (=BudgetCircuitBreakerTripped=, =BudgetOverrideApproved=,
+  =SpendWarning=). For them it broke the budget pause
+  (=issues/2026-11-18-a-budget-re-trip-after-an-approval-is-sorted-before-the-resume-and-pauses-nothing.org=).
+  Round E gave those three events millisecond timestamps. It also added
+  =handlers::sessions::chronological_keys=, which orders their seconds-era
+  rows by a derived millisecond time and keeps store order for ties. No fold
+  depends on the order of the eight events above, so the effect is the feed
+  and timeline order only.
+
+* Expected
+
+  - =specs/REST-Service/API.md= § "Paginated Event History": the history's
+    events are returned "in reverse chronological order (newest first)", with
+    a millisecond =before=<timestamp_ms>= cursor and =oldest_timestamp=. An
+    event's position must agree with the time it is served with.
+  - The code states the same contract. The comment on =chronologically_sorted_session_events=
+    says mixed SQL/AHR history "satisfies the REST contract's
+    timestamp ordering requirement".
+  - The eight events' unit itself follows their specs:
+    - =specs/Public-Telemetry-Badges.md= (the =SessionGitCommitAttributed=,
+      =SessionPullRequestAttributed= and =SessionDeepResearchCompleted=
+      field lists: "=timestamp=: Unix seconds"; the contract types document
+      =SessionRepoInventorySample=, =SessionPullRequestMergeObserved= and
+      =SessionPullRequestBaseBranch= =timestamp= as Unix seconds too).
+    - =specs/LLM-Request-Capture.md= (the =LlmUsage= record,
+      =completedAtMs= / =timestamp=; =types.rs= documents =timestamp= as
+      "Unix timestamp (seconds) of =completed_at_ms=").
+
+    So the defect is the history order, not the producers. Whether these
+    events should move to milliseconds, as the lifecycle events did, is for
+    the owners of those specs to decide. Not specified. Proposed: keep their
+    unit and order them by their millisecond time.
+
+* Suggested direction
+
+  Extend =handlers::sessions::chronological_keys= (round E) to these
+  variants, without changing their wire unit:
+  - =LlmUsage= by its own =completed_at_ms=, which is exact.
+  - =LlmUsageTiming= by the record it carries, which is the same time.
+  - The six badge events by =timestamp * 1000= or by the event stored next
+    within their second, the rule round E uses for seconds-dated approvals
+    and warnings. Ties keep store order.
+
+  Add a sort test with each variant among millisecond statuses. Related but
+  separate: =issues/2026-10-12-analytics-treats-millisecond-events-as-seconds.org=
+  (analytics reads millisecond intervals as seconds).
+
+* Related
+
+  - =specs/Spend-Circuit-Breakers.md= § "=SessionStatus::PausedByBudget=",
+    round E paragraph (the ordering rule and the seconds-era handling).
+  - =milestones/2026-10-22-Spend-Circuit-Breakers.milestones.org= M5, round E.

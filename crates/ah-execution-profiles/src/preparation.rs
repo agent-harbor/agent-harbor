@@ -354,6 +354,7 @@ mod tests {
             },
             launch_slot: None,
             llm_policy: None,
+            contraction: None,
             policy_revision: String::new(),
         }
     }

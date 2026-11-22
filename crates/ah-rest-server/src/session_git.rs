@@ -2015,8 +2015,9 @@ impl Inspection {
     /// every repository whose end was captured, a
     /// `SessionPullRequestMergeObserved` event for each of `candidates` (the
     /// session owner's open requests) whose repository is one of its remotes
-    /// and whose default branch, as the checkout last fetched it, contains
-    /// the request. A request is observed at most once, by the first
+    /// and whose target branch (its recorded base branch, else the default
+    /// branch; [`ah_badge_attribution::deciding_commit`]), as the checkout
+    /// last fetched it, contains the request. A request is observed at most once, by the first
     /// repository that shows it merged.
     ///
     /// Best effort per repository, like [`Self::badge_attribution`]: one that
@@ -2411,8 +2412,9 @@ async fn finalize_end(
 /// The session owner's requests that no session has seen merged yet, as
 /// merge candidates for the finalizing session's checkout
 /// (`specs/Public-Telemetry-Badges.md` § "Merges observed in Git"): the
-/// requests the owner's sessions opened, folded from their stored request
-/// events as the ledger folds them ([`ah_analytics::open_pull_requests`];
+/// requests the owner's sessions opened, each with its latest head and
+/// latest recorded base branch, folded from their stored request events as
+/// the ledger folds them ([`ah_analytics::open_pull_requests`];
 /// the store reads those events alone,
 /// [`crate::models::SessionStore::badge_owner_request_events`]). Best
 /// effort: a store that cannot read them yields none, and the session's
@@ -2446,6 +2448,7 @@ where
                 repo_fingerprint: request.repo_fingerprint,
                 number: request.pr_number,
                 head_sha: request.head_sha,
+                base_branch: request.base_branch,
             })
         })
         .collect()
@@ -2482,8 +2485,9 @@ pub(crate) async fn record_session<S>(store: &S, session: &ah_rest_api_contract:
 where
     S: ah_local_db::session_git_state::Store + crate::models::SessionStore + ?Sized,
 {
-    if session.base_snapshot.is_some()
-        || session.workspace.host.is_some()
+    // A workspace on another host, or inside a VM or container, is not on
+    // this machine's filesystem.
+    if session.workspace.host.is_some()
         || matches!(
             session.workspace.snapshot_provider.as_str(),
             "vm" | "remote-vm" | "devcontainer" | "remote-devcontainer"
@@ -2493,6 +2497,19 @@ where
     }
     let workspace = Path::new(&session.workspace.mount_path);
     if !workspace.is_absolute() {
+        return;
+    }
+    // The session's end nudges the repository state fetcher for its
+    // repositories' remotes, so the model catches the push the session just
+    // made (`specs/Repository-State-Fetcher.md` § "Nudges"). Coalesced by
+    // the fetcher, so a repeated terminal write costs nothing.
+    if session.status.is_terminal() {
+        if let Some(nudge) = store.repository_nudge() {
+            let org_id = session.org_id.as_deref().unwrap_or(ah_local_db::DEFAULT_TENANT_ID);
+            nudge.session_ended(org_id, workspace);
+        }
+    }
+    if session.base_snapshot.is_some() {
         return;
     }
     let result = if session.status.is_terminal() {

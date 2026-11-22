@@ -3168,6 +3168,13 @@ pub struct Session {
         skip_serializing_if = "Option::is_none"
     )]
     pub allowed_tools: Option<Vec<String>>,
+    /// The compact cost figure of a list item (`GET /api/v1/sessions`,
+    /// `specs/REST-Service/API.md` § list sessions). Absent on a single
+    /// session, and absent on a list item when the caller may not read its
+    /// usage records or it has no usage source. Refreshed between reloads by
+    /// the card level of the session's watch stream.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost: Option<crate::usage_summary::SessionListCost>,
     pub status: SessionStatus,
     /// Wall-clock time the session record was created.
     ///
@@ -3813,6 +3820,33 @@ pub struct InboxResponse {
     /// through the local daemon"). Empty on a server with no fleet.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub degraded: Vec<InboxDegradedServer>,
+    /// How far the server has come building the persisted wait state of the
+    /// sessions it had before it kept one (`specs/REST-Service/API.md`
+    /// § Inbox, `specs/Session-Activity-States.md` § The wait state is kept
+    /// per session): absent once every session has a complete row, and on a
+    /// server that keeps none. While present, the items list only the
+    /// sessions whose wait is known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backfill: Option<InboxBackfill>,
+    /// How many sessions' wait is not known yet (no row, or a row started by
+    /// a live event that the backfill has not completed): they may wait
+    /// without being listed. Absent when zero.
+    #[serde(default, skip_serializing_if = "is_zero_count")]
+    pub unknown: u64,
+}
+
+/// `GET /api/v1/inbox`'s `backfill`: the sessions whose wait state is
+/// complete (`done`) of all the server knows (`total`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct InboxBackfill {
+    pub done: u64,
+    pub total: u64,
+}
+
+fn is_zero_count(value: &u64) -> bool {
+    *value == 0
 }
 
 /// How often a surface showing a session sends its viewing heartbeat
@@ -6602,7 +6636,9 @@ pub struct SessionSpendWarningEvent {
     pub spent: u64,
     /// The soft threshold that was crossed, 0-100.
     pub soft_warn_percent: u8,
-    /// Unix timestamp.
+    /// When the threshold was crossed: Unix timestamp in milliseconds, like
+    /// the other session-lifecycle events. A warning recorded by an older
+    /// build carries whole seconds.
     pub timestamp: u64,
 }
 
@@ -6694,7 +6730,10 @@ pub struct SessionBudgetCircuitBreakerTrippedEvent {
     pub suggested_top_up: u64,
     /// When the cap tripped (ms since the Unix epoch).
     pub tripped_at_ms: u64,
-    /// Unix timestamp (seconds).
+    /// When the cap tripped: Unix timestamp in milliseconds, equal to
+    /// `tripped_at_ms`, like the other session-lifecycle events. A trip
+    /// recorded by an older build carries whole seconds
+    /// (`tripped_at_ms / 1000`).
     pub timestamp: u64,
 }
 
@@ -6721,7 +6760,7 @@ impl SessionBudgetCircuitBreakerTrippedEvent {
             hard_limit_percent,
             suggested_top_up: BudgetPauseState::suggested_top_up_for(limit, spent),
             tripped_at_ms,
-            timestamp: tripped_at_ms / 1_000,
+            timestamp: tripped_at_ms,
         }
     }
 
@@ -6792,7 +6831,9 @@ pub struct SessionBudgetOverrideApprovedEvent {
         deserialize_with = "session_event_json::deserialize_utf8"
     )]
     pub reason: Vec<u8>,
-    /// Unix timestamp (seconds).
+    /// When the approval was decided: Unix timestamp in milliseconds, like the
+    /// other session-lifecycle events. An approval recorded by an older build
+    /// carries whole seconds.
     pub timestamp: u64,
 }
 
@@ -7677,6 +7718,90 @@ pub struct SessionPullRequestMergeObservedEvent {
     pub timestamp: u64,
 }
 
+/// Badge attribution: the branch a pull/merge request targets (its base),
+/// as the forge CLI command a session ran named it (`gh pr create|edit
+/// --base`, `glab mr create|update --target-branch`;
+/// `specs/Public-Telemetry-Badges.md` § "Merges observed in Git", "Target
+/// branch"). Emitted right after the `SessionPullRequestAttributed` of the
+/// same command, and only when the command named a base: a request whose base
+/// no command named has none, and its merge is decided by the repository's
+/// default branch.
+///
+/// The request event's layout is frozen (`specs/Live-Upgrades.md` LU-AREQ7:
+/// it shipped in fleet pin 11, and runners send events to the daemon as SSZ),
+/// so the base travels in an event of its own, as a commit's patch id does
+/// (`SessionGitCommitPatchId`); a reader that predates it drops it and
+/// decides by the default branch, as before.
+///
+/// The branch name is private data, like the fingerprints: it is read only
+/// by the finalization's merge check and never appears in any public output.
+#[derive(
+    Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ssz_derive::Encode, ssz_derive::Decode,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct SessionPullRequestBaseBranchEvent {
+    /// The Agent Harbor session that ran the command. UTF-8 encoded.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub session_id: Vec<u8>,
+    /// 64 lowercase hex chars: the request's repository fingerprint (see
+    /// [`SessionGitCommitAttributedEvent`]).
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub repo_fingerprint: Vec<u8>,
+    /// The forge the request lives on.
+    pub forge_kind: BadgeForgeKind,
+    /// The request's number on its forge.
+    pub pr_number: u64,
+    /// The base branch's name as the command gave it (`main`,
+    /// `release/1.2`), a plain Git ref name ([`is_plain_ref_name`]). The
+    /// producer records no other, and readers ignore an event carrying one.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub base_branch: Vec<u8>,
+    /// When the forge CLI command completed, Unix seconds (the request
+    /// event's `timestamp`). The latest base recorded for a request is its
+    /// base.
+    pub timestamp: u64,
+}
+
+/// The longest name [`is_plain_ref_name`] admits, in bytes. Git itself sets
+/// no limit, but a forge branch name is far shorter, and the bound keeps a
+/// recorded event small.
+pub const MAX_PLAIN_REF_NAME_BYTES: usize = 255;
+
+/// Whether `name` is a plain Git ref name that can stand after
+/// `refs/remotes/<remote>/` and name exactly one ref: never an option (no
+/// leading `-`), never revision syntax (`^`, `~`, `:`, `..`, `@{`, globs,
+/// `\`), and never a name Git refuses (empty components, a component starting
+/// with `.` or ending in `.lock`, a trailing `.` or `/`, control characters
+/// or spaces), following [`git check-ref-format`](https://git-scm.com/docs/git-check-ref-format)
+/// for a branch name. It is the one rule for the remote names the badge merge
+/// check reads and for a request's recorded base branch
+/// ([`SessionPullRequestBaseBranchEvent::base_branch`]), so untrusted text
+/// never reaches `git` as anything but a full `refs/…` name.
+pub fn is_plain_ref_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_PLAIN_REF_NAME_BYTES
+        && name != "@"
+        && !name.starts_with('-')
+        && !name.ends_with('.')
+        && !name.contains("..")
+        && !name.contains("@{")
+        && !name
+            .chars()
+            .any(|c| c.is_control() || matches!(c, ' ' | '~' | '^' | ':' | '?' | '*' | '[' | '\\'))
+        && name.split('/').all(|component| {
+            !component.is_empty() && !component.starts_with('.') && !component.ends_with(".lock")
+        })
+}
+
 /// Badge attribution: the tracked size of one workspace repository at
 /// session end.
 #[derive(
@@ -7995,6 +8120,13 @@ pub enum SessionEvent {
     /// Git"). Appended last so every earlier SSZ union index is unchanged; a
     /// reader that does not know it drops it.
     SessionPullRequestMergeObserved(SessionPullRequestMergeObservedEvent),
+    /// Badge attribution: the base (target) branch the forge CLI command that
+    /// produced the preceding `SessionPullRequestAttributed` named
+    /// (`specs/Public-Telemetry-Badges.md` § "Merges observed in Git").
+    /// Appended last so every earlier SSZ union index is unchanged; a reader
+    /// that does not know it drops it and decides the request's merge by the
+    /// default branch.
+    SessionPullRequestBaseBranch(SessionPullRequestBaseBranchEvent),
 }
 
 /// See [`SessionEvent::LlmUsageTiming`].
@@ -8215,6 +8347,7 @@ impl SessionEvent {
             SessionEvent::LlmUsageTiming(event) => event.timestamp,
             SessionEvent::SessionGitCommitMessageDigest(event) => event.timestamp,
             SessionEvent::SessionPullRequestMergeObserved(event) => event.timestamp,
+            SessionEvent::SessionPullRequestBaseBranch(event) => event.timestamp,
         }
     }
 

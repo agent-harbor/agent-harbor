@@ -2822,8 +2822,17 @@ async fn real_hosted_byo_task_command_roundtrip_uses_restricted_roles() {
             credential_projection,
             output_files,
             prompt_snapshot,
+            session_deadline_unix,
         } => {
             assert_eq!(delivered_session.as_deref(), Some(session_id.as_str()));
+            // Batch K2c-2 (D5): the command carries the session's hard
+            // deadline, placed plus the maximum lifetime (24 h by default).
+            let deadline = session_deadline_unix.expect("the session's deadline is delivered");
+            let lifetime = deadline - chrono::Utc::now().timestamp();
+            assert!(
+                (24 * 60 * 60 - 600..=24 * 60 * 60).contains(&lifetime),
+                "the deadline is the placement plus the default 24 h: {lifetime} s from now"
+            );
             assert_eq!(agent, "codex");
             assert_eq!(prompt.as_deref(), Some(task_prompt.as_str()));
             assert_eq!(cwd.as_deref(), Some(workspace_path));
@@ -2854,10 +2863,20 @@ async fn real_hosted_byo_task_command_roundtrip_uses_restricted_roles() {
     assert_eq!(assignment.team_id.as_deref(), Some(team_id.as_str()));
     assert_eq!(assignment.executor_id, executor_id);
     assert_eq!(assignment.executor_session_id, session_id);
+    // The placement stores the request as placed; the session's deadline
+    // (Batch K2c-2) is added at each dispatch, from the placement's time.
+    let mut as_placed = delivered_request.clone();
+    if let PullRpcRequest::ExecuteAgent {
+        session_deadline_unix,
+        ..
+    } = &mut as_placed
+    {
+        *session_deadline_unix = None;
+    }
     assert_eq!(
         serde_json::from_str::<PullRpcRequest>(&assignment.request_payload)
             .expect("decode assignment request"),
-        delivered_request
+        as_placed
     );
 
     let binding: (String, Option<String>, String, String, Option<String>) = sqlx::query_as(

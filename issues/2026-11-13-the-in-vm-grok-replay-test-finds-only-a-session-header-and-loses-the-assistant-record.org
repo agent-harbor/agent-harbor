@@ -50,3 +50,10 @@
 * Related
 
   None.
+
+* Additional evidence, 2026-11-21 (=bb7cbe3a2c=, Linux)
+
+  =server::in_vm_local_services::tests::native_session_replay_accepts_grok_uuid_v7_and_rejects_unproven_path=
+  still fails at =origin/agents= =bb7cbe3a2c=, with and without a user namespace:
+  =in_vm_local_services.rs:10307=, "guest replay lost the UUIDv7-attributed Grok
+  session". Same failure on the clean base =5389464c8e= (a reviewer's run).

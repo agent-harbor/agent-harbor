@@ -17,7 +17,7 @@ Run alone, the test passed three of three times at a clean =287bfc264a= build an
 three with the change; the change does not touch the recording summaries or the AHR writer.
 
 * Observed again, with a second symptom (2026-11-17)
-In the review of HS-M4 unit U5 (codetracer-pm), at agent-harbor =e049521419= with U5's
+In the review of an unrelated change, at agent-harbor =e049521419= with its
 uncommitted changes, which do not touch the recording summaries or the AHR writer: the test failed
 1 of 5 runs through nextest and 2 of 10 run directly from its test binary. One of those is the
 symptom above ("a recording of the same length"). The other is new: the last step of the test,
@@ -31,8 +31,8 @@ test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1915 filtered ou
 
 So the same-length search is not the only nondeterminism: a recording rewritten in place with a
 corrupt second block is sometimes still summarised (as the rewrite before it, or from a summary
-kept from before the corruption). U5's implementer's three solo runs earlier that day all passed.
-Not diagnosed; recorded here because U5's runs kept meeting it.
+kept from before the corruption). The change's implementer's three solo runs earlier that day all passed.
+Not diagnosed; recorded here because that review's runs kept meeting it.
 
 * Expected
 The test checks that a recording rewritten in place with another one of the same length is

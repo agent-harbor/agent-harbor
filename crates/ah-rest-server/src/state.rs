@@ -2488,6 +2488,10 @@ pub struct AppState {
     /// The remote proxy's usage records, per session, for the sessions'
     /// event streams (`crate::proxy_usage`, LRC-AREQ1).
     pub proxy_usage: Arc<crate::proxy_usage::ProxyUsageBus>,
+
+    /// The open session watch streams, counted per credential and per session
+    /// (`specs/REST-Service/API.md` § Session watch streams, `crate::watch`).
+    pub watch_limits: Arc<crate::watch::WatchLimits>,
     /// The queue of context-breakdown asks for the remote proxies that hold the
     /// sessions' request bodies (`crate::context_asks`, LRC-AREQ4).
     pub context_asks: Arc<crate::context_asks::ContextAskBroker>,

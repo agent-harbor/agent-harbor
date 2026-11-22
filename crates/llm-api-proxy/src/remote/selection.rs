@@ -677,9 +677,9 @@ pub struct RankedAccount {
     /// reset ([`ah_credentials::weekly_expiry`]). `None` without a weekly
     /// reading (neutral, `MAS-INV4`).
     pub weekly_expiry: Option<ah_account_limits::WeeklyExpiry>,
-    /// How a scored account passed the five-hour admission stage
+    /// How a scored account passed the admission stage, five-hour or weekly
     /// ([`candidate_order_admitted`]): `Admitted`, `Unavailable` (the shipped
-    /// cap applied, or the configured one for `NoBindingWindow`) or
+    /// cap applied) or
     /// `Overridden` (with its warning). `None` for an account
     /// the stage did not rank (a named, affinity or hint binding, the load
     /// fallback) and for every account of [`candidate_order_explained`].
@@ -757,6 +757,38 @@ impl BindingDecision {
             ah_account_limits::DAYS_UNKNOWN,
             ah_account_limits::WeeklyExpiry::bucket,
         )
+    }
+}
+
+/// The pool's admission hook (VAR-AREQ3, milestone M27.2; Q120, Q121, Q86):
+/// the [`OrderInputs::limited`] set of a selection whose held accounts are
+/// `holds`, each with its cause.
+///
+/// Without `pool` (no claim owner's view of the members in use: the pool is
+/// disabled) the set is every held account, as before the pool, and no
+/// verdict is returned. With it, an account held only for its tried
+/// member's own fault leaves the set while its pool has an unused, usable
+/// member ([`ah_credentials::pool_admission::apply_pool_admission`]); an
+/// account held for its shared limit never does. Either way only the set
+/// changes: the ranking that consumes it is the same (no second
+/// dispatcher, Q121).
+pub fn held_after_pool(
+    accounts: &[Account],
+    holds: &std::collections::BTreeMap<String, ah_credentials::pool_admission::HoldCause>,
+    pool: Option<&dyn ah_credentials::pool_admission::PoolMemberUse>,
+) -> (
+    HashSet<String>,
+    Option<ah_credentials::pool_admission::PoolAdmission>,
+) {
+    match pool {
+        None => (holds.keys().cloned().collect(), None),
+        Some(in_use) => {
+            let pooled =
+                ah_credentials::pool_admission::apply_pool_admission(accounts, holds, &|name| {
+                    in_use.members_in_use(name)
+                });
+            (pooled.held.clone(), Some(pooled))
+        }
     }
 }
 

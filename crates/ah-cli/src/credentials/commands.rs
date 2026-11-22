@@ -631,6 +631,11 @@ pub enum CredentialCommands {
         #[command(flatten)]
         args: Box<crate::credentials::enroll::EnrollArgs>,
     },
+    /// Import passkeys into the vault and inspect the passkey policy
+    /// (`specs/Passkey-Credential-Importer.md`). Off by default; never prints
+    /// key material.
+    #[command(subcommand)]
+    Passkey(crate::credentials::passkey::PasskeyCommands),
 }
 
 /// The options of `ah credentials import`.
@@ -1598,6 +1603,10 @@ impl CredentialsArgs {
             CredentialCommands::Enroll { mut args } => {
                 args.json |= self.json;
                 crate::credentials::enroll::run_enroll(config, &credentials_config, *args).await
+            }
+            CredentialCommands::Passkey(command) => {
+                crate::credentials::passkey::run_passkey(&credentials_config, command, self.json)
+                    .await
             }
             CredentialCommands::Verify {
                 account,
@@ -5545,6 +5554,7 @@ mod tests {
             proxy_auto_switch: false,
             selection: Default::default(),
             minting: Default::default(),
+            passkey: Default::default(),
             base_config_dir: None,
             // Isolates the daemon database `verify` records in
             // ([`verify_database_path`]) from the developer's own.

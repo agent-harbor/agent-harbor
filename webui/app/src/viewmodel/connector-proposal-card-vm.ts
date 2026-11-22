@@ -15,12 +15,13 @@
  *
  * A pending card offers **Approve & Execute** and **Reject with Feedback**
  * (`specs/Department-SaaS-Connectors.md` "WebUI Surface"). On a single-user
- * server the WebUI decides as the local owner with the Electron GUI's token,
- * which the app adds. In a plain browser the request carries only the session
- * cookie, which the server refuses for decisions pending the operator's ruling
- * (the browser's cookie store is readable from a sandbox), and the card shows
- * that refusal; see § Approval Proposals, "The WebUI decides as the local
- * owner".
+ * server the WebUI decides as the local owner: in the Electron app with the
+ * GUI token the app adds, and in a plain browser with its session cookie,
+ * which the server accepts from the WebUI's own page (`Sec-Fetch-Site:
+ * same-origin`, which the browser adds, and `X-AH-Requested-With: webui`,
+ * which the REST client sends); see § Approval Proposals, "The WebUI decides
+ * as the local owner". A refusal (an expired session, say) is shown on the
+ * card.
  * The decision logic is here ({@link decideProposal}, {@link feedbackError},
  * {@link approveConfirmation}); the component only renders it.
  *
@@ -248,6 +249,7 @@ export function spendEnvelope(proposal: ConnectorProposal): SpendEnvelopeSummary
 const CREDENTIAL_LABELS: Record<string, string> = {
   approver_token: 'the approver credential (ah proposals)',
   gui_token: 'the desktop app',
+  webui_session: 'the WebUI',
 };
 
 /** The card's name for a decision's `credential`; an unknown one is shown as sent. */

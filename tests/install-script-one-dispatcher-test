@@ -15,9 +15,13 @@
 #      once (so the bundler adds no logic of its own and nothing is overridden);
 #   2. the bundle's --help is install/install.sh's --help, byte for byte;
 #   3. every option install/install.sh's parse_args accepts, the bundle
-#      accepts.
-# No host is faked: --help exits before any detection (closed PATH, no fakes
-# are needed, nothing can be installed).
+#      accepts;
+#   4. the dropped aliases (--full, --cli-only, --fs-only, --skip-verify,
+#      --no-color) are refused with exit status 2 before any change.
+# Checks 1 to 3 need no faked host: --help exits before any detection. Check 4
+# runs on a faked Ubuntu (tests/lib/install-script-harness.sh, whose header
+# justifies each fake) so that a dropped alias that was accepted would be seen
+# installing through the fake package manager.
 
 set -uo pipefail
 
@@ -117,5 +121,34 @@ for opt in $options; do
     fail "[options] the bundle rejects ${opt} (exit ${rc}): $(printf '%s' "$out" | tail -n 1)"
   fi
 done
+
+# --- 4. the dropped aliases ----------------------------------------------------
+# --full, --cli-only, --fs-only, --skip-verify and --no-color were dropped
+# (operator decision 2026-11-20, Q8 of the install-script draft;
+# specs/Packaging.md § Installation Method Selection). Each is refused with
+# exit status 2 before any change, saying what to use instead, and --help no
+# longer lists it. --yes is given so that an accepted alias would install.
+dropped_alias_check() { # dropped_alias_check ALIAS HINT
+  local alias="$1" hint="$2" how
+  for how in "stdin:dash" "stdin:bash"; do
+    ish_run "$bin" "$osr" "$how" "$bundle" "$alias" --yes
+    expect_rc "dropped ${alias} (${how})" 2
+    expect_contains "dropped ${alias} (${how})" "$out" "${alias} is no longer supported"
+    expect_contains "dropped ${alias} (${how})" "$out" "$hint"
+    expect_contains "dropped ${alias} (${how})" "$out" "Nothing was installed."
+    expect_no_changes "dropped ${alias} (${how})"
+  done
+  # The option is refused wherever it stands, before --help could answer.
+  ish_run "$bin" "$osr" "stdin:bash" "$bundle" --yes "$alias" --help
+  expect_rc "dropped ${alias} before --help" 2
+  expect_lacks "dropped ${alias}: usage" "$dev_help" "$alias"
+}
+dropped_alias_check --full "use --variant agent-harbor"
+dropped_alias_check --cli-only "use --variant agent-harbor-cli"
+dropped_alias_check --fs-only "use --variant agent-harbor-fs"
+dropped_alias_check --skip-verify "the installer always verifies what it installs"
+dropped_alias_check --no-color "set NO_COLOR=true"
+# The environment alias of --skip-verify went with it.
+expect_lacks "dropped SKIP_VERIFY: usage" "$dev_help" "SKIP_VERIFY"
 
 ish_finish install-script-one-dispatcher "the bundle's dispatcher, usage and options are install/install.sh's own"

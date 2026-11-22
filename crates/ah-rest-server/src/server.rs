@@ -93,6 +93,7 @@ mod task_names {
     pub(super) const WHATSAPP_RATE_LIMIT_SWEEPER: &str = "WhatsApp rate-limit sweeper";
     pub(super) const OPERATION_ORPHAN_SWEEPER: &str = "operation orphan sweeper";
     pub(super) const WORKSPACE_FEED_COMMIT_SWEEP: &str = "workspace feed commit sweep";
+    pub(super) const REPOSITORY_FETCHER: &str = "repository state fetcher";
     pub(super) const OPERATION_PROGRESS_DRIVER: &str = "operation progress driver";
     pub(super) const SUGGESTION_AUTO_APPROVAL_REAPER: &str = "suggestion auto-approval reaper";
     pub(super) const LOGIN_SURFACE_IDLE_REAPER: &str = "login-surface idle reaper";
@@ -545,6 +546,18 @@ impl Server {
                 task_names::WORKSPACE_FEED_COMMIT_SWEEP,
                 sweep.abort_handle(),
             );
+        }
+
+        // RSF-M1: the repository state fetcher's scheduler
+        // (`specs/Repository-State-Fetcher.md`). On a single-tenant server
+        // with a state directory it fetches the remotes of the workspaces
+        // this server knows into mirrors of its own, never the user's
+        // checkouts, and session finalization nudges it
+        // (`crate::repository_fetcher`). Its rounds are not daemon activity.
+        if let Some((fetcher, _service)) =
+            crate::repository_fetcher::start_repository_fetcher(&state)
+        {
+            dependency_tasks.push(task_names::REPOSITORY_FETCHER, fetcher.abort_handle());
         }
 
         // Graph-Workflows GW2: the operation progress driver. Every replica
@@ -1481,6 +1494,16 @@ impl Server {
                 "/feedback-client.js",
                 get(handlers::feedback::serve_feedback_client_js),
             )
+            // GET /feedback-kit.css, /feedback-kit.md - the feedback kit's
+            // stylesheet and its reference (Agent-Feedback.md § The feedback kit)
+            .route(
+                "/feedback-kit.css",
+                get(handlers::feedback::serve_feedback_kit_css),
+            )
+            .route(
+                "/feedback-kit.md",
+                get(handlers::feedback::serve_feedback_kit_md),
+            )
             // GET /feedback-deliveries?channel= - the feedback feed of one of
             // Agent Harbor's own surfaces (launcher, tray, WebUI, CLI)
             .route(
@@ -2352,6 +2375,11 @@ impl Server {
             .route(
                 "/sessions/:id/recording/history",
                 get(handlers::recording_rpc::recording_history),
+            )
+            // TDP-AREQ7: the terminal at a moment, from the nearest keyframe.
+            .route(
+                "/sessions/:id/recording/keyframes",
+                get(handlers::recording_rpc::recording_keyframes),
             )
             // Capability discovery
             .route("/agents", get(handlers::capabilities::list_agents))
@@ -4830,10 +4858,7 @@ fn usage_summary_routes() -> Router<AppState> {
             "/sessions/:id/usage-summary",
             get(handlers::usage_summary::get_usage_summary),
         )
-        .route(
-            "/sessions/:id/usage-summary/stream",
-            get(handlers::usage_summary::stream_usage_summary),
-        )
+        .route("/sessions/:id/watch", get(handlers::watch::watch_session))
 }
 
 /// The operator-initiated account switch, relative to `/api/v1`
@@ -5750,10 +5775,13 @@ mod tests {
     /// The sorted names a local server's dependency tasks should carry:
     /// `names`, plus the workspace feed's commit sweep, which starts whenever
     /// the server has a project materializer directory (both callers give it
-    /// one of their own, so the sweep never reads this user's).
+    /// one of their own, so the sweep never reads this user's), and the
+    /// repository state fetcher, which starts on a single-tenant server with
+    /// a state directory (that same directory, for an in-memory database).
     fn expected_dependency_task_names(names: &[&'static str]) -> Vec<&'static str> {
         let mut expected = names.to_vec();
         expected.push(task_names::WORKSPACE_FEED_COMMIT_SWEEP);
+        expected.push(task_names::REPOSITORY_FETCHER);
         expected.sort_unstable();
         expected
     }
@@ -5771,11 +5799,14 @@ mod tests {
         };
         config.execution.project_materializer_dir = Some(materializer_dir.path().to_path_buf());
         let server = Server::new(config).await.expect("construct production dependencies");
-        // Dependency construction spawns two: the executor and the
-        // durable-delivery recovery.
+        // Dependency construction spawns three: the executor, the
+        // durable-delivery recovery and the wait-state backfill
+        // (`crate::wait_state::start_backfill`, which a single-user server
+        // over an in-memory database starts as well).
         assert_eq!(
             server.dependency_tasks.names(),
             expected_dependency_task_names(&[
+                task_names::DEPENDENCY_CONSTRUCTION,
                 task_names::DEPENDENCY_CONSTRUCTION,
                 task_names::DEPENDENCY_CONSTRUCTION,
                 task_names::GITHUB_PAUSE_SWEEPER,

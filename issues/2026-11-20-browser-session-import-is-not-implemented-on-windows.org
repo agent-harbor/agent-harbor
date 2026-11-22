@@ -1,0 +1,169 @@
+#+TITLE: Browser-session import is not implemented on Windows
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-20
+  :observed_in: agent-harbor @ 094976e9ee1 (=agents=); the Windows gate landed in a88369aecbd ("fix(windows): let the K2c-2 crates and their tests compile on Windows again")
+  :area: =crates/ah-cli/src/login_acquisition/{mod,import}.rs=, =crates/ah-cli/src/foreign_helper_cmd.rs=, =crates/ah-browser-detect/src/lib.rs=, =crates/browser-credentials-migration/src/chromium.rs=
+  :decision: Zahary Karadjov, 2026-11-20: "Windows needs them" (the two browser-session import operations of the foreign helper). The Windows gate is therefore not the final state.
+  :END:
+
+* Observed
+
+  The Windows release build failed because =foreign_helper_cmd.rs= imported
+  =login_acquisition::import=, a module declared only on Linux and macOS
+  (issue of 2026-11-20 on the five ungated Unix-only items, row 4).
+  a88369aecbd fixed the build by gating the two helper operations the same
+  way. On Windows today:
+
+  - =crates/ah-cli/src/login_acquisition/mod.rs:9-10= declares =import= only
+    for =linux= and =macos=; the module doc (=mod.rs:7=) says import is
+    "Linux/macOS" only.
+  - =crates/ah-cli/src/foreign_helper_cmd.rs:42-44,137,146= declare
+    =ROOKIE_CHROMIUM_READ_OPERATION= and =VALIDATE_COOKIE_STORE_OPERATION=
+    only on Linux and macOS, so a Windows helper answers both as unknown
+    operations.
+  - =mod.rs:871-889=: the Windows =import_session= reports "best-effort
+    browser-session import is not supported on this OS" for any survey that
+    lists a profile.
+  - =crates/ah-browser-detect/src/lib.rs:158-169=: =survey()= returns
+    =DetectError::Config("… only implemented for Linux/macOS")= on Windows,
+    so the orchestrator never reaches import there.
+  - =mod.rs:905=: =acquire_interactively= bails with "interactive login is not
+    yet implemented on this platform" on Windows, so there is no fallback
+    either: a Windows user with no valid managed-profile session gets an
+    error.
+
+  Why the module does not compile on Windows: =import.rs:612-634=
+  (=rookie_chromium_read_in_process=) calls =rookie::chromium_based(config, …)=.
+  On Windows rookie 0.5.6 has a different signature
+  (=chromium_based(key: PathBuf, db_path, domains)=, taking the =Local State=
+  path), so the call is a type error there. The rest of =import.rs= is
+  platform-neutral or already has =cfg(not(unix))= variants
+  (=import.rs:790,863=).
+
+  Two related defects were found while investigating:
+
+  1. *rookie's Windows path is not usable as-is.* On Windows,
+     =rookie::chromium_based= unlocks a store the browser holds by calling the
+     Restart Manager with =RmForceShutdown= (rookie
+     =src/windows/restart_manager.rs:16-42=, =src/browser/chromium.rs:262-287=),
+     which force-closes the user's browser, or, when elevated, raw-copies the
+     NTFS file. Its default =appbound= feature decrypts =v20= cookies by
+     impersonating =lsass.exe='s SYSTEM token (=src/windows/appbound/=). The
+     workspace takes rookie with default features (=Cargo.toml:886=), so that
+     code is linked into the Windows =ah.exe= today, although nothing calls it.
+  2. *=ah credentials import --from-browser= can seal a garbled cookie on
+     Windows.* =browser-credentials-migration/src/import.rs:376-397= decrypts
+     with =decrypt_v10_value_for_host= (=chromium.rs:176-236=), which knows
+     only the macOS Keychain key and the Linux "peanuts" key, both AES-128-CBC.
+     A Windows =v10= value is AES-256-GCM. Most such values fail PKCS#7
+     unpadding and are dropped, but when the =host_key= hash does not match the
+     function still returns =plaintext[32..]= for any value whose padding
+     happens to check (=chromium.rs:231-235=), roughly 1 in 256 of the
+     values whose ciphertext length is a multiple of 16. That garbage is then
+     treated as the cookie's cleartext and sealed.
+
+* Expected
+
+  The specs already say what Windows import does. They disagree on one
+  point (App-Bound Encryption), which is the main open decision below.
+
+  - Login Acquisition Workflow, step 3
+    (=specs/Agent-Browsers/Agent-Browser-Profiles.md:329-334=): try importing
+    an existing session from each surveyed browser; import "fails closed for
+    App-Bound-Encrypted Chrome, Device-Bound sessions, or sandboxed Safari
+    stores".
+  - =specs/Browser-Automation/README.md:96-112=: import is best-effort and
+    "MUST fall back to interactive login"; Chrome App-Bound Encryption on
+    Windows (Chrome 127+) is named as a limit that is "declining by design";
+    the durable form is a browser extension.
+  - =specs/Credential-Minting-and-Sync.md:407-417= gives the Windows
+    user-data directories (=%LOCALAPPDATA%\Google\Chrome\User Data=,
+    =%LOCALAPPDATA%\Microsoft\Edge\User Data=, =%APPDATA%\Mozilla\Firefox=,
+    …), and =:380-383= says the import step, not the scan, is what calls
+    DPAPI on Windows. =:389-395=: Chromium keeps its cookie database in
+    exclusive locking mode.
+  - =milestones/Browser-Automation/Session-Acquisition.milestones.org:250-267=,
+    M10 "Cookie/session layer — Windows (detection + import)", status
+    =planned=: a Windows =ah-browser-detect= backend; Chromium import that
+    DPAPI-unwraps the =Local State= key and AES-GCM-decrypts cookies; App-Bound
+    Encryption detected and *failed closed*; Firefox plaintext import; test
+    =import_windows_chromium_firefox_and_abe= in
+    =crates/ah-cli/tests/session_import_windows.rs=. M11 (=:269-285=) is the
+    Windows interactive login.
+
+  Conflict to resolve: =specs/Browser-Session-Migration.md:219= lists Path B1
+  (direct store decrypt) as ✓ for "Win DPAPI/COM v20", and =:207-212= names
+  Path B2 (a CDP dump from a copied profile) as the answer to =v20=. Neither
+  is implemented on Windows, and the "COM v20" claim contradicts M10 and the
+  milestone's open decision (=Session-Acquisition.milestones.org:310=):
+  "confirm App-Bound-Encryption is always fail-closed (no attempt to invoke
+  the elevation service)". That decision is still open.
+
+  With the operator's decision, the Windows gate in a88369aecbd is an interim
+  state. Windows must survey browsers, import =v10= (DPAPI) Chromium and
+  Firefox sessions through the same two helper operations, and report each
+  profile it cannot import with a named reason.
+
+* Open decisions (for the operator)
+
+  1. *App-Bound (=v20=) cookies.* Fail closed with a named reason (M10 as
+     written), or also run Path B2 (launch the user's installed browser
+     headless over a copy of the profile and read the cookies over CDP),
+     which spec text names but which conflicts with
+     =Browser-Automation/README.md:92= ("Session acquisition MUST NOT depend
+     on automating the user's browser"). Calling the elevation service or
+     impersonating SYSTEM is proposed to be ruled out. Current Chrome and
+     Edge on Windows write =v20= by default, so with fail-closed alone,
+     import on Windows covers Firefox, Chromium-family browsers without ABE,
+     and profiles whose ABE is disabled by policy, and not a default Chrome.
+  2. *A locked store.* Chrome 114+ on Windows holds the cookie file
+     exclusively while it runs. Proposed: report "close <browser> and retry"
+     and never force-close the browser or take a shadow copy.
+  3. *Release dependency.* Whether 0.5.0's Windows build waits for M10, or
+     ships with the gate while M10 is a tracked release blocker for the
+     next release. M11 (Windows interactive login) decides whether a failed
+     import has anywhere to fall back to.
+
+  The proposed spec text is in a separate draft
+  (=spec-windows-browser-import.md=). It needs approval before
+  implementation starts.
+
+* Evidence
+
+  - =git show a88369aecbd -- crates/ah-cli/src/foreign_helper_cmd.rs=: the
+    =cfg(any(target_os = "linux", target_os = "macos"))= gates on the two
+    operations.
+  - rookie 0.5.6 source (=~/.cargo/registry/src/*/rookie-0.5.6=):
+    =src/browser/chromium.rs:28-65= (Windows =chromium_based= signature, ABE
+    branch requiring admin), =:262-287= (=unlock_file=: shadow copy, else
+    Restart Manager), =src/windows/restart_manager.rs:42= (=RmForceShutdown=),
+    =src/windows/appbound/impersonate.rs:91-150= (=lsass.exe= token
+    duplication); =Cargo.toml= =default = ["appbound"]=.
+  - App-Bound Encryption: Chrome 127, "relies on a privileged service to
+    verify the identity of the requesting application"; bypass requires
+    attackers to "gain system privileges, or inject code into Chrome";
+    roaming profiles are unsupported; policy =ApplicationBoundEncryptionEnabled=
+    (https://security.googleblog.com/2024/07/improving-security-of-chrome-cookies-on.html).
+    =PROTECTION_PATH_VALIDATION= validates the caller's install path
+    (https://chromium.googlesource.com/chromium/src/+/HEAD/chrome/browser/os_crypt/README.md).
+    Edge has the same policy from Edge 127
+    (https://learn.microsoft.com/en-us/deployedge/microsoft-edge-browser-policies/applicationboundencryptionenabled).
+  - Exclusive cookie-file lock on Windows since Chrome 114, feature
+    =LockProfileCookieDatabase=
+    (https://chromium.googlesource.com/chromium/src/+/5fe6977d30e2d68d519ac979ee901bac92fb2e10/chrome/browser/browser_features.cc).
+  - DBSC enabled by default in Chrome 146 on Windows, binding sessions to a
+    TPM key (https://heise.de/-11251710).
+  - Not verified on Windows: the investigation was read-only on Linux, with
+    no build and no Windows host.
+
+* Related
+
+  - issues/2026-11-20-the-windows-release-build-stops-on-five-ungated-unix-only-items-in-ah-session-view-ah-rest-server-ah-tui-and-ah-cli.org
+    (row 4 introduced the gate)
+  - issues/2026-11-05-the-only-windows-rust-ci-lane-is-continue-on-error-so-ungated-unix-code-keeps-breaking-the-native-windows-build.org
+    (a Windows import test in =test-rust-windows= would not gate anything
+    until that is resolved)
+  - milestones/Browser-Automation/Session-Acquisition.milestones.org, M10 and M11

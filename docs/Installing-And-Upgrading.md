@@ -134,7 +134,9 @@ production guarantee for those channels.
 ## macOS App from the Nix Flake
 
 A Nix-managed Mac can take `Agent Harbor.app` from the same pinned flake
-revision as its `ah`, instead of from a DMG. Build it and copy it into
+revision as its `ah`, instead of from a DMG. The flake is in the
+`agent-harbor/agent-harbor` repository, which is internal, so these commands
+work only for members of the organisation. Build it and copy it into
 `/Applications`:
 
 ```bash
@@ -213,15 +215,6 @@ The trust goes one way. If the daemon is the standalone `ah` instead (for
 example a nix-darwin service), it accepts only itself, and the app's bundled
 CLI is refused credentials. The design and its alternatives are in
 [Packaging § Same-build CLI](../specs/Packaging.md#same-build-cli).
-
-## Docker
-
-Docker uses rolling replacement only. Start a new container from the new image,
-move traffic or clients to it, and stop the old container when its work is
-done.
-
-Agent Harbor does not provide an in-place daemon hot upgrade inside a running
-Docker container.
 
 ## Cleanup and Forced Uninstall
 

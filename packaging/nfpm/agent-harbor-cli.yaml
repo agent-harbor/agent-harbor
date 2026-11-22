@@ -59,15 +59,30 @@ depends:
 # tests/nfpm_oq_conflict_test.py checks that the two lists agree.
 # deb and rpm are unchanged: on 2026-11-17 no Debian or Ubuntu package
 # shipped a file named `oq`, and Fedora had no package named `oq`.
+#
+# This package and the unified agent-harbor own the same files, so each
+# declares the other a conflict in every format; the .deb also Replaces
+# it, so apt switches variant in one step. See agent-harbor.yaml's
+# `overrides:` (IS-M9; tests/nfpm_package_relations_test.py).
 overrides:
+  deb:
+    conflicts:
+      - agent-harbor
+    replaces:
+      - agent-harbor
+  rpm:
+    conflicts:
+      - agent-harbor
   archlinux:
     conflicts:
       - oq
+      - agent-harbor
   apk:
     depends:
       - agent-harbor-fs
       - tmux
       - '!oq'
+      - '!agent-harbor'
 
 # Soft dependencies - installed by default on apt but user can skip with --no-install-recommends
 # zellij is an alternative terminal multiplexer to tmux
@@ -149,6 +164,16 @@ contents:
     dst: /usr/lib/systemd/system/ah-fs-snapshots-daemon.socket
     file_info:
       mode: 0644
+
+  # The OpenRC service for the same daemon (IS-M6), in the .apk only: Alpine
+  # runs OpenRC, and the other packagers' systems run the systemd pair above.
+  # nFPM leaves an entry with `packager:` out of every other format
+  # (https://nfpm.goreleaser.com/docs/configuration/, contents.packager).
+  - src: ${OPENRC_DIR}/ah-fs-snapshots-daemon
+    dst: /etc/init.d/ah-fs-snapshots-daemon
+    packager: apk
+    file_info:
+      mode: 0755
 
   # APR-AREQ6: the polkit action through which the daemon asks the person to
   # confirm it is them deciding an approval request (ah_user_presence::polkit).

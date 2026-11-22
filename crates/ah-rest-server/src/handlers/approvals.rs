@@ -57,8 +57,7 @@ use ah_rest_api_contract::{
     ApprovalDecisionRecord, ApprovalDecisionRequest, ApprovalDocument, ApprovalListQuery,
     ApprovalOutcome, ApprovalRequest, ApprovalRequestLinks, ApprovalRequestList, ApprovalStep,
     ApprovalStepKind, ApprovalSurface, ApprovalVerdict, CreateApprovalRequest, LoginStatus,
-    PendingGrant, PreparedOrder, SITE_PACK_APPROVAL_CATEGORY, SessionEvent,
-    WithdrawApprovalRequest,
+    PendingGrant, PreparedOrder, SessionEvent, WithdrawApprovalRequest,
 };
 use axum::{
     Extension, Json,
@@ -183,18 +182,20 @@ fn parse_category(raw: &str) -> ServerResult<RequestCategory> {
 }
 
 /// The category a stored request's decider must hold: one of
-/// [`APPROVAL_CATEGORIES`], or, for a site pack's version
-/// ([`ApprovalStepKind::SitePack`], raised only by Agent Harbor's trust gate
-/// in `handlers/site_pack_approvals.rs`), exactly
-/// [`SITE_PACK_APPROVAL_CATEGORY`].
+/// [`APPROVAL_CATEGORIES`], or, for a step only Agent Harbor's site-pack gates
+/// raise ([`ApprovalStepKind::gate_raised_category`]: a pack version's run,
+/// `handlers/site_pack_approvals.rs`, under `org.change`;
+/// its promotion to the organization's set, under `org.change`; its
+/// publication outward, under `publication.approve`), exactly that kind's
+/// category.
 fn decision_category(document: &ApprovalDocument) -> ServerResult<RequestCategory> {
-    if document.step.kind == ApprovalStepKind::SitePack {
+    if let Some(required) = document.step.kind.gate_raised_category() {
         return RequestCategory::parse(&document.category)
-            .filter(|category| *category == SITE_PACK_APPROVAL_CATEGORY)
+            .filter(|category| *category == required)
             .ok_or_else(|| {
                 ServerError::BadRequest(format!(
-                    "a site pack's approval request needs category {}; got '{}'",
-                    SITE_PACK_APPROVAL_CATEGORY.as_str(),
+                    "a site pack's approval request of this kind needs category {}; got '{}'",
+                    required.as_str(),
                     document.category
                 ))
             });
@@ -685,13 +686,18 @@ async fn raise_approval_for_session_with(
 ) -> ServerResult<LoginRequestRecord> {
     let category = parse_category(&body.category)?;
     let expires_at = parse_expiry(&body.expires_at)?;
-    // A site pack's version is raised only by Agent Harbor's own trust gate
+    // A site pack's version (its run, its promotion to the organization's
+    // set, its publication) is raised only by Agent Harbor's own gates
     // (`handlers/site_pack_approvals.rs`), from the pack's bytes: a caller
     // could otherwise word a card for a hash it chose.
-    if body.step.kind == ApprovalStepKind::SitePack {
-        return Err(ServerError::BadRequest(
-            "a site_pack step is raised only by Agent Harbor's site-pack trust gate".to_string(),
-        ));
+    if body.step.kind.gate_raised_category().is_some() {
+        return Err(ServerError::BadRequest(format!(
+            "a {} step is raised only by Agent Harbor's site-pack gates",
+            serde_json::to_value(body.step.kind)
+                .ok()
+                .and_then(|value| value.as_str().map(str::to_string))
+                .unwrap_or_else(|| "site pack".to_string())
+        )));
     }
 
     // `renderedFromTemplate` is Agent Harbor's statement, never the caller's.

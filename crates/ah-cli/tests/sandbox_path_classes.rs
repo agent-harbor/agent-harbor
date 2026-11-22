@@ -266,7 +266,9 @@ fn resolve_test_bash() -> String {
 fn run_sandbox(workspace: &Path, extra_flags: &[(&str, &str)], bash_cmd: &str) -> SandboxOutput {
     let ah = ah_binary();
     let bash = resolve_test_bash();
+    let profile = tempfile::tempdir().expect("profile tempdir");
     let mut c = Command::new(&ah);
+    sandbox_profile_env(&mut c, profile.path());
     c.arg("sandbox");
     c.arg("--fs-snapshots").arg(canonical_provider());
     for (flag, value) in extra_flags {
@@ -330,13 +332,24 @@ fn require_provider(name: &str) {
     }
 }
 
+/// Point the per-user state an `ah sandbox` resolves by itself inside
+/// `profile`: the AgentHarborFS host it starts takes its spawn lock and
+/// session backstore under `%LOCALAPPDATA%\AgentHarbor`
+/// ([`user_profile::user_profile_env`]), and before it starts its workload it
+/// writes the built-in Extensions into `$AH_HOME/cache/builtin-extensions`,
+/// which without `AH_HOME` is the developer's own configuration directory.
+fn sandbox_profile_env(command: &mut Command, profile: &Path) {
+    let ah_home = profile.join("ah-home");
+    std::fs::create_dir_all(&ah_home).expect("create the sandbox's AH_HOME");
+    command.env("AH_HOME", ah_home).envs(user_profile::user_profile_env(profile));
+}
+
 fn probe_provider_availability() -> Result<(), String> {
     let workspace = fresh_workspace();
-    // The AgentHarborFS host the probe's sandbox starts takes its spawn lock
-    // and session backstore under `%LOCALAPPDATA%\AgentHarbor`: the probe's own.
     let profile = tempfile::tempdir().expect("profile tempdir");
-    let probe = Command::new(ah_binary())
-        .envs(user_profile::user_profile_env(profile.path()))
+    let mut probe = Command::new(ah_binary());
+    sandbox_profile_env(&mut probe, profile.path());
+    let probe = probe
         .arg("sandbox")
         .arg("--fs-snapshots")
         .arg(canonical_provider())

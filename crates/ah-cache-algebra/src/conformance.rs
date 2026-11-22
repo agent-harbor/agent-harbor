@@ -20,14 +20,22 @@
 //! the artifact must not hold must be absent, and the markers of those it
 //! must hold must be present (the vacuity guard: a scan that cannot see a
 //! marker proves nothing).
+//!
+//! The checks a backend is held to follow the schema revision its `describe`
+//! reports ([`checks::expected`]): revision 2 adds `contract`'s `paths` and
+//! revision 3 `inspect` and `export`'s `delivery`. A backend reporting an
+//! earlier revision is never sent what a later one added, exactly as Agent
+//! Harbor never sends it.
 
 use crate::CacheBackend;
 use crate::client::{InProcessTransport, ProcessTransport, Transport, WireBackend};
+use crate::digest::safe_relative_path;
 use crate::digest::{bytes_address, contains, scan_tree};
 use crate::protocol::{
-    Artifact, BackendDescription, CacheMode, CombineParams, CompatibleParams, ContractOutcome,
-    ContractParams, Difference, ErrorCode, ExportParams, ExportResult, ImportParams, Member,
-    PROTOCOL_VERSION, ProduceParams, ProtocolError,
+    Artifact, BackendDescription, BundleBackend, BundleManifest, CONTRACT_PATHS_SCHEMA_VERSION,
+    CacheMode, CombineParams, CompatibleParams, ContractOutcome, ContractParams, ContractPaths,
+    DELIVERY_SCHEMA_VERSION, DeliveryParams, Difference, ErrorCode, ExportParams, ExportResult,
+    ImportParams, InspectParams, Member, PROTOCOL_VERSION, ProduceParams, ProtocolError,
 };
 use crate::records::{ArtifactRecord, RecordError, RecordStore};
 use crate::schema::{self, Definition};
@@ -39,7 +47,7 @@ use std::path::{Path, PathBuf};
 
 /// The checks.
 pub mod checks {
-    use crate::protocol::CacheMode;
+    use crate::protocol::{CONTRACT_PATHS_SCHEMA_VERSION, CacheMode, DELIVERY_SCHEMA_VERSION};
 
     /// `describe` answers per the schema, speaks protocol version 1 and a
     /// known schema revision, and declares a mode.
@@ -84,6 +92,32 @@ pub mod checks {
     pub const COMBINE_REFUSED_WHOLE: &str = "combine-refused-whole-workspace";
     /// `contract` answers rebuild (whole-workspace).
     pub const CONTRACT_REBUILDS: &str = "contract-answers-rebuild";
+    /// Schema revision 2: `contract` refuses malformed `paths`
+    /// (`unknown-repository`, `invalid-request`); a whole-workspace backend
+    /// answers rebuild to `paths`; a composable one answers an artifact over
+    /// the same repositories whose part for the cut repository is not the
+    /// uncut part, deterministically, composing with `excluded`.
+    pub const CONTRACT_PATHS: &str = "contract-paths-conforms";
+    /// Schema revision 2, composable, with a fixture that declares a path
+    /// subset: the cut artifact, transported, holds the kept directory's
+    /// marker and none of the cut directories' (nor an excluded
+    /// repository's).
+    pub const CONTRACT_PATHS_CONTENT: &str = "contract-paths-cuts-by-content";
+    /// Schema revision 3: `inspect` of a bundle reports the backend that
+    /// wrote it, the tenant and exactly the exported artifacts (and, for a
+    /// bundle that is not a delivery, no repositories, roots, restore entry
+    /// or activation), and writes nothing the inspecting backend keeps.
+    pub const INSPECT_REPORTS: &str = "inspect-reports-the-bundle";
+    /// Schema revision 3: `inspect` refuses a bundle failing its digest with
+    /// `bundle-invalid`.
+    pub const INSPECT_VERIFIES: &str = "inspect-verifies-the-bundle";
+    /// Schema revision 3: `export` with `delivery` is refused with
+    /// `delivery-unsupported` writing nothing, or writes a delivery bundle
+    /// whose `inspect` agrees with the export (the artifacts, exactly their
+    /// repositories, a restore entry), that holds nothing of another
+    /// repository of the layout, and that `inspect` refuses when it fails
+    /// its digest.
+    pub const EXPORT_DELIVERY: &str = "export-delivery-conforms";
 
     /// The checks of every mode.
     pub const COMMON: [&str; 10] = [
@@ -108,12 +142,35 @@ pub mod checks {
     /// The checks of a whole-workspace backend only.
     pub const WHOLE_WORKSPACE: [&str; 2] = [COMBINE_REFUSED_WHOLE, CONTRACT_REBUILDS];
 
-    /// Every check a backend of `mode` must pass, in the order they run.
+    /// The checks of schema revision 3.
+    pub const REVISION_3: [&str; 3] = [INSPECT_REPORTS, INSPECT_VERIFIES, EXPORT_DELIVERY];
+
+    /// The checks of schema revision 1 a backend of `mode` must pass, in the
+    /// order they are reported.
     pub fn for_mode(mode: CacheMode) -> Vec<&'static str> {
         let mut all = COMMON.to_vec();
         match mode {
             CacheMode::Composable => all.extend(COMPOSABLE),
             CacheMode::WholeWorkspace => all.extend(WHOLE_WORKSPACE),
+        }
+        all
+    }
+
+    /// Every check a backend of `mode` reporting schema revision
+    /// `schema_version` must pass over a fixture that declares a path subset
+    /// (`path_subset`) or not, in the order they are reported. A revision
+    /// the suite does not know fails `describe-conforms`; its list is the
+    /// one of the newest revision below it.
+    pub fn expected(mode: CacheMode, schema_version: u32, path_subset: bool) -> Vec<&'static str> {
+        let mut all = for_mode(mode);
+        if schema_version >= CONTRACT_PATHS_SCHEMA_VERSION {
+            all.push(CONTRACT_PATHS);
+            if mode == CacheMode::Composable && path_subset {
+                all.push(CONTRACT_PATHS_CONTENT);
+            }
+        }
+        if schema_version >= DELIVERY_SCHEMA_VERSION {
+            all.extend(REVISION_3);
         }
         all
     }
@@ -131,6 +188,20 @@ pub struct FixtureRepository {
     pub alternate_revision: String,
     /// A string unique to this repository that its build outputs carry.
     pub marker: String,
+}
+
+/// A path subset of one repository of the fixture, for `contract`'s `paths`
+/// (schema revision 2): directories of it, each holding a file that carries
+/// a marker of its own.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FixturePathSubset {
+    /// The repository (an id of [`ConformanceFixture::repositories`]).
+    pub repository: String,
+    /// Directory relative to the repository's root (`/`-separated, none
+    /// inside another) → the marker its files carry. At least two: the
+    /// suite keeps the first, in sorted order, and cuts the others away.
+    pub directories: BTreeMap<String, String>,
 }
 
 /// What the suite runs against. The repositories must be independent of each
@@ -157,14 +228,31 @@ pub struct ConformanceFixture {
     pub tenant: String,
     /// Another.
     pub alternate_tenant: String,
+    /// A path subset of one repository, for the content part of `paths`
+    /// (schema revision 2). Without one, a composable backend's cut is
+    /// checked by identity only (`contract-paths-cuts-by-content` is not
+    /// expected).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path_subset: Option<FixturePathSubset>,
+    /// Whether the layout at `workspace_root` is one the backend can deliver
+    /// (`export`'s `delivery`, schema revision 3): every repository checked
+    /// out at its `revision`, with whatever else the backend's delivery
+    /// needs. When it is, `invalid-request` is no answer to a delivery;
+    /// when it is not, a backend that writes deliveries may refuse this
+    /// layout with `invalid-request`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub deliverable: bool,
 }
 
 impl ConformanceFixture {
     /// A fixture of three plain directories (`alpha`, `beta`, `gamma`), each
     /// holding a source file with its marker, under `dir/workspace`, and a
-    /// copy under `dir/relocated`. Any backend whose build carries its
-    /// sources' bytes into its outputs (the reference backends' synthetic
-    /// builder) can run over it.
+    /// copy under `dir/relocated`; `alpha` also holds `packages/one` and
+    /// `packages/two`, the fixture's path subset, each with a marker of its
+    /// own. Any backend whose build carries its sources' bytes into its
+    /// outputs, at their paths in the repository (the reference backends'
+    /// synthetic builder), can run over it. Its layout is not deliverable
+    /// (no Git checkouts).
     pub fn synthetic(dir: &Path) -> std::io::Result<Self> {
         let nonce = format!(
             "{:x}{:x}",
@@ -174,6 +262,7 @@ impl ConformanceFixture {
                 .map(|d| d.as_nanos())
                 .unwrap_or_default()
         );
+        let subset_marker = |package: &str| format!("AH-NSP6-MARKER-{package}-{nonce}");
         let workspace_root = dir.join("workspace");
         let relocated_root = dir.join("relocated");
         let mut repositories = BTreeMap::new();
@@ -187,6 +276,16 @@ impl ConformanceFixture {
                     format!("{id} sources\n{marker}\n"),
                 )?;
                 std::fs::write(repo.join("README"), format!("the {id} repository\n"))?;
+                if id == SYNTHETIC_SUBSET_REPOSITORY {
+                    for package in SYNTHETIC_SUBSET_PACKAGES {
+                        let dir = repo.join("packages").join(package);
+                        std::fs::create_dir_all(&dir)?;
+                        std::fs::write(
+                            dir.join("lib.txt"),
+                            format!("{package}\n{}\n", subset_marker(package)),
+                        )?;
+                    }
+                }
             }
             repositories.insert(
                 id.to_string(),
@@ -206,6 +305,14 @@ impl ConformanceFixture {
         )
         .unwrap_or_default();
         Ok(Self {
+            path_subset: Some(FixturePathSubset {
+                repository: SYNTHETIC_SUBSET_REPOSITORY.to_string(),
+                directories: SYNTHETIC_SUBSET_PACKAGES
+                    .iter()
+                    .map(|package| (format!("packages/{package}"), subset_marker(package)))
+                    .collect(),
+            }),
+            deliverable: false,
             workspace_root,
             relocated_root,
             repositories,
@@ -218,6 +325,15 @@ impl ConformanceFixture {
         })
     }
 }
+
+/// One malformed `contract` with `paths` and the code that refuses it: the
+/// case, the repositories excluded, the repository cut, its directories.
+type PathsRefusal<'s> = (&'s str, &'s [&'s str], &'s str, Vec<&'s str>, ErrorCode);
+
+/// The repository of the synthetic fixture's path subset.
+const SYNTHETIC_SUBSET_REPOSITORY: &str = "alpha";
+/// Its directories, `packages/<name>`.
+const SYNTHETIC_SUBSET_PACKAGES: [&str; 2] = ["one", "two"];
 
 /// Opens backends over store directories the suite owns.
 pub trait BackendFactory {
@@ -288,19 +404,24 @@ pub struct CheckResult {
 pub struct ConformanceReport {
     /// The backend's description, when `describe` answered.
     pub backend: Option<BackendDescription>,
+    /// The checks the backend is held to ([`checks::expected`] of its mode
+    /// and revision, and of the fixture); empty when `describe` did not
+    /// answer.
+    pub expected: Vec<&'static str>,
     /// Every check, in order.
     pub checks: Vec<CheckResult>,
 }
 
 impl ConformanceReport {
-    /// Whether every check of the backend's mode ran and passed.
+    /// Whether every check the backend is held to ran and passed.
     pub fn passed(&self) -> bool {
-        let Some(backend) = &self.backend else {
-            return false;
-        };
-        let expected = checks::for_mode(backend.mode);
-        expected.len() == self.checks.len()
-            && expected.iter().all(|name| self.outcome(name) == Some(&CheckOutcome::Passed))
+        self.backend.is_some()
+            && !self.expected.is_empty()
+            && self.expected.len() == self.checks.len()
+            && self
+                .expected
+                .iter()
+                .all(|name| self.outcome(name) == Some(&CheckOutcome::Passed))
     }
 
     /// The names of the checks that did not pass.
@@ -467,13 +588,22 @@ impl<'a> Suite<'a> {
     }
 
     fn export(&self, artifacts: &[&Artifact]) -> Result<ExportResult, String> {
+        self.export_from(&self.primary, artifacts)
+    }
+
+    /// `export` of `artifacts` by `backend`, its digest checked.
+    fn export_from(
+        &self,
+        backend: &Backend,
+        artifacts: &[&Artifact],
+    ) -> Result<ExportResult, String> {
         let destination = self.bundle_path()?;
         let identities: Vec<String> = artifacts.iter().map(|a| a.identity.clone()).collect();
-        let result = self
-            .primary
+        let result = backend
             .export(ExportParams {
                 artifacts: identities.clone(),
                 destination: destination.display().to_string(),
+                delivery: None,
             })
             .map_err(|error| describe_error(&format!("export {identities:?}"), &error))?;
         let bytes = std::fs::read(&destination)
@@ -516,6 +646,33 @@ impl<'a> Suite<'a> {
     /// markers present, every other repository's absent, in the imported
     /// store and in the bundle file.
     fn transported_content(&self, artifact: &Artifact, present: &[&str]) -> Result<(), String> {
+        let (target_store, bundle) = self.transport(artifact)?;
+        let absent: Vec<&str> =
+            self.ids.iter().copied().filter(|id| !present.contains(id)).collect();
+        let in_store = self.markers_in_tree(&target_store, &self.ids)?;
+        let in_bundle = self.markers_in_file(&bundle, &absent)?;
+        let missing: Vec<&&str> = present.iter().filter(|id| !in_store.contains(**id)).collect();
+        if !missing.is_empty() {
+            return Err(format!(
+                "vacuous: the markers of {missing:?} are not in the imported store, so the scan cannot see content"
+            ));
+        }
+        let leaked: Vec<&&str> = absent
+            .iter()
+            .filter(|id| in_store.contains(**id) || in_bundle.contains(**id))
+            .collect();
+        if !leaked.is_empty() {
+            return Err(format!(
+                "content of {leaked:?} arrived with an artifact over {present:?}"
+            ));
+        }
+        Ok(())
+    }
+
+    /// Export `artifact` alone and import it into a fresh backend, which
+    /// must make exactly it available (with parents that are its
+    /// artifacts): the imported store and the bundle file.
+    fn transport(&self, artifact: &Artifact) -> Result<(PathBuf, PathBuf), String> {
         let exported = self.export(&[artifact])?;
         if exported.artifacts != vec![artifact.identity.clone()] {
             return Err(format!(
@@ -555,24 +712,83 @@ impl<'a> Suite<'a> {
                     })?;
             }
         }
-        let absent: Vec<&str> =
-            self.ids.iter().copied().filter(|id| !present.contains(id)).collect();
-        let in_store = self.markers_in_tree(&target_store, &self.ids)?;
-        let in_bundle = self.markers_in_file(Path::new(&exported.bundle), &absent)?;
-        let missing: Vec<&&str> = present.iter().filter(|id| !in_store.contains(**id)).collect();
-        if !missing.is_empty() {
-            return Err(format!(
-                "vacuous: the markers of {missing:?} are not in the imported store, so the scan cannot see content"
-            ));
+        Ok((target_store, PathBuf::from(exported.bundle)))
+    }
+
+    /// Which of `markers` (label → marker) are anywhere in `path`, a
+    /// directory tree or one file.
+    fn labelled_markers(
+        &self,
+        path: &Path,
+        markers: &BTreeMap<String, String>,
+    ) -> Result<BTreeSet<String>, String> {
+        let mut found = BTreeSet::new();
+        let mut look = |bytes: &[u8]| {
+            for (label, marker) in markers {
+                if contains(bytes, marker.as_bytes()) {
+                    found.insert(label.clone());
+                }
+            }
+        };
+        if path.is_dir() {
+            scan_tree(path, &mut |_, bytes| look(bytes))
+                .map_err(|error| format!("scanning {}: {error}", path.display()))?;
+        } else {
+            look(&std::fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?);
         }
-        let leaked: Vec<&&str> = absent
-            .iter()
-            .filter(|id| in_store.contains(**id) || in_bundle.contains(**id))
-            .collect();
-        if !leaked.is_empty() {
-            return Err(format!(
-                "content of {leaked:?} arrived with an artifact over {present:?}"
-            ));
+        Ok(found)
+    }
+
+    /// The identity of the backend, as a bundle's manifest names its writer.
+    fn writer(&self) -> BundleBackend {
+        BundleBackend {
+            name: self.description.name.clone(),
+            version: self.description.version.clone(),
+            mode: self.description.mode,
+        }
+    }
+
+    /// A copy of the bundle at `bundle` with its last byte flipped.
+    fn tampered_copy(&self, bundle: &Path) -> Result<PathBuf, String> {
+        let mut bytes =
+            std::fs::read(bundle).map_err(|error| format!("{}: {error}", bundle.display()))?;
+        let last = bytes.len().checked_sub(1).ok_or("the bundle is empty")?;
+        bytes[last] ^= 0x01;
+        let tampered = self.bundle_path()?;
+        std::fs::write(&tampered, &bytes)
+            .map_err(|error| format!("{}: {error}", tampered.display()))?;
+        Ok(tampered)
+    }
+
+    /// `inspect` by `backend` of a bundle tampered with and of the intact
+    /// bundle under another digest: both refused with `bundle-invalid`.
+    fn inspect_refuses_tampering(
+        &self,
+        backend: &Backend,
+        bundle: &Path,
+        digest: &str,
+    ) -> Result<(), String> {
+        let tampered = self.tampered_copy(bundle)?;
+        for (case, params) in [
+            (
+                "a tampered bundle",
+                InspectParams {
+                    bundle: tampered.display().to_string(),
+                    digest: digest.to_string(),
+                },
+            ),
+            (
+                "the bundle under another digest",
+                InspectParams {
+                    bundle: bundle.display().to_string(),
+                    digest: bytes_address(b"another bundle"),
+                },
+            ),
+        ] {
+            match backend.inspect(params) {
+                Err(error) if error.code == ErrorCode::BundleInvalid => {}
+                other => return Err(format!("inspect of {case} was answered with {other:?}")),
+            }
         }
         Ok(())
     }
@@ -953,6 +1169,7 @@ impl<'a> Suite<'a> {
             .contract(ContractParams {
                 artifact: combined.identity.clone(),
                 excluded: vec![excluded.to_string()],
+                paths: None,
             })
             .map_err(|error| describe_error("contract", &error))?;
         let contracted = match outcome {
@@ -1049,6 +1266,7 @@ impl<'a> Suite<'a> {
             match self.primary.contract(ContractParams {
                 artifact: produced.identity.clone(),
                 excluded: excluded.clone(),
+                paths: None,
             }) {
                 Ok(ContractOutcome::Rebuild { .. }) => {}
                 other => {
@@ -1059,6 +1277,488 @@ impl<'a> Suite<'a> {
             }
         }
         Ok(())
+    }
+
+    // ---- schema revision 2: `contract`'s `paths` -------------------------
+
+    /// The repository the `paths` checks cut, the directory they keep and
+    /// the directories they cut away (label → marker), from the fixture's
+    /// path subset; without one, the first repository and `src`, with
+    /// nothing to scan.
+    #[allow(clippy::type_complexity)]
+    fn path_subset(&self) -> Result<(&'a str, String, BTreeMap<String, String>), String> {
+        let Some(subset) = &self.fixture.path_subset else {
+            return Ok((self.ids[0], "src".to_string(), BTreeMap::new()));
+        };
+        let repository =
+            self.ids.iter().copied().find(|id| *id == subset.repository).ok_or_else(|| {
+                format!(
+                    "the fixture's path subset is of {}, which is not one of its repositories",
+                    subset.repository
+                )
+            })?;
+        let directories: Vec<&String> = subset.directories.keys().collect();
+        let nested = directories
+            .iter()
+            .any(|outer| directories.iter().any(|inner| inner.starts_with(&format!("{outer}/"))));
+        if directories.len() < 2
+            || nested
+            || directories.iter().any(|dir| !safe_relative_path(dir) || dir.ends_with('/'))
+        {
+            return Err(format!(
+                "the fixture's path subset needs at least two safe relative directories, none \
+                 inside another: {directories:?}"
+            ));
+        }
+        let kept = directories[0].clone();
+        let cut = subset
+            .directories
+            .iter()
+            .filter(|(dir, _)| **dir != kept)
+            .map(|(dir, marker)| (dir.clone(), marker.clone()))
+            .collect();
+        Ok((repository, kept, cut))
+    }
+
+    fn contract_paths_call(
+        &self,
+        artifact: &Artifact,
+        excluded: &[&str],
+        repository: &str,
+        keep: &[&str],
+    ) -> Result<ContractOutcome, ProtocolError> {
+        self.primary.contract(ContractParams {
+            artifact: artifact.identity.clone(),
+            excluded: excluded.iter().map(|id| id.to_string()).collect(),
+            paths: Some(ContractPaths {
+                repository: repository.to_string(),
+                keep: keep.iter().map(|dir| dir.to_string()).collect(),
+            }),
+        })
+    }
+
+    fn contract_paths(&self) -> Result<(), String> {
+        let (repository, kept, _) = self.path_subset()?;
+        let other = *self.ids.iter().find(|id| **id != repository).ok_or("no other repository")?;
+        let outside = *self
+            .ids
+            .iter()
+            .find(|id| **id != repository && **id != other)
+            .ok_or("no third repository")?;
+        let both = self.produce(&self.base(&[repository, other]))?;
+        // Malformed `paths` are refused, by every backend.
+        let refusals: [PathsRefusal<'_>; 5] = [
+            (
+                "paths of a repository the artifact does not cover",
+                &[],
+                outside,
+                vec![kept.as_str()],
+                ErrorCode::UnknownRepository,
+            ),
+            (
+                "paths of an excluded repository",
+                &[repository],
+                repository,
+                vec![kept.as_str()],
+                ErrorCode::InvalidRequest,
+            ),
+            (
+                "no directory",
+                &[],
+                repository,
+                Vec::new(),
+                ErrorCode::InvalidRequest,
+            ),
+            (
+                "unsorted directories",
+                &[],
+                repository,
+                vec!["zz", "aa"],
+                ErrorCode::InvalidRequest,
+            ),
+            (
+                "a directory outside the repository",
+                &[],
+                repository,
+                vec!["../escape"],
+                ErrorCode::InvalidRequest,
+            ),
+        ];
+        for (case, excluded, cut, keep, code) in refusals {
+            match self.contract_paths_call(&both, excluded, cut, &keep) {
+                Err(error) if error.code == code => {}
+                answer => {
+                    return Err(format!(
+                        "contract with {case} was answered with {answer:?}, not {code}"
+                    ));
+                }
+            }
+        }
+        let keep = [kept.as_str()];
+        if self.description.mode == CacheMode::WholeWorkspace {
+            for excluded in [&[][..], &[other][..]] {
+                match self.contract_paths_call(&both, excluded, repository, &keep) {
+                    Ok(ContractOutcome::Rebuild { .. }) => {}
+                    answer => {
+                        return Err(format!(
+                            "a whole-workspace contract with paths (excluding {excluded:?}) was \
+                             answered with {answer:?}"
+                        ));
+                    }
+                }
+            }
+            return Ok(());
+        }
+        let contracted = |excluded: &[&str]| -> Result<Artifact, String> {
+            match self
+                .contract_paths_call(&both, excluded, repository, &keep)
+                .map_err(|error| describe_error("contract with paths", &error))?
+            {
+                ContractOutcome::Contracted { artifact } => {
+                    self.observe(&artifact);
+                    Ok(artifact)
+                }
+                ContractOutcome::Rebuild { reason } => Err(format!(
+                    "a composable contract with paths answered rebuild: {reason}"
+                )),
+            }
+        };
+        let cut = contracted(&[])?;
+        if cut.members != both.members {
+            return Err(format!(
+                "cutting {repository} to {keep:?} changed the members from {:?} to {:?}",
+                both.members.keys().collect::<Vec<_>>(),
+                cut.members.keys().collect::<Vec<_>>()
+            ));
+        }
+        let part = |artifact: &Artifact| -> Option<String> {
+            artifact
+                .parents
+                .iter()
+                .find(|part| part.members.contains_key(repository))
+                .map(|part| part.identity.clone())
+        };
+        if cut.identity == both.identity || part(&cut).is_none() || part(&cut) == part(&both) {
+            return Err(format!(
+                "cutting {repository} to {keep:?} kept the uncut part: {} (part {:?}) against {} \
+                 (part {:?})",
+                cut.identity,
+                part(&cut),
+                both.identity,
+                part(&both)
+            ));
+        }
+        let again = contracted(&[])?;
+        if again != cut {
+            return Err(format!(
+                "cutting twice gave {} and {}",
+                cut.identity, again.identity
+            ));
+        }
+        // With `excluded` too: the cut repository alone, not its uncut
+        // artifact.
+        let alone = contracted(&[other])?;
+        let uncut = self.produce(&self.base(&[repository]))?;
+        if alone.members.keys().collect::<Vec<_>>() != vec![repository]
+            || alone.identity == uncut.identity
+        {
+            return Err(format!(
+                "excluding {other} and cutting {repository} gave {} over {:?}; the uncut {repository} is {}",
+                alone.identity,
+                alone.members.keys().collect::<Vec<_>>(),
+                uncut.identity
+            ));
+        }
+        Ok(())
+    }
+
+    /// `Ok(None)`: passed; `Ok(Some(reason))`: could not run.
+    fn contract_paths_content(&self, export_holds_exactly: bool) -> Result<Option<String>, String> {
+        if !export_holds_exactly {
+            return Ok(Some(format!(
+                "the content scan depends on {}, which failed",
+                checks::EXPORT_EXACT
+            )));
+        }
+        let (repository, kept, cut) = self.path_subset()?;
+        let subset = self.fixture.path_subset.as_ref().ok_or("no path subset")?;
+        let other = *self.ids.iter().find(|id| **id != repository).ok_or("no other repository")?;
+        let mut markers = subset.directories.clone();
+        markers.insert(
+            other.to_string(),
+            self.fixture.repositories[other].marker.clone(),
+        );
+        // Vacuity guard: the uncut artifact, transported, holds every
+        // directory's marker, so the scan can see them.
+        let uncut = self.produce(&self.base(&[repository]))?;
+        let (store, _) = self.transport(&uncut)?;
+        let seen = self.labelled_markers(&store, &subset.directories)?;
+        if seen.len() != subset.directories.len() {
+            return Err(format!(
+                "vacuous: the uncut {repository}, imported, holds the markers of {seen:?} only, so \
+                 the scan cannot see the directories' content"
+            ));
+        }
+        let both = self.produce(&self.base(&[repository, other]))?;
+        let keep = [kept.as_str()];
+        for excluded in [&[][..], &[other][..]] {
+            let artifact = match self
+                .contract_paths_call(&both, excluded, repository, &keep)
+                .map_err(|error| describe_error("contract with paths", &error))?
+            {
+                ContractOutcome::Contracted { artifact } => artifact,
+                ContractOutcome::Rebuild { reason } => {
+                    return Err(format!(
+                        "a composable contract with paths answered rebuild: {reason}"
+                    ));
+                }
+            };
+            self.observe(&artifact);
+            let (store, bundle) = self.transport(&artifact)?;
+            let mut found = self.labelled_markers(&store, &markers)?;
+            found.extend(self.labelled_markers(&bundle, &markers)?);
+            let mut wanted: BTreeSet<String> = BTreeSet::from([kept.clone()]);
+            if excluded.is_empty() {
+                wanted.insert(other.to_string());
+            }
+            let missing: Vec<&String> = wanted.iter().filter(|w| !found.contains(*w)).collect();
+            let leaked: Vec<&String> = found
+                .iter()
+                .filter(|label| cut.contains_key(*label) || !wanted.contains(*label))
+                .collect();
+            if !missing.is_empty() || !leaked.is_empty() {
+                return Err(format!(
+                    "{repository} cut to {keep:?} (excluding {excluded:?}) arrived with the \
+                     content of {leaked:?} and without that of {missing:?}"
+                ));
+            }
+        }
+        Ok(None)
+    }
+
+    // ---- schema revision 3: `inspect` and `export`'s `delivery` ----------
+
+    /// The bundle of one artifact over the first repository, exported by a
+    /// fresh backend whose store holds nothing else, so that what `inspect`
+    /// reads of it does not depend on whether this backend's `export` holds
+    /// exactly what is asked (`export-holds-exactly-the-requested`'s
+    /// question).
+    fn lone_bundle(&self) -> Result<(Artifact, ExportResult), String> {
+        let (source, _) = self.fresh()?;
+        let artifact = self.produce_on(&source, &self.base(&[self.ids[0]]))?;
+        let exported = self.export_from(&source, &[&artifact])?;
+        Ok((artifact, exported))
+    }
+
+    fn inspect_reports(&self) -> Result<(), String> {
+        let (artifact, exported) = self.lone_bundle()?;
+        // On a fresh backend, which has never held the artifact: `inspect`
+        // reads a bundle before (or instead of) an import.
+        let (target, target_store) = self.fresh()?;
+        let manifest = target
+            .inspect(InspectParams {
+                bundle: exported.bundle.clone(),
+                digest: exported.digest.clone(),
+            })
+            .map_err(|error| describe_error("inspect", &error))?;
+        let expected = BundleManifest {
+            backend: self.writer(),
+            tenant: self.fixture.tenant.clone(),
+            artifacts: vec![artifact.identity.clone()],
+            repositories: Vec::new(),
+            software: false,
+            roots: Vec::new(),
+            restore: None,
+            activate: None,
+        };
+        if manifest != expected {
+            return Err(format!(
+                "inspect of the bundle of {} answered {manifest:?}, not {expected:?}",
+                artifact.identity
+            ));
+        }
+        // It wrote nothing the backend keeps: no content, no artifact.
+        let leaked = self.markers_in_tree(&target_store, &self.ids)?;
+        if !leaked.is_empty() {
+            return Err(format!(
+                "inspect left content of {leaked:?} in the inspecting backend's store"
+            ));
+        }
+        match target.compatible(CompatibleParams {
+            left: artifact.identity.clone(),
+            right: artifact.identity.clone(),
+        }) {
+            Err(error) if error.code == ErrorCode::UnknownArtifact => {}
+            other => {
+                return Err(format!(
+                    "after inspect the inspecting backend knows {}: {other:?}",
+                    artifact.identity
+                ));
+            }
+        }
+        // Vacuity guard: the bundle inspected is one the backend imports,
+        // with the artifact's content.
+        target
+            .import(ImportParams {
+                bundle: exported.bundle,
+                digest: exported.digest,
+            })
+            .map_err(|error| describe_error("importing the inspected bundle", &error))?;
+        if !self.markers_in_tree(&target_store, &[self.ids[0]])?.contains(self.ids[0]) {
+            return Err(format!(
+                "vacuous: the marker of {} is not in the store that imported its bundle",
+                self.ids[0]
+            ));
+        }
+        Ok(())
+    }
+
+    fn inspect_verifies(&self) -> Result<(), String> {
+        let (_, exported) = self.lone_bundle()?;
+        let (target, target_store) = self.fresh()?;
+        self.inspect_refuses_tampering(&target, Path::new(&exported.bundle), &exported.digest)?;
+        let leaked = self.markers_in_tree(&target_store, &self.ids)?;
+        if !leaked.is_empty() {
+            return Err(format!(
+                "refused inspects left content of {leaked:?} in the store"
+            ));
+        }
+        // Vacuity guard: the intact bundle under its digest is inspected.
+        target
+            .inspect(InspectParams {
+                bundle: exported.bundle,
+                digest: exported.digest,
+            })
+            .map(|_| ())
+            .map_err(|error| describe_error("inspect of the intact bundle", &error))
+    }
+
+    fn export_delivery(&self) -> Result<(), String> {
+        let artifact = self.produce(&self.base(&[self.ids[0]]))?;
+        let destination = self.bundle_path()?;
+        let answer = self.primary.export(ExportParams {
+            artifacts: vec![artifact.identity.clone()],
+            destination: destination.display().to_string(),
+            delivery: Some(DeliveryParams {
+                workspace_root: self.fixture.workspace_root.display().to_string(),
+            }),
+        });
+        let refused = |error: &ProtocolError| -> Result<(), String> {
+            if destination.exists() {
+                return Err(format!(
+                    "a delivery refused with {error} wrote {}",
+                    destination.display()
+                ));
+            }
+            if error.message.trim().is_empty() {
+                return Err(format!("the refusal {} gives no reason", error.code));
+            }
+            Ok(())
+        };
+        match answer {
+            Err(error) if error.code == ErrorCode::DeliveryUnsupported => refused(&error),
+            Err(error) if error.code == ErrorCode::InvalidRequest && !self.fixture.deliverable => {
+                refused(&error)
+            }
+            Err(error) => Err(describe_error("export with delivery", &error)),
+            Ok(exported) => self.check_delivery(&artifact, &destination, &exported),
+        }
+    }
+
+    /// A delivery bundle `export` wrote for `artifact` at `destination`.
+    fn check_delivery(
+        &self,
+        artifact: &Artifact,
+        destination: &Path,
+        exported: &ExportResult,
+    ) -> Result<(), String> {
+        if Path::new(&exported.bundle) != destination
+            || exported.artifacts != vec![artifact.identity.clone()]
+        {
+            return Err(format!(
+                "a delivery of [{}] to {} answered {exported:?}",
+                artifact.identity,
+                destination.display()
+            ));
+        }
+        let actual = crate::digest::file_address(destination)
+            .map_err(|error| format!("{}: {error}", destination.display()))?;
+        if actual != exported.digest {
+            return Err(format!(
+                "export reported digest {} but the delivery's bytes are {actual}",
+                exported.digest
+            ));
+        }
+        // The backend that wrote it reads it as a delivery of exactly this.
+        let manifest = self
+            .primary
+            .inspect(InspectParams {
+                bundle: exported.bundle.clone(),
+                digest: exported.digest.clone(),
+            })
+            .map_err(|error| describe_error("inspect of the delivery", &error))?;
+        let repositories: Vec<String> = artifact.members.keys().cloned().collect();
+        let mut problems = Vec::new();
+        if manifest.backend != self.writer() {
+            problems.push(format!("written by {:?}", manifest.backend));
+        }
+        if manifest.tenant != self.fixture.tenant {
+            problems.push(format!("for the tenant {}", manifest.tenant));
+        }
+        if manifest.artifacts != exported.artifacts {
+            problems.push(format!("of the artifacts {:?}", manifest.artifacts));
+        }
+        if manifest.repositories != repositories {
+            problems.push(format!(
+                "with the checkouts of {:?}, not {repositories:?}",
+                manifest.repositories
+            ));
+        }
+        match &manifest.restore {
+            Some(restore) if safe_relative_path(&restore.entry) => {}
+            other => problems.push(format!("with the restore entry {other:?}")),
+        }
+        let absolute = |path: &str| Path::new(path).is_absolute();
+        if !manifest.roots.windows(2).all(|pair| pair[0] < pair[1])
+            || manifest.roots.iter().any(|root| !absolute(&root.path))
+        {
+            problems.push(format!("with the roots {:?}", manifest.roots));
+        }
+        if manifest.activate.as_deref().is_some_and(|path| !absolute(path)) {
+            problems.push(format!("activated by {:?}", manifest.activate));
+        }
+        if !problems.is_empty() {
+            return Err(format!(
+                "inspect reads the delivery of [{}] as one {}",
+                artifact.identity,
+                problems.join(", ")
+            ));
+        }
+        // Nothing of another repository of the layout travels; the scan
+        // reads the bundle's bytes as they are (vacuity: the delivered
+        // repository's marker is seen).
+        let markers: BTreeMap<String, String> = self
+            .fixture
+            .repositories
+            .iter()
+            .map(|(id, repository)| (id.clone(), repository.marker.clone()))
+            .collect();
+        let found = self.labelled_markers(destination, &markers)?;
+        let leaked: Vec<&String> =
+            found.iter().filter(|id| !artifact.members.contains_key(*id)).collect();
+        if !leaked.is_empty() {
+            return Err(format!(
+                "the delivery of [{}] holds content of {leaked:?}",
+                artifact.identity
+            ));
+        }
+        if !found.contains(self.ids[0]) {
+            return Err(format!(
+                "vacuous: the marker of {} is not in its delivery, so the scan cannot see content",
+                self.ids[0]
+            ));
+        }
+        self.inspect_refuses_tampering(&self.primary, destination, &exported.digest)
     }
 }
 
@@ -1115,9 +1815,10 @@ pub fn run(
             "describe lists protocol versions {:?}, without {PROTOCOL_VERSION}",
             description.protocol_versions
         ))
-    } else if description.schema_version != crate::protocol::SCHEMA_VERSION {
+    } else if !(1..=crate::protocol::SCHEMA_VERSION).contains(&description.schema_version) {
         Err(format!(
-            "describe reports schema version {}, which this suite does not know (it knows {})",
+            "describe reports schema version {}, which this suite does not know (it knows 1 to \
+             {})",
             description.schema_version,
             crate::protocol::SCHEMA_VERSION
         ))
@@ -1125,6 +1826,11 @@ pub fn run(
         Ok(())
     };
     report.backend = Some(description.clone());
+    report.expected = checks::expected(
+        description.mode,
+        description.schema_version,
+        fixture.path_subset.is_some(),
+    );
     report.record(checks::DESCRIBE, describe_check);
     let suite = Suite {
         factory,
@@ -1184,6 +1890,29 @@ pub fn run(
             ),
         ],
     };
+    // The checks of later schema revisions, only for a backend that reports
+    // one: a backend of an earlier revision is never sent `paths`, `inspect`
+    // or `delivery`.
+    let revision = description.schema_version;
+    let mut revision_checks: Vec<(&'static str, CheckOutcome)> = Vec::new();
+    if revision >= CONTRACT_PATHS_SCHEMA_VERSION {
+        revision_checks.push((checks::CONTRACT_PATHS, outcome(suite.contract_paths())));
+        if description.mode == CacheMode::Composable && fixture.path_subset.is_some() {
+            revision_checks.push((
+                checks::CONTRACT_PATHS_CONTENT,
+                match suite.contract_paths_content(export.is_ok()) {
+                    Ok(None) => CheckOutcome::Passed,
+                    Ok(Some(reason)) => CheckOutcome::NotRun(reason),
+                    Err(reason) => CheckOutcome::Failed(reason),
+                },
+            ));
+        }
+    }
+    if revision >= DELIVERY_SCHEMA_VERSION {
+        revision_checks.push((checks::INSPECT_REPORTS, outcome(suite.inspect_reports())));
+        revision_checks.push((checks::INSPECT_VERIFIES, outcome(suite.inspect_verifies())));
+        revision_checks.push((checks::EXPORT_DELIVERY, outcome(suite.export_delivery())));
+    }
     let reuse = suite.reuse.borrow().clone();
     report.record(
         checks::IDENTITY_NOT_REUSED,
@@ -1196,7 +1925,7 @@ pub fn run(
     report.record(checks::COMPATIBLE_EXPLAINS, compatible);
     report.record(checks::EXPORT_EXACT, export);
     report.record(checks::IMPORT_VERIFIES, import);
-    for (name, outcome) in mode_checks {
+    for (name, outcome) in mode_checks.into_iter().chain(revision_checks) {
         report.checks.push(CheckResult { name, outcome });
     }
     report

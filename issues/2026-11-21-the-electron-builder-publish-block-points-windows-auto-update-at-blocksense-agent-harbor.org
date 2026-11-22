@@ -1,0 +1,50 @@
+#+TITLE: The electron-builder publish block points the Windows auto-update at blocksense/agent-harbor
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-21
+  :observed_in: agent-harbor @ aebe244f32d (bg-packaging, merged with agents); found while drafting IS-M11 (milestones/2026-11-19-Install-Script-and-Nix-Route.milestones.org)
+  :area: =electron-app/electron-builder.yml= (=publish:=); =specs/Packaging.md= (Windows Packaging, Distribution Formats)
+  :END:
+
+* Observed
+
+  =electron-app/electron-builder.yml= ends with:
+
+  #+begin_example
+  publish:
+    provider: github
+    owner: blocksense
+    repo: agent-harbor
+  #+end_example
+
+  electron-builder writes this block into the packaged app's
+  =app-update.yml=, which electron-updater reads to find updates. The
+  product's releases are published by =release.yml= to
+  =agent-harbor/agent-harbor= and =agent-harbor/agent-harbor-public=, both
+  =internal=, never to =blocksense/agent-harbor=. A search of
+  =electron-app/src= for =autoUpdater=, =electron-updater= and
+  =checkForUpdates= found nothing, so the app may not check for updates at
+  all today; if it does, it reads the wrong repository.
+
+* Expected
+
+  =specs/Packaging.md=, Windows Packaging, Distribution Formats: "Auto-updates
+  use electron-builder's GitHub provider (configured in the top-level
+  =publish:= block). The same release asset stream serves macOS, Linux
+  AppImage, and Windows NSIS/MSI." The block must name the release stream
+  that exists, and that stream must be readable by the installed app (the
+  2026-11-13 issue on the internal release repository applies: an anonymous
+  reader cannot read it). Whether auto-update reads GitHub, channel 3
+  (=downloads.agent-harbor.com=, a =generic= provider) or nothing is a
+  specification decision.
+
+* Evidence
+
+  =grep -n -A3 '^publish' electron-app/electron-builder.yml=;
+  =grep -rn 'autoUpdater\|electron-updater\|checkForUpdates' electron-app/src= (no match).
+
+* Related
+
+  - =issues/2026-11-13-the-github-release-repository-is-internal-so-channel-2-and-the-windows-installers-have-no-anonymous-source.org=

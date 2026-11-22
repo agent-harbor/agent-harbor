@@ -424,6 +424,18 @@ pub enum PullRpcRequest {
         /// ([`PROMPT_SNAPSHOT_REFUSED_CODE`]).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         prompt_snapshot: Option<String>,
+        /// The session's hard deadline, in Unix seconds (D5,
+        /// `specs/Executor-Enrollment.md` §3.1.1, Batch K2c-2): when the
+        /// server placed the session plus its maximum session lifetime
+        /// (`max_session_lifetime_secs`). A guest-mode host never lets the
+        /// session's guest outlive it, and the server's reaper ends the
+        /// session once it passes, whether or not the session has a
+        /// `session_instance` lease. `None` from a server that predates it, or
+        /// for a launch with no session deadline; a guest-mode host then falls
+        /// back to its own `max-session-lifetime-secs` from the launch. An
+        /// executor that predates it ignores it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_deadline_unix: Option<i64>,
     },
 
     /// Reattach (`Executor-Enrollment.md` §6.7.1): ask the executor for the
@@ -1589,6 +1601,7 @@ mod tests {
             credential_projection: None,
             output_files: Vec::new(),
             prompt_snapshot: None,
+            session_deadline_unix: None,
         };
         let json = serde_json::to_string(&request).expect("serialize");
         assert!(!json.contains("credential_env"), "{json}");
@@ -1676,6 +1689,7 @@ mod tests {
                 credential_projection: None,
                 output_files: Vec::new(),
                 prompt_snapshot: None,
+                session_deadline_unix: None,
             }
             .is_idempotent()
         );

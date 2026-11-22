@@ -75,8 +75,11 @@ EXPECTED_PUBLISHER_RUNS = {
         "nix build .#agent-harbor --print-build-logs\n"
         'echo "AH_BIN=$(realpath result/bin/ah)" >> "$GITHUB_ENV"\n'
     ),
+    # The output, then the input derivation, whose output references every
+    # build input `nix print-dev-env` needs (tests/attic_workflow_contract.py).
     ("nix-ci.yml", "build-devshell"): (
-        './scripts/nix-pkg-build.sh build ".#devShells.${{ matrix.system }}.default"'
+        './scripts/nix-pkg-build.sh build ".#devShells.${{ matrix.system }}.default"\n'
+        './scripts/nix-pkg-build.sh build ".#devShells.${{ matrix.system }}.default.inputDerivation"\n'
     ),
     ("nix-ci.yml", "build-package"): (
         "# The package: on Linux the unified agent-harbor package (ah and\n"
@@ -87,6 +90,16 @@ EXPECTED_PUBLISHER_RUNS = {
         '  MAIN_PKG=".#packages.${{ matrix.system }}.agent-harbor"\n'
         "fi\n"
         './scripts/nix-pkg-build.sh build "$MAIN_PKG"\n'
+        "# The macOS release (release.yml build-macos) builds these through its\n"
+        "# recipes but holds only the pull token, so this leg publishes them.\n"
+        "# None depends on the workspace source, so a promotion-PR or `dev`\n"
+        "# build serves every later release at the same nixpkgs. The list is\n"
+        "# derived from the release recipes by tests/attic_workflow_contract.py.\n"
+        'if [[ "${{ matrix.system }}" == "aarch64-darwin" ]]; then\n'
+        '  ./scripts/nix-pkg-build.sh build ".#packages.aarch64-darwin.ai-coding-agents"\n'
+        '  ./scripts/nix-pkg-build.sh build ".#packages.aarch64-darwin.sandbox-tools-portable"\n'
+        '  ./scripts/nix-pkg-build.sh build ".#packages.aarch64-darwin.onnxruntime-portable"\n'
+        "fi\n"
     ),
 }
 EXPECTED_LINUX_MIGRATOR_RUN = "just test-ah-migrate-reproducibility"
@@ -1415,7 +1428,7 @@ def assert_source_mutations_rejected() -> int:
         )
         run_needle = {
             "mocks": "nix build .#agent-harbor --print-build-logs",
-            "build-devshell": 'run: ./scripts/nix-pkg-build.sh build ".#devShells.${{ matrix.system }}.default"',
+            "build-devshell": './scripts/nix-pkg-build.sh build ".#devShells.${{ matrix.system }}.default"',
             "build-package": '"$MAIN_PKG"',
         }[job_name]
         require(
@@ -1639,8 +1652,8 @@ def assert_source_mutations_rejected() -> int:
             "Build and push devshell to Attic",
             devshell_step,
             devshell_step.replace(
-                'run: ./scripts/nix-pkg-build.sh build ".#devShells.${{ matrix.system }}.default"',
-                'run: ./scripts/nix-pkg-build.sh build ".#devShells.${{ matrix.system }}.default" || exit 0',
+                './scripts/nix-pkg-build.sh build ".#devShells.${{ matrix.system }}.default.inputDerivation"',
+                './scripts/nix-pkg-build.sh build ".#devShells.${{ matrix.system }}.default.inputDerivation" || exit 0',
                 1,
             ),
             "|| exit 0",

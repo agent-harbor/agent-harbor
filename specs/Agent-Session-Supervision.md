@@ -655,6 +655,91 @@ alike, in
 [Live-Upgrades.md § Session Activity, Checkpoints and Restart Capture](Live-Upgrades.md#session-activity-checkpoints-and-restart-capture)
 (LU-AREQ8, LU-AREQ9).
 
+### SS-10: A recovery instruction is a typed, versioned, system-attributed record
+
+A recovery instruction is recorded as facts, and its text is rendered from
+them. Rationale: the paragraphs above fix the facts and the attribution of an
+instruction while letting its phrasing vary by agent, so only a record of the
+facts can keep them stable. Satisfaction is observed in the record's
+validation and in the selection the supervisor makes.
+
+- **Identity.** The instruction's identity is the AH session id and the
+  recovery generation, and nothing else. A second instruction for the same
+  generation therefore has the same identity.
+- **Template.** It names one of the five templates above by a stable
+  template id and a template version. A change of wording is a new version.
+  A stored instruction of a version the build cannot render is refused.
+- **Cause.** It carries the classified evidence of this section that proved
+  its cause, and its template is the template of that cause. Evidence that
+  proves no cause carries no instruction. So OOM wording needs confirmed OOM
+  evidence, and maintenance wording needs a committed maintenance intent or
+  checkpoint event.
+- **Attribution.** It is attributed to the Agent Harbor system (the session
+  supervisor). It is never attributed to a person, a manager or anonymous
+  input.
+- **Capture.** It carries the summary of the restart capture when the capture
+  is not empty, and none when it is empty.
+
+The instruction is selected only for a row whose action restores and resumes
+the session, or continues a remote session under SS-9. Adopting or
+reconnecting a surviving execution is not a restart, and selects none. For
+such a row, "only if needed" means that the capability's `WakeBehavior` is
+`ResumeWithPrompt` (§6). `NativeAutoContinue` and `AttachOnly` need none, and
+`ResumeAwaitingInput` waits for authorized input. A non-empty restart capture
+selects the instruction whatever the wake behavior. An attach-only capability
+cannot restore and resume a lost execution.
+
+### SS-11: A turn end is a wait for the operator, never a completion
+
+A turn end is a wait for the operator. This includes an ACP prompt turn that
+ends with a `stopReason`. AH never publishes `completed`, `finished` or any
+other terminal status because a turn ended, and it starts no recovery for one.
+Rationale: operator decision, 2026-11-21. What counts as finished differs
+between sessions and between agents, so the end of a turn cannot say that the
+work is done. Satisfaction is observed in the status and the wait that a turn
+end publishes, and in the obligation that stays open after it.
+
+- The session waits for the operator and has an inbox item. This is the turn
+  end of kind (b) in
+  [Session-Activity-States.md § States](Session-Activity-States.md#states).
+  The wait lasts and ends as
+  [§ A stop or a lost execution does not end a session](Session-Activity-States.md#a-stop-or-a-lost-execution-does-not-end-a-session)
+  and
+  [§ How an execution ends](Session-Activity-States.md#how-an-execution-ends-operator-decisions-2026-11-12)
+  specify.
+- The Manager Agent or the operator examines the session and decides how to
+  proceed. They can answer it, continue it, or close it through an
+  authorized terminal action (SS-2).
+- The supervision obligation stays open. A turn end is evidence of a session
+  awaiting input (the table above), and only a completion proof or an
+  authorized terminal action closes the obligation (SS-2).
+
+An execution that ends after a turn end with no stop requested, by a
+non-zero exit or by a signal AH did not send, is published `interrupted` and
+never `failed`, so the wait outlives it (operator decision 2026-11-21;
+[Session-Activity-States.md § How an execution ends](Session-Activity-States.md#how-an-execution-ends-operator-decisions-2026-11-12),
+decision 2).
+
+SS-11 decides nothing about an exit with status 0 without a completion proof,
+whose classification is still open (above).
+
+**Implementation.** The record is `RecoveryInstruction` in
+`crates/ah-domain-types/src/session_supervision/recovery_instruction.rs`. The
+pure classification and selection is `decide_recovery` in
+`crates/ah-session-supervision/src/recovery_decision.rs`. The version 1 wording
+is `render_recovery_instruction` in `recovery_instruction_text.rs`. Until the
+recovery classification of a zero exit without proof is specified,
+`decide_recovery` holds such an obligation. It stays open, nothing recovers it,
+and no instruction is sent. Persistence and at-most-once delivery are not
+implemented yet, and no production path calls `decide_recovery` yet
+(milestones M3 and M5). For SS-11, `decide_recovery` keeps a session whose
+evidence is a turn end dormant, with no instruction. The REST server's ACP
+bridge (`crates/ah-rest-server/src/acp_bridge.rs`) parks the session on the
+turn end with the awaiting-input pair every recorder publishes for one, and
+keeps the agent running. The end of the agent's execution is then published
+by the bridge's own rules (`classify_acp_execution_end`), in which the turn
+end plays no part.
+
 ## 6. Versioned recovery capability contract
 
 Resume support is a property of the exact agent integration and version, not a

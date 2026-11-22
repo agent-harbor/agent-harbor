@@ -27,7 +27,6 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
-use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 
 use futures_util::{SinkExt, StreamExt};
@@ -405,7 +404,7 @@ async fn open_bounded(
 /// Open the terminal WebSocket at `url`, presenting `client`'s current
 /// credential on the upgrade request (Executor-Enrollment.md §3.4: "For
 /// WebSocket, token in `Authorization` header during upgrade").
-async fn open(
+pub(crate) async fn open(
     url: &str,
     client: Option<&ah_rest_client::RestClient>,
 ) -> std::result::Result<Socket, tokio_tungstenite::tungstenite::Error> {
@@ -417,7 +416,14 @@ async fn open(
         })?;
         request.headers_mut().extend(headers);
     }
-    connect_async(request).await.map(|(socket, _)| socket)
+    // A server whose catalog entry names a `ca_cert_file` (an internal-CA hub)
+    // is dialled with a connector that trusts it besides the platform roots;
+    // every other server keeps tokio-tungstenite's default connector.
+    let connector =
+        ah_rest_client::trust::rustls_client_config(url).map(tokio_tungstenite::Connector::Rustls);
+    tokio_tungstenite::connect_async_tls_with_config(request, None, false, connector)
+        .await
+        .map(|(socket, _)| socket)
 }
 
 /// Whether the upgrade was refused with `401 Unauthorized`.

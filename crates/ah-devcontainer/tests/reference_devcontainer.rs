@@ -7,7 +7,8 @@
 //! `infra/devcontainer/reference/devcontainer.json`. They ensure:
 //!
 //! - The configuration can be parsed and a container can be started from it
-//! - The install script URL is correctly configured in `postCreateCommand`
+//! - The image is an Agent Harbor devcontainer base image, the entrypoint stays
+//!   PID 1 and no capability or device is requested
 //! - Port forwarding, environment variables, and mounts are properly set up
 //!
 //! ## Test Categories
@@ -17,8 +18,9 @@
 //!   Requires Docker or Podman.
 //!
 //! - **`test_ah_available_in_container`**: Config-validation test that parses the
-//!   reference devcontainer.json and verifies the `postCreateCommand` invokes the
-//!   AH install script. Does not require Docker.
+//!   reference devcontainer.json and verifies it starts from an Agent Harbor
+//!   base image with no lifecycle command, `overrideCommand: false` and no
+//!   added capability. Does not require Docker.
 //!
 //! - **`test_ah_health_in_container`**: Config-validation test that verifies the
 //!   REST access point port (9080) is forwarded, environment variables are set,
@@ -34,7 +36,7 @@ use ah_process_output::ReliableOutput;
 use std::io::Write;
 use std::path::PathBuf;
 
-use ah_devcontainer::config::{CommandSpec, DevcontainerConfig, MountEntry};
+use ah_devcontainer::config::{DevcontainerConfig, MountEntry};
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -139,9 +141,6 @@ impl Drop for CleanupGuard {
     }
 }
 
-/// The Agent Harbor install script URL that must appear in the postCreateCommand.
-const INSTALL_SCRIPT_URL: &str = "https://install.agent-harbor.com";
-
 /// The REST access point port that must be forwarded from the container.
 const REST_ACCESS_POINT_PORT: u16 = 9080;
 
@@ -196,18 +195,16 @@ async fn test_reference_devcontainer_opens() {
     let image = config.effective_image().expect("reference config should specify an image");
     writeln!(log_file, "Effective image: {image}").ok();
 
-    // Start a container from the reference image. We use `sleep infinity`
-    // instead of the real postCreateCommand because the install script
-    // requires access to real package repositories which may not be
-    // available in the test environment.
+    // Start a container from the reference image with `sleep infinity` as
+    // its command; the image's entrypoint starts the branch provider first.
     let bin = detect_runtime_binary();
     let container_name = format!("ah-test-ref-devcontainer-{}", uuid::Uuid::new_v4());
     writeln!(log_file, "Container name: {container_name}").ok();
     writeln!(log_file, "Runtime: {bin}").ok();
 
     // Pre-pull the base image in its own step so the timed `run` below is just a
-    // local container start. On a cold host the reference image
-    // (mcr.microsoft.com/devcontainers/base:ubuntu) is a large pull; folding it
+    // local container start. On a cold host the reference image (an Agent
+    // Harbor devcontainer base) is a large pull; folding it
     // into `docker run` makes the whole test's wall-clock dominated by network
     // throughput, which under load can blow the nextest slow-timeout. Pulling
     // first keeps the failure modes distinct (network vs. container start) and
@@ -230,6 +227,24 @@ async fn test_reference_devcontainer_opens() {
         Err(e) => {
             writeln!(log_file, "Image pull failed to execute (continuing): {e}").ok();
         }
+    }
+
+    // The Agent Harbor base image is published by the image pipeline; on a
+    // host that can neither pull it nor has it built locally there is
+    // nothing to open, which is an environment gap, not a defect here.
+    let image_present = std::process::Command::new(bin)
+        .args(["image", "inspect", image])
+        .reliable_output()
+        .is_ok_and(|o| o.status.success());
+    if !image_present {
+        writeln!(
+            log_file,
+            "SKIP: {image} is neither pullable nor present locally"
+        )
+        .ok();
+        ci_skip_tracker::skip_void!(
+            "the reference's Agent Harbor base image is neither pullable nor built locally"
+        );
     }
 
     let start_output = std::process::Command::new(bin)
@@ -347,12 +362,14 @@ async fn test_reference_devcontainer_opens() {
     writeln!(log_file, "test_reference_devcontainer_opens PASSED").ok();
 }
 
-/// Config-validation test: verify the reference devcontainer.json configures
-/// the `ah` binary installation via the standard install script.
+/// Config-validation test: verify the reference devcontainer.json starts from
+/// an Agent Harbor devcontainer base image, which provides `ah`
+/// (`specs/Nix-Devcontainer/Devcontainer-Design.md` § Requirements on a
+/// devcontainer definition, items 4, 7 and 8).
 ///
 /// Validates:
-/// - The `postCreateCommand` contains the install script URL
-/// - The image field is set to a valid base image
+/// - The image is an Agent Harbor devcontainer base; no lifecycle command
+/// - `overrideCommand: false`; no runArgs, capability or device
 /// - The config has a human-readable name
 /// - The `containerEnv` section is present
 ///
@@ -386,37 +403,41 @@ fn test_ah_available_in_container() {
         "effective_image() should return the image (no build section expected)"
     );
 
-    // Verify the postCreateCommand contains the install script URL.
-    // This is the primary mechanism for making `ah` available in the container.
-    let post_create = config
-        .post_create_command
-        .as_ref()
-        .expect("reference devcontainer must have a postCreateCommand");
+    // The image is an Agent Harbor devcontainer base, which provides `ah`,
+    // the accounts and the entrypoint (Devcontainer-Design.md § Requirements
+    // on a devcontainer definition): nothing is installed by a lifecycle
+    // command, which Agent Harbor would not run (item 4).
+    let image = image.unwrap_or_default();
+    assert!(
+        image.contains("agent-harbor") && image.contains("devcontainer-base"),
+        "the reference must start from an Agent Harbor devcontainer base image, got {image}"
+    );
+    assert!(
+        config.post_create_command.is_none() && config.post_start_command.is_none(),
+        "an agent session must not need a lifecycle command"
+    );
 
-    match post_create {
-        CommandSpec::Single(cmd) => {
-            writeln!(log_file, "postCreateCommand: {cmd}").ok();
-            assert!(
-                cmd.contains(INSTALL_SCRIPT_URL),
-                "postCreateCommand should contain the install script URL '{INSTALL_SCRIPT_URL}', \
-                 got: {cmd}"
-            );
-            // Verify it pipes to sh for execution.
-            assert!(
-                cmd.contains("| sh"),
-                "postCreateCommand should pipe to sh for execution, got: {cmd}"
-            );
-        }
-        CommandSpec::Array(parts) => {
-            let joined = parts.join(" ");
-            writeln!(log_file, "postCreateCommand (array): {joined}").ok();
-            assert!(
-                joined.contains(INSTALL_SCRIPT_URL),
-                "postCreateCommand should contain the install script URL '{INSTALL_SCRIPT_URL}', \
-                 got: {joined}"
-            );
-        }
+    // Items 4 and 7: the image's entrypoint stays PID 1, and no capability,
+    // device or relaxed confinement is requested. These keys are not part of
+    // `DevcontainerConfig`, so the raw text is checked.
+    let text = std::fs::read_to_string(reference_devcontainer_path()).unwrap();
+    assert!(
+        text.contains("\"overrideCommand\": false"),
+        "the reference must keep the image's entrypoint as PID 1"
+    );
+    for forbidden in [
+        "\"runArgs\"",
+        "\"capAdd\"",
+        "\"privileged\"",
+        "\"securityOpt\"",
+        "/dev/fuse",
+    ] {
+        assert!(
+            !text.contains(forbidden),
+            "the reference must not request {forbidden} (item 7)"
+        );
     }
+    assert_eq!(config.remote_user.as_deref(), Some("agent"));
 
     // Verify containerEnv is populated (at minimum AH_LOG_LEVEL should be set).
     assert!(

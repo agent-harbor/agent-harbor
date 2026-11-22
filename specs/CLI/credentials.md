@@ -1,4 +1,4 @@
-<!-- cspell:ignore credstatus underutilization quickbooks xero hubspot -->
+<!-- cspell:ignore credstatus underutilization quickbooks xero hubspot bitwarden -->
 
 # AH CLI: Credential Management
 
@@ -639,7 +639,7 @@ OPTIONS
 
 EXAMPLES
   ah credentials add --service stripe --credential stripe-restricted-key --kind api_key --egress-host api.stripe.com
-  ah credentials add --service quickbooks --credential qbo-oauth --kind oauth_subscription --client-id <ID>
+  ah credentials add --service quickbooks --credential qbo-write-oauth --kind oauth_subscription --client-id <ID>
   ah credentials add --service salesforce --credential sf-oauth --kind oauth_subscription --client-id <ID> \
       --egress-host acme.my.salesforce.com --oauth-flow device-code
 ```
@@ -664,7 +664,7 @@ DESCRIPTION
   `asserted` or `unknown`; never the hash), `plan`, `limits`, `in_vault`,
   `identity_shared_with` and `credentials[]` (`id`, `label`, `kind`, `credential_kind`,
   `state`, `minted_at`, `minted_by`, `holder`, `holder_state`, `secret_here`,
-  `active_here`, `local_copy`, `in_vault`, `conflict`)
+  `active_here`, `local_copy`, `in_vault`, `conflict`, `pool_member`)
   ([Vault-Account-Credentials-Operations.md § CLI presentation](../Vault-Account-Credentials-Operations.md#cli-presentation-q90)).
   A login this device stores that the vault has not recorded is listed as a credential
   `not yet in the vault`.
@@ -1703,6 +1703,36 @@ DESCRIPTION
 
   Progress is recorded for the WebUI (`GET /api/v1/login-requests/{id}/enrollment`, factor kinds and
   states only), so the Credentials page shows each credential become "Set up" as this runs.
+```
+
+### ah credentials passkey
+
+```text
+ah credentials passkey import --source bitwarden --item <ID>... [--json]
+ah credentials passkey policy [--json]
+
+DESCRIPTION
+  The Passkey Credential Importer (specs/Passkey-Credential-Importer.md). Off by default:
+  every subcommand that reads or uses a passkey is refused until the operator's personal
+  configuration enables it, and the refusal names the configuration key.
+
+  import   Imports the passkeys of the selected source items into the vault as hard-factor
+           credentials. Refused with `passkey_import_disabled` unless
+           `credentials.passkey-import.enabled = true`; a refused run starts no source adapter.
+           `--source bitwarden` reads each `--item` through the `bw` CLI item query and never
+           runs `bw export`.
+  policy   Prints the effective policy: whether import is enabled, each provider's
+           `credentials.passkey-unattended.<provider>` key, whether the provider is confirmed
+           to accept passkey sign-in (`confirmed`) or not assumed to (`not-known`), whether the
+           key is effective, and each value ignored because an untrusted configuration layer
+           set it.
+
+  Both keys are honoured only from trusted configuration layers. A repository's
+  `.agents/config.toml` that sets them is ignored, and every passkey command warns on
+  stderr which key and which layer were ignored.
+
+  JSON errors are `{"error": {"code", "message", "configKey"?}}` on stdout, with a non-zero
+  exit. No output carries key material.
 ```
 
 ### ah credentials email-forwarding

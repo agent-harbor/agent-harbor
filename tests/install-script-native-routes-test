@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Copyright 2026 Schelling Point Labs Inc
 # SPDX-License-Identifier: AGPL-3.0-only
-# cspell:words gpasswd onboard linuxmint raspbian endeavouros manjaro rocky amzn dearmor opensuse tumbleweed
+# cspell:words gpasswd addgroup onboard linuxmint raspbian endeavouros manjaro rocky amzn dearmor opensuse tumbleweed
 #
 # The native route of the one installer, install/ (IS-M1,
 # milestones/2026-11-19-Install-Script-and-Nix-Route): what it keeps from the
@@ -24,8 +24,10 @@
 #     where install/ had an unreachable zypper branch;
 #   - unsupported hosts get the routes that exist, never an internal repository;
 #   - verification per variant (`ah --version` and `oq --version`, or
-#     `agentharborfs-fuse --help`), failing the install, with --skip-verify;
-#   - --fs-only / --cli-only / --full as variant aliases, --no-color.
+#     `agentharborfs-fuse --help`), failing the install, and never skipped;
+#   - --variant selecting the package (the former aliases --fs-only,
+#     --cli-only and --full were dropped, Q8; their refusal is checked in
+#     tests/install-script-one-dispatcher-test).
 # It also checks tmux is installed by every Linux backend (formerly
 # tests/nix-install-test/test-native-installer-tmux.sh, which grepped the
 # source), and that a host with no controlling terminal is non-interactive.
@@ -246,13 +248,44 @@ ISH_ENV=()
 expect_contains "apk unsigned" "$out" "sudo apk add --upgrade --allow-untrusted agent-harbor tmux"
 expect_lacks "apk unsigned" "$out" "rsa.pub"
 
-# A real (faked) Alpine install: Alpine runs no systemd (its OpenRC services
-# wait on decision Q3), so the completion message names no systemctl.
+# A real (faked) Alpine install: Alpine runs OpenRC, and the .apk ships the
+# snapshot daemon as an OpenRC service (IS-M6, operator answer Q3/Q11 of
+# 2026-11-20), so the completion step is the OpenRC one the package's
+# postinstall prints: join the group with busybox addgroup (Alpine has no
+# gpasswd unless shadow is installed), add the service to the default
+# runlevel and start it. No systemctl.
 apk_full_bin="$(bin_for apk-full apk)"
-ish_run "$apk_full_bin" "$(osr alpine-run ID=alpine)" "stdin:dash" "$bundle" --native --yes
-expect_rc "apk install" 0
-expect_contains "apk install completion" "$out" "Agent Harbor installation complete!"
-expect_lacks "apk install completion" "$out" "systemctl"
+for variant in agent-harbor agent-harbor-cli; do
+  rm -f "${apk_full_bin:?}/ah" "${apk_full_bin:?}/oq" "${apk_full_bin:?}/agentharborfs-fuse"
+  ish_run "$apk_full_bin" "$(osr alpine-run ID=alpine)" "stdin:dash" "$bundle" --native --yes --variant "$variant"
+  expect_rc "apk install ${variant}" 0
+  expect_contains "apk install completion ${variant}" "$out" "Agent Harbor installation complete!"
+  # shellcheck disable=SC2016 # $USER is for the user's shell, printed literally
+  expect_contains "apk install completion ${variant}" "$out" 'sudo addgroup "$USER" agent-harbor'
+  expect_contains "apk install completion ${variant}" "$out" "sudo rc-update add ah-fs-snapshots-daemon default"
+  expect_contains "apk install completion ${variant}" "$out" "sudo rc-service ah-fs-snapshots-daemon start"
+  expect_lacks "apk install completion ${variant}" "$out" "systemctl"
+  expect_lacks "apk install completion ${variant}" "$out" "gpasswd"
+done
+# agent-harbor-fs carries no snapshot daemon: no service step on Alpine either.
+rm -f "${apk_full_bin:?}/ah" "${apk_full_bin:?}/oq" "${apk_full_bin:?}/agentharborfs-fuse"
+ish_run "$apk_full_bin" "$(osr alpine-run ID=alpine)" "stdin:dash" "$bundle" --native --yes --variant agent-harbor-fs
+expect_rc "apk install fs" 0
+expect_lacks "apk install fs completion" "$out" "rc-update"
+expect_lacks "apk install fs completion" "$out" "rc-service"
+# The systemd families (Debian, RHEL and Arch: their packages ship the
+# systemd pair) name the systemd step and never the OpenRC commands.
+for family in fedora arch; do
+  case "$family" in
+  fedora) pm_full_bin="$(bin_for dnf-full dnf rpm)" ;;
+  arch) pm_full_bin="$(bin_for pacman-full pacman)" ;;
+  esac
+  ish_run "$pm_full_bin" "$(osr "${family}-run" ID="$family")" "stdin:dash" "$bundle" --native --yes
+  expect_rc "${family} install" 0
+  expect_contains "${family} install completion" "$out" "sudo systemctl enable --now ah-fs-snapshots-daemon.socket"
+  expect_lacks "${family} install completion" "$out" "rc-update"
+  expect_lacks "${family} install completion" "$out" "rc-service"
+done
 # A dry run prints no completion message.
 dry_both "dry-run completion" "$apt_bin" "$(osr ubuntu-c ID=ubuntu)"
 expect_lacks "dry-run completion" "$out" "installation complete"
@@ -271,7 +304,10 @@ for fixture in "opensuse ID=opensuse-tumbleweed ID_LIKE=opensuse suse" "sles ID=
   expect_rc "unsupported ${name}" 1
   expect_no_changes "unsupported ${name}"
   expect_contains "unsupported ${name}" "$out" "https://downloads.agent-harbor.com/linux/latest/agent-harbor-portable-latest-x86_64-linux.tar.gz"
-  expect_contains "unsupported ${name}" "$out" "ghcr.io/agent-harbor/agent-harbor"
+  # The end-user Docker image is discontinued (specs/Packaging.md,
+  # "Discontinued: the Docker image"), so it is no route to offer.
+  expect_lacks "unsupported ${name}" "$out" "ghcr.io/agent-harbor/agent-harbor"
+  expect_lacks "unsupported ${name}" "$out" "docker pull"
   expect_lacks "unsupported ${name}" "$out" "agent-harbor-public"
   expect_lacks "unsupported ${name}" "$out" "github.com/agent-harbor/agent-harbor"
   expect_lacks "unsupported ${name}" "$calls" "zypper"
@@ -279,14 +315,14 @@ done
 ish_run "$(bin_for none-opensuse rpm)" "$(osr opensuse2 ID=opensuse-leap ID_LIKE="suse opensuse")" "stdin:dash" "$bundle" --native --yes
 expect_contains "opensuse reason" "$out" "Fedora package names"
 
-# --- variants: aliases, verification -----------------------------------------
+# --- variants, verification ----------------------------------------------------
 f="$(osr ubuntu-v ID=ubuntu ID_LIKE=debian)"
-dry_both "variant --fs-only" "$apt_bin" "$f" --fs-only
-expect_contains "variant --fs-only" "$out" "sudo apt-get install -y agent-harbor-fs tmux"
-expect_contains "variant --fs-only" "$out" "agentharborfs-fuse --help"
-expect_lacks "variant --fs-only" "$out" "ah --version"
-dry_both "variant --cli-only" "$apt_bin" "$f" --cli-only
-expect_contains "variant --cli-only" "$out" "sudo apt-get install -y agent-harbor-cli tmux"
+dry_both "variant agent-harbor-fs" "$apt_bin" "$f" --variant agent-harbor-fs
+expect_contains "variant agent-harbor-fs" "$out" "sudo apt-get install -y agent-harbor-fs tmux"
+expect_contains "variant agent-harbor-fs" "$out" "agentharborfs-fuse --help"
+expect_lacks "variant agent-harbor-fs" "$out" "ah --version"
+dry_both "variant agent-harbor-cli" "$apt_bin" "$f" --variant agent-harbor-cli
+expect_contains "variant agent-harbor-cli" "$out" "sudo apt-get install -y agent-harbor-cli tmux"
 dry_both "variant default" "$apt_bin" "$f"
 expect_contains "variant default verify" "$out" "ah --version"
 expect_contains "variant default verify" "$out" "oq --version"
@@ -317,6 +353,8 @@ expect_contains "completion" "$out" "Agent Harbor installation complete!"
 expect_contains "completion" "$out" 'sudo gpasswd -a "$USER" agent-harbor'
 expect_contains "completion" "$out" "sudo systemctl enable --now ah-fs-snapshots-daemon.socket"
 if printf '%s\n' "$out" | grep -qE 'enable --now ah-fs-snapshots-daemon *$'; then fail "[completion] enables the service instead of the socket"; else pass; fi
+expect_lacks "completion" "$out" "rc-update"
+expect_lacks "completion" "$out" "rc-service"
 expect_contains "completion" "$out" "ah onboard"
 expect_contains "completion" "$out" "ah tui"
 
@@ -346,10 +384,14 @@ ish_run "$full_bin" "$f" "stdin:dash" "$bundle" --native --yes
 expect_rc "verify fails without oq" 1
 expect_contains "verify fails without oq" "$out" "oq --version"
 rm -f "${full_bin:?}/ah" "${full_bin:?}/oq" "${full_bin:?}/agentharborfs-fuse"
-ISH_ENV=(FAKE_INSTALLS=)
-ish_run "$full_bin" "$f" "stdin:dash" "$bundle" --native --yes --skip-verify
-expect_rc "--skip-verify" 0
-expect_lacks "--skip-verify" "$calls" "RUN "
+# Verification cannot be skipped: --skip-verify and its SKIP_VERIFY were
+# dropped (operator decision 2026-11-20, Q8), so SKIP_VERIFY=true changes
+# nothing and a variant whose commands do not run still fails the install.
+ISH_ENV=(FAKE_INSTALLS= SKIP_VERIFY=true)
+ish_run "$full_bin" "$f" "stdin:dash" "$bundle" --native --yes
+expect_rc "SKIP_VERIFY=true still verifies" 1
+expect_contains "SKIP_VERIFY=true still verifies" "$out" "ah --version"
+expect_lacks "SKIP_VERIFY=true still verifies" "$out" "Skipping verification"
 ISH_ENV=()
 
 # --- no terminal means non-interactive ---------------------------------------

@@ -616,7 +616,11 @@ pub(crate) async fn run_list(paths: &paths::EnrollmentPaths) -> Result<()> {
     Ok(())
 }
 
-pub(crate) async fn run_status(paths: &paths::EnrollmentPaths, args: StatusArgs) -> Result<()> {
+pub(crate) async fn run_status(
+    paths: &paths::EnrollmentPaths,
+    args: StatusArgs,
+    vault_join: Option<&crate::fleet::vault_join::VaultJoinStatus>,
+) -> Result<()> {
     let live = LiveViews::query(paths).await?;
     let registry = load_registry_for_report(paths, live.any_answered())?;
     let rows = union_rows(&live, &registry, args.name.as_deref());
@@ -627,7 +631,10 @@ pub(crate) async fn run_status(paths: &paths::EnrollmentPaths, args: StatusArgs)
         }
     }
     if args.json {
-        let docs: Vec<serde_json::Value> = rows.iter().map(ReportRow::to_json).collect();
+        let mut docs: Vec<serde_json::Value> = rows.iter().map(ReportRow::to_json).collect();
+        if let Some(status) = vault_join {
+            attach_vault_join(&mut docs, status, args.name.is_none());
+        }
         crate::rest_cli::print_json(&serde_json::Value::Array(docs))?;
         return Ok(());
     }
@@ -644,7 +651,47 @@ pub(crate) async fn run_status(paths: &paths::EnrollmentPaths, args: StatusArgs)
     if rows.is_empty() {
         println_line("(no enrollments registered)");
     }
+    // Self-Hosted-Fleet.md §3.2.2: the declared vault join, with the
+    // fingerprint to approve while a request waits.
+    if let Some(status) = vault_join {
+        let shown = args.name.is_none()
+            || rows.iter().any(|row| same_url(&row.remote_server(), &status.server));
+        if shown {
+            println_line(&status.status_line());
+        }
+    }
     Ok(())
+}
+
+/// Attach the declared vault join's status to the JSON rows: as `vault_join`
+/// on each row of its server, or, when no row is for that server (no session
+/// yet, remote tasks off) and no name filter applies, as an element of its
+/// own (`{"kind": "vault_join", "remote_server": …, "vault_join": …}`).
+fn attach_vault_join(
+    docs: &mut Vec<serde_json::Value>,
+    status: &crate::fleet::vault_join::VaultJoinStatus,
+    unfiltered: bool,
+) {
+    let mut attached = false;
+    for doc in docs.iter_mut() {
+        let server = doc.get("remote_server").and_then(serde_json::Value::as_str).unwrap_or("");
+        if same_url(server, &status.server) {
+            doc["vault_join"] = status.to_json();
+            attached = true;
+        }
+    }
+    if !attached && unfiltered {
+        docs.push(serde_json::json!({
+            "kind": "vault_join",
+            "remote_server": status.server,
+            "vault_join": status.to_json(),
+        }));
+    }
+}
+
+/// Whether two server URLs name the same server (a trailing `/` aside).
+fn same_url(a: &str, b: &str) -> bool {
+    a.trim_end_matches('/') == b.trim_end_matches('/')
 }
 
 /// Load the registry for a reporting subcommand (`list` / `status`).
@@ -718,6 +765,14 @@ enum ReportRow<'a> {
 }
 
 impl ReportRow<'_> {
+    /// The server the row enrolls with.
+    fn remote_server(&self) -> String {
+        match self {
+            Self::Live(st) => st.remote_server.clone(),
+            Self::Registry { entry, .. } => entry.remote_server.clone(),
+        }
+    }
+
     /// The `--json` document: the live status row as its daemon answered it
     /// (Fleet-Observability.md §4: "each command's `--json` output is its
     /// RPC's answer, unchanged"), or the same fields read from the registry
@@ -1012,14 +1067,31 @@ pub(crate) async fn run_share(
         format!("no platform session for {server}; run `ah login --server {server}` first")
     })?;
 
+    post_share(&server, &session.access_token, &executor_id, team).await?;
+
+    println_line(&format!(
+        "enrollment '{name}' ({executor_id}) shared with team {team}"
+    ));
+    Ok(())
+}
+
+/// `POST /api/v1/executors/{executor_id}/share` on `server` with the platform
+/// session's bearer token. The client trusts the server's catalog
+/// `ca_cert_file` ([`ah_rest_client::trust`]).
+pub(crate) async fn post_share(
+    server: &str,
+    access_token: &str,
+    executor_id: &str,
+    team: &str,
+) -> Result<()> {
     let url = format!("{server}/api/v1/executors/{executor_id}/share");
-    let client = reqwest::Client::builder()
+    let client = ah_rest_client::trust::client_builder(server)
         .timeout(std::time::Duration::from_secs(30))
         .build()
         .context("build HTTP client")?;
     let response = client
         .post(&url)
-        .bearer_auth(&session.access_token)
+        .bearer_auth(access_token)
         .json(&serde_json::json!({ "team_id": team }))
         .send()
         .await
@@ -1032,10 +1104,6 @@ pub(crate) async fn run_share(
         // discard the only actionable part.
         bail!("POST {url} -> HTTP {status}: {body}");
     }
-
-    println_line(&format!(
-        "enrollment '{name}' ({executor_id}) shared with team {team}"
-    ));
     Ok(())
 }
 
@@ -1680,12 +1748,13 @@ mod tests {
     }
 
     /// Parse `ah login <argv>` through the real command tree (`crate::Cli`),
-    /// so what is pinned is what a user's argv reaches.
+    /// so what is pinned is what a user's argv reaches. It parses on `ah`'s
+    /// own parse stack: the whole command tree overflows a test thread's on
+    /// Windows ([`crate::on_ah_main_stack`]).
     fn parse_login(argv: &[&str]) -> Result<crate::login::LoginArgs, clap::Error> {
-        use clap::Parser as _;
         let mut full = vec!["ah", "login"];
         full.extend_from_slice(argv);
-        match crate::Cli::try_parse_from(full)?.command {
+        match crate::try_parse_on_ah_main_stack(full)?.command {
             Some(crate::Commands::Login(args)) => Ok(args),
             _ => panic!("`ah login` parsed as another command"),
         }

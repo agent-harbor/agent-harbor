@@ -149,10 +149,7 @@ async fn the_handler_with_a_docusign_client_reads_but_has_no_write_tool() {
         assert_eq!(listed, docusign_pandadoc::READ_TOOLS, "{mode:?}");
         for tool in docusign_pandadoc::BLOCKED_ON_DECISION_O {
             let write = handler
-                .call_tool(ToolCall {
-                    name: (*tool).into(),
-                    arguments: args(json!({"account_id": ACCOUNT})),
-                })
+                .call_tool(ToolCall::new(*tool, args(json!({"account_id": ACCOUNT}))))
                 .await;
             note(&mut log, tool, &write, &server);
             assert!(
@@ -176,10 +173,10 @@ async fn the_handler_with_a_docusign_client_reads_but_has_no_write_tool() {
         )),
     );
     let read = handler
-        .call_tool(ToolCall {
-            name: "docusign.envelopes.list".into(),
-            arguments: args(json!({"account_id": ACCOUNT, "from_date": "2026-11-01", "status": "completed", "count": 2})),
-        })
+        .call_tool(ToolCall::new(
+            "docusign.envelopes.list",
+            args(json!({"account_id": ACCOUNT, "from_date": "2026-11-01", "status": "completed", "count": 2})),
+        ))
         .await;
     note(&mut log, "read", &read, &server);
     assert_eq!(read.expect("read").structured["count"], 2);

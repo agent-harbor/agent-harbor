@@ -817,6 +817,39 @@ describe('promotion-monitor TUI rendering', () => {
   });
 });
 
+describe('promotion-monitor TUI title keeps the last refresh in any box', () => {
+  const lines = (frame: string) => plain(frame).split('\r\n');
+
+  it('drops words around the refresh time before the time, and shows the next read when there is room', () => {
+    const state = { ...realState(), nextRefreshAt: '2026-11-04T21:22:00.000Z' };
+    // Wide: the full date, then the next read.
+    expect(lines(renderTui(state, { cols: 118, rows: 6 }))[0]).toBe(
+      'Promotions  83 repos · refreshed 2026-11-04 21:17 UTC · next 21:22 UTC',
+    );
+    // Each narrower box keeps the time of day, never cut.
+    const expected: [number, string][] = [
+      [59, 'Promotions  83 repos · refreshed 2026-11-04 21:17 UTC'],
+      [50, 'Promotions  83 repos · refreshed 21:17 UTC'],
+      [40, 'Promotions  83 repos · 21:17 UTC'],
+      [30, 'Promotions  83 · 21:17 UTC'],
+    ];
+    for (const [cols, title] of expected) {
+      const ls = lines(renderTui(state, { cols, rows: 6 }));
+      expect(ls[0], `${cols} columns`).toBe(title);
+      for (const l of ls) expect([...l].length).toBeLessThanOrEqual(cols);
+    }
+    // Below even that, the last form is cut to the box.
+    const tiny = lines(renderTui(state, { cols: 20, rows: 3 }))[0]!;
+    expect([...tiny]).toHaveLength(20);
+    expect(tiny.endsWith('…')).toBe(true);
+    // The web header shows the next read too, and no next read without one.
+    expect(renderWeb(state)).toContain(
+      '<span class="ahpm-nowrap" data-ah-next-refresh>next <time datetime="2026-11-04T21:22:00.000Z">21:22 UTC</time></span>',
+    );
+    expect(renderWeb(realState())).not.toContain('data-ah-next-refresh');
+  });
+});
+
 // ---- the inbox items --------------------------------------------------------
 
 describe('promotion-monitor inbox-item texts', () => {
@@ -939,7 +972,8 @@ describe('promotion-monitor plugin frames', () => {
     await activate(ctx);
     const expected = panelState({ message: 'No repositories configured.' });
     expect(web).toEqual([renderWeb(expected)]);
-    expect(tui).toEqual([renderTui(expected)]);
+    // No box reported yet: laid out for the panel's minSize (PF-AREQ3).
+    expect(tui).toEqual([renderTui(expected, { cols: 40, rows: 3 })]);
 
     handler!({ type: 'action', name: 'filter:pr-red', surface: 'web' });
     expect(web).toHaveLength(2);

@@ -20,8 +20,12 @@
  * the WebUI's credentials over a real server in the same proposals file, and
  * the client's requests in `js-libs/rest-client/tests/connector_catalog.test.ts`.
  *
- * Not covered, because nothing renders it yet: the Configure Credentials
- * wizard (decisions H, F). The test asserts that it is not rendered.
+ * Each card's Configure Credentials wizard (decision H) is covered here as
+ * rendered: its steps, a copy (the clipboard is a recording stand-in passed
+ * through the browser's `navigator.clipboard`, which jsdom lacks) and a
+ * Re-check that asks the server again and refreshes the badge. Its
+ * commands come from the catalog; their text is checked against the real
+ * manifests in `crates/ah-rest-server/tests/connector_catalog.rs`.
  */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -29,6 +33,7 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from '@solidjs/te
 import { MetaProvider } from '@solidjs/meta';
 import {
   APPROVED_BY_WEBUI,
+  APPROVED_IN_BROWSER,
   CONNECTORS,
   CREDENTIAL_STATUSES,
   EXECUTED_REFUND,
@@ -37,9 +42,9 @@ import {
   REJECTED_BY_WEBUI,
 } from '~/test/fixtures/department-connectors';
 
-/** The server's reason for refusing a decision made with only the WebUI's cookie. */
+/** The server's reason for refusing a decision whose WebUI cookie it did not accept (an expired session). */
 const COOKIE_REFUSAL =
-  "the WebUI session cookie (`ah_ui_session`) is not accepted for proposal decisions: a sandboxed agent can read it from the browser's cookie store, and deciding with it awaits the operator's ruling on that finding; decide from the Agent Harbor desktop app, or with `ah proposals approve|reject`";
+  "the WebUI session cookie (`ah_ui_session`) decides a proposal only when the session is live and the request comes from the WebUI's own page (Sec-Fetch-Site: same-origin and X-AH-Requested-With: webui); sign in again with `ah webui --open`, or decide with `ah proposals approve|reject`";
 
 const browseMarketplace = vi.hoisted(() => vi.fn());
 const listExtras = vi.hoisted(() => vi.fn());
@@ -209,6 +214,112 @@ describe('renders department connectors catalog and write-gated proposal approva
     }
   });
 
+  it('opens the Configure Credentials wizard with each declared credential and its command', async () => {
+    const writeText = vi.fn(async (_text: string) => {});
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true });
+    await openConnectorsTab();
+    const stripe = screen.getByTestId('connector-card-stripe-finance');
+    await waitFor(() =>
+      expect(within(stripe).getByTestId('credential-badge-stripe-finance').textContent).toBe(
+        'Connected',
+      ),
+    );
+    const open = within(stripe).getByRole('button', { name: 'Configure Credentials' });
+    expect(open.getAttribute('aria-expanded')).toBe('false');
+    fireEvent.click(open);
+    expect(open.getAttribute('aria-expanded')).toBe('true');
+    const wizard = within(stripe).getByTestId('configure-credentials-stripe-finance');
+    expect(open.getAttribute('aria-controls')).toBe(wizard.id);
+
+    // The session credential, ready, then the executor credential, labelled.
+    const session = within(wizard).getByTestId('wizard-step-stripe-finance-stripe-restricted-key');
+    expect(
+      within(session).getByTestId('wizard-step-stripe-finance-stripe-restricted-key-command')
+        .textContent,
+    ).toBe('ah credentials add --service stripe --credential stripe-restricted-key --kind api_key');
+    expect(
+      within(session).getByTestId('wizard-step-stripe-finance-stripe-restricted-key-status')
+        .textContent,
+    ).toContain('ready');
+    const executor = within(wizard).getByTestId('wizard-step-stripe-finance-stripe-write-key');
+    expect(
+      within(executor).getByTestId('wizard-step-stripe-finance-stripe-write-key-role').textContent,
+    ).toBe('executor-only · write-scoped');
+    expect(
+      within(executor).getByTestId('wizard-step-stripe-finance-stripe-write-key-status')
+        .textContent,
+    ).toContain('status not reported by the server');
+    expect(executor.textContent).toContain('refunds:write');
+    // The page asks for no secret.
+    expect(wizard.querySelector('input, textarea')).toBeNull();
+
+    fireEvent.click(
+      within(executor).getByRole('button', { name: 'Copy the command for stripe-write-key' }),
+    );
+    await waitFor(() =>
+      expect(writeText).toHaveBeenCalledWith(
+        'ah credentials add --service stripe --credential stripe-write-key --kind api_key',
+      ),
+    );
+    await waitFor(() => expect(within(executor).getByText('Copied')).toBeTruthy());
+
+    // Re-check asks the server again; the badge follows the new answer.
+    getExtensionCredentialStatus.mockImplementation(async (name: string) => {
+      if (name !== 'stripe-finance') return CREDENTIAL_STATUSES[name]!;
+      return {
+        ...CREDENTIAL_STATUSES[name]!,
+        credentials: [
+          { name: 'stripe-restricted-key', kind: 'api_key', state: 'missing' as const },
+        ],
+      };
+    });
+    const before = getExtensionCredentialStatus.mock.calls.length;
+    fireEvent.click(within(wizard).getByTestId('configure-credentials-recheck-stripe-finance'));
+    await waitFor(() =>
+      expect(within(stripe).getByTestId('credential-badge-stripe-finance').textContent).toBe(
+        'Needs Setup',
+      ),
+    );
+    expect(getExtensionCredentialStatus.mock.calls.length).toBe(before + 1);
+    expect(
+      within(session).getByTestId('wizard-step-stripe-finance-stripe-restricted-key-status')
+        .textContent,
+    ).toContain('not sealed in the vault');
+
+    fireEvent.click(within(wizard).getByRole('button', { name: 'Close' }));
+    expect(within(stripe).queryByTestId('configure-credentials-stripe-finance')).toBeNull();
+  });
+
+  it('gives QuickBooks its executor step instead of "nothing to set up"', async () => {
+    await openConnectorsTab();
+    const card = screen.getByTestId('connector-card-quickbooks-accounting');
+    await waitFor(() =>
+      expect(
+        within(card).getByTestId('credential-executor-only-quickbooks-accounting'),
+      ).toBeTruthy(),
+    );
+    expect(card.textContent).not.toContain('No credentials needed');
+    fireEvent.click(within(card).getByRole('button', { name: 'Configure Credentials' }));
+    const wizard = within(card).getByTestId('configure-credentials-quickbooks-accounting');
+    expect(
+      within(wizard).getByTestId('configure-credentials-summary-quickbooks-accounting').textContent,
+    ).toBe('no session credentials; 1 executor credential (status not reported).');
+    expect(
+      within(wizard).getByTestId('wizard-step-quickbooks-accounting-qbo-write-oauth-command')
+        .textContent,
+    ).toBe(
+      'ah credentials add --service quickbooks --credential qbo-write-oauth --kind oauth_subscription --client-id <ID>',
+    );
+    expect(wizard.textContent).not.toContain('nothing to set up');
+
+    // A connector that declares nothing says so, with no step.
+    const mercury = screen.getByTestId('connector-card-mercury-brex-treasury');
+    fireEvent.click(within(mercury).getByRole('button', { name: 'Configure Credentials' }));
+    const empty = within(mercury).getByTestId('configure-credentials-mercury-brex-treasury');
+    expect(empty.textContent).toContain('there is nothing to set up');
+    expect(within(empty).queryByRole('listitem')).toBeNull();
+  });
+
   it('renders held proposals with parameters, authority, route and receipt', async () => {
     await openConnectorsTab();
     await waitFor(() =>
@@ -232,13 +343,11 @@ describe('renders department connectors catalog and write-gated proposal approva
     );
     expect(within(pending).queryByTestId('proposal-receipt')).toBeNull();
 
-    // The pending card offers both decisions (decision Q); no CLI fallback
-    // and no Configure Credentials wizard are shown.
+    // The pending card offers both decisions (decision Q); no CLI fallback.
     expect(within(pending).getByRole('button', { name: 'Approve & Execute' })).toBeTruthy();
     expect(within(pending).getByRole('button', { name: 'Reject with Feedback' })).toBeTruthy();
     const tab = screen.getByTestId('department-connectors');
     expect(tab.textContent).not.toMatch(/ah proposals (approve|reject)/);
-    expect(within(tab).queryByText(/Configure Credentials/)).toBeNull();
 
     // The status filter shows decided proposals with their receipts.
     fireEvent.change(screen.getByLabelText('Status'), { target: { value: 'approved' } });
@@ -332,9 +441,23 @@ describe('renders department connectors catalog and write-gated proposal approva
     expect(within(card).queryByTestId('proposal-actions')).toBeNull();
   });
 
-  // In a plain browser the request carries only the session cookie, which the
-  // server refuses for decisions pending the operator's ruling on the
-  // sandbox-readable browser cookie store: the card shows that reason.
+  // In a plain browser the WebUI decides with its session cookie (operator
+  // decision Q): the answered card names the WebUI as the proof.
+  it('shows a decision made in a plain browser as made with the WebUI', async () => {
+    approveConnectorProposal.mockResolvedValue(APPROVED_IN_BROWSER);
+    const card = await pendingCard();
+    listConnectorProposals.mockImplementation(() => new Promise(() => {}));
+    fireEvent.click(within(card).getByRole('button', { name: 'Approve & Execute' }));
+    fireEvent.click(within(card).getByRole('button', { name: 'Confirm Approve & Execute' }));
+    await waitFor(() =>
+      expect(within(card).getByTestId('proposal-status').textContent).toBe('approved'),
+    );
+    expect(within(card).getByTestId('proposal-decision').textContent).toContain('with the WebUI');
+    expect(within(card).queryByTestId('proposal-actions')).toBeNull();
+  });
+
+  // A cookie the server does not accept (an expired session) is refused: the
+  // card shows that reason.
   it("shows a refused decision's reason and keeps the card pending", async () => {
     approveConnectorProposal.mockRejectedValue(
       Object.assign(new Error('Forbidden'), {
