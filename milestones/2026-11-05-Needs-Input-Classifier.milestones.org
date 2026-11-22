@@ -3,7 +3,7 @@
 * Document
   :PROPERTIES:
   :next_steps: NI-M8 is complete (answer 1 and decision 3, § Hand-off (2026-11-14, part 2)); its open risks are listed there. The ledger-sourced misses of NI-M6's BEFORE sample (issues/2026-11-11-ledger-sourced-sessions-report-no-background-work-their-screens-show.org), then NI-M6's AFTER half once pin 21 is deployed. NI-M2 follow-up: attribute the 75 late continuations and the 42 unattributed task notifications of § Evidence.
-  :last_updated: 2026-11-14
+  :last_updated: 2026-11-22
   :current_milestone: NI-M4
   :executive_summary: Planned: "needs input" becomes the operator-waiting state only; a session whose sub-agents, background commands or monitors still run is waiting on background work and stays out of the inbox, proven step by step by scenario files.
   :END:
@@ -688,3 +688,7 @@
     Not changed, reported:
     - Answer 1: a class this runner's own lines touched is known in the published record before the lift (an unobservable class turns known on the first signal that reads it, tracker.rs); this predates the change and T0 says so. T0's "drained" means the channel is empty, not the file read to its end, so a Stop hook landing before the watcher's next poll can arm the check one poll early; inherited from T0.
     - Decision 3: a followed decision is logged when its watcher starts, as the 2026-11-14 hand-off planned, so a session rule 3 accepted whose watcher never starts (an ambiguity wait, a failed start, a fail-closed) has no event; the spec says "when the verdict is first taken". A first recording whose lease path has no parent would log =joined= (unreachable with generated lease names). No end-to-end test covers a short run, the /clear successor or =codex resume=.
+
+*** Hand-off (2026-11-22, decision 3 landed)
+    Decision 3 had stayed on =wip/ni-m8-d3= since 2026-11-14 (its =agents= push never happened). Rebased onto =agents= at f56f7d043. The one conflict was in =run_watch_loop= (recorder_ingest.rs), where =agents= had added discovery's =unsettled= flag (e189868bb, wake discovery on changes) to the same two rule 3 verdict sites and the fork exclusion to the pin site: both kept; =unsettled= is computed from the reason's =followed()=, as it was from the old =follow=, and a fork's main transcript is logged on start as before.
+    Evidence on the rebased tree: ah-agents and ah-tui NI-M8, answer 1, /clear and late-root tests 15/15; ah-cli =runner_prepare_upgrade_lu_m6= NI-M8 tests 4/4 (both recorders' attribution tests and the sub-agent counts); clippy =-D warnings= on ah-agents, ah-tui and ah-cli, all targets.
