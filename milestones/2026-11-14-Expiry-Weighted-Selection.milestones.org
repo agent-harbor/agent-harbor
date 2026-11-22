@@ -2426,17 +2426,17 @@
     - spec: specs/Credentials-Management.md
       sections: Five-hour admission (Availability and the concurrency cap; Every binding path; When no account passes; What the gate does not touch); Weekly-window admission; Authoritative invariants (MAS-INV5, MAS-INV31)
       summary: S1: an account whose 5-hour limit is not present and that reports no window of 24 h or less (absent, or unknown with no rolling_5h row but a weekly reading) is decided by the weekly gate, at the configured cap while it decides and the smaller of it and 2 while it is Unavailable, never left to the configured cap untested; the weekly rule's reading details (percent-only row as capacity 100, a 1e-9 tolerance toward admission, a passed reset read as a fresh window). S2: the concurrency bound holds at every path that binds a new session (hints that start a new session, the proxy's load fallback, the local launcher's implicit choices) and no such path binds an account the gate refused; a hint that would is not honoured and the launch spills to the scored selection; with every account at its bound an interactive launch takes cap_override with a warning and any other waits with cause concurrency_cap; a weekly override is reported as weekly_override; the affinity of an AH session still live on its account stays outside the bound (MAS-INV5). Status: not yet implemented in the local launcher's non-balanced strategies and its account resolution.
-      commits: 696ad7fb410 (S2: the commit that adds this entry, sha to be appended on landing)
+      commits: 696ad7fb410, a4ea62df8e
       approval: pending
     - spec: specs/Remote-LLM-Proxy-Account-Selection.md
       sections: Which account a session gets (steps 2, 3 and 5); the 201 answer's selection_reason
       summary: S2: a session-affinity record of an AH session no longer live, the conversation record and the associated_account hint bind only an account below its concurrency bound that admission did not refuse, else the opening spills to step 4; step 5 binds only below the bound, a limited account only while no unlimited account is merely at its bound; with every account at its bound an interactive opening takes cap_override and any other is answered 409 remote_proxy_admission_deferred (cause concurrency_cap, retry 60 s); selection_reason adds five_hour_override, weekly_override and cap_override.
-      commits: (S2: the commit that adds this entry, sha to be appended on landing)
+      commits: a4ea62df8e
       approval: pending
     - spec: specs/Account-Selection-Test-Strategy.md
       sections: Mutation list (MUT-115 to MUT-118, MUT-120); test catalog (SEL-T-125, SEL-T-126, SEL-T-133, SEL-T-135, SEL-T-136)
       summary: S1: SEL-T-126 and SEL-T-135 and MUT-115 to MUT-118 test the weekly gate deciding unknown and absent accounts with no window of 24 h or less instead of the interim configured cap. S2: SEL-T-136 and MUT-120 test the concurrency bound and the refusal at each binding path; SEL-T-125 and SEL-T-133 no longer expect a fallback above the cap.
-      commits: 696ad7fb410 (S2: the commit that adds this entry, sha to be appended on landing)
+      commits: 696ad7fb410, a4ea62df8e
       approval: pending
 
 *** Verification
