@@ -1704,7 +1704,7 @@ The local path stays unmeasured: m1-mini's swap was already near full
 terms (another host, or m1-mini with swap headroom), so VMP-M11's findings
 table gives the local row as not measured, with this reason.
 
-## VUC-T1: the surface prompts (corpus frozen; baseline not run)
+## VUC-T1: the surface prompts (2026-11-22)
 
 VUC-T1 of `milestones/2026-11-21-Voice-Use-Cases.milestones.org` measures
 each surface's context prompt (Voice-Transcription.md § Stage 1) on one
@@ -1736,8 +1736,13 @@ export (exit 0: valid and F8 reproduced; 2: valid, F8 not reproduced).
 python3 check_vuc_t1_results.py results/<date>-m4-vuc-t1.json
 ```
 
-Not run yet: voice-stt on gpu-server-002 is down pending the operator's
-decision (2026-11-22).
+Run on 2026-11-22 from m1-mini under its everyday load, after the operator
+restored voice-stt on gpu-server-002 (his Q1 answer of 2026-11-22): the
+review page's own prompt gives exact WER 0.486 and identifier recall 0.268,
+reproducing F8 (**PASS**); the call brief's own prompt cuts exact WER from
+0.555 to 0.344 and the dictation vocabulary from 0.451 to 0.216. Results:
+[results/2026-11-22-m1-mini-vuc-t1.md](results/2026-11-22-m1-mini-vuc-t1.md)
+(`check_vuc_t1_results.py results/2026-11-22-m1-mini-vuc-t1.json --host-mode m1-mini`).
 
 ## End of input for a read-back (VUC-R2): everyday-use figures (2026-11-22)
 

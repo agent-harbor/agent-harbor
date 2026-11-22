@@ -31,7 +31,26 @@ least 90 % parsed right and a median of at most 1 round to OK.
 python3 r3_bench.py --text --export results/<date>-r3-text
 ../latency/run.sh vuc-r3 --dry-run
 ../latency/run.sh vuc-r3 --export results/<date>-m4-r3-spoken
+python3 check_r3_results.py results/<date>-m4-r3-spoken.json
 ```
+
+`check_r3_results.py` re-verifies a spoken export without trusting the
+bench's grading: it re-parses every stored transcript with the committed
+parser against the pre-registered corpus and recomputes the summary (exit 0:
+valid and the threshold met; 2: valid, not met; 1: does not recompute).
+
+<!-- cspell:ignore ptrent gvector (the STT's mishearings, quoted) -->
+
+**Result (2026-11-22, m1-mini, voice-stt on gpu-server-002):** 92 of 101
+answers parsed right (91.1 %), rounds to OK median 1 (p10 0, p90 2), none
+failed: **PASS**
+([results/2026-11-22-m1-mini-r3-spoken.md](results/2026-11-22-m1-mini-r3-spoken.md)).
+On the scripted text the parser gets 101 of 101, so the 9 misses are the
+STT's: 6 replacements and 2 spellings where the new word itself was misheard
+("Qdrant" as "ptrent", "pgvector" as "gvector", "LedgerReader" as
+"LedgerWriter"), because the answer's ASR prompt (the read-back text and its
+marked words) does not contain the replacement; and one sentence split by a
+full stop ("Not option B. Option A.") that the parser calls ambiguous.
 
 Tests (standard library and pytest only):
 `python3 -m pytest -c tests/pytest.ini tests/`.
