@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: First wave started 2026-11-22: C1, T1, R2, R3, E1 and E5, thresholds pre-registered and approved. BLOCKED for T1's and R3's STT runs: gpu-server-002 rebooted 2026-11-22 04:55, its voice containers exited and DeepResearch llm-serve holds both GPUs, so VMP-M10's arrangement is not current; the operator decides (vuc-first-wave-questions-2026-11-22.md). E2/E3 deferred until hardware exists; C8 after C5-C7.
+  :next_steps: First wave run 2026-11-22. R2 and E5 completed; E1 partially completed (FES-M16's REST delivery waits on FES-M5 and FES-M13). Waiting on the operator (~/.local/state/voice-mgr/vuc-first-wave-questions-2026-11-22.md): Q1 gpu-server-002 (voice containers down, llm-serve holds the GPUs; T1 and R3 blocked, and with them T2-T6, R1, R4, R5, I1, I2, I4); Q2 C1's FAIL (45 of 60 against 48; re-run with a corrected grader recommended); Q3 the end rule for dictation (no end_silence_ms in 1000-3000 works); Q4 spec gaps found. E4 waits on the webcam library choice (vuc-e4-run-brief-2026-11-22.md) and per-run approval; R5's recording script is with the operator (vuc-r5-recording-script-2026-11-22.md).
   :last_updated: 2026-11-22
   :current_milestone: C1
-  :executive_summary: Voice re-shaped around three use cases (prepared calls, review narration, spoken specification); 12 of 12 spec milestones applied; first wave started
+  :executive_summary: Voice re-shaped around three use cases (prepared calls, review narration, spoken specification); 12 of 12 spec milestones applied; first wave: R2 and E5 completed, E1 partial, C1 failing, T1 and R3 blocked on gpu-server-002
   :END:
 
 * Introduction
@@ -465,20 +465,21 @@
 
 ** VUC-C1: Call brief template and writer (Voice-Channel.md)
    :PROPERTIES:
-   :status: planned
+   :status: blocked
    :depends_on: 
    :complexity: medium
    :END:
 
 *** Deliverables
-    - [ ] The brief template (Situation, Why now, Questions, Facts, Not known)
-    - [ ] The Manager's brief writer, in the PoC
+    - [x] The brief template (Situation, Why now, Questions, Facts, Not known): =PoC/voice-mode/brief/template.py=
+    - [x] The Manager's brief writer, in the PoC: =PoC/voice-mode/brief/writer.py= (and the talker summary)
 
 *** Verification
-    - test_name: vuc_c1_brief_coverage
-      description: On 12 pre-registered scripted situations, 5 scripted questions each: the share answerable from the brief alone, judged against a key; the brief size in tokens; the talker summary within 4000 tokens
+    - test_name: python3 PoC/voice-mode/brief/check_coverage.py PoC/voice-mode/brief/results/2026-11-22-gpu-server-001-brief-coverage.json
+      description: vuc_c1_brief_coverage. On the 12 situations and 60 questions pre-registered in 47e632a5682 (PoC/voice-mode/brief/situations, judging.md): the share answerable from the brief alone, by a reader that sees only the brief, graded against the key by a model grader plus exact checks; the talker summary's tokens with MiniCPM-o 4.5's tokenizer. The checker recomputes every score from the export
       threshold: at least 80 % of the 60 questions answerable from the brief alone, and the talker summary within 4000 tokens in 12 of 12 situations; approved 2026-11-22 by Zahary Karadjov (relayed by voice-mgr), as a starting point revisable by evidence in VUC-F1
-      status: pending
+      status: failing 2026-11-22: 45 of 60 answered (75.0 %, Wilson 95 % CI 62.8-84.2 %; per situation median 4 of 5, p10 2, p90 5; the two urgent situations 2 of 5); talker summary within 4000 tokens in 12 of 12 (median 596, p10 418, p90 790, max 842); brief median 836 tokens. Writer, reader and grader: Qwen3.6-35B-A3B on gpu-server-001's llama.cpp endpoint, temperature 0, seed 1234; client on m4 (1-minute load 169-196, timing not a result). Hand check of the 15 failures: no brief omitted a fact a key needs; 11 are grader verdicts counting true extra details as contradictions (grader vs exact check: agreement 80.4 %, kappa 0.35); by hand about 52 of 60. The recorded verdict stays FAIL; a re-run is the operator's decision (vuc-first-wave-questions-2026-11-22.md Q2)
+      allowed_mocks: none for the run; the unit tests use mutated copies of the export (tests/test_check_coverage.py header)
 
 *** Outstanding Tasks
     - [x] Pre-register the threshold in this file before the run; the operator approves it (approved 2026-11-22 by Zahary Karadjov)
@@ -632,19 +633,19 @@
 
 ** VUC-T1: Corpus and baseline (Voice-Transcription.md)
    :PROPERTIES:
-   :status: planned
+   :status: blocked
    :depends_on: 
    :complexity: medium
    :END:
 
 *** Deliverables
-    - [ ] A frozen, hashed corpus: say -o utterances × the call-brief, review-page and dictation contexts, with expected identifiers
+    - [x] A frozen, hashed corpus: say -o utterances × the call-brief, review-page and dictation contexts, with expected identifiers
 
 *** Verification
     - test_name: vuc_t1_baseline_reproduces_f8
-      description: Reproduces the prototypes' baseline (exact-identifier WER 0.49 and recall 0.27 with the on-screen prompt) within the pre-registered spread, and records each surface prompt's own baseline
+      description: Reproduces the prototypes' baseline (exact-identifier WER 0.49 and recall 0.27 with the on-screen prompt) within the pre-registered spread, and records each surface prompt's own baseline. Corpus pre-registered in bfb014501bd (PoC/voice-mode/latency/corpora/vuc-t1-manifest.json: 120 WAVs, the review page being the prototypes' own 40 utterances over 10 screens); bench =latency/run.sh vuc-t1=, checker =latency/check_vuc_t1_results.py=
       threshold: 40 utterances per context × 3 contexts; the on-screen-prompt condition reproduces exact-identifier WER 0.49 and identifier recall 0.27 within ±0.05 each; approved 2026-11-22 by Zahary Karadjov (relayed by voice-mgr), as a starting point revisable by evidence in VUC-F1
-      status: pending
+      status: pending: BLOCKED 2026-11-22, voice-stt on gpu-server-002 is down (the host rebooted at 04:55, its voice containers exited and llm-serve holds both GPUs; VMP-M10's arrangement is not current); the bench refuses to run (exit 3) while voice-stt does not answer. The operator decides (vuc-first-wave-questions-2026-11-22.md Q1)
 
 *** Outstanding Tasks
     - [x] Pre-register the threshold in this file before the run; the operator approves it (approved 2026-11-22 by Zahary Karadjov)
@@ -757,35 +758,36 @@
 
 ** VUC-R2: End of input (Voice-Read-Back.md, Q-B8)
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: 
    :complexity: medium
    :END:
 
 *** Deliverables
-    - [ ] The end rule with an end_silence_ms sweep, 1000-3000 ms
+    - [x] The end rule with an end_silence_ms sweep, 1000-3000 ms: =PoC/voice-mode/latency/end_silence_bench.py=; the dictation disagreement is a finding for the operator (Q3), and the spec's default is unchanged until he decides
 
 *** Verification
-    - test_name: vuc_r2_end_silence_sweep
-      description: On the prototypes' 44-pause corpus plus a dictation corpus: early read-backs per pause and the extra wait after a true end; picks end_silence_ms
+    - test_name: python3 PoC/voice-mode/latency/check_end_silence_results.py PoC/voice-mode/latency/results/2026-11-22-m1-mini-end-silence.json
+      description: vuc_r2_end_silence_sweep. On the prototypes' 44-pause turn corpus (regenerated, all 50 WAVs match the 2026-11-05 hashes) plus a 40-utterance dictation corpus with 80 pauses of 1-3 s pre-registered in 668ec1a6e79: early read-backs per value and the extra wait after a true end, through the conductor's own Silero turn detector fed in real time; the checker recomputes the pick from the export
       threshold: end_silence_ms is the smallest value in 1000-3000 ms with at most 1 early read-back over the 44 pauses; approved 2026-11-22 by Zahary Karadjov (relayed by voice-mgr), as a starting point revisable by evidence in VUC-F1
-      status: pending
+      status: passing 2026-11-22 on m1-mini under its everyday load (everyday-use figures; 1-minute load 4.4-9.7 over 26 readings, memory pressure warning, 41-46 % free; the guard never paused): pick 1500 ms, 0 of 44 early (11 of 44 at 1000 and 1250 ms); extra wait 1.53 s median (p10 1.51, p90 1.58); two runs per corpus, identical counts. Finding: the dictation corpus disagrees at every value (early of 80: 80 at 1000, 64 at 1500, 48 at 2000, 32 at 2500, 16 at 3000)
+      allowed_mocks: none for the run; the unit tests use synthetic exports (tests/test_end_silence.py header)
 
 ** VUC-R3: Answer patterns (Voice-Read-Back.md, Q-B3)
    :PROPERTIES:
-   :status: planned
+   :status: blocked
    :depends_on: 
    :complexity: medium
    :END:
 
 *** Deliverables
-    - [ ] The pattern parser for OK, replacements, spelling, item operations, scratch that, cancel
+    - [x] The pattern parser for OK, replacements, spelling, item operations, scratch that, cancel
 
 *** Verification
     - test_name: vuc_r3_answer_pattern_accuracy
-      description: On a scripted corpus read through T1's STT: the share parsed right and the rounds to OK
+      description: On a scripted corpus read through T1's STT: the share parsed right and the rounds to OK. Corpus pre-registered in b56ed27c442 (PoC/voice-mode/readback/corpus/manifest.json, 101 answers to 6 read-backs); parser =PoC/voice-mode/readback/answers.py=. On the scripted text (an upper bound, not the threshold): 101 of 101, rounds to OK median 1 (p10 0, p90 1)
       threshold: at least 90 % of answers parsed right; median rounds to OK at most 1; approved 2026-11-22 by Zahary Karadjov (relayed by voice-mgr), as a starting point revisable by evidence in VUC-F1
-      status: pending
+      status: pending: BLOCKED 2026-11-22, needs voice-stt (as VUC-T1)
 
 *** Outstanding Tasks
     - [x] Pre-register the threshold in this file before the run; the operator approves it (approved 2026-11-22 by Zahary Karadjov)
@@ -885,27 +887,37 @@
 
 ** VUC-E1: Gaze record, detection and replay (Eye-Tracking.md)
    :PROPERTIES:
-   :status: planned
+   :status: partially_completed
    :depends_on: VUC-S11
    :complexity: large
    :END:
 
 *** Deliverables
-    - [ ] GazeRecord with quality; source detection with fixture adapters; a trace replay harness; FES-M16's REST delivery
+    - [x] GazeRecord with quality; source detection with fixture adapters; a trace replay harness, with utterance pairing: =PoC/voice-mode/gaze/=
+    - [ ] FES-M16's REST delivery: product code in crates/ah-rest-server, after FES-M5 and FES-M13 (both planned); not built here (no Rust builds on m4's disk); the interface it carries is in PoC/voice-mode/gaze/README.md "What FES-M16 would carry"
 
 *** Verification
-    - test_name: vuc_e1_gaze_record_refuses_coordinates
-      description: Records with coordinates or images are refused
+    - test_name: test_vuc_e1_gaze_record_refuses_coordinates
+      file: PoC/voice-mode/gaze/tests/test_gaze_record.py
+      description: vuc_e1_gaze_record_refuses_coordinates. Records with coordinates or images are refused (also unknown fields, out-of-range values, an unresolvable ref)
       threshold: the tests pass (no number); approved 2026-11-22 by Zahary Karadjov (relayed by voice-mgr), as a starting point revisable by evidence in VUC-F1
-      status: pending
-    - test_name: vuc_e1_source_detection_picks_best
-      description: Detection lists the fixture sources and picks the highest quality
+      status: passing 2026-11-22 on m4 (python3 -m unittest, the suite's 5/8/9 tests OK)
+      falsifying_mutation: one fixation threshold changed: 4 replay tests failed
+      allowed_mocks: fixture gaze sources and a fixture ref resolver; justified in the test headers
+    - test_name: test_vuc_e1_source_detection_picks_best
+      file: PoC/voice-mode/gaze/tests/test_source_detection.py
+      description: vuc_e1_source_detection_picks_best. Detection lists the fixture sources and picks the highest quality, honouring [eye_tracking] source and min_anchor_quality
       threshold: the tests pass (no number); approved 2026-11-22 by Zahary Karadjov (relayed by voice-mgr), as a starting point revisable by evidence in VUC-F1
-      status: pending
-    - test_name: vuc_e1_trace_replay
-      description: A replayed trace gives the expected records
+      status: passing 2026-11-22 on m4 (python3 -m unittest, the suite's 5/8/9 tests OK)
+      falsifying_mutation: one fixation threshold changed: 4 replay tests failed
+      allowed_mocks: fixture gaze sources and a fixture ref resolver; justified in the test headers
+    - test_name: test_vuc_e1_trace_replay
+      file: PoC/voice-mode/gaze/tests/test_trace_replay.py
+      description: vuc_e1_trace_replay. A replayed trace gives the expected records, deterministically; edge cases: empty trace, overlap, scrolling, stale calibration, a source lost mid-trace
       threshold: the tests pass (no number); approved 2026-11-22 by Zahary Karadjov (relayed by voice-mgr), as a starting point revisable by evidence in VUC-F1
-      status: pending
+      status: passing 2026-11-22 on m4 (python3 -m unittest, the suite's 5/8/9 tests OK)
+      falsifying_mutation: one fixation threshold changed: 4 replay tests failed
+      allowed_mocks: fixture gaze sources and a fixture ref resolver; justified in the test headers
 
 ** VUC-E2: Dedicated tracker (Tobii-class), on the operator's tracker (by approval) (Eye-Tracking.md)
    :PROPERTIES:
@@ -954,19 +966,19 @@
 
 ** VUC-E5: Apple re-check (Eye-Tracking.md, Q-C5)
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: 
    :complexity: small
    :END:
 
 *** Deliverables
-    - [ ] A document check, no build
+    - [x] A document check, no build: =PoC/voice-mode/gaze/apple-recheck-2026-11-22.md=
 
 *** Verification
-    - test_name: vuc_e5_apple_continuous_gaze_api
-      description: For each current visionOS and iOS release: whether any API gives an app continuous gaze, citing Apple's documentation (yes or no)
+    - test_name: grep -q 'visionOS 27.2.1' PoC/voice-mode/gaze/apple-recheck-2026-11-22.md
+      description: vuc_e5_apple_continuous_gaze_api. For each current visionOS and iOS release (from developer.apple.com/news/releases on 2026-11-22): whether any API gives an app continuous gaze, citing Apple's documentation
       threshold: a yes or no per current visionOS and iOS release, each citing Apple's documentation (no number); approved 2026-11-22 by Zahary Karadjov (relayed by voice-mgr), as a starting point revisable by evidence in VUC-F1
-      status: pending
+      status: passing 2026-11-22 (document check): visionOS 27.2.1 and 27.3 beta 2: no (the system keeps gaze from apps; visionOS 27's Foveated Streaming sends a gaze direction only to entitled streaming provider extensions, never the host app); iOS/iPadOS 27.2.1, 27.3 beta 2, and iOS 18.7.12 / iPadOS 26.7.3 for older devices: yes, ARKit face tracking's lookAtPoint (a face-relative direction the app must project itself, not a screen point)
 
 ** VUC-E6: Source fusion, optional (Eye-Tracking.md, Q-C2 b)
    :PROPERTIES:
