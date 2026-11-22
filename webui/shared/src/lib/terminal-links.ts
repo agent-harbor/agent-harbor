@@ -5,12 +5,13 @@
  * xterm.js terminal-buffer click-to-open overlay (Session-Viewer-UI-Extensions
  * FM4 — the M8 deferral).
  *
- * The server (`ah serve` executor) scans the live PTY byte stream a
- * WebUI-viewed session relays and emits `source=terminal` link spans over the
+ * The recorder's annotation stage reads the vt100 grid of the agent's terminal
+ * and writes `source=terminal` link spans that `ah serve` relays over the
  * existing `/events` stream, each stamped with the PTY byte offset of its line's
- * first byte (`anchor_byte`) plus the absolute vt100 line index and column
- * range (see `crates/ah-recorder/src/link_resolver.rs`'s `TerminalLinkScanner`
- * and `crates/ah-rest-server/src/executor.rs`'s `handle_recorder_connection`).
+ * first byte (`anchor_byte`, when the stream wrote that line) plus the absolute
+ * vt100 line index and column range (see
+ * `crates/ah-recorder/src/annotation_stage.rs`; `ah serve` only relays them in
+ * `crates/ah-rest-server/src/executor.rs`'s `handle_recorder_connection`).
  *
  * This module positions those server-provided spans onto the xterm grid. It
  * performs NO path detection of its own — it only maps spans the executor
