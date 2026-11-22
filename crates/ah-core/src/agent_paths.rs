@@ -153,6 +153,10 @@ pub const ACP_AGENT_FORBIDDEN_ENV_KEYS: &[&str] = &[
     "AH_SOCKET_DIR",
     "AH_TASK_MANAGER_DIRECT_SOCKET",
     crate::task_manager_wire::TASK_MANAGER_DIRECT_SOCKET_DAEMON_PID_FILE_ENV,
+    // The daemon the wrapper's daemon-client route reports to, handed over
+    // past the `AH_HOME` scrub (`crate::task_manager_wire::AcpClientDaemon`).
+    crate::task_manager_wire::ACP_CLIENT_DAEMON_PID_FILE_ENV,
+    crate::task_manager_wire::ACP_CLIENT_DAEMON_CONTROL_SOCK_ENV,
     "AH_TASK_MANAGER_PIPE",
     "AH_TASK_MANAGER_SOCKET",
     // The command supervisor a launch runs under (macOS), named for that one
@@ -648,6 +652,25 @@ pub fn opencode_data_dir_candidates_for_current_env(home: &Path) -> Vec<PathBuf>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The launch's daemon coordinates the ACP wrapper is handed for its
+    /// daemon-client route are the wrapper's, never the delegated agent's:
+    /// `ah agent start` scrubs `AH_HOME` and `AH_DAEMON_*` so an untrusted
+    /// agent cannot name Agent Harbor's state, and the variables that carry
+    /// them past that scrub must not reopen it.
+    ///
+    /// @tag unit
+    /// @spec specs/ACP.md#which-daemon-a-recorded-launch-reports-to
+    #[test]
+    #[serial_test::parallel(env)]
+    fn the_acp_client_daemon_never_reaches_an_acp_agent() {
+        for key in crate::task_manager_wire::AcpClientDaemon::ENV_KEYS {
+            assert!(
+                ACP_AGENT_FORBIDDEN_ENV_KEYS.contains(&key),
+                "{key} must be stripped from ACP agents"
+            );
+        }
+    }
 
     /// The command supervisor's pid, named to the launch it starts on macOS
     /// (`ah_proc_contain::walk::TREE_SIGNAL_SENDER_ENV`), is control-plane

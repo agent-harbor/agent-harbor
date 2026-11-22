@@ -5550,6 +5550,21 @@ fn daemon_spawn_args_for_recording() -> (
     Vec<std::ffi::OsString>,
     Vec<(std::ffi::OsString, std::ffi::OsString)>,
 ) {
+    daemon_spawn_args_for(
+        daemon_pid_file_path_for_recording(),
+        daemon_control_socket_path_for_recording(),
+    )
+}
+
+/// [`daemon_spawn_args_for_recording`] for the daemon at `pid_file` and
+/// `control_sock`.
+fn daemon_spawn_args_for(
+    pid_file: PathBuf,
+    control_sock: PathBuf,
+) -> (
+    Vec<std::ffi::OsString>,
+    Vec<(std::ffi::OsString, std::ffi::OsString)>,
+) {
     let exe = std::env::var_os("AH_BIN")
         .map(PathBuf::from)
         .or_else(|| std::env::current_exe().ok())
@@ -5559,8 +5574,6 @@ fn daemon_spawn_args_for_recording() -> (
         let _ = std::fs::create_dir_all(parent);
     }
 
-    let pid_file = daemon_pid_file_path_for_recording();
-    let control_sock = daemon_control_socket_path_for_recording();
     let task_manager_sock = ah_core::task_manager_wire::task_manager_socket_path();
 
     (
@@ -5608,10 +5621,31 @@ fn daemon_control_socket_path_for_recording() -> PathBuf {
 /// and the other joins it.
 #[must_use]
 pub fn recording_daemon_ensure_options() -> ah_server::client::EnsureDaemonOptions {
-    let (spawn_args, spawn_env) = daemon_spawn_args_for_recording();
+    recording_daemon_ensure_options_at(
+        daemon_pid_file_path_for_recording(),
+        daemon_control_socket_path_for_recording(),
+    )
+}
+
+/// [`recording_daemon_ensure_options`] for a daemon whose coordinates the
+/// caller was handed rather than reads from its own `AH_DAEMON_*`: the Harbor
+/// ACP wrapper of a recorded launch, which runs after `ah agent start` scrubbed
+/// them (`ah_core::task_manager_wire::AcpClientDaemon`).
+///
+/// A daemon that is not running there is started over the spawn route the
+/// session's recorder advertised for the same PID file
+/// (`ah_server::daemon_spawn_route`), so the recorder starts it with its own
+/// environment; `spawn_env` (this process's) is used only where there is no
+/// such route.
+#[must_use]
+pub fn recording_daemon_ensure_options_at(
+    pid_file: PathBuf,
+    control_sock: PathBuf,
+) -> ah_server::client::EnsureDaemonOptions {
+    let (spawn_args, spawn_env) = daemon_spawn_args_for(pid_file.clone(), control_sock.clone());
     ah_server::client::EnsureDaemonOptions {
-        pid_file_path: daemon_pid_file_path_for_recording(),
-        control_sock_path: daemon_control_socket_path_for_recording(),
+        pid_file_path: pid_file,
+        control_sock_path: control_sock,
         spawn_args,
         spawn_env,
         expected_version: None,

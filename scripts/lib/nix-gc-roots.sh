@@ -31,11 +31,25 @@
 # `systemd-run -p PrivateTmp=yes`, `nix-store --delete` took a rooted path; run
 # outside it, the same delete was refused.
 
+# A CI job can keep its outputs rooted across steps by exporting
+# AH_NIX_JOB_GC_ROOTS_DIR: an existing directory under the checkout that the job
+# created and removes in its last step. The roots then outlive the recipe. The
+# macOS release job needs this: "Build Electron App" and "Package CLI tarball"
+# both stage `onnxruntime-portable`, and in dry run 44885723023 an auto-GC took
+# the first step's output once its recipe exited, so the second rebuilt the same
+# derivation for 38 minutes. The same directory rules apply as for the scratch
+# directory below, so a value the daemon may not resolve is refused, not used.
+
 # Create the roots directory and arrange its removal when this shell exits. Not
 # for a subshell: its EXIT trap would remove the roots when the subshell ends, and
-# `$(...)` around a later `ah_nix_build_rooted` runs in one.
+# `$(...)` around a later `ah_nix_build_rooted` runs in one. With
+# AH_NIX_JOB_GC_ROOTS_DIR set, use that directory and leave its removal to the job.
 ah_nix_gc_roots_begin() {
   local tree parent
+  if [[ -n "${AH_NIX_JOB_GC_ROOTS_DIR:-}" ]]; then
+    ah_nix_gc_roots_use_job_dir "$AH_NIX_JOB_GC_ROOTS_DIR"
+    return
+  fi
   # This tree: not $PWD, which a caller may have moved, and not TMPDIR, which may
   # be private to the service running the build (see above). `target/` is ignored
   # by Git, and canonical here because `mkdir -p` accepts a symlinked `target`.
@@ -44,6 +58,32 @@ ah_nix_gc_roots_begin() {
   parent="$(cd "$tree/target" && pwd -P)" || return 1
   AH_NIX_GC_ROOTS_DIR="$(mktemp -d "${parent}/ah-nix-gc-roots.XXXXXX")" || return 1
   trap 'rm -rf -- "$AH_NIX_GC_ROOTS_DIR"' EXIT
+}
+
+# Validate a job-scoped roots directory and select it. It must be absolute,
+# existing and canonical (no symlink anywhere in it, as for the scratch
+# directory), and outside TMPDIR, which a runner service may keep private from
+# the Nix daemon (see the header).
+ah_nix_gc_roots_use_job_dir() {
+  local dir="$1" canonical tmp
+  if [[ "$dir" != /* || ! -d "$dir" ]]; then
+    echo "AH_NIX_JOB_GC_ROOTS_DIR must be an existing absolute directory: $dir" >&2
+    return 1
+  fi
+  canonical="$(cd "$dir" && pwd -P)" || return 1
+  if [[ "$canonical" != "${dir%/}" ]]; then
+    echo "AH_NIX_JOB_GC_ROOTS_DIR must be canonical (no symlinks): $dir resolves to $canonical" >&2
+    return 1
+  fi
+  for tmp in "${TMPDIR:-}" /tmp /private/tmp /var/tmp; do
+    [[ -n "$tmp" && -d "$tmp" ]] || continue
+    tmp="$(cd "$tmp" && pwd -P)" || continue
+    if [[ "$canonical" == "$tmp" || "$canonical" == "$tmp"/* ]]; then
+      echo "AH_NIX_JOB_GC_ROOTS_DIR must not be under $tmp, which the Nix daemon may not see: $dir" >&2
+      return 1
+    fi
+  done
+  AH_NIX_GC_ROOTS_DIR="$canonical"
 }
 
 # ah_nix_build_rooted <root-name> <nix build argument>...
