@@ -546,22 +546,110 @@ const SQLITE_PLAINTEXT_HEADER: &[u8; 16] = b"SQLite format 3\0";
 /// Whether `path` is a plaintext SQLite database: a file whose header is the
 /// plain SQLite magic. A missing or empty file is not (a keyed open creates it
 /// encrypted), and neither is a SQLCipher file.
+///
+/// The header is read through a descriptor this process keeps open (see
+/// [`database_header_descriptors`]): this runs while connections of this
+/// process already have the file open (a second `Database` over the daemon's
+/// file, the daemon's own startup checks), and closing any descriptor of the
+/// file would release their locks.
 pub fn sqlite_file_is_plaintext(path: &Path) -> std::io::Result<bool> {
-    use std::io::Read as _;
-    let mut file = match std::fs::File::open(path) {
-        Ok(file) => file,
+    let mut header = [0u8; 16];
+    let read = match database_header_descriptors::read_header(path, &mut header) {
+        Ok(read) => read,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(error) => return Err(error),
     };
-    let mut header = [0u8; 16];
-    let mut read = 0;
-    while read < header.len() {
-        match file.read(&mut header[read..])? {
-            0 => break,
-            n => read += n,
-        }
-    }
     Ok(read == header.len() && &header == SQLITE_PLAINTEXT_HEADER)
+}
+
+/// Reading a database file's header without releasing SQLite's locks on it.
+///
+/// SQLite locks a database file with POSIX advisory (`fcntl`) locks, and POSIX
+/// releases every lock a process holds on a file when the process closes ANY
+/// descriptor of that file, not only the descriptor the lock was taken
+/// through. SQLite itself never closes a descriptor of a file it holds locks
+/// on, but it cannot see descriptors opened outside it. A header check that
+/// opened the file and closed it again therefore silently dropped the locks of
+/// every connection this process had open: the daemon kept writing, while the
+/// next process to close a connection of its own (an `ah` command reading the
+/// local catalog) found no other holder, checkpointed, and deleted the
+/// write-ahead log and the shared-memory index the daemon was still using.
+/// What the daemon wrote afterwards went into an unlinked file no other
+/// process could read (a task and its execution contract, in the case that
+/// found this). See <https://www.sqlite.org/howtocorrupt.html#_posix_advisory_locks_canceled_by_a_separate_thread_doing_close_>
+/// and <https://pubs.opengroup.org/onlinepubs/9799919799/functions/fcntl.html>.
+///
+/// So the descriptor a header is read through is kept open, one per file, as
+/// SQLite keeps its own. A kept descriptor is closed only once its file has no
+/// name left (`st_nlink == 0`), when no connection can open it again.
+/// Windows locks belong to a handle, so there a descriptor is closed as usual.
+mod database_header_descriptors {
+    use std::fs::File;
+    use std::path::Path;
+
+    /// Read up to `header.len()` bytes from the start of the file at `path`
+    /// into `header`, returning how many were read (fewer at end of file).
+    #[cfg(unix)]
+    pub(super) fn read_header(path: &Path, header: &mut [u8]) -> std::io::Result<usize> {
+        use std::os::unix::fs::MetadataExt as _;
+        use std::sync::{Mutex, OnceLock};
+
+        /// A file's identity: its (device, inode).
+        type FileIdentity = (u64, u64);
+        /// The descriptors kept open, each with its file's identity.
+        type KeptDescriptors = Mutex<Vec<(FileIdentity, File)>>;
+        static KEPT: OnceLock<KeptDescriptors> = OnceLock::new();
+
+        let named = std::fs::metadata(path)?;
+        let identity = (named.dev(), named.ino());
+        let mut kept = KEPT
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Files that have no name left can no longer be opened by anyone;
+        // their descriptors are the only ones that may be closed.
+        kept.retain(|(_, file)| file.metadata().is_ok_and(|metadata| metadata.nlink() > 0));
+        if let Some((_, file)) = kept.iter().find(|(kept, _)| *kept == identity) {
+            return read_at_start(file, header);
+        }
+        let file = File::open(path)?;
+        // The path may name another file by now; key the descriptor by the
+        // file it actually opened.
+        let opened = file.metadata()?;
+        let read = read_at_start(&file, header);
+        kept.push(((opened.dev(), opened.ino()), file));
+        read
+    }
+
+    #[cfg(not(unix))]
+    pub(super) fn read_header(path: &Path, header: &mut [u8]) -> std::io::Result<usize> {
+        use std::io::Read as _;
+        let mut file = File::open(path)?;
+        let mut read = 0;
+        while read < header.len() {
+            match file.read(&mut header[read..])? {
+                0 => break,
+                n => read += n,
+            }
+        }
+        Ok(read)
+    }
+
+    /// Read from offset 0 without moving a shared descriptor's position.
+    #[cfg(unix)]
+    fn read_at_start(file: &File, header: &mut [u8]) -> std::io::Result<usize> {
+        use std::os::unix::fs::FileExt as _;
+        let mut read = 0;
+        while read < header.len() {
+            match file.read_at(&mut header[read..], read as u64) {
+                Ok(0) => break,
+                Ok(n) => read += n,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(read)
+    }
 }
 
 /// `options` keyed with `key`, when there is one.
@@ -3156,6 +3244,72 @@ mod tests {
         assert_eq!(db.sqlite_file_path().await.expect("file path"), Some(path));
         let memory = Database::open_in_memory().await.expect("open in memory");
         assert_eq!(memory.sqlite_file_path().await.expect("memory path"), None);
+    }
+
+    /// Reading a database's header while a connection of this process has the
+    /// file open leaves that connection's locks in place.
+    ///
+    /// A WAL connection holds a POSIX read lock on the database file's SQLite
+    /// SHARED range for as long as it is open, and that lock is what stops
+    /// another process from checkpointing and deleting the write-ahead log
+    /// under it. POSIX drops every lock a process holds on a file when the
+    /// process closes any descriptor of it, so a header check that opened and
+    /// closed the file let a second process delete the daemon's WAL (and the
+    /// rows written to it) while the daemon kept using it.
+    ///
+    /// The probe is an open-file-description lock query: OFD locks conflict
+    /// with the process's own POSIX locks, so it sees them from inside this
+    /// process. Its descriptor stays open until the end, for the same reason.
+    /// https://man7.org/linux/man-pages/man2/fcntl.2.html (Open file description locks)
+    /// https://www.sqlite.org/lockingv3.html and `os_unix.c` (SHARED_FIRST, SHARED_SIZE)
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_header_check_keeps_the_locks_of_the_processs_open_connections() {
+        use std::os::fd::AsRawFd as _;
+        /// SQLite's SHARED lock range: `PENDING_BYTE + 2`, 510 bytes.
+        const SHARED_FIRST: libc::off_t = 0x4000_0002;
+        const SHARED_SIZE: libc::off_t = 510;
+        fn shared_range_is_locked(probe: &std::fs::File) -> bool {
+            // SAFETY: `flock` is plain data; F_OFD_GETLK only writes into it.
+            let mut query: libc::flock = unsafe { std::mem::zeroed() };
+            query.l_type = libc::F_WRLCK as libc::c_short;
+            query.l_whence = libc::SEEK_SET as libc::c_short;
+            query.l_start = SHARED_FIRST;
+            query.l_len = SHARED_SIZE;
+            // SAFETY: a valid descriptor and a valid `flock` for the query.
+            let status = unsafe { libc::fcntl(probe.as_raw_fd(), libc::F_OFD_GETLK, &mut query) };
+            assert_eq!(
+                status,
+                0,
+                "F_OFD_GETLK: {}",
+                std::io::Error::last_os_error()
+            );
+            query.l_type != libc::F_UNLCK as libc::c_short
+        }
+
+        let directory = tempfile::tempdir().expect("tempdir");
+        let path = directory.path().join("daemon.sqlite");
+        let db = Database::open_sqlite_path(&path, &PoolConfig::default())
+            .await
+            .expect("open a file database");
+        let mut connection = db.pool().acquire().await.expect("a pooled connection");
+        let _: (i64,) = sqlx::query_as("SELECT count(*) FROM sqlite_master")
+            .fetch_one(&mut *connection)
+            .await
+            .expect("a read through the connection");
+        let probe = std::fs::File::open(&path).expect("open the lock probe");
+        assert!(
+            shared_range_is_locked(&probe),
+            "vacuity: the open WAL connection holds its SHARED lock"
+        );
+
+        assert!(sqlite_file_is_plaintext(&path).expect("read the header"));
+        assert!(sqlite_file_is_plaintext(&path).expect("read the header again"));
+        assert!(
+            shared_range_is_locked(&probe),
+            "reading the header released the open connection's lock"
+        );
+        drop(connection);
     }
 
     /// `open_sqlite_read_only` (Account Limits AL4's offline reader) opens the
