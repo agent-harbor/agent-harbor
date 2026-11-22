@@ -141,7 +141,11 @@
 # See --help for the options and their defaults.
 
 set -euo pipefail
-# No `< <(...)` anywhere in this script (see scripts/lib/cargo-target-holders.sh).
+# No `< <(...)` and no here-string (`<<<`) anywhere in this script: a loop walks
+# a listing with ah_split_lines. A here-string is a pipe that this process
+# writes in full before reading it, and when the kernel does not let the pipe
+# hold it all the write blocks for ever -- here, while holding a profile's
+# .cargo-lock. Both are explained in scripts/lib/cargo-target-holders.sh.
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 self="$script_dir/$(basename "${BASH_SOURCE[0]}")"
@@ -442,13 +446,14 @@ if [[ -n "$suite_mode" ]]; then
     # that switches back finds it fresh and writes nothing for it, and only
     # the record keeps it from being pruned while that suite runs.
     new_entries=""
+    profile_list=()
+    ah_split_lines profile_list "$(list_profiles)"
     if [[ -f "$stamp" ]]; then
-      while IFS= read -r profile; do
-        [[ -n "$profile" ]] || continue
+      for profile in "${profile_list[@]}"; do
         new_entries+="$(cd "$target/$profile/.fingerprint" 2>/dev/null &&
           find . -mindepth 2 -maxdepth 2 -newer "$stamp" -printf '%h\n' 2>/dev/null |
           sort -u | awk -v p="$profile" '{ print p, substr($0, 3) }')"$'\n'
-      done <<<"$(list_profiles)"
+      done
     else
       echo "prune-cargo-target-units: no use-stamp for suite $run_id; recording only the previous use of its checkout"
     fi
@@ -458,12 +463,11 @@ if [[ -n "$suite_mode" ]]; then
     # another hash. (A record names thousands of units; nothing here may cost
     # a process per entry, because the suite's time bound covers it.)
     kinds=""
-    while IFS= read -r profile; do
-      [[ -n "$profile" ]] || continue
+    for profile in "${profile_list[@]}"; do
       kinds+="$(cd "$target/$profile/.fingerprint" 2>/dev/null &&
         find . -mindepth 2 -maxdepth 2 -name '*.json' -printf '%h %f\n' 2>/dev/null |
         awk -v p="$profile" '{ print p, substr($1, 3), $2 }')"$'\n'
-    done <<<"$(list_profiles)"
+    done
     printf '%s\n' "$new_entries" >"$record.new-$$"
     kept_entries="$(
       [[ -f "$record" ]] || exit 0
@@ -609,7 +613,7 @@ for stamp in "$suites_dir"/*; do
   fi
 done
 shopt -u nullglob
-[[ -z "$live_stamps" ]] || live_since="$(sort -g <<<"$live_stamps" | sed '/^$/d' | head -1)"
+[[ -z "$live_stamps" ]] || live_since="$(printf '%s' "$live_stamps" | sort -g | sed '/^$/d' | head -1)"
 
 # Records: "<profile> <unit> <epoch> <live 0|1>" for every recorded unit. An
 # entry is used as of its record's mtime, or at its own epoch when a newer
@@ -635,12 +639,15 @@ shopt -u nullglob
 # another way. Returns non-zero when some process may hold everything.
 hold_all=""
 scan_holders() {
-  local pid how path rel prefix desc
+  local pid how path rel prefix desc entry entries=() _rec_a _rec_b _rec_c
   local -A comm_of=() desc_of=()
   : >"$work/held"
   : >"$work/held-inodes"
   hold_all=""
-  while IFS=$'\t' read -r pid how path; do
+  ah_split_lines entries "$(ah_holder_scan "$canonical_target/" "$target/")"
+  for entry in "${entries[@]}"; do
+    ah_split_record "$entry"
+    pid="$_rec_a" how="$_rec_b" path="$_rec_c"
     [[ -n "$pid" ]] || continue
     if [[ "$pid" == ALL ]]; then
       hold_all="$how"
@@ -657,7 +664,7 @@ scan_holders() {
       [[ -z "$rel" ]] || desc_of["$prefix$rel"]="$desc"
       break
     done
-  done <<<"$(ah_holder_scan "$canonical_target/" "$target/")"
+  done
   # The inodes of every held path, in one stat: a running build's argv alone
   # names hundreds of paths.
   if ((${#desc_of[@]})); then
@@ -666,15 +673,15 @@ scan_holders() {
         printf '%s\t%s\n' "$ino" "${desc_of[$path]:-held}"
       done >>"$work/held-inodes"
   fi
-  while IFS= read -r path; do
-    [[ -n "$path" ]] || continue
+  ah_split_lines entries "$(ah_mount_points_under "$canonical_target/" "$target/")"
+  for path in "${entries[@]}"; do
     for prefix in "$canonical_target/" "$target/"; do
       [[ "$path" == "$prefix"* ]] || continue
       rel="${path#"$prefix"}"
       printf '%s\t%s\n' "${rel%/}" "mount point" >>"$work/held"
       break
     done
-  done <<<"$(ah_mount_points_under "$canonical_target/" "$target/")"
+  done
   [[ -z "$hold_all" ]]
 }
 
@@ -712,7 +719,7 @@ fingerprint_graph() {
     # "<unit> 0x<big-endian hex>" per fingerprint, then one printf turns every
     # pair into decimal (bash's printf reads 0x as unsigned 64-bit; awk's
     # doubles cannot hold a u64).
-    mapfile -t pairs <<<"$(find . -mindepth 2 -maxdepth 2 -type f -name '*.json' -printf '%p\0' |
+    ah_split_lines pairs "$(find . -mindepth 2 -maxdepth 2 -type f -name '*.json' -printf '%p\0' |
       sed -z 's/\.json$//' | xargs -0 -r grep -H -E '^[0-9a-f]{16}$' 2>/dev/null |
       sed -E 's#^\./([^/ ]+)/[^:]*:(..)(..)(..)(..)(..)(..)(..)(..)$#\1 0x\9\8\7\6\5\4\3\2#;t;d')"
     [[ -n "${pairs[0]:-}" ]] || exit 0
@@ -900,12 +907,15 @@ age_rule_for_profile() {
   [[ -n "$age_days" ]] || return 0
   live="$(ah_live_cargo_for_target "$target")"
   [[ -n "$live" ]] || return 0
-  read -r lc_pid lc_name lc_how <<<"$live"
+  local fields=()
+  ah_split_words fields "$live"
+  lc_pid="${fields[0]:-}" lc_name="${fields[1]:-}" lc_how="${fields[2]:-}"
   echo "profile $1: age rule deferred: a live cargo uses this target: pid $lc_pid ($lc_name) through its $lc_how"
   max_unused_days=""
 }
-while IFS= read -r profile; do
-  [[ -n "$profile" ]] || continue
+profile_list=()
+ah_split_lines profile_list "$profiles"
+for profile in "${profile_list[@]}"; do
   pdir="$target/$profile"
   # Hold the profile's .cargo-lock while working on it, so that no build
   # starts in it; a build that holds it already defers the profile.
@@ -948,7 +958,9 @@ while IFS= read -r profile; do
     deferred=$((deferred + 1))
     continue
   fi
-  read -r _ _ p_entries p_units <<<"$(grep '^TOTAL' "$work/plan" | tr '\t' ' ')"
+  plan_fields=()
+  ah_split_words plan_fields "$(grep '^TOTAL' "$work/plan")"
+  p_entries="${plan_fields[2]:-}" p_units="${plan_fields[3]:-}"
   if ((total_kib > cap_kib)); then
     over="over the cap"
   else
@@ -957,7 +969,8 @@ while IFS= read -r profile; do
   echo "profile $profile: $(gib "$total_kib") in ${p_entries:-0} entries, ${p_units:-0} units and caches, $over"
   awk -F'\t' '$1 == "PRUNE" { print "prune  " $2 }' "$work/plan"
   awk -F'\t' '$1 == "KEEP" { n[$2]++ } END { for (r in n) printf "  kept %d (%s)\n", n[r], r }' "$work/plan"
-  read -r _ pruned pruned_kib <<<"$(grep '^SUM' "$work/plan" | tr '\t' ' ')"
+  ah_split_words plan_fields "$(grep '^SUM' "$work/plan")"
+  pruned="${plan_fields[1]:-}" pruned_kib="${plan_fields[2]:-}"
   if [[ -n "$report_file" ]] && ((${pruned:-0} > 0)); then
     printf 'prune\t%s\t%s\t%s\t%s\n' "${target##*/}" "$profile" "$pruned" "${pruned_kib:-0}" >>"$report_file"
   fi
@@ -990,7 +1003,7 @@ while IFS= read -r profile; do
   [[ -z "$lock_fd" ]] || exec {lock_fd}>&-
   pruned_total=$((pruned_total + ${pruned:-0}))
   pruned_total_kib=$((pruned_total_kib + ${pruned_kib:-0}))
-done <<<"$profiles"
+done
 
 verb="pruned"
 ((dry_run)) && verb="would prune"

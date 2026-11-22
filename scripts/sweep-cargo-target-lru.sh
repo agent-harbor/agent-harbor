@@ -120,7 +120,15 @@ set -euo pipefail
 # corrupts its heap and aborts, about one run in ten, when a `while read` loop
 # fed by a process substitution runs external commands while the substituted
 # process is still alive -- `scan_flocks` and scripts/sweep-cargo-target.sh
-# both hit it. Command substitutions into here-strings do not.
+# both hit it.
+#
+# And no here-string (`<<<`) or here-document carrying a listing either: a
+# loop walks one with ah_split_lines, which does no I/O. Bash writes such a
+# text into a pipe that the same process reads only afterwards, so a text
+# larger than the kernel lets that pipe hold blocks the writer for ever --
+# with this sweep's lock held. That hung a sweep on m3 for six days
+# (2026-11-15..21); scripts/lib/cargo-target-holders.sh, at ah_split_lines,
+# has the mechanism and the evidence.
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 self="$script_dir/$(basename "${BASH_SOURCE[0]}")"
@@ -393,7 +401,9 @@ size_cache="$state_dir/sizes"
 
 # ── Volume ────────────────────────────────────────────────────────────────
 # POSIX `df -P`: 1024-byte blocks; fields 2/3/4 are size/used/available.
-read -r vol_total_kib vol_used_kib vol_free_kib <<<"$(df -Pk "$target_root" | awk 'NR == 2 { print $2, $3, $4 }')"
+df_fields=()
+ah_split_words df_fields "$(df -Pk "$target_root" | awk 'NR == 2 { print $2, $3, $4 }')"
+vol_total_kib="${df_fields[0]:-}" vol_used_kib="${df_fields[1]:-}" vol_free_kib="${df_fields[2]:-}"
 if [[ -n "$assume_free_gb" ]]; then
   vol_free_kib=$((assume_free_gb * 1024 * 1024))
 fi
@@ -588,23 +598,25 @@ note_path() {
 }
 
 scan_processes() {
-  local pid how path
-  while IFS=$'\t' read -r pid how path; do
-    [[ -n "$pid" ]] || continue
-    if [[ "$pid" == ALL ]]; then
-      hold_all="$how"
+  local entry entries=() _rec_a _rec_b _rec_c
+  ah_split_lines entries "$(ah_holder_scan "$canonical_root/" "$target_root/")"
+  for entry in "${entries[@]}"; do
+    ah_split_record "$entry"
+    [[ -n "$_rec_a" ]] || continue
+    if [[ "$_rec_a" == ALL ]]; then
+      hold_all="$_rec_b"
       continue
     fi
-    note_path "$pid" "$how" "$path"
-  done <<<"$(ah_holder_scan "$canonical_root/" "$target_root/")"
+    note_path "$_rec_a" "$_rec_b" "$_rec_c"
+  done
   return 0
 }
 
 # A mount point at or below a dir (ah_mount_points_under).
 scan_mounts() {
-  local mp prefix rest id
-  while IFS= read -r mp; do
-    [[ -n "$mp" ]] || continue
+  local mp prefix rest id mps=()
+  ah_split_lines mps "$(ah_mount_points_under "$canonical_root/" "$target_root/")"
+  for mp in "${mps[@]}"; do
     for prefix in "$canonical_root/" "$target_root/"; do
       [[ "$mp" == "$prefix"?* ]] || continue
       rest="${mp#"$prefix"}"
@@ -613,22 +625,22 @@ scan_mounts() {
       [[ -n "${held_by[$id]:-}" ]] || held_by[$id]="mount point ${rest%/}"
       break
     done
-  done <<<"$(ah_mount_points_under "$canonical_root/" "$target_root/")"
+  done
   return 0
 }
 
 # A `.cargo-lock` someone holds.
 scan_flocks() {
-  local id lock
+  local id lock locks=()
   for id in "${!is_dir[@]}"; do
     [[ -d "$target_root/$id" ]] || continue
-    while IFS= read -r lock; do
-      [[ -n "$lock" ]] || continue
+    ah_split_lines locks "$(find "$target_root/$id" -xdev -maxdepth 3 -name .cargo-lock -type f 2>/dev/null)"
+    for lock in "${locks[@]}"; do
       if ah_flock_is_held "$lock"; then
         [[ -n "${held_by[$id]:-}" ]] || held_by[$id]="flock on ${lock#"$target_root/$id/"}"
         break
       fi
-    done <<<"$(find "$target_root/$id" -xdev -maxdepth 3 -name .cargo-lock -type f 2>/dev/null)"
+    done
   done
   return 0
 }
@@ -645,9 +657,14 @@ for id in "${!is_dir[@]}"; do
   dirs_of_wid[${BASH_REMATCH[1]}]+="$id"$'\n'
 done
 scan_checkout_processes() {
-  local pid cwd path wid id
+  local pid cwd path wid id entry entries=() ids_of_wid=() _rec_a _rec_b _rec_c
   ((${#dirs_of_wid[@]})) || return 0
-  while IFS=$'\t' read -r pid cwd; do
+  ah_split_lines entries "$(ah_process_cwds)"
+  for entry in "${entries[@]}"; do
+    # `<pid> TAB <cwd>`: the cwd keeps any tab in it, as `read -r pid cwd` did.
+    ah_split_record "$entry"
+    pid="$_rec_a"
+    cwd="$_rec_b${_rec_c:+$'\t'$_rec_c}"
     [[ -n "$pid" ]] || continue
     if [[ "$pid" == ALL ]]; then
       hold_all="$cwd"
@@ -665,14 +682,15 @@ scan_checkout_processes() {
       # The caller's own tree is excluded only on a match: with lsof each
       # check costs a ps per ancestor, and most cwds match nothing.
       if [[ -n "${dirs_of_wid[$wid]:-}" ]] && ! ah_holder_is_ours "$pid"; then
-        while IFS= read -r id; do
-          [[ -n "$id" && -z "${held_by[$id]:-}" ]] || continue
+        ah_split_lines ids_of_wid "${dirs_of_wid[$wid]}"
+        for id in "${ids_of_wid[@]}"; do
+          [[ -z "${held_by[$id]:-}" ]] || continue
           held_by[$id]="checkout $path in use: pid $pid ($(ah_holder_comm "$pid")) cwd"
-        done <<<"${dirs_of_wid[$wid]}"
+        done
       fi
       path="${path%/*}"
     done
-  done <<<"$(ah_process_cwds)"
+  done
   return 0
 }
 # Git activity is read once per run: it moves in hours, not seconds.
@@ -748,7 +766,13 @@ kept_recent=0
 kept_unneeded=0
 planned_stale=0
 report=()
-while read -r lw id; do
+ranked=()
+ah_split_lines ranked "$(for id in "${ids[@]:-}"; do [[ -n "$id" ]] && printf '%s %s\n' "${last_write[$id]}" "$id"; done | sort -n)"
+for entry in "${ranked[@]}"; do
+  # `<last write> <id>`; an id may contain spaces.
+  lw="${entry%% *}"
+  id="${entry#"$lw"}"
+  id="${id# }"
   [[ -n "$id" ]] || continue
   kib="${size_kib[$id]}"
   age_h=$(((now - lw) / 3600))
@@ -774,7 +798,7 @@ while read -r lw id; do
     planned+=("$id")
     planned_kib=$((planned_kib + kib))
   fi
-done <<<"$(for id in "${ids[@]:-}"; do [[ -n "$id" ]] && printf '%s %s\n' "${last_write[$id]}" "$id"; done | sort -n)"
+done
 
 printf '%s\n' "${report[@]:-}" | sed '/^$/d'
 
