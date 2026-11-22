@@ -26,11 +26,42 @@
     204 s before it fails), besides the eight model and arena tests of the
     related record below.
 
-  The names of the =ah-rest-server= and =ah-cli --lib= tests were not kept
-  with this record; they are the failures of
+  The failing tests of =ah-rest-server= (lib) and =ah-cli --lib=, from
   =just test-rust-package-focused ah-rest-server --no-fail-fast= and
-  =just test-rust-package-focused ah-cli --no-fail-fast -E 'kind(lib)'= on that
-  commit.
+  =... ah-cli --no-fail-fast -E 'kind(lib)'= on the CLK2 tree (a merge of
+  =origin/agents= 347dcb10d8), 2026-11-22. Each was then run alone on
+  =origin/agents= 231089187b, which is 382 commits further on:
+
+  =ah-rest-server= (7 of 2138; still failing on 231089187b: the first four):
+
+  - =branch_maintenance_catalog::tests::default_dependencies_branch_maintenance_service_uses_db_catalog=
+  - =dependencies::tests::read_only_dependencies_do_not_start_executor_or_task_controller=
+  - =dependencies::tests::read_only_file_backed_dependencies_do_not_start_executor_or_layer4_commands=
+  - =executor::tests::a_resumed_session_relaunches_under_its_tasks_stored_launch_envelope=
+  - =handlers::sessions::tests::test_ni_od6_a_parent_in_another_team_is_told_nothing=
+    (500 on =DELETE a-child as team A=; passes on 231089187b, cause not found)
+  - =server::tests::server_new_owns_and_aborts_dependency_tasks_on_drop=
+    (passes on 231089187b: 25c7b40994 expects the wait-state backfill's dependency task)
+  - =spawn_audit::tests::every_server_spawn_is_scrubbed_or_explained=
+    (passes on 231089187b: 6ada38bef7 scrubs the branch-review git spawn)
+
+  =ah-cli --lib= (12 of 4366; the five panics still fail on 231089187b, the
+  seven stack overflows pass there):
+
+  - =agent::remote_llm_proxy::tests::credential_shim::m1_prime_is_substituted_off_linux_and_outside_the_measured_versions=
+  - =attach_chrome::tests::palette_lists_the_rows_it_is_given=
+  - =credentials::status::tests::the_single_account_view_breaks_the_credentials_down=
+  - =server::in_vm_local_services::tests::native_session_replay_accepts_grok_uuid_v7_and_rejects_unproven_path=
+  - =vm::recipe::tests::production_derived_layer4_dockerfile_obeys_starting_point_layer_budget=
+  - stack overflow of the 2 MiB test thread, which a parse of the whole =ah=
+    command tree needs about 2 MiB of in a debug build
+    (=ah_cli::on_ah_main_stack=): =enroll::tests::bootstrap_token_file_is_read_trimmed_and_exclusive=
+    and =login::enrollment::tests::test_login_m6_{api_key_file_is_only_a_sign_in,logout_enrollment_parses,plain_login_parses_as_before,subcommands_parse,unattended_form_parses,unattended_form_refuses_sign_in_flags}=;
+    =origin/agents= parses them through =try_parse_on_ah_main_stack=.
+
+  =ah-tui= =status_row_version_popup::the_replay_popup_reads_the_recorded_agent_version=
+  overflows the 2 MiB test thread the same way on the CLK2 tree and passes on
+  231089187b, which runs its body on =run_on_entrypoint_stack=.
 
 * Expected
 
