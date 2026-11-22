@@ -126,6 +126,28 @@ AH_CMD=(env -u AH_WEBUI_DIR -u RUST_LOG -u AH_LOG_FILE
 # Everything a failure needs to be diagnosed from the job log alone: what the
 # server printed, its own log files, and whether it is still running and on
 # what (lsof; `sample` where it exists, i.e. on macOS).
+# Run a diagnostic command for at most N seconds, then kill it. The diagnostics
+# below inspect a server that is already known to be stuck, and `lsof` and
+# `sample` can block on exactly such a process. This one did: the check's failure
+# path ran for an hour instead of ending in a minute (release dry run 45014008381,
+# macOS). Plain bash, because macOS has no `timeout` unless coreutils is on PATH.
+bounded() {
+  local secs="$1"
+  shift
+  "$@" &
+  local pid=$!
+  (
+    sleep "${secs}"
+    kill -9 "${pid}" 2>/dev/null
+  ) >/dev/null 2>&1 &
+  local watchdog=$!
+  local rc=0
+  wait "${pid}" 2>/dev/null || rc=$?
+  kill "${watchdog}" 2>/dev/null || true
+  wait "${watchdog}" 2>/dev/null || true
+  return "${rc}"
+}
+
 show_server_diagnostics() {
   echo "--- server stdout/stderr ---" >&2
   cat "${STDOUT_FILE}" >&2 2>/dev/null || true
@@ -138,14 +160,14 @@ show_server_diagnostics() {
   [ "${found}" -eq 1 ] || echo "--- no server log file was written under ${TEST_HOME} ---" >&2
   if [ -n "${WEBUI_PID}" ] && kill -0 "${WEBUI_PID}" 2>/dev/null; then
     echo "--- server process ${WEBUI_PID} is still running ---" >&2
-    ps -o pid,ppid,stat,etime,command -p "${WEBUI_PID}" >&2 2>/dev/null || true
+    bounded 10 ps -o pid,ppid,stat,etime,command -p "${WEBUI_PID}" >&2 2>/dev/null || true
     if command -v lsof >/dev/null 2>&1; then
       echo "--- open files and sockets (lsof, first 60 lines) ---" >&2
-      lsof -n -P -p "${WEBUI_PID}" 2>/dev/null | head -60 >&2 || true
+      bounded 20 lsof -n -P -p "${WEBUI_PID}" 2>/dev/null | head -60 >&2 || true
     fi
     if command -v sample >/dev/null 2>&1; then
       echo "--- thread stacks (sample, 2 s) ---" >&2
-      sample "${WEBUI_PID}" 2 2>&1 | head -120 >&2 || true
+      bounded 30 sample "${WEBUI_PID}" 2 2>&1 | head -120 >&2 || true
     fi
   fi
 }
