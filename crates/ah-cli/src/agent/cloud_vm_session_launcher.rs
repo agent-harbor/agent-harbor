@@ -1276,6 +1276,10 @@ impl CloudOrchestrator for AsyncSafeCloudOrchestratorDrop {
         self.inner().cloud_id()
     }
 
+    fn as_aws_ec2(&self) -> Option<&ah_cloud_vm::aws::AwsEc2Orchestrator> {
+        self.inner().as_aws_ec2()
+    }
+
     fn create_vm_with_bootstrap(
         &self,
         opts: &VmCreateOptions,

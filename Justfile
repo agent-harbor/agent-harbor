@@ -1211,6 +1211,27 @@ test-nsp10-plain-ami-bundle-fallback *args:
       bash -c '. "$0"; unset LD_PRELOAD; export AH_NSP7_VM_GATE=1; exec just test-rust-package-focused ah-reprobuild-cache -j 1 --test nsp10_plain_ami_bundle_fallback "${@:1}"' \
       "$env_file" "$@"
 
+# NSP10 (CVA-AREQ3): an AWS session whose account and region hold no session
+# image runs on the plain base image, through both REST routes
+# (crates/ah-cli/tests/nsp10_plain_ami_fallback.rs). Against a recording EC2
+# endpoint, a locally started `ah server start` launches Canonical's Ubuntu
+# 24.04 image; a local QEMU/KVM VM booted from that launch's user data stands
+# in for the instance, is provisioned over pinned SSH, enrolls and runs the
+# session's agent; the negative controls run first. Needs /dev/kvm, QEMU,
+# cloud-localds and the cloud image (~600 MB, cached under the target
+# directory's tmp/nsp7, or AH_NSP7_BASE_IMAGE). Runs in a transient user
+# service like test-nsp7-bundle-delivery; pass a test name to run one.
+[positional-arguments]
+test-nsp10-plain-ami-fallback *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    env_file="$(mktemp)"
+    trap 'rm -f "$env_file"' EXIT
+    export -p | grep -v -e ' LD_PRELOAD=' >"$env_file"
+    systemd-run --user --pipe --wait --quiet --collect --working-directory="{{root-dir}}" \
+      bash -c '. "$0"; unset LD_PRELOAD; export AH_NSP7_VM_GATE=1; exec just test-rust-package-focused ah-cli -j 1 --test nsp10_plain_ami_fallback "${@:1}"' \
+      "$env_file" "$@"
+
 # Fleet-Connect M13: the two-machine acceptance gate.
 #
 # Runs the whole story on real components — a real server, two real per-user

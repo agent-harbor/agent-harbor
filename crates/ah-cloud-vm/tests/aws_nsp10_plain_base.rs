@@ -194,6 +194,7 @@ fn test_plain_base_launch_requests_the_declared_image_with_only_ssh_access() {
             &tags,
             Some("op-nsp10"),
             &AwsLaunchOptions::default(),
+            false,
         )
         .expect("the plain base launch");
     assert_eq!(launched.instance_id, "i-0nsp10plain");
@@ -257,6 +258,32 @@ fn test_plain_base_launch_requests_the_declared_image_with_only_ssh_access() {
         !user_data.contains("ah-bootstrap") && !user_data.contains("enrollment"),
         "no enrollment payload: {user_data}"
     );
+    assert!(
+        !run.contains_key("InstanceInitiatedShutdownBehavior"),
+        "a delivery whose builds run over SSH keeps EC2's default: {run:?}"
+    );
+
+    // A session that runs on the instance terminates it on a guest-initiated
+    // shutdown, as a session image's launch does (the in-guest TTL backup).
+    let server = start_ec2(false);
+    let orch = orchestrator(&server);
+    orch.launch_plain_base(
+        &vm(),
+        &host_access,
+        &tags,
+        Some("op-nsp10-session"),
+        &AwsLaunchOptions::default(),
+        true,
+    )
+    .expect("the plain base session launch");
+    let runs = requests_for(&server.captured(), "RunInstances");
+    assert_eq!(runs.len(), 1);
+    assert_eq!(
+        runs[0].get("InstanceInitiatedShutdownBehavior").map(String::as_str),
+        Some("terminate"),
+        "{:?}",
+        runs[0]
+    );
 
     // Oversize access: refused before any EC2 request.
     let server = start_ec2(false);
@@ -268,6 +295,7 @@ fn test_plain_base_launch_requests_the_declared_image_with_only_ssh_access() {
             &tags,
             None,
             &AwsLaunchOptions::default(),
+            false,
         )
         .expect_err("an oversize document is refused");
     assert!(err.to_string().contains("in-band limit"), "{err}");

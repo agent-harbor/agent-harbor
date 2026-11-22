@@ -17,6 +17,11 @@
 //! - `shard_split_cutover_fences_old_epoch`
 //! - `lease_expiry_uses_db_time_not_host_clock`
 //! - `weak_idempotency_adapter_uses_deterministic_name`
+//!
+//! and `create_outliving_its_claim_keeps_it` (the worker renews a running
+//! op's claim, so an AWS create on the plain base image, which can run
+//! longer than the claim, is never re-run by a peer; the mock's create
+//! sleeps to model it).
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -72,6 +77,10 @@ struct IdempotentMockCloud {
     lose_response: Mutex<bool>,
     /// `native_token` advertised by the descriptor.
     native: bool,
+    /// How long `create_vm_with_idempotency` takes, to model a create that
+    /// outlasts its op's claim (an AWS create provisioning a plain base
+    /// instance over SSH).
+    create_delay: Mutex<std::time::Duration>,
 }
 
 impl IdempotentMockCloud {
@@ -84,6 +93,7 @@ impl IdempotentMockCloud {
             next_id: Mutex::new(1),
             lose_response: Mutex::new(false),
             native,
+            create_delay: Mutex::new(std::time::Duration::ZERO),
         })
     }
 
@@ -97,6 +107,10 @@ impl IdempotentMockCloud {
 
     fn set_lose_response(&self, v: bool) {
         *self.lose_response.lock().unwrap() = v;
+    }
+
+    fn set_create_delay(&self, delay: std::time::Duration) {
+        *self.create_delay.lock().unwrap() = delay;
     }
 }
 
@@ -188,6 +202,9 @@ impl CloudOrchestrator for IdempotentMockCloud {
             // per-launch name) — a retry collides on this key.
             format!("name:{}", opts.name.unwrap_or("unnamed"))
         };
+
+        let delay = *self.create_delay.lock().unwrap();
+        std::thread::sleep(delay);
 
         // Provider idempotency: a repeat with the same key returns the SAME vm.
         if let Some(existing) = self.by_token.lock().unwrap().get(&key).cloned() {
@@ -591,6 +608,77 @@ async fn stale_owner_create_is_provider_noop() {
         "exactly ONE VM exists; the provider token made the second create a no-op"
     );
     assert_eq!(mock.created_count(), 1, "no second provision happened");
+}
+
+/// A create that runs longer than its op's claim keeps the claim: the worker
+/// renews it while the create runs, so a second replica polling the queue
+/// throughout never reclaims and re-runs the op, and the op ends `succeeded`
+/// under the first worker with one VM. Without the renewal the peer takes
+/// the op once the first deadline passes (the claim is 3 s, the create 7 s).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn create_outliving_its_claim_keeps_it() {
+    let (_db, pool) = fresh_pool().await;
+    let store = LeaseStore::new(&pool);
+    let ops = OperationsStore::new(&pool);
+    let mock = IdempotentMockCloud::new("aws-ec2", true);
+    mock.set_create_delay(std::time::Duration::from_secs(7));
+    let mut orchs: BTreeMap<String, Arc<dyn CloudOrchestrator>> = BTreeMap::new();
+    orchs.insert("aws-ec2".to_string(), mock.clone());
+
+    let lease_id = "lease-long-create";
+    store
+        .intend(&ah_local_db::IntendParams {
+            lease_id: lease_id.to_string(),
+            org_id: "tenant-1".to_string(),
+            team_id: None,
+            orchestrator: "aws-ec2".to_string(),
+            lease_kind: ah_local_db::LeaseKind::SessionInstance,
+            session_id: Some("long-create-vm".to_string()),
+            session_group_id: None,
+            shard_id: None,
+            region: None,
+            attributes: None,
+            expires_at: None,
+        })
+        .await
+        .unwrap();
+    let op_id = "op-long-create";
+    ops.enqueue(&EnqueueOp {
+        identity: tuple("org-1:session:0", 1, op_id),
+        lease_id: Some(lease_id.to_string()),
+        op_type: "create".to_string(),
+        payload: None,
+    })
+    .await
+    .unwrap();
+
+    let worker = {
+        let pool = pool.clone();
+        let orchs = orchs.clone();
+        tokio::spawn(async move {
+            operations_worker::drain_once_with_claim_ttl(&pool, &orchs, "node-a", "deploy-test", 3)
+                .await
+        })
+    };
+    // The second replica polls for the whole create, well past the 3 s claim.
+    let mut polls = 0;
+    while !worker.is_finished() {
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        if let Some(stolen) = ops.claim_next("node-b", 3).await.unwrap() {
+            panic!(
+                "a peer re-claimed {} while node-a was still running it (poll {polls})",
+                stolen.operation_id
+            );
+        }
+        polls += 1;
+    }
+    assert_eq!(worker.await.unwrap(), 1, "node-a processed the op");
+    assert!(
+        polls >= 20,
+        "the peer polled through the create ({polls} polls)"
+    );
+    assert_eq!(ops.state_of(op_id).await.unwrap(), Some(OpState::Succeeded));
+    assert_eq!(mock.created_count(), 1, "exactly one provider create");
 }
 
 /// A provider create succeeds but the HTTP response is lost; the op goes
