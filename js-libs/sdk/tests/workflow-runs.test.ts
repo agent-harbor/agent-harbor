@@ -219,6 +219,54 @@ describe('starting a workflow run', () => {
     });
   });
 
+  it('names the agent its session nodes launch only when asked to, and validates a computed prompt', async () => {
+    const { sdk, calls } = sdkWith(() => json({ disposition: 'created', ...view('running') }, 201));
+    const RENDERED = {
+      id: 'r',
+      schemaVersion: 1,
+      assets: [{ path: 'step.sh', digest: sha256(SCRIPT) }],
+      body: {
+        kind: 'sequence',
+        id: 'main',
+        steps: [
+          {
+            kind: 'script',
+            id: 'render',
+            asset: 'step.sh',
+            outputSchema: { type: 'object', properties: { prompt: { type: 'string' } } },
+          },
+          {
+            kind: 'session',
+            id: 'work',
+            role: 'implementation',
+            prompt: { op: 'ref', path: 'render.prompt' },
+          },
+        ],
+      },
+    };
+    await sdk.startWorkflowRun(
+      { definition: RENDERED, assets: { 'step.sh': SCRIPT } },
+      { key: 'campaign', agent: 'codex' },
+    );
+    const [post] = nonDiscovery(calls);
+    expect((post!.body as { agent?: string }).agent).toBe('codex');
+    expect((post!.body as { definition: unknown }).definition).toEqual(RENDERED);
+    // A computed prompt that is not a string is refused before anything is sent.
+    const mistyped = structuredClone(RENDERED);
+    (mistyped.body.steps[1] as { prompt: unknown }).prompt = {
+      op: 'length',
+      arg: { op: 'ref', path: 'render.prompt' },
+    };
+    const refused = await sdk
+      .startWorkflowRun({ definition: mistyped, assets: { 'step.sh': SCRIPT } }, { key: 'bad' })
+      .catch((caught: unknown) => caught);
+    expect(refused).toBeInstanceOf(WorkflowDefinitionRejected);
+    expect((refused as WorkflowDefinitionRejected).diagnostics.map(d => [d.code, d.field])).toEqual(
+      [['type_mismatch', 'body.steps[1].prompt']],
+    );
+    expect(nonDiscovery(calls)).toHaveLength(1);
+  });
+
   it('refuses asset bytes that are not UTF-8', async () => {
     const { sdk, calls } = sdkWith(() => json({}));
     await expect(

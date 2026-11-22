@@ -1,0 +1,123 @@
+{
+  "context": {
+    "assets": {
+      "render.js": "const fs = require('fs');\nfs.writeFileSync(process.env.AH_OPERATION_OUTPUT, JSON.stringify({ prompt: 'Review round 2.' }));\n"
+    }
+  },
+  "definition": {
+    "assets": [
+      {
+        "digest": "sha256:085f59bfd27655789dc9408b7a9f986b6314142827bd3722e1bf3eaebda32072",
+        "path": "render.js"
+      }
+    ],
+    "body": {
+      "body": {
+        "id": "round",
+        "kind": "sequence",
+        "steps": [
+          {
+            "asset": "render.js",
+            "id": "render",
+            "kind": "script",
+            "outputSchema": {
+              "properties": {
+                "prompt": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "prompt"
+              ],
+              "type": "object"
+            }
+          },
+          {
+            "id": "review",
+            "kind": "session",
+            "outputSchema": {
+              "properties": {
+                "verdict": {
+                  "type": "string"
+                }
+              },
+              "type": "object"
+            },
+            "prompt": {
+              "op": "ref",
+              "path": "render.prompt"
+            },
+            "role": "reviewer"
+          },
+          {
+            "id": "brief",
+            "kind": "session",
+            "prompt": {
+              "op": "ref",
+              "path": "input.brief"
+            },
+            "role": "implementation"
+          },
+          {
+            "id": "carry",
+            "kind": "session",
+            "prompt": {
+              "op": "ref",
+              "path": "state.note"
+            },
+            "role": "implementation"
+          },
+          {
+            "id": "fixed",
+            "kind": "session",
+            "prompt": "Decide.",
+            "role": "supervisor"
+          }
+        ]
+      },
+      "carried": [
+        {
+          "initial": {
+            "op": "ref",
+            "path": "input.brief"
+          },
+          "name": "note",
+          "next": {
+            "op": "ref",
+            "path": "render.prompt"
+          }
+        }
+      ],
+      "id": "rounds",
+      "kind": "repeatUntil",
+      "maxIterations": 3,
+      "until": {
+        "left": {
+          "op": "ref",
+          "path": "review.verdict"
+        },
+        "op": "eq",
+        "right": {
+          "op": "literal",
+          "value": "pass"
+        }
+      }
+    },
+    "id": "w",
+    "inputSchema": {
+      "properties": {
+        "brief": {
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "schemaVersion": 1
+  },
+  "description": "A computed session prompt: an expression of type string read from a script's result, from the input and from a repeat's carried state; a fixed prompt beside it.",
+  "expect": {
+    "canonical": "{\"assets\":[{\"digest\":\"sha256:085f59bfd27655789dc9408b7a9f986b6314142827bd3722e1bf3eaebda32072\",\"path\":\"render.js\"}],\"body\":{\"body\":{\"id\":\"round\",\"kind\":\"sequence\",\"steps\":[{\"asset\":\"render.js\",\"id\":\"render\",\"kind\":\"script\",\"outputSchema\":{\"properties\":{\"prompt\":{\"type\":\"string\"}},\"required\":[\"prompt\"],\"type\":\"object\"}},{\"id\":\"review\",\"kind\":\"session\",\"outputSchema\":{\"properties\":{\"verdict\":{\"type\":\"string\"}},\"type\":\"object\"},\"prompt\":{\"op\":\"ref\",\"path\":\"render.prompt\"},\"role\":\"reviewer\"},{\"id\":\"brief\",\"kind\":\"session\",\"prompt\":{\"op\":\"ref\",\"path\":\"input.brief\"},\"role\":\"implementation\"},{\"id\":\"carry\",\"kind\":\"session\",\"prompt\":{\"op\":\"ref\",\"path\":\"state.note\"},\"role\":\"implementation\"},{\"id\":\"fixed\",\"kind\":\"session\",\"prompt\":\"Decide.\",\"role\":\"supervisor\"}]},\"carried\":[{\"initial\":{\"op\":\"ref\",\"path\":\"input.brief\"},\"name\":\"note\",\"next\":{\"op\":\"ref\",\"path\":\"render.prompt\"}}],\"id\":\"rounds\",\"kind\":\"repeatUntil\",\"maxIterations\":3,\"until\":{\"left\":{\"op\":\"ref\",\"path\":\"review.verdict\"},\"op\":\"eq\",\"right\":{\"op\":\"literal\",\"value\":\"pass\"}}},\"id\":\"w\",\"inputSchema\":{\"properties\":{\"brief\":{\"type\":\"string\"}},\"type\":\"object\"},\"policies\":{\"resources\":{}},\"schemaVersion\":1}",
+    "diagnostics": [],
+    "digest": "sha256:613c4953e267372e7d8493c11c5bdfba65e802826c5dd9e3d854851b5a35ff3a"
+  }
+}

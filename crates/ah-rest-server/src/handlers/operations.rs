@@ -2719,6 +2719,7 @@ fn spawn_request(
         CreateOperationRequest::Session(session) => SpawnSubSessionRequest::for_operation(
             session.role.clone().unwrap_or_default(),
             session.prompt.clone().unwrap_or_default(),
+            session.agent.clone(),
             session.parent_session_ids.clone(),
             metadata(session.input.as_ref()),
             session.timeout_minutes,
@@ -2883,6 +2884,7 @@ fn validate_session_shape(request: &SessionOperationRequest) -> Result<(), Contr
             ("prompt", request.prompt.is_some()),
             ("requires", !request.requires.is_empty()),
             ("tier", request.tier.is_some()),
+            ("agent", request.agent.is_some()),
             ("timeoutMinutes", request.timeout_minutes.is_some()),
             (
                 "outputRepairAttempts",
@@ -2919,6 +2921,24 @@ fn validate_session_shape(request: &SessionOperationRequest) -> Result<(), Contr
                 "a session operation needs a non-empty `prompt`",
             )
             .with_field("prompt"));
+        }
+        if request.agent.is_some() && request.tier.is_some() {
+            // The same refusal admission makes (`resolve_envelope_agent`):
+            // two answers to one question.
+            return Err(ContractError::new(
+                ContractErrorCode::InvalidOperation,
+                "a session operation names either a tier or an agent, not both",
+            )
+            .with_field("agent"));
+        }
+        if let Some(agent) = request.agent.as_deref() {
+            if ah_domain_types::AgentSoftware::from_str_flexible(agent).is_none() {
+                return Err(ContractError::new(
+                    ContractErrorCode::InvalidOperation,
+                    format!("a session operation names an unknown agent '{agent}'"),
+                )
+                .with_field("agent"));
+            }
         }
         if request.output_repair_attempts.is_some() && request.output_schema.is_none() {
             return Err(ContractError::new(
@@ -4680,4 +4700,76 @@ pub async fn list_wait_events(
         .map(wait_event_record)
         .collect::<OpResult<Vec<_>>>()?;
     Ok(Json(WaitEventList { events }).into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ah_rest_api_contract::workflow::{
+        OPERATIONS_CONTRACT_VERSION, OperationScope, SessionOperationRequest,
+    };
+
+    fn run_session(agent: Option<&str>, tier: Option<&str>) -> CreateOperationRequest {
+        CreateOperationRequest::Session(SessionOperationRequest {
+            contract_version: OPERATIONS_CONTRACT_VERSION,
+            key: "n/work/i1".into(),
+            scope: OperationScope::default(),
+            input: None,
+            input_schema: None,
+            output_schema: None,
+            output_repair_attempts: None,
+            role: Some("implementation".into()),
+            prompt: Some("Implement it.".into()),
+            requires: Vec::new(),
+            tier: tier.map(str::to_string),
+            timeout_minutes: None,
+            parent_session_ids: Vec::new(),
+            adopt_session_id: None,
+            agent: agent.map(str::to_string),
+        })
+    }
+
+    /// The agent a workflow run writes on its session operations is held to
+    /// what admission would make of it: a known agent name, never beside a
+    /// tier, never on an adopting operation — checked on the typed request
+    /// the run builds, since the wire refuses `agent` before parsing.
+    #[test]
+    fn a_run_written_agent_is_a_known_name_and_never_beside_a_tier_or_an_adoption() {
+        assert!(validate_request(&run_session(Some("codex"), None)).is_ok());
+        assert!(validate_request(&run_session(None, Some("fast"))).is_ok());
+
+        let both = validate_request(&run_session(Some("codex"), Some("fast"))).unwrap_err();
+        assert_eq!(both.error, ContractErrorCode::InvalidOperation);
+        assert_eq!(both.context.field.as_deref(), Some("agent"));
+
+        let unknown = validate_request(&run_session(Some("claudee"), None)).unwrap_err();
+        assert_eq!(unknown.error, ContractErrorCode::InvalidOperation);
+        assert!(
+            unknown.detail.contains("unknown agent 'claudee'"),
+            "{}",
+            unknown.detail
+        );
+
+        let CreateOperationRequest::Session(mut adopting) = run_session(Some("codex"), None) else {
+            unreachable!()
+        };
+        adopting.adopt_session_id = Some("session-1".into());
+        adopting.role = None;
+        adopting.prompt = None;
+        let adopted = validate_request(&CreateOperationRequest::Session(adopting)).unwrap_err();
+        assert_eq!(adopted.context.field.as_deref(), Some("agent"));
+    }
+
+    /// A request from the wire naming `agent` is refused as an infrastructure
+    /// knob, before typed parsing would have accepted the run-written field.
+    #[test]
+    fn a_wire_request_naming_an_agent_is_a_policy_violation() {
+        let body = serde_json::json!({
+            "contractVersion": 1, "kind": "session", "key": "k",
+            "role": "implementation", "prompt": "p", "agent": "codex"
+        });
+        let refused = parse_request(body, &[OperationKind::Session]).unwrap_err();
+        assert_eq!(refused.error, ContractErrorCode::PolicyViolation);
+        assert_eq!(refused.context.field.as_deref(), Some("agent"));
+    }
 }

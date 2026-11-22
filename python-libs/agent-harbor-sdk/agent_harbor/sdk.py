@@ -817,9 +817,14 @@ class TaskOrchestrationSDK:
         key: str,
         input: Any = None,
         assets: dict[str, bytes | str] | None = None,
+        agent: str | None = None,
     ) -> dict[str, Any]:
         """Start a durable run of a workflow graph under a stable key, or get
         back the run that key already names (``disposition == 'existing'``).
+
+        ``agent`` names the agent (a bare agent name, as ``spawn_session``
+        takes it) the run's ``session`` nodes launch when a node names no
+        ``tier``; it is part of the run's identity. Absent: the task's own.
 
         ``graph`` is an :class:`agent_harbor.graph.WorkflowGraph` (its
         ``definition`` and pinned ``assets``; the layout is not sent) or a
@@ -850,6 +855,8 @@ class TaskOrchestrationSDK:
             body["assets"] = wire_assets
         if input is not None:
             body["input"] = input
+        if agent is not None:
+            body["agent"] = agent
         return self.request(
             f"/tasks/{quote(self.task_id(), safe='')}/workflow-runs", method="POST", body=body
         )

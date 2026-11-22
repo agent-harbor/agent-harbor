@@ -208,6 +208,44 @@ class WorkflowRunTests(SdkTestCase):
             second["body"], {"contractVersion": 1, "key": "plain", "definition": WAIT_DEFINITION}
         )
 
+    def test_the_runs_agent_is_sent_only_when_named_and_a_computed_prompt_is_validated(self) -> None:
+        rendered = {
+            "id": "r",
+            "schemaVersion": 1,
+            "assets": SCRIPT_DEFINITION["assets"],
+            "body": {
+                "kind": "sequence",
+                "id": "main",
+                "steps": [
+                    {
+                        "kind": "script",
+                        "id": "render",
+                        "asset": "step.sh",
+                        "outputSchema": {"type": "object", "properties": {"prompt": {"type": "string"}}},
+                    },
+                    {
+                        "kind": "session",
+                        "id": "work",
+                        "role": "implementation",
+                        "prompt": {"op": "ref", "path": "render.prompt"},
+                    },
+                ],
+            },
+        }
+        self.sdk.start_workflow_run(rendered, key="campaign", assets={"step.sh": SCRIPT}, agent="codex")
+        (post,) = self.posts()
+        self.assertEqual(post["body"]["agent"], "codex")
+        self.assertEqual(post["body"]["definition"], rendered)
+        mistyped = json.loads(json.dumps(rendered))
+        mistyped["body"]["steps"][1]["prompt"] = {"op": "length", "arg": {"op": "ref", "path": "render.prompt"}}
+        with self.assertRaises(WorkflowDefinitionRejected) as refused:
+            self.sdk.start_workflow_run(mistyped, key="bad", assets={"step.sh": SCRIPT})
+        self.assertEqual(
+            [(d["code"], d["field"]) for d in refused.exception.diagnostics],
+            [("type_mismatch", "body.steps[1].prompt")],
+        )
+        self.assertEqual(len(self.posts()), 1)
+
     def test_asset_bytes_that_are_not_utf8_are_refused(self) -> None:
         with self.assertRaises(ValueError):
             self.sdk.start_workflow_run(SCRIPT_DEFINITION, key="k", assets={"step.sh": b"\xff"})

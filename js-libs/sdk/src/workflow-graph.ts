@@ -1041,8 +1041,12 @@ class Checker {
             this.malformed(at('role'), `must be one of ${SUB_SESSION_ROLES.join(', ')}`);
           }
         }
-        if (has(object, 'prompt'))
-          this.checkText(at('prompt'), object['prompt'], Number.POSITIVE_INFINITY, true);
+        // A fixed prompt, or an expression computing one (`SessionPrompt` in
+        // the contract crate); its type is checked with the references.
+        if (has(object, 'prompt')) {
+          if (isObject(object['prompt'])) this.checkExpression(at('prompt'), object['prompt'], 1);
+          else this.checkText(at('prompt'), object['prompt'], Number.POSITIVE_INFINITY, true);
+        }
         if (has(object, 'tier'))
           this.checkText(at('tier'), object['tier'], MAX_REGISTERED_NAME_LEN, true);
         if (has(object, 'requires')) this.checkRequires(at('requires'), object['requires']);
@@ -1853,6 +1857,16 @@ class Semantics {
   }
 
   private bindings(i: number, scope: Scope): void {
+    // A computed session prompt is read where the node's inputs are, and must
+    // be a string.
+    if (this.nodes[i]!.kind === 'session') {
+      const prompt = own(this.nodes[i]!.raw, 'prompt');
+      if (isObject(prompt)) {
+        const field = this.field(i, 'prompt');
+        const ty = this.expression(prompt, field, { before: i }, scope, i);
+        this.require(ty, ['string'], field, i, "a session's prompt");
+      }
+    }
     const bindings = own(this.nodes[i]!.raw, 'input');
     if (!isObject(bindings)) return;
     for (const name of Object.keys(bindings)) {

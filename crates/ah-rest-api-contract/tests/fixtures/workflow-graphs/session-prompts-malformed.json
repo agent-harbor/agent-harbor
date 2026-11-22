@@ -1,0 +1,52 @@
+{
+  "description": "Session prompts, structurally: a fixed prompt must be a non-blank string and a computed one a well-formed expression.",
+  "definition": {
+    "id": "w",
+    "schemaVersion": 1,
+    "body": {
+      "kind": "sequence",
+      "id": "main",
+      "steps": [
+        {
+          "kind": "session",
+          "id": "numeric",
+          "role": "reviewer",
+          "prompt": 42
+        },
+        {
+          "kind": "session",
+          "id": "blank",
+          "role": "reviewer",
+          "prompt": "   "
+        },
+        {
+          "kind": "session",
+          "id": "noop",
+          "role": "reviewer",
+          "prompt": {
+            "value": "x"
+          }
+        }
+      ]
+    }
+  },
+  "expect": {
+    "diagnostics": [
+      {
+        "code": "malformed",
+        "field": "body.steps[0].prompt",
+        "node": "numeric"
+      },
+      {
+        "code": "malformed",
+        "field": "body.steps[1].prompt",
+        "node": "blank"
+      },
+      {
+        "code": "malformed",
+        "field": "body.steps[2].prompt.op",
+        "node": "noop"
+      }
+    ]
+  }
+}

@@ -363,6 +363,41 @@ describe('defineGraph', () => {
     expect(graph.definition.body.kind).toBe('sequence');
   });
 
+  it('computes a session prompt from an expression, and keeps a fixed one a string', async () => {
+    const brief = session('brief', {
+      role: 'planning',
+      prompt: 'Write the brief.',
+      outputSchema: { type: 'object', properties: { text: { type: 'string' } } } as const,
+    });
+    const graph = await defineGraph({
+      id: 'computed-prompt',
+      inputSchema: { type: 'object', properties: { goal: { type: 'string' } } },
+      body: sequence('main', [
+        brief,
+        session('work', { role: 'implementation', prompt: brief.out('text') }),
+        session('goal', { role: 'implementation', prompt: inputRef('goal') }),
+      ]),
+    });
+    expect(validateGraph(graph)).toEqual([]);
+    const steps = (graph.definition.body as { steps: Array<{ prompt: unknown }> }).steps;
+    expect(steps.map(step => step.prompt)).toEqual([
+      'Write the brief.',
+      { op: 'ref', path: 'brief.text' },
+      { op: 'ref', path: 'input.goal' },
+    ]);
+    // A computed prompt of another type is the validator's type_mismatch.
+    const mistyped = await defineGraph({
+      id: 'mistyped-prompt',
+      body: sequence('main', [
+        brief,
+        session('work', { role: 'implementation', prompt: length(brief.out('text')) }),
+      ]),
+    });
+    expect(validateGraph(mistyped).map(d => [d.code, d.field])).toEqual([
+      ['type_mismatch', 'body.steps[1].prompt'],
+    ]);
+  });
+
   it('surfaces the validator diagnostics for cycles, scopes and narrowed contracts', async () => {
     const later = session('later', { role: 'reviewer', prompt: 'p' });
     const graph = await defineGraph({

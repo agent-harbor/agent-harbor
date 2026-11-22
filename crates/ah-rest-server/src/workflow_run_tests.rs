@@ -89,6 +89,7 @@ impl Harness {
                 .map(|(path, content)| (path.to_string(), content.to_string()))
                 .collect(),
             input,
+            None,
             Vec::new(),
             OperationCaller {
                 role: "manager".into(),
@@ -1734,4 +1735,117 @@ fn expressions_are_three_valued() {
         eval_in(json!({"op": "length", "arg": r("input.n")}), input),
         Eval::Unknown(_)
     ));
+}
+
+// ---------------------------------------------------------------------------
+// Computed session prompts and the run's agent (GW5)
+// ---------------------------------------------------------------------------
+
+/// A sequence that renders a prompt with a script, then launches a session
+/// with it. `prompt_schema` is the declared type of the rendered prompt.
+fn rendered_prompt_definition(prompt_schema: Value) -> Value {
+    json!({
+        "id": "computed", "schemaVersion": 1,
+        "assets": [asset("s.sh", STEP)],
+        "body": {"kind": "sequence", "id": "root", "steps": [
+            {"kind": "script", "id": "render", "asset": "s.sh",
+             "outputSchema": {"type": "object", "properties": {"prompt": prompt_schema}}},
+            {"kind": "session", "id": "work", "role": "implementation",
+             "prompt": {"op": "ref", "path": "render.prompt"}},
+            {"kind": "session", "id": "fixed", "role": "reviewer", "prompt": "Review it."}
+        ]}
+    })
+}
+
+fn session_request(h: &Harness, node: &str) -> SessionOperationRequest {
+    match &h.requests[&h.operation_of(node, &[])] {
+        CreateOperationRequest::Session(session) => session.clone(),
+        other => panic!("{node} is not a session operation: {other:?}"),
+    }
+}
+
+#[test]
+fn a_computed_prompt_is_evaluated_when_its_session_is_admitted() {
+    let definition = rendered_prompt_definition(json!({"type": "string"}));
+    let mut h = Harness::new(definition, &[("s.sh", STEP)], json!({}));
+    h.quiesce();
+    assert_eq!(h.admitted(), vec!["render".to_string()]);
+    h.succeed(
+        "render",
+        &[],
+        json!({"prompt": "Implement M2, iteration 3."}),
+    );
+    assert_eq!(
+        session_request(&h, "work").prompt.as_deref(),
+        Some("Implement M2, iteration 3."),
+        "the session is launched with the prompt its expression evaluated to"
+    );
+    h.succeed("work", &[], json!(null));
+    assert_eq!(
+        session_request(&h, "fixed").prompt.as_deref(),
+        Some("Review it.")
+    );
+}
+
+#[test]
+fn an_unknown_computed_prompt_blocks_the_session_and_launches_nothing() {
+    let definition = rendered_prompt_definition(json!({"type": "string"}));
+    let mut h = Harness::new(definition, &[("s.sh", STEP)], json!({}));
+    h.quiesce();
+    // The script answered without the prompt: it is unknown, and a session is
+    // never launched on a guessed one.
+    h.succeed("render", &[], json!({}));
+    assert_eq!(h.status("work", &[]), NodeInstanceStatus::Blocked);
+    assert!(!h.admitted_at("work", &[]), "nothing was launched");
+    let error = h.record("work", &[]).error.expect("the block says why");
+    assert_eq!(error.error, ContractErrorCode::ConditionUnknown);
+    assert_eq!(error.context.field.as_deref(), Some("prompt"));
+}
+
+#[test]
+fn a_computed_prompt_that_is_not_a_non_empty_string_fails_its_session() {
+    for (value, what) in [
+        (json!(5), "a number"),
+        (json!("   "), "a blank string"),
+        (json!(["a"]), "an array"),
+    ] {
+        // An untyped port, so only the run can tell what the value is.
+        let definition = rendered_prompt_definition(json!({}));
+        let mut h = Harness::new(definition, &[("s.sh", STEP)], json!({}));
+        h.quiesce();
+        h.succeed("render", &[], json!({"prompt": value}));
+        assert_eq!(h.status("work", &[]), NodeInstanceStatus::Failed, "{what}");
+        assert!(!h.admitted_at("work", &[]), "{what}: nothing was launched");
+        let error = h.record("work", &[]).error.expect("the failure says why");
+        assert_eq!(error.error, ContractErrorCode::InvalidOperation, "{what}");
+        assert!(error.detail.contains(what), "{what}: {}", error.detail);
+        assert_eq!(h.run.record.status, WorkflowRunStatus::Failed, "{what}");
+    }
+}
+
+#[test]
+fn a_runs_agent_is_named_on_its_session_operations_unless_the_node_names_a_tier() {
+    let definition = json!({
+        "id": "agents", "schemaVersion": 1,
+        "body": {"kind": "sequence", "id": "root", "steps": [
+            {"kind": "session", "id": "plain", "role": "implementation", "prompt": "p"},
+            {"kind": "session", "id": "tiered", "role": "reviewer", "prompt": "p", "tier": "fast"}
+        ]}
+    });
+    let mut h = Harness::new(definition.clone(), &[], json!({}));
+    h.run.record.agent = Some("codex".into());
+    h.quiesce();
+    assert_eq!(session_request(&h, "plain").agent.as_deref(), Some("codex"));
+    h.succeed("plain", &[], json!(null));
+    assert_eq!(
+        session_request(&h, "tiered").agent,
+        None,
+        "a node's tier is its own placement answer; naming the run's agent beside it would be refused"
+    );
+
+    // A run that names no agent names none on its operations: the task's own
+    // agent decides, as for any operation.
+    let mut h = Harness::new(definition, &[], json!({}));
+    h.quiesce();
+    assert_eq!(session_request(&h, "plain").agent, None);
 }

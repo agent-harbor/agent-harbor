@@ -1930,7 +1930,7 @@ scheduler, and non-session node kinds run through the same scheduler (GW4).
 See [Graph Workflows](Graph-Workflows.md#lowering-and-durable-execution).
 
 ✓ Workflow-graph RUNS (Graph-Workflows GW4): `startWorkflowRun(graph, {key,
-input})` (Python `start_workflow_run`) starts a pinned definition — the one
+input, agent?})` (Python `start_workflow_run`) starts a pinned definition — the one
 `defineGraph` builds, with its asset bundle — as a durable run of the task
 under a stable key; `readWorkflowRun`, `listWorkflowRuns`,
 `waitWorkflowRun`/`waitWorkflowRunView` and `cancelWorkflowRun` follow it.
@@ -1947,5 +1947,8 @@ an effect, enforce their concurrency, iteration, time and token budgets
 `review` gate counts only distinct reviewers that succeeded clean — and nest
 under the run whose registered command or router started them (its
 execution's operation-bound SDK token), at most `graphDepth` deep. A run's
-projections declare `graphSchemaVersion`. See
+projections declare `graphSchemaVersion`. `agent` (GW5) names the agent the
+run's session nodes launch when a node names no tier — what a loop on a task
+that names no agent of its own (an `ah exec` workflow task) needs, as it
+names `agent` on each `spawnSession` — and is part of the run's identity. See
 [Graph Workflows](Graph-Workflows.md#workflow-runs).

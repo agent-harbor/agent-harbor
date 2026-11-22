@@ -9,7 +9,9 @@
 > server-authoritative graph validator and canonical serialization (GW3), and
 > durable graph execution — runs lowered round by round into the task graph
 > scheduler's versioned node union over those operations, with run-time
-> budgets, completion gates and a nested-workflow depth bound (GW4);
+> budgets, completion gates and a nested-workflow depth bound (GW4), and the
+> rigid and smart implementation loops as versioned shipped graph templates
+> run as workflow runs beside their retained script adapters (GW5);
 > authoring workspaces, the registry and the WebUI are proposed.
 
 ## Overview
@@ -66,6 +68,45 @@ A rigid run launches no authoring agent or additional decision agent. Smart
 judgment occurs only at its existing decision points. Choice of representation
 must not change default behavior or add LLM cost. Expose both high-level graph
 and materialized round/instance state in the WebUI.
+
+[status:implemented] (GW5) `ah implement --loop rigid|smart --graph` runs the
+mode's shipped graph; without `--graph` the script loop runs as before, and
+both command adapters are retained. Each template is committed as a registry
+revision document (`WorkflowRevision`: `name` `ah.implement.rigid` /
+`ah.implement.smart`, `revision`, `definitionDigest`, the definition and its
+layout) beside the one step script both pin by digest, in
+`ah-lib/workflows/graphs/implement/`; revisions are append-only (a recorded
+history pins each `name@revision` to its digest, and `just
+generate-shipped-graphs` refuses to give a published revision a new
+definition). The adapter loads the revision, re-verifies both digests, and
+starts it as ONE workflow run of the campaign's task, naming the campaign's
+agent on the run; the run is the loop, and the adapter only follows it,
+printing the campaign log the script loop prints. The graph, per milestone of
+a serial `forEach` over the selected milestones: `start` (status
+`in_progress`), then a `repeatUntil` of iterations — `prepare` (render this
+iteration's prompts), the `implement` session (`implementation`), the
+`audit` session (the Auditor's verification accounting, launched with the
+`coordinator` role the script loop launches it with), a `repeatUntil` of at
+most three review rounds (the reviewers as a `forEach` with
+`maxConcurrency: 1`, one at a time in the campaign checkout — the default
+review strategy — then the `supervise` session and `decide`), and `close`
+(the `ah review milestone` integrity gate, only on `COMPLETE`); smart adds a
+`condition` on "not closed" holding the Manager heartbeat (a `supervisor`
+session, as the script loop's heartbeat is) and `advance`, which applies its
+`steer`/`widen-review`/`stop` within the script loop's bounds; `finish` fails
+the campaign for a milestone the gate did not close. What the expression
+vocabulary cannot do — render a prompt template, read a decision file, run
+the gate, re-read the plan, record the milestone log — is one bundled step
+script run as `script` nodes, whose every rule is the script loop's own
+(`ah-lib/loops/milestone-loop-core.ts`, which both adapters use); the prompt
+template texts are run input, resolved through the ah-lib overlay order, so
+the two adapters send byte-identical prompts; the milestone log entries are
+recorded in the run, at the points the script loop records them, through
+`ah milestone record` (the server's own writer; a script node holds no SDK
+credential). Isolated reviewer workspaces, concurrent in-place reviewers
+(`--review-jobs`), a per-session deadline (`--timeout`) and more than 100
+iterations per milestone have no shipped-graph form yet: `--graph` refuses
+them before anything starts and the retained script adapter runs them.
 
 ### Shared operation API
 
@@ -607,6 +648,16 @@ await writeGraph(graph, '.ah/graph-authoring', await sdk.negotiateWorkflowGraph(
   builder's `schemaVersion` and returns the server's validation context: the
   node kinds and operators it reads and its `graphNodes`/`graphDepth` limits.
 
+[status:implemented] (GW5) A session node's `prompt` is a fixed string or an
+expression of type string (`SessionPrompt`), evaluated when the node is
+admitted as its `input` bindings are: an unknown prompt blocks the node
+(`condition_unknown`) and launches nothing, a value that is not a non-empty
+string fails it, and the validators type it (`type_mismatch`) and scope it as
+any reference. Expressions build no strings, so a computed prompt is read from
+a node's result — typically a script that rendered it — or from the input or
+carried state; a definition with only fixed prompts reads and digests as it
+always did. The builders take `prompt: string | Expr`.
+
 Scripts with arbitrary internal control flow remain explicit opaque nodes; the
 UI does not imply that their internals have been statically understood.
 Condition evaluators declare observation-only capabilities and bounded
@@ -885,6 +936,16 @@ SDKs negotiate it (`startWorkflowRun`, `readWorkflowRun`, `listWorkflowRuns`,
 `waitWorkflowRun`/`waitWorkflowRunView`, `cancelWorkflowRun`; Python
 `start_workflow_run`, …) and validate a definition with their port of the
 validator before sending it.
+
+[status:implemented] (GW5) A run may name the `agent` (a bare agent name, as
+`spawnSession` takes it) its session nodes launch when a node names no
+`tier`: a definition names no agent, and a task that names none of its own —
+an `ah exec` workflow task — leaves its sessions nothing to inherit. The run
+records it, writes it on each such node's `session` operation (the only
+operations that carry one: a request from the wire naming `agent` is still
+refused as `policy_violation`), and admission resolves it as a `spawnSession`'s
+named agent; an agent this build does not know is `invalid_operation` with
+nothing recorded. It is part of the run's identity when named.
 
 A run's id is derived from its task and key (`workflow_run_id`): the same key
 with the same request (definition digest, bundle and input) is a replay
@@ -1287,7 +1348,60 @@ GW4 (durable graph lowering and execution):
   `waitWorkflowRunView`, `cancelWorkflowRun`, `negotiateWorkflowRuns`) and
   [sdk.py](../python-libs/agent-harbor-sdk/agent_harbor/sdk.py).
 
+GW5 (visual shipped rigid/smart loops):
+
+- Contract additions — a computed session prompt (`SessionPrompt` in
+  [workflow.rs](../crates/ah-rest-api-contract/src/workflow.rs), validated in
+  [workflow_graph.rs](../crates/ah-rest-api-contract/src/workflow_graph.rs)
+  and its SDK ports, built by `session(…, { prompt: Expr })` in both
+  builders, fixtures `valid-computed-prompt`, `session-prompts-malformed`,
+  `session-prompts-references`); the run's `agent`
+  (`StartWorkflowRunRequest::agent`, `WorkflowRunRecord::agent` in
+  [workflow_run.rs](../crates/ah-rest-api-contract/src/workflow_run.rs)) and
+  the run-written `SessionOperationRequest::agent`, evaluated and written by
+  `session_prompt` and `operation_request` in
+  [workflow_run.rs](../crates/ah-rest-server/src/workflow_run.rs), checked by
+  `start_workflow_run` in
+  [handlers/workflow_runs.rs](../crates/ah-rest-server/src/handlers/workflow_runs.rs)
+  and dispatched by `spawn_request` in
+  [handlers/operations.rs](../crates/ah-rest-server/src/handlers/operations.rs);
+  the SDKs' `startWorkflowRun({…}, { agent })` / `start_workflow_run(…, agent=)`.
+- The templates — [implement-graph.ts](../ah-lib/loops/graph/implement-graph.ts)
+  (the graphs), [implement-steps.ts](../ah-lib/loops/graph/implement-steps.ts)
+  (the step script), [milestone-loop-core.ts](../ah-lib/loops/milestone-loop-core.ts)
+  (the rules and prompts both adapters share),
+  [shipped-graphs.ts](../ah-lib/loops/graph/shipped-graphs.ts) (loading and
+  verifying a revision), [shipped-graphs-build.ts](../ah-lib/loops/graph/shipped-graphs-build.ts)
+  (`just generate-shipped-graphs`: the bundle, the revisions, the append-only
+  history) and the committed revisions in
+  [ah-lib/workflows/graphs/implement/](../ah-lib/workflows/graphs/implement/).
+- The graph-backed adapter — [implement.ts](../ah-lib/loops/graph/implement.ts)
+  and [run-follower.ts](../ah-lib/loops/graph/run-follower.ts), selected by
+  the router's `--graph` ([implement.ts](../ah-lib/workflows/implement.ts))
+  and `ah implement --graph` ([implement.rs](../crates/ah-cli/src/implement.rs));
+  `ah milestone record` ([milestone.rs](../crates/ah-cli/src/milestone.rs),
+  over `milestone_entry_text` in
+  [handlers/sdk.rs](../crates/ah-rest-server/src/handlers/sdk.rs)).
+
 ## Key Integration Tests
+
+- [`e2e_gw_rigid_smart_behavioral_parity`](../tests/e2e-tests/loop-modes/tests/gw_rigid_smart_parity.rs)
+  (GW5) runs the loop-mode suite's own `ah implement` fixtures
+  (`implement-campaign.yaml` for rigid and smart, `implement-never-closes.yaml`
+  for rigid) through the real `ah` binary, the private daemon and the real
+  `claude` CLI — only the provider mocked — once through the script adapter
+  and once through `--graph`, and compares every agent run's opening prompt in
+  order (system prompt included), the supervisor and heartbeat counts, the
+  sessions' roles, the gate's outcomes, the plan afterwards with its milestone
+  log entries, every artifact under `.ah/implement/` and the campaign's
+  outcome and refusal; the graph run left exactly one workflow run at the
+  committed revision's digest whose session operations launched every agent
+  session and whose script nodes ran the steps, the script run none.
+  [`a_runs_agent_launches_its_session_nodes_and_is_part_of_its_identity`](../crates/ah-rest-server/tests/gw_structured_execution.rs)
+  starts runs on a task that names no agent: an unknown agent is refused with
+  nothing recorded, a named one launches the session node as that agent and
+  is part of the run's identity, and without one the node is refused
+  admission and launches nothing.
 
 - [`e2e_gw_structured_execution_restart_and_gates`](../crates/ah-rest-server/tests/gw_structured_execution.rs)
   (GW4) runs real server and executor replicas over one database, real task

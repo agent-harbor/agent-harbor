@@ -7561,6 +7561,17 @@ build-loop-driver:
     cd ah-lib && node ../node_modules/typescript/bin/tsc
     cd packages/loop-driver && node ../../node_modules/typescript/bin/tsc
 
+# Regenerate the shipped graph templates of `ah implement --loop rigid|smart`
+# (`ah-lib/workflows/graphs/implement/`) from their sources: the step bundle
+# from `ah-lib/loops/graph/implement-steps.ts` and one revision document per
+# mode from `ah-lib/loops/graph/implement-graph.ts`
+# (`specs/Graph-Workflows.md` § "Loop modes and shipped graphs", GW5).
+# `ah-lib/tests/shipped-graphs.test.ts` fails until this has been run after a
+# change to either, and the generator refuses to give a published revision a
+# new definition: bump `SHIPPED_GRAPH_REVISION` with the change.
+generate-shipped-graphs: build-loop-driver
+    node ah-lib/dist/loops/graph/generate-shipped-graphs.js ah-lib
+
 # Run loop driver tests.
 #
 # `test:run`, not `test`. The package's `test` script is bare `vitest`, which

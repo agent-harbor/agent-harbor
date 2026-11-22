@@ -180,6 +180,33 @@ EXIT CODES
   1   The milestone is not recorded as completed, or not found
 ```
 
+### ah milestone record
+
+```text
+ah milestone record <ID> --type <TYPE> [--payload <JSON>]
+
+DESCRIPTION
+  Append one typed entry to milestone <ID>'s log in the plan of the current
+  workspace — the plan file that names the milestone, found the way the SDK's
+  `appendMilestoneEntry` finds it — with the same writer and format (an
+  `*** SDK Entry` under the milestone's section). For a program that holds no
+  SDK credential: the step script of `ah implement --graph`'s shipped graph
+  templates runs as a script node, which is given none, and records
+  `milestone_started`, `supervisor_decision` and `milestone_completed` with it
+  at the points the script loop records them through the SDK
+  ([Graph-Workflows.md](../Graph-Workflows.md#loop-modes-and-shipped-graphs)).
+
+OPTIONS
+  --type <TYPE>       milestone_started | milestone_completed |
+                      supervisor_decision | deliverable_marked_done |
+                      manager_note
+  --payload <JSON>    The entry's payload, a JSON value (default: {})
+
+EXIT CODES
+  0   Recorded
+  1   Unknown type, a payload that is not JSON, or no plan names the milestone
+```
+
 ### ah milestone list
 
 ```text

@@ -2805,3 +2805,166 @@ async fn concurrent_scenario() -> anyhow::Result<()> {
     other.stop().await;
     Ok(())
 }
+
+/// A run names the agent its session nodes launch (GW5): on a task that names
+/// no agent of its own — the shape of an `ah exec` workflow task — a session
+/// node has nothing to inherit and is refused admission, so a shipped loop
+/// started by `ah implement --graph --agent <A>` names `<A>` on the run, and
+/// every session node that names no tier launches as `<A>`, admitted as a
+/// `spawnSession` naming it would be. The agent is part of the run's identity
+/// (a replay must name the same one), and an agent this build does not know is
+/// refused with nothing recorded.
+#[test]
+fn a_runs_agent_launches_its_session_nodes_and_is_part_of_its_identity() -> anyhow::Result<()> {
+    run_scenario(Box::pin(run_agent_scenario()))
+}
+
+async fn run_agent_scenario() -> anyhow::Result<()> {
+    let mut log = TestLog::new("run-agent");
+    let temp = tempfile::tempdir()?;
+    let (config, _) = write_config(temp.path())?;
+    let fleet = Fleet {
+        temp: temp.path().to_path_buf(),
+        config,
+    };
+    let server = ServerReplica::start(fleet.config(None, QUIET)).await?;
+    // No agents, so no first session: nothing for a session node to inherit.
+    let task = create_task(&server, &temp.path().join("w"), false).await?;
+    let definition = json!({
+        "id": "agent", "schemaVersion": 1,
+        "body": {"kind": "session", "id": "work", "role": "implementation",
+                 "prompt": "Implement it."}
+    });
+    let start = |key: &'static str, agent: Option<&'static str>| {
+        let mut body = json!({"contractVersion": 1, "key": key, "definition": definition.clone(),
+                              "input": {}});
+        if let Some(agent) = agent {
+            body["agent"] = json!(agent);
+        }
+        let replica = &server.replica;
+        let task = task.clone();
+        async move {
+            call(
+                replica,
+                reqwest::Method::POST,
+                &format!("/tasks/{task}/workflow-runs"),
+                &replica.manager(&task),
+                None,
+                Some(body),
+            )
+            .await
+        }
+    };
+
+    // An unknown agent is refused before anything is recorded.
+    let (status, _, refused) = start("typo", Some("claudee")).await?;
+    log.record(format!("unknown agent: {status} {refused}"));
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+    assert_eq!(refused["error"], json!("invalid_operation"), "{refused}");
+    assert_eq!(refused["field"], json!("agent"), "{refused}");
+    let (_, _, listed) = call(
+        &server.replica,
+        reqwest::Method::GET,
+        &format!("/tasks/{task}/workflow-runs"),
+        &server.replica.manager(&task),
+        None,
+        None,
+    )
+    .await?;
+    assert_eq!(listed["runs"], json!([]), "nothing was recorded: {listed}");
+
+    // With an agent: the node's session launches as that agent.
+    let (status, _, started) = start("named", Some("codex")).await?;
+    assert_eq!(status, StatusCode::CREATED, "{started}");
+    assert_eq!(started["run"]["agent"], json!("codex"), "{started}");
+    let run_id = started["run"]["id"].as_str().unwrap().to_string();
+    let launched = run_until(
+        &server.replica,
+        &task,
+        &run_id,
+        "the session launches",
+        |v| node(v, "work").is_some_and(|work| work["sessionId"].is_string()),
+    )
+    .await?;
+    let session_id = session_of(&launched, "work")?;
+    let session = server
+        .state
+        .session_store
+        .get_session(&session_id)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("no session {session_id}"))?;
+    log.record(format!("session agent: {:?}", session.session.agent));
+    assert_eq!(session.session.agent.agent.software, AgentSoftware::Codex);
+    let operations = run_operations(&server.replica, &task, &run_id).await?;
+    assert_eq!(operations.len(), 1, "{operations:?}");
+    assert_eq!(
+        operations[0]["request"]["agent"],
+        json!("codex"),
+        "{:?}",
+        operations[0]
+    );
+
+    // The agent is part of the run's identity.
+    let (status, _, replayed) = start("named", Some("codex")).await?;
+    assert_eq!(status, StatusCode::OK, "{replayed}");
+    assert_eq!(replayed["disposition"], json!("existing"), "{replayed}");
+    for other in [None, Some("claude")] {
+        let (status, _, conflict) = start("named", other).await?;
+        assert_eq!(status, StatusCode::CONFLICT, "{other:?}: {conflict}");
+        assert_eq!(
+            conflict["error"],
+            json!("operation_key_conflict"),
+            "{conflict}"
+        );
+    }
+
+    finish_session(&server, &task, &session_id, SessionStatus::Completed, None).await?;
+    let done = run_until(&server.replica, &task, &run_id, "the run succeeds", |v| {
+        v["run"]["status"] == json!("succeeded")
+    })
+    .await?;
+    log.record(format!("done: {}", done["run"]["status"]));
+
+    // Without one, on a task that still has no session to inherit from (the
+    // first task now has the codex session, which a later node would
+    // inherit), the same node has no agent to launch as: refused at
+    // admission, never launched as an agent nobody chose.
+    let bare = create_task(&server, &temp.path().join("bare"), false).await?;
+    let (status, _, unnamed) = call(
+        &server.replica,
+        reqwest::Method::POST,
+        &format!("/tasks/{bare}/workflow-runs"),
+        &server.replica.manager(&bare),
+        None,
+        Some(
+            json!({"contractVersion": 1, "key": "unnamed", "definition": definition.clone(),
+                    "input": {}}),
+        ),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "{unnamed}");
+    let unnamed_id = unnamed["run"]["id"].as_str().unwrap().to_string();
+    let settled = run_until(
+        &server.replica,
+        &bare,
+        &unnamed_id,
+        "the node is refused",
+        |v| {
+            node(v, "work")
+                .is_some_and(|work| matches!(work["status"].as_str(), Some("failed" | "blocked")))
+        },
+    )
+    .await?;
+    let work = node(&settled, "work").expect("the node instance");
+    log.record(format!("unnamed: {work}"));
+    assert!(
+        work["sessionId"].is_null(),
+        "no session was launched: {work}"
+    );
+    assert!(
+        work["error"]["detail"].as_str().is_some_and(|d| d.contains("names no agent")),
+        "{work}"
+    );
+    server.stop().await;
+    Ok(())
+}

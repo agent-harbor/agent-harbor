@@ -1538,8 +1538,14 @@ impl<'c, 'v> Checker<'c, 'v> {
                         );
                     }
                 }
-                if let Some(prompt) = object.get("prompt") {
-                    self.check_text(&at("prompt"), prompt, usize::MAX, true);
+                // A fixed prompt, or an expression computing one
+                // (`SessionPrompt`); its type is checked in phase 2.
+                match object.get("prompt") {
+                    Some(prompt @ Value::Object(_)) => {
+                        self.check_expression(&at("prompt"), prompt, 1);
+                    }
+                    Some(prompt) => self.check_text(&at("prompt"), prompt, usize::MAX, true),
+                    None => {}
                 }
                 if let Some(tier) = object.get("tier") {
                     self.check_text(&at("tier"), tier, MAX_REGISTERED_NAME_LEN, true);
@@ -2600,6 +2606,15 @@ impl<'n, 'v> Semantics<'n, 'v> {
     }
 
     fn bindings(&mut self, i: usize, scope: &Scope<'v>) {
+        // A computed session prompt is read where the node's inputs are, and
+        // must be a string (`SessionPrompt`).
+        if self.nodes[i].kind == "session" {
+            if let Some(prompt) = self.nodes[i].raw.get("prompt").filter(|p| p.is_object()) {
+                let field = self.field(i, "prompt");
+                let ty = self.expression(prompt, &field, Point::Before(i), scope, Some(i));
+                self.require(ty, &[Ty::String], &field, Some(i), "a session's prompt");
+            }
+        }
         let Some(bindings) = self.nodes[i].raw.get("input").and_then(Value::as_object) else {
             return;
         };

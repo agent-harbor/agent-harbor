@@ -235,7 +235,13 @@ function pick(options: object | undefined, keys: string[]): Record<string, unkno
 
 export interface SessionOptions<S extends JsonSchema> extends OperationOptions<S> {
   role: SubSessionRole | 'synthesizer';
-  prompt: string;
+  /**
+   * A fixed prompt, or an expression computing one when the node is admitted
+   * — typically `someScript.out('prompt')`, a prompt a script rendered from
+   * what the run has produced so far. A computed prompt must be a string; an
+   * unknown one holds the node until it is known.
+   */
+  prompt: string | Expr;
   requires?: RequiredFeature[];
   tier?: string;
 }
@@ -847,6 +853,10 @@ class Materializer {
           break;
         case 'input':
           out[key] = this.bindings(raw, sub, id);
+          break;
+        case 'prompt':
+          // A string is a fixed prompt; an expression computes one.
+          out[key] = isExpr(raw) ? this.expression(raw, sub, id) : this.json(raw, sub, id);
           break;
         case 'test':
         case 'items':

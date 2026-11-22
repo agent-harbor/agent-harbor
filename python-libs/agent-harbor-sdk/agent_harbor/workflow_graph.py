@@ -827,8 +827,13 @@ class _Checker:
         if kind == "session":
             if "role" in obj and obj["role"] not in SUB_SESSION_ROLES:
                 self.malformed(at("role"), f"must be one of {', '.join(SUB_SESSION_ROLES)}")
+            # A fixed prompt, or an expression computing one (`SessionPrompt`
+            # in the contract crate); its type is checked with the references.
             if "prompt" in obj:
-                self.check_text(at("prompt"), obj["prompt"], math.inf, True)
+                if _is_object(obj["prompt"]):
+                    self.check_expression(at("prompt"), obj["prompt"], 1)
+                else:
+                    self.check_text(at("prompt"), obj["prompt"], math.inf, True)
             if "tier" in obj:
                 self.check_text(at("tier"), obj["tier"], _MAX_REGISTERED_NAME_LEN, True)
             if "requires" in obj:
@@ -1396,6 +1401,14 @@ class _Semantics:
         return []
 
     def bindings(self, i: int, scope: _Scope) -> None:
+        # A computed session prompt is read where the node's inputs are, and
+        # must be a string.
+        if self.nodes[i].kind == "session":
+            prompt = self.nodes[i].raw.get("prompt")
+            if _is_object(prompt):
+                field = self.field(i, "prompt")
+                ty = self.expression(prompt, field, ("before", i), scope, i)
+                self.require(ty, ("string",), field, i, "a session's prompt")
         bindings = self.nodes[i].raw.get("input")
         if not _is_object(bindings):
             return

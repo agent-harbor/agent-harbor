@@ -134,6 +134,19 @@ pub struct StartWorkflowRunRequest {
     /// The workflow's input, validated against its `inputSchema`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input: Option<Value>,
+    /// The agent (a bare agent name, as `spawnSession` takes it) the run's
+    /// `session` nodes launch when a node names no `tier`.
+    ///
+    /// A definition names no agent — the same definition runs under whatever
+    /// agent its invocation chooses — and a task that names none of its own
+    /// (an `ah exec` workflow task) leaves its sessions nothing to inherit, so
+    /// the invocation that starts the run names it here, as a loop naming
+    /// `agent` on each `spawnSession` does. Part of the run's identity (a
+    /// replay must name the same one), recorded on the run, and admitted for
+    /// each session exactly as a `spawnSession`'s named agent is. Absent: the
+    /// task's own agent, as for any operation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -500,6 +513,10 @@ pub struct WorkflowRunRecord {
     pub revision: u64,
     #[serde(default)]
     pub input: Value,
+    /// The agent the run's `session` nodes launch when a node names no tier
+    /// ([`StartWorkflowRunRequest::agent`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
     /// Present ONLY when the run succeeded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output: Option<Value>,

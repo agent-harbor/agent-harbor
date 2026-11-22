@@ -785,6 +785,22 @@ OPTIONS
                         only reported. Whatever runs is printed first; `--dry-run`
                         prints the artifact already present and says whether a real
                         run would reuse or refuse it.
+  --graph               Run `--loop rigid|smart` as its versioned shipped graph
+                        template (`ah-lib/workflows/graphs/implement/`): the same
+                        loop — implementation, coordination, the reviewers one at a
+                        time in place, the supervisor, the `ah review milestone`
+                        gate, and for `smart` the Manager heartbeat — executed as
+                        ONE durable workflow run on the campaign's task, which
+                        survives the CLI and which the WebUI can render
+                        ([Graph-Workflows.md](../Graph-Workflows.md#loop-modes-and-shipped-graphs)).
+                        Same prompts, same sessions, same gate, same milestone log
+                        entries; without it the script loop runs, as before.
+                        Refused for `agentic` and `program` (no shipped graph), for
+                        the curated-backlog strategy and `--mode transparent`
+                        (native loop driver), and before anything starts with
+                        `--timeout`, `--working-copy` other than `in-place`, or
+                        `--max-retries` above 100 — the script loop remains the
+                        adapter for those.
   --detach              Start the campaign in a detached child, print its
                         coordinates and return immediately. The printed id is a
                         session id: `ah session show|report|timeline <id>` and

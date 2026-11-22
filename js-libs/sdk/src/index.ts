@@ -902,6 +902,13 @@ export interface StartWorkflowRunOptions {
   key: string;
   /** The workflow's input, validated against its `inputSchema` by the server. */
   input?: unknown;
+  /**
+   * The agent (a bare agent name, as `spawnSession` takes it) the run's
+   * `session` nodes launch when a node names no `tier`: a definition names no
+   * agent, and a task that names none of its own — an `ah exec` workflow task —
+   * leaves its sessions nothing to inherit. Part of the run's identity.
+   */
+  agent?: string;
 }
 
 /** Options of {@link TaskOrchestrationSDK.startOperation}. */
@@ -1407,6 +1414,7 @@ export class TaskOrchestrationSDK {
     };
     if (Object.keys(assets).length > 0) body['assets'] = assets;
     if (options.input !== undefined) body['input'] = options.input;
+    if (options.agent !== undefined) body['agent'] = options.agent;
     const taskId = await this.taskId();
     return this.request<StartWorkflowRunResponse<O>>(
       `/tasks/${encodeURIComponent(taskId)}/workflow-runs`,

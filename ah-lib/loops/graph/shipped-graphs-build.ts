@@ -1,0 +1,233 @@
+/**
+ * Copyright 2026 Schelling Point Labs Inc
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Building the shipped implement graphs' committed files from their sources —
+ * used by `just generate-shipped-graphs` (`./generate-shipped-graphs.ts`) to
+ * write them, and by `ah-lib/tests/shipped-graphs.test.ts` to prove the
+ * committed files are what the sources build.
+ *
+ * Two artifacts:
+ *
+ * 1. `implement-steps.mjs` — `./implement-steps.ts` and what it imports
+ *    (`../milestone-loop-core.ts`, the milestone-file parser and writer, the
+ *    template renderer) bundled into one self-contained ES module, because a
+ *    script node runs with nothing but `node` on its `PATH`. Bundled with
+ *    esbuild (https://esbuild.github.io/api/#build), minified and without
+ *    comments so the bytes depend only on the sources, never on the machine.
+ * 2. One revision document per mode (`./shipped-graphs.ts`), built by
+ *    `./implement-graph.ts`, validated and serialized canonically by
+ *    `@agent-harbor/workflow-sdk`, pinning the bundle by digest.
+ *
+ * Revisions are append-only: `REVISION_HISTORY` records the definition digest
+ * every published revision had, and a build whose definition differs from the
+ * one recorded for its revision is refused — a change to a shipped loop must
+ * come with a new revision number.
+ */
+
+import * as fs from 'fs/promises';
+import * as os from 'os';
+import * as path from 'path';
+import { compileGraph } from '@agent-harbor/workflow-sdk';
+import {
+  SHIPPED_GRAPH_REVISION,
+  STEPS_ASSET,
+  buildImplementGraph,
+  shippedGraphName,
+  type FixedLoopMode,
+} from './implement-graph.js';
+import {
+  REVISION_CONTRACT_VERSION,
+  SHIPPED_IMPLEMENT_DIR,
+  revisionFileName,
+  type ShippedRevision,
+} from './shipped-graphs.js';
+
+/** The modes with a shipped graph, in the order their files are written. */
+export const SHIPPED_MODES: readonly FixedLoopMode[] = ['rigid', 'smart'];
+
+/** When the current revision was published (a fixed instant: part of the document). */
+export const PUBLISHED_AT = '2026-10-31T00:00:00Z';
+
+/** The append-only record of published revisions: `name@revision` → definition digest. */
+export const HISTORY_FILE = 'revision-history.json';
+
+/** The source a revision is built from, as its provenance records it. */
+const SOURCE_PATH = 'ah-lib/loops/graph/implement-graph.ts';
+
+/** The bundle's entry, relative to the ah-lib root. */
+const STEPS_ENTRY = path.join('loops', 'graph', 'implement-steps-entry.ts');
+
+/**
+ * esbuild treats a module as having side effects unless its package says
+ * otherwise, which would keep every module the SDK's index re-exports. The
+ * repository's own packages have none at import time, so their modules are
+ * marked side-effect-free here (https://esbuild.github.io/plugins/#on-resolve-results)
+ * rather than by editing their manifests.
+ */
+const workspacePackagesAreSideEffectFree = {
+  name: 'agent-harbor-side-effect-free',
+  setup(build: {
+    onResolve: (
+      options: { filter: RegExp },
+      callback: (args: {
+        path: string;
+        kind: string;
+        resolveDir: string;
+        importer: string;
+        pluginData?: { resolving?: boolean };
+      }) => Promise<unknown>,
+    ) => void;
+    resolve: (
+      path: string,
+      options: { kind: string; resolveDir: string; importer: string; pluginData: unknown },
+    ) => Promise<{ path: string; errors: unknown[] } & Record<string, unknown>>;
+  }) {
+    build.onResolve({ filter: /.*/ }, async args => {
+      if (args.pluginData?.resolving || args.kind === 'entry-point') return undefined;
+      const resolved = await build.resolve(args.path, {
+        kind: args.kind,
+        resolveDir: args.resolveDir,
+        importer: args.importer,
+        pluginData: { resolving: true },
+      });
+      if (resolved.errors.length > 0) return { errors: resolved.errors };
+      const workspace = /[\\/](js-libs|packages)[\\/][^\\/]+[\\/]dist[\\/]/.test(resolved.path);
+      return workspace ? { ...resolved, sideEffects: false } : resolved;
+    });
+  },
+};
+
+/** Bundle the step script from the ah-lib sources under `ahLibRoot`. */
+export async function bundleSteps(ahLibRoot: string): Promise<string> {
+  // Loaded only here: esbuild is a build tool, never needed to RUN a campaign.
+  const esbuild = await import('esbuild');
+  const result = await esbuild.build({
+    entryPoints: [path.join(ahLibRoot, STEPS_ENTRY)],
+    absWorkingDir: ahLibRoot,
+    bundle: true,
+    platform: 'node',
+    format: 'esm',
+    target: 'node20',
+    minify: true,
+    legalComments: 'none',
+    charset: 'utf8',
+    write: false,
+    logLevel: 'silent',
+    banner: {
+      // The SPDX header ah-lib's sources carry, so the repository's license
+      // stamper finds it present and never rewrites the pinned bytes.
+      js:
+        '// Copyright 2026 Schelling Point Labs Inc\n' +
+        '// SPDX-License-Identifier: Apache-2.0\n' +
+        '// Generated by `just generate-shipped-graphs` from ah-lib/loops/graph/implement-steps.ts; ' +
+        'pinned by digest in the shipped implement graphs. Do not edit.',
+    },
+    plugins: [workspacePackagesAreSideEffectFree as never],
+  });
+  const [output] = result.outputFiles;
+  if (!output) throw new Error('esbuild produced no output for the step script');
+  return output.text;
+}
+
+/** Build one mode's revision document against the step bundle in `assetRoot`. */
+export async function buildRevision(
+  mode: FixedLoopMode,
+  assetRoot: string,
+): Promise<ShippedRevision> {
+  const graph = await buildImplementGraph(mode, assetRoot);
+  const compiled = compileGraph(graph);
+  return {
+    contractVersion: REVISION_CONTRACT_VERSION,
+    name: shippedGraphName(mode),
+    revision: SHIPPED_GRAPH_REVISION,
+    definitionDigest: compiled.digest,
+    definition: JSON.parse(compiled.definition),
+    layout: JSON.parse(compiled.layout),
+    publishedAt: PUBLISHED_AT,
+    publishedBy: 'agent-harbor',
+    provenance: { sourcePath: SOURCE_PATH },
+  };
+}
+
+/** The committed files, by name, as the sources build them now. */
+export interface ShippedFiles {
+  files: Record<string, string>;
+  revisions: Record<FixedLoopMode, ShippedRevision>;
+}
+
+/** Serialize a JSON document the way the committed files are written. */
+export function documentText(value: unknown): string {
+  return `${JSON.stringify(value, null, 2)}\n`;
+}
+
+/**
+ * Build every committed file from the sources, writing nothing in the
+ * repository (the bundle is staged in a temporary asset root, because a graph
+ * pins its assets by reading them).
+ */
+export async function buildShippedFiles(
+  ahLibRoot: string,
+  history: Record<string, string>,
+): Promise<ShippedFiles> {
+  const steps = await bundleSteps(ahLibRoot);
+  const staging = await fs.mkdtemp(path.join(os.tmpdir(), 'ah-shipped-graphs-'));
+  try {
+    await fs.writeFile(path.join(staging, STEPS_ASSET), steps);
+    const files: Record<string, string> = { [STEPS_ASSET]: steps };
+    const revisions = {} as Record<FixedLoopMode, ShippedRevision>;
+    const nextHistory: Record<string, string> = { ...history };
+    for (const mode of SHIPPED_MODES) {
+      const revision = await buildRevision(mode, staging);
+      const id = `${revision.name}@${revision.revision}`;
+      const recorded = history[id];
+      if (recorded !== undefined && recorded !== revision.definitionDigest) {
+        throw new Error(
+          `${id} was published as ${recorded}, but the sources now build ${revision.definitionDigest}. ` +
+            'A shipped graph revision never changes: bump SHIPPED_GRAPH_REVISION in ' +
+            'ah-lib/loops/graph/implement-graph.ts and regenerate.',
+        );
+      }
+      nextHistory[id] = revision.definitionDigest;
+      revisions[mode] = revision;
+      files[revisionFileName(mode)] = documentText(revision);
+    }
+    files[HISTORY_FILE] = documentText(
+      Object.fromEntries(
+        Object.entries(nextHistory).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)),
+      ),
+    );
+    return { files, revisions };
+  } finally {
+    await fs.rm(staging, { recursive: true, force: true });
+  }
+}
+
+/** The directory the committed files live in. */
+export function shippedDir(ahLibRoot: string): string {
+  return path.join(ahLibRoot, ...SHIPPED_IMPLEMENT_DIR);
+}
+
+/** Read the committed revision history (empty before the first publication). */
+export async function readHistory(ahLibRoot: string): Promise<Record<string, string>> {
+  try {
+    return JSON.parse(await fs.readFile(path.join(shippedDir(ahLibRoot), HISTORY_FILE), 'utf8'));
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return {};
+    throw err;
+  }
+}
+
+/** Regenerate the committed files in place; returns the paths written. */
+export async function generateShippedGraphs(ahLibRoot: string): Promise<string[]> {
+  const { files } = await buildShippedFiles(ahLibRoot, await readHistory(ahLibRoot));
+  const dir = shippedDir(ahLibRoot);
+  await fs.mkdir(dir, { recursive: true });
+  const written: string[] = [];
+  for (const [name, content] of Object.entries(files)) {
+    const target = path.join(dir, name);
+    await fs.writeFile(target, content);
+    written.push(target);
+  }
+  return written;
+}

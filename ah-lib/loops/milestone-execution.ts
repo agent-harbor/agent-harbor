@@ -105,13 +105,40 @@ import {
   flagNumber,
   flagOptional,
   flagString,
-  renderReviewHarness,
-  renderWorkflowTemplate,
+  readAhLibAsset,
+  readWorkflowTemplate,
   requireNamedAgent,
   runSession,
   type ParsedArgs,
 } from './utils.js';
-import { guidanceSection, runAh } from './refinement.js';
+import { runAh } from './refinement.js';
+import {
+  DEFAULT_MAX_ITERATIONS,
+  DEFAULT_REVIEWERS,
+  IN_PLACE_MERGE_REPORT,
+  MAX_REVIEW_ROUNDS,
+  MILESTONE_TEMPLATES,
+  REVIEW_HARNESS_ASSET,
+  REVIEW_LENSES,
+  coordinationPrompt,
+  implementationPrompt,
+  iterationDir as iterationDirOf,
+  readReviewReport,
+  readSupervisorDecision,
+  reviewReportPaths,
+  reviewRoundLine,
+  reviewRoundOutcome,
+  reviewerPrompt,
+  summarizeReviewRound,
+  supervisionPrompt,
+  supervisorDecisionPath,
+  supervisorLine,
+  unclosedMilestoneMessage,
+  type ReviewReport,
+  type ReviewRoundSummary,
+  type SupervisorAction,
+  type SupervisorDecision,
+} from './milestone-loop-core.js';
 import {
   awaitBranchedReviewers,
   awaitReviewerSession,
@@ -127,23 +154,18 @@ import {
   type PreparedReviewRound,
 } from './review-isolation.js';
 
-/** Distinct lenses handed to the independent reviewers of a milestone. */
-export const REVIEW_LENSES = ['correctness and completeness', 'design, risk and maintainability'];
-
-/** Implement→review cycles per milestone before the loop gives up on it. */
-export const DEFAULT_MAX_ITERATIONS = 5;
-/** Independent reviewers per review round. */
-export const DEFAULT_REVIEWERS = 2;
-/** Consecutive `NEW_REVIEW_ROUND` decisions tolerated before re-implementing. */
-export const MAX_REVIEW_ROUNDS = 3;
-
-/** What the supervisor may decide after a review round. */
-export type SupervisorAction = 'CONTINUE' | 'NEW_REVIEW_ROUND' | 'COMPLETE';
-
-export interface SupervisorDecision {
-  action: SupervisorAction;
-  rationale?: string;
-}
+export {
+  DEFAULT_MAX_ITERATIONS,
+  DEFAULT_REVIEWERS,
+  MAX_REVIEW_ROUNDS,
+  REVIEW_LENSES,
+  readReviewReport,
+  summarizeReviewRound,
+  type ReviewReport,
+  type ReviewRoundSummary,
+  type SupervisorAction,
+  type SupervisorDecision,
+};
 
 /** The campaign-wide context every milestone iteration runs in. */
 export interface ImplementContext {
@@ -197,69 +219,6 @@ export function rejectAgenticSessionTimeout(args: ParsedArgs): void {
       '`--loop agentic`, whose supervisor is governed by process liveness and the ' +
       'relaunch watchdog',
   );
-}
-
-/** A Shared Review Harness report, as a reviewer wrote it. */
-export interface ReviewReport {
-  summary?: string;
-  fixes_applied?: Array<{ path?: string; description?: string; verification?: string }>;
-  blocking_issues?: Array<{ path?: string; description?: string; why_unfixed?: string }>;
-  warnings?: Array<{ path?: string; description?: string; suggestion?: string }>;
-  verdict?: string;
-}
-
-/** What a whole review round produced, counted from the reports themselves. */
-export interface ReviewRoundSummary {
-  fixes: number;
-  blocking: number;
-  warnings: number;
-  /** Reports the loop expected and did not find, or could not parse. */
-  unreadable: number;
-}
-
-/**
- * Read one reviewer's report, or nothing.
- *
- * `null` for a missing or malformed file rather than a throw or an empty
- * report: the SUPERVISOR is what decides on the round, and a loop that turned
- * an unreadable verdict into a clean one would be manufacturing the verdict.
- * {@link summarizeReviewRound} counts it as unreadable so it is visible.
- */
-export function readReviewReport(reportPath: string): ReviewReport | null {
-  if (!fs.existsSync(reportPath)) return null;
-  try {
-    const parsed = JSON.parse(fs.readFileSync(reportPath, 'utf8')) as unknown;
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
-    return parsed as ReviewReport;
-  } catch {
-    return null;
-  }
-}
-
-/**
- * Count what a round actually produced.
- *
- * The distinction this exists to keep is between a finding that was FIXED and
- * one that is still blocking. Under the old report-only prompt there was no
- * such distinction to make — a reviewer's only channel was a `blocking` list,
- * so a defect it had confirmed was reported as blocking whether or not anyone
- * would ever apply it, and a round that had repaired everything it found still
- * read as a round full of blocking work. The harness schema separates the two,
- * and this is where the loop reads that separation instead of re-flattening it.
- */
-export function summarizeReviewRound(reportPaths: string[]): ReviewRoundSummary {
-  const summary: ReviewRoundSummary = { fixes: 0, blocking: 0, warnings: 0, unreadable: 0 };
-  for (const reportPath of reportPaths) {
-    const report = readReviewReport(reportPath);
-    if (!report) {
-      summary.unreadable += 1;
-      continue;
-    }
-    summary.fixes += report.fixes_applied?.length ?? 0;
-    summary.blocking += report.blocking_issues?.length ?? 0;
-    summary.warnings += report.warnings?.length ?? 0;
-  }
-  return summary;
 }
 
 /**
@@ -389,29 +348,12 @@ export function renderDryRun(
 /** The implementation prompt a mode's `--dry-run` previews. */
 export function driverPromptFor(ctx: ImplementContext): string {
   const first = ctx.selected[0];
-  return renderWorkflowTemplate('milestone-execution/implementation.md', {
-    MILESTONE_ID: String(first?.id ?? ''),
-    MILESTONE_NAME: first?.name ?? '',
-    MILESTONE_FILE: ctx.file,
-    GUIDANCE: guidanceSection(ctx.guidance),
-  });
-}
-
-function readDecision(decisionPath: string): SupervisorDecision {
-  if (!fs.existsSync(decisionPath)) return { action: 'CONTINUE' };
-  try {
-    const parsed = JSON.parse(fs.readFileSync(decisionPath, 'utf8')) as {
-      action?: string;
-      rationale?: string;
-    };
-    const action = String(parsed.action ?? '').toUpperCase();
-    if (action === 'COMPLETE' || action === 'NEW_REVIEW_ROUND' || action === 'CONTINUE') {
-      return parsed.rationale ? { action, rationale: parsed.rationale } : { action };
-    }
-  } catch {
-    /* fall through */
-  }
-  return { action: 'CONTINUE' };
+  return implementationPrompt(
+    readWorkflowTemplate(MILESTONE_TEMPLATES.implementation),
+    { id: String(first?.id ?? ''), name: first?.name ?? '' },
+    ctx.file,
+    ctx.guidance,
+  );
 }
 
 /**
@@ -422,7 +364,7 @@ function readDecision(decisionPath: string): SupervisorDecision {
  * workspace holds no plan file — must not discard the work or stop the campaign.
  * It is loud on stderr instead, because a missing entry is a gap in the trail.
  */
-async function record(
+export async function recordMilestoneEntry(
   entryType: 'milestone_started' | 'milestone_completed' | 'supervisor_decision',
   milestoneId: string,
   payload: Record<string, unknown>,
@@ -456,7 +398,7 @@ async function markStarted(ctx: ImplementContext, milestone: Milestone): Promise
       console.warn(`  !! could not mark ${milestone.id} in_progress: ${(err as Error).message}`);
     }
   }
-  await record('milestone_started', milestone.id, {
+  await recordMilestoneEntry('milestone_started', milestone.id, {
     loop: ctx.loopMode,
     agent: ctx.agent,
     milestoneStrategy: ctx.milestoneStrategy,
@@ -544,16 +486,20 @@ async function runReviewRound(
     iteration: round.iteration,
     reviewer: i + 1,
   });
+  // The same composition the shipped graph's step script renders
+  // (`./milestone-loop-core.ts`), from the same template texts.
+  const harness = readAhLibAsset(...REVIEW_HARNESS_ASSET);
+  const reviewTemplate = readWorkflowTemplate(MILESTONE_TEMPLATES.review);
   const renderPrompts = (isolated: boolean): string[] =>
     round.reviewPaths.map((outPath, i) =>
-      renderReviewHarness(
+      reviewerPrompt(
+        harness,
+        reviewTemplate,
+        milestone,
+        ctx.file,
+        i,
         outPath,
-        renderWorkflowTemplate('milestone-execution/review.md', {
-          MILESTONE_ID: String(milestone.id),
-          MILESTONE_FILE: ctx.file,
-          REVIEW_LENS: REVIEW_LENSES[i % REVIEW_LENSES.length],
-          WORKSPACE: isolated ? reviewerWorkspaceBriefing(`${label}-reviewer-${i + 1}`) : '',
-        }),
+        isolated ? reviewerWorkspaceBriefing(`${label}-reviewer-${i + 1}`) : '',
       ),
     );
 
@@ -632,14 +578,10 @@ async function runReviewRound(
   }
 
   const counted = summarizeReviewRound(round.reviewPaths.map(p => path.resolve(p)));
-  console.log(
-    `  reviewers: ${counted.fixes} fix(es) applied, ${counted.blocking} still blocking, ` +
-      `${counted.warnings} warning(s)` +
-      (counted.unreadable ? `, ${counted.unreadable} report(s) unreadable` : ''),
-  );
+  console.log(reviewRoundLine(counted));
 
   if (!prepared) {
-    return 'The reviewers worked in this checkout, so anything they fixed is already here.';
+    return IN_PLACE_MERGE_REPORT;
   }
 
   let mergeReport: string;
@@ -677,24 +619,23 @@ export async function runMilestone(
   hooks: ModeHooks = {},
 ): Promise<boolean> {
   console.log(`== ${milestone.id}: ${milestone.name ?? ''}`.trimEnd());
-  const milestoneDir = path.join(ctx.workDir, String(milestone.id));
   await markStarted(ctx, milestone);
 
+  const templates = {
+    implementation: readWorkflowTemplate(MILESTONE_TEMPLATES.implementation),
+    coordination: readWorkflowTemplate(MILESTONE_TEMPLATES.coordination),
+    supervision: readWorkflowTemplate(MILESTONE_TEMPLATES.supervision),
+  };
   for (let iteration = 1; iteration <= ctx.maxIterations; iteration++) {
-    const iterationDir = path.join(milestoneDir, `iteration-${iteration}`);
-    const posixIterationDir = iterationDir.split(path.sep).join('/');
+    const place = { workDir: ctx.workDir, milestoneId: String(milestone.id), iteration };
+    const iterationDir = iterationDirOf(place);
 
     await runSession(
       `implement ${milestone.id} (iteration ${iteration})`,
       {
         role: 'implementation',
         agent: ctx.agent,
-        prompt: renderWorkflowTemplate('milestone-execution/implementation.md', {
-          MILESTONE_ID: String(milestone.id),
-          MILESTONE_NAME: milestone.name ?? '',
-          MILESTONE_FILE: ctx.file,
-          GUIDANCE: guidanceSection(ctx.guidance),
-        }),
+        prompt: implementationPrompt(templates.implementation, milestone, ctx.file, ctx.guidance),
         metadata: { milestoneId: milestone.id, phase: 'implementation', iteration },
       },
       ctx.sessionTimeoutMs,
@@ -705,10 +646,7 @@ export async function runMilestone(
       {
         role: 'coordinator',
         agent: ctx.agent,
-        prompt: renderWorkflowTemplate('milestone-execution/coordination.md', {
-          MILESTONE_ID: String(milestone.id),
-          MILESTONE_FILE: ctx.file,
-        }),
+        prompt: coordinationPrompt(templates.coordination, milestone, ctx.file),
         metadata: { milestoneId: milestone.id, phase: 'coordination', iteration },
       },
       ctx.sessionTimeoutMs,
@@ -717,19 +655,10 @@ export async function runMilestone(
     let action: SupervisorAction = 'NEW_REVIEW_ROUND';
     let decision: SupervisorDecision = { action };
     // A supervisor that keeps asking for another review round must not spin
-    // forever; after the cap the milestone goes back to the implementer.
-    for (let reviewRound = 1; action === 'NEW_REVIEW_ROUND'; reviewRound++) {
-      if (reviewRound > MAX_REVIEW_ROUNDS) {
-        console.warn(
-          `  !! supervisor asked for ${MAX_REVIEW_ROUNDS} review rounds without deciding; re-implementing`,
-        );
-        action = 'CONTINUE';
-        decision = { action };
-        break;
-      }
-      const reviewPaths = Array.from({ length: ctx.reviewerCount }, (_, i) =>
-        path.posix.join(posixIterationDir, `review-${i + 1}.json`),
-      );
+    // forever; after the cap the milestone goes back to the implementer
+    // (`reviewRoundOutcome`, the rule the shipped graph's step script applies).
+    for (let reviewRound = 1; ; reviewRound++) {
+      const reviewPaths = reviewReportPaths(place, ctx.reviewerCount);
       const mergeReport = await runReviewRound(ctx, milestone, {
         iteration,
         reviewRound,
@@ -737,34 +666,40 @@ export async function runMilestone(
         reviewPaths,
       });
 
-      const decisionPath = path.posix.join(posixIterationDir, 'supervisor.json');
       await runSession(
         `supervise ${milestone.id}`,
         {
           role: 'supervisor',
           agent: ctx.agent,
-          prompt: renderWorkflowTemplate('milestone-execution/supervision.md', {
-            MILESTONE_ID: String(milestone.id),
-            REVIEW_PATHS: reviewPaths.map(p => `- \`${p}\``).join('\n'),
-            MERGE_REPORT: mergeReport,
-            OUTPUT_PATH: decisionPath,
-          }),
+          prompt: supervisionPrompt(
+            templates.supervision,
+            milestone,
+            reviewPaths,
+            mergeReport,
+            supervisorDecisionPath(place),
+          ),
           metadata: { milestoneId: milestone.id, phase: 'supervision', iteration },
         },
         ctx.sessionTimeoutMs,
       );
 
-      decision = readDecision(path.join(iterationDir, 'supervisor.json'));
-      console.log(
-        `  supervisor: ${decision.action}${decision.rationale ? ` — ${decision.rationale}` : ''}`,
-      );
-      await record('supervisor_decision', milestone.id, {
+      const read = readSupervisorDecision(path.join(iterationDir, 'supervisor.json'));
+      console.log(supervisorLine(read));
+      await recordMilestoneEntry('supervisor_decision', milestone.id, {
         iteration,
         reviewRound,
-        action: decision.action,
-        ...(decision.rationale ? { rationale: decision.rationale } : {}),
+        action: read.action,
+        ...(read.rationale ? { rationale: read.rationale } : {}),
       });
+      const outcome = reviewRoundOutcome(read, reviewRound);
+      if (outcome.exhausted) {
+        console.warn(
+          `  !! supervisor asked for ${MAX_REVIEW_ROUNDS} review rounds without deciding; re-implementing`,
+        );
+      }
+      decision = outcome.decision;
       action = decision.action;
+      if (!outcome.again) break;
     }
 
     if (action === 'COMPLETE') {
@@ -783,7 +718,7 @@ export async function runMilestone(
           if (line.trim()) console.log(`  | ${line.trimEnd()}`);
         }
         console.log(`  ${milestone.id} closed through the integrity gate.`);
-        await record('milestone_completed', milestone.id, {
+        await recordMilestoneEntry('milestone_completed', milestone.id, {
           loop: ctx.loopMode,
           iterations: iteration,
         });
@@ -823,9 +758,7 @@ export async function runFixedLoop(ctx: ImplementContext, hooks: ModeHooks = {})
   for (const milestone of ctx.selected) {
     const closed = await runMilestone(ctx, milestone, hooks);
     if (!closed) {
-      throw new Error(
-        `Milestone ${milestone.id} did not close after ${ctx.maxIterations} iteration(s).`,
-      );
+      throw new Error(unclosedMilestoneMessage(milestone.id, ctx.maxIterations));
     }
   }
 

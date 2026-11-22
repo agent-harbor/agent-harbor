@@ -525,6 +525,61 @@ fn every_flag_the_cli_forwards_is_a_flag_the_router_accepts() {
     assert!(line.contains("--no-stream"), "dropped --no-stream: {line}");
 }
 
+/// `--graph` (forwarded by `ImplementArgs` when set) selects the graph-backed
+/// adapter of a fixed loop — the mode's shipped graph — keeps the mode, and is
+/// refused for a mode that has no shipped graph before any script runs.
+#[test]
+fn graph_selects_the_shipped_graph_adapter_of_a_fixed_loop_only() {
+    if !workflows_available("graph_selects_the_shipped_graph_adapter_of_a_fixed_loop_only") {
+        return;
+    }
+    for mode in ["rigid", "smart"] {
+        let loop_flag = format!("--loop={mode}");
+        let (stdout, stderr, ok) = run_workflow(
+            "implement",
+            &[
+                "--file=plan.milestones.org",
+                &loop_flag,
+                "--agent=codex",
+                "--graph",
+            ],
+        );
+        assert!(ok, "implement --graph --loop {mode} was refused: {stderr}");
+        let line = directive(&stdout);
+        assert!(
+            line.contains("loops/graph/implement.js") && line.contains(&loop_flag),
+            "--graph --loop {mode} must run the graph adapter for {mode}: {line}"
+        );
+        // Without `--graph`, the retained script adapter.
+        let (stdout, _, ok) = run_workflow(
+            "implement",
+            &["--file=plan.milestones.org", &loop_flag, "--agent=codex"],
+        );
+        assert!(ok);
+        assert!(
+            directive(&stdout).contains(&format!("loops/{mode}/implement.js")),
+            "{stdout}"
+        );
+    }
+    for mode in ["agentic", "program"] {
+        let loop_flag = format!("--loop={mode}");
+        let (stdout, stderr, ok) = run_workflow(
+            "implement",
+            &[
+                "--file=plan.milestones.org",
+                &loop_flag,
+                "--agent=codex",
+                "--graph",
+            ],
+        );
+        assert!(!ok, "--graph --loop {mode} must be refused: {stdout}");
+        assert!(
+            stderr.contains("has none") && !stdout.contains("@run-script"),
+            "--graph --loop {mode}: {stdout}{stderr}"
+        );
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Prompts live in ah-lib
 // ---------------------------------------------------------------------------

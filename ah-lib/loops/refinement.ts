@@ -83,6 +83,7 @@ import {
   type SupervisorCompletionProbe,
 } from './utils.js';
 import { askOne, askStructured, runAh, type AskOptions } from './ask.js';
+import { guidanceSection } from './milestone-loop-core.js';
 
 export { runAh };
 
@@ -214,10 +215,8 @@ export async function bundleSubsystem(
   return bundlePath;
 }
 
-/** Render optional operator guidance as a prompt section, or nothing. */
-export function guidanceSection(guidance: string): string {
-  return guidance.trim().length > 0 ? `## Operator guidance\n\n${guidance.trim()}\n` : '';
-}
+/** Render optional operator guidance as a prompt section, or nothing (one rule, in the loop core). */
+export { guidanceSection };
 
 function reviewerSlug(reviewerKey: string): string {
   return reviewerKey.replace(/[^a-zA-Z0-9]+/g, '-');

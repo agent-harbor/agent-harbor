@@ -172,14 +172,19 @@ def session(
     node_id: str,
     *,
     role: str,
-    prompt: str,
+    prompt: str | Expr,
     input: Mapping[str, Any] | None = None,  # noqa: A002 - the wire field's name
     output_schema: Any = None,
     requires: Sequence[Mapping[str, Any]] | None = None,
     tier: str | None = None,
     position: tuple[float, float] | None = None,
 ) -> GraphNode:
-    """An agent session of ``role`` with typed inputs and a typed result."""
+    """An agent session of ``role`` with typed inputs and a typed result.
+
+    ``prompt`` is a fixed prompt, or an expression computing one when the node
+    is admitted (typically ``some_script.out("prompt")``); a computed prompt
+    must be a string, and an unknown one holds the node until it is known.
+    """
     return GraphNode(
         "session",
         node_id,
@@ -646,6 +651,9 @@ class _Materializer:
                 out[key] = self.node(raw, sub)
             elif key == "input":
                 out[key] = self.bindings(raw, sub, node_id)
+            elif key == "prompt":
+                # A string is a fixed prompt; an expression computes one.
+                out[key] = self.expression(raw, sub, node_id) if isinstance(raw, Expr) else self.json(raw, sub, node_id)
             elif key == "until" and value.kind == "wait":
                 out[key] = self.wait_condition(raw, sub, node_id)
             elif key in ("test", "items", "until"):

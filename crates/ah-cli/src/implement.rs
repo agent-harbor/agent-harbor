@@ -237,6 +237,23 @@ pub struct ImplementArgs {
     #[arg(long)]
     pub allow_unverified_program: bool,
 
+    /// Run `--loop rigid|smart` as its versioned shipped graph template.
+    ///
+    /// The same fixed loop — implementation, coordination, reviewers one at a
+    /// time in place, supervisor, the closure gate, and for `smart` the Manager
+    /// heartbeat — expressed as a workflow graph and executed as ONE durable
+    /// workflow run on the campaign's task, so the run survives the CLI and the
+    /// WebUI can render its graph and instances
+    /// (`specs/Graph-Workflows.md` §"Loop modes and shipped graphs"). Without
+    /// this flag the script loop runs, as before. Refused for `agentic` and
+    /// `program` (they have no shipped graph), for the curated-backlog strategy
+    /// and `--mode transparent` (they stay on the native loop driver), and —
+    /// by the graph adapter, before anything starts — with `--timeout`,
+    /// `--working-copy` other than `in-place`, or more iterations than the
+    /// graph bounds.
+    #[arg(long)]
+    pub graph: bool,
+
     /// `--detach` / `--no-detach`, defined once for every launching command
     /// (`specs/Auto-Daemonization.md` § "Implementation gap" item 3).
     ///
@@ -382,6 +399,7 @@ impl ImplementArgs {
         if !self.stays_on_the_native_driver(&all_milestones) {
             return self.run_via_engine(&path, repo_root, config, ah_lib).await;
         }
+        self.refuse_graph_on_the_native_driver()?;
 
         self.run_native_loop_driver(&path, repo_root, &all_milestones, config)
     }
@@ -412,6 +430,23 @@ impl ImplementArgs {
             return false;
         }
         self.mode == "transparent" || self.resolved_strategy_is_backlog(all_milestones)
+    }
+
+    /// Refuse `--graph` for an invocation that stays on the native loop driver.
+    ///
+    /// The native driver has no shipped graph: running the campaign there would
+    /// silently ignore `--graph`, which is worse than saying so. Called only
+    /// once [`Self::stays_on_the_native_driver`] has decided.
+    fn refuse_graph_on_the_native_driver(&self) -> anyhow::Result<()> {
+        if self.graph {
+            anyhow::bail!(
+                "--graph runs the shipped graph of --loop rigid|smart on the workflow engine, but \
+                 this invocation stays on the native loop driver (--mode transparent, or the \
+                 curated-backlog --milestone-strategy); pass --milestone-strategy single or drop \
+                 --graph"
+            );
+        }
+        Ok(())
     }
 
     /// Resolve Axis B to a concrete inner strategy.
@@ -510,6 +545,9 @@ impl ImplementArgs {
         }
         if self.allow_unverified_program {
             args.push("--allow-unverified-program".to_string());
+        }
+        if self.graph {
+            args.push("--graph".to_string());
         }
         // The EXPLICIT consent boundary, not the engine-resolved default. An
         // agentic campaign exports whatever arrives here as `AH_AUTO_ANSWER` for
@@ -3283,6 +3321,7 @@ mod tests {
             timeout: None,
             auto_answer: None,
             allow_unverified_program: false,
+            graph: false,
             detach: crate::common_agent_flags::DetachFlags::default(),
         };
 
@@ -4184,6 +4223,7 @@ large = \"heavy\"
             timeout: None,
             auto_answer: None,
             allow_unverified_program: false,
+            graph: false,
             detach: crate::common_agent_flags::DetachFlags::default(),
         }
     }
@@ -4510,6 +4550,32 @@ large = \"heavy\"
         agentic_transparent.loop_mode = LoopMode::Agentic;
         agentic_transparent.mode = "transparent".to_string();
         assert!(!agentic_transparent.stays_on_the_native_driver(&milestones));
+    }
+
+    /// `--graph` travels to the router, and is refused — never ignored — on an
+    /// invocation the native loop driver runs, which has no shipped graph.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn graph_is_forwarded_and_refused_on_the_native_driver() {
+        let mut graph = args_with_positionals(Some("M0"), None, DEFAULT_MILESTONE_FILE);
+        assert!(graph.refuse_graph_on_the_native_driver().is_ok());
+        assert!(
+            !graph
+                .engine_args(Path::new("/repo/plan.milestones.org"), Path::new("/repo"))
+                .contains(&"--graph".to_string()),
+            "the script adapter stays the default"
+        );
+        graph.graph = true;
+        assert!(
+            graph
+                .engine_args(Path::new("/repo/plan.milestones.org"), Path::new("/repo"))
+                .contains(&"--graph".to_string())
+        );
+        let refused = graph.refuse_graph_on_the_native_driver().unwrap_err();
+        assert!(
+            refused.to_string().contains("native loop driver"),
+            "{refused}"
+        );
     }
 
     /// An unresolvable selector must not change WHICH driver runs.

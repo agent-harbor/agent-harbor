@@ -591,12 +591,32 @@ pub async fn start_workflow_run(
         .into());
     }
     let input = request.input.clone().unwrap_or(Value::Null);
-    let request_digest = content_digest(&json!({
+    if let Some(agent) = request.agent.as_deref() {
+        // A bare agent name, as `spawnSession` takes one. Checked here so a
+        // misspelt agent is refused before anything is recorded, rather than
+        // when the first session node is admitted; admission resolves it
+        // again for each session ([`crate::handlers::sdk::resolve_envelope_agent`]).
+        if ah_domain_types::AgentSoftware::from_str_flexible(agent).is_none() {
+            return Err(ContractError::new(
+                ContractErrorCode::InvalidOperation,
+                format!("the run names an unknown agent '{agent}'"),
+            )
+            .with_field("agent")
+            .into());
+        }
+    }
+    let mut identity = json!({
         "key": request.key,
         "definitionDigest": compiled.digest,
         "assets": request.assets,
         "input": input,
-    }));
+    });
+    // Only when named, so the identity of a run that names no agent is what
+    // it was before runs could name one.
+    if let Some(agent) = &request.agent {
+        identity["agent"] = json!(agent);
+    }
+    let request_digest = content_digest(&identity);
 
     let ctx = RunContext::new(&state, &tenant_ctx, &task_id);
     if let Some(existing) = ctx
@@ -699,6 +719,7 @@ pub async fn start_workflow_run(
         request_digest.clone(),
         request.assets.clone(),
         input,
+        request.agent.clone(),
         lineage,
         OperationCaller {
             role: sdk.role.clone(),

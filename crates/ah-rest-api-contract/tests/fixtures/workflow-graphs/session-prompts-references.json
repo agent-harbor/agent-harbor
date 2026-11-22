@@ -1,0 +1,110 @@
+{
+  "description": "Session prompts, semantically: a computed prompt is an expression of type string whose references exist, are not forward, and are in scope.",
+  "definition": {
+    "id": "w",
+    "schemaVersion": 1,
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "count": {
+          "type": "integer"
+        },
+        "flag": {
+          "type": "boolean"
+        }
+      }
+    },
+    "body": {
+      "kind": "sequence",
+      "id": "main",
+      "steps": [
+        {
+          "kind": "session",
+          "id": "typed",
+          "role": "reviewer",
+          "prompt": {
+            "op": "ref",
+            "path": "input.count"
+          }
+        },
+        {
+          "kind": "session",
+          "id": "ghost",
+          "role": "reviewer",
+          "prompt": {
+            "op": "ref",
+            "path": "nobody.text"
+          }
+        },
+        {
+          "kind": "session",
+          "id": "early",
+          "role": "reviewer",
+          "prompt": {
+            "op": "ref",
+            "path": "late"
+          }
+        },
+        {
+          "kind": "condition",
+          "id": "gate",
+          "test": {
+            "op": "ref",
+            "path": "input.flag"
+          },
+          "whenTrue": {
+            "kind": "session",
+            "id": "inside",
+            "role": "reviewer",
+            "prompt": "p",
+            "outputSchema": {
+              "type": "string"
+            }
+          }
+        },
+        {
+          "kind": "session",
+          "id": "outside",
+          "role": "reviewer",
+          "prompt": {
+            "op": "ref",
+            "path": "inside"
+          }
+        },
+        {
+          "kind": "session",
+          "id": "late",
+          "role": "reviewer",
+          "prompt": "p",
+          "outputSchema": {
+            "type": "string"
+          }
+        }
+      ]
+    }
+  },
+  "expect": {
+    "diagnostics": [
+      {
+        "code": "type_mismatch",
+        "field": "body.steps[0].prompt",
+        "node": "typed"
+      },
+      {
+        "code": "unknown_reference",
+        "field": "body.steps[1].prompt.path",
+        "node": "ghost"
+      },
+      {
+        "code": "dependency_cycle",
+        "field": "body.steps[2].prompt.path",
+        "node": "early"
+      },
+      {
+        "code": "reference_out_of_scope",
+        "field": "body.steps[4].prompt.path",
+        "node": "outside"
+      }
+    ]
+  }
+}

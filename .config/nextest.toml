@@ -1227,6 +1227,20 @@ test-group = 'loop-modes-e2e'
 slow-timeout = { period = "60s", terminate-after = 15, grace-period = "10s" }
 
 [[profile.default.overrides]]
+# `e2e_gw_rigid_smart_behavioral_parity` (Graph-Workflows GW5) runs SIX
+# `ah implement` campaigns — each fixture once through the script adapter and
+# once through the shipped graph, for rigid and smart, plus the never-closing
+# fixture — because parity is a comparison of whole campaigns and cannot be
+# split into cases that could not compare their results. Each campaign is a
+# cold daemon plus 6-13 real agent launches; run alone on a debug build on a
+# host at load average 85-140 it took 1065s and 1525s (2026-10-31), so it gets
+# 2700s, under the same ordering rule as `design_fanout` (narrow before
+# package-wide).
+filter = 'package(loop-modes-e2e) & test(=e2e_gw_rigid_smart_behavioral_parity)'
+test-group = 'loop-modes-e2e'
+slow-timeout = { period = "60s", terminate-after = 45, grace-period = "10s" }
+
+[[profile.default.overrides]]
 # The `amp` column of the matrix, for the same reason as `design_fanout` above
 # and under the same ordering rule (narrow first, package-wide last).
 #

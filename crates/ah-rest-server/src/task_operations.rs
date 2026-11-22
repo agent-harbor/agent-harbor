@@ -1293,6 +1293,7 @@ mod tests {
             timeout_minutes: None,
             parent_session_ids: Vec::new(),
             adopt_session_id: None,
+            agent: None,
         })
     }
 

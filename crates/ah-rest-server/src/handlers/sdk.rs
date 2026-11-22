@@ -378,13 +378,16 @@ impl SpawnSubSessionRequest {
     ///
     /// Built here because the fields are private to this module, and because
     /// what an operation may NOT set is part of the envelope: no agent is named
-    /// (the tier or the task's own agent decides), no caller label survives
+    /// by a caller (the tier or the task's own agent decides; `agent` is only
+    /// ever a workflow run's, which the wire refuses on an operation and the
+    /// run writes for its own session nodes), no caller label survives
     /// (`labels` is empty), and the operation's identity rides only in
     /// `server_labels`, which nothing on the wire can write.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn for_operation(
         role: String,
         prompt: String,
+        agent: Option<String>,
         parent_session_ids: Vec<String>,
         metadata: Value,
         timeout_minutes: Option<u64>,
@@ -397,7 +400,9 @@ impl SpawnSubSessionRequest {
         Self {
             role,
             prompt,
-            agent: None,
+            // Admitted through `resolve_envelope_agent`'s named path, as a
+            // `spawnSession` naming its agent is.
+            agent: agent.map(SubSessionAgent::Name),
             parent_session_ids,
             continues_from: None,
             prompt_prefix: None,
@@ -4902,13 +4907,28 @@ fn discover_milestone_files(
 }
 
 fn format_milestone_entry(request: &AppendMilestoneEntryRequest) -> ServerResult<String> {
-    let payload = serde_json::to_string(&request.payload)
+    milestone_entry_text(&request.entry_type, &request.milestone_id, &request.payload)
+}
+
+/// The text of one typed milestone log entry, as `appendMilestoneEntry`
+/// inserts it: the ONE writer of the format, shared with `ah milestone record`
+/// (which the shipped implement graphs' step script runs, since a script node
+/// holds no SDK credential to reach the route).
+///
+/// Refuses a type the log does not define, as the route does.
+pub fn milestone_entry_text(
+    entry_type: &str,
+    milestone_id: &str,
+    payload: &Value,
+) -> ServerResult<String> {
+    validate_milestone_entry_type(entry_type)?;
+    let payload = serde_json::to_string(payload)
         .map_err(|err| ServerError::BadRequest(format!("invalid milestone payload: {err}")))?;
     Ok(format!(
         "\n*** SDK Entry {}\n    - type: {}\n      milestone_id: {}\n      timestamp: {}\n      payload: {}\n",
         chrono::Utc::now().to_rfc3339(),
-        request.entry_type,
-        request.milestone_id,
+        entry_type,
+        milestone_id,
         chrono::Utc::now().to_rfc3339(),
         payload,
     ))

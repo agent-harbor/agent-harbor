@@ -319,6 +319,39 @@ class DefineGraphTests(LoggedTestCase):
         self.assertEqual(graph.validate(), [])
         self.assertEqual(graph.definition["body"]["kind"], "sequence")
 
+    def test_computes_a_session_prompt_from_an_expression_and_keeps_a_fixed_one_a_string(self) -> None:
+        brief = session(
+            "brief",
+            role="planning",
+            prompt="Write the brief.",
+            output_schema={"type": "object", "properties": {"text": {"type": "string"}}},
+        )
+        graph = define_graph(
+            "computed-prompt",
+            sequence(
+                "main",
+                [
+                    brief,
+                    session("work", role="implementation", prompt=brief.out("text")),
+                    session("goal", role="implementation", prompt=input_ref("goal")),
+                ],
+            ),
+            input_schema={"type": "object", "properties": {"goal": {"type": "string"}}},
+        )
+        self.assertEqual(graph.validate(), [])
+        self.assertEqual(
+            [step["prompt"] for step in graph.definition["body"]["steps"]],
+            ["Write the brief.", {"op": "ref", "path": "brief.text"}, {"op": "ref", "path": "input.goal"}],
+        )
+        mistyped = define_graph(
+            "mistyped-prompt",
+            sequence("main", [brief, session("work", role="implementation", prompt=length(brief.out("text")))]),
+        )
+        self.assertEqual(
+            [(d["code"], d["field"]) for d in mistyped.validate()],
+            [("type_mismatch", "body.steps[1].prompt")],
+        )
+
     def test_surfaces_validator_diagnostics_for_cycles_and_narrowed_contracts(self) -> None:
         later = session("later", role="reviewer", prompt="p")
         graph = define_graph(

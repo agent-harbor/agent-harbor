@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Implement GW5 (visual shipped rigid/smart loops): express the rigid and smart loops as versioned shipped graph templates run as GW4 workflow runs, keeping phase order, gates, consent and LLM cost.
-  :last_updated: 2026-10-29
-  :current_milestone: GW5
+  :next_steps: Implement GW6 (custom authoring and program-mode integration): `--loop=custom` authors a graph in `.ah/graph-authoring/` with the program-mode protections and runs it as a GW4 workflow run, reusing the GW5 shipped implement graphs as worked examples.
+  :last_updated: 2026-10-31
+  :current_milestone: GW6
   :executive_summary: Proposed shared operations, visual rigid/smart/custom graphs, external triggers, and WebUI workflow inspection.
   :END:
 
@@ -14,7 +14,7 @@
   :related_specs: [[file:../specs/Graph-Workflows.md][Graph Workflows]], [[file:../specs/Trigger-Bindings.md][Trigger Bindings]], [[file:../specs/Task-Orchestration-SDK.md][Task-Orchestration SDK]], [[file:../specs/Server-Initiated-Workflows.md][Server-Initiated Workflows]], [[file:2026-10-06-Workspace-and-Execution-Profiles.milestones.org][Workspace and Execution Profiles (WA6, WA7)]]
   :END:
 
-  GW1, GW2, GW3 and GW4 are implemented and their verifications pass; tests of later milestones are
+  GW1, GW2, GW3, GW4 and GW5 are implemented and their verifications pass; tests of later milestones are
   planned, not existing coverage. Reuse the existing engine, SDK, session
   supervision, placement, and scheduler. Enabled-Practices runs promotion from a
   practice-owned schedule (EP5, EP9) and owns the persistent-agent lifecycle
@@ -125,20 +125,25 @@
 
 ** GW5: Visual shipped rigid/smart loops
    :PROPERTIES:
-   :status: planned
+   :status: done
    :depends_on: GW4
    :complexity: large
    :END:
 
 *** Deliverables
-    - [ ] Express current rigid and smart loops as versioned shipped graph templates.
-    - [ ] Preserve phase order, Auditor verification role, reviewer strategy, Manager decision points, consent, defaults, and LLM costs.
-    - [ ] Retain legacy command adapters until behavioral parity is verified.
+    - [X] Express current rigid and smart loops as versioned shipped graph templates.
+      [[file:../ah-lib/loops/graph/implement-graph.ts][implement-graph.ts]] builds both modes' graphs with the GW3 builder; each is committed as a registry revision document (=WorkflowRevision=: =ah.implement.rigid= / =ah.implement.smart=, revision, definition digest, definition, layout) beside the one bundled step script both pin by digest, in [[file:../ah-lib/workflows/graphs/implement/][ah-lib/workflows/graphs/implement/]], written by =just generate-shipped-graphs= ([[file:../ah-lib/loops/graph/shipped-graphs-build.ts][shipped-graphs-build.ts]]); revisions are append-only (=revision-history.json= pins each =name@revision= to its digest and the generator refuses a published revision a new definition), and [[file:../ah-lib/loops/graph/shipped-graphs.ts][shipped-graphs.ts]] re-verifies both digests before a run. =ah implement --loop rigid|smart --graph= ([[file:../crates/ah-cli/src/implement.rs][implement.rs]], router =--graph= in [[file:../ah-lib/workflows/implement.ts][implement.ts]]) starts the revision as ONE GW4 workflow run of the campaign's task ([[file:../ah-lib/loops/graph/implement.ts][graph adapter]]) and follows it ([[file:../ah-lib/loops/graph/run-follower.ts][run-follower.ts]]); no second engine, scheduler or loop executor. What the expression vocabulary cannot do is one step script run as =script= nodes ([[file:../ah-lib/loops/graph/implement-steps.ts][implement-steps.ts]]). Two genuine GW4 capabilities this needed: a session node's =prompt= may be an expression of type string (=SessionPrompt=, validated by all three validators, new golden fixtures), and a run may name the =agent= its session nodes launch (an =ah exec= task names none, so session nodes had nothing to inherit); see [[file:../specs/Graph-Workflows.md][Graph-Workflows.md]] GW5.
+    - [X] Preserve phase order, Auditor verification role, reviewer strategy, Manager decision points, consent, defaults, and LLM costs.
+      Per milestone of a serial =forEach=: =start=, then iterations of =prepare= → =implement= (implementation) → =audit= (the Auditor's verification accounting, launched with the =coordinator= role the script loop uses) → at most three review rounds of reviewers one at a time in place (=forEach= with =maxConcurrency: 1=, the default review strategy) → =supervise= → =decide=, then =close= (the =ah review milestone= gate, only on =COMPLETE=); smart adds only the Manager heartbeat behind "not closed" and =advance= (steer / widen within the ceiling / stop); =finish= fails the campaign for an unclosed milestone with the script loop's words. Every prompt and rule comes from [[file:../ah-lib/loops/milestone-loop-core.ts][milestone-loop-core.ts]], which the script loops now use too, from template texts resolved through the ah-lib overlay order and passed as run input, so the prompts are byte-identical and the LLM cost the same; milestone log entries are recorded in the run at the script loop's points through =ah milestone record= ([[file:../crates/ah-cli/src/milestone.rs][milestone.rs]], the server's own writer), and a closed milestone is announced to the launching session (=ah milestone announce=) as the gate does in the script loop. Defaults and the consent boundary are unchanged (=--graph= is opt-in; =--auto-answer= is forwarded as before). =--timeout=, a non-=in-place= =--working-copy=, =--review-jobs= and more than 100 iterations have no shipped-graph form and are refused by =--graph= before anything starts.
+    - [X] Retain legacy command adapters until behavioral parity is verified.
+      The script loops (=ah-lib/loops/rigid|smart/implement.ts=) remain the default adapter; =--graph= selects the graph-backed one, and the parity test runs both.
 
 *** Verification
     - test_name: e2e_gw_rigid_smart_behavioral_parity
       description: Run existing fixtures through old and graph-backed adapters; compare ordered operations, prompts, gates, outputs, and decision-agent invocation counts.
-      status: pending
+      status: passing
+      file: tests/e2e-tests/loop-modes/tests/gw_rigid_smart_parity.rs
+      supporting: =a_runs_agent_launches_its_session_nodes_and_is_part_of_its_identity= ([[file:../crates/ah-rest-server/tests/gw_structured_execution.rs][gw_structured_execution.rs]], real server: unknown agent refused with nothing recorded, the named agent launched and part of the run's identity, no agent refused at admission), =a_computed_prompt_is_evaluated_when_its_session_is_admitted=, =an_unknown_computed_prompt_blocks_the_session_and_launches_nothing=, =a_computed_prompt_that_is_not_a_non_empty_string_fails_its_session=, =a_runs_agent_is_named_on_its_session_operations_unless_the_node_names_a_tier= ([[file:../crates/ah-rest-server/src/workflow_run_tests.rs][workflow_run_tests.rs]]), =workflow_graph_fixtures_agree_with_the_canonical_validator= with fixtures =valid-computed-prompt=, =session-prompts-malformed=, =session-prompts-references= (also run by both SDKs, =just test-sdk=), =record_appends_the_sdk_routes_entry_under_the_milestone= (milestone.rs), =graph_selects_the_shipped_graph_adapter_of_a_fixed_loop_only= ([[file:../crates/ah-cli/tests/workflow_engine.rs][workflow_engine.rs]]), the ah-lib suites [[file:../ah-lib/tests/shipped-graphs.test.ts][shipped-graphs.test.ts]] (committed files equal what the sources build, revision immutability, tamper refusal, the graphs' shape), [[file:../ah-lib/tests/graph-implement-steps.test.ts][graph-implement-steps.test.ts]] (each step against real files, prompts byte-equal to the script loop's, the committed bundle run standalone) and [[file:../ah-lib/tests/graph-run-follower.test.ts][graph-run-follower.test.ts]] (=just test-ah-lib=), and the builder and SDK cases for computed prompts and the run's agent (=just test-workflow-sdk=, =just test-sdk=).
 
 ** GW6: Custom authoring and program-mode integration
    :PROPERTIES:

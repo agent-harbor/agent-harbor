@@ -30,16 +30,19 @@ import {
   type ImplementContext,
   type SupervisorDecision,
 } from '../milestone-execution.js';
-import { flagBool, parseArgs, renderWorkflowTemplate, runLoop, runSession } from '../utils.js';
+import {
+  MILESTONE_TEMPLATES,
+  heartbeatDecisionPath,
+  heartbeatLine,
+  heartbeatPrompt,
+  iterationDir,
+} from '../milestone-loop-core.js';
+import { flagBool, parseArgs, readWorkflowTemplate, runLoop, runSession } from '../utils.js';
 import {
   applyHeartbeatDecision,
   readHeartbeatDecision,
   readOutstandingWork,
 } from './implement-decision.js';
-
-function bulletList(items: string[], empty: string): string {
-  return items.length > 0 ? items.map(item => `- ${item}`).join('\n') : empty;
-}
 
 async function heartbeat(
   ctx: ImplementContext,
@@ -47,9 +50,7 @@ async function heartbeat(
   iteration: number,
   decision: SupervisorDecision,
 ): Promise<'continue' | 'stop'> {
-  const iterationDir = path.join(ctx.workDir, String(milestone.id), `iteration-${iteration}`);
-  const decisionPath = path.join(iterationDir, 'heartbeat.json').split(path.sep).join('/');
-
+  const place = { workDir: ctx.workDir, milestoneId: String(milestone.id), iteration };
   const outstanding = await readOutstandingWork(ctx.file, String(milestone.id));
 
   await runSession(
@@ -57,34 +58,25 @@ async function heartbeat(
     {
       role: 'supervisor',
       agent: ctx.agent,
-      prompt: renderWorkflowTemplate('milestone-execution/manager-heartbeat.md', {
-        MILESTONE_ID: String(milestone.id),
-        MILESTONE_FILE: ctx.file,
-        ITERATION: String(iteration),
-        MAX_ITERATIONS: String(ctx.maxIterations),
-        SUPERVISOR_ACTION: decision.action,
-        SUPERVISOR_RATIONALE: decision.rationale ? ` — ${decision.rationale}` : '',
-        OUTSTANDING_DELIVERABLES: bulletList(
-          outstanding.deliverables,
-          '(every deliverable is ticked)',
-        ),
-        OUTSTANDING_VERIFICATION: bulletList(
-          outstanding.verification,
-          '(every criterion is passing)',
-        ),
-        OUTPUT_PATH: decisionPath,
-      }),
+      // The same prompt the shipped `smart` graph's heartbeat node is given
+      // (`../milestone-loop-core.ts`).
+      prompt: heartbeatPrompt(
+        readWorkflowTemplate(MILESTONE_TEMPLATES.heartbeat),
+        milestone,
+        ctx.file,
+        iteration,
+        ctx.maxIterations,
+        decision,
+        outstanding,
+        heartbeatDecisionPath(place),
+      ),
       metadata: { milestoneId: milestone.id, phase: 'heartbeat', iteration },
     },
     ctx.sessionTimeoutMs,
   );
 
-  const heartbeatDecision = readHeartbeatDecision(path.join(iterationDir, 'heartbeat.json'));
-  console.log(
-    `  manager: ${heartbeatDecision.action}${
-      heartbeatDecision.rationale ? ` — ${heartbeatDecision.rationale}` : ''
-    }`,
-  );
+  const heartbeatDecision = readHeartbeatDecision(path.join(iterationDir(place), 'heartbeat.json'));
+  console.log(heartbeatLine(heartbeatDecision));
   return applyHeartbeatDecision(ctx, heartbeatDecision);
 }
 

@@ -14,14 +14,20 @@ import {
   parseArgs as parseArgvTail,
   parseRefinementDomain,
   quoteArg,
-  renderTemplate,
-  unresolvedPlaceholders,
   type ParsedArgs,
   type RefinementDomain,
 } from '@agent-harbor/workflow-sdk';
 import * as fs from 'fs';
 import * as path from 'path';
 import { spawnOrigin, withRecordedParentage } from './spawn-parentage.js';
+import {
+  composeReviewHarness,
+  composeSharedReviewHarness,
+  renderTemplateText,
+  stripLeadingFrontMatter,
+} from './milestone-loop-core.js';
+
+export { stripLeadingFrontMatter };
 
 export type { ParsedArgs, RefinementDomain };
 export { flagBool, flagList, flagNumber, flagOptional, flagString };
@@ -514,30 +520,20 @@ export function ahLibAssetExists(...segments: string[]): boolean {
  * failure is far cheaper to see here.
  */
 export function renderWorkflowTemplate(relativePath: string, vars: Record<string, string>): string {
-  const segments = relativePath.split('/');
-  const rendered = renderTemplate(readAhLibAsset('workflows', ...segments), vars);
-
-  const unresolved = unresolvedPlaceholders(rendered);
-  if (unresolved.length > 0) {
-    throw new Error(
-      `workflows/${relativePath} left placeholders unsubstituted: ${unresolved.join(', ')}`,
-    );
-  }
-  return rendered;
+  return renderTemplateText(relativePath, readWorkflowTemplate(relativePath), vars);
 }
 
 /**
- * Drop a leading YAML front-matter block, tolerating a UTF-8 BOM before it.
+ * The text of a prompt template under `ah-lib/workflows/`, resolved through
+ * the `--ah-lib` / `--ah-lib-overlay` order, unrendered.
  *
- * Exported so the BOM branch is assertable: `renderReviewHarness` reads one
- * fixed asset off disk, and that asset has no BOM, so a test driving only the
- * public function can never reach this path. The BOM is written as the escape
- * `\uFEFF` rather than as the character itself: a literal U+FEFF is invisible
- * in every editor and diff, so a stray deletion would silently turn a BOM'd
- * document back into a prompt beginning with `---`.
+ * What a caller reads when the rendering happens elsewhere: the shipped graph
+ * templates of `ah implement` hand these texts to their step script, so a
+ * template an operator overrode reaches the graph-backed loop exactly as it
+ * reaches the script loop.
  */
-export function stripLeadingFrontMatter(doc: string): string {
-  return doc.replace(/^\uFEFF?---\r?\n[\s\S]*?\r?\n---\r?\n/, '');
+export function readWorkflowTemplate(relativePath: string): string {
+  return readAhLibAsset('workflows', ...relativePath.split('/'));
 }
 
 /**
@@ -564,8 +560,10 @@ export function stripLeadingFrontMatter(doc: string): string {
  * imports this one; putting it there would make the two import each other.
  */
 export function renderSharedReviewHarness(outputFile: string): string {
-  const harness = readAhLibAsset('review-agents', 'Shared-Review-Harness.md');
-  return stripLeadingFrontMatter(harness.split('${output_file}').join(outputFile)).trim();
+  return composeSharedReviewHarness(
+    readAhLibAsset('review-agents', 'Shared-Review-Harness.md'),
+    outputFile,
+  );
 }
 
 /**
@@ -602,7 +600,11 @@ export function renderSharedReviewHarness(outputFile: string): string {
  * document anyway, and were never part of what a reviewer is being told.
  */
 export function renderReviewHarness(outputFile: string, rolePrompt: string): string {
-  return `${renderSharedReviewHarness(outputFile)}\n\n${rolePrompt.trimStart()}`;
+  return composeReviewHarness(
+    readAhLibAsset('review-agents', 'Shared-Review-Harness.md'),
+    outputFile,
+    rolePrompt,
+  );
 }
 
 /**

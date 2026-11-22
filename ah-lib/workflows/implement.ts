@@ -62,6 +62,10 @@ implementWorkflow.addOption(
   '--allow-unverified-program',
   'Run a `--loop program` artifact this campaign did not author',
 );
+implementWorkflow.addOption(
+  '--graph',
+  'Run --loop rigid|smart as its versioned shipped graph, executed as one workflow run',
+);
 
 // Main Execution
 const args = implementWorkflow.parse(process.argv);
@@ -113,9 +117,23 @@ const LOOP_SCRIPTS: Record<string, string> = {
   program: 'ah-lib/dist/loops/program/implement.js',
 };
 
-const script = LOOP_SCRIPTS[loopMode];
-if (!script) {
+// `--graph` selects the graph-backed adapter of a fixed loop: the same mode,
+// run as its versioned shipped graph template (`ah-lib/loops/graph/`,
+// `specs/Graph-Workflows.md` §"Loop modes and shipped graphs"). The script
+// loops above stay the default and stay available — the legacy adapters are
+// retained beside the graph-backed one. `agentic` and `program` have no
+// shipped graph, so asking for one is refused before anything starts.
+const GRAPH_LOOP_SCRIPT = 'ah-lib/dist/loops/graph/implement.js';
+
+const script = args.graph ? GRAPH_LOOP_SCRIPT : LOOP_SCRIPTS[loopMode];
+if (!LOOP_SCRIPTS[loopMode]) {
   console.error(`Unknown loop mode: ${loopMode} (expected rigid|smart|agentic|program)`);
+  process.exit(1);
+}
+if (args.graph && loopMode !== 'rigid' && loopMode !== 'smart') {
+  console.error(
+    `--graph runs the shipped graph of --loop rigid or --loop smart; --loop ${loopMode} has none`,
+  );
   process.exit(1);
 }
 implementWorkflow.emitRunScript(script, forwarded);

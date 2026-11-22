@@ -113,6 +113,29 @@ pub enum MilestoneCommands {
         file: Option<PathBuf>,
     },
 
+    /// Append one typed entry to a milestone's log in the plan, as the SDK's
+    /// `appendMilestoneEntry` does.
+    ///
+    /// The same writer and the same format (`*** SDK Entry` under the
+    /// milestone's section of the plan file that names it, found by walking
+    /// the workspace), for a program that holds no SDK credential: the step
+    /// script of `ah implement`'s shipped graph templates runs as a script node,
+    /// which is given none, and records `milestone_started`,
+    /// `supervisor_decision` and `milestone_completed` through this command.
+    Record {
+        /// Milestone ID the entry belongs to (e.g. `M2`).
+        id: String,
+
+        /// Entry type: `milestone_started`, `milestone_completed`,
+        /// `supervisor_decision`, `deliverable_marked_done` or `manager_note`.
+        #[arg(long = "type", value_name = "TYPE")]
+        entry_type: String,
+
+        /// The entry's payload, as a JSON value.
+        #[arg(long, value_name = "JSON", default_value = "{}")]
+        payload: String,
+    },
+
     /// List milestones and their status
     List {
         /// Milestone file to list (auto-discovers if omitted)
@@ -188,6 +211,11 @@ pub async fn run(
         MilestoneCommands::Announce { id, file } => {
             announce_milestone(id, file.as_deref(), repo_root).await
         }
+        MilestoneCommands::Record {
+            id,
+            entry_type,
+            payload,
+        } => record_milestone_entry(id, entry_type, payload, repo_root),
         MilestoneCommands::List { file } => list_milestones(file.as_deref(), repo_root),
         MilestoneCommands::Status { file } => show_status(file.as_deref(), repo_root),
     }
@@ -776,6 +804,29 @@ pub async fn announce_milestone(
              unavailable)."
         ),
     }
+    Ok(())
+}
+
+/// `ah milestone record <ID> --type <TYPE> [--payload <JSON>]`: append one
+/// typed entry to the milestone's log in the plan of the workspace at
+/// `repo_root`, through the server's own writer
+/// ([`ah_rest_server::handlers::sdk::milestone_entry_text`] and
+/// [`ah_rest_server::handlers::sdk::append_milestone_entry_in_workspace`]), so
+/// an entry recorded here is byte-for-byte one `appendMilestoneEntry` records.
+pub fn record_milestone_entry(
+    id: &str,
+    entry_type: &str,
+    payload: &str,
+    repo_root: &Path,
+) -> anyhow::Result<()> {
+    let payload: serde_json::Value = serde_json::from_str(payload)
+        .map_err(|err| anyhow::anyhow!("--payload is not JSON: {err}"))?;
+    let entry = ah_rest_server::handlers::sdk::milestone_entry_text(entry_type, id, &payload)
+        .map_err(|err| anyhow::anyhow!("{err}"))?;
+    let file =
+        ah_rest_server::handlers::sdk::append_milestone_entry_in_workspace(repo_root, id, &entry)
+            .map_err(|err| anyhow::anyhow!("{err}"))?;
+    println!("Recorded {entry_type} for {id} in {file}.");
     Ok(())
 }
 
@@ -2583,6 +2634,55 @@ mod tests {
         let last_pending = approved.replacen("approval: 'editorial'", "approval: pending", 1);
         assert!(check(&last_pending, SpecApprovalMode::Required).is_err());
         writeln!(log, "duplicate and final-entry rejection passed").unwrap();
+    }
+
+    /// `ah milestone record` appends exactly what the SDK route appends — the
+    /// server's own entry text — under the milestone's section of the plan that
+    /// names it, and refuses an unknown type or a payload that is not JSON
+    /// before writing anything.
+    #[test]
+    fn record_appends_the_sdk_routes_entry_under_the_milestone() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let plan = dir.path().join("plan.milestones.org");
+        std::fs::write(&plan, GATE_ORG).expect("write plan");
+        record_milestone_entry(
+            "M1",
+            "supervisor_decision",
+            r#"{"iteration":2,"reviewRound":1,"action":"COMPLETE"}"#,
+            dir.path(),
+        )
+        .expect("record the entry");
+        let text = std::fs::read_to_string(&plan).expect("read plan");
+        let entry = text.find("*** SDK Entry").expect("the entry was appended");
+        let m2 = text.find("** M2:").expect("M2 heading");
+        assert!(entry < m2, "the entry belongs to M1's section:\n{text}");
+        let section = &text[entry..m2];
+        assert!(section.contains("- type: supervisor_decision"), "{section}");
+        assert!(section.contains("milestone_id: M1"), "{section}");
+        assert!(
+            section.contains(r#"payload: {"iteration":2,"reviewRound":1,"action":"COMPLETE"}"#),
+            "{section}"
+        );
+
+        let before = std::fs::read_to_string(&plan).expect("read plan");
+        let unknown = record_milestone_entry("M1", "victory_lap", "{}", dir.path()).unwrap_err();
+        assert!(
+            unknown.to_string().contains("unsupported milestone entry type"),
+            "{unknown}"
+        );
+        let malformed =
+            record_milestone_entry("M1", "manager_note", "{not json", dir.path()).unwrap_err();
+        assert!(
+            malformed.to_string().contains("--payload is not JSON"),
+            "{malformed}"
+        );
+        assert_eq!(std::fs::read_to_string(&plan).expect("read plan"), before);
+        let empty = tempfile::tempdir().expect("tempdir");
+        let missing = record_milestone_entry("M1", "manager_note", "{}", empty.path()).unwrap_err();
+        assert!(
+            missing.to_string().contains("no .milestones.org file"),
+            "{missing}"
+        );
     }
 
     const GATE_ORG: &str = r#"#+TITLE: Gate Test

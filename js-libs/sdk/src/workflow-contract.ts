@@ -525,7 +525,8 @@ export type WorkflowNode =
       kind: 'session';
       id: string;
       role: SubSessionRole;
-      prompt: string;
+      /** A fixed prompt, or an expression (of type string) computing one when the node is admitted. */
+      prompt: string | Expression;
       input?: InputBindings;
       outputSchema?: JsonSchema;
       requires?: RequiredFeature[];
@@ -648,6 +649,11 @@ export interface StartWorkflowRunRequest {
   /** Asset path → UTF-8 bytes of every asset the definition lists. */
   assets?: Record<string, string>;
   input?: unknown;
+  /**
+   * The agent (a bare agent name) the run's `session` nodes launch when a node
+   * names no `tier`. Part of the run's identity. Absent: the task's own agent.
+   */
+  agent?: string;
 }
 
 /** Where a run has got to. `blocked` is settled but not terminal. */
@@ -784,6 +790,8 @@ export interface WorkflowRunRecord<O = unknown> {
   status: WorkflowRunStatus;
   revision: number;
   input: unknown;
+  /** The agent the run's session nodes launch when a node names no tier. */
+  agent?: string;
   /** Present ONLY when the run succeeded. */
   output?: O;
   error?: ContractErrorBody;

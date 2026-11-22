@@ -370,9 +370,10 @@ impl CreateOperationRequest {
 /// `spawnSession` or a task graph node instead of launching a duplicate:
 /// the operation's execution IS that session, by its existing identity.
 ///
-/// Note what is absent, as on a graph node: no agent, model, executor or
-/// sandbox. Placement is expressed as `requires`/`tier`, matched inside the
-/// task's envelope.
+/// Note what is absent, as on a graph node: no model, executor or sandbox,
+/// and no agent a caller can name. Placement is expressed as
+/// `requires`/`tier`, matched inside the task's envelope. The one exception
+/// is [`Self::agent`], which only a workflow run writes (see there).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SessionOperationRequest {
@@ -412,6 +413,20 @@ pub struct SessionOperationRequest {
     /// Adopt this existing session of the task instead of launching one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub adopt_session_id: Option<String>,
+    /// The agent (a bare agent name, as `spawnSession` takes it) the session
+    /// launches, when its node names no `tier`.
+    ///
+    /// Written ONLY by a workflow run for its own `session` nodes, from the
+    /// run's `agent` ([`crate::workflow_run::StartWorkflowRunRequest::agent`]):
+    /// a definition is agent-agnostic, and a run started on a task that names
+    /// no agent of its own (an `ah exec` workflow task) has nothing for its
+    /// sessions to inherit. A request from the wire that names `agent` is
+    /// refused before parsing, like every other infrastructure knob an
+    /// operation may not reach for, so a caller still cannot pick an agent
+    /// through an operation. It is admitted exactly as a `spawnSession`'s
+    /// named agent is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
 }
 
 /// The largest script asset an operation may carry, in bytes of its UTF-8
@@ -1936,6 +1951,44 @@ pub struct CarriedValue {
 /// Typed input bindings of an operation node: parameter name → expression.
 pub type InputBindings = BTreeMap<String, Expression>;
 
+/// What a `session` node prompts its agent with.
+///
+/// A fixed prompt is a string. A prompt that depends on what the run has
+/// produced — a shipped loop's per-iteration report paths, a Manager's
+/// steering carried into the next round — is an [`Expression`] of type
+/// string, evaluated when the node is admitted, exactly as its `input`
+/// bindings are: an unknown prompt blocks the node (`condition_unknown`) and
+/// never launches a session with a guessed one, and a value that is not a
+/// non-empty string fails it. Expressions build no strings, so a computed
+/// prompt is read from a node's result (`ref`) — typically a script that
+/// renders it — or from the input or carried state.
+///
+/// Serialized untagged: a string is a fixed prompt, an object an expression,
+/// so every definition written before prompts could be computed reads and
+/// digests exactly as it did.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum SessionPrompt {
+    Text(String),
+    Expression(Expression),
+}
+
+impl SessionPrompt {
+    /// The fixed prompt, if this is one.
+    pub fn as_text(&self) -> Option<&str> {
+        match self {
+            Self::Text(text) => Some(text),
+            Self::Expression(_) => None,
+        }
+    }
+}
+
+impl From<&str> for SessionPrompt {
+    fn from(text: &str) -> Self {
+        Self::Text(text.to_string())
+    }
+}
+
 /// One node of a workflow body, discriminated on `kind`.
 ///
 /// Every node has a stable `id`. Operation nodes (`session`, `script`,
@@ -1949,7 +2002,7 @@ pub enum WorkflowNode {
     Session {
         id: String,
         role: String,
-        prompt: String,
+        prompt: SessionPrompt,
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         input: InputBindings,
         #[serde(

@@ -70,9 +70,9 @@ use ah_rest_api_contract::workflow::{
     BudgetShortfall, CompletionPolicy, ContractError, ContractErrorCode, CreateOperationRequest,
     Expression, IntegrationOperationRequest, JoinPolicy, OPERATIONS_CONTRACT_VERSION,
     OperationKind, OperationScope, OperationStatus, ScriptAsset, ScriptInterpreter,
-    ScriptOperationRequest, SessionOperationRequest, WaitCondition, WaitOperationRequest,
-    WaitUntil, WorkflowDefinition, WorkflowNode, WorkflowOperationRequest, is_identifier,
-    operation_id,
+    ScriptOperationRequest, SessionOperationRequest, SessionPrompt, WaitCondition,
+    WaitOperationRequest, WaitUntil, WorkflowDefinition, WorkflowNode, WorkflowOperationRequest,
+    is_identifier, operation_id,
 };
 use ah_rest_api_contract::workflow_run::{
     CompletionEvidence, InstanceFrame, NodeInstanceRecord, NodeInstanceStatus, REVIEW_GATE,
@@ -214,6 +214,7 @@ impl StoredRun {
         request_digest: String,
         assets: BTreeMap<String, String>,
         input: Value,
+        agent: Option<String>,
         lineage: Vec<ah_rest_api_contract::workflow_run::RunLineageEntry>,
         created_by: ah_rest_api_contract::workflow::OperationCaller,
         now: &str,
@@ -237,6 +238,7 @@ impl StoredRun {
             status: WorkflowRunStatus::Running,
             revision: 1,
             input,
+            agent,
             output: None,
             error: None,
             blockers: Vec::new(),
@@ -1576,12 +1578,20 @@ impl Binder<'_> {
                 output_schema: output_schema.clone(),
                 output_repair_attempts: None,
                 role: Some(role.clone()),
-                prompt: Some(prompt.clone()),
+                prompt: Some(session_prompt(values, prompt, frames)?),
                 requires: requires.clone(),
                 tier: tier.clone(),
                 timeout_minutes: None,
                 parent_session_ids: Vec::new(),
                 adopt_session_id: None,
+                // The run's agent, for a node that names no tier: a tier is
+                // the node's own placement answer, and the admission refuses
+                // a request naming both.
+                agent: if tier.is_some() {
+                    None
+                } else {
+                    self.record.agent.clone()
+                },
             }),
             WorkflowNode::Script {
                 asset,
@@ -1817,6 +1827,50 @@ fn bindings(
         }
     }
     Ok(Some(Value::Object(input)))
+}
+
+/// The prompt a session node launches with: its fixed text, or its computed
+/// prompt evaluated now ([`SessionPrompt`]).
+///
+/// Held to what a bound input is: an unknown prompt BLOCKS the node until it
+/// is known — a session is never launched on a guessed prompt — and a value
+/// that is not a non-empty string can never become one, so the node fails.
+fn session_prompt(
+    values: &Values<'_>,
+    prompt: &SessionPrompt,
+    frames: &[InstanceFrame],
+) -> Result<String, BindError> {
+    let expression = match prompt {
+        SessionPrompt::Text(text) => return Ok(text.clone()),
+        SessionPrompt::Expression(expression) => expression,
+    };
+    match values.eval(expression, frames) {
+        Eval::Known(Value::String(text)) if !text.trim().is_empty() => Ok(text),
+        Eval::Known(other) => Err(BindError::Failed(
+            ContractError::new(
+                ContractErrorCode::InvalidOperation,
+                format!(
+                    "the session's prompt evaluated to {}, not a non-empty string",
+                    match other {
+                        Value::String(_) => "a blank string",
+                        Value::Null => "null",
+                        Value::Bool(_) => "a boolean",
+                        Value::Number(_) => "a number",
+                        Value::Array(_) => "an array",
+                        Value::Object(_) => "an object",
+                    }
+                ),
+            )
+            .with_field("prompt"),
+        )),
+        Eval::Unknown(why) => Err(BindError::Blocked(
+            ContractError::new(
+                ContractErrorCode::ConditionUnknown,
+                format!("the session's prompt is unknown ({why}); the node waits for it"),
+            )
+            .with_field("prompt"),
+        )),
+    }
 }
 
 // ---------------------------------------------------------------------------

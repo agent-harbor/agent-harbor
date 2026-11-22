@@ -1,0 +1,998 @@
+{
+  "contractVersion": 1,
+  "name": "ah.implement.smart",
+  "revision": "1",
+  "definitionDigest": "sha256:ae2133aebb253b3f5ed2b71cf937e40bd01a8f5d5acd11591680acf2efbedb83",
+  "definition": {
+    "assets": [
+      {
+        "digest": "sha256:f2ee5c8821f02a87ae9fff0c9a9102a8cd547f2768b2ed6fb87c3066421e710d",
+        "path": "implement-steps.mjs"
+      }
+    ],
+    "body": {
+      "as": "milestone",
+      "body": {
+        "id": "milestone-run",
+        "kind": "sequence",
+        "steps": [
+          {
+            "asset": "implement-steps.mjs",
+            "description": "Mark the milestone in_progress through the milestone-file writer and log that it started",
+            "id": "start",
+            "input": {
+              "ahBinary": {
+                "op": "ref",
+                "path": "input.ahBinary"
+              },
+              "campaign": {
+                "op": "ref",
+                "path": "input.campaign"
+              },
+              "file": {
+                "op": "ref",
+                "path": "input.file"
+              },
+              "milestone": {
+                "op": "ref",
+                "path": "milestone"
+              },
+              "step": {
+                "op": "literal",
+                "value": "start"
+              }
+            },
+            "kind": "script",
+            "outputSchema": {
+              "properties": {
+                "marked": {
+                  "type": "boolean"
+                },
+                "recordWarning": {
+                  "type": "string"
+                },
+                "warning": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "marked",
+                "warning",
+                "recordWarning"
+              ],
+              "type": "object"
+            }
+          },
+          {
+            "body": {
+              "id": "iteration-body",
+              "kind": "sequence",
+              "steps": [
+                {
+                  "asset": "implement-steps.mjs",
+                  "description": "Render this iteration's prompts from the campaign's templates and name its report files",
+                  "id": "prepare",
+                  "input": {
+                    "file": {
+                      "op": "ref",
+                      "path": "input.file"
+                    },
+                    "guidance": {
+                      "op": "ref",
+                      "path": "state.guidance"
+                    },
+                    "iteration": {
+                      "op": "ref",
+                      "path": "state.iteration"
+                    },
+                    "milestone": {
+                      "op": "ref",
+                      "path": "milestone"
+                    },
+                    "reviewers": {
+                      "op": "ref",
+                      "path": "state.reviewers"
+                    },
+                    "step": {
+                      "op": "literal",
+                      "value": "prepare"
+                    },
+                    "templates": {
+                      "op": "ref",
+                      "path": "input.templates"
+                    },
+                    "workDir": {
+                      "op": "ref",
+                      "path": "input.workDir"
+                    }
+                  },
+                  "kind": "script",
+                  "outputSchema": {
+                    "properties": {
+                      "coordination": {
+                        "type": "string"
+                      },
+                      "heartbeatFile": {
+                        "type": "string"
+                      },
+                      "implementation": {
+                        "type": "string"
+                      },
+                      "reviewFiles": {
+                        "items": {
+                          "type": "string"
+                        },
+                        "type": "array"
+                      },
+                      "reviewers": {
+                        "items": {
+                          "properties": {
+                            "key": {
+                              "type": "string"
+                            },
+                            "number": {
+                              "type": "integer"
+                            },
+                            "prompt": {
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "key",
+                            "number",
+                            "prompt"
+                          ],
+                          "type": "object"
+                        },
+                        "type": "array"
+                      },
+                      "supervisor": {
+                        "type": "string"
+                      },
+                      "supervisorFile": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "implementation",
+                      "coordination",
+                      "reviewers",
+                      "supervisor",
+                      "reviewFiles",
+                      "supervisorFile",
+                      "heartbeatFile"
+                    ],
+                    "type": "object"
+                  }
+                },
+                {
+                  "id": "implement",
+                  "input": {
+                    "iteration": {
+                      "op": "ref",
+                      "path": "state.iteration"
+                    },
+                    "milestoneId": {
+                      "op": "ref",
+                      "path": "milestone.id"
+                    },
+                    "phase": {
+                      "op": "literal",
+                      "value": "implementation"
+                    }
+                  },
+                  "kind": "session",
+                  "prompt": {
+                    "op": "ref",
+                    "path": "prepare.implementation"
+                  },
+                  "role": "implementation"
+                },
+                {
+                  "id": "audit",
+                  "input": {
+                    "iteration": {
+                      "op": "ref",
+                      "path": "state.iteration"
+                    },
+                    "milestoneId": {
+                      "op": "ref",
+                      "path": "milestone.id"
+                    },
+                    "phase": {
+                      "op": "literal",
+                      "value": "coordination"
+                    }
+                  },
+                  "kind": "session",
+                  "prompt": {
+                    "op": "ref",
+                    "path": "prepare.coordination"
+                  },
+                  "role": "coordinator"
+                },
+                {
+                  "body": {
+                    "id": "review-round",
+                    "kind": "sequence",
+                    "steps": [
+                      {
+                        "as": "seat",
+                        "body": {
+                          "id": "reviewer",
+                          "input": {
+                            "iteration": {
+                              "op": "ref",
+                              "path": "state.iteration"
+                            },
+                            "milestoneId": {
+                              "op": "ref",
+                              "path": "milestone.id"
+                            },
+                            "phase": {
+                              "op": "literal",
+                              "value": "review"
+                            },
+                            "reviewer": {
+                              "op": "ref",
+                              "path": "seat.number"
+                            }
+                          },
+                          "kind": "session",
+                          "prompt": {
+                            "op": "ref",
+                            "path": "seat.prompt"
+                          },
+                          "role": "reviewer"
+                        },
+                        "id": "reviewers-in-turn",
+                        "itemKey": "key",
+                        "items": {
+                          "op": "ref",
+                          "path": "prepare.reviewers"
+                        },
+                        "kind": "forEach",
+                        "maxConcurrency": 1
+                      },
+                      {
+                        "id": "supervise",
+                        "input": {
+                          "iteration": {
+                            "op": "ref",
+                            "path": "state.iteration"
+                          },
+                          "milestoneId": {
+                            "op": "ref",
+                            "path": "milestone.id"
+                          },
+                          "phase": {
+                            "op": "literal",
+                            "value": "supervision"
+                          }
+                        },
+                        "kind": "session",
+                        "prompt": {
+                          "op": "ref",
+                          "path": "prepare.supervisor"
+                        },
+                        "role": "supervisor"
+                      },
+                      {
+                        "asset": "implement-steps.mjs",
+                        "description": "Read and log the supervisor's decision; after the last allowed review round, re-implement",
+                        "id": "decide",
+                        "input": {
+                          "ahBinary": {
+                            "op": "ref",
+                            "path": "input.ahBinary"
+                          },
+                          "iteration": {
+                            "op": "ref",
+                            "path": "state.iteration"
+                          },
+                          "milestone": {
+                            "op": "ref",
+                            "path": "milestone"
+                          },
+                          "reviewFiles": {
+                            "op": "ref",
+                            "path": "prepare.reviewFiles"
+                          },
+                          "round": {
+                            "op": "ref",
+                            "path": "state.round"
+                          },
+                          "step": {
+                            "op": "literal",
+                            "value": "decide"
+                          },
+                          "supervisorFile": {
+                            "op": "ref",
+                            "path": "prepare.supervisorFile"
+                          }
+                        },
+                        "kind": "script",
+                        "outputSchema": {
+                          "properties": {
+                            "action": {
+                              "type": "string"
+                            },
+                            "again": {
+                              "type": "boolean"
+                            },
+                            "decision": {
+                              "properties": {
+                                "action": {
+                                  "type": "string"
+                                },
+                                "rationale": {
+                                  "type": "string"
+                                }
+                              },
+                              "required": [
+                                "action"
+                              ],
+                              "type": "object"
+                            },
+                            "exhausted": {
+                              "type": "boolean"
+                            },
+                            "nextRound": {
+                              "type": "integer"
+                            },
+                            "read": {
+                              "properties": {
+                                "action": {
+                                  "type": "string"
+                                },
+                                "rationale": {
+                                  "type": "string"
+                                }
+                              },
+                              "required": [
+                                "action"
+                              ],
+                              "type": "object"
+                            },
+                            "recordWarning": {
+                              "type": "string"
+                            },
+                            "summary": {
+                              "properties": {
+                                "blocking": {
+                                  "type": "integer"
+                                },
+                                "fixes": {
+                                  "type": "integer"
+                                },
+                                "unreadable": {
+                                  "type": "integer"
+                                },
+                                "warnings": {
+                                  "type": "integer"
+                                }
+                              },
+                              "required": [
+                                "fixes",
+                                "blocking",
+                                "warnings",
+                                "unreadable"
+                              ],
+                              "type": "object"
+                            }
+                          },
+                          "required": [
+                            "recordWarning",
+                            "read",
+                            "decision",
+                            "action",
+                            "again",
+                            "exhausted",
+                            "nextRound",
+                            "summary"
+                          ],
+                          "type": "object"
+                        }
+                      }
+                    ]
+                  },
+                  "carried": [
+                    {
+                      "initial": {
+                        "op": "literal",
+                        "value": 1
+                      },
+                      "name": "round",
+                      "next": {
+                        "op": "ref",
+                        "path": "decide.nextRound"
+                      }
+                    }
+                  ],
+                  "id": "review",
+                  "kind": "repeatUntil",
+                  "maxIterations": 3,
+                  "until": {
+                    "arg": {
+                      "op": "ref",
+                      "path": "decide.again"
+                    },
+                    "op": "not"
+                  }
+                },
+                {
+                  "asset": "implement-steps.mjs",
+                  "description": "Run the closure gate (`ah review milestone`) when the supervisor recommends COMPLETE",
+                  "id": "close",
+                  "input": {
+                    "action": {
+                      "op": "ref",
+                      "path": "decide.action"
+                    },
+                    "ahBinary": {
+                      "op": "ref",
+                      "path": "input.ahBinary"
+                    },
+                    "campaign": {
+                      "op": "ref",
+                      "path": "input.campaign"
+                    },
+                    "file": {
+                      "op": "ref",
+                      "path": "input.file"
+                    },
+                    "iteration": {
+                      "op": "ref",
+                      "path": "state.iteration"
+                    },
+                    "maxIterations": {
+                      "op": "ref",
+                      "path": "input.maxIterations"
+                    },
+                    "milestone": {
+                      "op": "ref",
+                      "path": "milestone"
+                    },
+                    "step": {
+                      "op": "literal",
+                      "value": "close"
+                    }
+                  },
+                  "kind": "script",
+                  "outputSchema": {
+                    "properties": {
+                      "closed": {
+                        "type": "boolean"
+                      },
+                      "done": {
+                        "type": "boolean"
+                      },
+                      "gate": {
+                        "properties": {
+                          "passed": {
+                            "type": "boolean"
+                          },
+                          "ran": {
+                            "type": "boolean"
+                          },
+                          "refusal": {
+                            "type": "string"
+                          },
+                          "report": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "ran",
+                          "passed",
+                          "report",
+                          "refusal"
+                        ],
+                        "type": "object"
+                      },
+                      "nextIteration": {
+                        "type": "integer"
+                      },
+                      "recordWarning": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "recordWarning",
+                      "gate",
+                      "closed",
+                      "done",
+                      "nextIteration"
+                    ],
+                    "type": "object"
+                  }
+                },
+                {
+                  "id": "manager-check",
+                  "kind": "condition",
+                  "test": {
+                    "arg": {
+                      "op": "ref",
+                      "path": "close.closed"
+                    },
+                    "op": "not"
+                  },
+                  "whenTrue": {
+                    "id": "manager",
+                    "kind": "sequence",
+                    "steps": [
+                      {
+                        "asset": "implement-steps.mjs",
+                        "description": "Render the Manager's heartbeat prompt from the plan's outstanding work",
+                        "id": "heartbeat-prompt",
+                        "input": {
+                          "decision": {
+                            "op": "ref",
+                            "path": "decide.decision"
+                          },
+                          "file": {
+                            "op": "ref",
+                            "path": "input.file"
+                          },
+                          "iteration": {
+                            "op": "ref",
+                            "path": "state.iteration"
+                          },
+                          "maxIterations": {
+                            "op": "ref",
+                            "path": "input.maxIterations"
+                          },
+                          "milestone": {
+                            "op": "ref",
+                            "path": "milestone"
+                          },
+                          "step": {
+                            "op": "literal",
+                            "value": "heartbeat-prompt"
+                          },
+                          "template": {
+                            "op": "ref",
+                            "path": "input.templates.heartbeat"
+                          },
+                          "workDir": {
+                            "op": "ref",
+                            "path": "input.workDir"
+                          }
+                        },
+                        "kind": "script",
+                        "outputSchema": {
+                          "properties": {
+                            "prompt": {
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "prompt"
+                          ],
+                          "type": "object"
+                        }
+                      },
+                      {
+                        "id": "heartbeat",
+                        "input": {
+                          "iteration": {
+                            "op": "ref",
+                            "path": "state.iteration"
+                          },
+                          "milestoneId": {
+                            "op": "ref",
+                            "path": "milestone.id"
+                          },
+                          "phase": {
+                            "op": "literal",
+                            "value": "heartbeat"
+                          }
+                        },
+                        "kind": "session",
+                        "prompt": {
+                          "op": "ref",
+                          "path": "heartbeat-prompt.prompt"
+                        },
+                        "role": "supervisor"
+                      }
+                    ]
+                  }
+                },
+                {
+                  "asset": "implement-steps.mjs",
+                  "description": "Apply the Manager's decision (steer, widen the review, or stop) to the next iteration",
+                  "id": "advance",
+                  "input": {
+                    "closed": {
+                      "op": "ref",
+                      "path": "close.closed"
+                    },
+                    "guidance": {
+                      "op": "ref",
+                      "path": "state.guidance"
+                    },
+                    "heartbeatFile": {
+                      "op": "ref",
+                      "path": "prepare.heartbeatFile"
+                    },
+                    "iteration": {
+                      "op": "ref",
+                      "path": "state.iteration"
+                    },
+                    "maxIterations": {
+                      "op": "ref",
+                      "path": "input.maxIterations"
+                    },
+                    "reviewers": {
+                      "op": "ref",
+                      "path": "state.reviewers"
+                    },
+                    "step": {
+                      "op": "literal",
+                      "value": "advance"
+                    }
+                  },
+                  "kind": "script",
+                  "outputSchema": {
+                    "properties": {
+                      "decision": {
+                        "properties": {
+                          "action": {
+                            "type": "string"
+                          },
+                          "guidance": {
+                            "type": "string"
+                          },
+                          "rationale": {
+                            "type": "string"
+                          },
+                          "reviewers": {
+                            "type": "integer"
+                          }
+                        },
+                        "required": [
+                          "action"
+                        ],
+                        "type": "object"
+                      },
+                      "done": {
+                        "type": "boolean"
+                      },
+                      "guidance": {
+                        "type": "string"
+                      },
+                      "heartbeat": {
+                        "type": "boolean"
+                      },
+                      "nextIteration": {
+                        "type": "integer"
+                      },
+                      "reviewers": {
+                        "type": "integer"
+                      },
+                      "steered": {
+                        "type": "boolean"
+                      },
+                      "stop": {
+                        "type": "boolean"
+                      },
+                      "widened": {
+                        "type": "boolean"
+                      }
+                    },
+                    "required": [
+                      "heartbeat",
+                      "decision",
+                      "stop",
+                      "steered",
+                      "widened",
+                      "guidance",
+                      "reviewers",
+                      "done",
+                      "nextIteration"
+                    ],
+                    "type": "object"
+                  }
+                }
+              ]
+            },
+            "carried": [
+              {
+                "initial": {
+                  "op": "literal",
+                  "value": 1
+                },
+                "name": "iteration",
+                "next": {
+                  "op": "ref",
+                  "path": "advance.nextIteration"
+                }
+              },
+              {
+                "initial": {
+                  "op": "ref",
+                  "path": "input.guidance"
+                },
+                "name": "guidance",
+                "next": {
+                  "op": "ref",
+                  "path": "advance.guidance"
+                }
+              },
+              {
+                "initial": {
+                  "op": "ref",
+                  "path": "input.reviewers"
+                },
+                "name": "reviewers",
+                "next": {
+                  "op": "ref",
+                  "path": "advance.reviewers"
+                }
+              }
+            ],
+            "id": "iterations",
+            "kind": "repeatUntil",
+            "maxIterations": 100,
+            "until": {
+              "op": "ref",
+              "path": "advance.done"
+            }
+          },
+          {
+            "asset": "implement-steps.mjs",
+            "description": "End the milestone; one the gate did not close fails the campaign",
+            "id": "finish",
+            "input": {
+              "closed": {
+                "op": "ref",
+                "path": "close.closed"
+              },
+              "maxIterations": {
+                "op": "ref",
+                "path": "input.maxIterations"
+              },
+              "milestone": {
+                "op": "ref",
+                "path": "milestone"
+              },
+              "step": {
+                "op": "literal",
+                "value": "finish"
+              }
+            },
+            "kind": "script",
+            "outputSchema": {
+              "properties": {
+                "closed": {
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "closed"
+              ],
+              "type": "object"
+            }
+          }
+        ]
+      },
+      "id": "campaign",
+      "itemKey": "id",
+      "items": {
+        "op": "ref",
+        "path": "input.milestones"
+      },
+      "kind": "forEach",
+      "maxConcurrency": 1
+    },
+    "description": "`ah implement --loop smart`: the rigid loop plus a Manager heartbeat after each iteration that did not close the milestone.",
+    "id": "ah-implement-smart",
+    "inputSchema": {
+      "properties": {
+        "ahBinary": {
+          "type": "string"
+        },
+        "campaign": {
+          "properties": {
+            "agent": {
+              "type": "string"
+            },
+            "loop": {
+              "type": "string"
+            },
+            "milestoneStrategy": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "loop",
+            "agent",
+            "milestoneStrategy"
+          ],
+          "type": "object"
+        },
+        "file": {
+          "type": "string"
+        },
+        "guidance": {
+          "type": "string"
+        },
+        "maxIterations": {
+          "maximum": 100,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "milestones": {
+          "items": {
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              },
+              "status": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "name",
+              "status"
+            ],
+            "type": "object"
+          },
+          "minItems": 1,
+          "type": "array"
+        },
+        "reviewers": {
+          "minimum": 1,
+          "type": "integer"
+        },
+        "templates": {
+          "properties": {
+            "coordination": {
+              "type": "string"
+            },
+            "harness": {
+              "type": "string"
+            },
+            "heartbeat": {
+              "type": "string"
+            },
+            "implementation": {
+              "type": "string"
+            },
+            "review": {
+              "type": "string"
+            },
+            "supervision": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "implementation",
+            "coordination",
+            "review",
+            "supervision",
+            "heartbeat",
+            "harness"
+          ],
+          "type": "object"
+        },
+        "workDir": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "file",
+        "workDir",
+        "milestones",
+        "maxIterations",
+        "reviewers",
+        "guidance",
+        "ahBinary",
+        "campaign",
+        "templates"
+      ],
+      "type": "object"
+    },
+    "policies": {
+      "resources": {}
+    },
+    "schemaVersion": 1
+  },
+  "layout": {
+    "nodes": {
+      "advance": {
+        "x": 320,
+        "y": 1200
+      },
+      "audit": {
+        "x": 320,
+        "y": 360
+      },
+      "campaign": {
+        "x": 0,
+        "y": 0
+      },
+      "close": {
+        "x": 320,
+        "y": 600
+      },
+      "decide": {
+        "x": 640,
+        "y": 960
+      },
+      "finish": {
+        "x": 0,
+        "y": 480
+      },
+      "heartbeat": {
+        "x": 320,
+        "y": 1080
+      },
+      "heartbeat-prompt": {
+        "x": 320,
+        "y": 960
+      },
+      "implement": {
+        "x": 320,
+        "y": 240
+      },
+      "iteration-body": {
+        "x": 320,
+        "y": 0
+      },
+      "iterations": {
+        "x": 0,
+        "y": 360
+      },
+      "manager": {
+        "x": 320,
+        "y": 840
+      },
+      "manager-check": {
+        "x": 320,
+        "y": 720
+      },
+      "milestone-run": {
+        "x": 0,
+        "y": 120
+      },
+      "prepare": {
+        "x": 320,
+        "y": 120
+      },
+      "review": {
+        "x": 320,
+        "y": 480
+      },
+      "review-round": {
+        "x": 640,
+        "y": 480
+      },
+      "reviewer": {
+        "x": 640,
+        "y": 720
+      },
+      "reviewers-in-turn": {
+        "x": 640,
+        "y": 600
+      },
+      "start": {
+        "x": 0,
+        "y": 240
+      },
+      "supervise": {
+        "x": 640,
+        "y": 840
+      }
+    }
+  },
+  "publishedAt": "2026-10-31T00:00:00Z",
+  "publishedBy": "agent-harbor",
+  "provenance": {
+    "sourcePath": "ah-lib/loops/graph/implement-graph.ts"
+  }
+}
