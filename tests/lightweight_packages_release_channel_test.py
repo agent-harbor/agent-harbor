@@ -53,6 +53,13 @@ Checked here:
    tarballs are packaged a step runs scripts/check_tarball_ah_channel.py on
    each, which refuses a tarball whose `ah --version` does not report
    `channel release`. That check is run here on real tarballs.
+6. Every job that packages a Linux portable tarball runs
+   scripts/assert-ah-webui-embedded.sh on the `ah` that tarball ships (the
+   `result-*` link the tarball script copies `ah` from), after the step that
+   builds it and before upload. The release `ah` embeds the WebUI Nix builds
+   itself, so a broken or fallback embed on one architecture (aarch64-linux
+   had no such check) would otherwise ship unnoticed. TARBALL_JOBS is itself
+   checked against the jobs that package a tarball.
 
 Mock justification: in point 5 the tarballs' `ah` is a script that prints a
 version line, because the real one needs the multi-hour Nix build; the
@@ -121,6 +128,21 @@ def job_steps(job: str) -> tuple[str, list[str]]:
     body = match.group("body")
     header, _, steps = body.partition("\n    steps:\n")
     return header, re.split(r"^      - ", steps, flags=re.M)[1:]
+
+
+def tarball_job_names() -> set[str]:
+    """The release.yml jobs that package Linux portable tarballs."""
+    text = WORKFLOW.read_text()
+    jobs = re.split(r"^  ([a-z0-9-]+):\n", text.partition("\njobs:\n")[2], flags=re.M)[1:]
+    return {name for name, body in zip(jobs[::2], jobs[1::2]) if "just package-portable-linux-tarballs" in body}
+
+
+def portable_tarball_ah() -> str:
+    """The path of the `ah` the portable tarball ships, as the tarball script copies it."""
+    copies = re.findall(r'^cp -L (result-[a-z0-9-]+)/bin/ah "\$\{portable_dir\}/bin/"$', TARBALL_SCRIPT.read_text(),
+                        re.M)
+    assert len(copies) == 1, copies
+    return f"{copies[0]}/bin/ah"
 
 
 def build_linux_steps() -> tuple[str, list[str]]:
@@ -265,6 +287,27 @@ class TarballChannelTest(unittest.TestCase):
                 step = steps[checks[0]]
                 self.assertIn("agent-harbor-portable-", step)
                 self.assertEqual("agent-harbor-static-" in step, "result-ah-musl" in links, step)
+
+    def test_tarball_jobs_are_the_jobs_that_package_a_tarball(self) -> None:
+        self.assertEqual(tarball_job_names(), set(TARBALL_JOBS))
+
+    def test_tarball_jobs_verify_their_own_ah_serves_the_embedded_webui(self) -> None:
+        """Point 6: each job runs the WebUI check on the `ah` it ships, before upload."""
+        ah = portable_tarball_ah()
+        recipe, _ = producer(ah.partition("/")[0])
+        for job in sorted(tarball_job_names()):
+            with self.subTest(job=job):
+                _, steps = job_steps(job)
+                build = [index for index, step in enumerate(steps)
+                         if re.search(rf"\bjust {re.escape(recipe)}\s*$", step, re.M)]
+                upload = [index for index, step in enumerate(steps) if "actions/upload-artifact" in step]
+                checks = [(index, match.group(1)) for index, step in enumerate(steps)
+                          for match in re.finditer(r"\./scripts/assert-ah-webui-embedded\.sh (\S+)\s*$", step, re.M)]
+                self.assertEqual(len(build), 1, (job, recipe))
+                self.assertEqual(len(checks), 1, f"{job}: no `./scripts/assert-ah-webui-embedded.sh` step")
+                (index, binary), = checks
+                self.assertEqual(binary, ah, f"{job}: the WebUI check runs on {binary}, not the shipped {ah}")
+                self.assertTrue(upload and build[0] < index < min(upload), (job, build, index, upload))
 
 
 def tarball(directory: Path, name: str, ah: str | None) -> Path:

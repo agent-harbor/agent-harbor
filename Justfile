@@ -5035,7 +5035,8 @@ test-nfpm-package-relations:
 # Validate that every published ah (the nFPM packages' and the portable and
 # musl tarballs') follows AH_BUILD_CHANNEL, that release.yml builds them
 # before the WebUI embed and checks each tarball's channel (IS-M9; no Nix
-# build).
+# build), and that every Linux portable tarball job checks its ah serves
+# the embedded WebUI.
 test-lightweight-packages-release-channel:
     @python3 "{{root-dir}}/tests/lightweight_packages_release_channel_test.py"
 
