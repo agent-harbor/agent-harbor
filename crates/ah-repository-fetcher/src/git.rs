@@ -311,6 +311,9 @@ pub struct GitRunner {
     /// `-c` options given to every process after the runner's own
     /// ([`Self::with_config`]).
     extra_config: Vec<String>,
+    /// The most bytes a process may print on stdout (and on stderr)
+    /// ([`Self::with_output_limit`]).
+    output_limit: Option<usize>,
 }
 
 /// Why a Git process failed.
@@ -361,6 +364,7 @@ impl GitRunner {
             low_priority: false,
             termination_grace: None,
             extra_config: Vec::new(),
+            output_limit: None,
         }
     }
 
@@ -483,6 +487,15 @@ impl GitRunner {
         self
     }
 
+    /// The same runner, ending a process that prints more than `bytes` on its
+    /// stdout or its stderr, which then fails
+    /// ([`ah_proc_contain::bounded_output::BoundedRun::max_output`]): for a
+    /// command whose output is held in memory and may be large (a diff).
+    pub fn with_output_limit(mut self, bytes: usize) -> Self {
+        self.output_limit = Some(bytes);
+        self
+    }
+
     /// The `-c` options [`Self::with_config`] added.
     pub fn extra_config(&self) -> &[String] {
         &self.extra_config
@@ -593,7 +606,8 @@ impl GitRunner {
         let unbounded = !self.no_prompt
             && self.timeout.is_none()
             && input.is_none()
-            && self.termination_grace.is_none();
+            && self.termination_grace.is_none()
+            && self.output_limit.is_none();
         let output = match (unbounded, self.no_prompt, self.timeout) {
             (true, _, _) => run_git(command, args)?.into(),
             (false, no_prompt, limit) => {
@@ -603,6 +617,7 @@ impl GitRunner {
                     low_priority: no_prompt && self.low_priority,
                     input,
                     termination_grace: self.termination_grace,
+                    max_output: self.output_limit,
                 };
                 let bounded = ah_proc_contain::bounded_output::output_with(command, limit, &run);
                 match bounded {
@@ -615,6 +630,16 @@ impl GitRunner {
                                 "did not finish within {}s and was killed",
                                 limit.as_secs_f64()
                             ),
+                        }
+                        .into());
+                    }
+                    Err(ah_proc_contain::bounded_output::BoundedOutputError::OutputTooLarge(
+                        bytes,
+                    )) => {
+                        return Err(GitFailure {
+                            command: shown(),
+                            kind: GitFailureKind::Exited,
+                            reason: format!("printed more than {bytes} bytes and was ended"),
                         }
                         .into());
                     }

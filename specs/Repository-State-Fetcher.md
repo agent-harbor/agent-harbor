@@ -780,7 +780,14 @@ Vec<BranchChange { branch, old, new }> }` is sent after the transaction
   `MirrorReader::patch_ids(diff command)` runs one of `diff`, `diff-tree`,
   `log` and `show` under the same checks, with `--no-ext-diff
 --no-textconv --no-color`, and pipes its output into
-  `git patch-id --stable`, answering `(patch id, commit)` pairs.
+  `git patch-id --stable`, answering `(patch id, commit)` pairs. As
+  amended in the RSF-M1 stage 3 review (pending operator review): it
+  refuses `--ext-diff` and `--textconv` (in full or abbreviated; `--text`
+  stays allowed), since either would undo the two options it passes first
+  and let the diff run a program the configuration or attributes name;
+  and it ends a diff that prints more than 64 MiB, failing the call, so the
+  diff, and the `patch-id` input and output derived from it, are bounded
+  in memory.
 - `request_refresh(id)`, `register_interest(…)`, `keep(remote, consumer,
 commit, source_checkout)`, `release(…)`. `keep` copies a commit the mirror
   lacks from the named checkout by fetching, from that checkout, a ref of it

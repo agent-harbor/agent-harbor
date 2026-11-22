@@ -256,6 +256,11 @@
       summary: RSF-M1 stage 3 review amendments. (25) Rule 1: every process the fetcher runs under a pool's lock also carries =-c fetch.writeCommitGraph=false=, and the keep and re-pin copies pass =--no-auto-maintenance= as well. Why: measured on Git 2.54.0, a fetch and the lazy fetch a read starts write a commit-graph into a pool whose own configuration lacks the key while the user's global configuration sets it to =true=; rule 1 forbids every commit-graph write, and the pool's own =false= (Reprobuild's =SharedBareSafetyConfig=) is not something the fetcher checks before it uses a pool.
       commits: (stage 3 review)
       approval: pending operator review
+    - spec: specs/Repository-State-Fetcher.md
+      sections: "Reading and subscribing" (the =MirrorReader= bullet)
+      summary: RSF-M1 stage 3 review amendment (26). =MirrorReader::patch_ids= refuses =--ext-diff= and =--textconv=, in full or abbreviated (=--text= is still allowed), and ends a diff that prints more than 64 MiB (=PATCH_DIFF_LIMIT=, =with_patch_diff_limit=), which fails the call. Why: Git takes the last of =--no-ext-diff= and =--ext-diff=, so a consumer argument could re-enable the user's =diff.external= or a textconv driver, and =show=, =log -p= and =diff= run both by default. The diff was also held in memory whole and piped into =patch-id= whole, with no bound. The limit is =BoundedRun::max_output= in =ah-proc-contain= (=BoundedOutputError::OutputTooLarge=) and =GitRunner::with_output_limit=.
+      commits: (stage 3 review)
+      approval: pending operator review
 
 *** Implementation Details
     Stage split (RSF-M1 is delivered in four stages, each reviewed and committed separately):

@@ -158,15 +158,45 @@ const REFUSED_OPTIONS: &[&str] = &["--output", "--no-index"];
 /// any unambiguous prefix of a long option (`--outp=<file>`;
 /// <https://git-scm.com/docs/gitcli#_enhanced_option_parser>).
 fn refused_option(arg: &str) -> bool {
+    names_option(arg, REFUSED_OPTIONS)
+}
+
+/// Whether `arg` names one of `options`, alone or as `<option>=<value>`, in
+/// full or abbreviated ([`refused_option`]).
+fn names_option(arg: &str, options: &[&str]) -> bool {
     let name = arg.split_once('=').map_or(arg, |(name, _)| name);
     name.len() > 2
         && name.starts_with("--")
-        && REFUSED_OPTIONS.iter().any(|option| option.starts_with(name))
+        && options.iter().any(|option| option.starts_with(name))
 }
 
 /// The commands whose output [`MirrorReader::patch_ids`] pipes into
 /// `git patch-id`.
 const PATCH_DIFF_COMMANDS: &[&str] = &["diff", "diff-tree", "log", "show"];
+
+/// The most bytes of diff [`MirrorReader::patch_ids`] reads and pipes into
+/// `git patch-id` by default ([`MirrorReader::with_patch_diff_limit`]): far
+/// more than a pull request's commits print, and a bound on what a diff of a
+/// huge commit or a long `log -p` holds in the daemon's memory.
+pub const PATCH_DIFF_LIMIT: usize = 64 * 1024 * 1024;
+
+/// Options [`MirrorReader::patch_ids`] also refuses: they undo the
+/// `--no-ext-diff` and `--no-textconv` it passes first (the last of the two
+/// wins), and would let the diff run a program the configuration or the
+/// attributes name (`diff.external`, `GIT_EXTERNAL_DIFF`, a
+/// `diff.<driver>.textconv`;
+/// <https://git-scm.com/docs/git-diff#Documentation/git-diff.txt---ext-diff>,
+/// <https://git-scm.com/docs/gitattributes#_performing_text_diffs_of_binary_files>).
+const PATCH_REFUSED_OPTIONS: &[&str] = &["--ext-diff", "--textconv"];
+
+/// Whether `arg` is one of the [`PATCH_REFUSED_OPTIONS`], in full or
+/// abbreviated. `--text` is an option of its own (treat every file as
+/// text), not an abbreviation of `--textconv`: Git takes an exact name
+/// before a prefix (<https://git-scm.com/docs/gitcli#_enhanced_option_parser>).
+fn patch_refused_option(arg: &str) -> bool {
+    let name = arg.split_once('=').map_or(arg, |(name, _)| name);
+    name != "--text" && names_option(arg, PATCH_REFUSED_OPTIONS)
+}
 
 /// Lazy fetching of missing objects for one reader.
 #[derive(Debug, Clone)]
@@ -185,6 +215,7 @@ pub struct MirrorReader {
     lazy: LazyFetch,
     lazy_enabled: bool,
     alternate: Option<PathBuf>,
+    patch_diff_limit: usize,
 }
 
 impl MirrorReader {
@@ -255,24 +286,43 @@ impl MirrorReader {
         self.lazy.runner.bytes(Some(&self.mirror.path), args)
     }
 
+    /// The same reader, with `bytes` as the most diff [`Self::patch_ids`]
+    /// reads ([`PATCH_DIFF_LIMIT`] by default).
+    pub fn with_patch_diff_limit(mut self, bytes: usize) -> Self {
+        self.patch_diff_limit = bytes;
+        self
+    }
+
     /// The stable patch ids (<https://git-scm.com/docs/git-patch-id>) of the
     /// diff `diff_args` prints: a reading diff command (`diff`, `diff-tree
     /// -p`, `log -p`, `show`), checked like [`Self::bytes`] and run in the
     /// mirror with `--no-ext-diff --no-textconv --no-color` (the diff Git
-    /// itself computes), whose output is piped into `git patch-id --stable`.
+    /// itself computes; `--ext-diff` and `--textconv`, which would undo
+    /// that, are refused), whose output is piped into `git patch-id
+    /// --stable`.
     /// Answers `(patch id, commit id)` pairs in Git's order; the commit id
     /// is all zeros for a diff not of a commit. With
     /// [`Self::fetching_missing_objects`] the diff may fetch the blobs it
     /// needs (under the mirror's lock); `patch-id` reads only its stdin.
+    /// A diff longer than [`Self::with_patch_diff_limit`] fails (the diff is
+    /// ended there), so neither it nor `patch-id`'s input and output (a line
+    /// per commit of it) can grow without bound.
     pub fn patch_ids(&self, diff_args: &[&str]) -> anyhow::Result<Vec<(String, String)>> {
         let command = diff_args.first().copied().unwrap_or_default();
         if !PATCH_DIFF_COMMANDS.contains(&command) {
             anyhow::bail!("{command:?} is not a diff command a patch id is computed from");
         }
+        if let Some(option) = diff_args.iter().skip(1).find(|arg| patch_refused_option(arg)) {
+            anyhow::bail!("a patch id is not computed with {option:?}");
+        }
         let mut args = vec![command, "--no-ext-diff", "--no-textconv", "--no-color"];
         args.extend_from_slice(&diff_args[1..]);
-        let diff = self.bytes(&args)?;
-        let ids = self.runner.bytes_with_input(
+        let limit = self.patch_diff_limit;
+        let mut limited = self.clone();
+        limited.runner = limited.runner.with_output_limit(limit);
+        limited.lazy.runner = limited.lazy.runner.with_output_limit(limit);
+        let diff = limited.bytes(&args)?;
+        let ids = limited.runner.bytes_with_input(
             Some(&self.mirror.path),
             &["patch-id", "--stable"],
             diff,
@@ -352,6 +402,7 @@ impl RepositoryFetcher {
             lazy,
             lazy_enabled: false,
             alternate: None,
+            patch_diff_limit: PATCH_DIFF_LIMIT,
         })
     }
 }
@@ -381,6 +432,29 @@ mod tests {
             "-o",
         ] {
             assert!(!refused_option(allowed), "{allowed}");
+        }
+    }
+
+    #[test]
+    fn options_that_run_a_diff_program_are_refused_for_patch_ids() {
+        for refused in [
+            "--ext-diff",
+            "--ext",
+            "--textconv",
+            "--textc",
+            "--textconv=yes",
+        ] {
+            assert!(patch_refused_option(refused), "{refused}");
+        }
+        for allowed in [
+            "--text",
+            "--no-ext-diff",
+            "--no-textconv",
+            "-p",
+            "--root",
+            "--stat",
+        ] {
+            assert!(!patch_refused_option(allowed), "{allowed}");
         }
     }
 }

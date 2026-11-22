@@ -51,6 +51,11 @@ pub enum BoundedOutputError {
     /// Waiting for the command's exit failed.
     #[error("failed to wait for the command: {0}")]
     Wait(#[source] std::io::Error),
+    /// The command wrote more than [`BoundedRun::max_output`] bytes to its
+    /// stdout or stderr; it, and on Unix its process group, was ended as at
+    /// its time limit and reaped.
+    #[error("the command printed more than {0} bytes and was ended")]
+    OutputTooLarge(usize),
 }
 
 /// How long a `<tool> --version` (or similar) probe may take. A native build
@@ -92,6 +97,9 @@ fn describe_failure(probe: &str, source: &BoundedOutputError) -> String {
             limit.as_secs_f64()
         ),
         BoundedOutputError::Wait(error) => format!("waiting for `{probe}` failed: {error}"),
+        BoundedOutputError::OutputTooLarge(limit) => {
+            format!("`{probe}` printed more than {limit} bytes and was ended")
+        }
     }
 }
 
@@ -211,6 +219,11 @@ pub struct BoundedRun {
     /// `tempfile` cleanup runs on fatal signals), and a `SIGKILL` leaves
     /// them behind. Windows has no `SIGTERM`: the command is killed at once.
     pub termination_grace: Option<Duration>,
+    /// The most bytes the command may write to its stdout, and the most to
+    /// its stderr; past either it is ended as at its time limit and the run
+    /// answers [`BoundedOutputError::OutputTooLarge`], so a command whose
+    /// output is held in memory cannot exhaust it. `None` sets no limit.
+    pub max_output: Option<usize>,
 }
 
 /// Run `command` as `run` says (each field of [`BoundedRun`]), with stdout
@@ -236,6 +249,7 @@ pub fn output_with(
     let extras = Extras {
         input: run.input.clone(),
         termination_grace: run.termination_grace,
+        max_output: run.max_output,
     };
     run_bounded(command, timeout, isolation, priority, &extras)
 }
@@ -246,6 +260,7 @@ pub fn output_with(
 struct Extras {
     input: Option<Vec<u8>>,
     termination_grace: Option<Duration>,
+    max_output: Option<usize>,
 }
 
 /// The scheduling priority of a bounded command.
@@ -386,7 +401,9 @@ fn run_bounded(
     // Drain both pipes on helper threads so a chatty child cannot block on a
     // full pipe. A reader ends when every holder of its pipe has closed it;
     // after a group kill that is everyone but a member that left the group.
-    let (sender, receiver) = mpsc::channel::<(usize, Vec<u8>)>();
+    // Each reader reports its stream's bytes and whether it stopped at the
+    // output limit (it then reads no further, and the command is ended).
+    let (sender, receiver) = mpsc::channel::<(usize, Vec<u8>, bool)>();
     let mut pending = 0usize;
     let streams: [Option<Box<dyn Read + Send>>; 2] = [
         child.stdout.take().map(|s| Box::new(s) as Box<dyn Read + Send>),
@@ -395,12 +412,25 @@ fn run_bounded(
     for (index, stream) in streams.into_iter().enumerate() {
         let Some(mut stream) = stream else { continue };
         let sender = sender.clone();
+        let limit = extras.max_output;
         let spawned = std::thread::Builder::new().name("bounded-output-reader".to_string()).spawn(
             move || {
                 let mut buffer = Vec::new();
                 // A read error ends the stream; whatever arrived is kept.
-                let _ = stream.read_to_end(&mut buffer);
-                let _ = sender.send((index, buffer));
+                let overflowed = match limit {
+                    // One byte past the limit is enough to know it was
+                    // exceeded.
+                    Some(limit) => {
+                        let cap = u64::try_from(limit).unwrap_or(u64::MAX).saturating_add(1);
+                        let _ = stream.by_ref().take(cap).read_to_end(&mut buffer);
+                        buffer.len() > limit
+                    }
+                    None => {
+                        let _ = stream.read_to_end(&mut buffer);
+                        false
+                    }
+                };
+                let _ = sender.send((index, buffer, overflowed));
             },
         );
         match spawned {
@@ -416,7 +446,13 @@ fn run_bounded(
     let mut collected: [Vec<u8>; 2] = [Vec::new(), Vec::new()];
     while pending > 0 {
         match receiver.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-            Ok((index, buffer)) => {
+            Ok((_, _, true)) => {
+                end_and_reap(&mut child, grace);
+                return Err(BoundedOutputError::OutputTooLarge(
+                    extras.max_output.unwrap_or_default(),
+                ));
+            }
+            Ok((index, buffer, false)) => {
                 collected[index] = buffer;
                 pending -= 1;
             }
@@ -741,6 +777,44 @@ mod tests {
         let output = output_with(shell("exit 0"), Duration::from_secs(30), &unread)
             .expect("a command that reads nothing still answers");
         assert!(output.status.success());
+    }
+
+    /// A command that prints more than `BoundedRun::max_output` is ended at
+    /// once (long before its time limit) with `OutputTooLarge`; one that
+    /// prints exactly the limit answers normally.
+    #[test]
+    #[serial_test::parallel(process_state)]
+    fn output_past_the_limit_ends_the_command() {
+        let limited = BoundedRun {
+            detached: true,
+            max_output: Some(1024),
+            ..BoundedRun::default()
+        };
+        let started = Instant::now();
+        let error = output_with(shell("yes"), Duration::from_secs(30), &limited)
+            .expect_err("yes prints forever");
+        assert!(
+            matches!(error, BoundedOutputError::OutputTooLarge(1024)),
+            "{error}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "{:?}",
+            started.elapsed()
+        );
+        let exact = output_with(
+            shell("head -c 1024 /dev/zero"),
+            Duration::from_secs(30),
+            &limited,
+        )
+        .expect("exactly the limit");
+        assert_eq!(exact.stdout.len(), 1024);
+        let on_stderr = output_with(shell("yes >&2"), Duration::from_secs(30), &limited)
+            .expect_err("stderr is limited too");
+        assert!(
+            matches!(on_stderr, BoundedOutputError::OutputTooLarge(_)),
+            "{on_stderr}"
+        );
     }
 
     /// With a termination grace, a command at its limit gets `SIGTERM` and

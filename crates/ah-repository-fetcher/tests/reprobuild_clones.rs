@@ -758,3 +758,81 @@ async fn the_fetcher_writes_no_commit_graph_into_a_pool_whatever_the_users_confi
     );
     assert_eq!(pool_state(&fx.forge, &fx.pool), before);
 }
+
+/// `MirrorReader::patch_ids` never lets a diff run a program: not the
+/// user's `diff.external`, not a textconv driver the user's attributes name,
+/// and it refuses `--ext-diff` and `--textconv`, which would undo the
+/// `--no-ext-diff --no-textconv` it passes first. Every porcelain command it
+/// takes (`show`, `log -p`, `diff`) runs both by default
+/// (<https://git-scm.com/docs/git-diff#Documentation/git-diff.txt---ext-diff>).
+/// And the diff it reads is bounded.
+#[tokio::test(flavor = "multi_thread")]
+async fn patch_ids_run_no_diff_program_refuse_the_options_that_would_and_bound_the_diff() {
+    let mut log = TestLog::new("patch_ids_run_no_external_diff_or_textconv");
+    let fx = Fixture::new();
+    let marker = fx.root.join("diff-program-ran");
+    let program = fx.root.join("diff-program.sh");
+    common::script(
+        &program,
+        &format!(
+            "#!/bin/sh\necho \"$@\" >> '{}'\ncat \"$1\" 2>/dev/null\nexit 0\n",
+            marker.display()
+        ),
+    );
+    let attributes = fx.root.join("attributes");
+    std::fs::write(&attributes, "* diff=driven\n").expect("attributes");
+    let mut global = std::fs::read_to_string(&fx.forge.global).expect("global config");
+    global.push_str(&format!(
+        "[diff]\n\texternal = {program}\n[diff \"driven\"]\n\ttextconv = {program}\n\
+         [core]\n\tattributesFile = {attributes}\n",
+        program = program.display(),
+        attributes = attributes.display()
+    ));
+    std::fs::write(&fx.forge.global, global).expect("global config");
+    let db = database(&fx.root).await;
+    let fetcher = fx.fetcher(Arc::clone(&db), Duration::from_secs(30));
+    let id = fetcher
+        .register_checkout(ORG, &fx.leaf, "origin", None, None)
+        .await
+        .expect("register")
+        .remote_id;
+    // A commit whose blob the round's (unfiltered) fetch brings in, so no
+    // read below needs a lazy fetch.
+    let commit = fx.upstream.commit("driven-work");
+    fx.upstream.push("main");
+    let round = recorded(fetcher.run_round(ORG, &id).await.expect("round"));
+    assert_eq!(round.record.state, RemoteState::Ok, "{round:?}");
+    let parent = format!("{commit}^");
+    let reader = fetcher.mirror_reader(ORG, &id).expect("reader");
+    for args in [
+        vec!["show", commit.as_str()],
+        vec!["log", "-p", "-1", commit.as_str()],
+        vec!["diff", parent.as_str(), commit.as_str()],
+        vec!["show", "--text", commit.as_str()],
+    ] {
+        let ids = reader.patch_ids(&args).expect("patch id");
+        log.record(format_args!("{args:?}: {ids:?}"));
+        assert_eq!(ids.len(), 1, "{args:?}: {ids:?}");
+    }
+    assert!(
+        !marker.exists(),
+        "a diff program ran: {}",
+        std::fs::read_to_string(&marker).unwrap_or_default()
+    );
+    for refused in ["--ext-diff", "--ext", "--textconv", "--textc"] {
+        let error = reader.patch_ids(&["show", refused, &commit]).expect_err("refused");
+        assert!(error.to_string().contains(refused), "{error:#}");
+    }
+    assert!(!marker.exists(), "a refused option ran nothing either");
+    // A diff longer than the reader's limit is ended there and fails,
+    // instead of being held in memory and piped into `patch-id` whole.
+    let error = reader
+        .clone()
+        .with_patch_diff_limit(16)
+        .patch_ids(&["show", &commit])
+        .expect_err("past the limit");
+    assert!(
+        format!("{error:#}").contains("more than 16 bytes"),
+        "{error:#}"
+    );
+}
