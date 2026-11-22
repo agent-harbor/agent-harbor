@@ -12,8 +12,13 @@
 // BI2 — Phase-1 oneshot bootstrap (the `ExecStart` of
 // `ah-bootstrap.service`). Not user-facing.
 pub mod bootstrap_from_carrier;
+// Decision A of the cloud launchers: runtime selection of the OSS Hub
+// appliance's TLS mode and database (library; the hidden command is
+// `ah server hub-select`).
 #[cfg(unix)]
 pub mod drop_privs_exec;
+#[cfg(unix)]
+pub mod hub_selection;
 // M13 — the Windows counterpart of `drop-privs-exec`: obtain a primary
 // token for the resolved user (no stored credential), load their
 // profile, and `CreateProcessAsUserW` the agent.
