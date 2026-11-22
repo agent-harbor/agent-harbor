@@ -875,10 +875,24 @@ impl std::fmt::Debug for MintDesktopCapabilityResponse {
 /// connection of its own and keeps it open: the daemon takes the dashboard's
 /// pid from that connection's kernel peer credentials, and drops the
 /// registration when the connection closes.
-#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+#[derive(Clone, PartialEq, Eq, SszEncode, SszDecode)]
 pub struct DashboardRequest {
     pub request_id: u64,
     pub op_json: Vec<u8>,
+}
+
+// Manual `Debug`: an `open` operation for a shared session carries its share
+// token, so the operation is rendered by its size only.
+impl std::fmt::Debug for DashboardRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DashboardRequest")
+            .field("request_id", &self.request_id)
+            .field(
+                "op_json",
+                &format_args!("[REDACTED; {} bytes]", self.op_json.len()),
+            )
+            .finish()
+    }
 }
 
 /// Reply to [`DashboardRequest`]. `ok` carries the operation's JSON result in
@@ -891,6 +905,32 @@ pub struct DashboardResponse {
     pub code: Vec<u8>,
     pub message: Vec<u8>,
     pub result_json: Vec<u8>,
+}
+
+/// M11 (AUL-AREQ2): server-pushed on a dashboard's registration connection:
+/// show `target_json` (a JSON [`crate::dashboard_wire::OpenTarget`], already
+/// validated by the daemon). `dashboard_id` names the registration it is for,
+/// so a dashboard that registered again after a daemon restart can tell a
+/// stale push from a current one. Not a reply to any request.
+///
+/// `Debug` is manual: a shared target carries a share token, which is never
+/// rendered in a log.
+#[derive(Clone, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct DashboardPush {
+    pub dashboard_id: Vec<u8>,
+    pub target_json: Vec<u8>,
+}
+
+impl std::fmt::Debug for DashboardPush {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DashboardPush")
+            .field("dashboard_id", &String::from_utf8_lossy(&self.dashboard_id))
+            .field(
+                "target_json",
+                &format_args!("[REDACTED; {} bytes]", self.target_json.len()),
+            )
+            .finish()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
@@ -1031,6 +1071,9 @@ pub enum ControlResponse {
     MintBrowserSession(MintBrowserSessionResponse),
     // M11 (AUL-AREQ2): the reply to `Dashboard`. Appended.
     Dashboard(DashboardResponse),
+    /// Server-pushed: a target for the dashboard registered on this
+    /// connection (M11). Appended.
+    DashboardPush(DashboardPush),
 }
 
 impl ControlRequest {
@@ -1261,6 +1304,19 @@ mod tests {
     /// AQ6: a direct launch's browser session request round-trips, is
     /// appended after every earlier variant, and its reply never renders the
     /// environment that carries the token.
+    #[tokio::test]
+    async fn a_dashboard_push_round_trips_and_hides_its_target_in_debug() {
+        let push = DashboardPush {
+            dashboard_id: b"d1".to_vec(),
+            target_json: br#"{"kind":"shared","session_id":"s","share_token":"secret-token"}"#
+                .to_vec(),
+        };
+        round_trip_response(ControlResponse::DashboardPush(push.clone())).await;
+        let rendered = format!("{push:?}");
+        assert!(!rendered.contains("secret-token"), "{rendered}");
+        assert!(rendered.contains("d1"), "{rendered}");
+    }
+
     #[tokio::test]
     async fn dashboard_request_and_response_round_trip() {
         round_trip_request(ControlRequest::Dashboard(DashboardRequest {

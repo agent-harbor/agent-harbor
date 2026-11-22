@@ -42,16 +42,22 @@ FROM ${BASE_IMAGE}
 # tini → PID-1 supervisor for the enrollment-agent (SC10 ENTRYPOINT shim).
 # curl, ca-certificates, gnupg → install.sh fetches GPG key + installer.
 # sudo → install.sh runs `sudo apt-get install` even when invoked as root.
-# fuse3 → SC31, runtime userland for the AgentHarborFS FUSE adapter that the
-#         baked-in `agentharborfs-daemon` mounts on demand.
+# fuse3 → SC31, the FUSE userland, used only by a launch that names
+#         `agentharborfs-fuse` (Devcontainer-Design.md § Requirements on a
+#         devcontainer definition, item 8).
+# git → required tool (item 8).
+# socat, util-linux (setpriv, flock) → the entrypoint's daemon supervision.
 RUN apt-get update \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
         ca-certificates \
         curl \
         fuse3 \
+        git \
         gnupg \
+        socat \
         sudo \
         tini \
+        util-linux \
     && rm -rf /var/lib/apt/lists/*
 
 # AgentHarborFS mounts use `allow_other`. Normalize the policy rather than editing a
@@ -109,6 +115,10 @@ RUN set -eux; \
     if ! id agent >/dev/null 2>&1; then \
         useradd -u 605 -g 605 -d /home/agent -m -s /bin/bash agent; \
     fi; \
+    # The AgentHarborFS daemon runs as agent with its socket in this group
+    # (Devcontainer-Design.md § Requirements on a devcontainer definition,
+    # item 5), so agent must be a member to give the socket to it.
+    usermod -a -G ah-enroll-client agent; \
     install -d -m 0700 -o ah-enroll -g ah-enroll /var/lib/ah; \
     install -d -m 0700 -o ah-enroll -g ah-enroll /var/lib/ah/enrollment-daemon
 
@@ -147,9 +157,10 @@ RUN AH_MITM_CA_PEM_PATH="${AH_MITM_CA_PEM_PATH}" /usr/local/sbin/install-ah-mitm
 RUN AH_TRACE_SHIM_PATH="${AH_TRACE_SHIM_PATH}" /usr/local/sbin/install-ah-trace-shim.sh
 RUN AH_AGENTHARBORFS_INTERPOSE_SHIM_PATH="${AH_AGENTHARBORFS_INTERPOSE_SHIM_PATH}" /usr/local/sbin/install-agentharborfs-interpose-shim.sh
 
-# ─── 6. ah-container-entrypoint shim (tini-wrapped, SC10) ──────────────────
-# Drops the SC10 carrier bootstrap entry point into a stable path so the
-# Layer-2.5 / Layer-3 images can inherit it without redeclaring.
+# ─── 6. ah-container-entrypoint (tini-wrapped) ─────────────────────────────
+# The shared entrypoint of every devcontainer base image (a byte-identical
+# copy of packaging/devcontainers/shared/ah-container-entrypoint.sh), so the
+# Layer-2.5 / Layer-3 images inherit it without redeclaring.
 COPY --chmod=755 scripts/ah-container-entrypoint.sh /usr/local/bin/ah-container-entrypoint.sh
 
 # ─── 7. Pre-create per-package-manager cache directories ────────────────────
@@ -186,13 +197,16 @@ VOLUME /home/agent/.cache/go-build
 VOLUME /home/agent/go/pkg/mod
 
 ENV AH_CACHE_HOME=/home/agent/.cache \
-    AH_FLAVOR=ubuntu
+    AH_FLAVOR=ubuntu \
+    AH_EXECUTION_ENVIRONMENT=devcontainer \
+    AGENTHARBORFS_INTERPOSE_SOCKET=/tmp/agentharborfs-daemon/agentharborfs.sock
 
 WORKDIR /workspaces
 
 # ─── 9. Entrypoint ──────────────────────────────────────────────────────────
-# Same shape as the SC11 nix-on-ubuntu-base / SC27 Family B VM image: tini as
-# PID-1 wrapping the carrier-bootstrap shim. Downstream images may override
-# CMD without losing the supervisor.
+# tini as PID 1 wrapping the shared entrypoint
+# (packaging/devcontainers/shared/ah-container-entrypoint.sh): it starts the
+# AgentHarborFS branch provider as `agent`, then runs the given command, or
+# with none the enrollment agent (carrier set), a login shell (terminal) or a
+# keep-alive. There is no CMD, so "no command" reaches the entrypoint.
 ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/ah-container-entrypoint.sh"]
-CMD ["bash", "-l"]
