@@ -28,5 +28,4 @@ not traced.
 The tests pass, or fail naming what they waited for, well within their budget.
 
 * Evidence
-The HS-M4 U4 review round 10 runs (codetracer-pm milestones/Self-Healing-Pipeline.milestones.org),
-both trees, and the round 9 runs at 327b7acf21.
+Two rounds of review runs of an unrelated change, both trees, and an earlier round at 327b7acf21.

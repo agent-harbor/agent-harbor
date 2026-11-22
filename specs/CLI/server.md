@@ -616,7 +616,16 @@ on error.
 OPTIONS
 
 - `--pid-file <PATH>`: Override the PID file path to inspect (defaults to
-  standard `server.pid`).
+  standard `server.pid`). When no `--pid-file`, `AH_DAEMON_PID_FILE` or `AH_HOME`
+  is given and the user's standard `server.pid` does not exist, `status` also
+  looks at the hub's `server.pid` in `$AH_HUB_STATE_DIR` (else `/var/lib/ah`),
+  where a hub started by its service unit writes it. This is how
+  `sudo ah server status` on an appliance finds the hub without any
+  environment. Only `status` reads this fallback; `ah daemon serve` and the
+  other commands keep using the standard location. When that file exists but
+  the caller cannot read it (the state directory is `0700` and owned by the
+  hub's account), `status` reports `PID file <path> is not readable by this
+user (...); run with sudo` and exits 1.
 - `--json`: Output status outcome in machine-readable JSON format:
   `{"status": "running"|"stopped"|"stale", "pid": <PID>, "rest_port": <PORT>}`.
 

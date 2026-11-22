@@ -286,6 +286,146 @@ echo "$built" >>"$AH_TEST_RECORD"
     assert not roots.exists(), "the trap left the roots directory behind"
 
 
+JOB_ROOTS_VARIABLE = "AH_NIX_JOB_GC_ROOTS_DIR"
+
+
+def job_roots_outlive_the_recipe(sandbox):
+    """With a job-scoped roots directory, a root outlives the shell that made it.
+
+    Release dry run 44885723023 built `onnxruntime-portable` in "Build Electron
+    App", lost it to an auto-GC once that recipe's EXIT trap dropped the root,
+    and rebuilt the same derivation in "Package CLI tarball" (38 min). A job that
+    exports AH_NIX_JOB_GC_ROOTS_DIR owns the roots and removes them itself, so the
+    helper must use that directory and must not remove it.
+    """
+    sandbox.fixture("mechanism", "bin/tool")
+    job_roots = sandbox.tree / "target" / "job-roots"
+    job_roots.mkdir(parents=True)
+    record = sandbox.base / "roots-dir"
+    script = f"""
+set -euo pipefail
+source {sandbox.tree}/scripts/lib/nix-gc-roots.sh
+ah_nix_gc_roots_begin
+printf '%s' "$AH_NIX_GC_ROOTS_DIR" >"$AH_TEST_ROOTS_RECORD"
+added="$("$AH_TEST_NIX_STORE" --add {sandbox.fixtures}/mechanism)"
+built="$(ah_nix_build_rooted fixture "$added")"
+echo "$built" >>"$AH_TEST_RECORD"
+"""
+    try:
+        # The real nix, not the stub: this case is about the helper alone.
+        sandbox.run(["bash", "-c", script], AH_TEST_ROOTS_RECORD=str(record),
+                    PATH=os.environ["PATH"], **{JOB_ROOTS_VARIABLE: str(job_roots)})
+        assert Path(record.read_text()) == job_roots, (
+            f"the helper rooted into {record.read_text()}, not the job's {job_roots}")
+        assert job_roots.is_dir(), "the recipe removed the job's roots directory"
+        [output] = sandbox.built_paths()
+        # The next step's view: the recipe has exited, its root must still hold.
+        deleted = subprocess.run([NIX_STORE, "--delete", output], capture_output=True, check=False)
+        assert deleted.returncode != 0 and is_valid(output), (
+            "the store deleted an output the job still roots")
+    finally:
+        # The job's final step releases the roots, and so does this case, so that
+        # cleanup_store can drop the fixture path.
+        shutil.rmtree(job_roots, ignore_errors=True)
+    subprocess.run([NIX_STORE, "--delete", output], check=True, capture_output=True)
+    assert not is_valid(output), "the output outlived the job's roots"
+
+
+def job_roots_directory_is_validated(sandbox):
+    """A job roots directory the daemon may not resolve is refused, not used."""
+    sandbox.fixture("mechanism", "bin/tool")
+    real = sandbox.tree / "target" / "job-roots"
+    real.mkdir(parents=True)
+    link = sandbox.tree / "target" / "job-roots-link"
+    link.symlink_to(real)
+    for value, why in (
+        ("target/job-roots", "a relative path"),
+        (str(sandbox.tree / "target" / "missing"), "a missing directory"),
+        (str(link), "a symlinked directory"),
+        (str(sandbox.tmp), "TMPDIR, which may be private to the runner service"),
+    ):
+        result = sandbox.run(
+            ["bash", "-c", f"source {sandbox.tree}/scripts/lib/nix-gc-roots.sh; ah_nix_gc_roots_begin"],
+            expected=None, PATH=os.environ["PATH"], **{JOB_ROOTS_VARIABLE: value})
+        assert result.returncode != 0, f"ah_nix_gc_roots_begin accepted {why}: {value}"
+
+
+RELEASE_JOB_ROOTS_HOLD = "Hold Nix GC roots for the job"
+RELEASE_JOB_ROOTS_RELEASE = "Release the job's Nix GC roots"
+
+
+def workflow_job(text, name):
+    lines = text.splitlines()
+    start = lines.index(f"  {name}:")
+    end = start + 1
+    while end < len(lines) and not (lines[end].strip() and len(lines[end]) - len(lines[end].lstrip()) <= 2):
+        end += 1
+    return lines[start:end]
+
+
+def workflow_steps(job_lines):
+    """(name, text) per step of a job, in order."""
+    steps = []
+    for line in job_lines:
+        if line.startswith("      - "):
+            steps.append([line])
+        elif steps:
+            steps[-1].append(line)
+    named = []
+    for step in steps:
+        text = "\n".join(step)
+        match = re.search(r"^      - name: (.+)$|^        name: (.+)$", text, flags=re.MULTILINE)
+        named.append(((match.group(1) or match.group(2)).strip() if match else "", text))
+    return named
+
+
+def macos_release_job_roots_its_outputs_across_steps(sandbox):
+    """The macOS release job holds its Nix outputs' roots from build to package.
+
+    "Build Electron App" and "Package CLI tarball" both run
+    `build-onnxruntime-portable-darwin`; the second must find the first's output.
+    """
+    del sandbox
+    steps = workflow_steps(workflow_job(RELEASE_WORKFLOW.read_text(), "build-macos"))
+    names = [name for name, _ in steps]
+    for name in (RELEASE_JOB_ROOTS_HOLD, RELEASE_JOB_ROOTS_RELEASE, "Build Electron App",
+                 "Package CLI tarball", "Reclaim runner disk space"):
+        assert names.count(name) == 1, f"build-macos must have exactly one step {name!r}: {names}"
+    hold = names.index(RELEASE_JOB_ROOTS_HOLD)
+    release = names.index(RELEASE_JOB_ROOTS_RELEASE)
+    assert names.index("Reclaim runner disk space") < hold < names.index("Build Electron App"), (
+        f"{RELEASE_JOB_ROOTS_HOLD!r} must run after the reclamation and before the first Nix build")
+    assert release == len(names) - 1, f"{RELEASE_JOB_ROOTS_RELEASE!r} must be the job's last step"
+    hold_text = steps[hold][1]
+    release_text = steps[release][1]
+    assert "if:" not in hold_text and "continue-on-error" not in hold_text, (
+        f"{RELEASE_JOB_ROOTS_HOLD!r} must run unconditionally and fail the job")
+    assert f'{JOB_ROOTS_VARIABLE}=' in hold_text and '>> "$GITHUB_ENV"' in hold_text, (
+        f"{RELEASE_JOB_ROOTS_HOLD!r} must export {JOB_ROOTS_VARIABLE} to later steps")
+    # Under the checkout, which the daemon can resolve; never RUNNER_TEMP or /tmp.
+    assert '"$GITHUB_WORKSPACE/target/' in hold_text and "RUNNER_TEMP" not in hold_text \
+        and "/tmp" not in hold_text, f"{RELEASE_JOB_ROOTS_HOLD!r} must root under the checkout"
+    assert "if: always()" in release_text and JOB_ROOTS_VARIABLE in release_text, (
+        f"{RELEASE_JOB_ROOTS_RELEASE!r} must always remove {JOB_ROOTS_VARIABLE}")
+    # The removal stays inside the checkout: the hold step refuses a symlinked
+    # `target`, and the release step removes only the path the hold step made.
+    assert '[[ -L "$GITHUB_WORKSPACE/target" ]]' in hold_text, (
+        f"{RELEASE_JOB_ROOTS_HOLD!r} must refuse a symlinked target directory")
+    assert 'expected="$(cd "$GITHUB_WORKSPACE" && pwd -P)/target/ah-job-nix-gc-roots"' in release_text \
+        and '[[ "$roots" != "$expected" ]]' in release_text and 'rm -rf -- "${roots:?}"' in release_text, (
+        f"{RELEASE_JOB_ROOTS_RELEASE!r} must remove only the hold step's directory")
+    for name, text in steps[hold + 1:release]:
+        assert JOB_ROOTS_VARIABLE not in text, f"step {name!r} overrides {JOB_ROOTS_VARIABLE}"
+    # Both steps reach the recipe, and the recipe roots through the helper.
+    justfile = (ROOT / "Justfile").read_text()
+    assert "just build-onnxruntime-portable-darwin" in (ROOT / "scripts/build-macos-electron-app.sh").read_text()
+    assert re.search(r"^package-macos-cli-tarball: .*\bbuild-onnxruntime-portable-darwin\b", justfile,
+                     flags=re.MULTILINE), "package-macos-cli-tarball must stage onnxruntime-portable"
+    recipe = justfile.split("\nbuild-onnxruntime-portable-darwin:\n", 1)[1].split("\n\n", 1)[0]
+    assert "ah_nix_gc_roots_begin" in recipe and "ah_nix_build_rooted onnxruntime-portable" in recipe, (
+        "build-onnxruntime-portable-darwin must root its output through scripts/lib/nix-gc-roots.sh")
+
+
 def electron_stager_survives_collection(sandbox):
     if platform.system() != "Linux":
         # `stage-electron-linux-portable-cli.sh` stages
@@ -409,7 +549,9 @@ def main():
         return 1
     failed = 0
     for case in (unrooted_path_is_deleted_rooted_path_is_kept,
-                 roots_live_where_the_daemon_can_resolve_them, electron_stager_survives_collection,
+                 roots_live_where_the_daemon_can_resolve_them, job_roots_outlive_the_recipe,
+                 job_roots_directory_is_validated, macos_release_job_roots_its_outputs_across_steps,
+                 electron_stager_survives_collection,
                  macos_recipes_survive_collection, macos_recipes_fail_when_the_build_fails,
                  release_sources_have_no_unrooted_build):
         with tempfile.TemporaryDirectory(prefix="ah-nix-gc-roots-test-",

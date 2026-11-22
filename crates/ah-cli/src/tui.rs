@@ -382,6 +382,9 @@ pub enum TuiSubcommands {
         )]
         primary: bool,
     },
+    /// Show a task, a shared session or a page in the user's primary dashboard
+    /// (M11; what the `agent-harbor://` handler runs for a `surface=tui` link)
+    Open(TuiOpenArgs),
     /// Run the ACP client TUI that wraps an external ACP binary
     AcpClient {
         /// Full command used to launch the ACP-compliant agent
@@ -424,6 +427,86 @@ pub enum TuiSubcommands {
         #[arg(long = "stdio-bridge", conflicts_with = "prompt")]
         stdio_bridge: bool,
     },
+}
+
+/// `ah tui open`: what to show in the primary dashboard. Exactly one of
+/// `--task`, `--shared` (with `--st`) and `--portal`.
+#[derive(Args, Debug, Clone)]
+#[command(group(
+    clap::ArgGroup::new("target").required(true).args(["task", "shared", "portal"])
+))]
+pub struct TuiOpenArgs {
+    /// Show this task's window.
+    #[arg(long, value_name = "TASK_ID")]
+    pub task: Option<String>,
+    /// Join this shared session (`ah session join`) in the dashboard's terminal.
+    #[arg(long, value_name = "SESSION_ID", requires = "st")]
+    pub shared: Option<String>,
+    /// The share token of `--shared` (the link's `st`).
+    #[arg(long, value_name = "TOKEN", requires = "shared")]
+    pub st: Option<String>,
+    /// The origin of the server that holds the share (the link's `host`).
+    #[arg(long, value_name = "ORIGIN", requires = "shared")]
+    pub host: Option<String>,
+    /// Open this page (one the TUI has, such as `account-limits`).
+    #[arg(long, value_name = "PAGE")]
+    pub portal: Option<String>,
+    /// Print the outcome as one JSON object (for the link handler).
+    #[arg(long)]
+    pub json: bool,
+}
+
+impl TuiOpenArgs {
+    /// The target these arguments name.
+    pub fn target(&self) -> Result<ah_core::dashboard_wire::OpenTarget> {
+        use ah_core::dashboard_wire::OpenTarget;
+        let target = match (&self.task, &self.shared, &self.portal) {
+            (Some(task_id), None, None) => OpenTarget::Task {
+                task_id: task_id.clone(),
+            },
+            (None, Some(session_id), None) => OpenTarget::Shared {
+                session_id: session_id.clone(),
+                share_token: self.st.clone().unwrap_or_default(),
+                host: self.host.clone(),
+            },
+            (None, None, Some(page)) => OpenTarget::Portal { page: page.clone() },
+            _ => anyhow::bail!("name exactly one of --task, --shared and --portal"),
+        };
+        target.validate().map_err(anyhow::Error::msg)?;
+        Ok(target)
+    }
+
+    /// Delivers the target. Exit status: success when it was delivered; an
+    /// error ("no dashboard is running") when no dashboard is primary, so a
+    /// script can tell, and the JSON says the same for the link handler.
+    pub async fn run(&self) -> Result<()> {
+        use ah_core::dashboard_wire::OpenOutcome;
+        let target = self.target()?;
+        let control_sock = ah_server::paths::control_socket_path_from_env_or_default();
+        let outcome = crate::dashboard_lease::open_on_primary(&control_sock, target)
+            .await
+            .map_err(anyhow::Error::msg)?;
+        if self.json {
+            #[allow(clippy::disallowed_methods)] // the command's one line of output
+            {
+                println!("{}", serde_json::to_string(&outcome)?);
+            }
+        }
+        match outcome {
+            OpenOutcome::Delivered { dashboard } => {
+                if !self.json {
+                    #[allow(clippy::disallowed_methods)]
+                    {
+                        println!("Opened in the dashboard {}.", dashboard.title_beacon);
+                    }
+                }
+                Ok(())
+            }
+            OpenOutcome::NoPrimary => {
+                anyhow::bail!("No dashboard is running; start one with `ah tui`")
+            }
+        }
+    }
 }
 
 impl SubcommandOverrides for TuiArgs {
@@ -499,6 +582,9 @@ impl SubcommandOverrides for TuiArgs {
                 }
                 TuiSubcommands::AcpClient { .. } => {
                     // ACP client doesn't override any config
+                }
+                TuiSubcommands::Open(_) => {
+                    // Sends a target to a running dashboard; no configuration.
                 }
             }
         }
@@ -761,6 +847,7 @@ impl TuiArgs {
                 )
                 .await
             }
+            Some(TuiSubcommands::Open(ref args)) => args.run().await,
             Some(TuiSubcommands::AcpClient {
                 acp_agent_cmd,
                 model,
@@ -1790,7 +1877,10 @@ controlling TTY is available for tmux.",
             tracing::warn!(error = %err, "Failed to install tmux runtime dashboard bindings");
         }
         // Held for as long as the dashboard runs; dropping it deregisters.
-        let _lease = registration.register().await;
+        let lease = registration.register().await;
+        let mut deps = deps;
+        // The targets of `surface=tui` links reach the dashboard's event loop.
+        deps.open_targets = lease.as_ref().and_then(|lease| lease.take_targets());
         run_dashboard(deps).await.map_err(|e| anyhow::anyhow!("TUI error: {}", e))
     }
 
@@ -2729,6 +2819,7 @@ controlling TTY is available for tmux.",
                 // The remote server's account picker, over the same client.
                 account_picker: Some(Arc::new(rest_client.clone())
                     as ah_tui::view_model::account_picker::AccountPickerSource),
+                open_targets: None,
             })
         } else {
             // Local mode
@@ -2922,6 +3013,7 @@ controlling TTY is available for tmux.",
                 account_limits: account_limits_source(),
                 inbox: local_daemon_inbox_source(),
                 account_picker: Some(Arc::new(LocalDaemonAccountPicker::default())),
+                open_targets: None,
             })
         };
         deps
@@ -3022,6 +3114,7 @@ controlling TTY is available for tmux.",
             account_limits: None,
             inbox: None,
             account_picker: None,
+            open_targets: None,
         })
     }
 

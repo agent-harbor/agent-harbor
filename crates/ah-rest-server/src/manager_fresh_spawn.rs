@@ -632,8 +632,15 @@ fn acp_host(
         crate::manager_acp_recorder::StoreRecorder::acp_agent(command, choice.model.clone())?,
     ));
     let feed_state_root = spawn.feed_state.join("acp-host");
-    let ah = std::env::current_exe()
-        .map_err(|error| anyhow::anyhow!("cannot find this server's own ah binary: {error}"))?;
+    // The `ah` the executor launches tasks with: `AH_BIN`, else this process
+    // when it is `ah`, else the workspace's `ah` beside it. The server is not
+    // always `ah` itself (a separate server binary, or a test running it in
+    // process), and launching this process as `ah agent start` would run
+    // something else entirely.
+    let ah = std::path::PathBuf::from(
+        ah_core::agent_executor::ah_full_path()
+            .map_err(|error| anyhow::anyhow!("cannot find the ah binary: {error}"))?,
+    );
     let starter = AhAgentStartStarter {
         ah,
         kind,
@@ -644,6 +651,7 @@ fn acp_host(
         log_dir: spawn.feed_state.join("acp-host-logs"),
         request_timeout: ACP_REQUEST_TIMEOUT,
         recorder: Some(recorder.clone()),
+        env: state.config.execution.agent_env_overrides.clone(),
     };
     // agy's feeds are real model turns: nothing answers them, so there is
     // no ledger to check, and nothing registers with the feed stage.

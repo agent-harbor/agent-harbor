@@ -317,6 +317,7 @@ export type {
   ConnectorPolicyNode,
   ConnectorAccessModeNode,
   ConnectorCatalogExtension,
+  ConnectorDeclaredCredentialNode,
   ConnectorCatalogResponse,
   CredentialVaultState,
   DeclaredCredentialState,

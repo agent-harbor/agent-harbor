@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open (fix planned in WA3f, milestones/2026-10-06-Workspace-and-Execution-Profiles.milestones.org; filed with the G6 v5 approval of Zahary Karadjov, 2026-11-21)
+  :status: fixed, pending review (WA3f, 2026-11-21, uncommitted on bg-packaging): one shared entrypoint (packaging/devcontainers/shared/ah-container-entrypoint.sh) in both families runs the daemon on Persistent as agent with the item-5 failure policy; verified by the shell, NixOS and Docker tests listed in WA3f. ah branch create with a mutation in the branch moved to WA3g/WA3b (issues/2026-11-21-a-container-wide-agentharborfs-daemon-cannot-serve-an-interpose-branch-of-a-checkout.org)
   :recorded: 2026-11-21
   :observed_in: source read at agent-harbor @ origin/agents 2df97e48e4b1; unchanged at 777ceebd36ef
   :area: nix/sc28-devcontainer-images.nix (entrypointShim); packaging/devcontainers/*/scripts/ah-container-entrypoint.sh; .devcontainer/devcontainer.json

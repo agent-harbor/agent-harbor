@@ -15,12 +15,19 @@ use std::fmt;
 use crate::AgentSoftware;
 
 mod recovery_evidence;
+mod recovery_instruction;
 
 pub use recovery_evidence::{
     AmbiguityKind, CrashEvidence, JobObjectMemoryLimit, OomAttributionError, OomEvidenceSource,
     PanicEvidence, ProcessTermination, RecoveryEvidence, RecoveryEvidenceClass,
     RecoveryEvidenceError, RecoveryEvidenceRecord, SYSTEMD_OOM_KILL_RESULT, TerminalObservation,
     TerminationObservation, TerminationSignal, classify_termination,
+};
+pub use recovery_instruction::{
+    InstructionAttribution, RECOVERY_INSTRUCTION_TEMPLATE_VERSION,
+    RESTART_CAPTURE_SUMMARY_MAX_BYTES, RecoveryInstruction, RecoveryInstructionError,
+    RecoveryInstructionIdentity, RecoveryInstructionTemplate, RecoveryInstructionTemplateRef,
+    RestartCaptureSummary, SystemComponent,
 };
 
 /// Derive the stable, collision-resistant live-reference identity for one

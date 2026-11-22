@@ -502,6 +502,7 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             connector_catalog::ConnectorWriteGatedToolNode,
             connector_catalog::ConnectorPolicyNode,
             connector_catalog::ConnectorAccessModeNode,
+            connector_catalog::ConnectorDeclaredCredentialNode,
             connector_catalog::ConnectorCatalogExtension,
             connector_catalog::ConnectorCatalogResponse,
             connector_catalog::ExtensionCategoryCatalogResponse,

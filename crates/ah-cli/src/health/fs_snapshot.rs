@@ -27,6 +27,54 @@ pub fn collect_fs_snapshot_health(
     path: &Path,
     fs_snapshots: Option<&FsSnapshotsType>,
 ) -> FsSnapshotHealthStatus {
+    let mut status = collect_provider_health(path, fs_snapshots);
+    if ah_fs_snapshots::devcontainer_daemon::marked_devcontainer() {
+        let daemon = ah_fs_snapshots::devcontainer_daemon::DevcontainerDaemonState::from_env();
+        status.detection_notes.extend(devcontainer_health_notes(daemon.as_ref()));
+    }
+    status
+}
+
+/// What `ah health` adds in a devcontainer
+/// (`specs/Nix-Devcontainer/Devcontainer-Design.md` § Snapshot Providers in a
+/// Devcontainer): the environment and its source, that a session's workspace
+/// uses no provider by default, whether the entrypoint's AgentHarborFS daemon
+/// is running with its socket and store, and the reason it recorded when it
+/// is not.
+fn devcontainer_health_notes(
+    daemon: Option<&ah_fs_snapshots::devcontainer_daemon::DevcontainerDaemonState>,
+) -> Vec<String> {
+    let mut notes = vec![
+        "execution environment: devcontainer (source: AH_EXECUTION_ENVIRONMENT)".to_string(),
+        "session workspace: prepared in place, with no snapshot provider, unless fs-snapshots \
+         name one"
+            .to_string(),
+    ];
+    match daemon {
+        None => notes.push(
+            "AgentHarborFS daemon: AGENTHARBORFS_INTERPOSE_SOCKET is not set; the image does not \
+             name the branch provider's socket"
+                .to_string(),
+        ),
+        Some(state) if state.running => notes.push(format!(
+            "AgentHarborFS daemon: running (socket {}, store {})",
+            state.socket.display(),
+            state.store.display()
+        )),
+        Some(state) => notes.push(format!(
+            "AgentHarborFS daemon: not running (socket {}, store {}): {}",
+            state.socket.display(),
+            state.store.display(),
+            state.recorded_reason.as_deref().unwrap_or("the entrypoint recorded no reason")
+        )),
+    }
+    notes
+}
+
+fn collect_provider_health(
+    path: &Path,
+    fs_snapshots: Option<&FsSnapshotsType>,
+) -> FsSnapshotHealthStatus {
     debug!(
         "Detecting FS snapshot provider for path: {} (mode: {:?})",
         path.display(),
@@ -170,6 +218,52 @@ fn explicit_provider(provider_type: &FsSnapshotsType) -> Option<Box<dyn FsSnapsh
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    /// WA3f: in a devcontainer `ah health` names the environment and its
+    /// source, the default session workspace, and the entrypoint's daemon:
+    /// running with its socket and store, or not running with the reason the
+    /// entrypoint recorded. A real reason file and a socket path nothing
+    /// serves; no mocks.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::parallel(env)]
+    fn test_devcontainer_health_reports_environment_and_daemon() {
+        use ah_fs_snapshots::devcontainer_daemon::{
+            DevcontainerDaemonState, UNAVAILABLE_REASON_FILE,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("agentharborfs.sock");
+        std::fs::write(
+            dir.path().join(UNAVAILABLE_REASON_FILE),
+            "agentharborfs-daemon exited with status 9; gave up after 3 restarts within 60s\n",
+        )
+        .unwrap();
+        let notes = devcontainer_health_notes(Some(&DevcontainerDaemonState::inspect(&socket)));
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.contains("devcontainer (source: AH_EXECUTION_ENVIRONMENT)"))
+        );
+        assert!(notes.iter().any(|n| n.contains("no snapshot provider")));
+        let daemon = notes.iter().find(|n| n.starts_with("AgentHarborFS daemon:")).unwrap();
+        assert!(daemon.contains("not running"), "{daemon}");
+        assert!(daemon.contains(&socket.display().to_string()), "{daemon}");
+        assert!(daemon.contains("store"), "{daemon}");
+        assert!(
+            daemon.ends_with("gave up after 3 restarts within 60s"),
+            "{daemon}"
+        );
+
+        let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let notes = devcontainer_health_notes(Some(&DevcontainerDaemonState::inspect(&socket)));
+        assert!(
+            notes.iter().any(|n| n.starts_with("AgentHarborFS daemon: running")),
+            "{notes:?}"
+        );
+
+        let notes = devcontainer_health_notes(None);
+        assert!(notes.iter().any(|n| n.contains("is not set")), "{notes:?}");
+    }
 
     /// Tests FS snapshot health collection for current working directory (auto-detection).
     #[test]

@@ -2452,9 +2452,11 @@ fn apply_isolated_home(
 /// (<https://specifications.freedesktop.org/basedir-spec/latest/#variables>).
 ///
 /// `ah agent start` removes `AH_HOME` and `AH_SOCKET_DIR` from what its
-/// children inherit, so a daemon the ACP client below it starts binds its
-/// task-manager socket at the per-user default, `$XDG_RUNTIME_DIR/ah/`
-/// (`issues/2026-11-18-the-acp-clients-daemon-client-route-loses-its-launchs-daemon-to-the-ah-home-scrub.org`).
+/// children inherit, so a daemon something below it starts without its
+/// launch's coordinates binds its task-manager socket at the per-user
+/// default, `$XDG_RUNTIME_DIR/ah/`. The ACP client did, until it was handed
+/// its launch's daemon (`specs/ACP.md` § "Which daemon a recorded launch
+/// reports to"); this keeps any other such spawn off the developer's socket.
 /// With the developer's runtime directory that daemon would unlink and take
 /// over the socket of the developer's own daemon, and every concurrent cell's
 /// daemon the same one

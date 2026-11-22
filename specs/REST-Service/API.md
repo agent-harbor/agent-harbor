@@ -7178,8 +7178,28 @@ by an admin removal), surfaced here from the merged configuration.
   It is absent when no `ah-mcp-connector` server takes a `--mode` argument
   (another server's `--mode` is not read as an access mode). It is the mode
   a launch uses when no option value overrides it, not the effective value at
-  any scope. The listing reports nothing about credentials: whether a
-  connector's credentials are sealed, expired or missing is the
+  any scope. `credentials` and `executorCredentials` (connectors only, each
+  omitted when empty) are the manifest's `[[credentials]]` and
+  `[[executor_credentials]]` as written, in manifest order, for the WebUI's
+  **Configure Credentials** wizard: `name`, `service`, `kind`, `scopes`, and
+  `addCommand`, the `ah credentials add` command that seals the credential,
+  the same text the `ah workspace init --with` setup hint prints (M6,
+  operator decision H; this wording agent-proposed, pending human approval):
+
+  ```json
+  "executorCredentials": [
+    {
+      "name": "qbo-write-oauth",
+      "service": "quickbooks",
+      "kind": "oauth_subscription",
+      "scopes": ["com.intuit.quickbooks.accounting"],
+      "addCommand": "ah credentials add --service quickbooks --credential qbo-write-oauth --kind oauth_subscription --client-id <ID>"
+    }
+  ]
+  ```
+
+  They are declarations, never a credential's state, and hold no secret:
+  whether a connector's credentials are sealed, expired or missing is the
   credential status below, read one Extension at a time.
   `problems` is as for the template listing. The endpoint reads; it applies
   nothing.
