@@ -18,6 +18,8 @@ pub mod bootstrap_from_carrier;
 #[cfg(unix)]
 pub mod drop_privs_exec;
 #[cfg(unix)]
+pub mod hub_select;
+#[cfg(unix)]
 pub mod hub_selection;
 // M13 — the Windows counterpart of `drop-privs-exec`: obtain a primary
 // token for the resolved user (no stored credential), load their
@@ -245,6 +247,14 @@ pub enum ServerCommands {
     /// fingerprint, the `_fp_` suffix of the bootstrap token.
     #[command(name = "tls-internal")]
     TlsInternal(tls_internal::TlsInternalArgs),
+    /// Decision A of the cloud launchers: at boot, read the launcher's
+    /// `/etc/ah/hub-launcher.env`, select the TLS mode and the database of the
+    /// OSS Hub appliance, record the choice on the data volume and publish it
+    /// as markers on tmpfs. The `ExecStart` of `ah-hub-selection.service`.
+    /// NOT user-facing.
+    #[cfg(unix)]
+    #[command(name = "hub-select", hide = true)]
+    HubSelect(hub_select::HubSelectArgs),
 }
 
 impl ServerArgs {
@@ -303,6 +313,8 @@ impl ServerArgs {
             Some(ServerCommands::SetPassword(args)) => args.run(config).await,
             Some(ServerCommands::BootstrapToken(args)) => args.run().await,
             Some(ServerCommands::TlsInternal(args)) => args.run().await,
+            #[cfg(unix)]
+            Some(ServerCommands::HubSelect(args)) => args.run().await,
             // Backwards-compatible flat form `ah server <access-point-flags>`:
             // identical to `ah server start <flags>`, so apply the same
             // SC2 unified-server defaults.
