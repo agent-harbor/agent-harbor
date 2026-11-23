@@ -45,6 +45,14 @@ not finish:
 - *Fleet-pin signing, its storage and the Electron move* (=specs/Packaging.md=
   PKG-AREQ9, PKG-AREQ7): Background Process Packaging's (BPP-M4, which
   delivers PKG-AREQ8), not this campaign's.
+- *Leftover =ps= at ACP-client teardown*: checked and closed on 2026-11-23
+  (campaign manager). It was carried in a work queue from 2026-11-13 as "an
+  intermittent ACP-client teardown failure: an orphaned =ps= from
+  ah-rest-server polling" with no log, no failing run and no reproduction
+  kept. No issue, milestone or commit records it, and the code it points at
+  (=agent_record_ps_command= in =crates/ah-rest-server/src/handlers/sessions.rs=)
+  runs =ps= synchronously and waits for it, so no defect can be shown.
+  Dropped; a new failure would be recorded as an issue with its log.
 
 * Milestones
 
