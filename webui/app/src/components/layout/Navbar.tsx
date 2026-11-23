@@ -38,6 +38,8 @@ export interface NavbarProps {
   onCreateWorkspace?: () => void;
   /** The New Workspace template picker; see `WorkspaceSwitcherProps.templatePicker`. */
   templatePicker?: WorkspaceSwitcherProps['templatePicker'];
+  /** The switcher rows' issue and AREQ counts; see `WorkspaceSwitcherProps.loadIndexSummary`. */
+  loadIndexSummary?: WorkspaceSwitcherProps['loadIndexSummary'];
   /** Number of unread notifications (0 hides badge). */
   unreadNotificationCount?: number;
   /** Called when the notification bell is clicked. */
@@ -79,6 +81,7 @@ export const Navbar = (props: NavbarProps) => {
             {...(props.onSwitchWorkspace ? { onSwitch: props.onSwitchWorkspace } : {})}
             {...(props.onCreateWorkspace ? { onCreate: props.onCreateWorkspace } : {})}
             {...(props.templatePicker ? { templatePicker: props.templatePicker } : {})}
+            {...(props.loadIndexSummary ? { loadIndexSummary: props.loadIndexSummary } : {})}
           />
         </Show>
         <Breadcrumbs />
