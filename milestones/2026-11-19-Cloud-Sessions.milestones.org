@@ -76,6 +76,15 @@
     - test_name: send_posts_one_user_event
       description: the POST body is the binary-verified user payload with a fresh uuid; sequence_num and duplicate are returned; an archived session is refused without a request
       status: passing
+    - test_name: real_fixtures_pagination
+      description: over the scrubbed live captures of 2026-11-23, the list walk follows the real cursors through three pages (every session once, in order), a single read parses the response_shape answer, the events walk follows four ascending pages to the end, and the real 400 maps to invalid_session_id
+      status: passing
+    - test_name: real_fixtures_state_mapping
+      description: every captured live session maps to finished when it has a pushed branch and to idle with state detail need_input otherwise (18 of 18 listed and 2 of 3 read finished, 1 idle)
+      status: passing
+    - test_name: real_events_control_requests_are_not_approvals
+      description: the live initialize, set_permission_mode and register_repo_root control requests never give waiting-approval, while an unanswered can_use_tool does
+      status: passing
     - test_name: registry_merge_rules
       description: launch facts are set once, observed facts follow (last_event_seq, observed_at_ms), branches are unioned; the hub and the local store apply the same rule
       status: pending

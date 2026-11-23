@@ -1,0 +1,1496 @@
+{
+  "data": [
+    {
+      "created_at": "2026-11-12T05:25:37.716709Z",
+      "device_attestation_status": "scrubbed-351",
+      "event_id": "00000000-0000-4000-8000-000000001058",
+      "event_type": "env_manager_log",
+      "payload": {
+        "data": {
+          "category": "scrubbed-357",
+          "content": "scrubbed-358",
+          "extra": {
+            "step_id": "scrubbed-359",
+            "step_status": "scrubbed-360"
+          },
+          "level": "scrubbed-361",
+          "timestamp": "2026-11-12T05:25:37.71037658Z"
+        },
+        "type": "env_manager_log",
+        "uuid": "00000000-0000-4000-8000-000000001058"
+      },
+      "sent_by_account_id": null,
+      "sequence_num": "scrubbed-355",
+      "source": "worker"
+    },
+    {
+      "created_at": "2026-11-12T05:25:37.942913Z",
+      "device_attestation_status": "scrubbed-351",
+      "event_id": "00000000-0000-4000-8000-000000001059",
+      "event_type": "control_request",
+      "payload": {
+        "request": {
+          "mode": "scrubbed-1060",
+          "subtype": "set_permission_mode"
+        },
+        "request_id": "scrubbed-1061",
+        "type": "control_request",
+        "uuid": "00000000-0000-4000-8000-000000001059"
+      },
+      "processed_at": "2026-11-12T05:25:39.213179Z",
+      "processing_at": "2026-11-12T05:25:39.213179Z",
+      "received_at": "2026-11-12T05:25:39.213179Z",
+      "sent_by_account_id": null,
+      "sequence_num": "scrubbed-362",
+      "source": "client"
+    },
+    {
+      "created_at": "2026-11-12T05:25:37.942913Z",
+      "device_attestation_status": "scrubbed-351",
+      "event_id": "00000000-0000-4000-8000-000000001062",
+      "event_type": "user",
+      "payload": {
+        "client_platform": "web_scrubbed323",
+        "message": {
+          "content": "scrubbed-1063",
+          "role": "user"
+        },
+        "parent_tool_use_id": null,
+        "server_received_wall_ms": 1794461137906,
+        "session_id": "session_scrubbed1064",
+        "trace_context": "scrubbed-1065",
+        "type": "user",
+        "uuid": "00000000-0000-4000-8000-000000001062"
+      },
+      "processed_at": "2026-11-12T08:15:41.127989Z",
+      "processing_at": "2026-11-12T05:25:39.361632Z",
+      "received_at": "2026-11-12T05:25:39.361632Z",
+      "sent_by_account_id": null,
+      "sequence_num": "scrubbed-366",
+      "source": "client"
+    },
+    {
+      "created_at": "2026-11-12T05:25:37.988169Z",
+      "device_attestation_status": "scrubbed-351",
+      "event_id": "00000000-0000-4000-8000-000000001066",
+      "event_type": "env_manager_log",
+      "payload": {
+        "data": {
+          "category": "scrubbed-357",
+          "content": "scrubbed-358",
+          "extra": {
+            "step_id": "scrubbed-359",
+            "step_status": "scrubbed-360"
+          },
+          "level": "scrubbed-361",
+          "timestamp": "2026-11-12T05:25:37.969984351Z"
+        },
+        "type": "env_manager_log",
+        "uuid": "00000000-0000-4000-8000-000000001066"
+      },
+      "sent_by_account_id": null,
+      "sequence_num": "scrubbed-371",
+      "source": "worker"
+    },
+    {
+      "created_at": "2026-11-12T05:25:38.588412Z",
+      "device_attestation_status": "scrubbed-351",
+      "event_id": "00000000-0000-4000-8000-000000001067",
+      "event_type": "env_manager_log",
+      "payload": {
+        "data": {
+          "category": "scrubbed-357",
+          "content": "scrubbed-368",
+          "extra": {
+            "expected_steps": "scrubbed-369",
+            "session_mode": "scrubbed-1068",
+            "step_id": "scrubbed-359",
+            "step_status": "scrubbed-56"
+          },
+          "level": "scrubbed-361",
+          "timestamp": "2026-11-12T05:25:38.430455549Z"
+        },
+        "type": "env_manager_log",
+        "uuid": "00000000-0000-4000-8000-000000001067"
+      },
+      "sent_by_account_id": null,
+      "sequence_num": "scrubbed-376",
+      "source": "worker"
+    },
+    {
+      "created_at": "2026-11-12T05:25:38.653769Z",
+      "device_attestation_status": "scrubbed-351",
+      "event_id": "00000000-0000-4000-8000-000000001069",
+      "event_type": "env_manager_log",
+      "payload": {
+        "data": {
+          "category": "scrubbed-357",
+          "content": "scrubbed-383",
+          "extra": {
+            "step_id": "start_scrubbed384",
+            "step_status": "scrubbed-360"
+          },
+          "level": "scrubbed-361",
+          "timestamp": "2026-11-12T05:25:38.532373568Z"
+        },
+        "type": "env_manager_log",
+        "uuid": "00000000-0000-4000-8000-000000001069"
+      },
+      "sent_by_account_id": null,
+      "sequence_num": "scrubbed-378",
+      "source": "worker"
+    },
+    {
+      "created_at": "2026-11-12T05:25:38.653769Z",
+      "device_attestation_status": "scrubbed-351",
+      "event_id": "00000000-0000-4000-8000-000000001070",
+      "event_type": "env_manager_log",
+      "payload": {
+        "data": {
+          "category": "scrubbed-357",
+          "content": "scrubbed-387",
+          "extra": {
+            "step_id": "start_scrubbed384",
+            "step_status": "scrubbed-56"
+          },
+          "level": "scrubbed-361",
+          "timestamp": "2026-11-12T05:25:38.532813473Z"
+        },
+        "type": "env_manager_log",
+        "uuid": "00000000-0000-4000-8000-000000001070"
+      },
+      "sent_by_account_id": null,
+      "sequence_num": "scrubbed-381",
+      "source": "worker"
+    },
+    {
+      "created_at": "2026-11-12T05:25:39.034656Z",
+      "device_attestation_status": "scrubbed-351",
+      "event_id": "00000000-0000-4000-8000-000000001071",
+      "event_type": "control_request",
+      "payload": {
+        "request": {
+          "subtype": "initialize"
+        },
+        "request_id": "scrubbed-1072",
+        "type": "control_request",
+        "uuid": "00000000-0000-4000-8000-000000001071"
+      },
+      "processed_at": "2026-11-12T05:25:39.269368Z",
+      "processing_at": "2026-11-12T05:25:39.269368Z",
+      "received_at": "2026-11-12T05:25:39.269368Z",
+      "sent_by_account_id": null,
+      "sequence_num": "scrubbed-385",
+      "source": "client"
+    },
+    {
+      "created_at": "2026-11-12T05:25:39.162567Z",
+      "device_attestation_status": "scrubbed-351",
+      "event_id": "00000000-0000-4000-8000-000000001073",
+      "event_type": "system",
+      "payload": {
+        "no_query_first": true,
+        "requires_rewind_request_id": true,
+        "session_id": "00000000-0000-4000-8000-000000001074",
+        "shared_message_id": true,
+        "staged_files": true,
+        "subtype": "turn_handoff_available",
+        "tools": [
+          "scrubbed-17",
+          "scrubbed-18",
+          "scrubbed-19",
+          "scrubbed-20",
+          "scrubbed-21",
+          "scrubbed-22",
+          "scrubbed-23",
+          "scrubbed-24",
+          "scrubbed-25",
+          "scrubbed-26",
+          "scrubbed-27",
+          "scrubbed-28",
+          "scrubbed-29",
+          "scrubbed-30",
+          "scrubbed-31",
+          "scrubbed-32",
+          "mcp_scrubbed33",
+          "mcp_scrubbed34",
+          "mcp_scrubbed35",
+          "mcp_scrubbed36",
+          "mcp_scrubbed37",
+          "mcp_scrubbed38",
+          "mcp_scrubbed39",
+          "mcp_scrubbed40",
+          "mcp_scrubbed41"
+        ],
+        "type": "system",
+        "uuid": "00000000-0000-4000-8000-000000001073",
+        "v": 1,
+        "worker_epoch": 1
+      },
+      "sent_by_account_id": null,
+      "sequence_num": "scrubbed-388",
+      "source": "worker"
+    },
+    {
+      "created_at": "2026-11-12T05:25:39.263353Z",
+      "device_attestation_status": "scrubbed-351",
+      "event_id": "00000000-0000-4000-8000-000000001075",
+      "event_type": "autocompact_state",
+      "payload": {
+        "session_id": "00000000-0000-4000-8000-000000001074",
+        "type": "autocompact_state",
+        "uuid": "00000000-0000-4000-8000-000000001075",
+        "value": {
+          "effective_window": 980000,
+          "enabled": true,
+          "enforced": true,
+          "source": "scrubbed-9",
+          "threshold": 901600
+        }
+      },
+      "sent_by_account_id": null,
+      "sequence_num": "scrubbed-391",
+      "source": "worker"
+    },
+    {
+      "created_at": "2026-11-12T05:25:39.263353Z",
+      "device_attestation_status": "scrubbed-351",
+      "event_id": "00000000-0000-4000-8000-000000001076",
+      "event_type": "control_response",
+      "payload": {
+        "response": {
+          "request_id": "scrubbed-1061",
+          "response": {
+            "mode": "scrubbed-1060"
+          },
+          "subtype": "success"
+        },
+        "type": "control_response",
+        "uuid": "00000000-0000-4000-8000-000000001076"
+      },
+      "sent_by_account_id": null,
+      "sequence_num": "scrubbed-393",
+      "source": "worker"
+    },
+    {
+      "created_at": "2026-11-12T05:25:39.414650Z",
+      "device_attestation_status": "scrubbed-351",
+      "event_id": "00000000-0000-4000-8000-000000001077",
+      "event_type": "control_response",
+      "payload": {
+        "response": {
+          "pending_permission_requests": [],
+          "pending_user_dialog_requests": [],
+          "request_id": "scrubbed-1072",
+          "response": {
+            "account": {
+              "apiProvider": "scrubbed-770",
+              "subscriptionType": "scrubbed-1078"
+            },
+            "agents": [
+              {
+                "description": "scrubbed-1079",
+                "name": "scrubbed-395"
+              },
+              {
+                "description": "scrubbed-1080",
+                "model": "scrubbed-1081",
+                "name": "scrubbed-396"
+              },
+              {
+                "description": "scrubbed-1082",
+                "model": "scrubbed-1083",
+                "name": "scrubbed-397"
+              },
+              {
+                "description": "scrubbed-1084",
+                "name": "scrubbed-398"
+              },
+              {
+                "description": "scrubbed-1085",
+                "model": "scrubbed-1083",
+                "name": "scrubbed-399"
+              },
+              {
+                "description": "scrubbed-1086",
+                "model": "scrubbed-1087",
+                "name": "scrubbed-400"
+              },
+              {
+                "description": "scrubbed-1088",
+                "model": "scrubbed-1081",
+                "name": "scrubbed-401"
+              }
+            ],
+            "analytics_disabled": false,
+            "available_output_styles": [
+              "scrubbed-324",
+              "scrubbed-1089",
+              "scrubbed-1090",
+              "scrubbed-1091",
+              "scrubbed-1092"
+            ],
+            "capabilities": [
+              "start_scrubbed418"
+            ],
+            "claude_code_version": "scrubbed-1093",
+            "commands": [
+              {
+                "aliases": [
+                  "scrubbed-437"
+                ],
+                "argumentHint": "scrubbed-4",
+                "description": "scrubbed-1094",
+                "name": "scrubbed-1095"
+              },
+              {
+                "argumentHint": "scrubbed-4",
+                "builtin": true,
+                "description": "scrubbed-1096",
+                "name": "scrubbed-439"
+              },
+              {
+                "argumentHint": "scrubbed-1097",
+                "builtin": true,
+                "description": "scrubbed-1098",
+                "name": "scrubbed-440"
+              },
+              {
+                "argumentHint": "scrubbed-1099",
+                "builtin": true,
+                "description": "scrubbed-1100",
+                "name": "scrubbed-441"
+              },
+              {
+                "argumentHint": "scrubbed-1101",
+                "builtin": true,
+                "description": "scrubbed-1102",
+                "name": "scrubbed-442"
+              },
+              {
+                "argumentHint": "scrubbed-4",
+                "builtin": true,
+                "description": "scrubbed-1103",
+                "name": "scrubbed-443"
+              },
+              {
+                "argumentHint": "scrubbed-4",
+                "builtin": true,
+                "description": "scrubbed-1104",
+                "name": "scrubbed-444"
+              },
+              {
+                "argumentHint": "scrubbed-4",
+                "builtin": true,
+                "description": "scrubbed-1105",
+                "name": "scrubbed-446"
+              },
+              {
+                "argumentHint": "scrubbed-4",
+                "builtin": true,
+                "description": "scrubbed-1106",
+                "name": "scrubbed-447"
+              },
+              {
+                "argumentHint": "scrubbed-4",
+                "builtin": true,
+                "description": "scrubbed-1107",
+                "name": "scrubbed-448"
+              },
+              {
+                "argumentHint": "scrubbed-1108",
+                "builtin": true,
+                "description": "scrubbed-1109",
+                "name": "scrubbed-449"
+              },
+              {
+                "aliases": [
+                  "scrubbed-1110"
+                ],
+                "argumentHint": "scrubbed-1111",
+                "builtin": true,
+                "description": "scrubbed-1112",
+                "name": "scrubbed-450"
+              },
+              {
+                "argumentHint": "scrubbed-1113",
+                "builtin": true,
+                "description": "scrubbed-1114",
+                "name": "scrubbed-451"
+              },
+              {
+                "argumentHint": "scrubbed-1115",
+                "builtin": true,
+                "description": "scrubbed-1116",
+                "name": "scrubbed-452"
+              },
+              {
+                "argumentHint": "scrubbed-4",
+                "builtin": true,
+                "description": "scrubbed-1117",
+                "name": "scrubbed-453"
+              },
+              {
+                "aliases": [
+                  "scrubbed-1118"
+                ],
+                "argumentHint": "scrubbed-1119",
+                "builtin": true,
+                "description": "scrubbed-1120",
+                "name": "scrubbed-454"
+              },
+              {
+                "aliases": [
+                  "scrubbed-1121"
+                ],
+                "argumentHint": "scrubbed-1122",
+                "builtin": true,
+                "description": "scrubbed-1123",
+                "name": "scrubbed-455"
+              },
+              {
+                "argumentHint": "scrubbed-4",
+                "builtin": true,
+                "description": "scrubbed-1124",
+                "name": "scrubbed-456"
+              },
+              {
+                "argumentHint": "scrubbed-4",
+                "builtin": true,
+                "description": "scrubbed-1125",
+                "name": "scrubbed-457"
+              },
+              {
+                "argumentHint": "scrubbed-4",
+                "builtin": true,
+                "description": "scrubbed-1126",
+                "name": "scrubbed-458"
+              },
+              {
+                "argumentHint": "scrubbed-4",
+                "builtin": true,
+                "description": "scrubbed-1127",
+                "name": "scrubbed-459"
+              },
+              {
+                "argumentHint": "scrubbed-4",
+                "builtin": true,
+                "description": "scrubbed-1128",
+                "name": "scrubbed-460"
+              },
+              {
+                "argumentHint": "scrubbed-1129",
+                "builtin": true,
+                "description": "scrubbed-1130",
+                "name": "scrubbed-475"
+              },
+              {
+                "argumentHint": "scrubbed-1131",
+                "builtin": true,
+                "description": "scrubbed-1132",
+                "name": "scrubbed-476"
+              },
+              {
+                "argumentHint": "scrubbed-1133",
+                "builtin": true,
+                "description": "scrubbed-1134",
+                "name": "scrubbed-477"
+              },
+              {
+                "aliases": [
+                  "scrubbed-1135",
+                  "scrubbed-1068"
+                ],
+                "argumentHint": "scrubbed-1136",
+                "builtin": true,
+                "description": "scrubbed-1137",
+                "name": "scrubbed-478"
+              },
+              {
+                "argumentHint": "scrubbed-1138",
+                "builtin": true,
+                "description": "scrubbed-1139",
+                "name": "scrubbed-479"
+              },
+              {
+                "argumentHint": "scrubbed-1140",
+                "builtin": true,
+                "description": "scrubbed-1141",
+                "name": "scrubbed-480"
+              },
+              {
+                "aliases": [
+                  "scrubbed-1142"
+                ],
+                "argumentHint": "scrubbed-1143",
+                "builtin": true,
+                "description": "scrubbed-1144",
+                "name": "scrubbed-481"
+              },
+              {
+                "argumentHint": "scrubbed-1145",
+                "builtin": true,
+                "description": "scrubbed-1146",
+                "name": "scrubbed-482"
+              },
+              {
+                "argumentHint": "scrubbed-4",
+                "builtin": true,
+                "description": "scrubbed-1147",
+                "name": "scrubbed-483"
+              },
+              {
+                "argumentHint": "scrubbed-1148",
+                "builtin": true,
+                "description": "scrubbed-1149",
+                "name": "scrubbed-484"
+              },
+              {
+                "argumentHint": "scrubbed-1150",
+                "builtin": true,
+                "description": "scrubbed-1151",
+                "name": "scrubbed-485"
+              },
+              {
+                "argumentHint": "scrubbed-1150",
+                "builtin": true,
+                "description": "scrubbed-1152",
+                "name": "scrubbed-486"
+              },
+              {
+                "argumentHint": "scrubbed-4",
+                "builtin": true,
+                "description": "scrubbed-1153",
+                "name": "scrubbed-357"
+              },
+              {
+                "argumentHint": "scrubbed-1154",
+                "builtin": true,
+                "description": "scrubbed-1155",
+                "name": "scrubbed-487"
+              },
+              {
+                "argumentHint": "scrubbed-4",
+                "builtin": true,
+                "description": "scrubbed-1156",
+                "name": "scrubbed-488"
+              },
+              {
+                "argumentHint": "scrubbed-1157",
+                "builtin": true,
+                "description": "scrubbed-1158",
+                "name": "scrubbed-489"
+              },
+              {
+                "argumentHint": "scrubbed-1159",
+                "builtin": true,
+                "description": "scrubbed-1160",
+                "name": "scrubbed-490"
+              },
+              {
+                "argumentHint": "scrubbed-4",
+                "builtin": true,
+                "description": "scrubbed-1161",
+                "name": "scrubbed-491"
+              },
+              {
+                "aliases": [
+                  "scrubbed-1162"
+                ],
+                "argumentHint": "scrubbed-1136",
+                "builtin": true,
+                "description": "scrubbed-1163",
+                "name": "scrubbed-492"
+              },
+              {
+                "argumentHint": "scrubbed-4",
+                "builtin": true,
+                "description": "scrubbed-1164",
+                "name": "scrubbed-493"
+              },
+              {
+                "aliases": [
+                  "scrubbed-1165",
+                  "scrubbed-1166"
+                ],
+                "argumentHint": "scrubbed-4",
+                "builtin": true,
+                "description": "scrubbed-1167",
+                "name": "scrubbed-494"
+              },
+              {
+                "argumentHint": "scrubbed-4",
+                "builtin": true,
+                "description": "scrubbed-1168",
+                "name": "scrubbed-495"
+              },
+              {
+                "argumentHint": "scrubbed-4",
+                "builtin": true,
+                "description": "scrubbed-1169",
+                "name": "scrubbed-496"
+              },
+              {
+                "argumentHint": "scrubbed-4",
+                "builtin": true,
+                "description": "scrubbed-1170",
+                "name": "scrubbed-497"
+              },
+              {
+                "argumentHint": "scrubbed-4",
+                "builtin": true,
+                "description": "scrubbed-1171",
+                "name": "scrubbed-498"
+              },
+              {
+                "aliases": [
+                  "scrubbed-1172"
+                ],
+                "argumentHint": "scrubbed-4",
+                "builtin": true,
+                "description": "scrubbed-1173",
+                "name": "scrubbed-499"
+              },
+              {
+                "argumentHint": "scrubbed-4",
+                "builtin": true,
+                "description": "scrubbed-1174",
+                "name": "scrubbed-500"
+              }
+            ],
+            "current_permission_mode": "scrubbed-1060",
+            "fast_mode_disabled_reason": "sdk_scrubbed423",
+            "fast_mode_state": "scrubbed-424",
+            "feedback_mode": {
+              "kind": "scrubbed-1175"
+            },
+            "hook_on_failure_supported": true,
+            "ide_rc_auto_enable_gate": true,
+            "models": [
+              {
+                "description": "scrubbed-1176",
+                "displayName": "scrubbed-1177",
+                "resolvedModel": "scrubbed-1",
+                "supportedEffortLevels": [
+                  "scrubbed-1178",
+                  "scrubbed-1179",
+                  "scrubbed-1180",
+                  "scrubbed-1181",
+                  "scrubbed-322"
+                ],
+                "supportsAdaptiveThinking": true,
+                "supportsAutoMode": true,
+                "supportsEffort": true,
+                "supportsFastMode": true,
+                "supportsThinkingOff": false,
+                "value": "scrubbed-324"
+              },
+              {
+                "description": "scrubbed-1182",
+                "displayName": "scrubbed-1183",
+                "resolvedModel": "scrubbed-219",
+                "supportedEffortLevels": [
+                  "scrubbed-1178",
+                  "scrubbed-1179",
+                  "scrubbed-1180",
+                  "scrubbed-1181",
+                  "scrubbed-322"
+                ],
+                "supportsAdaptiveThinking": true,
+                "supportsAutoMode": true,
+                "supportsEffort": true,
+                "supportsFastMode": true,
+                "supportsThinkingOff": false,
+                "value": "scrubbed-1184"
+              },
+              {
+                "description": "scrubbed-1185",
+                "displayName": "scrubbed-1176",
+                "resolvedModel": "scrubbed-1",
+                "supportedEffortLevels": [
+                  "scrubbed-1178",
+                  "scrubbed-1179",
+                  "scrubbed-1180",
+                  "scrubbed-1181",
+                  "scrubbed-322"
+                ],
+                "supportsAdaptiveThinking": true,
+                "supportsAutoMode": true,
+                "supportsEffort": true,
+                "supportsFastMode": true,
+                "supportsThinkingOff": false,
+                "value": "scrubbed-1"
+              },
+              {
+                "description": "scrubbed-1186",
+                "displayName": "scrubbed-1187",
+                "resolvedModel": "scrubbed-1188",
+                "supportedEffortLevels": [
+                  "scrubbed-1178",
+                  "scrubbed-1179",
+                  "scrubbed-1180",
+                  "scrubbed-1181",
+                  "scrubbed-322"
+                ],
+                "supportsAdaptiveThinking": true,
+                "supportsAutoMode": true,
+                "supportsEffort": true,
+                "supportsThinkingOff": false,
+                "value": "scrubbed-1087"
+              },
+              {
+                "description": "scrubbed-1189",
+                "displayName": "scrubbed-1190",
+                "resolvedModel": "scrubbed-1191",
+                "supportedEffortLevels": [
+                  "scrubbed-1178",
+                  "scrubbed-1179",
+                  "scrubbed-1180",
+                  "scrubbed-1181",
+                  "scrubbed-322"
+                ],
+                "supportsAdaptiveThinking": true,
+                "supportsAutoMode": true,
+                "supportsEffort": true,
+                "supportsThinkingOff": false,
+                "value": "scrubbed-1081"
+              },
+              {
+                "description": "scrubbed-1185",
+                "displayName": "scrubbed-1192",
+                "resolvedModel": "scrubbed-1193",
+                "supportedEffortLevels": [
+                  "scrubbed-1178",
+                  "scrubbed-1179",
+                  "scrubbed-1180",
+                  "scrubbed-1181",
+                  "scrubbed-322"
+                ],
+                "supportsAdaptiveThinking": true,
+                "supportsAutoMode": true,
+                "supportsEffort": true,
+                "supportsThinkingOff": false,
+                "value": "scrubbed-1193"
+              },
+              {
+                "description": "scrubbed-1189",
+                "displayName": "scrubbed-1194",
+                "resolvedModel": "scrubbed-1195",
+                "supportsThinkingOff": true,
+                "value": "scrubbed-1195"
+              },
+              {
+                "description": "scrubbed-1186",
+                "displayName": "scrubbed-1196",
+                "resolvedModel": "scrubbed-1197",
+                "supportedEffortLevels": [
+                  "scrubbed-1178",
+                  "scrubbed-1179",
+                  "scrubbed-1180",
+                  "scrubbed-1181",
+                  "scrubbed-322"
+                ],
+                "supportsAdaptiveThinking": true,
+                "supportsAutoMode": true,
+                "supportsEffort": true,
+                "supportsThinkingOff": true,
+                "value": "scrubbed-1197"
+              },
+              {
+                "description": "scrubbed-1182",
+                "displayName": "scrubbed-1198",
+                "resolvedModel": "scrubbed-1199",
+                "supportedEffortLevels": [
+                  "scrubbed-1178",
+                  "scrubbed-1179",
+                  "scrubbed-1180",
+                  "scrubbed-1181",
+                  "scrubbed-322"
+                ],
+                "supportsAdaptiveThinking": true,
+                "supportsAutoMode": true,
+                "supportsEffort": true,
+                "supportsFastMode": true,
+                "supportsThinkingOff": true,
+                "value": "scrubbed-1199"
+              },
+              {
+                "description": "scrubbed-1185",
+                "displayName": "scrubbed-1200",
+                "resolvedModel": "scrubbed-1201",
+                "supportedEffortLevels": [
+                  "scrubbed-1178",
+                  "scrubbed-1179",
+                  "scrubbed-1180",
+                  "scrubbed-1181",
+                  "scrubbed-322"
+                ],
+                "supportsAdaptiveThinking": true,
+                "supportsAutoMode": true,
+                "supportsEffort": true,
+                "supportsThinkingOff": false,
+                "value": "scrubbed-1201"
+              },
+              {
+                "description": "scrubbed-1182",
+                "displayName": "scrubbed-1202",
+                "resolvedModel": "scrubbed-1203",
+                "supportedEffortLevels": [
+                  "scrubbed-1178",
+                  "scrubbed-1179",
+                  "scrubbed-1180",
+                  "scrubbed-1181",
+                  "scrubbed-322"
+                ],
+                "supportsAdaptiveThinking": true,
+                "supportsAutoMode": true,
+                "supportsEffort": true,
+                "supportsFastMode": true,
+                "supportsThinkingOff": true,
+                "value": "scrubbed-1203"
+              },
+              {
+                "description": "scrubbed-1182",
+                "displayName": "scrubbed-1204",
+                "resolvedModel": "scrubbed-1205",
+                "supportedEffortLevels": [
+                  "scrubbed-1178",
+                  "scrubbed-1179",
+                  "scrubbed-1180",
+                  "scrubbed-1181",
+                  "scrubbed-322"
+                ],
+                "supportsAdaptiveThinking": true,
+                "supportsAutoMode": true,
+                "supportsEffort": true,
+                "supportsThinkingOff": true,
+                "value": "scrubbed-1205"
+              },
+              {
+                "description": "scrubbed-1182",
+                "displayName": "scrubbed-1206",
+                "resolvedModel": "scrubbed-1207",
+                "supportedEffortLevels": [
+                  "scrubbed-1178",
+                  "scrubbed-1179",
+                  "scrubbed-1180",
+                  "scrubbed-322"
+                ],
+                "supportsAdaptiveThinking": true,
+                "supportsAutoMode": true,
+                "supportsEffort": true,
+                "supportsThinkingOff": true,
+                "value": "scrubbed-1207"
+              },
+              {
+                "description": "scrubbed-1186",
+                "displayName": "scrubbed-1208",
+                "resolvedModel": "scrubbed-1209",
+                "supportedEffortLevels": [
+                  "scrubbed-1178",
+                  "scrubbed-1179",
+                  "scrubbed-1180",
+                  "scrubbed-322"
+                ],
+                "supportsAdaptiveThinking": true,
+                "supportsAutoMode": true,
+                "supportsEffort": true,
+                "supportsThinkingOff": true,
+                "value": "scrubbed-1209"
+              }
+            ],
+            "output_style": "scrubbed-324",
+            "pid": 95,
+            "remote_control_auto_connect_default": false,
+            "remote_control_auto_enable": false,
+            "remote_control_auto_on_by_default": false,
+            "remote_control_available": false,
+            "session_state": "scrubbed-1210",
+            "user_output_styles_dir": "scrubbed-1211"
+          },
+          "subtype": "success"
+        },
+        "type": "control_response",
+        "uuid": "00000000-0000-4000-8000-000000001077"
+      },
+      "sent_by_account_id": null,
+      "sequence_num": "scrubbed-541",
+      "source": "worker"
+    },
+    {
+      "created_at": "2026-11-12T05:25:39.414650Z",
+      "device_attestation_status": "scrubbed-351",
+      "event_id": "00000000-0000-4000-8000-000000001212",
+      "event_type": "system",
+      "payload": {
+        "session_id": "00000000-0000-4000-8000-000000001074",
+        "subtype": "background_tasks_changed",
+        "tasks": [],
+        "type": "system",
+        "uuid": "00000000-0000-4000-8000-000000001212"
+      },
+      "sent_by_account_id": null,
+      "sequence_num": "scrubbed-543",
+      "source": "worker"
+    },
+    {
+      "created_at": "2026-11-12T05:25:39.529909Z",
+      "device_attestation_status": "scrubbed-351",
+      "event_id": "00000000-0000-4000-8000-000000001213",
+      "event_type": "system",
+      "payload": {
+        "additional_directories": [],
+        "agents": [
+          "scrubbed-395",
+          "scrubbed-396",
+          "scrubbed-397",
+          "scrubbed-398",
+          "scrubbed-399",
+          "scrubbed-400",
+          "scrubbed-401"
+        ],
+        "analytics_disabled": false,
+        "apiKeySource": "scrubbed-402",
+        "capabilities": [
+          "interrupt_scrubbed403",
+          "interrupt_scrubbed404",
+          "interrupt_scrubbed405",
+          "interrupt_scrubbed406",
+          "msg_scrubbed407",
+          "request_scrubbed408",
+          "ask_scrubbed409",
+          "task_scrubbed410",
+          "queued_scrubbed411",
+          "third_scrubbed412",
+          "sdk_scrubbed414",
+          "mcp_scrubbed415",
+          "mcp_scrubbed416",
+          "start_scrubbed418",
+          "mcp_scrubbed419"
+        ],
+        "claude_code_version": "scrubbed-1093",
+        "cwd": "scrubbed-1214",
+        "fast_mode_disabled_reason": "sdk_scrubbed423",
+        "fast_mode_state": "scrubbed-424",
+        "mcp_servers": [
+          {
+            "name": "scrubbed-1215",
+            "source": "dynamic",
+            "status": "connected"
+          },
+          {
+            "name": "scrubbed-425",
+            "source": "dynamic",
+            "status": "connected"
+          }
+        ],
+        "messaging_socket_path": "scrubbed-1216",
+        "model": "scrubbed-1",
+        "original_cwd": "scrubbed-1214",
+        "output_style": "scrubbed-324",
+        "per_turn_effort_active": true,
+        "permissionMode": "scrubbed-1060",
+        "plugins": [
+          {
+            "name": "scrubbed-427",
+            "path": "scrubbed-428",
+            "source": "scrubbed-429"
+          },
+          {
+            "name": "scrubbed-430",
+            "path": "scrubbed-428",
+            "source": "scrubbed-431"
+          },
+          {
+            "name": "scrubbed-432",
+            "path": "scrubbed-428",
+            "source": "scrubbed-433"
+          },
+          {
+            "name": "scrubbed-434",
+            "path": "scrubbed-428",
+            "source": "scrubbed-435"
+          }
+        ],
+        "product_feedback_disabled": false,
+        "scratchpad_path": "scrubbed-1217",
+        "session_id": "00000000-0000-4000-8000-000000001074",
+        "skills": [
+          "scrubbed-437",
+          "scrubbed-439",
+          "scrubbed-440",
+          "scrubbed-441",
+          "scrubbed-442",
+          "scrubbed-443",
+          "scrubbed-444",
+          "scrubbed-446",
+          "scrubbed-447",
+          "scrubbed-448",
+          "scrubbed-449",
+          "scrubbed-450",
+          "scrubbed-451",
+          "scrubbed-452",
+          "scrubbed-453",
+          "scrubbed-454",
+          "scrubbed-455",
+          "scrubbed-456",
+          "scrubbed-457",
+          "scrubbed-458",
+          "scrubbed-459",
+          "scrubbed-460",
+          "scrubbed-474",
+          "scrubbed-462",
+          "scrubbed-463",
+          "scrubbed-472",
+          "scrubbed-464",
+          "scrubbed-465",
+          "scrubbed-466",
+          "scrubbed-461",
+          "scrubbed-467",
+          "scrubbed-468",
+          "scrubbed-469",
+          "scrubbed-470",
+          "scrubbed-471",
+          "scrubbed-473"
+        ],
+        "slash_commands": [
+          "scrubbed-437",
+          "scrubbed-439",
+          "scrubbed-440",
+          "scrubbed-441",
+          "scrubbed-442",
+          "scrubbed-443",
+          "scrubbed-444",
+          "scrubbed-446",
+          "scrubbed-447",
+          "scrubbed-448",
+          "scrubbed-449",
+          "scrubbed-450",
+          "scrubbed-451",
+          "scrubbed-452",
+          "scrubbed-453",
+          "scrubbed-454",
+          "scrubbed-455",
+          "scrubbed-456",
+          "scrubbed-457",
+          "scrubbed-458",
+          "scrubbed-459",
+          "scrubbed-460",
+          "scrubbed-468",
+          "scrubbed-469",
+          "scrubbed-461",
+          "scrubbed-466",
+          "scrubbed-465",
+          "scrubbed-467",
+          "scrubbed-470",
+          "scrubbed-471",
+          "scrubbed-473",
+          "scrubbed-474",
+          "scrubbed-462",
+          "scrubbed-463",
+          "scrubbed-472",
+          "scrubbed-464",
+          "scrubbed-475",
+          "scrubbed-476",
+          "scrubbed-477",
+          "scrubbed-478",
+          "scrubbed-479",
+          "scrubbed-480",
+          "scrubbed-481",
+          "scrubbed-482",
+          "scrubbed-483",
+          "scrubbed-484",
+          "scrubbed-485",
+          "scrubbed-486",
+          "scrubbed-357",
+          "scrubbed-487",
+          "scrubbed-488",
+          "scrubbed-489",
+          "scrubbed-490",
+          "scrubbed-491",
+          "scrubbed-492",
+          "scrubbed-493",
+          "scrubbed-494",
+          "scrubbed-495",
+          "scrubbed-496",
+          "scrubbed-497",
+          "scrubbed-498",
+          "scrubbed-499",
+          "scrubbed-500"
+        ],
+        "startup_timing": {
+          "cli_trial_keys": 0,
+          "entrypoint": "scrubbed-501",
+          "flag_fetch_kick": "started_scrubbed502",
+          "flag_fetch_kick_judged_at_ms": 116426,
+          "hooks_init_origin_ms": {
+            "flag_settings": 8
+          },
+          "hooks_init_source": "scrubbed-503",
+          "kick_on_warm_cache": false,
+          "phase_start_ms": {
+            "agent_proxy_init_ms": 116402,
+            "agent_proxy_inputs_ms": 116404,
+            "agent_proxy_relay_up_ms": 116414,
+            "agent_proxy_trust_write_ms": 116411,
+            "first_message_handle_ms": 117025,
+            "first_message_read_from_spawn_ms": 116350,
+            "first_message_read_ms": 0,
+            "grove_check_ms": 116802,
+            "growthbook_init_ms": 116468,
+            "headless_post_load_ms": 116953,
+            "headless_prologue_ms": 116800,
+            "hooks_init_ms": 116940,
+            "init_emit_ms": 117270,
+            "initial_messages_load_ms": 116827,
+            "input_ready_from_spawn_ms": 116350,
+            "input_ready_ms": 0,
+            "mcp_client_module_load_ms": 116849,
+            "mcp_config_wait_ms": 116764,
+            "mcp_connect_ms": 116793,
+            "mcp_prewait_ms": 117139,
+            "model_catalog_decision_ms": 116585,
+            "node_boot_ms": 0,
+            "permission_context_ms": 116537,
+            "plugin_state_refresh_inline_ms": 117107,
+            "pre_action_client_data_url_ms": 116426,
+            "pre_action_init_ms": 116384,
+            "pre_action_managed_settings_ms": 116458,
+            "pre_action_mdm_keychain_ms": 116382,
+            "pre_action_migrations_ms": 116428,
+            "pre_action_ms": 116382,
+            "print_import_ms": 116799,
+            "prompt_submit_hooks_ms": 117249,
+            "qe_plugin_skills_load_ms": 117268,
+            "qe_system_prompt_ms": 117257,
+            "resume_deserialize_ms": 116933,
+            "resume_hydrate_fetch_ms": 116810,
+            "resume_hydrate_ms": 116831,
+            "resume_live_check_ms": 116929,
+            "resume_worker_init_join_ms": 116831,
+            "sdk_mcp_update_ms": 117025,
+            "settings_load_ms": 116377,
+            "setup_file_watcher_ms": 116565,
+            "setup_hooks_snapshot_ms": 116565,
+            "setup_import_ms": 116546,
+            "setup_ms": 116549,
+            "setup_release_notes_ms": 116566,
+            "setup_uds_dir_ms": 116550,
+            "setup_uds_listen_ms": 116560,
+            "setup_uds_messaging_ms": 116548,
+            "setup_uds_publish_ms": 116561,
+            "skills_load_ms": 116548,
+            "skills_sync_commands_refresh_ms": 117097,
+            "skills_sync_wait_ms": 117026,
+            "spare_claim_apply_ms": 116354,
+            "spare_claim_module_wait_ms": 116353,
+            "spare_claim_read_from_spawn_ms": 116350,
+            "spare_claim_token_file_wait_ms": 116357,
+            "sse_connect_ms": 116809,
+            "tools_commands_load_ms": 116575,
+            "worker_init_ms": 116805
+          },
+          "phases": {
+            "agent_proxy_init_ms": 21,
+            "agent_proxy_inputs_ms": 7,
+            "agent_proxy_relay_up_ms": 3,
+            "agent_proxy_trust_write_ms": 3,
+            "first_message_handle_cpu_ms": 102,
+            "first_message_handle_loop_lag_ms": 2,
+            "first_message_handle_ms": 112,
+            "first_message_read_from_spawn_ms": 675,
+            "first_message_read_ms": 117025,
+            "grove_check_ms": 0,
+            "growthbook_init_ms": 54,
+            "headless_post_load_ms": 7,
+            "headless_prologue_ms": 26,
+            "hooks_init_ms": 13,
+            "init_emit_ms": 2,
+            "initial_messages_load_ms": 126,
+            "input_ready_from_spawn_ms": 623,
+            "input_ready_ms": 116974,
+            "mcp_client_module_load_ms": 9,
+            "mcp_config_load_ms": 2,
+            "mcp_config_wait_ms": 3,
+            "mcp_connect_ms": 6,
+            "mcp_prewait_ms": 2,
+            "model_catalog_decision_ms": 172,
+            "node_boot_ms": 159,
+            "permission_context_ms": 7,
+            "plugin_state_refresh_inline_ms": 31,
+            "plugins_sync_install_ms": 0,
+            "plugins_sync_mcp_ms": 2,
+            "pre_action_client_data_url_ms": 0,
+            "pre_action_init_ms": 42,
+            "pre_action_managed_settings_ms": 2,
+            "pre_action_mdm_keychain_ms": 2,
+            "pre_action_migrations_ms": 31,
+            "pre_action_ms": 84,
+            "print_import_ms": 1,
+            "prompt_submit_hooks_ms": 2,
+            "qe_plugin_skills_load_ms": 2,
+            "qe_system_prompt_ms": 10,
+            "resume_deserialize_ms": 7,
+            "resume_hydrate_fetch_ms": 108,
+            "resume_hydrate_ms": 91,
+            "resume_live_check_ms": 4,
+            "resume_worker_init_join_ms": 89,
+            "sdk_mcp_update_ms": 1,
+            "settings_load_ms": 1,
+            "setup_file_watcher_ms": 0,
+            "setup_hooks_snapshot_ms": 0,
+            "setup_import_ms": 1,
+            "setup_ms": 21,
+            "setup_release_notes_ms": 4,
+            "setup_uds_dir_ms": 10,
+            "setup_uds_listen_ms": 1,
+            "setup_uds_messaging_ms": 17,
+            "setup_uds_publish_ms": 1,
+            "skills_load_ms": 10,
+            "skills_sync_commands_refresh_ms": 9,
+            "skills_sync_wait_ms": 71,
+            "spare_claim_apply_ms": 22,
+            "spare_claim_module_wait_ms": 0,
+            "spare_claim_read_from_spawn_ms": 3,
+            "spare_claim_token_file_wait_ms": 7,
+            "sse_connect_ms": 54,
+            "tools_commands_load_ms": 10,
+            "worker_init_ms": 113
+          },
+          "plugin_full_loads": 1,
+          "plugins_sync_round": "scrubbed-504",
+          "process_start_tuning": 7,
+          "process_stretches": {
+            "to_claim": {
+              "children_cpu_ms": 0,
+              "children_minor_faults": 0,
+              "cpu_ms": 102,
+              "major_faults": 32,
+              "minor_faults": 580,
+              "storage_read_kib": 2088,
+              "wall_ms": 116185
+            },
+            "to_first_message": {
+              "children_cpu_ms": 0,
+              "children_minor_faults": 0,
+              "cpu_ms": 42,
+              "major_faults": 14,
+              "minor_faults": 1254,
+              "storage_read_kib": 1824,
+              "wall_ms": 52
+            },
+            "to_first_turn": {
+              "children_cpu_ms": 0,
+              "children_minor_faults": 266,
+              "cpu_ms": 114,
+              "major_faults": 34,
+              "minor_faults": 3485,
+              "storage_read_kib": 4037,
+              "wall_ms": 124
+            },
+            "to_input_ready": {
+              "children_cpu_ms": 50,
+              "children_minor_faults": 2077,
+              "cpu_ms": 545,
+              "major_faults": 518,
+              "minor_faults": 14654,
+              "storage_read_kib": 61532,
+              "wall_ms": 620
+            },
+            "to_spare_loaded": {
+              "children_cpu_ms": 0,
+              "children_minor_faults": 0,
+              "cpu_ms": 161,
+              "major_faults": 454,
+              "minor_faults": 16393,
+              "storage_read_kib": 46852,
+              "wall_ms": 171
+            }
+          },
+          "resume_hydrate_ccr_bytes": 11,
+          "resume_hydrate_ccr_events": 0,
+          "resume_hydrate_delta_events": 0,
+          "resume_hydrate_delta_fetch_attempted": false,
+          "resume_hydrate_on_disk_bytes": 0,
+          "resume_hydrate_prefetch": "scrubbed-507",
+          "sdk_mcp_dial_runs": 0,
+          "sdk_mcp_servers_dialed": 0,
+          "time_origin_ms": 1794461022181.9885,
+          "user_context_builds": 2,
+          "warm_spare_claimed": true,
+          "warm_wake_early_fetch": false
+        },
+        "subtype": "init",
+        "terminal_slash_commands": [
+          "scrubbed-454",
+          "scrubbed-479",
+          "scrubbed-486",
+          "scrubbed-490"
+        ],
+        "tools": [
+          "scrubbed-508",
+          "scrubbed-32",
+          "scrubbed-509",
+          "scrubbed-510",
+          "scrubbed-511",
+          "scrubbed-17",
+          "scrubbed-512",
+          "scrubbed-513",
+          "scrubbed-514",
+          "scrubbed-515",
+          "scrubbed-19",
+          "scrubbed-516",
+          "scrubbed-517",
+          "scrubbed-518",
+          "scrubbed-519",
+          "scrubbed-21",
+          "scrubbed-22",
+          "scrubbed-520",
+          "scrubbed-30",
+          "scrubbed-521",
+          "scrubbed-522",
+          "scrubbed-523",
+          "scrubbed-24",
+          "scrubbed-524",
+          "scrubbed-20",
+          "scrubbed-525",
+          "scrubbed-526",
+          "scrubbed-527",
+          "scrubbed-28",
+          "scrubbed-528",
+          "scrubbed-529",
+          "scrubbed-530",
+          "scrubbed-531",
+          "scrubbed-532",
+          "scrubbed-31",
+          "scrubbed-29",
+          "scrubbed-533",
+          "scrubbed-534",
+          "scrubbed-535",
+          "scrubbed-536",
+          "scrubbed-537",
+          "scrubbed-27",
+          "scrubbed-538",
+          "scrubbed-539",
+          "scrubbed-26",
+          "scrubbed-540",
+          "scrubbed-18",
+          "mcp_scrubbed1218",
+          "mcp_scrubbed1219",
+          "mcp_scrubbed1220",
+          "mcp_scrubbed1221",
+          "mcp_scrubbed1222",
+          "mcp_scrubbed1223",
+          "mcp_scrubbed1224",
+          "mcp_scrubbed1225",
+          "mcp_scrubbed39",
+          "mcp_scrubbed828",
+          "mcp_scrubbed829",
+          "mcp_scrubbed830",
+          "mcp_scrubbed831",
+          "mcp_scrubbed34",
+          "mcp_scrubbed36",
+          "mcp_scrubbed37",
+          "mcp_scrubbed832",
+          "mcp_scrubbed833",
+          "mcp_scrubbed834",
+          "mcp_scrubbed835",
+          "mcp_scrubbed836",
+          "mcp_scrubbed837",
+          "mcp_scrubbed838",
+          "mcp_scrubbed839",
+          "mcp_scrubbed41",
+          "mcp_scrubbed840",
+          "mcp_scrubbed33",
+          "mcp_scrubbed841",
+          "mcp_scrubbed842",
+          "mcp_scrubbed1226",
+          "mcp_scrubbed843",
+          "mcp_scrubbed844",
+          "mcp_scrubbed38",
+          "mcp_scrubbed845",
+          "mcp_scrubbed846",
+          "mcp_scrubbed847",
+          "mcp_scrubbed848",
+          "mcp_scrubbed849",
+          "mcp_scrubbed850",
+          "mcp_scrubbed851",
+          "mcp_scrubbed852",
+          "mcp_scrubbed853",
+          "mcp_scrubbed35",
+          "mcp_scrubbed854"
+        ],
+        "type": "system",
+        "ultrathink_available": false,
+        "ultrathink_typed_raises": true,
+        "user_message_uuids": [
+          "00000000-0000-4000-8000-000000001062"
+        ],
+        "uuid": "00000000-0000-4000-8000-000000001213",
+        "view_mode": "scrubbed-324",
+        "worker_epoch": 1
+      },
+      "sent_by_account_id": null,
+      "sequence_num": "scrubbed-552",
+      "source": "worker"
+    },
+    {
+      "created_at": "2026-11-12T05:25:42.554255Z",
+      "device_attestation_status": "scrubbed-351",
+      "event_id": "00000000-0000-4000-8000-000000001227",
+      "event_type": "assistant",
+      "payload": {
+        "message": {
+          "container": null,
+          "content": [
+            {
+              "signature": "scrubbed-1228",
+              "thinking": "scrubbed-4",
+              "type": "thinking"
+            }
+          ],
+          "context_management": null,
+          "diagnostics": null,
+          "id": "msg_scrubbed1229",
+          "input_transformations": [],
+          "model": "scrubbed-1",
+          "role": "assistant",
+          "stop_details": null,
+          "stop_reason": null,
+          "stop_sequence": null,
+          "type": "message",
+          "usage": {
+            "cache_creation": {
+              "ephemeral_1h_input_tokens": 14816,
+              "ephemeral_5m_input_tokens": 0
+            },
+            "cache_creation_input_tokens": 14816,
+            "cache_read_input_tokens": 63395,
+            "inference_geo": "scrubbed-549",
+            "input_tokens": 2,
+            "output_tokens": 7,
+            "service_tier": "scrubbed-345",
+            "speed": "scrubbed-345"
+          }
+        },
+        "parent_tool_use_id": null,
+        "request_id": "req_scrubbed1230",
+        "session_id": "00000000-0000-4000-8000-000000001074",
+        "thinking_display": "scrubbed-566",
+        "thinking_duration_ms": 1550,
+        "timestamp": "2026-11-12T05:25:42.415Z",
+        "type": "assistant",
+        "user_message_uuid": "00000000-0000-4000-8000-000000001062",
+        "user_message_uuids": [
+          "00000000-0000-4000-8000-000000001062"
+        ],
+        "uuid": "00000000-0000-4000-8000-000000001227"
+      },
+      "sent_by_account_id": null,
+      "sequence_num": "scrubbed-556",
+      "source": "worker"
+    }
+  ],
+  "next_cursor": "scrubbed-556",
+  "resume_cursor": "scrubbed-556"
+}

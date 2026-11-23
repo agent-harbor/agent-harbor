@@ -4,8 +4,8 @@
 //! The cloud-session client against the fixture server (spec § Request
 //! shapes read from the 2.1.322 binary, § Access token, § Test fixtures;
 //! milestone CLD-M2 tests `events_cursor_roundtrip`,
-//! `client_refuses_expired_token_without_refresh` and
-//! `send_posts_one_user_event`).
+//! `client_refuses_expired_token_without_refresh`,
+//! `send_posts_one_user_event` and `real_fixtures_pagination`).
 //!
 //! # Mocks
 //!
@@ -14,7 +14,8 @@
 //! host, and live reads are not hermetic. It is a real HTTP server on
 //! 127.0.0.1 with an ephemeral port, so the production client, reqwest and
 //! the JSON decoding run unchanged; only the answers are scripted, from the
-//! hand-made fixtures. Tokens are invented and credentials live in temp dirs;
+//! hand-made fixtures and the scrubbed live captures (`real_*.json`, read-only
+//! GETs of 2026-11-23; `tests/fixtures/README.md`). Tokens are invented and credentials live in temp dirs;
 //! no test reads this host's `~/.claude` or its environment.
 
 mod common;
@@ -486,4 +487,139 @@ async fn send_posts_one_user_event() {
             ),
         ]
     );
+}
+
+/// A fixture's JSON.
+fn fixture_json(name: &str) -> Value {
+    serde_json::from_str(&fixture(name)).unwrap_or_else(|e| panic!("{name}: {e}"))
+}
+
+/// The ids of a list or events page, in page order.
+fn page_ids<'a>(page: &'a Value, key: &str) -> Vec<&'a str> {
+    page["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e[key].as_str().unwrap())
+        .collect()
+}
+
+/// The scrubbed live captures (2026-11-23) through the production client:
+/// the list and events walks follow the real cursors to their end, a single
+/// read parses the `response_shape` answer, and the real 400 is
+/// `invalid_session_id`.
+#[tokio::test]
+async fn real_fixtures_pagination() {
+    let list: Vec<Value> =
+        (1..=3).map(|n| fixture_json(&format!("real_list_page{n}.json"))).collect();
+    let get = fixture_json("real_session_get1.json");
+    let get_id = get["response_shape"]["id"].as_str().unwrap().to_owned();
+    let streams: Vec<(String, Vec<Value>)> = ["s1", "s2"]
+        .iter()
+        .enumerate()
+        .map(|(i, s)| {
+            let pages = (1..=4)
+                .map(|n| fixture_json(&format!("real_events_{s}_asc_page{n}.json")))
+                .collect();
+            (format!("cse_realevents{i}"), pages)
+        })
+        .collect();
+    let desc = fixture_json("real_events_s1_desc_page1.json");
+    const BAD_ID: &str = "session_00000000000000000000000000";
+
+    // Each page after the first answers the cursor of the page before it.
+    fn chain(path: &str, pages: &[Value], routes: &mut Vec<Route>) {
+        let mut cursor: Option<&str> = None;
+        for page in pages {
+            let route = Route::get(path, 200, page.to_string());
+            routes.push(match cursor {
+                Some(c) => route.with_cursor(c),
+                None => route,
+            });
+            cursor = page["next_cursor"].as_str();
+        }
+        assert_eq!(cursor, None, "{path}: the last page ends the walk");
+    }
+    let mut routes = Vec::new();
+    chain("/v1/code/sessions", &list, &mut routes);
+    for (id, pages) in &streams {
+        chain(
+            &format!("/v1/code/sessions/{id}/events"),
+            pages,
+            &mut routes,
+        );
+    }
+    routes.push(Route::get(
+        "/v1/code/sessions/cse_realdesc/events",
+        200,
+        desc.to_string(),
+    ));
+    routes.push(Route::get(
+        &format!("/v1/code/sessions/{get_id}"),
+        200,
+        get.to_string(),
+    ));
+    routes.push(Route::get(
+        &format!("/v1/code/sessions/{BAD_ID}"),
+        400,
+        fixture("real_error_400_invalid_session_id.json"),
+    ));
+    let server = FixtureServer::start(routes).await;
+    let client = client_for(&server);
+
+    // List: every session once, in page order, over three reads.
+    let walk = client.list_all_sessions(&[], DEFAULT_MAX_LIST_PAGES).await.expect("list");
+    let want: Vec<&str> = list.iter().flat_map(|p| page_ids(p, "id")).collect();
+    assert_eq!(want.len(), 18);
+    let got: Vec<&str> = walk.sessions.iter().map(|s| s.id.as_str()).collect();
+    assert_eq!(got, want);
+    assert!(walk.complete);
+    let reads = server.requests();
+    let cursors: Vec<Vec<&str>> = reads.iter().map(|r| r.query_values("cursor")).collect();
+    assert_eq!(
+        cursors,
+        [
+            vec![],
+            vec![list[0]["next_cursor"].as_str().unwrap()],
+            vec![list[1]["next_cursor"].as_str().unwrap()],
+        ]
+    );
+    // The first page's resume token survives a raw page read.
+    let first = client.list_sessions_page(None, &[]).await.expect("page 1");
+    assert!(first.resume_token.is_some());
+
+    // Get: the `response_shape` wrapper with the single read's extra keys.
+    let s = client.get_session(&get_id).await.expect("get");
+    assert_eq!(s.id, get_id);
+    assert_eq!(s.worker_status.as_deref(), Some("idle"));
+    assert_eq!(s.connection_status.as_deref(), Some("disconnected"));
+    assert!(s.session_url.is_some());
+    assert!(s.post_turn_summary.is_some());
+    assert_eq!(s.requires_action_details_list, Some(Value::Array(vec![])));
+    for key in ["client_presence", "metadata", "security_tier"] {
+        assert!(s.extra.contains_key(key), "{key} kept in extra");
+    }
+
+    // Events: four ascending pages, every event once, in page order.
+    for (id, pages) in &streams {
+        let before = server.requests().len();
+        let events = client.events_since(id, None).await.expect("events");
+        let want: Vec<&str> = pages.iter().flat_map(|p| page_ids(p, "event_id")).collect();
+        assert_eq!(want.len(), 60);
+        let got: Vec<&str> = events.iter().map(|e| e.event_id.as_deref().unwrap()).collect();
+        assert_eq!(got, want, "{id}");
+        let reads = &server.requests()[before..];
+        assert_eq!(reads.len(), 4, "{id}");
+        assert!(reads.iter().all(|r| r.query_values("sort_order") == ["asc"]));
+    }
+    // A descending page: ten events and a cursor to the next.
+    let page = client
+        .events_page("cse_realdesc", SortOrder::Desc, None, Some(10))
+        .await
+        .expect("desc");
+    assert_eq!(page.data.len(), 10);
+    assert!(page.next_cursor.is_some());
+
+    // The real 400 for a malformed id.
+    assert_eq!(code(client.get_session(BAD_ID).await), "invalid_session_id");
 }

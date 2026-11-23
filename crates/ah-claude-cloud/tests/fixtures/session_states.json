@@ -1252,9 +1252,9 @@
     }
   },
   {
-    "name": "idle worker blocked with no pending action",
-    "rule": 10,
-    "state": "unknown",
+    "name": "idle worker blocked without a branch is idle, need_input",
+    "rule": 9,
+    "state": "idle",
     "session": {
       "id": "session_st32",
       "title": "Hand-made session session_st32",
@@ -1283,15 +1283,12 @@
       "worker_status": "idle",
       "status_bucket": "blocked"
     },
-    "unknown_cause": {
-      "field": "status_bucket",
-      "value": "blocked"
-    }
+    "state_detail": "need_input"
   },
   {
-    "name": "paused idle worker blocked with no pending action",
-    "rule": 10,
-    "state": "unknown",
+    "name": "paused idle worker blocked without a branch is idle, need_input",
+    "rule": 9,
+    "state": "idle",
     "session": {
       "id": "session_st40",
       "title": "Hand-made session session_st40",
@@ -1320,9 +1317,370 @@
       "worker_status": "idle",
       "status_bucket": "blocked"
     },
-    "unknown_cause": {
-      "field": "status_bucket",
-      "value": "blocked"
+    "state_detail": "need_input"
+  },
+  {
+    "name": "idle blocked reads status_category from the list's external_metadata",
+    "rule": 9,
+    "state": "idle",
+    "session": {
+      "id": "session_st50",
+      "title": "Hand-made session session_st50",
+      "status": "active",
+      "status_line": "Hand-made status line",
+      "environment_kind": "anthropic_cloud",
+      "created_at": "2026-11-20T10:00:00Z",
+      "updated_at": "2026-11-20T10:05:00Z",
+      "last_event_at": "2026-11-20T10:05:00Z",
+      "user_message_count": 1,
+      "unread": false,
+      "tags": [],
+      "config": {
+        "sources": [
+          {
+            "type": "git_repository",
+            "url": "https://github.com/example-org/example-repo",
+            "revision": "main"
+          }
+        ],
+        "outcomes": []
+      },
+      "external_metadata": {
+        "current_branches": [],
+        "post_turn_summary": {
+          "status_category": "need_input",
+          "status_detail": "Hand-made detail"
+        }
+      },
+      "worker_status": "idle",
+      "status_bucket": "blocked"
+    },
+    "state_detail": "need_input"
+  },
+  {
+    "name": "idle blocked prefers the single read's top-level status_category",
+    "rule": 9,
+    "state": "idle",
+    "session": {
+      "id": "session_st51",
+      "title": "Hand-made session session_st51",
+      "status": "active",
+      "status_line": "Hand-made status line",
+      "environment_kind": "anthropic_cloud",
+      "created_at": "2026-11-20T10:00:00Z",
+      "updated_at": "2026-11-20T10:05:00Z",
+      "last_event_at": "2026-11-20T10:05:00Z",
+      "user_message_count": 1,
+      "unread": false,
+      "tags": [],
+      "config": {
+        "sources": [
+          {
+            "type": "git_repository",
+            "url": "https://github.com/example-org/example-repo",
+            "revision": "main"
+          }
+        ],
+        "outcomes": []
+      },
+      "external_metadata": {
+        "current_branches": [],
+        "post_turn_summary": {
+          "status_category": "need_input"
+        }
+      },
+      "worker_status": "idle",
+      "status_bucket": "blocked",
+      "post_turn_summary": {
+        "status_category": "hand_made_category"
+      }
+    },
+    "state_detail": "hand_made_category"
+  },
+  {
+    "name": "idle blocked with a pushed branch (object current_branches) is finished",
+    "rule": 8,
+    "state": "finished",
+    "session": {
+      "id": "session_st52",
+      "title": "Hand-made session session_st52",
+      "status": "active",
+      "status_line": "Hand-made status line",
+      "environment_kind": "anthropic_cloud",
+      "created_at": "2026-11-20T10:00:00Z",
+      "updated_at": "2026-11-20T10:05:00Z",
+      "last_event_at": "2026-11-20T10:05:00Z",
+      "user_message_count": 1,
+      "unread": false,
+      "tags": [],
+      "config": {
+        "sources": [
+          {
+            "type": "git_repository",
+            "url": "https://github.com/example-org/example-repo",
+            "revision": "main"
+          }
+        ],
+        "outcomes": []
+      },
+      "external_metadata": {
+        "current_branches": {
+          "": "claude/hand-made-555555"
+        },
+        "post_turn_summary": {
+          "status_category": "need_input"
+        }
+      },
+      "worker_status": "idle",
+      "status_bucket": "blocked"
     }
+  },
+  {
+    "name": "current_branches as a string is a pushed branch",
+    "rule": 8,
+    "state": "finished",
+    "session": {
+      "id": "session_st53",
+      "title": "Hand-made session session_st53",
+      "status": "active",
+      "status_line": "Hand-made status line",
+      "environment_kind": "anthropic_cloud",
+      "created_at": "2026-11-20T10:00:00Z",
+      "updated_at": "2026-11-20T10:05:00Z",
+      "last_event_at": "2026-11-20T10:05:00Z",
+      "user_message_count": 1,
+      "unread": false,
+      "tags": [],
+      "config": {
+        "sources": [
+          {
+            "type": "git_repository",
+            "url": "https://github.com/example-org/example-repo",
+            "revision": "main"
+          }
+        ],
+        "outcomes": []
+      },
+      "external_metadata": {
+        "current_branches": "claude/hand-made-666666"
+      },
+      "worker_status": "idle",
+      "status_bucket": "completed"
+    }
+  },
+  {
+    "name": "idle worker with an unanswered can_use_tool is waiting-approval",
+    "rule": 4,
+    "state": "waiting-approval",
+    "session": {
+      "id": "session_st54",
+      "title": "Hand-made session session_st54",
+      "status": "active",
+      "status_line": "Hand-made status line",
+      "environment_kind": "anthropic_cloud",
+      "created_at": "2026-11-20T10:00:00Z",
+      "updated_at": "2026-11-20T10:05:00Z",
+      "last_event_at": "2026-11-20T10:05:00Z",
+      "user_message_count": 1,
+      "unread": false,
+      "tags": [],
+      "config": {
+        "sources": [
+          {
+            "type": "git_repository",
+            "url": "https://github.com/example-org/example-repo",
+            "revision": "main"
+          }
+        ],
+        "outcomes": []
+      },
+      "external_metadata": {
+        "current_branches": []
+      },
+      "worker_status": "idle",
+      "status_bucket": "blocked"
+    },
+    "events": [
+      {
+        "sequence_num": 1,
+        "event_type": "control_request",
+        "created_at": "2026-11-20T10:04:01Z",
+        "source": "worker",
+        "event_id": "evt_st_1",
+        "payload": {
+          "type": "control_request",
+          "request_id": "req_init1",
+          "request": {
+            "subtype": "initialize"
+          }
+        }
+      },
+      {
+        "sequence_num": 2,
+        "event_type": "control_response",
+        "created_at": "2026-11-20T10:04:02Z",
+        "source": "worker",
+        "event_id": "evt_st_2",
+        "payload": {
+          "type": "control_response",
+          "response": {
+            "subtype": "success",
+            "request_id": "req_init1",
+            "response": {}
+          }
+        }
+      },
+      {
+        "sequence_num": 3,
+        "event_type": "control_request",
+        "created_at": "2026-11-20T10:04:03Z",
+        "source": "worker",
+        "event_id": "evt_st_3",
+        "payload": {
+          "type": "control_request",
+          "request_id": "req_tool1",
+          "request": {
+            "subtype": "can_use_tool",
+            "tool_name": "Bash",
+            "input": {
+              "command": "cargo build"
+            }
+          }
+        }
+      }
+    ],
+    "pending_action": {
+      "tool_name": "Bash",
+      "request_id": "req_tool1",
+      "command": "cargo build"
+    }
+  },
+  {
+    "name": "non-approval control requests, answered or not, leave an idle session idle",
+    "rule": 9,
+    "state": "idle",
+    "session": {
+      "id": "session_st55",
+      "title": "Hand-made session session_st55",
+      "status": "active",
+      "status_line": "Hand-made status line",
+      "environment_kind": "anthropic_cloud",
+      "created_at": "2026-11-20T10:00:00Z",
+      "updated_at": "2026-11-20T10:05:00Z",
+      "last_event_at": "2026-11-20T10:05:00Z",
+      "user_message_count": 1,
+      "unread": false,
+      "tags": [],
+      "config": {
+        "sources": [
+          {
+            "type": "git_repository",
+            "url": "https://github.com/example-org/example-repo",
+            "revision": "main"
+          }
+        ],
+        "outcomes": []
+      },
+      "external_metadata": {
+        "current_branches": []
+      },
+      "worker_status": "idle",
+      "status_bucket": "blocked"
+    },
+    "events": [
+      {
+        "sequence_num": 1,
+        "event_type": "control_request",
+        "created_at": "2026-11-20T10:04:01Z",
+        "source": "worker",
+        "event_id": "evt_st_1",
+        "payload": {
+          "type": "control_request",
+          "request_id": "req_mode1",
+          "request": {
+            "subtype": "set_permission_mode",
+            "mode": "hand-made"
+          }
+        }
+      },
+      {
+        "sequence_num": 2,
+        "event_type": "control_request",
+        "created_at": "2026-11-20T10:04:02Z",
+        "source": "worker",
+        "event_id": "evt_st_2",
+        "payload": {
+          "type": "control_request",
+          "request_id": "req_root1",
+          "request": {
+            "subtype": "register_repo_root",
+            "directory": "/hand/made"
+          }
+        }
+      },
+      {
+        "sequence_num": 3,
+        "event_type": "control_request",
+        "created_at": "2026-11-20T10:04:03Z",
+        "source": "worker",
+        "event_id": "evt_st_3",
+        "payload": {
+          "type": "control_request",
+          "request_id": "req_init2",
+          "request": {
+            "subtype": "initialize"
+          }
+        }
+      },
+      {
+        "sequence_num": 4,
+        "event_type": "control_request",
+        "created_at": "2026-11-20T10:04:04Z",
+        "source": "worker",
+        "event_id": "evt_st_4",
+        "payload": {
+          "type": "control_request",
+          "request_id": "req_tool2",
+          "request": {
+            "subtype": "can_use_tool",
+            "tool_name": "Bash",
+            "input": {
+              "command": "ls"
+            }
+          }
+        }
+      },
+      {
+        "sequence_num": 5,
+        "event_type": "control_response",
+        "created_at": "2026-11-20T10:04:05Z",
+        "source": "worker",
+        "event_id": "evt_st_5",
+        "payload": {
+          "type": "control_response",
+          "response": {
+            "subtype": "success",
+            "request_id": "req_root1",
+            "response": {}
+          }
+        }
+      },
+      {
+        "sequence_num": 6,
+        "event_type": "control_response",
+        "created_at": "2026-11-20T10:04:06Z",
+        "source": "worker",
+        "event_id": "evt_st_6",
+        "payload": {
+          "type": "control_response",
+          "response": {
+            "subtype": "success",
+            "request_id": "req_tool2",
+            "response": {}
+          }
+        }
+      }
+    ],
+    "state_detail": "need_input"
   }
 ]

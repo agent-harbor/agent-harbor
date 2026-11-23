@@ -115,8 +115,10 @@ pub struct Session {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ExternalMetadata {
-    /// The branches the session has pushed; kept raw because its element
-    /// shape is not captured yet (see [`ExternalMetadata::branches`]).
+    /// The branches the session has pushed, kept raw (see
+    /// [`ExternalMetadata::branches`]). Live sessions (2026-11-23) answer an
+    /// object whose values are the branches (`{"": "claude/…"}`), and one a
+    /// string; a list is accepted too.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub current_branches: Option<Value>,
     /// `{tool_name, request_id}` of a pending approval.
@@ -131,21 +133,34 @@ pub struct ExternalMetadata {
     pub task_summary: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub turn_handoff: Option<Value>,
+    /// `{status_category, status_detail, …}` as the list answers it (a
+    /// single read also has it at the top level), kept raw.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub post_turn_summary: Option<Value>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
 
 impl ExternalMetadata {
+    /// The elements of `current_branches`: the values of an object, the
+    /// items of a list, or the string itself (spec § Fields the state mapping
+    /// reads). Any other shape has none.
+    fn branch_elements(&self) -> Vec<&Value> {
+        match &self.current_branches {
+            Some(Value::Object(map)) => map.values().collect(),
+            Some(Value::Array(items)) => items.iter().collect(),
+            Some(v @ Value::String(_)) => vec![v],
+            _ => Vec::new(),
+        }
+    }
+
     /// The branch names of `current_branches`: string elements, or the
-    /// `branch` / `name` string of object elements. Elements of any other
-    /// shape are skipped here but still count for
+    /// `branch` / `name` / `branch_name` string of object elements. Elements
+    /// of any other shape are skipped here but still count for
     /// [`ExternalMetadata::has_branches`].
     pub fn branches(&self) -> Vec<String> {
-        let Some(Value::Array(items)) = &self.current_branches else {
-            return Vec::new();
-        };
-        items
-            .iter()
+        self.branch_elements()
+            .into_iter()
             .filter_map(|item| match item {
                 Value::String(s) if !s.is_empty() => Some(s.clone()),
                 Value::Object(o) => ["branch", "name", "branch_name"]
@@ -158,10 +173,13 @@ impl ExternalMetadata {
             .collect()
     }
 
-    /// Whether `current_branches` is a non-empty list (rule 8 of the state
-    /// table), whatever its elements look like.
+    /// Whether the session has pushed a branch (rule 8 of the state table):
+    /// `current_branches` has an element that is neither `null` nor an empty
+    /// string, whatever its shape.
     pub fn has_branches(&self) -> bool {
-        matches!(&self.current_branches, Some(Value::Array(items)) if !items.is_empty())
+        self.branch_elements()
+            .into_iter()
+            .any(|v| !v.is_null() && v.as_str() != Some(""))
     }
 }
 
@@ -385,6 +403,37 @@ mod tests {
         .unwrap();
         assert_eq!(m.branches(), vec!["claude/a-123456", "claude/b-654321"]);
         assert!(m.has_branches());
+    }
+
+    #[test]
+    fn current_branches_object_list_or_string() {
+        let md = |v: Value| -> ExternalMetadata {
+            serde_json::from_value(json!({ "current_branches": v })).unwrap()
+        };
+        // The live shape: an object whose values are the branches.
+        let object = md(json!({"": "claude/a-123456", "repo-b": "claude/b-654321"}));
+        assert_eq!(
+            object.branches(),
+            vec!["claude/a-123456", "claude/b-654321"]
+        );
+        assert!(object.has_branches());
+        let string = md(json!("claude/c-111111"));
+        assert_eq!(string.branches(), vec!["claude/c-111111"]);
+        assert!(string.has_branches());
+        // Empty in each shape, or a shape with no elements, is no branch.
+        for empty in [
+            json!({}),
+            json!({"": ""}),
+            json!([]),
+            json!([null]),
+            json!(""),
+            json!(7),
+        ] {
+            let m = md(empty.clone());
+            assert!(m.branches().is_empty(), "{empty}");
+            assert!(!m.has_branches(), "{empty}");
+        }
+        assert!(!ExternalMetadata::default().has_branches());
     }
 
     #[test]

@@ -8,7 +8,8 @@
 //! [`is_repository_attach_approval`] is the one place the provisional
 //! repository-attach rule (rule 3) lives. [`EventFacts::from_events`]
 //! extracts, from a list of events, what `status` passes in: the newest
-//! `rate_limit_event` and the pending `can_use_tool` `control_request`.
+//! `rate_limit_event` and the newest unanswered `can_use_tool`
+//! `control_request` (no other `control_request` subtype is an approval).
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -124,6 +125,11 @@ pub struct DerivedState {
     /// Set for `unknown` only.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unknown_cause: Option<UnknownCause>,
+    /// Set for rule 9 when `status_bucket = blocked` only: the session's
+    /// `post_turn_summary.status_category`, else [`NEED_INPUT`]. It is the
+    /// registry's `state_detail` of such an `idle` session.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub state_detail: Option<String>,
 }
 
 /// The newest `rate_limit_event` of the events read.
@@ -136,7 +142,8 @@ pub struct RateLimitReading {
     pub info: Value,
 }
 
-/// A `can_use_tool` `control_request` with no later answer.
+/// A `can_use_tool` `control_request` with no later `control_response` (or
+/// `control_cancel_request`) of the same `request_id`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PendingControlRequest {
     pub sequence_num: Option<u64>,
@@ -164,6 +171,9 @@ const KNOWN_WORKER_STATUS: [&str; 4] = [
 ];
 /// The rate-limit field path named in an `unknown` cause.
 pub const RATE_LIMIT_STATUS_FIELD: &str = "external_metadata.rate_limit_info.status";
+/// The state detail of an idle, blocked session whose `post_turn_summary`
+/// names no `status_category` (the value live blocked sessions carry).
+pub const NEED_INPUT: &str = "need_input";
 
 /// Maps a session to its state by the spec's ordered table:
 ///
@@ -171,13 +181,13 @@ pub const RATE_LIMIT_STATUS_FIELD: &str = "external_metadata.rate_limit_info.sta
 /// |---|---|---|
 /// | 1 | `status = archived` | `archived` |
 /// | 2 | `status = failed`, or `status_bucket = failed` while `worker_status` is not `running` | `failed` |
-/// | 3 | `worker_status = requires_action` and the pending action is the repository-attach approval | `waiting-github` |
-/// | 4 | `worker_status = requires_action` (any `status`) | `waiting-approval` |
+/// | 3 | awaiting approval (below) and the pending action is the repository-attach approval | `waiting-github` |
+/// | 4 | awaiting approval: `worker_status = requires_action` (any `status`), or the events hold an unanswered `can_use_tool` `control_request` | `waiting-approval` |
 /// | 5 | `worker_status = running` | `running` |
 /// | 6 | `worker_status` absent or `WORKER_STATUS_UNSPECIFIED`, with `status` `active` | `running` |
 /// | 7 | `worker_status = idle` and the rate-limit `status` is `rejected` | `waiting-limit` |
 /// | 8 | `worker_status = idle` and `current_branches` is not empty | `finished` |
-/// | 9 | `worker_status = idle` (`status` `active` or `paused`) and `status_bucket` is not `blocked` | `idle` |
+/// | 9 | `worker_status = idle` (`status` `active` or `paused`); with `status_bucket = blocked` the state detail is `post_turn_summary.status_category`, else `need_input` | `idle` |
 /// | 10 | anything else | `unknown` |
 ///
 /// `session` is the session object; `events` holds what the caller read from
@@ -191,10 +201,15 @@ pub const RATE_LIMIT_STATUS_FIELD: &str = "external_metadata.rate_limit_info.sta
 /// rule 7; any other value on an idle worker is `unknown` (rule 10), not
 /// `waiting-limit`, and rules 8 and 9 do not apply to it.
 ///
-/// For rule 10 the cause names the first of `status`, `worker_status`,
-/// `status_bucket` and the rate-limit status that explains the fall-through
-/// (an idle worker with `status_bucket = blocked` is caused by
-/// `status_bucket`).
+/// For rule 10 the cause names the first of `status`, `worker_status` and
+/// the rate-limit status that explains the fall-through.
+///
+/// Only an unanswered `can_use_tool` `control_request` is a pending approval
+/// ([`EventFacts::from_events`]): `initialize`, `set_permission_mode`,
+/// `register_repo_root` and every other subtype never make a session
+/// `waiting-approval`. An idle, blocked session with a pushed branch is
+/// `finished` (rule 8); without one it is `idle` (rule 9), the state live
+/// sessions waiting for the user's next message show.
 ///
 /// The pending action comes from `external_metadata.pending_action`, else
 /// `requires_action_details[_list]`, else the pending `control_request`;
@@ -213,6 +228,7 @@ pub fn derive_state(session: &Session, events: &EventFacts) -> DerivedState {
         rule,
         pending_action: pending.clone(),
         unknown_cause: cause,
+        state_detail: None,
     };
     let cause = |field: &str, value: Option<&str>| {
         Some(UnknownCause {
@@ -227,7 +243,9 @@ pub fn derive_state(session: &Session, events: &EventFacts) -> DerivedState {
     if status == Some("failed") || (bucket == Some("failed") && worker != Some("running")) {
         return decided(2, None);
     }
-    if worker == Some("requires_action") {
+    // Rules 3 and 4: the worker says it awaits an approval, or the events
+    // hold a `can_use_tool` request nothing has answered yet.
+    if worker == Some("requires_action") || events.pending_control_request.is_some() {
         let attach = pending.as_ref().is_some_and(is_repository_attach_approval);
         return decided(if attach { 3 } else { 4 }, None);
     }
@@ -249,20 +267,23 @@ pub fn derive_state(session: &Session, events: &EventFacts) -> DerivedState {
             if session.external_metadata.has_branches() {
                 return decided(8, None);
             }
-            if matches!(status, Some("active" | "paused")) && bucket != Some("blocked") {
-                return decided(9, None);
+            if matches!(status, Some("active" | "paused")) {
+                let detail = (bucket == Some("blocked"))
+                    .then(|| status_category(session).unwrap_or(NEED_INPUT).to_owned());
+                return DerivedState {
+                    state_detail: detail,
+                    ..decided(9, None)
+                };
             }
         }
     }
 
-    // Row 10: name the first of `status`, `worker_status`, `status_bucket`
-    // and the rate-limit status that explains the fall-through.
+    // Row 10: name the first of `status`, `worker_status` and the
+    // rate-limit status that explains the fall-through.
     let why = if !status.is_some_and(|s| KNOWN_STATUS.contains(&s)) {
         cause("status", status)
     } else if !worker.is_none_or(|w| KNOWN_WORKER_STATUS.contains(&w)) {
         cause("worker_status", worker)
-    } else if worker == Some("idle") && bucket == Some("blocked") {
-        cause("status_bucket", bucket)
     } else if worker == Some("idle") && !rate_allowed {
         cause(RATE_LIMIT_STATUS_FIELD, rate_status)
     } else {
@@ -295,7 +316,10 @@ pub fn is_repository_attach_approval(pending: &PendingAction) -> bool {
 impl EventFacts {
     /// The newest `rate_limit_event` (highest `sequence_num`, else the last
     /// in the list) and the newest `can_use_tool` `control_request` that no
-    /// later `control_response` or `control_cancel_request` answers.
+    /// later `control_response` or `control_cancel_request` with the same
+    /// `request_id` answers. Other `control_request` subtypes (`initialize`,
+    /// `set_permission_mode`, `register_repo_root`, …) are not approvals and
+    /// are ignored, as are the answers to them.
     pub fn from_events(events: &[Event]) -> Self {
         // Sequence order when every event has one (a `desc` page reads
         // newest first); otherwise the list order as given.
@@ -305,6 +329,9 @@ impl EventFacts {
         }
 
         let mut facts = EventFacts::default();
+        // Every unanswered `can_use_tool` request, oldest first, so answering
+        // the newest one exposes an older one still open.
+        let mut open: Vec<PendingControlRequest> = Vec::new();
         for event in ordered {
             match event.kind() {
                 Some("rate_limit_event") => {
@@ -319,22 +346,20 @@ impl EventFacts {
                 Some("control_request") => {
                     let request = event.payload.get("request").unwrap_or(&Value::Null);
                     if request.get("subtype").and_then(Value::as_str) == Some("can_use_tool") {
-                        facts.pending_control_request = Some(control_request(event, request));
+                        open.push(control_request(event, request));
                     }
                 }
                 Some("control_response" | "control_cancel_request") => {
-                    let answered = answered_request_id(&event.payload);
-                    let pending_id = facts
-                        .pending_control_request
-                        .as_ref()
-                        .and_then(|p| p.request_id.as_deref());
-                    if answered.is_some() && answered == pending_id {
-                        facts.pending_control_request = None;
+                    // A request without an id cannot be answered, so it
+                    // stays open.
+                    if let Some(answered) = answered_request_id(&event.payload) {
+                        open.retain(|p| p.request_id.as_deref() != Some(answered));
                     }
                 }
                 _ => {}
             }
         }
+        facts.pending_control_request = open.pop();
         facts
     }
 }
@@ -449,6 +474,20 @@ fn pending_action(
         }
     }
     Some(action)
+}
+
+/// `post_turn_summary.status_category`: the top-level summary of a single
+/// read, else the one in `external_metadata` (the list's place for it).
+fn status_category(session: &Session) -> Option<&str> {
+    [
+        session.post_turn_summary.as_ref(),
+        session.external_metadata.post_turn_summary.as_ref(),
+    ]
+    .into_iter()
+    .flatten()
+    .find_map(|summary| {
+        summary.get("status_category").and_then(Value::as_str).filter(|c| !c.is_empty())
+    })
 }
 
 fn rate_limit_status<'a>(session: &'a Session, events: &'a EventFacts) -> Option<&'a str> {

@@ -11,10 +11,12 @@ What is kept:
 * every key, number, boolean and ``null``;
 * RFC 3339 / ISO 8601 timestamps;
 * the values of the fields the state mapping reads (``status``,
-  ``worker_status``, ``status_bucket``, ``connection_status``; spec § Fields
-  the state mapping reads), and the structural discriminators a fixture needs
-  to stay usable (``type``, ``subtype``, ``event_type``, ``role``,
-  ``environment_kind``, ``source``, ``behavior``, ``tool_name``). For these
+  ``worker_status``, ``status_bucket``, ``connection_status``,
+  ``status_category``; spec § Fields the state mapping reads), the rate-limit
+  window names ``status`` prints (``rateLimitType``, ``overageStatus``), and
+  the structural discriminators a fixture needs to stay usable (``type``,
+  ``subtype``, ``event_type``, ``role``, ``environment_kind``, ``source``,
+  ``behavior``, ``tool_name``). For these
   keys a value is kept only when it is identifier-shaped
   (``[A-Za-z][A-Za-z0-9_]{0,63}``), which no e-mail address, URL, token or
   sentence is; anything else is scrubbed like free text.
@@ -49,11 +51,14 @@ import sys
 from typing import Any
 
 # Keys whose identifier-shaped values are kept (see the module docstring).
-STATE_KEYS = frozenset({"status", "worker_status", "status_bucket", "connection_status"})
+STATE_KEYS = frozenset(
+    {"status", "worker_status", "status_bucket", "connection_status", "status_category"}
+)
+RATE_LIMIT_KEYS = frozenset({"rateLimitType", "overageStatus"})
 STRUCTURAL_KEYS = frozenset(
     {"type", "subtype", "event_type", "role", "environment_kind", "source", "behavior", "tool_name"}
 )
-KEPT_VALUE_KEYS = STATE_KEYS | STRUCTURAL_KEYS
+KEPT_VALUE_KEYS = STATE_KEYS | RATE_LIMIT_KEYS | STRUCTURAL_KEYS
 IDENTIFIER_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]{0,63}$")
 
 TIMESTAMP_RE = re.compile(
@@ -154,10 +159,17 @@ def self_test() -> int:
                 "session_url": "https://claude.ai/code/session_01HandMadeAbc",
                 "config": {"sources": [{"url": "https://github.com/acme/secret-repo", "revision": "main"}]},
                 "external_metadata": {
-                    "current_branches": ["claude/fix-login-a1b2c3"],
+                    "current_branches": {"": "claude/fix-login-a1b2c3"},
                     "pending_action": {"tool_name": "Bash", "request_id": "req_0123abc"},
-                    "rate_limit_info": {"status": "rejected", "unifiedWindows": {"five_hour": {"utilization": 0.9, "resetsAt": 1795000000}}},
+                    "rate_limit_info": {
+                        "status": "rejected",
+                        "rateLimitType": "seven_day_overage_included",
+                        "overageStatus": "rejected",
+                        "unifiedWindows": {"five_hour": {"utilization": 0.9, "resetsAt": 1795000000}},
+                    },
+                    "post_turn_summary": {"status_category": "need_input", "status_detail": "Waiting on bob"},
                 },
+                "post_turn_summary": {"status_category": "see https://claude.ai/x"},
                 "token_echo": "sk-ant-oat01-abcdefghijklmnop",
                 "jwt": "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.c2lnbmF0dXJl",
                 "status_novel": "brand_new_value",
@@ -183,6 +195,14 @@ def self_test() -> int:
     expect(first["status_bucket"] == "blocked", "status_bucket kept")
     expect(first["connection_status"] == "disconnected", "connection_status kept")
     expect(meta["rate_limit_info"]["status"] == "rejected", "rate-limit status kept")
+    expect(meta["rate_limit_info"]["rateLimitType"] == "seven_day_overage_included", "rateLimitType kept")
+    expect(meta["rate_limit_info"]["overageStatus"] == "rejected", "overageStatus kept")
+    expect(meta["post_turn_summary"]["status_category"] == "need_input", "status_category kept")
+    expect(meta["post_turn_summary"]["status_detail"].startswith("scrubbed-"), "status_detail replaced")
+    expect(
+        first["post_turn_summary"]["status_category"].startswith("scrubbed-"),
+        "a non-identifier status_category is replaced",
+    )
     expect(meta["pending_action"]["tool_name"] == "Bash", "tool_name kept")
     expect(first["created_at"] == "2026-11-20T10:00:00.123Z", "timestamp kept")
     expect(first["user_message_count"] == 3 and first["unread"] is True, "numbers and booleans kept")
@@ -193,7 +213,8 @@ def self_test() -> int:
     expect(re.match(r"^(?:session|cse)_[A-Za-z0-9_-]+$", first["id"]) is not None, "session id keeps its shape")
     expect(second["id"] == first["id"], "the same id gets the same placeholder")
     expect(meta["pending_action"]["request_id"].startswith("req_scrubbed"), "request id keeps its prefix")
-    expect(meta["current_branches"][0].startswith("claude/scrubbed-"), "branch replaced as a branch")
+    expect(set(meta["current_branches"]) == {""}, "the current_branches key is kept")
+    expect(meta["current_branches"][""].startswith("claude/scrubbed-"), "branch replaced as a branch")
     expect(first["session_url"].startswith("https://example.invalid/"), "URL replaced as a URL")
     expect("secret-repo" not in json.dumps(out) and "acme" not in json.dumps(out), "repository replaced")
     expect(first["title"].startswith("scrubbed-"), "title replaced")
