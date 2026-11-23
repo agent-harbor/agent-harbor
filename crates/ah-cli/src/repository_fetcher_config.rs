@@ -143,3 +143,78 @@ fn log_ignored(resolved: &ResolvedRepositoryFetcher) {
         );
     }
 }
+
+#[cfg(test)]
+mod tests {
+    //! The daemon's reading of the user's own file
+    //! ([`configured_fetcher_config`], [`refreshing`]) over the real
+    //! `config-core` loader. No stand-ins: each test points the per-user
+    //! locations at a private directory ([`crate::test_env::TestUserProfile`],
+    //! so the user file is `$AH_HOME/config.toml`) and writes a real file
+    //! there.
+
+    use std::path::PathBuf;
+    use std::time::Duration;
+
+    use super::*;
+    use crate::test_env::{EnvSnapshot, TestUserProfile};
+
+    /// Write `text` as the user's configuration file of the test profile.
+    fn write_user_config(text: &str) -> PathBuf {
+        let home = std::env::var_os("AH_HOME").expect("the test profile sets AH_HOME");
+        let path = PathBuf::from(home).join("config.toml");
+        std::fs::write(&path, text).expect("write the user configuration");
+        path
+    }
+
+    /// The section of the user's file reaches the daemon's fetcher over the
+    /// daemon's defaults: the keys it sets replace them, the rest stand.
+    #[test]
+    #[serial_test::serial(env)]
+    fn the_users_file_reaches_the_daemons_fetcher() {
+        let _env = EnvSnapshot::take();
+        let _profile = TestUserProfile::enter();
+        write_user_config(
+            "[repository-fetcher]\ninterval = \"7m\"\nexclude = [\"github.com/excluded/*\"]\n",
+        );
+        let defaults = FetcherConfig::daemon();
+        let config = configured_fetcher_config(defaults.clone());
+        assert!(config.enabled);
+        assert_eq!(config.interval, Duration::from_secs(7 * 60));
+        assert_eq!(config.exclude, vec!["github.com/excluded/*".to_string()]);
+        assert_eq!(config.dormant_interval, defaults.dormant_interval);
+        assert_eq!(config.filter, defaults.filter);
+        assert!(refreshing());
+
+        write_user_config("[repository-fetcher]\nenabled = false\n");
+        assert!(!configured_fetcher_config(FetcherConfig::daemon()).enabled);
+        assert!(!refreshing());
+    }
+
+    /// A value the reader refuses (an `exclude` glob that does not compile,
+    /// which the schema cannot see) turns the fetcher off instead of running
+    /// it on defaults, which would fetch what the user meant to exclude.
+    #[test]
+    #[serial_test::serial(env)]
+    fn a_refused_value_turns_the_daemons_fetcher_off() {
+        let _env = EnvSnapshot::take();
+        let _profile = TestUserProfile::enter();
+        write_user_config("[repository-fetcher]\nenabled = true\nexclude = [\"a[b\"]\n");
+        let config = configured_fetcher_config(FetcherConfig::daemon());
+        assert!(!config.enabled, "a refused exclude must stop the fetcher");
+        assert!(config.exclude.is_empty(), "{:?}", config.exclude);
+    }
+
+    /// A user file the loader drops whole (a duration written as a number)
+    /// takes the user's `exclude` with it, so the fetcher is off rather than
+    /// running on the defaults.
+    #[test]
+    #[serial_test::serial(env)]
+    fn a_user_file_that_does_not_load_turns_the_daemons_fetcher_off() {
+        let _env = EnvSnapshot::take();
+        let _profile = TestUserProfile::enter();
+        write_user_config("[repository-fetcher]\nexclude = [\"**\"]\ninterval = 300\n");
+        assert!(!configured_fetcher_config(FetcherConfig::daemon()).enabled);
+        assert!(!refreshing());
+    }
+}
