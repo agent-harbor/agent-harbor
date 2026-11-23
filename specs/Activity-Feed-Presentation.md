@@ -1,5 +1,7 @@
 # Activity Feed Presentation: hiding, coalescing and GUI styles
 
+<!-- cspell:words mimicing -->
+
 > **Status:** ☐ Proposed (operator, 2026-11-19). Shared by the WebUI's GUI view
 > ([WebUI-Task-Details-Page.md](WebUI-Task-Details-Page.md), the central feed of
 > the task-details, home and Manager conversation pages) and the TUI's Agent
@@ -164,16 +166,16 @@ UIs, with a test per rule over the recordings (AFP-AREQ6).
 
 One knob sets how much is collapsed. It was a verbosity level from 0 to 3;
 since 2026-11-23 its four settings are the **GUI styles**, named, defined
-and migrated in
+in
 [Executive-Turn-Summary.md → ETS-AREQ1 to ETS-AREQ3](Executive-Turn-Summary.md#ets-areq1-four-gui-styles).
 Its default is Compact (default; the operator may revise).
 
-| Style (was)             | Shows                                                                                                                                                                                                                    |
-| ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Executive (0 · Summary) | for a turn that needs the user, the manager's executive summary as the turn's last message (ETS-AREQ9); for any other turn, its last message and its tool work as one line (`Worked 2m · read 6 files · ran 4 commands`) |
-| Compact (1 · Default)   | messages; coalesced groups (AFP-AREQ3), a mixed run titled by its kinds (`Read 3 files, ran 5 commands`); outputs and thoughts shortened; technical events hidden (AFP-AREQ2)                                            |
-| Detailed (2 · Detailed) | every tool call on its own row; longer outputs; thoughts in full; `· N hidden ·` markers                                                                                                                                 |
-| Full (3 · Everything)   | technical events inline as quiet rows; full outputs                                                                                                                                                                      |
+| Style     | Shows                                                                                                                                                                                                                    |
+| --------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Executive | for a turn that needs the user, the manager's executive summary as the turn's last message (ETS-AREQ9); for any other turn, its last message and its tool work as one line (`Worked 2m · read 6 files · ran 4 commands`) |
+| Compact   | messages; coalesced groups (AFP-AREQ3), a mixed run titled by its kinds (`Read 3 files, ran 5 commands`); outputs and thoughts shortened; technical events hidden (AFP-AREQ2)                                            |
+| Detailed  | every tool call on its own row; longer outputs; thoughts in full; `· N hidden ·` markers                                                                                                                                 |
+| Full      | technical events inline as quiet rows; full outputs                                                                                                                                                                      |
 
 - **Where the knob is.**
   - In the WebUI, the knob is the `[GUI [E]]` control: a tinted box with
@@ -189,15 +191,14 @@ Its default is Compact (default; the operator may revise).
     keyboard use. There is no separate control.
   - In the TUI, the knob is the `gui-style` picker of the Agent Activity
     view's status row, at the end of its left group, with
-    `keys:pick-gui-style` and `keys:cycle-gui-style` (formerly
-    `keys:cycle-verbosity`, kept as an alias)
+    `keys:pick-gui-style` and `keys:cycle-gui-style`
     ([Executive-Turn-Summary.md → ETS-AREQ17](Executive-Turn-Summary.md#ets-areq17-a-gui-style-picker-in-the-agent-harbor-tuis-status-row)).
 - **Each style is configurable.** The table of this section is the default
   of each style; the user overrides it in their personal configuration
   (ETS-AREQ15, ETS-AREQ16), and the rules of AFP-AREQ1 and AFP-AREQ3 that
   keep everything reachable cannot be overridden.
 - **Scope of a change.** The style is the user's setting
-  (`ui.activity.style`, formerly `ui.activity.verbosity`; ETS-AREQ3). A
+  (`ui.activity.style`; ETS-AREQ3). A
   change made with the knob applies to the current session view until it is
   closed, unless the user saves it. The user's style rules (ETS-AREQ14) apply
   between that choice and the saved style.
@@ -270,10 +271,15 @@ of commands, a gap) is added under `tests/scenarios/webui-state/`.
 
 ## AFP-AREQ7: A pipeline reads as a shell line; its stages and pipes expand
 
-☐ Proposed (operator, 2026-11-23, in the coordinator's words: pipelines
-render as a shell-like line first, a click on a stage expands its details,
-and a click on a byte counter expands the bytes on that pipe, as text, or as
-a hex dump with a text column when they are binary).
+☐ Proposed (operator, 2026-11-23, verbatim): "pipeline commands should be
+first displayed in the way that the current feed displays them (as a single
+line mimicing how a shell command might look, with syntax highlighting,
+color coding of successful/failed/not-executed and still running commands,
+with the byte counters displayed after the pipes, etc - it's all in the
+spec, right?). I expand the details about a particular command by clicking
+on it. Clicking the byte counter expands the bytes that have flown through
+the pipe. if they are text only, they expand as text. If they are binary,
+they expand as a hex dump plus text column."
 
 - **At rest.** A shell pipeline or chain (`|`, `&&`, `||`, `;`) is one line
   that reads as the shell would, each stage's command colored by its status
@@ -313,8 +319,10 @@ a hex dump with a text column when they are binary).
 
 ## AFP-AREQ8: Line numbers, collapsed and expanded, so expanding moves nothing
 
-☐ Proposed (operator, 2026-11-23, in the coordinator's words: line numbers
-show both collapsed and expanded, so expanding never moves text).
+☐ Proposed (operator, 2026-11-23, verbatim): "Care should be taken to
+ensure that expanding an event doesn't move its text around - right now it
+moves because line numbers are displayed when expanded and they are not
+displayed when not expanded. I suggest displaying them in both modes."
 
 - **Always numbered.** Outputs, file contents, pipe text (AFP-AREQ7) and
   diffs show a line-number gutter whether they are clamped or open. A diff

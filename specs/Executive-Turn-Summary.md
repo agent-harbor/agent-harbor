@@ -63,31 +63,33 @@ The operator, 2026-11-23, verbatim:
 
 ## ETS-AREQ1: Four GUI styles
 
-The four levels of the knob get names and, for the first, a new definition:
+The knob has four named styles. They replace the numbered verbosity levels
+outright: nothing of this has shipped, so no old name, number, key or URL
+value is kept or mapped (operator, 2026-11-23: "No need for backwards
+compatibility. We haven't shipped any of this even internally yet").
 
-| Style         | Initial | Was (AFP-AREQ4) | Shows                                                                                                                                                                                                                |
-| ------------- | ------- | --------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Executive** | E       | 0 · Summary     | the user's messages; for a turn that needs the user, its executive summary (ETS-AREQ9) as the turn's last message; for any other turn, its last agent message and its tool work as one line; questions as everywhere |
-| **Compact**   | C       | 1 · Default     | messages; consecutive tool activity coalesced across kinds (below); outputs and thoughts shortened; technical events hidden                                                                                          |
-| **Detailed**  | D       | 2 · Detailed    | every tool call on its own row; longer outputs; thoughts in full; `· N hidden ·` markers                                                                                                                             |
-| **Full**      | F       | 3 · Everything  | technical events inline as quiet rows; full outputs                                                                                                                                                                  |
+| Style         | Initial | Shows                                                                                                                                                                                                                |
+| ------------- | ------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Executive** | E       | the user's messages; for a turn that needs the user, its executive summary (ETS-AREQ9) as the turn's last message; for any other turn, its last agent message and its tool work as one line; questions as everywhere |
+| **Compact**   | C       | messages; consecutive tool activity coalesced across kinds (below); outputs and thoughts shortened; technical events hidden                                                                                          |
+| **Detailed**  | D       | every tool call on its own row; longer outputs; thoughts in full; `· N hidden ·` markers                                                                                                                             |
+| **Full**      | F       | technical events inline as quiet rows; full outputs                                                                                                                                                                  |
 
-- **Default style.** Compact (default; the operator may revise), as level 1
-  was.
-- **Compact and cross-event coalescing.** Level 1 already coalesces a run of
-  one kind (`Read 4 files`) and merges the events of one fact (AFP-AREQ3,
-  AFP-AREQ3b). What it does not do is name a run of _mixed_ kinds: such a run
-  reads `Used 5 tools · Read ×2, Grep, Edit, Bash`. In Compact a mixed run is
+- **Default style.** Compact.
+- **Compact and cross-event coalescing.** The Default level this replaces
+  coalesced a run of one kind (`Read 4 files`) and merged the events of one fact (AFP-AREQ3,
+  AFP-AREQ3b). What it did not do was name a run of _mixed_ kinds: such a run
+  read `Used 5 tools · Read ×2, Grep, Edit, Bash`. In Compact a mixed run is
   titled by its kinds, in the order each kind first appears, with the phrases
-  the old Summary row used (`summary.parts` in
+  of the per-turn work line (`summary.parts` in
   `assets/activity-presentation.json`): `Read 3 files, ran 5 commands,
 searched 2 times`, as Claude Code does. A run is still broken by the
   AFP-AREQ3 rules (a message, a failure, a question, a sub-agent's start, a
-  gap). Nothing else about level 1 changes.
-- **Executive and the old Summary.** Summary's one line per turn
-  (`Worked 2m · read 6 files · ran 4 commands`) survives in Executive as the
+  gap).
+- **The work line.** A turn's work in one line
+  (`Worked 2m · read 6 files · ran 4 commands`) is, in Executive, the
   label of a turn that has no executive summary by design (it did not need
-  the user), and as the work line of the expandable row (ETS-AREQ9).
+  the user), and the work line of the expandable row (ETS-AREQ9).
 - _Observed by:_ a unit test over the presentation table that the four
   styles have these names and initials in this order; a snapshot test over
   each recording (AFP-AREQ6) that at Compact no row reads `Used N tools` and
@@ -131,7 +133,7 @@ selecting the GUI style."
   that the box's bounding box is at least 24 × 24 px and inside the GUI
   segment.
 
-## ETS-AREQ3: Save as default, and the migration from level numbers
+## ETS-AREQ3: Save as default
 
 - **Scope of a change.** As in AFP-AREQ4: a style chosen with the menu or
   the key holds for this session's view until it is closed. The user's
@@ -143,39 +145,20 @@ selecting the GUI style."
   copy under the local key `ah.ui.activity.style` so the page renders before
   the configuration arrives. The item is disabled, with a check, while the
   current style is the saved one.
-- **The setting.** `ui.activity.verbosity` (a number 0–3) is renamed
-  `ui.activity.style` (a name). Its environment layer is the URL parameter
-  `?style=compact` for a page and `AH_UI_ACTIVITY_STYLE` for the TUI.
-- **Migration.**
-  - On first read, a browser holding `ah.ui.activity.verbosity` and no
-    `ah.ui.activity.style` maps `0→executive`, `1→compact`, `2→detailed`,
-    `3→full`, writes the new key, removes the old one, and saves the result
-    to the personal configuration only if it has no `ui.activity.style`.
-  - A level saved as `0` (Summary) is **not** migrated to Executive, which
-    now costs tokens: it becomes `compact`, and the menu shows once
-    `Summary is now Executive, which asks the Manager for a summary at
-the end of each turn that needs you`, with a button to choose it.
-  - The old URL parameter `?verbosity=N` is still read (mapped as above,
-    `0` to `executive` for the page only, since a URL is an explicit
-    choice) and the page rewrites its URL to `?style=…` with
-    `history.replaceState`.
-  - Wherever the state is serialized (stories' args, a test's `data-level`,
-    the TUI's `keys:cycle-verbosity`), the name replaces the number:
-    `data-style="compact"`, `keys:cycle-gui-style` (the old key name stays
-    an alias). The TUI's environment layer `AH_UI_ACTIVITY_VERBOSITY`
-    (`0`–`3`) becomes `AH_UI_ACTIVITY_STYLE` (a name); the old variable is
-    still read, mapped as the URL parameter is.
-- _Observed by:_ unit tests of the mapping for each old value, of the URL
-  rewrite, and that a saved `0` becomes `compact` with the one-time notice;
-  a test that Save as default writes `ui.activity.style` to the personal
-  configuration and nothing else.
+- **Environment layer.** The URL parameter `?style=compact` for a page,
+  `AH_UI_ACTIVITY_STYLE` for the TUI. The state is serialized by name
+  everywhere (`data-style="compact"`, stories' args).
+- _Observed by:_ a test that Save as default writes `ui.activity.style` to
+  the personal configuration and nothing else; a test that `?style=full`
+  opens the page in Full without saving it.
 
 ## ETS-AREQ4: When the manager is asked
 
 The operator: "When the executive style is used, the main manager will be
 told to render an HTML executive summary for the task."
 
-- **The trigger.** A turn that **needs the user** ends (Terms), and the
+- **The trigger.** Confirmed by the operator (2026-11-23): "Only when the
+  turn needs me". A turn that **needs the user** ends (Terms), and the
   user's **effective style** for that session is Executive. The effective
   style is Executive when any of these holds at the moment the turn parks:
   - the saved `ui.activity.style` is `executive`; or
@@ -222,7 +205,8 @@ A new Manager invocation, **Turn executive summary**, with the prompt
 template `manager/Write-Executive-Turn-Summary.md`
 ([Manager-Agent-Invocations.md → Turn executive summary](Manager-Agent-Invocations.md#-turn-executive-summary)).
 
-- **Where it runs.** The main manager owns it. Like the Draft answer, it
+- **Where it runs** (confirmed by the operator, 2026-11-23: "Campaign mgr
+  if any"). The main manager owns it. Like the Draft answer, it
   runs in a short-lived fork, so the writing does not spend the manager's
   context: a fork of the session's **campaign manager** when the session has
   one (it knows the campaign), else a journal-seeded event fork of the
@@ -639,11 +623,14 @@ narrower than 600 px, use Executive`), with add, edit (clause pickers and
 - **The server's view of the rules.** For the trigger of ETS-AREQ4, the
   server counts the user's style as Executive when the saved default is
   Executive, an open view is in Executive, or a rule giving Executive
-  matches the reader hints of ETS-AREQ6, where a clause on a field the hints
-  hold as `unknown` (the viewport and device today, gap G2) counts as
-  matching. So a user with "narrower than 600 px → Executive" finds a
-  summary ready when they pick up their phone, at the cost of summaries for
-  turns they may later read on a desktop (default; the operator may revise).
+  matches the reader hints of ETS-AREQ6. A clause on a field the hints hold
+  as `unknown` (the viewport and device today, gap G2) **does not match**:
+  the cheaper choice, so no summary is written for a rule until a client
+  reports the field. A user with only "narrower than 600 px → Executive"
+  therefore gets a summary written at park time only while a narrow view
+  of theirs is open; for an older turn they use **Write executive
+  summary**. (Default chosen by the spec writer; the operator left it open
+  on 2026-11-23 and may revise it.)
 - **Shown in the control.** When the style comes from a rule, the `[GUI [E]]`
   box carries a small dot in its top-right corner (the brand color, 4 px),
   and its tooltip and accessible name name the rule:
@@ -660,7 +647,8 @@ overridden in this view · Follow rules`.
   `E` with the dot, back to 800 px restores the saved style, and an
   explicit choice of Detailed at 500 px survives a resize until Follow rules;
   a server test that the park of a session whose user has only that rule
-  starts the invocation when no view is open.
+  starts no invocation while no view is open, and starts one while a
+  500 px view is open.
 
 ## ETS-AREQ15: The GUI style settings are personal configuration
 
@@ -690,10 +678,36 @@ of the user's **personal configuration**:
   preferences document as `ui_activity`
   ([REST-Service/API.md → User Preferences](REST-Service/API.md#user-preferences));
   that copy is what the server's trigger (ETS-AREQ4) and the WebUI use
-  there. Keeping a person's file and a hub's copy in step is not automatic
-  (open question 5); the Settings screens offer **Import from my
-  configuration file** and **Export to my configuration file** where both
-  are reachable (a TUI signed in to the hub).
+  there.
+- **Automatic sync** (operator, 2026-11-23: "Sync automatically"). The
+  file and each hub the user is signed in to keep `[ui.activity]` in step,
+  in both directions, without a user action:
+  - **Who syncs.** The user's daemon, or without one any `ah` client signed
+    in to the hub that reads the user layer (the TUI, `ah config`). It
+    pushes local changes with `PUT /api/v1/user/preferences` and pulls the
+    hub's on start, on reconnect, and when the hub reports a change (polled
+    each minute where nothing reports it).
+  - **The unit of conflict is the key.** Each leaf key of `[ui.activity]`
+    syncs on its own (`style`, `executive.trigger`, each
+    `styles.<style>.<key>`), except `style-rules`, which is one key because
+    the order of the rules is its meaning. A removed key is a tombstone,
+    so a reset reaches the other side.
+  - **Last writer wins, per key.** Each write of a key carries
+    `updated_at` (the writer's clock) and the writing device's id; the later
+    `updated_at` wins, then the lower device id. The hub keeps the stamps
+    beside `ui_activity`; the daemon keeps them, and the last synced copy,
+    in its state database, never in the file. A hand edit of the file is
+    found by comparing the file with the last synced copy when it is read
+    or changes, and its keys are stamped with the file's modification time.
+  - **Offline.** Changes on either side wait. The daemon journals local
+    writes and replays them when the hub is reachable; the WebUI writes
+    through the hub as always. A queued write that loses to a later one is
+    not applied, and `ah config --explain` names it for an hour (default).
+  - **Several hubs.** Each hub syncs with the file on its own; the file is
+    the meeting point, so a change made on one hub reaches the others
+    through it.
+  - **Invalid values** (ETS-AREQ16) sync as written and are rejected where
+    they are read, so neither side drops the other's work.
 - **The Settings screens.**
   - WebUI: Settings (`/settings`) → **Personal → GUI styles**, with three
     parts: the default style and the Executive trigger and budget; **GUI
@@ -707,7 +721,11 @@ of the user's **personal configuration**:
 - _Observed by:_ a configuration test that `ui.activity.style` set in a
   workspace or system layer is ignored and explained, and set in the user
   layer is honored; a test that the WebUI Settings page and the TUI dialog
-  write the same TOML for the same choices.
+  write the same TOML for the same choices; sync tests: a change in the
+  file reaches the hub and one on the hub reaches the file; two offline
+  edits of the same key resolve to the later one on both sides; edits of
+  different keys both survive; a reset on one side removes the key on the
+  other.
 
 ## ETS-AREQ16: Each style's collapsing behaviour is user-configurable
 
@@ -886,22 +904,19 @@ gap to close in the spec that owns the signal.
 - **G5, a device inventory.** Push goes to every device token; no spec
   records which devices a user has or which one they hold now.
 
-## Open questions for the operator
+## Decisions (operator, 2026-11-23)
 
-1. **Trigger.** Turns that need the user only (the default), or every turn
-   end while Executive is active?
-2. **Old Summary users.** A saved Summary becomes Compact (with a one-time
-   offer of Executive) so nobody starts paying for summaries silently. Is
-   that right, or should it become Executive?
-3. **Writer.** A fork of the campaign manager when there is one, else of the
-   fleet manager. Did "main manager" mean the fleet manager always?
-4. **Rules and unknown devices.** A rule on the viewport counts as matching
-   on the server while the user's device is unknown (gap G2), so a summary
-   is written in case the user reads on a phone. Accept that cost, or write
-   only for views open in Executive?
-5. **Sync.** A person's configuration file and a multi-user server's copy
-   of `ui.activity` are kept in step only by Import and Export. Should a
-   TUI signed in to a hub sync them automatically?
+The operator answered this spec's open questions:
+
+1. **Trigger:** "Only when the turn needs me" (ETS-AREQ4).
+2. **Compatibility:** "No need for backwards compatibility. We haven't
+   shipped any of this even internally yet". The styles replace the levels
+   with no mapping (ETS-AREQ1, ETS-AREQ3).
+3. **Writer:** "Campaign mgr if any" (ETS-AREQ5).
+4. **Settings sync:** "Sync automatically" (ETS-AREQ15).
+5. **A rule on an unknown device** was left open. The spec takes the
+   cheaper default: such a rule does not match on the server until a
+   client reports the field (ETS-AREQ14). Flagged for the operator.
 
 ## Amendments to other specs
 
