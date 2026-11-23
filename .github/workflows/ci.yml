@@ -191,7 +191,7 @@ jobs:
       - name: Verify the four nFPM formats of each package install the same files
         run: just test-nfpm-format-parity
 
-      - name: Verify agent-harbor and agent-harbor-cli cannot be installed together
+      - name: Verify the nFPM packages' relations, dependency tiers and file ownership
         run: just test-nfpm-package-relations
 
       # No Nix build: the packaging script's attribute mode and the workflow.

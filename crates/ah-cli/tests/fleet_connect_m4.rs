@@ -437,7 +437,6 @@ const INSTALL_TIME_SCRIPTS: &[&str] = &[
 /// The nfpm manifests, which are what decide whether a script runs at all.
 const NFPM_MANIFESTS: &[&str] = &[
     "packaging/nfpm/agent-harbor.yaml",
-    "packaging/nfpm/agent-harbor-cli.yaml",
     "packaging/nfpm/agent-harbor-fs.yaml",
     "packaging/nfpm/agent-harbor-ai-tools.yaml",
 ];
