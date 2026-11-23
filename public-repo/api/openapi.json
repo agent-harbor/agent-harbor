@@ -10496,6 +10496,14 @@
           }
         }
       },
+      "DeclaredCredentialRole": {
+        "type": "string",
+        "description": "Who uses a declared credential (`specs/REST-Service/API.md`\n§\"Extensions\", the credential status's `role`).\n\nAdded within `/api/v1` as an additive field: a server always sends it,\nand an entry without it, from a server that predates it, is a session\ncredential ([`Default`]), so a client of this crate reads such an answer\nunchanged.",
+        "enum": [
+          "session",
+          "executor"
+        ]
+      },
       "DeclaredCredentialState": {
         "type": "string",
         "description": "Where a declared credential stands in the vault.",
@@ -10508,9 +10516,10 @@
       },
       "DeclaredCredentialStatus": {
         "type": "object",
-        "description": "One `[[credentials]]` entry of the manifest and its state in the vault.\nCarries no secret and nothing derived from one.",
+        "description": "One `[[credentials]]` or `[[executor_credentials]]` entry of the manifest\nand its state in the vault. Carries no secret and nothing derived from\none.",
         "required": [
           "name",
+          "role",
           "kind",
           "state"
         ],
@@ -10543,6 +10552,10 @@
                 "description": "Present when the matched entry is an OAuth bundle."
               }
             ]
+          },
+          "role": {
+            "$ref": "#/components/schemas/DeclaredCredentialRole",
+            "description": "Which table declares it. Always sent; absent from an older server's\nanswer, which then reads as [`DeclaredCredentialRole::Session`]."
           },
           "service": {
             "type": [
@@ -12722,7 +12735,7 @@
             "items": {
               "$ref": "#/components/schemas/DeclaredCredentialStatus"
             },
-            "description": "Each declared credential, in manifest order."
+            "description": "Each declared credential: the session credentials, then the\nexecutor credentials, each in manifest order."
           },
           "name": {
             "type": "string",

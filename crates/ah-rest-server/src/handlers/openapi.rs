@@ -390,6 +390,7 @@ use utoipa::OpenApi;
             ah_rest_api_contract::connector_catalog::ExtensionCategoryCatalogResponse,
             ah_rest_api_contract::connector_catalog::CredentialVaultState,
             ah_rest_api_contract::connector_catalog::DeclaredCredentialState,
+            ah_rest_api_contract::connector_catalog::DeclaredCredentialRole,
             ah_rest_api_contract::connector_catalog::CredentialOAuthStatus,
             ah_rest_api_contract::connector_catalog::DeclaredCredentialStatus,
             ah_rest_api_contract::connector_catalog::ExtensionCredentialStatusResponse,

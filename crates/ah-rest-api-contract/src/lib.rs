@@ -506,6 +506,7 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             connector_catalog::ExtensionCategoryCatalogResponse,
             connector_catalog::CredentialVaultState,
             connector_catalog::DeclaredCredentialState,
+            connector_catalog::DeclaredCredentialRole,
             connector_catalog::CredentialOAuthStatus,
             connector_catalog::DeclaredCredentialStatus,
             connector_catalog::ExtensionCredentialStatusResponse,
