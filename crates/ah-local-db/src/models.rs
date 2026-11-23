@@ -3346,18 +3346,15 @@ impl SessionStore {
         // that any concurrent commit invalidates: promoting it to a writer
         // then fails at once with `SQLITE_BUSY` / `SQLITE_BUSY_SNAPSHOT`, which
         // no busy timeout waits out, and `DELETE /api/v1/sessions/{id}`
-        // answered 500. This no-op write takes the writer lock up front, so the
-        // delete waits its turn instead (on PostgreSQL it is the row lock that
-        // serializes the delete against a concurrent update of the session).
+        // answered 500. This statement matches no row (`WHERE 1 = 0`), as
+        // `PolicyDecisionLogStore::lock_chain_on` does, yet SQLite takes the
+        // writer lock for it, so the delete waits its turn. On PostgreSQL it
+        // locks nothing: the `DELETE` below takes the row lock.
         let lock_sql = portable_conn(
             tx.as_mut(),
-            "UPDATE sessions SET status = status WHERE id = ? AND CAST(org_id AS TEXT) = ?",
+            "UPDATE sessions SET status = status WHERE 1 = 0",
         );
-        sqlx::query(&lock_sql)
-            .bind(session_id)
-            .bind(self.tenant.org_id().as_str())
-            .execute(tx.as_mut())
-            .await?;
+        sqlx::query(&lock_sql).execute(tx.as_mut()).await?;
         crate::hosted_executor_assignments::end_session_in_tx(
             &mut tx,
             session_id,

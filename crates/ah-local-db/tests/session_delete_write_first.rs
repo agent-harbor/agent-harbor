@@ -99,6 +99,7 @@ async fn delete_beside_a_writer(
         .await
         .expect("take the SQLite writer lock");
     let store = SessionStore::new(db.pool(), tenant);
+    let started = std::time::Instant::now();
     let delete = store.delete(session_id);
     let release_writer = async {
         tokio::time::sleep(std::time::Duration::from_millis(150)).await;
@@ -108,6 +109,13 @@ async fn delete_beside_a_writer(
             .expect("release the writer lock");
     };
     let (deleted, ()) = tokio::join!(delete, release_writer);
+    // A delete that answered before the writer committed did not wait, so the
+    // interleaving this test forces did not happen.
+    assert!(
+        deleted.is_err() || started.elapsed() >= std::time::Duration::from_millis(150),
+        "the delete answered at {:?}, before the writer lock was released",
+        started.elapsed()
+    );
     deleted
 }
 
