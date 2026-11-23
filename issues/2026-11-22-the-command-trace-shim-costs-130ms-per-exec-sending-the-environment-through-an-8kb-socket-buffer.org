@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: resolved -- premise withdrawn 2026-11-23 (the cost is about 2 ms, not 130 ms)
   :recorded: 2026-11-22
   :observed_in: agent-harbor =anti-halting-channel= on m4 (macOS 15.5, 16 cores), fleet pin agent-harbor-cli-0.6.17
   :area: crates/ah-command-trace-client/src/lib.rs, crates/ah-command-trace-client/src/io_trait.rs
@@ -167,3 +167,83 @@
   - =sysctl=: =net.local.stream.sendspace= = 8192,
     =kern.ipc.maxsockbuf= = 8388608.
   - Environment measured: =env | wc -c= = 187575, =env | wc -l= = 777.
+
+* 2026-11-23: the 130 ms premise is withdrawn; the real cost is about 2 ms
+
+  The figures in "Observed" and "Root cause" above are withdrawn, and
+  with them this issue's title. They came from wall clock, and from a
+  counter that summed voluntary and involuntary context switches, on a
+  host whose own spawn latency moves by a factor of five. The decisive
+  omission is in the second table of "Root cause": it has rows for a
+  full environment traced, a small environment traced and a small
+  environment untraced, but none for a *full environment untraced*.
+  Filling that cell removes the effect entirely.
+
+  Re-measured with the arms interleaved, the counters split, and the
+  same 187 KB environment throughout (=RUSAGE_CHILDREN=, n=15x3):
+
+  | arm, 187 KB environment              | vol. switches/exec |
+  |--------------------------------------+--------------------|
+  | shim 0.6.17 loaded, recorder running |                 24 |
+  | this tree's shim, recorder running   |                 24 |
+  | no shim at all                       |                 24 |
+
+  The three are indistinguishable, so none of those switches is
+  tracing. They are the kernel's own cost of =exec=ing with a large
+  environment: the same measurement with a 27 KB environment gives 4 in
+  all three arms. The "about 125 extra voluntary context switches" of
+  the original report was those baseline switches plus roughly 100
+  *involuntary* preemptions, which track the host's load.
+
+  Wall clock is not usable on this host. Over three interleaved rounds
+  of 20 =fork=+=exec=+=wait= of a no-op, the *unshimmed* arm cost
+  330 ms, 995 ms and 1650 ms per spawn -- a five-fold spread, and in one
+  round slower than every shimmed arm.
+
+  The per-fork recorder connection =my_fork= opens for a multithreaded
+  parent (=connection_for_forked_child=, bounded at 2 s) also costs
+  nothing measurable while the recorder is responsive: the forking
+  parent's own voluntary switches are 2.0 per fork with the shim and 2.0
+  without it (=RUSAGE_SELF=, threaded parent, n=20x3).
+
+  What tracing does cost can be timed inside the traced process from its
+  own log stamps -- "Shim Ready state established" to "Command trace
+  client initialized (self-reported)" -- which brackets the connect, the
+  handshake and the whole =CommandStart= and excludes host spawn
+  latency. With a 187 KB environment, the two shims interleaved, n=40
+  each:
+
+  | shim                        | mean | p50  | p90   | max   |
+  |-----------------------------+------+------+-------+-------|
+  | 0.6.17 (8 KiB send buffer)  | 5.46 | 2.26 | 16.53 | 39.14 |
+  | this tree (1 MiB, 0c2a60a669)| 4.95 | 2.07 | 12.28 | 22.75 |
+
+  (milliseconds). So a traced process start costs about 2 ms at the
+  median and about 5 ms at the mean -- not 130 ms -- and the send-buffer
+  sizing does not measurably change it. 0c2a60a669 is retained for the
+  reason 91d0f95fc8 already gives, and that withdrawal stands.
+
+  Why the 8 KiB buffer costs nothing here, although it demonstrably can:
+  while the recorder drains promptly the writes never wait. 187 KB
+  through the default buffer is about 23 sequential writes taking about
+  2 ms in total, some 95 us each. The pathology needs a reader that
+  stops reading, which the socket-level test manufactures deliberately
+  -- with a receiver stalled 3 s, one 187 KB send blocks for the whole
+  3050 ms and costs 22 voluntary switches, and with =SO_SNDBUF= at 1 MiB
+  it returns in 0.1 ms with none. Pinning the *receiver* to 8 KiB
+  changes nothing, which confirms it is the sender's buffer that bounds
+  the write. That makes the sizing insurance against a stalled or
+  oversubscribed recorder, which is a real failure mode, rather than a
+  per-=exec= saving.
+
+  Operationally: the slow gates that prompted this issue are the host,
+  not the shim. m4 was at load 131 on 16 cores with 2046 processes and
+  about 56 MB of free RAM while these numbers were taken, where an
+  unshimmed no-op spawn costs 650--1650 ms. At about 2 ms per process
+  start, tracing is a fraction of a percent of a multi-hour gate.
+
+  Harness (session scratchpad): =sndbuf-truth.py= (the socket-level
+  table), =execbench.c= and =ab701-bigenv.sh= (the three-arm counter
+  A/B), =forkbench.c= and =forkab.sh= (the parent-side threaded fork
+  A/B), =selfreport2.sh= (the in-process distribution). Claude Code
+  measurements on macOS 15.5 (Darwin 25.5.0), shim 0.6.17.
