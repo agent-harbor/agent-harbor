@@ -29,7 +29,7 @@ import { HamburgerMenu } from '../../components/layout/HamburgerMenu';
 import { PageWorkspaceSwitcher } from '../../components/layout/PageWorkspaceSwitcher';
 import { StatusBarInbox } from '../../components/common/InboxNavigation';
 import { Markdown } from '../../components/markdown/Markdown';
-import { orgToMarkdown } from '../../lib/org-to-markdown';
+import { orgToMarkdown, prepareProse } from '../../lib/org-to-markdown';
 import {
   AREQ_SORTS,
   ISSUE_SORTS,
@@ -173,7 +173,7 @@ function IssueDetailView(props: { issue: WorkspaceIssueDetail }): JSX.Element {
       </header>
       <div class="border-t border-bdr-subtle pt-3">
         <Markdown
-          source={orgToMarkdown(props.issue.text, { title: false })}
+          source={prepareProse(orgToMarkdown(props.issue.text, { title: false }))}
           class="text-sm"
           testId="workspace-index-issue-text"
         />
@@ -207,7 +207,10 @@ function AreqDetailView(props: { areq: WorkspaceAreqDetail }): JSX.Element {
       </header>
 
       <section class="rounded border border-bdr-subtle bg-surface-card p-3">
-        <Markdown source={props.areq.text || '_No text under the heading._'} class="text-sm" />
+        <Markdown
+          source={prepareProse(props.areq.text) || '_No text under the heading._'}
+          class="text-sm"
+        />
       </section>
 
       <section class="flex flex-col gap-1.5">
@@ -263,7 +266,7 @@ function AreqDetailView(props: { areq: WorkspaceAreqDetail }): JSX.Element {
           <span class="font-mono text-muted">(line {props.areq.section.startLine})</span>
         </summary>
         <div class="border-t border-bdr-subtle px-3 py-2">
-          <Markdown source={props.areq.section.text} class="text-sm" />
+          <Markdown source={prepareProse(props.areq.section.text)} class="text-sm" />
           <Show when={props.areq.section.truncated}>
             <p class="mt-2 text-xs text-muted">The section continues in the spec file.</p>
           </Show>
@@ -405,7 +408,10 @@ export function WorkspaceIndexPageView(props: { vm: WorkspaceIndexPageVM }): JSX
           </For>
         </div>
 
-        <label class="ml-auto flex items-center gap-1.5 text-[11px] text-muted">
+        <span class="ml-auto font-mono text-[11px] tabular-nums text-muted" aria-live="polite">
+          {shown()} of {total()}
+        </span>
+        <label class="flex items-center gap-1.5 text-[11px] text-muted">
           Sort
           <Show
             when={vm.tab() === 'issues'}
@@ -495,7 +501,7 @@ export function WorkspaceIndexPageView(props: { vm: WorkspaceIndexPageVM }): JSX
         >
           <Switch
             fallback={
-              <p class="py-10 text-center text-xs text-muted">
+              <p class="py-10 text-center text-xs text-muted" hidden={!!vm.error()}>
                 Select {vm.tab() === 'issues' ? 'an issue' : 'an AREQ'}, or move with j and k.
               </p>
             }

@@ -131,3 +131,35 @@ export function orgToMarkdown(org: string, options: OrgToMarkdownOptions = {}): 
     .replace(/\n{3,}/g, '\n\n')
     .trim();
 }
+
+const BLOCK_START = /^\s*([-*+]\s|\d+[.)]\s|#{1,6}\s|>|\||```|<!--|\[\^)/;
+
+/**
+ * Prepare spec or issue prose for the renderer, which keeps every newline: a
+ * hard-wrapped paragraph is joined into one line (fences, lists, tables,
+ * headings and quotes keep their lines; a list item's wrapped continuation
+ * joins its item), and a link to a relative path (another spec file, which the
+ * page cannot open) becomes its text.
+ */
+export function prepareProse(markdown: string): string {
+  const out: string[] = [];
+  let fence = false;
+  for (const line of markdown.split('\n')) {
+    const fenceLine = line.trimStart().startsWith('```');
+    const previous = out.length ? out[out.length - 1]! : '';
+    const joinable =
+      !fence &&
+      !fenceLine &&
+      line.trim() !== '' &&
+      previous.trim() !== '' &&
+      !BLOCK_START.test(line) &&
+      !/^\s*(```|\||#{1,6}\s)/.test(previous) &&
+      !/ {2}$/.test(previous);
+    if (joinable) out[out.length - 1] = `${previous.trimEnd()} ${line.trim()}`;
+    else out.push(line);
+    if (fenceLine) fence = !fence;
+  }
+  return out
+    .join('\n')
+    .replace(/(?<!!)\[([^\]]+)\]\((?!https?:|mailto:|#)[^)\s]+\)/g, (_m, text: string) => text);
+}

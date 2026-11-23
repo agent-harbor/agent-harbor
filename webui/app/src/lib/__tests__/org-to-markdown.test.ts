@@ -10,7 +10,7 @@
 
 import { describe, expect, it } from 'vitest';
 
-import { orgToMarkdown } from '../org-to-markdown';
+import { orgToMarkdown, prepareProse } from '../org-to-markdown';
 import { AGENT_HARBOR_INDEX } from '../../stories/fixtures/workspace-index';
 
 const ISSUE = `#+TITLE: A reviewer exits =nonzero= and the run waits
@@ -71,5 +71,21 @@ describe('orgToMarkdown', () => {
       expect(md).toContain('## Issue');
       expect(md).not.toContain(':PROPERTIES:');
     }
+  });
+});
+
+describe('prepareProse', () => {
+  it('joins hard-wrapped paragraphs and list continuations, and keeps blocks', () => {
+    const md =
+      'One line\nwraps here.\n\n- item one\n  continues\n- item two\n\n```\na\nb\n```\n| x |\n| y |';
+    expect(prepareProse(md)).toBe(
+      'One line wraps here.\n\n- item one continues\n- item two\n\n```\na\nb\n```\n| x |\n| y |',
+    );
+  });
+
+  it('keeps web links and turns relative spec links into their text', () => {
+    expect(prepareProse('See [Spec](Other.md#x) and [site](https://example.com).')).toBe(
+      'See Spec and [site](https://example.com).',
+    );
   });
 });

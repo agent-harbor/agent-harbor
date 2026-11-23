@@ -193,7 +193,7 @@ export const WorkspaceSwitcher = (props: WorkspaceSwitcherProps) => {
 
         <div
           class={`popup-surface absolute left-0 top-full z-50 mt-1 overflow-hidden ${
-            props.loadIndexSummary ? 'w-[22rem] max-w-[calc(100vw-1rem)]' : 'w-64'
+            props.loadIndexSummary ? 'w-[24rem] max-w-[calc(100vw-1rem)]' : 'w-64'
           }`}
           role="dialog"
           aria-label="Select workspace"
@@ -233,15 +233,16 @@ export const WorkspaceSwitcher = (props: WorkspaceSwitcherProps) => {
                       {/* Name and repo count */}
                       <div class="min-w-0 flex-1">
                         <div class="truncate font-mono text-sm font-medium">{workspace.name}</div>
-                        <div class="text-xs text-muted">{formatRepoCount(workspace.repoCount)}</div>
+                        <div class="flex items-center gap-1.5 text-xs text-muted">
+                          {formatRepoCount(workspace.repoCount)}
+                          {/* Default badge, beside the repository count so the name keeps its width */}
+                          <Show when={workspace.isDefault}>
+                            <span class="shrink-0 rounded bg-brand-primary/10 px-1 text-[10px] font-medium leading-4 text-brand-primary">
+                              default
+                            </span>
+                          </Show>
+                        </div>
                       </div>
-
-                      {/* Default badge */}
-                      <Show when={workspace.isDefault}>
-                        <span class="shrink-0 rounded bg-brand-primary/10 px-1.5 py-0.5 text-[10px] font-medium text-brand-primary">
-                          default
-                        </span>
-                      </Show>
 
                       {/* Current indicator */}
                       <Show when={isCurrent()}>

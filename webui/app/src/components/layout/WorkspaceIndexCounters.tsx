@@ -93,8 +93,8 @@ export function WorkspaceIndexCounters(props: WorkspaceIndexCountersProps): JSX.
           aria-label="Loading counts"
           data-testid="workspace-counters-loading"
         >
-          <span class="h-6 w-11 animate-pulse rounded bg-surface-hover" />
-          <span class="h-6 w-11 animate-pulse rounded bg-surface-hover" />
+          <span class="h-6 w-11 animate-pulse rounded border border-bdr-subtle bg-surface-hover" />
+          <span class="h-6 w-11 animate-pulse rounded border border-bdr-subtle bg-surface-hover" />
         </span>
       </Match>
       <Match when={props.state?.kind === 'ready' && props.state}>
