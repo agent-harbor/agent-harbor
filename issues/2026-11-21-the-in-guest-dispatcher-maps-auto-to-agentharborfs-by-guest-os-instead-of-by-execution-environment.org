@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open (fix planned: devcontainer and host rules in WA3g, VM-guest rules in WA3m, both in milestones/2026-10-06-Workspace-and-Execution-Profiles.milestones.org; filed with the G6 v5 approval of Zahary Karadjov, 2026-11-21)
+  :status: open (fix planned: devcontainer and host rules in WA3g, VM-guest rules per OS in WA3m.Linux, WA3m.Windows and WA3m.macOS, all in milestones/2026-10-06-Workspace-and-Execution-Profiles.milestones.org; filed with the G6 v5 approval, 2026-11-21)
   :recorded: 2026-11-21
   :observed_in: source read at agent-harbor @ origin/agents 2df97e48e4b1; unchanged at 777ceebd36ef
   :area: crates/ah-cli/src/server/in_vm_local_services.rs (parse_agentharborfs_request, in_vm_default_agentharborfs_mode)

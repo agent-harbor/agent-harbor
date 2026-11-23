@@ -4856,6 +4856,18 @@ test-collect-windows-artifacts:
 test-collect-electron-artifacts:
     @python3 "{{root-dir}}/tests/collect_electron_artifacts_test.py"
 
+# Refuse a repository input that is not one package file per format, name,
+# version and architecture, or that holds a package no packaging/nfpm/*.yaml
+# declares (PKG-AREQ10, BPP-M2p). release.yml's build-and-upload-repos runs it
+# after check-repo-package-versions.sh, before any repository is built.
+check-repo-package-names dir="dist/packages":
+    python3 -I "{{root-dir}}/scripts/check-repo-package-names.py" "{{dir}}"
+
+# Validate the package-name guard against real nFPM packages in all four
+# formats and decoys of electron-builder's agent-harbor-gui_* files (BPP-M2p).
+test-release-repo-package-names:
+    @python3 "{{root-dir}}/tests/release_repo_package_names_test.py"
+
 # Validate that Nix bundler packages never reach the APT/YUM input and that a
 # repository is only built from the release's own package files.
 test-release-linux-repo-packages:
@@ -5032,6 +5044,14 @@ test-nfpm-format-parity:
 # the real apt, dnf, pacman and apk in containers (needs docker).
 test-nfpm-package-relations:
     @python3 "{{root-dir}}/tests/nfpm_package_relations_test.py"
+
+# Validate the agent-harbor package's desktop integration (BPP-M2p): icons,
+# /usr/bin/agent-harbor-gui, the desktop entry, the AppArmor profile and the
+# RPM %posttrans in all four formats; with AH_NFPM_DESKTOP_CONTAINER_TEST=1,
+# real apt and dnf installs (chrome-sandbox mode, the stale electron-builder
+# profile, the launcher across an upgrade from electron-builder's package).
+test-nfpm-desktop-integration:
+    @python3 "{{root-dir}}/tests/nfpm_desktop_integration_test.py"
 
 # Validate that every published ah (the nFPM packages' and the portable and
 # musl tarballs') follows AH_BUILD_CHANNEL, that release.yml builds them
@@ -5343,11 +5363,17 @@ test-reap-orphan-test-binaries:
 # nothing, and held artifacts, a live session's units and everything outside
 # the root survive. Both deleting sweeps also run through the lsof holder
 # backend macOS uses (AH_CARGO_TARGET_HOLDERS=lsof) and with their age rules.
+# Then the run bound of the two deleting scripts (CTL-AREQ11): a sweep, or a
+# unit prune holding a profile's .cargo-lock, that hangs (reproduced: a
+# subshell deadlocked on its own pipe, as on m3 in 2026-11) is stopped by
+# --max-run-seconds and releases its locks, and a lock held past its holder's
+# bound is reported, never broken; on macOS as well as Linux.
 # Last, the scheduled entry point over a whole root, and its flake package
 # outside the dev shell (`nix build .#cargo-target-prune`).
 test-sweep-cargo-target:
     @bash "{{root-dir}}/tests/sweep-cargo-target-test"
     @bash "{{root-dir}}/tests/sweep-cargo-target-lru-test"
+    @bash "{{root-dir}}/tests/cargo-target-run-bound-test"
     @bash "{{root-dir}}/tests/prune-cargo-target-units-test"
     @bash "{{root-dir}}/tests/prune-cargo-target-root-test"
 
@@ -8643,7 +8669,8 @@ verify-electron-linux-appimage-runtime arch:
       "{{root-dir}}/electron-app/release/$(node -p "require('{{root-dir}}/electron-app/package.json').version")" \
       --toolset "$(readlink -f "{{appimage-toolset-link}}")" --arch "{{arch}}"
 
-# Build Electron app for all Linux targets (AppImage, .deb, .rpm)
+# Build the Electron app's Linux AppImage for both architectures, its only Linux
+# target (BPP-M2p: the nFPM agent-harbor package is the .deb/.rpm/Arch/.apk)
 # Includes building CLI binaries for both architectures
 # Output: electron-app/release/<version>/
 # The tools electron-builder 26 would otherwise download, which are dynamically
@@ -8654,19 +8681,7 @@ build-electron-linux: electron-build-webui stage-ah-lib-runtime build-cli-linux 
     cd electron-app && {{electron-builder-linux-env}} yarn electron-builder --publish never --linux
     just verify-electron-linux-appimage-runtime x64
     just verify-electron-linux-appimage-runtime arm64
-    @echo "Linux packages built in electron-app/release/"
-
-# Build Electron .deb package only (includes CLI binary build)
-build-electron-linux-deb: electron-build-webui stage-ah-lib-runtime build-cli-linux build-appimage-toolset
-    @echo "Building Electron .deb package..."
-    cd electron-app && {{electron-builder-linux-env}} yarn electron-builder --publish never --linux deb
-    @echo ".deb package built in electron-app/release/"
-
-# Build Electron .rpm package only (includes CLI binary build)
-build-electron-linux-rpm: electron-build-webui stage-ah-lib-runtime build-cli-linux build-appimage-toolset
-    @echo "Building Electron .rpm package..."
-    cd electron-app && {{electron-builder-linux-env}} yarn electron-builder --publish never --linux rpm
-    @echo ".rpm package built in electron-app/release/"
+    @echo "Linux AppImages built in electron-app/release/"
 
 # Build Electron AppImage only (includes CLI binary build)
 build-electron-linux-appimage: electron-build-webui stage-ah-lib-runtime build-cli-linux build-appimage-toolset
@@ -8675,7 +8690,7 @@ build-electron-linux-appimage: electron-build-webui stage-ah-lib-runtime build-c
     just verify-electron-linux-appimage-runtime {{host-electron-arch}}
     @echo "AppImage built in electron-app/release/"
 
-# Build Electron for Linux x64 (AppImage, .deb, .rpm)
+# Build Electron for Linux x64 (the AppImage, and the linux-unpacked tree the nFPM agent-harbor carries)
 # The tools electron-builder 26 would otherwise download, which are dynamically
 # linked and do not run on NixOS, come from the dev shell or our toolset
 # instead (see `electron-builder-linux-env` above).
@@ -8692,7 +8707,7 @@ build-electron-linux-appimage: electron-build-webui stage-ah-lib-runtime build-c
 # Background Process is staged alone from its portable Nix output. Build the
 # glibc binaries with `just build-cli-linux-x64` when you need them.
 build-electron-linux-x64: electron-build-webui stage-ah-lib-runtime build-appimage-toolset
-    @echo "Building Electron app for Linux x64 (AppImage, deb, rpm)..."
+    @echo "Building Electron app for Linux x64 (AppImage)..."
     bash "{{root-dir}}/scripts/stage-linux-cli-binaries.sh" x64 --background-only
     @echo "Staging the portable musl-static CLI binaries for the Electron bundle..."
     just stage-electron-linux-portable-cli-x64
@@ -8703,7 +8718,7 @@ build-electron-linux-x64: electron-build-webui stage-ah-lib-runtime build-appima
     cd electron-app && yarn generate-build-info && yarn build:dev
     # Explicit formats keep CLI architecture selection authoritative; a bare
     # --linux lets the YAML target list re-add every configured architecture.
-    cd electron-app && {{electron-builder-linux-env}} yarn electron-builder --publish never --linux AppImage deb rpm --x64
+    cd electron-app && {{electron-builder-linux-env}} yarn electron-builder --publish never --linux AppImage --x64
     just verify-electron-linux-appimage-runtime x64
     @echo "Linux x64 packages built in electron-app/release/"
 
@@ -8743,18 +8758,18 @@ verify-unified-electron-app manifest dist="dist":
 test-electron-linux-app-artifact:
     @python3 "{{root-dir}}/tests/electron_linux_app_artifact_test.py"
 
-# Build Electron for Linux arm64 (AppImage, .deb, .rpm)
+# Build Electron for Linux arm64 (the AppImage)
 # The tools electron-builder 26 would otherwise download, which are dynamically
 # linked and do not run on NixOS, come from the dev shell or our toolset
 # instead (see `electron-builder-linux-env` above).
 build-electron-linux-arm64: electron-build-webui stage-ah-lib-runtime build-cli-linux-arm64 build-appimage-toolset
-    @echo "Building Electron app for Linux arm64 (AppImage, deb, rpm)..."
+    @echo "Building Electron app for Linux arm64 (AppImage)..."
     @echo "Compiling Electron main process and preload scripts..."
     # build:dev is the complete build every release target runs: the shared
     # libraries first (the main process bundles @agent-harbor/webui-shared), then
     # the main process, both preloads and the onboarding and Health renderers.
     cd electron-app && yarn generate-build-info && yarn build:dev
-    cd electron-app && {{electron-builder-linux-env}} yarn electron-builder --publish never --linux AppImage deb rpm --arm64
+    cd electron-app && {{electron-builder-linux-env}} yarn electron-builder --publish never --linux AppImage --arm64
     just verify-electron-linux-appimage-runtime arm64
     @echo "Linux arm64 packages built in electron-app/release/"
 
@@ -8768,7 +8783,7 @@ build-electron-linux-skip-cli: electron-build-webui stage-ah-lib-runtime build-a
     cd electron-app && {{electron-builder-linux-env}} yarn electron-builder --publish never --linux
     just verify-electron-linux-appimage-runtime x64
     just verify-electron-linux-appimage-runtime arm64
-    @echo "Linux packages built in electron-app/release/"
+    @echo "Linux AppImages built in electron-app/release/"
 
 # Verify Electron Linux packages install and run correctly
 # Usage: just verify-electron-linux [path-to-package]
@@ -8776,11 +8791,11 @@ build-electron-linux-skip-cli: electron-build-webui stage-ah-lib-runtime build-a
 verify-electron-linux path="":
     ./scripts/verify-electron-linux.sh "{{path}}"
 
-# Verify Electron .deb specifically
+# Install and start the nFPM agent-harbor .deb (with its components) in Ubuntu 24.04
 verify-electron-deb path="":
     ./scripts/verify-electron-linux.sh --deb "{{path}}"
 
-# Verify Electron .rpm specifically
+# Install and start the nFPM agent-harbor .rpm (with its components) in Fedora 40
 verify-electron-rpm path="":
     ./scripts/verify-electron-linux.sh --rpm "{{path}}"
 

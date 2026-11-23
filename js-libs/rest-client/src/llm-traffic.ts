@@ -84,6 +84,28 @@ export interface LlmTrafficExchangeSummary {
   promptDelta?: LlmTrafficPromptDelta;
   /** The API-equivalent cost (USD) of the exchange's usage; absent when unpriced. */
   costUsd?: number;
+  /**
+   * `costUsd` by token category at the price table's rates, and the cost
+   * without the provider's prompt cache (LTV-AREQ10); absent when unpriced.
+   */
+  costBreakdown?: LlmTrafficExchangeCost;
+}
+
+/** One token category of an exchange's cost: tokens × rate (USD per million tokens). */
+export interface LlmTrafficCostLine {
+  tokens: number;
+  usdPerMtok: number;
+  usd: number;
+}
+
+/** An exchange's cost by category (`ah-llm-traffic`'s `ExchangeCost`). */
+export interface LlmTrafficExchangeCost {
+  uncachedInput: LlmTrafficCostLine;
+  cacheRead: LlmTrafficCostLine;
+  cacheWrite: LlmTrafficCostLine;
+  output: LlmTrafficCostLine;
+  /** Every prompt token at the uncached input rate, plus the output. */
+  withoutCacheUsd: number;
 }
 
 /**

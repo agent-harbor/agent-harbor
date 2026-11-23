@@ -345,6 +345,7 @@ function seed(now: number) {
       status: 'completed',
       inbox: 0,
       agent: 'claude',
+      lastActivityAt: '2026-11-18T10:05:00Z',
     },
     {
       id: 'sess-flaky-ci',
@@ -352,6 +353,7 @@ function seed(now: number) {
       status: 'completed',
       inbox: 0,
       agent: 'codex',
+      lastActivityAt: '2026-11-05T15:30:00Z',
     },
     {
       id: 'sess-docs-tour',
@@ -359,6 +361,7 @@ function seed(now: number) {
       status: 'cancelled',
       inbox: 0,
       agent: 'claude',
+      lastActivityAt: '2026-10-12T09:00:00Z',
     },
   ];
   return { conversations, initiatives, sessions };

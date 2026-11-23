@@ -1001,6 +1001,8 @@ export type {
   LlmTrafficBodies,
   LlmTrafficCapNotice,
   LlmTrafficConversation,
+  LlmTrafficCostLine,
+  LlmTrafficExchangeCost,
   LlmTrafficExchangeDetail,
   LlmTrafficExchangeSummary,
   LlmTrafficExportFormat,

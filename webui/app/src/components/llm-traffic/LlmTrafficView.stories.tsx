@@ -7,7 +7,9 @@
  * stacked) and a wide one (1100 px, side by side), over a recorded run served
  * by the stand-ins; and the states a recording cannot show, derived from it
  * (`traffic-scenarios.ts`): an overloaded call and its retry, a partial call,
- * a 500 KB request body, and a live session.
+ * a 500 KB request body, a live session, and the provider's prompt cache at
+ * work (LTV-AREQ10: the stacked prompt bars, the savings, the Cost section,
+ * the cached-prefix divider).
  */
 
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
@@ -32,6 +34,7 @@ import {
   withLargeBody,
   withOverloadedCall,
   withPartialCall,
+  withProviderCache,
   type TrafficScenario,
 } from './traffic-scenarios';
 
@@ -168,6 +171,38 @@ export const LargeBody500Kb: Story = {
   render: args => (
     <RecordedScenario scenario={args.scenario} initial={CLAUDE_CODE_ALL_EVENTS}>
       {recording => view(recording, 1100, t => withLargeBody(t), { selected: largeId })}
+    </RecordedScenario>
+  ),
+};
+
+const lastMainId = (t: TrafficScenario) => {
+  const main = t.list.threads.find(thread => thread.kind === 'main')?.id;
+  return [...t.list.exchanges]
+    .filter(s => s.threadId === main && s.inference)
+    .sort((a, b) => (b.startedAtMs ?? 0) - (a.startedAtMs ?? 0))[0]?.id;
+};
+
+/**
+ * Anthropic's prompt cache (a recording given realistic cache usage): stacked
+ * prompt bars (read, write, uncached), the savings in the footer, and on the
+ * selected exchange the Cost section (Timing) and the cached prefix
+ * (Conversation).
+ */
+export const ProviderCacheAnthropic: Story = {
+  ...scenarioPicker(CLAUDE_CODE_ALL_EVENTS),
+  render: args => (
+    <RecordedScenario scenario={args.scenario} initial={CLAUDE_CODE_ALL_EVENTS}>
+      {recording => view(recording, 1100, withProviderCache, { selected: lastMainId })}
+    </RecordedScenario>
+  ),
+};
+
+/** OpenAI's prompt cache: the leading `cached_tokens` of each prompt, no writes. */
+export const ProviderCacheOpenAI: Story = {
+  ...scenarioPicker(CODEX_ALL_EVENTS),
+  render: args => (
+    <RecordedScenario scenario={args.scenario} initial={CODEX_ALL_EVENTS}>
+      {recording => view(recording, 1100, withProviderCache, { selected: lastMainId })}
     </RecordedScenario>
   ),
 };

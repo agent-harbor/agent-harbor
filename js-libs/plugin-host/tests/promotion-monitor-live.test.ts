@@ -21,8 +21,9 @@
  *    computed for it (the capture's `index.json` `expected`, not this plugin's
  *    output), in promotion-status's urgency order, and every pull request it
  *    names as an `https` link with `data-ah-action="open-pr:<repo>"`; the
- *    frame carries `span: "row"`; the Session column shows "—" (the plugin
- *    has no read of the session list yet: PMON-M3's blocker);
+ *    frame carries `span: "row"`; the Session column shows "—" (this test's
+ *    core answers the monitor's `sessions/query` that it has no session
+ *    source, so owners are unknown);
  * 2. the plugin schedules its next read 10 min out (the header's
  *    `next <time datetime>`, which the poller's armed delay sets);
  * 3. a `plugin/options` line setting `refresh-interval = "1m"` reschedules it
@@ -37,7 +38,17 @@
  *    date, so the branch age decides at the default 6 h; none for the 35
  *    stale-stabilising rows, whose owners are unknown); `pr-red-quiet = "1m"`
  *    raises every pr-red repository's item and `pr-red-quiet = "365d"`
- *    retracts exactly those, with an `inbox/retract` line each, no new read.
+ *    retracts exactly those, with an `inbox/retract` line each, no new read;
+ * 5. (PMON-M3, "promotion-monitor owning sessions from the live host") the
+ *    monitor reads its tenant's running sessions through the `sessions.read`
+ *    capability: the host writes a `sessions/query` line tagged with the
+ *    tenant, which the test answers as the core would (`sessions/result`);
+ *    the owning session's row links it and says it awaits input, one
+ *    `awaiting-input` item is raised for it, and every stale-stabilising
+ *    repository no running session owns raises its `stale-stabilising` item
+ *    (all of promotion-status's stale-stabilising repositories but the owned
+ *    one); a refused read keeps the rows and those items, and a later read in
+ *    which the session no longer awaits input retracts its item.
  */
 
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
@@ -114,12 +125,30 @@ type InboxLine =
   | { op: 'upsert'; tenant?: string; item: Record<string, unknown> }
   | { op: 'retract'; tenant?: string; itemId: string };
 
+/** A `sessions/query` line the host wrote, as the core reads it. */
+type SessionsQueryLine = { tenant?: string; scope?: string; params: Record<string, unknown> };
+
+/**
+ * How the test's core answers a `sessions/query`: the `sessions/result`
+ * params' answer part (`{ sessions }` or `{ error }`).
+ */
+type CoreAnswer = (query: SessionsQueryLine) => Record<string, unknown>;
+
+/** A core with no session source, as a server that keeps none answers. */
+const NO_SESSION_SOURCE: CoreAnswer = () => ({
+  error: { code: 'unavailable', message: 'this server has no session source for plugins' },
+});
+
 /** The real `serve.ts` over the reference plugins, the monitor enabled for {@link TENANT}. */
-function serveMonitor(options: Record<string, unknown>): {
+function serveMonitor(
+  options: Record<string, unknown>,
+  core: CoreAnswer = NO_SESSION_SOURCE,
+): {
   child: ChildProcessWithoutNullStreams;
   web: WebFrame[];
   tui: string[];
   inbox: InboxLine[];
+  queries: SessionsQueryLine[];
   ready: Promise<void>;
   send: (msg: unknown) => void;
 } {
@@ -150,6 +179,11 @@ function serveMonitor(options: Record<string, unknown>): {
   const web: WebFrame[] = [];
   const tui: string[] = [];
   const inbox: InboxLine[] = [];
+  const queries: SessionsQueryLine[] = [];
+  const send = (msg: unknown) => {
+    log(`stdin: ${JSON.stringify(msg)}`);
+    child.stdin.write(`${JSON.stringify(msg)}\n`);
+  };
   const ready = new Promise<void>((resolve, reject) => {
     child.on('exit', code => reject(new Error(`serve.ts exited with ${code} before ready`)));
     createInterface({ input: child.stdout }).on('line', line => {
@@ -157,9 +191,23 @@ function serveMonitor(options: Record<string, unknown>): {
       const msg = JSON.parse(line) as {
         method: string;
         tenant?: string;
+        scope?: string;
         params: Record<string, unknown>;
       };
-      if (msg.params?.['contributionId'] === PANEL && msg.method === 'panel/web/frame') {
+      if (msg.method === 'sessions/query') {
+        // The core's side of `sessions.read` (protocol 1.3): one answer per
+        // query, echoing its request id and plugin, tagged with its tenant.
+        queries.push(msg);
+        send({
+          method: 'sessions/result',
+          tenant: msg.tenant,
+          params: {
+            requestId: msg.params['requestId'],
+            plugin: msg.params['plugin'],
+            ...core(msg),
+          },
+        });
+      } else if (msg.params?.['contributionId'] === PANEL && msg.method === 'panel/web/frame') {
         web.push({ html: String(msg.params['html']), span: msg.params['span'] });
       } else if (msg.params?.['contributionId'] === PANEL && msg.method === 'panel/tui/frame') {
         tui.push(String(msg.params['ansi']));
@@ -176,11 +224,7 @@ function serveMonitor(options: Record<string, unknown>): {
       }
     });
   });
-  const send = (msg: unknown) => {
-    log(`stdin: ${JSON.stringify(msg)}`);
-    child.stdin.write(`${JSON.stringify(msg)}\n`);
-  };
-  return { child, web, tui, inbox, ready, send };
+  return { child, web, tui, inbox, queries, ready, send };
 }
 
 async function until(pred: () => boolean, what: string, ms = 90_000): Promise<void> {
@@ -397,5 +441,152 @@ describe('promotion-monitor inbox lines from the live host', () => {
     for (const f of host.web.slice(framesBeforeQuiet)) {
       expect(refreshedAt(f.html)).toBe(new Date(CLOCK_MS).toISOString());
     }
+  });
+});
+
+describe('promotion-monitor owning sessions from the live host', () => {
+  it('reads the tenant sessions through sessions.read, raises the owner items and keeps them over a refused read', async () => {
+    const stale = REPOS.filter(r => INDEX.expected[r]!.phase === 'stale-stabilising').sort();
+    // Vacuity guard: the capture has stale branches to own and to leave unowned.
+    expect(stale.length).toBeGreaterThanOrEqual(10);
+    const [owned, unowned] = [stale[0]!, stale[1]!];
+    const id = '25afcec4-3b1e-4d6a-9c2f-7e0d1a2b3c4d';
+    const sessionAt = (awaitingInput: boolean) => ({
+      id,
+      description: 'promote-owned@promotions',
+      status: 'running',
+      awaitingInput,
+      // Two hours before the capture's clock (the recording's "now").
+      updatedAt: new Date(CLOCK_MS - 2 * 3_600_000).toISOString().replace(/\.\d{3}Z$/, 'Z'),
+      host: 'high-mem-server',
+    });
+    let answer: CoreAnswer = () => ({ sessions: [sessionAt(true)] });
+    const campaigns = {
+      'promote-owned@promotions': [`metacraft-labs/${owned}`],
+      'promote-gone@promotions': [`metacraft-labs/${unowned}`],
+    };
+    const host = serveMonitor({ repos: REPOS, 'refresh-interval': '1h', campaigns }, q =>
+      answer(q),
+    );
+    await host.ready;
+    await until(() => host.web.some(loaded), 'the loaded web frame');
+
+    // The query: the shared schema's sessions/query, for the monitor and its
+    // tenant, for running sessions.
+    expect(host.queries).toHaveLength(1);
+    expect(host.queries[0]).toMatchObject({
+      scope: 'tenant',
+      tenant: TENANT,
+      params: { plugin: 'promotion-monitor', status: 'running' },
+    });
+    expect(String(host.queries[0]!.params['requestId'])).not.toBe('');
+
+    // The rows: the owned repository names its session (full id) awaiting
+    // input; the unowned one names its campaign window, not on the hub; no
+    // row shows owners as unknown.
+    const frame = host.web.filter(loaded).at(-1)!.html;
+    log(`loaded frame with sessions:\n${frame}`);
+    const rows = rowsOf(frame);
+    expect(rows).toHaveLength(99);
+    const markup = (repo: string) => rows.find(r => r.repo === repo)!.markup;
+    expect(markup(owned)).toContain(`href="/tasks/${id}"`);
+    expect(markup(owned)).toContain('awaiting input');
+    expect(markup(unowned)).toContain('(not on hub)');
+    expect(frame).not.toContain('Owning sessions are not read yet');
+
+    // The items: one awaiting-input item, opening the session, and a
+    // stale-stabilising item for every stale repository but the owned one.
+    const ownerItems = () =>
+      host.inbox.flatMap(l => {
+        const itemId = l.op === 'upsert' ? String(l.item['id']) : l.itemId;
+        return itemId.startsWith('awaiting-input:') || itemId.startsWith('stale-stabilising:')
+          ? [{ op: l.op, id: itemId, item: l.op === 'upsert' ? l.item : undefined }]
+          : [];
+      });
+    const staleIds = stale.filter(r => r !== owned).map(r => `stale-stabilising:${r}`);
+    await until(
+      () => ownerItems().length >= staleIds.length + 1,
+      'the owner-dependent items',
+      30_000,
+    );
+    await new Promise(r => setTimeout(r, 500));
+    const first = ownerItems();
+    log(`owner items after the first read: ${JSON.stringify(first)}`);
+    expect(first.every(i => i.op === 'upsert')).toBe(true);
+    expect(first.map(i => i.id).sort()).toEqual([`awaiting-input:${id}`, ...staleIds].sort());
+    const awaiting = first.find(i => i.id === `awaiting-input:${id}`)!.item!;
+    expect(awaiting).toMatchObject({
+      kind: 'promotion.awaiting-input',
+      urgency: 'critical',
+      actions: [{ kind: 'open', href: `/tasks/${id}` }],
+    });
+    expect(String(awaiting['title'])).toContain(
+      'promote-owned@promotions on high-mem-server awaits input',
+    );
+
+    // A refused read (a campaign change reads at once): the rows stay, owners
+    // show as unknown, and no owner item is retracted or re-sent.
+    answer = () => ({ error: { code: 'failed', message: 'reading the sessions failed' } });
+    const linesBefore = host.inbox.length;
+    const framesBefore = host.web.length;
+    const withExtra = { ...campaigns, 'promote-extra@promotions': [`metacraft-labs/${stale[2]!}`] };
+    host.send({
+      method: 'plugin/options',
+      tenant: TENANT,
+      params: {
+        plugin: 'promotion-monitor',
+        tenant: TENANT,
+        options: { repos: REPOS, 'refresh-interval': '1h', campaigns: withExtra },
+      },
+    });
+    await until(
+      () => host.web.slice(framesBefore).some(f => f.html.includes('Reading sessions failed')),
+      'the frame of the refused sessions read',
+    );
+    expect(host.queries).toHaveLength(2);
+    const refusedFrame = host.web
+      .slice(framesBefore)
+      .find(f => f.html.includes('Reading sessions failed'))!;
+    expect(rowsOf(refusedFrame.html)).toHaveLength(99);
+    expect(
+      rowsOf(refusedFrame.html).every(r => r.markup.includes('Owning sessions are not read yet')),
+    ).toBe(true);
+    await new Promise(r => setTimeout(r, 500));
+    expect(
+      host.inbox
+        .slice(linesBefore)
+        .filter(l =>
+          (l.op === 'upsert' ? String(l.item['id']) : l.itemId).match(
+            /^(awaiting-input|stale-stabilising):/,
+          ),
+        ),
+    ).toEqual([]);
+
+    // Read again, the session no longer awaiting input: its item is retracted
+    // (the stale items stay: still unowned).
+    answer = () => ({ sessions: [sessionAt(false)] });
+    host.send({
+      method: 'plugin/options',
+      tenant: TENANT,
+      params: {
+        plugin: 'promotion-monitor',
+        tenant: TENANT,
+        options: { repos: REPOS, 'refresh-interval': '1h', campaigns },
+      },
+    });
+    await until(
+      () =>
+        host.inbox
+          .slice(linesBefore)
+          .some(l => l.op === 'retract' && l.itemId === `awaiting-input:${id}`),
+      'the awaiting-input retraction',
+    );
+    await new Promise(r => setTimeout(r, 500));
+    const after = host.inbox.slice(linesBefore);
+    log(`inbox lines after the sessions came back: ${JSON.stringify(after)}`);
+    expect(
+      after.filter(l => l.op === 'retract').map(l => (l as { itemId: string }).itemId),
+    ).toEqual([`awaiting-input:${id}`]);
+    expect(host.queries).toHaveLength(3);
   });
 });

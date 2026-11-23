@@ -58,6 +58,10 @@ function sidebar(
     inboxPriorities?: Record<string, SessionPriority>;
     /** Rows whose sub-tree starts collapsed. */
     collapsed?: string[];
+    /** The History group starts open. */
+    historyOpen?: boolean;
+    /** The clock the rows read (the History rows' relative dates). */
+    now?: number;
   } = {},
 ) {
   const [expanded, setExpanded] = createSignal<'left' | 'right' | null>(
@@ -67,6 +71,7 @@ function sidebar(
     createStandInWorkspaceSidebarServices({
       ...(options.tree ? { tree: options.tree } : {}),
       ...(options.inboxPriorities ? { inboxPriorities: options.inboxPriorities } : {}),
+      ...(options.now !== undefined ? { now: () => options.now! } : {}),
     }),
     {
       selection: () => selection,
@@ -74,6 +79,7 @@ function sidebar(
       ...(options.collapsed ? { initialCollapsed: options.collapsed } : {}),
     },
   );
+  if (options.historyOpen) vm.toggleHistory();
   const [visible, setVisible] = createSignal(true);
   const width = options.width ?? 288;
   return (
@@ -164,6 +170,20 @@ export const CollapsedSubTree: Story = {
           'initiative:Manager UX/agent-harbor:milestones/2026-10-28-Fleet-and-Campaign-Manager.milestones.org',
         ],
       },
+    ),
+};
+
+/**
+ * The History group open (the operator, 2026-11-21): each row is the usual
+ * pie, title and sub-session count, and ends with its last activity as a
+ * short relative date (`3d`, `2w`); the full time is its tooltip. The clock
+ * is pinned to 2026-11-21 12:00 UTC.
+ */
+export const History: Story = {
+  render: () =>
+    sidebar(
+      { kind: 'new' },
+      { historyOpen: true, now: Date.parse('2026-11-21T12:00:00Z'), width: 320 },
     ),
 };
 

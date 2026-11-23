@@ -462,10 +462,8 @@ fn lrk_status_row_names_the_leader_and_lists_followers_in_leader_mode() {
         idle.ends_with("Ctrl+6 then key"),
         "the native row ends with the leader caption: {idle:?}"
     );
-    assert!(
-        idle.ends_with("t Switch to AH TUI  Ctrl+6 then key"),
-        "{idle:?}"
-    );
+    // No switch in the row (SVSB-AREQ4); the leader-mode row names it.
+    assert!(!idle.contains("Switch to AH TUI"), "{idle:?}");
     assert!(!idle.contains("F10 Close session"), "{idle:?}");
 
     press(&mut log, &mut session, &mut sw, leader());
@@ -656,6 +654,10 @@ fn lrk_palette_runs_close_session_and_esc_cancels() {
 struct FakeInbox {
     count: usize,
     steps: Arc<Mutex<Vec<InboxStep>>>,
+    /// The items the list shows (kind, title).
+    items: Vec<(&'static str, &'static str)>,
+    /// The items shown from the list, by index.
+    shown: Arc<Mutex<Vec<usize>>>,
 }
 
 impl InboxSource for FakeInbox {
@@ -664,6 +666,18 @@ impl InboxSource for FakeInbox {
     }
     fn step(&mut self, step: InboxStep) {
         self.steps.lock().unwrap().push(step);
+    }
+    fn items(&self) -> Vec<ah_tui::live_keys::InboxListItem> {
+        self.items
+            .iter()
+            .map(|(kind, title)| ah_tui::live_keys::InboxListItem {
+                kind: kind.to_string(),
+                title: title.to_string(),
+            })
+            .collect()
+    }
+    fn show(&mut self, index: usize) {
+        self.shown.lock().unwrap().push(index);
     }
 }
 
@@ -756,6 +770,102 @@ fn lrk_inbox_keys_and_buttons_need_no_leader_with_a_source() {
         .expect("the palette lists inbox next while available");
     assert_eq!(next.keys, "Alt+]");
     assert!(session.active().is_native());
+}
+
+/// The bell opens the inbox list (operator decision Q1 of 2026-11-21): a
+/// click on `🔔 N` shows one row per item waiting on the operator, in the
+/// source's order, the first highlighted; `Down` moves the highlight and
+/// `Enter` goes to the highlighted item and closes the list; `Esc` closes it
+/// without going anywhere; a click on a row goes to its item. Next and Prev
+/// keep stepping item by item.
+#[test]
+fn the_bell_opens_the_inbox_list() {
+    let mut log = TestLog::new("the_bell_opens_the_inbox_list");
+    let mut session = live_session(Settings::default());
+    let mut sw = RecordingSwitch::default();
+    let inbox = FakeInbox {
+        count: 3,
+        items: vec![
+            ("Question", "Fix the CI signing"),
+            ("Approval", "Rotate the deploy keys"),
+            ("Feedback", "Which login flow?"),
+        ],
+        ..FakeInbox::default()
+    };
+    let steps = Arc::clone(&inbox.steps);
+    let shown = Arc::clone(&inbox.shown);
+    session.set_inbox_source(Some(Box::new(inbox)));
+
+    let click_bell = |session: &mut SwitchableSession, sw: &mut RecordingSwitch| {
+        let screen = render(session);
+        let row = screen.lines().last().unwrap_or_default().to_string();
+        let at = row.find('\u{1f514}').expect("the bell is drawn");
+        let col = row[..at].chars().count() as u16;
+        session.handle_mouse_click(col, HEIGHT - 1, sw).unwrap();
+    };
+    click_bell(&mut session, &mut sw);
+    assert!(
+        session.inbox_list_open(),
+        "a click on the bell opens the list"
+    );
+    assert!(
+        steps.lock().unwrap().is_empty(),
+        "the bell no longer steps to the next item"
+    );
+    let screen = render(&mut session);
+    log.line(format!("list:\n{screen}"));
+    let lines: Vec<&str> = screen.lines().collect();
+    let row_of = |title: &str| {
+        lines
+            .iter()
+            .position(|line| line.contains(title))
+            .unwrap_or_else(|| panic!("`{title}` is listed:\n{screen}"))
+    };
+    assert!(screen.contains("Inbox (3)"), "{screen}");
+    let (first, second, third) = (
+        row_of("Question  Fix the CI signing"),
+        row_of("Approval  Rotate the deploy keys"),
+        row_of("Feedback  Which login flow?"),
+    );
+    assert!(
+        first < second && second < third,
+        "in the source's order:\n{screen}"
+    );
+
+    // Down, Enter: the second item, and the list closes.
+    press(&mut log, &mut session, &mut sw, key(KeyCode::Down));
+    let outcome = press(&mut log, &mut session, &mut sw, key(KeyCode::Enter));
+    assert!(matches!(outcome, LiveKeyOutcome::Consumed), "{outcome:?}");
+    assert_eq!(*shown.lock().unwrap(), vec![1]);
+    assert!(!session.inbox_list_open());
+
+    // Esc closes it without going anywhere.
+    click_bell(&mut session, &mut sw);
+    assert!(session.inbox_list_open());
+    press(&mut log, &mut session, &mut sw, key(KeyCode::Esc));
+    assert!(!session.inbox_list_open());
+    assert_eq!(*shown.lock().unwrap(), vec![1]);
+
+    // A click on a row goes to its item.
+    click_bell(&mut session, &mut sw);
+    let screen = render(&mut session);
+    let lines: Vec<&str> = screen.lines().collect();
+    let y = lines
+        .iter()
+        .position(|line| line.contains("Which login flow?"))
+        .expect("the third row");
+    let x = lines[y].find("Which").map(|at| lines[y][..at].chars().count()).unwrap() as u16;
+    session.handle_mouse_click(x, y as u16, &mut sw).unwrap();
+    assert_eq!(*shown.lock().unwrap(), vec![1, 2]);
+    assert!(!session.inbox_list_open());
+
+    // Next and Prev still step item by item.
+    press(&mut log, &mut session, &mut sw, alt(']'));
+    press(&mut log, &mut session, &mut sw, alt('['));
+    assert_eq!(
+        *steps.lock().unwrap(),
+        vec![InboxStep::Next, InboxStep::Prev]
+    );
 }
 
 // ---------------------------------------------------------------------------

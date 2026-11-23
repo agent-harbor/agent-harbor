@@ -85,7 +85,8 @@
   Decided 2026-11-22 by the operator (relayed by the campaign manager): verify
   first, then remove both the replicated test sessions and the leftover
   namespaces. Anything that cannot be attributed to the test stays, and is
-  reported. Status: ☐ not done; nothing has been deleted yet.
+  reported. Status: ◐ done except two hub sessions the hub refuses to delete
+  (§ "4. Result, 2026-11-23").
 
   The decision speaks of 8 recordings. The count of 2026-11-20 (Observed) is
   13 recordings with an =upstream/= cursor, in 8 =repo-<hash>= namespaces.
@@ -162,3 +163,53 @@
    - *Check.* The hub no longer lists the deleted sessions, the listed folders
      are gone, and every unlisted folder and session is still there. The
      result, with what stayed and why, is recorded here.
+
+** 4. Result, 2026-11-23
+
+   The list (step 2) was shown to the manager, and the operator approved it
+   as listed on 2026-11-23. It was carried out the same day, after the hub
+   outage of 00:30 to 02:00.
+
+   - *Attributed.* Every attributed namespace is a =launcher-commands-e2e=
+     fixture repository: its log's workspace root lies under the per-run test
+     root =/Users/Shared/.aht-<md5 of the worktree>/run-<pid>/.tmp…/repo=
+     (=scripts/run-test-suite.sh=) and hashes to the directory's name; its
+     agent is =mock-agent= from our own cargo target or the recorder with
+     fixture sockets. No developer checkout named =repo= hashes to any of
+     them.
+   - *Hub.* 9 sessions of the developer's hub came from these namespaces
+     (7 with frames, 2 registered with no frames and shown =running=); the
+     other 4 cursors were never registered (=404=). 7 were deleted with
+     =ah session cancel <id> --server <hub> --reason "test-daemon leak
+     cleanup, issue 2026-11-20"=, and each now answers =404=. The 2 shown
+     =running= (=dd02969e-5b04-446a-8058-2d29ceae6baf=,
+     =42170746-6902-4273-b878-eb5e71e667ff=) were not deleted: the first
+     =DELETE= of each ran past the client's 120 s, left the session
+     =paused=, and since then both =DELETE= and =GET= of them answer
+     =500=. They stay on the hub, recorded in
+     [[file:2026-11-23-the-hub-cannot-delete-a-running-direct-session-whose-origin-daemon-is-gone.org]].
+   - *Folders.* 180 directories were removed from m3, about 329 MB: 48 under
+     =~/Library/Application Support/agent-harbor=, 93 under
+     =~/Library/Logs/agent-harbor= and 39 under =~/Library/Caches/io.agentharbor=.
+     Before removal each was checked to exist and to be held by no process
+     (=lsof= on the three roots). =repo-30a166cf=, the namespace that had
+     indexed 112 of the developer's real recordings, was among them; the
+     primary =recordings/= directory was not touched.
+   - *Stayed.* 109 namespaces that could not be attributed: 11 in
+     Application Support (=state.db= only, or a lock file, with no workspace
+     path), 94 in Logs (92 empty logs, 2 with no path) and 4 in Caches (an
+     =acp.sock= each, 2026-09-18). The 15 hub sessions of 2026-11-03 and
+     2026-11-12 whose recordings are in the primary =recordings/= directory
+     also stayed.
+   - *Side effect undone.* The read-only queries of step 1 had moved the
+     =-shm= file mtimes of the queried databases. In the 9 namespaces that
+     stay they were set back to the saved values with =touch -t=; the rest
+     went with their directories.
+   - *Check.* The 7 deleted sessions answer =404=, the 15 kept sessions are
+     present, none of the 180 listed directories exists, and the three
+     roots lost no other entry (a listing before and after, 358 entries
+     before).
+
+   The defects this issue records (the namespace exemption under the
+   harness, the namespaced daemon indexing the primary =recordings/=) are
+   still open.
