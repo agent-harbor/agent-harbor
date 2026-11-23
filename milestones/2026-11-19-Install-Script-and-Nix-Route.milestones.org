@@ -108,7 +108,7 @@
       approval: pending
     - spec: specs/Repository-Layout.md
       sections: tree (install/)
-      summary: install/ holds install.sh, install-native.sh and lib/common.sh. Draft text: S13, not yet approved or landed.
+      summary: install/ holds install.sh, install-native.sh and lib/common.sh. Draft text: S13, not yet approved or landed. Superseded 2026-11-23 by IS-M11's RL1, which landed the same two lines (approved by Zahary Karadjov, 2026-11-23); S13 no longer needs an answer.
       commits: pending
       approval: pending
     - spec: specs/Computer-Use/Computer-Use.md
@@ -416,10 +416,12 @@
     - spec: specs/Daemon-Hot-Upgrades.md
       sections: Privileged Snapshot Daemon Replacement (S1a: the idle-exit paragraph names idle re-exec; S1b: new subsection "Under OpenRC: idle re-exec")
       summary: Under OpenRC the daemon is started with --replace-via the stable launcher; SIGHUP (rc-service ah-fs-snapshots-daemon upgrade, run by the package hook after activation) requests a replacement; at its first moment with no live work it stops accepting, re-checks, probes the launcher's --version and execve's it with its own arguments, keeping its PID and its listening socket (named to the next image in AH_FS_SNAPSHOTS_DAEMON_LISTEN_FD/_PID, adopted only after the PID, socket-kind, listening and bound-path checks); a failed probe or exec resumes the old image. Scope: OpenRC only (Q4). The deadline on the wait (Q3) is not specified: the landed text says it awaits approval. Amended with the implementation (2026-11-23, reported to the operator): the launcher may be owned by root or by the daemon's own user, not root only, since that user gains nothing from it and the process-level test then runs unprivileged without a test-only switch; under OpenRC the daemon is root, so only root's files pass.
+      commits: 1aebb37a40d
       approval: Approved by Zahary Karadjov, 2026-11-23 (bpp-answers-2026-11-23.md Part 2: S1 to S3, Q1, Q2, Q4), except the Q3 part, which he changed and which awaits approval (bpp-is-m6-q3-deadline-question.md)
     - spec: specs/Packaging.md
       sections: Linux Hot-Upgrade Requirements (the OpenRC paragraph, S2); Packaged Component Upgrade Stance, the ah-fs-snapshots-daemon row (S3)
       summary: D3's last sentence, which kept the old binary until a manual restart, is replaced by --replace-via and rc-service ... upgrade from the package hook; the stance row names idle re-exec under OpenRC.
+      commits: 1aebb37a40d
       approval: Approved by Zahary Karadjov, 2026-11-23 (bpp-answers-2026-11-23.md Part 2)
 
 *** Verification
@@ -756,7 +758,7 @@
     - [ ] Once live: the irm line returns to README.md and the docs site's pages, tests/public_pages_stale_routes_test.py drops its entry, install/README.md names install.ps1.
     - [ ] arm64 (gated on the release dependency above): the arm64 MSI built only by build-windows-arm64, a PE-machine check of every file in it, its SHA256SUMS line (--include-arm64).
     - [X] WQ8: the MSI adds its CLI directory to the user Path, in msiWinFsp.cjs's project hook (a component of ProductFeature in APPLICATIONFOLDER with an HKCU key path and a fixed GUID, whose <Environment> appends [APPLICATIONFOLDER]resources\cli to the per-user PATH and is removed on uninstall), with its contract test (windows_packaging_contract_tests.rs msi_hook_puts_the_cli_on_the_user_path) and tests/msi_user_path_hook_test.py. 2026-11-23. Not yet confirmed on Windows: that WiX compiles the fragment and that a new terminal finds `ah` (outstanding task F6).
-    - [ ] Spec text not covered by W1 to W11, for approval: specs/Repository-Layout.md's install/ tree gains install.ps1. Drafted 2026-11-23 for the operator as RL1 (~/.local/state/voice-mgr/bpp-is-m11-repository-layout-question.md); not landed.
+    - [X] Spec text not covered by W1 to W11: specs/Repository-Layout.md's install/ tree gains install.ps1 (and posix-entry.sh, dropping the deleted install-nix.sh), and "Native CLI/daemon installs" names the installers. RL1 (~/.local/state/voice-mgr/bpp-is-m11-repository-layout-question.md), Approved by Zahary Karadjov, 2026-11-23 (bpp-answers-2026-11-23.md Part 6); landed 2026-11-23 as written.
 
 *** Spec Changes
     - spec: specs/Packaging.md
@@ -774,6 +776,11 @@
       commits: 53e40a18cef
       summary: The POSIX script on a Windows shell stops with exit status 1 before any change and prints the PowerShell line. The IS-M11 body's deliverable and the draft's Hosting item 6 (not part of W1 to W11), with Cygwin added. An amendment found during implementation, reported to the operator 2026-11-23.
       approval: pending
+
+    - spec: specs/Repository-Layout.md
+      sections: tree (install/); Native CLI/daemon installs
+      summary: install/ is described as posix-entry.sh, install.sh, install-native.sh and lib/ (Linux and macOS, served at /) and install.ps1 (Windows, served at /windows); the deleted install-nix.sh is no longer named. RL1 as written.
+      approval: Approved by Zahary Karadjov, 2026-11-23 (bpp-answers-2026-11-23.md Part 6)
 
 *** Verification
     - test_name: just test-install-script-windows-unit
