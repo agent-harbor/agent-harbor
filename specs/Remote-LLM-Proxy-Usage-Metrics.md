@@ -180,20 +180,25 @@ outside `UsageBreakdown` and outside this spec.
 - _Outcome_: `account` is the raw account name, written with the same label value the existing
   `ah_llm_proxy_account_*` families use, so the usage series join to them on `account`. (`hash_account_names` is only
   the OTel `[telemetry.otel]` switch, one span attribute; `serve-remote` has no metrics hash setting, and this spec
-  adds none.) `model` is the served model id from a closed allow-list built from
-  the price and dialect tables, with `other` for every other string, because a client chooses its model string
-  (the price lookup uses the real id; only the label is bucketed). `agent` and `provider` are closed sets. No
-  session, request, device, campaign or token is a label (LOSS-INV3 and the rule of
-  [Remote-LLM-Proxy.md § Metrics](Remote-LLM-Proxy.md#metrics)). With about 21 accounts, 6 models and 6
-  types the token family is about 800 series; the proxy keeps the counters in memory and they restart at 0
-  with the proxy, which `rate` and `increase` handle.
+  adds none.) `model` is the served model id from a closed allow-list: every model id of the builtin price
+  table, each allowed only on accounts of its own provider's section (`anthropic`, `openai`, `google`), with
+  `other` for every other string and for an id served on an account of another provider, because a client
+  chooses its model string (the price lookup uses the real id; only the label is bucketed). `agent` and
+  `provider` are closed sets. No session, request, device, campaign or token is a label (LOSS-INV3 and the rule
+  of [Remote-LLM-Proxy.md § Metrics](Remote-LLM-Proxy.md#metrics)). With the table of 2026-11-23 (18 Anthropic,
+  26 OpenAI and 9 Gemini ids) and the fleet's 16 Claude, 3 Codex and 2 agy accounts, a family keyed by account
+  and model is at most 16 × 19 + 3 × 27 + 2 × 10 = 405 series, and the token family at most 1,904 (each dialect
+  carries only its own types: 5, 4 and 3); allowing every id on every account would let the token family reach
+  21 × 54 × 6 = 6,804. The proxy keeps the counters in memory and they restart at 0 with the proxy, which
+  `rate` and `increase` handle.
   Prometheus's `rate` and `increase` do not see the first increment of a series, so a counter that moves rarely
   can lose all of what it counted: `usage_unpriced_exchanges_total`, and the `source="provider_reported"` series of
   the dollar counter, are therefore exported at `0` for every account and allow-listed model the proxy knows at
-  start (about 130 series each), and a series for a pair first seen later is created at `0` before its first
+  start (about 405 series each), and a series for a pair first seen later is created at `0` before its first
   increment is added. The token and exchange counters are not pre-created: one lost exchange per new label set
   is negligible against their volume.
-- _Measure_: [RUM-T-5](#rum-tests): a request naming a thousand different model strings adds one series (`other`);
+- _Measure_: [RUM-T-5](#rum-tests): a request naming a thousand different model strings adds one series (`other`),
+  and an OpenAI model id served on a Claude account is `other`;
   the `account` value of every usage series equals the one the `ah_llm_proxy_account_*` series carry for the same
   account.
 - _Rationale_: an unbounded label would make the proxy's `/metrics`, and the Prometheus that stores it, grow
