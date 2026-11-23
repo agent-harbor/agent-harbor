@@ -3,8 +3,11 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  *
  * The workspace index page's ViewModel (specs/Workspace-Index.md, WSIX-AREQ4):
- * the two lists, each with its search, status filter and sort, the selected
- * item (kept in the URL as `?item=`) and its detail, and the keyboard.
+ * the task page's layout (the left sidebar, the centre column, the right
+ * sidebar), the two listings with their filter box and sort, the selected item
+ * (kept in the URL as `?item=`) and its detail, the top bar's global search,
+ * and the keyboard. The detail shows in the right sidebar while it is open, and
+ * as an accordion under the selected card when it is not.
  * It reaches the world only through {@link WorkspaceIndexServices}.
  */
 
@@ -13,24 +16,26 @@ import type {
   WorkspaceAreq,
   WorkspaceAreqDetail,
   WorkspaceAreqList,
-  WorkspaceAreqStatus,
   WorkspaceIssue,
   WorkspaceIssueDetail,
   WorkspaceIssueList,
-  WorkspaceIssueStatus,
 } from '@agent-harbor/rest-client';
+import type { SearchCompletion } from '@agent-harbor/webui-shared/components/task-details/PageTopBar';
+import type { FilterCompletionLanguage } from '@agent-harbor/webui-shared/lib/history-completion';
 
+import { createWorkspaceSidebarVM } from '../../components/sidebar/workspace-sidebar-vm';
+import { treeSearchCompletions } from '../../components/sidebar/tree-search';
+import { TaskDetailsLayoutVM } from '../../viewmodel/task-details-layout-vm';
 import {
-  AREQ_STATUS_ORDER,
-  ISSUE_STATUS_ORDER,
-  LIVE_ISSUES,
-  OUTSTANDING_AREQS,
+  DEFAULT_AREQ_FILTER,
+  DEFAULT_ISSUE_FILTER,
+  areqFilterLanguage,
   filterAreqs,
   filterIssues,
+  issueFilterLanguage,
   moveSelection,
   sortAreqs,
   sortIssues,
-  statusOptions,
   workspaceIndexHref,
   type AreqSort,
   type IssueSort,
@@ -45,52 +50,12 @@ export interface WorkspaceIndexPageOptions {
   tab: Accessor<WorkspaceIndexTab>;
   /** The selected issue name or AREQ id, from `?item=`. */
   item: Accessor<string | undefined>;
+  /** The sidebars shown at first (a story's starting point); default both, none on a phone. */
+  sidebars?: { left?: boolean; right?: boolean };
 }
 
-/** What a key press did: the View focuses the search for `focus-search`. */
-export type KeyOutcome = 'handled' | 'focus-search' | null;
-
-export interface WorkspaceIndexPageVM {
-  workspaceId: Accessor<string>;
-  tab: Accessor<WorkspaceIndexTab>;
-  setTab: (tab: WorkspaceIndexTab) => void;
-
-  issueList: Accessor<WorkspaceIssueList | undefined>;
-  areqList: Accessor<WorkspaceAreqList | undefined>;
-  loading: Accessor<boolean>;
-  error: Accessor<string | null>;
-
-  query: Accessor<string>;
-  setQuery: (query: string) => void;
-  /** The statuses shown; empty: all. */
-  statuses: Accessor<ReadonlySet<string>>;
-  toggleStatus: (status: string) => void;
-  showAllStatuses: () => void;
-  issueStatusOptions: Accessor<Array<{ status: WorkspaceIssueStatus; count: number }>>;
-  areqStatusOptions: Accessor<Array<{ status: WorkspaceAreqStatus; count: number }>>;
-  issueSort: Accessor<IssueSort>;
-  setIssueSort: (sort: IssueSort) => void;
-  areqSort: Accessor<AreqSort>;
-  setAreqSort: (sort: AreqSort) => void;
-
-  issues: Accessor<WorkspaceIssue[]>;
-  areqs: Accessor<WorkspaceAreq[]>;
-  /** The rows of the current tab, as keys, in display order. */
-  keys: Accessor<string[]>;
-
-  selected: Accessor<string | undefined>;
-  select: (key: string) => void;
-  move: (delta: number) => void;
-  issueDetail: Accessor<WorkspaceIssueDetail | undefined>;
-  areqDetail: Accessor<WorkspaceAreqDetail | undefined>;
-  detailLoading: Accessor<boolean>;
-  detailError: Accessor<string | null>;
-
-  onKey: (key: string, typing: boolean) => KeyOutcome;
-  hrefFor: (tab: WorkspaceIndexTab, item?: string) => string;
-  menuSections?: Accessor<NavSection[]> | undefined;
-  workspaceSwitcher?: WorkspaceSwitcherServices | undefined;
-}
+/** What a key press did: the View focuses the filter box for `focus-filter`. */
+export type KeyOutcome = 'handled' | 'focus-filter' | null;
 
 const message = (error: unknown) =>
   error instanceof Error ? error.message : typeof error === 'string' ? error : 'unavailable';
@@ -98,50 +63,64 @@ const message = (error: unknown) =>
 export function createWorkspaceIndexPageVM(
   services: WorkspaceIndexServices,
   opts: WorkspaceIndexPageOptions,
-): WorkspaceIndexPageVM {
+) {
   const [issueList] = createResource(opts.workspaceId, id => services.api.listIssues(id));
   const [areqList] = createResource(opts.workspaceId, id => services.api.listAreqs(id));
-  const list = () => (opts.tab() === 'issues' ? issueList : areqList);
   // A resource read in its error state throws; these read it as absent.
-  const issuesLoaded = () => (issueList.error ? undefined : issueList());
-  const areqsLoaded = () => (areqList.error ? undefined : areqList());
+  const issuesLoaded = (): WorkspaceIssueList | undefined =>
+    issueList.error ? undefined : issueList();
+  const areqsLoaded = (): WorkspaceAreqList | undefined =>
+    areqList.error ? undefined : areqList();
+  const list = () => (opts.tab() === 'issues' ? issueList : areqList);
 
-  // Each tab keeps its own search, filter and sort while the page is open.
-  const [queries, setQueries] = createSignal<Record<WorkspaceIndexTab, string>>({
-    issues: '',
-    areqs: '',
+  // The task page's layout: the left sidebar is its task list, the right one
+  // its files column, here the selected item's contents.
+  // A phone starts with both hidden: the cards alone, the contents as an accordion.
+  const narrow =
+    typeof window !== 'undefined' && !!window.matchMedia?.('(max-width: 767px)').matches;
+  const [treeVisible, setTreeVisible] = createSignal(opts.sidebars?.left ?? !narrow);
+  const [detailVisible, setDetailVisible] = createSignal(opts.sidebars?.right ?? !narrow);
+  const [fullWidth, setFullWidth] = createSignal<'left' | 'right' | null>(null);
+  const layout = () =>
+    new TaskDetailsLayoutVM({
+      initialTaskListVisible: treeVisible(),
+      initialFilesVisible: detailVisible(),
+    });
+  const sidebar = createWorkspaceSidebarVM(services.sidebar, {
+    selection: () => null,
+    fullWidth: () => fullWidth() === 'left',
   });
-  const [statusSets, setStatusSets] = createSignal<Record<WorkspaceIndexTab, ReadonlySet<string>>>({
-    issues: new Set(LIVE_ISSUES),
-    areqs: new Set(OUTSTANDING_AREQS),
+
+  // Each tab keeps its own filter and sort while the page is open.
+  const [filters, setFilters] = createSignal<Record<WorkspaceIndexTab, string>>({
+    issues: DEFAULT_ISSUE_FILTER,
+    areqs: DEFAULT_AREQ_FILTER,
   });
   const [issueSort, setIssueSort] = createSignal<IssueSort>('recorded');
   const [areqSort, setAreqSort] = createSignal<AreqSort>('id');
-
-  const query = () => queries()[opts.tab()];
-  const statuses = () => statusSets()[opts.tab()];
-  const setStatuses = (next: ReadonlySet<string>) =>
-    setStatusSets(prev => ({ ...prev, [opts.tab()]: next }));
+  const filter = () => filters()[opts.tab()];
+  const setFilter = (text: string) => setFilters(prev => ({ ...prev, [opts.tab()]: text }));
 
   const issues = createMemo(() =>
-    sortIssues(
-      filterIssues(issuesLoaded()?.items ?? [], queries().issues, statusSets().issues),
-      issueSort(),
-    ),
+    sortIssues(filterIssues(issuesLoaded()?.items ?? [], filters().issues), issueSort()),
   );
   const areqs = createMemo(() =>
-    sortAreqs(
-      filterAreqs(areqsLoaded()?.items ?? [], queries().areqs, statusSets().areqs),
-      areqSort(),
-    ),
+    sortAreqs(filterAreqs(areqsLoaded()?.items ?? [], filters().areqs), areqSort()),
   );
   const keys = createMemo(() =>
     opts.tab() === 'issues' ? issues().map(i => i.name) : areqs().map(a => a.id),
   );
+  const filterLanguage = createMemo<FilterCompletionLanguage>(() =>
+    opts.tab() === 'issues'
+      ? issueFilterLanguage(issuesLoaded()?.items ?? [])
+      : areqFilterLanguage(areqsLoaded()?.items ?? []),
+  );
 
   const hrefFor = (tab: WorkspaceIndexTab, item?: string) =>
     workspaceIndexHref(opts.workspaceId(), tab, item);
-  const select = (key: string) => services.navigate(hrefFor(opts.tab(), key), { replace: true });
+  const select = (key: string | undefined) =>
+    services.navigate(hrefFor(opts.tab(), key), { replace: true });
+  /** Moves the selection; `columns` rows at a time for the grid's up and down. */
   const move = (delta: number) => {
     const next = moveSelection(keys(), opts.item(), delta);
     if (next !== undefined && next !== opts.item()) select(next);
@@ -164,28 +143,35 @@ export function createWorkspaceIndexPageVM(
   );
   const detail = () => (opts.tab() === 'issues' ? issueDetail : areqDetail);
 
-  const onKey = (key: string, typing: boolean): KeyOutcome => {
-    if (typing) {
-      if (key === 'Escape') {
-        setQueries(prev => ({ ...prev, [opts.tab()]: '' }));
-        return 'handled';
-      }
-      return null;
-    }
+  /** Whether the detail opens under the selected card (the right sidebar is hidden). */
+  const accordion = () => !detailVisible();
+
+  /**
+   * A key press. `typing` is a key typed into a field; `columns` is how many
+   * cards a grid row holds (1 in the single-column list).
+   */
+  const onKey = (key: string, typing: boolean, columns = 1): KeyOutcome => {
+    if (typing) return null;
     switch (key) {
       case 'j':
-      case 'ArrowDown':
+      case 'ArrowRight':
         move(1);
         return 'handled';
       case 'k':
-      case 'ArrowUp':
+      case 'ArrowLeft':
         move(-1);
         return 'handled';
+      case 'ArrowDown':
+        move(columns);
+        return 'handled';
+      case 'ArrowUp':
+        move(-columns);
+        return 'handled';
       case '/':
-        return 'focus-search';
+        return 'focus-filter';
       case 'Escape':
-        if (!query()) return null;
-        setQueries(prev => ({ ...prev, [opts.tab()]: '' }));
+        if (!opts.item()) return null;
+        select(undefined);
         return 'handled';
       case '[':
         setTab('issues');
@@ -198,7 +184,7 @@ export function createWorkspaceIndexPageVM(
     }
   };
 
-  return {
+  const vm = {
     workspaceId: opts.workspaceId,
     tab: opts.tab,
     setTab,
@@ -206,18 +192,10 @@ export function createWorkspaceIndexPageVM(
     areqList: areqsLoaded,
     loading: () => list().loading,
     error: () => (list().error ? message(list().error) : null),
-    query,
-    setQuery: q => setQueries(prev => ({ ...prev, [opts.tab()]: q })),
-    statuses,
-    toggleStatus: status => {
-      const next = new Set(statuses());
-      if (next.has(status)) next.delete(status);
-      else next.add(status);
-      setStatuses(next);
-    },
-    showAllStatuses: () => setStatuses(new Set()),
-    issueStatusOptions: () => statusOptions(ISSUE_STATUS_ORDER, issuesLoaded()?.items ?? []),
-    areqStatusOptions: () => statusOptions(AREQ_STATUS_ORDER, areqsLoaded()?.items ?? []),
+
+    filter,
+    setFilter,
+    filterLanguage,
     issueSort,
     setIssueSort,
     areqSort,
@@ -225,16 +203,37 @@ export function createWorkspaceIndexPageVM(
     issues,
     areqs,
     keys,
+
     selected: opts.item,
     select,
     move,
-    issueDetail: () => (issueDetail.error ? undefined : issueDetail()),
-    areqDetail: () => (areqDetail.error ? undefined : areqDetail()),
+    issueDetail: (): WorkspaceIssueDetail | undefined =>
+      issueDetail.error ? undefined : issueDetail(),
+    areqDetail: (): WorkspaceAreqDetail | undefined =>
+      areqDetail.error ? undefined : areqDetail(),
     detailLoading: () => detail().loading,
     detailError: () => (detail().error ? message(detail().error) : null),
+    accordion,
+
+    layout,
+    sidebar,
+    toggleTree: () => setTreeVisible(v => !v),
+    toggleDetail: () => setDetailVisible(v => !v),
+    fullWidth,
+    setFullWidth,
+
+    /** The top bar's global search: the conversations and sessions, as on the home page. */
+    searchCompletions: (query: string): Promise<SearchCompletion[]> =>
+      treeSearchCompletions(services.sidebar.tree, query),
+    openSearchCompletion: (completion: SearchCompletion) => services.navigate(completion.id),
+
     onKey,
     hrefFor,
-    menuSections: services.menuSections,
-    workspaceSwitcher: services.workspaceSwitcher,
+    menuSections: services.menuSections as Accessor<NavSection[]> | undefined,
+    workspaceSwitcher: services.workspaceSwitcher as WorkspaceSwitcherServices | undefined,
   };
+  return vm;
 }
+
+export type WorkspaceIndexPageVM = ReturnType<typeof createWorkspaceIndexPageVM>;
+export type { WorkspaceAreq, WorkspaceIssue };

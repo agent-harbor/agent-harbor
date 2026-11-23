@@ -7,7 +7,13 @@
  * switcher as the other pages wire them.
  */
 
+import { useSearchParams } from '@solidjs/router';
+
 import { usePlatform } from '../../contexts/PlatformContext';
+import {
+  createLiveWorkspaceSidebarServices,
+  routerUrlQuery,
+} from '../../components/sidebar/live-services';
 import { apiClient } from '../../lib/api';
 import { getAppMenuSections } from '../../lib/nav-registry';
 import { createLiveWorkspaceSwitcherServices } from '../../lib/workspace-switcher-live';
@@ -17,6 +23,8 @@ export function createLiveWorkspaceIndexServices(
   navigate: WorkspaceIndexServices['navigate'],
 ): WorkspaceIndexServices {
   const { capabilities, webSession } = usePlatform();
+  // The sidebar's history search is mirrored in `?q=`, as on the task and home pages.
+  const [searchParams, setSearchParams] = useSearchParams();
   return {
     api: {
       listIssues: id => apiClient.listWorkspaceIssues(id),
@@ -28,5 +36,12 @@ export function createLiveWorkspaceIndexServices(
     menuSections: () =>
       getAppMenuSections(capabilities(), { signedInToHub: webSession() !== null }),
     workspaceSwitcher: createLiveWorkspaceSwitcherServices(),
+    sidebar: createLiveWorkspaceSidebarServices(
+      path => navigate(path),
+      routerUrlQuery(
+        () => searchParams as Record<string, string | string[] | undefined>,
+        (next, options) => setSearchParams(next, options),
+      ),
+    ),
   };
 }

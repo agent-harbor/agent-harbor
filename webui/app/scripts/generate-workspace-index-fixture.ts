@@ -14,7 +14,8 @@
  *   in the Issue-Files vocabulary or `nonconforming`;
  * - WSIX-AREQ6, the AREQ status: the ledger's card rule (`### <NS>-AREQ<n>`),
  *   its status tags, its milestone citations (introduction, `*** Spec
- *   Changes`, `*** Requirements`), and evidence from `git grep` at HEAD.
+ *   Changes`, `*** Requirements`) — the rules `crates/ah-rest-server/src/workspace_index.rs`
+ *   implements; this script mirrors them for stand-in data only.
  *
  * The counts are over the whole checkout. The lists are a sample, every
  * status represented (the newest issues, AREQs spread over the namespaces,
@@ -31,7 +32,6 @@ import { fileURLToPath } from 'node:url';
 
 import type {
   WorkspaceAreqDetail,
-  WorkspaceAreqEvidence,
   WorkspaceAreqMilestone,
   WorkspaceAreqStatus,
   WorkspaceIndexSummary,
@@ -44,8 +44,6 @@ const appRoot = path.resolve(scriptDir, '..');
 const repoRoot = path.resolve(appRoot, '../..');
 const OUTPUT = 'src/stories/fixtures/workspace-index.generated.json';
 const outputPath = path.resolve(appRoot, OUTPUT);
-/** The fixture names AREQ ids as data; it is never evidence. */
-const OUTPUT_FROM_ROOT = path.relative(repoRoot, outputPath);
 
 const COMPUTED_AT = '2026-11-23T10:00:00Z';
 const ISSUE_SAMPLE = 60;
@@ -107,8 +105,7 @@ function readIssues(root: string): { issues: WorkspaceIssueDetail[]; legacyMarkd
 const ID = /^([A-Z0-9]+)-AREQ(\d+)$/;
 const CITED = /(?<![A-Za-z0-9-])([A-Z0-9]+)-AREQ(\d+)/g;
 
-interface Card
-  extends Omit<WorkspaceAreqDetail, 'status' | 'outstanding' | 'milestones' | 'evidence'> {
+interface Card extends Omit<WorkspaceAreqDetail, 'status' | 'outstanding' | 'milestones'> {
   tag: 'proposed' | 'approved' | 'rejected' | 'withdrawn' | 'superseded' | null;
 }
 
@@ -197,8 +194,6 @@ function readCards(root: string): { cards: Card[]; uncarded: number } {
       const sectionLines = lines.slice(sectionStart, sectionEnd);
       cards.push({
         id: token,
-        namespace: id[1]!,
-        number: Number(id[2]),
         title,
         specPath,
         line: h.index + 1,
@@ -286,45 +281,6 @@ function readMilestones(root: string): Milestone[] {
   return out;
 }
 
-/** The Derivation rules' path category, for evidence: test or implementation. */
-const SOURCE = /\.(rs|ts|tsx|js|mjs|cjs|py|sh|bash|nix|go|swift|kt|c|h|cc|cpp|m|mm|java|rb|ps1)$/;
-export function evidenceKind(p: string): WorkspaceAreqEvidence['kind'] | null {
-  if (/(^|\/)(specs|milestones|issues|docs)\//.test(p)) return null;
-  if (/(^|\/)(tests|test|__tests__|e2e-tests)\//.test(p) || /(_test\.|\.test\.|\.spec\.)/.test(p)) {
-    return 'test';
-  }
-  return SOURCE.test(p) ? 'implementation' : null;
-}
-
-function readEvidence(root: string): Map<string, WorkspaceAreqEvidence[]> {
-  const evidence = new Map<string, WorkspaceAreqEvidence[]>();
-  let output = '';
-  try {
-    output = execFileSync(
-      'git',
-      ['grep', '-o', '-I', '-E', '[A-Z0-9]+-AREQ[0-9]+', 'HEAD', '--', '.'],
-      { cwd: root, encoding: 'utf8', maxBuffer: 256 * 1024 * 1024, timeout: 10_000 },
-    );
-  } catch (error) {
-    // `git grep` exits 1 when nothing matches.
-    output = (error as { stdout?: string }).stdout ?? '';
-  }
-  const seen = new Set<string>();
-  for (const line of output.split('\n')) {
-    const match = /^HEAD:(.*):(?:.*?)([A-Z0-9]+-AREQ[0-9]+)$/.exec(line);
-    if (!match) continue;
-    const [, file, id] = match as unknown as [string, string, string];
-    if (file === OUTPUT_FROM_ROOT) continue;
-    const kind = evidenceKind(file);
-    if (!kind || seen.has(`${id} ${file}`)) continue;
-    seen.add(`${id} ${file}`);
-    const list = evidence.get(id) ?? [];
-    list.push({ path: file, kind });
-    evidence.set(id, list);
-  }
-  return evidence;
-}
-
 function areqStatus(card: Card, cites: Milestone[]): WorkspaceAreqStatus {
   if (card.tag && card.tag !== 'approved') return card.tag;
   if (cites.length === 0) return 'approved';
@@ -350,7 +306,6 @@ function indexWorkspace(workspaceId: string, root: string) {
   );
   const { cards, uncarded } = readCards(root);
   const milestones = readMilestones(root);
-  const evidence = readEvidence(root);
   const areqs: WorkspaceAreqDetail[] = cards
     .map(card => {
       const cites = milestones.filter(m => m.cites.has(card.id));
@@ -361,10 +316,13 @@ function indexWorkspace(workspaceId: string, root: string) {
         status,
         outstanding: OUTSTANDING.includes(status),
         milestones: cites.map(({ cites: _c, ...m }) => m),
-        evidence: (evidence.get(card.id) ?? []).slice(0, 8),
       };
     })
-    .sort((a, b) => a.namespace.localeCompare(b.namespace) || a.number - b.number);
+    .sort((a, b) => {
+      const [na, xa] = a.id.split('-AREQ');
+      const [nb, xb] = b.id.split('-AREQ');
+      return na!.localeCompare(nb!) || Number(xa) - Number(xb);
+    });
 
   const issueStatuses = issues.map(i => i.status);
   const areqStatuses = areqs.map(a => a.status);
@@ -389,9 +347,7 @@ function indexWorkspace(workspaceId: string, root: string) {
         ['proposed', 'approved', 'planned', 'implemented', 'rejected', 'superseded', 'withdrawn'],
         areqStatuses,
       ),
-      citedOutstanding: areqs.filter(a => a.outstanding && a.evidence.length > 0).length,
       uncarded,
-      evidenceComplete: true,
     },
   };
   return { summary, issues, areqs };
@@ -427,13 +383,13 @@ const workspaces = [
 
 const generated = workspaces.map(w => {
   const index = indexWorkspace(w.id, w.root);
-  const own = index.areqs.filter(a => a.namespace === 'WSIX');
-  const rest = index.areqs.filter(a => a.namespace !== 'WSIX');
+  const own = index.areqs.filter(a => a.id.startsWith('WSIX-'));
+  const rest = index.areqs.filter(a => !a.id.startsWith('WSIX-'));
   const picked = new Set([
     ...own,
     ...sample(
       rest,
-      a => (a.evidence.length > 0 ? `${a.status}+` : a.status),
+      a => (a.milestones.length > 0 ? `${a.status}+` : a.status),
       AREQ_SAMPLE - own.length,
       (a, b) => scatter(a.id) - scatter(b.id),
     ),

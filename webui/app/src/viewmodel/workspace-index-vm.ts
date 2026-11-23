@@ -4,8 +4,9 @@
  *
  * The workspace index's pure helpers (specs/Workspace-Index.md): the counters'
  * words and tooltips in the workspace selector (WSIX-AREQ1, 2), the browse
- * page's links (WSIX-AREQ3), and its search, status filter and sort
- * (WSIX-AREQ4). Types and functions only (no SolidJS, no API client).
+ * page's links (WSIX-AREQ3), and its filter box (the sidebars' filter
+ * language, over fields the index actually serves) and sort (WSIX-AREQ4).
+ * Types and functions only (no SolidJS, no API client).
  */
 
 import type {
@@ -15,6 +16,16 @@ import type {
   WorkspaceIssue,
   WorkspaceIssueStatus,
 } from '@agent-harbor/rest-client';
+import type { FilterLanguageSpec } from '@agent-harbor/webui-shared/lib/filter-language';
+import type { FilterCompletionLanguage } from '@agent-harbor/webui-shared/lib/history-completion';
+
+import {
+  changesFilterValues,
+  listCompletionLanguage,
+  parseListQuery,
+  queryAdmits,
+  type FilterableItem,
+} from '../components/changes-sidebar/changes-query';
 
 export type WorkspaceIndexTab = 'issues' | 'areqs';
 
@@ -159,18 +170,12 @@ export function issueCounter(summary: WorkspaceIndexSummary): CounterText {
 }
 
 export function areqCounter(summary: WorkspaceIndexSummary): CounterText {
-  const { outstanding, byStatus, total, citedOutstanding } = summary.areqs;
+  const { outstanding, byStatus, total } = summary.areqs;
   const by = breakdown(OUTSTANDING_AREQS, byStatus);
-  const parts = [
-    `${plural(outstanding, 'outstanding AREQ', 'outstanding AREQs')} of ${total}${by ? `: ${by}` : ''}`,
-  ];
-  if (citedOutstanding > 0) {
-    parts.push(`${citedOutstanding} of them already cited by code or tests`);
-  }
   return {
     value: outstanding,
     label: plural(outstanding, 'outstanding AREQ', 'outstanding AREQs'),
-    title: `${parts.join('. ')}. Click to browse.`,
+    title: `${plural(outstanding, 'outstanding AREQ', 'outstanding AREQs')} of ${total}${by ? `: ${by}` : ''}. Click to browse.`,
   };
 }
 
@@ -182,8 +187,78 @@ export function compactCount(n: number): string {
 }
 
 // -----------------------------------------------------------------------------
-// Search, status filter and sort (WSIX-AREQ4)
+// The filter box (the sidebars' filter language) and the sort (WSIX-AREQ4)
 // -----------------------------------------------------------------------------
+
+/**
+ * The issue listing's filter keys: the Issue-Files drawer's required
+ * properties (`:status:`, `:area:`, `:recorded:`, `:observed_in:`).
+ */
+export const ISSUE_FILTER_SPEC: FilterLanguageSpec = {
+  keys: ['status', 'area', 'recorded', 'observed'],
+  sigils: { '!': 'status' },
+  describe: {
+    status: 'Status: filed, provisional, open, in_progress or nonconforming (!)',
+    area: 'The :area: property',
+    recorded: 'The :recorded: date, YYYY-MM-DD',
+    observed: 'The :observed_in: property, <repo> @ <sha>',
+  },
+};
+
+/** The AREQ listing's filter keys: what a card and its citing milestones carry. */
+export const AREQ_FILTER_SPEC: FilterLanguageSpec = {
+  keys: ['status', 'spec', 'milestone'],
+  sigils: { '!': 'status' },
+  describe: {
+    status: 'Status: proposed, approved, planned, implemented, … (!)',
+    spec: 'The spec file holding the card',
+    milestone: 'A milestone citing it, by id or title',
+  },
+};
+
+/** What the listings open filtered to: the live issues, the outstanding AREQs. */
+export const DEFAULT_ISSUE_FILTER = `!${LIVE_ISSUES.join(',')}`;
+export const DEFAULT_AREQ_FILTER = `!${OUTSTANDING_AREQS.join(',')}`;
+
+type IssueKey = 'status' | 'area' | 'recorded' | 'observed';
+type AreqKey = 'status' | 'spec' | 'milestone';
+
+export function issueFilterItem(i: WorkspaceIssue): FilterableItem<IssueKey> {
+  return {
+    attrs: { status: [i.status], area: [i.area], recorded: [i.recorded], observed: [i.observedIn] },
+    text: [i.name, i.title, i.statusText],
+  };
+}
+
+export function areqFilterItem(a: WorkspaceAreq): FilterableItem<AreqKey> {
+  return {
+    attrs: {
+      status: [a.status],
+      spec: [a.specPath],
+      milestone: a.milestones.flatMap(m => [m.id, m.title]),
+    },
+    text: [a.id, a.title, a.text, a.statusTag],
+  };
+}
+
+export function filterIssues(items: readonly WorkspaceIssue[], filter: string): WorkspaceIssue[] {
+  const query = parseListQuery(filter, ISSUE_FILTER_SPEC);
+  return items.filter(i => queryAdmits(query, issueFilterItem(i)));
+}
+
+export function filterAreqs(items: readonly WorkspaceAreq[], filter: string): WorkspaceAreq[] {
+  const query = parseListQuery(filter, AREQ_FILTER_SPEC);
+  return items.filter(a => queryAdmits(query, areqFilterItem(a)));
+}
+
+/** The filter box's language over a listing's own values (the `?` menu and completion). */
+export function issueFilterLanguage(items: readonly WorkspaceIssue[]): FilterCompletionLanguage {
+  return listCompletionLanguage(ISSUE_FILTER_SPEC, changesFilterValues(items.map(issueFilterItem)));
+}
+
+export function areqFilterLanguage(items: readonly WorkspaceAreq[]): FilterCompletionLanguage {
+  return listCompletionLanguage(AREQ_FILTER_SPEC, changesFilterValues(items.map(areqFilterItem)));
+}
 
 export type IssueSort = 'recorded' | 'title' | 'status';
 export type AreqSort = 'id' | 'spec' | 'status';
@@ -200,32 +275,6 @@ export const AREQ_SORTS: ReadonlyArray<{ value: AreqSort; label: string }> = [
   { value: 'status', label: 'Status' },
 ];
 
-const matches = (query: string, ...fields: Array<string | null | undefined>) => {
-  const q = query.trim().toLowerCase();
-  return !q || fields.some(f => f?.toLowerCase().includes(q));
-};
-
-export function filterIssues(
-  items: readonly WorkspaceIssue[],
-  query: string,
-  statuses: ReadonlySet<string>,
-): WorkspaceIssue[] {
-  return items.filter(
-    i => (statuses.size === 0 || statuses.has(i.status)) && matches(query, i.name, i.title, i.area),
-  );
-}
-
-export function filterAreqs(
-  items: readonly WorkspaceAreq[],
-  query: string,
-  statuses: ReadonlySet<string>,
-): WorkspaceAreq[] {
-  return items.filter(
-    a =>
-      (statuses.size === 0 || statuses.has(a.status)) && matches(query, a.id, a.title, a.specPath),
-  );
-}
-
 const byText = (a: string, b: string) => a.localeCompare(b, undefined, { sensitivity: 'base' });
 
 export function sortIssues(items: readonly WorkspaceIssue[], sort: IssueSort): WorkspaceIssue[] {
@@ -239,25 +288,24 @@ export function sortIssues(items: readonly WorkspaceIssue[], sort: IssueSort): W
   });
 }
 
+/** `FM-AREQ12` → `['FM', 12]`. */
+const idParts = (id: string): [string, number] => {
+  const [ns, n] = id.split('-AREQ');
+  return [ns ?? id, Number(n)];
+};
+
 export function sortAreqs(items: readonly WorkspaceAreq[], sort: AreqSort): WorkspaceAreq[] {
-  const byId = (a: WorkspaceAreq, b: WorkspaceAreq) =>
-    byText(a.namespace, b.namespace) || a.number - b.number;
+  const byId = (a: WorkspaceAreq, b: WorkspaceAreq) => {
+    const [na, xa] = idParts(a.id);
+    const [nb, xb] = idParts(b.id);
+    return byText(na, nb) || xa - xb;
+  };
   const rank = (s: WorkspaceAreqStatus) => AREQ_STATUS_ORDER.indexOf(s);
   return [...items].sort((a, b) => {
     if (sort === 'spec') return byText(a.specPath, b.specPath) || a.line - b.line;
     if (sort === 'status') return rank(a.status) - rank(b.status) || byId(a, b);
     return byId(a, b);
   });
-}
-
-/** The status filter's options: the statuses present, in lifecycle order, with counts. */
-export function statusOptions<S extends string>(
-  order: readonly S[],
-  items: ReadonlyArray<{ status: S }>,
-): Array<{ status: S; count: number }> {
-  const counts = new Map<S, number>();
-  for (const item of items) counts.set(item.status, (counts.get(item.status) ?? 0) + 1);
-  return order.filter(s => counts.has(s)).map(status => ({ status, count: counts.get(status)! }));
 }
 
 /** The selection after moving `delta` rows from `current` (clamped; none selects the first). */

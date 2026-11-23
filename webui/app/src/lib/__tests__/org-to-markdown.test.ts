@@ -10,7 +10,7 @@
 
 import { describe, expect, it } from 'vitest';
 
-import { orgToMarkdown, prepareProse } from '../org-to-markdown';
+import { orgToMarkdown, plainProse, prepareProse } from '../org-to-markdown';
 import { AGENT_HARBOR_INDEX } from '../../stories/fixtures/workspace-index';
 
 const ISSUE = `#+TITLE: A reviewer exits =nonzero= and the run waits
@@ -86,6 +86,12 @@ describe('prepareProse', () => {
   it('keeps web links and turns relative spec links into their text', () => {
     expect(prepareProse('See [Spec](Other.md#x) and [site](https://example.com).')).toBe(
       'See Spec and [site](https://example.com).',
+    );
+  });
+
+  it('previews a card as plain text', () => {
+    expect(plainProse('A **bold** `code` and [link](Spec.md).\n- item\nwraps')).toBe(
+      'A bold code and link. item wraps',
     );
   });
 });

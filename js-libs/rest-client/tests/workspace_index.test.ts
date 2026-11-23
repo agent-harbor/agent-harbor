@@ -54,9 +54,7 @@ const SUMMARY: WorkspaceIndexSummary = {
       superseded: 0,
       withdrawn: 0,
     },
-    citedOutstanding: 1,
     uncarded: 0,
-    evidenceComplete: true,
   },
 };
 

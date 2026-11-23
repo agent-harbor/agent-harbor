@@ -14,13 +14,15 @@ import type { WorkspaceIndexSummary } from '@agent-harbor/rest-client';
 import {
   areqCounter,
   compactCount,
+  DEFAULT_AREQ_FILTER,
+  DEFAULT_ISSUE_FILTER,
   filterAreqs,
   filterIssues,
   issueCounter,
+  issueFilterLanguage,
   moveSelection,
   sortAreqs,
   sortIssues,
-  statusOptions,
   ISSUE_STATUS_ORDER,
   workspaceIndexHref,
 } from '../workspace-index-vm';
@@ -49,9 +51,7 @@ const summary = (over: Partial<WorkspaceIndexSummary['issues']> = {}): Workspace
       superseded: 0,
       withdrawn: 0,
     },
-    citedOutstanding: 0,
     uncarded: 0,
-    evidenceComplete: true,
   },
 });
 
@@ -66,7 +66,6 @@ describe('workspace index counters (WSIX-AREQ1, 2)', () => {
     const areqs = areqCounter(AGENT_HARBOR_INDEX.summary);
     expect(areqs.label).toBe(`${AGENT_HARBOR_INDEX.summary.areqs.outstanding} outstanding AREQs`);
     expect(areqs.title).toMatch(/proposed.*approved.*planned/);
-    expect(areqs.title).toContain('already cited by code or tests');
   });
 
   it('wsix_areq2_a_known_zero_is_a_count', () => {
@@ -98,22 +97,38 @@ describe('workspace index browse page helpers (WSIX-AREQ3, 4)', () => {
     );
   });
 
-  it('wsix_areq4_filters_by_search_and_status', () => {
+  it('wsix_areq4_the_filter_box_filters_by_the_fields_the_items_carry', () => {
     const issues = AGENT_HARBOR_INDEX.issues;
-    const nonconforming = filterIssues(issues, '', new Set(['nonconforming']));
-    expect(nonconforming.length).toBeGreaterThan(0);
-    expect(nonconforming.every(i => i.status === 'nonconforming')).toBe(true);
-    const word = issues[0]!.title.split(' ').find(w => w.length > 5)!;
-    expect(
-      filterIssues(issues, word.toUpperCase(), new Set()).every(i =>
-        [i.name, i.title, i.area].some(f => f?.toLowerCase().includes(word.toLowerCase())),
-      ),
-    ).toBe(true);
+    const live = filterIssues(issues, DEFAULT_ISSUE_FILTER);
+    expect(live.length).toBeGreaterThan(0);
+    expect(live.every(i => i.status !== 'nonconforming')).toBe(true);
+    const nonconforming = filterIssues(issues, '!nonconforming');
+    expect(nonconforming.length + live.length).toBe(issues.length);
+    const area = issues.find(i => i.area?.includes('crates/'))!.area!.split(/[ ;,]/)[0]!;
+    expect(filterIssues(issues, `area:${area}`).every(i => i.area?.includes(area))).toBe(true);
+    expect(filterIssues(issues, `-area:${area}`).some(i => i.area?.includes(area))).toBe(false);
 
     const areqs = AGENT_HARBOR_INDEX.areqs;
-    const ids = filterAreqs(areqs, 'wsix-areq', new Set(['proposed']));
-    expect(ids.length).toBeGreaterThan(0);
-    expect(ids.every(a => a.id.startsWith('WSIX-') && a.status === 'proposed')).toBe(true);
+    expect(filterAreqs(areqs, DEFAULT_AREQ_FILTER).every(a => a.outstanding)).toBe(true);
+    const own = filterAreqs(areqs, 'spec:Workspace-Index !proposed');
+    expect(own.length).toBeGreaterThan(0);
+    expect(
+      own.every(a => a.specPath === 'specs/Workspace-Index.md' && a.status === 'proposed'),
+    ).toBe(true);
+    const cited = areqs.find(a => a.milestones.length > 0)!;
+    expect(filterAreqs(areqs, `milestone:${cited.milestones[0]!.id}`)).toContainEqual(cited);
+  });
+
+  it('wsix_areq4_completes_only_keys_and_values_the_data_has', () => {
+    const language = issueFilterLanguage(AGENT_HARBOR_INDEX.issues);
+    expect([...language.keys]).toEqual(['status', 'area', 'recorded', 'observed']);
+    const statuses = language.candidates('status', '').map(c => c.value);
+    expect(statuses).toContain('open');
+    expect(
+      statuses.every(v =>
+        ['filed', 'provisional', 'open', 'in_progress', 'nonconforming'].includes(v),
+      ),
+    ).toBe(true);
   });
 
   it('wsix_areq4_sorts_issues_newest_first_and_areqs_by_number', () => {
@@ -125,23 +140,11 @@ describe('workspace index browse page helpers (WSIX-AREQ3, 4)', () => {
     expect(byStatus).toEqual([...byStatus].sort((a, b) => a - b));
 
     const wsix = sortAreqs(
-      AGENT_HARBOR_INDEX.areqs.filter(a => a.namespace === 'WSIX'),
+      AGENT_HARBOR_INDEX.areqs.filter(a => a.id.startsWith('WSIX-')),
       'id',
-    ).map(a => a.number);
+    ).map(a => Number(a.id.split('-AREQ')[1]));
     expect(wsix).toEqual([...wsix].sort((a, b) => a - b));
     expect(wsix[0]).toBe(1);
-  });
-
-  it('wsix_areq4_offers_the_statuses_present_with_counts', () => {
-    const options = statusOptions(ISSUE_STATUS_ORDER, [
-      { status: 'open' as const },
-      { status: 'open' as const },
-      { status: 'filed' as const },
-    ]);
-    expect(options).toEqual([
-      { status: 'filed', count: 1 },
-      { status: 'open', count: 2 },
-    ]);
   });
 
   it('wsix_areq4_moves_the_selection_within_the_list', () => {
@@ -184,8 +187,6 @@ describe('the generated stand-in obeys the status rules (WSIX-AREQ5, 6)', () => 
       if (areq.status === 'planned') {
         expect(areq.milestones.some(m => m.status !== 'completed')).toBe(true);
       }
-      for (const e of areq.evidence)
-        expect(e.path).not.toMatch(/^(specs|milestones|issues|docs)\//);
     }
   });
 });

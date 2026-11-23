@@ -3,7 +3,7 @@
   "id": "ws-agent-harbor",
   "summary": {
    "workspaceId": "ws-agent-harbor",
-   "revision": "a38e95619755",
+   "revision": "3f7b7c9fa911",
    "computedAt": "2026-11-23T10:00:00Z",
    "issues": {
     "live": 809,
@@ -29,9 +29,7 @@
      "superseded": 0,
      "withdrawn": 0
     },
-    "citedOutstanding": 248,
-    "uncarded": 126,
-    "evidenceComplete": true
+    "uncarded": 126
    }
   },
   "issues": [
@@ -759,8 +757,6 @@
   "areqs": [
    {
     "id": "ANC-AREQ1",
-    "namespace": "ANC",
-    "number": 1,
     "title": "The macOS default sandbox binds the supervisor endpoint",
     "specPath": "specs/Agent-Notification-Channel.md",
     "line": 16,
@@ -774,18 +770,10 @@
     },
     "status": "approved",
     "outstanding": true,
-    "milestones": [],
-    "evidence": [
-     {
-      "path": "crates/ah-cli/src/agent/start.rs",
-      "kind": "implementation"
-     }
-    ]
+    "milestones": []
    },
    {
     "id": "ANC-AREQ2",
-    "namespace": "ANC",
-    "number": 2,
     "title": "Sandboxed test fixtures write only where the sandbox already grants",
     "specPath": "specs/Agent-Notification-Channel.md",
     "line": 52,
@@ -799,30 +787,10 @@
     },
     "status": "approved",
     "outstanding": true,
-    "milestones": [],
-    "evidence": [
-     {
-      "path": "crates/ah-cli/tests/launched_sub_session_notifications.rs",
-      "kind": "test"
-     },
-     {
-      "path": "crates/ah-cli/tests/macos_sandbox_agent_harbor_state.rs",
-      "kind": "test"
-     },
-     {
-      "path": "crates/ah-cli/tests/macos_sandbox_network.rs",
-      "kind": "test"
-     },
-     {
-      "path": "crates/ah-cli/tests/monitor_bootstrap_harness.rs",
-      "kind": "test"
-     }
-    ]
+    "milestones": []
    },
    {
     "id": "APR-AREQ1",
-    "namespace": "APR",
-    "number": 1,
     "title": "An irreversible outward step needs a capability or a person's approval",
     "specPath": "specs/Interactive-Login-Requests.md",
     "line": 490,
@@ -843,46 +811,10 @@
       "title": "Approval requests on the login-request substrate",
       "status": "completed"
      }
-    ],
-    "evidence": [
-     {
-      "path": "crates/ah-core/src/rest_task_manager.rs",
-      "kind": "implementation"
-     },
-     {
-      "path": "crates/ah-rest-api-contract/src/approvals.rs",
-      "kind": "implementation"
-     },
-     {
-      "path": "crates/ah-rest-api-contract/src/lib.rs",
-      "kind": "implementation"
-     },
-     {
-      "path": "crates/ah-rest-api-contract/src/types.rs",
-      "kind": "implementation"
-     },
-     {
-      "path": "crates/ah-rest-server/src/email_first_message.rs",
-      "kind": "implementation"
-     },
-     {
-      "path": "crates/ah-rest-server/src/handlers/approvals.rs",
-      "kind": "implementation"
-     },
-     {
-      "path": "crates/ah-rest-server/src/handlers/openapi.rs",
-      "kind": "implementation"
-     },
-     {
-      "path": "crates/ah-rest-server/src/inbox_tests.rs",
-      "kind": "implementation"
-     }
     ]
    },
    {
     "id": "APR-AREQ2",
-    "namespace": "APR",
-    "number": 2,
     "title": "One request substrate for logins, purchases and approvals",
     "specPath": "specs/Interactive-Login-Requests.md",
     "line": 506,
@@ -903,46 +835,10 @@
       "title": "Approval requests on the login-request substrate",
       "status": "completed"
      }
-    ],
-    "evidence": [
-     {
-      "path": "crates/ah-local-db/src/models.rs",
-      "kind": "implementation"
-     },
-     {
-      "path": "crates/ah-rest-api-contract/src/approvals.rs",
-      "kind": "implementation"
-     },
-     {
-      "path": "crates/ah-rest-server/src/email_first_message.rs",
-      "kind": "implementation"
-     },
-     {
-      "path": "crates/ah-rest-server/src/evaluation_scheduler.rs",
-      "kind": "implementation"
-     },
-     {
-      "path": "crates/ah-rest-server/src/handlers/approvals.rs",
-      "kind": "implementation"
-     },
-     {
-      "path": "crates/ah-rest-server/src/handlers/session_capabilities.rs",
-      "kind": "implementation"
-     },
-     {
-      "path": "crates/ah-rest-server/src/handlers/site_pack_approvals.rs",
-      "kind": "implementation"
-     },
-     {
-      "path": "crates/ah-rest-server/src/sdk_auth.rs",
-      "kind": "implementation"
-     }
     ]
    },
    {
     "id": "APR-AREQ3",
-    "namespace": "APR",
-    "number": 3,
     "title": "Without the capability, the person performs the step on a prepared surface",
     "specPath": "specs/Interactive-Login-Requests.md",
     "line": 518,
@@ -963,46 +859,10 @@
       "title": "Prepared surfaces for steps only the person performs",
       "status": "completed"
      }
-    ],
-    "evidence": [
-     {
-      "path": "crates/ah-approval-surface/src/completion.rs",
-      "kind": "implementation"
-     },
-     {
-      "path": "crates/ah-approval-surface/src/field.rs",
-      "kind": "implementation"
-     },
-     {
-      "path": "crates/ah-approval-surface/src/guard.rs",
-      "kind": "implementation"
-     },
-     {
-      "path": "crates/ah-approval-surface/src/lib.rs",
-      "kind": "implementation"
-     },
-     {
-      "path": "crates/ah-approval-surface/tests/guard_real_chromium.rs",
-      "kind": "test"
-     },
-     {
-      "path": "crates/ah-cli/src/use_cmd/desktop/login_session_cmd.rs",
-      "kind": "implementation"
-     },
-     {
-      "path": "crates/ah-rest-api-contract/src/approvals.rs",
-      "kind": "implementation"
-     },
-     {
-      "path": "crates/ah-rest-api-contract/src/compute_orders.rs",
-      "kind": "implementation"
-     }
     ]
    },
    {
     "id": "APR-AREQ4",
-    "namespace": "APR",
-    "number": 4,
     "title": "The operator grants a session capabilities, within limits, at two layers",
     "specPath": "specs/Interactive-Login-Requests.md",
     "line": 528,
@@ -1029,46 +889,10 @@
       "title": "Approval requests on the login-request substrate",
       "status": "completed"
      }
-    ],
-    "evidence": [
-     {
-      "path": "crates/ah-config-types/src/captcha_solver.rs",
-      "kind": "implementation"
-     },
-     {
-      "path": "crates/ah-local-db/src/models.rs",
-      "kind": "implementation"
-     },
-     {
-      "path": "crates/ah-rest-api-contract/src/approvals.rs",
-      "kind": "implementation"
-     },
-     {
-      "path": "crates/ah-rest-api-contract/src/lib.rs",
-      "kind": "implementation"
-     },
-     {
-      "path": "crates/ah-rest-server/src/email_first_message.rs",
-      "kind": "implementation"
-     },
-     {
-      "path": "crates/ah-rest-server/src/handlers/approvals.rs",
-      "kind": "implementation"
-     },
-     {
-      "path": "crates/ah-rest-server/src/handlers/openapi.rs",
-      "kind": "implementation"
-     },
-     {
-      "path": "crates/ah-rest-server/src/handlers/session_capabilities.rs",
-      "kind": "implementation"
-     }
     ]
    },
    {
     "id": "APR-AREQ5",
-    "namespace": "APR",
-    "number": 5,
     "title": "Payments use a vault payment method the agent never sees",
     "specPath": "specs/Interactive-Login-Requests.md",
     "line": 565,
@@ -1089,46 +913,10 @@
       "title": "Prepared surfaces for steps only the person performs",
       "status": "completed"
      }
-    ],
-    "evidence": [
-     {
-      "path": "crates/ah-approval-surface/src/guard.rs",
-      "kind": "implementation"
-     },
-     {
-      "path": "crates/ah-approval-surface/src/lib.rs",
-      "kind": "implementation"
-     },
-     {
-      "path": "crates/ah-approval-surface/src/payment.rs",
-      "kind": "implementation"
-     },
-     {
-      "path": "crates/ah-approval-surface/tests/guard_real_chromium.rs",
-      "kind": "test"
-     },
-     {
-      "path": "crates/ah-rest-api-contract/src/approvals.rs",
-      "kind": "implementation"
-     },
-     {
-      "path": "crates/ah-rest-api-contract/src/compute_orders.rs",
-      "kind": "implementation"
-     },
-     {
-      "path": "crates/ah-rest-server/src/config.rs",
-      "kind": "implementation"
-     },
-     {
-      "path": "crates/ah-rest-server/src/dependencies.rs",
-      "kind": "implementation"
-     }
     ]
    },
    {
     "id": "APR-AREQ6",
-    "namespace": "APR",
-    "number": 6,
     "title": "Only the person can decide a request or drive its surface, even on the agent's own host",
     "specPath": "specs/Interactive-Login-Requests.md",
     "line": 575,
@@ -1155,66 +943,34 @@
       "title": "Hosted person credential and the /proc pipe hardening",
       "status": "completed"
      }
-    ],
-    "evidence": [
+    ]
+   },
+   {
+    "id": "ASTR-AREQ1",
+    "title": "An automatic choice names its strategy, and `balanced` is the default",
+    "specPath": "specs/Remote-LLM-Proxy-Account-Selection.md",
+    "line": 243,
+    "statusTag": null,
+    "text": "Approved by the operator on 2026-11-12.\n\nA **strategy** is the name of the rule that orders the candidates when an\naccount is chosen without being named: at a launch that picks **Auto** in the\n[account picker](Credentials-Management.md#account-picker), and at an\noperator-initiated switch to **Auto**\n([§ Operator-initiated switch](#operator-initiated-switch)). The pickers list\nthe strategies by name, the requests below carry one by name, and the proxy\nhost advertises the names it serves.\n\n- **`balanced` is the default** (title \"Balanced (default)\"), and is what every\n  unnamed choice uses: the scored selection of\n  [§ Which account a session gets](#which-account-a-session-gets) step 4, with\n  step 5's load fallback. It has no definition other than that step; this\n  section restates none of it. A request that names no strategy uses\n  `balanced`. **`auto` is accepted wherever a strategy name is, as an alias\n  meaning the default strategy**: a request that carries `auto` is handled as\n  one that names `balanced`, and the response and the pickers name `balanced`.\n- **A strategy replaces only the ordering of step 4.** The candidates (active,\n  unencrypted, permitted by the policy, not limited), the exclusion of the\n  current account on a switch, the per-account cap and step 5 are the same for\n  every strategy, and steps 1 to 3 (a named account, the affinity record, the\n  device's hint) come before any strategy and are not affected by it.\n- **The set is open.** A strategy is a lowercase kebab-case name; the table\n  below gives each one's ordering.\n  A name the proxy host does not serve is refused (`400`\n  `remote_proxy_unknown_strategy`, which lists the names it serves).\n\nEach strategy below is approved by the operator on 2026-11-12.\n\n| Strategy        | Ordering of step 4                                                                                                                                                                                                                                                        |\n| --------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |\n| `balanced`      | the default: the scored selection of step 4, which weighs the preference tiers (the policy's `preferred-accounts`, then the host's `default-accoun",
+    "section": {
+     "heading": "Selection strategies",
+     "startLine": 237,
+     "text": "## Selection strategies\n\nServes: SVSB-AREQ7, ACCP-AREQ1.\n\n<a id=\"astr-areq1\"></a>\n\n### ASTR-AREQ1: An automatic choice names its strategy, and `balanced` is the default\n\nApproved by the operator on 2026-11-12.\n\nA **strategy** is the name of the rule that orders the candidates when an\naccount is chosen without being named: at a launch that picks **Auto** in the\n[account picker](Credentials-Management.md#account-picker), and at an\noperator-initiated switch to **Auto**\n([§ Operator-initiated switch](#operator-initiated-switch)). The pickers list\nthe strategies by name, the requests below carry one by name, and the proxy\nhost advertises the names it serves.\n\n- **`balanced` is the default** (title \"Balanced (default)\"), and is what every\n  unnamed choice uses: the scored selection of\n  [§ Which account a session gets](#which-account-a-session-gets) step 4, with\n  step 5's load fallback. It has no definition other than that step; this\n  section restates none of it. A request that names no strategy uses\n  `balanced`. **`auto` is accepted wherever a strategy name is, as an alias",
+     "truncated": true
+    },
+    "status": "implemented",
+    "outstanding": false,
+    "milestones": [
      {
-      "path": "crates/ah-activation-store/tests/m5_platform_package_matrix.rs",
-      "kind": "test"
-     },
-     {
-      "path": "crates/ah-approval-surface/preload/nodump_preload.c",
-      "kind": "implementation"
-     },
-     {
-      "path": "crates/ah-approval-surface/src/browser.rs",
-      "kind": "implementation"
-     },
-     {
-      "path": "crates/ah-approval-surface/src/cdp.rs",
-      "kind": "implementation"
-     },
-     {
-      "path": "crates/ah-approval-surface/src/driver.rs",
-      "kind": "implementation"
-     },
-     {
-      "path": "crates/ah-approval-surface/src/lib.rs",
-      "kind": "implementation"
-     },
-     {
-      "path": "crates/ah-approval-surface/src/nodump.rs",
-      "kind": "implementation"
-     },
-     {
-      "path": "crates/ah-cli/src/daemon/activate.rs",
-      "kind": "implementation"
+      "file": "milestones/2026-11-04-Status-Row-And-Cost-Meter.milestones.org",
+      "id": "M13",
+      "title": "Shared picker and account picker in the TUI (TPK-AREQ1..5, ACCP-AREQ1, ACCP-AREQ2, ASTR-AREQ1)",
+      "status": "completed"
      }
     ]
    },
    {
-    "id": "CET-AREQ1",
-    "namespace": "CET",
-    "number": 1,
-    "title": "SIP-protected shells are handled by stackable-hooks' drop-in replacement binaries",
-    "specPath": "specs/Command-Execution-Tracing.md",
-    "line": 19,
-    "statusTag": "approved",
-    "text": "Operator requirement (2026-11-11), verbatim: \"This is already a known problem and one addressed\nat the stackable hooks level through a set of binaries that are shipped by stackable hooks which\nact as drop in replacement for the SIP-protected system binaries\".\n\nStated as an outcome: on macOS, a protected system binary an agent's processes execute\n(`/bin/sh`, `/bin/bash`, the coreutils, …), and one a launcher starts as the recorded command or\nthe agent, is executed as the plain-`arm64` drop-in replacement Agent Harbor ships for it, so the\ncommand-trace shim stays loaded through it and what it runs is traced, whatever the host's SIP\nstate and whichever pointer-authentication decision the kernel makes for Apple's image. A\nprotected binary with no replacement is withheld the shim and observed from its parent.\nRationale: the live Anti-Halting Monitor, request capture and the exec-time veto all depend on\nthe shim reaching what an agent runs, and agents and their wrappers run almost everything through\n`/bin/sh` and `/bin/bash`. Observed: `crates/ah-cli/tests/live_anti_halting_record.rs` passes on\nmacOS 26.5.1 with SIP enabled, including the REST executor's launch shape (an MCP server started\nwith `/bin/bash -c 'exec …'` is released at its first JSON-RPC message) and the ACP agent the\nREST shape launches through `/bin/sh -c 'exec \"$0\" \"$@\"'`. Mechanism: § 7, \"Drop-in replacements\nfor the protected system binaries\".",
-    "section": {
-     "heading": "Authoritative Requirements",
-     "startLine": 17,
-     "text": "## Authoritative Requirements\n\n### CET-AREQ1: SIP-protected shells are handled by stackable-hooks' drop-in replacement binaries `[status:approved]`\n\nOperator requirement (2026-11-11), verbatim: \"This is already a known problem and one addressed\nat the stackable hooks level through a set of binaries that are shipped by stackable hooks which\nact as drop in replacement for the SIP-protected system binaries\".\n\nStated as an outcome: on macOS, a protected system binary an agent's processes execute\n(`/bin/sh`, `/bin/bash`, the coreutils, …), and one a launcher starts as the recorded command or\nthe agent, is executed as the plain-`arm64` drop-in replacement Agent Harbor ships for it, so the\ncommand-trace shim stays loaded through it and what it runs is traced, whatever the host's SIP\nstate and whichever pointer-authentication decision the kernel makes for Apple's image. A\nprotected binary with no replacement is withheld the shim and observed from its parent.\nRationale: the live Anti-Halting Monitor, request capture and the exec-time veto all depend on\nthe shim reaching what an agent runs, and agents and their wrappers run almost everything through\n`/bin/sh` and `/bin/bash`. Observed: `crates/ah-cli/tests/live_anti_halting_record.rs` passes on\nmacOS 26.5.1 with SIP enabled, including the REST executor's launch shape (an MCP server started\nwith `/bin/bash -c 'exec …'` is released at its first JSON-RPC message) and the ACP agent the\nREST shape launches through `/bin/sh -c 'exec \"$0\" \"$@\"'`. Mechanism: § 7, \"Drop-in replacements\nfor the protected system binaries\".\n",
-     "truncated": false
-    },
-    "status": "approved",
-    "outstanding": true,
-    "milestones": [],
-    "evidence": []
-   },
-   {
     "id": "CKR-AREQ1",
-    "namespace": "CKR",
-    "number": 1,
     "title": "A cheap model sends a new conversation to the Manager or to web chat",
     "specPath": "specs/External-Conversation-Routing.md",
     "line": 1531,
@@ -1235,33 +991,10 @@
       "title": "WebUI Home: the Conversation Page, the Tree Sidebar, the Dashboard Page and the Router",
       "status": "planned"
      }
-    ],
-    "evidence": []
-   },
-   {
-    "id": "CKR-AREQ2",
-    "namespace": "CKR",
-    "number": 2,
-    "title": "Trigger words force a mode",
-    "specPath": "specs/External-Conversation-Routing.md",
-    "line": 1548,
-    "statusTag": null,
-    "text": "A trigger word at the very start of the message skips the router. The operator\nsaid trigger words exist (\"with the trigger words that can force a mode\") but no\nspec named any; the words below were decided on 2026-11-19 (operator, Q16):\n\n| Trigger                                                                                                                  | Forces                                              | Removed from the message                 |\n| ------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------- | ---------------------------------------- |\n| The Manager's name followed by a comma (the voice leader keyword, `[voice.desktop] leader`, e.g. `Vega,`), or `@manager` | Manager conversation                                | yes                                      |\n| A web chat service sigil, `@claude`, `@chatgpt`, `@gemini`, `@grok` (as in the launcher's Chat mode), or `@chat`         | Web chat (to that service, or the default services) | the sigil stays as the launcher keeps it |\n\nA trigger word is matched only as the first token, exactly, so a message that\nmentions `@claude` later is not forced. The Advanced Launch Task dialog's **Send\nto** choice ([WebUI-PRD.md → WHOME-AREQ4](WebUI-PRD.md#whome-areq4-the-input-names-no-model-or-repository-settings-open-the-advanced-launch-task-dialog))\noverrides both the router and the trigger words.",
-    "section": {
-     "heading": "The conversation-kind router",
-     "startLine": 1513,
-     "text": "## The conversation-kind router\n\nDecided (operator, 2026-11-18; the details below decided 2026-11-19). The operator: \"By default the messages sent\nto the new conversation input box are first router through the simple cheap\nmodel that decides whether this is a manager conversation or a web chat (this is\nalready specified I think, with the trigger words that can force a mode, etc).\"\n\nNo spec defined this router or its trigger words before 2026-11-18. The nearest\nexisting rules are the launcher's explicit Task/Chat switch and its prompt\nsigils ([Slint-Tier1-Launcher-PRD.md → Prompt Sigils](Slint-Tier1-Launcher-PRD.md#prompt-sigils)),\nthe voice leader keyword that sends speech to the Manager\n([Slint-Tier1-Launcher-PRD.md → Always-On Leader Keyword](Slint-Tier1-Launcher-PRD.md#always-on-leader-keyword)),\nand this spec's group-chat commands (`/ask`, `/work`, `/status`;\n[Group attention model](#group-attention-model)), which decide whether to invoke,\nnot where. This section owns the router; the WebUI and TUI input boxes that use it\nare [WebUI-PRD.md → WHOME-AREQ5](WebUI-PRD.md#whome-areq5-messages-go-through-the-router-unless-a-mode-is-forced)\nand [TUI-PRD.md → Home](TUI-PRD.md#home-the-conversation-layout).\n\n### CKR-AREQ1: A cheap model sends a new conversation to the Manager or to web chat\n\nA message sent from a new-conversation input with **Send to: Auto** is\nclassified by one call to a cheap model (`[router] model`, default the cheapest\nmodel of the user's default agent's provider, e.g. a Haiku- or Flash-class\nmodel): **Manager conversation** (anything about the workspace, its repositories,",
-     "truncated": true
-    },
-    "status": "approved",
-    "outstanding": true,
-    "milestones": [],
-    "evidence": []
+    ]
    },
    {
     "id": "CKR-AREQ3",
-    "namespace": "CKR",
-    "number": 3,
     "title": "The router never decides anything but the destination",
     "specPath": "specs/External-Conversation-Routing.md",
     "line": 1564,
@@ -1282,13 +1015,10 @@
       "title": "WebUI Home: the Conversation Page, the Tree Sidebar, the Dashboard Page and the Router",
       "status": "planned"
      }
-    ],
-    "evidence": []
+    ]
    },
    {
     "id": "CLK-AREQ1",
-    "namespace": "CLK",
-    "number": 1,
     "title": "Clicking a file path opens that file",
     "specPath": "specs/Clickable-Identifiers.md",
     "line": 34,
@@ -1309,22 +1039,10 @@
       "title": "Registry, the single annotation stage, and the file kind on top of it",
       "status": "planned"
      }
-    ],
-    "evidence": [
-     {
-      "path": "crates/ah-cli/tests/spec_areq_coverage.rs",
-      "kind": "test"
-     },
-     {
-      "path": "crates/ah-identifiers/src/kind.rs",
-      "kind": "implementation"
-     }
     ]
    },
    {
     "id": "CLK-AREQ2",
-    "namespace": "CLK",
-    "number": 2,
     "title": "Every unique Agent Harbor identifier is clickable",
     "specPath": "specs/Clickable-Identifiers.md",
     "line": 42,
@@ -1369,34 +1087,10 @@
       "title": "Glossary terms: marks and hover tooltips",
       "status": "planned"
      }
-    ],
-    "evidence": [
-     {
-      "path": "crates/ah-identifiers/src/annotate.rs",
-      "kind": "implementation"
-     },
-     {
-      "path": "crates/ah-identifiers/src/exact.rs",
-      "kind": "implementation"
-     },
-     {
-      "path": "crates/ah-identifiers/src/hex_prefix.rs",
-      "kind": "implementation"
-     },
-     {
-      "path": "crates/ah-identifiers/src/kind.rs",
-      "kind": "implementation"
-     },
-     {
-      "path": "crates/ah-identifiers/src/lib.rs",
-      "kind": "implementation"
-     }
     ]
    },
    {
     "id": "CLK-AREQ3",
-    "namespace": "CLK",
-    "number": 3,
     "title": "Clickable things are visibly marked, in one style across both viewers",
     "specPath": "specs/Clickable-Identifiers.md",
     "line": 67,
@@ -1417,18 +1111,10 @@
       "title": "Visible marking in one shared style, on every surface",
       "status": "planned"
      }
-    ],
-    "evidence": [
-     {
-      "path": "crates/ah-cli/tests/spec_areq_coverage.rs",
-      "kind": "test"
-     }
     ]
    },
    {
     "id": "CLK-AREQ4",
-    "namespace": "CLK",
-    "number": 4,
     "title": "Every surface that shows session content supports it",
     "specPath": "specs/Clickable-Identifiers.md",
     "line": 76,
@@ -1449,13 +1135,10 @@
       "title": "Visible marking in one shared style, on every surface",
       "status": "planned"
      }
-    ],
-    "evidence": []
+    ]
    },
    {
     "id": "CLK-AREQ5",
-    "namespace": "CLK",
-    "number": 5,
     "title": "Matching is by an identifier registry with constant-time lookup",
     "specPath": "specs/Clickable-Identifiers.md",
     "line": 82,
@@ -1482,46 +1165,10 @@
       "title": "Registry, the single annotation stage, and the file kind on top of it",
       "status": "planned"
      }
-    ],
-    "evidence": [
-     {
-      "path": "crates/ah-identifiers/benches/annotate_screen.rs",
-      "kind": "implementation"
-     },
-     {
-      "path": "crates/ah-identifiers/benches/registry_lookup.rs",
-      "kind": "implementation"
-     },
-     {
-      "path": "crates/ah-identifiers/src/annotate.rs",
-      "kind": "implementation"
-     },
-     {
-      "path": "crates/ah-identifiers/src/exact.rs",
-      "kind": "implementation"
-     },
-     {
-      "path": "crates/ah-identifiers/src/fixtures.rs",
-      "kind": "implementation"
-     },
-     {
-      "path": "crates/ah-identifiers/src/hex_prefix.rs",
-      "kind": "implementation"
-     },
-     {
-      "path": "crates/ah-identifiers/src/lib.rs",
-      "kind": "implementation"
-     },
-     {
-      "path": "crates/ah-identifiers/src/registry.rs",
-      "kind": "implementation"
-     }
     ]
    },
    {
     "id": "CLK-AREQ6",
-    "namespace": "CLK",
-    "number": 6,
     "title": "What is marked and what a click opens always match what is displayed now",
     "specPath": "specs/Clickable-Identifiers.md",
     "line": 103,
@@ -1554,13 +1201,10 @@
       "title": "macOS verification",
       "status": "planned"
      }
-    ],
-    "evidence": []
+    ]
    },
    {
     "id": "CLK-AREQ7",
-    "namespace": "CLK",
-    "number": 7,
     "title": "What opens, per kind, is configurable in the TUI and fixed in the WebUI",
     "specPath": "specs/Clickable-Identifiers.md",
     "line": 113,
@@ -1581,13 +1225,10 @@
       "title": "Per-kind open commands and the WebUI sidebar",
       "status": "planned"
      }
-    ],
-    "evidence": []
+    ]
    },
    {
     "id": "CLK-AREQ8",
-    "namespace": "CLK",
-    "number": 8,
     "title": "Every split the viewer opens goes through one routine",
     "specPath": "specs/Clickable-Identifiers.md",
     "line": 121,
@@ -1620,18 +1261,10 @@
       "title": "macOS verification",
       "status": "planned"
      }
-    ],
-    "evidence": [
-     {
-      "path": "crates/ah-cli/tests/spec_areq_coverage.rs",
-      "kind": "test"
-     }
     ]
    },
    {
     "id": "CLK-AREQ9",
-    "namespace": "CLK",
-    "number": 9,
     "title": "Identifiers are recognized in one place, for every surface and every text source",
     "specPath": "specs/Clickable-Identifiers.md",
     "line": 133,
@@ -1664,26 +1297,10 @@
       "title": "URLs, and retiring the browser-side recognition",
       "status": "planned"
      }
-    ],
-    "evidence": [
-     {
-      "path": "crates/ah-identifiers/src/annotate.rs",
-      "kind": "implementation"
-     },
-     {
-      "path": "crates/ah-identifiers/src/fixtures.rs",
-      "kind": "implementation"
-     },
-     {
-      "path": "crates/ah-identifiers/src/lib.rs",
-      "kind": "implementation"
-     }
     ]
    },
    {
     "id": "CLK-AREQ10",
-    "namespace": "CLK",
-    "number": 10,
     "title": "Hovering a glossary term shows its definition after a short delay",
     "specPath": "specs/Clickable-Identifiers.md",
     "line": 145,
@@ -1710,73 +1327,10 @@
       "title": "Glossary terms: marks and hover tooltips",
       "status": "planned"
      }
-    ],
-    "evidence": []
-   },
-   {
-    "id": "CTL-AREQ4",
-    "namespace": "CTL",
-    "number": 4,
-    "title": "Sessions share one target per checkout; they do not get one each",
-    "specPath": "specs/Cargo-Target-Lifetime.md",
-    "line": 145,
-    "statusTag": null,
-    "text": "Concurrent sessions on one checkout keep sharing its `<workspace-id>`\ndirectory, and CTL-AREQ2 bounds it. The rejected alternative was a separate\ntarget per session, cleaned up when the session closes.\n\n_Rationale:_ on bare-002 a single worktree's own target is 188 GB. Four\nsessions with a target each would hold about 600–750 GB, against the 296 GB\nthe shared directory reached. Every one of them would also rebuild the\ndependency crates the shared directory builds once. The \"cleaned up when the\nsession closes\" half would add a lifetime hook to every session kind, and it\nwould fail exactly when a session is killed, which is the case that leaks.\n_Observed by:_ the CTL-AREQ2 test, which runs two revisions in one directory.",
-    "section": {
-     "heading": "Requirements",
-     "startLine": 57,
-     "text": "## Requirements\n\n### CTL-AREQ1: The shared root is bounded\n\nThe root as a whole stays within a size cap and keeps a free-space floor on\nits volume. Whole directories are evicted, least recently built first, until\nboth hold, and no further. The cap defaults to 40 % of the volume. The floor\ndefaults to 5 % of the volume, at most 100 GiB, but never less than the disk\nguard's floor (`scripts/hooks/cargo_disk_guard.py`: 42 GiB on macOS, 15 GiB on\nLinux, or `AH_HOOK_MIN_FREE_DISK_GB`) plus 10 GiB; `--free-floor-gb` or\n`AH_CARGO_TARGET_FREE_FLOOR_GB` sets it. The reasoning is in\nCargo-Target-Disk-Policy.md § 6. A directory written within the minimum idle\nage stays: 6 h above the floor, 1 h below it.\n\n_Rationale:_ every new worktree or reviewer variant adds 20–80 GB, so nothing\nshort of a bound on the whole root stops it growing. The floor protects the\nnext build and push, which fail at the disk guard's floor; a fixed 100 GiB put\nevery smaller host permanently below it. m1's dry run (#692, 39.4 GiB free)\nswitched the idle gate off and would have evicted unheld directories of any\nage, an active session's 9-hour-old 15.5 GiB target among them. Below the floor the idle gate shortens\ninstead of switching off, so the eviction takes the oldest directories it\nneeds and never one built within the hour.\n_Observed by:_ `lru_dirs_go_first_until_the_cap_holds`,\n`young_dir_stays_above_the_floor`, `young_dir_goes_below_the_floor`,",
-     "truncated": true
-    },
-    "status": "implemented",
-    "outstanding": false,
-    "milestones": [
-     {
-      "file": "milestones/Cargo-Target-Lifetime.milestones.org",
-      "id": "CTL-M2",
-      "title": "One directory shared across revisions is bounded by pruning inside it",
-      "status": "completed"
-     }
-    ],
-    "evidence": []
-   },
-   {
-    "id": "CTL-AREQ5",
-    "namespace": "CTL",
-    "number": 5,
-    "title": "Pruning stays inside the target root and does not chase snapshot-pinned space",
-    "specPath": "specs/Cargo-Target-Lifetime.md",
-    "line": 159,
-    "statusTag": null,
-    "text": "A sweep removes only paths under the configured root. It refuses a root that\nis not named `cargo-target`. It does not follow symlinks or mounts out of the\nroot (`rm --one-file-system`; a directory with a mount below it counts as\nheld). It never touches a git object store or reprobuild's clones cache: those\nare shared by every workspace on the host, and AGENTS.md forbids pruning them.\nWith one of its test hooks set (an `AH_CARGO_TARGET_*TEST_*` variable, shell\ncode the LRU sweep runs mid-sweep), or a knob that blinds it\n(`AH_CARGO_TARGET_LRU_PROBES`, `AH_PROCESS_START_IDENTITY`), the LRU sweep and\nthe unit pruner refuse any root that is not\nunder `$TMPDIR` or that lies in the account's own `~/.cache` (the passwd\nentry's home, not `$HOME`): a hook means an experiment, and an experiment run\nagainst the real root deletes the live directories of every session on the\nhost.\n\nOn a volume where deleting frees nothing, because snapshots still pin the\nblocks, a sweep stops chasing the free-space floor. It keeps only the size cap\nuntil free space comes back, and does not delete everything not held every few\nminutes for no gain.\n\n_Rationale:_ the fleet hosts are ZFS. `/home` is excluded from auto-snapshots\n(infra's ZFS-Snapshot-Hygiene runbook), but Agent Harbor's own snapshots or a\nhost's policy can still pin it.\n_Observed by:_ `a_root_not_named_cargo_target_is_refused`,\n`test_hooks_refuse_a_root_that_is_not_a_throwaway`,\n`the_guard_covers_the_knobs_that_blind_the_sweep` and\n`below_floor_eviction_stops_when_it_frees_nothing` (CTL-M1), and\n`pruning_stays_inside_the_target_root` (CTL-M2).",
-    "section": {
-     "heading": "Requirements",
-     "startLine": 57,
-     "text": "## Requirements\n\n### CTL-AREQ1: The shared root is bounded\n\nThe root as a whole stays within a size cap and keeps a free-space floor on\nits volume. Whole directories are evicted, least recently built first, until\nboth hold, and no further. The cap defaults to 40 % of the volume. The floor\ndefaults to 5 % of the volume, at most 100 GiB, but never less than the disk\nguard's floor (`scripts/hooks/cargo_disk_guard.py`: 42 GiB on macOS, 15 GiB on\nLinux, or `AH_HOOK_MIN_FREE_DISK_GB`) plus 10 GiB; `--free-floor-gb` or\n`AH_CARGO_TARGET_FREE_FLOOR_GB` sets it. The reasoning is in\nCargo-Target-Disk-Policy.md § 6. A directory written within the minimum idle\nage stays: 6 h above the floor, 1 h below it.\n\n_Rationale:_ every new worktree or reviewer variant adds 20–80 GB, so nothing\nshort of a bound on the whole root stops it growing. The floor protects the\nnext build and push, which fail at the disk guard's floor; a fixed 100 GiB put\nevery smaller host permanently below it. m1's dry run (#692, 39.4 GiB free)\nswitched the idle gate off and would have evicted unheld directories of any\nage, an active session's 9-hour-old 15.5 GiB target among them. Below the floor the idle gate shortens\ninstead of switching off, so the eviction takes the oldest directories it\nneeds and never one built within the hour.\n_Observed by:_ `lru_dirs_go_first_until_the_cap_holds`,\n`young_dir_stays_above_the_floor`, `young_dir_goes_below_the_floor`,",
-     "truncated": true
-    },
-    "status": "implemented",
-    "outstanding": false,
-    "milestones": [
-     {
-      "file": "milestones/Cargo-Target-Lifetime.milestones.org",
-      "id": "CTL-M1",
-      "title": "The shared root is bounded by whole-directory LRU eviction",
-      "status": "completed"
-     },
-     {
-      "file": "milestones/Cargo-Target-Lifetime.milestones.org",
-      "id": "CTL-M2",
-      "title": "One directory shared across revisions is bounded by pruning inside it",
-      "status": "completed"
-     }
-    ],
-    "evidence": []
+    ]
    },
    {
     "id": "CVA-AREQ1",
-    "namespace": "CVA",
-    "number": 1,
     "title": "Automatic starting-point selection never picks a cloud VM image",
     "specPath": "specs/Cloud-VM-Adapters.md",
     "line": 57,
@@ -1797,22 +1351,10 @@
       "title": "Bundle transport for targets without images",
       "status": "completed"
      }
-    ],
-    "evidence": [
-     {
-      "path": "crates/ah-rest-server/src/executor.rs",
-      "kind": "implementation"
-     },
-     {
-      "path": "crates/ah-rest-server/src/executor/tests/mod.rs",
-      "kind": "test"
-     }
     ]
    },
    {
     "id": "CVA-AREQ2",
-    "namespace": "CVA",
-    "number": 2,
     "title": "A cloud VM image launch carries only the session's own provider key",
     "specPath": "specs/Cloud-VM-Adapters.md",
     "line": 72,
@@ -1833,30 +1375,34 @@
       "title": "Bundle transport for targets without images",
       "status": "completed"
      }
-    ],
-    "evidence": [
+    ]
+   },
+   {
+    "id": "FBAL-AREQ9",
+    "title": "An acquisition recommendation becomes an order a person only has to complete",
+    "specPath": "specs/Fleet-Balance/Fleet-Balance.md",
+    "line": 136,
+    "statusTag": null,
+    "text": "When an acquisition review recommends buying, colocating or leasing a machine,\nAgent Harbor turns the recommendation into a prepared order: the vendor, the\nlines, each price with its source and date, the delivery or hosting details\nfrom the workspace's compute acquisition document, and an expiry. The order is\nraised as an approval request\n([Interactive-Login-Requests.md → Approval requests and session capabilities](../Interactive-Login-Requests.md#approval-requests-and-session-capabilities-apr-areq1apr-areq5))\nthat needs `spend.approve`, and `legal.approve` for a contract or lease. The\nperson completes it on a surface prepared up to the payment, unless the\noperator granted the session the payment capability and, for a contract or\nlease, the signing capability, in which case the session completes it within\nthose grants' limits (the payment grant's caps and payees, the signing grant's\ncounterparties and caps). Rationale: the operator, 2026-11-12: agents carry the\nacquisition, and what they may do alone, up to paying, is the operator's grant;\nthe manager, 2026-11-16 ([Fleet-Economics.md](Fleet-Economics.md)): a contract\nor lease also needs the signing capability. Observed: a review recommending a purchase\nyields one approval request with the order lines; a session without the\npayment capability cannot complete it; it is marked verified when a machine\nmatching the order enrolls.",
+    "section": {
+     "heading": "Authoritative Requirements",
+     "startLine": 45,
+     "text": "## Authoritative Requirements\n\n<!-- provenance: developer -->\n\nStated by the operator on 2026-11-09. They govern this suite; milestones refer\nto them by ID. [FM-AREQ6](../Manager-Agent.md#fm-areq6-capacity-signals) (the\ncapacity signals) and [FM-AREQ15](../Manager-Agent.md#fm-areq15-specs-describe-the-product-not-one-operators-fleet)\n(specs describe the product, not one operator's fleet) continue to apply.\n\n### FBAL-AREQ1: The balance of inference, compute and backlog is measured and shown\n\nAgent Harbor tells the operator how their available inference, compute and\nbacklog compare, which of them limits throughput, and how much of the others\ngoes unused. Rationale: the operator gets the most work done when the three are\nin balance. Observed: with ample quota and idle executors but no ready work,\nAgent Harbor names the backlog as the limit. Each resource, made the scarcest in\nturn, is named the same way.\n\n### FBAL-AREQ2: The tray icon opens a fleet popup\n\nClicking the Agent Harbor tray icon opens a popup window with more statistics\nabout the fleet at a glance than the icon and its menu carry, including a\nvisualization of the balance. Rationale: the tray is where the operator already\nlooks to see whether their agents are working. Observed: one click on the icon",
+     "truncated": true
+    },
+    "status": "implemented",
+    "outstanding": false,
+    "milestones": [
      {
-      "path": "crates/ah-cli/src/agent/cloud_image_task_backend.rs",
-      "kind": "implementation"
-     },
-     {
-      "path": "crates/ah-cli/tests/nsp10_cloud_image_route.rs",
-      "kind": "test"
-     },
-     {
-      "path": "crates/ah-rest-server/src/executor.rs",
-      "kind": "implementation"
-     },
-     {
-      "path": "crates/ah-rest-server/src/executor/tests/credential_transport.rs",
-      "kind": "test"
+      "file": "milestones/2026-11-12-Agent-Driven-Acquisition-Gaps.milestones.org",
+      "id": "AQ8",
+      "title": "Compute purchase remedy",
+      "status": "completed"
      }
     ]
    },
    {
     "id": "FBAL-AREQ10",
-    "namespace": "FBAL",
-    "number": 10,
     "title": "A hunted finding is provisional until a test demonstrates it",
     "specPath": "specs/Fleet-Balance/Fleet-Balance.md",
     "line": 157,
@@ -1870,13 +1416,10 @@
     },
     "status": "approved",
     "outstanding": true,
-    "milestones": [],
-    "evidence": []
+    "milestones": []
    },
    {
     "id": "FM-AREQ30",
-    "namespace": "FM",
-    "number": 30,
     "title": "Self-adjusting Manager autonomy driven by operator response time and concurrent session count",
     "specPath": "specs/Manager-Agent.md",
     "line": 418,
@@ -1897,170 +1440,61 @@
       "title": "Specification and Prompt Alignment for Fleet & Campaign Manager",
       "status": "completed"
      }
-    ],
-    "evidence": [
-     {
-      "path": "crates/ah-cli/tests/fixtures/milestone-lint-parity/fleet-plan-snapshot.parity.org",
-      "kind": "test"
-     },
-     {
-      "path": "tests/e2e-tests/acp-client-runs-scenario/fixtures/manager_golden/manager_answer_cache_deadline_prompt.json",
-      "kind": "test"
-     },
-     {
-      "path": "tests/e2e-tests/acp-client-runs-scenario/fixtures/manager_golden/manager_answer_prompt.json",
-      "kind": "test"
-     },
-     {
-      "path": "tests/e2e-tests/acp-client-runs-scenario/fixtures/manager_golden/manager_answer_request_user_input_prompt.json",
-      "kind": "test"
-     }
     ]
    },
    {
-    "id": "FM-AREQ32",
-    "namespace": "FM",
-    "number": 32,
-    "title": "The proxy holds a Manager session's journal feed and forwards only its forks' real turns",
-    "specPath": "specs/Manager-Agent.md",
-    "line": 436,
-    "statusTag": null,
-    "text": "Operator requirement (2026-11-13), verbatim: \"the novelty of this task is about the\nselective forwarding to the upstream provider while the proxy takes control of the\njournal processing session\", and \"there should be no difference between using a local\ninstance of the LLM proxy and a remote one. The difference is only about where the\nconnection goes to.\" Refined the same day: \"all the proxy has to do is launch a\nmonitor following the journal changes and to react. This will result in the\nthird-party agent processing the added journal entries and asking the proxy to\nact/think on them. The proxy then just has to stay put producing no action, so\nthe resulting session contains only the journal and other notification events,\nready to be forked at any time.\"\n\nStated as an outcome: a running Manager baseline session is fed Manager Journal entries\nas turns that the LLM API proxy answers itself with fixed replies, so the baseline's\nconversation holds only the journal and those replies. Its forks' own turns are\nforwarded to the provider carrying that prefix. Local and remote proxy behave alike,\nand a fork's usage, cache reads and writes included, is recorded either way.\nRationale: feeding then costs no tokens and no model reasoning moves the baseline, and\nevery fork can read one provider cache. Observed (☐ not yet): the live runs of\n§ How a Manager Session Is Made report, per fork, the cache-read share of its first\nrequest, through a local and through the remote proxy.",
-    "section": {
-     "heading": "Authoritative Requirements: Fleet Management",
-     "startLine": 49,
-     "text": "## Authoritative Requirements: Fleet Management\n\n<!-- provenance: developer -->\n\nStated by the operator on 2026-10-21 and 2026-10-23, and confirmed in review. They\ngovern this section and the specs it links to; milestones refer to them by ID.\n\n### FM-AREQ1: One point of contact who turns requests into owned initiatives\n\nThe operator asks one manager for new work. Before work starts, its specs are\nwritten and approved by the operator, a milestones plan exists that links to them,\nand a manager is assigned to drive the campaign to completion across all executors.\n\n### FM-AREQ2: Awareness of all work, and of duplicated or conflicting work\n\nThat manager knows where every campaign stands, mostly from the plans and issues in\nthe repositories rather than from session screens, well enough to spot duplicated\nwork and conflicting plans or directions.\n\n### FM-AREQ3: Fleet-wide operational problems are solved proactively\n\nProblems that affect many sessions — disk space, the aftermath of outages, tooling\nupgrades, logged-out or exhausted accounts — are noticed and handled without the\noperator having to find them.",
-     "truncated": true
-    },
-    "status": "approved",
-    "outstanding": true,
-    "milestones": [],
-    "evidence": []
-   },
-   {
-    "id": "FM-AREQ33",
-    "namespace": "FM",
-    "number": 33,
-    "title": "Manager forks can run in an agent's terminal UI",
-    "specPath": "specs/Manager-Agent.md",
-    "line": 459,
-    "statusTag": null,
-    "text": "Operator requirement (2026-11-13), verbatim: \"I hope that we'll be able to drive the\nfork creation even in TUI mode (non-ACP) as I hope our multiplexer-like interface will\nvisualize the TUI behind each fork.\"\n\nStated as an outcome: where the Manager's baseline runs in its agent's TUI, a fork is a\nTUI of its own that the multiplexer shows, not only an ACP session. Observed (☐ not\nyet): per agent, a fork started from a TUI baseline appears as a multiplexer pane and\nits first request's prefix is recorded in the fork matrix\n([Persistent Agents → How a fork is made](Persistent-Agents.md#how-a-fork-is-made),\nitem 3).",
-    "section": {
-     "heading": "Authoritative Requirements: Fleet Management",
-     "startLine": 49,
-     "text": "## Authoritative Requirements: Fleet Management\n\n<!-- provenance: developer -->\n\nStated by the operator on 2026-10-21 and 2026-10-23, and confirmed in review. They\ngovern this section and the specs it links to; milestones refer to them by ID.\n\n### FM-AREQ1: One point of contact who turns requests into owned initiatives\n\nThe operator asks one manager for new work. Before work starts, its specs are\nwritten and approved by the operator, a milestones plan exists that links to them,\nand a manager is assigned to drive the campaign to completion across all executors.\n\n### FM-AREQ2: Awareness of all work, and of duplicated or conflicting work\n\nThat manager knows where every campaign stands, mostly from the plans and issues in\nthe repositories rather than from session screens, well enough to spot duplicated\nwork and conflicting plans or directions.\n\n### FM-AREQ3: Fleet-wide operational problems are solved proactively\n\nProblems that affect many sessions — disk space, the aftermath of outages, tooling\nupgrades, logged-out or exhausted accounts — are noticed and handled without the\noperator having to find them.",
-     "truncated": true
-    },
-    "status": "approved",
-    "outstanding": true,
-    "milestones": [],
-    "evidence": []
-   },
-   {
-    "id": "FMON-AREQ10",
-    "namespace": "FMON",
-    "number": 10,
-    "title": "Mechanically tracked properties only (operator, 2026-11-04)",
-    "specPath": "specs/Fleet-Monitoring.md",
-    "line": 166,
+    "id": "LOSS-AREQ1",
+    "title": "Unspent limits are counted",
+    "specPath": "specs/Loss-Metrics.md",
+    "line": 63,
     "statusTag": "proposed",
-    "text": "Selection and ownership use properties the substrate tracks itself, such as who\nlaunched a session and where it runs. Agent-contributed properties are not free\n(they cost context) and are error-prone, so no agent is asked to name, tag or\nlabel anything for monitoring to work.",
+    "text": "- _Outcome_: For every account and limit window kind the product measures (weekly, rolling 5-hour, other), the\n  quota left at the reset is counted once per window, per account. For one window, at the moment it resets,\n  `unspent = 1 - u_end`, where `u_end` is the last utilization reading before the reset (a percent-only\n  reading, no units). A window is a **loss window** when `unspent > 0.05` and no limit was recorded in it. ULL\n  is the sum of `unspent` over loss windows, in account-weeks for weekly windows. A window with no reading in\n  its last six hours before the reset is `unknown`, never a loss. A window ended early by a banked-reset claim\n  is reported with `cause=\"claimed\"` and is not a loss. A window of an account whose standing is not good at\n  the rollover (suspended, disabled or payment-expired, for example `account-A` after its payment method\n  expired, and `account-B` while it is suspended) is **not** a loss: its unspent quota\n  was unreachable, not wasted. It is reported with `outcome=\"unreachable\"` and the recorded standing as\n  `cause` (`suspended`, `payment_expired`, `disabled`). ULL takes the account's standing as an input, from the\n  account-standing work of the Model-Access plan. Until that exists, a window counts as unreachable when the\n  account was limited by fault or unreachable at the rollover: observed 403 account-suspended faults\n  (`classify_upstream_fault`) with health `second_channel` confirmed; LSM2 verifies those names in the code.\n- _Measure_: on the recorded fleet series (EWS2 fixture and a fresh Prometheus export) the detector reports 47\n  completed weekly windows and 4 loss windows at the 5% threshold (0.76 account-weeks; shares 0.31, 0.22, 0.15 and\n  0.08, each within 0.005), and 7 windows that ended below 100% and were never limited at any unspent share\n  ([LD-7](#loss-decisions), [LOSS-T-13](#loss-tests)). After a proxy or hub restart the totals are unchanged\n  ([LOSS-INV2](#loss-invs)).\n- _Rationale_: quota unspent at the boundary is lost, and the loss concentrates in the last day or two of a\n  window; without a count the expiry preference of MAS-AREQ7 cannot be shown to work.\n- _Observation_: `ah_llm_proxy_account_unspent_limit_loss_ratio_total{agent,account,window,cause}` (counter, in\n  fractions of one window) and `ah_llm_proxy_account_windows_ended_total{agent,account,window,outcome}` with\n  `outcome` in `loss`, `spent`, `limited`, `unknown`, `unreachable`; `ah credentials status` shows the last window's unspen",
     "section": {
-     "heading": "Authoritative Requirements",
-     "startLine": 91,
-     "text": "## Authoritative Requirements\n\nEvery requirement is `[status:proposed]`, as its heading says: no person has\napproved the spec. FMON-AREQ1, 2, 3, 5, 6 and 9 restate the operator's request of\n2026-11-03 (\"the right architecture, and the right CLI flags for `ah agent monitor`,\nso it's very easy for every agent to set up monitoring and the system to just work\")\nand the needs list given with it. FMON-AREQ8 and 10 to 21 are the operator's\nstatements of 2026-11-04, numbered in the order the spec states them. FMON-AREQ4 and\n7 are **author proposals** the operator has not stated; they are here so the\noperator can confirm or strike them.\n\n### FMON-AREQ1: Monitoring just works `[status:proposed]`\n\nA session that has launched other sessions learns when any of them needs\nsomething, with no configuration beyond a documented one-line command, the same\nfor every supported agent harness that can run a command. Where the active proxy\ninjects the call, it may pass explicit and non-standard parameters; the default\nform serves agents that learned the command from the skill files.\n\n### FMON-AREQ2: Many sessions at once `[status:proposed]`\n\nA reader can follow everything it launched, or select by executor or status,\nacross the fleet through the hub or on the local executor only.\n",
+     "heading": "Requirements",
+     "startLine": 59,
+     "text": "## Requirements\n\n<a id=\"loss-areq1\"></a>\n\n### LOSS-AREQ1: Unspent limits are counted `[status:proposed]`\n\n- _Outcome_: For every account and limit window kind the product measures (weekly, rolling 5-hour, other), the\n  quota left at the reset is counted once per window, per account. For one window, at the moment it resets,\n  `unspent = 1 - u_end`, where `u_end` is the last utilization reading before the reset (a percent-only\n  reading, no units). A window is a **loss window** when `unspent > 0.05` and no limit was recorded in it. ULL\n  is the sum of `unspent` over loss windows, in account-weeks for weekly windows. A window with no reading in\n  its last six hours before the reset is `unknown`, never a loss. A window ended early by a banked-reset claim\n  is reported with `cause=\"claimed\"` and is not a loss. A window of an account whose standing is not good at\n  the rollover (suspended, disabled or payment-expired, for example `account-A` after its payment method\n  expired, and `account-B` while it is suspended) is **not** a loss: its unspent quota\n  was unreachable, not wasted. It is reported with `outcome=\"unreachable\"` and the recorded standing as\n  `cause` (`suspended`, `payment_expired`, `disabled`). ULL takes the account's standing as an input, from the\n  account-standing work of the Model-Access plan. Until that exists, a window counts as unreachable when the\n  account was limited by fault or unreachable at the rollover: observed 403 account-suspended faults\n  (`classify_upstream_fault`) with health `second_channel` confirmed; LSM2 verifies those names in the code.\n- _Measure_: on the recorded fleet series (EWS2 fixture and a fresh Prometheus export) the detector reports 47\n  completed weekly windows and 4 loss windows at the 5% threshold (0.76 account-weeks; shares 0.31, 0.22, 0.15 and\n  0.08, each within 0.005), and 7 windows that ended below 100% and were never limited at any unspent share\n  ([LD-7](#loss-decisions), [LOSS-T-13](#loss-tests)). After a proxy or hub restart the totals are unchanged",
      "truncated": true
     },
     "status": "proposed",
     "outstanding": true,
-    "milestones": [],
-    "evidence": []
+    "milestones": []
    },
    {
-    "id": "FMON-AREQ11",
-    "namespace": "FMON",
-    "number": 11,
-    "title": "Everything goes to the hub; the topology is a star (operator, 2026-11-04)",
-    "specPath": "specs/Fleet-Monitoring.md",
-    "line": 173,
+    "id": "LOSS-AREQ2",
+    "title": "The unspent quota at risk is visible before the reset",
+    "specPath": "specs/Loss-Metrics.md",
+    "line": 93,
     "statusTag": "proposed",
-    "text": "Every event and attention state is relayed to the hub. Federated hubs are\nstar-shaped: connections are established toward the central hub to establish\npresence, and information flows in both directions over them.",
+    "text": "- _Outcome_: While a window runs, the share still unspent and the hours to its reset are visible per account,\n  so the share at risk (unspent in accounts within N hours of the reset) is a PromQL expression and a\n  recording rule, not an exporter parameter.\n- _Measure_: the gauge equals one minus the reading, disappears while the account has no reading, and counts\n  the hours down on a fake clock; a window past its reset reports zero hours and the loss counter, once\n  ([LOSS-T-7, LOSS-T-8](#loss-tests)).\n- _Rationale_: the loss counter is a rear-view number; the operator acts on the gauge.\n- _Observation_: `ah_llm_proxy_account_unspent_ratio{agent,account,window}` and\n  `ah_llm_proxy_account_hours_to_reset{agent,account,window}`.\n\n<a id=\"loss-areq3\"></a>",
     "section": {
-     "heading": "Authoritative Requirements",
-     "startLine": 91,
-     "text": "## Authoritative Requirements\n\nEvery requirement is `[status:proposed]`, as its heading says: no person has\napproved the spec. FMON-AREQ1, 2, 3, 5, 6 and 9 restate the operator's request of\n2026-11-03 (\"the right architecture, and the right CLI flags for `ah agent monitor`,\nso it's very easy for every agent to set up monitoring and the system to just work\")\nand the needs list given with it. FMON-AREQ8 and 10 to 21 are the operator's\nstatements of 2026-11-04, numbered in the order the spec states them. FMON-AREQ4 and\n7 are **author proposals** the operator has not stated; they are here so the\noperator can confirm or strike them.\n\n### FMON-AREQ1: Monitoring just works `[status:proposed]`\n\nA session that has launched other sessions learns when any of them needs\nsomething, with no configuration beyond a documented one-line command, the same\nfor every supported agent harness that can run a command. Where the active proxy\ninjects the call, it may pass explicit and non-standard parameters; the default\nform serves agents that learned the command from the skill files.\n\n### FMON-AREQ2: Many sessions at once `[status:proposed]`\n\nA reader can follow everything it launched, or select by executor or status,\nacross the fleet through the hub or on the local executor only.\n",
+     "heading": "Requirements",
+     "startLine": 59,
+     "text": "## Requirements\n\n<a id=\"loss-areq1\"></a>\n\n### LOSS-AREQ1: Unspent limits are counted `[status:proposed]`\n\n- _Outcome_: For every account and limit window kind the product measures (weekly, rolling 5-hour, other), the\n  quota left at the reset is counted once per window, per account. For one window, at the moment it resets,\n  `unspent = 1 - u_end`, where `u_end` is the last utilization reading before the reset (a percent-only\n  reading, no units). A window is a **loss window** when `unspent > 0.05` and no limit was recorded in it. ULL\n  is the sum of `unspent` over loss windows, in account-weeks for weekly windows. A window with no reading in\n  its last six hours before the reset is `unknown`, never a loss. A window ended early by a banked-reset claim\n  is reported with `cause=\"claimed\"` and is not a loss. A window of an account whose standing is not good at\n  the rollover (suspended, disabled or payment-expired, for example `account-A` after its payment method\n  expired, and `account-B` while it is suspended) is **not** a loss: its unspent quota\n  was unreachable, not wasted. It is reported with `outcome=\"unreachable\"` and the recorded standing as\n  `cause` (`suspended`, `payment_expired`, `disabled`). ULL takes the account's standing as an input, from the\n  account-standing work of the Model-Access plan. Until that exists, a window counts as unreachable when the\n  account was limited by fault or unreachable at the rollover: observed 403 account-suspended faults\n  (`classify_upstream_fault`) with health `second_channel` confirmed; LSM2 verifies those names in the code.\n- _Measure_: on the recorded fleet series (EWS2 fixture and a fresh Prometheus export) the detector reports 47\n  completed weekly windows and 4 loss windows at the 5% threshold (0.76 account-weeks; shares 0.31, 0.22, 0.15 and\n  0.08, each within 0.005), and 7 windows that ended below 100% and were never limited at any unspent share\n  ([LD-7](#loss-decisions), [LOSS-T-13](#loss-tests)). After a proxy or hub restart the totals are unchanged",
      "truncated": true
     },
     "status": "proposed",
     "outstanding": true,
-    "milestones": [],
-    "evidence": []
+    "milestones": []
    },
    {
-    "id": "FMON-AREQ12",
-    "namespace": "FMON",
-    "number": 12,
-    "title": "Visibility follows access to the session's resources (operator, 2026-11-04)",
-    "specPath": "specs/Fleet-Monitoring.md",
-    "line": 179,
+    "id": "LOSS-AREQ3",
+    "title": "Cold cache turns are counted by cause",
+    "specPath": "specs/Loss-Metrics.md",
+    "line": 107,
     "statusTag": "proposed",
-    "text": "A reader sees a session only when it can access **all** of the session's resources\n(its repositories and the other sensitive resources defined in\n[Sensitive-Data-Sources.md](Sensitive-Data-Sources.md)). In the open-source hub the\naccess rules are the administrator's organization configuration, on top of team\nmembership; deriving them from a VCS forge is commercial-platform work and not part\nof this open spec. The spec defines the decision seam and extends the existing\nteam and org-role model (§ Session visibility).",
+    "text": "- _Outcome_: For a completed turn, the loss is the prefix cost paid minus the prefix cost of a cache read of the\n  same prefix, counted only when the turn is **cold**: this turn **continues** the previous turn of the same\n  session, and this turn read no cached tokens and wrote the cache again. A turn continues its predecessor when\n  the cache entry the predecessor wrote could be read by this request: either the predecessor's whole request\n  is the start of this one (its full-prefix fingerprint is found in the fingerprint chain of this request), or\n  the two share the cacheable prefix before their last block (equal `prefix_fingerprint`, a resend). A\n  follow-up turn that appends the assistant's answer and a new user message therefore continues its\n  predecessor; a turn whose earlier content was edited, or that inserts a block where the predecessor's last\n  block was, does not, because its chain diverges there. The cause is `gap` (the gap since the previous request exceeded the cache lifetime of the provider and\n  tier), `account_switch` (the account changed, `cross_account_cache_cold_reset` in the account cache ledger)\n  or `unknown`. The first turn of a session, a turn with a new prefix (one that does not continue its predecessor) and a turn\n  whose predecessor left nothing cached are not losses. Under a subscription\n  the loss is spent quota and is counted in input-token equivalents; money is never applied in the proxy, and\n  the dashboard shows it only where the model's price is known (LD-8).\n- _Measure_: over the recorded account cache ledger fixtures every cause and every non-loss class is\n  classified as stated, a follow-up turn is recognised as a continuation, and the loss in input-token\n  equivalents matches a hand-computed value ([LOSS-T-9..LOSS-T-12, LOSS-T-15](#loss-tests)); a running\n  `serve-remote` exports the three series after a turn ([LOSS-T-16](#loss-tests)).\n- _Rationale_: cache cost is the largest loss of an account switch; without a count the cost of switching\n  accounts is a guess.\n- _Observation_: `ah_llm_proxy_cold_cache_turns_total{agent,account,cause}`,\n  `ah_llm_proxy_cold_cache_write_tokens_total{agent,account,cause}` and\n  `ah_llm_proxy_cold_cache_loss_input_token_equivalents_total{agent,account,cause}`, using the price ratios\n  (read 0.1, 5-minute write 1.25, 1-hour write 2.0) from a table in the library, not a label. The three\n  families are absent from the exposition until the first cold turn, and together carry at most 300 ",
     "section": {
-     "heading": "Authoritative Requirements",
-     "startLine": 91,
-     "text": "## Authoritative Requirements\n\nEvery requirement is `[status:proposed]`, as its heading says: no person has\napproved the spec. FMON-AREQ1, 2, 3, 5, 6 and 9 restate the operator's request of\n2026-11-03 (\"the right architecture, and the right CLI flags for `ah agent monitor`,\nso it's very easy for every agent to set up monitoring and the system to just work\")\nand the needs list given with it. FMON-AREQ8 and 10 to 21 are the operator's\nstatements of 2026-11-04, numbered in the order the spec states them. FMON-AREQ4 and\n7 are **author proposals** the operator has not stated; they are here so the\noperator can confirm or strike them.\n\n### FMON-AREQ1: Monitoring just works `[status:proposed]`\n\nA session that has launched other sessions learns when any of them needs\nsomething, with no configuration beyond a documented one-line command, the same\nfor every supported agent harness that can run a command. Where the active proxy\ninjects the call, it may pass explicit and non-standard parameters; the default\nform serves agents that learned the command from the skill files.\n\n### FMON-AREQ2: Many sessions at once `[status:proposed]`\n\nA reader can follow everything it launched, or select by executor or status,\nacross the fleet through the hub or on the local executor only.\n",
+     "heading": "Requirements",
+     "startLine": 59,
+     "text": "## Requirements\n\n<a id=\"loss-areq1\"></a>\n\n### LOSS-AREQ1: Unspent limits are counted `[status:proposed]`\n\n- _Outcome_: For every account and limit window kind the product measures (weekly, rolling 5-hour, other), the\n  quota left at the reset is counted once per window, per account. For one window, at the moment it resets,\n  `unspent = 1 - u_end`, where `u_end` is the last utilization reading before the reset (a percent-only\n  reading, no units). A window is a **loss window** when `unspent > 0.05` and no limit was recorded in it. ULL\n  is the sum of `unspent` over loss windows, in account-weeks for weekly windows. A window with no reading in\n  its last six hours before the reset is `unknown`, never a loss. A window ended early by a banked-reset claim\n  is reported with `cause=\"claimed\"` and is not a loss. A window of an account whose standing is not good at\n  the rollover (suspended, disabled or payment-expired, for example `account-A` after its payment method\n  expired, and `account-B` while it is suspended) is **not** a loss: its unspent quota\n  was unreachable, not wasted. It is reported with `outcome=\"unreachable\"` and the recorded standing as\n  `cause` (`suspended`, `payment_expired`, `disabled`). ULL takes the account's standing as an input, from the\n  account-standing work of the Model-Access plan. Until that exists, a window counts as unreachable when the\n  account was limited by fault or unreachable at the rollover: observed 403 account-suspended faults\n  (`classify_upstream_fault`) with health `second_channel` confirmed; LSM2 verifies those names in the code.\n- _Measure_: on the recorded fleet series (EWS2 fixture and a fresh Prometheus export) the detector reports 47\n  completed weekly windows and 4 loss windows at the 5% threshold (0.76 account-weeks; shares 0.31, 0.22, 0.15 and\n  0.08, each within 0.005), and 7 windows that ended below 100% and were never limited at any unspent share\n  ([LD-7](#loss-decisions), [LOSS-T-13](#loss-tests)). After a proxy or hub restart the totals are unchanged",
      "truncated": true
     },
     "status": "proposed",
     "outstanding": true,
-    "milestones": [],
-    "evidence": []
-   },
-   {
-    "id": "FMON-AREQ13",
-    "namespace": "FMON",
-    "number": 13,
-    "title": "One combined stream, or focused streams (operator, 2026-11-04)",
-    "specPath": "specs/Fleet-Monitoring.md",
-    "line": 189,
-    "statusTag": "proposed",
-    "text": "The same command can deliver event streams focused on different things, and a\ncombined stream so an integration launches a single `ah agent monitor` instead of\nseveral.",
-    "section": {
-     "heading": "Authoritative Requirements",
-     "startLine": 91,
-     "text": "## Authoritative Requirements\n\nEvery requirement is `[status:proposed]`, as its heading says: no person has\napproved the spec. FMON-AREQ1, 2, 3, 5, 6 and 9 restate the operator's request of\n2026-11-03 (\"the right architecture, and the right CLI flags for `ah agent monitor`,\nso it's very easy for every agent to set up monitoring and the system to just work\")\nand the needs list given with it. FMON-AREQ8 and 10 to 21 are the operator's\nstatements of 2026-11-04, numbered in the order the spec states them. FMON-AREQ4 and\n7 are **author proposals** the operator has not stated; they are here so the\noperator can confirm or strike them.\n\n### FMON-AREQ1: Monitoring just works `[status:proposed]`\n\nA session that has launched other sessions learns when any of them needs\nsomething, with no configuration beyond a documented one-line command, the same\nfor every supported agent harness that can run a command. Where the active proxy\ninjects the call, it may pass explicit and non-standard parameters; the default\nform serves agents that learned the command from the skill files.\n\n### FMON-AREQ2: Many sessions at once `[status:proposed]`\n\nA reader can follow everything it launched, or select by executor or status,\nacross the fleet through the hub or on the local executor only.\n",
-     "truncated": true
-    },
-    "status": "proposed",
-    "outstanding": true,
-    "milestones": [],
-    "evidence": []
-   },
-   {
-    "id": "FMON-AREQ14",
-    "namespace": "FMON",
-    "number": 14,
-    "title": "A session can be marked complete (operator, 2026-11-04)",
-    "specPath": "specs/Fleet-Monitoring.md",
-    "line": 195,
-    "statusTag": "proposed",
-    "text": "There is a way to mark a session complete, so its resources can be cleaned up.\n(The precise semantics are an author proposal, D3.)",
-    "section": {
-     "heading": "Authoritative Requirements",
-     "startLine": 91,
-     "text": "## Authoritative Requirements\n\nEvery requirement is `[status:proposed]`, as its heading says: no person has\napproved the spec. FMON-AREQ1, 2, 3, 5, 6 and 9 restate the operator's request of\n2026-11-03 (\"the right architecture, and the right CLI flags for `ah agent monitor`,\nso it's very easy for every agent to set up monitoring and the system to just work\")\nand the needs list given with it. FMON-AREQ8 and 10 to 21 are the operator's\nstatements of 2026-11-04, numbered in the order the spec states them. FMON-AREQ4 and\n7 are **author proposals** the operator has not stated; they are here so the\noperator can confirm or strike them.\n\n### FMON-AREQ1: Monitoring just works `[status:proposed]`\n\nA session that has launched other sessions learns when any of them needs\nsomething, with no configuration beyond a documented one-line command, the same\nfor every supported agent harness that can run a command. Where the active proxy\ninjects the call, it may pass explicit and non-standard parameters; the default\nform serves agents that learned the command from the skill files.\n\n### FMON-AREQ2: Many sessions at once `[status:proposed]`\n\nA reader can follow everything it launched, or select by executor or status,\nacross the fleet through the hub or on the local executor only.\n",
-     "truncated": true
-    },
-    "status": "proposed",
-    "outstanding": true,
-    "milestones": [],
-    "evidence": []
+    "milestones": []
    },
    {
     "id": "NSP-AREQ1",
-    "namespace": "NSP",
-    "number": 1,
     "title": "Starting points are named, and built from workspaces or subsets",
     "specPath": "specs/Named-Starting-Points.md",
     "line": 17,
@@ -2105,13 +1539,148 @@
       "title": "The Reprobuild cache backend",
       "status": "completed"
      }
-    ],
-    "evidence": []
+    ]
+   },
+   {
+    "id": "NSP-AREQ2",
+    "title": "Definitions and the declared cache algebra decide how a starting point is built",
+    "specPath": "specs/Named-Starting-Points.md",
+    "line": 22,
+    "statusTag": null,
+    "text": "The starting-point definition and the declared cache algebra (NSP-AREQ4) determine how the starting point is built. Agent Harbor automates preparing it and keeping it current.\n_Why:_ nobody prepares starting points by hand. _Observed:_ defining a starting point and moving a tracked branch results in a prepared, current starting point without further operator steps.",
+    "section": {
+     "heading": "Authoritative Requirements",
+     "startLine": 11,
+     "text": "## Authoritative Requirements\n\n<!-- provenance: developer -->\n\nEach requirement states the outcome, why it matters, and how satisfaction is observed.\n\n### NSP-AREQ1: Starting points are named, and built from workspaces or subsets\n\nAgent Harbor names starting points. Each is built from a workspace or from a subset of a workspace, including a subset of a monorepo. A starting point roughly corresponds to a set of software packages that are typically developed and tested together, and it may correspond to a Reprobuild repo-set.\n_Why:_ agents work on what is developed and tested together. _Observed:_ a named starting point can be defined over a workspace, over a set of its repositories, and over part of a monorepo, and a session can start from it by name.\n\n### NSP-AREQ2: Definitions and the declared cache algebra decide how a starting point is built\n\nThe starting-point definition and the declared cache algebra (NSP-AREQ4) determine how the starting point is built. Agent Harbor automates preparing it and keeping it current.\n_Why:_ nobody prepares starting points by hand. _Observed:_ defining a starting point and moving a tracked branch results in a prepared, current starting point without further operator steps.\n\n### NSP-AREQ3: Workspaces are a named collection of repositories, or a repository; Reprobuild is not assumed\n\nA workspace is a named collection of repositories (the original notion), around which Agent Harbor may create a synthetic workspace that holds workspace-level state such as a journal and a shared `AGENTS.md`. A workspace may also be a repository (the workspace-repository notion of [Workspace Repositories](Workspace-Repositories.md)). Agent Harbor does not assume that a workspace is a Reprobuild workspace: Agent Harbor states the operations it requires from a workspace, and an adapter, for example one built on Reprobuild, may satisfy them.\n_Why:_ Agent Harbor must work with workspaces that are not Reprobuild workspaces. _Observed:_ the full preparation and session path works on a workspace with no Reprobuild installed, and a Reprobuild-backed adapter satisfies the same stated operations.\n\n### NSP-AREQ4: Caches are treated abstractly\n\nAgent Harbor treats caches abstractly. The workspace metadata defines how caches can be produced from individual repositories and combined into workspaces. Alternatively, a workspace declares that caches can be produced only over the whole workspace; this is less scalable, because every unique workspace pays the cost of rebuilding the cache. Agent Harbor does not decide whether two builds of a library are interchangeable: the same library may be built differently for different top-level applications, for example because each application selects different compile-time features and flags.",
+     "truncated": true
+    },
+    "status": "implemented",
+    "outstanding": false,
+    "milestones": [
+     {
+      "file": "milestones/2026-11-13-Named-Starting-Points.milestones.org",
+      "id": "NSP1",
+      "title": "Named starting-point definitions",
+      "status": "completed"
+     },
+     {
+      "file": "milestones/2026-11-13-Named-Starting-Points.milestones.org",
+      "id": "NSP3",
+      "title": "Preparing a named starting point end to end",
+      "status": "completed"
+     }
+    ]
+   },
+   {
+    "id": "NSP-AREQ3",
+    "title": "Workspaces are a named collection of repositories, or a repository; Reprobuild is not assumed",
+    "specPath": "specs/Named-Starting-Points.md",
+    "line": 27,
+    "statusTag": null,
+    "text": "A workspace is a named collection of repositories (the original notion), around which Agent Harbor may create a synthetic workspace that holds workspace-level state such as a journal and a shared `AGENTS.md`. A workspace may also be a repository (the workspace-repository notion of [Workspace Repositories](Workspace-Repositories.md)). Agent Harbor does not assume that a workspace is a Reprobuild workspace: Agent Harbor states the operations it requires from a workspace, and an adapter, for example one built on Reprobuild, may satisfy them.\n_Why:_ Agent Harbor must work with workspaces that are not Reprobuild workspaces. _Observed:_ the full preparation and session path works on a workspace with no Reprobuild installed, and a Reprobuild-backed adapter satisfies the same stated operations.",
+    "section": {
+     "heading": "Authoritative Requirements",
+     "startLine": 11,
+     "text": "## Authoritative Requirements\n\n<!-- provenance: developer -->\n\nEach requirement states the outcome, why it matters, and how satisfaction is observed.\n\n### NSP-AREQ1: Starting points are named, and built from workspaces or subsets\n\nAgent Harbor names starting points. Each is built from a workspace or from a subset of a workspace, including a subset of a monorepo. A starting point roughly corresponds to a set of software packages that are typically developed and tested together, and it may correspond to a Reprobuild repo-set.\n_Why:_ agents work on what is developed and tested together. _Observed:_ a named starting point can be defined over a workspace, over a set of its repositories, and over part of a monorepo, and a session can start from it by name.\n\n### NSP-AREQ2: Definitions and the declared cache algebra decide how a starting point is built\n\nThe starting-point definition and the declared cache algebra (NSP-AREQ4) determine how the starting point is built. Agent Harbor automates preparing it and keeping it current.\n_Why:_ nobody prepares starting points by hand. _Observed:_ defining a starting point and moving a tracked branch results in a prepared, current starting point without further operator steps.\n\n### NSP-AREQ3: Workspaces are a named collection of repositories, or a repository; Reprobuild is not assumed\n\nA workspace is a named collection of repositories (the original notion), around which Agent Harbor may create a synthetic workspace that holds workspace-level state such as a journal and a shared `AGENTS.md`. A workspace may also be a repository (the workspace-repository notion of [Workspace Repositories](Workspace-Repositories.md)). Agent Harbor does not assume that a workspace is a Reprobuild workspace: Agent Harbor states the operations it requires from a workspace, and an adapter, for example one built on Reprobuild, may satisfy them.\n_Why:_ Agent Harbor must work with workspaces that are not Reprobuild workspaces. _Observed:_ the full preparation and session path works on a workspace with no Reprobuild installed, and a Reprobuild-backed adapter satisfies the same stated operations.\n\n### NSP-AREQ4: Caches are treated abstractly\n\nAgent Harbor treats caches abstractly. The workspace metadata defines how caches can be produced from individual repositories and combined into workspaces. Alternatively, a workspace declares that caches can be produced only over the whole workspace; this is less scalable, because every unique workspace pays the cost of rebuilding the cache. Agent Harbor does not decide whether two builds of a library are interchangeable: the same library may be built differently for different top-level applications, for example because each application selects different compile-time features and flags.",
+     "truncated": true
+    },
+    "status": "implemented",
+    "outstanding": false,
+    "milestones": [
+     {
+      "file": "milestones/2026-11-13-Named-Starting-Points.milestones.org",
+      "id": "NSP3",
+      "title": "Preparing a named starting point end to end",
+      "status": "completed"
+     },
+     {
+      "file": "milestones/2026-11-13-Named-Starting-Points.milestones.org",
+      "id": "NSP8",
+      "title": "The Reprobuild cache backend",
+      "status": "completed"
+     }
+    ]
+   },
+   {
+    "id": "NSP-AREQ4",
+    "title": "Caches are treated abstractly",
+    "specPath": "specs/Named-Starting-Points.md",
+    "line": 32,
+    "statusTag": null,
+    "text": "Agent Harbor treats caches abstractly. The workspace metadata defines how caches can be produced from individual repositories and combined into workspaces. Alternatively, a workspace declares that caches can be produced only over the whole workspace; this is less scalable, because every unique workspace pays the cost of rebuilding the cache. Agent Harbor does not decide whether two builds of a library are interchangeable: the same library may be built differently for different top-level applications, for example because each application selects different compile-time features and flags.\n_Why:_ build systems differ in whether library builds can be shared, and only they know. _Observed:_ a starting point is prepared correctly with a workspace that declares composable caches and with one that declares whole-workspace caches, without Agent Harbor interpreting cache contents.",
+    "section": {
+     "heading": "Authoritative Requirements",
+     "startLine": 11,
+     "text": "## Authoritative Requirements\n\n<!-- provenance: developer -->\n\nEach requirement states the outcome, why it matters, and how satisfaction is observed.\n\n### NSP-AREQ1: Starting points are named, and built from workspaces or subsets\n\nAgent Harbor names starting points. Each is built from a workspace or from a subset of a workspace, including a subset of a monorepo. A starting point roughly corresponds to a set of software packages that are typically developed and tested together, and it may correspond to a Reprobuild repo-set.\n_Why:_ agents work on what is developed and tested together. _Observed:_ a named starting point can be defined over a workspace, over a set of its repositories, and over part of a monorepo, and a session can start from it by name.\n\n### NSP-AREQ2: Definitions and the declared cache algebra decide how a starting point is built\n\nThe starting-point definition and the declared cache algebra (NSP-AREQ4) determine how the starting point is built. Agent Harbor automates preparing it and keeping it current.\n_Why:_ nobody prepares starting points by hand. _Observed:_ defining a starting point and moving a tracked branch results in a prepared, current starting point without further operator steps.\n\n### NSP-AREQ3: Workspaces are a named collection of repositories, or a repository; Reprobuild is not assumed\n\nA workspace is a named collection of repositories (the original notion), around which Agent Harbor may create a synthetic workspace that holds workspace-level state such as a journal and a shared `AGENTS.md`. A workspace may also be a repository (the workspace-repository notion of [Workspace Repositories](Workspace-Repositories.md)). Agent Harbor does not assume that a workspace is a Reprobuild workspace: Agent Harbor states the operations it requires from a workspace, and an adapter, for example one built on Reprobuild, may satisfy them.\n_Why:_ Agent Harbor must work with workspaces that are not Reprobuild workspaces. _Observed:_ the full preparation and session path works on a workspace with no Reprobuild installed, and a Reprobuild-backed adapter satisfies the same stated operations.\n\n### NSP-AREQ4: Caches are treated abstractly\n\nAgent Harbor treats caches abstractly. The workspace metadata defines how caches can be produced from individual repositories and combined into workspaces. Alternatively, a workspace declares that caches can be produced only over the whole workspace; this is less scalable, because every unique workspace pays the cost of rebuilding the cache. Agent Harbor does not decide whether two builds of a library are interchangeable: the same library may be built differently for different top-level applications, for example because each application selects different compile-time features and flags.",
+     "truncated": true
+    },
+    "status": "implemented",
+    "outstanding": false,
+    "milestones": [
+     {
+      "file": "milestones/2026-11-13-Named-Starting-Points.milestones.org",
+      "id": "NSP2",
+      "title": "The cache algebra contract and its conformance suite",
+      "status": "completed"
+     },
+     {
+      "file": "milestones/2026-11-13-Named-Starting-Points.milestones.org",
+      "id": "NSP4",
+      "title": "Contracting caches with repositories",
+      "status": "completed"
+     },
+     {
+      "file": "milestones/2026-11-13-Named-Starting-Points.milestones.org",
+      "id": "NSP7",
+      "title": "Bundle transport for targets without images",
+      "status": "completed"
+     },
+     {
+      "file": "milestones/2026-11-13-Named-Starting-Points.milestones.org",
+      "id": "NSP8",
+      "title": "The Reprobuild cache backend",
+      "status": "completed"
+     }
+    ]
+   },
+   {
+    "id": "NSP-AREQ5",
+    "title": "Subsets may be defined by Agent Harbor or externally",
+    "specPath": "specs/Named-Starting-Points.md",
+    "line": 37,
+    "statusTag": null,
+    "text": "A subset is an Agent Harbor concept, a set of repositories (or, for a monorepo, of its parts). It may also be defined externally; a Reprobuild repo-set is such a definition.\n_Observed:_ a starting point defined over an Agent Harbor subset and one defined over an externally defined subset with the same members are prepared the same.",
+    "section": {
+     "heading": "Authoritative Requirements",
+     "startLine": 11,
+     "text": "## Authoritative Requirements\n\n<!-- provenance: developer -->\n\nEach requirement states the outcome, why it matters, and how satisfaction is observed.\n\n### NSP-AREQ1: Starting points are named, and built from workspaces or subsets\n\nAgent Harbor names starting points. Each is built from a workspace or from a subset of a workspace, including a subset of a monorepo. A starting point roughly corresponds to a set of software packages that are typically developed and tested together, and it may correspond to a Reprobuild repo-set.\n_Why:_ agents work on what is developed and tested together. _Observed:_ a named starting point can be defined over a workspace, over a set of its repositories, and over part of a monorepo, and a session can start from it by name.\n\n### NSP-AREQ2: Definitions and the declared cache algebra decide how a starting point is built\n\nThe starting-point definition and the declared cache algebra (NSP-AREQ4) determine how the starting point is built. Agent Harbor automates preparing it and keeping it current.\n_Why:_ nobody prepares starting points by hand. _Observed:_ defining a starting point and moving a tracked branch results in a prepared, current starting point without further operator steps.\n\n### NSP-AREQ3: Workspaces are a named collection of repositories, or a repository; Reprobuild is not assumed\n\nA workspace is a named collection of repositories (the original notion), around which Agent Harbor may create a synthetic workspace that holds workspace-level state such as a journal and a shared `AGENTS.md`. A workspace may also be a repository (the workspace-repository notion of [Workspace Repositories](Workspace-Repositories.md)). Agent Harbor does not assume that a workspace is a Reprobuild workspace: Agent Harbor states the operations it requires from a workspace, and an adapter, for example one built on Reprobuild, may satisfy them.\n_Why:_ Agent Harbor must work with workspaces that are not Reprobuild workspaces. _Observed:_ the full preparation and session path works on a workspace with no Reprobuild installed, and a Reprobuild-backed adapter satisfies the same stated operations.\n\n### NSP-AREQ4: Caches are treated abstractly\n\nAgent Harbor treats caches abstractly. The workspace metadata defines how caches can be produced from individual repositories and combined into workspaces. Alternatively, a workspace declares that caches can be produced only over the whole workspace; this is less scalable, because every unique workspace pays the cost of rebuilding the cache. Agent Harbor does not decide whether two builds of a library are interchangeable: the same library may be built differently for different top-level applications, for example because each application selects different compile-time features and flags.",
+     "truncated": true
+    },
+    "status": "implemented",
+    "outstanding": false,
+    "milestones": [
+     {
+      "file": "milestones/2026-11-13-Named-Starting-Points.milestones.org",
+      "id": "NSP1",
+      "title": "Named starting-point definitions",
+      "status": "completed"
+     },
+     {
+      "file": "milestones/2026-11-13-Named-Starting-Points.milestones.org",
+      "id": "NSP6",
+      "title": "Monorepo path subsets (focus in version 1)",
+      "status": "completed"
+     },
+     {
+      "file": "milestones/2026-11-13-Named-Starting-Points.milestones.org",
+      "id": "NSP8",
+      "title": "The Reprobuild cache backend",
+      "status": "completed"
+     }
+    ]
    },
    {
     "id": "PKG-AREQ1",
-    "namespace": "PKG",
-    "number": 1,
     "title": "Every public channel serves the latest release",
     "specPath": "specs/Packaging.md",
     "line": 44,
@@ -2132,46 +1701,61 @@
       "title": "The release builds no oversized Nix-bundler package, and the AppImage activation channel is retired",
       "status": "partially_completed"
      }
-    ],
-    "evidence": [
-     {
-      "path": "scripts/bump-nixpkgs-package.sh",
-      "kind": "implementation"
-     },
-     {
-      "path": "scripts/check-public-channels.sh",
-      "kind": "implementation"
-     },
-     {
-      "path": "scripts/check-repo-package-versions.sh",
-      "kind": "implementation"
-     },
-     {
-      "path": "scripts/lib/public-channels.sh",
-      "kind": "implementation"
-     },
-     {
-      "path": "scripts/publish-nixpkgs-package-bump.sh",
-      "kind": "implementation"
-     },
-     {
-      "path": "scripts/stage-homebrew-tap-release-assets.sh",
-      "kind": "implementation"
-     },
-     {
-      "path": "tests/bump-nixpkgs-package-test",
-      "kind": "test"
-     },
-     {
-      "path": "tests/check-public-channels-test",
-      "kind": "test"
-     }
     ]
    },
    {
+    "id": "PKG-AREQ2",
+    "title": "The website download page is the primary channel and is checked first",
+    "specPath": "specs/Packaging.md",
+    "line": 53,
+    "statusTag": "proposed",
+    "text": "The website's download entry points (the site's install section and its link to the\npublic release downloads) are the primary channel. They carry the latest release first,\nand every check of the channels starts with them.\n_Why:_ the operator calls the website downloads \"the most important one\"; it is where a\nnew user starts. _Observed by:_ the channel probe listing the website first and the\nrelease procedure naming it first.",
+    "section": {
+     "heading": "Authoritative Requirements",
+     "startLine": 21,
+     "text": "## Authoritative Requirements\n\n<!-- provenance: developer -->\n\nNamespace `PKG`. PKG-AREQ1 to PKG-AREQ4 record the operator's decision of 2026-11-12\non public release channels. They apply to every channel in\n[Public Release Channels](#public-release-channels). PKG-AREQ5 records the operator's\ndecision of 2026-11-17 on the macOS app's Electron runtime. Later milestones cite them\nby ID. PKG-AREQ6 records the operator's decision of 2026-11-18 on release\nmetadata for user fleets. PKG-AREQ7 records the operator's decision of\n2026-11-21 on signing the fleet's pinned macOS app and moving it to\nElectron 44. PKG-AREQ8 records the operator's decision of 2026-11-21 that a\nfleet Mac's deploy installs and activates the full end-user app and checks it.\n\n### Source\n\nOperator, 2026-11-12: \"The downloads on the agent harbor web-site is the most\nimportant one, but all of them should be kept in sync with the latest release.\"\n\nThe macOS requirement ([PKG-AREQ4](#pkg-areq4-macos-releases-are-apple-silicon-only-and-every-channel-says-so-statusproposed))\nfollows from the same session's finding that releases have carried no Intel macOS\nartifact since v0.4.0.\n\n### PKG-AREQ1: Every public channel serves the latest release `[status:proposed]`",
+     "truncated": true
+    },
+    "status": "proposed",
+    "outstanding": true,
+    "milestones": []
+   },
+   {
+    "id": "PKG-AREQ3",
+    "title": "A release is not complete while a public channel lags",
+    "specPath": "specs/Packaging.md",
+    "line": 62,
+    "statusTag": "proposed",
+    "text": "A release is not finished, and is not reported as finished, while any channel in\n[Public Release Channels](#public-release-channels) serves an older version or cannot\nbe read. A lagging channel fails the release visibly and names the channel. A channel\nthat falls behind after a release is reported until it is current.\n_Why:_ a Homebrew tap was eight months stale without anyone noticing, because the\nrelease counted as done without it. _Observed by:_ the release workflow's final gate\n(the job `public-channels-gate`) and the daily check, both described in\n[Release gate and daily check](#release-gate-and-daily-check), each failing or opening\nan issue on a lagging channel; the gate's workflow can be dispatched against recorded\nfixtures that lag.",
+    "section": {
+     "heading": "Authoritative Requirements",
+     "startLine": 21,
+     "text": "## Authoritative Requirements\n\n<!-- provenance: developer -->\n\nNamespace `PKG`. PKG-AREQ1 to PKG-AREQ4 record the operator's decision of 2026-11-12\non public release channels. They apply to every channel in\n[Public Release Channels](#public-release-channels). PKG-AREQ5 records the operator's\ndecision of 2026-11-17 on the macOS app's Electron runtime. Later milestones cite them\nby ID. PKG-AREQ6 records the operator's decision of 2026-11-18 on release\nmetadata for user fleets. PKG-AREQ7 records the operator's decision of\n2026-11-21 on signing the fleet's pinned macOS app and moving it to\nElectron 44. PKG-AREQ8 records the operator's decision of 2026-11-21 that a\nfleet Mac's deploy installs and activates the full end-user app and checks it.\n\n### Source\n\nOperator, 2026-11-12: \"The downloads on the agent harbor web-site is the most\nimportant one, but all of them should be kept in sync with the latest release.\"\n\nThe macOS requirement ([PKG-AREQ4](#pkg-areq4-macos-releases-are-apple-silicon-only-and-every-channel-says-so-statusproposed))\nfollows from the same session's finding that releases have carried no Intel macOS\nartifact since v0.4.0.\n\n### PKG-AREQ1: Every public channel serves the latest release `[status:proposed]`",
+     "truncated": true
+    },
+    "status": "proposed",
+    "outstanding": true,
+    "milestones": []
+   },
+   {
+    "id": "PKG-AREQ4",
+    "title": "macOS releases are Apple Silicon only, and every channel says so",
+    "specPath": "specs/Packaging.md",
+    "line": 75,
+    "statusTag": "proposed",
+    "text": "Agent Harbor for macOS is released for Apple Silicon (arm64) only. Every public channel\nthat offers a macOS build states that it is for Apple Silicon, and none promises or\noffers an Intel (`x86_64`) macOS build, or leads an Intel Mac user to a download that does\nnot exist.\n_Why:_ the `ort` crate has had no `x86_64-apple-darwin` ONNX Runtime prebuilt since\nv0.4.0, so no release since then carries an Intel macOS artifact; a channel that\nimplies otherwise sends users to a 404 or a broken install. _Observed by:_ a check that\nno channel's macOS entry names Intel, and that each channel's Apple Silicon wording is\npresent.",
+    "section": {
+     "heading": "Authoritative Requirements",
+     "startLine": 21,
+     "text": "## Authoritative Requirements\n\n<!-- provenance: developer -->\n\nNamespace `PKG`. PKG-AREQ1 to PKG-AREQ4 record the operator's decision of 2026-11-12\non public release channels. They apply to every channel in\n[Public Release Channels](#public-release-channels). PKG-AREQ5 records the operator's\ndecision of 2026-11-17 on the macOS app's Electron runtime. Later milestones cite them\nby ID. PKG-AREQ6 records the operator's decision of 2026-11-18 on release\nmetadata for user fleets. PKG-AREQ7 records the operator's decision of\n2026-11-21 on signing the fleet's pinned macOS app and moving it to\nElectron 44. PKG-AREQ8 records the operator's decision of 2026-11-21 that a\nfleet Mac's deploy installs and activates the full end-user app and checks it.\n\n### Source\n\nOperator, 2026-11-12: \"The downloads on the agent harbor web-site is the most\nimportant one, but all of them should be kept in sync with the latest release.\"\n\nThe macOS requirement ([PKG-AREQ4](#pkg-areq4-macos-releases-are-apple-silicon-only-and-every-channel-says-so-statusproposed))\nfollows from the same session's finding that releases have carried no Intel macOS\nartifact since v0.4.0.\n\n### PKG-AREQ1: Every public channel serves the latest release `[status:proposed]`",
+     "truncated": true
+    },
+    "status": "proposed",
+    "outstanding": true,
+    "milestones": []
+   },
+   {
     "id": "PKG-AREQ6",
-    "namespace": "PKG",
-    "number": 6,
     "title": "Every release publishes the metadata a fleet needs to roll it out",
     "specPath": "specs/Packaging.md",
     "line": 163,
@@ -2192,13 +1776,10 @@
       "title": "The release manager and the release metadata",
       "status": "planned"
      }
-    ],
-    "evidence": []
+    ]
    },
    {
     "id": "PLCS-AREQ1",
-    "namespace": "PLCS",
-    "number": 1,
     "title": "An unauthenticated WebUI session sees no internal page",
     "specPath": "specs/Platform-Login-and-Credential-Sync.md",
     "line": 76,
@@ -2212,18 +1793,10 @@
     },
     "status": "approved",
     "outstanding": true,
-    "milestones": [],
-    "evidence": [
-     {
-      "path": "webui/shared/src/components/sign-in/SignInShell.tsx",
-      "kind": "implementation"
-     }
-    ]
+    "milestones": []
    },
    {
     "id": "PLCS-AREQ2",
-    "namespace": "PLCS",
-    "number": 2,
     "title": "Even the local WebUI is reachable only through the app by default",
     "specPath": "specs/Platform-Login-and-Credential-Sync.md",
     "line": 89,
@@ -2237,79 +1810,34 @@
     },
     "status": "approved",
     "outstanding": true,
-    "milestones": [],
-    "evidence": []
+    "milestones": []
    },
    {
-    "id": "SBP-AREQ1",
-    "namespace": "SBP",
-    "number": 1,
-    "title": "Define a sandbox configuration once, reuse it by name",
-    "specPath": "specs/Sandbox-Profiles.md",
-    "line": 56,
-    "statusTag": null,
-    "text": "A user defines a named sandbox configuration once and selects it by name from\nevery launch surface: CLI commands, scheduled tasks, trigger bindings, execution\nprofiles and delegated agents (for example, agents reacting to user-submitted\nissues, news, or social posts about the product). Rationale: the same isolation\npolicy is otherwise re-entered, and drifts, per consumer. Observed: one name\nselected from two surfaces yields the same effective sandbox.",
+    "id": "RSF-AREQ3",
+    "title": "The fetcher uses the git access the user already has, and never asks for more",
+    "specPath": "specs/Repository-State-Fetcher.md",
+    "line": 84,
+    "statusTag": "proposed",
+    "text": "On a user's machine it fetches with the user's own git configuration,\ncredential helpers and SSH agent, and never prompts: no terminal prompt, no\naskpass dialog, no credential-manager window, no SSH host-key or passphrase\nquestion. A repository it cannot read is reported with Git's reason and\nretried later; it is never a reason to ask. On a multi-tenant server it lends\ntenants no credential of the server's (as the workspace feed does today).\n_Rationale:_ a background job that prompts interrupts the user at random and\ncan hang forever; one that borrows the server's credentials is a confused\ndeputy. _Observed by:_ a remote that requires a credential the environment\nlacks yields `auth_required` with no process waiting on input\n(`fetcher_never_prompts_and_reports_auth_required`).",
     "section": {
      "heading": "Authoritative Requirements",
-     "startLine": 52,
-     "text": "## Authoritative Requirements\n\nStated and confirmed by the developer on 2026-10-09.\n\n### SBP-AREQ1: Define a sandbox configuration once, reuse it by name\n\nA user defines a named sandbox configuration once and selects it by name from\nevery launch surface: CLI commands, scheduled tasks, trigger bindings, execution\nprofiles and delegated agents (for example, agents reacting to user-submitted\nissues, news, or social posts about the product). Rationale: the same isolation\npolicy is otherwise re-entered, and drifts, per consumer. Observed: one name\nselected from two surfaces yields the same effective sandbox.\n\n### SBP-AREQ2: Profiles can be stored in the database through the existing configuration layer\n\nNon-negotiable constraint: database-held profiles use the existing\n[database configuration source](Configuration.md#database-configuration-source),\nnot a dedicated store. Rationale: that layer already provides scopes,\nprecedence, pins and provenance. Observed: a profile defined at the org layer\nresolves for a workspace with no file defining it.\n\n### SBP-AREQ3: Users edit profiles through UI projections with a known write target\n\nA user edits profiles in the UI and, before saving, sees where each value is",
+     "startLine": 56,
+     "text": "## Authoritative Requirements\n\n### RSF-AREQ1: Agent Harbor keeps an up-to-date model of the state of every repository of the workspace\n\nStated by the operator on 2026-11-19 (Zahary Karadjov, relayed by fm-mgr):\n\"We can do a periodic fetch to keep agent-harbor's understanding of the repos\nin the workspace up-to-date. This is not only about merges, but also about tips,\navailable branches, etc.\" _Rationale:_ features that reason about repositories\n(merge detection, staleness, branch lists, the workspace feed) need the\nremote's current state, not the state the user's checkout last fetched.\n_Observed by:_ a push, a new branch, a deleted branch and a default-branch\nchange on a remote are each visible in the model within one fetch interval,\nwith no command run by the user (`fetcher_models_push_new_branch_deletion_and_default_change`).\n\n### RSF-AREQ2: One shared producer; every feature that models repository state consumes it\n\nStated by the operator on 2026-11-19 (relayed by fm-mgr): \"Any feature that\nneeds to model the state of the repos one way or another becomes a consumer of\nthe data produced by this shared periodic fetcher.\" The fetcher is a\nworkspace-level component, not part of any one feature. _Rationale:_ one fetch\nper remote per interval, one place for credentials, failure and offline\nhandling, instead of one poller per feature (three exist today). _Observed\nby:_ badge merge detection and the workspace feed's commit producer read the\nmodel and run no `git fetch` or `git ls-remote` of their own",
      "truncated": true
     },
-    "status": "planned",
+    "status": "proposed",
     "outstanding": true,
     "milestones": [
      {
-      "file": "milestones/2026-09-29-Sandbox-Profiles.milestones.org",
-      "id": "SBP-M2",
-      "title": "Profile catalog and resolver",
-      "status": "completed"
-     },
-     {
-      "file": "milestones/2026-09-29-Sandbox-Profiles.milestones.org",
-      "id": "SBP-M7",
-      "title": "Delegated agents, scheduled tasks and placement resolve through the catalog",
-      "status": "planned"
+      "file": "milestones/2026-11-19-Repository-State-Fetcher.milestones.org",
+      "id": "RSF-M0",
+      "title": "Spec and plan committed",
+      "status": "in_progress"
      }
-    ],
-    "evidence": []
-   },
-   {
-    "id": "SBP-AREQ2",
-    "namespace": "SBP",
-    "number": 2,
-    "title": "Profiles can be stored in the database through the existing configuration layer",
-    "specPath": "specs/Sandbox-Profiles.md",
-    "line": 65,
-    "statusTag": null,
-    "text": "Non-negotiable constraint: database-held profiles use the existing\n[database configuration source](Configuration.md#database-configuration-source),\nnot a dedicated store. Rationale: that layer already provides scopes,\nprecedence, pins and provenance. Observed: a profile defined at the org layer\nresolves for a workspace with no file defining it.",
-    "section": {
-     "heading": "Authoritative Requirements",
-     "startLine": 52,
-     "text": "## Authoritative Requirements\n\nStated and confirmed by the developer on 2026-10-09.\n\n### SBP-AREQ1: Define a sandbox configuration once, reuse it by name\n\nA user defines a named sandbox configuration once and selects it by name from\nevery launch surface: CLI commands, scheduled tasks, trigger bindings, execution\nprofiles and delegated agents (for example, agents reacting to user-submitted\nissues, news, or social posts about the product). Rationale: the same isolation\npolicy is otherwise re-entered, and drifts, per consumer. Observed: one name\nselected from two surfaces yields the same effective sandbox.\n\n### SBP-AREQ2: Profiles can be stored in the database through the existing configuration layer\n\nNon-negotiable constraint: database-held profiles use the existing\n[database configuration source](Configuration.md#database-configuration-source),\nnot a dedicated store. Rationale: that layer already provides scopes,\nprecedence, pins and provenance. Observed: a profile defined at the org layer\nresolves for a workspace with no file defining it.\n\n### SBP-AREQ3: Users edit profiles through UI projections with a known write target\n\nA user edits profiles in the UI and, before saving, sees where each value is",
-     "truncated": true
-    },
-    "status": "planned",
-    "outstanding": true,
-    "milestones": [
-     {
-      "file": "milestones/2026-09-29-Sandbox-Profiles.milestones.org",
-      "id": "SBP-M2",
-      "title": "Profile catalog and resolver",
-      "status": "completed"
-     },
-     {
-      "file": "milestones/2026-09-29-Sandbox-Profiles.milestones.org",
-      "id": "SBP-M8",
-      "title": "Database storage and the REST editing projection",
-      "status": "planned"
-     }
-    ],
-    "evidence": []
+    ]
    },
    {
     "id": "SDS-AREQ10",
-    "namespace": "SDS",
-    "number": 10,
     "title": "Other sensitive resources are modelled as directories",
     "specPath": "specs/Sensitive-Data-Sources.md",
     "line": 147,
@@ -2323,18 +1851,10 @@
     },
     "status": "approved",
     "outstanding": true,
-    "milestones": [],
-    "evidence": [
-     {
-      "path": "crates/ah-config-types/src/policy_floor.rs",
-      "kind": "implementation"
-     }
-    ]
+    "milestones": []
    },
    {
     "id": "SDS-AREQ11",
-    "namespace": "SDS",
-    "number": 11,
     "title": "Authenticated endpoints: the harness holds the credential, the agent sends the queries",
     "specPath": "specs/Sensitive-Data-Sources.md",
     "line": 158,
@@ -2348,22 +1868,10 @@
     },
     "status": "approved",
     "outstanding": true,
-    "milestones": [],
-    "evidence": [
-     {
-      "path": "crates/ah-config-types/src/policy_floor.rs",
-      "kind": "implementation"
-     },
-     {
-      "path": "crates/ah-endpoint-broker/src/lib.rs",
-      "kind": "implementation"
-     }
-    ]
+    "milestones": []
    },
    {
     "id": "SDS-AREQ12",
-    "namespace": "SDS",
-    "number": 12,
     "title": "Whatever the UI displays is assumed to be extracted",
     "specPath": "specs/Sensitive-Data-Sources.md",
     "line": 167,
@@ -2384,13 +1892,10 @@
       "title": "Display is disclosure",
       "status": "in_progress"
      }
-    ],
-    "evidence": []
+    ]
    },
    {
     "id": "SITE-AREQ1",
-    "namespace": "SITE",
-    "number": 1,
     "title": "Site knowledge is packaged as a site pack, one format for every source",
     "specPath": "specs/Extensions.md",
     "line": 1192,
@@ -2411,61 +1916,10 @@
       "title": "The site-pack piece and its trust rules",
       "status": "done"
      }
-    ],
-    "evidence": [
-     {
-      "path": "crates/ah-cli/src/browser_site_pack.rs",
-      "kind": "implementation"
-     },
-     {
-      "path": "crates/ah-extensions/src/schema.rs",
-      "kind": "implementation"
-     },
-     {
-      "path": "crates/ah-extensions/src/site_pack.rs",
-      "kind": "implementation"
-     },
-     {
-      "path": "crates/ah-extensions/tests/site_packs.rs",
-      "kind": "test"
-     },
-     {
-      "path": "crates/ah-rest-api-contract/src/approvals.rs",
-      "kind": "implementation"
-     }
     ]
    },
    {
-    "id": "SITE-AREQ6",
-    "namespace": "SITE",
-    "number": 6,
-    "title": "Agents reuse before they write",
-    "specPath": "specs/Extensions.md",
-    "line": 1247,
-    "statusTag": "approved",
-    "text": "When an agent needs to work with a site, it first takes the cheapest source\nthat works (an API, an emailed document or link) and, if a browser is needed,\nan installed pack, then a marketplace pack, before writing its own tool. A tool\nit writes is shaped as a site pack from the start, so promoting it later needs\nno rewrite.",
-    "section": {
-     "heading": "Site packs (SITE-AREQ1–SITE-AREQ6)",
-     "startLine": 1181,
-     "text": "## Site packs (SITE-AREQ1–SITE-AREQ6)\n\nDecided by the operator on 2026-11-17. Agents that work with web sites (an\naccountant harvesting bank statements and portal invoices, an acquisition agent\nwatching dealers, marketplaces and a hosting provider's auction) build site\ntools as they go: `ah browser` run-scripts that log in through a profile,\nnavigate, and export. Until now each such tool lived only in the workspace that\nwrote it. A **site pack** makes that knowledge a shareable, maintained unit, so\nthe library of supported sites grows over time instead of being rewritten per\nworkspace.\n\n### SITE-AREQ1: Site knowledge is packaged as a site pack, one format for every source `[status:approved]`\n\nA site pack is a piece of an Extension (`[[site_packs]]`). It holds the\nsite's run-scripts and harvesters and a descriptor: the site's name and class\n(for example dealer shop, classifieds, hosting console, bank portal), the\ndomains it may reach, how a login is acquired (none, an interactive login\nrequest, an API key), the site's default mode and terms posture\n(SITE-AREQ4), the fixtures its tests run against, and a health check\n(SITE-AREQ5). The same format serves packs bundled with Agent Harbor, packs\nfrom the marketplace, an organization's own packs in `.ah/org/`, and packs an\nagent wrote in its workspace.\n\n### SITE-AREQ2: Global sites ship bundled, regional sites come from the marketplace, agent-written packs can be promoted `[status:approved]`",
-     "truncated": true
-    },
-    "status": "planned",
-    "outstanding": true,
-    "milestones": [
-     {
-      "file": "milestones/2026-11-17-Site-Packs.milestones.org",
-      "id": "SP4",
-      "title": "Bundled global packs and reuse-first guidance",
-      "status": "planned"
-     }
-    ],
-    "evidence": []
-   },
-   {
     "id": "SVSB-AREQ11",
-    "namespace": "SVSB",
-    "number": 11,
     "title": "Every status-row popup is the one shared popup",
     "specPath": "specs/Session-Viewer-Status-Bar.md",
     "line": 248,
@@ -2492,46 +1946,10 @@
       "title": "Shared status-row popup (SVSB-AREQ11)",
       "status": "completed"
      }
-    ],
-    "evidence": [
-     {
-      "path": "crates/ah-tui/src/record.rs",
-      "kind": "implementation"
-     },
-     {
-      "path": "crates/ah-tui/src/status_widgets.rs",
-      "kind": "implementation"
-     },
-     {
-      "path": "crates/ah-tui/src/switchable.rs",
-      "kind": "implementation"
-     },
-     {
-      "path": "crates/ah-tui/src/view/account_popup.rs",
-      "kind": "implementation"
-     },
-     {
-      "path": "crates/ah-tui/src/view/context_breakdown.rs",
-      "kind": "implementation"
-     },
-     {
-      "path": "crates/ah-tui/src/view/cost_popup.rs",
-      "kind": "implementation"
-     },
-     {
-      "path": "crates/ah-tui/src/view/inbox_popup.rs",
-      "kind": "implementation"
-     },
-     {
-      "path": "crates/ah-tui/src/view/mod.rs",
-      "kind": "implementation"
-     }
     ]
    },
    {
     "id": "SVSB-AREQ12",
-    "namespace": "SVSB",
-    "number": 12,
     "title": "The Agent Harbor version in the leader-mode row, and the version popup",
     "specPath": "specs/Session-Viewer-Status-Bar.md",
     "line": 269,
@@ -2558,46 +1976,10 @@
       "title": "The leader in the replay viewer, its version item and popup, and the attach viewer's version popup (LRK-AREQ9, SVSB-AREQ12)",
       "status": "completed"
      }
-    ],
-    "evidence": [
-     {
-      "path": "crates/ah-cli/src/agent_launchers.rs",
-      "kind": "implementation"
-     },
-     {
-      "path": "crates/ah-cli/src/main.rs",
-      "kind": "implementation"
-     },
-     {
-      "path": "crates/ah-tui/src/live_keys.rs",
-      "kind": "implementation"
-     },
-     {
-      "path": "crates/ah-tui/src/record.rs",
-      "kind": "implementation"
-     },
-     {
-      "path": "crates/ah-tui/src/settings.rs",
-      "kind": "implementation"
-     },
-     {
-      "path": "crates/ah-tui/src/switchable.rs",
-      "kind": "implementation"
-     },
-     {
-      "path": "crates/ah-tui/src/view/mod.rs",
-      "kind": "implementation"
-     },
-     {
-      "path": "crates/ah-tui/src/view/status_popup.rs",
-      "kind": "implementation"
-     }
     ]
    },
    {
     "id": "TDM-AREQ1",
-    "namespace": "TDM",
-    "number": 1,
     "title": "A tenant's data moves between OSS and the commercial platform, in both directions",
     "specPath": "specs/Tenant-Data-Moves.md",
     "line": 103,
@@ -2611,13 +1993,10 @@
     },
     "status": "approved",
     "outstanding": true,
-    "milestones": [],
-    "evidence": []
+    "milestones": []
    },
    {
     "id": "TDM-AREQ2",
-    "namespace": "TDM",
-    "number": 2,
     "title": "Tenant zero's key never leaves its workstation, and no key travels in the clear",
     "specPath": "specs/Tenant-Data-Moves.md",
     "line": 113,
@@ -2631,13 +2010,10 @@
     },
     "status": "proposed",
     "outstanding": true,
-    "milestones": [],
-    "evidence": []
+    "milestones": []
    },
    {
     "id": "TDM-AREQ3",
-    "namespace": "TDM",
-    "number": 3,
     "title": "A move is idempotent and resumable",
     "specPath": "specs/Tenant-Data-Moves.md",
     "line": 121,
@@ -2651,13 +2027,10 @@
     },
     "status": "proposed",
     "outstanding": true,
-    "milestones": [],
-    "evidence": []
+    "milestones": []
    },
    {
     "id": "TDM-AREQ4",
-    "namespace": "TDM",
-    "number": 4,
     "title": "A move is verified before the source is deleted",
     "specPath": "specs/Tenant-Data-Moves.md",
     "line": 128,
@@ -2671,13 +2044,10 @@
     },
     "status": "proposed",
     "outstanding": true,
-    "milestones": [],
-    "evidence": []
+    "milestones": []
    },
    {
     "id": "TDM-AREQ5",
-    "namespace": "TDM",
-    "number": 5,
     "title": "A move never widens who can read the data",
     "specPath": "specs/Tenant-Data-Moves.md",
     "line": 135,
@@ -2691,13 +2061,10 @@
     },
     "status": "proposed",
     "outstanding": true,
-    "milestones": [],
-    "evidence": []
+    "milestones": []
    },
    {
     "id": "TDM-AREQ8",
-    "namespace": "TDM",
-    "number": 8,
     "title": "One PostgreSQL database per commercial tenant",
     "specPath": "specs/Tenant-Data-Moves.md",
     "line": 148,
@@ -2711,13 +2078,10 @@
     },
     "status": "approved",
     "outstanding": true,
-    "milestones": [],
-    "evidence": []
+    "milestones": []
    },
    {
     "id": "TLINK-AREQ1",
-    "namespace": "TLINK",
-    "number": 1,
     "title": "The recognized tokens",
     "specPath": "specs/WebUI-Terminal-Links.md",
     "line": 64,
@@ -2738,42 +2102,10 @@
       "title": "URLs, and retiring the browser-side recognition",
       "status": "planned"
      }
-    ],
-    "evidence": [
-     {
-      "path": "crates/ah-domain-types/src/session_handle.rs",
-      "kind": "implementation"
-     },
-     {
-      "path": "crates/ah-identifiers/src/registry.rs",
-      "kind": "implementation"
-     },
-     {
-      "path": "crates/ah-identifiers/src/token.rs",
-      "kind": "implementation"
-     },
-     {
-      "path": "webui/shared/src/lib/__fixtures__/terminal-output.ts",
-      "kind": "implementation"
-     },
-     {
-      "path": "webui/shared/src/lib/session-link-directory.ts",
-      "kind": "implementation"
-     },
-     {
-      "path": "webui/shared/src/lib/terminal-link-tokens.test.ts",
-      "kind": "test"
-     },
-     {
-      "path": "webui/shared/src/lib/terminal-link-tokens.ts",
-      "kind": "implementation"
-     }
     ]
    },
    {
     "id": "TLINK-AREQ2",
-    "namespace": "TLINK",
-    "number": 2,
     "title": "A token links only when it resolves",
     "specPath": "specs/WebUI-Terminal-Links.md",
     "line": 117,
@@ -2794,46 +2126,10 @@
       "title": "URLs, and retiring the browser-side recognition",
       "status": "planned"
      }
-    ],
-    "evidence": [
-     {
-      "path": "crates/ah-domain-types/src/session_handle.rs",
-      "kind": "implementation"
-     },
-     {
-      "path": "crates/ah-identifiers/src/registry.rs",
-      "kind": "implementation"
-     },
-     {
-      "path": "webui/app/src/lib/__tests__/terminal-link-rest.test.ts",
-      "kind": "test"
-     },
-     {
-      "path": "webui/app/src/lib/__tests__/terminal-smart-links.test.ts",
-      "kind": "test"
-     },
-     {
-      "path": "webui/app/src/lib/terminal-link-rest.ts",
-      "kind": "implementation"
-     },
-     {
-      "path": "webui/app/src/lib/terminal-smart-links.ts",
-      "kind": "implementation"
-     },
-     {
-      "path": "webui/app/src/state/session-link-directory-store.ts",
-      "kind": "implementation"
-     },
-     {
-      "path": "webui/e2e-tests/webui-term/test_webui_terminal_smart_links.spec.ts",
-      "kind": "test"
-     }
     ]
    },
    {
     "id": "TLINK-AREQ3",
-    "namespace": "TLINK",
-    "number": 3,
     "title": "What a click does",
     "specPath": "specs/WebUI-Terminal-Links.md",
     "line": 161,
@@ -2847,42 +2143,10 @@
     },
     "status": "proposed",
     "outstanding": true,
-    "milestones": [],
-    "evidence": [
-     {
-      "path": "webui/app/src/__tests__/terminal-smart-links-panel.test.tsx",
-      "kind": "test"
-     },
-     {
-      "path": "webui/app/src/components/task-details/TerminalLinksMenu.tsx",
-      "kind": "implementation"
-     },
-     {
-      "path": "webui/app/src/components/task-details/TerminalPanel.tsx",
-      "kind": "implementation"
-     },
-     {
-      "path": "webui/app/src/lib/__tests__/terminal-smart-links.test.ts",
-      "kind": "test"
-     },
-     {
-      "path": "webui/app/src/lib/terminal-smart-links.ts",
-      "kind": "implementation"
-     },
-     {
-      "path": "webui/app/src/pages/task-details/task-details-page-vm.ts",
-      "kind": "implementation"
-     },
-     {
-      "path": "webui/e2e-tests/webui-term/test_webui_terminal_smart_links.spec.ts",
-      "kind": "test"
-     }
-    ]
+    "milestones": []
    },
    {
     "id": "TLINK-AREQ4",
-    "namespace": "TLINK",
-    "number": 4,
     "title": "Hovering shows what a link does",
     "specPath": "specs/WebUI-Terminal-Links.md",
     "line": 187,
@@ -2896,26 +2160,10 @@
     },
     "status": "proposed",
     "outstanding": true,
-    "milestones": [],
-    "evidence": [
-     {
-      "path": "webui/app/src/__tests__/terminal-smart-links-panel.test.tsx",
-      "kind": "test"
-     },
-     {
-      "path": "webui/app/src/lib/__tests__/terminal-smart-links.test.ts",
-      "kind": "test"
-     },
-     {
-      "path": "webui/app/src/lib/terminal-smart-links.ts",
-      "kind": "implementation"
-     }
-    ]
+    "milestones": []
    },
    {
     "id": "TLINK-AREQ5",
-    "namespace": "TLINK",
-    "number": 5,
     "title": "Every link is reachable from the keyboard",
     "specPath": "specs/WebUI-Terminal-Links.md",
     "line": 199,
@@ -2929,30 +2177,10 @@
     },
     "status": "proposed",
     "outstanding": true,
-    "milestones": [],
-    "evidence": [
-     {
-      "path": "webui/app/src/__tests__/terminal-smart-links-panel.test.tsx",
-      "kind": "test"
-     },
-     {
-      "path": "webui/app/src/components/task-details/TerminalLinksMenu.tsx",
-      "kind": "implementation"
-     },
-     {
-      "path": "webui/app/src/components/task-details/TerminalPanel.tsx",
-      "kind": "implementation"
-     },
-     {
-      "path": "webui/app/src/lib/terminal-smart-links.ts",
-      "kind": "implementation"
-     }
-    ]
+    "milestones": []
    },
    {
     "id": "TLINK-AREQ6",
-    "namespace": "TLINK",
-    "number": 6,
     "title": "Read-only viewers follow links too",
     "specPath": "specs/WebUI-Terminal-Links.md",
     "line": 213,
@@ -2966,22 +2194,10 @@
     },
     "status": "proposed",
     "outstanding": true,
-    "milestones": [],
-    "evidence": [
-     {
-      "path": "webui/app/src/__tests__/terminal-smart-links-panel.test.tsx",
-      "kind": "test"
-     },
-     {
-      "path": "webui/app/src/components/task-details/TerminalPanel.tsx",
-      "kind": "implementation"
-     }
-    ]
+    "milestones": []
    },
    {
     "id": "TLINK-AREQ7",
-    "namespace": "TLINK",
-    "number": 7,
     "title": "Wrapped lines, wide characters and the alternate screen",
     "specPath": "specs/WebUI-Terminal-Links.md",
     "line": 225,
@@ -2995,46 +2211,10 @@
     },
     "status": "proposed",
     "outstanding": true,
-    "milestones": [],
-    "evidence": [
-     {
-      "path": "crates/ah-identifiers/src/fixtures.rs",
-      "kind": "implementation"
-     },
-     {
-      "path": "webui/app/src/components/task-details/TerminalPanel.tsx",
-      "kind": "implementation"
-     },
-     {
-      "path": "webui/app/src/lib/__tests__/terminal-smart-links.test.ts",
-      "kind": "test"
-     },
-     {
-      "path": "webui/app/src/lib/terminal-smart-links.ts",
-      "kind": "implementation"
-     },
-     {
-      "path": "webui/e2e-tests/webui-term/test_webui_terminal_smart_links.spec.ts",
-      "kind": "test"
-     },
-     {
-      "path": "webui/shared/src/lib/__fixtures__/model-terminal-buffer.ts",
-      "kind": "implementation"
-     },
-     {
-      "path": "webui/shared/src/lib/terminal-buffer-text.test.ts",
-      "kind": "test"
-     },
-     {
-      "path": "webui/shared/src/lib/terminal-buffer-text.ts",
-      "kind": "implementation"
-     }
-    ]
+    "milestones": []
    },
    {
     "id": "TLINK-AREQ8",
-    "namespace": "TLINK",
-    "number": 8,
     "title": "The byte stream is not rewritten",
     "specPath": "specs/WebUI-Terminal-Links.md",
     "line": 240,
@@ -3048,26 +2228,10 @@
     },
     "status": "proposed",
     "outstanding": true,
-    "milestones": [],
-    "evidence": [
-     {
-      "path": "webui/app/src/__tests__/terminal-smart-links-panel.test.tsx",
-      "kind": "test"
-     },
-     {
-      "path": "webui/app/src/components/task-details/TerminalPanel.tsx",
-      "kind": "implementation"
-     },
-     {
-      "path": "webui/app/src/lib/terminal-smart-links.ts",
-      "kind": "implementation"
-     }
-    ]
+    "milestones": []
    },
    {
     "id": "TLINK-AREQ9",
-    "namespace": "TLINK",
-    "number": 9,
     "title": "A session handle switches to its session",
     "specPath": "specs/WebUI-Terminal-Links.md",
     "line": 251,
@@ -3081,46 +2245,10 @@
     },
     "status": "proposed",
     "outstanding": true,
-    "milestones": [],
-    "evidence": [
-     {
-      "path": "crates/ah-identifiers/src/registry.rs",
-      "kind": "implementation"
-     },
-     {
-      "path": "webui/app/src/lib/__tests__/terminal-smart-links.test.ts",
-      "kind": "test"
-     },
-     {
-      "path": "webui/app/src/lib/terminal-link-rest.ts",
-      "kind": "implementation"
-     },
-     {
-      "path": "webui/app/src/lib/terminal-smart-links.ts",
-      "kind": "implementation"
-     },
-     {
-      "path": "webui/shared/src/lib/__fixtures__/terminal-output.ts",
-      "kind": "implementation"
-     },
-     {
-      "path": "webui/shared/src/lib/session-link-directory.test.ts",
-      "kind": "test"
-     },
-     {
-      "path": "webui/shared/src/lib/session-link-directory.ts",
-      "kind": "implementation"
-     },
-     {
-      "path": "webui/shared/src/lib/terminal-link-tokens.test.ts",
-      "kind": "test"
-     }
-    ]
+    "milestones": []
    },
    {
     "id": "WHOME-AREQ1",
-    "namespace": "WHOME",
-    "number": 1,
     "title": "The app opens on the new-conversation page; the dashboard is a page of its own",
     "specPath": "specs/WebUI-PRD.md",
     "line": 121,
@@ -3141,46 +2269,10 @@
       "title": "WebUI Home: the Conversation Page, the Tree Sidebar, the Dashboard Page and the Router",
       "status": "planned"
      }
-    ],
-    "evidence": [
-     {
-      "path": "crates/ah-areq-ledger/src/card.rs",
-      "kind": "implementation"
-     },
-     {
-      "path": "webui/app/src/components/changes-sidebar/changes-mock.ts",
-      "kind": "implementation"
-     },
-     {
-      "path": "webui/app/src/pages/home/HomePageView.tsx",
-      "kind": "implementation"
-     },
-     {
-      "path": "webui/app/src/pages/home/__tests__/home-page.test.tsx",
-      "kind": "test"
-     },
-     {
-      "path": "webui/app/src/pages/home/config.ts",
-      "kind": "implementation"
-     },
-     {
-      "path": "webui/app/src/routes/(app)/home.tsx",
-      "kind": "implementation"
-     },
-     {
-      "path": "webui/app/src/stories/pages/Home.stories.tsx",
-      "kind": "implementation"
-     },
-     {
-      "path": "webui/e2e-tests/playwright.config.ts",
-      "kind": "test"
-     }
     ]
    },
    {
     "id": "WHOME-AREQ2",
-    "namespace": "WHOME",
-    "number": 2,
     "title": "The left sidebar is a tree: conversations, then Active Branches",
     "specPath": "specs/WebUI-PRD.md",
     "line": 152,
@@ -3194,46 +2286,10 @@
     },
     "status": "approved",
     "outstanding": true,
-    "milestones": [],
-    "evidence": [
-     {
-      "path": "crates/ah-areq-ledger/src/initiatives.rs",
-      "kind": "implementation"
-     },
-     {
-      "path": "crates/ah-areq-ledger/src/milestones.rs",
-      "kind": "implementation"
-     },
-     {
-      "path": "crates/ah-rest-api-contract/src/areq_ledger.rs",
-      "kind": "implementation"
-     },
-     {
-      "path": "crates/ah-rest-server/src/areq_ledger.rs",
-      "kind": "implementation"
-     },
-     {
-      "path": "crates/ah-rest-server/src/handlers/areqs.rs",
-      "kind": "implementation"
-     },
-     {
-      "path": "crates/ah-rest-server/src/server.rs",
-      "kind": "implementation"
-     },
-     {
-      "path": "webui/app/src/components/changes-sidebar/changes-mock.ts",
-      "kind": "implementation"
-     },
-     {
-      "path": "webui/app/src/components/sidebar/WorkspaceSidebar.stories.tsx",
-      "kind": "implementation"
-     }
-    ]
+    "milestones": []
    },
    {
     "id": "WHOME-AREQ3",
-    "namespace": "WHOME",
-    "number": 3,
     "title": "Widening a sidebar reflows it; a double click on its toggle maximizes it",
     "specPath": "specs/WebUI-PRD.md",
     "line": 228,
@@ -3247,46 +2303,10 @@
     },
     "status": "approved",
     "outstanding": true,
-    "milestones": [],
-    "evidence": [
-     {
-      "path": "webui/app/src/components/sidebar/workspace-sidebar-services.ts",
-      "kind": "implementation"
-     },
-     {
-      "path": "webui/app/src/components/task-feed/draft/__tests__/LaunchOptionsModal.dialog.test.tsx",
-      "kind": "test"
-     },
-     {
-      "path": "webui/app/src/components/task-feed/session/LiveSessionCard.tsx",
-      "kind": "implementation"
-     },
-     {
-      "path": "webui/app/src/pages/home/__tests__/home-page.test.tsx",
-      "kind": "test"
-     },
-     {
-      "path": "webui/app/src/pages/home/__tests__/home-tree.test.ts",
-      "kind": "test"
-     },
-     {
-      "path": "webui/app/src/pages/home/home-page-vm.ts",
-      "kind": "implementation"
-     },
-     {
-      "path": "webui/app/src/pages/home/types.ts",
-      "kind": "implementation"
-     },
-     {
-      "path": "webui/shared/src/components/task-feed/session/SessionCardView.tsx",
-      "kind": "implementation"
-     }
-    ]
+    "milestones": []
    },
    {
     "id": "WHOME-AREQ4",
-    "namespace": "WHOME",
-    "number": 4,
     "title": "The input names no model or repository; settings open the Advanced Launch Task dialog",
     "specPath": "specs/WebUI-PRD.md",
     "line": 288,
@@ -3300,38 +2320,10 @@
     },
     "status": "approved",
     "outstanding": true,
-    "milestones": [],
-    "evidence": [
-     {
-      "path": "webui/app/src/pages/home/__tests__/home-page.test.tsx",
-      "kind": "test"
-     },
-     {
-      "path": "webui/app/src/pages/home/config.ts",
-      "kind": "implementation"
-     },
-     {
-      "path": "webui/app/src/pages/home/types.ts",
-      "kind": "implementation"
-     },
-     {
-      "path": "webui/e2e-tests/playwright.config.ts",
-      "kind": "test"
-     },
-     {
-      "path": "webui/e2e-tests/tests/home-conversation.spec.ts",
-      "kind": "test"
-     },
-     {
-      "path": "webui/shared/src/components/task-feed/draft/LaunchOptionsModal.tsx",
-      "kind": "implementation"
-     }
-    ]
+    "milestones": []
    },
    {
     "id": "WHOME-AREQ5",
-    "namespace": "WHOME",
-    "number": 5,
     "title": "Messages go through the router unless a mode is forced",
     "specPath": "specs/WebUI-PRD.md",
     "line": 301,
@@ -3345,13 +2337,10 @@
     },
     "status": "approved",
     "outstanding": true,
-    "milestones": [],
-    "evidence": []
+    "milestones": []
    },
    {
     "id": "WHOME-AREQ6",
-    "namespace": "WHOME",
-    "number": 6,
     "title": "The changes sidebar is managed by the system",
     "specPath": "specs/WebUI-PRD.md",
     "line": 311,
@@ -3372,30 +2361,10 @@
       "title": "WebUI Home: the Conversation Page, the Tree Sidebar, the Dashboard Page and the Router",
       "status": "planned"
      }
-    ],
-    "evidence": [
-     {
-      "path": "webui/app/src/pages/home/HomePageView.tsx",
-      "kind": "implementation"
-     },
-     {
-      "path": "webui/app/src/pages/home/__tests__/home-page.test.tsx",
-      "kind": "test"
-     },
-     {
-      "path": "webui/app/src/pages/home/changes-slot.ts",
-      "kind": "implementation"
-     },
-     {
-      "path": "webui/app/src/stories/pages/Home.stories.tsx",
-      "kind": "implementation"
-     }
     ]
    },
    {
     "id": "WHOME-AREQ7",
-    "namespace": "WHOME",
-    "number": 7,
     "title": "The home page is the task-details page's shell, Views and ViewModels, with one definition",
     "specPath": "specs/WebUI-PRD.md",
     "line": 322,
@@ -3409,38 +2378,10 @@
     },
     "status": "approved",
     "outstanding": true,
-    "milestones": [],
-    "evidence": [
-     {
-      "path": "webui/app/src/components/task-details/ConversationTurnCard.tsx",
-      "kind": "implementation"
-     },
-     {
-      "path": "webui/app/src/components/task-details/__tests__/ConversationTurnCard.test.tsx",
-      "kind": "test"
-     },
-     {
-      "path": "webui/app/src/pages/home/HomePageView.tsx",
-      "kind": "implementation"
-     },
-     {
-      "path": "webui/app/src/pages/home/__tests__/home-page.test.tsx",
-      "kind": "test"
-     },
-     {
-      "path": "webui/app/src/pages/home/home-page-vm.ts",
-      "kind": "implementation"
-     },
-     {
-      "path": "webui/shared/src/components/task-details/PageTopBar.tsx",
-      "kind": "implementation"
-     }
-    ]
+    "milestones": []
    },
    {
     "id": "WHOME-AREQ8",
-    "namespace": "WHOME",
-    "number": 8,
     "title": "A sidebar row is a pie, a title and a sub-session count",
     "specPath": "specs/WebUI-PRD.md",
     "line": 358,
@@ -3454,22 +2395,10 @@
     },
     "status": "approved",
     "outstanding": true,
-    "milestones": [],
-    "evidence": [
-     {
-      "path": "webui/app/src/components/sidebar/WorkspaceSidebar.tsx",
-      "kind": "implementation"
-     },
-     {
-      "path": "webui/app/src/components/sidebar/__tests__/workspace-sidebar.test.tsx",
-      "kind": "test"
-     }
-    ]
+    "milestones": []
    },
    {
     "id": "WHOME-AREQ9",
-    "namespace": "WHOME",
-    "number": 9,
     "title": "The sidebar filter box speaks the filter language and says how to get help",
     "specPath": "specs/WebUI-PRD.md",
     "line": 419,
@@ -3483,13 +2412,27 @@
     },
     "status": "approved",
     "outstanding": true,
-    "milestones": [],
-    "evidence": []
+    "milestones": []
+   },
+   {
+    "id": "WSID-AREQ1",
+    "title": "A session shows its handle, the name agents quote",
+    "specPath": "specs/WebUI-PRD.md",
+    "line": 2591,
+    "statusTag": "implemented in part",
+    "text": "Operator decision, 2026-11-06 (ledger R32): the WebUI shows a session's handle,\nthe same string agents quote in terminal output. The handle itself (grammar,\nuniqueness, resolution) belongs to [Session-Handles.md](Session-Handles.md)\n(SH-AREQ1 to 7); this requirement is only how the WebUI shows it.\nAmended 2026-11-07 from the proposed `host:name` string to the shape the hub\nnow sends (SH-AREQ6): the first draft assumed `handle` was a string and the\nscope always a host.\n\n- _Source:_ the page never builds a handle. The server sends\n  `handle: { scope, qualifier, name, display }` on the REST `Session` and on\n  inbox items, and `superseded: true` when the session no longer holds it. The\n  page shows `handle.display` (`<qualifier>:<name>`, for example\n  `nixos-ci-bare-001:webui-pageperf`) exactly as sent, character for character:\n  no trimming, no case change. A child session's `name` is already its\n  parent's name plus `.<suffix>`; the page does not compose it. A session\n  without a handle (an older server, a session written before handles) shows no\n  handle and no placeholder, and never its raw id as a \"handle\". A superseded\n  handle is shown struck through with a title that says the session no longer\n  holds it.\n- _Full or short:_ SH-AREQ6 has the full form shown when the viewer can see\n  sessions of more than one scope, and a short form otherwise. The page shows\n  the full `display` always until the hub names the short form on the wire\n  (not built).\n- _Task details page:_ the handle is a monospace chip beside the branch name in\n  the top row of the progress popup the pie opens (since 2026-11-18, when the\n  header's info row went; Header model and TDP-AREQ19, a default the operator\n  may revise), with a copy button (`aria-label` \"Copy handle <handle>\") and the\n  full handle as its text, never truncated in the middle. The page title and\n  the breadcrumb's title stay as they are. The chip follows the focused\n  session.\n- _Session list and cards:_ the sidebar's session rows carry the handle in\n  their title's tooltip (the operator, 2026-11-19: a sidebar row shows only its\n  pie, its title and its sub-session count); the dashboard's session cards\n  show it first in the meta line. A long handle truncates at its end with the\n  whole handle in the `title` attribute. The description stays the title.\n- _Sidebar rows and the server:_ a row shows its handle when its record carries\n  one. `GET /tasks/{id}/sessions` does not carry `handle` yet, so on a task\n  route only ",
+    "section": {
+     "heading": "WebUI — Product Requirements and UI Specification",
+     "startLine": 3,
+     "text": "## WebUI — Product Requirements and UI Specification\n\n<!-- cspell:words underutilization PLCS cardless lightbox -->\n\n### Product Summary\n\nThe WebUI provides a browser-based experience for creating, monitoring, and managing agent coding sessions backed by the agent-harbor REST Service. It targets:\n\n- Engineering teams running on-prem/private cloud clusters.\n- Individual developers preferring a graphical dashboard over CLI.\n\n### Goals\n\n- Zero-friction task creation with sensible defaults and policy-aware templates.\n- Real-time visibility into active sessions: status, logs, and artifacts.\n- One-click launch into preferred IDEs (VS Code, Cursor, Windsurf) pointing at the per-task workspace.\n- Governance: tenancy, RBAC, audit trail.\n\n### Non-Goals\n\n- Full web IDE. The WebUI integrates with external IDEs.\n- Replacing VCS flows. It assists delivery (PR/branch/patch) but does not host repos.\n- Showing money for sessions, other than the cost features of [WPAR-AREQ1](#wpar-areq1): the task details page's cost chips and popup, and the compact cost chip of a task card or list row (WUI-AREQ1).\n",
+     "truncated": true
+    },
+    "status": "approved",
+    "outstanding": true,
+    "milestones": []
    },
    {
     "id": "WSIX-AREQ1",
-    "namespace": "WSIX",
-    "number": 1,
     "title": "Each workspace in the selector popup shows its issue count and its outstanding-AREQ count",
     "specPath": "specs/Workspace-Index.md",
     "line": 54,
@@ -3503,18 +2446,10 @@
     },
     "status": "proposed",
     "outstanding": true,
-    "milestones": [],
-    "evidence": [
-     {
-      "path": "js-libs/rest-client/tests/workspace_index.test.ts",
-      "kind": "test"
-     }
-    ]
+    "milestones": []
    },
    {
     "id": "WSIX-AREQ2",
-    "namespace": "WSIX",
-    "number": 2,
     "title": "A count that is not known is not shown",
     "specPath": "specs/Workspace-Index.md",
     "line": 74,
@@ -3528,13 +2463,10 @@
     },
     "status": "proposed",
     "outstanding": true,
-    "milestones": [],
-    "evidence": []
+    "milestones": []
    },
    {
     "id": "WSIX-AREQ3",
-    "namespace": "WSIX",
-    "number": 3,
     "title": "Clicking a counter opens the browse page on the matching tab and closes the popup",
     "specPath": "specs/Workspace-Index.md",
     "line": 90,
@@ -3548,13 +2480,10 @@
     },
     "status": "proposed",
     "outstanding": true,
-    "milestones": [],
-    "evidence": []
+    "milestones": []
    },
    {
     "id": "WSIX-AREQ4",
-    "namespace": "WSIX",
-    "number": 4,
     "title": "The browse page lists, filters, sorts and shows one item in detail",
     "specPath": "specs/Workspace-Index.md",
     "line": 101,
@@ -3568,13 +2497,10 @@
     },
     "status": "proposed",
     "outstanding": true,
-    "milestones": [],
-    "evidence": []
+    "milestones": []
    },
    {
     "id": "WSIX-AREQ5",
-    "namespace": "WSIX",
-    "number": 5,
     "title": "The issue status rule",
     "specPath": "specs/Workspace-Index.md",
     "line": 132,
@@ -3588,18 +2514,10 @@
     },
     "status": "proposed",
     "outstanding": true,
-    "milestones": [],
-    "evidence": [
-     {
-      "path": "js-libs/rest-client/src/types.ts",
-      "kind": "implementation"
-     }
-    ]
+    "milestones": []
    },
    {
     "id": "WSIX-AREQ6",
-    "namespace": "WSIX",
-    "number": 6,
     "title": "The AREQ status rule",
     "specPath": "specs/Workspace-Index.md",
     "line": 163,
@@ -3613,18 +2531,10 @@
     },
     "status": "proposed",
     "outstanding": true,
-    "milestones": [],
-    "evidence": [
-     {
-      "path": "js-libs/rest-client/src/types.ts",
-      "kind": "implementation"
-     }
-    ]
+    "milestones": []
    },
    {
     "id": "WSIX-AREQ7",
-    "namespace": "WSIX",
-    "number": 7,
     "title": "The endpoints read the checkout, bounded and cached",
     "specPath": "specs/Workspace-Index.md",
     "line": 213,
@@ -3638,8 +2548,7 @@
     },
     "status": "proposed",
     "outstanding": true,
-    "milestones": [],
-    "evidence": []
+    "milestones": []
    }
   ]
  },
@@ -3673,9 +2582,7 @@
      "superseded": 0,
      "withdrawn": 0
     },
-    "citedOutstanding": 0,
-    "uncarded": 0,
-    "evidenceComplete": true
+    "uncarded": 0
    }
   },
   "issues": [],

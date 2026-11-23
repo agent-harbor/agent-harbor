@@ -6,13 +6,16 @@
  * over this repository's own issues and AREQs, as
  * `scripts/generate-workspace-index-fixture.ts` computes them: the very View
  * and ViewModel the `/workspaces/:id/issues|areqs` route renders, with
- * navigation (tabs, selection) kept inside the story.
+ * navigation (tabs, selection) kept inside the story. The left sidebar is the
+ * task page's stand-in, as on the home stories; its tree feeds the global search.
  */
 
 import { createSignal } from 'solid-js';
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
 
 import { AppFrame } from '../../components/layout/AppFrame';
+import { createStandInWorkspaceSidebarServices } from '../../components/sidebar/stand-in';
+import { createFixtureHomeApi } from '../../pages/home/fixture-api';
 import { getAppMenuSections } from '../../lib/nav-registry';
 import { createWorkspaceIndexPageVM } from '../../pages/workspace-index/workspace-index-page-vm';
 import { WorkspaceIndexPageView } from '../../pages/workspace-index/WorkspaceIndexPageView';
@@ -38,6 +41,8 @@ interface PageOptions {
   item?: string;
   workspaceId?: string;
   api?: Partial<WorkspaceIndexApi>;
+  /** The sidebars shown at first; default both. */
+  sidebars?: { left?: boolean; right?: boolean };
 }
 
 /** The page over the generated data; tab and selection changes stay in the story. */
@@ -56,8 +61,18 @@ function page(opts: PageOptions) {
       navigate,
       menuSections: () => getAppMenuSections(LOCAL_CAPABILITIES),
       workspaceSwitcher: createFakeWorkspaceSwitcher(),
+      sidebar: createStandInWorkspaceSidebarServices({
+        tree: createFixtureHomeApi(),
+        navigate,
+        pollMs: 0,
+      }),
     },
-    { workspaceId: () => opts.workspaceId ?? 'ws-agent-harbor', tab, item },
+    {
+      workspaceId: () => opts.workspaceId ?? 'ws-agent-harbor',
+      tab,
+      item,
+      ...(opts.sidebars ? { sidebars: opts.sidebars } : {}),
+    },
   );
   return (
     <StorybookProviders>
@@ -71,27 +86,47 @@ function page(opts: PageOptions) {
 }
 
 const newestOpenIssue = AGENT_HARBOR_INDEX.issues.find(i => i.status === 'open')!.name;
-const citedOutstandingAreq =
-  AGENT_HARBOR_INDEX.areqs.find(a => a.namespace === 'WSIX' && a.number === 1)?.id ??
-  AGENT_HARBOR_INDEX.areqs.find(a => a.outstanding && a.evidence.length > 0)!.id;
+const ownAreq =
+  AGENT_HARBOR_INDEX.areqs.find(a => a.id === 'WSIX-AREQ1')?.id ?? AGENT_HARBOR_INDEX.areqs[0]!.id;
 const plannedAreq = AGENT_HARBOR_INDEX.areqs.find(
-  a => a.status === 'planned' && a.evidence.length > 0,
+  a => a.status === 'planned' && a.milestones.length > 0,
 )?.id;
 
 const never = <T,>() => new Promise<T>(() => {});
 
-/** The issues tab, opened from the selector's issues counter, with an open issue selected. */
+/** The issues tab, opened from the selector's issues counter: the open issue's file in the right sidebar. */
 export const Issues: Story = { render: () => page({ tab: 'issues', item: newestOpenIssue }) };
 
 /** The issues tab with nothing selected. */
 export const IssuesNothingSelected: Story = { render: () => page({ tab: 'issues' }) };
 
-/** The AREQs tab, opened from the selector's AREQs counter: an outstanding AREQ with its spec context. */
-export const Areqs: Story = { render: () => page({ tab: 'areqs', item: citedOutstandingAreq }) };
+/** The AREQs tab, opened from the selector's AREQs counter: a card with its spec section. */
+export const Areqs: Story = { render: () => page({ tab: 'areqs', item: ownAreq }) };
 
-/** A planned AREQ: the milestone that plans it, and the code that already cites it. */
-export const AreqPlannedWithEvidence: Story = {
+/** A planned AREQ: the milestone that cites it. */
+export const AreqPlanned: Story = {
   render: () => page({ tab: 'areqs', ...(plannedAreq ? { item: plannedAreq } : {}) }),
+};
+
+/** Both sidebars hidden: the cards in columns, the selected one's contents open under its row. */
+export const IssuesGridAccordion: Story = {
+  render: () =>
+    page({ tab: 'issues', item: newestOpenIssue, sidebars: { left: false, right: false } }),
+};
+
+/** Both sidebars hidden on the AREQs tab. */
+export const AreqsGridAccordion: Story = {
+  render: () =>
+    page({
+      tab: 'areqs',
+      ...(plannedAreq ? { item: plannedAreq } : {}),
+      sidebars: { left: false, right: false },
+    }),
+};
+
+/** The right sidebar hidden, the left one shown: one column, the accordion under the card. */
+export const AreqsAccordionWithSessions: Story = {
+  render: () => page({ tab: 'areqs', item: ownAreq, sidebars: { right: false } }),
 };
 
 /** The lists while they load. */

@@ -3,14 +3,29 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  *
  * The workspace index's browse page, `/workspaces/:id/issues` and
- * `/workspaces/:id/areqs` (specs/Workspace-Index.md, WSIX-AREQ4): the page top
- * bar with the workspace selector and the search, the tabs, the status filter
- * and the sort, the list beside the selected item's detail, and the page status
- * bar. Renders from its ViewModel only.
+ * `/workspaces/:id/areqs` (specs/Workspace-Index.md, WSIX-AREQ4), in the task
+ * page's shell (the operator, 2026-11-23): the page top bar with the sidebar
+ * toggles, the workspace selector and the global search; the left sidebar of
+ * running sessions; the centre column listing the issues or AREQs as cards,
+ * with the sidebars' filter box; and the right sidebar showing the selected
+ * item's contents. With the right sidebar hidden, the selected card's contents
+ * open under its row of cards, as an accordion; with both hidden, the cards
+ * flow into as many columns as fit. Renders from its ViewModel only.
  */
 
 import { Title } from '@solidjs/meta';
-import { For, Match, Show, Switch, createEffect, onCleanup, onMount, type JSX } from 'solid-js';
+import {
+  For,
+  Match,
+  Show,
+  Switch,
+  createEffect,
+  createMemo,
+  createSignal,
+  onCleanup,
+  onMount,
+  type JSX,
+} from 'solid-js';
 import type {
   WorkspaceAreq,
   WorkspaceAreqDetail,
@@ -19,17 +34,24 @@ import type {
   WorkspaceIssueDetail,
   WorkspaceIssueStatus,
 } from '@agent-harbor/rest-client';
-import { PageTopBar } from '@agent-harbor/webui-shared/components/task-details/PageTopBar';
 import {
-  PageStatusBar,
-  STATUS_BAR_CHIP_CLASS,
-} from '@agent-harbor/webui-shared/components/task-details/PageStatusBar';
+  PageTopBar,
+  TopBarSearch,
+} from '@agent-harbor/webui-shared/components/task-details/PageTopBar';
+import { PageStatusBar } from '@agent-harbor/webui-shared/components/task-details/PageStatusBar';
+import { emptyHistoryFacets } from '@agent-harbor/webui-shared/lib/history-completion';
 
 import { HamburgerMenu } from '../../components/layout/HamburgerMenu';
 import { PageWorkspaceSwitcher } from '../../components/layout/PageWorkspaceSwitcher';
 import { StatusBarInbox } from '../../components/common/InboxNavigation';
 import { Markdown } from '../../components/markdown/Markdown';
-import { orgToMarkdown, prepareProse } from '../../lib/org-to-markdown';
+import { WorkspaceSidebar } from '../../components/sidebar/WorkspaceSidebar';
+import { HistorySearch } from '../../components/task-details/HistorySearch';
+import {
+  TaskDetailsShell,
+  TaskDetailsSidebarToggleButton,
+} from '../../components/task-details/TaskDetailsShell';
+import { orgToMarkdown, plainProse, prepareProse } from '../../lib/org-to-markdown';
 import {
   AREQ_SORTS,
   ISSUE_SORTS,
@@ -51,6 +73,9 @@ const TONE_CLASS: Record<StatusTone, string> = {
 };
 
 const TAB_TITLES: Record<WorkspaceIndexTab, string> = { issues: 'Issues', areqs: 'AREQs' };
+const NO_FACETS = emptyHistoryFacets();
+/** The sentinel entry of the grid where the accordion's contents go. */
+const ACCORDION = '\u0000accordion';
 
 function StatusPill(props: { status: WorkspaceIssueStatus | WorkspaceAreqStatus }): JSX.Element {
   return (
@@ -66,23 +91,27 @@ const isTyping = (target: EventTarget | null) =>
   target instanceof HTMLElement &&
   (target.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName));
 
-const rowId = (key: string) => `wsix-row-${key.replace(/[^A-Za-z0-9_-]/g, '_')}`;
+const cardId = (key: string) => `wsix-card-${key.replace(/[^A-Za-z0-9_-]/g, '_')}`;
+
+const CARD_CLASS = (selected: boolean) =>
+  `flex min-w-0 cursor-pointer flex-col gap-1 rounded-md border px-3 py-2 text-left transition-colors ${
+    selected
+      ? 'border-brand-primary bg-surface-hover'
+      : 'border-bdr-subtle bg-surface-card hover:border-bdr hover:bg-surface-hover/50'
+  }`;
 
 // -----------------------------------------------------------------------------
-// Rows
+// Cards: what each item carries, nothing more
 // -----------------------------------------------------------------------------
 
-function IssueRow(props: { issue: WorkspaceIssue; selected: boolean; onSelect: () => void }) {
+/** An issue file: its title and the drawer's status, area and recorded date. */
+function IssueCard(props: { issue: WorkspaceIssue; selected: boolean; onSelect: () => void }) {
   return (
     <li
-      id={rowId(props.issue.name)}
+      id={cardId(props.issue.name)}
       role="option"
       aria-selected={props.selected}
-      class={`cursor-pointer border-l-2 px-3 py-2 ${
-        props.selected
-          ? 'border-brand-primary bg-surface-hover'
-          : 'border-transparent hover:bg-surface-hover/50'
-      }`}
+      class={CARD_CLASS(props.selected)}
       onClick={() => props.onSelect()}
       data-testid="workspace-index-row"
     >
@@ -92,50 +121,60 @@ function IssueRow(props: { issue: WorkspaceIssue; selected: boolean; onSelect: (
           {props.issue.recorded ?? ''}
         </span>
       </div>
-      <div class="mt-1 line-clamp-2 text-[13px] leading-snug text-heading">{props.issue.title}</div>
+      <div class="line-clamp-2 text-[13px] leading-snug text-heading">{props.issue.title}</div>
       <Show when={props.issue.area}>
-        <div class="mt-0.5 truncate font-mono text-[11px] text-muted">{props.issue.area}</div>
+        <div class="truncate font-mono text-[11px] text-muted" title={props.issue.area!}>
+          {props.issue.area}
+        </div>
       </Show>
     </li>
   );
 }
 
-function AreqRow(props: { areq: WorkspaceAreq; selected: boolean; onSelect: () => void }) {
+/** An AREQ card: its id, tag, title, short text, spec file and citing milestones. */
+function AreqCard(props: { areq: WorkspaceAreq; selected: boolean; onSelect: () => void }) {
   return (
     <li
-      id={rowId(props.areq.id)}
+      id={cardId(props.areq.id)}
       role="option"
       aria-selected={props.selected}
-      class={`cursor-pointer border-l-2 px-3 py-2 ${
-        props.selected
-          ? 'border-brand-primary bg-surface-hover'
-          : 'border-transparent hover:bg-surface-hover/50'
-      }`}
+      class={CARD_CLASS(props.selected)}
       onClick={() => props.onSelect()}
       data-testid="workspace-index-row"
     >
       <div class="flex items-center gap-2">
         <StatusPill status={props.areq.status} />
         <span class="font-mono text-[11px] font-semibold text-secondary">{props.areq.id}</span>
-        <Show when={props.areq.outstanding && props.areq.evidence.length > 0}>
-          <span
-            class="rounded border border-bdr-subtle px-1 text-[10px] text-muted"
-            title="Code or tests already cite this id; it may be implemented without a milestone saying so"
-          >
-            cited
-          </span>
-        </Show>
       </div>
-      <div class="mt-1 line-clamp-2 text-[13px] leading-snug text-heading">
+      <div class="text-[13px] font-medium leading-snug text-heading">
         {props.areq.title || props.areq.id}
       </div>
-      <div class="mt-0.5 truncate font-mono text-[11px] text-muted">{props.areq.specPath}</div>
+      <Show when={props.areq.text}>
+        <div class="line-clamp-4 text-[12px] leading-snug text-secondary">
+          {plainProse(props.areq.text)}
+        </div>
+      </Show>
+      <div class="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 pt-0.5">
+        <span class="min-w-0 truncate font-mono text-[11px] text-muted">
+          {props.areq.specPath}:{props.areq.line}
+        </span>
+        <For each={props.areq.milestones}>
+          {m => (
+            <span
+              class="rounded border border-bdr-subtle px-1 font-mono text-[10px] text-muted"
+              title={`${m.title} (${m.file})`}
+            >
+              {m.id} · {m.status}
+            </span>
+          )}
+        </For>
+      </div>
     </li>
   );
 }
 
 // -----------------------------------------------------------------------------
-// Details
+// Contents: the right sidebar's, or the accordion's
 // -----------------------------------------------------------------------------
 
 function Field(props: { label: string; children: JSX.Element }): JSX.Element {
@@ -147,7 +186,7 @@ function Field(props: { label: string; children: JSX.Element }): JSX.Element {
   );
 }
 
-function IssueDetailView(props: { issue: WorkspaceIssueDetail }): JSX.Element {
+function IssueContents(props: { issue: WorkspaceIssueDetail }): JSX.Element {
   return (
     <article class="flex flex-col gap-3" data-testid="workspace-index-issue-detail">
       <header class="flex flex-col gap-2">
@@ -160,15 +199,6 @@ function IssueDetailView(props: { issue: WorkspaceIssueDetail }): JSX.Element {
         <h2 class="text-base font-semibold leading-snug text-heading">{props.issue.title}</h2>
         <dl class="flex flex-col gap-1">
           <Field label="File">{props.issue.path}</Field>
-          <Show when={props.issue.area}>
-            <Field label="Area">{props.issue.area}</Field>
-          </Show>
-          <Show when={props.issue.recorded}>
-            <Field label="Recorded">{props.issue.recorded}</Field>
-          </Show>
-          <Show when={props.issue.observedIn}>
-            <Field label="Observed in">{props.issue.observedIn}</Field>
-          </Show>
         </dl>
       </header>
       <div class="border-t border-bdr-subtle pt-3">
@@ -187,7 +217,7 @@ function IssueDetailView(props: { issue: WorkspaceIssueDetail }): JSX.Element {
   );
 }
 
-function AreqDetailView(props: { areq: WorkspaceAreqDetail }): JSX.Element {
+function AreqContents(props: { areq: WorkspaceAreqDetail }): JSX.Element {
   return (
     <article class="flex flex-col gap-3" data-testid="workspace-index-areq-detail">
       <header class="flex flex-col gap-2">
@@ -206,19 +236,14 @@ function AreqDetailView(props: { areq: WorkspaceAreqDetail }): JSX.Element {
         </dl>
       </header>
 
-      <section class="rounded border border-bdr-subtle bg-surface-card p-3">
-        <Markdown
-          source={prepareProse(props.areq.text) || '_No text under the heading._'}
-          class="text-sm"
-        />
-      </section>
+      <Markdown
+        source={prepareProse(props.areq.text) || '_No text under the heading._'}
+        class="text-sm"
+      />
 
-      <section class="flex flex-col gap-1.5">
-        <h3 class="text-xs font-semibold uppercase tracking-wide text-muted">Milestones</h3>
-        <Show
-          when={props.areq.milestones.length > 0}
-          fallback={<p class="text-xs text-muted">No milestone cites it.</p>}
-        >
+      <Show when={props.areq.milestones.length > 0}>
+        <section class="flex flex-col gap-1.5">
+          <h3 class="text-xs font-semibold uppercase tracking-wide text-muted">Milestones</h3>
           <ul class="flex flex-col gap-1">
             <For each={props.areq.milestones}>
               {m => (
@@ -232,37 +257,12 @@ function AreqDetailView(props: { areq: WorkspaceAreqDetail }): JSX.Element {
               )}
             </For>
           </ul>
-        </Show>
-      </section>
-
-      <section class="flex flex-col gap-1.5" data-testid="workspace-index-evidence">
-        <h3 class="text-xs font-semibold uppercase tracking-wide text-muted">Evidence</h3>
-        <Show
-          when={props.areq.evidence.length > 0}
-          fallback={<p class="text-xs text-muted">No code or test cites the id.</p>}
-        >
-          <ul class="flex flex-col gap-1">
-            <For each={props.areq.evidence}>
-              {e => (
-                <li class="flex min-w-0 items-center gap-2 text-xs">
-                  <span class="w-28 flex-none text-muted">{e.kind}</span>
-                  <span class="min-w-0 truncate font-mono text-secondary" title={e.path}>
-                    {e.path}
-                  </span>
-                </li>
-              )}
-            </For>
-          </ul>
-          <p class="text-[11px] text-muted">
-            Files that name the id. A citation is not a passing test, and it never changes the
-            status.
-          </p>
-        </Show>
-      </section>
+        </section>
+      </Show>
 
       <details class="rounded border border-bdr-subtle" open>
         <summary class="cursor-pointer select-none px-3 py-2 text-xs text-secondary">
-          Spec context: {props.areq.section.heading}{' '}
+          Spec section: {props.areq.section.heading}{' '}
           <span class="font-mono text-muted">(line {props.areq.section.startLine})</span>
         </summary>
         <div class="border-t border-bdr-subtle px-3 py-2">
@@ -272,12 +272,43 @@ function AreqDetailView(props: { areq: WorkspaceAreqDetail }): JSX.Element {
           </Show>
         </div>
       </details>
-
-      <p class="text-[11px] leading-relaxed text-muted">
-        Status from this checkout alone: its tag, and the milestones that cite it. Whether it was
-        reviewed, merged or shipped needs the AREQ ledger.
-      </p>
     </article>
+  );
+}
+
+function Contents(props: { vm: WorkspaceIndexPageVM }): JSX.Element {
+  const vm = props.vm;
+  return (
+    <Switch
+      fallback={
+        <p class="py-10 text-center text-xs text-muted" hidden={!!vm.error()}>
+          Select {vm.tab() === 'issues' ? 'an issue' : 'an AREQ'}, or move with j and k.
+        </p>
+      }
+    >
+      <Match when={vm.selected() && vm.detailError()}>
+        <p class="py-10 text-center text-xs text-muted">
+          {vm.selected()} could not be read: {vm.detailError()}
+        </p>
+      </Match>
+      <Match
+        when={vm.tab() === 'issues' && vm.issueDetail()?.name === vm.selected() && vm.issueDetail()}
+      >
+        {issue => <IssueContents issue={issue()} />}
+      </Match>
+      <Match
+        when={vm.tab() === 'areqs' && vm.areqDetail()?.id === vm.selected() && vm.areqDetail()}
+      >
+        {areq => <AreqContents areq={areq()} />}
+      </Match>
+      <Match when={vm.selected() && vm.detailLoading()}>
+        <div class="flex flex-col gap-2 py-2" aria-busy="true">
+          <span class="h-4 w-1/3 animate-pulse rounded bg-surface-hover" />
+          <span class="h-4 w-2/3 animate-pulse rounded bg-surface-hover" />
+          <span class="h-24 w-full animate-pulse rounded bg-surface-hover" />
+        </div>
+      </Match>
+    </Switch>
   );
 }
 
@@ -287,73 +318,76 @@ function AreqDetailView(props: { areq: WorkspaceAreqDetail }): JSX.Element {
 
 export function WorkspaceIndexPageView(props: { vm: WorkspaceIndexPageVM }): JSX.Element {
   const vm = props.vm;
-  let search: HTMLInputElement | undefined;
-  let list: HTMLUListElement | undefined;
+  let filterInput: HTMLInputElement | undefined;
+  let grid: HTMLUListElement | undefined;
+  /** How many cards a row of the grid holds (measured; 1 in a narrow column). */
+  const [columns, setColumns] = createSignal(1);
 
   onMount(() => {
+    const measure = () => {
+      if (!grid) return;
+      const tracks = getComputedStyle(grid).gridTemplateColumns.split(' ').filter(Boolean).length;
+      setColumns(Math.max(1, tracks));
+    };
+    measure();
+    if (typeof ResizeObserver !== 'undefined' && grid) {
+      const observer = new ResizeObserver(measure);
+      observer.observe(grid);
+      onCleanup(() => observer.disconnect());
+    }
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey) return;
-      const outcome = vm.onKey(event.key, isTyping(event.target));
-      if (outcome === 'focus-search') search?.focus();
+      const outcome = vm.onKey(event.key, isTyping(event.target), columns());
+      if (outcome === 'focus-filter') filterInput?.focus();
       if (outcome) event.preventDefault();
     };
     document.addEventListener('keydown', onKeyDown);
     onCleanup(() => document.removeEventListener('keydown', onKeyDown));
   });
 
-  // Keep the selected row in view as the keyboard moves it.
+  // Keep the selected card in view as the keyboard moves it.
   createEffect(() => {
     const key = vm.selected();
-    if (!key || !list) return;
-    list.querySelector(`#${rowId(key)}`)?.scrollIntoView?.({ block: 'nearest' });
+    // Also once the listing has loaded, so a linked item is brought into view.
+    if (!key || !grid || vm.keys().length === 0) return;
+    // In the accordion, the card goes to the top so its contents below it show.
+    grid
+      .querySelector(`#${cardId(key)}`)
+      ?.scrollIntoView?.({ block: vm.accordion() ? 'start' : 'nearest' });
   });
 
-  const options = () => (vm.tab() === 'issues' ? vm.issueStatusOptions() : vm.areqStatusOptions());
-  const shown = () => (vm.tab() === 'issues' ? vm.issues().length : vm.areqs().length);
+  /**
+   * The grid's entries: the cards' keys, and in the accordion the contents'
+   * sentinel after the last card of the selected card's row.
+   */
+  const entries = createMemo(() => {
+    const keys = vm.keys();
+    const selected = vm.selected();
+    const at = selected === undefined ? -1 : keys.indexOf(selected);
+    if (!vm.accordion() || at < 0) return keys;
+    const rowEnd = Math.min(
+      keys.length - 1,
+      Math.floor(at / columns()) * columns() + columns() - 1,
+    );
+    return [...keys.slice(0, rowEnd + 1), ACCORDION, ...keys.slice(rowEnd + 1)];
+  });
+  const issueByName = createMemo(() => new Map(vm.issues().map(i => [i.name, i])));
+  const areqById = createMemo(() => new Map(vm.areqs().map(a => [a.id, a])));
+  const shown = () => vm.keys().length;
   const total = () =>
     vm.tab() === 'issues'
       ? (vm.issueList()?.items.length ?? 0)
       : (vm.areqList()?.items.length ?? 0);
   const noun = () => (vm.tab() === 'issues' ? 'issue' : 'AREQ');
 
-  return (
-    <div class="flex h-full min-h-0 flex-col bg-surface-page" data-testid="workspace-index-page">
-      <Title>{`${TAB_TITLES[vm.tab()]} — Agent Harbor`}</Title>
-      <PageTopBar
-        testId="workspace-index-top-bar"
-        left={
-          <Show when={vm.menuSections}>
-            {sections => <HamburgerMenu sections={sections()()} isActive={() => false} />}
-          </Show>
-        }
-        crumbs={
-          <div class="flex min-w-0 items-center gap-2">
-            <div class="flex flex-none items-center gap-1">
-              <PageWorkspaceSwitcher services={vm.workspaceSwitcher} separator />
-            </div>
-            <h1 class="min-w-0 truncate text-sm font-semibold text-heading">
-              {TAB_TITLES[vm.tab()]}
-            </h1>
-          </div>
-        }
-        actions={
-          <label class="relative flex items-center">
-            <span class="sr-only">Search {TAB_TITLES[vm.tab()]}</span>
-            <input
-              ref={search}
-              type="search"
-              value={vm.query()}
-              onInput={event => vm.setQuery(event.currentTarget.value)}
-              placeholder={vm.tab() === 'issues' ? 'Search issues  /' : 'Search AREQs  /'}
-              class="h-7 w-44 rounded border border-bdr bg-surface-input px-2 text-xs text-primary placeholder-muted focus:border-bdr-active focus:outline-none sm:w-64"
-              data-testid="workspace-index-search"
-            />
-          </label>
-        }
-      />
-
-      {/* Tabs, status filter and sort. */}
-      <div class="flex flex-wrap items-center gap-x-3 gap-y-2 border-b border-bdr-subtle px-3 py-2">
+  const listing = (
+    <section
+      class="flex min-h-0 min-w-0 flex-1 flex-col"
+      aria-label={TAB_TITLES[vm.tab()]}
+      data-testid="workspace-index-center"
+    >
+      {/* Tabs, the filter box and the sort. */}
+      <div class="flex flex-wrap items-center gap-2 border-b border-bdr-subtle px-3 py-2">
         <div role="tablist" aria-label="Index" class="flex rounded border border-bdr-subtle p-0.5">
           <For each={['issues', 'areqs'] as const}>
             {tab => (
@@ -374,41 +408,21 @@ export function WorkspaceIndexPageView(props: { vm: WorkspaceIndexPageVM }): JSX
             )}
           </For>
         </div>
-
-        <div class="flex flex-wrap items-center gap-1" role="group" aria-label="Status filter">
-          <button
-            type="button"
-            aria-pressed={vm.statuses().size === 0}
-            class={`h-6 rounded border px-2 text-[11px] ${
-              vm.statuses().size === 0
-                ? 'border-bdr-active text-heading'
-                : 'border-bdr-subtle text-muted hover:text-heading'
-            }`}
-            onClick={() => vm.showAllStatuses()}
-          >
-            all
-          </button>
-          <For each={options()}>
-            {option => (
-              <button
-                type="button"
-                aria-pressed={vm.statuses().has(option.status)}
-                class={`h-6 rounded border px-2 text-[11px] ${
-                  vm.statuses().has(option.status)
-                    ? 'border-bdr-active text-heading'
-                    : 'border-bdr-subtle text-muted hover:text-heading'
-                }`}
-                onClick={() => vm.toggleStatus(option.status)}
-                data-testid={`workspace-index-status-${option.status}`}
-              >
-                {statusLabel(option.status)}{' '}
-                <span class="font-mono tabular-nums text-muted">{option.count}</span>
-              </button>
-            )}
-          </For>
+        <div class="min-w-[14rem] flex-1">
+          <HistorySearch
+            language={vm.filterLanguage()}
+            value={vm.filter()}
+            onChange={vm.setFilter}
+            facets={NO_FACETS}
+            placeholder={`Filter ${vm.tab() === 'issues' ? 'issues' : 'AREQs'}… Type ? for help`}
+            inputLabel={`Filter the ${vm.tab() === 'issues' ? 'issues' : 'AREQs'}`}
+            noAdvanced
+            inputRef={input => (filterInput = input)}
+            testId="workspace-index-filter"
+            inputTestId="workspace-index-filter-input"
+          />
         </div>
-
-        <span class="ml-auto font-mono text-[11px] tabular-nums text-muted" aria-live="polite">
+        <span class="font-mono text-[11px] tabular-nums text-muted" aria-live="polite">
           {shown()} of {total()}
         </span>
         <label class="flex items-center gap-1.5 text-[11px] text-muted">
@@ -438,120 +452,155 @@ export function WorkspaceIndexPageView(props: { vm: WorkspaceIndexPageVM }): JSX
         </label>
       </div>
 
-      <div class="flex min-h-0 flex-1 flex-col md:flex-row">
+      <div class="min-h-0 flex-1 overflow-y-auto p-3">
+        <Switch>
+          <Match when={vm.error()}>
+            <p class="py-6 text-center text-xs text-muted">
+              The index is not available for this workspace: {vm.error()}
+            </p>
+          </Match>
+          <Match when={vm.loading() && total() === 0}>
+            <div
+              class="grid grid-cols-[repeat(auto-fill,minmax(20rem,1fr))] gap-2"
+              aria-hidden="true"
+            >
+              <For each={[0, 1, 2, 3, 4, 5]}>
+                {() => <span class="h-20 animate-pulse rounded-md bg-surface-hover" />}
+              </For>
+            </div>
+          </Match>
+          <Match when={shown() === 0}>
+            <p class="py-6 text-center text-xs text-muted">No {noun()} matches the filter.</p>
+          </Match>
+        </Switch>
         <ul
-          ref={list}
+          ref={grid}
           role="listbox"
           aria-label={TAB_TITLES[vm.tab()]}
-          aria-activedescendant={vm.selected() ? rowId(vm.selected()!) : undefined}
+          aria-activedescendant={vm.selected() ? cardId(vm.selected()!) : undefined}
           tabindex="0"
-          class="max-h-[45%] min-h-0 flex-none divide-y divide-bdr-subtle overflow-y-auto border-b border-bdr-subtle focus:outline-none md:max-h-none md:w-[42%] md:min-w-[20rem] md:max-w-[36rem] md:border-b-0 md:border-r"
+          class="grid grid-cols-[repeat(auto-fill,minmax(20rem,1fr))] items-start gap-2 focus:outline-none"
           data-testid="workspace-index-list"
+          hidden={!!vm.error() || shown() === 0}
         >
-          <Switch>
-            <Match when={vm.error()}>
-              <li class="px-3 py-6 text-center text-xs text-muted">
-                The index is not available for this workspace: {vm.error()}
-              </li>
-            </Match>
-            <Match when={vm.loading() && total() === 0}>
-              <For each={[0, 1, 2, 3, 4, 5]}>
-                {() => (
-                  <li class="flex flex-col gap-2 px-3 py-3" aria-hidden="true">
-                    <span class="h-3 w-1/4 animate-pulse rounded bg-surface-hover" />
-                    <span class="h-3 w-3/4 animate-pulse rounded bg-surface-hover" />
+          <For each={entries()}>
+            {key => (
+              <Switch>
+                <Match when={key === ACCORDION}>
+                  <li
+                    class="col-span-full rounded-md border border-bdr-active bg-surface-card px-4 py-3"
+                    role="presentation"
+                    data-testid="workspace-index-accordion"
+                  >
+                    <Contents vm={vm} />
                   </li>
-                )}
-              </For>
-            </Match>
-            <Match when={shown() === 0}>
-              <li class="px-3 py-6 text-center text-xs text-muted">
-                No {noun()} matches the search and the status filter.
-              </li>
-            </Match>
-            <Match when={vm.tab() === 'issues'}>
-              <For each={vm.issues()}>
-                {issue => (
-                  <IssueRow
-                    issue={issue}
-                    selected={vm.selected() === issue.name}
-                    onSelect={() => vm.select(issue.name)}
-                  />
-                )}
-              </For>
-            </Match>
-            <Match when={vm.tab() === 'areqs'}>
-              <For each={vm.areqs()}>
-                {areq => (
-                  <AreqRow
-                    areq={areq}
-                    selected={vm.selected() === areq.id}
-                    onSelect={() => vm.select(areq.id)}
-                  />
-                )}
-              </For>
-            </Match>
-          </Switch>
+                </Match>
+                <Match when={vm.tab() === 'issues' && issueByName().get(key)}>
+                  {issue => (
+                    <IssueCard
+                      issue={issue()}
+                      selected={vm.selected() === key}
+                      onSelect={() =>
+                        vm.select(vm.selected() === key && vm.accordion() ? undefined : key)
+                      }
+                    />
+                  )}
+                </Match>
+                <Match when={vm.tab() === 'areqs' && areqById().get(key)}>
+                  {areq => (
+                    <AreqCard
+                      areq={areq()}
+                      selected={vm.selected() === key}
+                      onSelect={() =>
+                        vm.select(vm.selected() === key && vm.accordion() ? undefined : key)
+                      }
+                    />
+                  )}
+                </Match>
+              </Switch>
+            )}
+          </For>
         </ul>
-
-        <section
-          class="min-h-0 min-w-0 flex-1 overflow-y-auto px-4 py-3"
-          aria-label="Detail"
-          data-testid="workspace-index-detail"
-        >
-          <Switch
-            fallback={
-              <p class="py-10 text-center text-xs text-muted" hidden={!!vm.error()}>
-                Select {vm.tab() === 'issues' ? 'an issue' : 'an AREQ'}, or move with j and k.
-              </p>
-            }
-          >
-            <Match when={vm.selected() && vm.detailError()}>
-              <p class="py-10 text-center text-xs text-muted">
-                {vm.selected()} could not be read: {vm.detailError()}
-              </p>
-            </Match>
-            <Match
-              when={
-                vm.tab() === 'issues' &&
-                vm.issueDetail()?.name === vm.selected() &&
-                vm.issueDetail()
-              }
-            >
-              {issue => <IssueDetailView issue={issue()} />}
-            </Match>
-            <Match
-              when={
-                vm.tab() === 'areqs' && vm.areqDetail()?.id === vm.selected() && vm.areqDetail()
-              }
-            >
-              {areq => <AreqDetailView areq={areq()} />}
-            </Match>
-            <Match when={vm.selected() && vm.detailLoading()}>
-              <div class="flex flex-col gap-2 py-2" aria-busy="true">
-                <span class="h-4 w-1/3 animate-pulse rounded bg-surface-hover" />
-                <span class="h-4 w-2/3 animate-pulse rounded bg-surface-hover" />
-                <span class="h-24 w-full animate-pulse rounded bg-surface-hover" />
-              </div>
-            </Match>
-          </Switch>
-        </section>
       </div>
+    </section>
+  );
 
+  return (
+    <div class="flex h-full min-h-0 flex-col bg-surface-page" data-testid="workspace-index-page">
+      <Title>{`${TAB_TITLES[vm.tab()]} — Agent Harbor`}</Title>
+      <PageTopBar
+        testId="workspace-index-top-bar"
+        left={
+          <>
+            <TaskDetailsSidebarToggleButton
+              side="left"
+              label="Toggle the conversations and branches sidebar"
+              active={vm.layout().isTaskListVisible}
+              onClick={() => vm.toggleTree()}
+              maximized={vm.fullWidth() === 'left'}
+              otherMaximized={vm.fullWidth() === 'right'}
+              onMaximizedChange={maximized => vm.setFullWidth(maximized ? 'left' : null)}
+            />
+            <Show when={vm.menuSections}>
+              {sections => <HamburgerMenu sections={sections()()} isActive={() => false} />}
+            </Show>
+          </>
+        }
+        crumbs={
+          <div class="flex min-w-0 items-center gap-2">
+            <div class="flex flex-none items-center gap-1">
+              <PageWorkspaceSwitcher services={vm.workspaceSwitcher} separator />
+            </div>
+            <h1 class="min-w-0 truncate text-sm font-semibold text-heading">
+              {TAB_TITLES[vm.tab()]}
+            </h1>
+          </div>
+        }
+        actions={
+          // The task page's global search, its own control and behaviour.
+          <TopBarSearch
+            complete={vm.searchCompletions}
+            onSelect={vm.openSearchCompletion}
+            bindShortcut
+            testId="workspace-index-global-search"
+          />
+        }
+        right={
+          <TaskDetailsSidebarToggleButton
+            side="right"
+            label="Toggle the contents sidebar"
+            active={vm.layout().isFilesVisible}
+            onClick={() => vm.toggleDetail()}
+            maximized={vm.fullWidth() === 'right'}
+            otherMaximized={vm.fullWidth() === 'left'}
+            onMaximizedChange={maximized => vm.setFullWidth(maximized ? 'right' : null)}
+          />
+        }
+      />
+      <TaskDetailsShell
+        class="min-h-0 flex-1"
+        layout={vm.layout()}
+        testId="workspace-index-shell"
+        taskListAlwaysVisible
+        filesAlwaysVisible
+        resizable
+        expanded={vm.fullWidth()}
+        onExpandedChange={vm.setFullWidth}
+        taskList={<WorkspaceSidebar vm={vm.sidebar} />}
+        center={listing}
+        files={
+          <section
+            class="h-full min-h-0 overflow-y-auto px-4 py-3"
+            aria-label="Contents"
+            data-testid="workspace-index-detail"
+          >
+            <Contents vm={vm} />
+          </section>
+        }
+      />
       <PageStatusBar
         testId="workspace-index-status-bar"
         label="Status"
-        start={
-          <>
-            <span class={STATUS_BAR_CHIP_CLASS} data-testid="workspace-index-shown">
-              {shown()} of {total()} {noun()}
-              {total() === 1 ? '' : 's'} shown
-            </span>
-            <span class={`${STATUS_BAR_CHIP_CLASS} hidden sm:inline-flex`}>
-              j/k move · / search · [ ] tabs
-            </span>
-          </>
-        }
         trailing={<StatusBarInbox />}
       />
     </div>

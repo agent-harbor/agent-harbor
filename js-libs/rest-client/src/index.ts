@@ -312,7 +312,6 @@ export type {
   WorkspaceIssueList,
   WorkspaceIssueDetail,
   WorkspaceAreqMilestone,
-  WorkspaceAreqEvidence,
   WorkspaceAreq,
   WorkspaceAreqList,
   WorkspaceAreqDetail,

@@ -78,9 +78,8 @@ export function standInWorkspaceIndexApi(): WorkspaceIndexServices['api'] {
       return {
         revision: summary.revision,
         computedAt: summary.computedAt,
-        items: areqs.map(({ text: _text, section: _section, ...areq }) => areq),
+        items: areqs.map(({ section: _section, ...areq }) => areq),
         truncated: false,
-        evidenceComplete: summary.areqs.evidenceComplete,
       };
     },
     getAreq: async (id, areqId) => {

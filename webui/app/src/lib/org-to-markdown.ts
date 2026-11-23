@@ -163,3 +163,14 @@ export function prepareProse(markdown: string): string {
     .join('\n')
     .replace(/(?<!!)\[([^\]]+)\]\((?!https?:|mailto:|#)[^)\s]+\)/g, (_m, text: string) => text);
 }
+
+/** A card's preview of Markdown prose: one paragraph of plain text, inline markup removed. */
+export function plainProse(markdown: string): string {
+  return prepareProse(markdown)
+    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/!?\[([^\]]*)\]\([^)]*\)/g, '$1')
+    .replace(/(\*\*|__|`)/g, '')
+    .replace(/^\s*([-*+]|\d+[.)]|#{1,6}|>)\s+/gm, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}

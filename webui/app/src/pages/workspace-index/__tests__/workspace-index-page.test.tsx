@@ -17,6 +17,8 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from '@solidjs/te
 import { createSignal } from 'solid-js';
 import { afterEach, describe, expect, it } from 'vitest';
 
+import { createStandInWorkspaceSidebarServices } from '../../../components/sidebar/stand-in';
+import { createFixtureHomeApi } from '../../home/fixture-api';
 import { WorkspaceIndexPageView } from '../WorkspaceIndexPageView';
 import { createWorkspaceIndexPageVM } from '../workspace-index-page-vm';
 import {
@@ -25,23 +27,39 @@ import {
 } from '../../../stories/fixtures/workspace-index';
 import { isWorkspaceIndexTab, type WorkspaceIndexTab } from '../../../viewmodel/workspace-index-vm';
 
-function renderPage(tab: WorkspaceIndexTab, item?: string, workspaceId = 'ws-agent-harbor') {
+function renderPage(
+  tab: WorkspaceIndexTab,
+  item?: string,
+  workspaceId = 'ws-agent-harbor',
+  sidebars?: { left?: boolean; right?: boolean },
+) {
   const [currentTab, setTab] = createSignal(tab);
   const [currentItem, setItem] = createSignal(item);
   const visits: string[] = [];
   render(() => {
+    const navigate = (path: string) => {
+      visits.push(path);
+      const url = new URL(path, 'http://test.local');
+      const segment = url.pathname.split('/').pop();
+      if (isWorkspaceIndexTab(segment)) setTab(segment);
+      setItem(url.searchParams.get('item') ?? undefined);
+    };
     const vm = createWorkspaceIndexPageVM(
       {
         api: standInWorkspaceIndexApi(),
-        navigate: path => {
-          visits.push(path);
-          const url = new URL(path, 'http://test.local');
-          const segment = url.pathname.split('/').pop();
-          if (isWorkspaceIndexTab(segment)) setTab(segment);
-          setItem(url.searchParams.get('item') ?? undefined);
-        },
+        navigate,
+        sidebar: createStandInWorkspaceSidebarServices({
+          tree: createFixtureHomeApi(),
+          navigate,
+          pollMs: 0,
+        }),
       },
-      { workspaceId: () => workspaceId, tab: currentTab, item: currentItem },
+      {
+        workspaceId: () => workspaceId,
+        tab: currentTab,
+        item: currentItem,
+        ...(sidebars ? { sidebars } : {}),
+      },
     );
     return (
       <MetaProvider>
@@ -54,39 +72,38 @@ function renderPage(tab: WorkspaceIndexTab, item?: string, workspaceId = 'ws-age
 
 const rows = () => screen.queryAllByTestId('workspace-index-row');
 const press = (key: string) => fireEvent.keyDown(document, { key });
+const filterInput = () => screen.getByTestId('workspace-index-filter-input') as HTMLInputElement;
 
 afterEach(cleanup);
 
 describe('workspace index page', () => {
-  it('wsix_areq4_the_issue_tab_opens_on_live_issues_newest_first', async () => {
+  it('wsix_areq4_opens_on_the_live_issues_with_the_filter_written_out', async () => {
     renderPage('issues');
     await waitFor(() => expect(rows().length).toBeGreaterThan(0));
     const live = AGENT_HARBOR_INDEX.issues.filter(i => i.status !== 'nonconforming');
     expect(rows()).toHaveLength(live.length);
-    expect(screen.getByTestId('workspace-index-shown').textContent).toContain(
-      `${live.length} of ${AGENT_HARBOR_INDEX.issues.length} issues shown`,
-    );
-    // The nonconforming files are one click away.
-    fireEvent.click(screen.getByTestId('workspace-index-status-nonconforming'));
-    expect(rows()).toHaveLength(AGENT_HARBOR_INDEX.issues.length);
+    expect(filterInput().value).toBe('!filed,provisional,open,in_progress');
   });
 
-  it('wsix_areq4_searches_and_sorts', async () => {
-    renderPage('areqs');
+  it('wsix_areq4_the_filter_box_narrows_the_listing', async () => {
+    renderPage('issues');
     await waitFor(() => expect(rows().length).toBeGreaterThan(0));
-    fireEvent.input(screen.getByTestId('workspace-index-search'), {
-      target: { value: 'WSIX-AREQ' },
-    });
-    const shown = rows().map(r => r.textContent ?? '');
-    expect(shown.length).toBeGreaterThan(0);
-    expect(shown.every(t => t.includes('WSIX-AREQ'))).toBe(true);
-    // Status sorts proposed before anything else in the lifecycle.
-    fireEvent.input(screen.getByTestId('workspace-index-search'), { target: { value: '' } });
-    fireEvent.change(screen.getByTestId('workspace-index-sort'), { target: { value: 'status' } });
-    expect(rows()[0]!.textContent).toContain('proposed');
+    fireEvent.input(filterInput(), { target: { value: '!nonconforming' } });
+    await waitFor(() =>
+      expect(rows()).toHaveLength(
+        AGENT_HARBOR_INDEX.issues.filter(i => i.status === 'nonconforming').length,
+      ),
+    );
   });
 
-  it('wsix_areq4_keyboard_moves_the_selection_and_shows_the_detail', async () => {
+  it('wsix_areq4_the_top_bar_search_is_the_global_search', async () => {
+    renderPage('issues');
+    const top = screen.getByTestId('workspace-index-top-bar');
+    expect(within(top).getByTestId('workspace-index-global-search')).toBeTruthy();
+    expect(within(top).queryByTestId('workspace-index-filter-input')).toBeNull();
+  });
+
+  it('wsix_areq4_keyboard_moves_the_selection_and_the_sidebar_shows_the_file', async () => {
     const page = renderPage('issues');
     await waitFor(() => expect(rows().length).toBeGreaterThan(1));
     press('j');
@@ -99,17 +116,18 @@ describe('workspace index page', () => {
     expect(page.visits.at(-1)).toBe(
       `/workspaces/ws-agent-harbor/issues?item=${encodeURIComponent(first!)}`,
     );
-    const detail = await screen.findByTestId('workspace-index-issue-detail');
+    const sidebar = screen.getByTestId('workspace-index-detail');
+    const detail = await within(sidebar).findByTestId('workspace-index-issue-detail');
     const issue = AGENT_HARBOR_INDEX.issues.find(i => i.name === first)!;
     expect(within(detail).getAllByRole('heading', { level: 2 })[0]!.textContent).toBe(issue.title);
-    expect(within(detail).getByText(issue.path)).toBeTruthy();
+    expect(screen.queryByTestId('workspace-index-accordion')).toBeNull();
   });
 
-  it('wsix_areq4_slash_focuses_the_search_and_brackets_switch_tabs', async () => {
+  it('wsix_areq4_slash_focuses_the_filter_and_brackets_switch_tabs', async () => {
     const page = renderPage('issues');
     await waitFor(() => expect(rows().length).toBeGreaterThan(0));
     press('/');
-    expect(document.activeElement).toBe(screen.getByTestId('workspace-index-search'));
+    expect(document.activeElement).toBe(filterInput());
     (document.activeElement as HTMLElement).blur();
     press(']');
     expect(page.tab()).toBe('areqs');
@@ -117,18 +135,30 @@ describe('workspace index page', () => {
     expect(page.tab()).toBe('issues');
   });
 
-  it('wsix_areq4_an_areq_shows_its_spec_context_milestones_and_evidence', async () => {
+  it('wsix_areq4_an_areq_shows_its_card_its_milestones_and_its_spec_section', async () => {
     const areq = AGENT_HARBOR_INDEX.areqs.find(
-      a => a.status === 'planned' && a.evidence.length > 0,
+      a => a.status === 'planned' && a.milestones.length > 0,
     )!;
     renderPage('areqs', areq.id);
     const detail = await screen.findByTestId('workspace-index-areq-detail');
     expect(within(detail).getByText(`${areq.specPath}:${areq.line}`)).toBeTruthy();
     expect(within(detail).getByText(areq.milestones[0]!.id)).toBeTruthy();
-    expect(
-      within(screen.getByTestId('workspace-index-evidence')).getByText(areq.evidence[0]!.path),
-    ).toBeTruthy();
-    expect(within(detail).getByText(/Spec context:/)).toBeTruthy();
+    expect(within(detail).getByText(/Spec section:/)).toBeTruthy();
+  });
+
+  it('wsix_areq4_without_the_right_sidebar_the_card_opens_as_an_accordion', async () => {
+    const issue = AGENT_HARBOR_INDEX.issues.find(i => i.status === 'open')!;
+    const page = renderPage('issues', issue.name, 'ws-agent-harbor', { left: false, right: false });
+    const accordion = await screen.findByTestId('workspace-index-accordion');
+    expect(await within(accordion).findByTestId('workspace-index-issue-detail')).toBeTruthy();
+    // The accordion follows the selected card's row (one column in jsdom: the card itself).
+    const card = document.getElementById(
+      `wsix-card-${issue.name.replace(/[^A-Za-z0-9_-]/g, '_')}`,
+    )!;
+    expect(card.nextElementSibling).toBe(accordion);
+    press('Escape');
+    expect(page.item()).toBeUndefined();
+    await waitFor(() => expect(screen.queryByTestId('workspace-index-accordion')).toBeNull());
   });
 
   it('says so when the server does not host the workspace', async () => {
