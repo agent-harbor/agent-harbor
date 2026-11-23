@@ -209,15 +209,29 @@ def same_build_cli_record(executable: Path) -> str:
         raise AssemblyError(f"the same-build CLI path contains a line break: {text!r}")
     if not executable.is_file():
         raise AssemblyError(f"the same-build CLI is not a file: {text}")
-    cdhash = macho_cdhash(executable).hex()
+    return same_build_cli_record_text(text, macho_cdhash(executable).hex())
+
+
+def same_build_cli_record_text(executable: str, cdhash_hex: str) -> str:
+    """The record text for `executable` with code-directory hash `cdhash_hex`.
+
+    Shared with scripts/fleet_sign_macos.py, which writes the record of the
+    CI-signed fleet bundle: there the executable is the path a fleet Mac
+    installs the signed standalone `ah` at, which does not exist on the
+    signing runner, so the caller supplies the cdhash of the signed file.
+    """
+    if not executable.startswith("/") or any(char in executable for char in "\n\r"):
+        raise AssemblyError(f"the same-build CLI must be an absolute path on one line: {executable!r}")
+    if len(cdhash_hex) != 2 * CS_CDHASH_LEN or any(c not in "0123456789abcdef" for c in cdhash_hex):
+        raise AssemblyError(f"not a lowercase hex cdhash of {CS_CDHASH_LEN} bytes: {cdhash_hex!r}")
     return (
         "# The CLI built from the same revision as this app, which the bundled\n"
         "# daemon accepts as signed like itself. Written by\n"
         "# scripts/assemble-macos-app.py; read by\n"
         "# crates/ah-ipc/src/codesign/same_build_cli.rs.\n"
         f"format={SAME_BUILD_CLI_FORMAT}\n"
-        f"executable={text}\n"
-        f"cdhash={cdhash}\n"
+        f"executable={executable}\n"
+        f"cdhash={cdhash_hex}\n"
     )
 
 

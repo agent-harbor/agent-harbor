@@ -1,0 +1,405 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Sign a pinned revision's macOS app and standalone `ah` for the fleet, and
+# publish them to the fleet store (specs/Packaging.md PKG-AREQ9, operator
+# decisions of 2026-11-22; fleet store approved 2026-11-23, PKG-AREQ8
+# item 10). Built in BPP-M4 (a) of
+# milestones/2026-11-02-Background-Process-Packaging.milestones.org.
+#
+# For `revision` (a full commit SHA of this repository) the job:
+#   1. lists macos/<revision>/ in the fleet store; when its two zips and
+#      SHA256SUMS are all there it signs nothing, re-verifies them and prints
+#      their hashes (item 7);
+#   2. otherwise builds, at `revision`, packages.aarch64-darwin.ah-release,
+#      the FSKit extension (Xcode toolchain, on the runner) and
+#      agent-harbor-macos-app-release with that extension, and the AI agents
+#      the DMG ships (item 4; PKG-AREQ8 items 1 and 9);
+#   3. signs the standalone `ah` first, writes the app's same-build record
+#      from its cdhash, then signs the app with the Developer ID and its
+#      entitlements (item 5; § Nix-Built macOS App, "Signing");
+#   4. notarizes both zips, staples the app and zips it again (item 6);
+#   5. checks the result as PKG-AREQ7's observation does (item 6);
+#   6. writes SHA256SUMS and uploads the zips, then SHA256SUMS, under
+#      macos/<revision>/ (item 7), and prints what the pin records (item 8).
+#
+# Everything that goes into the bundle comes from `revision` (the Nix build,
+# the entitlements files, the extension); the workflow and its scripts come
+# from the ref the run is dispatched on (item 2). The signing credentials are
+# release.yml's build-macos secrets under the same names, prepared by the
+# composite action that job uses, under RUNNER_TEMP, and removed at the end
+# even on failure (item 3, PKG-AREQ7 item 2).
+#
+# Until BPP-M4 (h) mints the fleet store's write key, FLEET_S3_ACCESS_KEY_ID
+# and FLEET_S3_SECRET_ACCESS_KEY do not exist: the run then signs, and its
+# upload step fails with an error naming them. `upload-actions-artifact`
+# keeps that run's zips and SHA256SUMS as an Actions artifact; it is off by
+# default because the fleet store is the only store the specification names.
+#
+# Dispatch (never on push; a macOS runner slot is scarce):
+#   gh workflow run fleet-pin-sign-macos.yml --ref agents -f revision=<40-hex sha>
+#
+# The step logic is scripts/fleet_sign_macos.py and scripts/fleet-store.sh;
+# tests/macos_fleet_signing_contract_test.py pins this file's shape.
+
+name: Fleet pin signing (macOS)
+
+on:
+  workflow_dispatch:
+    inputs:
+      revision:
+        description: 'Full 40-hex commit SHA of agent-harbor/agent-harbor to sign (the fleet pin revision)'
+        required: true
+        type: string
+      upload-actions-artifact:
+        description: 'Also keep the signed zips and SHA256SUMS as an Actions artifact (7 days)'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+# One run per revision at a time (item 2): two runs for one revision would
+# race on the store's macos/<revision>/ objects.
+concurrency:
+  group: fleet-pin-sign-macos-${{ inputs.revision }}
+  cancel-in-progress: false
+
+jobs:
+  sign:
+    name: Sign the pinned macOS app and ah
+    runs-on: [self-hosted, nix-darwin, aarch64-darwin]
+    # build-macos's limit (tests/macos_release_codex_contract.py explains
+    # its 480): a cold Nix build of the app, the CLI and the agents, plus two
+    # notarizations of up to 20 minutes each.
+    timeout-minutes: 480
+    env:
+      REVISION: ${{ inputs.revision }}
+      AH_BUILD_CHANNEL: release
+    steps:
+      # Item 2: before anything else, so a branch, tag or short SHA never
+      # reaches a checkout. The helper repeats the check after checkout.
+      - name: Refuse a revision that is not a full commit SHA
+        shell: bash
+        run: |
+          if [[ ! "$REVISION" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::revision must be the full 40-hex commit SHA to sign, got '$REVISION'; a branch, tag or abbreviated SHA is refused (specs/Packaging.md PKG-AREQ9 item 2)"
+            exit 1
+          fi
+
+      # As in build-macos: a previous job's read-only Nix outputs in the
+      # persistent workspace would stop checkout's clean.
+      - name: Clean stale read-only build outputs
+        shell: bash
+        run: |
+          if [ -n "${GITHUB_WORKSPACE:-}" ] && [ -d "$GITHUB_WORKSPACE" ]; then
+            chmod -R u+w "$GITHUB_WORKSPACE" 2>/dev/null || true
+            rm -rf "$GITHUB_WORKSPACE"/nix-out "$GITHUB_WORKSPACE"/result-* "$GITHUB_WORKSPACE"/fleet-pinned 2>/dev/null || true
+          fi
+
+      # Read-only and scoped to the repositories the checkouts and the
+      # flake's private `platform` input read; never persisted.
+      - name: Generate token for internal submodules
+        id: submodule-token
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
+          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: |
+            agent-harbor
+            agent-harbor-public
+            platform
+          permission-contents: read
+
+      # The dispatched ref: this workflow's scripts and composite actions.
+      - name: Check out the workflow's ref
+        uses: actions/checkout@v5
+        with:
+          token: ${{ steps.submodule-token.outputs.token }}
+          persist-credentials: false
+
+      # The revision being signed: everything that goes into the bundle.
+      # Recursive, because its Cargo workspace reaches into `platform`.
+      - name: Check out the revision to sign
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.revision }}
+          path: fleet-pinned
+          submodules: recursive
+          token: ${{ steps.submodule-token.outputs.token }}
+          persist-credentials: false
+
+      - name: Set up the work directory
+        id: work
+        shell: bash
+        run: |
+          set -euo pipefail
+          head="$(git -C fleet-pinned rev-parse HEAD)"
+          if [[ "$head" != "$REVISION" ]]; then
+            echo "::error::the checkout of $REVISION is at $head"
+            exit 1
+          fi
+          work="$RUNNER_TEMP/fleet-sign-$GITHUB_RUN_ID"
+          rm -rf -- "${work:?}"
+          mkdir -p "$work/out" "$work/roots" "$work/publish"
+          {
+            echo "FLEET_WORK=$work"
+            echo "FLEET_PINNED=$GITHUB_WORKSPACE/fleet-pinned"
+          } >> "$GITHUB_ENV"
+
+      - name: Setup Nix
+        uses: metacraft-labs/devops-modules/.github/setup-nix@dev
+        with:
+          attic-token: ${{ secrets.ATTIC_PULL_TOKEN }}
+          trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
+          substituters: ${{ vars.ATTIC_SUBSTITUTER }}
+          # The flake's `platform` input is private; see build-macos.
+          nix-github-token: ${{ steps.submodule-token.outputs.token }}
+          devshell: default
+
+      # Item 7: all three objects present -> verify only; else sign.
+      - name: Read the fleet store
+        id: plan
+        shell: bash
+        env:
+          FLEET_S3_ACCESS_KEY_ID: ${{ secrets.FLEET_S3_ACCESS_KEY_ID }}
+          FLEET_S3_SECRET_ACCESS_KEY: ${{ secrets.FLEET_S3_SECRET_ACCESS_KEY }}
+          RCLONE: nix shell --accept-flake-config --inputs-from . nixpkgs#rclone -c rclone
+        run: |
+          set -euo pipefail
+          if [[ -n "$FLEET_S3_ACCESS_KEY_ID" && -n "$FLEET_S3_SECRET_ACCESS_KEY" ]]; then
+            bash scripts/fleet-store.sh list "$REVISION" "$FLEET_WORK/listing.txt"
+            nix develop --accept-flake-config -c python3 scripts/fleet_sign_macos.py store-plan \
+                --revision "$REVISION" --listing "$FLEET_WORK/listing.txt"
+          else
+            nix develop --accept-flake-config -c python3 scripts/fleet_sign_macos.py store-plan \
+                --revision "$REVISION"
+          fi
+
+      - name: Re-verify the published set
+        if: ${{ steps.plan.outputs.action == 'verify' }}
+        shell: bash
+        env:
+          FLEET_S3_ACCESS_KEY_ID: ${{ secrets.FLEET_S3_ACCESS_KEY_ID }}
+          FLEET_S3_SECRET_ACCESS_KEY: ${{ secrets.FLEET_S3_SECRET_ACCESS_KEY }}
+          RCLONE: nix shell --accept-flake-config --inputs-from . nixpkgs#rclone -c rclone
+        run: |
+          set -euo pipefail
+          bash scripts/fleet-store.sh download "$REVISION" "$FLEET_WORK/publish"
+          nix develop --accept-flake-config -c python3 scripts/fleet_sign_macos.py summary \
+              --revision "$REVISION" --dir "$FLEET_WORK/publish" --signed false --store configured
+
+      # Item 3: the build-macos credentials, here under RUNNER_TEMP, with
+      # both provisioning profiles required.
+      - name: Prepare signing credentials
+        id: credentials
+        if: ${{ steps.plan.outputs.action == 'sign' }}
+        uses: ./.github/actions/macos-signing-credentials
+        with:
+          certificate: ${{ secrets.PROD_MACOS_CERTIFICATE }}
+          certificate-password: ${{ secrets.PROD_MACOS_CERTIFICATE_PWD }}
+          cert-dir: ${{ runner.temp }}/fleet-codesign
+          profile-app: ${{ secrets.PROVISION_PROFILE_APP }}
+          profile-extension: ${{ secrets.PROVISION_PROFILE_EXTENSION }}
+          profile-dir: ${{ runner.temp }}/fleet-profiles
+          require-profiles: 'true'
+          notary-api-key: ${{ secrets.NOTARY_API_KEY }}
+          notary-key-path: ${{ runner.temp }}/fleet-notary/AuthKey.p8
+
+      # Item 3: build-macos signs with whatever the certificate holds; this
+      # job refuses unless it is PROD_MACOS_SIGNING_IDENTITY.
+      - name: Check the signing identity
+        if: ${{ steps.plan.outputs.action == 'sign' }}
+        shell: bash
+        env:
+          PROD_MACOS_SIGNING_IDENTITY: ${{ secrets.PROD_MACOS_SIGNING_IDENTITY }}
+          FIND_IDENTITY: ${{ steps.credentials.outputs.cert-dir }}/find-identity.txt
+        run: |
+          nix develop --accept-flake-config -c python3 scripts/fleet_sign_macos.py check-identity \
+              --find-identity-output "$FIND_IDENTITY"
+
+      # PKG-AREQ8 item 12 (A8): a ::warning:: and a summary section from 30
+      # days before a profile expires; an expired profile stops the run.
+      - name: Check provisioning profile expiry
+        if: ${{ steps.plan.outputs.action == 'sign' }}
+        shell: bash
+        env:
+          PROFILE_APP_PATH: ${{ steps.credentials.outputs.profile-app-path }}
+          PROFILE_EXTENSION_PATH: ${{ steps.credentials.outputs.profile-extension-path }}
+        run: |
+          nix develop --accept-flake-config -c python3 scripts/fleet_sign_macos.py profile-expiry \
+              --profile "host app=$PROFILE_APP_PATH" \
+              --profile "FSKit extension=$PROFILE_EXTENSION_PATH"
+
+      # Item 4: the FSKit extension needs the system Xcode toolchain (Swift 6
+      # and the macOS 15.4+ SDK), which the Nix sandbox does not have
+      # (§ Nix-Built macOS App). It is built unsigned; sign-app signs it.
+      - name: Build the FSKit extension at the revision
+        if: ${{ steps.plan.outputs.action == 'sign' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          /usr/bin/xcrun --find swift || {
+            echo "::error::no Swift toolchain on this runner (xcode-select -p: $(/usr/bin/xcode-select -p 2>&1))"
+            exit 1
+          }
+          cd "$FLEET_PINNED"
+          nix develop --accept-flake-config -c env CONFIGURATION=release \
+              ./adapters/macos/xcode/AgentHarborFSKitExtension/build.sh
+          appex="$FLEET_PINNED/adapters/macos/xcode/AgentHarborFSKitExtension/AgentHarborFSKitExtension.appex"
+          test -x "$appex/Contents/MacOS/AgentHarborFSKitExtension"
+          echo "FLEET_APPEX=$appex" >> "$GITHUB_ENV"
+
+      # Item 4, at the revision (git+file with ?rev=, so the working tree's
+      # build products cannot reach the source). The out-links in
+      # FLEET_WORK/roots keep the outputs alive until the last step.
+      - name: Build the app, ah and the AI agents at the revision
+        if: ${{ steps.plan.outputs.action == 'sign' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          flake="git+file://$FLEET_PINNED?rev=$REVISION"
+          build() {
+            nix build --accept-flake-config --print-out-paths --out-link "$FLEET_WORK/roots/$1" "${@:2}"
+          }
+          build ah-release "$flake#packages.aarch64-darwin.ah-release"
+          build ai-coding-agents "$flake#packages.aarch64-darwin.ai-coding-agents"
+          export FLEET_FLAKE="$flake"
+          build app --impure --expr '
+            (builtins.getFlake (builtins.getEnv "FLEET_FLAKE")).packages.aarch64-darwin.agent-harbor-macos-app-release.override {
+              fskitExtension = builtins.path {
+                path = builtins.getEnv "FLEET_APPEX";
+                name = "AgentHarborFSKitExtension.appex";
+              };
+            }'
+
+      # Item 5, first half: the standalone ah, relocated and signed.
+      - name: Sign the standalone ah
+        if: ${{ steps.plan.outputs.action == 'sign' }}
+        shell: bash
+        env:
+          PEM: ${{ steps.credentials.outputs.pem }}
+        run: |
+          set -euo pipefail
+          helper() { nix develop --accept-flake-config -c python3 scripts/fleet_sign_macos.py "$@"; }
+          helper stage-ah --revision "$REVISION" --source "$FLEET_WORK/roots/ah-release" --out "$FLEET_WORK/out"
+          helper sign-ah --dir "$FLEET_WORK/out/ah-${REVISION:0:12}-arm64" --pem "$PEM"
+
+      # Item 5, second half: the app, with the same-build record of the
+      # signed ah written before the resources are sealed.
+      - name: Sign the app
+        if: ${{ steps.plan.outputs.action == 'sign' }}
+        shell: bash
+        env:
+          PEM: ${{ steps.credentials.outputs.pem }}
+          PROFILE_APP_PATH: ${{ steps.credentials.outputs.profile-app-path }}
+          PROFILE_EXTENSION_PATH: ${{ steps.credentials.outputs.profile-extension-path }}
+        run: |
+          set -euo pipefail
+          helper() { nix develop --accept-flake-config -c python3 scripts/fleet_sign_macos.py "$@"; }
+          helper prepare-app --revision "$REVISION" \
+              --source "$FLEET_WORK/roots/app/Applications/Agent Harbor.app" \
+              --out "$FLEET_WORK/out" \
+              --ai-agents "$FLEET_WORK/roots/ai-coding-agents" \
+              --profile-app "$PROFILE_APP_PATH" \
+              --profile-extension "$PROFILE_EXTENSION_PATH" \
+              --ah-dir "$FLEET_WORK/out/ah-${REVISION:0:12}-arm64"
+          helper sign-app --app "$FLEET_WORK/out/Agent Harbor.app" --pem "$PEM" --source-root "$FLEET_PINNED"
+
+      # Item 6: the ah zip is published as notarized (a bare Mach-O cannot
+      # carry a stapled ticket); the app is stapled and zipped again.
+      - name: Notarize and staple
+        if: ${{ steps.plan.outputs.action == 'sign' }}
+        timeout-minutes: 60
+        shell: bash
+        env:
+          NOTARY_API_KEY_ID: ${{ secrets.NOTARY_API_KEY_ID }}
+          NOTARY_API_ISSUER_ID: ${{ secrets.NOTARY_API_ISSUER_ID }}
+          NOTARY_KEY: ${{ steps.credentials.outputs.notary-key-path }}
+        run: |
+          set -euo pipefail
+          helper() { nix develop --accept-flake-config -c python3 scripts/fleet_sign_macos.py "$@"; }
+          rev12="${REVISION:0:12}"
+          out="$FLEET_WORK/out"
+          helper zip "$out/ah-$rev12-arm64" "$FLEET_WORK/publish/ah-$rev12-arm64.zip"
+          helper notarize "$FLEET_WORK/publish/ah-$rev12-arm64.zip" --key "$NOTARY_KEY"
+          helper zip "$out/Agent Harbor.app" "$out/app-for-notarization.zip"
+          helper notarize "$out/app-for-notarization.zip" --key "$NOTARY_KEY"
+          /usr/bin/xcrun stapler staple "$out/Agent Harbor.app"
+
+      # Item 6: codesign, spctl and stapler accept the app; the revision, the
+      # team of every Mach-O, the same-build cdhash and every component.
+      - name: Verify the signed app and ah
+        if: ${{ steps.plan.outputs.action == 'sign' }}
+        shell: bash
+        env:
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          nix develop --accept-flake-config -c python3 scripts/fleet_sign_macos.py verify \
+              --revision "$REVISION" \
+              --app "$FLEET_WORK/out/Agent Harbor.app" \
+              --ah-dir "$FLEET_WORK/out/ah-${REVISION:0:12}-arm64"
+
+      - name: Package the app and write SHA256SUMS
+        if: ${{ steps.plan.outputs.action == 'sign' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          helper() { nix develop --accept-flake-config -c python3 scripts/fleet_sign_macos.py "$@"; }
+          helper zip "$FLEET_WORK/out/Agent Harbor.app" "$FLEET_WORK/publish/AgentHarbor-${REVISION:0:12}-arm64.zip"
+          helper sha256sums --revision "$REVISION" --dir "$FLEET_WORK/publish"
+
+      # Item 8: the three values the pin records, printed before the upload
+      # so a run whose upload fails still shows them.
+      - name: Summarize
+        if: ${{ steps.plan.outputs.action == 'sign' }}
+        shell: bash
+        env:
+          STORE: ${{ steps.plan.outputs.store }}
+        run: |
+          nix develop --accept-flake-config -c python3 scripts/fleet_sign_macos.py summary \
+              --revision "$REVISION" --dir "$FLEET_WORK/publish" --signed true --store "$STORE"
+
+      # Off by default: the fleet store is the specified store. For a run
+      # before BPP-M4 (h) has created it, this keeps the signed set.
+      - name: Upload the signed set as an Actions artifact
+        if: ${{ steps.plan.outputs.action == 'sign' && inputs.upload-actions-artifact }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: fleet-macos-${{ inputs.revision }}
+          path: ${{ env.FLEET_WORK }}/publish/
+          if-no-files-found: error
+          retention-days: 7
+
+      # Item 7: the zips, then SHA256SUMS. Fails, naming the secrets, while
+      # the fleet store's write key is not configured.
+      - name: Publish to the fleet store
+        if: ${{ steps.plan.outputs.action == 'sign' }}
+        shell: bash
+        env:
+          FLEET_S3_ACCESS_KEY_ID: ${{ secrets.FLEET_S3_ACCESS_KEY_ID }}
+          FLEET_S3_SECRET_ACCESS_KEY: ${{ secrets.FLEET_S3_SECRET_ACCESS_KEY }}
+          RCLONE: nix shell --accept-flake-config --inputs-from . nixpkgs#rclone -c rclone
+        run: bash scripts/fleet-store.sh upload "$REVISION" "$FLEET_WORK/publish"
+
+      # Always, also on failure or cancellation (item 3, PKG-AREQ7 item 2).
+      - name: Clean Up Credentials
+        if: always()
+        uses: ./.github/actions/macos-signing-cleanup
+        with:
+          cert-dir: ${{ runner.temp }}/fleet-codesign
+          profile-dir: ${{ runner.temp }}/fleet-profiles
+          notary-key-path: ${{ runner.temp }}/fleet-notary/AuthKey.p8
+
+      # The outputs, the zips and the out-links that root the Nix outputs.
+      - name: Remove the work directory
+        if: always()
+        shell: bash
+        run: |
+          if [[ -n "${FLEET_WORK:-}" && "$FLEET_WORK" == "$RUNNER_TEMP/fleet-sign-"* ]]; then
+            chmod -R u+w "$FLEET_WORK" 2>/dev/null || true
+            rm -rf -- "${FLEET_WORK:?}"
+          fi
+          rm -rf -- "${RUNNER_TEMP:?}/fleet-notary"
