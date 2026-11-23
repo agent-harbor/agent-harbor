@@ -946,6 +946,53 @@ Open findings after round 4 (chat):
 - Page (production): the right sidebar takes ≈ 800 px at 1920; the light
   sidebar's dark diff blocks (TDP-42).
 
+After the operator's second review (R4.10, R4.11; two passes of two
+reviewers): 7/7 and 7/7, then 7 (visual 8) and 7 (visual 7). Decisions
+and results:
+
+- FST-B-27: Open in RAW LLM only in the context menu (right click, the
+  ContextMenu key, Shift+F10); no hover button, none in the Executive
+  summary.
+- FST-B-28: no time slot; the text column ends 10 px from the avatar
+  column; a time shows on the hovered or focused entry (and the newest)
+  in the avatar column. Chat shows `HH:MM` (the TUI Control Box format;
+  `HH:MM:SS` collided with work-row sizes), seconds and date in the
+  tooltip: this deviates from FST-21's `HH:MM:SS`.
+- FST-B-29: chat renders production's `PipelineCommandDisplay` (exported
+  from `RanCard.tsx` with additive props), counters `|3.0K|` (production
+  now reads `K` as the TUI PRD writes it, was `KB`), only `exit N` or
+  `running` after the line; a counter opens the Output Inspection Modal
+  (new bytes mode: hex with an ASCII column, zero bytes muted, `*` for
+  repeated rows); the modal follows `isOpen` (RanCard's Inspect opens
+  it; `output-inspection-modal.test.tsx`).
+- FST-B-30: the sticky message (32 px) sits under the question rows,
+  mirrors a bubble with its avatar in the avatar column, swaps as the
+  next human message passes the top.
+- FST-B-31: cause: a chat rule gave a turn's first paragraph weight 520
+  and the heading colour, and `reflow` merged the whole first message into
+  that paragraph; removed. The recording has no `**Title**` lines;
+  production's Codex feed was not affected. (The check's ≥ 600 threshold
+  would not have caught 520: read it as "> the prose weight".)
+
+Open findings after the second review (for the operator):
+
+- Light theme: production's pipeline token colours (flags amber, running
+  cyan, counters violet, the stop glyph) are about 2–2.5:1 on white, and
+  the light success colour reads blue next to the not-executed muted
+  colour; the same in production's RanCard (fix the tokens there).
+- At rest a failing stage is said only by colour plus the trailing
+  `exit N` (production's grammar); a reviewer asks for a per-stage text
+  cue.
+- Production's command line sits on its own code surface without a
+  status dot and has an `Inspect · 44B • 3 lines` footer; chat keeps its
+  row dot and opens the inspector from the counters and the context menu.
+- The sticky message is recomputed on scroll only (missing after an
+  Executive turn opens until the next scroll); a sliver of the row below
+  can show under it.
+- Stage output wraps without a hanging indent; an Explore row's hover
+  time can drop under its status text; an answer bubble folded into a
+  question is left-indented while top-level bubbles end at the right.
+
 Captures (not in git): `~/.cache/ah/design-captures/feed-styles-r3/`
 (`<style>-<recording>-<width>-<theme>-<state>`, 1280/1600/1920 × dark/
 light × rest/hover/expanded/pipeline) and one full-page composite per
