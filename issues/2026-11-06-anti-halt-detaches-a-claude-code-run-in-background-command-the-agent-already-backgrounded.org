@@ -44,6 +44,13 @@
     38249), around 08:50;
   - main-manager's guide records the same for a disk watch.
 
+  Seen again 2026-11-23 on m4 (ah 0.6.17, the VUC-T2 to T5 agent): two
+  benchmark runs started with =run_in_background= were ended with exit code 130
+  after a few minutes before they wrote any result (one had finished its 240
+  model calls), and a =timeout=-bounded wait loop was reported as busy. The runs
+  completed only when started with =nohup … & disown=
+  (=milestones/2026-11-21-Voice-Use-Cases.milestones.org= VUC-T2 to VUC-T5).
+
 * Expected
 
   The spec says a command the agent has already backgrounded is not a
