@@ -5,6 +5,7 @@
 # The call brief writer and its coverage measurement (VUC-C1; README.md).
 #   ./run.sh write preregistration/situations.json S04   one situation's brief and talker summary
 #   ./run.sh coverage --export results/<date>-gpu-server-001-brief-coverage
+#   ./run.sh regrade --export results/<date>-gpu-server-001-brief-coverage-run2   run 2 (preregistration/run2.md)
 #   ./run.sh check results/<export>.json                 recompute the score (plain python3 also works)
 #   ./run.sh recount results/<export>.json               recount the token figures with the talker's tokenizer
 #   ./run.sh pytest [tests/test_x.py]                    the tests, one file at a time if given
@@ -28,6 +29,10 @@ coverage)
   shift
   exec "$PY" coverage.py "$@"
   ;;
+regrade)
+  shift
+  exec "$PY" regrade.py "$@"
+  ;;
 check)
   shift
   exec "$PY" check_coverage.py "$@"
@@ -41,7 +46,7 @@ pytest)
   exec "$PY" -m pytest -c "$HERE/tests/pytest.ini" "${@:-$HERE/tests}"
   ;;
 *)
-  sed -n '5,10p' "$0"
+  sed -n '5,11p' "$0"
   exit 2
   ;;
 esac

@@ -1,7 +1,7 @@
 ---
 title: Voice Transcription and Correction
 status: Draft
-last_updated: 2026-11-21
+last_updated: 2026-11-23
 ---
 
 # Voice Transcription and Correction
@@ -77,6 +77,7 @@ interface CorrectionResult {
 
 interface Correction {
   original_span: [number, number];
+  corrected_span: [number, number]; // the corrected text's position in CorrectionResult.corrected
   original_text: string;
   corrected_text: string;
   confidence: number;

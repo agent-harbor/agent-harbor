@@ -168,6 +168,10 @@ pub async fn probe_native_cli(
         Err(BoundedOutputError::Spawn(error) | BoundedOutputError::Wait(error)) => {
             return failed(format!("cannot run `{}`: {error}", executable.display()));
         }
+        // A version probe sets no output limit; answered all the same.
+        Err(error @ BoundedOutputError::OutputTooLarge(_)) => {
+            return failed(format!("`{}`: {error}", executable.display()));
+        }
     };
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);

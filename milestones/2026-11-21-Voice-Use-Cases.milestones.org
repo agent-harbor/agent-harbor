@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: First wave run 2026-11-22: R2, E5, T1 and R3 completed; E1 partially completed (FES-M16's REST delivery waits on FES-M5 and FES-M13); C1 failing (45 of 60 against 48), its re-run the operator's decision (Q2). gpu-server-002 holds the VMP-M10 arrangement again since 2026-11-22 22:22 (operator's Q1 answer); infra PR metacraft-labs/infra#2463 makes it survive reboots. Next, with no open dependency now: T2-T5, R1, I1, I2, I4 (thresholds for R1 and I1-I4 to be proposed first); R4 after R3. Waiting on the operator (~/.local/state/voice-mgr/vuc-first-wave-questions-2026-11-22.md): Q2 C1, Q3 the end rule for dictation, Q4 spec gaps; Q5 (m4's Nix GC lock) is with main-manager. E4 waits on the webcam library choice and per-run approval; R5's recording script is with the operator.
-  :last_updated: 2026-11-22
+  :next_steps: First wave run 2026-11-22: R2, E5, T1 and R3 completed; E1 partially completed (FES-M16's REST delivery waits on FES-M5 and FES-M13); C1 completed on run 2 (53 of 60 against 48; run 1's FAIL at 45 stays on record). gpu-server-002 holds the VMP-M10 arrangement again since 2026-11-22 22:22 (operator's Q1 answer); infra PR metacraft-labs/infra#2463 makes it survive reboots. Next, with no open dependency now: T2-T5, R1, I1, I2, I4 (thresholds for R1 and I1-I4 to be proposed first); R4 after R3. Decided 2026-11-23 by Zahary Karadjov: Q2 (b), C1 re-run with a corrected grader (done: PASS); Q4 spec fixes applied (VUC-S13). Waiting on the operator (~/.local/state/voice-mgr/vuc-drafts-for-approval-2026-11-23-r3.md): D1 Expected questions with deeper questions handed to the brain, and D2 how dictation ends (end commands, auto_submit, override phrases); Q5 (m4's Nix GC lock) is with main-manager. E4 waits on the webcam library choice and per-run approval; R5's recording script is with the operator.
+  :last_updated: 2026-11-23
   :current_milestone: C1
-  :executive_summary: Voice re-shaped around three use cases (prepared calls, review narration, spoken specification); 12 of 12 spec milestones applied; first wave: R2, E5, T1 and R3 completed, E1 partial, C1 failing
+  :executive_summary: Voice re-shaped around three use cases (prepared calls, review narration, spoken specification); 13 of 13 spec milestones applied; first wave: C1, R2, E5, T1 and R3 completed, E1 partial
   :END:
 
 * Introduction
@@ -463,9 +463,55 @@
       description: The commit hooks on this milestone's specs pass
       status: passing 2026-11-22 on m4
 
+** VUC-S13: Spec fixes found by the first wave
+   :PROPERTIES:
+   :status: completed
+   :depends_on: VUC-R2 VUC-R3 VUC-E1 VUC-E5
+   :complexity: small
+   :END:
+
+*** Deliverables
+    - [x] Voice-Read-Back.md: the contradictory turn-end phrase dropped; the OK-word rules (the VUC-R3 parser's choices)
+    - [x] Voice-Dictation-Intents.md: Anchor.span
+    - [x] Voice-Transcription.md: Correction.corrected_span
+    - [x] Eye-Tracking.md: gazeContext, snake_case records, overlapping records, stale calibration, a missing pinned source, the Apple citations with visionOS 27's Foveated Streaming exception and the 2026-11-22 re-check
+    - [x] REST-Service/API.md: gazeContext on the voice transcription request
+
+*** Spec Changes
+    - spec: specs/Voice-Read-Back.md
+      sections: When the Read-Back Comes; Answering a Read-Back
+      summary: The explicit end no longer also names "a silence longer than the call's turn end", which contradicted end_silence_ms; OK commits only on confirm words and polite fillers, "it's fine" is ambiguous, a word outside confirm_words goes to the model.
+      commits: 9c91759670a
+      approval: approved 2026-11-23 by Zahary Karadjov (relayed by voice-mgr; Q4 of vuc-first-wave-questions-2026-11-22.md)
+    - spec: specs/Voice-Dictation-Intents.md
+      sections: Anchoring Feedback (Anchor)
+      summary: Anchor gains span, the item's text in the read-back.
+      commits: 7fa5c73fd4f
+      approval: approved 2026-11-23 by Zahary Karadjov (relayed by voice-mgr; Q4 of vuc-first-wave-questions-2026-11-22.md)
+    - spec: specs/Voice-Transcription.md
+      sections: Stage 2 (Correction)
+      summary: Correction gains corrected_span, its position in the corrected text.
+      commits: 8af77dabb12
+      approval: approved 2026-11-23 by Zahary Karadjov (relayed by voice-mgr; Q4 of vuc-first-wave-questions-2026-11-22.md)
+    - spec: specs/Eye-Tracking.md
+      sections: The gaze record; Source detection and selection; Platforms and Hardware
+      summary: A request names its gazeContext {session, page}; records stay snake_case; one source's records must not overlap; a stale calibration halves expected quality; a missing pinned source uses the baseline; the visionOS row cites Apple and adds the Foveated Streaming exception; both Apple rows carry the 2026-11-22 re-check.
+      commits: 9a3bf77c618
+      approval: approved 2026-11-23 by Zahary Karadjov (relayed by voice-mgr; Q4 of vuc-first-wave-questions-2026-11-22.md)
+    - spec: specs/REST-Service/API.md
+      sections: POST /api/v1/voice/transcriptions/json
+      summary: gazeContext {session, page} accompanies gaze, the context each ref is resolved against.
+      commits: eabcc17dddf
+      approval: approved 2026-11-23 by Zahary Karadjov (relayed by voice-mgr; Q4 of vuc-first-wave-questions-2026-11-22.md)
+
+*** Verification
+    - test_name: prek run --files specs/Voice-Read-Back.md specs/Voice-Dictation-Intents.md specs/Voice-Transcription.md specs/Eye-Tracking.md specs/REST-Service/API.md
+      description: The commit hooks on this milestone's specs pass
+      status: passing 2026-11-23 on m4
+
 ** VUC-C1: Call brief template and writer (Voice-Channel.md)
    :PROPERTIES:
-   :status: blocked
+   :status: completed
    :depends_on: 
    :complexity: medium
    :END:
@@ -478,8 +524,13 @@
     - test_name: python3 PoC/voice-mode/brief/check_coverage.py PoC/voice-mode/brief/results/2026-11-22-gpu-server-001-brief-coverage.json
       description: vuc_c1_brief_coverage. On the 12 situations and 60 questions pre-registered in 47e632a5682 (PoC/voice-mode/brief/situations, judging.md): the share answerable from the brief alone, by a reader that sees only the brief, graded against the key by a model grader plus exact checks; the talker summary's tokens with MiniCPM-o 4.5's tokenizer. The checker recomputes every score from the export
       threshold: at least 80 % of the 60 questions answerable from the brief alone, and the talker summary within 4000 tokens in 12 of 12 situations; approved 2026-11-22 by Zahary Karadjov (relayed by voice-mgr), as a starting point revisable by evidence in VUC-F1
-      status: failing 2026-11-22: 45 of 60 answered (75.0 %, Wilson 95 % CI 62.8-84.2 %; per situation median 4 of 5, p10 2, p90 5; the two urgent situations 2 of 5); talker summary within 4000 tokens in 12 of 12 (median 596, p10 418, p90 790, max 842); brief median 836 tokens. Writer, reader and grader: Qwen3.6-35B-A3B on gpu-server-001's llama.cpp endpoint, temperature 0, seed 1234; client on m4 (1-minute load 169-196, timing not a result). Hand check of the 15 failures: no brief omitted a fact a key needs; 11 are grader verdicts counting true extra details as contradictions (grader vs exact check: agreement 80.4 %, kappa 0.35); by hand about 52 of 60. The recorded verdict stays FAIL; a re-run is the operator's decision (vuc-first-wave-questions-2026-11-22.md Q2)
+      status: passing 2026-11-22 as a record: the checker validates run 1's export and reports its verdict, FAIL, which stays on record (the operator's Q2 (b), decided 2026-11-23 by Zahary Karadjov, ordered run 2 with a corrected grader). Run 1: 45 of 60 answered (75.0 %, Wilson 95 % CI 62.8-84.2 %; per situation median 4 of 5, p10 2, p90 5; the two urgent situations 2 of 5); talker summary within 4000 tokens in 12 of 12 (median 596, p10 418, p90 790, max 842); brief median 836 tokens. Writer, reader and grader: Qwen3.6-35B-A3B on gpu-server-001's llama.cpp endpoint, temperature 0, seed 1234; client on m4 (1-minute load 169-196, timing not a result). Hand check of the 15 failures: no brief omitted a fact a key needs; 11 are grader verdicts counting true extra details as contradictions (grader vs exact check: agreement 80.4 %, kappa 0.35); by hand about 52 of 60. The recorded verdict stays FAIL; a re-run is the operator's decision (vuc-first-wave-questions-2026-11-22.md Q2)
       allowed_mocks: none for the run; the unit tests use mutated copies of the export (tests/test_check_coverage.py header)
+    - test_name: python3 PoC/voice-mode/brief/check_coverage.py PoC/voice-mode/brief/results/2026-11-23-gpu-server-001-brief-coverage-run2.json
+      description: vuc_c1_brief_coverage, run 2, pre-registered in 294bdc78637 (PoC/voice-mode/brief/preregistration/run2.md): run 1's briefs, summaries and reader answers reused verbatim (their export checked against its pre-registered hash), and only the grader re-run, with the corrected prompt (prompts/grader_run2.txt: a true extra detail from the brief is not a contradiction), same model and settings. The checker confirms run 1's export is unmodified and that only the gradings differ
+      threshold: at least 80 % of the 60 questions answerable from the brief alone, and the talker summary within 4000 tokens in 12 of 12 situations; approved 2026-11-22 by Zahary Karadjov (relayed by voice-mgr), as a starting point revisable by evidence in VUC-F1
+      status: passing 2026-11-23: 53 of 60 answered from the brief alone (88.3 %, Wilson 95 % CI 77.8-94.2 %; by-situation bootstrap 80.0-95.0 %); talker summary within 4000 tokens in 12 of 12 (median 596, max 842). 8 verdicts went from incorrect to correct, none the other way; grader vs exact check agreement 94.6 %, kappa 0.70 (run 1: 0.35). Grader Qwen3.6-35B-A3B on gpu-server-001, temperature 0, seed 1234; client on m4 (load 144-198, timing not a result). Hand check: all 10 sampled gradings agreed; of the 7 failures, 4 are reader omissions (a fact in the brief left out), 2 are grader errors on long correct answers, 1 borderline
+      allowed_mocks: none for the run; the unit tests use mutated copies of the exports (tests/test_check_coverage.py header)
 
 *** Outstanding Tasks
     - [x] Pre-register the threshold in this file before the run; the operator approves it (approved 2026-11-22 by Zahary Karadjov)

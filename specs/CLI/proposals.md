@@ -70,7 +70,8 @@ DESCRIPTION
   the result of a call that ran only on approval, such as a QuickBooks read
   (Department-SaaS-Connectors.md § Approval Proposals, "What the session
   receives"; M4, operator option 4, approved 2026-11-21 by operator, relayed
-  by fm-mgr; this paragraph pending approval).
+  by fm-mgr; this paragraph approved 2026-11-23 by operator (relayed by
+  fm-mgr)).
 
 OPTIONS
   --json                     Print the REST `Proposal` object instead of text

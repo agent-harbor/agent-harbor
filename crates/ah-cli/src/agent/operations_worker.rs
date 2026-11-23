@@ -22,6 +22,13 @@
 //!    reconciler then adopts the existing resource by tag (never a blind
 //!    re-create).
 //!
+//! The production loop ([`spawn_operations_worker`]) runs each create on a
+//! task of its own ([`drain_once_concurrent`]), at most
+//! [`MAX_CONCURRENT_CREATES`] at once, so a create that runs for minutes (an
+//! AWS session on the plain base image) does not hold up the operations queued
+//! behind it (Durable-Execution-State-and-HA §4 "Weighted fair dispatch across
+//! orgs", §5 step 2).
+//!
 //! The worker is leaderless: any replica may run one. Claiming uses
 //! `FOR UPDATE SKIP LOCKED` on PostgreSQL and an atomic conditional `UPDATE`
 //! on SQLite, so multiple workers never run the same op concurrently. Even if
@@ -41,6 +48,7 @@ use ah_local_db::{
     ShardStore, Workload, lease_tags,
 };
 use ah_vm::{VmCreateOptions, VmError};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tracing::{info, warn};
 
 /// How a substrate create resolved.
@@ -86,6 +94,99 @@ pub async fn drain_once_budgeted(
         deployment_id,
         budget,
         OPERATION_CLAIM_TTL_SECS,
+        None,
+    )
+    .await
+}
+
+/// How many creates one operations worker runs at once on tasks of their own
+/// ([`drain_once_concurrent`]; Durable-Execution-State-and-HA §5 step 2).
+///
+/// The bound limits the provider work one replica runs in parallel (provider
+/// calls and, for an AWS session on the plain base image, an SSH session that
+/// copies the static `ah` and provisions the instance), not database
+/// connections: a create task holds none while its provider call runs, and it
+/// takes an [`Workload::OperationsWorker`] permit only for each claim renewal
+/// and for its final writes. Four tasks renew a claim about every 25 s between
+/// them ([`claim_renewal_interval`] of [`OPERATION_CLAIM_TTL_SECS`] is 100 s),
+/// which the default share (one connection of a 10-connection pool) absorbs
+/// with wide margin, leaving it mostly free for the drain pass.
+pub const MAX_CONCURRENT_CREATES: usize = 4;
+
+/// The create slots of one operations worker: how many more creates it may
+/// start on tasks of their own. They outlive a drain pass, since a create
+/// started in one pass runs on through the next ones, so the worker loop owns
+/// them and lends them to each [`drain_once_concurrent`].
+#[derive(Clone)]
+pub struct CreateSlots {
+    slots: Arc<Semaphore>,
+}
+
+impl CreateSlots {
+    /// Slots for at most `bound` creates at once (at least one).
+    pub fn new(bound: usize) -> Self {
+        Self {
+            slots: Arc::new(Semaphore::new(bound.max(1))),
+        }
+    }
+
+    /// How many more creates may start now.
+    pub fn available(&self) -> usize {
+        self.slots.available_permits()
+    }
+
+    fn try_take(&self) -> Option<OwnedSemaphorePermit> {
+        self.slots.clone().try_acquire_owned().ok()
+    }
+}
+
+impl Default for CreateSlots {
+    /// [`MAX_CONCURRENT_CREATES`] slots.
+    fn default() -> Self {
+        Self::new(MAX_CONCURRENT_CREATES)
+    }
+}
+
+/// What a concurrent drain pass needs to start creates on tasks of their own.
+struct Detach<'a> {
+    slots: &'a CreateSlots,
+    /// The budget a create task draws its renewal and final-write permits
+    /// from; owned, since the task outlives the pass.
+    budget: Option<Arc<ConnectionBudget>>,
+}
+
+/// One drain pass of the production worker loop
+/// ([`spawn_operations_worker`]): like [`drain_once_budgeted`], except that a
+/// create runs on a task of its own, holding one of `slots`, so it never
+/// holds up the operations queued behind it (Durable-Execution-State-and-HA
+/// §5 step 2).
+///
+/// The pass checks a claimed create's shard epoch and lease itself; the task
+/// runs the provider call, renews the op's claim meanwhile and records the
+/// outcome. While every slot is taken, the pass claims only operations that
+/// are not creates ([`OperationsStore::claim_next_except_creates`]): a queued
+/// create stays in the queue, unclaimed, for this worker's next pass or a
+/// peer, and the deletes behind it still run. The returned count includes the
+/// creates started, which may still be running.
+pub async fn drain_once_concurrent(
+    pool: &AnyPool,
+    orchestrators: &BTreeMap<String, Arc<dyn CloudOrchestrator>>,
+    worker_node: &str,
+    deployment_id: &str,
+    budget: Option<Arc<ConnectionBudget>>,
+    slots: &CreateSlots,
+) -> usize {
+    drain_pass(
+        pool,
+        orchestrators,
+        worker_node,
+        deployment_id,
+        budget.as_deref(),
+        OPERATION_CLAIM_TTL_SECS,
+        Some(Detach {
+            slots,
+            budget: budget.clone(),
+        }),
     )
     .await
 }
@@ -113,6 +214,7 @@ pub async fn drain_once_with_claim_ttl(
         deployment_id,
         None,
         claim_ttl_secs,
+        None,
     )
     .await
 }
@@ -133,9 +235,12 @@ async fn drain_pass(
     deployment_id: &str,
     budget: Option<&ConnectionBudget>,
     claim_ttl_secs: i64,
+    detach: Option<Detach<'_>>,
 ) -> usize {
     // Hold a per-workload permit for the whole pass: it bounds the operations
     // worker's concurrent claim/process DB connections to its reserved share.
+    // A create task started by this pass takes permits of its own, from the
+    // same share, only around its DB statements (`Detach::budget`).
     let _permit = match budget {
         Some(b) => match b.acquire(Workload::OperationsWorker).await {
             Ok(p) => Some(p),
@@ -151,7 +256,16 @@ async fn drain_pass(
     // Bound the per-pass work so a flood can't starve the loop; the periodic
     // tick picks up the rest.
     for _ in 0..256 {
-        let claimed = match ops.claim_next(worker_node, claim_ttl_secs).await {
+        // With every create slot taken, leave queued creates unclaimed. Only
+        // this pass takes slots (the loop runs one pass at a time) and tasks
+        // only return them, so a slot seen free here is still free below.
+        let slots_full = detach.as_ref().is_some_and(|d| d.slots.available() == 0);
+        let claim = if slots_full {
+            ops.claim_next_except_creates(worker_node, claim_ttl_secs).await
+        } else {
+            ops.claim_next(worker_node, claim_ttl_secs).await
+        };
+        let claimed = match claim {
             Ok(Some(op)) => op,
             Ok(None) => break,
             Err(e) => {
@@ -159,28 +273,143 @@ async fn drain_pass(
                 break;
             }
         };
-        process_op_renewing_claim(
-            pool,
-            orchestrators,
-            &claimed,
-            deployment_id,
-            worker_node,
-            claim_ttl_secs,
-        )
-        .await;
+        let slot = match &detach {
+            Some(d) if claimed.op_type == "create" => d.slots.try_take(),
+            _ => None,
+        };
+        match (slot, &detach) {
+            (Some(slot), Some(d)) => {
+                start_detached_create(
+                    pool,
+                    orchestrators,
+                    claimed,
+                    deployment_id,
+                    worker_node,
+                    claim_ttl_secs,
+                    d.budget.clone(),
+                    slot,
+                )
+                .await;
+            }
+            // A delete, any op of a sequential pass, and (defensively) a
+            // create that found no slot run here, to their end.
+            _ => {
+                process_op_renewing_claim(
+                    pool,
+                    orchestrators,
+                    &claimed,
+                    deployment_id,
+                    worker_node,
+                    claim_ttl_secs,
+                )
+                .await;
+            }
+        }
         processed += 1;
     }
     processed
 }
 
-/// [`process_op`] while renewing the op's claim every
-/// [`claim_renewal_interval`], so an op that runs longer than its claim (an
-/// AWS create on the plain base image waits for the instance and provisions
-/// it over SSH, minutes) is never reclaimed and re-run by a peer while this
-/// worker still runs it (Durable-Execution-State-and-HA §4). If this worker
-/// dies, renewal stops with it and the claim expires as before. If the claim
-/// is lost anyway (renewals failed for a whole TTL), the op still runs to its
-/// end here: its terminal writes are fenced on the claim and become no-ops.
+/// Start a claimed create on a task of its own ([`drain_once_concurrent`]).
+/// The shard-epoch fence and the lease checks run here, in the pass, under
+/// its budget permit; the task, holding `slot` until it ends, runs the
+/// provider call while it renews the op's claim, then records the outcome.
+#[allow(clippy::too_many_arguments)]
+async fn start_detached_create(
+    pool: &AnyPool,
+    orchestrators: &BTreeMap<String, Arc<dyn CloudOrchestrator>>,
+    op: ClaimedOp,
+    deployment_id: &str,
+    worker_node: &str,
+    claim_ttl_secs: i64,
+    budget: Option<Arc<ConnectionBudget>>,
+    slot: OwnedSemaphorePermit,
+) {
+    if !passes_shard_epoch_fence(pool, &op, worker_node).await {
+        return;
+    }
+    let Some(prepared) = prepare_create(pool, orchestrators, &op, deployment_id, worker_node).await
+    else {
+        return;
+    };
+    let pool = pool.clone();
+    let worker_node = worker_node.to_string();
+    tokio::spawn(async move {
+        let _slot = slot;
+        let work = async {
+            let lease_id = prepared.lease_id.clone();
+            let outcome = prepared.run().await;
+            record_create_outcome(
+                &pool,
+                &op,
+                &lease_id,
+                outcome,
+                &worker_node,
+                budget.as_deref(),
+            )
+            .await;
+        };
+        run_renewing_claim(
+            &pool,
+            &op,
+            &worker_node,
+            claim_ttl_secs,
+            budget.as_deref(),
+            work,
+        )
+        .await;
+    });
+}
+
+/// The connection-budget permit a create task's claim renewal holds: one
+/// of the [`Workload::OperationsWorker`] share, or, when that share stayed
+/// taken for [`renewal_permit_wait`], one of the emergency reserve
+/// ([`renewal_permit`]). Held only for its RAII release.
+#[allow(dead_code)]
+enum RenewalPermit {
+    Share(ah_local_db::BudgetPermit),
+    Emergency(ah_local_db::EmergencyPermit),
+}
+
+/// How long a create task's claim renewal waits for a permit of the
+/// operations worker's share before it draws on the emergency reserve: half
+/// the renewal interval, so the renewal still lands well inside the claim.
+fn renewal_permit_wait(claim_ttl_secs: i64) -> Duration {
+    claim_renewal_interval(claim_ttl_secs) / 2
+}
+
+/// A permit for one claim renewal of a create task
+/// (Durable-Execution-State-and-HA §5 step 2).
+///
+/// The drain pass holds a permit of the same share for its whole length,
+/// and with the default share (one connection) a pass that runs a long run
+/// of deletes would keep the renewal waiting. A renewal kept waiting past
+/// the claim's TTL loses the claim, and a peer then runs the create again
+/// although this worker is still running it: the very double effect the
+/// renewal exists to prevent. So after `wait` the renewal draws on the
+/// emergency reserve, the share the safety and control path keeps for when
+/// every regular share is busy (§4); a renewal is one short `UPDATE`.
+async fn renewal_permit(
+    budget: &ConnectionBudget,
+    wait: Duration,
+) -> Result<RenewalPermit, String> {
+    match tokio::time::timeout(wait, budget.acquire(Workload::OperationsWorker)).await {
+        Ok(Ok(permit)) => Ok(RenewalPermit::Share(permit)),
+        Ok(Err(e)) => Err(e.to_string()),
+        Err(_elapsed) => {
+            budget.try_acquire_emergency().map(RenewalPermit::Emergency).ok_or_else(|| {
+                format!(
+                    "the operations worker's share stayed taken for {wait:?} \
+                     and the emergency reserve is exhausted"
+                )
+            })
+        }
+    }
+}
+
+/// [`process_op`] while renewing the op's claim ([`run_renewing_claim`]).
+/// It runs inside a drain pass, which already holds the pass's budget
+/// permit, so its renewals take none.
 async fn process_op_renewing_claim(
     pool: &AnyPool,
     orchestrators: &BTreeMap<String, Arc<dyn CloudOrchestrator>>,
@@ -189,6 +418,32 @@ async fn process_op_renewing_claim(
     worker_node: &str,
     claim_ttl_secs: i64,
 ) {
+    let processing = process_op(pool, orchestrators, op, deployment_id, worker_node);
+    run_renewing_claim(pool, op, worker_node, claim_ttl_secs, None, processing).await;
+}
+
+/// Run `work` (an op's processing) while renewing the op's claim every
+/// [`claim_renewal_interval`], so an op that runs longer than its claim (an
+/// AWS create on the plain base image waits for the instance and provisions
+/// it over SSH, minutes) is never reclaimed and re-run by a peer while this
+/// worker still runs it (Durable-Execution-State-and-HA §4). If this worker
+/// dies, renewal stops with it and the claim expires as before. If the claim
+/// is lost anyway (renewals failed for a whole TTL), the op still runs to its
+/// end here: its terminal writes are fenced on the claim and become no-ops.
+///
+/// `budget`, when given, is drawn on for one [`Workload::OperationsWorker`]
+/// permit per renewal: a create task, which runs outside any pass, passes
+/// it; a drain pass, which already holds a permit, passes `None`.
+async fn run_renewing_claim<F>(
+    pool: &AnyPool,
+    op: &ClaimedOp,
+    worker_node: &str,
+    claim_ttl_secs: i64,
+    budget: Option<&ConnectionBudget>,
+    work: F,
+) where
+    F: std::future::Future<Output = ()>,
+{
     let renewal = async {
         let ops = OperationsStore::new(pool);
         let mut ticker = tokio::time::interval(claim_renewal_interval(claim_ttl_secs));
@@ -197,6 +452,20 @@ async fn process_op_renewing_claim(
         ticker.tick().await;
         loop {
             ticker.tick().await;
+            let _permit = match budget {
+                Some(b) => match renewal_permit(b, renewal_permit_wait(claim_ttl_secs)).await {
+                    Ok(p) => Some(p),
+                    Err(why) => {
+                        warn!(
+                            operation_id = %op.operation_id,
+                            error = %why,
+                            "M8: no connection budget for a claim renewal; skipping it"
+                        );
+                        continue;
+                    }
+                },
+                None => None,
+            };
             match ops.renew_claim(&op.operation_id, worker_node, claim_ttl_secs).await {
                 Ok(true) => {}
                 Ok(false) => {
@@ -214,11 +483,10 @@ async fn process_op_renewing_claim(
             }
         }
     };
-    let processing = process_op(pool, orchestrators, op, deployment_id, worker_node);
-    tokio::pin!(processing);
+    tokio::pin!(work);
     tokio::select! {
-        () = &mut processing => {}
-        () = renewal => (&mut processing).await,
+        () = &mut work => {}
+        () = renewal => (&mut work).await,
     }
 }
 
@@ -231,12 +499,37 @@ async fn process_op(
     deployment_id: &str,
     worker_node: &str,
 ) {
+    if !passes_shard_epoch_fence(pool, op, worker_node).await {
+        return;
+    }
+    let ops = OperationsStore::new(pool);
+    match op.op_type.as_str() {
+        "create" => process_create(pool, orchestrators, op, deployment_id, worker_node).await,
+        "delete" => process_delete(pool, orchestrators, op, worker_node).await,
+        other => {
+            warn!(operation_id = %op.operation_id, op_type = %other, "M4: unsupported op_type; failing op");
+            let _ = ops
+                .mark_failed(
+                    &op.operation_id,
+                    Some(r#"{"error":"unsupported op_type"}"#),
+                    Some(worker_node),
+                )
+                .await;
+        }
+    }
+}
+
+/// The shard-epoch fence (§4): whether `op` may run, i.e. its carried epoch
+/// is still current for its `(cell_id, shard_id)` (or no shard row exists:
+/// unfenced single-node). A stale-owner op is failed, and an op whose epoch
+/// cannot be read is requeued, both WITHOUT touching the provider; `false`
+/// then.
+async fn passes_shard_epoch_fence(pool: &AnyPool, op: &ClaimedOp, worker_node: &str) -> bool {
     let ops = OperationsStore::new(pool);
     let shards = ShardStore::new(pool);
-
-    // ---- (1) Shard-epoch fence (§4). Run ONLY while the carried epoch is
-    //          still current for this (cell_id, shard_id). A stale-owner op is
-    //          failed WITHOUT touching the provider. ----
+    // Run ONLY while the carried epoch is still current for this
+    // (cell_id, shard_id). A stale-owner op is failed WITHOUT touching the
+    // provider.
     match shards.current_epoch(&op.cell_id, &op.shard_id).await {
         Ok(Some(current)) if current != op.shard_epoch => {
             warn!(
@@ -254,32 +547,19 @@ async fn process_op(
                     Some(worker_node),
                 )
                 .await;
-            return;
+            false
         }
-        Ok(_) => { /* current (or no shard row → unfenced single-node) */ }
+        Ok(_) => true, // current (or no shard row → unfenced single-node)
         Err(e) => {
             warn!(operation_id = %op.operation_id, error = %e, "M4: shard epoch lookup failed; requeueing op");
             let _ = ops.requeue(&op.operation_id, 5, Some(worker_node)).await;
-            return;
-        }
-    }
-
-    match op.op_type.as_str() {
-        "create" => process_create(pool, orchestrators, op, deployment_id, worker_node).await,
-        "delete" => process_delete(pool, orchestrators, op, worker_node).await,
-        other => {
-            warn!(operation_id = %op.operation_id, op_type = %other, "M4: unsupported op_type; failing op");
-            let _ = ops
-                .mark_failed(
-                    &op.operation_id,
-                    Some(r#"{"error":"unsupported op_type"}"#),
-                    Some(worker_node),
-                )
-                .await;
+            false
         }
     }
 }
 
+/// Run a claimed create to its end: [`prepare_create`], the provider call
+/// ([`PreparedCreate::run`]) and [`record_create_outcome`].
 async fn process_create(
     pool: &AnyPool,
     orchestrators: &BTreeMap<String, Arc<dyn CloudOrchestrator>>,
@@ -287,6 +567,39 @@ async fn process_create(
     deployment_id: &str,
     worker_node: &str,
 ) {
+    let Some(prepared) = prepare_create(pool, orchestrators, op, deployment_id, worker_node).await
+    else {
+        return;
+    };
+    let lease_id = prepared.lease_id.clone();
+    let outcome = prepared.run().await;
+    record_create_outcome(pool, op, &lease_id, outcome, worker_node, None).await;
+}
+
+/// A create that passed its checks, with everything its provider call needs
+/// and no borrow of the pool: [`drain_once_concurrent`] runs it on a task.
+struct PreparedCreate {
+    lease_id: String,
+    adapter: Arc<dyn CloudOrchestrator>,
+    vm_name: String,
+    base_image: String,
+    payload: BootstrapPayload,
+    tags: BTreeMap<String, String>,
+    token: String,
+    region: Option<String>,
+}
+
+/// Check a claimed create against its lease and gather its provider call's
+/// inputs. An op that must not run (no lease, a lease that no longer awaits
+/// its create) is failed, and one whose adapter is missing is requeued, here;
+/// `None` then.
+async fn prepare_create(
+    pool: &AnyPool,
+    orchestrators: &BTreeMap<String, Arc<dyn CloudOrchestrator>>,
+    op: &ClaimedOp,
+    deployment_id: &str,
+    worker_node: &str,
+) -> Option<PreparedCreate> {
     let ops = OperationsStore::new(pool);
     let store = LeaseStore::new(pool);
 
@@ -298,7 +611,7 @@ async fn process_create(
                 Some(worker_node),
             )
             .await;
-        return;
+        return None;
     };
     let Ok(Some(lease)) = store.get(&lease_id).await else {
         let _ = ops
@@ -308,7 +621,7 @@ async fn process_create(
                 Some(worker_node),
             )
             .await;
-        return;
+        return None;
     };
     // A create runs only under a lease that is still waiting for it:
     // `creating` (or `intended`) with goal `running`. The REST handler reserves
@@ -338,12 +651,12 @@ async fn process_create(
                 Some(worker_node),
             )
             .await;
-        return;
+        return None;
     }
     let Some(adapter) = orchestrators.get(&lease.orchestrator).cloned() else {
         warn!(operation_id = %op.operation_id, orchestrator = %lease.orchestrator, "M4: no adapter for orchestrator; requeueing");
         let _ = ops.requeue(&op.operation_id, 30, Some(worker_node)).await;
-        return;
+        return None;
     };
 
     // The I2 tag map (ah-lease-id + ah-owner) the adapter stamps onto the
@@ -376,55 +689,105 @@ async fn process_create(
         .and_then(|p| serde_json::from_str::<BootstrapPayload>(p).ok())
         .unwrap_or_else(|| build_bootstrap_payload(&vm_name, &lease.org_id));
 
-    let adapter_for_blocking = adapter.clone();
-    let token_for_blocking = token.clone();
-    let region = lease.region.clone();
-    let lease_for_blocking = lease_id.clone();
-    let outcome = tokio::task::spawn_blocking(move || {
-        let opts = VmCreateOptions {
-            name: Some(vm_name.as_str()),
-            image: base_image.as_str(),
-            cpus: None,
-            memory_mb: None,
-            disk_gb: None,
-            mounts: Vec::new(),
-            ssh_user: None,
-            cloud_init: None,
-        };
-        // AWS decides between the session image and the plain base image by
-        // the session image lookup (CVA-AREQ3); every other adapter creates
-        // as it always has.
-        let created = match adapter_for_blocking.as_aws_ec2() {
-            Some(aws) => create_aws_session(
-                aws,
-                region.as_deref(),
-                &lease_for_blocking,
-                opts,
-                &payload,
-                &tags,
-                &token_for_blocking,
-            ),
-            None => adapter_for_blocking.create_vm_with_idempotency(
-                &opts,
-                &payload,
-                &tags,
-                &token_for_blocking,
-            ),
-        };
-        match created {
-            Ok(vm_id) => CreateOutcome::Created(vm_id),
-            // An ambiguous timeout: the provider may have created the resource
-            // but we never saw the response. Mark uncertain → reconcile adopts.
-            Err(VmError::StateUnknown(msg)) => CreateOutcome::Uncertain(msg),
-            Err(e) => CreateOutcome::Failed(e.to_string()),
-        }
+    Some(PreparedCreate {
+        lease_id,
+        adapter,
+        vm_name,
+        base_image,
+        payload,
+        tags,
+        token,
+        region: lease.region.clone(),
     })
-    .await
-    .unwrap_or_else(|e| CreateOutcome::Failed(format!("join: {e}")));
+}
 
+impl PreparedCreate {
+    /// The provider call, on the blocking pool (the adapters are synchronous).
+    async fn run(self) -> CreateOutcome {
+        let PreparedCreate {
+            lease_id,
+            adapter,
+            vm_name,
+            base_image,
+            payload,
+            tags,
+            token,
+            region,
+        } = self;
+        tokio::task::spawn_blocking(move || {
+            let opts = VmCreateOptions {
+                name: Some(vm_name.as_str()),
+                image: base_image.as_str(),
+                cpus: None,
+                memory_mb: None,
+                disk_gb: None,
+                mounts: Vec::new(),
+                ssh_user: None,
+                cloud_init: None,
+            };
+            // AWS decides between the session image and the plain base image
+            // by the session image lookup (CVA-AREQ3); every other adapter
+            // creates as it always has.
+            let created = match adapter.as_aws_ec2() {
+                Some(aws) => create_aws_session(
+                    aws,
+                    region.as_deref(),
+                    &lease_id,
+                    opts,
+                    &payload,
+                    &tags,
+                    &token,
+                ),
+                None => adapter.create_vm_with_idempotency(&opts, &payload, &tags, &token),
+            };
+            match created {
+                Ok(vm_id) => CreateOutcome::Created(vm_id),
+                // An ambiguous timeout: the provider may have created the
+                // resource but we never saw the response. Mark uncertain →
+                // reconcile adopts.
+                Err(VmError::StateUnknown(msg)) => CreateOutcome::Uncertain(msg),
+                Err(e) => CreateOutcome::Failed(e.to_string()),
+            }
+        })
+        .await
+        .unwrap_or_else(|e| CreateOutcome::Failed(format!("join: {e}")))
+    }
+}
+
+/// Record how a create resolved, on the op and its lease. The writes are
+/// fenced on this worker's claim. `budget`, when given, is drawn on for one
+/// [`Workload::OperationsWorker`] permit held across the writes: a create
+/// task passes it; a drain pass, which already holds one, passes `None`.
+async fn record_create_outcome(
+    pool: &AnyPool,
+    op: &ClaimedOp,
+    lease_id: &str,
+    outcome: CreateOutcome,
+    worker_node: &str,
+    budget: Option<&ConnectionBudget>,
+) {
+    let _permit = match budget {
+        Some(b) => match b.acquire(Workload::OperationsWorker).await {
+            Ok(p) => Some(p),
+            // A closed budget means the process is stopping. Write anyway:
+            // losing the outcome would leave a created resource for the
+            // reconciler to adopt by tag.
+            Err(e) => {
+                warn!(
+                    operation_id = %op.operation_id,
+                    error = %e,
+                    "M8: operations-worker budget acquire failed; recording the create's outcome without a permit"
+                );
+                None
+            }
+        },
+        None => None,
+    };
+    let ops = OperationsStore::new(pool);
+    let store = LeaseStore::new(pool);
     match outcome {
         CreateOutcome::Created(vm_id) => {
-            let _ = store.record_substrate_id(&lease_id, Some(&vm_id), None).await;
+            let _ = store.record_substrate_id(lease_id, Some(&vm_id), None).await;
             let _ = ops
                 .mark_succeeded(&op.operation_id, Some(&vm_id), None, Some(worker_node))
                 .await;
@@ -459,7 +822,7 @@ async fn process_create(
                     Some(worker_node),
                 )
                 .await;
-            let _ = store.mark_failed(&lease_id).await;
+            let _ = store.mark_failed(lease_id).await;
         }
     }
 }
@@ -749,14 +1112,18 @@ pub fn spawn_operations_worker(
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(interval);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // Creates started by one pass run on through the next ones, holding
+        // these slots.
+        let slots = CreateSlots::default();
         loop {
             ticker.tick().await;
-            let n = drain_once_budgeted(
+            let n = drain_once_concurrent(
                 &pool,
                 &orchestrators,
                 &worker_node,
                 &deployment_id,
-                budget.as_deref(),
+                budget.clone(),
+                &slots,
             )
             .await;
             if n > 0 {
@@ -818,5 +1185,53 @@ mod tests {
             "lease-jti",
             "an empty name is no name"
         );
+    }
+
+    /// A create task's claim renewal takes a permit of the operations
+    /// worker's share when one is free, and when the share stays taken (a
+    /// drain pass holding it) it draws on the emergency reserve after the
+    /// wait instead of waiting until the claim expires. With the reserve
+    /// exhausted too, it reports that rather than blocking.
+    #[tokio::test]
+    async fn a_claim_renewal_draws_on_the_emergency_reserve_when_the_share_stays_taken() {
+        use super::{RenewalPermit, renewal_permit};
+        use ah_local_db::{ConnectionBudget, Workload};
+        use std::time::Duration;
+
+        let budget = ConnectionBudget::with_defaults(10);
+        let wait = Duration::from_millis(50);
+        assert!(matches!(
+            renewal_permit(&budget, wait).await,
+            Ok(RenewalPermit::Share(_))
+        ));
+
+        // Take the whole share, as a running drain pass does.
+        let mut held = Vec::new();
+        while let Some(permit) = budget.try_acquire(Workload::OperationsWorker) {
+            held.push(permit);
+        }
+        assert!(!held.is_empty(), "the share has at least one slot");
+        let started = std::time::Instant::now();
+        let mut reserve = Vec::new();
+        loop {
+            match renewal_permit(&budget, wait).await {
+                Ok(RenewalPermit::Emergency(permit)) => reserve.push(permit),
+                Ok(RenewalPermit::Share(_)) => panic!("the share is taken"),
+                Err(why) => {
+                    assert!(why.contains("emergency reserve"), "{why}");
+                    break;
+                }
+            }
+            assert!(reserve.len() <= 10, "the reserve is bounded");
+        }
+        assert!(!reserve.is_empty(), "the renewal drew on the reserve");
+        assert!(started.elapsed() >= wait, "it waited for the share first");
+
+        // A slot of the share freed meanwhile is taken again first.
+        drop(held.pop());
+        assert!(matches!(
+            renewal_permit(&budget, wait).await,
+            Ok(RenewalPermit::Share(_))
+        ));
     }
 }

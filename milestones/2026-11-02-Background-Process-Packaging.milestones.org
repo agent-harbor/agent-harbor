@@ -1871,6 +1871,256 @@
     - [ ] The GHCR package description (operator).
     - [ ] The release dry run above; then mark BPP-M2o completed.
 
+** BPP-M2p: One agent-harbor package combines the CLI core and the Electron app on every platform
+   :PROPERTIES:
+   :status: planned
+   :depends_on: BPP-M2m, BPP-M2n, BPP-M2o, IS-M9
+   :complexity: large
+   :requires: linux, macos, docker
+   :END:
+
+   Completes the 2026-04-24 decision (AH-Lib-and-Packaging M2: "Merge
+   agent-harbor-cli and agent-harbor-gui into a single agent-harbor package").
+   That decision renamed electron-builder's Linux .deb/.rpm to agent-harbor
+   instead of removing them, and never merged agent-harbor-cli. It also replaces
+   IS-M9's interim variant conflict.
+
+   Operator direction, verbatim (Zahary Karadjov):
+   - 2026-11-20: "GUI components are necessary for the browser automation
+     features of the core CLI. Thus, I think we should have a single package
+     that combines the GUI and the CLI core."
+   - 2026-11-21: "We should end with a single agent harbor package that combines
+     both the core CLI and the Electron app on all platforms".
+   - 2026-11-21: "since agent-harbor-cli has no users, it can be removed right
+     away".
+
+   Approved by Zahary Karadjov, 2026-11-21 (bpp-answers-2026-11-21d.md),
+   amended: agent-harbor-cli removed at once. G1 (dependency tiers), G2
+   (agent-harbor-fs a separate component at the same version), G3 and G4
+   (amended: no transition window, no transitional package, no
+   Provides/Obsoletes staging; --variant retired and the IS-M9 swap code
+   deleted), G5 (a) (amended: the CLI-only Homebrew formula retired at once in
+   favour of the cask), the size follow-ups, the spec text and this milestone.
+   The proposal is bpp-g1-single-package-proposal-v2.md; its D1-D8 and Q1-Q12
+   are settled by that answer as recommended, except as amended. G6 (Docker)
+   was settled by BPP-M2o.
+
+   Fixes:
+   - G1 (issues/2026-11-19-the-yum-repository-serves-two-different-agent-harbor-0-6-17-1-x86-64-packages-and-electron-builders-installs-no-usr-bin-ah.org);
+   - issues/2026-11-19-packaging-md-gives-the-lightweight-linux-packages-15-20-mb-but-they-are-up-to-450-mb.org
+     (the spec text; the size reductions below);
+   - the file overlap of agent-harbor and agent-harbor-fs;
+   - IS-M9's variant swap ran the final-removal preremove (a removal, not an
+     upgrade): the swap code is deleted, so no code path keeps it.
+
+   Release dependency: the release that lands BPP-M2p is the first without
+   agent-harbor-cli and the formula. Deleting Formula/agent-harbor.rb from
+   agent-harbor/homebrew-tap and dropping the formula update from its
+   publish-release-assets.yml is a change in that repository that lands
+   before that tag. The aarch64 rows need IS-M5's arm64 nFPM build and an arm64
+   Electron tree; until then the arm64 repositories carry no agent-harbor, as
+   today. BPP-M2p's dry run must pass before the tag.
+
+*** Deliverables
+    - [ ] Tests first: every Verification entry below is written and fails on
+          origin/agents before the packaging change it covers.
+    - [ ] Package-name guard: scripts/check-repo-package-names.py (library + CLI),
+          just check-repo-package-names, run in build-and-upload-repos after
+          check-repo-package-versions.sh and before the first build-*-repo step,
+          on build and republish input. It refuses a name no
+          packaging/nfpm/*.yaml declares, so agent-harbor-cli is refused.
+    - [ ] release.yml: build-and-upload-repos downloads no electron-linux-*
+          package and does not need the Electron jobs for packages; the
+          republish patterns match no electron-builder name; publish carries no
+          electron-builder .deb/.rpm; nothing builds, checks, uploads or installs
+          agent-harbor-cli; the repository installs take agent-harbor from all
+          four repositories.
+    - [ ] electron-builder.yml linux.target AppImage only (x64, arm64); deb:/rpm:
+          blocks removed; collect-electron-artifacts.sh collects one AppImage;
+          verify-electron-linux requires the AppImage only.
+    - [ ] packaging/nfpm/agent-harbor-cli.yaml deleted; build-lightweight-packages.sh,
+          the repository scripts, check_nfpm_packages.py and the size metrics
+          stop naming it.
+    - [ ] packaging/nfpm/agent-harbor.yaml:
+          - depends on agent-harbor-fs and agent-harbor-ai-tools of its own
+            version, and drops the five AgentHarborFS files;
+          - the Electron runtime libraries as hard dependencies (deb names with
+            t64 alternatives, rpm soname capabilities, Arch names; none in the
+            apk);
+          - the desktop stack and chromium as Recommends (hard on Arch);
+          - the relations of specs/Packaging.md § Linux Package Repositories:
+            agent-harbor-gui; the plain agent-harbor-cli conflict kept; the
+            conflict and takeover of agent-harbor-fs removed;
+          - icons and /usr/bin/agent-harbor-gui.
+    - [ ] packaging/nfpm/agent-harbor-fs.yaml: deb Replaces and Breaks
+          agent-harbor (<< version), apk replaces agent-harbor, so it takes its
+          files back from a pre-BPP-M2p agent-harbor.
+    - [ ] packaging/nfpm/scripts/{postinstall,preremove}.sh:
+          - chrome-sandbox mode;
+          - update-desktop-database and update-mime-database;
+          - AppArmor profile install and removal on Ubuntu 24.04+;
+          - removal of electron-builder's stale /etc/apparmor.d profile;
+          - RPM %posttrans restore of /usr/bin/agent-harbor-gui;
+          - %posttrans notice when the snapshot socket is not enabled.
+    - [ ] scripts/check_nfpm_packages.py: no two packages own a path; agent-harbor
+          carries the Electron launcher; only the three packages are present.
+    - [ ] Tests that used agent-harbor-cli as the light N/N+1 package
+          (m5_platform_package_matrix, daemon_installed_version_activation,
+          milestone_lint_installed_version_activation_docs, the
+          verify-*-install.sh scripts, scripts/lib/verify-installed-cli.sh, the
+          native-linux-package-upgrade drivers) move to agent-harbor-fs plus a
+          stub-Electron agent-harbor.
+    - [ ] install/:
+          - --variant retired (agent-harbor accepted as a no-op; every other
+            value and a bare --variant exit 2), through refuse_dropped_option;
+          - the --full/--cli-only/--fs-only messages changed;
+          - conflicting_variants and plan_replace_conflicting_variants deleted;
+            the installer names no package but agent-harbor and tmux;
+          - verification always ah, oq and agentharborfs-fuse, and the Electron
+            launcher (not on Alpine);
+          - in-repo users of --variant (infra/devcontainer/reference,
+            infra/packer, nix-ci.yml's installer route test) updated.
+    - [ ] ah-core / ah-cli: find_electron_for_automation's errors name the
+          agent-harbor package, a missing library (loader pre-check) and a missing
+          sway on a host without a display; ah health reports the same.
+    - [ ] Homebrew: packaging/homebrew/agent-harbor.rb deleted;
+          stage-homebrew-tap-release-assets.sh stages the cask only;
+          update-homebrew-formula.sh, verify-homebrew-formula.sh and their
+          recipes removed; the channel probe reports a formula in the tap as
+          RETIRED; agent-harbor/homebrew-tap deletes Formula/agent-harbor.rb.
+    - [ ] Size follow-ups (approved with the milestone):
+          - the Electron tree's copy of the CLI in the nFPM package
+            (resources/cli/{ah,llm-api-proxy,ah-fs-snapshots-daemon}) becomes a
+            relative symlink to the payload's bin/; the AppImage, DMG and MSI
+            keep their own copy;
+          - the packaged ah is stripped;
+          - the activation copy uses cp --reflink=auto, falling back to a copy;
+          - electron-builder's electronLanguages prunes the locales to the
+            shipped UI languages.
+    - [ ] Specs as approved; docs (Migration-Guide-Lightweight-Packages.md,
+          Installing-And-Upgrading.md, Ask-Expert-Command.md,
+          Release-Checklist.md, install/README.md); the collect-size and
+          repo-script header comments.
+    - [ ] Issues:
+          - G1 resolved;
+          - the lightweight-size issue resolved;
+          - new: the hard chromium dependency resolves to the snap transitional
+            package on Ubuntu 24.04;
+          - new: the nFPM package's missing icon and desktop integration.
+
+*** Spec Changes
+    - spec: specs/Packaging.md
+      sections: Authoritative Requirements (new PKG-AREQ10); Public Release Channels (channel 8 row, APT row, the probe's repository and tap rules); Release gate and daily check (the repository installs); Package Components (the oq paragraphs); WebUI embedding and verification; Dependency Model (Hard Dependencies, Soft Dependencies, the format table); Linux Packaging (Package Hierarchy, System Dependencies, 2. Native Packages via nfpm, Linux Package Repositories); What Goes in the DMG vs. What's Separate; First-Run Onboarding (Homebrew); Installation Method Selection; Native Installation Flow (Linux) steps 2, 5, 6 and the exit status; Windows Distribution Formats; Installation Methods Summary; The AppImage runtime (Into the release); Key Source Files
+      summary: One agent-harbor package carries the CLI core and the Electron app on every platform; electron-builder makes no Linux .deb/.rpm; agent-harbor-cli and the CLI-only formula are retired at once; agent-harbor-fs is a component at the same version; dependency tiers (hard: CLI core and Electron libraries; soft: the desktop stack and chromium, hard on Arch; apk: no GUI libraries); --variant retired; a package-name guard before the repositories are built.
+      approval: Approved by Zahary Karadjov, 2026-11-21 (bpp-answers-2026-11-21d.md), amended: agent-harbor-cli removed at once
+    - spec: specs/Agent-Harbor-GUI.md, specs/Repository-Layout.md
+      sections: Background Process Problems, Scope (Linux row) and the dispatcher paragraph; the native installs and Electron GUI bullets
+      summary: The Linux GUI ships in the AppImage and the agent-harbor package; the layout names the three nFPM packages and the cask.
+      approval: Approved by Zahary Karadjov, 2026-11-21 (bpp-answers-2026-11-21d.md), amended: agent-harbor-cli removed at once
+
+*** Verification (each written first, failing on origin/agents)
+    - test_name: just test-release-repo-package-names
+      file: tests/release_repo_package_names_test.py
+      description: Real nFPM packages (four formats, stub payloads) plus a decoy
+        .deb/.rpm with header name agent-harbor and file name agent-harbor-gui_*.
+        The v0.6.17 YUM input is refused, naming both files. Also refused: a name no
+        config declares (agent-harbor-cli), and a file name that does not start
+        with its header name. Accepted: the nFPM set.
+      fails_first: the script does not exist.
+      vacuity_guard: the reader returns a name and an architecture for each format;
+        an empty directory exits 1.
+      allowed_mocks: the decoy is built with nFPM. The guard reads only the header,
+        and the real file is 178 MB in an internal release.
+      status: pending
+    - test_name: release workflow contracts (extended)
+      file: tests/release-linux-repo-packages-test, tests/electron_linux_release_channels.py,
+        tests/collect_electron_artifacts_test.py
+      description: build-and-upload-repos has no electron-linux-* package download
+        and runs the name guard after the version gate and before every
+        build-*-repo step, on both paths. The republish patterns match no
+        electron-builder name. No step names agent-harbor-cli. linux.target is
+        AppImage only, and the collector copies one AppImage.
+      fails_first: today's release.yml downloads the Electron Linux packages.
+      status: pending
+    - test_name: just test-nfpm-package-relations (rewritten)
+      file: tests/nfpm_package_relations_test.py
+      description: Builds every config in every format and reads back the
+        relations (dpkg-deb -f; rpm -qp --requires/--recommends/--provides/--obsoletes/--conflicts;
+        .PKGINFO). Asserts the specs/Packaging.md § Linux Package Repositories
+        table, and that:
+        - no two configs install one path;
+        - there is no agent-harbor-cli config;
+        - agent-harbor depends on agent-harbor-fs and agent-harbor-ai-tools of
+          its own version, with no unversioned relation to agent-harbor-fs;
+        - the hard and soft tiers are as specified per format; the apk declares
+          no GUI library;
+        - every hard Electron library covers one NEEDED entry of the Electron
+          executable's list, and every NEEDED entry is covered.
+        With AH_NFPM_RELATIONS_CONTAINER_TEST=1 (apt in debian:12, dnf, pacman,
+        apk): a pre-BPP-M2p agent-harbor (carrying the fs files) and an
+        agent-harbor-fs upgrade to the new pair with the plain upgrade; the fs
+        files belong to agent-harbor-fs; a socket enabled before stays enabled
+        and a stub login unit survives (no final preremove ran).
+      fails_first: today agent-harbor carries /usr/bin/agentharborfs-fuse, and the
+        agent-harbor-cli config exists.
+      negative_control: a copy of agent-harbor-fs.yaml without the deb Replaces
+        fails the container upgrade.
+      status: pending
+    - test_name: headless CLI without the desktop stack (container)
+      file: tests/native-linux-package-headless/
+      description: In debian:12 and fedora, installs agent-harbor with recommends
+        off. sway, ffmpeg, tesseract and chromium are absent; ah --version, ah
+        daemon status and oq work. ah browser fails with exit 1 and a message
+        naming sway (no display). With one Electron library deleted, the message
+        names the library. ah health lists both.
+      fails_first: today's package hard-depends on sway, ffmpeg, tesseract and
+        chromium, and the error names neither sway nor a library.
+      status: pending
+    - test_name: the nFPM agent-harbor GUI installs and starts
+      file: scripts/verify-electron-linux.sh (deb and rpm modes pointed at the nFPM
+        agent-harbor), run in verify-linux-packages
+      description: The icons and desktop entry are installed; the scheme handler is
+        registered; chrome-sandbox has the mode the container's userns calls for;
+        the app starts under headless sway from the activated payload. On an
+        Ubuntu 24.04 Incus VM with apparmor_restrict_unprivileged_userns=1, the
+        same, plus ah browser reaching the automation host.
+      fails_first: no icon file in the nFPM agent-harbor (v0.6.17 file list).
+      status: pending
+    - test_name: installer --variant retirement
+      file: tests/install-script-rerun-test, tests/install-script-native-routes-test
+      description:
+        - --variant agent-harbor and PACKAGE_VARIANT=agent-harbor are no-ops;
+        - --variant agent-harbor-cli, --variant agent-harbor-fs, --variant x and
+          bare --variant exit 2 with "Nothing was installed." and no command run;
+        - the install command names only agent-harbor and tmux, with no
+          swap/-R/del, also on a fake host that has agent-harbor-cli;
+        - an fs-only host installs agent-harbor without removing anything;
+        - verification runs ah, oq and agentharborfs-fuse and checks the Electron
+          launcher (not on Alpine).
+      fails_first: today --variant agent-harbor-cli is accepted and plans dnf swap.
+      status: pending
+    - test_name: Homebrew formula retired
+      file: tests/homebrew_formula_retired_test.py
+      description: packaging/homebrew has no formula; the staging script stages
+        the cask and no Formula/; no recipe or release step names the formula;
+        the channel probe reports a recorded tap with a formula as RETIRED.
+      fails_first: the formula and its staging exist.
+      status: pending
+    - test_name: size follow-ups
+      description: check_nfpm_packages.py refuses an agent-harbor whose Electron
+        resources/cli/ah is a regular file rather than a link to the payload's
+        bin/ah, and an unstripped ah; the activation test asserts a reflink-capable
+        copy still yields an independent versions/<v>/; the Electron tree has
+        only the configured locales.
+      status: pending
+    - test_name: release.yml dry run on agents (BPP-M2p)
+      description: no electron-builder .deb/.rpm and no agent-harbor-cli in any
+        artifact; the name guard passes; check_nfpm_packages passes on the twelve
+        packages; verify-*-repo.sh install agent-harbor from all four
+        repositories, with rpm -qf and dpkg -S naming agent-harbor; the staged tap
+        has no formula.
+      status: pending
+
 ** BPP-M2: Linux packages ship it
    :PROPERTIES:
    :status: partially_completed

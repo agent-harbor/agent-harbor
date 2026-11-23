@@ -521,7 +521,7 @@
    :landed: agent-harbor agents: becde4386d2 (the fixes, reviewed 2026-11-21); 0c356f681a9 (the approved spec text)
    :complexity: medium
    :requires: linux, docker
-   :next_steps: Release dry run 44977765846 proved everything but the four repository installs of G5, which no dry run runs (build-and-upload-repos is skipped when dry_run is set); a release run or a republish_tag run that passes them completes IS-M9. The combined agent-harbor package that retires agent-harbor-cli (G1, operator direction of 2026-11-21) goes for approval as its own proposal.
+   :next_steps: Release dry run 44977765846 proved everything but the four repository installs of G5, which no dry run runs (build-and-upload-repos is skipped when dry_run is set); a release run or a republish_tag run that passes them completes IS-M9. The combined agent-harbor package that retires agent-harbor-cli was approved on 2026-11-21 and is BPP-M2p (Background-Process-Packaging plan); it deletes this milestone's variant switch.
    :END:
 
    Operator answer of 2026-11-20, item 8: file each gap and fix it in this plan,
