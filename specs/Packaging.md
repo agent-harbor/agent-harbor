@@ -798,21 +798,31 @@ anonymously, exits non-zero when any public channel is not current, and its defa
 `<version>` is the highest `vX.Y.Z` tag of the product repository (read with the
 caller's git access, never from a channel, so a lagging channel cannot redefine
 "latest"). Status is `OK`, `LAGS` (another version, or the expected one is
-missing), `UNREADABLE` (not readable anonymously: a 404 counts), `MACOS`
+missing), `UNREADABLE` (not readable anonymously: a 404 counts), `RETIRED` (the
+channel still serves a package
+[PKG-AREQ10](#pkg-areq10-agent-harbor-is-one-package-and-a-name-and-version-identify-one-file-statusapproved)
+retired: a repository that carries `agent-harbor-cli`, or the tap's CLI-only
+formula; it is not current), `MACOS`
 ([PKG-AREQ4](#pkg-areq4-macos-releases-are-apple-silicon-only-and-every-channel-says-so-statusproposed)
 is violated) or `INFO` (informational, used only by the row of the GitHub release
 repository while it is not readable anonymously; `INFO` never affects the exit
-status and is not counted as a channel). Where the table is silent the probe decides
-as follows:
+status and is not counted as a channel). A row with several findings reports the
+worst, in the order `UNREADABLE`, `LAGS`, `RETIRED`, `MACOS`, `OK`, and names each
+in its detail. Where the table is silent the probe decides as follows:
 
 - A package repository (channels 4 to 7) counts each package at its highest
   version, because that is what a package manager installs, and reports `LAGS`
   when any package, not only `agent-harbor`, is not at the expected version, and
-  `RETIRED` while it still carries `agent-harbor-cli` (PKG-AREQ10).
+  `RETIRED` while it still carries `agent-harbor-cli` (PKG-AREQ10). The version it
+  reports is `agent-harbor`'s; `agent-harbor-cli` is reported whatever its version
+  and takes no part in the version comparison.
 - A `latest` alias on `downloads.agent-harbor.com` is current when its `etag`
   (else its `content-length`) equals that of the versioned file.
 - The Homebrew tap is reported as two lines: the latest release and the cask. A
-  formula `agent-harbor` in the tap is reported as `RETIRED` (PKG-AREQ10). The install script is current when its default macOS DMG alias is current.
+  formula `agent-harbor` in the tap is reported as a third line, `RETIRED`
+  (PKG-AREQ10); once `Formula/agent-harbor.rb` answers 404 there is no line for it,
+  and a formula that cannot be read for another reason is `UNREADABLE`. The install
+  script is current when its default macOS DMG alias is current.
 - The website is read through its download links: the `latest` aliases on
   `downloads.agent-harbor.com` (each is checked as channel 3 checks its alias,
   against the versioned file) and any GitHub `releases/latest` link (followed to
