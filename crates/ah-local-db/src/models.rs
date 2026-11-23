@@ -3339,6 +3339,25 @@ impl SessionStore {
             .await
             .map_err(|e| crate::Error::generic(e.to_string()))?;
         let mut tx = self.begin_operation().await?;
+        // A transaction that will write must write first
+        // (`specs/State-Persistence.md`, "Concurrency and Locking"). The
+        // placement lookup below reads before the row's `DELETE` writes, and a
+        // deferred SQLite transaction that reads first holds a read snapshot
+        // that any concurrent commit invalidates: promoting it to a writer
+        // then fails at once with `SQLITE_BUSY` / `SQLITE_BUSY_SNAPSHOT`, which
+        // no busy timeout waits out, and `DELETE /api/v1/sessions/{id}`
+        // answered 500. This no-op write takes the writer lock up front, so the
+        // delete waits its turn instead (on PostgreSQL it is the row lock that
+        // serializes the delete against a concurrent update of the session).
+        let lock_sql = portable_conn(
+            tx.as_mut(),
+            "UPDATE sessions SET status = status WHERE id = ? AND CAST(org_id AS TEXT) = ?",
+        );
+        sqlx::query(&lock_sql)
+            .bind(session_id)
+            .bind(self.tenant.org_id().as_str())
+            .execute(tx.as_mut())
+            .await?;
         crate::hosted_executor_assignments::end_session_in_tx(
             &mut tx,
             session_id,
