@@ -1870,6 +1870,14 @@ allowing users to see and change the active workspace context.
   - Each entry shows workspace initials (two-letter avatar), name, and repository count
   - The default workspace is sorted first, remaining sorted alphabetically
   - A "Create Workspace" option appears at the bottom of the list
+  - ☐ Each entry also shows two counters, the workspace's live issues and its
+    outstanding AREQs (operator, 2026-11-23: "In the workspace selector popup,
+    there should be counters showing the number of issues per workspace and the
+    number of outstanding/unimplemented AReqs. If I click these counters, I
+    should be taken to a page where I can browse them."). Clicking one opens
+    `/workspaces/:id/issues` or `/workspaces/:id/areqs`. What is counted, the
+    page and the endpoints: [Workspace-Index.md](Workspace-Index.md)
+    (WSIX-AREQ1 to WSIX-AREQ7)
 - Selecting a workspace switches the active context (task feed, sessions, etc.)
 - Single-workspace deployments show the workspace name without dropdown behavior
 
