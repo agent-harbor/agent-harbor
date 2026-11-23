@@ -2,12 +2,11 @@
  * Copyright 2026 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
  *
- * The pipeline line and its panels (feed-styles.md FST-B-20..22, round 4).
- * Tokens only, both themes. The line: 12.5 px mono on 22 px lines (the first
- * centred in the 24 px header), stages kept together while they fit, the
- * line wrapping between them. Stage and counter buttons reach 24 px through
- * vertical padding without changing the line box. Panels: one hairline
- * surface under the line, a notch under the control that opened it.
+ * The pipeline line and its stage panel (feed-styles.md FST-B-29, round 4).
+ * The line is production's RanCard PipelineCommandDisplay (its own classes);
+ * this file sets its size in the chat header (12.5 px mono on 22 px lines),
+ * keeps its first line clear of the header's meta, and styles the stage
+ * panel. Tokens only, both themes.
  */
 
 [data-feed-proto] {
@@ -22,8 +21,6 @@
   /* Not executed: muted, still ≥ 3:1 on the page. */
   --pl-skipped: color-mix(in oklab, var(--text-muted) 45%, var(--text-secondary));
   --pl-running: var(--brand-primary);
-  --pl-counter: oklch(0.8 0.08 300);
-  --pl-counter-bg: color-mix(in oklab, var(--pl-op) 12%, transparent);
   --pl-panel-bg: color-mix(in oklab, var(--text-primary) 4%, transparent);
   --pl-panel-edge: color-mix(in oklab, var(--text-primary) 13%, transparent);
   --pl-hover: color-mix(in oklab, var(--text-primary) 8%, transparent);
@@ -35,7 +32,6 @@
   --pl-string: oklch(0.5 0.12 65);
   --pl-path: oklch(0.45 0.1 275);
   --pl-var: oklch(0.5 0.16 345);
-  --pl-counter: oklch(0.46 0.15 300);
   --pl-skipped: color-mix(in oklab, var(--text-muted) 70%, var(--text-secondary));
   --pl-panel-bg: color-mix(in oklab, var(--text-primary) 3%, transparent);
   --pl-panel-edge: color-mix(in oklab, var(--text-primary) 15%, transparent);
@@ -47,92 +43,66 @@
 
 .pl {
   min-width: 0;
-  /* Continuation lines hang 2 ch in from the first stage. */
-  padding: 1px 0 1px 2ch;
-  text-indent: -2ch;
   font-family: var(--font-jetbrains-mono);
   font-size: 12.5px;
   line-height: 22px;
   /* Arguments follow the header's tone (FST-B-16 dims work rows at rest). */
   color: inherit;
-  white-space: normal;
-  overflow-wrap: normal;
-  word-break: normal;
 }
 
-.pl-prompt {
-  color: var(--text-secondary);
-  user-select: none;
+/* Production's line (RanCard PipelineCommandDisplay), inline in the header. */
+.pl > [data-testid='command-display'] {
+  align-items: flex-start;
 }
 
 /*
- * The line breaks ONLY before an operator: each stage with the operator
- * before it is one unbreakable unit; a stage wider than the column is cut
- * with an ellipsis (its full text in the tooltip). The first stage is capped
- * at the first line's room, so it never leaves `$` alone on its line.
- * Padding / negative margin give the unit a 24 px box on the 22 px line.
+ * The line breaks between stages first (FST-B-20: at operators): a stage
+ * with the operator before it keeps together while it fits; inside a stage
+ * wider than the column, between tokens only (no break after the hyphen of
+ * `-l`), and a token wider than the column still wraps inside.
  */
-.pl-seg {
+.pl [data-pipe-segment] {
   display: inline-block;
   max-width: 100%;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  text-indent: 0;
   vertical-align: top;
-  /* Room for the buttons' hover / focus boxes inside the clip, so focusing one never scrolls it. */
-  padding: 1px 2px;
-  margin: -1px -2px;
 }
 
-.pl-seg[data-first] {
+/* The first stage shares its line with the header's meta: it never leaves `$` alone. */
+.cr-line.pl-head .pl [data-pipe-segment='0'] {
   max-width: calc(100% - var(--pl-reserve, 0px));
 }
 
-.pl-stage,
-.pl-bytes {
-  display: inline;
-  margin: 0;
-  padding: 4px 2px;
-  border: 0;
-  border-radius: 4px;
-  font: inherit;
-  line-height: inherit;
-  text-align: start;
-  color: inherit;
-  background: transparent;
-  cursor: pointer;
-  -webkit-box-decoration-break: clone;
-  box-decoration-break: clone;
-  transition: background-color var(--fd-fade, 120ms) ease-out;
+/*
+ * Light theme: production's syntax hues (Tailwind 400s, tuned for dark) are
+ * too faint on white; the same hues one step darker, so the line stays
+ * production's at ≥ 4.5:1.
+ */
+:root.light [data-feed-proto] .pl .text-yellow-400 {
+  color: var(--pl-flag);
+}
+:root.light [data-feed-proto] .pl .text-green-400 {
+  color: var(--pl-string);
+}
+:root.light [data-feed-proto] .pl .text-blue-400 {
+  color: var(--pl-path);
+}
+:root.light [data-feed-proto] .pl :is(.text-orange-400, .text-pink-400) {
+  color: var(--pl-var);
+}
+:root.light [data-feed-proto] .pl .text-purple-400 {
+  color: oklch(0.5 0.17 300);
+}
+:root.light [data-feed-proto] .pl .text-cyan-400 {
+  color: var(--pl-running);
 }
 
-.pl-stage {
-  margin-inline: -2px;
+.pl [data-testid='command-display'] [data-token-type]:not([data-token-type='whitespace']) {
+  display: inline-block;
+  max-width: 100%;
+  overflow-wrap: anywhere;
 }
 
-.pl-stage:hover,
-.pl-bytes:hover {
-  background: var(--pl-hover);
-}
-
-.pl-stage[aria-expanded='true'],
-.pl-bytes[aria-expanded='true'] {
-  background: var(--pl-open);
-}
-
-.pl-stage:focus-visible,
-.pl-bytes:focus-visible {
-  outline: 2px solid var(--fd-focus, var(--brand-primary));
-  outline-offset: -1px;
-}
-
-.pl-stage:focus:not(:focus-visible),
-.pl-bytes:focus:not(:focus-visible) {
-  outline: none;
-}
-
-/* The command name: the stage's status (production's getStatusColor). */
+/* The command name: the stage's status (production's getStatusColor), for ShellLine / panels. */
 .pl-name {
   font-weight: 600;
   color: var(--text-primary);
@@ -151,20 +121,11 @@
   animation: pl-pulse 1.6s ease-in-out infinite;
 }
 
-/* Not executed: the whole stage recedes, its name struck through as a second cue. */
-.pl-stage[data-stage-status='skipped'] {
-  color: var(--pl-skipped);
-}
-
 [data-stage-status='skipped'] .pl-name {
   color: var(--pl-skipped);
   font-weight: 500;
   text-decoration: line-through;
   text-decoration-thickness: 1px;
-}
-
-.pl-stage[data-stage-status='skipped'] span {
-  color: var(--pl-skipped);
 }
 
 @keyframes pl-pulse {
@@ -203,75 +164,7 @@
   font-style: italic;
 }
 
-/* `|1.2K|`: the pipe doubled around its bytes (the TUI PRD's grammar). */
-.pl-bytes {
-  padding-inline: 1px;
-  color: var(--pl-op);
-  white-space: nowrap;
-}
-
-.pl-bytes-bar {
-  font-weight: 600;
-}
-
-.pl-bytes-n {
-  margin: 0 1px;
-  padding: 1px 4px;
-  border-radius: 4px;
-  font-size: 11px;
-  font-weight: 500;
-  font-variant-numeric: tabular-nums;
-  color: var(--pl-counter);
-  background: var(--pl-counter-bg);
-}
-
-.pl-bytes:hover .pl-bytes-n,
-.pl-bytes[aria-expanded='true'] .pl-bytes-n {
-  color: var(--text-primary);
-  background: color-mix(in oklab, var(--pl-op) 24%, transparent);
-}
-
-.pl-bytes[data-pipe-binary] .pl-bytes-n {
-  box-shadow: inset 0 0 0 1px color-mix(in oklab, var(--pl-op) 40%, transparent);
-}
-
-/* The result in words (FEED-1): UI font, status colour. */
-.pl-note {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  margin-left: 6px;
-  text-indent: 0;
-  font-family: var(--font-manrope, inherit);
-  font-size: 12px;
-  font-weight: 600;
-  white-space: nowrap;
-  vertical-align: top;
-}
-
-.pl-note-part {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-}
-
-/* FEED-1 in words: failures in the error colour (a group's "1 failed"), skips muted. */
-.pl-note-part[data-tone='fail'] {
-  color: var(--status-error);
-}
-.pl-note-part[data-tone='muted'] {
-  color: var(--text-secondary);
-  font-weight: 500;
-}
-.pl-note-part[data-tone='running'] {
-  color: var(--pl-running);
-}
-
-.pl-note-sep {
-  color: var(--text-secondary);
-  font-weight: 400;
-}
-
+/* The running dot of the stage panel's chip. */
 .pl-note-dot {
   width: 6px;
   height: 6px;
@@ -285,10 +178,6 @@
   [data-stage-status='running'] .pl-name,
   .pl-note-dot {
     animation: none;
-  }
-  .pl-stage,
-  .pl-bytes {
-    transition: none;
   }
 }
 
@@ -377,8 +266,7 @@
 }
 
 .pl-close:focus-visible,
-.pl-link:focus-visible,
-.pl-hex-scroll:focus-visible {
+.pl-link:focus-visible {
   outline: 2px solid var(--fd-focus, var(--brand-primary));
   outline-offset: 1px;
 }
@@ -435,88 +323,12 @@
 .pl-chip[data-stage-status='skipped'] {
   color: var(--pl-skipped);
 }
-.pl-chip[data-kind] {
-  color: var(--pl-counter);
-  background: var(--pl-counter-bg);
-}
 
-/* The bytes: text with line numbers (CodeLines) or the hex dump. */
-.pl-code,
-.pl-hex {
-  margin: 0 1px;
-  padding: 6px 0;
-  border-top: 1px solid var(--pl-panel-edge);
-}
-
+/* The stage's output: text with line numbers (CodeLines). */
 .pl-code {
-  padding-left: 4px;
-}
-
-.pl-hex {
-  font-family: var(--font-jetbrains-mono);
-  font-size: 12.5px;
-  line-height: 18px;
-}
-
-.pl-hex-scroll {
-  max-height: 360px;
-  overflow: auto;
-  padding: 0 12px;
-  scrollbar-width: thin;
-}
-
-/* The narrow layout (8 bytes a line) at the 11 px floor, so offset, hex and ASCII fit. */
-.pl-hex[data-per-line='8'] {
-  font-size: 11px;
-  line-height: 16px;
-}
-
-.pl-hex[data-per-line='8'] .pl-hex-scroll {
-  padding: 0 8px;
-}
-
-.pl-hex[data-per-line='8'] .pl-hex-line {
-  gap: 1.5ch;
-}
-
-.pl-hex-line {
-  display: flex;
-  gap: 2ch;
-  width: max-content;
-  white-space: pre;
-}
-
-.pl-hex-repeat {
-  padding-left: 0.5ch;
-  color: var(--text-secondary);
-}
-
-.pl-hex-off {
-  color: var(--text-secondary);
-  font-variant-numeric: tabular-nums;
-  user-select: none;
-}
-
-.pl-hex-ascii {
-  color: var(--text-secondary);
-}
-
-.pl-hex-edge {
-  color: var(--pl-skipped);
-}
-
-/* Byte classes, in the hex and the ASCII column alike. */
-.pl-hx-0 {
-  color: var(--pl-skipped);
-}
-.pl-hx-p {
-  color: var(--text-primary);
-}
-.pl-hx-c {
-  color: var(--pl-flag);
-}
-.pl-hx-h {
-  color: var(--pl-string);
+  margin: 0 1px;
+  padding: 6px 0 6px 4px;
+  border-top: 1px solid var(--pl-panel-edge);
 }
 
 .pl-more {
@@ -581,25 +393,11 @@
   min-width: 0;
 }
 
-.cr-line.pl-head > .pl::before {
+.cr-line.pl-head > .pl > [data-testid='command-display'] > div:first-child::before {
   content: '';
   float: right;
   width: var(--pl-reserve, 0px);
   height: 22px;
-}
-
-/* The character-width probe of the hex dump (Bytes in PipelineLine.tsx). */
-.pl-hex-probe {
-  position: absolute;
-  visibility: hidden;
-  font-family: var(--font-jetbrains-mono);
-  font-size: 12.5px;
-  white-space: pre;
-}
-
-.pl-bytes-box {
-  position: relative;
-  min-width: 0;
 }
 
 /* The result in the row's meta slot (Chat.tsx Detail parts, pipelineMeta). */

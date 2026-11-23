@@ -28,6 +28,7 @@ import {
   ActivityTimeline,
   type ReadOnlyActivityTimelineProps,
 } from '../../../components/task-details/ActivityTimeline';
+import { ChatSticky } from './ChatSticky';
 import { ITEMS_VERBOSITY_FOR_STYLE, VERBOSITY_FOR_STYLE, type GuiStyle } from './gui-style';
 import { MarkVariantContext, type MarkVariant } from './marks';
 import { toFeedItems } from './model';
@@ -67,6 +68,11 @@ function PrototypeFeed(props: InPageFeedProps) {
   );
   const key = () =>
     `${props.feedStyle}|${props.recording}|${verbosity()}|${props.markVariant}|${props.guiStyle ?? ''}`;
+  // A fresh expansion per rendered feed (the key); ChatSticky opens rows through it.
+  const expansion = createMemo(() => {
+    key();
+    return createExpansion();
+  });
   // Open in RAW LLM (FST-B-12): the page's own jump (its view switch and
   // exchange selection). A synthetic exchange id may not be among the page
   // fixture's exchanges, so the call is also recorded on the scroller
@@ -110,6 +116,15 @@ function PrototypeFeed(props: InPageFeedProps) {
         if (event.deltaY < 0) following = false;
       }}
     >
+      {/* FST-B-30: the human message in effect, stuck to the top (chat only). */}
+      <Show when={props.feedStyle === 'chat'}>
+        <ChatSticky
+          scroller={() => scroller}
+          items={items()}
+          expansion={expansion}
+          onJump={() => (following = false)}
+        />
+      </Show>
       <div
         ref={content}
         class="flex flex-col"
@@ -125,13 +140,13 @@ function PrototypeFeed(props: InPageFeedProps) {
         <MarkVariantContext.Provider value={props.markVariant}>
           <Show when={key()} keyed>
             {_ => {
-              const expansion = createExpansion();
+              const rowExpansion = expansion();
               return (
                 <Dynamic
                   component={FEED_STYLES[props.feedStyle].render}
                   items={items()}
                   verbosity={verbosity()}
-                  expansion={expansion}
+                  expansion={rowExpansion}
                   source={recording()}
                   onOpenInRawLlm={props.timeline.onOpenInRawLlm}
                   onOpenExchange={openExchange}

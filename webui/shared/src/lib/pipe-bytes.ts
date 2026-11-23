@@ -2,7 +2,8 @@
  * Copyright 2026 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
  *
- * The bytes on a pipe (feed-styles.md FST-B-20/22): the inline counter's
+ * The bytes on a pipe (Agent-Activity-TUI-PRD "Pipeline Byte Indicators" and
+ * "Output Inspection Modal"; feed-styles.md FST-B-20/22): the inline counter's
  * label (`213B`, `1.2K`, `3.4M`, the TUI PRD's unified command display), its
  * tooltip facts, and what a click on it shows — text when the bytes decode
  * as UTF-8 with no control characters other than tab, newline, carriage

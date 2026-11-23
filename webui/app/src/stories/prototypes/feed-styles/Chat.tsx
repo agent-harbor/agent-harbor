@@ -11,13 +11,12 @@
  * violet; FST-B-3). System rows are centred dividers (FST-B-5). The look is
  * set by Chat.css (type scale, surfaces, rail); this file is structure.
  *
- * Round 3:
- *  - The rail (FST-B-8, FST-21..23): every row ends in the same three
- *    columns — disclosure, time, mark — so times and marks line up down the
- *    column. Prose rows float it (their first line gives way, the rest run
- *    the full measure); line rows end in it; bubbles carry it inside. The
- *    newest entry's time is always shown, the others on hover / focus, in
- *    a slot that exists at rest (0 px shift).
+ * Round 3 (amended by round 4, FST-B-13/27/28):
+ *  - The rail: every row ends in the avatar column (24 px), the text column
+ *    runs to 12 px from it. Times reserve no width: an overlay in that right
+ *    zone (first line, or under the avatar), the newest entry's always
+ *    shown, the others on hover / focus (0 px shift). Open in RAW LLM is in
+ *    the row's context menu only.
  *  - The ladder (FST-24..26, FST-B-9): the rail's disclosure steps every
  *    row rest → open → details → raw (a click on a work line's header does
  *    the same). An open work line becomes one contained surface inside the
@@ -33,13 +32,7 @@ import { For, Match, Show, Switch, createMemo, createSignal, type JSX } from 'so
 
 import { Markdown } from '../../../components/markdown/Markdown';
 import './Chat.css';
-import {
-  RowActions,
-  RowMenu,
-  createToast,
-  type ChatActionsApi,
-  type RowMenuState,
-} from './ChatActions';
+import { RowMenu, createToast, type ChatActionsApi, type RowMenuState } from './ChatActions';
 import {
   exchangeIdOf,
   exchangeIndex,
@@ -69,7 +62,7 @@ import { shownLines, type Expansion } from './useExpansion';
 interface Ctx {
   /** FST-9 in a turn: the mark on the turn's first entry and on a model change only. */
   marked: (item: FeedItem) => boolean;
-  /** The first entry of an agent turn (a stronger first line). */
+  /** The first entry of an agent turn (`data-turn-start`; no weight change, FST-B-31). */
   turnStart: (item: FeedItem) => boolean;
   /** Every item by id (the folded answers, FST-B-4). */
   byId: Map<string, FeedItem>;
@@ -221,8 +214,10 @@ function Mark(props: { item: FeedItem }) {
 }
 
 /**
- * The rail (FST-B-8): the disclosure (FST-24; on hover / focus / when open),
- * the time (FST-21/22) and the mark, in fixed columns.
+ * The rail (FST-B-13, FST-B-28): the avatar column only. The time
+ * (FST-21/22) is an overlay that reserves no width: it sits in the right
+ * zone (the text-to-avatar gap + the avatar column), on the first line when
+ * the row has no avatar, under the avatar when it has one (`data-marked`).
  */
 function Rail(props: {
   item: FeedItem;
@@ -233,10 +228,9 @@ function Rail(props: {
 }) {
   const marked = () => props.ctx.marked(props.item) && !props.noMark;
   return (
-    <div class="cr-rail" data-at={props.at}>
-      <RowActions item={props.item} api={props.ctx.actions} />
+    <div class="cr-rail" data-at={props.at} data-marked={marked() ? '' : undefined}>
       <span class="cr-time">
-        <FeedTime item={props.item} newest={props.item.id === props.ctx.newestId} />
+        <FeedTime item={props.item} newest={props.item.id === props.ctx.newestId} short />
       </span>
       <span class="cr-corner" data-avatar-slot>
         <Show when={marked()}>
@@ -600,7 +594,7 @@ function Row(props: RowProps) {
       data-group-kinds={groupKindsOf(item())?.join(',')}
       data-executive={executiveOf(item()) ? '' : undefined}
       data-work={strip() ? '' : undefined}
-      tabindex={canOpen(item(), props.ctx) || props.ctx.actions.exchangeOf(item()) ? undefined : 0}
+      tabindex={canOpen(item(), props.ctx) ? undefined : 0}
       class="cr"
       style={{
         'margin-top': `${props.gap - insideGap()}px`,
@@ -611,7 +605,21 @@ function Row(props: RowProps) {
         if ((event.target as HTMLElement).closest('[data-feed-row]') !== event.currentTarget)
           return;
         event.preventDefault();
-        props.ctx.actions.openMenu(item(), event.clientX + 220, event.clientY);
+        // A keyboard-raised menu (no pointer position) opens at the row's top right.
+        if (event.clientX === 0 && event.clientY === 0) {
+          const r = event.currentTarget.getBoundingClientRect();
+          props.ctx.actions.openMenu(item(), r.right, r.top + 24);
+        } else props.ctx.actions.openMenu(item(), event.clientX + 220, event.clientY);
+      }}
+      onKeyDown={event => {
+        // FST-B-27 / FEED-47: the context-menu key and Shift+F10 on a focused entry.
+        if (event.key !== 'ContextMenu' && !(event.key === 'F10' && event.shiftKey)) return;
+        if (!props.ctx.actions.exchangeOf(item())) return;
+        if ((event.target as HTMLElement).closest('[data-feed-row]') !== event.currentTarget)
+          return;
+        event.preventDefault();
+        const r = event.currentTarget.getBoundingClientRect();
+        props.ctx.actions.openMenu(item(), r.right, r.top + 24, event.target as HTMLElement);
       }}
     >
       <Show when={strip()} fallback={<RowBody item={item()} ctx={props.ctx} />}>
@@ -862,8 +870,8 @@ function CommandRow(props: { item: FeedItem; ctx: Ctx }) {
     output().lines.length === 0 && item().detail && !/exit code/i.test(item().detail)
       ? item().detail
       : '';
-  /** FST-B-20..22 (PIPE): a pipeline is production's one line; stage / pipe panels under it. */
-  const pipeLine = () => item().pipeline !== undefined && !multiline();
+  /** FST-B-29 (PIPE): a pipeline is production's line (multi-line as written); a stage panel under it. */
+  const pipeLine = () => item().pipeline !== undefined;
   const pipePanel = createPipelinePanel();
   return (
     <div class="cr-card">
@@ -895,7 +903,7 @@ function CommandRow(props: { item: FeedItem; ctx: Ctx }) {
       >
         <span class="cr-verb cr-mono">$</span>
         <Show
-          when={item().pipeline && !multiline()}
+          when={pipeLine()}
           fallback={
             // A plain command in the pipeline line's grammar (highlighted, its
             // name in the status colour), cut with an ellipsis at the end.
@@ -913,7 +921,7 @@ function CommandRow(props: { item: FeedItem; ctx: Ctx }) {
       <Show when={pipeLine()}>
         <PipelinePanel item={item()} panel={pipePanel} />
       </Show>
-      <Show when={multiline() && open()}>
+      <Show when={multiline() && open() && !pipeLine()}>
         <pre
           class="cr-mono pl-5 whitespace-pre-wrap text-primary"
           style={{ 'line-height': '18px', 'overflow-wrap': 'anywhere' }}
@@ -921,7 +929,7 @@ function CommandRow(props: { item: FeedItem; ctx: Ctx }) {
           {command().split('\n').slice(1).join('\n')}
         </pre>
       </Show>
-      {/* PIPE: a stage / pipe panel replaces the entry's output preview while open. */}
+      {/* PIPE: a stage panel replaces the entry's output preview while open. */}
       <Show when={!(pipeLine() && pipePanel.panel())}>
         <Show
           when={output().lines.length > 0}
@@ -1172,10 +1180,10 @@ function AnswerReply(props: { question: FeedItem; ctx: Ctx }) {
           </span>
         </div>
         <span class="cr-fill" />
-        <span class="cr-rail cr-reply-rail">
+        <span class="cr-rail cr-reply-rail" data-marked={who() ? '' : undefined}>
           <span class="cr-time">
             <Show when={answer()}>
-              {a => <FeedTime item={a()} newest={a().id === props.ctx.newestId} />}
+              {a => <FeedTime item={a()} newest={a().id === props.ctx.newestId} short />}
             </Show>
           </span>
           <span class="cr-corner">
@@ -1528,25 +1536,6 @@ export function ChatFeed(props: FeedRendererProps) {
     }
     return { marks, starts };
   });
-  /**
-   * FST-B-12 / FEED-46: one row at a time shows its actions — the innermost
-   * row under the pointer or holding focus marks its OWN rail `data-hot`
-   * (CSS cannot tell a row's own rail from a nested row's).
-   */
-  let hotRow: HTMLElement | null = null;
-  let hot: HTMLElement[] = [];
-  const markHot = (target: EventTarget | null) => {
-    const row = target instanceof Element ? target.closest<HTMLElement>('[data-feed-row]') : null;
-    if (row === hotRow) return;
-    hotRow = row;
-    for (const rail of hot) rail.removeAttribute('data-hot');
-    hot = row
-      ? [...row.querySelectorAll<HTMLElement>('.cr-rail')].filter(
-          r => r.closest('[data-feed-row]') === row,
-        )
-      : [];
-    for (const rail of hot) rail.setAttribute('data-hot', '');
-  };
   const topLevel = createMemo(() => new Set(rows().map(item => item.id)));
   const ctx: Ctx = {
     marked: item => (topLevel().has(item.id) ? turns().marks.has(item.id) : item.showMark),
@@ -1573,14 +1562,7 @@ export function ChatFeed(props: FeedRendererProps) {
     actions,
   };
   return (
-    <div
-      class="cr-feed"
-      data-testid="proto-chat-feed"
-      data-gui-style={guiStyle() ?? 'compact'}
-      onPointerOver={event => markHot(event.target)}
-      onPointerLeave={() => markHot(null)}
-      onFocusIn={event => markHot(event.target)}
-    >
+    <div class="cr-feed" data-testid="proto-chat-feed" data-gui-style={guiStyle() ?? 'compact'}>
       <RowList items={rows()} ctx={ctx} />
       <RowMenu state={menu()} onClose={() => setMenu(undefined)} />
       <toast.Toast />

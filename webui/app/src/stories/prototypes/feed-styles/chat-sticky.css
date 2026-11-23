@@ -1,0 +1,135 @@
+/*
+ * Copyright 2026 Schelling Point Labs Inc
+ * SPDX-License-Identifier: AGPL-3.0-only
+ *
+ * FST-B-30: the human message in effect, stuck to the top of the chat
+ * feed's scroll area (ChatSticky.tsx). A zero-height sticky anchor holds an
+ * absolutely placed 32 px band: an opaque strip of the feed's surface with
+ * the collapsed bubble inside (28 px, inset like the question rows above,
+ * its author's 8 % tint and 32 % edge over the surface), aligned with the
+ * feed's text column. Tokens only.
+ */
+
+.cs-anchor {
+  position: sticky;
+  top: 0;
+  z-index: 6;
+  height: 0;
+}
+
+.cs-bar {
+  position: absolute;
+  top: 0;
+  /* The band spans the scroller; the bubble (::before) the feed's 12 px column. */
+  left: 0;
+  right: 0;
+  height: 32px;
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 2px 20px;
+  border: 0;
+  background: var(--surface-section);
+  color: var(--text-primary);
+  font: inherit;
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+  animation: cs-in var(--fd-fade, 120ms) ease-out;
+}
+
+/* The collapsed bubble: the band minus 2 px above and below. */
+.cs-bar::before {
+  content: '';
+  position: absolute;
+  inset: 2px 12px;
+  border-radius: 8px;
+  background: color-mix(in oklch, var(--cr-author) 8%, var(--surface-section));
+  border: 1px solid color-mix(in oklch, var(--cr-author) 32%, transparent);
+  box-shadow: 0 2px 6px -2px color-mix(in oklch, var(--surface-page) 70%, transparent);
+  transition: background-color var(--fd-fade, 120ms) ease-out;
+}
+
+.cs-bar:hover::before {
+  background: color-mix(in oklch, var(--cr-author) 14%, var(--surface-section));
+}
+
+.cs-bar:focus-visible {
+  outline: none;
+}
+
+.cs-bar:focus-visible::before {
+  outline: 2px solid var(--fd-focus, var(--cr-author));
+  outline-offset: 1px;
+}
+
+.cs-bar > * {
+  position: relative;
+}
+
+.cs-bar[data-leaving] {
+  pointer-events: none;
+  animation: cs-out var(--fd-fade, 120ms) ease-out forwards;
+}
+
+.cs-mark {
+  display: inline-flex;
+  flex: none;
+  margin-left: 2px;
+}
+
+.cs-name {
+  flex: none;
+  max-width: 30%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--cr-author);
+}
+
+.cs-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-primary);
+}
+
+.cs-time {
+  flex: none;
+  margin-right: 2px;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-secondary);
+}
+
+@keyframes cs-in {
+  from {
+    opacity: 0;
+  }
+}
+
+@keyframes cs-out {
+  to {
+    opacity: 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cs-bar,
+  .cs-bar[data-leaving] {
+    animation: none;
+  }
+
+  .cs-bar[data-leaving] {
+    display: none;
+  }
+
+  .cs-bar::before {
+    transition: none;
+  }
+}

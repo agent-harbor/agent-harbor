@@ -24,6 +24,7 @@
 import { Show, createEffect, createSignal, on } from 'solid-js';
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
 
+import type { FeedbackResponseItem } from '@agent-harbor/rest-client';
 import type { Verbosity } from '@agent-harbor/webui-shared/lib/activity-presentation';
 
 import type { ReadOnlyActivityTimelineProps } from '../../../components/task-details/ActivityTimeline';
@@ -32,6 +33,7 @@ import {
   GuiChoiceTriggerOverrideContext,
 } from '../../../components/task-details/activity-feed-override';
 import { recordedTaskDetailsFixture } from '../../pages/recorded-task-details';
+import type { TaskDetailsFixture } from '../../pages/task-details-mock-services';
 import { page } from '../../pages/task-details-page';
 import { GUI_STYLE_IDS, GUI_STYLES, type GuiStyle } from './gui-style';
 import { guiStyleTrigger } from './GuiStyleControl';
@@ -71,12 +73,38 @@ function InPageStory(props: InPageArgs) {
       <Show when={`${props.recording}|${chat()}`} keyed>
         {_ => (
           <GuiChoiceTriggerOverrideContext.Provider value={chat() ? trigger : undefined}>
-            {page(recordedTaskDetailsFixture(PAGE_FIXTURES[props.recording], 'activity'))}
+            {page(pageFixture(props.recording, chat()))}
           </GuiChoiceTriggerOverrideContext.Provider>
         )}
       </Show>
     </ActivityFeedOverrideContext.Provider>
   );
+}
+
+/**
+ * The page's fixture. In the chat stories of `authors-and-models` the page
+ * also has the session's open question (the synthetic `fx-q-release`) as an
+ * outstanding feedback request, so its row is pinned at the top of the
+ * centre column (TDP-AREQ22) above the sticky user message (FST-B-30).
+ */
+function pageFixture(recording: RecordingId, chat: boolean): TaskDetailsFixture {
+  const fixture = recordedTaskDetailsFixture(PAGE_FIXTURES[recording], 'activity');
+  if (!chat || recording !== 'authors-and-models') return fixture;
+  const feedback = [
+    {
+      id: 'fx-q-release',
+      taskId: fixture.taskId,
+      sessionId: fixture.session.id,
+      type: 'options',
+      question: 'Tag v0.4.0 now, or wait for the next batch of changes?',
+      options: [
+        { id: 'tag', label: 'Tag v0.4.0 now' },
+        { id: 'wait', label: 'Wait for the next batch' },
+      ],
+      status: 'pending',
+    },
+  ] as FeedbackResponseItem[];
+  return { ...fixture, feedback };
 }
 
 const meta = {

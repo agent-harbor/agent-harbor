@@ -2,11 +2,12 @@
  * Copyright 2026 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
  *
- * The chat style's row actions (feed-styles.md FST-B-12, FEED-46/47): a
- * quiet hover / focus toolbar with "Open in RAW LLM" (`data-fd-raw-llm`)
- * and `⋯` (the row's context menu, also on right click), the menu itself
- * on the shared popup surface, and the prototype's toast standing in for
- * the jump to RAW LLM ("Would open exchange <id> in RAW LLM").
+ * The chat style's row actions (feed-styles.md FST-B-12, FST-B-27,
+ * FEED-47): no hover toolbar — the row's context menu (right click, or the
+ * context-menu key / Shift+F10 on a focused entry) on the shared popup
+ * surface offers "Open in RAW LLM" (`data-fd-raw-llm` on that item), and
+ * the prototype's toast stands in for the jump to RAW LLM ("Would open
+ * exchange <id> in RAW LLM").
  */
 
 import { For, Show, createSignal, onCleanup, onMount } from 'solid-js';
@@ -61,55 +62,6 @@ export const RawLlmIcon = () => (
   </svg>
 );
 
-const Dots = () => (
-  <svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true" fill="currentColor">
-    <circle cx="3.5" cy="8" r="1.3" />
-    <circle cx="8" cy="8" r="1.3" />
-    <circle cx="12.5" cy="8" r="1.3" />
-  </svg>
-);
-
-/** The hover / focus toolbar of a row (absolute; no layout of its own). */
-export function RowActions(props: { item: FeedItem; api: ChatActionsApi; class?: string }) {
-  const exchange = () => props.api.exchangeOf(props.item);
-  return (
-    <Show when={exchange()}>
-      {id => (
-        <span class={`cr-actions${props.class ? ` ${props.class}` : ''}`}>
-          <button
-            type="button"
-            class="cr-action"
-            data-fd-raw-llm={id()}
-            aria-label={`Open in RAW LLM (exchange ${id()})`}
-            title={`Open in RAW LLM${props.item.timeLabel ? ` · ${props.item.timeLabel}` : ''}`}
-            onClick={event => {
-              event.stopPropagation();
-              props.api.openExchange(id());
-            }}
-          >
-            <RawLlmIcon />
-          </button>
-          <button
-            type="button"
-            class="cr-action"
-            data-fd-menu
-            aria-haspopup="menu"
-            aria-label="More actions"
-            title="More actions"
-            onClick={event => {
-              event.stopPropagation();
-              const r = (event.currentTarget as HTMLElement).getBoundingClientRect();
-              props.api.openMenu(props.item, r.right, r.bottom + 4, event.currentTarget);
-            }}
-          >
-            <Dots />
-          </button>
-        </span>
-      )}
-    </Show>
-  );
-}
-
 /** The row context menu (one at a time), on the popup surface. */
 export function RowMenu(props: { state: RowMenuState | undefined; onClose: () => void }) {
   let menu: HTMLDivElement | undefined;
@@ -163,7 +115,7 @@ export function RowMenu(props: { state: RowMenuState | undefined; onClose: () =>
                   type="button"
                   role="menuitem"
                   class="cr-menu-item"
-                  data-fd-raw-llm-item={entry.rawLlm ? '' : undefined}
+                  data-fd-raw-llm={entry.rawLlm ? (entry.hint ?? '') : undefined}
                   onClick={() => {
                     close();
                     entry.run();

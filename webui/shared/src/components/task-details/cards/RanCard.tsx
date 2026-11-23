@@ -24,7 +24,7 @@
  * - Typography: Manrope for UI, JetBrains Mono for code
  */
 
-import { createSignal, For, Show, type JSX } from 'solid-js';
+import { createMemo, createSignal, For, Show, type JSX } from 'solid-js';
 
 import { ActivityCard } from '../ActivityCard.js';
 import { OutputInspectionModal, type OutputLine } from '../OutputInspectionModal.js';
@@ -53,7 +53,26 @@ export interface PipelineStage {
   outputBytes: number;
   /** Whether this stage was skipped due to prior failure */
   skipped: boolean;
+  /**
+   * The operator before this stage (`null` for the first). When the stages
+   * after the first all carry one, the command line is drawn from the stages
+   * (so `&&`, `||` and `;` chains keep their operators) instead of splitting
+   * the command on `|`. Optional, additive.
+   */
+  op?: PipelineOperator | null;
+  /** Overrides the status derived from `exitCode` / `skipped` (`unknown`: not reported). */
+  status?: PipelineStageStatus;
+  /** Lines this stage wrote (the byte counter's tooltip). */
+  outputLines?: number;
+  /** What this stage wrote is binary (the counter carries `data-pipe-binary`). */
+  outputBinary?: boolean;
 }
+
+/** A shell operator between two stages. */
+export type PipelineOperator = '|' | '&&' | '||' | ';';
+
+/** A stage's status as the command line colours its command name. */
+export type PipelineStageStatus = 'success' | 'failure' | 'skipped' | 'running' | 'unknown';
 
 /**
  * Props for the RanCard component.
@@ -133,24 +152,62 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)}MB`;
 }
 
-/**
- * Gets the status color class based on exit code.
- *
- * @param exitCode - The exit code (null for skipped/running)
- * @param skipped - Whether the command was skipped
- * @returns Tailwind color class
- */
-function getStatusColor(exitCode: number | null, skipped = false): string {
-  if (skipped) {
-    return 'text-muted';
+/** Status → the command name's colour class (the running pulse stops under reduced motion). */
+const STATUS_CLASS: Record<PipelineStageStatus, string> = {
+  success: 'text-status-success',
+  failure: 'text-status-error',
+  skipped: 'text-muted',
+  running: 'text-cyan-400 animate-pulse motion-reduce:animate-none',
+  unknown: 'text-primary',
+};
+
+/** Status → the `data-stage-status` value on a command name. */
+const STATUS_ATTR: Record<PipelineStageStatus, string> = {
+  success: 'ok',
+  failure: 'failed',
+  skipped: 'skipped',
+  running: 'running',
+  unknown: 'unknown',
+};
+
+/** A stage's status: its own `status`, else from `skipped` / `exitCode`. */
+function stageStatus(stage: PipelineStage): PipelineStageStatus {
+  if (stage.status) return stage.status;
+  if (stage.skipped) return 'skipped';
+  if (stage.exitCode === null) return 'running';
+  return stage.exitCode === 0 ? 'success' : 'failure';
+}
+
+/** A stage's status in words (the command name's accessible name and tooltip). */
+function stageWords(stage: PipelineStage): string {
+  switch (stageStatus(stage)) {
+    case 'success':
+      return 'exit 0';
+    case 'failure':
+      return `exit ${stage.exitCode ?? '?'}`;
+    case 'skipped':
+      return 'not executed';
+    case 'running':
+      return 'running';
+    default:
+      return 'status not reported';
   }
-  if (exitCode === null) {
-    return 'text-cyan-400 animate-pulse';
-  }
-  if (exitCode === 0) {
-    return 'text-status-success';
-  }
-  return 'text-status-error';
+}
+
+/** The byte counter's tooltip: bytes, estimated tokens and lines (TUI PRD). */
+function pipeTooltip(stage: PipelineStage): string {
+  const n = stage.outputBytes;
+  return [
+    `${n.toLocaleString('en-US')} bytes`,
+    `~${Math.ceil(n / 4).toLocaleString('en-US')} tokens`,
+    stage.outputBinary
+      ? 'binary'
+      : stage.outputLines !== undefined
+        ? `${stage.outputLines.toLocaleString('en-US')} line${stage.outputLines === 1 ? '' : 's'}`
+        : '',
+  ]
+    .filter(Boolean)
+    .join(' · ');
 }
 
 /**
@@ -182,13 +239,19 @@ function isStderrLine(line: string): boolean {
 
 /**
  * Renders tokens for a single command segment, overriding the color of the
- * command name token with a status-based color.
+ * command name token with a status-based color. With `nameButton`, the
+ * command name is a button (it opens that stage's details).
  */
-function renderSegmentTokens(tokens: Token[], statusColor: string): JSX.Element {
+function renderSegmentTokens(
+  tokens: Token[],
+  statusColor: string,
+  nameButton?: (name: string) => JSX.Element,
+): JSX.Element {
   return (
     <>
       {tokens.map(token => {
         if (token.type === 'command') {
+          if (nameButton) return nameButton(token.value);
           return (
             <span class={`${statusColor} font-semibold`} data-token-type="command">
               {token.value}
@@ -202,35 +265,217 @@ function renderSegmentTokens(tokens: Token[], statusColor: string): JSX.Element 
   );
 }
 
-/**
- * Unified command display that merges pipeline visualization, syntax
- * highlighting, and exit status into a single line.
- *
- * - Pipeline commands: each command name colored by its stage status,
- *   pipe symbols annotated with byte-count indicators.
- * - Simple commands: command name colored by overall exit code.
- * - Running state: pulsing dot before the prompt.
- * - Stop button inlined after the command.
- */
-function PipelineCommandDisplay(props: {
+/** Props of the unified command line (RanCard's, exported for other feeds). */
+export interface PipelineCommandDisplayProps {
   command: string;
   pipelineStages?: PipelineStage[];
   exitCode?: number;
   isRunning?: boolean;
   onStop?: () => void;
-}): JSX.Element {
+  /** Makes each command name a button: called with its stage index. */
+  onCommandClick?: (stageIndex: number) => void;
+  /**
+   * Makes each byte counter a button: called with the index of the stage
+   * whose output flowed through that pipe.
+   */
+  onBytesClick?: (stageIndex: number) => void;
+  /** The stage whose details are open (its command name is `aria-expanded`). */
+  expandedStage?: number | null | undefined;
+  /** `card` (default): RanCard's boxed line. `inline`: no box, for a feed row's header. */
+  variant?: 'card' | 'inline';
+  /** Draw the `$` prompt (default true). */
+  prompt?: boolean;
+  /** Extra classes on the root. */
+  class?: string;
+}
+
+/** Shared classes of the line's buttons: a 24 px target that does not grow the line box. */
+const LINE_BUTTON =
+  'inline-block -my-[3px] py-[3px] rounded-sm cursor-pointer focus-visible:outline focus-visible:outline-2 focus-visible:outline-brand-primary';
+
+/**
+ * Unified command display that merges pipeline visualization, syntax
+ * highlighting, and exit status into a single line (Agent-Activity-TUI-PRD
+ * "Unified Command Display"):
+ *
+ * - Pipeline commands: each command name colored by its stage status,
+ *   the bytes that flowed through each pipe inline between doubled pipes
+ *   (`cmd1 |1.2KB| cmd2`; tooltip: bytes, tokens, lines).
+ * - Simple commands: command name colored by overall exit code.
+ * - Running state: pulsing dot before the prompt.
+ * - Stop button inlined after the command.
+ * - Optional: command names and counters as buttons (`onCommandClick`,
+ *   `onBytesClick`), `&&` / `||` / `;` chains drawn from the stages' `op`,
+ *   multi-line commands kept as written.
+ */
+export function PipelineCommandDisplay(props: PipelineCommandDisplayProps): JSX.Element {
+  const stages = () => props.pipelineStages ?? [];
+  /** The stages carry their operators: draw the line from them (chains, multi-line). */
+  const fromStages = () => stages().length > 1 && stages().every((s, i) => i === 0 || !!s.op);
+  /** The command as written around the stages: the text before each stage, and after the last. */
+  const layout = createMemo(() => {
+    if (!fromStages()) return null;
+    const gaps: string[] = [];
+    let at = 0;
+    for (const [i, stage] of stages().entries()) {
+      const pos = props.command.indexOf(stage.command, at);
+      if (pos < 0) {
+        // Not found as written: join the stages with their operators.
+        return {
+          gaps: stages().map((s, k) => (k === 0 ? '' : ` ${s.op} `)),
+          tail: '',
+        };
+      }
+      gaps[i] = props.command.slice(at, pos);
+      at = pos + stage.command.length;
+    }
+    return { gaps, tail: props.command.slice(at) };
+  });
+
+  const nameButton = (i: number) => {
+    const stage = stages()[i];
+    if (!props.onCommandClick || !stage) return undefined;
+    const status = stageStatus(stage);
+    return (name: string) => (
+      <button
+        type="button"
+        class={`${STATUS_CLASS[status]} font-semibold ${LINE_BUTTON} px-0.5 -mx-0.5 hover:bg-surface-hover ${
+          status === 'skipped' ? 'line-through decoration-1' : ''
+        } ${props.expandedStage === i ? 'bg-surface-hover' : ''}`}
+        data-token-type="command"
+        data-pipe-stage={i}
+        data-stage-status={STATUS_ATTR[status]}
+        aria-expanded={props.expandedStage === i}
+        aria-label={`${stage.command}: ${stageWords(stage)}. Show details`}
+        title={`Stage ${i + 1}: ${stageWords(stage)}`}
+        onClick={e => {
+          e.stopPropagation();
+          props.onCommandClick?.(i);
+        }}
+      >
+        {name}
+      </button>
+    );
+  };
+
+  /** `|1.2KB|`: the bytes stage `i` wrote into the pipe, between doubled pipes. */
+  const counter = (i: number) => {
+    const stage = stages()[i]!;
+    const label = formatBytes(stage.outputBytes);
+    const common = {
+      'data-pipe-bytes': i,
+      'data-pipe-binary': stage.outputBinary ? '' : undefined,
+      title: pipeTooltip(stage),
+    };
+    return (
+      <span class="whitespace-nowrap">
+        <span class="text-purple-400 font-medium">|</span>
+        <Show
+          when={props.onBytesClick}
+          fallback={
+            <span
+              {...common}
+              class="mx-px px-1 rounded-sm text-[11px] text-purple-400 bg-purple-400/10 select-none"
+            >
+              {label}
+            </span>
+          }
+        >
+          <button
+            type="button"
+            {...common}
+            class={`group mx-px text-[11px] text-purple-400 ${LINE_BUTTON}`}
+            aria-label={`Pipe after ${stage.command}: ${pipeTooltip(stage)}. Inspect the bytes`}
+            onClick={e => {
+              e.stopPropagation();
+              props.onBytesClick?.(i);
+            }}
+          >
+            <span class="px-1 rounded-sm bg-purple-400/10 group-hover:bg-purple-400/25">
+              {label}
+            </span>
+          </button>
+        </Show>
+        <span class="text-purple-400 font-medium">|</span>
+      </span>
+    );
+  };
+
+  /**
+   * The text between two stages, split where the line may break: what comes
+   * before the operator (spaces, a `\` newline) and the operator itself (a
+   * `|` becomes the counter) with what follows it, which keeps with its stage.
+   */
+  const gap = (i: number, text: string) => {
+    const op = stages()[i]?.op ?? '|';
+    const at = text.indexOf(op);
+    if (at < 0) return { before: text, lead: <></> };
+    const prev = stages()[i - 1];
+    return {
+      before: text.slice(0, at),
+      lead: (
+        <>
+          <Show
+            when={op === '|' && prev?.outputBytes}
+            fallback={<span class="text-purple-400 font-medium">{op}</span>}
+          >
+            {counter(i - 1)}
+          </Show>
+          {text.slice(at + op.length)}
+        </>
+      ),
+    };
+  };
+
+  const inline = () => props.variant === 'inline';
+  const stopButton = () => (
+    <Show when={props.isRunning && props.onStop}>
+      <button
+        onClick={e => {
+          e.stopPropagation();
+          props.onStop?.();
+        }}
+        class={`
+          flex-shrink-0 inline-flex items-center gap-1
+          px-2 py-0.5 rounded
+          text-xs font-medium
+          bg-red-500/20 text-red-400 border border-red-500/30
+          hover:bg-red-500/30 hover:border-red-500/50
+          transition-colors duration-200
+          ${inline() ? 'ml-2 -my-1 align-middle whitespace-nowrap' : ''}
+        `}
+        title="Stop command"
+        aria-label="Stop running command"
+        data-testid="stop-button"
+      >
+        <span>⏹</span>
+        <span>Stop</span>
+      </button>
+    </Show>
+  );
   return (
     <div
-      class="font-mono text-sm bg-surface-page/50 rounded px-3 py-2 overflow-x-auto flex items-center gap-2"
+      class={`font-mono ${
+        inline()
+          ? 'min-w-0 flex items-start gap-2'
+          : 'text-sm bg-surface-page/50 rounded px-3 py-2 overflow-x-auto flex items-center gap-2'
+      } ${props.class ?? ''}`}
       data-testid="command-display"
     >
-      <div class="flex-1 min-w-0">
+      <div
+        class={`flex-1 min-w-0 ${fromStages() ? 'whitespace-pre-wrap [overflow-wrap:break-word]' : ''}`}
+      >
         {/* Running indicator or prompt */}
-        <Show when={props.isRunning} fallback={<span class="text-muted mr-2 select-none">$</span>}>
-          <span class="inline-flex items-center mr-2 select-none">
-            <span class="w-1.5 h-1.5 rounded-full bg-cyan-400 animate-pulse mr-1" />
-            <span class="text-muted">$</span>
-          </span>
+        <Show when={props.prompt !== false}>
+          <Show
+            when={props.isRunning}
+            fallback={<span class="text-muted mr-2 select-none">$</span>}
+          >
+            <span class="inline-flex items-center mr-2 select-none">
+              <span class="w-1.5 h-1.5 rounded-full bg-cyan-400 animate-pulse motion-reduce:animate-none mr-1" />
+              <span class="text-muted">$</span>
+            </span>
+          </Show>
         </Show>
 
         {/* Command rendering */}
@@ -241,81 +486,86 @@ function PipelineCommandDisplay(props: {
             const tokens = tokenizeCommand(props.command);
             const statusColor =
               props.exitCode === undefined
-                ? 'text-brand-primary animate-pulse'
+                ? 'text-brand-primary animate-pulse motion-reduce:animate-none'
                 : props.exitCode === 0
                   ? 'text-status-success'
                   : 'text-status-error';
             return renderSegmentTokens(tokens, statusColor);
           })()}
         >
-          {(() => {
-            // Pipeline command: split by pipe, match each segment to its stage
-            const segments = props.command.split('|');
-            const stages = props.pipelineStages!;
+          <Show
+            when={layout()}
+            fallback={(() => {
+              // Pipeline command: split by pipe, match each segment to its stage
+              const segments = props.command.split('|');
 
-            return segments.map((segment, i) => {
-              const trimmed = segment.trim();
-              const stage = stages[i];
-              const statusColor = stage
-                ? getStatusColor(stage.exitCode, stage.skipped)
-                : 'text-muted';
-              const tokens = tokenizeCommand(trimmed);
+              return segments.map((segment, i) => {
+                const trimmed = segment.trim();
+                const stage = stages()[i];
+                const statusColor = stage ? STATUS_CLASS[stageStatus(stage)] : 'text-muted';
+                const tokens = tokenizeCommand(trimmed);
 
-              // Preserve leading whitespace from original segment
-              const leadingWs = segment.match(/^\s*/)?.[0] ?? '';
-              const _trailingWs = segment.match(/\s*$/)?.[0] ?? '';
+                // Preserve leading whitespace from original segment
+                const leadingWs = segment.match(/^\s*/)?.[0] ?? '';
 
-              return (
-                <>
-                  {/* Pipe with byte-count pill */}
-                  <Show when={i > 0}>
-                    <span class="text-purple-400 font-medium">{leadingWs}| </span>
-                    <Show when={stages[i - 1]?.outputBytes}>
-                      <span
-                        class="text-[8px] text-purple-300/70 select-none"
-                        title={`${stages[i - 1]!.outputBytes} bytes`}
+                return (
+                  <>
+                    {/* Pipe with the byte counter between doubled pipes */}
+                    <Show when={i > 0}>
+                      <Show
+                        when={stages()[i - 1]?.outputBytes}
+                        fallback={<span class="text-purple-400 font-medium">{leadingWs}| </span>}
                       >
-                        {formatBytes(stages[i - 1]!.outputBytes)}
-                      </span>
-                      <span> </span>
+                        <span>{leadingWs}</span>
+                        {counter(i - 1)}
+                        <span> </span>
+                      </Show>
                     </Show>
-                  </Show>
 
-                  {/* Segment tokens with status-colored command name */}
-                  <Show when={i === 0}>
-                    <span>{leadingWs}</span>
-                  </Show>
-                  {renderSegmentTokens(tokens, statusColor)}
-                </>
-              );
-            });
-          })()}
+                    {/* Segment tokens with status-colored command name */}
+                    <Show when={i === 0}>
+                      <span>{leadingWs}</span>
+                    </Show>
+                    {renderSegmentTokens(tokens, statusColor, nameButton(i))}
+                  </>
+                );
+              });
+            })()}
+          >
+            {shape => (
+              <>
+                <For each={stages()}>
+                  {(stage, i) => {
+                    const g =
+                      i() === 0
+                        ? { before: shape().gaps[0], lead: <></> }
+                        : gap(i(), shape().gaps[i()] ?? '');
+                    return (
+                      <>
+                        {g.before}
+                        {/* One stage with its operator: the line breaks between segments first. */}
+                        <span data-pipe-segment={i()}>
+                          {g.lead}
+                          {renderSegmentTokens(
+                            tokenizeCommand(stage.command),
+                            STATUS_CLASS[stageStatus(stage)],
+                            nameButton(i()),
+                          )}
+                        </span>
+                      </>
+                    );
+                  }}
+                </For>
+                {shape().tail}
+              </>
+            )}
+          </Show>
         </Show>
+        <Show when={inline()}>{stopButton()}</Show>
       </div>
 
-      {/* Inline stop button */}
-      <Show when={props.isRunning && props.onStop}>
-        <button
-          onClick={e => {
-            e.stopPropagation();
-            props.onStop?.();
-          }}
-          class={`
-            flex-shrink-0 inline-flex items-center gap-1
-            px-2 py-0.5 rounded
-            text-xs font-medium
-            bg-red-500/20 text-red-400 border border-red-500/30
-            hover:bg-red-500/30 hover:border-red-500/50
-            transition-colors duration-200
-          `}
-          title="Stop command"
-          aria-label="Stop running command"
-          data-testid="stop-button"
-        >
-          <span>⏹</span>
-          <span>Stop</span>
-        </button>
-      </Show>
+      {/* Inline stop button (card: at the line's end; inline: after the command) */}
+      <Show when={!inline()}>{stopButton()}</Show>
     </div>
   );
 }

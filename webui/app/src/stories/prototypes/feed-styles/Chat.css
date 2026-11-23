@@ -48,12 +48,13 @@
   --fd-raw-max: 280px;
 
   /*
-   * The conversation's geometry (FST-B-13/14): the rail is the time slot
-   * (48) + 4 + the avatar column (24) at the column's right edge; prose and
-   * bubbles use the whole text column left of it (FEED-63 relaxed).
+   * The conversation's geometry (FST-B-13/14/28): the rail is the avatar
+   * column (24) at the column's right edge, the only right-hand reserve;
+   * prose, bubbles and work lines run to 12 px from it. Times take no width
+   * (an overlay in that 36 px zone, below).
    */
-  --cr-rail: 76px;
-  --cr-rail-gap: 8px;
+  --cr-rail: 24px;
+  --cr-rail-gap: 12px;
   /* Work-line metadata: one right-aligned tabular column. */
   --cr-meta: 132px;
 
@@ -93,10 +94,10 @@
 .cr-feed {
   /*
    * --ch-text-right: how far the TEXT EDGE sits in from the feed column's
-   * right (the rail: time slot + avatar column + gap). Prose, bubbles, open
-   * surfaces, code blocks and panels end there (margin-right / inset-right
-   * from a box spanning the column); only times and actions live in the
-   * time slot, only avatars in the avatar column.
+   * right (the rail: avatar column + gap). Prose, bubbles, open surfaces,
+   * code blocks and panels end there (margin-right / inset-right from a box
+   * spanning the column); only avatars live in the avatar column, and times
+   * overlay the gap + avatar column (FST-B-28).
    */
   --ch-text-right: calc(var(--cr-rail) + var(--cr-rail-gap));
   /* The same edge under the name PIPE's panels (.pl-panel) read. */
@@ -246,15 +247,38 @@
   }
 }
 
+/*
+ * FST-B-28: the time reserves no width. `HH:MM` (the TUI Control Box's
+ * format; seconds and the date in its tooltip), 11 px, ~29 px wide, is
+ * centred on the avatar column, so it overhangs the 12 px gap by ~3 px and
+ * covers no text and no work-line metadata: on the first line when the row
+ * has no avatar, under the avatar when it has one, times and avatars on one
+ * axis. Revealing it is an opacity change only (0 px shift).
+ */
 .cr-time {
-  width: 48px;
-  flex-shrink: 0;
-  text-align: right;
+  position: absolute;
+  top: 0;
+  left: 50%;
+  z-index: 1;
+  height: 24px;
+  transform: translateX(-50%);
+  pointer-events: none;
+}
+
+.cr-rail[data-marked] > .cr-time {
+  top: 24px;
 }
 
 .cr-time .fd-time {
-  display: inline-block;
+  display: block;
   line-height: 24px;
+}
+
+/* The tooltip (full date and time) only while the time is shown. */
+.cr-time .fd-time[data-newest],
+[data-feed-row]:hover .cr-time .fd-time,
+[data-feed-row]:focus-within .cr-time .fd-time {
+  pointer-events: auto;
 }
 
 .cr-corner,
@@ -565,6 +589,11 @@
   color: var(--cr-work-fg);
   cursor: pointer;
   transition: color var(--fd-fade) ease-out;
+}
+
+/* The metadata ends at the text edge: the line's 6 px gap is part of the rail gap. */
+.cr-line > .cr-rail {
+  margin-left: calc(var(--cr-rail-gap) - 6px);
 }
 
 /* FST-B-9: an open line is one contained surface; details and raw nest in it. */
@@ -970,12 +999,12 @@ button.cr-divider-label:hover {
   display: none;
 }
 
-/* An agent turn opens with a slightly stronger first line. */
-.cr[data-turn-start] > .cr-prose .ah-markdown > :first-child,
-.cr[data-turn-start] .cr-prose:first-of-type .ah-markdown > :first-child {
-  color: var(--text-heading);
-  font-weight: 520;
-}
+/*
+ * FST-B-31: no "stronger first line" on a turn's opening entry. The rule hit
+ * the whole first paragraph (reflow makes it one block), so the agent's
+ * first message after the user read as accidental bold. Prose keeps the
+ * prose weight; only the agent's own `**span**` is strong.
+ */
 
 @container (min-width: 640px) {
   .cr {
@@ -1096,75 +1125,6 @@ button.cr-divider-label:hover {
   width: auto;
   min-width: 0;
   flex-shrink: 0;
-}
-
-/*
- * Hover / focus actions (FST-B-12, FEED-46): they take the TIME SLOT of the
- * one row under the pointer or holding focus (`data-hot` on that row's own
- * rail, set by ChatFeed), so they never cover metadata or prose and nothing
- * moves; the time returns when the row is left (it is also in the RAW LLM
- * button's tooltip).
- */
-.cr-actions {
-  position: absolute;
-  right: 28px;
-  top: 0;
-  z-index: 2;
-  display: flex;
-  align-items: center;
-  justify-content: flex-end;
-  width: 48px;
-  height: 24px;
-  opacity: 0;
-  pointer-events: none;
-  transition: opacity var(--fd-fade) ease-out;
-}
-
-.cr-rail[data-hot] > .cr-actions {
-  opacity: 1;
-  pointer-events: auto;
-}
-
-/*
- * Times follow the same one-row rule: shown on the hot row's own rails
- * (and always on the newest), hidden where the actions take the slot.
- */
-[data-feed-style='chat'] .cr-feed .fd-time:not([data-newest]) {
-  opacity: 0;
-}
-
-[data-feed-style='chat'] .cr-feed .cr-rail[data-hot] > .cr-time .fd-time {
-  opacity: 1;
-}
-
-[data-feed-style='chat'] .cr-feed .cr-rail[data-hot]:has(> .cr-actions) > .cr-time .fd-time {
-  opacity: 0;
-}
-
-.cr-action {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 24px;
-  height: 24px;
-  border-radius: 4px;
-  color: var(--text-secondary);
-}
-
-.cr-action:hover {
-  background: var(--surface-hover);
-  color: var(--brand-primary);
-}
-
-.cr-action:focus-visible {
-  outline: 2px solid var(--fd-focus);
-  outline-offset: -2px;
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .cr-actions {
-    transition: none;
-  }
 }
 
 /* The row context menu and the toast (portalled: global, on the popup surface). */

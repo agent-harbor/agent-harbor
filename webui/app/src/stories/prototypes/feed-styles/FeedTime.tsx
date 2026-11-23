@@ -20,6 +20,11 @@ export interface FeedTimeProps {
   item: Pick<FeedItem, 'timeLabel' | 'timeTitle' | 'startMs'>;
   /** The newest entry (`newestItemId(items) === item.id`): always visible. */
   newest?: boolean;
+  /**
+   * Show `HH:MM` (the TUI Control Box's format, FST-B-28) instead of
+   * `HH:MM:SS`; the seconds stay in the tooltip. Opt-in (chat).
+   */
+  short?: boolean;
   class?: string;
 }
 
@@ -33,7 +38,9 @@ export function FeedTime(props: FeedTimeProps) {
         dateTime={new Date(props.item.startMs).toISOString()}
         title={props.item.timeTitle}
       >
-        {props.item.timeLabel}
+        {props.short
+          ? props.item.timeLabel.replace(/^(\d+:\d\d):\d\d$/, '$1')
+          : props.item.timeLabel}
       </time>
     </Show>
   );

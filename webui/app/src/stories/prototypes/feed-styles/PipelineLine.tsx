@@ -2,26 +2,20 @@
  * Copyright 2026 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
  *
- * The chat style's pipeline line (feed-styles.md FST-B-20..22, round 4):
- * production's `PipelineCommandDisplay` (RanCard.tsx) and the TUI PRD's
- * unified command display, polished.
+ * The chat style's pipeline line (feed-styles.md FST-B-29, round 4 second
+ * review): production's command rendering, reused. The line IS RanCard's
+ * `PipelineCommandDisplay` (the TUI PRD's unified command display): the
+ * command once, each command name in its status colour, `|1.2KB|` counters
+ * between doubled pipes (tooltip: bytes, tokens, lines), the stop button
+ * for a running command, multi-line commands as written.
  *
- *  - At rest, one shell-like line in the code font: syntax-highlighted
- *    arguments, flags, strings, paths, variables, operators and
- *    redirections; each stage's command name coloured by its status
- *    (succeeded, failed, not executed, running with a pulse); after each
- *    `|` the bytes that flowed through it as `|1.2K|`; the overall result
- *    in words at the end (`exit 1`, `stage 2 failed`, `running`, FEED-1).
- *    The line wraps between stages (each stage keeps together while it
- *    fits) and never leaves the column.
- *  - Each stage is a button (`data-pipe-stage`, `data-stage-status`): it
- *    opens, under the line, that stage's output (stderr marked), exit
- *    code / "not executed" / "running", duration and bytes in / out.
- *  - Each counter is a button (`data-pipe-bytes`, `data-pipe-binary`): it
- *    opens the bytes on that pipe, text with line numbers or a hex dump
- *    (pipe-bytes.ts), the first 4 KiB and "… N more bytes".
- *  - One panel per entry at a time; a second click closes it. Panels open
- *    below the line only, so nothing on the line moves (FST-B-24).
+ *  - A command name is a button (`data-pipe-stage`, `data-stage-status`): it
+ *    opens, under the line, that stage's details (`PipelinePanel`): exit
+ *    code / "not executed" / "running", duration, bytes in / out and its
+ *    output with line numbers (FST-B-21). One stage open at a time.
+ *  - A counter is a button (`data-pipe-bytes`, `data-pipe-binary`): it opens
+ *    production's Output Inspection Modal on the bytes of that pipe, text or
+ *    a hex viewer with an ASCII column (FST-B-22 in the modal).
  *
  * When the stages are parsed from the command (FST-28) nothing is invented:
  * statuses `unknown` keep the plain text colour, counters appear only when
@@ -29,44 +23,40 @@
  */
 
 import { For, Show, createMemo, createSignal, onCleanup, onMount, type JSX } from 'solid-js';
+import { Portal } from 'solid-js/web';
 
+import { OutputInspectionModal } from '@agent-harbor/webui-shared/components/task-details/OutputInspectionModal';
+import {
+  PipelineCommandDisplay,
+  type PipelineStage,
+} from '@agent-harbor/webui-shared/components/task-details/cards/RanCard';
 import {
   tokenizeCommand,
   type TokenType,
 } from '@agent-harbor/webui-shared/utils/commandSyntaxHighlight';
+import {
+  PIPE_PREVIEW_BYTES,
+  countLines,
+  formatPipeBytes,
+  isTextBytes,
+  pipeView,
+} from '@agent-harbor/webui-shared/lib/pipe-bytes';
 
 import { CodeLines, digitsOf } from './CodeLines';
 import { exactBytes, type FeedItem, type FeedPipeline, type FeedPipelineStage } from './model';
-import {
-  PIPE_PREVIEW_BYTES,
-  asciiOf,
-  countLines,
-  estimateTokens,
-  formatPipeBytes,
-  hex2,
-  hexLineChars,
-  pipeView,
-  type HexLine,
-  type HexWidth,
-} from './pipe-bytes';
 import './pipeline-line.css';
 
-/** The open panel of an entry: a stage's details or a pipe's bytes. */
+/** The open stage panel of an entry (FST-B-21). */
 export interface PipelinePanelKey {
-  kind: 'stage' | 'pipe';
-  /** The stage index; for a pipe, the stage it comes out of. */
+  kind: 'stage';
   index: number;
-  /** The viewport x of the clicked control's centre (the panel's notch points at it). */
-  x: number;
 }
 
-/** One panel open per entry (FST-B-21): toggle, close. */
+/** One stage open per entry: toggle, close. */
 export function createPipelinePanel() {
   const [panel, setPanel] = createSignal<PipelinePanelKey | null>(null);
-  const toggle = (next: PipelinePanelKey) => {
-    const now = panel();
-    setPanel(now && now.kind === next.kind && now.index === next.index ? null : next);
-  };
+  const toggle = (index: number) =>
+    setPanel(now => (now && now.index === index ? null : { kind: 'stage', index }));
   return { panel, toggle, close: () => setPanel(null) };
 }
 
@@ -76,9 +66,7 @@ export type PipelinePanelState = ReturnType<typeof createPipelinePanel>;
 // Facts
 // =============================================================================
 
-type StageStatusAttr = ShellStatus;
-
-const statusAttr = (stage: FeedPipelineStage): StageStatusAttr =>
+const statusAttr = (stage: FeedPipelineStage): ShellStatus =>
   stage.status === 'success'
     ? 'ok'
     : stage.status === 'failure'
@@ -245,79 +233,75 @@ export function ShellLine(props: ShellLineProps): JSX.Element {
   );
 }
 
-/**
- * Stages and counters are inline buttons (`role=button`): a real <button> is
- * an atomic inline-block in Chrome, so a long stage could not wrap with the
- * line. Enter / Space activate them like a button.
- */
-const INLINE_BUTTON = {
-  role: 'button',
-  tabindex: 0,
-  onKeyDown: (event: KeyboardEvent) => {
-    if (event.key !== 'Enter' && event.key !== ' ') return;
-    event.preventDefault();
-    (event.currentTarget as HTMLElement).click();
-  },
-} as const;
+// =============================================================================
+// The line: production's PipelineCommandDisplay
+// =============================================================================
 
-/** The centre of the control's first line box (a wrapped stage has several). */
-function xOf(event: MouseEvent): number {
-  const target = event.currentTarget as HTMLElement;
-  const box = target.getClientRects()[0] ?? target.getBoundingClientRect();
-  return box.left + Math.min(box.width, 160) / 2;
+/** The feed's stages as RanCard's `PipelineStage`s (operators, statuses, pipe facts). */
+export function toDisplayStages(pipeline: FeedPipeline): PipelineStage[] {
+  return pipeline.stages.map(stage => {
+    const out = stage.stdout;
+    const binary = out ? !isTextBytes(out) : false;
+    return {
+      command: stage.command,
+      op: stage.op,
+      exitCode: stage.exitCode,
+      // Only known bytes make a counter (FST-28: nothing invented).
+      outputBytes: out ? out.length : (stage.outputBytes ?? 0),
+      skipped: stage.skipped,
+      status: stage.status,
+      ...(out && !binary ? { outputLines: countLines(out) } : {}),
+      ...(out ? { outputBinary: binary } : {}),
+    };
+  });
+}
+
+/** The pipe whose bytes the Output Inspection Modal shows: the stage that wrote them. */
+interface PipeOpen {
+  index: number;
 }
 
 export interface PipelineLineProps {
   item: Pick<FeedItem, 'pipeline' | 'exitCode' | 'state' | 'command'>;
   panel: PipelinePanelState;
-  /** Draw the `$` prompt (the row may draw its own). */
-  prompt?: boolean;
-  /** Say the result in words at the end of the line (default: the row's meta slot says it). */
-  inlineNote?: boolean;
 }
 
+/**
+ * The pipeline in a chat row's header: RanCard's line, inline (the row draws
+ * the `$`), command names opening the stage panel, counters opening the
+ * Output Inspection Modal on the pipe's bytes.
+ */
 export function PipelineLine(props: PipelineLineProps): JSX.Element {
   let root: HTMLDivElement | undefined;
-  const stages = () => props.item.pipeline?.stages ?? [];
-  const note = createMemo(() => pipelineNote(props.item));
-  const isOpen = (kind: 'stage' | 'pipe', i: number) => {
-    const p = props.panel.panel();
-    return p !== null && p.kind === kind && p.index === i;
-  };
+  const stages = createMemo(() =>
+    props.item.pipeline ? toDisplayStages(props.item.pipeline) : [],
+  );
+  const [pipe, setPipe] = createSignal<PipeOpen | null>(null);
+  const running = () =>
+    props.item.state === 'running' || stages().some(stage => stage.status === 'running');
   /**
    * In a flex header the line spans the row; the cells after it overlay its
-   * right edge, and `--pl-reserve` (their widths plus the gaps) keeps the
+   * right edge, and `--pl-reserve` (what they show plus the gap) keeps the
    * first line clear of them (pipeline-line.css).
    */
   onMount(() => {
     const el = root;
     const head = el?.parentElement;
     if (!el || !head || getComputedStyle(head).display !== 'flex') return;
-    /**
-     * Reserve only what the cells after the line SHOW: the right-aligned
-     * detail's own text, not its fixed-width box (pipeline-line.css moves the
-     * disclosure next to the time), so the line keeps to one row whenever it
-     * fits the column minus that meta.
-     */
     const measure = () => {
       const gap = parseFloat(getComputedStyle(head).columnGap) || 0;
       const right = head.getBoundingClientRect().right;
       let left = right;
+      let overlap = 0;
       for (let next = el.nextElementSibling; next; next = next.nextElementSibling) {
         if (getComputedStyle(next).display === 'none') continue;
         const boxes = next.classList.contains('cr-detail')
           ? [...next.children].map(child => child.getBoundingClientRect())
           : [next.getBoundingClientRect()];
         for (const box of boxes) if (box.width > 0) left = Math.min(left, box.left);
-      }
-      const reserve = left < right ? right - left + gap : 0;
-      el.style.setProperty('--pl-reserve', `${Math.ceil(reserve)}px`);
-      // The cells' full boxes: how far the line's box runs under them.
-      let overlap = 0;
-      for (let next = el.nextElementSibling; next; next = next.nextElementSibling) {
-        if (getComputedStyle(next).display === 'none') continue;
         overlap += next.getBoundingClientRect().width + gap;
       }
+      el.style.setProperty('--pl-reserve', `${Math.ceil(left < right ? right - left + gap : 0)}px`);
       el.style.setProperty('--pl-overlap', `${Math.ceil(overlap)}px`);
     };
     const observer = new ResizeObserver(measure);
@@ -337,229 +321,102 @@ export function PipelineLine(props: PipelineLineProps): JSX.Element {
       cells.disconnect();
     });
   });
+  const open = () => {
+    const p = pipe();
+    const pipeline = props.item.pipeline;
+    if (!p || !pipeline) return null;
+    const stage = pipeline.stages[p.index];
+    const next = pipeline.stages[p.index + 1];
+    return stage ? { stage, next, display: stages()[p.index]! } : null;
+  };
   return (
     <div class="pl" ref={root} data-pipeline-line="">
-      <Show when={props.prompt}>
-        <span class="pl-prompt" aria-hidden="true">
-          ${' '}
-        </span>
-      </Show>
-      <For each={stages()}>
-        {(stage, i) => {
-          const pipe = () => (i() > 0 ? pipeBytesAfter(stages(), i() - 1) : null);
-          const binary = () => {
-            const prev = stages()[i() - 1];
-            return prev?.stdout ? pipeView(prev.stdout, 512).kind === 'binary' : false;
-          };
-          const pipeTitle = () => {
-            const prev = stages()[i() - 1]!;
-            const n = pipe()!;
-            const lines = prev.stdout && !binary() ? countLines(prev.stdout) : null;
-            return [
-              exactBytes(n),
-              binary() ? 'binary' : lines !== null ? `${lines} line${lines === 1 ? '' : 's'}` : '',
-              `~${estimateTokens(n).toLocaleString('en-US')} tokens`,
-              `stage ${i()} → stage ${i() + 1}`,
-            ]
-              .filter(Boolean)
-              .join(' · ');
-          };
-          return (
-            <>
-              {i() > 0 ? ' ' : ''}
-              <span class="pl-seg" data-first={i() === 0 ? '' : undefined} title={stage.command}>
-                <Show when={stage.op}>
-                  <Show
-                    when={stage.op === '|' && pipe()}
-                    fallback={<span class="pl-op">{stage.op}</span>}
-                  >
-                    <span
-                      {...INLINE_BUTTON}
-                      class="pl-bytes"
-                      data-pipe-bytes={i() - 1}
-                      data-pipe-binary={binary() ? '' : undefined}
-                      aria-expanded={isOpen('pipe', i() - 1)}
-                      aria-label={`Pipe ${i()}: ${pipeTitle()}. Show the bytes`}
-                      title={pipeTitle()}
-                      onClick={event => {
-                        event.stopPropagation();
-                        props.panel.toggle({
-                          kind: 'pipe',
-                          index: i() - 1,
-                          x: xOf(event),
-                        });
-                      }}
-                    >
-                      <span class="pl-bytes-bar" aria-hidden="true">
-                        |
-                      </span>
-                      <span class="pl-bytes-n">{formatPipeBytes(pipe()!)}</span>
-                      <span class="pl-bytes-bar" aria-hidden="true">
-                        |
-                      </span>
-                    </span>
-                  </Show>{' '}
-                </Show>
-                <span
-                  {...INLINE_BUTTON}
-                  class="pl-stage"
-                  data-pipe-stage={i()}
-                  data-stage-status={statusAttr(stage)}
-                  aria-expanded={isOpen('stage', i())}
-                  aria-label={`Stage ${i() + 1}, ${stage.command}: ${stageWords(stage)}. Show details`}
-                  title={`Stage ${i() + 1}: ${stageWords(stage)}`}
-                  onClick={event => {
-                    event.stopPropagation();
-                    props.panel.toggle({ kind: 'stage', index: i(), x: xOf(event) });
-                  }}
-                >
-                  <StageTokens command={stage.command} />
-                </span>
-              </span>
-            </>
-          );
-        }}
-      </For>
-      <Show when={props.inlineNote && note().length}>
-        {' '}
-        <span class="pl-note">
-          <For each={note()}>
-            {(part, k) => (
-              <>
-                <Show when={k() > 0}>
-                  <span class="pl-note-sep" aria-hidden="true">
-                    ·
-                  </span>
-                </Show>
-                <span class="pl-note-part" data-tone={part.tone}>
-                  <Show when={part.tone === 'running'}>
-                    <span class="pl-note-dot" aria-hidden="true" />
-                  </Show>
-                  {part.text}
-                </span>
-              </>
-            )}
-          </For>
-        </span>
-      </Show>
+      <PipelineCommandDisplay
+        command={
+          props.item.command ??
+          stages()
+            .map(s => s.command)
+            .join(' | ')
+        }
+        pipelineStages={stages()}
+        {...(props.item.exitCode !== undefined ? { exitCode: props.item.exitCode } : {})}
+        isRunning={running()}
+        // The prototype has no process to stop; the button is production's.
+        onStop={() => {}}
+        variant="inline"
+        prompt={false}
+        expandedStage={props.panel.panel()?.index ?? null}
+        onCommandClick={i => props.panel.toggle(i)}
+        onBytesClick={i => setPipe({ index: i })}
+      />
+      <Portal>
+        <Show when={open()}>
+          {o => (
+            <OutputInspectionModal
+              isOpen
+              onClose={() => setPipe(null)}
+              command={`${o().stage.command} | ${o().next?.command ?? ''}`.trim()}
+              lines={
+                o().stage.stdout
+                  ? []
+                  : [
+                      {
+                        content: `${exactBytes(o().display.outputBytes)} flowed through this pipe; its contents were not captured.`,
+                        isStderr: false,
+                      },
+                    ]
+              }
+              {...(o().stage.stdout ? { bytes: o().stage.stdout! } : {})}
+              totalBytes={o().display.outputBytes}
+              exitCode={o().stage.exitCode}
+            />
+          )}
+        </Show>
+      </Portal>
     </div>
   );
 }
 
 // =============================================================================
-// Panels
+// The stage panel
 // =============================================================================
 
-function HexRow(props: { line: HexLine; perLine: HexWidth }) {
-  const cls = (b: number) =>
-    b === 0 ? 'pl-hx-0' : b >= 0x20 && b < 0x7f ? 'pl-hx-p' : b < 0x80 ? 'pl-hx-c' : 'pl-hx-h';
-  const cells = () => {
-    const out: JSX.Element[] = [];
-    for (let k = 0; k < props.perLine; k++) {
-      const b = props.line.bytes[k];
-      if (k === props.perLine / 2) out.push(' ');
-      out.push(k === 0 ? '' : ' ');
-      out.push(b === undefined ? '  ' : <span class={cls(b)}>{hex2(b)}</span>);
-    }
-    return out;
-  };
-  if (props.line.repeat) {
-    return (
-      <div
-        class="pl-hex-line pl-hex-repeat"
-        title={`From ${props.line.offset}: the line above, repeated`}
-      >
-        *
-      </div>
-    );
-  }
-  if (props.line.bytes.length === 0) {
-    return (
-      <div class="pl-hex-line" title="End: the total length">
-        <span class="pl-hex-off">{props.line.offset}</span>
-      </div>
-    );
-  }
-  return (
-    <div class="pl-hex-line">
-      <span class="pl-hex-off">{props.line.offset}</span>
-      <span class="pl-hex-bytes">{cells()}</span>
-      <span class="pl-hex-ascii">
-        <span class="pl-hex-edge">|</span>
-        {props.line.bytes.map(b => (
-          <span class={cls(b)}>{asciiOf(b)}</span>
-        ))}
-        <span class="pl-hex-edge">|</span>
-      </span>
-    </div>
-  );
-}
-
-/** Bytes as text (line numbers) or a hex dump, the first 4 KiB, then "… N more bytes". */
-function Bytes(props: { bytes: Uint8Array; stderr?: string | undefined }) {
+/** A stage's output: text with line numbers (the first 4 KiB, then "… N more bytes"), or binary. */
+function StageOutput(props: { bytes: Uint8Array; stderr?: string | undefined }) {
   const [all, setAll] = createSignal(false);
-  /** 16 bytes a line when the panel fits `hexdump -C`'s 78 columns, else 8 (FST-B-22). */
-  const [perLine, setPerLine] = createSignal<HexWidth>(16);
-  let box: HTMLDivElement | undefined;
-  onMount(() => {
-    if (!box) return;
-    const fit = () => {
-      const probe = document.createElement('span');
-      probe.textContent = '0'.repeat(10);
-      probe.className = 'pl-hex-probe';
-      box!.appendChild(probe);
-      const ch = probe.getBoundingClientRect().width / 10 || 7.5;
-      probe.remove();
-      const room = box!.clientWidth - 24; // the scroller's inline padding
-      // 8 bytes a line sets 11 px (FEED-66's floor) with 8 px padding: 11 / 12.5 of the probe's ch.
-      setPerLine(room >= hexLineChars(16) * ch ? 16 : 8);
-    };
-    const observer = new ResizeObserver(fit);
-    observer.observe(box);
-    fit();
-    onCleanup(() => observer.disconnect());
-  });
-  const view = createMemo(() =>
-    pipeView(props.bytes, all() ? Infinity : PIPE_PREVIEW_BYTES, perLine()),
-  );
+  const view = createMemo(() => pipeView(props.bytes, all() ? Infinity : PIPE_PREVIEW_BYTES));
   const errs = () => (props.stderr ? props.stderr.replace(/\n$/, '').split('\n') : []);
   const text = () => {
     const v = view();
     return v.kind === 'text' ? v : null;
   };
-  const hex = () => {
-    const v = view();
-    return v.kind === 'binary' ? v.lines : [];
-  };
   const lines = () => [...errs(), ...(props.bytes.length ? (text()?.lines ?? []) : [])];
   return (
-    <div class="pl-bytes-box" ref={box}>
-      <Show when={text() || errs().length}>
-        <Show when={lines().length} fallback={<div class="pl-empty">No output.</div>}>
-          <CodeLines
-            lines={lines()}
-            gutterDigits={digitsOf(errs().length + (text()?.totalLines ?? 0))}
-            stderr={new Set(errs().map((_, k) => k))}
-            tone="open"
-            wrap
-            class="pl-code"
-          />
-        </Show>
+    <>
+      <Show
+        when={lines().length}
+        fallback={
+          <Show when={text()}>
+            <div class="pl-empty">No output.</div>
+          </Show>
+        }
+      >
+        <CodeLines
+          lines={lines()}
+          gutterDigits={digitsOf(errs().length + (text()?.totalLines ?? 0))}
+          stderr={new Set(errs().map((_, k) => k))}
+          tone="open"
+          wrap
+          class="pl-code"
+        />
       </Show>
-      <Show when={hex().length}>
-        <div
-          class="pl-hex"
-          data-hex-dump=""
-          data-per-line={perLine()}
-          role="group"
-          aria-label="Hex dump"
-        >
-          <div class="pl-hex-scroll" tabindex={0}>
-            <For each={hex()}>{line => <HexRow line={line} perLine={perLine()} />}</For>
-          </div>
+      <Show when={!text()}>
+        <div class="pl-empty">
+          Binary output ({exactBytes(props.bytes.length)}): open it from the byte counter after this
+          command.
         </div>
       </Show>
-      <Show when={view().moreBytes > 0 || all()}>
+      <Show when={text() && (view().moreBytes > 0 || all())}>
         <div class="pl-more">
           <Show when={!all()}>
             <span>… {view().moreBytes.toLocaleString('en-US')} more bytes</span>
@@ -569,7 +426,7 @@ function Bytes(props: { bytes: Uint8Array; stderr?: string | undefined }) {
           </button>
         </div>
       </Show>
-    </div>
+    </>
   );
 }
 
@@ -637,41 +494,8 @@ function StageBody(props: { pipeline: FeedPipeline; index: number }) {
             </div>
           }
         >
-          <Bytes bytes={stage().stdout ?? new Uint8Array()} stderr={stage().stderr} />
+          <StageOutput bytes={stage().stdout ?? new Uint8Array()} stderr={stage().stderr} />
         </Show>
-      </Show>
-    </>
-  );
-}
-
-function PipeBody(props: { pipeline: FeedPipeline; index: number }) {
-  const stage = () => props.pipeline.stages[props.index]!;
-  const n = () => pipeBytesAfter(props.pipeline.stages, props.index) ?? 0;
-  const binary = () => (stage().stdout ? pipeView(stage().stdout!, 512).kind === 'binary' : false);
-  const lines = () => (stage().stdout && !binary() ? countLines(stage().stdout!) : null);
-  return (
-    <>
-      <div class="pl-facts">
-        <span class="pl-chip" data-kind={binary() ? 'binary' : 'text'}>
-          {binary() ? 'binary · hex dump' : 'text'}
-        </span>
-        <Fact label="bytes" title={exactBytes(n())}>
-          {n().toLocaleString('en-US')}
-        </Fact>
-        <Show when={lines() !== null}>
-          <Fact label="lines">{lines()!.toLocaleString('en-US')}</Fact>
-        </Show>
-        <Fact label="tokens">~{estimateTokens(n()).toLocaleString('en-US')}</Fact>
-      </div>
-      <Show
-        when={stage().stdout}
-        fallback={
-          <div class="pl-empty">
-            {formatPipeBytes(n())} flowed through this pipe; its contents were not captured.
-          </div>
-        }
-      >
-        {bytes => <Bytes bytes={bytes()} />}
       </Show>
     </>
   );
@@ -682,52 +506,29 @@ export interface PipelinePanelProps {
   panel: PipelinePanelState;
 }
 
-/** The open stage's details or pipe's bytes, under the line (FST-B-21/22). */
+/** The open stage's details, under the line (FST-B-21). */
 export function PipelinePanel(props: PipelinePanelProps): JSX.Element {
   return (
     <Show when={props.item.pipeline && props.panel.panel()} keyed>
       {key => {
         const pipeline = () => props.item.pipeline!;
         const stage = () => pipeline().stages[key.index];
-        const next = () => pipeline().stages[key.index + 1];
         return (
           <Show when={stage()}>
             <div
               class="pl-panel"
-              data-pipe-panel={key.kind}
+              data-pipe-panel="stage"
               data-index={key.index}
               role="region"
-              aria-label={
-                key.kind === 'stage'
-                  ? `Stage ${key.index + 1} details`
-                  : `Bytes through pipe ${key.index + 1}`
-              }
+              aria-label={`Stage ${key.index + 1} details`}
               onClick={event => event.stopPropagation()}
             >
               <div class="pl-panel-head">
                 <span class="pl-panel-title">
-                  <Show
-                    when={key.kind === 'stage'}
-                    fallback={
-                      <>
-                        <span class="pl-panel-kind">Pipe</span>
-                        <span class="pl-panel-cmd">
-                          <StageTokens command={stage()!.command} />
-                        </span>
-                        <span class="pl-panel-arrow" aria-label="into">
-                          →
-                        </span>
-                        <span class="pl-panel-cmd">
-                          <StageTokens command={next()?.command ?? ''} />
-                        </span>
-                      </>
-                    }
-                  >
-                    <span class="pl-panel-kind">Stage {key.index + 1}</span>
-                    <span class="pl-panel-cmd" data-stage-status={statusAttr(stage()!)}>
-                      <StageTokens command={stage()!.command} />
-                    </span>
-                  </Show>
+                  <span class="pl-panel-kind">Stage {key.index + 1}</span>
+                  <span class="pl-panel-cmd" data-stage-status={statusAttr(stage()!)}>
+                    <StageTokens command={stage()!.command} />
+                  </span>
                 </span>
                 <button
                   type="button"
@@ -746,12 +547,7 @@ export function PipelinePanel(props: PipelinePanelProps): JSX.Element {
                   </svg>
                 </button>
               </div>
-              <Show
-                when={key.kind === 'stage'}
-                fallback={<PipeBody pipeline={pipeline()} index={key.index} />}
-              >
-                <StageBody pipeline={pipeline()} index={key.index} />
-              </Show>
+              <StageBody pipeline={pipeline()} index={key.index} />
             </div>
           </Show>
         );
