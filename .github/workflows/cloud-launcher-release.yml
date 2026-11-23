@@ -6,8 +6,7 @@
 #
 # On a release tag (or a manual run) this assembles the artifacts the launcher
 # buttons point at (stack.zip for OCI Resource Manager, the CloudFormation and
-# ARM templates, the Deployment Manager configuration, image-manifest.json and
-# SHA256SUMS) and uploads them as a workflow artifact, then prints the
+# ARM templates, image-manifest.json and SHA256SUMS) and uploads them as a workflow artifact, then prints the
 # publication plan of each provider's appliance image.
 #
 # The `oss-hub-images` job (specs/One-Click-Cloud-Launchers.md, "Release
