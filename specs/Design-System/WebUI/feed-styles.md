@@ -1,4 +1,4 @@
-<!-- cspell:words implemened AREQ AREQs coalesced deuteranopia protanopia tritanopia achromatopsia monogram OKLCH oklch signifiers Eveything baloons indicatd execued mimicing -->
+<!-- cspell:words implemened shtouch ellipsized AREQ AREQs coalesced deuteranopia protanopia tritanopia achromatopsia monogram OKLCH oklch signifiers Eveything baloons indicatd execued mimicing -->
 
 # The central column's alternative feed styles — design proposals
 
@@ -331,6 +331,46 @@ These amend FST-B-12, FST-B-13 and FST-B-20..22:
   _Check:_ the `pipeline` capture matches production's RanCard line for
   the same command; clicking a counter opens the modal (`binary`
   capture: hex + ASCII); the modal test opens and closes it by prop.
+
+### R4.11 Orientation while scrolling; a Codex rendering bug (2026-11-23)
+
+"when scrolling the feed, a shorter collapsed form of the last user
+messages shtouch stick to the top of column (not obscured by outstanding
+feedback items). This will help the user orient themselves when seeing
+agent activity (the user will know which messages is the last one at the
+time, most likely to affect the agent at the given moment). Something
+else that I noticed is that in the Chat Codex prototype, the first agent
+messages after the user message is bold. This looks like a mistake of
+some sort"
+
+- **FST-B-30 The user message in effect sticks to the top.** While the
+  feed scrolls, the latest human message (self or another operator) whose
+  top is at or above the top of the visible feed — the message in effect
+  for the activity being read, not the newest overall — is shown stuck to
+  the top of the feed's scroll area in a collapsed form: the author's
+  avatar and colour (tint and edge as its bubble), one line of its text
+  ellipsized, and its time; ≤ 32 px high. As the next human message
+  reaches the top it replaces the previous one (sticky section headers);
+  while the message itself is visible at the top, no copy is shown. A
+  click (or Enter on focus) scrolls to that message and expands it.
+  **Order:** outstanding feedback items (questions, approvals; TDP-AREQ22,
+  FEED-53) stay first at the top of the column; the sticky message sits
+  directly under them, both fully visible, never overlapping. It reflows
+  nothing below it (an overlay over the scroll area with the scroll
+  padding accounting for it), cross-fades ≤ 120 ms (instant under reduced
+  motion), and works in both themes and for other operators' colours.
+  _Check:_ a mid-scroll capture of the multi-author story shows the
+  collapsed message under the pending question rows; scrolling past the
+  next human message swaps it; its height ≤ 32 px; the text boxes of
+  the feed's rows are identical with and without it.
+- **FST-B-31 No accidental bold.** Agent prose renders at the prose
+  weight; markup the agent emits as a heading or title (e.g. Codex's
+  reasoning-summary `**Title**` line) renders as a quiet label or the
+  FEED-68 heading style, never as bold body prose. Cause and fix are
+  recorded in §6.
+  _Check:_ in `prototypes-feed-styles-in-page--chat-codex` no message
+  paragraph has a computed `font-weight` ≥ 600 unless its source marks
+  only a span as strong.
 
 ## 0. Round 3: the operator's review of round 2 (2026-11-21)
 
