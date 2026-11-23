@@ -139,8 +139,8 @@ The Agent Activity interface moves beyond a simple log stream to a structured **
            - **Failure**: `color:failure` (red) if the command's exit code is non-zero.
            - **Skipped**: `color:muted` (gray) if the command was not executed (pipe broken by prior failure).
            - **Running**: `color:accent` with pulse animation if the command is currently executing.
-         - **Pipeline Byte Indicators**: For pipelines (`cmd1 |1.2K| cmd2`), byte count labels are rendered inline between doubled pipe characters (e.g., `|1.2K|`), showing how much data flowed through each pipe. This inline placement works correctly with multi-line pipelines.
-           - **Content**: Shows the output size in **bytes** (e.g., `213B`, `1.2K`).
+         - **Pipeline Byte Indicators**: For pipelines (`cmd1 | 1.2 KB cmd2`), the pipe symbol `|` is drawn normally and is immediately followed by the byte count as a dim inlay hint (as IDEs inject inlay hints into code: smaller or dimmer than the command, at most a subtle background, no border, no doubled pipes), then the next command follows with normal spacing. This inline placement works correctly with multi-line pipelines. The operator (2026-11-23): "It was drawing the pipe symbol normally followed by a relatively dim text for the byte count (in human-friendly notation that rounds it to a reasonable unit and approximation when necessary). After the counter, the next command follows naturally. It looks a bit like the inlay hints that some IDE inject in code."
+           - **Content**: Shows the output size in human-friendly units rounded to about two significant digits, marked `~` when rounded (e.g., `213 B`, `~1.2 KB`, `~14 KB`, `~3.4 MB`); the exact count is in the tooltip.
            - **Tooltip**: On mouse hover, displays detailed counts for **bytes**, **tokens**, and **lines**.
            - **Interaction**: Clicking the indicator opens the **Output Inspection Modal** (see [Output Inspection Modal](#output-inspection-modal)).
          - **Stop Button**: A stop button `■` is displayed for running commands.

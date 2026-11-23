@@ -54,6 +54,25 @@
   --status-error: #ff716c;
   --status-neutral: #6b7280;
 
+  /* The command line (CommandLine.tsx, FST-B-32/33): shell syntax, the
+     stage statuses on command names, the pipe's inlay byte counter and the
+     stop button. Each text colour is >= 4.5:1 on the feed's surfaces. */
+  --cmd-flag: #facc15;
+  --cmd-string: #4ade80;
+  --cmd-path: #60a5fa;
+  --cmd-op: #c084fc;
+  --cmd-var: #fb923c;
+  --cmd-redir: #f472b6;
+  --cmd-running: #22d3ee;
+  --cmd-ok: var(--status-success);
+  --cmd-fail: var(--status-error);
+  --cmd-skipped: color-mix(in oklab, var(--text-muted) 40%, var(--text-secondary));
+  --cmd-inlay: color-mix(in oklab, var(--text-secondary) 88%, var(--text-muted));
+  --cmd-inlay-bg: color-mix(in oklab, var(--text-primary) 6%, transparent);
+  --cmd-stop: color-mix(in oklab, var(--status-error) 75%, var(--text-secondary));
+  --cmd-stop-bg: color-mix(in oklab, var(--status-error) 14%, transparent);
+  --cmd-stop-border: color-mix(in oklab, var(--status-error) 32%, transparent);
+
   /* Extended surfaces */
   --surface-elevated: #131b2e;
   --surface-inset: #080d18;
@@ -134,6 +153,23 @@
   --status-warning: #ca8a04;
   --status-error: #dc2626;
   --status-neutral: #9ca3af;
+
+  /* The command line: the dark theme's hues at AA on white (>= 4.5:1). */
+  --cmd-flag: #a16207;
+  --cmd-string: #15803d;
+  --cmd-path: #1d4ed8;
+  --cmd-op: #7e22ce;
+  --cmd-var: #c2410c;
+  --cmd-redir: #be185d;
+  --cmd-running: #0e7490;
+  --cmd-ok: #15803d;
+  --cmd-fail: #b91c1c;
+  --cmd-skipped: color-mix(in oklab, var(--text-muted) 50%, var(--text-secondary));
+  --cmd-inlay: var(--text-secondary);
+  --cmd-inlay-bg: color-mix(in oklab, var(--text-primary) 5%, transparent);
+  --cmd-stop: #b91c1c;
+  --cmd-stop-bg: color-mix(in oklab, #b91c1c 8%, transparent);
+  --cmd-stop-border: color-mix(in oklab, #b91c1c 30%, transparent);
 
   /* Extended surfaces */
   --surface-elevated: #f8fafc;
@@ -223,6 +259,21 @@
   --color-status-active: var(--status-active);
   --color-status-warning: var(--status-warning);
   --color-status-error: var(--status-error);
+  --color-cmd-flag: var(--cmd-flag);
+  --color-cmd-string: var(--cmd-string);
+  --color-cmd-path: var(--cmd-path);
+  --color-cmd-op: var(--cmd-op);
+  --color-cmd-var: var(--cmd-var);
+  --color-cmd-redir: var(--cmd-redir);
+  --color-cmd-running: var(--cmd-running);
+  --color-cmd-ok: var(--cmd-ok);
+  --color-cmd-fail: var(--cmd-fail);
+  --color-cmd-skipped: var(--cmd-skipped);
+  --color-cmd-inlay: var(--cmd-inlay);
+  --color-cmd-inlay-bg: var(--cmd-inlay-bg);
+  --color-cmd-stop: var(--cmd-stop);
+  --color-cmd-stop-bg: var(--cmd-stop-bg);
+  --color-cmd-stop-border: var(--cmd-stop-border);
   --color-status-neutral: var(--status-neutral);
 
   /* Keep existing brand colors for backward compat during migration */
