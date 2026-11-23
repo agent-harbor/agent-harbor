@@ -73,10 +73,10 @@ def parse_grade(text: str) -> dict | None:
     return {"verdict": data["verdict"], "reason": str(data.get("reason", ""))}
 
 
-def grade(client: Client, question: str, key: str, answer: str) -> dict:
+def grade(client: Client, question: str, key: str, answer: str, prompt_path: Path | None = None) -> dict:
     """The grader's verdict; an unparsable reply is retried once, then
     counted `incorrect` and flagged (judging.md, "Model and settings")."""
-    text = writer.fill(cc.PREREG_FILES["grader_prompt"].read_text(), question=question, key=key, answer=answer)
+    text = writer.fill((prompt_path or cc.PREREG_FILES["grader_prompt"]).read_text(), question=question, key=key, answer=answer)
     raw = []
     for _ in range(2):
         reply = client.chat([{"role": "user", "content": text}], GRADER_MAX_TOKENS)
