@@ -1097,6 +1097,34 @@ Open findings after the second review (for the operator):
   time can drop under its status text; an answer bubble folded into a
   question is left-indented while top-level bubbles end at the right.
 
+After R4.12 (FST-B-32..38), measured and reviewed (one reviewer per
+variant; the operator chooses):
+
+- FST-B-32/33: one renderer (`webui/shared/.../cards/CommandLine.tsx`)
+  and one formatter (`formatBytes` in `lib/pipe-bytes.ts`, 1024-based)
+  replace three pipeline renderers and about ten byte formatters (RanCard,
+  the inspector, attachments, the LLM traffic table, the admin and
+  portal usage views, the prototype); a guard test
+  (`one-pipeline-renderer.test.ts`) fails on a second one. Counters are
+  dim inlay hints (`| ~2.1 KB sort`). Reviewers: the hint's pill
+  background is a little heavy; drop it to text only or a fainter tint.
+- FST-B-34/36: avatars only where the author or model changes, floated;
+  continuation text gains 34 px (434 → 468 at 1280, 594 → 628 at 1600).
+- FST-B-35: gutter as wide as the digits, 11 px, hairline: 28 px less
+  left indent in the prototype's output, 30 px in RanCard's output; the
+  same in DiffViewer.
+- Usable width per variant, continuation / first line of a run (1280;
+  1600): T1 468 / 404 (628 / 564); T2 428 / 428 (588 / 588); T3 468 / 436
+  (628 / 596); T4 about 432 then 468 / 404 (592 then 628 / 564).
+- Ratings (RATING, VISUAL): **T1** hover chip + run header 7, 7 (the
+  chip can cover a row's byte size; the run header crowds "Done · 8s
+  03:04"); **T2** avatar slot 5, 7 (still a reserved 40 px band, 6 px
+  less than before); **T3** dividers + tooltip 5, 7 (no visible time on
+  hover or focus; the < 1 min recordings show no gap divider); **T4**
+  inline 5, 6 (times right-aligned, a column of identical times).
+- The document style and compact log are removed (FST-B-38); the only
+  folder under `stories/prototypes/` is `feed-styles`.
+
 Captures (not in git): `~/.cache/ah/design-captures/feed-styles-r3/`
 (`<style>-<recording>-<width>-<theme>-<state>`, 1280/1600/1920 × dark/
 light × rest/hover/expanded/pipeline) and one full-page composite per
