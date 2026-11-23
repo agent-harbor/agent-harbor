@@ -750,6 +750,33 @@ commands`;
   `…-relaxed` stories (`chat-round-2/spacing-*.png`); the computed line
   height of a prose paragraph is 1.5 / 1.6 / 1.7 × 14 px.
 
+- **FST-B-53 Pipe bytes in the recorded scenarios.** The operator
+  (2026-11-24, verbatim): "But I'm looking at the Prototypes / In Page /
+  Chat Feed Coverage story and I don't see them". Root cause: the
+  `webui_feed_coverage` recording carries no `pipeline_stages` — the
+  recorder does not capture per-stage byte counts for an agent's shell
+  calls (its Bash `tool_result` has only the final output and an unknown
+  exit code, 4294967295) — so the model splits the command itself with
+  every `outputBytes` unknown, and CommandLine draws no hint (FST-28:
+  nothing is invented). The collapsing was not the cause (an opened
+  group's row had no hints either). Fixes, the recordings untouched:
+  - the stories' events pass through `withProvenPipeBytes`
+    (`feed-styles/recordings.ts`): a `… | sort | uniq -c` tail's recorded
+    output gives back exactly what `uniq -c` and `sort` read, so those two
+    pipes get their exact byte counts and text; every other pipe stays
+    unknown;
+  - the command ladder (FST-B-48) reduces plain commands and chains to
+    their names before a pipeline, so the line with the hints is the last
+    full line to go.
+    At 1600 px with both sidebars open the coverage run's full pipeline
+    line (614 px) is wider than its 545 px title, so the title shows names
+    and the hints appear when the group is opened; at 1920 px the title
+    itself shows them. The real fix is the recorder capturing the stages
+    (`pipeline_stages`) for shell calls — out of this round (it re-records).
+    _Check:_ `feed-styles/__tests__/pipe-bytes.test.tsx` (the coverage
+    scenario renders `data-pipe-bytes` in the title and in the opened
+    group's command row).
+
 ## 0. Round 3: the operator's review of round 2 (2026-11-21)
 
 ### 0.1 The operator's words (verbatim)

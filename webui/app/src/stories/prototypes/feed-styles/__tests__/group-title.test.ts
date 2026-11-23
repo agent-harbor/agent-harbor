@@ -72,13 +72,27 @@ describe('the Compact group title ladder (FST-B-48)', () => {
     ]);
     expect(ladder.map(c => c.text)).toEqual([
       'Ran cargo test -p harbor-api, rg -n TODO src | sort | head -5',
+      'Ran cargo test -p harbor-api, rg | sort | head',
       'Ran cargo, rg | sort | head',
       'Ran cargo, +1',
       'Ran 2 commands',
     ]);
     // The full form carries the calls: CommandLine draws them.
     expect(ladder[0]!.segments[0]!.parts.every(part => part.command !== undefined)).toBe(true);
-    expect(ladder[1]!.segments[0]!.parts.some(part => part.command !== undefined)).toBe(false);
+    expect(ladder[2]!.segments[0]!.parts.some(part => part.command !== undefined)).toBe(false);
+  });
+
+  it("keeps a pipeline's full line (its pipe bytes) longest, reducing plain commands first", () => {
+    const pipeline = {
+      ...run('rg -n TODO src | sort'),
+      pipeline: { stages: [{ op: null }, { op: '|' }], source: 'wire' },
+    } as FeedItem;
+    const ladder = groupTitleLadder([run('test -f CHANGELOG.md && cat CHANGELOG.md'), pipeline]);
+    expect(ladder.map(c => c.text).slice(0, 2)).toEqual([
+      'Ran test -f CHANGELOG.md && cat CHANGELOG.md, rg -n TODO src | sort',
+      'Ran test && cat, rg -n TODO src | sort',
+    ]);
+    expect(ladder[1]!.segments[0]!.parts[1]!.command).toBe(pipeline);
   });
 
   it('names a chain by its programs and operators, past VAR=value', () => {

@@ -10,8 +10,9 @@
  *  - files (reads, edits): `Read utils.rs` → `Read utils.rs, config.toml,
  *    lib.rs` → `Read utils.rs, config.toml, +1` → … → `Read 3 files`;
  *  - searches: the patterns, then `+N`, then `searched N patterns`;
- *  - commands: the full command lines (production's CommandLine) →
- *    command names only, a pipeline or chain as its names joined by its
+ *  - commands: the full command lines (production's CommandLine) → one
+ *    command at a time to its names (the longest plain command first,
+ *    pipelines last) → command names only, a pipeline or chain as its names joined by its
  *    operators (`cargo, rg | sort | head`) → `+N` → `Ran N commands`;
  *  - other tools: their names → `+N` → `used N tools`;
  *  - a mixed run joins one segment per kind (`Read utils.rs, edited
@@ -130,10 +131,29 @@ function kindLadder(kind: WorkKind, calls: FeedItem[]): TitleSegment[] {
     case 'search':
       return nameLadder(unique(calls.map(patternOf)), kind, calls.length).map(seg);
     case 'command': {
-      const full: TitleSegment[] =
-        calls.length <= MAX_COMMANDS
-          ? [seg(calls.map(c => ({ text: commandText(c), command: c })))]
-          : [];
+      // Every full line, then one command at a time to its names — the
+      // longest plain command first, pipes last (their line carries the
+      // stage results and the pipe bytes, FST-B-53) — then the names alone.
+      const full: TitleSegment[] = [];
+      if (calls.length <= MAX_COMMANDS) {
+        const reduced = new Set<FeedItem>();
+        const piped = (c: FeedItem) =>
+          Number(c.pipeline?.stages.some(st => st.op === '|') ?? false);
+        const order = [...calls].sort(
+          (a, b) => piped(a) - piped(b) || commandText(b).length - commandText(a).length,
+        );
+        for (const next of [...order, undefined]) {
+          if (reduced.size === calls.length) break;
+          full.push(
+            seg(
+              calls.map(c =>
+                reduced.has(c) ? { text: commandNames(c) } : { text: commandText(c), command: c },
+              ),
+            ),
+          );
+          if (next) reduced.add(next);
+        }
+      }
       const names = unique(calls.map(commandNames));
       return [...full, ...nameLadder(names, kind, calls.length).map(seg)];
     }
