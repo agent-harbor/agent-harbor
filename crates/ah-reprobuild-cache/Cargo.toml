@@ -34,5 +34,8 @@ ah-named-starting-points = { workspace = true }
 ah-vm = { workspace = true }
 base64 = { workspace = true }
 chrono = { workspace = true }
+# NSP10: the plain-instance runner test reads the BI1 payload out of the
+# server's cloud-config user data.
+serde_yaml = { workspace = true }
 tempfile = { workspace = true }
 url = { workspace = true }

@@ -5133,6 +5133,12 @@ pub(crate) fn sandbox_path_classes_problem(
 /// ancestor and stays readable there (`sandbox_core::fs_policy`,
 /// `hide_carrying`), which is how a task's `ro-paths` shows one directory of a
 /// hidden root.
+///
+/// Gated to where it is used: only the Linux sandbox path calls it, and its
+/// tests (which are pure path arithmetic, worth running everywhere) call it
+/// under `cfg(test)`. Without the gate a macOS build sees a function with no
+/// caller outside the tests, and `-D warnings` makes that dead_code an error.
+#[cfg(any(target_os = "linux", test))]
 pub(crate) fn sandbox_read_only_paths(
     data_sources: &[PathBuf],
     read_only_workspace: Option<&std::path::Path>,

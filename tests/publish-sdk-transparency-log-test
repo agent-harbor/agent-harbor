@@ -1,0 +1,384 @@
+#!/usr/bin/env bash
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+# cspell:words rclone lsf copyto dlfail headonly publishable
+
+# Test of scripts/publish-sdk-transparency-log.sh, which carries the SDK
+# release transparency log between the release job and the public origin that
+# serves it (TPWI M13 residual 1, blocker 2).
+#
+# The script has exactly two properties it exists for, and both are safety
+# properties -- they are statements about what must NEVER happen, which no
+# green release run can demonstrate:
+#
+#   1. An empty log and a FAILED FETCH are not the same thing. Inferring
+#      "empty" from a failure starts a fresh MerkleTree, publishes a head no
+#      earlier head is consistent with, and destroys the append-only property
+#      the log exists to provide.
+#   2. An unsigned tree head never reaches the public origin. A document served
+#      at a transparency-log URL with no signature claims an assurance that
+#      does not exist.
+#
+# Both were previously covered only by `grep`: the platform crate's
+# `the_publish_path_names_what_the_job_emits` asserts that the script CONTAINS
+# the string `--check-publishable` and the right key defaults. That pins the
+# names and cannot see behaviour -- it passes against a script that calls the
+# gate and ignores its exit status, and against one that reads the fetch marker
+# and never looks at its value. Four defects found that way are regression
+# cases below, each marked REGRESSION with what it did before the fix.
+#
+# Justification for the fake `rclone`: the script's job is to move bytes into a
+# PRIVATE R2 bucket that a public origin serves. A test must not hold those
+# credentials, must not write to the live bucket, and cannot make a live
+# listing fail on demand -- and "listing failed" is precisely the branch that
+# matters. So `rclone` is replaced through the script's own RCLONE hook and the
+# publish gate through its AH_SDK_RELEASE_BIN hook. Everything above those two
+# hooks is the production code, unchanged: the mode dispatch, the exit-status
+# handling, the stdout/stderr split, the marker protocol, the ordering of the
+# channel check against the gate, and the order of the two uploads. The live
+# run is covered by dispatching the workflow, not here.
+
+set -uo pipefail
+
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+script="${root}/scripts/publish-sdk-transparency-log.sh"
+log_dir="${AH_TEST_LOG_DIR:-${root}/.result/test-logs}"
+mkdir -p "$log_dir"
+log="$(mktemp "${log_dir}/publish-sdk-transparency-log.XXXXXX.log")"
+work="$(mktemp -d)"
+trap 'rm -rf "${work:?}"' EXIT
+
+if [ ! -x "$script" ]; then
+  printf 'publish_sdk_transparency_log: %s is missing or not executable\n' "$script" >&2
+  exit 1
+fi
+
+# --- the fakes ---------------------------------------------------------------
+
+# One multi-call fake. FAKE_MODE selects the bucket state or failure, and every
+# transfer is recorded in FAKE_TRANSFERS so a test can assert that NOTHING was
+# uploaded -- the only way to prove a refusal refused.
+mkdir -p "${work}/bin"
+cat >"${work}/bin/rclone" <<'FAKE'
+#!/usr/bin/env bash
+case "$1" in
+lsf)
+  case "${FAKE_MODE}" in
+  empty) exit 0 ;;
+  present) printf 'sdk-log.txt\nsdk-tree-head.json\n' ; exit 0 ;;
+  dlfail) printf 'sdk-log.txt\n' ; exit 0 ;;
+  headonly) printf 'sdk-tree-head.json\n' ; exit 0 ;;
+  netfail) printf 'Failed to lsf: RequestError: send request failed\n' >&2 ; exit 1 ;;
+  authfail) printf 'Failed to lsf: SignatureDoesNotMatch\n' >&2 ; exit 7 ;;
+  # Exits 0 and names the key on STDERR only: a diagnostic, not a listing.
+  stderr_key) printf 'sdk-log.txt\n' >&2 ; exit 0 ;;
+  *) printf 'fake rclone: unknown FAKE_MODE %s\n' "${FAKE_MODE}" >&2 ; exit 99 ;;
+  esac ;;
+copyto)
+  src="" ; dst=""
+  for arg in "$@"; do
+    case "$arg" in
+    copyto | --config=* | --header-upload=*) ;;
+    *) if [ -z "$src" ]; then src="$arg" ; else dst="$arg" ; fi ;;
+    esac
+  done
+  printf '%s -> %s\n' "$src" "$dst" >>"${FAKE_TRANSFERS}"
+  case "${FAKE_MODE}" in
+  dlfail) printf 'Failed to copyto: 503\n' >&2 ; exit 1 ;;
+  present) printf 'aa\nbb\ncc\n' >"$dst" ; exit 0 ;;
+  *) printf 'fake upload\n' >"$dst" ; exit 0 ;;
+  esac ;;
+esac
+exit 0
+FAKE
+cat >"${work}/bin/gate-admit" <<'FAKE'
+#!/usr/bin/env bash
+[ "$1" = --check-publishable ] || { printf 'gate: bad invocation: %s\n' "$*" >&2; exit 64; }
+printf 'publishable      log=x size=1 root=y\n'
+exit 0
+FAKE
+cat >"${work}/bin/gate-refuse" <<'FAKE'
+#!/usr/bin/env bash
+[ "$1" = --check-publishable ] || { printf 'gate: bad invocation: %s\n' "$*" >&2; exit 64; }
+printf 'ah-sdk-release: `%s` must NOT be published:\n  - the tree head carries NO SIGNATURE\n' "$2" >&2
+exit 3
+FAKE
+# The binary the PINNED platform submodule ships before `--check-publishable`
+# exists: a hand-rolled parser that rejects an unknown flag. The gate must be
+# treated as refusing, never as absent-and-therefore-fine.
+cat >"${work}/bin/gate-too-old" <<'FAKE'
+#!/usr/bin/env bash
+printf 'ah-sdk-release: `--check-publishable` is not a flag\n' >&2
+exit 2
+FAKE
+chmod +x "${work}/bin/rclone" "${work}/bin/gate-admit" "${work}/bin/gate-refuse" \
+  "${work}/bin/gate-too-old"
+
+export RCLONE="${work}/bin/rclone"
+# Fake, and never read by the fake rclone: present so `require_credentials`
+# does not short-circuit the branch under test.
+export CLOUDFLARE_ACCOUNT_ID=test-account
+export R2_ACCESS_KEY_ID=test-key
+export R2_SECRET_ACCESS_KEY=test-secret
+
+signed_head='{"log_id":"agent-harbor/sdk-releases/v1","tree_size":1,
+"root_sha256":"1111111111111111111111111111111111111111111111111111111111111111",
+"signature":"2222"}'
+
+failures=0
+checks=0
+fail() {
+  printf 'FAIL %s\n' "$1" >>"$log"
+  failures=$((failures + 1))
+}
+# check DESCRIPTION CONDITION-COMMAND...
+check() {
+  local what="$1"
+  shift
+  if "$@" >>"$log" 2>&1; then
+    checks=$((checks + 1))
+  else
+    fail "$what"
+  fi
+}
+
+# Run one scenario in its own directory. Sets, for the caller:
+#   rc          the script's exit status
+#   out         the combined output
+#   marker      the fetch marker's contents, or the literal <absent>
+#   transfers   every upload or download the fake performed, or empty
+# scenario NAME MODE ARG...
+scenario() {
+  local name="$1" mode="$2"
+  shift 2
+  local dir="${work}/${name}"
+  rm -rf "$dir"
+  mkdir -p "$dir"
+  export FAKE_TRANSFERS="${dir}/transfers"
+  : >"${FAKE_TRANSFERS}"
+  out="$(FAKE_MODE="$mode" bash "$script" "$@" 2>&1)"
+  rc=$?
+  {
+    printf '\n--- scenario %s (mode %s, rc %s) ---\n' "$name" "$mode" "$rc"
+    printf '%s\n' "$out"
+    printf 'transfers: %s\n' "$(tr '\n' ';' <"${FAKE_TRANSFERS}")"
+  } >>"$log"
+  transfers="$(cat "${FAKE_TRANSFERS}")"
+  if [ -f "${dir}/sdk-log.txt.origin" ]; then
+    marker="$(cat "${dir}/sdk-log.txt.origin")"
+  else
+    marker="<absent>"
+  fi
+  work_dir="$dir"
+}
+
+# --- 1. an empty log and a failed fetch are not the same thing ---------------
+
+# The positive control. Without it every negative below could be passing
+# because `fetch` refuses everything.
+scenario empty-bucket empty fetch --log "${work}/empty-bucket/sdk-log.txt"
+check "an empty bucket is the FIRST release: exit 0, an empty log, marker \`empty\`" \
+  bash -c '[ "$1" = 0 ] && [ "$2" = empty ] && [ -f "$3" ] && [ ! -s "$3" ]' \
+  _ "$rc" "$marker" "${work_dir}/sdk-log.txt"
+check "the empty verdict names BOTH keys as absent, so the reason is readable in a job log" \
+  bash -c 'printf "%s" "$1" | grep -q "holds neither sdk-log.txt nor sdk-tree-head.json"' _ "$out"
+
+scenario fetch-present present fetch --log "${work}/fetch-present/sdk-log.txt"
+check "a listed log key is downloaded: exit 0, 3 entries, marker \`fetched\`" \
+  bash -c '[ "$1" = 0 ] && [ "$2" = fetched ] && [ "$(wc -l <"$3")" = 3 ]' \
+  _ "$rc" "$marker" "${work_dir}/sdk-log.txt"
+
+# The branch the whole script exists for, in both of rclone's failure shapes.
+for mode in netfail authfail; do
+  scenario "fetch-${mode}" "$mode" fetch --log "${work}/fetch-${mode}/sdk-log.txt"
+  check "a listing that FAILED (${mode}) aborts and is NOT read as an empty log" \
+    bash -c '[ "$1" != 0 ] && [ "$2" = "<absent>" ] && [ ! -e "$4" ] &&
+      printf "%s" "$3" | grep -q "FETCH FAILURE, not an empty log"' \
+    _ "$rc" "$marker" "$out" "${work_dir}/sdk-log.txt"
+done
+
+scenario fetch-dlfail dlfail fetch --log "${work}/fetch-dlfail/sdk-log.txt"
+check "a key that is LISTED but will not download aborts: it existed a moment ago" \
+  bash -c '[ "$1" != 0 ] && [ "$2" = "<absent>" ] &&
+    printf "%s" "$3" | grep -q "FETCH FAILURE, not an empty log"' \
+  _ "$rc" "$marker" "$out"
+
+# REGRESSION. `rclone lsf`'s stderr was merged into the listing with `2>&1`, so
+# a retry notice that happened to name the key was matched as listing content
+# and the script concluded the key was PRESENT. The listing must come from
+# stdout alone.
+scenario fetch-stderr-key stderr_key fetch --log "${work}/fetch-stderr-key/sdk-log.txt"
+check "REGRESSION: rclone's STDERR is never read as listing content" \
+  bash -c '[ "$1" = 0 ] && [ "$2" = empty ] &&
+    printf "%s" "$3" | grep -q "NOT read as listing content"' \
+  _ "$rc" "$marker" "$out"
+check "REGRESSION: the stderr sidecar is not left beside the log file" \
+  bash -c '! ls "$1" | grep -q rclone-stderr' _ "$work_dir"
+
+# REGRESSION. A bucket holding the HEAD but not the log state read as "empty",
+# so the next run would have started a fresh tree and published a head
+# inconsistent with the one already served.
+scenario fetch-headonly headonly fetch --log "${work}/fetch-headonly/sdk-log.txt"
+check "REGRESSION: a served head with no log state is NOT an empty log" \
+  bash -c '[ "$1" != 0 ] && [ "$2" = "<absent>" ] &&
+    printf "%s" "$3" | grep -q "holds sdk-tree-head.json but NOT sdk-log.txt"' \
+  _ "$rc" "$marker" "$out"
+
+check "no fetch scenario above ever uploaded anything" \
+  bash -c 'for d in "$@"; do [ -s "${d}/transfers" ] && { ls -l "${d}"; exit 1; }
+    done; exit 0' _ \
+  "${work}/empty-bucket" "${work}/fetch-netfail" "${work}/fetch-authfail" \
+  "${work}/fetch-stderr-key" "${work}/fetch-headonly"
+
+# --- 2. an unsigned tree head never reaches the public origin ----------------
+
+# publish_scenario NAME GATE CHANNEL MARKER-CONTENTS
+# Writes a signed-looking head and a one-line log state, plants the marker
+# verbatim (so a truncated one can be planted), and runs `publish`.
+publish_scenario() {
+  local name="$1" gate="$2" channel="$3" marker_body="$4"
+  local dir="${work}/${name}"
+  rm -rf "$dir"
+  mkdir -p "$dir"
+  printf '%s' "$signed_head" >"${dir}/sdk-tree-head.json"
+  printf 'deadbeef\n' >"${dir}/sdk-log.txt"
+  if [ "$marker_body" != "<none>" ]; then
+    printf '%s' "$marker_body" >"${dir}/sdk-log.txt.origin"
+  fi
+  export FAKE_TRANSFERS="${dir}/transfers"
+  : >"${FAKE_TRANSFERS}"
+  out="$(FAKE_MODE=empty AH_SDK_RELEASE_BIN="${work}/bin/${gate}" bash "$script" publish \
+    --out "$dir" --log "${dir}/sdk-log.txt" --channel "$channel" 2>&1)"
+  rc=$?
+  {
+    printf '\n--- publish %s (gate %s, channel %s, marker %q, rc %s) ---\n' \
+      "$name" "$gate" "$channel" "$marker_body" "$rc"
+    printf '%s\n' "$out"
+    printf 'transfers: %s\n' "$(tr '\n' ';' <"${FAKE_TRANSFERS}")"
+  } >>"$log"
+  transfers="$(cat "${FAKE_TRANSFERS}")"
+  work_dir="$dir"
+}
+
+# The positive control, again: something must be able to get published, or
+# "nothing was uploaded" below is not evidence of a refusal.
+publish_scenario publish-admitted gate-admit production 'fetched
+'
+check "an ADMITTED head on production uploads the log state and then the head" \
+  bash -c '[ "$1" = 0 ] &&
+    [ "$(printf "%s" "$2" | sed -n 1p | grep -c "sdk-log.txt -> r2:.*sdk-log.txt")" = 1 ] &&
+    [ "$(printf "%s" "$2" | sed -n 2p | grep -c "sdk-tree-head.json -> r2:.*sdk-tree-head.json")" = 1 ]' \
+  _ "$rc" "$transfers"
+
+# THE refusal. A non-zero gate must upload nothing at all -- not the head, and
+# not the log state either.
+publish_scenario publish-refused gate-refuse production 'fetched
+'
+check "a REFUSED head uploads NOTHING: not the head, and not the log state" \
+  bash -c '[ "$1" != 0 ] && [ -z "$2" ] &&
+    printf "%s" "$3" | grep -q "uploading NOTHING"' \
+  _ "$rc" "$transfers" "$out"
+
+# The coupling case. The parent repository's script calls a flag that exists
+# only in a new enough platform submodule. An older binary rejects it as an
+# unknown flag and exits non-zero, which must read as a refusal.
+publish_scenario publish-gate-too-old gate-too-old production 'fetched
+'
+check "a gate binary too old to KNOW the flag is a refusal, not a pass" \
+  bash -c '[ "$1" != 0 ] && [ -z "$2" ]' _ "$rc" "$transfers"
+
+# The ordering the implementation got wrong once in the other direction: a
+# preview record is unsigned by design, so a gate consulted BEFORE the channel
+# check turns a correct preview run red. Preview must exit 0, upload nothing,
+# and not consult the gate -- `gate-refuse` proves the last part, since
+# consulting it would fail.
+publish_scenario publish-preview gate-refuse preview 'fetched
+'
+check "preview exits 0, uploads NOTHING, and does not consult the gate" \
+  bash -c '[ "$1" = 0 ] && [ -z "$2" ] &&
+    printf "%s" "$3" | grep -q "the publish gate is not consulted"' \
+  _ "$rc" "$transfers" "$out"
+
+# --- 3. the fetch marker is a check, not a file that exists ------------------
+
+publish_scenario publish-no-marker gate-admit production '<none>'
+check "an ABSENT marker (a skipped or crashed fetch) refuses and uploads nothing" \
+  bash -c '[ "$1" != 0 ] && [ -z "$2" ] &&
+    printf "%s" "$3" | grep -q "the fetch step did not complete"' \
+  _ "$rc" "$transfers" "$out"
+
+# REGRESSION. `publish` tested only that the marker FILE EXISTED. A
+# `fetch --dry-run` contacted nothing, left an EMPTY log file and wrote the
+# marker `empty`, so a real production publish on top of it uploaded an empty
+# log over the served one -- the log-destroying outcome, with no network
+# failure anywhere.
+scenario dryrun-fetch empty fetch --dry-run --log "${work}/dryrun-fetch/sdk-log.txt"
+check "REGRESSION: a dry-run fetch records \`dry-run\`, not \`empty\`" \
+  bash -c '[ "$1" = 0 ] && [ "$2" = dry-run ]' _ "$rc" "$marker"
+publish_scenario publish-after-dryrun gate-admit production 'dry-run
+'
+check "REGRESSION: a dry-run marker is REFUSED by a real publish, uploading nothing" \
+  bash -c '[ "$1" != 0 ] && [ -z "$2" ] && printf "%s" "$3" | grep -q "dry-run"' \
+  _ "$rc" "$transfers" "$out"
+
+# REGRESSION. A half-written marker satisfied the existence test.
+publish_scenario publish-truncated-marker gate-admit production 'fetc'
+check "REGRESSION: a TRUNCATED marker is refused and uploads nothing" \
+  bash -c '[ "$1" != 0 ] && [ -z "$2" ] &&
+    printf "%s" "$3" | grep -q "is not a verdict"' \
+  _ "$rc" "$transfers" "$out"
+
+publish_scenario publish-garbage-marker gate-admit production 'whatever I like
+'
+check "a hand-edited marker is refused and uploads nothing" \
+  bash -c '[ "$1" != 0 ] && [ -z "$2" ]' _ "$rc" "$transfers"
+
+# Both verdicts a completed real fetch can write must be admitted, or the
+# refusals above would be refusing everything.
+publish_scenario publish-marker-empty gate-admit production 'empty
+'
+check "the \`empty\` verdict a real first-release fetch writes IS admitted" \
+  bash -c '[ "$1" = 0 ] && [ -n "$2" ]' _ "$rc" "$transfers"
+
+# --- 4. the shape the script refuses to start in -----------------------------
+
+publish_scenario publish-no-head gate-admit production 'fetched
+'
+rm -f "${work}/publish-no-head/sdk-tree-head.json"
+: >"${work}/publish-no-head/transfers"
+out="$(FAKE_MODE=empty AH_SDK_RELEASE_BIN="${work}/bin/gate-admit" \
+  FAKE_TRANSFERS="${work}/publish-no-head/transfers" bash "$script" publish \
+  --out "${work}/publish-no-head" --log "${work}/publish-no-head/sdk-log.txt" \
+  --channel production 2>&1)"
+rc=$?
+printf '\n--- publish-no-head (rc %s) ---\n%s\n' "$rc" "$out" >>"$log"
+check "a missing tree head is \"the job did not run\", not an empty publish" \
+  bash -c '[ "$1" != 0 ] && [ ! -s "$2" ] &&
+    printf "%s" "$3" | grep -q "the release job did not run"' \
+  _ "$rc" "${work}/publish-no-head/transfers" "$out"
+
+check "an unknown mode exits non-zero rather than falling through to a transfer" \
+  bash -c '! RCLONE="$2" bash "$1" publisj --out . --log ./x 2>/dev/null' _ "$script" "$RCLONE"
+check "an unknown option exits non-zero" \
+  bash -c '! RCLONE="$2" bash "$1" fetch --log ./x --wat 2>/dev/null' _ "$script" "$RCLONE"
+check "no mode at all exits non-zero" bash -c '! bash "$1" 2>/dev/null' _ "$script"
+check "--help exits 0 and names both modes" \
+  bash -c 'h="$(bash "$1" --help)" && printf "%s" "$h" | grep -q "fetch --log FILE" &&
+    printf "%s" "$h" | grep -q "publish --out DIR"' _ "$script"
+
+# The script must not be able to reach a transfer without the hook a test uses
+# to stay offline: RCLONE is the ONLY name any transfer is spelled through.
+check "every rclone invocation goes through the RCLONE hook" \
+  bash -c 'count="$(grep -cE "^[[:space:]]*(\"\\\$\{RCLONE\}\"|.*\\\$\{RCLONE\})" "$1")"
+    [ "$count" -ge 3 ] && ! grep -nE "^[[:space:]]*rclone |[^A-Z_]rclone (lsf|copyto|copy|sync) " "$1"' \
+  _ "$script"
+
+# --- result ------------------------------------------------------------------
+
+if [ "$failures" -ne 0 ]; then
+  grep '^FAIL' "$log" | head -n 40 >&2
+  printf 'publish_sdk_transparency_log: %s of %s checks failed; log: %s (%s bytes)\n' \
+    "$failures" "$((checks + failures))" "$log" "$(wc -c <"$log")" >&2
+  exit 1
+fi
+printf 'publish_sdk_transparency_log: %s checks passed (log: %s)\n' "$checks" "$log"

@@ -3225,7 +3225,10 @@ impl LlmApiProxy {
         request: &ProxyRequest,
         wait_timing: &mut RequestWaitTiming,
     ) -> Result<ProxyResponse> {
-        // Try local backends first (if configured).
+        // Try local backends first (if configured). `fell_through_model` is set
+        // when a local backend serves the model but none could take the
+        // request, so it goes to a cloud provider.
+        let mut fell_through_model: Option<&str> = None;
         if let Some(backend_router) = &self.backend_router {
             if let Some(model) = request.payload.get("model").and_then(|m| m.as_str()) {
                 debug!(
@@ -3247,11 +3250,14 @@ impl LlmApiProxy {
                     );
                     return self.send_backend_request(&route.backend, request).await;
                 }
-                warn!(
+                debug!(
                     request_id = %request.request_id,
                     model = %model,
                     "No local backend route selected; falling through to provider routing"
                 );
+                if backend_router.advertises_model(model).await {
+                    fell_through_model = Some(model);
+                }
             } else {
                 warn!(
                     request_id = %request.request_id,
@@ -3287,6 +3293,9 @@ impl LlmApiProxy {
             base_url = %provider.base_url,
             "Routing request to provider"
         );
+        if let Some(model) = fell_through_model {
+            crate::log_events::log_fell_through(&request.request_id, model, &provider.name);
+        }
 
         // ACS-M2, decision Q3: a subscription login goes out under a forged
         // client identity, so only a session with the cloaking permission

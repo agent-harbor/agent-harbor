@@ -1,0 +1,47 @@
+#+TITLE: Two nextest resource-config audits fail on a clean agents tree
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-22
+  :observed_in: agent-harbor @ ab627932d01 (=agents=), a clean worktree with =platform= at its pin (9f71724), nixos-ci-bare-003, debug build
+  :area: crates/cargo-test-catalog/tests/nextest_resource_config_tests.rs, .config/nextest.toml
+  :END:
+
+* Observed
+
+  #+begin_src sh
+  just test-rust-package-focused cargo-test-catalog -j 4 --test nextest_resource_config_tests \
+    -E 'test(=detected_pty_test_sources_are_accounted_for_by_resource_group) | test(=e2e_signed_context_postgres_fixtures_share_one_exact_cluster_authority_group)'
+  #+end_src
+
+  2 run, 0 passed, 2 failed (exit 100):
+
+  1. =detected_pty_test_sources_are_accounted_for_by_resource_group=: "found
+     PTY/terminal-heavy test sources that are not listed in COVERED_PTY_SOURCES (or
+     PTY_SOURCES_IN_SERIALIZED_GROUPS)": =crates/ah-recorder/src/pty.rs=,
+     =crates/ah-repository-fetcher/tests/credentials.rs=,
+     =crates/ah-tui/tests/tui_dashboard_pty_plugin_box_size.rs=,
+     =crates/ah-tui/tests/tui_dashboard_pty_promotion_monitor.rs=,
+     =tests/e2e-tests/acp-client-runs-scenario/tests/resume_from_ahr_matrix.rs=,
+     =tests/e2e-tests/acp-client-runs-scenario/tests/webui_recording.rs=. The class
+     is described in =2026-10-18-what-is-left-of-the-shared-rust-test-failure-layer.org=;
+     this is today's list.
+  2. =e2e_signed_context_postgres_fixtures_share_one_exact_cluster_authority_group=:
+     "the exact root mutation-source catalog must cover every test target that installs
+     the signed-context PostgreSQL layer". The sets differ: the detected side lists
+     =crates/ah-cli/tests/common/hosted_gateway_harness.rs=, the catalog
+     (=ROOT_PGCRYPTO_MUTATION_TARGETS=) lists =crates/ah-cli/tests/hosted_executor_identity.rs=
+     (among others both sides share).
+
+  Both fail the same way on a tree with NSP10 deliverable 5 (the whole
+  =cargo-test-catalog= package there: 835 run, 833 passed, these 2 failed), and
+  neither list names a file that change touches.
+
+* Expected
+
+  The audits pass on the mainline, so a failure points at the change being
+  checked: each new PTY source registered with a measured resource entry in
+  =.config/nextest.toml=, and =ROOT_PGCRYPTO_MUTATION_TARGETS= matching the test
+  targets that install the layer (the cause of the difference was not
+  investigated here).

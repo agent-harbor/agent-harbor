@@ -1353,6 +1353,11 @@ pub struct SelectionRequest {
     pub named: Option<String>,
     /// The proxy's affinity record for the session's AH session id.
     pub session_affinity: Option<String>,
+    /// The AH session still has a live capture session on the
+    /// [`Self::session_affinity`] account: the opening continues a session
+    /// live there, which is no new binding
+    /// ([`super::selection::OrderInputs::session_affinity_live`]).
+    pub session_affinity_live: bool,
     /// The proxy's record of the agent conversation the session continues
     /// (`continues_native_session`, decision Q119).
     pub native_session_affinity: Option<String>,
@@ -1391,6 +1396,7 @@ impl SelectionRequest {
             agent,
             named: None,
             session_affinity: None,
+            session_affinity_live: false,
             native_session_affinity: None,
             associated_account: None,
             policy: None,
@@ -1472,6 +1478,13 @@ pub trait UpstreamCredentialSource: Send + Sync {
         _book: &'a LimitBook,
     ) -> BoxFuture<'a, Result<Vec<(AgentSoftware, String)>, InjectionError>> {
         Box::pin(async { Ok(Vec::new()) })
+    }
+
+    /// Every account this source serves, as (the account's own agent, name),
+    /// whatever its status: the agents and accounts the metrics export at 0
+    /// before their first event (OBS-AREQ17). The default knows none.
+    fn served_accounts(&self) -> BoxFuture<'_, Vec<(AgentSoftware, String)>> {
+        Box::pin(async { Vec::new() })
     }
 
     /// The proxy host's selection and switching settings, read now.
@@ -1946,6 +1959,7 @@ impl RegistryCredentialSource {
             policy: policy.as_ref(),
             default_account: config.default_account_for_agent(agent.cli_arg()),
             session_affinity: request.session_affinity.as_deref(),
+            session_affinity_live: request.session_affinity_live,
             native_session_affinity: request.native_session_affinity.as_deref(),
             associated_account: request.associated_account.as_deref(),
             exclude: &exclude,
@@ -1958,6 +1972,9 @@ impl RegistryCredentialSource {
             rotation: &rotation,
             now,
         };
+        // The reset ordering's population at this opening (OBS-AREQ17): only
+        // the admission-gated ranking of an opening measures it.
+        let mut reset_order = super::selection::ResetOrderFacts::default();
         let order = if gated {
             let admission = ah_credentials::AdmissionInputs {
                 gate_states: book.gate_states(
@@ -1989,6 +2006,7 @@ impl RegistryCredentialSource {
                     cause: wait.cause,
                 });
             }
+            reset_order = admitted.reset_order;
             admitted.ranked
         } else {
             candidate_order_explained(&inputs).map_err(|error| policy_error(error.to_string()))?
@@ -2019,7 +2037,12 @@ impl RegistryCredentialSource {
                 agent_accounts
                     .iter()
                     .find(|account| account.name == ranked.name)
-                    .map(|account| (account.clone(), BindingDecision::of(&ranked)))
+                    .map(|account| {
+                        (
+                            account.clone(),
+                            BindingDecision::of_admitted(&ranked, &reset_order),
+                        )
+                    })
             })
             .collect();
         Ok(Ranked::Order { config, order })
@@ -2809,6 +2832,24 @@ impl UpstreamCredentialSource for RegistryCredentialSource {
         Box::pin(self.permitted_impl(request, book))
     }
 
+    fn served_accounts(&self) -> BoxFuture<'_, Vec<(AgentSoftware, String)>> {
+        Box::pin(async move {
+            let Ok(config) = self.load_config() else {
+                return Vec::new();
+            };
+            let registry = AccountRegistry::new(config);
+            if registry.load().await.is_err() {
+                return Vec::new();
+            }
+            registry
+                .all_accounts()
+                .await
+                .into_iter()
+                .map(|account| (account.agent, account.name))
+                .collect()
+        })
+    }
+
     fn settings(&self) -> SelectionSettings {
         self.selection_settings()
     }
@@ -2914,6 +2955,9 @@ pub(crate) struct RemoteAccounts {
     /// The new bindings made, by decision reason and the days to the
     /// account's weekly reset (`MAS-AREQ7`, `super::observability`).
     pub(crate) bindings: super::observability::BindingCounters,
+    /// The selection and admission counters of OBS-AREQ17 (EWS11,
+    /// `super::observability::SelectionCounters`).
+    pub(crate) selection_counters: super::observability::SelectionCounters,
     /// Where the usage record of every inference request goes
     /// (`super::usage_feed`, LRC-AREQ1): the server, when the proxy verifies
     /// tokens with one. Set once; unset, no record is emitted.
@@ -2940,17 +2984,26 @@ impl RemoteAccounts {
         request: &CaptureSessionRequest,
         agent: AgentSoftware,
     ) -> Result<SelectedCredential, InjectionError> {
+        let session_affinity = self.sessions.affinity(agent, &request.ah_session_id);
+        let now = chrono::Utc::now();
+        // A reopening of an AH session whose capture session is still live on
+        // its affinity account continues that session: no new binding, so no
+        // concurrency bound or gate refuses it (`MAS-INV5`).
+        let session_affinity_live = session_affinity.as_deref().is_some_and(|account| {
+            self.sessions.is_live_on(agent, &request.ah_session_id, account, now)
+        });
         let selection = SelectionRequest {
             agent,
             named: request.account.clone(),
-            session_affinity: self.sessions.affinity(agent, &request.ah_session_id),
+            session_affinity,
+            session_affinity_live,
             native_session_affinity: request
                 .continues_native_session
                 .as_deref()
                 .and_then(|conversation| self.sessions.native_affinity(agent, conversation)),
             associated_account: request.associated_account.clone(),
             policy: request.llm_policy.clone(),
-            live: self.sessions.live_bindings(chrono::Utc::now()),
+            live: self.sessions.live_bindings(now),
             exclude: Vec::new(),
             alternates_only: false,
             launch_class: request.launch_class.unwrap_or(ah_credentials::LaunchClass::Interactive),
@@ -2973,6 +3026,10 @@ impl RemoteAccounts {
     ) {
         let agent = credential.agent();
         self.bindings.record(agent.cli_arg(), credential.account_name(), decision);
+        // OBS-AREQ17 item 1: counted at the same point and under the same
+        // agent as `account_bindings_total`, so the four outcomes add up to it.
+        self.selection_counters
+            .record_reset_order(agent.cli_arg(), decision.reset_order);
         let Some(dir) = self.source.health_store() else {
             return;
         };
@@ -5504,6 +5561,7 @@ mod tests {
             coordinator: SwitchCoordinator::default(),
             traffic: Default::default(),
             bindings: Default::default(),
+            selection_counters: Default::default(),
             usage: std::sync::OnceLock::new(),
             context: std::sync::OnceLock::new(),
             cold_cache: Default::default(),
@@ -5921,6 +5979,7 @@ mod tests {
             coordinator: super::super::switch_coordinator::SwitchCoordinator::default(),
             traffic: Default::default(),
             bindings: Default::default(),
+            selection_counters: Default::default(),
             usage: std::sync::OnceLock::new(),
             context: std::sync::OnceLock::new(),
             cold_cache: Default::default(),

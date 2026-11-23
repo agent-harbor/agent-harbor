@@ -333,6 +333,10 @@ def setup_blocks(text: str, source: str) -> list[dict[str, str]]:
             candidate = lines[cursor]
             if candidate.strip() and indentation(candidate) <= uses_indent:
                 break
+            # YAML comments inside the with: mapping carry no input.
+            if candidate.strip().startswith("#"):
+                cursor += 1
+                continue
             if candidate.strip() and indentation(candidate) == uses_indent + 2:
                 key, separator, value = candidate.strip().partition(":")
                 require(separator == ":", f"{source}:{cursor + 1}: invalid setup input")
