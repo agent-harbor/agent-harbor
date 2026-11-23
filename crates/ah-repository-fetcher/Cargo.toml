@@ -27,6 +27,7 @@ thiserror = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 url = { workspace = true }
+uuid = { workspace = true }
 
 [dev-dependencies]
 ah-test-process-tree = { workspace = true }
@@ -34,6 +35,11 @@ chrono = { workspace = true }
 serial_test = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true }
+
+# The Reprobuild clone-cache location compares a pool's owner with the
+# daemon's effective user (`geteuid`).
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
 
 # The credentials test attaches a pseudo-terminal to the process that runs a
 # round (fetcher_never_prompts_and_reports_auth_required).

@@ -383,12 +383,17 @@ class QueueTests(Harness, unittest.TestCase):
         self.daemon_socket = self.control / "daemon.sock"  # its presence: a daemon runs here
         self.daemon_socket.write_text("")
 
-    def make_queue(self, name: str = "q", **overrides) -> lq.Queue:
+    def gated_checkout(self, name: str) -> tuple[Path, Path]:
+        """A queue instance's checkout, with the recording gate as its pre-push hook, and its store clone."""
+
         checkout = self.clone(self.origin, f"{name}-checkout")
         hook = checkout / ".git" / "hooks" / "pre-push"
         hook.write_text(GATE.format(control=str(self.control)))
         hook.chmod(0o755)
-        store = self.clone(self.records, f"{name}-store", "latest")
+        return checkout, self.clone(self.records, f"{name}-store", "latest")
+
+    def make_queue(self, name: str = "q", **overrides) -> lq.Queue:
+        checkout, store = self.gated_checkout(name)
         ah = self.tmp / "fake-ah"
         if not ah.exists():
             ah.write_text(FAKE_AH.format(control=str(self.control), messages=str(self.messages)))
@@ -1058,6 +1063,50 @@ class QueueTests(Harness, unittest.TestCase):
         self.assertEqual(self.landed_snapshots(self.base), [sha])
         self.assertEqual(q.metrics["landing_holds_total"], 0)
         self.assertEqual(self.holds_now(), [])
+
+    def run_once_from_the_command_line(self, *flags: str) -> str:
+        """One ``run --once`` round through ``main``, as the unit starts the queue; returns its metrics.
+
+        Only the options a test fixture needs are passed (no lease, no lock
+        records, no notices, its own state and metrics paths); the hold is
+        left to the command line's defaults and ``flags``.
+        """
+
+        checkout, store = self.gated_checkout("cli")
+        metrics = self.tmp / "cli.prom"
+        argv = [
+            "run", "--checkout", str(checkout), "--store", str(store), "--once",
+            "--no-lease", "--no-lock-records", "--ah", "", "--notify", "",
+            "--state-dir", str(self.tmp / "cli-state"), "--metrics", str(metrics), *flags,
+        ]
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(lq.main(argv), 0)
+        return metrics.read_text()
+
+    def test_without_no_hold_the_command_line_still_holds_agents_while_it_gates(self) -> None:
+        """agent-harbor's unit passes no ``--no-hold``: its queue holds exactly as before."""
+
+        sha = self.push(self.session("feat"), ("feature.rs", "fn feature\n"))
+        metrics = self.run_once_from_the_command_line()
+        self.assertEqual(self.landed_snapshots(self.base), [sha])
+        starts = [refs for kind, _, _, refs in self.hold_samples() if kind == "start"]
+        self.assertEqual(len(starts), 1)
+        self.assertEqual(len(starts[0]), 1, "a hold was on the remote while the gate ran")
+        self.assertTrue(starts[0][0].startswith(lq.HOLD_PREFIX), starts)
+        self.assertIn("landing_holds_total 1", metrics)
+        self.assertEqual(self.holds_now(), [], "and released after the landing")
+        self.assertEveryTipGated()
+
+    def test_no_hold_gates_without_pushing_any_hold_ref(self) -> None:
+        sha = self.push(self.session("feat"), ("feature.rs", "fn feature\n"))
+        metrics = self.run_once_from_the_command_line("--no-hold")
+        self.assertEqual([verdict for _, verdict in self.gate_log()], ["pass"], "the gate ran")
+        self.assertEqual(self.landed_snapshots(self.base), [sha])
+        starts = [refs for kind, _, _, refs in self.hold_samples() if kind == "start"]
+        self.assertEqual(starts, [[]], "no hold was on the remote while the gate ran")
+        self.assertIn("landing_holds_total 0", metrics)
+        self.assertEqual(self.holds_now(), [])
+        self.assertEveryTipGated()
 
     # -- lease (§4) -----------------------------------------------------------
 

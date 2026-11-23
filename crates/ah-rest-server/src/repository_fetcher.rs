@@ -45,8 +45,8 @@ use std::sync::{Arc, OnceLock};
 use ah_local_db::{Database, RepositoryFetcherStore};
 use ah_project_materializer::PreparerDirs;
 use ah_repository_fetcher::{
-    CheckoutCandidate, DaemonMirrors, EnrolledRepository, FetcherConfig, FetcherService,
-    RepositoryFetcher, RepositorySetSource, SetInputs,
+    CheckoutCandidate, EnrolledRepository, FetcherConfig, FetcherService, RepositoryFetcher,
+    RepositorySetSource, SetInputs,
 };
 use async_trait::async_trait;
 use tracing::{debug, info, warn};
@@ -286,12 +286,22 @@ pub fn start_repository_fetcher(
     };
     let root = base.join(FETCHER_DIR);
     let db = Arc::clone(&state.background_db);
-    let mirrors = DaemonMirrors::new(&root, config.filter);
+    // `mirror-location`: daemon-owned mirrors, or the user's Reprobuild
+    // clone caches with daemon-owned mirrors for the rest (single-tenant
+    // only: a multi-tenant server returned above). The clones root follows
+    // the server process's own environment.
+    let location = match config.mirror_location(&root, None) {
+        Ok(location) => location,
+        Err(error) => {
+            warn!("repository fetcher: not started: {error:#}");
+            return None;
+        }
+    };
     // Anonymous homes (multi-tenant rounds, RSF-M2) under a directory no
     // organization id can name (ids are letters, digits, `-` and `_`).
     let fetcher = Arc::new(RepositoryFetcher::new(
         Arc::clone(&db),
-        Arc::new(mirrors),
+        location,
         config.round_settings(root.join(".scratch")),
     ));
     let source = ServerRepositorySet::new(

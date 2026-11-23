@@ -20,6 +20,28 @@
 //! more is unpinned and leaves the mirror at its next maintenance (a commit
 //! copied from a checkout; in a blob-less mirror Git's repack keeps every
 //! object fetched from the promisor remote whatever reaches it).
+//!
+//! **One at a time per remote.** `keep`, `release` and a round's re-pinning
+//! hold the remote's keep guard ([`RepositoryFetcher::keep_guard`]) across
+//! their store and mirror steps together. Without it a `keep` of a commit
+//! under one key and a `release` of the same commit under another could
+//! interleave as: the release finds no other key holding the commit and
+//! drops its row, the keep pins the commit, the keep records its row, the
+//! release deletes the pin — leaving a kept commit with no ref behind it,
+//! which the next maintenance may drop.
+//!
+//! **Re-pinning.** A remote whose mirror changed location (a Reprobuild pool
+//! adopted, or given up for a daemon-owned mirror) has its kept commits'
+//! pins in the old mirror only. After each successful round the fetcher
+//! pins, in the mirror it used, every kept commit that has no pin there,
+//! copying the commit from the remote's other mirror
+//! ([`MirrorLocation::keep_sources`]) when the mirror lacks it
+//! ([`RepositoryFetcher::repin_kept_commits`]).
+//!
+//! In a Reprobuild pool every write holds the pool's lock and runs limited
+//! and ended as [`crate::reprobuild::in_pool`] says, with `GIT_NO_LAZY_FETCH`
+//! (a source checkout may itself borrow from the pool, and a lazy fetch
+//! there would wait on the lock the keep holds).
 
 use std::path::Path;
 use std::time::Duration;
@@ -29,6 +51,7 @@ use ah_local_db::{InterestRecord, RepositoryFetcherStore};
 use crate::fetcher::{RepositoryFetcher, secs};
 use crate::git::GitRunner;
 use crate::mirror::{LockOutcome, Mirror, MirrorLocation, transport_settings};
+use crate::reprobuild::for_mirror;
 
 /// What [`RepositoryFetcher::keep`] did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -126,6 +149,7 @@ fn pin(
                 "--no-tags",
                 "--no-write-fetch-head",
                 "--no-auto-gc",
+                "--no-auto-maintenance",
                 "--no-recurse-submodules",
                 "--refmap=",
                 "--",
@@ -159,6 +183,90 @@ fn pin(
     Ok(outcome)
 }
 
+/// The blocking half of [`RepositoryFetcher::repin_kept_commits`].
+fn repin(
+    location: &dyn MirrorLocation,
+    local: &GitRunner,
+    org_id: &str,
+    remote_id: &str,
+    mirror: &Mirror,
+    lock_wait: Duration,
+    kept: &[(String, String)],
+) -> anyhow::Result<()> {
+    let dir = Some(mirror.path.as_path());
+    let pinned = local.text(
+        dir,
+        &[
+            "for-each-ref",
+            "--format=%(refname)",
+            &format!("{}/keep/", mirror.namespace),
+        ],
+    )?;
+    let pinned: std::collections::BTreeSet<&str> = pinned.lines().map(str::trim).collect();
+    let missing: Vec<&(String, String)> = kept
+        .iter()
+        .filter(|(consumer, commit)| !pinned.contains(keep_ref(mirror, consumer, commit).as_str()))
+        .collect();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    let _lock = match location.lock(mirror, lock_wait)? {
+        LockOutcome::Acquired(lock) => lock,
+        LockOutcome::Deferred(_) => return Ok(()),
+    };
+    let sources = location.keep_sources(org_id, remote_id, mirror);
+    for (consumer, commit) in missing {
+        let peeled = format!("{commit}^{{commit}}");
+        if !local.ok(dir, &["cat-file", "-e", &peeled]) {
+            // From another mirror of the remote that pins it.
+            for source in &sources {
+                let source_ref = keep_ref(source, consumer, commit);
+                if !local.ok(
+                    Some(&source.path),
+                    &["rev-parse", "--verify", "--quiet", &source_ref],
+                ) {
+                    continue;
+                }
+                let staging = format!("{}/staging/{consumer}/{commit}", mirror.namespace);
+                let source_arg = source.path.to_string_lossy().into_owned();
+                let copied = local.text(
+                    dir,
+                    &[
+                        "fetch",
+                        "--quiet",
+                        "--no-tags",
+                        "--no-write-fetch-head",
+                        "--no-auto-gc",
+                        "--no-auto-maintenance",
+                        "--no-recurse-submodules",
+                        "--refmap=",
+                        "--",
+                        &source_arg,
+                        &format!("+{source_ref}:{staging}"),
+                    ],
+                );
+                let _ = local.text(dir, &["update-ref", "-d", &staging]);
+                if copied.is_ok() && local.ok(dir, &["cat-file", "-e", &peeled]) {
+                    break;
+                }
+            }
+        }
+        if local.ok(dir, &["cat-file", "-e", &peeled]) {
+            local.text(
+                dir,
+                &["update-ref", &keep_ref(mirror, consumer, commit), commit],
+            )?;
+        } else {
+            tracing::warn!(
+                remote = %remote_id,
+                commit = %commit,
+                "repository fetcher: a kept commit is in no mirror of the remote; it stays unpinned"
+            );
+        }
+    }
+    Ok(())
+}
+
 impl RepositoryFetcher {
     /// Keep `commit` in a registered remote's mirror for `consumer` under
     /// `key` (module documentation), copying it from `source_checkout` when
@@ -185,12 +293,19 @@ impl RepositoryFetcher {
         if store.remote(org_id, remote_id).await?.is_none() {
             anyhow::bail!("remote {remote_id} is not registered");
         }
-        let mirror = self.location.mirror_for(org_id, remote_id)?;
-        let local = self
-            .base_runner()
-            .with_timeout(self.settings.probe_timeout)
-            .with_env("GIT_NO_LAZY_FETCH", "1");
-        let fetch = local.clone().with_timeout(self.settings.fetch_timeout);
+        let guard = self.keep_guard(org_id, remote_id);
+        let _serialized = guard.lock().await;
+        let mirror = self.current_mirror_async(org_id, remote_id).await?;
+        let local = for_mirror(
+            self.base_runner()
+                .with_timeout(self.settings.probe_timeout)
+                .with_env("GIT_NO_LAZY_FETCH", "1"),
+            &mirror,
+        );
+        let fetch = for_mirror(
+            local.clone().with_timeout(self.settings.fetch_timeout),
+            &mirror,
+        );
         let location = self.location.clone();
         let lock_wait = self.settings.probe_timeout;
         let checkouts = self.spec(org_id, remote_id).map(|spec| spec.checkouts).unwrap_or_default();
@@ -227,17 +342,24 @@ impl RepositoryFetcher {
         if !valid_consumer(consumer) {
             anyhow::bail!("{consumer:?} cannot name a consumer");
         }
+        let guard = self.keep_guard(org_id, remote_id);
+        let _serialized = guard.lock().await;
         let unheld = RepositoryFetcherStore::new(self.db.pool())
             .release_keep(org_id, remote_id, consumer, key)
             .await?;
         if unheld.is_empty() {
             return Ok(unheld);
         }
-        let mirror = self.location.mirror_for(org_id, remote_id)?;
+        let mirror = self.current_mirror_async(org_id, remote_id).await?;
         if !mirror.path.join("HEAD").is_file() {
             return Ok(unheld);
         }
-        let local = self.base_runner().with_timeout(self.settings.probe_timeout);
+        let local = for_mirror(
+            self.base_runner()
+                .with_timeout(self.settings.probe_timeout)
+                .with_env("GIT_NO_LAZY_FETCH", "1"),
+            &mirror,
+        );
         let location = self.location.clone();
         let lock_wait = self.settings.probe_timeout;
         let (consumer, commits) = (consumer.to_string(), unheld.clone());
@@ -257,6 +379,46 @@ impl RepositoryFetcher {
         .await
         .map_err(|error| anyhow::anyhow!("git worker failed: {error}"))??;
         Ok(unheld)
+    }
+
+    /// Pin, in `mirror` (the one a round just used), every commit the remote
+    /// keeps that has no pin there (module documentation, "Re-pinning"),
+    /// under the keep guard. A commit neither `mirror` nor any other mirror
+    /// of the remote holds stays unpinned (and recorded) until one does; a
+    /// mirror whose owner holds it is re-pinned at a later round.
+    pub(crate) async fn repin_kept_commits(
+        &self,
+        org_id: &str,
+        remote_id: &str,
+        mirror: &Mirror,
+    ) -> anyhow::Result<()> {
+        let guard = self.keep_guard(org_id, remote_id);
+        let _serialized = guard.lock().await;
+        let mut kept: Vec<(String, String)> = RepositoryFetcherStore::new(self.db.pool())
+            .keeps(org_id, remote_id)
+            .await?
+            .into_iter()
+            .map(|keep| (keep.consumer, keep.commit_id))
+            .collect();
+        kept.sort();
+        kept.dedup();
+        if kept.is_empty() {
+            return Ok(());
+        }
+        let local = for_mirror(
+            self.base_runner()
+                .with_timeout(self.settings.probe_timeout)
+                .with_env("GIT_NO_LAZY_FETCH", "1"),
+            mirror,
+        );
+        let location = self.location.clone();
+        let lock_wait = self.settings.probe_timeout;
+        let (org, remote, mirror) = (org_id.to_string(), remote_id.to_string(), mirror.clone());
+        tokio::task::spawn_blocking(move || {
+            repin(&*location, &local, &org, &remote, &mirror, lock_wait, &kept)
+        })
+        .await
+        .map_err(|error| anyhow::anyhow!("git worker failed: {error}"))?
     }
 
     /// Register (or renew) `consumer`'s interest `key` in a registered

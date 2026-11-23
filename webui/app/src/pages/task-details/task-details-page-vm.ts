@@ -129,6 +129,7 @@ import type {
 } from '../../lib/api';
 import type { SessionInfo } from '../../viewmodel/session-breadcrumbs-vm';
 import { buildSessionGraph } from '../../viewmodel/session-breadcrumbs-vm';
+import { forkName } from '../../viewmodel/fork-title';
 import {
   buildStandaloneSessionDagFromSessionList,
   resolveSelectedLeafSessionId,
@@ -1123,6 +1124,8 @@ export function createTaskDetailsPageVM(
   const branchOptions = createMemo<AgentHarborFsBranchInfo[]>(
     () => branchData.latest?.branches ?? [],
   );
+  /** The focused session's fork name, when it is a fork: part of its displayed title. */
+  const forkTitleName = createMemo(() => forkName(task(), branchOptions()));
 
   const [sessionTimelineData, { refetch: refetchSessionTimeline }] = createResource(
     focusedSessionId,
@@ -2521,6 +2524,7 @@ export function createTaskDetailsPageVM(
     events: services.events,
     activeChatSession,
     branchOptions,
+    forkTitleName,
     capabilities,
     centerView,
     clientMounted,

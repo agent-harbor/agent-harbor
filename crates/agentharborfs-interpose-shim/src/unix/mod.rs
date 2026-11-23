@@ -12525,15 +12525,6 @@ mod interpose {
     }
 
     #[cfg(target_os = "macos")]
-    unsafe fn close_daemon_fd(fd: c_int) {
-        with_dirfd_mapping(|mapping| {
-            mapping.remove_path(fd);
-        });
-        FD_HANDLE_MAP.lock().unwrap().remove(&fd);
-        unsafe { libc::close(fd) };
-    }
-
-    #[cfg(target_os = "macos")]
     unsafe fn copy_fd_contents_preserving_offsets(
         src_fd: c_int,
         dst_fd: c_int,
@@ -12618,15 +12609,13 @@ mod interpose {
         };
         if dst_fd < 0 {
             let errno = unsafe { get_errno() };
-            unsafe { close_daemon_fd(src_fd) };
+            close_daemon_fd(src_fd);
             return Err(errno);
         }
 
         let result = unsafe { copy_fd_contents_preserving_offsets(src_fd, dst_fd) };
-        unsafe {
-            close_daemon_fd(dst_fd);
-            close_daemon_fd(src_fd);
-        }
+        close_daemon_fd(dst_fd);
+        close_daemon_fd(src_fd);
         result
     }
 
@@ -12666,7 +12655,7 @@ mod interpose {
 
             let copy_result = unsafe { copy_fd_contents_preserving_offsets(from_fd, dst_fd) };
             let saved_errno = unsafe { get_errno() };
-            unsafe { close_daemon_fd(dst_fd) };
+            close_daemon_fd(dst_fd);
             unsafe { set_errno(saved_errno) };
 
             match copy_result {

@@ -540,3 +540,253 @@ fn a_pending_request_is_saved_beside_a_foreign_device_vault() {
         std::fs::read(a.paths().this_device_file()).unwrap()
     );
 }
+
+/// A copy of `a`'s vault (membership files and sealed objects) whose
+/// `umk.json` is replaced by a symlink to a file that does not exist: the
+/// state a secrets manager leaves when it stops deploying a linked vault key.
+/// Returns the host's credentials directory and the link's (missing) target.
+#[cfg(unix)]
+fn vault_with_a_dangling_key(
+    a: &Vault,
+    dir: &std::path::Path,
+) -> (std::path::PathBuf, std::path::PathBuf) {
+    let credentials = dir.join("credentials");
+    let vault_dir = credentials.join("vault");
+    std::fs::create_dir_all(vault_dir.join("objects")).unwrap();
+    for name in ["this-device.json", "devices.json", "sync-state.toml"] {
+        std::fs::copy(a.paths().vault_dir().join(name), vault_dir.join(name)).unwrap();
+    }
+    // A vault without sealed objects has no `objects/` directory yet.
+    if let Ok(entries) = std::fs::read_dir(a.paths().objects_dir()) {
+        for entry in entries.flatten() {
+            std::fs::copy(
+                entry.path(),
+                vault_dir.join("objects").join(entry.file_name()),
+            )
+            .unwrap();
+        }
+    }
+    let target = dir.join("secrets-mount").join("vault").join("umk.json");
+    std::os::unix::fs::symlink(&target, vault_dir.join("umk.json")).unwrap();
+    (credentials, target)
+}
+
+/// `umk_is_dangling_symlink` is true exactly for a link whose target does
+/// not exist: not for a readable link, a regular file (readable, or not
+/// parseable), an absent file, or a link loop; and the key of a dangling link
+/// reads as an error, never as a vault.
+#[cfg(unix)]
+#[test]
+fn only_a_link_to_nothing_is_a_dangling_vault_key() {
+    let log = TestLog::new("dangling-classification");
+    let dir_a = tempfile::tempdir().unwrap();
+    let mut a = Vault::open(dir_a.path().join("credentials"));
+    a.create_first_device(PASS_A, "device-a").unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let credentials = dir.path().join("credentials");
+    let vault_dir = credentials.join("vault");
+    std::fs::create_dir_all(&vault_dir).unwrap();
+    let umk = vault_dir.join("umk.json");
+    let host = Vault::open(&credentials);
+
+    assert!(!host.umk_is_dangling_symlink(), "absent: {}", log.context());
+
+    std::fs::write(&umk, b"not json").unwrap();
+    assert!(!host.umk_is_dangling_symlink(), "a malformed regular file");
+    assert!(host.vault_fingerprint().is_err());
+    std::fs::remove_file(&umk).unwrap();
+
+    std::fs::copy(a.paths().umk_file(), &umk).unwrap();
+    assert!(!host.umk_is_dangling_symlink(), "a readable regular file");
+    std::fs::remove_file(&umk).unwrap();
+
+    let target = dir.path().join("umk-target.json");
+    std::fs::copy(a.paths().umk_file(), &target).unwrap();
+    std::os::unix::fs::symlink(&target, &umk).unwrap();
+    assert!(
+        !host.umk_is_dangling_symlink(),
+        "a link to an existing file"
+    );
+    assert_eq!(
+        host.vault_fingerprint().unwrap(),
+        a.vault_fingerprint().unwrap()
+    );
+
+    std::fs::remove_file(&target).unwrap();
+    assert!(host.umk_is_dangling_symlink(), "a link to nothing");
+    assert!(!host.is_initialized(), "a dangling key is no vault");
+    let read = host.vault_fingerprint();
+    log.record(format!("dangling key reads as {read:?}"));
+    assert!(read.is_err(), "{}", log.context());
+    std::fs::remove_file(&umk).unwrap();
+
+    // A link loop fails with ELOOP, not NotFound: an unreadable key, not a
+    // missing one.
+    std::os::unix::fs::symlink(&umk, &umk).unwrap();
+    assert!(!host.umk_is_dangling_symlink(), "a link loop");
+}
+
+/// The roster of a held vault whose key is gone pins a join by the devices
+/// the vault identity invited: a grant of that vault passes the check, a grant
+/// of another vault does not, a roster with only a self-enrolled first device
+/// pins nothing, and a malformed roster is an error rather than "no pin".
+#[cfg(unix)]
+#[test]
+fn a_keyless_vaults_roster_pins_the_grant_to_its_identity() {
+    let log = TestLog::new("roster-pin");
+    let dir_a = tempfile::tempdir().unwrap();
+    let mut a = Vault::open(dir_a.path().join("credentials"));
+    a.create_first_device(PASS_A, "device-a").unwrap();
+
+    // Only the first device: nothing an identity signed.
+    let dir_b = tempfile::tempdir().unwrap();
+    let (credentials, _) = vault_with_a_dangling_key(&a, dir_b.path());
+    let b = Vault::open(&credentials);
+    assert!(b.umk_is_dangling_symlink());
+    assert!(
+        b.held_vault_signed_devices().unwrap().is_empty(),
+        "{}",
+        log.context()
+    );
+
+    // A invites a device: its roster now vouches for A's identity.
+    let _ = grant_from(&mut a);
+    let dir_c = tempfile::tempdir().unwrap();
+    let (credentials, _) = vault_with_a_dangling_key(&a, dir_c.path());
+    let c = Vault::open(&credentials);
+    let signed = c.held_vault_signed_devices().unwrap();
+    log.record(format!("{} signed device(s)", signed.len()));
+    assert_eq!(signed.len(), 1, "{}", log.context());
+
+    let (_, grant_a) = grant_from(&mut a);
+    assert!(ah_vault::identity_signed_all(
+        &grant_a.upload.identity_ed25519_public,
+        &signed
+    ));
+    let dir_other = tempfile::tempdir().unwrap();
+    let mut other = Vault::open(dir_other.path().join("credentials"));
+    other.create_first_device("another-vault-passphrase", "other").unwrap();
+    let (_, grant_other) = grant_from(&mut other);
+    assert!(!ah_vault::identity_signed_all(
+        &grant_other.upload.identity_ed25519_public,
+        &signed
+    ));
+    assert!(
+        !ah_vault::identity_signed_all(&grant_a.upload.identity_ed25519_public, &[]),
+        "an empty roster pin proves nothing"
+    );
+
+    // A malformed roster is not evidence either way.
+    std::fs::write(c.paths().devices_file(), b"{ not a roster").unwrap();
+    assert!(c.held_vault_signed_devices().is_err());
+}
+
+/// A host whose `umk.json` is a dangling symlink (the rest of a vault of
+/// A's still on it) joins A's vault: the link and the other membership files
+/// are moved aside together, as the link (never followed: its target is not
+/// created), the objects stay and open under the joined vault, and the host
+/// is a device that its own passphrase opens.
+#[cfg(unix)]
+#[test]
+fn a_vault_with_a_dangling_key_is_moved_aside_and_joined() {
+    let log = TestLog::new("dangling-join");
+    let dir_a = tempfile::tempdir().unwrap();
+    let mut a = Vault::open(dir_a.path().join("credentials"));
+    a.create_first_device(PASS_A, "device-a").unwrap();
+    a.seal_registry_credential("work", "claude", br#"{"token":"invented-secret-value"}"#)
+        .unwrap();
+
+    let dir_b = tempfile::tempdir().unwrap();
+    let (credentials, target) = vault_with_a_dangling_key(&a, dir_b.path());
+    let mut b = Vault::open(&credentials);
+    assert!(b.umk_is_dangling_symlink() && b.is_device() && !b.is_initialized());
+
+    let (generated, grant) = grant_from(&mut a);
+    let moved = b
+        .join_with_grant_moving_aside(generated, &grant, PASS_B)
+        .unwrap()
+        .expect("the keyless vault was moved aside");
+    log.record(format!("moved aside to {}", moved.display()));
+    let moved_link = moved.join("umk.json");
+    assert!(
+        std::fs::symlink_metadata(&moved_link).unwrap().file_type().is_symlink(),
+        "the link itself was moved: {}",
+        log.context()
+    );
+    assert_eq!(std::fs::read_link(&moved_link).unwrap(), target);
+    assert!(
+        std::fs::symlink_metadata(&target).is_err(),
+        "the link's target was never created"
+    );
+    assert!(
+        !target.parent().unwrap().exists(),
+        "nor its directory: {}",
+        log.context()
+    );
+    for name in ["this-device.json", "devices.json"] {
+        assert!(
+            moved.join(name).is_file(),
+            "{name} moved: {}",
+            log.context()
+        );
+    }
+    assert!(b.opens_as_this_device(PASS_B).unwrap());
+    b.lock();
+    b.unlock(PASS_B).unwrap();
+    let sealed = b.read_sealed_object(&object_id("work", "claude")).unwrap().unwrap();
+    assert!(contains(
+        &b.open_sealed_object(&sealed).unwrap(),
+        b"invented-secret-value"
+    ));
+}
+
+/// A pending enrollment written before the roster pin existed reads with an
+/// empty one, and one with the pin keeps it across a save and a read.
+#[test]
+fn a_pending_enrollments_roster_pin_round_trips() {
+    let log = TestLog::new("roster-pin-round-trip");
+    let generated = generate_device();
+    let request = new_enrollment_request(&generated, "device-b");
+    let mut pending = ah_vault::PendingDeviceEnrollment::seal(
+        &generated,
+        &request,
+        "https://hub.example",
+        None,
+        0,
+        PASS_B,
+    )
+    .unwrap();
+    let old = serde_json::to_value(&pending).unwrap();
+    assert!(
+        old.get("expect_vault_signed_devices").is_none(),
+        "an empty pin is not written: {old}"
+    );
+    let read: ah_vault::PendingDeviceEnrollment = serde_json::from_value(old).unwrap();
+    assert!(
+        read.expect_vault_signed_devices.is_empty(),
+        "{}",
+        log.context()
+    );
+
+    let dir_a = tempfile::tempdir().unwrap();
+    let mut a = Vault::open(dir_a.path().join("credentials"));
+    a.create_first_device(PASS_A, "device-a").unwrap();
+    let _ = grant_from(&mut a);
+    pending.expect_vault_signed_devices = a.read_devices().unwrap().invited_device_keys();
+    assert_eq!(pending.expect_vault_signed_devices.len(), 1);
+    let dir_b = tempfile::tempdir().unwrap();
+    let b = Vault::open(dir_b.path().join("credentials"));
+    b.save_pending_enrollment(&pending).unwrap();
+    let saved = b.pending_enrollment().unwrap().unwrap();
+    log.record(format!(
+        "saved pin: {:?}",
+        saved.expect_vault_signed_devices
+    ));
+    assert_eq!(
+        saved.expect_vault_signed_devices,
+        pending.expect_vault_signed_devices,
+        "{}",
+        log.context()
+    );
+}

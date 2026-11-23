@@ -177,6 +177,40 @@ pub unsafe fn resolve_original(
 }
 
 /// [`resolve_original`]'s answer, or null when nothing after this library
+/// defines `symbol`, for a hook's registration to cache before any call.
+///
+/// The lookup is `dlsym`, which takes glibc's `GL(dl_load_lock)` (and
+/// `dladdr1`/`dlopen(RTLD_NOLOAD)` when several copies are loaded). Made on
+/// a hook's first call, it can wait for ever on that lock: `dlopen` holds it
+/// for the whole of a library's constructors, so a thread a constructor
+/// starts and waits for (LTTng-UST's listener threads, loaded by CoreCLR)
+/// deadlocks on its first call to a function no thread had called yet; and a
+/// child forked while another thread held it never sees it released. The
+/// registration constructors run before any hook can, outside any hooked
+/// call, and with the lock either free (the copies loaded at start-up) or
+/// held by the very thread that runs them (a copy loaded with `dlopen`; the
+/// lock is recursive). Null leaves the resolution to the first call, which
+/// fails as it did before when the function does not exist.
+///
+/// A lookup that finds nothing leaves its message for the next `dlerror()`
+/// on the thread that runs the constructor (the main thread before `main`,
+/// or the thread inside `dlopen`), so the message is discarded here: a
+/// program that reads `dlerror()` after a `dlopen` or `dlsym` of its own
+/// without clearing it first must not be handed the shim's.
+///
+/// # Safety
+///
+/// `symbol` must be NUL-terminated.
+#[doc(hidden)]
+pub unsafe fn preresolve_original(symbol: &'static str) -> *const c_void {
+    let real = find_original(symbol);
+    if real.is_null() {
+        libc::dlerror();
+    }
+    real
+}
+
+/// [`resolve_original`]'s answer, or null when nothing after this library
 /// (and after every other stackable-hooks copy) defines `symbol`.
 ///
 /// # Safety
@@ -898,6 +932,18 @@ macro_rules! __stackable_hook_impl {
                 let shared = [<__stackable_get_shared_ $real_fn>]();
                 let node = &mut [<__STACKABLE_NODE_ $real_fn _ $hook_fn>] as *mut _;
                 [<__stackable_insert_node_ $real_fn>](shared, node);
+                // Resolve the real function now, in the constructor, rather
+                // than on the hook's first call (see `preresolve_original`).
+                // Only into this copy's own registry: an earlier copy's
+                // registry is left to that copy's resolver (DESIGN.md, Linux,
+                // "Limitations").
+                if shared == ::core::ptr::addr_of_mut!([<__STACKABLE_SHARED_ $real_fn>])
+                    && (*shared).real.is_null()
+                {
+                    (*shared).real = $crate::ld_preload::preresolve_original(
+                        concat!(stringify!($real_fn), "\0"),
+                    );
+                }
             }
 
             #[ctor::ctor]
@@ -1207,5 +1253,26 @@ mod absent_entry_point_tests {
             "ah_stackable_hooks_no_such_function\0",
             &cache
         ));
+    }
+
+    /// What a hook's registration constructor caches: the real function when
+    /// the C library has it, the same address the first call would resolve;
+    /// null when it does not, and then no `dlerror()` message is left behind
+    /// for the program (DESIGN.md, Linux, item 2).
+    #[test]
+    fn preresolve_original_finds_the_real_function_and_leaves_no_dlerror() {
+        let real = unsafe { super::preresolve_original("execve\0") };
+        assert!(!real.is_null());
+        assert_eq!(real, unsafe {
+            super::resolve_original("execve\0", "", core::ptr::null())
+        });
+
+        unsafe { libc::dlerror() };
+        let absent = unsafe { super::preresolve_original("ah_stackable_hooks_no_such_function\0") };
+        assert!(absent.is_null());
+        assert!(
+            unsafe { libc::dlerror() }.is_null(),
+            "the failed lookup's message was left for the program"
+        );
     }
 }

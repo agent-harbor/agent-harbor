@@ -12,7 +12,7 @@
 - Private temporary directory per launch (MACSB-AREQ1): `✓` for `ah <agent>` and both approaches of `ah sandbox` ([`crates/ah-core/src/launch_temp_dir.rs`](../../crates/ah-core/src/launch_temp_dir.rs); the chroot approach's placement is `launch_private_temp_dir` in [`crates/ah-cli/src/sandbox.rs`](../../crates/ah-cli/src/sandbox.rs))
 - Capture listener and model egress under the network-denied default (MACSB-AREQ2): `✓` for `ah <agent>` ([`crates/ah-sandbox-macos/src/lib.rs`](../../crates/ah-sandbox-macos/src/lib.rs) `loopback_allow_rules`, [`crates/ah-cli/src/agent/model_egress.rs`](../../crates/ah-cli/src/agent/model_egress.rs)); `ah sandbox` keeps the plain `(deny network*)`
 - `~/Library/Logs` read-write (MACSB-AREQ3): `✓` for `ah <agent>` and `ah sandbox` approach 2 (`configure_macos_launcher` in [`crates/ah-cli/src/sandbox.rs`](../../crates/ah-cli/src/sandbox.rs)); ☐ for the chroot approach, whose view does not hold the host's logs ([issue](../../issues/2026-11-18-the-chroot-approach-of-ah-sandbox-on-macos-does-not-reach-the-hosts-library-logs.org)); closed by [MACSB-AREQ4](#macsb-areq4-the-chroot-approach-chroots-into-the-whole-filesystem-agentharborfs-fskit-overlay-root-statusapproved) when that is implemented
-- Chroot into the whole-filesystem AgentHarborFS (FSKit) overlay root (MACSB-AREQ4): ☐ not implemented; approach 1 still chroots into a small staging root
+- Chroot into the whole-filesystem AgentHarborFS (FSKit) overlay root (MACSB-AREQ4): ☐ not implemented; approach 1 still chroots into a small staging root; blocked on Background Process Packaging BPP-M4 delivering the signed app with its FSKit extension (2026-11-23)
 - Agent Harbor's own state hidden (§5.2): `✓` for `ah <agent>` and both approaches of `ah sandbox` (read and write denied, ancestors pinned against renaming: [`crates/ah-sandbox-macos/src/lib.rs`](../../crates/ah-sandbox-macos/src/lib.rs) `rename_pins_for_hidden_subpaths`; the `ah <agent>` set is `agent_harbor_hidden_state_paths` in [`crates/ah-cli/src/sandbox.rs`](../../crates/ah-cli/src/sandbox.rs)); the notification channel's hook, proxy-note and monitor endpoints are bound for `ah <agent>` only
 
 ---
@@ -266,7 +266,12 @@ read and append to a file under `~/Library/Logs`, including
 
 ### MACSB-AREQ4: The chroot approach chroots into the whole-filesystem AgentHarborFS (FSKit) overlay root `[status:approved]`
 
-☐ Not implemented. Approach 1 still chroots into the staging root
+☐ Not implemented, and blocked (2026-11-23, campaign manager): its tests
+need the AgentHarborFS FSKit extension registered and enabled and the
+privileged daemon running, which on fleet Macs comes with the signed full
+app that Background Process Packaging BPP-M4 delivers
+([PKG-AREQ8](../Packaging.md#pkg-areq8-a-fleet-macs-deploy-installs-the-full-end-user-app-activates-every-part-of-it-and-checks-it-statusapproved)).
+It is not built around that milestone. Approach 1 still chroots into the staging root
 `/tmp/ah-sandbox-chroot/sandbox-<pid>/` that holds only the sandbox tools,
 the working directory, the workspace and the interpose socket (§15, "High‑level
 flow (current implementation with chroot + Seatbelt)").

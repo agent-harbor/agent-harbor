@@ -18,6 +18,7 @@ import { Title } from '@solidjs/meta';
 import { A } from '@solidjs/router';
 import { isServer } from 'solid-js/web';
 import { adminApiClient } from '~/services/admin/api';
+import { formatBytes } from '@agent-harbor/webui-shared/lib/pipe-bytes';
 
 /**
  * Fetch dashboard summary data.
@@ -39,17 +40,6 @@ async function fetchDashboardData() {
     console.error('Failed to fetch dashboard data:', err);
     throw err;
   }
-}
-
-/**
- * Format bytes to human-readable string.
- */
-function formatBytes(bytes: number): string {
-  if (bytes === 0) return '0 B';
-  const k = 1024;
-  const sizes = ['B', 'KB', 'MB', 'GB', 'TB'];
-  const i = Math.floor(Math.log(bytes) / Math.log(k));
-  return `${parseFloat((bytes / Math.pow(k, i)).toFixed(2))} ${sizes[i]}`;
 }
 
 /**

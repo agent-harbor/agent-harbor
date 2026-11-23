@@ -70,3 +70,16 @@
   whole-filesystem overlay.
 
   Decided 2026-11-21: MACSB-AREQ4 in specs/Sandboxing/Local-Sandboxing-on-macOS.md.
+
+* Blocked on BPP-M4 (2026-11-23)
+
+  Decided by the campaign manager on 2026-11-23: the fix (MACSB-AREQ4)
+  waits for Background Process Packaging BPP-M4
+  ([[file:../milestones/2026-11-02-Background-Process-Packaging.milestones.org]]),
+  which puts the signed full app, with its AgentHarborFS FSKit extension and
+  privileged daemon, on fleet Macs (PKG-AREQ8). The chroot's tests need that
+  extension registered and enabled and that daemon running. On m3 today the
+  extension comes only from the operator's hand-made build of 2026-08-27 in
+  =/Applications=, which no test may replace, and a second bundle carrying
+  the extension would need an extension approval and a root step. It is not
+  built around BPP-M4.

@@ -45,6 +45,13 @@
 #      (the names publish-images.sh prints); their derivations are evaluated
 #      only (aarch64-linux is never built on an x86_64 host). Their conversions
 #      are run by checks.ah-oss-hub-image-formats-test.
+#  11. runtime selection (specs/One-Click-Cloud-Launchers.md § Runtime Selection
+#      of TLS Mode and Database, stage 2): the appliance turns
+#      `services.agent-harbor.fleet-hub.runtimeSelection.enable` on, so the
+#      selection oneshot exists and the hub, the first-boot token, nginx, the
+#      payload consumer and the gateway-environment unit require it and start
+#      after it; the PostgreSQL-profile configuration (retired by a later stage)
+#      keeps the build-time path and has no selection unit.
 #
 # No stub: the configurations under test are the real ones, with the flake's
 # real `ah` package (an evaluation reads its derivation path and builds none of
@@ -284,6 +291,48 @@ let
       )
       ++ check (p "the payload consumer does not skip the enrollment daemon trigger") (
         (services.ah-bootstrap-from-carrier.environment.AH_BOOTSTRAP_SKIP_DAEMON_TRIGGER or "") == "1"
+      )
+      # -- 11: runtime selection
+      ++ check (p "runtime selection is ${if pg then "on" else "off"}") (
+        hubCfg.runtimeSelection.enable == !pg
+      )
+      ++ check (p "the selection unit ${if pg then "exists" else "is missing"}") (
+        (services ? ah-hub-selection) == !pg
+      )
+      ++ lib.optionals (!pg) (
+        let
+          sel = "ah-hub-selection.service";
+          follows = unit: lib.elem sel (unit.requires or [ ]) && lib.elem sel (unit.after or [ ]);
+        in
+        lib.concatMap
+          (unit: check (p "${unit} does not require and follow the selection") (follows services.${unit}))
+          [
+            "ah-fleet-hub"
+            "ah-hub-first-boot"
+            "ah-hub-tls-internal"
+            "ah-hub-sqlite-backup"
+            "nginx"
+            "ah-bootstrap-from-carrier"
+            "ah-enrollment-daemon"
+            "ah-hub-gateway-env"
+          ]
+        ++ check (p "the selection does not run after the volume mount and the config stage") (
+          lib.all (u: lib.elem u services.ah-hub-selection.after) [
+            "ah-hub-volume-mount.service"
+            "cloud-init.service"
+            "cloud-config.service"
+          ]
+        )
+        ++ check (p "the hub does not read the selection's environment file") (
+          lib.elem "-/run/ah-hub/selection/hub.env" (
+            services.ah-fleet-hub.serviceConfig.EnvironmentFile or [ ]
+          )
+        )
+        ++ check (p "nginx is not conditional on the internal-ca marker") (
+          lib.elem "/run/ah-hub/selection/tls-internal-ca" (
+            lib.toList (services.nginx.unitConfig.ConditionPathExists or [ ])
+          )
+        )
       )
       # -- 7: the public address reaches the hub
       ++ check (p "the hub does not read the generated gateway environment") (

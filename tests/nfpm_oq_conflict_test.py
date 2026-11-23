@@ -4,7 +4,7 @@
 
 """The native Linux packages' stance on the distributions' unrelated `oq`.
 
-`agent-harbor` and `agent-harbor-cli` install `/usr/bin/oq`, the launcher of
+`agent-harbor` installs `/usr/bin/oq`, the launcher of
 the bundled Org query CLI. Alpine (community) and the AUR ship an unrelated
 package named `oq` (a jq wrapper for YAML/XML) that owns the same path. The
 operator decided on 2026-11-19 to keep `/usr/bin/oq` and to have the apk and
@@ -12,7 +12,7 @@ Arch packages declare a conflict with `oq`, so the package manager names the
 clash; deb and rpm stay unchanged (specs/Packaging.md § Package Components).
 Arch takes nfpm's `conflicts:`; nfpm writes no `conflicts:` into an apk, so
 the apk override lists the negated dependency `!oq`, apk's own form of a
-conflict, after a copy of the default `depends:` list.
+conflict, in its own `depends:` list.
 
 These cases build real packages with nfpm (the tool
 scripts/build-lightweight-packages.sh uses) from the real
@@ -21,10 +21,9 @@ read the metadata back the way each package manager does: `.PKGINFO` from the
 apk and Arch packages (bsdtar), the control fields from the .deb (dpkg-deb)
 and the RPM header (rpm -qp). Each config is also built with its `oq`
 conflict entries removed, and that build must carry no `oq` conflict, so the
-checks cannot pass vacuously. The apk's other dependencies must equal the
-.deb's, so the copied list cannot drift from the default one. The conflicts
-between agent-harbor and agent-harbor-cli themselves (IS-M9) are
-tests/nfpm_package_relations_test.py's.
+checks cannot pass vacuously. The apk's other dependencies, which differ
+from the .deb's by design (no GUI library, BPP-M2p), and the conflicts with
+Agent Harbor's own earlier packages are tests/nfpm_package_relations_test.py's.
 
 Mock justification: the payload binaries, the ah-lib tree, the Appium tree
 and the Electron app are small stand-in files. The metadata under test does
@@ -47,26 +46,16 @@ sys.path.insert(0, str(Path(__file__).resolve().parent / "lib"))
 # re-exported here for the tests that import them from this module.
 from nfpm_packages import ROOT, VERSION, build, expand, pkginfo, require_tools, run, stage  # noqa: E402,F401
 
-CONFIGS = ("agent-harbor", "agent-harbor-cli")
+CONFIGS = ("agent-harbor",)
 PACKAGERS = ("apk", "archlinux", "deb", "rpm")
 # The `oq` entries under `overrides:`: the first item of Arch's `conflicts:`
 # list and the apk's negated dependency. Removing them gives the negative
-# control. The lists keep their other entries, the conflicts between
-# agent-harbor and agent-harbor-cli (IS-M9, tests/nfpm_package_relations_test.py),
+# control. The lists keep their other entries, the conflicts with the retired
+# agent-harbor-cli and agent-harbor-gui (tests/nfpm_package_relations_test.py),
 # which this test does not check.
 ARCH_CONFLICTS = "    conflicts:\n      - oq\n"
 ARCH_CONFLICT_OQ = "      - oq\n"
 APK_CONFLICT = "      - '!oq'\n"
-
-
-def depends(packager: str, package: Path) -> list[str]:
-    """The plain (not negated) dependencies of an apk or a .deb, in order."""
-    if packager == "apk":
-        return [value for key, value in pkginfo(package) if key == "depend" and not value.startswith("!")]
-    if packager == "deb":
-        field = run("dpkg-deb", "-f", str(package), "Depends").strip()
-        return [name.strip() for name in field.split(",") if name.strip()]
-    raise AssertionError(packager)
 
 
 def conflicts(packager: str, package: Path) -> list[str]:
@@ -123,10 +112,6 @@ class OqConflictTest(unittest.TestCase):
                     self.assertTrue(contains_usr_bin_oq(packager, package), package)
                     expected = packager in ("apk", "archlinux")
                     self.assertEqual("oq" in conflicts(packager, package), expected)
-            with self.subTest(config=name, check="apk depends equal deb depends"):
-                apk_depends = depends("apk", packages["apk"])
-                self.assertTrue(apk_depends, "vacuity guard: the apk declares dependencies")
-                self.assertEqual(apk_depends, depends("deb", packages["deb"]))
 
     def test_without_the_override_no_package_declares_the_conflict(self) -> None:
         # Negative control: the same configs with the conflict entries

@@ -84,7 +84,71 @@
 # No `< <(...)` anywhere in here. Bash 5.3 (measured on p3, p9 and p15)
 # corrupts its heap and aborts, about one run in ten, when a `while read` loop
 # fed by a process substitution runs external commands while the substituted
-# process is still alive. Command substitutions into here-strings do not.
+# process is still alive.
+#
+# And no here-string (`<<<`) either: a loop walks a listing with
+# ah_split_lines, which does no I/O. Since 5.1, bash feeds a here-string or
+# here-document of up to its compile-time pipe size (64 KiB on macOS; measured
+# with 5.3p9: 65536 bytes went through a pipe, 65537 through a temp file) by
+# creating a pipe, writing the whole text into it and only then reading it --
+# in ONE process, the only reader being the writer itself. That is safe only
+# while the kernel takes the whole text without blocking. A macOS pipe starts
+# with a 16 KiB buffer and grows to 64 KiB only while the kernel's pipe memory
+# allows it; a Linux user past fs.pipe-user-pages-soft gets pipes of one page
+# (two since Linux 5.14). When the text does not fit, the write blocks for
+# ever: nothing else can drain it.
+# That is how a sweep on m3 held its lock from 2026-11-15 to 2026-11-21: a
+# command substitution of the holder scan (pid 638, the sweep's only child)
+# sat with no children and no CPU time, holding both ends of a 16 KiB pipe
+# (fds 3 and 4) and the sweep's lock fd, right after the sweep had measured
+# its 123 GiB root -- the shape of `done <<<"$listing"` (an lsof or ps
+# listing of that root's holders) blocked in its own write.
+
+# ah_split_lines ARRAY TEXT: set ARRAY (a name) to the lines of TEXT, empty
+# lines dropped, by word splitting on newlines with globbing off. Pure
+# expansion: no pipe, no temp file, nothing that can block. A line keeps its
+# spaces and tabs; every loop here skipped empty lines anyway.
+ah_split_lines() {
+  # The nameref's own name is private enough that no caller passes it.
+  local -n _ah_split_lines_out="$1"
+  local IFS=$'\n' _ah_split_lines_glob_was_on=1
+  [[ $- == *f* ]] && _ah_split_lines_glob_was_on=0
+  set -f
+  # shellcheck disable=SC2206 # splitting on newlines is the point; globbing is off
+  _ah_split_lines_out=($2)
+  ((_ah_split_lines_glob_was_on)) && set +f
+  return 0
+}
+
+# ah_split_words ARRAY TEXT: set ARRAY to the blank-separated words of TEXT
+# (what `read -r -a ARRAY <<<"$TEXT"` gave), without a here-string.
+ah_split_words() {
+  local -n _ah_split_words_out="$1"
+  local IFS=$' \t\n' _ah_split_words_glob_was_on=1
+  [[ $- == *f* ]] && _ah_split_words_glob_was_on=0
+  set -f
+  # shellcheck disable=SC2206 # splitting on blanks is the point; globbing is off
+  _ah_split_words_out=($2)
+  ((_ah_split_words_glob_was_on)) && set +f
+  return 0
+}
+
+# ah_split_record LINE: split a `<a> TAB <b> TAB <rest>` record into the
+# caller's locals _rec_a, _rec_b and _rec_c, as `IFS=$'\t' read -r a b c` did:
+# a missing field is empty, and the last takes the rest of the line, tabs and
+# all. Declared by the caller (`local _rec_a _rec_b _rec_c`).
+ah_split_record() {
+  local line="$1"
+  _rec_a="${line%%$'\t'*}"
+  _rec_b=""
+  _rec_c=""
+  [[ "$line" == *$'\t'* ]] || return 0
+  line="${line#*$'\t'}"
+  _rec_b="${line%%$'\t'*}"
+  [[ "$line" == *$'\t'* ]] || return 0
+  _rec_c="${line#*$'\t'}"
+  return 0
+}
 
 # The backend this host gets: proc, lsof or none. Fixed when this file is
 # sourced, so that every probe of one run reads the same way.
@@ -214,7 +278,7 @@ ah_refuse_unsupported_host() {
 # for the length of one scan (_ah_ours_memo, reset by ah_holder_scan).
 declare -A _ah_ours_memo=()
 ah_holder_is_ours() {
-  local pid="$1" first="$1" stat rest ppid depth=0 verdict=1
+  local pid="$1" first="$1" stat rest ppid depth=0 verdict=1 fields=()
   if [[ "$_AH_HOLDER_BACKEND" == lsof && -n "${_ah_ours_memo[$first]:-}" ]]; then
     return "${_ah_ours_memo[$first]}"
   fi
@@ -233,7 +297,8 @@ ah_holder_is_ours() {
     else
       read -r stat 2>/dev/null <"/proc/$pid/stat" || return 0
       rest="${stat##*) }"
-      read -r _ ppid _ <<<"$rest"
+      ah_split_words fields "$rest"
+      ppid="${fields[1]:-}"
     fi
     pid="$ppid"
   done
@@ -266,7 +331,7 @@ ah_holder_comm() {
 # AH_PROCESS_START_IDENTITY=lstart forces the macOS spelling on a host with a
 # /proc, which is how the tests exercise it (proc forces the other).
 ah_process_start_identity() {
-  local pid="$1" stat rest fields lstart use_proc=0
+  local pid="$1" stat rest fields=() lstart use_proc=0
   [[ "$pid" =~ ^[0-9]+$ ]] || return 1
   case "${AH_PROCESS_START_IDENTITY:-}" in
   lstart) use_proc=0 ;;
@@ -276,7 +341,7 @@ ah_process_start_identity() {
   if ((use_proc)); then
     read -r stat 2>/dev/null <"/proc/$pid/stat" || return 1
     rest="${stat##*) }"
-    read -r -a fields <<<"$rest"
+    ah_split_words fields "$rest"
     [[ -n "${fields[19]:-}" ]] || return 1
     printf '%s\n' "${fields[19]}"
   else
@@ -324,15 +389,21 @@ ah_holder_scan() {
 
 # The /proc backend of ah_holder_scan.
 _ah_holder_scan_proc() {
-  local p pid line path how args a stat rest state flags prefix
-  local finds=()
+  local p pid line path how args a stat rest state flags prefix entry
+  local finds=() entries=() fields=()
   for prefix in "$@"; do
     finds+=(-o -lname "$prefix*")
   done
   # Links: cwd, exe, and every fd. One `find` over all of /proc rather than a
   # readlink per entry; unreadable entries are skipped silently and handled
   # by the argv rule below.
-  while IFS=' ' read -r path line; do
+  ah_split_lines entries "$(find /proc/[0-9]*/cwd /proc/[0-9]*/exe /proc/[0-9]*/fd/ -maxdepth 1 \
+    \( -false "${finds[@]}" \) -printf '%p %l\n' 2>/dev/null)"
+  for entry in "${entries[@]}"; do
+    # `<link> <target>`: /proc link names have no spaces, targets may.
+    path="${entry%% *}"
+    line="${entry#"$path"}"
+    line="${line# }"
     [[ -n "$path" ]] || continue
     pid="${path#/proc/}"
     pid="${pid%%/*}"
@@ -342,30 +413,30 @@ _ah_holder_scan_proc() {
     *) how=fd ;;
     esac
     _ah_holder_emit "$pid" "$how" "$line" "$@"
-  done <<<"$(find /proc/[0-9]*/cwd /proc/[0-9]*/exe /proc/[0-9]*/fd/ -maxdepth 1 \
-    \( -false "${finds[@]}" \) -printf '%p %l\n' 2>/dev/null)"
+  done
 
   # Mapped files, including ones whose fd has been closed.
   local greps=()
   for prefix in "$@"; do
     greps+=(-e "$prefix")
   done
-  while IFS= read -r line; do
-    [[ -n "$line" ]] || continue
+  ah_split_lines entries "$(grep -F -H "${greps[@]}" /proc/[0-9]*/maps 2>/dev/null)"
+  for line in "${entries[@]}"; do
     pid="${line#/proc/}"
     pid="${pid%%/*}"
     _ah_holder_emit "$pid" mmap "${line#*:}" "$@"
-  done <<<"$(grep -F -H "${greps[@]}" /proc/[0-9]*/maps 2>/dev/null)"
+  done
 
   # CARGO_TARGET_DIR / CARGO_BUILD_TARGET_DIR in the environment.
-  # NUL-separated, turned into lines: a here-string cannot carry NULs, and a
-  # target dir path with a newline in it is not one Cargo would accept anyway.
-  while IFS= read -r line; do
+  # NUL-separated, turned into lines: a shell variable cannot carry NULs, and
+  # a target dir path with a newline in it is not one Cargo would accept anyway.
+  ah_split_lines entries "$(grep -a -z -H -E '^CARGO(_BUILD)?_TARGET_DIR=' /proc/[0-9]*/environ 2>/dev/null | tr '\0' '\n')"
+  for line in "${entries[@]}"; do
     [[ "$line" == /proc/* ]] || continue
     pid="${line#/proc/}"
     pid="${pid%%/*}"
     _ah_holder_emit "$pid" env "${line#*=}/" "$@"
-  done <<<"$(grep -a -z -H -E '^CARGO(_BUILD)?_TARGET_DIR=' /proc/[0-9]*/environ 2>/dev/null | tr '\0' '\n')"
+  done
 
   # argv, for every process -- the only signal for one whose /proc is closed.
   # One substring test over the whole argv first: a busy host has linker
@@ -404,7 +475,9 @@ _ah_holder_scan_proc() {
       p="/proc/$pid"
       read -r stat 2>/dev/null <"$p/stat" || continue
       rest="${stat##*) }"
-      read -r state _ _ _ _ _ flags _ <<<"$rest"
+      ah_split_words fields "$rest"
+      state="${fields[0]:-}"
+      flags="${fields[6]:-0}"
       [[ "$state" == [ZX] ]] && continue
       (((flags & 0x00200000) != 0)) && continue # PF_KTHREAD
       args=()
@@ -428,12 +501,26 @@ _ah_holder_scan_proc() {
   return 0
 }
 
+# Emit each `<pid> TAB <how> TAB <path>` record of LISTING ($1) that lies
+# under one of the prefixes (the rest of the arguments).
+_ah_holder_emit_records() {
+  local listing="$1" entry entries=() _rec_a _rec_b _rec_c
+  shift
+  ah_split_lines entries "$listing"
+  for entry in "${entries[@]}"; do
+    ah_split_record "$entry"
+    [[ -n "$_rec_a" ]] || continue
+    _ah_holder_emit "$_rec_a" "$_rec_b" "$_rec_c" "$@"
+  done
+  return 0
+}
+
 # The lsof backend of ah_holder_scan (see the header). Three listings, each
 # filtered to the prefixes by one awk before bash sees a line: a busy Linux
 # host lists over a million open files (measured: 1.4M lines in 4.6 s), and a
 # loop per line would take minutes.
 _ah_holder_scan_lsof() {
-  local pid how path listing bound=()
+  local listing bound=()
   command -v timeout >/dev/null 2>&1 && bound=(timeout 300)
 
   # cwd, exe, fds and mapped files. `-F pfn`: a `p<pid>` line per process,
@@ -473,10 +560,7 @@ _ah_holder_scan_lsof() {
     return 0
   fi
   listing="${listing%COMPLETE}"
-  while IFS=$'\t' read -r pid how path; do
-    [[ -n "$pid" ]] || continue
-    _ah_holder_emit "$pid" "$how" "$path" "$@"
-  done <<<"$listing"
+  _ah_holder_emit_records "$listing" "$@"
 
   # CARGO_TARGET_DIR / CARGO_BUILD_TARGET_DIR, from the environment ps prints
   # after the command (only for this user's processes, as with /proc). procps
@@ -520,10 +604,7 @@ _ah_holder_scan_lsof() {
     return 0
   fi
   listing="${listing%COMPLETE}"
-  while IFS=$'\t' read -r pid how path; do
-    [[ -n "$pid" ]] || continue
-    _ah_holder_emit "$pid" "$how" "$path" "$@"
-  done <<<"$listing"
+  _ah_holder_emit_records "$listing" "$@"
 
   # argv, for every process: every word that contains a prefix, from the
   # prefix to the next space (the same caveat as above).
@@ -554,10 +635,7 @@ _ah_holder_scan_lsof() {
     return 0
   fi
   listing="${listing%COMPLETE}"
-  while IFS=$'\t' read -r pid how path; do
-    [[ -n "$pid" ]] || continue
-    _ah_holder_emit "$pid" "$how" "$path" "$@"
-  done <<<"$listing"
+  _ah_holder_emit_records "$listing" "$@"
   return 0
 }
 
@@ -578,7 +656,7 @@ _ah_holder_scan_lsof() {
 # review). Telling a cargo from a shell by its name is what separates them.
 # Needs ah_workspace_id (scripts/lib/cargo-target-root.sh).
 ah_live_cargo_for_target() {
-  local target="${1%/}" canonical id pid name cwd env_line dir var candidates
+  local target="${1%/}" canonical id pid name cwd env_line dir var candidates entry entries=()
   canonical="$(cd "$target" 2>/dev/null && pwd -P)" || canonical="$target"
   id="${target##*/}"
   if [[ "$_AH_HOLDER_BACKEND" == lsof ]]; then
@@ -588,7 +666,14 @@ ah_live_cargo_for_target() {
       read -r name 2>/dev/null <"$p/comm" && printf '%s %s\n' "${p#/proc/}" "$name"
     done)"
   fi
-  while read -r pid name; do
+  ah_split_lines entries "$candidates"
+  for entry in "${entries[@]}"; do
+    # `<pid> <name>`, the pid right-aligned by ps: what `read -r pid name` took.
+    entry="${entry#"${entry%%[![:space:]]*}"}"
+    pid="${entry%%[[:space:]]*}"
+    name="${entry#"$pid"}"
+    name="${name#"${name%%[![:space:]]*}"}"
+    name="${name%"${name##*[![:space:]]}"}"
     [[ -n "$pid" ]] || continue
     name="${name##*/}"
     [[ "$name" == cargo || "$name" == cargo-* || "$name" == .cargo-wrapped || "$name" == .cargo-*-wrapped ]] || continue
@@ -636,7 +721,7 @@ ah_live_cargo_for_target() {
       fi
       cwd="${cwd%/*}"
     done
-  done <<<"$candidates"
+  done
   return 0
 }
 
@@ -676,22 +761,22 @@ ah_process_cwds() {
 # the host. Read from field 5 of /proc/self/mountinfo, octal-escaped
 # (proc_pid_mountinfo(5)), wherever there is one; on macOS from mount(8).
 ah_mount_points_under() {
-  local mp prefix points
+  local mp prefix points entries=()
   if [[ -r /proc/self/mountinfo ]]; then
     points="$(awk '{ print $5 }' /proc/self/mountinfo 2>/dev/null |
       sed -e 's/\\040/ /g' -e 's/\\011/\t/g' -e 's/\\134/\\/g')"
   else
     points="$(mount 2>/dev/null | _ah_mount_points_from_mount_output)"
   fi
-  while IFS= read -r mp; do
-    [[ -n "$mp" ]] || continue
+  ah_split_lines entries "$points"
+  for mp in "${entries[@]}"; do
     for prefix in "$@"; do
       if [[ "$mp/" == "$prefix"?* ]]; then
         printf '%s/\n' "$mp"
         break
       fi
     done
-  done <<<"$points"
+  done
   return 0
 }
 

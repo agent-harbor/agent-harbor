@@ -1,0 +1,1 @@
+That summary is {tokens} tokens long, and the voice's context allows at most {limit}. Write it again, shorter: at most {max_words} words, with the same rules. Keep the decisions, the recommendation, why the call is happening, and the identifiers and figures; drop detail the user is least likely to ask about.

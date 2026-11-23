@@ -1247,7 +1247,10 @@ grants are designed, and its reads stay as they were.
   ("inbox backfill: 4380/4612 sessions indexed, 232 not yet indexed"),
   and the WebUI's inbox line as "232 sessions not yet indexed
   (4380/4612)"; while the line shows, the bell's empty list does not say
-  "Nothing waits for you".
+  "Nothing waits for you". A read-only server (one built without the
+  task executor, to replay or inspect a database) runs no backfill: it
+  starts no background task, and a session without a row shows
+  `unknown` there.
 
 Amendments made by the M16 implementation (2026-11-18), against the design
 note and plan this section was written from:

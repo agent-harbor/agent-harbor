@@ -111,9 +111,12 @@ and shown as well.
 
 ### FM-AREQ10: Review in order of importance, extracted from milestones files
 
-Task details show what a campaign changed in this order: spec changes (a summary by
-default, the actual diff on request), the tests developed and which pass or fail,
-the implementation details, then the code. All of it is extracted from the
+Task details show what a campaign changed in this order: the requirements (AREQs),
+the spec changes (a summary by default, the actual diff on request), the
+implementation details, the tests developed and which pass or fail, then the code
+(the changes sidebar's tabs Requirements, Specs, Implementation Details, Tests and
+Code as the operator ordered them on 2026-11-18/19,
+[Task-Details-Review-Sidebar.md → RS-AREQ9](Task-Details-Review-Sidebar.md#rs-areq9-areqs-are-a-category-of-their-own-and-come-first)). All of it is extracted from the
 milestones files, whose structure is defined in their spec, which implementation
 agents are told to maintain, and which the milestone review gates enforce.
 
@@ -123,9 +126,12 @@ No surface spends LLM tokens to render a screen. (Non-negotiable constraint.)
 
 ### FM-AREQ12: The inbox is navigation, not a screen
 
-The inbox is two buttons beside the notifications icon that move to the previous
-and next item's task-details or feedback-request page in inbox priority order; the
-useful screen area is not reduced by a modal.
+The inbox is navigation: in the WebUI, the notifications bell and **Next in inbox**
+at the left of the status bar, with Alt+[ going back
+([WebUI-Task-Details-Page.md → TDP-AREQ21](WebUI-Task-Details-Page.md#tdp-areq21-the-status-bar-is-one-line-shortcuts-in-three-groups-and-the-inbox)),
+move to the next and the previous item's task-details page in inbox priority
+order, with a waiting feedback request opened at the top of its central column
+(TDP-AREQ22); the useful screen area is not reduced by a modal.
 
 ### FM-AREQ13: Two manager roles
 
@@ -404,7 +410,7 @@ check whether it contains durable statements that should be captured in:
 ### FM-AREQ29: At-a-glance review and post-hoc undo/refinement for AREQ and wide-blast-radius changes
 
 Rather than blocking behind pre-approval gates by default (which remain an optional
-workspace policy), the Task Details Review Sidebar (`Spec Changes` tab) and Manager
+workspace policy), the Task Details Review Sidebar (the `Requirements` and `Specs` tabs) and Manager
 surfaces highlight **AREQ changes** and **wide-blast-radius changes** (edits to
 `AGENTS.md`, Manager behavior files, and `.ah/autonomy.md`) at a glance, giving the
 developer one-click **Undo / Revert** and **Request Changes** actions after the fact.
@@ -726,8 +732,9 @@ or `withdrawn`) is in the **undelivered inventory**, which the operator can
 examine at any time. This requirement owns its grouping: by stage and by active
 branch, each AREQ with its milestones, its sessions, its age in its stage and
 its stuck flag. It is a view of the ledger, not a list anyone maintains. The
-changes sidebar shows it under its Requirements tab, the dashboard page shows
-it beside the active branches
+changes sidebar shows it under its Requirements tab, the dashboard page
+(`/dashboard`, a page of its own since 2026-11-18, WHOME-AREQ1 and WHOME-AREQ3)
+shows it beside the active branches
 ([WebUI-PRD.md → Home](WebUI-PRD.md#home-the-conversation-page)), and
 `ah agent areq list --undelivered` prints it.
 
@@ -2101,11 +2108,12 @@ AREQ card, this key decides only whether the edit lands now; whether it lands
   and in the Manager Chat / Workspace Feed:
   1. **AREQ changes at a glance**: every added, modified, or removed
      `<NS>-AREQ<n>` requirement card across all repositories in the
-     branch/workspace, in the sidebar's first tab, **Requirements** (RS-AREQ9; until
-     2026-11-18 a block pinned at the top of Spec Changes).
+     branch/workspace, in the sidebar's first tab, **Requirements** (RS-AREQ9;
+     until 2026-11-18 a block pinned at the top of Spec Changes, then a tab
+     titled AREQs until 2026-11-19).
   2. **Wide-blast-radius behavior changes at a glance**: edits to `AGENTS.md`,
      Manager behavior files (`.ah/manager/**`), `.ah/autonomy.md`, or workspace
-     role definitions, at the top of **Spec Changes** (RS-AREQ3).
+     role definitions, at the top of **Specs** (RS-AREQ3).
   3. **1-Click Undo & Request Changes**: Every `AREQ` and wide-blast-radius change card
      provides an immediate **[Undo / Revert]** button (which cleanly reverts that hunk
      or commit in Git and posts a Manager Journal notice so the Manager knows the
@@ -2141,8 +2149,10 @@ follows them where the two differ.
 The operator acts on a proposed AREQ in the changes sidebar
 ([RS-AREQ11](Task-Details-Review-Sidebar.md#rs-areq11-edit-in-place-approve-with-one-click-comment-to-the-manager)):
 
-- **Editing** the card's text inline (there is no Reword button; RS-AREQ11)
-  is a spec edit of the card, which keeps `[status:proposed]`.
+- **Editing** the card's text inline (there is no Reword button; RS-AREQ11;
+  ☐ amended, operator 2026-11-18: "AREQs don't need a "Reword" button IMO. They
+  can just be inline editable.") is a spec edit of the card, which keeps
+  `[status:proposed]`.
 - **Approve** records the operator's approval at once (the ledger shows it
   `approved`, and it is in the undelivered inventory from then on) and writes
   the spec edit itself: the card, as edited, with `[status:approved]` and
@@ -2150,6 +2160,9 @@ The operator acts on a proposed AREQ in the changes sidebar
   Q9). Approve on an agent-added card (FM-AREQ50) confirms it the same way.
 - **Reject** writes `[status:rejected]` with an optional reason the Manager
   reads.
+- **Comment** (operator, 2026-11-18) sends `Regarding "<selection>": <comment>`
+  to the conversation the AREQ came from
+  ([RS-AREQ18](Task-Details-Review-Sidebar.md#rs-areq18-a-comment-on-a-selection-goes-to-the-manager-as-regarding-quote)).
 
 Every such edit lands the way any change to that repository lands: through the
 landing queue for a repository with an `agents` branch, or as a pull request to

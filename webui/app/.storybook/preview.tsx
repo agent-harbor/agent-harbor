@@ -16,6 +16,11 @@ import { MetaProvider } from '@solidjs/meta';
 import { create } from 'storybook/theming';
 
 import '../src/app.css';
+// app.css's own `@import`s of these two are not inlined by Storybook's
+// Tailwind pipeline (the served app.css has none of their rules), so every
+// <Markdown> story rendered unstyled; load them directly.
+import '../src/components/markdown/markdown.css';
+import '../src/styles/tom-select.css';
 import { darkTheme } from './theme';
 import { useEffect, useGlobals } from 'storybook/preview-api';
 import {

@@ -244,6 +244,12 @@ pub trait Connector: Send + Sync + 'static {
     /// connection (after a successful `Hello`) or an error describing
     /// why the attempt failed. The pool turns errors into a backoff
     /// wait and retries.
+    ///
+    /// An implementation need not bound itself: the pool abandons a call that
+    /// overruns [`PoolConfig::connect_timeout`] and treats it as a failed
+    /// attempt. The call is therefore cancelled at an await point, so anything
+    /// an implementation persists before the dial (an SVID redeemed from a
+    /// bootstrap JWT, say) must be safe to find already there on the retry.
     async fn connect(&self, entry: &EnrollmentEntry) -> Result<quinn::Connection>;
 
     /// Returns `true` if the most recent connect failure was a
@@ -516,11 +522,35 @@ pub struct PoolConfig {
     /// 60 s, not every second. Production uses the schedule's cap
     /// ([`DEFAULT_STABLE_CONNECTION`]).
     pub stable_connection: Duration,
+    /// How long one [`Connector::connect`] may take before the supervisor
+    /// abandons it and backs off ([`DEFAULT_CONNECT_TIMEOUT`]).
+    ///
+    /// Without this the dial is only as bounded as the connector it was given,
+    /// and an unanswered QUIC handshake is not bounded at all: TLS 1.3 has no
+    /// deadline of its own, so a server that receives the client's packets and
+    /// never replies leaves the dial pending for as long as it is polled. The
+    /// §6.7.1 reconnect schedule lives *after* that await, so a dial that
+    /// never returns is not retried, is never reported as an error, and leaves
+    /// the enrollment `Connecting` for good — observed on the M13 two-machine
+    /// gate, where host B sat on `attempt=1` for 180 s. The supervisor owes its
+    /// own loop that liveness and does not delegate it to the connector.
+    pub connect_timeout: Duration,
 }
 
 /// A connection that lived this long is a healthy one: the §6.7.1 schedule
 /// starts over after it.
 pub const DEFAULT_STABLE_CONNECTION: Duration = Duration::from_secs(60);
+
+/// How long one dial may take (see [`PoolConfig::connect_timeout`]).
+///
+/// 30 s, which is what `ah enroll --connect-timeout` has always defaulted to
+/// for the same operation (`crate::agent::enroll`), so the two paths abandon
+/// an unanswered handshake at the same point. It is comfortably under the
+/// reconnect schedule's 60 s cap, so the retry cadence stays the schedule's
+/// and not the timeout's, and comfortably over a real handshake: the dial
+/// includes the `Hello` round trip, and a WAN hub answers that in well under
+/// a second.
+pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
 impl PoolConfig {
     pub fn new(connector: Arc<dyn Connector>) -> Self {
@@ -532,6 +562,7 @@ impl PoolConfig {
             remint_backoff: BackoffPolicy::production(),
             account_limits: None,
             stable_connection: DEFAULT_STABLE_CONNECTION,
+            connect_timeout: DEFAULT_CONNECT_TIMEOUT,
         }
     }
 
@@ -568,6 +599,13 @@ impl PoolConfig {
     /// Override the rate limit applied to [`PoolConfig::remint`].
     pub fn with_remint_backoff(mut self, remint_backoff: BackoffPolicy) -> Self {
         self.remint_backoff = remint_backoff;
+        self
+    }
+
+    /// Override how long one dial may take before it is abandoned (see
+    /// [`PoolConfig::connect_timeout`]).
+    pub fn with_connect_timeout(mut self, connect_timeout: Duration) -> Self {
+        self.connect_timeout = connect_timeout;
         self
     }
 }
@@ -1386,7 +1424,50 @@ async fn run_enrollment_task(
         }
         log_connect_attempt(&name, &entry, episode_attempt, !connect_reported);
         connect_reported = true;
-        match config.connector.connect(&entry).await {
+        // The dial is bounded here rather than inside any one connector: the
+        // supervisor's own liveness is its business, and the trait cannot
+        // promise that an injected connector returns. A dial that overruns is
+        // an ordinary failed attempt — `Lost`, a recorded error, a step along
+        // the §6.7.1 schedule — and not a terminal one: nothing about a silent
+        // peer says this identity is refused. It is deliberately not routed
+        // through the `Err` arm below, because that arm consults
+        // `last_error_is_revoked()`, which a timeout did not set and a
+        // previous attempt may have.
+        let dialed =
+            match tokio::time::timeout(config.connect_timeout, config.connector.connect(&entry))
+                .await
+            {
+                Ok(dialed) => dialed,
+                Err(_elapsed) => {
+                    let reason = format!(
+                        "QUIC connect to {} did not complete within {:?}",
+                        entry.remote_server, config.connect_timeout
+                    );
+                    warn!(
+                        component = "ah-enrollment-pool",
+                        enrollment = %name,
+                        remote_server = %entry.remote_server,
+                        timeout_secs = config.connect_timeout.as_secs_f64(),
+                        attempt = episode_attempt,
+                        "connect attempt timed out; will back off"
+                    );
+                    {
+                        let mut s = status.write().await;
+                        // A pause that landed during the dial is the operator's
+                        // decision and outranks this task's view of the
+                        // connection, as in the renewal-refused arm above.
+                        if !matches!(s.state, RuntimeState::Paused) {
+                            s.state = RuntimeState::Lost;
+                        }
+                        s.record_error(reason);
+                        s.reconnect_attempts = s.reconnect_attempts.saturating_add(1);
+                    }
+                    attempt = attempt.saturating_add(1);
+                    back_off_before_next_attempt(&config, attempt, &status, &notify_reload).await;
+                    continue;
+                }
+            };
+        match dialed {
             Ok(conn) => {
                 let stable_id = conn.stable_id();
                 {
