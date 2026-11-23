@@ -62,6 +62,7 @@ import { HistorySearch } from '../task-details/HistorySearch';
 import { AreqCard, type AreqCardProps, type AreqField } from './AreqCard';
 import { ChangedFilesPanel, type DiffRange } from './ChangedFilesPanel';
 import type { SelectedRange } from './SelectionComment';
+import { SIDEBAR_HEADING } from '../sidebar/sidebar-heading';
 import {
   areqFilterItem,
   areqsInScope,
@@ -792,7 +793,7 @@ const PROSE_CARD_GRID = 'prose-card-grid';
 
 function SectionHeading(props: { children: JSX.Element; count: number }): JSX.Element {
   return (
-    <h3 class="mb-1.5 text-xs font-semibold uppercase tracking-wide text-secondary">
+    <h3 class={`mb-1.5 ${SIDEBAR_HEADING}`}>
       {props.children}
       <span class="ml-1 text-muted">{props.count}</span>
     </h3>

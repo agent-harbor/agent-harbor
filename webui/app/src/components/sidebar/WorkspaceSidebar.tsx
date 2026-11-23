@@ -43,6 +43,7 @@ import type {
 import { latestActivity } from '../../pages/home/home-tree';
 import type { ChatHistorySessionItemDto } from '../../pages/task-details/history-types';
 import type { WorkspaceSidebarVM } from './workspace-sidebar-vm';
+import { SIDEBAR_HEADING } from './sidebar-heading';
 import { countSessions, forestHas, initiativeSessions, sessionsProgress } from './workspace-tree';
 
 /** The colour a campaign's or an initiative's state gives its pie. */
@@ -103,6 +104,16 @@ function Block(props: {
 }
 
 /**
+ * The selected row's cue (LSB-20): a 3 px bar on the row's left edge, in
+ * brand for the selected row (with a brand-tinted fill and the heading
+ * colour for its title) and hollow for a collapsed row whose hidden sub-tree
+ * holds the selection (LSB-21). Hover is the plain `--surface-hover` fill,
+ * focus a 2 px brand ring round the row: the three never look alike.
+ */
+const ROW_BAR =
+  'before:absolute before:top-1.5 before:bottom-1.5 before:left-0 before:w-[3px] before:rounded-full';
+
+/**
  * One row of the sidebar, whatever it shows. Its title is a button stretched
  * over the row (its `::after` covers it), so a click anywhere opens it; the
  * pie and the count pill sit above it as buttons of their own.
@@ -129,12 +140,12 @@ function Row(props: {
 }): JSX.Element {
   return (
     <div
-      class={`relative w-full min-w-0 rounded-lg border px-3 py-2 transition-colors duration-150 ${
+      class={`relative w-full min-w-0 rounded-lg px-3 py-2 transition-colors duration-150 ${
         props.selected
-          ? 'border-brand/30 bg-surface-hover'
+          ? `${ROW_BAR} bg-brand/12 before:bg-brand`
           : props.holdsSelection
-            ? 'border-brand/15 hover:bg-surface-hover/50'
-            : 'border-transparent hover:bg-surface-hover/50'
+            ? `${ROW_BAR} before:border before:border-brand hover:bg-surface-hover`
+            : 'hover:bg-surface-hover'
       } ${props.class ?? ''}`}
       style={props.depth ? { 'padding-left': `calc(0.75rem + ${props.depth * INDENT_PX}px)` } : {}}
       data-node={props.node}
@@ -148,9 +159,11 @@ function Row(props: {
         {props.leading}
         <button
           type="button"
-          class={`min-w-0 flex-1 cursor-pointer truncate text-left text-xs after:absolute after:inset-0 after:rounded-lg focus-visible:outline-none focus-visible:after:ring-1 focus-visible:after:ring-brand/50 ${
+          class={`min-w-0 flex-1 cursor-pointer truncate text-left text-xs after:absolute after:inset-0 after:rounded-lg focus-visible:outline-none focus-visible:after:ring-2 focus-visible:after:ring-brand ${
             props.mono ? 'font-mono' : ''
-          } ${props.bold ? 'font-semibold' : ''} ${props.selected ? 'text-primary' : 'text-secondary'}`}
+          } ${props.bold ? 'font-semibold' : ''} ${
+            props.selected ? `text-heading ${props.bold ? '' : 'font-medium'}` : 'text-secondary'
+          }`}
           title={props.tooltip ?? props.title}
           aria-current={props.selected ? 'page' : undefined}
           data-row-title
@@ -202,10 +215,13 @@ function ProgressPie(props: {
  * sub-tree (the operator, 2026-11-19).
  */
 function SubSessionCount(props: { count: number; open: boolean; onToggle: () => void }) {
+  // A 24 px target round a 16 px pill (LSB-15; `-my-1` keeps the row's
+  // height): filled while the sub-tree is collapsed, an outline while it is
+  // shown.
   return (
     <button
       type="button"
-      class="relative z-10 flex h-4 min-w-4 flex-none cursor-pointer items-center justify-center rounded-full border border-bdr-subtle bg-surface-hover px-1 font-mono text-[10px] leading-none text-secondary transition-colors hover:text-heading focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-brand/50"
+      class="group relative z-10 -my-1 flex h-6 min-w-6 flex-none cursor-pointer items-center justify-center rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand"
       aria-expanded={props.open}
       aria-label={`${props.count} sub-session${props.count === 1 ? '' : 's'}`}
       title={props.open ? 'Collapse the sub-tree' : 'Expand the sub-tree'}
@@ -215,7 +231,13 @@ function SubSessionCount(props: { count: number; open: boolean; onToggle: () => 
         props.onToggle();
       }}
     >
-      {props.count}
+      <span
+        class={`flex h-4 min-w-4 items-center justify-center rounded-full border border-bdr-interactive px-1 font-mono text-[11px] leading-none tabular-nums transition-colors group-hover:border-brand ${
+          props.open ? 'text-secondary' : 'bg-bdr-interactive text-primary'
+        }`}
+      >
+        {props.count}
+      </span>
     </button>
   );
 }
@@ -232,11 +254,7 @@ function LoadingRows() {
 }
 
 function GroupHeading(props: { title: string }) {
-  return (
-    <h3 class="px-4 pt-4 pb-1 text-[10px] font-bold tracking-wider text-muted uppercase">
-      {props.title}
-    </h3>
-  );
+  return <h3 class={`${SIDEBAR_HEADING} px-4 pt-4 pb-1.5`}>{props.title}</h3>;
 }
 
 /**
@@ -454,7 +472,7 @@ function ConversationRow(props: { node: ConversationNode; vm: WorkspaceSidebarVM
       id={props.node.id}
       title={props.node.title}
       selected={props.node.id === props.vm.selectedConversationId()}
-      class={props.node.state === 'settled' ? 'opacity-50' : ''}
+      class={props.node.state === 'settled' ? '[&_[data-row-title]]:text-muted' : ''}
       attrs={{ 'data-state': props.node.state }}
       leading={<ProgressDot tone={conversationTone(props.node)} title={label()} />}
       onOpen={() => props.vm.openConversation(props.node.id)}
@@ -581,7 +599,7 @@ function InitiativeBlock(props: { node: InitiativeNode; vm: WorkspaceSidebarVM }
                   when={sessionProgress()}
                   fallback={
                     <span
-                      class="h-2.5 w-2.5 flex-none rounded-full border border-bdr"
+                      class="h-2.5 w-2.5 flex-none rounded-full border-[1.5px] border-bdr-interactive"
                       aria-hidden="true"
                     />
                   }
@@ -897,7 +915,7 @@ export function WorkspaceSidebar(props: { vm: WorkspaceSidebarVM }): JSX.Element
               <LoadingRows />
             </Show>
             <Show when={vm.loaded() && conversationCount() === 0}>
-              <p class="px-4 text-[11px] text-muted">No conversations yet.</p>
+              <p class="px-4 text-xs text-muted">No conversations yet.</p>
             </Show>
             <div class={GRID}>
               <For each={[...vm.tree().conversations.active, ...vm.tree().conversations.settled]}>
@@ -911,13 +929,13 @@ export function WorkspaceSidebar(props: { vm: WorkspaceSidebarVM }): JSX.Element
           </section>
 
           <section data-group="initiatives">
-            <GroupHeading title="Active branches" />
+            <GroupHeading title="Active Branches" />
             <Show
               when={vm.tree().initiatives.length > 0}
               fallback={
                 <Show
                   when={!vm.loaded()}
-                  fallback={<p class="px-4 text-[11px] text-muted">No active branches.</p>}
+                  fallback={<p class="px-4 text-xs text-muted">No active branches.</p>}
                 >
                   <LoadingRows />
                 </Show>
@@ -944,20 +962,18 @@ export function WorkspaceSidebar(props: { vm: WorkspaceSidebarVM }): JSX.Element
           <section data-group="history">
             <button
               type="button"
-              class="flex w-full items-center gap-1 px-4 pt-4 pb-1 text-left"
+              class="flex min-h-6 w-full cursor-pointer items-center gap-1.5 px-4 pt-4 pb-1.5 text-left"
               aria-expanded={vm.historyOpen()}
               data-testid="sidebar-history-toggle"
               onClick={() => vm.toggleHistory()}
             >
               <span
-                class={`text-[9px] text-muted transition-transform ${vm.historyOpen() ? 'rotate-90' : ''}`}
+                class={`text-[10px] text-secondary transition-transform duration-150 ${vm.historyOpen() ? 'rotate-90' : ''}`}
                 aria-hidden="true"
               >
                 ▶
               </span>
-              <span class="text-[10px] font-bold tracking-wider text-muted uppercase">
-                History ({vm.historyRows().length})
-              </span>
+              <span class={SIDEBAR_HEADING}>History ({vm.historyRows().length})</span>
             </button>
             <Show when={vm.historyOpen()}>
               <HistoryNotices vm={vm} />
@@ -980,7 +996,7 @@ export function WorkspaceSidebar(props: { vm: WorkspaceSidebarVM }): JSX.Element
                 </For>
               </div>
               <Show when={vm.historyRows().length === 0}>
-                <p class="px-4 text-[11px] text-muted" data-testid="sidebar-history-empty">
+                <p class="px-4 text-xs text-muted" data-testid="sidebar-history-empty">
                   {vm.query() ? 'No session matches the search.' : 'No finished sessions.'}
                 </p>
               </Show>
