@@ -353,7 +353,7 @@ export const REVIEW_GROUPS: Record<string, ReviewGroup> = {
       'shell-top-bar--status-bar-row', // status bar
       'pages-taskdetails--feedback-custom-form', // feedback
       'pages-dashboard--default', // dashboard
-      'pages-workspace-index--areqs-grid-accordion', // workspace index
+      'pages-workspace-index--areqs-grid', // workspace index
       'pages-taskdetails--share-menu-open', // popups
       'pages-home--advanced-launch-open', // modals
       'pages-settings--default', // settings
@@ -476,11 +476,11 @@ export const REVIEW_GROUPS: Record<string, ReviewGroup> = {
   // specs/Design-System/WebUI/workspace-index.md section 9.
   'states-workspace-index': {
     description:
-      'the workspace issues/AREQs browse page: tabs, sidebars, grid, accordion, loading, not hosted; the switcher counters',
+      'the workspace issues/AREQs browse page: tabs, sidebars, grid (a click opens the contents sidebar), loading, not hosted; the switcher counters',
     sizes: PAGE_SIZES,
     entries: [
       { id: 'pages-workspace-index--issues', sizes: ALL },
-      { id: 'pages-workspace-index--areqs-grid-accordion', sizes: ALL },
+      { id: 'pages-workspace-index--areqs-grid', sizes: ALL },
       { title: 'Pages/Workspace Index' },
       { id: 'components-workspaceswitcher--with-index-counters', sizes: COMPONENT },
       { id: 'components-workspaceswitcher--index-counters-loading', sizes: COMPONENT },
