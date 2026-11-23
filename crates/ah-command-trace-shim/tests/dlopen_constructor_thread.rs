@@ -8,8 +8,8 @@
 //! Strategy" (a hook on a thread with no connection does not touch the
 //! connection's thread-local slot) and `crates/stackable-hooks/DESIGN.md`,
 //! Linux, item 2 (the real function is resolved when the hooks register).
-//! Issue:
-//! `issues/2026-11-06-the-dotnet-sdk-hangs-at-startup-under-the-command-trace-shim.org`.
+//! Issue: `issues/2026-11-06-the-dotnet-sdk-hangs-at-startup-under-the-command-trace-shim.org`,
+//! closed once fixed; the fixing commit added its cause section.
 //!
 //! Every `dotnet` SDK command hung at start-up under the shim. CoreCLR
 //! `dlopen`s `liblttng-ust.so.0`, whose constructor starts listener threads

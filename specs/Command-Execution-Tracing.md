@@ -529,8 +529,9 @@ The macOS half of the matrix — the SIP shells reached through the rewrite — 
   `dlopen` holds `GL(dl_load_lock)` for the whole of a library's constructors, and a constructor
   may start threads and wait for them: LTTng-UST's, which CoreCLR loads, so every `dotnet` SDK
   command, starts listener threads whose first act is to `close` a socket. A hook on such a thread
-  that took the lock deadlocked the process
-  ([issue](../issues/2026-11-06-the-dotnet-sdk-hangs-at-startup-under-the-command-trace-shim.org)).
+  that took the lock deadlocked the process (the closed issue
+  `issues/2026-11-06-the-dotnet-sdk-hangs-at-startup-under-the-command-trace-shim.org`, whose cause
+  section the fixing commit added).
   Two things in a hook take it: `dlsym`, and the first access on a thread to a thread-local with a
   destructor, which glibc registers with `__cxa_thread_atexit_impl` under that lock
   ([`stdlib/cxa_thread_atexit_impl.c`](https://sourceware.org/git/?p=glibc.git;a=blob;f=stdlib/cxa_thread_atexit_impl.c)).
