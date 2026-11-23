@@ -2690,7 +2690,7 @@
    :depends_on: BPP-M0, BPP-M1
    :complexity: large
    :requires: macos
-   :next_steps: Write the contract tests of Verification first, failing on today's tree. Then (e) put the existing apple-release-signing set under age in agent-harbor/infra (re-export the .p12; the App Store Connect .p8 downloads only once, so a lost one means a new key), and add the Apple Development set and fleet device IDs; (a) PKG-AREQ9's dispatched workflow .github/workflows/fleet-pin-sign-macos.yml, built here, with the A5 agents and the A8 warnings, and the emergency lane script; (b) the dotfiles deploy path in a ~/dotfiles worktree (steps 1 to 6 agreed with agent-upgrades, who reviews it; stopgap 14a0b9f removed in step 6); (c) the post-deploy check with A2's output, and (i) the loud check of =ah system enable-extensions= it relies on (P8-2, 2026-11-23); (f) the Keychain copy of the Developer ID; (g) the expiry alert in metacraft-labs/infra. The first signed build goes to m4 first, then m3, then m1 by the operator. The store is decided (operator, 2026-11-23, Part 4: the HMS Garage store with expiry, not R2); the proposed seven-day lifetime and the PKG-AREQ8 item 10 / PKG-AREQ9 text that follows from it await his approval (bpp-fleet-storage-expiry-question.md), and the publish step of (a), the fetch of (b) and the bucket of (h) are built once he approves; the post-expiry handling (§ Fleet-build storage and expiry) is planned and built with them. The A4 lane runner waits for his choice too (Outstanding Tasks).
+   :next_steps: Write the contract tests of Verification first, failing on today's tree. Then (e) put the existing apple-release-signing set under age in agent-harbor/infra (re-export the .p12; the App Store Connect .p8 downloads only once, so a lost one means a new key), and add the Apple Development set and fleet device IDs; (a) PKG-AREQ9's dispatched workflow .github/workflows/fleet-pin-sign-macos.yml, built here, with the A5 agents and the A8 warnings, and the emergency lane script; (b) the dotfiles deploy path in a ~/dotfiles worktree (steps 1 to 6 agreed with agent-upgrades, who reviews it; stopgap 14a0b9f removed in step 6); (c) the post-deploy check with A2's output, and (i) the loud check of =ah system enable-extensions= it relies on (P8-2, 2026-11-23); (f) the Keychain copy of the Developer ID; (g) the expiry alert in metacraft-labs/infra. The first signed build goes to m4 first, then m3, then m1 by the operator. The store is decided and approved (operator, 2026-11-23, Parts 4 and 6: the agent-harbor-fleet bucket of the HMS Garage store, seven days, the post-expiry handling as planned, PKG-AREQ8 item 10 and PKG-AREQ9 as drafted), so the publish step of (a), the activation-time fetch of (b) and the bucket of (h) are unblocked; (h) needs the infra pull requests it names, opened by the operator. The A4 lane runner waits for his choice too (Outstanding Tasks).
    :END:
 
    Delivers [[file:../specs/Packaging.md][Packaging.md]] PKG-AREQ8 (decided
@@ -2716,18 +2716,42 @@
    open: where the fleet build is stored, because PKG-AREQ9 item 7 (R2,
    =fleet/macos/<revision>/=) and item 10 (the HMS S3 store) conflict, and
    who runs the emergency lane (item 8). Both are the operator's to decide
-   (Outstanding Tasks). The first is decided (below).
+   (Outstanding Tasks). The first is decided and approved (below).
+
+   Operator decisions this milestone carries. PKG-AREQ9 was written by the
+   session-migration campaign, which handed it to this milestone on
+   2026-11-23 (voice-mgr, =bpp-note-2026-11-23-pkg-areq9-handover.md=); it
+   built nothing (no workflow, script or Nix code), and its spec text is
+   bf495c7042c (PKG-AREQ7) and 2e228dc713d (PKG-AREQ9 and three other specs).
+   - 2026-11-21 (relayed by the campaign manager): CI signs the pinned build.
+     Fleet Macs get a properly Developer ID signed and notarized app, then the
+     app moves to Electron 44 (PKG-AREQ7).
+   - 2026-11-22 (a): the signing job runs in =agent-harbor/agent-harbor= with
+     its existing repository secrets; nothing is copied elsewhere
+     (PKG-AREQ9 item 1). This is consistent with A4: the age files in
+     =agent-harbor/infra= render into this repository's Actions secrets
+     (deliverable (e)).
+   - 2026-11-22 (b): the standalone =ah= is signed and notarized with the team
+     identity in the same step, so the daemon's same-build/team rule stays as
+     strict as it is (PKG-AREQ9 items 5 and 10).
+   - 2026-11-22 (c): Electron is the Agent Harbor nixpkgs fork's current
+     44.x (44.11.3 on 2026-11-22), not 44.10.2 (PKG-AREQ9 item 9).
+
+   Downstream: session-migration's MACSB-AREQ4 (a chroot into the whole-filesystem FSKit
+   overlay) waits for this milestone's signed full app, with its FSKit
+   extension, on fleet Macs. When it reaches m3 this campaign tells
+   voice-mgr, which tells session-migration (Verification).
 
    Fleet-build storage and expiry. Operator, 2026-11-23 (Part 4, Zahary
    Karadjov), verbatim: "I think the fleet builds should expire. They can
    have longer duration although they are likely to be confused pretty
    quickly, so 1 day may be enough". The fleet build therefore goes to the
    HMS Garage store with expiry, not to R2 and not to a bucket without
-   expiry. This plan proposes the lifetime and plans what happens after it;
-   the lifetime and the requirement text it changes (PKG-AREQ8 item 10's "no
-   expiry" bucket, PKG-AREQ9's R2 heading, item 3's R2 secrets and item 7's
-   layout and immutability rule) are approved requirements and wait for his
-   answer (=~/.local/state/voice-mgr/bpp-fleet-storage-expiry-question.md=).
+   expiry. The lifetime, the post-expiry handling below and the requirement
+   text were approved 2026-11-23 by Zahary Karadjov (Part 6, relayed by
+   voice-mgr), verbatim: "L: 7 days in the dedicated =agent-harbor-fleet=
+   bucket. H: as planned. T1 (the PKG-AREQ9 text) and T2 (PKG-AREQ8 item 10)
+   as drafted." (=~/.local/state/voice-mgr/bpp-fleet-storage-expiry-question.md=).
    - Bucket: =agent-harbor-fleet=, a bucket of its own in
      =metacraft-labs/infra= =services/s3-artifact-store/default.nix=
      (=buckets=, =lifecycleExpiryDays=). Not =ci-artifacts=: its keys serve
@@ -2735,7 +2759,7 @@
      and its one day is too short (next point). The module writes one
      age-based rule per bucket (prefix =""=), and Garage's lifecycle worker
      runs daily, so an object lives between N and N+1 days.
-   - Lifetime (proposed, pending): seven days. A pin reaches the Macs in
+   - Lifetime (approved 2026-11-23): seven days. A pin reaches the Macs in
      sequence (m4, its check, m3, then m1 when the operator switches it),
      a Friday pin can reach m1 on Monday, and a Mac that is off or
      travelling for a few days misses a one-day window. Each miss costs a
@@ -2755,8 +2779,7 @@
      point). The step downloads only when the store path for the pinned hash
      (=nix-store --print-fixed-path sha256 <hash> <name>=) is absent, refuses a
      file whose SHA-256 differs, and adds it with =nix-store --add-fixed
-     sha256=, the path =fetchurl= would give. (Pending T2 of the question,
-     because item 10 says =fetchurl=.)
+     sha256=, the path =fetchurl= would give (PKG-AREQ8 item 10 as amended).
    - A bundle the store no longer holds (404) fails the deploy check loudly:
      =agent-harbor: DEPLOY CHECK FAILED: fleet bundle <rev12> expired from
      the fleet store; re-sign: gh workflow run fleet-pin-sign-macos.yml -f
@@ -2836,23 +2859,38 @@
       - For every revision that becomes the fleet pin, the job builds =agent-harbor-macos-app-release=, builds the FSKit extension with the Xcode toolchain (=adapters/macos/xcode/AgentHarborFSKitExtension/build.sh=) and places it in =Contents/Extensions=, then runs the Developer ID steps of Packaging.md § Nix-Built macOS App ("Signing"): extension with its profile and entitlements, Background Process login item with its own entitlements, the CLI payload including =ah-fs-snapshots-daemon=, then the host app with =--for-notarization=, notarization and stapling. It uses the same secrets as =build-macos=, imported only under =RUNNER_TEMP= and removed when the job ends.
       - The result contains every component the DMG ships, including the extension, the login item and the privileged daemon with its LaunchDaemon plist; a bundle missing any of them fails the job.
       - The bundle also carries the AI agents the DMG ships in =Contents/Resources/cli/= (=codex=, =codex-code-mode-host=, =codex-acp=, =claude-code-acp=), staged as =just build-ai-agents-darwin= stages them (PKG-AREQ8 item 9, A5).
-      - The signed zips and =SHA256SUMS= are published immutably, =SHA256SUMS= last, and the run's summary prints the revision and the two hashes the pin records (PKG-AREQ9 items 7 and 8). Where: the HMS Garage store (operator, 2026-11-23, Part 4), bucket =agent-harbor-fleet= at =s3.metacraft-labs.com= (NetBird-gated, SigV4), its write key as an age file in =agent-harbor/infra=; no R2 upload is built. A run for a revision whose set is absent or incomplete signs again and its summary says the hashes changed and the pin must be re-recorded (§ Fleet-build storage and expiry). *Pending his approval of the lifetime and of the PKG-AREQ9 item 3 and 7 text* (bpp-fleet-storage-expiry-question.md); the upload is built once he approves.
+      - The signed zips and =SHA256SUMS= are published immutably, =SHA256SUMS= last, and the run's summary prints the revision and the two hashes the pin records (PKG-AREQ9 items 7 and 8). Where: the HMS Garage store (operator, 2026-11-23, Part 4), bucket =agent-harbor-fleet= at =s3.metacraft-labs.com= (NetBird-gated, SigV4), its write key (=FLEET_S3_ACCESS_KEY_ID=, =FLEET_S3_SECRET_ACCESS_KEY=, PKG-AREQ9 item 3) as age files in =agent-harbor/infra=; keys =macos/<revision>/AgentHarbor-<rev12>-arm64.zip=, =macos/<revision>/ah-<rev12>-arm64.zip=, =macos/<revision>/SHA256SUMS= (item 7); no R2 upload is built. A run whose three objects are all present signs nothing and re-verifies; a run for a revision whose set is absent or incomplete signs again and its summary says the hashes changed and the pin must be re-recorded (§ Fleet-build storage and expiry). Approved 2026-11-23 (Part 6).
       - Expiry (PKG-AREQ8 item 12, A8): from 30 days before an embedded provisioning profile expires, the job writes a =::warning::= annotation and a job-summary section naming the profile, its expiry date and the days left, and still signs; an expired profile is refused.
       - The emergency lane signs the same Nix output with Apple Development keys and the development profiles, decrypted from their age files only into a temporary directory and never imported into a Keychain (PKG-AREQ8 item 8, A4). Whether it is a manual =workflow_dispatch= job or a command run on a Mac (=just sign-macos-fleet-app --development=, name to confirm) is pending the operator's decision. It refuses to produce a bundle for a Mac whose provisioning UDID is not in the development profile, and then points at the last CI-signed app.
     - [ ] (b) The deploy path in the dotfiles (=~/dotfiles=, =modules/home-manager/programs/ai-agents.nix= =installAgentHarborApp=), fixed there through a dotfiles worktree in a later task. Once the CI-signed full app of (a) exists, the agreed replacement (with agent-upgrades, 2026-11-21) replaces the install step with, in order:
-      1. fetch the signed, stapled bundle by the hash recorded with the pin from the HMS store's =agent-harbor-fleet= bucket, with a read-scoped key delivered by agenix and never written into the Nix store. The fetch runs in the activation step, downloads only when the fixed-output store path for the pinned hash is absent, and adds the verified file with =nix-store --add-fixed sha256= under a GC root; a 404 (expired) is a loud deploy-check failure naming the re-sign command, with the installed app left as it is (§ Fleet-build storage and expiry; pending the item 10 text, T2);
+      1. fetch the signed, stapled bundle by the hash recorded with the pin from the HMS store's =agent-harbor-fleet= bucket, with a read-scoped key delivered by agenix and never written into the Nix store. The fetch runs in the activation step, downloads only when the fixed-output store path for the pinned hash is absent, and adds the verified file with =nix-store --add-fixed sha256= under a GC root; a 404 (expired) is a loud deploy-check failure naming the re-sign command, with the installed app left as it is (§ Fleet-build storage and expiry; PKG-AREQ8 item 10, approved 2026-11-23);
       2. verify it (=codesign=, =spctl=), refusing one whose hash or signature does not verify;
       3. install it into =/Applications=;
       4. run the activation steps, each with its check: Launch Services registration; FSKit extension registration and enablement as =just deploy-fskit-extension= does it (=lsregister=, the =fskitd= restart of =scripts/restart-fskitd.sh=, then the bundled =ah system enable-extensions=, run as the deploying user, which writes the per-user enabled-modules setting =~/Library/Group Containers/group.com.apple.fskit.settings/enabledModules.plist= and reloads =fskit_agent=; the enablement is checked with =pluginkit=; PKG-AREQ8 item 2 as corrected by P8-2, 2026-11-23); login item and privileged daemon (re)registration. A step that needs a one-time consent in System Settings is named in the deploy's output with where to grant it;
       5. run the post-deploy check of (c);
       6. remove the stopgap (=14a0b9f=).
       The product-side steps (what to activate and how to check it) live in agent-harbor, shipped in the bundle, so the dotfiles call them and do not restate them (PKG-AREQ8 item 5, A1, approved 2026-11-23). =home-switch= finishes the rest of the activation when the check fails, then exits non-zero (item 6, A2). agent-upgrades reviews the dotfiles change before it lands, and the first signed build is deployed to m4 first.
-    - [ ] (c) The end-to-end post-deploy check, run by the deploy after the activation steps and runnable by hand: =codesign --verify --deep --strict= and =spctl --assess --type execute= accept =/Applications/Agent Harbor.app= (=source=Notarized Developer ID= for a CI build); =pluginkit= lists =com.agentharbor.AgentHarbor.AgentHarborFS= as enabled; =launchctl print system/com.agentharbor.daemon= shows the privileged daemon running from the installed version; =launchctl print gui/$UID/com.agent-harbor.background= shows the login item running. Each failure exits non-zero with one line =agent-harbor: DEPLOY CHECK FAILED: <component>= and is written to =~/.local/state/agent-harbor/deploy-check.json= (PKG-AREQ8 item 6, A2). A step waiting for a System Settings consent is reported as =pending consent= with where to grant it, and is not a failure (item 7, A3). From 30 days before an embedded profile expires, the check prints =agent-harbor: DEPLOY CHECK WARNING:= with the profile and date, records it in =deploy-check.json= and writes the expiry as a metric to the node-exporter textfile directory; it fails only once the profile has expired (item 12, A8). The check is a command of the bundled =ah= (or a script in =Contents/Resources/cli/=), per item 5.
+    - [ ] (c) The end-to-end post-deploy check, run by the deploy after the activation steps and runnable by hand: =codesign --verify --deep --strict= and =spctl --assess --type execute= accept =/Applications/Agent Harbor.app= (=source=Notarized Developer ID= for a CI build); =pluginkit= lists =com.agentharbor.AgentHarbor.AgentHarborFS= as enabled; =launchctl print system/com.agentharbor.daemon= shows the privileged daemon running from the installed version; =launchctl print gui/$UID/com.agent-harbor.background= shows the login item running. Each failure exits non-zero with one line =agent-harbor: DEPLOY CHECK FAILED: <component>= and is written to =~/.local/state/agent-harbor/deploy-check.json= (PKG-AREQ8 item 6, A2). A step waiting for a System Settings consent (the privileged daemon's administrator prompt) is reported as =pending consent= with where to grant it, and is not a failure (item 7, A3); the FSKit extension is not such a step, and an extension that =ah system enable-extensions= did not enable is a failure (item 7 made consistent with item 2, P8-2). From 30 days before an embedded profile expires, the check prints =agent-harbor: DEPLOY CHECK WARNING:= with the profile and date, records it in =deploy-check.json= and writes the expiry as a metric to the node-exporter textfile directory; it fails only once the profile has expired (item 12, A8). The check is a command of the bundled =ah= (or a script in =Contents/Resources/cli/=), per item 5.
     - [ ] (d) The device-ID provisioning note: the runbook lists how to read a Mac's provisioning UDID, register it in the Apple Developer account and regenerate the development profiles, and the fleet's registered devices are recorded with the profiles. The emergency lane's refusal (a) enforces it.
     - [ ] (e) The secrets follow the age/agenix rule of =agent-harbor/infra= (=bootstrap/github/agent-harbor-governance-prod/=), never a Keychain: age files for the nine production secrets (=apple-release-signing=), so that Terraform renders them; and a new group for the Apple Development certificate and development profiles. Done through infra pull requests by a human with the recipient key, following the runbook. No value is pasted into GitHub's form, a chat or a pull request.
     - [ ] (f) The Developer ID identity that signed m3's hand-made build of 2026-08-27 is found in whichever Mac's Keychain holds it and removed, once (e) has put the production set under age (PKG-AREQ8 item 11, A7). The removal is recorded here with the host.
     - [ ] (g) The fleet expiry alert: an alert rule in =metacraft-labs/infra= =services/monitoring/rules/= over the metric (c) writes, warning from 30 days before a profile's expiry, with its rule test under =services/monitoring/rule-tests/= (=just check-alert-rules=), landed through an infra pull request (PKG-AREQ8 item 12, A8).
-    - [ ] (h) The fleet bucket: =agent-harbor-fleet= in =metacraft-labs/infra= =services/s3-artifact-store/default.nix= =buckets= with =lifecycleExpiryDays= set to the lifetime the operator approves (seven days proposed), landed through an infra pull request; the signing workflow's write key and the fleet Macs' read key minted with =mcl-garage-issue-key=, each scoped to that bucket, and delivered as age/agenix secrets (PKG-AREQ8 item 10). Waits for his approval of the lifetime.
+    - [ ] (h) The fleet bucket and its keys. Owner: this campaign (BPP-M4). The infra changes are pull requests the operator opens; this repository changes no infra (PKG-AREQ8 item 10, approved 2026-11-23). Exactly:
+      1. =metacraft-labs/infra= =services/s3-artifact-store/default.nix=, =mcl.s3-artifact-store.buckets=, a second entry beside =ci-artifacts=:
+         #+begin_src nix
+         {
+           # Agent Harbor's CI-signed fleet macOS builds (agent-harbor
+           # Packaging.md PKG-AREQ8 item 10, PKG-AREQ9 item 7). The operator
+           # decided on 2026-11-23 that fleet builds expire, after seven days.
+           # A bucket of its own: ci-artifacts' keys serve every repository's CI.
+           name = "agent-harbor-fleet";
+           lifecycleExpiryDays = 7;
+         }
+         #+end_src
+         The 200G refquota of =zroot/root/s3-artifact-store= stays: a week of fleet builds is a few GB. The NetBird and fleet-LAN ACL already admits the macOS runner and the fleet Macs.
+      2. The signing workflow's write key, minted on high-mem-server after the bucket exists: =sudo mcl-garage-issue-key agent-harbor-fleet-sign write agent-harbor-fleet= (it prints ={keyId, secretKey}=). Its two halves become age files in =agent-harbor/infra= =bootstrap/github/agent-harbor-governance-prod/secrets/actions/repos/agent-harbor/FLEET_S3_ACCESS_KEY_ID.age= and =FLEET_S3_SECRET_ACCESS_KEY.age=, declared in that root's =secrets/manifest.nix= (a rotation group of their own, e.g. =agent-harbor-fleet-store=) and rendered into =agent-harbor/agent-harbor='s Actions secrets as =ATTIC_PULL_TOKEN.age= is (governance-owned in =root.nix=, listed in =managed.generated.nix=). =scripts/s3-artifact-store/configure-github-repo.sh= is not used: it sets the key in GitHub directly.
+      3. The fleet Macs' read keys, one per Mac so each can be revoked alone: =sudo mcl-garage-issue-key agent-harbor-fleet-read-<host> read agent-harbor-fleet= for m1, m3 and m4. Each pair becomes =metacraft-labs/infra= =machines/server/<host>/secrets/agent-harbor-fleet-store/access-key-id.age= and =secret-access-key.age=, declared through =mcl.secrets.services.agent-harbor-fleet-store.secrets.{access-key-id,secret-access-key}= (owner the user that runs =home-switch=, group =staff=, mode =400=, extra keys the devops group and the operator's age key, as =services/ephemeral-runner-host/ah-sandbox-darwin.nix= declares =ah-sandbox/api-key=). The deploy's activation step of (b) reads them from their agenix paths.
+      Verified when: an =aws s3api get-bucket-lifecycle-configuration --bucket agent-harbor-fleet= against =https://s3.metacraft-labs.com/= shows one rule with =Expiration.Days = 7=; the write key can put and the read key cannot; the read key can get; an anonymous get is refused.
     - [ ] (i) =ah system enable-extensions= does what PKG-AREQ8 item 2 says, and fails loudly when it does not take. Checked against the code on 2026-11-23 (=crates/ah-cli/src/system.rs= =enable_extensions=, =crates/agentharborfs/src/modes/fskit.rs= =enable_fskit_extension= and =is_fskit_extension_active=): it does write the bundle ID into the per-user =enabledModules.plist= with =plutil= and sends =SIGHUP= to =fskit_agent=, but the deploy cannot rely on it yet, because:
       - the check is not loud: when =pluginkit= does not show the module after the reload, the command prints "enabled but not yet active" (or "already enabled ... but not active") and exits zero;
       - the check reads only whether =pluginkit -m -p com.apple.fskit.fsmodule= mentions the bundle ID, which a registered but disabled module also satisfies, and it does not read the plist back;
@@ -2876,8 +2914,14 @@
       approval: approved 2026-11-23 by Zahary Karadjov (relayed by voice-mgr)
     - spec: specs/Packaging.md
       sections: Authoritative Requirements (PKG-AREQ8 item 10; PKG-AREQ9 heading and items 1, 3, 7 and 8; the R2 mentions of the fleet build in PKG-AREQ7 and § Nix-Built macOS App)
-      summary: Follows the operator's decision of 2026-11-23 (Part 4) that fleet builds go to the HMS Garage store and expire. The fleet bucket agent-harbor-fleet with a seven-day lifecycle replaces the no-expiry bucket of item 10 and the R2 location of PKG-AREQ9 item 7; the R2 secrets of item 3 become the bucket's write key; the immutability rule becomes "re-sign when the set is gone, then re-record the pin"; the fetch moves to the activation step, so an expired bundle fails the deploy check rather than the user's whole home-manager build; the public-domain open point is removed. Drafted, not landed.
-      approval: pending (bpp-fleet-storage-expiry-question.md, T1 and T2)
+      summary: Follows the operator's decision of 2026-11-23 (Part 4) that fleet builds go to the HMS Garage store and expire. The fleet bucket agent-harbor-fleet with a seven-day lifecycle replaces the no-expiry bucket of item 10 and the R2 location of PKG-AREQ9 item 7; the R2 secrets of item 3 become the bucket's write key; the immutability rule becomes "re-sign when the set is gone, then re-record the pin"; the fetch moves to the activation step, so an expired bundle fails the deploy check rather than the user's whole home-manager build; the public-domain open point is removed. Landed as drafted (T1, T2). Consequential: the anchor of PKG-AREQ9 changed, so its links in Remote-LLM-Proxy-Trust.md, Computer-Use/Computer-Use.md and Encrypted-Chat-History-Database.md follow; PKG-AREQ9's status names BPP-M4 as its builder; the 2026-11-22 decision record keeps "R2" with a note that the fleet store replaced it; the stale "Remote-LLM-Proxy-Trust.md not yet updated" flag is removed (that section carries the amendment); Remote-LLM-Proxy-Trust.md § Signing the fleet's ah says the zips are fetched at activation from the expiring fleet store, not by a fixed-output derivation.
+      commits: 664a8817c27
+      approval: approved 2026-11-23 by Zahary Karadjov (relayed by voice-mgr, Part 6: "L: 7 days in the dedicated agent-harbor-fleet bucket. H: as planned. T1 (the PKG-AREQ9 text) and T2 (PKG-AREQ8 item 10) as drafted.")
+    - spec: specs/Packaging.md
+      sections: Authoritative Requirements (PKG-AREQ8 item 7)
+      summary: Item 7 no longer lists the FSKit extension among the steps that wait for a consent in System Settings, which contradicted item 2 as corrected by P8-2 (ah system enable-extensions writes the per-user enabledModules.plist, so no consent is needed); an extension not enabled after that step fails the check under item 6. Follows from the approved P8-2 decision; no new decision.
+      commits: 664a8817c27
+      approval: approved 2026-11-23 by Zahary Karadjov (relayed by voice-mgr; follows the P8-2 decision)
 
 *** Verification
     - test_name: just test-macos-fleet-signing-contract
@@ -2900,6 +2944,12 @@
     - test_name: just check-alert-rules (metacraft-labs/infra, fleet profile expiry rule)
       description: Written first in the infra pull request of deliverable (g). The rule test fires the warning for a profile 29 days from expiry and stays silent at 31 days.
       status: pending (not written)
+    - test_name: fleet bucket agent-harbor-fleet live with a seven-day lifecycle (BPP-M4 (h))
+      description: After the infra pull requests of (h) land: get-bucket-lifecycle-configuration shows one rule, Expiration.Days 7; the write key puts and deletes a probe object under a scratch prefix; each fleet Mac's read key reads it and cannot write; an unsigned request is refused.
+      status: pending (infra pull requests not opened)
+    - test_name: signed full app with FSKit reaches m3; voice-mgr notified for MACSB-AREQ4 (BPP-M4)
+      description: Once the post-deploy check below passes on m3 with the FSKit extension enabled from the CI-signed bundle, this campaign tells voice-mgr (naming the pinned revision and the check's deploy-check.json), and voice-mgr tells session-migration, whose MACSB-AREQ4 (a chroot into the whole-filesystem FSKit overlay) waits for it. The notification is recorded here with its date.
+      status: pending (not reached)
     - test_name: fleet signing job run on agents (BPP-M4)
       description: On the revision proposed as the next pin, the job's bundle passes codesign -dvvv (TeamIdentifier 22N368X833, AgentHarborSourceRevision the pinned revision), spctl --assess --type execute (source=Notarized Developer ID) and xcrun stapler validate, and contains the extension, the login item and the privileged daemon.
       status: pending (not run)
@@ -2928,9 +2978,10 @@
 *** Outstanding Tasks
     - [x] Operator approval of the additions beyond PKG-AREQ8's four points (pkg-areq8-additions.md, relayed through voice-mgr): approved 2026-11-23 by Zahary Karadjov (bpp-answers-2026-11-23.md), A1 to A5 and A7 as proposed, A6 and A8 as he changed them; recorded as PKG-AREQ8 items 5 to 12.
     - [x] Operator decision: where the fleet build is stored. Decided 2026-11-23 by Zahary Karadjov (Part 4): the HMS Garage store, with expiry; not R2, not a bucket without expiry (§ Fleet-build storage and expiry).
-    - [ ] Operator approval of the lifetime (seven days proposed), the post-expiry handling, and the requirement text it changes: PKG-AREQ9 heading, items 1, 3, 7 and 8 (T1) and PKG-AREQ8 item 10 (T2), drafted in =~/.local/state/voice-mgr/bpp-fleet-storage-expiry-question.md=. The publish step of (a), the fetch of (b) and the bucket of (h) are built once he approves.
+    - [x] Operator approval of the lifetime, the post-expiry handling, and the requirement text it changes (T1, T2; =~/.local/state/voice-mgr/bpp-fleet-storage-expiry-question.md=): approved 2026-11-23 by Zahary Karadjov (Part 6), seven days in =agent-harbor-fleet=, H as planned, T1 and T2 as drafted; landed in 664a8817c27.
+    - [ ] Open the two infra pull requests of (h) (=metacraft-labs/infra=: the bucket and the fleet Macs' read keys; =agent-harbor/infra=: the workflow's write key): the operator opens them from the text of (h).
     - [ ] Operator decision: whether the emergency lane (PKG-AREQ8 item 8, A4) is a manual =workflow_dispatch= job or a command run on a Mac; the second needs a PKG-AREQ7 item 2 exception for development keys.
-    - [ ] Specify with (b) how the fleet Mac's fetch presents the HMS store's SigV4 read key without writing it into the Nix store or a derivation: proposed as the activation-step fetch of § Fleet-build storage and expiry, pending T2.
+    - [x] Specify with (b) how the fleet Mac's fetch presents the HMS store's SigV4 read key without writing it into the Nix store or a derivation: the activation-step fetch, reading the agenix secret (PKG-AREQ8 item 10 as amended, approved 2026-11-23).
     - [ ] Find which Mac's Keychain holds the Developer ID identity used on 2026-08-27 (deliverable (f)).
     - [x] Agree the replacement of the dotfiles stopgap with agent-upgrades: agreed 2026-11-21 (steps 1 to 6 of deliverable (b); agent-upgrades reviews the change; m4 gets the first signed build).
     - [ ] Confirm with the operator where the original =.p12= and the App Store Connect =.p8= are held; if the =.p8= is lost, a new key is issued and the old one revoked after the first notarized build with it.
