@@ -1029,6 +1029,36 @@ describe('the Terminal view download', () => {
   });
 });
 
+describe('the verbosity menu on the GUI choice (AFP-AREQ4)', () => {
+  it('sits in the view switch beside GUI, cycles with Alt+V and leaves GUI switching views', async () => {
+    renderPage(recordedTaskDetailsFixture(CODEX_ALL_EVENTS, 'terminal'));
+    const tabs = await screen.findByTestId('center-view-tabs');
+    const glyph = within(tabs).getByTestId('activity-verbosity');
+    // No separate control after the switch.
+    expect(screen.queryByTestId('activity-verbosity-select')).toBeNull();
+    expect(screen.getAllByTestId('activity-verbosity')).toHaveLength(1);
+    // The glyph opens the menu without switching views.
+    fireEvent.click(glyph);
+    expect(screen.getByTestId('center-view-tab-terminal').getAttribute('aria-selected')).toBe(
+      'true',
+    );
+    // Choosing a level from the TUI switches to GUI.
+    fireEvent.click(screen.getByTestId('activity-verbosity-level-2'));
+    await waitFor(() =>
+      expect(screen.getByTestId('center-view-tab-activity').getAttribute('aria-selected')).toBe(
+        'true',
+      ),
+    );
+    expect(glyph.getAttribute('data-level')).toBe('2');
+    fireEvent.keyDown(document.body, { key: 'v', code: 'KeyV', altKey: true });
+    await waitFor(() => expect(glyph.getAttribute('data-level')).toBe('3'));
+    // GUI itself switches views and opens no menu.
+    fireEvent.click(screen.getByTestId('center-view-tab-terminal'));
+    fireEvent.click(screen.getByTestId('center-view-tab-activity'));
+    expect(screen.queryByTestId('activity-verbosity-menu')).toBeNull();
+  });
+});
+
 describe('the RAW LLM view (TDP-AREQ24)', () => {
   it('shows the session traffic in the centre column and collapses the card', async () => {
     renderPage(recordedTaskDetailsFixture(CODEX_ALL_EVENTS, 'activity'));
@@ -1049,5 +1079,39 @@ describe('the RAW LLM view (TDP-AREQ24)', () => {
     fireEvent.click(screen.getByTestId('center-view-tab-activity'));
     await waitFor(() => expect(center.hasAttribute('inert')).toBe(true));
     expect(screen.getByTestId('instructions-card-host').hasAttribute('data-collapsed')).toBe(false);
+  });
+  it('selects a clicked row and steps with the detail header arrows (S2, S4)', async () => {
+    renderPage(recordedTaskDetailsFixture(CODEX_ALL_EVENTS, 'activity'));
+    const tab = await screen.findByTestId('center-view-tab-raw-llm');
+    await waitFor(() => expect(tab.getAttribute('role')).toBe('tab'));
+    fireEvent.click(tab);
+    const center = await screen.findByTestId('center-view-raw-llm');
+    await waitFor(() =>
+      expect(within(center).queryAllByTestId('llm-traffic-row').length).toBeGreaterThan(2),
+    );
+    const selected = () =>
+      within(center)
+        .getAllByTestId('llm-traffic-row')
+        .find(row => row.getAttribute('aria-selected') === 'true')
+        ?.getAttribute('data-exchange-id');
+    const rows = within(center).getAllByTestId('llm-traffic-row');
+    // The newest is selected; a click on the first row's model cell selects
+    // it (the page keeps the selection in its URL).
+    const second = rows[0]!.getAttribute('data-exchange-id');
+    expect(selected()).not.toBe(second);
+    fireEvent.click(within(rows[0]!).getByTestId('llm-traffic-row-model'));
+    await waitFor(() => expect(selected()).toBe(second));
+    const header = await within(center).findByTestId('detail-header');
+    await waitFor(() =>
+      expect(header.textContent).toContain(`#${rows[0]!.textContent?.match(/^\d+/)?.[0]}`),
+    );
+    // The first exchange of its thread: ◀ disabled, ▶ steps on.
+    const next = within(center).getByTestId('detail-next');
+    expect(within(center).getByTestId('detail-previous').hasAttribute('disabled')).toBe(true);
+    expect(next.hasAttribute('disabled')).toBe(false);
+    fireEvent.click(next);
+    await waitFor(() => expect(selected()).not.toBe(second));
+    fireEvent.click(within(center).getByTestId('detail-previous'));
+    await waitFor(() => expect(selected()).toBe(second));
   });
 });

@@ -398,6 +398,8 @@ export function createWorkspaceSidebarVM(
     /** The History group is open: toggled, or a query is typed. */
     historyOpen: () => historyOpen() || query() !== '',
     toggleHistory: () => setHistoryOpen(v => !v),
+    /** The clock the History rows' relative dates read (`services.now`, else the system's). */
+    now: () => new Date((services.now ?? Date.now)()),
     query,
     setQuery,
     facets,

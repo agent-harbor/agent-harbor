@@ -153,6 +153,77 @@ bool. The tier follows from it:
   that loses a capability (an older tmux) falls back to tier 2 for that feature,
   without the feature disappearing.
 
+### External focus commands
+
+☐ Proposed (operator, 2026-11-19; see
+[Agent-Activity-TUI-PRD.md → What Next does to the screen](../Agent-Activity-TUI-PRD.md#inbox-and-progress-in-the-status-line)).
+Some setups put a session's pane where the backend cannot reach it. For
+example:
+
+- each host runs its own tmux server;
+- a bastion host nests a client of every host's server inside its own
+  sessions;
+- focusing a pane means selecting a window on the bastion, then a window and
+  a pane on the host, over ssh.
+
+Agent Harbor does not model such layouts. It lets the user plug in the
+commands that drive them:
+
+```toml
+[multiplexer.navigation]
+# Run to focus a session's pane that the backend cannot focus itself.
+# An argv array, never passed to a shell. Each element may contain
+# placeholders; an element whose placeholder has no value is dropped.
+focus-command = ["my-focus-script", "{host}", "{window}", "{pane}"]
+# Optional: run to find the pane when Agent Harbor has no record of it.
+# It prints one JSON object {"host", "window", "pane"} (any subset).
+locate-command = ["my-locate-script", "{session_id}"]
+# Seconds before either command is abandoned (default 5).
+command-timeout = 5
+```
+
+- **Placeholders.**
+  - `{session_id}` and `{session_name}`;
+  - `{host}`: the host the session runs on, as the server records it;
+  - `{multiplexer}`, `{mux_session}`, `{window}` (name), `{window_id}` and
+    `{pane}` (id): as recorded when the session's pane was created, or as
+    `locate-command` printed them;
+  - `{local_host}`.
+- **When they run.** Navigation (Next, Prev, the tree, a link to a
+  session) runs these steps in order:
+  1. focus a local pane that carries the session's marker;
+  2. otherwise run `locate-command` if one is set and the record is
+     incomplete;
+  3. run `focus-command`.
+
+  Exit status 0 means the pane is in front. Any other status, or a timeout,
+  falls through to the next step of the caller (for Next, following the
+  session in this window). The command's stderr is shown as a status-row
+  notice.
+
+- **Scope.** Both keys are read from the host's own layers (system, user,
+  environment), never from a repository or session layer, because they run
+  programs. As for every key, the environment form follows
+  [Configuration.md](../Configuration.md) (`AH_` prefix, dashes as
+  underscores; an array as JSON), so a wrapper script can pass them to the
+  sessions it starts (operator, 2026-11-19: "it makes sense if the
+  multiplexer commands can be passed in the environment (which should be the
+  case as any agent harbor configuration variable can be passed this way)"). They apply to
+  every backend: tier 1 and tier 2 call them after their own focus fails;
+  tier 3 calls them for sessions on other hosts.
+- **Nothing personal ships.** The defaults are empty. The documentation may
+  show an example for a bastion with nested tmux servers, written generically
+  (`ssh {host} tmux select-window -t {window_id} \; select-pane -t {pane}`),
+  with no hostnames, scripts or layouts of any user.
+- _Observed by:_
+  - a unit test of the placeholder substitution, including that a dropped
+    element is not passed as an empty argument;
+  - an integration test with a fake focus command that records its argv and
+    exits 0 or 1, showing that Next focuses (and the window keeps its
+    session) on 0 and follows in the window on 1;
+  - a test that a repository-level config cannot set either key, and that
+    the environment can.
+
 ### Pane output delivery (normative)
 
 A pane delivers **everything its child wrote**, including the bytes written

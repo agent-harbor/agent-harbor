@@ -159,6 +159,43 @@ export const ModelSwitchFails: Story = {
     ),
 };
 
+/**
+ * A forked session (operator, 2026-11-21: "Fork name is part of the title. No
+ * separate slot."): its record carries its parent's prompt, and the name
+ * given at the fork is its AgentHarborFS branch's, so the header reads
+ * `<title> · <fork name>`. The original session's title has no suffix.
+ */
+export const ForkedSession: Story = {
+  render: () => {
+    const base = defaultTaskDetailsFixture();
+    const snapshot = {
+      kind: 'snapshot' as const,
+      id: 'snap-fork-point',
+      contentId: 'ah1s:b3:fork',
+    };
+    return page({
+      ...base,
+      session: {
+        ...base.session,
+        forkedFrom: { parentSessionId: 'sess-parent', snapshot, branchId: 'ahfs-fork' },
+        agentharborfsBranchId: 'ahfs-fork',
+      } as typeof base.session,
+      branches: [
+        {
+          id: 'ahfs-fork',
+          name: 'try PKCE without the state cookie',
+          workspacePath: '/workspaces/core-fork',
+          sessionId: base.session.id,
+          baseSnapshot: snapshot,
+          headSnapshot: snapshot,
+          createdAt: '2026-11-20T10:00:00Z',
+          updatedAt: '2026-11-20T10:30:00Z',
+        },
+      ],
+    });
+  },
+};
+
 /** The spend popup with several models: the main session's and the sub-agents'. */
 export const MultiModelSpend: Story = {
   render: () =>
