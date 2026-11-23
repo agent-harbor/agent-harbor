@@ -26,10 +26,18 @@ export interface WorkspaceIndexCountersProps {
   state: WorkspaceCountsState | undefined;
   /** Called when a counter is followed (the popup closes). */
   onOpen?: (tab: WorkspaceIndexTab) => void;
+  /**
+   * The breadcrumb's counters (TOP-62): the same look, without the popup's
+   * column width below `lg`, so a narrow bar gives the title the room.
+   */
+  dense?: boolean;
 }
 
+const COUNTER_WIDTH = 'min-w-[2.75rem]';
+const DENSE_COUNTER_WIDTH = 'min-w-0 lg:min-w-[2.75rem]';
+
 const COUNTER_CLASS =
-  'inline-flex h-6 min-w-[2.75rem] items-center justify-center gap-1 rounded border border-bdr-subtle ' +
+  'inline-flex h-6 items-center justify-center gap-1 rounded border border-bdr-subtle ' +
   'bg-surface-inset px-1.5 font-mono text-[11px] tabular-nums text-secondary transition-colors ' +
   'hover:border-bdr hover:bg-surface-hover hover:text-heading ' +
   'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-primary';
@@ -62,12 +70,13 @@ function Counter(props: {
   href: string;
   testId: string;
   glyph: JSX.Element;
+  dense?: boolean | undefined;
   onOpen?: () => void;
 }): JSX.Element {
   return (
     <a
       href={props.href}
-      class={COUNTER_CLASS}
+      class={`${COUNTER_CLASS} ${props.dense ? DENSE_COUNTER_WIDTH : COUNTER_WIDTH}`}
       aria-label={props.text.label}
       title={props.text.title}
       data-testid={props.testId}
@@ -84,6 +93,10 @@ function Counter(props: {
 }
 
 export function WorkspaceIndexCounters(props: WorkspaceIndexCountersProps): JSX.Element {
+  const skeletonClass = () =>
+    `h-6 animate-pulse rounded border border-bdr-subtle bg-surface-hover ${
+      props.dense ? 'w-9 lg:w-11' : 'w-11'
+    }`;
   return (
     <Switch>
       <Match when={props.state?.kind === 'loading'}>
@@ -93,8 +106,8 @@ export function WorkspaceIndexCounters(props: WorkspaceIndexCountersProps): JSX.
           aria-label="Loading counts"
           data-testid="workspace-counters-loading"
         >
-          <span class="h-6 w-11 animate-pulse rounded border border-bdr-subtle bg-surface-hover" />
-          <span class="h-6 w-11 animate-pulse rounded border border-bdr-subtle bg-surface-hover" />
+          <span class={skeletonClass()} />
+          <span class={skeletonClass()} />
         </span>
       </Match>
       <Match when={props.state?.kind === 'ready' && props.state}>
@@ -108,6 +121,7 @@ export function WorkspaceIndexCounters(props: WorkspaceIndexCountersProps): JSX.
                 href={workspaceIndexHref(props.workspaceId, 'issues')}
                 testId="workspace-counter-issues"
                 glyph={<IssueGlyph />}
+                dense={props.dense}
                 onOpen={() => props.onOpen?.('issues')}
               />
               <Counter
@@ -115,6 +129,7 @@ export function WorkspaceIndexCounters(props: WorkspaceIndexCountersProps): JSX.
                 href={workspaceIndexHref(props.workspaceId, 'areqs')}
                 testId="workspace-counter-areqs"
                 glyph={<AreqGlyph />}
+                dense={props.dense}
                 onOpen={() => props.onOpen?.('areqs')}
               />
             </span>

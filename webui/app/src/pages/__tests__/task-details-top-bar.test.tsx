@@ -38,6 +38,7 @@ import { TaskDetailsPageView } from '../task-details/TaskDetailsPageView';
 import type { TaskDetailsServices } from '../task-details/services';
 import { recordedTaskDetailsFixture } from '../../stories/pages/recorded-task-details';
 import { CODEX_ALL_EVENTS } from '../../stories/fixtures/recorded';
+import { TopBarLayoutProvider, type TopBarLayout } from '../../contexts/TopBarLayoutContext';
 
 beforeEach(() => {
   vi.stubGlobal(
@@ -57,6 +58,7 @@ afterEach(() => {
 function renderPage(
   fixture: TaskDetailsFixture = defaultTaskDetailsFixture(),
   tweak: (services: TaskDetailsServices) => void = () => undefined,
+  layout: TopBarLayout = 'classic',
 ) {
   const navigated: string[] = [];
   const services = createMockTaskDetailsServices(fixture, navigated);
@@ -66,19 +68,21 @@ function renderPage(
   let vm: TaskDetailsPageVM | undefined;
   render(() => (
     <StorybookProviders>
-      <MemoryRouter history={history}>
-        <Route
-          path="/tasks/:id"
-          component={() => {
-            vm = createTaskDetailsPageVM(services);
-            return (
-              <Suspense fallback={<p data-testid="loading">loading</p>}>
-                <TaskDetailsPageView vm={vm} />
-              </Suspense>
-            );
-          }}
-        />
-      </MemoryRouter>
+      <TopBarLayoutProvider layout={layout}>
+        <MemoryRouter history={history}>
+          <Route
+            path="/tasks/:id"
+            component={() => {
+              vm = createTaskDetailsPageVM(services);
+              return (
+                <Suspense fallback={<p data-testid="loading">loading</p>}>
+                  <TaskDetailsPageView vm={vm} />
+                </Suspense>
+              );
+            }}
+          />
+        </MemoryRouter>
+      </TopBarLayoutProvider>
     </StorybookProviders>
   ));
   return { navigated, history, vm: () => vm! };
@@ -144,6 +148,41 @@ describe('the task details top bar', () => {
     fireEvent.click(progress);
     const viewer = await screen.findByTestId('task-progress-viewer');
     expect(viewer.textContent).toContain('Refresh tokens with rotation');
+  });
+
+  it('in the workspace-counts layout, shows the workspace counts in its crumb and the title before the ring and the priority (TOP-60, TOP-63)', async () => {
+    renderPage(defaultTaskDetailsFixture(), undefined, 'workspace-counts');
+    const header = await screen.findByTestId('task-details-header');
+    const crumbs = within(header).getByTestId('task-details-header-crumbs');
+    const switcher = within(crumbs).getByTestId('workspace-switcher');
+    // The current workspace's live issues and outstanding AREQs, links to the browse pages.
+    const counters = within(switcher).getByTestId('workspace-crumb-counters');
+    const issues = await within(counters).findByRole('link', { name: /live issues$/ });
+    expect(issues.getAttribute('href')).toBe('/workspaces/ws-agent-harbor/issues');
+    expect(
+      within(counters)
+        .getByRole('link', { name: /outstanding AREQs$/ })
+        .getAttribute('href'),
+    ).toBe('/workspaces/ws-agent-harbor/areqs');
+    expect(screen.queryByTestId('workspace-switcher-popup')).toBeNull();
+    // Title › ring › priority, all after the workspace crumb.
+    const title = within(crumbs).getByTestId('session-breadcrumbs');
+    const progress = await within(header).findByTestId('breadcrumb-progress');
+    const light = within(header).getByTestId('priority-light');
+    const after = (a: Node, b: Node) =>
+      Boolean(a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING);
+    expect(after(switcher, title)).toBe(true);
+    expect(after(title, progress)).toBe(true);
+    expect(after(progress, light)).toBe(true);
+    // The live agents and the icons still follow.
+    expect(after(light, within(header).getByTestId('breadcrumb-actions-divider'))).toBe(true);
+  });
+
+  it('in the classic layout, the crumb shows no counters', async () => {
+    renderPage();
+    const header = await screen.findByTestId('task-details-header');
+    await within(header).findByTestId('breadcrumb-progress');
+    expect(within(header).queryByTestId('workspace-crumb-counters')).toBeNull();
   });
 
   it("opens the pie's popup under the pie, with the branch and a copy button, not the title", async () => {

@@ -88,7 +88,7 @@ Group ids are stable; the capture tool (`just webui-screenshot-stories
 | `feedback`               | feedback rows, forms, the Questions page, the lightbox                                             |
 | `components`             | one component across its contexts: pie rings, avatars/model marks, buttons, icon buttons, inputs   |
 | `states-<surface>`       | every state of one surface: empty, loading, error, long content, narrow, wide                      |
-| `states-workspace-index` | the index page's tabs, sidebars, grid, accordion, loading, not hosted; the switcher counters       |
+| `states-workspace-index` | the index page's tabs, sidebars, grid, a click opening the sidebar, loading, not hosted; counters  |
 | `themes`                 | the same stories in dark and light                                                                 |
 | `secondary-pages`        | Settings, account limits, auth, arena, leaderboard, portal, admin: one family of pages             |
 | `cross-screen`           | M3: all surfaces at 1600 px, dark and light                                                        |
