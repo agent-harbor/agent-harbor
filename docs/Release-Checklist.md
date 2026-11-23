@@ -329,6 +329,7 @@ In dry-run mode:
 ## References
 
 - [Release workflow](.github/workflows/release.yml)
+- [How to Prepare a Release Milestones File](contributors/how-to-prepare-a-release-milestones-file.md) - the per-release plan and its standard milestones
 - [Linux Repository Setup](Linux-Repository-Setup.md)
 - [Linux Package Signing Guide](contributors/how-to-set-up-linux-package-signing.md)
 - [Cloudflare Repositories Guide](contributors/how-to-set-up-cloudflare-repositories.md)
