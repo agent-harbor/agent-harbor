@@ -1455,7 +1455,19 @@ jobs:
   typescript:
     name: TypeScript tests | ${{ matrix.name }}
     runs-on: [self-hosted, linux, x64]
-    timeout-minutes: 30
+    # 30 was set below the work these suites do on a contended pool, and it
+    # cut five of the 32 legs drawn across runs 45064123773, 45111580131,
+    # 45179440057 and 45247424485 at exactly 30m -- `embed-protocol` twice,
+    # `loop-driver` twice, `vscode-extension` once -- each reported as
+    # `cancelled`, which then failed the `TypeScript tests` rollup in three of
+    # those four runs. No leg has ever *passed* near the cap by luck: the
+    # slowest success in the same 32 observations was `workflow-sdk` at 27m,
+    # with `sdk` at 24m and `vscode-extension` at 23m, while the same suites
+    # finish in 2-3m on an idle pool. So the spread is the pool's, not the
+    # suites', and a cap only 10% above the slowest success is a coin flip.
+    # 90 is ~3.3x that slowest success and still bounds a genuinely hung leg
+    # well inside the run.
+    timeout-minutes: 90
 
     strategy:
       fail-fast: false
