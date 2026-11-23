@@ -20,7 +20,7 @@
 import { createEffect, createMemo, createUniqueId, onCleanup, type JSX } from 'solid-js';
 import createDOMPurify from 'dompurify';
 
-import { renderMarkdownToSafeHtml } from './render-markdown';
+import { renderMarkdownToSafeHtml } from './render-markdown.js';
 
 export interface MarkdownProps {
   /** Markdown source. Treated as untrusted. */
@@ -55,7 +55,7 @@ async function highlightCodeBlocks(root: HTMLElement, isCurrent: () => boolean):
 
   let highlightCode: (code: string, language?: string) => Promise<string>;
   try {
-    ({ highlightCode } = await import('~/lib/syntax-highlighter'));
+    ({ highlightCode } = await import('../../lib/syntax-highlighter.js'));
   } catch {
     return; // Highlighting is progressive enhancement; plain code stays.
   }

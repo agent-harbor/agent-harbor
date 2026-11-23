@@ -44,7 +44,7 @@ import { emptyHistoryFacets } from '@agent-harbor/webui-shared/lib/history-compl
 import { HamburgerMenu } from '../../components/layout/HamburgerMenu';
 import { PageWorkspaceSwitcher } from '../../components/layout/PageWorkspaceSwitcher';
 import { StatusBarInbox } from '../../components/common/InboxNavigation';
-import { Markdown } from '../../components/markdown/Markdown';
+import { Markdown } from '@agent-harbor/webui-shared/components/markdown/Markdown';
 import { WorkspaceSidebar } from '../../components/sidebar/WorkspaceSidebar';
 import { HistorySearch } from '../../components/task-details/HistorySearch';
 import {

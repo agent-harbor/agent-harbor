@@ -27,7 +27,7 @@ import { Marked, Renderer, type Tokens } from 'marked';
 import markedFootnote from 'marked-footnote';
 import createDOMPurify, { type DOMPurify as DOMPurifyInstance } from 'dompurify';
 
-import { classifyHref, escapeHtml, safeHttpUrl, displayDomain } from './safe-url';
+import { classifyHref, escapeHtml, safeHttpUrl, displayDomain } from './safe-url.js';
 
 /** Options for {@link renderMarkdownToSafeHtml}. */
 export interface RenderMarkdownOptions {

@@ -11,7 +11,7 @@
  * understand, and drops every entry whose URL is not an absolute http(s) URL.
  */
 
-import { classifyHref } from './safe-url';
+import { classifyHref } from './safe-url.js';
 
 /** A citation that is safe to render as an external source chip. */
 export interface NormalizedCitation {

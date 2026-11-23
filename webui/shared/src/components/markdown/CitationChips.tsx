@@ -10,7 +10,7 @@
 
 import { For, Show, createMemo, type JSX } from 'solid-js';
 
-import { normalizeCitations } from './citations';
+import { normalizeCitations } from './citations.js';
 
 export interface CitationChipsProps {
   /** The turn's raw `citations` value; validated and normalised here. */

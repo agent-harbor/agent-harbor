@@ -44,7 +44,7 @@ import {
 
 import { CommandLine } from '@agent-harbor/webui-shared/components/task-details/cards/RanCard';
 
-import { Markdown } from '../../../components/markdown/Markdown';
+import { Markdown } from '@agent-harbor/webui-shared/components/markdown/Markdown';
 import './Chat.css';
 import { RowMenu, createToast, type ChatActionsApi, type RowMenuState } from './ChatActions';
 import {
