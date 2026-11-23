@@ -279,14 +279,14 @@ like any other credential, and `ah workspace init --with` hints it too. The
 rules are in [Manifest Validation Rules](#manifest-validation-rules).
 
 Every built-in connector with write-gated tools declares one (M4/M5; the
-list is agent-proposed, pending approval): `stripe-write-key`,
+list approved 2026-11-23 by operator (relayed by fm-mgr)): `stripe-write-key`,
 `qbo-write-oauth` (`com.intuit.quickbooks.accounting`), `xero-write-oauth`
 (`accounting.transactions`), `hubspot-write-oauth`, and one per provider of
 `cms-social-publisher`.
 
 **QuickBooks gives the session no credential** (operator decision on the M4
 QuickBooks question, option 4, approved 2026-11-21 by operator, relayed by
-fm-mgr; this text pending approval). Intuit offers no scope narrower than
+fm-mgr; this text approved 2026-11-23 by operator (relayed by fm-mgr)). Intuit offers no scope narrower than
 `com.intuit.quickbooks.accounting`
 (<https://developer.intuit.com/app/developer/qbo/docs/learn/scopes>), so no
 QuickBooks credential a session could hold would be read-only.
@@ -309,9 +309,9 @@ it; M5, Outstanding Tasks).
 
 ### The connector server (`ah-mcp-connector`)
 
-> **Status (M4; approved 2026-11-21 by operator, relayed by fm-mgr, except the
-> approved-execution sentence of "Command line", which is pending
-> approval):** ✓ the framework;
+> **Status (M4; approved 2026-11-21 by operator, relayed by fm-mgr; the
+> approved-execution sentence of "Command line" approved 2026-11-23 by
+> operator (relayed by fm-mgr)):** ✓ the framework;
 > ✓ the four finance connectors (`stripe`, `quickbooks`, `xero`,
 > `mercury-brex`, § Finance connector handlers); ✓ the four marketing and
 > CRM connectors (`hubspot`, `salesforce`, `google-analytics`, `cms-social`,
@@ -371,7 +371,7 @@ behaviour is shared by every connector:
   executor starts the server with `AH_CONNECTOR_APPROVED_CALL` (§ Finance
   connector handlers, "Approved execution"); a set but malformed value
   refuses startup (exit status 1). _(M4/M5 approved execution;
-  agent-proposed, pending approval.)_
+  approved 2026-11-23 by operator (relayed by fm-mgr).)_
 - **Protocol.** MCP over stdio: JSON-RPC 2.0, one message per line. The server
   answers `initialize` (it echoes the client's protocol revision when it speaks
   that revision, `2025-06-18`, `2025-03-26` or `2024-11-05`, and answers with the
@@ -414,20 +414,21 @@ behaviour is shared by every connector:
 
 ### Finance connector handlers
 
-> **Status (M4; approved 2026-11-21 by operator, relayed by fm-mgr, except the
-> approved-execution text, pending approval: "Approved execution" and
-> "QuickBooks: every call is an approved call" below, and the sentences of
-> "Modes", "Credentials" and "Write functions" that rest on them):** ✓
+> **Status (M4; approved 2026-11-21 by operator, relayed by fm-mgr; the
+> approved-execution text, "Approved execution" and "QuickBooks: every call
+> is an approved call" below and the sentences of "Modes", "Credentials" and
+> "Write functions" that rest on them, approved 2026-11-23 by operator
+> (relayed by fm-mgr)):** ✓
 > the read tools of
 > the four finance connectors and their write functions; ✓ the stdio
 > executor that runs an approved call in a fresh sandbox (M7e, decision I);
 > ✓ the server running an approved write through its write functions
-> ("Approved execution" below; agent-proposed, pending approval), with an
+> ("Approved execution" below), with an
 > executor credential for Stripe, QuickBooks and Xero (§ The executor's
 > write credential); ✓ no session credential for QuickBooks, whose every
 > call, reads included, runs only as an approved call (operator option 4,
-> approved 2026-11-21 by operator, relayed by fm-mgr; this text pending
-> approval); ☐ webhook and polling triggers (decisions
+> approved 2026-11-21 by operator, relayed by fm-mgr; this text approved
+> 2026-11-23 by operator (relayed by fm-mgr)); ☐ webhook and polling triggers (decisions
 > L, N). ✓ The `finance-suite` preset and the `accounting-operations`
 > practice (decision K, § Department Preset Bundles).
 
@@ -447,7 +448,7 @@ manifests are the reference for the lists. What every finance handler does:
   tier: its read tools are served like write tools ("QuickBooks: every call
   is an approved call" below), so in `read-only` mode it lists nothing, and
   its manifest fixes `--mode write-gated`.
-- **Approved execution** _(M4/M5; agent-proposed, pending approval)_. A call
+- **Approved execution** _(M4/M5; approved 2026-11-23 by operator (relayed by fm-mgr))_. A call
   of a write tool is an approved proposal's execution, and runs the tool's
   write function, only when all of these hold: the process was started with
   the environment variable `AH_CONNECTOR_APPROVED_CALL` holding a key (1 to
@@ -482,8 +483,8 @@ manifests are the reference for the lists. What every finance handler does:
   (`-32602` for arguments it rejects, `isError` for a provider's or the
   currency check's refusal).
 - **QuickBooks: every call is an approved call** _(operator option 4,
-  approved 2026-11-21 by operator, relayed by fm-mgr; this text pending
-  approval)_. Because no QuickBooks credential can be read-only (§ The
+  approved 2026-11-21 by operator, relayed by fm-mgr; this text approved
+  2026-11-23 by operator (relayed by fm-mgr))_. Because no QuickBooks credential can be read-only (§ The
   executor's write credential), `quickbooks-accounting` declares no
   `[[credentials]]` and lists its six read tools in `write_gated_tools`, each
   with `approval_category = "spend.approve"` (the category its writes use;
@@ -559,15 +560,15 @@ manifests are the reference for the lists. What every finance handler does:
 
 ### Marketing and CRM connector handlers
 
-> **Status (M5; approved 2026-11-21 by operator, relayed by fm-mgr, except the
-> approved-execution sentence of "Modes", pending approval):** ✓ the read
+> **Status (M5; approved 2026-11-21 by operator, relayed by fm-mgr; the
+> approved-execution sentence of "Modes" approved 2026-11-23 by operator
+> (relayed by fm-mgr)):** ✓ the read
 > tools
 > of the four marketing and CRM connectors and their write functions; ☐ the
 > Salesforce connector reaching Salesforce (the per-tenant host template, §
 > Manifest Validation Rules); ✓ the stdio executor (M7e, decision I); ✓ the
 > server running an approved write through its write functions (§ Finance
-> connector handlers, "Approved execution"; agent-proposed, pending
-> approval); ☐ webhook and polling triggers (decisions L, N); ✓ the
+> connector handlers, "Approved execution"); ☐ webhook and polling triggers (decisions L, N); ✓ the
 > `marketing-suite` preset and the `marketing-operations` practice (decision
 > K); ☐ staging drafts on a provider
 > (decision P: they are in no tier and not offered until it is decided).
@@ -920,10 +921,11 @@ resolved host exactly.
   L's trigger-adapter `credential` names a `[[credentials]]` entry, which
   such a connector may still need, so the rule would not generalize. That
   QuickBooks declares none is the package's own property, held by its tests.
-  _(M4, operator option 4; this item pending approval.)_
+  _(M4, operator option 4; this item approved 2026-11-23 by operator (relayed
+  by fm-mgr).)_
 
-**`AH_CONNECTOR_APPROVED_CALL` is the executor's** (M4/M5; agent-proposed,
-pending approval). No `[[mcp_servers]]` entry may set it in `env`, and no
+**`AH_CONNECTOR_APPROVED_CALL` is the executor's** (M4/M5; approved
+2026-11-23 by operator (relayed by fm-mgr)). No `[[mcp_servers]]` entry may set it in `env`, and no
 `[[credentials]]` or `[[executor_credentials]]` entry may name it as its
 `inject_as` variable, on any Extension: only the approved-call executor sets
 it, from its own plan (§ Finance connector handlers, "Approved execution").
@@ -1449,7 +1451,8 @@ classification in `[connector_policy]`:
    connector may give the session no credential for it: `quickbooks-accounting`
    lists all six of its reads there, because no QuickBooks credential can be
    read-only (operator option 4, approved 2026-11-21 by operator, relayed by
-   fm-mgr; this sentence pending approval; § Finance connector handlers,
+   fm-mgr; this sentence approved 2026-11-23 by operator (relayed by fm-mgr);
+   § Finance connector handlers,
    "QuickBooks: every call is an approved call").
 2. **`write_gated_tools` (Intercepted → Approval Proposal):**
    Tools that mutate external state or send outward communications are
@@ -1956,7 +1959,8 @@ rules and effect log:
   proposal id, in `AH_CONNECTOR_APPROVED_CALL`, which a built-in connector
   requires before it executes a write, and QuickBooks before it executes any
   tool (§ Finance connector handlers, "Approved execution" and "QuickBooks:
-  every call is an approved call"; M4/M5, agent-proposed, pending approval).
+  every call is an approved call"; M4/M5, approved 2026-11-23 by operator
+  (relayed by fm-mgr)).
   The server writes that key into the plan from the proposal it approved; a plan whose
   key is not a proposal id is refused. The vault passphrase
   reaches the command on a descriptor, as a server's task launch receives it
@@ -1991,7 +1995,7 @@ receipt is absent.
 
 **What the session receives** _(M4, for QuickBooks' approved reads, operator
 option 4 approved 2026-11-21 by operator, relayed by fm-mgr; this text
-pending approval)_. The receipt's `response` is the connector server's whole
+approved 2026-11-23 by operator (relayed by fm-mgr))_. The receipt's `response` is the connector server's whole
 JSON-RPC answer to the call, so an executed tool's `result` (its
 `structuredContent` and text content) is in it, and the session reaches it
 through the two surfaces that already carry a receipt, with no new one: the
@@ -2475,7 +2479,8 @@ Then:
 QuickBooks' read capabilities are not immediate: the session holds no
 QuickBooks credential, so each read is held for `spend.approve` and runs only
 as an approved call (M4, operator option 4, approved 2026-11-21 by operator,
-relayed by fm-mgr; this note pending approval; § Finance connector handlers,
+relayed by fm-mgr; this note approved 2026-11-23 by operator (relayed by fm-mgr);
+§ Finance connector handlers,
 "QuickBooks: every call is an approved call"). Its scheduled poll therefore
 has no read-only tool to name (decision N requires one) and needs its own
 answer when the polling adapters are built.
