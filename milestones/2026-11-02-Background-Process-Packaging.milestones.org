@@ -2024,6 +2024,10 @@
       sections: Background Process Problems, Scope (Linux row) and the dispatcher paragraph; the native installs and Electron GUI bullets
       summary: The Linux GUI ships in the AppImage and the agent-harbor package; the layout names the three nFPM packages and the cask.
       approval: Approved by Zahary Karadjov, 2026-11-21 (bpp-answers-2026-11-21d.md), amended: agent-harbor-cli removed at once
+    - spec: specs/Packaging.md
+      sections: Packaged Component Upgrade Stance (the `oq` and polkit action policy rows)
+      summary: Two stance rows, as proposed in bpp-stance-rows-for-approval.md. `oq` (ST1 (A)) is pinned with the `ah` it ships beside: `ah` names that file in AH_OQ_BIN, so a daemon or runner on an older version keeps starting its own version's `oq` until it restarts, new invocations through the stable launcher use the activated version, and cleanup keeps it as long as that `ah` payload. The polkit action policy `org.agentharbor.approval.policy` (ST3 (A)) is stateless system policy data replaced live: polkitd reads the new file at the next authorization check. Its "Packaged in" cell names only the nFPM `agent-harbor` package, because this milestone retired `agent-harbor-cli`, which the proposal also named. `ah-cargo-target-prune` (ST2 (B)) gets no row: verify_hot_upgrade_component_stance_is_complete classes it out of scope as a development and CI host maintenance tool in no end-user package. Resolves issues/2026-11-17-oq-cargo-target-prune-and-the-approval-polkit-policy-have-no-hot-upgrade-stance-row.org (deleted).
+      approval: ST1 (A) Approved by Zahary Karadjov, 2026-11-23 (bpp-answers-2026-11-23.md Part 2); ST2 (B) and ST3 (A) Approved by Zahary Karadjov, 2026-11-23 (bpp-answers-2026-11-23.md Part 5)
 
 *** Verification
     Each entry is written first, failing on origin/agents.
