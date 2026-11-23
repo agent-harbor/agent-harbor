@@ -1984,6 +1984,18 @@
           verify-*-install.sh scripts, scripts/lib/verify-installed-cli.sh, the
           native-linux-package-upgrade drivers) move to agent-harbor-fs plus a
           stub-Electron agent-harbor.
+          Moved (25b38ec77cf, 6ff98d45899): the verify-*-install.sh scripts
+          install agent-harbor with its two components
+          (scripts/lib/verify-install-components.sh); the 24 run-*upgrade
+          harnesses build the three packages at N and N+1 through
+          tests/native-linux-package-upgrade/nfpm-package-set.py, and the 16
+          guest drivers install, fault and repair all three; the activation-docs
+          lint requires the new package set. tests/native_linux_package_upgrade_harness_test.py
+          (41 failures first, 6 tests pass; in ci.yml) checks them statically.
+          Open: no Docker or Incus harness has run on the new set (they need the
+          portable ah builds); daemon_installed_version_activation and
+          device_ca_key_access_launch still name agent-harbor-cli as the Nix
+          derivation's pname, which proposal Q10 leaves out of BPP-M2p.
     - [ ] install/:
           - --variant retired (agent-harbor accepted as a no-op; every other
             value and a bare --variant exit 2), through refuse_dropped_option;
@@ -1995,9 +2007,14 @@
           - in-repo users of --variant (infra/devcontainer/reference,
             infra/packer, nix-ci.yml's installer route test) updated.
           Done (22c9ef373ad).
-    - [ ] ah-core / ah-cli: find_electron_for_automation's errors name the
+    - [X] ah-core / ah-cli: find_electron_for_automation's errors name the
           agent-harbor package, a missing library (loader pre-check) and a missing
           sway on a host without a display; ah health reports the same.
+          Done (e84cc1ecbbb, bdd9c8ec836): ah-core's automation_host module
+          checks the app, its libraries (ldd or the glibc loader's --list) and
+          sway; browser commands print the whole error chain; the ah health
+          check automation-host reports .app-missing, .library-missing and
+          .sway-missing (specs/CLI/repo.md § Check registry and issues).
     - [ ] Homebrew: packaging/homebrew/agent-harbor.rb deleted;
           stage-homebrew-tap-release-assets.sh stages the cask only;
           update-homebrew-formula.sh, verify-homebrew-formula.sh and their
@@ -2005,6 +2022,12 @@
           RETIRED; agent-harbor/homebrew-tap deletes Formula/agent-harbor.rb.
           In-repo part and the probe's RETIRED status done (0749064095a); the
           tap change is open (decision H1, asked 2026-11-23).
+    - [ ] Hot-upgrade stance: /usr/bin/agent-harbor-gui maps to "Stable
+          launchers and current pointers" and the icons to "Shell completions,
+          desktop entries, URL handlers" (e8c20aeecf4); the AppArmor profile
+          needs its own stance row in specs/Packaging.md, awaiting the
+          operator, and verify_hot_upgrade_component_stance_is_complete fails
+          on it until then.
     - [ ] Size follow-ups (approved with the milestone):
           - the Electron tree's copy of the CLI in the nFPM package
             (resources/cli/{ah,llm-api-proxy,ah-fs-snapshots-daemon}) becomes a
@@ -2041,6 +2064,10 @@
       sections: Background Process Problems, Scope (Linux row) and the dispatcher paragraph; the native installs and Electron GUI bullets
       summary: The Linux GUI ships in the AppImage and the agent-harbor package; the layout names the three nFPM packages and the cask.
       approval: Approved by Zahary Karadjov, 2026-11-21 (bpp-answers-2026-11-21d.md), amended: agent-harbor-cli removed at once
+    - spec: specs/Packaging.md
+      sections: Packaged Component Upgrade Stance (the `oq` and polkit action policy rows)
+      summary: Two stance rows, as proposed in bpp-stance-rows-for-approval.md. `oq` (ST1 (A)) is pinned with the `ah` it ships beside: `ah` names that file in AH_OQ_BIN, so a daemon or runner on an older version keeps starting its own version's `oq` until it restarts, new invocations through the stable launcher use the activated version, and cleanup keeps it as long as that `ah` payload. The polkit action policy `org.agentharbor.approval.policy` (ST3 (A)) is stateless system policy data replaced live: polkitd reads the new file at the next authorization check. Its "Packaged in" cell names only the nFPM `agent-harbor` package, because this milestone retired `agent-harbor-cli`, which the proposal also named. `ah-cargo-target-prune` (ST2 (B)) gets no row: verify_hot_upgrade_component_stance_is_complete classes it out of scope as a development and CI host maintenance tool in no end-user package. Resolves issues/2026-11-17-oq-cargo-target-prune-and-the-approval-polkit-policy-have-no-hot-upgrade-stance-row.org (deleted).
+      approval: ST1 (A) Approved by Zahary Karadjov, 2026-11-23 (bpp-answers-2026-11-23.md Part 2); ST2 (B) and ST3 (A) Approved by Zahary Karadjov, 2026-11-23 (bpp-answers-2026-11-23.md Part 5)
 
 *** Verification
     Each entry is written first, failing on origin/agents.
@@ -2100,7 +2127,12 @@
         names the library. ah health lists both.
       fails_first: today's package hard-depends on sway, ffmpeg, tesseract and
         chromium, and the error names neither sway nor a library.
-      status: pending
+      status: passing (2026-11-23, cb99cd754bd; opt-in AH_NATIVE_LINUX_HEADLESS_TEST=1:
+        debian:12 without recommends and fedora:41 without weak dependencies;
+        with v0.6.17's ah the deb run failed: no sway in the message, and ah health
+        had no such check. ah daemon status reports "not running" with exit 1,
+        since no daemon runs in the container. Unit tests: ah-core 23 of 23,
+        health_registry_json 3 of 9 failed first)
     - test_name: the nFPM agent-harbor GUI installs and starts
       file: scripts/verify-electron-linux.sh (deb and rpm modes pointed at the nFPM
         agent-harbor), run in verify-linux-packages
@@ -2711,11 +2743,11 @@
 
 ** BPP-M4: Fleet Macs install the full, signed end-user app, activate every part of it and check it (PKG-AREQ8)
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: BPP-M0, BPP-M1
    :complexity: large
    :requires: macos
-   :next_steps: Write the contract tests of Verification first, failing on today's tree. Then (e) put the existing apple-release-signing set under age in agent-harbor/infra (re-export the .p12; the App Store Connect .p8 downloads only once, so a lost one means a new key), and add the Apple Development set and fleet device IDs; (a) PKG-AREQ9's dispatched workflow .github/workflows/fleet-pin-sign-macos.yml, built here, with the A5 agents and the A8 warnings, and the emergency lane script; (b) the dotfiles deploy path in a ~/dotfiles worktree (steps 1 to 6 agreed with agent-upgrades, who reviews it; stopgap 14a0b9f removed in step 6); (c) the post-deploy check with A2's output, and (i) the loud check of =ah system enable-extensions= it relies on (P8-2, 2026-11-23); (f) the Keychain copy of the Developer ID; (g) the expiry alert in metacraft-labs/infra. The first signed build goes to m4 first, then m3, then m1 by the operator. The store is decided and approved (operator, 2026-11-23, Parts 4 and 6: the agent-harbor-fleet bucket of the HMS Garage store, seven days, the post-expiry handling as planned, PKG-AREQ8 item 10 and PKG-AREQ9 as drafted), so the publish step of (a), the activation-time fetch of (b) and the bucket of (h) are unblocked; (h) needs the infra pull requests it names, opened by the operator. The A4 lane runner waits for his choice too (Outstanding Tasks).
+   :next_steps: (a)'s workflow is on agents, not yet dispatched (its contract passes; the first run is the operator's, on the revision to pin, and publishes nothing until (h)'s write key exists). Write the other contract tests of Verification first, failing on today's tree. Then (e) put the existing apple-release-signing set under age in agent-harbor/infra (re-export the .p12; the App Store Connect .p8 downloads only once, so a lost one means a new key), and add the Apple Development set and fleet device IDs; (a) PKG-AREQ9's dispatched workflow .github/workflows/fleet-pin-sign-macos.yml, built here, with the A5 agents and the A8 warnings, and the emergency lane script; (b) the dotfiles deploy path in a ~/dotfiles worktree (steps 1 to 6 agreed with agent-upgrades, who reviews it; stopgap 14a0b9f removed in step 6); (c) the post-deploy check with A2's output, and (i) the loud check of =ah system enable-extensions= it relies on (P8-2, 2026-11-23); (f) the Keychain copy of the Developer ID; (g) the expiry alert in metacraft-labs/infra. The first signed build goes to m4 first, then m3, then m1 by the operator. The store is decided and approved (operator, 2026-11-23, Parts 4 and 6: the agent-harbor-fleet bucket of the HMS Garage store, seven days, the post-expiry handling as planned, PKG-AREQ8 item 10 and PKG-AREQ9 as drafted), so the publish step of (a), the activation-time fetch of (b) and the bucket of (h) are unblocked; (h) needs the infra pull requests it names, opened by the operator. The A4 lane is a manual =workflow_dispatch= job (decided 2026-11-23).
    :END:
 
    Delivers [[file:../specs/Packaging.md][Packaging.md]] PKG-AREQ8 (decided
@@ -2737,11 +2769,14 @@
    PKG-AREQ8 items 5 to 12 (the additions A1 to A8) were approved by Zahary
    Karadjov on 2026-11-23 (bpp-answers-2026-11-23.md): A1 to A5 and A7 as
    proposed, A6 changed to the S3 store on high-mem-server, A8 changed to a
-   loud warning that fails only once a profile has expired. Two points stayed
-   open: where the fleet build is stored, because PKG-AREQ9 item 7 (R2,
-   =fleet/macos/<revision>/=) and item 10 (the HMS S3 store) conflict, and
-   who runs the emergency lane (item 8). Both are the operator's to decide
-   (Outstanding Tasks). The first is decided and approved (below).
+   loud warning that fails only once a profile has expired. Two points the
+   earlier record left open were confirmed by the operator on 2026-11-23
+   (Zahary Karadjov, relayed by voice-mgr, bpp-answers-2026-11-23.md Part 3):
+   A5 is option (a), the fleet bundle includes the bundled AI agents as the
+   DMG does (item 9); and A4's emergency lane is a manual =workflow_dispatch=
+   CI job, not a command run on a Mac, so PKG-AREQ7 item 2 stands unchanged
+   (item 8). A third, where the fleet build is stored (PKG-AREQ9 item 7's R2
+   and item 10's HMS S3 store conflicted), is decided and approved (below).
 
    Operator decisions this milestone carries. PKG-AREQ9 was written by the
    session-migration campaign, which handed it to this milestone on
@@ -2880,13 +2915,14 @@
     Tests first: each item's Verification entry is written and fails on
     today's tree before the item is implemented.
     - [ ] (a) The signed full macOS app build.
+      - Progress 2026-11-23: =.github/workflows/fleet-pin-sign-macos.yml= is written, with its step helpers =scripts/fleet_sign_macos.py= and =scripts/fleet-store.sh= and the contract =tests/macos_fleet_signing_contract_test.py= (=just test-macos-fleet-signing-contract=, in ci.yml's lint job), written first and failing on the tree before it. It reuses =build-macos='s credential steps through two composite actions, =.github/actions/macos-signing-credentials= and =macos-signing-cleanup=, which =release.yml= now calls instead of its inline copy (same locations, profiles still optional there). It covers items 1 to 8 of PKG-AREQ9, the A5 agents and the A8 warnings. Not yet done: a dispatched run (Verification "fleet signing job run on agents"); the upload needs (h)'s write key, and until then the publish step fails naming the two secrets. The emergency lane waits for the operator's choice (Outstanding Tasks). The workflow's opt-in =upload-actions-artifact= input (default off), which keeps a run's signed set as a seven-day Actions artifact before the store exists, is not in PKG-AREQ9 and is the operator's to keep or remove (§ Fleet-build storage and expiry rejected GitHub artifacts as a second store).
       - The CI job is PKG-AREQ9's =.github/workflows/fleet-pin-sign-macos.yml=, built in this milestone: =workflow_dispatch= with a full 40-hex =revision=, serialized per revision, on =[self-hosted, nix-darwin, aarch64-darwin]=, reading only the secrets PKG-AREQ9 item 3 names, signing the standalone =ah= first and then the app (PKG-AREQ9 items 1 to 6 and 8).
       - For every revision that becomes the fleet pin, the job builds =agent-harbor-macos-app-release=, builds the FSKit extension with the Xcode toolchain (=adapters/macos/xcode/AgentHarborFSKitExtension/build.sh=) and places it in =Contents/Extensions=, then runs the Developer ID steps of Packaging.md § Nix-Built macOS App ("Signing"): extension with its profile and entitlements, Background Process login item with its own entitlements, the CLI payload including =ah-fs-snapshots-daemon=, then the host app with =--for-notarization=, notarization and stapling. It uses the same secrets as =build-macos=, imported only under =RUNNER_TEMP= and removed when the job ends.
       - The result contains every component the DMG ships, including the extension, the login item and the privileged daemon with its LaunchDaemon plist; a bundle missing any of them fails the job.
       - The bundle also carries the AI agents the DMG ships in =Contents/Resources/cli/= (=codex=, =codex-code-mode-host=, =codex-acp=, =claude-code-acp=), staged as =just build-ai-agents-darwin= stages them (PKG-AREQ8 item 9, A5).
       - The signed zips and =SHA256SUMS= are published immutably, =SHA256SUMS= last, and the run's summary prints the revision and the two hashes the pin records (PKG-AREQ9 items 7 and 8). Where: the HMS Garage store (operator, 2026-11-23, Part 4), bucket =agent-harbor-fleet= at =s3.metacraft-labs.com= (NetBird-gated, SigV4), its write key (=FLEET_S3_ACCESS_KEY_ID=, =FLEET_S3_SECRET_ACCESS_KEY=, PKG-AREQ9 item 3) as age files in =agent-harbor/infra=; keys =macos/<revision>/AgentHarbor-<rev12>-arm64.zip=, =macos/<revision>/ah-<rev12>-arm64.zip=, =macos/<revision>/SHA256SUMS= (item 7); no R2 upload is built. A run whose three objects are all present signs nothing and re-verifies; a run for a revision whose set is absent or incomplete signs again and its summary says the hashes changed and the pin must be re-recorded (§ Fleet-build storage and expiry). Approved 2026-11-23 (Part 6).
       - Expiry (PKG-AREQ8 item 12, A8): from 30 days before an embedded provisioning profile expires, the job writes a =::warning::= annotation and a job-summary section naming the profile, its expiry date and the days left, and still signs; an expired profile is refused.
-      - The emergency lane signs the same Nix output with Apple Development keys and the development profiles, decrypted from their age files only into a temporary directory and never imported into a Keychain (PKG-AREQ8 item 8, A4). Whether it is a manual =workflow_dispatch= job or a command run on a Mac (=just sign-macos-fleet-app --development=, name to confirm) is pending the operator's decision. It refuses to produce a bundle for a Mac whose provisioning UDID is not in the development profile, and then points at the last CI-signed app.
+      - The emergency lane signs the same Nix output with Apple Development keys and the development profiles, decrypted from their age files only into a temporary directory and never imported into a Keychain (PKG-AREQ8 item 8, A4). It is a manual =workflow_dispatch= job that skips notarization, with the keys as Actions secrets rendered from those age files; no Mac holds them (decided by Zahary Karadjov on 2026-11-23, A4, relayed by voice-mgr). It refuses to produce a bundle for a Mac whose provisioning UDID is not in the development profile, and then points at the last CI-signed app.
     - [ ] (b) The deploy path in the dotfiles (=~/dotfiles=, =modules/home-manager/programs/ai-agents.nix= =installAgentHarborApp=), fixed there through a dotfiles worktree in a later task. Once the CI-signed full app of (a) exists, the agreed replacement (with agent-upgrades, 2026-11-21) replaces the install step with, in order:
       1. fetch the signed, stapled bundle by the hash recorded with the pin from the HMS store's =agent-harbor-fleet= bucket, with a read-scoped key delivered by agenix and never written into the Nix store. The fetch runs in the activation step, downloads only when the fixed-output store path for the pinned hash is absent, and adds the verified file with =nix-store --add-fixed sha256= under a GC root; a 404 (expired) is a loud deploy-check failure naming the re-sign command, with the installed app left as it is (§ Fleet-build storage and expiry; PKG-AREQ8 item 10, approved 2026-11-23);
       2. verify it (=codesign=, =spctl=), refusing one whose hash or signature does not verify;
@@ -2929,7 +2965,7 @@
       approval: approved 2026-11-21 by Zahary Karadjov (relayed by agent-upgrades)
     - spec: specs/Packaging.md
       sections: Authoritative Requirements (PKG-AREQ8 items 5 to 12)
-      summary: Adds what the four points left open: the bundled ah owns activation and the check (A1); a failed check prints one DEPLOY CHECK FAILED line, home-switch finishes and exits non-zero, and the failure is written to deploy-check.json (A2); a missing consent is reported as pending consent, not failed (A3); the Apple Development keys are age files in their own group, never in a Keychain, with the lane's runner left open (A4); the bundled AI agents are components (A5); the fleet build is stored on high-mem-server's S3 store, with age/agenix keys and fetchurl by hash, its conflict with PKG-AREQ9 item 7 left to the operator (A6 as changed); the hand-held Developer ID copy is removed (A7); profile expiry warns from 30 days out in the workflow, the check and fleet monitoring, and fails only once expired (A8 as changed).
+      summary: Adds what the four points left open: the bundled ah owns activation and the check (A1); a failed check prints one DEPLOY CHECK FAILED line, home-switch finishes and exits non-zero, and the failure is written to deploy-check.json (A2); a missing consent is reported as pending consent, not failed (A3); the Apple Development keys are age files in their own group, never in a Keychain, with the lane's runner left open (A4; confirmed 2026-11-23 as a manual workflow_dispatch job); the bundled AI agents are components (A5); the fleet build is stored on high-mem-server's S3 store, with age/agenix keys and fetchurl by hash, its conflict with PKG-AREQ9 item 7 left to the operator (A6 as changed); the hand-held Developer ID copy is removed (A7); profile expiry warns from 30 days out in the workflow, the check and fleet monitoring, and fails only once expired (A8 as changed).
       commits: 965cb44eba3
       approval: approved 2026-11-23 by Zahary Karadjov (relayed by voice-mgr)
     - spec: specs/Packaging.md
@@ -2952,8 +2988,8 @@
     - test_name: just test-macos-fleet-signing-contract
       file: tests/macos_fleet_signing_contract_test.py
       description: Written first, failing today (no fleet signing job). The fleet signing job builds agent-harbor-macos-app-release, adds the FSKit extension, signs inside out (extension, login item, CLI payload, host app), notarizes and staples; it reads exactly the apple-release-signing secrets, writes key material only under RUNNER_TEMP and removes it; it fails when the bundle lacks Contents/Extensions/AgentHarborFSKitExtension.appex, the LoginItems app, cli/ah-fs-snapshots-daemon, daemons/com.agentharbor.daemon.plist or one of the four bundled AI agents; it publishes the bundle's hash. The workflow is .github/workflows/fleet-pin-sign-macos.yml with PKG-AREQ9's trigger, refusal of a non-40-hex revision, per-revision concurrency and ah-then-app order. With a fixture profile expiring in 29 days it emits a ::warning:: and a summary section and still signs; with one expired yesterday it refuses. Against the fleet store (once the operator approves its text): with all three objects present a run signs nothing and re-verifies; with SHA256SUMS present and a zip missing, or nothing present, it signs again and its summary says the hashes changed and the pin must be re-recorded.
-      status: pending (not written)
-      allowed_mocks: none in the contract itself; it reads release.yml and the signing script as text.
+      status: passing (2026-11-23, BPP-M4 (a); written first, failing on the tree before the workflow: no workflow file, no helper)
+      allowed_mocks: none in the workflow contract itself, which reads fleet-pin-sign-macos.yml and release.yml as YAML; the helper and store tests use a stub rclone, plist fixture profiles and magic-number Mach-O files, each justified in the file header. The fixture-expiry and store-plan cases run the helper; the signing, notarization and upload run only in a dispatched run.
     - test_name: just test-macos-dev-profile-device-gate
       file: tests/macos_dev_profile_device_gate_test.py
       description: Written first. The emergency lane refuses a development profile whose ProvisionedDevices lacks the host's provisioning UDID, names the missing UDID and the last CI-signed app, and accepts a profile that lists it. Fixture profiles are plain plists (no Apple signature), which is what the device check reads after decoding.
@@ -2993,6 +3029,9 @@
 
 *** Key Source Files
     - .github/workflows/release.yml - =build-macos=, the signing and notarization steps the fleet job reuses.
+    - .github/workflows/fleet-pin-sign-macos.yml - PKG-AREQ9's dispatched fleet signing workflow (deliverable (a)).
+    - .github/actions/macos-signing-credentials/action.yml, .github/actions/macos-signing-cleanup/action.yml - the credential steps =build-macos= and the fleet job share.
+    - scripts/fleet_sign_macos.py, scripts/fleet-store.sh - the fleet job's step helpers.
     - nix/macos-app.nix - The Nix app and its =fskitExtension= override.
     - Justfile - =deploy-fskit-extension=, =verify-fskit-extension=.
     - scripts/restart-fskitd.sh - The fskitd restart.
@@ -3005,7 +3044,8 @@
     - [x] Operator decision: where the fleet build is stored. Decided 2026-11-23 by Zahary Karadjov (Part 4): the HMS Garage store, with expiry; not R2, not a bucket without expiry (§ Fleet-build storage and expiry).
     - [x] Operator approval of the lifetime, the post-expiry handling, and the requirement text it changes (T1, T2; =~/.local/state/voice-mgr/bpp-fleet-storage-expiry-question.md=): approved 2026-11-23 by Zahary Karadjov (Part 6), seven days in =agent-harbor-fleet=, H as planned, T1 and T2 as drafted; landed in 664a8817c27.
     - [ ] Open the two infra pull requests of (h) (=metacraft-labs/infra=: the bucket and the fleet Macs' read keys; =agent-harbor/infra=: the workflow's write key): the operator opens them from the text of (h).
-    - [ ] Operator decision: whether the emergency lane (PKG-AREQ8 item 8, A4) is a manual =workflow_dispatch= job or a command run on a Mac; the second needs a PKG-AREQ7 item 2 exception for development keys.
+    - [x] Operator decision: whether the emergency lane (PKG-AREQ8 item 8, A4) is a manual =workflow_dispatch= job or a command run on a Mac. Decided by Zahary Karadjov on 2026-11-23 (relayed by voice-mgr, bpp-answers-2026-11-23.md Part 3): a manual =workflow_dispatch= CI job; PKG-AREQ7 item 2 stands unchanged.
+    - [x] Confirm A5's option: (a), the fleet bundle includes the bundled AI agents as the DMG does. Confirmed by Zahary Karadjov on 2026-11-23 (relayed by voice-mgr, bpp-answers-2026-11-23.md Part 3); the approval of A1 to A5 "as proposed" had been read as (a).
     - [x] Specify with (b) how the fleet Mac's fetch presents the HMS store's SigV4 read key without writing it into the Nix store or a derivation: the activation-step fetch, reading the agenix secret (PKG-AREQ8 item 10 as amended, approved 2026-11-23).
     - [ ] Find which Mac's Keychain holds the Developer ID identity used on 2026-08-27 (deliverable (f)).
     - [x] Agree the replacement of the dotfiles stopgap with agent-upgrades: agreed 2026-11-21 (steps 1 to 6 of deliverable (b); agent-upgrades reviews the change; m4 gets the first signed build).

@@ -1261,12 +1261,16 @@ pub(crate) async fn reexec_in_bound_view(
 /// adding a second one: [`sandbox_core::AgentHarborFsOverlayConfig`] is the same
 /// configuration `crate::sandbox` builds for a ZFS/Btrfs `cow-overlay`
 /// workspace, and `sandbox-core` performs the `CLONE_NEWUSER|CLONE_NEWNS`
-/// unshare, the recursive `MS_PRIVATE` on `/`, and the bind. The one difference
-/// is the scope: a branch view is filesystem isolation only, so
-/// [`MountNamespaceScope::PathPreservingViewOnly`] stops before the sandbox's
-/// process-isolation mounts (`/proc`, a private `/tmp`, tmpfs masks over the
-/// user's credential directories, hidden devices). Process isolation remains the
-/// separate `ah sandbox` layer that stacks on top of this one.
+/// unshare, the propagation change on `/`, and the bind. The difference is the
+/// scope: a branch view is filesystem isolation only, so
+/// [`MountNamespaceScope::PathPreservingViewOnly`] makes `/` a recursive
+/// *slave* (`MS_REC|MS_SLAVE`) where the sandbox makes it recursively private,
+/// and stops before the sandbox's process-isolation mounts (`/proc`, a private
+/// `/tmp`, tmpfs masks over the user's credential directories, hidden devices).
+/// Slave keeps the bind from leaking out to the host and lets the host's later
+/// unmounts reach the view, so a long-running command does not pin every mount
+/// the host had when it started. Process isolation remains the separate
+/// `ah sandbox` layer that stacks on top of this one.
 #[cfg(target_os = "linux")]
 async fn run_in_bound_view(
     branch_id: &str,

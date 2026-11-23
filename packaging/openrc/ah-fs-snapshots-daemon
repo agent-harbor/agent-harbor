@@ -35,9 +35,17 @@
 # Differences from the systemd unit, each forced by OpenRC:
 # - No --idle-exit-after. The daemon honours it only under socket activation,
 #   where the service manager keeps the socket and starts the new binary on
-#   the next connection; here nothing would. After a package upgrade the
-#   running daemon keeps the old binary until
-#   `rc-service ah-fs-snapshots-daemon restart`.
+#   the next connection; here nothing would. The daemon is hot-upgraded by
+#   idle re-exec instead (specs/Daemon-Hot-Upgrades.md, "Under OpenRC: idle
+#   re-exec"): it is started with --replace-via naming this service's stable
+#   launcher, and `rc-service ah-fs-snapshots-daemon upgrade`, which the
+#   package's upgrade hook runs after activating the new payload, sends it
+#   SIGHUP. At its first moment without live work the daemon executes the
+#   launcher in its own process, keeping its PID and its listening socket, so
+#   supervise-daemon sees no exit and no connection is refused. Changes to
+#   /etc/conf.d/ah-fs-snapshots-daemon still need
+#   `rc-service ah-fs-snapshots-daemon restart`, since the re-executed daemon
+#   keeps the arguments it was started with.
 # - No sd_notify readiness: supervise-daemon starts the process and
 #   supervises it; the daemon's notify calls are no-ops outside systemd.
 # - The systemd sandboxing options (LockPersonality=, RestrictRealtime=,
@@ -58,7 +66,7 @@ socket_dir="/run/agentharborfsd"
 command="/usr/bin/ah-fs-snapshots-daemon"
 # OpenRC word-splits command_args, so the options set in conf.d become
 # separate arguments.
-command_args="--socket-path ${socket_dir}/ah-fs-snapshots-daemon ${AH_FS_SNAPSHOTS_DAEMON_OPTS:-}"
+command_args="--socket-path ${socket_dir}/ah-fs-snapshots-daemon --replace-via ${command} ${AH_FS_SNAPSHOTS_DAEMON_OPTS:-}"
 supervisor="supervise-daemon"
 # Restart=on-failure, RestartSec=5 in the unit.
 respawn_delay=5
@@ -67,6 +75,9 @@ retry="TERM/30/KILL/5"
 # StandardOutput=journal, SyslogIdentifier=ah-fs-snapshots-daemon in the unit.
 output_logger="logger -t ah-fs-snapshots-daemon -p daemon.info"
 error_logger="logger -t ah-fs-snapshots-daemon -p daemon.err"
+# `rc-service ah-fs-snapshots-daemon upgrade`: request idle re-exec.
+extra_started_commands="upgrade"
+description_upgrade="Replace the daemon with the activated version once it has no live work"
 
 depend() {
   need localmount
@@ -84,4 +95,26 @@ start_pre() {
 stop_post() {
   # RemoveOnStop=true in the socket unit.
   rm -f "${socket_dir:?}/ah-fs-snapshots-daemon"
+}
+
+upgrade() {
+  # The daemon writes its PID beside its socket. Only a daemon started with
+  # --replace-via handles SIGHUP as an upgrade request; any other build
+  # ignores it, so signalling one would only hide that it was not replaced.
+  pid=""
+  if [ -r "${socket_dir}/ah-fs-snapshots-daemon.pid" ]; then
+    read -r pid < "${socket_dir}/ah-fs-snapshots-daemon.pid" || pid=""
+  fi
+  if [ -z "${pid}" ] || [ ! -r "/proc/${pid}/cmdline" ]; then
+    ewarn "${RC_SVCNAME} is not running; its next start runs the activated version"
+    return 0
+  fi
+  if ! tr '\0' '\n' < "/proc/${pid}/cmdline" | grep -qx -- '--replace-via'; then
+    ewarn "The running ${RC_SVCNAME} was started without hot-upgrade support;"
+    ewarn "it runs the activated version after: rc-service ${RC_SVCNAME} restart"
+    return 0
+  fi
+  ebegin "Requesting ${RC_SVCNAME} replacement once it has no live work"
+  supervise-daemon "${RC_SVCNAME}" --signal HUP
+  eend $?
 }

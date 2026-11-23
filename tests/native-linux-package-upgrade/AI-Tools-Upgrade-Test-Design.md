@@ -16,11 +16,15 @@ mocked-LLM multi-session AI-agent scenarios remain outstanding.
 
 Native Linux packages install versioned package source under
 `/usr/lib/agent-harbor/pkg/<version>/` and stable launchers under `/usr/bin`.
-The core CLI package provides `bin/ah`, which is required to call
+The `agent-harbor` package provides `bin/ah`, which is required to call
 `ah daemon activate-installed-version`. The AI tools package provides
 `bin/codex`, `bin/codex-acp`, `bin/claude-code-acp`, and the
 `claude-code-acp` npm tree, but it intentionally does not require
-`agent-harbor-cli` so standalone launcher fallback remains usable.
+`agent-harbor` so standalone launcher fallback remains usable. Since BPP-M2p
+`agent-harbor` depends on `agent-harbor-ai-tools` (and `agent-harbor-fs`) of
+its own version, so a package manager that orders by dependencies configures
+the AI tools first; one that does not (a rollback repair, an `apk fix` of one
+package) can still run either hook first.
 
 That split means package-manager configure order is not enough:
 
@@ -92,3 +96,19 @@ The proof verifies:
 - Replace the deterministic shell AI-tool payloads in this proof with real
   portable AI-tool builds when those are practical in the Linux package test
   environment.
+
+## The Package Set
+
+Since BPP-M2p (`specs/Packaging.md` § Package Hierarchy, PKG-AREQ10) the
+package that carries `ah` and its activation is `agent-harbor`, which depends
+on `agent-harbor-fs` and `agent-harbor-ai-tools` of its own version; the
+retired CLI-only package this proof installed before is no longer built. The
+runner expands each production nFPM config with `nfpm-package-set.py`. The
+`ah`, snapshot daemon, AgentHarborFS and proxy binaries are the real portable
+builds. Every other payload is a stand-in: Appium, `oq`, the AI tools (unless
+this proof stages its own versioned AI-tools payloads), and a stub Electron app
+that nothing in the guest starts. Every dependency on a distribution package
+except `tmux` and `fuse3` is left out, so the guest needs nothing the prepared
+base images do not carry. The Electron libraries and the desktop stack are
+checked by `tests/nfpm_package_relations_test.py` and the release's repository
+installs, not here.

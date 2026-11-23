@@ -17,6 +17,7 @@ pub mod agent_tasks;
 pub mod async_entrypoint;
 pub mod audit_manager;
 pub mod autocomplete;
+pub mod automation_host;
 pub mod branches_enumerator;
 pub mod browser_version;
 pub mod channel_registry;
