@@ -58,3 +58,16 @@
   - The template hint also leaves out =--egress-host=, which the READMEs
     print; a pasted token sealed without it falls back to the manifest's
     hosts, so this is a usability gap, not a safety one.
+
+* Update (2026-11-21): one generator for the hint and the WebUI wizard
+
+  =credential_add_command= moved to =Credential::add_command=
+  (crates/ah-extensions/src/schema.rs) when the WebUI's Configure
+  Credentials wizard was built (M6): the connector catalog serves its text as
+  each declared credential's =addCommand=, so the wizard prints exactly the
+  =ah workspace init --with= hint, =--client-id <ID>= included for these
+  three services. The wizard's text says an OAuth credential signs in "where
+  =ah credentials add= has a sign-in for the service" and otherwise prompts
+  for a token; it does not decide this issue. Either option above now changes
+  both surfaces in one place.
+

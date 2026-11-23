@@ -231,6 +231,24 @@ OWN_REFUSAL = (
 )
 
 
+#: What the managed pre-push dispatcher printed on nixos-ci-bare-004 after the
+#: 2026-11-22 reboot (log 20261122T172839Z, trimmed): the queue's dev shell
+#: resolved a newer ``repro`` than the one that installed the checkout's hooks,
+#: so the dispatcher refused before ``repro check`` ran. Every gate hook passed.
+HOOK_CONTRACT_REFUSAL = (
+    "clippy-push-gate: tree bc2796deaa1d already passed with these lint inputs (as 23a9f5ca9272) -> nothing to lint\n"
+    "repro hooks: pre-push: this hook could not be evaluated.\n"
+    "repro hooks: The 'repro' it resolved does not generate this hook, so it cannot\n"
+    "repro hooks: service it. The policy was never applied and has not objected to\n"
+    "repro hooks: anything: this is a tooling mismatch on this machine.\n"
+    "repro hooks:   resolved binary: /nix/store/b46a-reprobuild-0.2.31/bin/repro (resolved from PATH)\n"
+    "repro hooks:   hook contract:   reprobuild.managed-hook.v1.pre-push.39e84556f8763de1\n"
+    "repro hooks:      /nix/store/b46a-reprobuild-0.2.31/bin/repro hooks ensure --vcs /q/agent-harbor\n"
+    "repro hooks: Do not reach for --no-verify: it also turns off the refusals that\n"
+    "error: failed to push some refs to 'https://github.com/agent-harbor/agent-harbor'\n"
+)
+
+
 #: Moves `agents` to the commit named in `move-to` just before accepting a
 #: push, so the push loses the race exactly as on GitHub ("cannot lock ref").
 #: git refuses ref updates inside the push's object quarantine; the commit
@@ -365,12 +383,17 @@ class QueueTests(Harness, unittest.TestCase):
         self.daemon_socket = self.control / "daemon.sock"  # its presence: a daemon runs here
         self.daemon_socket.write_text("")
 
-    def make_queue(self, name: str = "q", **overrides) -> lq.Queue:
+    def gated_checkout(self, name: str) -> tuple[Path, Path]:
+        """A queue instance's checkout, with the recording gate as its pre-push hook, and its store clone."""
+
         checkout = self.clone(self.origin, f"{name}-checkout")
         hook = checkout / ".git" / "hooks" / "pre-push"
         hook.write_text(GATE.format(control=str(self.control)))
         hook.chmod(0o755)
-        store = self.clone(self.records, f"{name}-store", "latest")
+        return checkout, self.clone(self.records, f"{name}-store", "latest")
+
+    def make_queue(self, name: str = "q", **overrides) -> lq.Queue:
+        checkout, store = self.gated_checkout(name)
         ah = self.tmp / "fake-ah"
         if not ah.exists():
             ah.write_text(FAKE_AH.format(control=str(self.control), messages=str(self.messages)))
@@ -1041,6 +1064,50 @@ class QueueTests(Harness, unittest.TestCase):
         self.assertEqual(q.metrics["landing_holds_total"], 0)
         self.assertEqual(self.holds_now(), [])
 
+    def run_once_from_the_command_line(self, *flags: str) -> str:
+        """One ``run --once`` round through ``main``, as the unit starts the queue; returns its metrics.
+
+        Only the options a test fixture needs are passed (no lease, no lock
+        records, no notices, its own state and metrics paths); the hold is
+        left to the command line's defaults and ``flags``.
+        """
+
+        checkout, store = self.gated_checkout("cli")
+        metrics = self.tmp / "cli.prom"
+        argv = [
+            "run", "--checkout", str(checkout), "--store", str(store), "--once",
+            "--no-lease", "--no-lock-records", "--ah", "", "--notify", "",
+            "--state-dir", str(self.tmp / "cli-state"), "--metrics", str(metrics), *flags,
+        ]
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(lq.main(argv), 0)
+        return metrics.read_text()
+
+    def test_without_no_hold_the_command_line_still_holds_agents_while_it_gates(self) -> None:
+        """agent-harbor's unit passes no ``--no-hold``: its queue holds exactly as before."""
+
+        sha = self.push(self.session("feat"), ("feature.rs", "fn feature\n"))
+        metrics = self.run_once_from_the_command_line()
+        self.assertEqual(self.landed_snapshots(self.base), [sha])
+        starts = [refs for kind, _, _, refs in self.hold_samples() if kind == "start"]
+        self.assertEqual(len(starts), 1)
+        self.assertEqual(len(starts[0]), 1, "a hold was on the remote while the gate ran")
+        self.assertTrue(starts[0][0].startswith(lq.HOLD_PREFIX), starts)
+        self.assertIn("landing_holds_total 1", metrics)
+        self.assertEqual(self.holds_now(), [], "and released after the landing")
+        self.assertEveryTipGated()
+
+    def test_no_hold_gates_without_pushing_any_hold_ref(self) -> None:
+        sha = self.push(self.session("feat"), ("feature.rs", "fn feature\n"))
+        metrics = self.run_once_from_the_command_line("--no-hold")
+        self.assertEqual([verdict for _, verdict in self.gate_log()], ["pass"], "the gate ran")
+        self.assertEqual(self.landed_snapshots(self.base), [sha])
+        starts = [refs for kind, _, _, refs in self.hold_samples() if kind == "start"]
+        self.assertEqual(starts, [[]], "no hold was on the remote while the gate ran")
+        self.assertIn("landing_holds_total 0", metrics)
+        self.assertEqual(self.holds_now(), [])
+        self.assertEveryTipGated()
+
     # -- lease (§4) -----------------------------------------------------------
 
     def test_the_lease_keeps_a_second_instance_standing_by_until_it_goes_stale(self) -> None:
@@ -1378,6 +1445,22 @@ class QueueTests(Harness, unittest.TestCase):
         self.assertIsNone(q.state.get("queue_error"))
         self.assertEveryTipGated()
 
+    def test_a_hook_contract_refusal_of_the_queues_own_push_bounces_no_one(self) -> None:
+        """nixos-ci-bare-004, 2026-11-22: after a reboot the queue's dev shell
+        resolved a ``repro`` that does not generate the checkout's installed
+        hook; the dispatcher refused every queue push before ``repro check``
+        ran, and the queue read 43 reds and stopped landing."""
+
+        (self.control / "refuse-own").write_text(HOOK_CONTRACT_REFUSAL)
+        one = self.push(self.session("one"), ("one.rs", "x\n"))
+        q = self.make_queue(alert="ops-host:ops@mgr")
+        q.step()
+        self.assertIsNone(self.bounce("one", one))
+        self.assertEqual(q.suspect, 0, "not a candidate's red")
+        self.assertEqual(q.state["queue_error"]["codes"], ["hook_contract_mismatch"])
+        [alert] = self.sent("ops-host:ops@mgr")
+        self.assertIn("hooks ensure --vcs", alert, "the alert carries the dispatcher's own remedy")
+
     def test_a_gate_hook_failure_stays_red_even_beside_an_own_refusal(self) -> None:
         (self.control / "refuse-own").write_text(OWN_REFUSAL)
         bad = self.push(self.session("bad"), ("bad.rs", "LINT\n"))
@@ -1665,6 +1748,39 @@ class DiagnosticsTests(unittest.TestCase):
     def test_a_check_that_refused_without_a_named_property_is_still_the_queues(self) -> None:
         log = "repro check: mode=pre-push project=agent-harbor branch=b\nrepro check: error: cannot read the lock\n"
         self.assertEqual(lq.own_refusal(log)[0], ["repro_check_refused"])
+
+    def test_a_hook_dispatcher_refusal_after_passing_hooks_is_the_queues_own(self) -> None:
+        log = "clippy (whole workspace)......Passed\n" + HOOK_CONTRACT_REFUSAL
+        codes, detail = lq.own_refusal(log)
+        self.assertEqual(codes, ["hook_contract_mismatch"])
+        self.assertIn("hooks ensure --vcs", detail)
+        self.assertNotIn("clippy-push-gate", detail, "only the dispatcher's lines")
+
+    def test_any_other_hook_dispatcher_refusal_is_the_queues_own(self) -> None:
+        log = "repro hooks: pre-push: the chained hook .git/hooks/pre-push.local cannot start\nerror: failed to push\n"
+        self.assertEqual(lq.own_refusal(log)[0], ["repro_hooks_refused"])
+
+    def test_the_dispatchers_provenance_note_after_a_passing_check_is_no_refusal(self) -> None:
+        log = (
+            "repro check: mode=pre-push project=agent-harbor branch=b\nrepro check: OK\n"
+            "repro hooks: pre-push above was produced by /nix/store/x-reprobuild-0.2.24/bin/repro (resolved from PATH).\n"
+            "error: failed to push some refs\n"
+        )
+        self.assertIsNone(lq.own_refusal(log))
+
+    def test_the_provenance_note_beside_a_check_refusal_names_the_checks_property(self) -> None:
+        log = OWN_REFUSAL + "repro hooks: pre-push above was produced by /nix/store/x/bin/repro (resolved from PATH).\n"
+        self.assertEqual(lq.own_refusal(log)[0], ["committed_lock_sibling_pin_stale"])
+
+    def test_a_dispatcher_warning_after_a_passing_check_is_no_refusal(self) -> None:
+        log = (
+            "repro check: mode=pre-push project=agent-harbor branch=b\nrepro check: OK\n"
+            "repro hooks: pre-push is running as pre-push.legacy\nerror: failed to push some refs\n"
+        )
+        self.assertIsNone(lq.own_refusal(log), "the check passed: the remote refused, as before")
+
+    def test_a_failed_hook_beside_a_dispatcher_refusal_is_a_red(self) -> None:
+        self.assertIsNone(lq.own_refusal(self.LOG + HOOK_CONTRACT_REFUSAL))
 
     def test_a_passing_check_is_no_refusal(self) -> None:
         log = "repro check: mode=pre-push project=agent-harbor branch=b\nrepro check: OK\nerror: failed to push some refs\n"

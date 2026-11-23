@@ -1094,6 +1094,7 @@ fn answer_dashboard(
     request: &ah_core::control_plane_wire::DashboardRequest,
     control_peer: &ControlPeer,
     connection: &mut crate::dashboards::ConnectionDashboards,
+    writer: &Arc<Mutex<ControlWriter>>,
 ) -> ah_core::control_plane_wire::DashboardResponse {
     let refused = |refusal: crate::dashboards::DashboardRefusal| {
         ah_core::control_plane_wire::DashboardResponse {
@@ -1119,7 +1120,25 @@ fn answer_dashboard(
         }
     };
     let peer = crate::dashboards::caller_of(&control_peer.peer, control_peer.attested);
-    match service.handle(&peer, connection, op) {
+    let handled = service.handle(&peer, connection, op);
+    // The first registration on this connection made its outbox: from now on
+    // targets for its dashboards are written onto this socket as pushes,
+    // between the replies, until the connection closes.
+    if let Some(mut outbox) = connection.take_outbox_receiver() {
+        let writer = Arc::clone(writer);
+        connection.set_forwarder(tokio::spawn(async move {
+            while let Some((dashboard_id, target)) = outbox.recv().await {
+                let push = ah_core::control_plane_wire::DashboardPush {
+                    dashboard_id: dashboard_id.into_bytes(),
+                    target_json: serde_json::to_vec(&target).unwrap_or_default(),
+                };
+                if !try_send(&writer, ControlResponse::DashboardPush(push)).await {
+                    return;
+                }
+            }
+        }));
+    }
+    match handled {
         Ok(result) => ah_core::control_plane_wire::DashboardResponse {
             request_id: request.request_id,
             ok: true,
@@ -1542,7 +1561,7 @@ async fn serve_control_socket_inner<TM: TaskManager + ?Sized + 'static>(
         // because a registration is bound to this connection and to the
         // peer's kernel pid.
         if let ControlRequest::Dashboard(r) = &req {
-            let response = answer_dashboard(r, &control_peer, &mut connection_dashboards);
+            let response = answer_dashboard(r, &control_peer, &mut connection_dashboards, &writer);
             send(&writer, ControlResponse::Dashboard(response)).await;
             continue;
         }

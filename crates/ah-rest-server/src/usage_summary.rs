@@ -160,6 +160,20 @@ impl UsageSummaryState {
                 cache_write1h_tokens: breakdown.cache_write_1h,
                 cache_write_default_tokens: breakdown.cache_write_default,
                 output_tokens: breakdown.output,
+                // The TUI's shares: each part over the occupied tokens (its `share`).
+                cache_read_percent: occupancy::occupancy_percent(
+                    breakdown.cache_read,
+                    occupied.tokens,
+                ),
+                cache_write_percent: occupancy::occupancy_percent(
+                    breakdown.cache_write(),
+                    occupied.tokens,
+                ),
+                uncached_input_percent: occupancy::occupancy_percent(
+                    breakdown.uncached_input,
+                    occupied.tokens,
+                ),
+                output_percent: occupancy::occupancy_percent(breakdown.output, occupied.tokens),
                 compactions: compactions
                     .iter()
                     .map(|compaction| SessionUsageCompaction {

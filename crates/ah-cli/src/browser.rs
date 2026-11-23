@@ -2475,7 +2475,9 @@ impl BrowserScriptExecution {
             events: Vec::new(),
             error: Some(BrowserScriptError {
                 code: "INTERNAL".to_string(),
-                message: error.to_string(),
+                // The whole chain: the context alone ("finding Electron
+                // automation host") would hide what is missing (BPP-M2p).
+                message: format!("{error:#}"),
                 refusal: None,
             }),
         }
@@ -4467,8 +4469,8 @@ fn bare_electron_missing_app_error(binary_path: &Path, app_entry: &Path) -> anyh
     let relative_hint = Path::new("electron-app").join("dist-electron").join("index.js");
     anyhow!(
         "Resolved bare Electron binary at {}, but no built Agent Harbor Electron app entry was \
-         found at {}. Browser automation needs either an installed Agent Harbor GUI application \
-         or a development checkout with {}. Run the Electron app build before using browser \
+         found at {}. Browser automation needs either the Agent Harbor app of the installed \
+         agent-harbor package or a development checkout with {}. Run the Electron app build before using browser \
          automation from a checkout.",
         binary_path.display(),
         app_entry.display(),

@@ -164,10 +164,13 @@ Every `SESSION_ID` argument (CLI/session.md) and every `{id}` path parameter
 of the REST session routes accepts, in this order:
 
 1. an exact session id;
-2. a full handle `<qualifier>:<name>`;
-3. a short handle `@<name>`, or a bare name that contains `@`, matched
+2. a responsibility, `responsibility:<label>` (SH-AREQ9; proposed). The
+   prefix is reserved, so this step comes before full handles and is never
+   read as one;
+3. a full handle `<qualifier>:<name>`;
+4. a short handle `@<name>`, or a bare name that contains `@`, matched
    against the scopes the caller can see;
-4. an id prefix, as § Session id prefixes already specifies.
+5. an id prefix, as § Session id prefixes already specifies.
 
 The hub resolves the reference, through
 `GET /api/v1/sessions/resolve?ref=<reference>`, and the `{id}` routes resolve
@@ -181,7 +184,10 @@ failure (`500`). A reference that names more than one live session is
 **ambiguous**. The route answers `409` with every candidate's full handle and
 id, and the CLI prints that list and exits with an error. A handle with no
 live holder resolves to the session that held it last, flagged as
-superseded.
+superseded. A responsibility is the exception: it names whoever holds the
+duty now, so one whose bound handle has no live holder answers `410` with the
+last holder's id and handle, and never resolves to that ended session
+(SH-AREQ9).
 
 _Why:_ these are "the identifiers that are quoted by agents in the output
 text"; a link or a command given one must reach the same session.
@@ -198,6 +204,94 @@ session when its tmux window is renamed.
 
 _Observed by:_ `sh_areq8_rename_moves_the_handle`.
 
+### SH-AREQ9: A responsibility names the session that holds it `[status:proposed]`
+
+A **responsibility** is a slug (SH-AREQ2's grammar, without `@`) that the
+operator binds to a handle on the hub, such as `main-manager` bound to
+`m4:main-manager`. The binding is to the handle, not to a session id, so it
+follows the handle to each session that takes it over (SH-AREQ5): a manager
+relaunched in the same window with `--replace` is still the holder, and
+nobody rebinds anything.
+
+- The binding is made with `ah session responsibility bind <LABEL> <HANDLE>`
+  and removed with `ah session responsibility unbind <LABEL>`, by the hub's
+  operator (a tenant administrator on a multi-tenant server). It can also be
+  declared in the hub's configuration, under
+  `[session-directory.responsibilities]` (`main-manager = "m4:main-manager"`).
+  Bindings are per tenant.
+- **One handle per label.** A label is bound to at most one handle in a
+  tenant, so it names at most one live session. A rota, or a pool of holders
+  among which one is chosen, is out of scope.
+- **Resolution.** `responsibility:<LABEL>` is accepted wherever SH-AREQ7
+  accepts a session reference (its step 2), and
+  `GET /api/v1/sessions/resolve?ref=responsibility:<LABEL>` answers the
+  session that holds the bound handle now. A label with no binding answers
+  `404`. A bound handle with no live holder answers `410` with the last
+  holder's id and handle (the exception SH-AREQ7 states).
+- **The prefix is reserved.** `responsibility` is never a qualifier: a
+  workspace, project or organization slug `responsibility` is refused when it
+  is created, and a device whose folded name is `responsibility` gets the
+  qualifier `host-responsibility`. So `responsibility:<LABEL>` is never read
+  as a full handle (SH-AREQ7 step 3).
+- **One label, several sources.**
+  [Cross-Agent-Messaging.md](Cross-Agent-Messaging.md#the-recipient-directory-and-addressing)
+  lists four sources for `by_responsibility { label }`: a Delegated Agent's
+  `purpose`, a Scheduled-Task's owner role, `org.toml` for people, and an
+  explicit directory entry. This binding is the explicit directory entry.
+  When the same label is found in more than one source, resolution answers
+  `409` with every candidate (its source, and the session's handle and id or
+  the person), as SH-AREQ7 does for an ambiguous handle, and resolves nothing.
+  `responsibility:<LABEL>` names a session or nothing: a label that resolves
+  only to a person answers `422` ("names a person, not a session"). A kind
+  that only a session may receive is refused for it (Agent-Notification-Channel.md
+  § 4).
+- **The bare label.** `ah agent command message <LABEL>` (Cross-Agent-Messaging)
+  keeps its descriptor rules: a bare label is `by_responsibility`, resolved
+  across all four sources, and may reach a person. `responsibility:<LABEL>`
+  there resolves the same way, then refuses a person as above. Elsewhere,
+  only the prefixed form is a session reference; a bare word is resolved by
+  the other steps of SH-AREQ7.
+- **Display.** `ah session show` prints `Responsible for: <LABEL>, ...` on
+  the holder, `ah session responsibility list` prints every binding with its
+  handle and its live holder (SH-AREQ10), and the REST `Session` carries
+  `responsibilities: [<LABEL>]`.
+
+_Why:_ the operator, 2026-11-17, on delivering alerts to the home fleet's main
+manager: "The notification system intended for reaching agents in the
+`ah agent monitor` mechanism. It needs to know that a particular session is
+the main manager". A handle is a name the window happens to have. A producer
+that reaches "the main manager" by a hard-coded handle breaks silently when
+the manager moves to another window or host. The binding says which session
+it is, in one place the operator controls.
+_Observed by:_ `sh_areq9_binding_follows_the_handle_to_its_replacement`,
+`sh_areq9_unbound_label_is_404_and_ended_holder_is_410`,
+`sh_areq9_prefix_is_never_a_qualifier`,
+`sh_areq9_label_in_two_sources_is_409_with_candidates`,
+`sh_areq9_label_naming_a_person_is_not_a_session`,
+`sh_areq9_show_and_list_print_responsibilities`.
+
+### SH-AREQ10: A binding without a live holder says so `[status:proposed]`
+
+`ah session responsibility list` (and the REST binding listing) shows, for
+each binding, its live holder, or `no live holder` with what the hub knows:
+the last holder's handle and id, the time it ended, and that no newer session
+has registered with the handle since. It never shows an ended holder as the
+holder.
+
+Registering the holder is not this requirement's: AD-AREQ6 already requires a
+daemon to register every live session with the hub, and a holder that is
+missing is a defect in that rule
+(`issues/2026-11-14-hub-session-list-omits-ah-lite-sessions-running-on-some-enrolled-hosts.org`).
+The hub cannot know why a daemon that never reached it did not register; it
+reports only what it has.
+
+_Why:_ on 2026-11-18 the hub's only record named `m4:main-manager` had ended
+on 2026-11-17 at 15:07Z (`agent exited with status 129 (SIGHUP)`), while the
+main manager kept running in that window on `m4` and was absent from all
+6047 sessions the hub listed. A producer addressing the responsibility would
+otherwise get no answer it could act on, and the operator nothing to look at.
+_Observed by:_ `sh_areq10_binding_without_a_live_holder_names_the_last_one`.
+
 ## Interfaces
 
 ### CLI
@@ -213,7 +307,16 @@ DESCRIPTION: Rename a live session
 
 ah session list --handle <HANDLE>      Sessions shown with a handle (or a name, in any scope)
 ah session list --manager <MANAGER>    Sessions whose name ends in @<MANAGER>
+
+ah session responsibility bind <LABEL> <HANDLE>    Bind a responsibility to a handle (SH-AREQ9)
+ah session responsibility unbind <LABEL>
+ah session responsibility list                     Bindings and their live holders, or the last one (SH-AREQ10)
 ```
+
+For the home fleet the operator binds `main-manager` to the main manager's
+handle (`m4:main-manager` today), and the main manager's window is launched
+with `ai --ah-lite --ah-name main-manager --ah-replace`, so each relaunch
+takes the handle and with it the responsibility.
 
 `ai --ah-lite` passes the tmux window name, normalized to SH-AREQ2, as
 `--name`. It no longer fills `--description` from `--as` or `-w`.
@@ -232,6 +335,13 @@ names the handle as the identifier to quote.
   resolution order of SH-AREQ7.
 - **Persistent-Agents.md, CLI/session.md § Planned aliases:** an alias is the
   handle written in short. `--alias` becomes `--name` (D1).
+- **Cross-Agent-Messaging.md, § The Recipient Directory and Addressing:**
+  `by_responsibility { label }` resolves an operator's binding (SH-AREQ9).
+- **Notification-Routing.md and Agent-Notification-Channel.md:** a
+  notification is addressed to `responsibility:<LABEL>`, and the
+  `alerts.digest` kind is admitted only for such a recipient
+  (Notification-Routing.md § Publish from outside the substrate,
+  ANC-AREQ3).
 
 ## Implementation status
 

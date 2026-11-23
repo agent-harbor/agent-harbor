@@ -15,10 +15,10 @@ import { createRowVirtualizer } from '@agent-harbor/webui-shared/hooks/createRow
 import { modelLabel, modelTooltip } from '@agent-harbor/webui-shared/lib/model-display-name';
 
 import type { LaneCell } from '~/viewmodel/llm-traffic-vm';
+import { ExchangeCacheBar } from './CacheBar';
 import { formatClock, stateLabel } from '~/viewmodel/llm-traffic-vm';
 import {
   BADGE_LABELS,
-  cachedShare,
   compactNumber,
   formatCost,
   formatSeconds,
@@ -201,6 +201,8 @@ export interface TrafficRowProps {
   selected: boolean;
   related: 'results' | 'calls' | undefined;
   onSelect: () => void;
+  /** The row's context menu (GUI and TUI at this moment), at the pointer. */
+  onContextMenu?: ((at: { x: number; y: number }) => void) | undefined;
 }
 
 const cellClass = (id: TrafficColumn) => {
@@ -220,7 +222,6 @@ export function TrafficRow(props: TrafficRowProps): JSX.Element {
     for (const call of s().toolCalls ?? []) counts.set(call.name, (counts.get(call.name) ?? 0) + 1);
     return [...counts].map(([name, n]) => (n > 1 ? `${name} ×${n}` : name));
   });
-  const share = () => cachedShare(props.row.prompt);
   return (
     <div
       role="row"
@@ -236,6 +237,12 @@ export function TrafficRow(props: TrafficRowProps): JSX.Element {
       data-state={s().state}
       data-testid="llm-traffic-row"
       onClick={() => props.onSelect()}
+      onContextMenu={event => {
+        if (!props.onContextMenu) return;
+        event.preventDefault();
+        props.onSelect();
+        props.onContextMenu({ x: event.clientX, y: event.clientY });
+      }}
     >
       <LaneGutter cells={props.cells} related={props.related} />
       <Show when={has('seq')}>
@@ -303,18 +310,7 @@ export function TrafficRow(props: TrafficRowProps): JSX.Element {
           style={cellStyle('prompt')}
         >
           <span>{compactNumber(props.row.prompt?.total)}</span>
-          <Show when={props.row.prompt}>
-            <span
-              class="relative h-1.5 w-6 flex-none overflow-hidden rounded-sm bg-surface-hover"
-              title={`${Math.round(share() * 100)}% cached (computed)`}
-              aria-label={`${Math.round(share() * 100)}% cached`}
-            >
-              <span
-                class="absolute inset-y-0 left-0 bg-status-success/70"
-                style={{ width: `${Math.round(share() * 100)}%` }}
-              />
-            </span>
-          </Show>
+          <ExchangeCacheBar summary={s()} />
         </span>
       </Show>
       <Show when={has('delta')}>
@@ -421,6 +417,8 @@ export interface TrafficTableProps {
   onToggleTime: () => void;
   utc: boolean;
   onSelect: (id: string) => void;
+  /** A row's context menu, at the pointer. */
+  onContextMenu?: ((id: string, at: { x: number; y: number }) => void) | undefined;
   /** The scroll container, for the view's follow and its keyboard. */
   ref?: (element: HTMLDivElement) => void;
   /** Called when the viewer scrolls (the view's Follow and "N new"). */
@@ -547,6 +545,11 @@ export function TrafficTable(props: TrafficTableProps): JSX.Element {
                       selected={row().summary.id === props.selectedId}
                       related={props.related.get(row().summary.id)}
                       onSelect={() => props.onSelect(row().summary.id)}
+                      onContextMenu={
+                        props.onContextMenu
+                          ? at => props.onContextMenu!(row().summary.id, at)
+                          : undefined
+                      }
                     />
                   </div>
                 );

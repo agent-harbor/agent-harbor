@@ -25,8 +25,9 @@ describe('X6 conformance harness', () => {
   it('frozen v1 constants are pinned', () => {
     expect(CONTRACT_MAJOR).toBe(1);
     // Minor 1: `slot/upsert` and the manifest's slot `location`.
-    // Minor 2: the optional `span` placement hint.
-    expect(CONTRACT_MINOR).toBe(2);
+    // Minor 2: the optional `span` placement hint and plugin options.
+    // Minor 3: the `sessions.read` capability's `sessions/query` / `sessions/result`.
+    expect(CONTRACT_MINOR).toBe(3);
     expect(FROZEN_EXTENSION_POINTS).toEqual(['panel', 'inbox-item', 'activity-feed', 'slot']);
     expect(FROZEN_SERVICE_INTERFACES).toEqual([
       ['forge.provider', 1],

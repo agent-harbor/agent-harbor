@@ -133,7 +133,7 @@ agent-harbor/
 │  ├─ packer/                    # Packer templates (alpine-zfs, ubuntu-zfs)
 │  ├─ slack/                     # Slack-app manifest
 │  └─ vm/cloud-config/           # cloud-init templates
-├─ install/                      # Install scripts (install.sh, install-native.sh, install-nix.sh, lib/)
+├─ install/                      # Install scripts: posix-entry.sh, install.sh, install-native.sh and lib/ (Linux and macOS, served at /); install.ps1 (Windows, served at /windows)
 ├─ nix/                          # Nix packaging definitions
 │  ├─ ah-linux-nixos-base.nix    # Base NixOS module
 │  ├─ darwin-module.nix
@@ -187,7 +187,6 @@ The workspace contains **199 crates** under `crates/` (its members there, as `ca
 - `ah-client-api` — Client API trait shared between the TUI and `ah-rest-client`.
 - `ah-background` — **Bin** the Background Process (Tier 1, formerly `ah-tier1`): always-running per-user process that owns the tray icon (animated activity icon, feedback requests, fleet machines), the global launcher and hold-to-talk shortcuts, the Slint composer launcher (Task/Chat modes, `@`/`/` sigil autocomplete), voice dictation and always-on listening, and feedback notifications. Ships inside the GUI on macOS as `Agent Harbor Background Process.app` (`crates/ah-background/macos/`); the GUI starts it. See [Slint-Tier1-Launcher-PRD.md](Slint-Tier1-Launcher-PRD.md) and [Auto-Daemonization.md](Auto-Daemonization.md) §_Tier 1_.
 - `ah-macos-launcher` — **Lib + Bin** macOS sandbox launcher.
-- `ah-bundled-oq` — No code: its one dependency keeps `org-query-cli`, the CLI package of the `oq` that every package bundles beside `ah`, in `Cargo.lock`, so Nix builds that `oq` from the workspace lock under the shared Cargo registry policy (operator decision 2026-11-19, [Packaging.md § Package Components](Packaging.md)).
 
 #### 2. Core domain, configuration, and shared types
 
@@ -465,8 +464,8 @@ Privilege and egress brokers (cross-platform):
 
 Production artifacts produced from this workspace:
 
-- **Native CLI/daemon installs** — `packaging/nfpm/*.yaml` produces `.deb` / `.rpm` packages (`agent-harbor`, `agent-harbor-cli`, `agent-harbor-fs`, `agent-harbor-ai-tools`). `packaging/homebrew/agent-harbor.rb{,.cask}` provides the Homebrew formula. `packaging/portable/ah-launcher` is the portable launcher. `install/install*.sh` covers script-based installs. `packaging/macos/com.agent-harbor.*.plist` are the launchd units for the production daemon. `packaging/systemd/` ships the Linux units. `packaging/linux/postinstall.sh` is the .deb/.rpm post-install hook.
-- **Electron GUI** — `electron-app/` builds via `electron-builder.yml` to `.dmg`/`.pkg` (macOS), NSIS/MSI (Windows), and `.deb`/`.rpm`/AppImage (Linux). Each bundle embeds the CLI tools (`cli/`) and the `ah-lib/` standard library as extra resources; the WebUI is served by the daemon that the bundled CLI starts.
+- **Native CLI/daemon installs** — `packaging/nfpm/*.yaml` produces the `.deb`, `.rpm`, `.apk` and Arch packages: `agent-harbor` (the CLI and the Electron app) and its components `agent-harbor-fs` and `agent-harbor-ai-tools`. `packaging/homebrew/agent-harbor.rb.cask` is the Homebrew cask; the CLI-only formula is retired. `packaging/portable/ah-launcher` is the portable launcher. `install/` holds the script-based installers: the POSIX bundle's sources for Linux and macOS (`posix-entry.sh`, `install.sh`, `install-native.sh`, `lib/common.sh`), and `install.ps1` for Windows. <!-- IS-M11 RL1, approved by Zahary Karadjov on 2026-11-23 (bpp-answers-2026-11-23.md Part 6). --> `packaging/macos/com.agent-harbor.*.plist` are the launchd units for the production daemon. `packaging/systemd/` ships the Linux units. `packaging/linux/postinstall.sh` is the .deb/.rpm post-install hook.
+- **Electron GUI** — `electron-app/` builds via `electron-builder.yml` to `.dmg`/`.pkg` (macOS), NSIS/MSI (Windows), and the AppImage (Linux; the Linux `.deb`/`.rpm`/`.apk`/Arch packages are nFPM's `agent-harbor`). Each bundle embeds the CLI tools (`cli/`) and the `ah-lib/` standard library as extra resources; the WebUI is served by the daemon that the bundled CLI starts.
 - **macOS host app** — `apps/macos/AgentHarbor/` (Xcode project generated from `project.yml` by XcodeGen) builds a SwiftUI host app under `packaging/dmg/` (.dmg layout). The host app embeds `PlugIns/AgentHarborFSKitExtension.appex/` built from `adapters/macos/xcode/AgentHarborFSKitExtension/` and statically links `agentharborfs-fskit-unified`.
 - **AgentHarborFS daemon + helpers** — `agentharborfs-daemon`, `agentharborfs-fuse`, `agentharborfs-fskit-host`, `agentharborfs-winfsp-host`, `ah-fs-snapshots-daemon` are packaged alongside the CLI install.
 - **SC27 cloud-VM base images** — `packaging/sc27-base-images/{nixos,ubuntu}/` produce Tart vmpackages and OCI image families. The Ubuntu build (`Dockerfile`, `Makefile`, systemd units `agentharborfs-daemon.service`, `ah-bootstrap-from-carrier.service`, `ah-server-enrollment-agent.service`) is the source of the base images consumed by `ah-cloud-bootstrap` (BI1) and validated by `ah-image-credential-guard` (BI4). The NixOS variant is driven from `nix/sc27-base-images.nix`.
@@ -474,7 +473,8 @@ Production artifacts produced from this workspace:
 - **AppImage** — the Linux AppImage is the Electron app's (see the Electron GUI bullet above); nothing in `packaging/` builds an AppImage. The CLI AppImage activation channel and its tests were retired on 2026-11-18.
 - **NixOS modules** — `nix/nixos-modules/` exposes reusable modules (vm-recipes, test isolation, …) via the flake.
 - **Emacs package** — `packaging/melpa/` for MELPA submission; `ide-plugins/emacs/` contains the package source, published to the `agent-harbor/agent-harbor.el` mirror that the recipe points at (see `ide-plugins/mirrors/`).
-- **Docker** — `packaging/docker/` and `deploy/docker/` for production container images; `deploy/{helm,kubernetes}` for orchestrated deployments; `deploy/postgres/` for the production DB.
+- **Deployment** — `deploy/docker/` (the PostgreSQL compose file) and `deploy/kubernetes/` for the production DB; `deploy/postgres/` for its configuration. `deploy/helm/agent-harbor` is unpublished and does not run ([Packaging.md § Discontinued: the Docker image](Packaging.md#discontinued-the-docker-image)).
+  <!-- Amended for the end-user Docker image discontinuation (D1–D3), approved by Zahary Karadjov, 2026-11-21. -->
 
 ### Test harnesses and fixtures
 

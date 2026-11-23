@@ -1695,6 +1695,77 @@ fn set_owner_only_socket_dir_permissions(base_dir: &std::path::Path) -> std::io:
 pub const TASK_MANAGER_DIRECT_SOCKET_DAEMON_PID_FILE_ENV: &str =
     "AH_TASK_MANAGER_DIRECT_SOCKET_DAEMON_PID_FILE";
 
+/// The PID file of the daemon a recorded ACP launch reports to, handed to the
+/// Harbor ACP wrapper (`ah tui acp-client`) on the daemon-client event route.
+/// See [`AcpClientDaemon`].
+pub const ACP_CLIENT_DAEMON_PID_FILE_ENV: &str = "AH_ACP_CLIENT_DAEMON_PID_FILE";
+
+/// The control socket of that daemon. See [`AcpClientDaemon`].
+pub const ACP_CLIENT_DAEMON_CONTROL_SOCK_ENV: &str = "AH_ACP_CLIENT_DAEMON_CONTROL_SOCK";
+
+/// The daemon a recorded ACP launch's events go to when they take the
+/// daemon-client route (`specs/ACP.md` § "Which daemon a recorded launch
+/// reports to").
+///
+/// `ah agent start` removes `AH_HOME` and the `AH_DAEMON_*` coordinates from
+/// its own environment before it starts the wrapper (its `INTERNAL_ENV_VARS`
+/// scrub), so that the delegated agent cannot reach Agent Harbor's state by
+/// name. The wrapper is Agent Harbor's own and must still reach the daemon its
+/// launch reports to; resolved after the scrub, its discovery would name the
+/// platform default daemon of whatever `HOME` the launch has instead, and
+/// start one there. So `ah agent start` resolves the two coordinates before
+/// the scrub and hands them to the wrapper in these two variables, which
+/// carry nothing else: no `AH_HOME`, no database path. A daemon the wrapper
+/// finds missing is then started by the session's recorder over the spawn
+/// route that recorder advertised for this same PID file
+/// (`ah_server::daemon_spawn_route`), with the recorder's own environment.
+///
+/// Both are Harbor control-plane state, never the delegated agent's: they are
+/// listed in [`crate::agent_paths::ACP_AGENT_FORBIDDEN_ENV_KEYS`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AcpClientDaemon {
+    /// The daemon's PID file.
+    pub pid_file: std::path::PathBuf,
+    /// The daemon's control socket.
+    pub control_sock: std::path::PathBuf,
+}
+
+impl AcpClientDaemon {
+    /// The variables this is carried in.
+    pub const ENV_KEYS: [&'static str; 2] = [
+        ACP_CLIENT_DAEMON_PID_FILE_ENV,
+        ACP_CLIENT_DAEMON_CONTROL_SOCK_ENV,
+    ];
+
+    /// Read from a variable lookup. `None` unless both are set and non-empty:
+    /// half a daemon's coordinates is not a daemon, and the caller then keeps
+    /// its own discovery.
+    pub fn from_vars(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<Self> {
+        let path =
+            |name: &str| var(name).filter(|value| !value.is_empty()).map(std::path::PathBuf::from);
+        Some(Self {
+            pid_file: path(ACP_CLIENT_DAEMON_PID_FILE_ENV)?,
+            control_sock: path(ACP_CLIENT_DAEMON_CONTROL_SOCK_ENV)?,
+        })
+    }
+
+    /// [`Self::from_vars`] over this process's environment.
+    pub fn from_env() -> Option<Self> {
+        Self::from_vars(|name| std::env::var_os(name))
+    }
+
+    /// The `(name, value)` pairs that carry it.
+    pub fn env_pairs(&self) -> [(&'static str, &std::path::Path); 2] {
+        [
+            (ACP_CLIENT_DAEMON_PID_FILE_ENV, self.pid_file.as_path()),
+            (
+                ACP_CLIENT_DAEMON_CONTROL_SOCK_ENV,
+                self.control_sock.as_path(),
+            ),
+        ]
+    }
+}
+
 /// Whether two spellings name the same socket, even before it exists: the
 /// directories are compared canonicalized when they exist (so a symlinked or
 /// relative spelling matches), the file names as they are.
@@ -1807,6 +1878,54 @@ mod tests {
     #[cfg(target_os = "linux")]
     use ah_process_output::ReliableOutput;
     use std::io::Write;
+
+    /// The ACP wrapper's daemon is both coordinates or none: a lone or empty
+    /// one leaves the wrapper on its own discovery rather than pairing the
+    /// launch's PID file with a default control socket.
+    #[test]
+    fn acp_client_daemon_needs_both_coordinates() {
+        let vars = |pairs: &'static [(&'static str, &'static str)]| {
+            move |name: &str| {
+                pairs
+                    .iter()
+                    .find(|(key, _)| *key == name)
+                    .map(|(_, value)| std::ffi::OsString::from(value))
+            }
+        };
+        assert_eq!(
+            AcpClientDaemon::from_vars(vars(&[
+                (ACP_CLIENT_DAEMON_PID_FILE_ENV, "/t/ah-home/server.pid"),
+                (
+                    ACP_CLIENT_DAEMON_CONTROL_SOCK_ENV,
+                    "/t/ah-home/control.sock"
+                ),
+            ])),
+            Some(AcpClientDaemon {
+                pid_file: "/t/ah-home/server.pid".into(),
+                control_sock: "/t/ah-home/control.sock".into(),
+            })
+        );
+        assert_eq!(
+            AcpClientDaemon::from_vars(vars(&[(
+                ACP_CLIENT_DAEMON_PID_FILE_ENV,
+                "/t/ah-home/server.pid"
+            )])),
+            None
+        );
+        assert_eq!(
+            AcpClientDaemon::from_vars(vars(&[
+                (ACP_CLIENT_DAEMON_PID_FILE_ENV, "/t/ah-home/server.pid"),
+                (ACP_CLIENT_DAEMON_CONTROL_SOCK_ENV, ""),
+            ])),
+            None
+        );
+        let daemon = AcpClientDaemon {
+            pid_file: "/p".into(),
+            control_sock: "/c".into(),
+        };
+        let pairs: Vec<&str> = daemon.env_pairs().iter().map(|(key, _)| *key).collect();
+        assert_eq!(pairs, AcpClientDaemon::ENV_KEYS);
+    }
 
     /// A session id is one file name in the runners directory whatever it
     /// holds, and the agent file sits beside its manifest.

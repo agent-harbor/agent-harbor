@@ -25,6 +25,7 @@
  */
 
 import _Ajv2020, { type ValidateFunction } from 'ajv/dist/2020.js';
+import { RE2JS } from 're2js';
 
 // Same interop correction as `protocol.ts`: the default import is the module
 // namespace under NodeNext; the runtime value is the constructor.
@@ -75,6 +76,44 @@ export interface ResolvedPluginOptions {
 // Value checks
 // ---------------------------------------------------------------------------
 
+/**
+ * The regular-expression engine Ajv runs a schema's `pattern` (and
+ * `patternProperties`, `propertyNames.pattern`) with: RE2JS, a linear-time
+ * engine (a JavaScript port of RE2; https://github.com/le0pard/re2js), instead
+ * of the backtracking `RegExp`.
+ *
+ * Why: a `json` option's schema is written by the plugin author, and the host
+ * runs it here, on its main thread, over values a tenant writes
+ * (`extensions.<name>.options.<key>`). With `RegExp`, a pattern such as
+ * `^(a+)+$` takes exponential time on `aaaa…!`, so one tenant could stall the
+ * host for every tenant. RE2 matches in time linear in the value, whatever the
+ * pattern; it has no backreferences or lookaround, so a pattern that needs them
+ * does not compile, and the declaration is refused at install (`planInstall`
+ * runs {@link validateOptionDecls}), exactly as the Rust install check refuses
+ * a pattern the linear-time `regex` crate cannot compile
+ * (`crates/ah-plugin-protocol/src/plugin_options.rs`, `check_schema_patterns`).
+ * Ajv's `code.regExp` option is the documented hook for this
+ * (https://ajv.js.org/options.html#code-regexp). A JSON Schema `pattern` is an
+ * unanchored search (https://json-schema.org/draft/2020-12/json-schema-validation#section-6.3.3),
+ * which is what `RE2JS.test` does; `translateRegExp` maps the ECMA-262 spellings
+ * RE2 lacks (such as `\/`) onto RE2 syntax.
+ */
+export function linearRegExp(
+  pattern: string,
+  flags: string,
+): { test(input: string): boolean; toString(): string } {
+  const re = RE2JS.compile(RE2JS.translateRegExp(pattern));
+  return {
+    test: (input: string) => re.test(input),
+    // Ajv keys its compiled patterns by `toString()` (as it would a `RegExp`'s
+    // `/source/flags`), so each pattern needs its own; a shared
+    // `[object Object]` would make every pattern of a schema the first one.
+    toString: () => `/${pattern}/${flags}`,
+  };
+}
+// Ajv emits this name only in standalone code, which the host never generates.
+linearRegExp.code = 'linearRegExp';
+
 /** Compiled `json` schemas, by schema object identity. */
 const compiled = new WeakMap<object, ValidateFunction>();
 
@@ -85,10 +124,11 @@ const compiled = new WeakMap<object, ValidateFunction>();
  * schema's `$id`, so a second manifest object declaring the same `$id` (the
  * same plugin parsed again for another tenant, or another plugin) would fail
  * to compile ("already exists"), and one plugin's schema could `$ref` into
- * another's.
+ * another's. Patterns run on {@link linearRegExp}.
  */
 function schemaValidator(schema: unknown): ValidateFunction {
-  const fresh = () => new Ajv2020({ strict: false, allErrors: false });
+  const fresh = () =>
+    new Ajv2020({ strict: false, allErrors: false, code: { regExp: linearRegExp } });
   if (typeof schema === 'boolean') return fresh().compile(schema);
   if (!schema || typeof schema !== 'object') throw new Error('a schema is an object or a boolean');
   let fn = compiled.get(schema);

@@ -7,12 +7,15 @@
 //! filesystem clients. It acts as a library that can be embedded in executables or
 //! used as a standalone daemon.
 
+pub mod bound_scope;
 pub mod daemon;
 pub mod handshake;
 #[cfg(target_os = "macos")]
 pub mod macos;
 #[cfg(windows)]
 pub mod named_pipe;
+#[cfg(unix)]
+pub mod peer_credentials;
 pub mod profiler;
 pub mod shared_opens;
 pub mod watch_service;

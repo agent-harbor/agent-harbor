@@ -116,13 +116,13 @@ pass
 release_set() {
   local d="$1"
   mkdir -p "$d"
-  for f in agent-harbor_0.6.17-1_amd64.deb agent-harbor-cli_0.6.17-1_amd64.deb \
+  for f in agent-harbor_0.6.17-1_amd64.deb \
     agent-harbor-ai-tools_0.6.17-1_amd64.deb agent-harbor-fs_0.6.17-1_amd64.deb \
     agent-harbor-gui_0.6.17_amd64.deb \
     agent-harbor-0.6.17-1.x86_64.rpm agent-harbor-fs-0.6.17-1.x86_64.rpm \
     agent-harbor-gui-0.6.17.x86_64.rpm \
     agent-harbor_0.6.17-r1_x86_64.apk agent-harbor-fs_0.6.17-r1_x86_64.apk \
-    agent-harbor-0.6.17-1-x86_64.pkg.tar.zst agent-harbor-cli-0.6.17-1-x86_64.pkg.tar.zst; do
+    agent-harbor-0.6.17-1-x86_64.pkg.tar.zst agent-harbor-fs-0.6.17-1-x86_64.pkg.tar.zst; do
     : >"${d}/${f}"
   done
 }
@@ -215,6 +215,16 @@ first_build = job.find("just build-apt-repo")
 assert gate != -1, "build-and-upload-repos does not run the version gate"
 assert first_build != -1 and gate < first_build, "the version gate must run before the APT repository is built"
 assert '"${RELEASE_VERSION}"' in job[gate:gate + 200], "the gate must be given the resolved release version"
+# The package-name guard (BPP-M2p, PKG-AREQ10) runs after the version gate
+# and before every build-*-repo step. It is one step with no `if:`, so it runs
+# on the build input and on a republish's input alike.
+names_guard = job.find("just check-repo-package-names dist/packages")
+assert names_guard != -1, "build-and-upload-repos does not run the package-name guard"
+assert gate < names_guard, "the package-name guard must run after the version gate"
+for build_step in re.findall(r"just (build-[a-z-]+-repo[a-z-]*) ", job):
+    assert names_guard < job.find(f"just {build_step} "), f"the package-name guard must run before {build_step}"
+guard_step = job[job.rfind("      - name:", 0, names_guard):names_guard]
+assert "\n        if:" not in guard_step, "the package-name guard must run on both the build and the republish path"
 # The index pages and the gate use the resolved version, not the ref name.
 assert "GITHUB_REF_NAME#v" not in job, "the job must use the resolved release version in every step"
 
@@ -224,8 +234,31 @@ check = block(r"^  release-ref-check:$", r"^  [a-z0-9-]+:$")
 assert "if: ${{ inputs.republish_tag == '' }}" in check, "release-ref-check must be skipped when republishing"
 assert "republish_tag != ''" in job.split("steps:")[0], "the repository job must run when republishing"
 assert "gh release download" in job and "--pattern" in job, "republish must download the release's package files"
+# BPP-M2p (PKG-AREQ10): the repositories carry only the nFPM packages, so the
+# job downloads no Electron artifact (electron-builder's .deb and .rpm, also
+# named agent-harbor, put two agent-harbor 0.6.17 x86_64 packages in v0.6.17's
+# YUM repository), and the republish patterns match no electron-builder name
+# while matching every nFPM one.
+assert "name: electron-linux-" not in job, "build-and-upload-repos must not download an Electron artifact"
+import fnmatch
+patterns = [p.replace("${RELEASE_VERSION}", "0.6.17") for p in re.findall(r'--pattern "([^"]+)"', job)]
+assert patterns, "no republish pattern"
+for electron_builder in ("agent-harbor-gui_0.6.17_amd64.deb", "agent-harbor-gui-0.6.17.x86_64.rpm",
+                         "agent-harbor-gui_0.6.17_arm64.deb", "agent-harbor-gui-0.6.17.aarch64.rpm",
+                         "agent-harbor_0.6.17_amd64.deb", "agent-harbor-0.6.17.x86_64.rpm",
+                         "Agent Harbor-0.6.17.AppImage"):
+    matched = [p for p in patterns if fnmatch.fnmatchcase(electron_builder, p)]
+    assert not matched, f"the republish patterns {matched} match electron-builder's {electron_builder}"
+for name in ("agent-harbor", "agent-harbor-fs", "agent-harbor-ai-tools"):
+    for nfpm in (f"{name}_0.6.17-1_amd64.deb", f"{name}-0.6.17-1.x86_64.rpm", f"{name}_0.6.17-r1_x86_64.apk",
+                 f"{name}-0.6.17-1-x86_64.pkg.tar.zst"):
+        assert any(fnmatch.fnmatchcase(nfpm, p) for p in patterns), f"no republish pattern matches {nfpm}"
+# Nothing in the workflow builds, checks, uploads or installs the retired
+# agent-harbor-cli (comments may still name it).
+code_lines = [l for l in text.splitlines() if not l.lstrip().startswith("#")]
+assert not [l for l in code_lines if "agent-harbor-cli" in l], "release.yml still names agent-harbor-cli"
 # Each artifact download is skipped when republishing.
-for artifact in ("linux-repo-packages", "electron-linux-x64", "electron-linux-arm64"):
+for artifact in ("linux-repo-packages",):
     m = re.search(r"      - name: [^\n]*\n((?:        [^\n]*\n)*?)        uses: actions/download-artifact@v4\n        with:\n          name: " + artifact, job)
     assert m, f"no download step for {artifact}"
     assert "inputs.republish_tag == ''" in m.group(1), f"{artifact} download must be skipped when republishing"
@@ -336,6 +369,55 @@ assert sum("-not -name '*-nix[_-]*'" in l for l in code) == 2, "the deb and rpm 
 PY
 pass
 
+# --- 3b. the Linux arm64 jobs are required again -------------------------
+# They were best-effort while every Linux arm64 job died in Yarn's fetch step
+# (issues/2026-10-08-linux-arm64-release-builds-fail-in-yarns-fetch-step.org,
+# "Consequence": "Restore them to the required set when this is closed").
+# Release dry run 44977765846 passed both. So a release publishes only when
+# both built: `publish` requires them, and so does the repository job, which
+# publishes the arm64 Electron .deb and .rpm and runs before `publish`, so
+# that a failed arm64 job cannot leave x64-only repositories behind a release
+# that never publishes. Windows arm64 stays best-effort: it still has no
+# aarch64 Rust standard library
+# (issues/2026-11-22-the-windows-arm64-release-job-has-no-aarch64-rust-standard-library.org).
+python3 - "$workflow" >"$log_file" 2>&1 <<'PY' || fail "the Linux arm64 jobs are not in the required set of publish and build-and-upload-repos"
+import re
+import sys
+
+text = open(sys.argv[1], encoding="utf-8").read()
+
+
+def header(name):
+    m = re.search(r"^  " + re.escape(name) + r":\n(.*?)^    steps:$", text, re.M | re.S)
+    assert m, f"missing job {name}"
+    return m.group(1)
+
+
+def key(h, k):
+    m = re.search(r"^    " + k + r":(.*?)(?=^    [a-z-]+:|\Z)", h, re.M | re.S)
+    return m.group(1) if m else ""
+
+
+required_linux_arm64 = {
+    "publish": ("build-portable-linux-aarch64", "build-electron-linux-arm64"),
+    "build-and-upload-repos": ("build-electron-linux-arm64",),
+}
+for job, jobs in required_linux_arm64.items():
+    h = header(job)
+    needs = re.findall(r"[a-z0-9-]+", key(h, "needs"))
+    condition = key(h, "if")
+    required = set(re.findall(r"needs\.([a-z0-9-]+)\.result == 'success'", condition))
+    for needed in jobs:
+        assert needed in needs, f"{job} must need {needed} (needs: {needs})"
+        assert needed in required, f"{job} must require {needed} to succeed (requires: {sorted(required)})"
+    assert "build-windows-arm64" not in required, f"{job} must not require Windows arm64 yet"
+# Vacuity guard: the x64 jobs are still required where they were.
+assert {"build-linux", "build-electron-linux-x64", "build-macos", "build-windows-x64",
+        "build-and-upload-repos"} <= set(re.findall(r"needs\.([a-z0-9-]+)\.result == 'success'",
+                                                    key(header("publish"), "if")))
+PY
+pass
+
 # --- 4. Installing from every built repository runs ah and oq ---------------
 helper="${root}/scripts/lib/verify-installed-cli.sh"
 [ -f "$helper" ] || fail "scripts/lib/verify-installed-cli.sh is missing: no release step checks oq or which package owns /usr/bin/ah"
@@ -382,8 +464,8 @@ run_helper() {
 }
 
 for pm in dpkg rpm pacman apk; do
+  # agent-harbor from all four (BPP-M2p: agent-harbor-cli is retired).
   pkg=agent-harbor
-  case "$pm" in pacman | apk) pkg=agent-harbor-cli ;; esac
   run_helper "$pm" "$pkg" || fail "${pm}: the helper refused a correct ${pkg} install"
   grep -q "ah --version: ah 0.6.17" "$log_file" || fail "${pm}: the helper did not run ah --version"
   grep -q "oq --version: oq 0.6.17" "$log_file" || fail "${pm}: the helper did not run oq --version"
@@ -440,19 +522,18 @@ for spec in "verify-apt-repo.sh|verify_installed_cli dpkg agent-harbor" \
   if grep -q 'VERSION_OUTPUT=.*ah --version' "$script"; then fail "${spec%%|*} still checks ah --version by itself"; fi
   pass
 done
-# The Arch and Alpine scripts install exactly the package they are given:
-# never both agent-harbor and agent-harbor-cli (they own the same files), and
-# no fallback from one to the other.
+# The Arch and Alpine scripts install exactly the package they are given, and
+# no fallback from one to another.
 for s in verify-arch-repo.sh verify-alpine-repo.sh; do
   script="${root}/scripts/${s}"
   "$script" --help >"$log_file" 2>&1 || fail "${s} --help failed"
   grep -q -- "--package" "$log_file" || fail "${s} --help does not document --package"
   if "$script" --package >"$log_file" 2>&1; then fail "${s} accepted --package without a value"; fi
-  if "$script" --package agent-harbor-cli "${work}/no-such-repo" >"$log_file" 2>&1; then
+  if "$script" --package agent-harbor "${work}/no-such-repo" >"$log_file" 2>&1; then
     fail "${s} accepted a missing repository directory"
   fi
   grep -q "does not exist" "$log_file" || fail "${s}: a missing repository was not named"
-  if grep -q "trying agent-harbor-cli" "$script"; then fail "${s} still falls back from agent-harbor to agent-harbor-cli"; fi
+  if grep -q "agent-harbor-cli" "$script"; then fail "${s} still names the retired agent-harbor-cli"; fi
   pass
 done
 
@@ -488,8 +569,8 @@ builds = {
 installs = {
     "apt": index("./scripts/verify-apt-repo.sh --skip-gui dist/apt-repo", "APT install"),
     "yum": index("./scripts/verify-yum-repo.sh --skip-gui dist/yum-repo", "YUM install"),
-    "arch": index("./scripts/verify-arch-repo.sh --skip-gui --package agent-harbor-cli dist/arch-repo", "Arch install"),
-    "apk": index("./scripts/verify-alpine-repo.sh --skip-gui --package agent-harbor-cli dist/apk-repo", "Alpine install"),
+    "arch": index("./scripts/verify-arch-repo.sh --skip-gui --package agent-harbor dist/arch-repo", "Arch install"),
+    "apk": index("./scripts/verify-alpine-repo.sh --skip-gui --package agent-harbor dist/apk-repo", "Alpine install"),
 }
 for k, v in installs.items():
     assert builds[k] < v < upload, f"{k}: the install must run after its repository is built and before the upload ({names})"
@@ -501,6 +582,16 @@ for k in ("arch", "apk"):
         f"{k}: the install step must say it trusts an unsigned repository until the 2026-11-12 signing issue is fixed"
     )
 PY
+pass
+
+# BPP-M2p: the release builds no agent-harbor-cli and no repository script
+# looks for it (specs/Packaging.md PKG-AREQ10).
+if grep -v '^ *#' "$workflow" | grep -q 'agent-harbor-cli\|bundle-[a-z]*-cli\b'; then
+  fail "release.yml still builds or installs agent-harbor-cli"
+fi
+for s in verify-apt-repo.sh verify-yum-repo.sh verify-arch-repo.sh verify-alpine-repo.sh; do
+  if grep -q "agent-harbor-cli" "${root}/scripts/${s}"; then fail "${s} still names agent-harbor-cli"; fi
+done
 pass
 
 printf 'ok: %s checks: Nix bundler packages are renamed and kept out of the APT/YUM input, the version gate refuses every stray package, republish runs only the repository and Homebrew staging jobs, and the release installs from all four repositories and runs ah and oq from the installed package\n' "$checks"

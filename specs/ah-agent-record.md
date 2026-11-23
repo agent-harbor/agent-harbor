@@ -463,7 +463,7 @@ the viewport to the agent's current terminal.
 ├──────────────────────────────────────────────────────────────────────────────────┤
 │ ░░░░░░░░░░░░░░░░ The agent session will be branched here ░░░░░░░░░░░░░░░░░░░░░ │
 ├──────────────────────────────────────────────────────────────────────────────────┤
-│ ⛨ 3 halts prevented • ◳ 5 changes recorded · 412 MB • $3.12            45% ctx │
+│ ? All shortcuts     opus-4 • $3.12 • 45% ctx • 3 halts • 5 changes · 412 MB      │
 ├──────────────────────────────────────────────────────────────────────────────────┤
 │ > Enter branching instructions here...                                         │
 │                                                                                │
@@ -635,9 +635,10 @@ to composite an overlay over an external multiplexer, and no overlay fallback.
 **Status bar:** the status bar (footer) is shared by the native view and the
 Agent Activity view and is specified in
 [Session-Viewer-Status-Bar.md](Session-Viewer-Status-Bar.md): its segments
-(prevented halts, recorded changes, cost, runway, `N% ctx`, the switch
-affordance, the leader caption), when each is shown, the drop order and the
-popups they open. `keys:show-recorded-changes` (default `Ctrl+Shift+S`) opens
+(the global shortcuts with the inbox bell, the indicators: model, cost,
+runway, `N% ctx`, prevented halts, recorded changes; the contextual shortcuts,
+the switch affordance and the leader caption), when each is shown, the drop
+order and the popups they open. `keys:show-recorded-changes` (default `Ctrl+Shift+S`) opens
 the recorded-changes management modal.
 
 - **Task Entry UI:** The instruction entry UI (task_entry) is a fixed-position box at
@@ -832,12 +833,18 @@ search field. While the palette is open:
 
 #### LRK-AREQ5: The status bar names the leader
 
-The native view's status bar always names the resolved leader
-(`Ctrl+6 to execute AH commands`), and clicking that caption enters leader
-mode. While leader mode is active the status bar lists the most prominent
+The native view's status bar always names the resolved leader in its
+rightmost item, `Ctrl+6 then key` (compact `Ctrl+6 …`), and clicking that
+caption enters leader mode. Each command in the row shows only its
+post-leader key before its label (`n New conversation`, `? All shortcuts`,
+`t Shell`); keys that need no leader are written whole
+(`Alt+] Next in inbox`). Clicking a label runs its command without the
+leader. While leader mode is active the status bar lists the most prominent
 followers instead. The bare-key hints of earlier versions (`F4 Switch to AH
 TUI`, `F10 Close session`) are not shown: their keys are followers now. The
-caption never pushes the session indicators off the row. The caption's forms,
+caption is shown while any leader command is shown and drops after all of
+them; shortcuts drop before the session indicators, by tier
+([SVSB-AREQ14](Session-Viewer-Status-Bar.md#svsb-areq14)). The caption's forms,
 its place, the leader-mode row and the drop order are in
 [Session-Viewer-Status-Bar.md](Session-Viewer-Status-Bar.md#leader-mode).
 
@@ -850,18 +857,20 @@ no switch affordance
 offers the switch, and the Agent Activity view's affordance flips back.
 Everything else in §6.0.2 holds.
 
-#### LRK-AREQ7: Inbox next/prev need no leader and are status-bar buttons
+#### LRK-AREQ7: Inbox next/prev need no leader; Next is a status-bar button
 
 `keys:inbox-next` (`Alt+]`) and `keys:inbox-prev` (`Alt+[`) are the one
 exception to LRK-AREQ1: while inbox navigation is available to the viewer
 (an inbox source is attached: the server's inbox order of
 [Inbox-Prioritization.md](Inbox-Prioritization.md)), they act without the
-leader, and the status bar shows the inbox segment `‹ N ›` of
-[Agent-Activity-TUI-PRD.md → Inbox and Progress in the Status Line](Agent-Activity-TUI-PRD.md#inbox-and-progress-in-the-status-line),
-whose `‹` and `›` are click targets that do what the keys do (placed per
-[Session-Viewer-Status-Bar.md](Session-Viewer-Status-Bar.md#segments)). While
+leader, and the status bar's left group shows the bell with its count
+(`🔔 N`) and `Alt+] Next in inbox` of
+[Agent-Activity-TUI-PRD.md → Inbox and Progress in the Status Line](Agent-Activity-TUI-PRD.md#inbox-and-progress-in-the-status-line);
+a click on `Next in inbox` does what `Alt+]` does, and Prev has no button
+(placed per [Session-Viewer-Status-Bar.md](Session-Viewer-Status-Bar.md#segments),
+SVSB-AREQ14). While
 no inbox source is attached (a session with no server inbox, and every session
-until `ah inbox` ships) the segment is absent and `Alt+]`/`Alt+[` are the
+until `ah inbox` ships) the two widgets are absent and `Alt+]`/`Alt+[` are the
 agent's like any other key. They are listed in the palette while available.
 
 #### LRK-AREQ8: The mouse follows the agent's mouse tracking

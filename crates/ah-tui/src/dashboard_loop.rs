@@ -86,6 +86,19 @@ pub async fn run_dashboard(deps: TuiDependencies) -> Result<(), Box<dyn std::err
     if let Some(source) = deps.account_picker.clone() {
         view_model.set_account_picker_source(source);
     }
+    // M11: targets the daemon sends this dashboard as the user's primary one
+    // (`agent-harbor://…?surface=tui`). They arrive on a tokio channel and
+    // enter the loop as messages, like every other asynchronous result.
+    if let Some(mut targets) = deps.open_targets {
+        let tx = tx_ui.clone();
+        tokio::spawn(async move {
+            while let Some(target) = targets.recv().await {
+                if tx.send(ViewModelMsg::OpenTarget(target)).is_err() {
+                    return;
+                }
+            }
+        });
+    }
 
     // Start background loading of workspace data
     view_model.start_background_loading();

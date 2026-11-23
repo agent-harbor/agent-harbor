@@ -5,6 +5,7 @@
 //! Health check commands
 
 pub(crate) mod agents;
+mod automation_host_check;
 mod browser_profiles;
 mod caches;
 pub(crate) use agent_browser_profiles_utils::cookie_check;

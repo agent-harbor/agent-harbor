@@ -434,6 +434,43 @@ fn msi_winfsp_hook_checks_for_winfsp() {
 }
 
 #[test]
+fn msi_hook_puts_the_cli_on_the_user_path() {
+    // IS-M11, WQ8 (Approved by Zahary Karadjov, 2026-11-21): the MSI, not the
+    // install script, adds `<install dir>\resources\cli` (where `ah.exe` is
+    // installed, see `electron_builder_yml_declares_all_required_windows_binaries`)
+    // to the user's Path, and uninstall removes it. The hook's behaviour on a
+    // generated project.wxs is tests/msi_user_path_hook_test.py's; this locks
+    // the contract into the source the MSI build reads.
+    let content = read(
+        &workspace_root()
+            .join("electron-app")
+            .join("build-resources")
+            .join("msiWinFsp.cjs"),
+    );
+    for needle in [
+        "<Environment",
+        "Name=\"PATH\"",
+        "Value=\"[APPLICATIONFOLDER]resources\\\\cli\"",
+        "Part=\"last\"",
+        "System=\"no\"",
+        "Permanent=\"no\"",
+        "Root=\"HKCU\"",
+        "<ComponentRef Id=",
+        "Id=\"ProductFeature\"",
+    ] {
+        assert!(
+            content.contains(needle),
+            "msiWinFsp.cjs lacks `{needle}`: the MSI must append its CLI directory to the \
+             per-user PATH, removed on uninstall, through a component ProductFeature installs"
+        );
+    }
+    assert!(
+        !content.contains("System=\"yes\""),
+        "msiWinFsp.cjs must not write the machine PATH: the MSI installs per user"
+    );
+}
+
+#[test]
 fn electron_builder_yml_wires_msi_winfsp_hook() {
     // The MSI WinFsp check only runs if electron-builder is told to invoke
     // the hook. `msiProjectCreated` is a top-level electron-builder config

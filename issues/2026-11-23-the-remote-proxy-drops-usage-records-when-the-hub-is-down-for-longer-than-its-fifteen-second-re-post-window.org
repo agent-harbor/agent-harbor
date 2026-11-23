@@ -1,0 +1,84 @@
+#+TITLE: The remote proxy drops usage records when the hub is down for longer than its fifteen-second re-post window
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-23
+  :observed_in: the remote proxy on macbook-2012 (pin 24 with the SDS3 hot fix 509ae3ebca, started 2026-11-22 22:38:13 EET), against the fleet hub during its 22:38–22:44 outage
+  :area: crates/llm-api-proxy/src/remote/usage_feed.rs (RetryPolicy, post_batch, log_dropped, USAGE_QUEUE_CAPACITY)
+  :spec: specs/LLM-Request-Capture.md LRC-AREQ1; specs/REST-Service/API.md POST /api/v1/llm-proxy/usage ("Re-posts")
+  :reported_by: proxy-age-mgr, at the request of agent-upgrades
+  :END:
+
+* Observed
+
+  On 2026-11-22, a switch of macbook-2012 at 22:38 restarted the remote proxy
+  and the fleet hub. The hub's =refuse-stale-import= ExecStartPre then kept
+  it from starting until 22:44:26 (that check's defect is reported
+  separately, by the deploy lane, to dev-infra). The proxy stayed up and kept serving signed-in requests the whole
+  time. Every usage post to the hub failed with
+
+  #+begin_example
+  posting usage records to the server failed error="post usage records to the Agent Harbor server: error sending request for url (http://127.0.0.1:39030/api/v1/llm-proxy/usage): client error (Connect): tcp connect error: Connection refused (os error 111)" count=1 attempt=1
+  #+end_example
+
+  After its fifth post, about 15 s later, the proxy gave up on each batch:
+
+  #+begin_example
+  gave up posting a batch of usage records; its records are dropped unless the server took a post it did not answer records=1 notices=0 attempts=5 sessions=1 session_ids=8a8049b2-… last_error="… tcp connect error: Connection refused (os error 111)"
+  #+end_example
+
+  Between 22:38:36 and 22:44:21 it gave up on 24 batches with *395 usage
+  records* in all. The hub never saw these records. The live viewers,
+  recordings and daemons of those sessions are short of them, and so are the
+  account limit and cost figures for that window. The connection was
+  refused, so the hub certainly never took them.
+
+* Expected
+
+  LRC-AREQ1: "Each LLM request a session makes yields exactly one usage
+  record ... It reaches the live viewer, the =.ahr= and the local daemon
+  while the session runs, whichever proxy serves it." A hub restart or
+  outage of a few minutes is routine: a switch of the hub host, a rollback,
+  or pin 24's slow start. It must not lose records the proxy already holds.
+  The proxy should keep a batch it could not deliver and post it again once
+  the hub answers, with a bound on memory (and, ideally, on disk across a
+  proxy restart), not on time. The hub's de-duplication by =requestId=
+  already makes a late re-post safe.
+
+  REST-Service/API.md "Re-posts" currently specifies the behavior observed:
+  "at most five posts in all, 1, 2, 4 and 8 s apart". The spec has to change
+  together with the code.
+
+* Evidence
+
+  - =RetryPolicy::default()= in =usage_feed.rs=: =attempts: 5=,
+    =first_backoff: 1 s=, =max_backoff: 8 s=. After the fifth post,
+    =post_batch= calls =log_dropped= and the batch is gone. Nothing keeps it
+    for a later post (5bc81be96d, M2c).
+  - A refused connection fails at once, so five posts span about 15 s. A post
+    that times out takes up to 10 s each (=DEFAULT_SERVER_TIMEOUT=), so even
+    then the window is about 65 s.
+  - The forwarder posts one batch at a time, and the queue in front of it
+    (=USAGE_QUEUE_CAPACITY= 4096 items) has room for many minutes of records
+    at the fleet's rate. Memory is not what forces the drop; the retry
+    policy is.
+  - Journal: =journalctl -u agent-harbor-llm-proxy --since "2026-11-22
+    22:38:13" --until "2026-11-22 22:45"= on macbook-2012. It shows 24
+    =gave up posting= lines, the first at 22:38:36 and the last at 22:44:21,
+    summing to =records=395=. Token introspection recovered at 22:44:27
+    ("the Agent Harbor server answers device token introspection again").
+
+* Possible direction (not decided)
+
+  - While the hub refuses connections, or keeps failing, hold undelivered
+    batches in a bounded backlog: by count or bytes, dropping the oldest
+    first and logging what it drops. Resume posting with a capped backoff
+    (e.g. 30 s) once a probe succeeds. The bound is the backlog's size, not
+    the number of posts.
+  - Optionally spill that backlog to =--state-dir= so a proxy restart during
+    a hub outage loses nothing (on 2026-11-22 the proxy restarted at the
+    outage's start).
+  - Regression test: a poster that refuses connections for longer than the
+    current re-post window (e.g. 2 min of virtual time), then accepts. Every
+    record is delivered exactly once, and nothing is logged as dropped.

@@ -1,0 +1,61 @@
+#+TITLE: ah sets environment variables after its runtime started its worker threads
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-18
+  :observed_in: agent-harbor @ b5e2eb4fc6
+  :area: =crates/ah-cli/src/main.rs= (=async_main=)
+  :END:
+
+Found while placing a removal of the server's secrets from its own environment,
+which has to run while the process has one thread.
+
+* Observed
+=async_main= in =crates/ah-cli/src/main.rs= calls =std::env::set_var= four times, each
+under a =SAFETY= comment saying the process is single-threaded:
+
+- =AH_API_BASE_URL= (about line 386: "single-threaded startup, before any subsystem
+  spawns threads that read the environment");
+- =AH_STATIC_SYSCALL_INTERCEPTION_METHOD= (about line 496: "single-threaded startup,
+  before any agent/proxy launch");
+- =AH_SUDO_CONFIG_JSON= and =AH_NET_CONFIG_JSON= (about lines 877 and 886: "this
+  process is single-threaded at dispatch time").
+
+It is not. =main= runs =async_main= as =runtime.block_on(async_main())= on a runtime
+built with =tokio::runtime::Builder::new_multi_thread()=, inside
+=ah_core::async_entrypoint::run_on_entrypoint_stack=, a thread of its own. Tokio starts
+the multi-thread scheduler's worker threads when the runtime is built, before
+=block_on=: tokio 1.52.3 (the version =Cargo.lock= pins), =src/runtime/builder.rs=,
+=build_threaded_runtime= (line 1854) calls =launch.launch()= (line 1904), which spawns
+one blocking-pool thread per worker. So each =set_var= runs while the process has at
+least the main thread (waiting on the entrypoint thread), the entrypoint thread and
+every worker thread. Read from the sources; not measured with a thread listing.
+
+=std::env::set_var= is =unsafe= in Rust 2024 because a concurrent read of the
+environment from another thread (=getenv= in any library, Rust's own =env::var= takes
+a lock libc's =getenv= does not) is a data race on the =environ= array
+([[https://doc.rust-lang.org/std/env/fn.set_var.html][std::env::set_var]], "Safety").
+The worker threads are idle at that point, so no race is known to have happened; the
+stated reason for soundness is still wrong, and a future change that starts work on
+the runtime before these lines (a background task spawned during configuration
+loading, a logging thread) would make the race real.
+
+* Expected
+Each =set_var= runs while the process has one thread, as its =SAFETY= comment says, or
+the value reaches its reader another way than the process environment (the launch
+paths read =AH_SUDO_CONFIG_JSON= and =AH_NET_CONFIG_JSON= from it to avoid "threading
+config through the large AgentStartArgs::run signature"). The four comments state
+what is true.
+
+* Not a dependency of the secrets removal
+A removal of the server's secrets at start-up (the design option in
+=issues/2026-10-31-other-spawns-still-inherit-the-servers-secrets.org=) runs in =main=
+before the runtime is built, next
+to =launch_secrets::take_at_process_start=, and checks the thread count itself
+(=/proc/self/task=) before removing anything, so it does not rely on these lines.
+
+* Related
+- =crates/ah-proc-contain/src/launch_secrets.rs= =take_at_process_start= (the pattern
+  that does run with one thread).
+- =issues/2026-10-31-other-spawns-still-inherit-the-servers-secrets.org=.

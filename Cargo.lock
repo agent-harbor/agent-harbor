@@ -1393,13 +1393,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ah-bundled-oq"
-version = "0.6.17"
-dependencies = [
- "org-query-cli",
-]
-
-[[package]]
 name = "ah-cache-algebra"
 version = "0.6.17"
 dependencies = [
@@ -2025,6 +2018,7 @@ dependencies = [
  "ah-execution-profiles",
  "ah-fs-snapshots-traits",
  "ah-ipc",
+ "ah-link-surface",
  "ah-llm-cost",
  "ah-local-db",
  "ah-proc-contain",
@@ -3059,6 +3053,7 @@ dependencies = [
  "ah-llm-cost",
  "ah-process-output",
  "ah-recorder",
+ "ah-recovery-capability",
  "ah-rest-api-contract",
  "ah-vault",
  "ah-vault-crypto",
@@ -3414,12 +3409,15 @@ name = "ah-named-starting-points"
 version = "0.6.17"
 dependencies = [
  "ah-cache-algebra",
+ "ah-cloud-bootstrap",
+ "ah-cloud-vm",
  "ah-config-types",
  "ah-domain-types",
  "ah-process-output",
  "ah-project-materializer",
  "ah-rest-api-contract",
  "ah-session-view",
+ "ah-vm",
  "hex",
  "jsonschema 0.29.1",
  "nix 0.30.1",
@@ -3642,6 +3640,7 @@ dependencies = [
  "hmac",
  "jsonschema 0.29.1",
  "ratatui 0.29.0",
+ "regex",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -3993,6 +3992,7 @@ dependencies = [
  "tokio",
  "tracing",
  "url",
+ "uuid",
 ]
 
 [[package]]
@@ -4000,14 +4000,21 @@ name = "ah-reprobuild-cache"
 version = "0.6.17"
 dependencies = [
  "ah-cache-algebra",
+ "ah-cloud-bootstrap",
+ "ah-cloud-vm",
  "ah-domain-types",
  "ah-named-starting-points",
  "ah-process-output",
  "ah-reprobuild-materializer",
+ "ah-vm",
+ "base64 0.22.1",
+ "chrono",
  "clap",
  "serde",
  "serde_json",
+ "serde_yaml",
  "tempfile",
+ "url",
 ]
 
 [[package]]
@@ -4647,6 +4654,7 @@ dependencies = [
  "axum 0.7.9",
  "base64 0.22.1",
  "chrono",
+ "config-core",
  "dirs 5.0.1",
  "fs2",
  "futures-util",
@@ -4688,6 +4696,7 @@ dependencies = [
  "gethostname 0.5.0",
  "orgize",
  "proc-macro2",
+ "proptest",
  "regex",
  "rowan 0.15.18",
  "serde",
@@ -15119,16 +15128,6 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.18",
  "toml 0.9.12+spec-1.1.0",
-]
-
-[[package]]
-name = "org-query-cli"
-version = "0.1.0"
-source = "git+https://github.com/agent-harbor/oq.git?rev=e6c2c57710ef913763614c1070a932de73ea91ab#e6c2c57710ef913763614c1070a932de73ea91ab"
-dependencies = [
- "org-query",
- "serde_json",
- "tempfile",
 ]
 
 [[package]]

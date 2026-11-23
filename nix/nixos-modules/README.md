@@ -119,12 +119,69 @@ labelled `ah-data`). `nix/ah-oss-hub-images.nix` exposes it:
 ```bash
 # x86_64-linux host: the x86_64 UEFI qcow2 image; an aarch64-linux host builds the arm64 one
 nix build .#ah-oss-hub-image
-# the PostgreSQL profile, or another architecture given a builder for it
-nix build .#ah-oss-hub-image-postgresql
+# another architecture, given a builder for it
 nix build .#nixosConfigurations.ah-oss-hub-aarch64-linux.config.system.build.image
-# evaluation-only check of all four configurations
+# evaluation-only check of the configurations
 nix eval --raw .#checks.x86_64-linux.ah-oss-hub-appliance-eval-test.EVAL_PROBLEMS
 ```
+
+#### Runtime TLS and database selection (specified; stage 2 of the selector implemented)
+
+_Amended 2026-11-21 (decision A):_ there is one image per architecture. The
+earlier `ah-oss-hub-postgresql-<system>` configurations and
+`ah-oss-hub-image-postgresql` packages are retired by the specification, so
+the build commands above name only the default image. The TLS mode and the
+database are not fixed when the image is built. A first-boot unit of the hub
+module reads `/etc/ah/hub-launcher.env`, which cloud-init writes from the
+launcher document, and chooses at boot:
+
+- the TLS mode: `AH_TLS_MODE` (`auto`, `acme`, `internal-ca` or `custom`) with
+  `AH_PUBLIC_DOMAIN`, `AH_ACME_EMAIL`, `AH_TLS_CUSTOM_CERT_FILE` and
+  `AH_TLS_CUSTOM_KEY_FILE`. With `auto` the precedence is the module's: an
+  operator certificate, else a public domain (ACME), else the internal CA.
+  `AH_TLS_SANS` stays in `/etc/ah/hub-tls.env` and is not part of the choice;
+- the database: `AH_DATABASE_BACKEND` (`sqlite`, the default when the key is
+  absent, or `postgresql`).
+
+The unit runs once the volume at `/var/lib/ah` is mounted and before nginx,
+the ACME and certificate units, PostgreSQL, the first-boot token unit, the hub
+and the bootstrap-payload consumer, all of which require it. It records the
+result on the volume, and every later boot applies the record: a reboot never
+changes the choice, and a changed env file is ignored with a logged warning
+that `ah server status` also shows. An invalid or contradictory file (ACME
+without a domain or email, custom mode with a missing or mismatched
+certificate or key, an unknown value or key, a missing file, or a volume that
+holds the other database's data) makes the unit fail closed with a message that
+names the key: nothing listens, the hub does not start, and there is no
+fallback to a weaker mode. The options `tls.mode` and `database.backend` still
+configure a hub in your own NixOS configuration at build time, as described
+below; only the appliance image selects at runtime. The contract is
+`specs/One-Click-Cloud-Launchers.md`, section "Runtime Selection of TLS Mode
+and Database (Appliance Image)".
+
+**What exists so far (stage 2).** The selection logic is the hidden command
+`ah server hub-select`. The hub module has the option
+`services.agent-harbor.fleet-hub.runtimeSelection.enable` (default `false`: a
+hub you configure yourself is unchanged, and so are the module's own tests);
+the appliance turns it on. Enabled, the module adds `ah-hub-selection.service`
+(a root oneshot, ordered after the volume mount and cloud-init's config stage,
+with its message on the journal and the serial console) and gates the units
+that depend on the choice: each requires and follows it and runs only when the
+selector left the marker of the choice it implements under
+`/run/ah-hub/selection/` (`ConditionPathExists=`). Gated so far: the internal
+CA and its renewal timer, the SQLite snapshot service and timer, nginx, the
+first-boot token unit and the hub (which also reads `hub.env` from there), plus
+the payload consumer and the gateway-environment unit in the appliance. Only
+the internal CA and SQLite are implemented: a launcher document that selects
+ACME, a custom certificate or PostgreSQL makes the selection unit fail after
+the selector has run, and nothing starts (those modes are later stages), and
+with `runtimeSelection.enable` the module refuses to evaluate unless it is
+configured for the internal CA and SQLite. A refused selection leaves sshd and
+cloud-init running; the hub, nginx, the certificate and token units and the
+payload consumer do not start, nothing listens on 80, 443 or 9443, and the
+message is `journalctl -u ah-hub-selection`. The build-time PostgreSQL profile
+configuration keeps the old build-time path (it sets the option to `false`)
+until a later stage retires it.
 
 ## Quick Start
 

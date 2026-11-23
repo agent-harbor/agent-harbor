@@ -1885,6 +1885,7 @@ fn vm_launch_spec_for_stop(vm_name: &str) -> VmLaunchSpec {
         runtime_env: std::collections::BTreeMap::new(),
         session_id: None,
         session_deadline_unix: None,
+        fs_snapshots: None,
     }
 }
 

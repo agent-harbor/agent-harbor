@@ -32,7 +32,7 @@ import { HistorySearch } from '../task-details/HistorySearch';
 import { ProgressDot, progressDotTone, type ProgressDotTone } from '../task-details/ProgressDot';
 import { TaskProgressViewer } from '../task-details/TaskProgressViewer';
 import { SIGN_IN_COMMAND } from '../../lib/chat-history-access';
-import { formatLastActivity } from '../../lib/chat-history-time';
+import { formatRelativeAge } from '../../lib/chat-history-time';
 import { Present } from '../../lib/Present';
 import type {
   CampaignNode,
@@ -40,6 +40,7 @@ import type {
   InitiativeNode,
   SessionNode,
 } from '../../pages/home/home-tree';
+import { latestActivity } from '../../pages/home/home-tree';
 import type { ChatHistorySessionItemDto } from '../../pages/task-details/history-types';
 import type { WorkspaceSidebarVM } from './workspace-sidebar-vm';
 import { countSessions, forestHas, initiativeSessions, sessionsProgress } from './workspace-tree';
@@ -280,6 +281,8 @@ function SessionRow(props: {
   node: SessionNode;
   depth: number;
   vm: WorkspaceSidebarVM;
+  /** A History row: it ends with its last activity's relative date (`3d`, `2w`). */
+  history?: boolean;
 }): JSX.Element {
   const vm = props.vm;
   const count = () => countSessions(props.node.children);
@@ -332,13 +335,18 @@ function SessionRow(props: {
           </Show>
         }
         trailing={
-          <Show when={count() > 1}>
-            <SubSessionCount
-              count={count()}
-              open={vm.isExpanded(props.node.id)}
-              onToggle={() => vm.toggleExpanded(props.node.id)}
-            />
-          </Show>
+          <>
+            <Show when={count() > 1}>
+              <SubSessionCount
+                count={count()}
+                open={vm.isExpanded(props.node.id)}
+                onToggle={() => vm.toggleExpanded(props.node.id)}
+              />
+            </Show>
+            <Show when={props.history}>
+              <RelativeAge at={latestActivity([props.node])} vm={vm} />
+            </Show>
+          </>
         }
         onOpen={() => vm.openSession(props.node.id)}
       />
@@ -401,11 +409,17 @@ function SessionCardBlock(props: { node: SessionNode; vm: WorkspaceSidebarVM }):
 }
 
 /** A top-level session: its card when the sidebar shows cards, else its row. */
-function TopSession(props: { node: SessionNode; vm: WorkspaceSidebarVM }): JSX.Element {
+function TopSession(props: {
+  node: SessionNode;
+  vm: WorkspaceSidebarVM;
+  history?: boolean;
+}): JSX.Element {
   return (
     <Show
       when={props.vm.cards()}
-      fallback={<SessionRow node={props.node} depth={0} vm={props.vm} />}
+      fallback={
+        <SessionRow node={props.node} depth={0} vm={props.vm} history={props.history ?? false} />
+      }
     >
       <SessionCardBlock node={props.node} vm={props.vm} />
     </Show>
@@ -611,6 +625,28 @@ function InitiativeBlock(props: { node: InitiativeNode; vm: WorkspaceSidebarVM }
 const TAG_BUTTON =
   'relative z-10 cursor-pointer rounded hover:text-brand focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-brand/50';
 
+/**
+ * The relative date a History row ends with (`3d`, `2w`; operator,
+ * 2026-11-21), from its last activity; the full time is its tooltip. Nothing
+ * when the time is unknown.
+ */
+function RelativeAge(props: { at: string | null | undefined; vm: WorkspaceSidebarVM }) {
+  return (
+    <Present when={formatRelativeAge(props.at, props.vm.now())}>
+      {label => (
+        <time
+          class="flex-none font-mono text-[10px] text-muted"
+          dateTime={props.at ?? undefined}
+          title={`Last activity ${new Date(props.at ?? '').toLocaleString()}`}
+          data-testid="sidebar-row-age"
+        >
+          {label()}
+        </time>
+      )}
+    </Present>
+  );
+}
+
 /** A history entry the tree does not hold: a chat, or a coding session the history index found. */
 function HistoryEntryRow(props: { item: ChatHistorySessionItemDto; vm: WorkspaceSidebarVM }) {
   const chat = () => props.item.sessionKind === 'chat';
@@ -656,17 +692,7 @@ function HistoryEntryRow(props: { item: ChatHistorySessionItemDto; vm: Workspace
               </button>
             )}
           </Show>
-          <Present when={formatLastActivity(props.item.updatedAt)}>
-            {label => (
-              <time
-                class="flex-none font-mono text-[10px] text-muted"
-                dateTime={props.item.updatedAt}
-                title={`Last activity ${new Date(props.item.updatedAt).toLocaleString()}`}
-              >
-                {label()}
-              </time>
-            )}
-          </Present>
+          <RelativeAge at={props.item.updatedAt} vm={props.vm} />
         </>
       }
       second={
@@ -940,7 +966,7 @@ export function WorkspaceSidebar(props: { vm: WorkspaceSidebarVM }): JSX.Element
                   {row => (
                     <Switch>
                       <Match when={row.kind === 'session' ? row.node : undefined}>
-                        {node => <TopSession node={node()} vm={vm} />}
+                        {node => <TopSession node={node()} vm={vm} history />}
                       </Match>
                       <Match when={row.kind === 'entry' ? row.item : undefined}>
                         {item => (

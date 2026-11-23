@@ -9993,6 +9993,156 @@ export interface WorkspaceOrgChartResponse {
 }
 
 // =============================================================================
+// Workspace index: the daemon's in-memory index of a hosted checkout's issues
+// and AREQ cards (specs/Agentic-Issue-Tracking.md § The Daemon's In-Memory
+// Index; `ah_rest_api_contract::workspace_index`)
+// =============================================================================
+
+/**
+ * An issue file's status: the first token of its `:status:` property when it
+ * is in the Issue-Files vocabulary, else `nonconforming`.
+ */
+export type WorkspaceIssueStatus =
+  | 'filed'
+  | 'provisional'
+  | 'open'
+  | 'in_progress'
+  | 'nonconforming';
+
+/** The statuses the selector counts as live issues, in lifecycle order. */
+export const LIVE_ISSUE_STATUSES: readonly WorkspaceIssueStatus[] = [
+  'filed',
+  'provisional',
+  'open',
+  'in_progress',
+];
+
+/**
+ * An AREQ card's status as one checkout computes it: the AREQ ledger's stage
+ * names (FM-AREQ42) up to `implemented`, from the card's status tag and the
+ * milestones that cite it, and the terminal ones.
+ */
+export type WorkspaceAreqStatus =
+  | 'proposed'
+  | 'approved'
+  | 'planned'
+  | 'implemented'
+  | 'rejected'
+  | 'superseded'
+  | 'withdrawn';
+
+/** The statuses the selector counts as outstanding AREQs. */
+export const OUTSTANDING_AREQ_STATUSES: readonly WorkspaceAreqStatus[] = [
+  'proposed',
+  'approved',
+  'planned',
+];
+
+/** `GET /api/v1/workspaces/{id}/index`. */
+export interface WorkspaceIndexSummary {
+  workspaceId: string;
+  /** Changes whenever any indexed file changed. */
+  revision: string;
+  computedAt: string;
+  issues: {
+    /** filed + provisional + open + in_progress. */
+    live: number;
+    /** Every `issues/*.org` file. */
+    total: number;
+    byStatus: Record<WorkspaceIssueStatus, number>;
+    /** `issues/*.md` files from before the org migration; not listed. */
+    legacyMarkdown: number;
+  };
+  areqs: {
+    /** proposed + approved + planned. */
+    outstanding: number;
+    total: number;
+    byStatus: Record<WorkspaceAreqStatus, number>;
+    /** Headings naming an AREQ at a level other than `###` (not cards). */
+    uncarded: number;
+  };
+}
+
+/** One `issues/*.org` file: its title and the drawer's required properties (Issue-Files.md). */
+export interface WorkspaceIssue {
+  /** The file stem, used in URLs. */
+  name: string;
+  /** `issues/<name>.org`. */
+  path: string;
+  /** `#+TITLE:`, or the name. */
+  title: string;
+  status: WorkspaceIssueStatus;
+  /** `:status:` as written; `null` when absent. */
+  statusText: string | null;
+  /** `:recorded:`, `YYYY-MM-DD`. */
+  recorded: string | null;
+  /** `:observed_in:`, `<repo> @ <short sha>`. */
+  observedIn: string | null;
+  /** `:area:`. */
+  area: string | null;
+}
+
+/** `GET /api/v1/workspaces/{id}/issues`. */
+export interface WorkspaceIssueList {
+  revision: string;
+  computedAt: string;
+  items: WorkspaceIssue[];
+  truncated: boolean;
+}
+
+/** `GET /api/v1/workspaces/{id}/issues/{name}`. */
+export interface WorkspaceIssueDetail extends WorkspaceIssue {
+  /** The file's org source; the client renders it. */
+  text: string;
+  truncated: boolean;
+}
+
+/** A milestone that cites an AREQ. */
+export interface WorkspaceAreqMilestone {
+  file: string;
+  id: string;
+  title: string;
+  /** The milestone's `:status:` as written. */
+  status: string;
+}
+
+/** One AREQ card: what its heading and body carry, and the milestones citing it. */
+export interface WorkspaceAreq {
+  id: string;
+  /** The heading text after the id, without the status tag. */
+  title: string;
+  specPath: string;
+  /** 1-based line of the card's heading. */
+  line: number;
+  status: WorkspaceAreqStatus;
+  /** The heading's `[status:…]` tag as written, or `null`. */
+  statusTag: string | null;
+  outstanding: boolean;
+  /** The card body, Markdown, without its heading; cards are short. */
+  text: string;
+  milestones: WorkspaceAreqMilestone[];
+}
+
+/** `GET /api/v1/workspaces/{id}/areqs`. */
+export interface WorkspaceAreqList {
+  revision: string;
+  computedAt: string;
+  items: WorkspaceAreq[];
+  truncated: boolean;
+}
+
+/** `GET /api/v1/workspaces/{id}/areqs/{areqId}`. */
+export interface WorkspaceAreqDetail extends WorkspaceAreq {
+  /** The spec section the card sits in. */
+  section: {
+    heading: string;
+    startLine: number;
+    text: string;
+    truncated: boolean;
+  };
+}
+
+// =============================================================================
 // Workspace Template catalog (`GET /api/v1/extensions?category=workspace-template`)
 // =============================================================================
 
@@ -10111,6 +10261,24 @@ export interface ConnectorAccessModeNode {
   values: string[];
 }
 
+/**
+ * One credential a connector declares (`[[credentials]]` or
+ * `[[executor_credentials]]`), as written, with the command that seals it.
+ * Manifest facts only: no state, and never a secret.
+ */
+export interface ConnectorDeclaredCredentialNode {
+  /** `--credential` */
+  name: string;
+  /** `--service`, the vault service it is sealed under (operator decision H) */
+  service?: string;
+  /** `api_key`, `oauth_subscription` or `bearer_token` */
+  kind: string;
+  /** The scopes the manifest declares, in manifest order */
+  scopes: string[];
+  /** The `ah credentials add` command, the same text as the `ah workspace init --with` hint */
+  addCommand: string;
+}
+
 /** A `saas-connector` or `department-preset` Extension. */
 export interface ConnectorCatalogExtension {
   name: string;
@@ -10124,6 +10292,10 @@ export interface ConnectorCatalogExtension {
   /** Present for a `saas-connector` */
   connectorPolicy?: ConnectorPolicyNode;
   accessMode?: ConnectorAccessModeNode;
+  /** A connector's session credentials; omitted when none */
+  credentials?: ConnectorDeclaredCredentialNode[];
+  /** A connector's executor credentials (approved calls only, never a session); omitted when none */
+  executorCredentials?: ConnectorDeclaredCredentialNode[];
 }
 
 /** `GET /api/v1/extensions?category=saas-connector|department-preset`. */
@@ -10826,6 +10998,14 @@ export interface SessionUsageContext {
   cacheWrite1hTokens: number;
   cacheWriteDefaultTokens: number;
   outputTokens: number;
+  /** The cache-read share of `tokens`, whole percent (the TUI's `Cached` row). */
+  cacheReadPercent: number;
+  /** The cache-write share over all three lifetimes, whole percent (the TUI's `Written` row). */
+  cacheWritePercent: number;
+  /** The uncached input share of `tokens`, whole percent (the TUI's `Uncached` row). */
+  uncachedInputPercent: number;
+  /** The output share of `tokens`, whole percent (the TUI's `Output` row). */
+  outputPercent: number;
   compactions: SessionUsageCompaction[];
 }
 

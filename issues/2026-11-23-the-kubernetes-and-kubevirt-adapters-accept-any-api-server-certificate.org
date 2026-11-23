@@ -1,0 +1,64 @@
+#+TITLE: The Kubernetes and KubeVirt adapters accept any API server certificate and send the bearer token and bootstrap Secret over it
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-23
+  :observed_in: agent-harbor @ ea9410276a5 (=cloud-launchers=)
+  :area: crates/ah-cloud-vm/src/kubernetes.rs (=KubernetesOrchestrator::new=), crates/ah-cloud-vm/src/kubevirt.rs (=KubeVirtOrchestrator::new=), crates/ah-cli/src/agent/start.rs and cloud_vm_session_launcher.rs (config construction)
+  :END:
+
+* Observed
+
+  Both constructors build their HTTP client with
+  =.danger_accept_invalid_certs(true) // in-cluster SA cert pin is set by callers=
+  (kubernetes.rs:114, kubevirt.rs:159). reqwest then performs no chain, host
+  name, validity or handshake-signature check, so any TLS server is accepted.
+
+  The comment's claim is false: no caller sets a pin. =KubernetesConfig= and
+  =KubeVirtConfig= have no CA field, and the launchers (start.rs:19646-19677,
+  cloud_vm_session_launcher.rs:1539-1565) only read =KUBE_API_SERVER= (or
+  =https://$KUBERNETES_SERVICE_HOST:6443=), =KUBE_NAMESPACE= and =KUBE_TOKEN=.
+  Nothing reads /var/run/secrets/kubernetes.io/serviceaccount/ca.crt or a
+  kubeconfig CA. No test exercises TLS (the unit tests use =http://localhost:0=).
+
+  Over that connection go the =Authorization: Bearer= header on every request,
+  the bootstrap Secret (base64 =BootstrapPayload=: enrollment token, creator
+  SSH authorized key, server URL and pin), and the pod/VMI status the daemon
+  trusts for the SSH endpoint. Anyone on the path between the daemon and the
+  API server can read and forge all of it.
+
+* Expected
+
+  An Agent Harbor client verifies the peer it sends credentials to, and no
+  switch turns verification off (specs/CLI/server.md "No client switch turns
+  certificate verification off", specs/CLI/repo.md:945; operator decision D,
+  2026-11-21, which removed =AH_INSECURE_TLS=). For the Kubernetes API this
+  means trusting the cluster CA: the service account CA in cluster, the
+  kubeconfig =certificate-authority(-data)= (or a configured CA file)
+  otherwise. specs/Cloud-VM-Base-Images.md §4.2 specifies only the bearer
+  token; it has no statement about the API server's certificate, so the spec
+  needs a sentence naming the CA (an amendment for the owner to approve).
+
+* Notes
+
+  Minimal fix: a CA option on both configs (default the in-cluster ca.crt),
+  =reqwest::Certificate::from_pem= + =add_root_certificate= (and
+  =tls_built_in_root_certs(false)= when the cluster CA is used), remove the
+  =danger_= call, refuse =http://= when a token is set, and add a test with a
+  server whose certificate the configured CA did not issue (it must be
+  refused). Side observation: the in-cluster URL hard-codes port 6443 instead
+  of =KUBERNETES_SERVICE_PORT=.
+
+  Introduced by 2e5c693c5e (SC14, 2026-06-15). Same class as the two
+  =AH_INSECURE_TLS= toggles closed on 2026-11-21 but not covered by that
+  decision, because it is unconditional.
+
+  Evidence and its limits. The code facts above (the two =danger_= calls, the
+  absence of any CA field or read of ca.crt, the absence of a TLS test) were
+  re-checked against the sources at the lines named. The consequence chain (an
+  attacker on the path reads the bearer token and the bootstrap Secret and can
+  forge the pod and VMI status) is the audit's reading of the specification and
+  of the request flow; it was not demonstrated by a test. The audit is the
+  report 2026-11-23 of the TLS verification sites (three other
+  production sites verify; two do not, this one and the pickup pin).

@@ -2134,7 +2134,7 @@
     - [X] Add fixture-backed release-gate policy checks that fail when a standard non-Docker package family lacks passing container-backed, VM-backed, or disposable-host-backed activation, upgrade, rollback, post-takeover rollback, and cleanup evidence, or when Docker lacks rolling-replacement boundary evidence.
     - [X] Update user-facing installation and upgrade docs.
     - [X] Run the full repository validation suite for the reviewed change set.
-    - [ ] Satisfy the production package-family activation release gate with passing container-backed, VM-backed, or disposable-host-backed coverage evidence for every standard non-Docker release package family, plus passing Docker rolling-replacement boundary evidence.
+    - [ ] Satisfy the production package-family activation release gate with passing container-backed, VM-backed, or disposable-host-backed coverage evidence for every standard release package family. The Docker rolling-replacement family left the gate with the end-user Docker image (specs/Packaging.md, "Discontinued: the Docker image", approved by Zahary Karadjov, 2026-11-21).
 
 *** Verification
     - test_name: verify_m7_operator_docs_and_cleanup_policy_locked_by_status_lint
@@ -2147,12 +2147,12 @@
       evidence: `just test-package-activation-release-gate-self-test` passed on 2026-05-28 with machine-readable summary `target/test-logs/package-activation-release-gate/<run-id>/self-test-summary.json`. The checker writes `target/test-logs/package-activation-release-gate/<run-id>/gate-summary.json` for release-mode runs and consumes evidence summaries; it does not produce real macOS, Windows, VM, or disposable-host activation evidence, and production macOS, Windows, VM, and disposable-host evidence remains outstanding.
       status: completed
     - test_name: verify_user_install_upgrade_docs_describe_installed_version_model
-      description: Verifies README.md links the new docs/Installing-And-Upgrading.md guide and that the guide explains the installed-version activation model, Nix/Home Manager smooth-upgrade workflow, native Linux, portable tarball, Homebrew/macOS/Windows release-evidence limits, Docker rolling replacement, and cleanup/forced uninstall behavior.
-      evidence: `just test-rust-package ah-cli --test milestone_lint_installed_version_activation_docs` passed on 2026-05-28 for this focused status-lint documentation slice.
+      description: Verifies that README.md gives the public upgrade text (re-run the install script, or upgrade through the package manager: apt, dnf, pacman, apk, brew) and links the public install docs (docs.agent-harbor.com/getting-started/installation), with no Home Manager pointer, and that docs/Installing-And-Upgrading.md explains the installed-version activation model, Nix/Home Manager smooth-upgrade workflow, native Linux, portable tarball, Homebrew/macOS/Windows release-evidence limits, Docker rolling replacement, and cleanup/forced uninstall behavior. The README half pointed at docs/Installing-And-Upgrading.md and the Home Manager flow until operator decision RD1 (a) (Zahary Karadjov, 2026-11-23), after IS-M2 D8 and IS-M8 Q5 took that text out of the public README.
+      evidence: `just test-rust-package ah-cli --test milestone_lint_installed_version_activation_docs` passed on 2026-05-28 for this focused status-lint documentation slice. After RD1 (2026-11-23), `just test-rust-package-focused ah-cli -E "binary(milestone_lint_deployed_version_activation_docs)"` passes on lint-tests-decisions; it had failed on agents since 2026-10-22 on the README half.
       status: completed
       file: crates/ah-cli/tests/milestone_lint_installed_version_activation_docs.rs
     - test_name: verify_all_package_activation_gates_green
-      description: Verifies every standard non-Docker release package family has passing container-backed, VM-backed, or disposable-host-backed activation, upgrade, rollback, post-takeover publication-failure rollback, and cleanup coverage, and Docker has passing rolling-replacement boundary coverage.
+      description: Verifies every standard release package family has passing container-backed, VM-backed, or disposable-host-backed activation, upgrade, rollback, post-takeover publication-failure rollback, and cleanup coverage.
       status: pending
     - test_name: verify_installed_version_milestones_do_not_overclaim_completion
       description: Verifies only M0 and M1 are completed, completed milestones have no unchecked tasks or pending verification entries, M2/M3/M6 remain in progress, M4/M5/M7 remain planned, and M7 keeps the production package-family activation gate pending until real release evidence is present.
@@ -2189,7 +2189,7 @@
     - docs - Installation and upgrade documentation targets.
 
 *** Outstanding Tasks
-    - [ ] Keep `verify_all_package_activation_gates_green` pending until every standard non-Docker release package family has passing container-backed, VM-backed, or disposable-host-backed activation, upgrade, rollback, post-takeover publication-failure rollback, and cleanup evidence, and Docker has passing rolling-replacement boundary evidence.
+    - [ ] Keep `verify_all_package_activation_gates_green` pending until every standard release package family has passing container-backed, VM-backed, or disposable-host-backed activation, upgrade, rollback, post-takeover publication-failure rollback, and cleanup evidence.
     - [X] Run `just test-rust`.
     - [X] Run `just lint-rust`.
     - [X] Run `prek run`.

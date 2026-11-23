@@ -534,6 +534,37 @@ async fn durable_ha_stores_roundtrip_on_real_postgres() {
         Some(OpState::Succeeded)
     );
 
+    // ---- M4: a claim that passes over creates (the formatted filter). ----
+    // A create, then a delete behind it. Like the claim above, this assumes
+    // nothing else is queued: `claim_next` would take the older create, so
+    // getting the delete shows the filter ran on Postgres.
+    let create_id = format!("op-{}", uniq());
+    let delete_id = format!("op-{}", uniq());
+    for (id, op_type) in [(&create_id, "create"), (&delete_id, "delete")] {
+        ops.enqueue(&EnqueueOp {
+            identity: IdentityTuple::new(&cell, &org, &sid, 2, id.clone()),
+            lease_id: Some(lease_id.clone()),
+            op_type: op_type.into(),
+            payload: None,
+        })
+        .await
+        .unwrap();
+    }
+    let passed_over = ops
+        .claim_next_except_creates(&node_a, 60)
+        .await
+        .unwrap()
+        .expect("the delete is claimable");
+    assert_eq!(passed_over.operation_id, delete_id, "{passed_over:?}");
+    assert_eq!(
+        ops.state_of(&create_id).await.unwrap(),
+        Some(OpState::Queued),
+        "claim_next_except_creates must not claim a create on Postgres"
+    );
+    // Leave nothing queued or running for the claims of other tests.
+    ops.mark_succeeded(&delete_id, None, None, Some(&node_a)).await.unwrap();
+    ops.mark_failed(&create_id, None, None).await.unwrap();
+
     // ---- M4: executor accepted-epoch (upsert + conditional bump). ----
     let epochs = ExecutorEpochStore::new(pool);
     assert!(matches!(

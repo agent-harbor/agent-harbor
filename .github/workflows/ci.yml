@@ -191,8 +191,14 @@ jobs:
       - name: Verify the four nFPM formats of each package install the same files
         run: just test-nfpm-format-parity
 
-      - name: Verify agent-harbor and agent-harbor-cli cannot be installed together
+      - name: Verify the CLI-only Homebrew formula is retired in favour of the cask
+        run: just test-homebrew-formula-retired
+
+      - name: Verify the nFPM packages' relations, dependency tiers and file ownership
         run: just test-nfpm-package-relations
+
+      - name: Verify the native-package upgrade harnesses install agent-harbor and its components
+        run: just test-native-linux-package-upgrade-harnesses
 
       # No Nix build: the packaging script's attribute mode and the workflow.
       - name: Verify the release's nFPM packages carry release-channel binaries
@@ -207,11 +213,17 @@ jobs:
       - name: Verify the Windows WebUI release check
         run: just test-assert-webui-ps1
 
+      - name: Verify the Linux and macOS WebUI release check
+        run: just test-assert-webui-sh
+
       - name: Verify the release shell carries the package extractors
         run: just test-release-shell-tools
 
       - name: Verify Windows installer collection needs only pwsh
         run: just test-collect-windows-artifacts
+
+      - name: Verify the MSI puts the CLI on the user Path
+        run: just test-msi-user-path-hook
 
       - name: Verify Electron Linux collection takes each architecture's AppImage
         run: just test-collect-electron-artifacts
@@ -277,11 +289,17 @@ jobs:
       - name: Verify the public pages name only install routes that exist
         run: just test-public-pages-stale-routes
 
+      - name: Verify the end-user Docker image stays discontinued
+        run: just test-end-user-docker-image-discontinued
+
       - name: Verify the Homebrew cask is staged for Apple Silicon
         run: just test-stage-homebrew-cask
 
       - name: Verify the public channel probe
         run: just test-check-public-channels
+
+      - name: Verify the SDK transparency-log carrier refuses rather than resets
+        run: just test-publish-sdk-transparency-log
 
       - name: Verify the release gate retries and names a lagging channel
         run: just test-public-channels-gate
@@ -313,6 +331,9 @@ jobs:
       - name: Verify the macOS release bundles the prebuilt codex and sets a time limit
         run: just test-macos-release-codex-contract
 
+      - name: Verify the fleet-pin signing workflow (PKG-AREQ9)
+        run: just test-macos-fleet-signing-contract
+
       - name: Verify the release gate and daily check workflow structure
         run: just test-public-channels-workflow-contract
 
@@ -339,9 +360,6 @@ jobs:
 
       - name: Verify release builds check release-ref ancestry
         run: just test-release-channel-ancestry-contract
-
-      - name: Verify the arm64 release Yarn diagnostic is failure-only
-        run: just test-arm64-yarn-failure-diagnostics-contract
 
       - name: Verify the migration promotion gate
         run: just test-migration-promotion-gate-contract

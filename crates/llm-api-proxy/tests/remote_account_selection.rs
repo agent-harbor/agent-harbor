@@ -241,7 +241,10 @@ async fn logged_accounts(
 /// Amended for EWS8 step 2 (`OD-10`, the manager's decision of 2026-11-15):
 /// no account has a 5-hour reading yet, so every gate is unavailable and the
 /// shipped cap of 2 bounds the configured 4: the scored selection places two
-/// per account, and the load fallback (which never refuses) the other two.
+/// per account. Amended for EWS9 (the fail-safe cap holds at every binding
+/// path): the load fallback no longer binds above that cap, so the other two
+/// per account are the interactive openings' reasoned `cap_override`, which
+/// the library spreads by load.
 #[tokio::test]
 async fn twelve_sessions_spread_over_three_accounts_within_the_cap() {
     let mut log = TestLog::new("twelve_sessions_spread_over_three_accounts_within_the_cap");
@@ -269,12 +272,12 @@ async fn twelve_sessions_spread_over_three_accounts_within_the_cap() {
             answer.reason()
         ));
         log.check(answer.status == 201, "the session is issued");
-        let expected = if index < 6 { "policy" } else { "load_fallback" };
+        let expected = if index < 6 { "policy" } else { "cap_override" };
         log.check(
             answer.reason() == expected,
             format!(
                 "session {index} is chosen by {expected}: two per account under the shipped \
-                 cap while no 5-hour reading exists, then the load fallback"
+                 cap while no 5-hour reading exists, then the interactive cap override"
             ),
         );
         *per_account.entry(answer.account()).or_default() += 1;
@@ -304,12 +307,13 @@ async fn twelve_sessions_spread_over_three_accounts_within_the_cap() {
         );
     }
 
-    // Every account is at the cap: the next session is still served.
+    // Every account is at the cap: an interactive session is still served,
+    // above the cap by the reasoned override.
     let thirteenth = open(&proxy, &ca_pem, session("spread-12")).await;
     log.check(
-        thirteenth.status == 201 && thirteenth.reason() == "load_fallback",
+        thirteenth.status == 201 && thirteenth.reason() == "cap_override",
         format!(
-            "a session beyond every cap takes the load fallback: {} {}",
+            "a session beyond every cap takes the cap override: {} {}",
             thirteenth.status, thirteenth.json
         ),
     );
@@ -421,8 +425,11 @@ async fn a_session_keeps_its_account_across_requests_restart_and_continuations()
         format!("an unrelated session is chosen by load: {}", other.json),
     );
 
-    // A fork (a new AH session id) inherits the parent's account through the
-    // device's hint, even though that account is at the cap of two now.
+    // A fork (a new AH session id) is a new session: the device's hint names
+    // the parent's account, which is at its cap of two now (the shipped cap,
+    // no 5-hour reading), so the hint is not honoured and the fork spills to
+    // the scored selection (EWS9: the fail-safe cap holds at every binding
+    // path). Below the cap the hint binds: `hinted` below.
     let fork = open(
         &proxy,
         &ca_pem,
@@ -432,13 +439,23 @@ async fn a_session_keeps_its_account_across_requests_restart_and_continuations()
     )
     .await;
     log.check(
-        fork.account() == bound && fork.reason() == "associated_account",
-        format!("the fork keeps the parent's account: {}", fork.json),
+        fork.account() != bound && fork.reason() == "policy",
+        format!("the fork's hint does not pass the cap: {}", fork.json),
     );
     log.check(
         call(&proxy, &ca_pem, &fork.auth()).await.status == 200
-            && served_accounts(&mut provider) == vec![bound.clone()],
-        "the fork's request carries the parent's account",
+            && served_accounts(&mut provider) == vec![fork.account()],
+        "the fork's request carries the fork's account",
+    );
+    let hinted = open(
+        &proxy,
+        &ca_pem,
+        hinted_session("keep-1-hinted", &other.account()),
+    )
+    .await;
+    log.check(
+        hinted.account() == other.account() && hinted.reason() == "associated_account",
+        format!("a hint to an account below its cap binds: {}", hinted.json),
     );
     // A hint naming an account the proxy does not have is ignored.
     let stale = open(
@@ -519,17 +536,26 @@ async fn a_continued_native_conversation_keeps_the_account_that_served_it() {
         "the feed's request carries the baseline's account",
     );
 
-    // A fork (`--resume BASELINE --fork-session`): the parent's account; its
-    // own requests name the fork's new conversation id.
+    // A fork (`--resume BASELINE --fork-session`) is a new session too, and
+    // the baseline's account now holds two (the baseline and the feed), the
+    // shipped cap while no 5-hour reading exists: the conversation record
+    // does not pass the cap (EWS9: the fail-safe cap holds at every binding
+    // path), so the fork spills to the scored selection. Its own requests
+    // name the fork's new conversation id, recorded on the account that
+    // served them.
     let fork = open(&proxy, &ca_pem, continuing("native-fork", BASELINE)).await;
     log.check(
-        fork.account() == bound && fork.reason() == "native_session_affinity",
-        format!("the fork keeps the parent's account: {}", fork.json),
+        fork.account() != bound && fork.reason() == "policy",
+        format!(
+            "the conversation record does not pass the cap: {}",
+            fork.json
+        ),
     );
+    let fork_account = fork.account();
     log.check(
         call_in_conversation(&proxy, &ca_pem, &fork.auth(), FORK).await.status == 200
-            && served_accounts(&mut provider) == vec![bound.clone()],
-        "the fork's request carries the parent's account",
+            && served_accounts(&mut provider) == vec![fork_account.clone()],
+        "the fork's request carries the fork's account",
     );
 
     // The record is durable: after a restart, a fork of the fork and a
@@ -538,7 +564,7 @@ async fn a_continued_native_conversation_keeps_the_account_that_served_it() {
     let proxy = setup.start(&mut log, "second").await;
     let grandchild = open(&proxy, &ca_pem, continuing("native-fork-of-fork", FORK)).await;
     log.check(
-        grandchild.account() == bound && grandchild.reason() == "native_session_affinity",
+        grandchild.account() == fork_account && grandchild.reason() == "native_session_affinity",
         format!(
             "a fork of the fork keeps the account after a restart: {}",
             grandchild.json
@@ -1871,10 +1897,20 @@ async fn concurrent_requests_do_not_hammer_limited_accounts() {
         // hint (an ungated binding, decision Q98; con-1 is not yet known
         // limited) keeps all three on con-1, so the three concurrent requests
         // still start on the same limited account and roll over the same six.
-        log.check(
-            session.account() == "con-1",
-            format!("bound to the first preferred account: {}", session.json),
-        );
+        // EWS9 (the fail-safe cap holds at every binding path): the hint no
+        // longer passes that cap, so the third session spills to the next
+        // preferred account, which is limited too and rolls over the rest.
+        if index < 2 {
+            log.check(
+                session.account() == "con-1",
+                format!("bound to the first preferred account: {}", session.json),
+            );
+        } else {
+            log.check(
+                session.account() != "con-1" && limited.contains(&session.account().as_str()),
+                format!("the hint does not pass the cap: {}", session.json),
+            );
+        }
         sessions.push(session);
     }
     let auths: Vec<String> = sessions.iter().map(Opened::auth).collect();
@@ -1915,10 +1951,12 @@ async fn concurrent_requests_do_not_hammer_limited_accounts() {
     // an account the limit book holds as limited while another is free.
     // EWS8 step 2 (`OD-10`, the manager's decision of 2026-11-15): the three
     // sessions moved to zz-free, which has no 5-hour reading, so it is above
-    // the shipped cap of 2 and the session reaches it by the load fallback,
-    // which ranks the limited accounts last.
+    // the shipped cap of 2. Since EWS9 (the fail-safe cap at every binding
+    // path) the load fallback binds no account at its cap, and a limited
+    // account is no way around it while zz-free is only at its cap, so the
+    // interactive opening goes onto zz-free by the reasoned cap override.
     log.check(
-        hinted.account() == "zz-free" && hinted.reason() == "load_fallback",
+        hinted.account() == "zz-free" && hinted.reason() == "cap_override",
         format!(
             "the hint does not bind the session to a limited account: {}",
             hinted.json
@@ -2322,13 +2360,14 @@ async fn a_401_moves_sessions_only_when_it_persists() {
     script.lock().expect("script").insert(key_of("main"), u32::MAX);
     // EWS8 step 2 (`OD-10`, the manager's decision of 2026-11-15): main holds
     // health-1's two capture sessions and has no 5-hour reading, so the
-    // shipped cap of 2 keeps a plain new session off it. The device's hint
-    // (an ungated binding, decision Q98) offers it main instead: a hint
-    // binds only an account that is not held back, so the healed account is
-    // still what is tested here.
-    let persistent = open(&proxy, &ca_pem, hinted_session("health-2", "main")).await;
+    // shipped cap of 2 keeps a new session off it, and since EWS9 (the
+    // fail-safe cap at every binding path) a device's hint does not pass that
+    // cap either. A reopening of health-1, still live on main, continues that
+    // session and keeps its account at any load (`MAS-INV5`): the healed
+    // account is still what is tested here.
+    let persistent = open(&proxy, &ca_pem, session("health-1")).await;
     log.check(
-        persistent.account() == "main" && persistent.reason() == "associated_account",
+        persistent.account() == "main" && persistent.reason() == "session_affinity",
         format!("the healed account is selected again: {}", persistent.json),
     );
     for (offset, label) in [(0, "+0"), (2 * 60_000, "+2m")] {

@@ -23,7 +23,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use ah_rest_server::plugin_frames::routes;
+use ah_rest_server::plugin_frames::{DEFAULT_TENANT, routes};
 use ah_rest_server::plugin_host_supervisor::{PluginHostConfig, PluginHostSupervisor};
 use axum::Router;
 use serde_json::{Value, json};
@@ -215,6 +215,83 @@ async fn a_new_host_generation_is_told_the_last_box_per_tenant_after_hello() {
             (json!(ORG_B), PANEL.to_string(), 60, 6),
         ],
         "the last box per tenant, once each; log: {}",
+        log.display()
+    );
+    sup.shutdown().await;
+}
+
+/// Post a box the way a dashboard with no tenant configured does (no
+/// `AH_PLUGIN_TENANT`, so no `X-AH-Tenant`), on the unauthenticated path.
+async fn post_untagged_box(base: &str, w: u16, h: u16) {
+    let status = reqwest::Client::new()
+        .post(format!("{base}/api/v1/plugin/resize"))
+        .json(&json!({ "contributionId": PANEL, "surface": "tui", "boxW": w, "boxH": h }))
+        .send()
+        .await
+        .expect("post the box")
+        .status();
+    assert_eq!(status, reqwest::StatusCode::ACCEPTED);
+}
+
+/// A box posted with no tenant on the unauthenticated path belongs to the
+/// default tenant, as the route's tenant resolution says
+/// (`specs/Plugin-Framework.md` § Shared and Tenant Tiers, "Routing +
+/// authorization": "defaulting to `t1` when none is present") and as the TUI
+/// frame stream that viewer reads is the default tenant's: it is forwarded and
+/// replayed tagged `t1`, never untagged (which the host would hand to every
+/// tenant's worker of the plugin), and a tenant-tagged box stays its tenant's.
+#[tokio::test]
+async fn an_untagged_box_is_forwarded_and_replayed_as_the_default_tenants() {
+    std::env::set_var("AH_EXPERIMENTAL_PLUGINS", "1");
+    let log = log_file("plugin-box-untagged");
+    let dir = tempfile::tempdir().unwrap();
+    let capture = dir.path().join("stdin.ndjson");
+    let base = spawn_routes().await;
+    let sup = stand_in_host(dir.path(), &capture, true);
+    wait_for("the first generation", &log, || {
+        captured(&capture).iter().any(|l| l["gen"] == 1)
+    })
+    .await;
+
+    post_untagged_box(&base, 118, 6).await;
+    post_box(&base, ORG_A, 60, 6).await;
+    wait_for("the two boxes forwarded", &log, || {
+        boxes_of_generation(&captured(&capture), 1).len() == 2
+    })
+    .await;
+    let forwarded = boxes_of_generation(&captured(&capture), 1);
+    std::fs::write(&log, format!("generation 1: {forwarded:?}\n")).ok();
+    assert_eq!(
+        forwarded,
+        vec![
+            (json!(DEFAULT_TENANT), PANEL.to_string(), 118, 6),
+            (json!(ORG_A), PANEL.to_string(), 60, 6),
+        ],
+        "the untagged box is the default tenant's; log: {}",
+        log.display()
+    );
+
+    sup.reload().await;
+    wait_for("the boxes replayed to generation 2", &log, || {
+        boxes_of_generation(&captured(&capture), 2).len() >= 2
+    })
+    .await;
+    let mut replayed = boxes_of_generation(&captured(&capture), 2);
+    std::fs::write(
+        &log,
+        format!("generation 1: {forwarded:?}\ngeneration 2: {replayed:?}\n"),
+    )
+    .ok();
+    replayed.sort_by(|a, b| a.0.to_string().cmp(&b.0.to_string()));
+    let mut expected = vec![
+        (json!(DEFAULT_TENANT), PANEL.to_string(), 118, 6),
+        (json!(ORG_A), PANEL.to_string(), 60, 6),
+    ];
+    expected.sort_by(|a, b| a.0.to_string().cmp(&b.0.to_string()));
+    assert_eq!(
+        replayed,
+        expected,
+        "replayed tagged; log: {}",
         log.display()
     );
     sup.shutdown().await;

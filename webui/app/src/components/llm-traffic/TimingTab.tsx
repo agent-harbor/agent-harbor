@@ -4,21 +4,17 @@
  *
  * The Timing tab (specs/LLM-Traffic-Visualizer.md LTV-AREQ4): the call as a
  * bar (sent → waiting → streaming → end), the neighbouring exchanges on the
- * same axis, the usage and cost table and the call's facts.
+ * same axis, the Cost section (tokens × rate per cache category,
+ * LTV-AREQ10) and the call's facts.
  */
 
-import { createMemo, For, Show, type JSX } from 'solid-js';
+import { createMemo, For, type JSX } from 'solid-js';
 
 import type { LlmTrafficExchangeDetail } from '@agent-harbor/rest-client';
 
 import { formatClock } from '~/viewmodel/llm-traffic-vm';
-import {
-  formatBytes,
-  formatCost,
-  formatSeconds,
-  waitMs,
-  type TrafficRow,
-} from '~/viewmodel/llm-traffic-table';
+import { formatBytes, formatSeconds, waitMs, type TrafficRow } from '~/viewmodel/llm-traffic-table';
+import { CostSection } from './CacheBar';
 import { laneColor } from './TrafficTable';
 
 export function TimingTab(props: {
@@ -66,6 +62,12 @@ export function TimingTab(props: {
     ['route', `${s().method} ${s().route}`],
     ['transport', s().transport || '–'],
     ['api', s().api],
+    ...(usage().reasoningTokens !== undefined
+      ? ([['reasoning', `${usage().reasoningTokens!.toLocaleString()} tokens (in the output)`]] as [
+          string,
+          string,
+        ][])
+      : []),
     ['model', s().model ?? '–'],
     [
       'bytes',
@@ -149,37 +151,7 @@ export function TimingTab(props: {
           }}
         </For>
       </section>
-      <section>
-        <h3 class="mb-1 text-[10px] font-semibold uppercase tracking-wide text-muted">Usage</h3>
-        <table class="font-mono text-[11px]">
-          <tbody>
-            <For
-              each={
-                [
-                  ['input (uncached)', usage().inputTokens],
-                  ['cache read', usage().cacheReadTokens],
-                  ['cache write', usage().cacheWriteTokens],
-                  ['output', usage().outputTokens],
-                  ['reasoning', usage().reasoningTokens],
-                ] as [string, number | undefined][]
-              }
-            >
-              {([label, value]) => (
-                <Show when={value !== undefined}>
-                  <tr>
-                    <td class="pr-4 text-muted">{label}</td>
-                    <td class="text-right tabular-nums">{value!.toLocaleString()}</td>
-                  </tr>
-                </Show>
-              )}
-            </For>
-            <tr>
-              <td class="pr-4 text-muted">cost (API-equivalent)</td>
-              <td class="text-right tabular-nums">{formatCost(s().costUsd)}</td>
-            </tr>
-          </tbody>
-        </table>
-      </section>
+      <CostSection summary={s()} />
       <section>
         <h3 class="mb-1 text-[10px] font-semibold uppercase tracking-wide text-muted">Facts</h3>
         <dl class="grid grid-cols-[6rem_1fr] gap-x-3 gap-y-0.5 font-mono text-[11px]">

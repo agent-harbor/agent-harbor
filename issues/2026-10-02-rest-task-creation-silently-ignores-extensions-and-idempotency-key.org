@@ -84,6 +84,5 @@
 
   - `issues/2026-10-01-rest-task-delivery-is-stored-but-never-applied.org`, a
     third task-creation field that is accepted and not acted on.
-  - codetracer-specs `Observability-Platform/CodeTracer-Homeostate.md` §7.1,
-    which sends `extras.with` and de-duplicates task creation itself because of
-    these two gaps.
+  - A downstream client sends `extras.with` and de-duplicates task creation
+    itself because of these two gaps.

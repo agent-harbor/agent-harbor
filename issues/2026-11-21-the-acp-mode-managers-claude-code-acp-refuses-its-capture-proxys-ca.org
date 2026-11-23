@@ -1,0 +1,63 @@
+#+TITLE: The ACP-mode Manager's claude-code-acp refuses its capture proxy's CA
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-21
+  :observed_in: agent-harbor =inbox6-acp-stdio= at =4158e871df= plus the uncommitted ACP-host launch fixes it records; claude-agent-acp 0.52.0; Linux x86_64 (nixos-ci-bare-003)
+  :area: =ah agent start --agent acp --acp-stdio= under =AH_REQUEST_CAPTURE= (=crates/ah-cli/src/agent_launchers.rs=, =ah tui acp-client --stdio-bridge=); =crates/ah-rest-server/src/manager_acp_launch.rs=
+  :END:
+
+* Expected
+
+  In the =ah= UI style, the Manager is the long-lived ACP host on
+  claude-code-acp (=specs/Manager-Agent.md= § The long-lived ACP agent host,
+  =FM-AREQ37=). Its process is launched through the capture wrapper, whose
+  feed stage answers the baseline's feed turns and forwards forks
+  (§ "The proxy's side"). So the adapter's model requests reach its own
+  capture proxy, and that proxy's CA is trusted
+  (=specs/LLM-Request-Capture.md= § Process-Scoped Trust Injection).
+
+* Observed
+
+  =manager_full_loop_e2e an_ended_turn_is_continued_by_the_acp_manager= (in
+  =tests/e2e-tests/acp-client-runs-scenario=, marked =#[ignore]= on this
+  issue) fails in the Manager's first baseline feed turn:
+
+  #+begin_example
+  a feed turn of the Manager's baseline failed: ACP session/prompt on <id>:
+  JSON-RPC error -32603: Internal error: API Error: Unable to connect to API:
+  Self-signed certificate detected (SELF_SIGNED_CERT_IN_CHAIN)
+  #+end_example
+
+  The launch's capture directory
+  (=<TMPDIR>/agent-harbor/request-capture/acp/<manager-session>/=) has
+  =launcher.json=, =ca.pem= and =ca-bundle.pem=. Its redirect rules point
+  Anthropic's addresses at its own MITM listener, and =captures.ndjson= is
+  empty. So every connection reached that proxy and failed the handshake. The
+  native leaf and the native Manager in the same server pass
+  (=an_ended_turn_is_continued_by_the_native_manager=). Each of those has its
+  own capture directory.
+
+  Ruled out:
+  - =TrustEnvFlags::for_agent(Acp)= selects both the Node and the OpenSSL
+    variables, so =NODE_EXTRA_CA_CERTS= is requested.
+  - A =NODE_EXTRA_CA_CERTS= inherited from the shell that ran the test: it
+    fails the same way with the variable removed (=env -u=).
+
+  Not yet checked: which value of =NODE_EXTRA_CA_CERTS= the Claude Code
+  process that the adapter's Agent SDK spawns actually sees. Nor whether the
+  SDK passes the variable on, or whether its runtime honours it.
+
+  The ACP host's launch had two other defects, fixed alongside this record
+  and not the cause: it launched =current_exe()= as =ah= (the test binary,
+  in process), and it gave the agent none of the server's
+  =agent_env_overrides=.
+
+* Plan
+
+  Launch =ah agent start --agent acp --acp-agent-cmd claude-code-acp
+  --acp-stdio= by hand under the same capture variables. Read
+  =/proc/<pid>/environ= of the adapter and of the Claude Code process it
+  spawns, then fix whichever step loses or replaces the CA. Then remove the
+  =#[ignore]=.

@@ -35,7 +35,7 @@ Usage::
     land_queue.py register --branch B --session HOST:WINDOW@MANAGER [--store DIR]
     land_queue.py close --branch B [--store DIR]
     land_queue.py status [--branch B] [--store DIR]
-    land_queue.py run --checkout DIR --store DIR [--once] [options]
+    land_queue.py run --checkout DIR --store DIR [--once] [--no-hold] [options]
     land_queue.py pre-push-check            # from the pre-push hook (prek)
 
 The module is also a library: ``Queue`` takes a ``Config`` and has no global
@@ -797,6 +797,8 @@ class Config:
     clock: Callable[[], float] = _now
     #: The hold (§3.9): while a gate runs, a ref on the remote that makes the
     #: pre-push hook fail direct pushes to the target fast instead of racing.
+    #: ``run --no-hold`` turns it off for a repository whose hooks read no
+    #: holds, where a hold protects nothing and only costs pushes.
     hold: bool = True
     #: A hold lapses this long after its last renewal (a dead queue blocks no one).
     hold_ttl_seconds: float = 3 * 60
@@ -2083,6 +2085,15 @@ _REPRO_OK = re.compile(r"^repro check: OK\s*$", re.MULTILINE)
 #: or ``kebab-case``. Notices (``lock coherence: …``, ``info: /path …``) and
 #: indented advisory lines never match: a word there is followed by more words.
 _REPRO_FAILURE = re.compile(r"^repro check: (?:[^\s:]+: )?([A-Za-z][\w-]*)(?: \u2014 .*| \[.*)?$", re.MULTILINE)
+#: A line of reprobuild's managed hook dispatcher (``repro hooks: \u2026``). It
+#: prints when it refuses or warns about the hook machinery itself...
+_HOOKS_LINE = re.compile(r"^repro hooks: .*$", re.MULTILINE)
+#: ...and, after a hook ran, a note of which ``repro`` produced its output,
+#: which is no refusal.
+_HOOKS_PROVENANCE = re.compile(r"^repro hooks: \S+ above was produced by ")
+#: ...naming the contract the installed hook demands, when the ``repro`` it
+#: resolved does not generate that hook ("this is a tooling mismatch").
+_HOOK_CONTRACT = re.compile(r"^repro hooks:\s+hook contract:", re.MULTILINE)
 
 
 def own_refusal(output: str) -> tuple[list[str], str] | None:
@@ -2091,10 +2102,23 @@ def own_refusal(output: str) -> tuple[list[str], str] | None:
     The pre-push hook runs the gate hooks (prek), then the reproducibility
     check of the workspace the push comes from. When no gate hook failed and
     that check refused, the refusal is about the queue's workspace, not the
-    candidates: their own pushes passed the same check on their hosts.
+    candidates: their own pushes passed the same check on their hosts. The
+    same holds when the managed hook dispatcher itself refused on this host
+    (``repro hooks: …``), for example a hook installed by another ``repro``.
     """
 
-    if _HOOK_FAILED.search(output) or not _REPRO_RAN.search(output) or _REPRO_OK.search(output):
+    if _HOOK_FAILED.search(output):
+        return None
+    dispatcher = [line for line in _HOOKS_LINE.findall(output) if not _HOOKS_PROVENANCE.match(line)]
+    if dispatcher and not _REPRO_OK.search(output):
+        # The managed dispatcher refused before or around the check: it could
+        # not start or service the hook on this host (a contract mismatch
+        # between the installed hook and the ``repro`` the queue's shell
+        # resolves, a chained hook that cannot start). That is the queue
+        # host's tooling, never a candidate's tree.
+        code = "hook_contract_mismatch" if _HOOK_CONTRACT.search(output) else "repro_hooks_refused"
+        return [code], "\n".join(dispatcher[-30:])
+    if not _REPRO_RAN.search(output) or _REPRO_OK.search(output):
         return None
     found = [m for m in _REPRO_FAILURE.finditer(output) if m.group(1) not in ("OK", "error")]
     if not found:
@@ -2304,6 +2328,8 @@ def main(argv: list[str] | None = None) -> int:
                      help="the handle of the session told of a queue error (its own push refused, §3.5)")
     run.add_argument("--no-lock-records", action="store_true")
     run.add_argument("--no-lease", action="store_true")
+    run.add_argument("--no-hold", action="store_true",
+                     help="never hold the target while gating (§3.9); for a repository none of whose hooks read holds")
     run.add_argument("--app-key", type=Path, default=_default_app_key(),
                      help="the landing-queue GitHub App's private key (default: $CREDENTIALS_DIRECTORY/github-app.pem)")
     sub.add_parser("pre-push-check")
@@ -2358,6 +2384,7 @@ def main(argv: list[str] | None = None) -> int:
                 alert=args.alert_session,
                 lock_command=None if args.no_lock_records else ["repro", "workspace", "lock"],
                 use_lease=not args.no_lease,
+                hold=not args.no_hold,
                 app_key=args.app_key,
             )
             Queue(config).run(once=args.once)

@@ -4612,6 +4612,29 @@ pub enum Msg {
     Tick,
     /// Application lifecycle events
     Quit,
+    /// Show a target the daemon sent this dashboard as the user's primary
+    /// one (M11, AUL-AREQ2): an `agent-harbor://…?surface=tui` link.
+    OpenTarget(ah_core::dashboard_wire::OpenTarget),
+}
+
+/// The tmux `new-window` arguments that run `ah session join <link>` for a
+/// shared target (M11): an argument vector, so neither the link nor anything
+/// in it is ever read by a shell. `link` is
+/// [`ah_core::dashboard_wire::OpenTarget::joiner_link`], rebuilt from validated
+/// fields.
+pub fn joiner_window_args(ah_bin: &str, link: &str) -> Vec<String> {
+    [
+        "new-window",
+        "-n",
+        "ah-join",
+        ah_bin,
+        "session",
+        "join",
+        link,
+    ]
+    .iter()
+    .map(|arg| arg.to_string())
+    .collect()
 }
 
 /// Information about a task card for fast lookups
@@ -5292,6 +5315,85 @@ impl ViewModel {
         self.needs_redraw = true;
         self.needs_full_clear = true;
         true
+    }
+
+    /// Shows a target the daemon sent this dashboard
+    /// (`specs/Handling-AH-URL-Scheme.md`, "Allow-list per surface", the TUI
+    /// column): a task's window, the limits page, or `ah session join` for a
+    /// shared session. Delivery is the daemon's; this only shows, and says in
+    /// the status bar when it cannot.
+    pub fn open_target(&mut self, target: ah_core::dashboard_wire::OpenTarget) {
+        use ah_core::dashboard_wire::OpenTarget;
+        tracing::info!(?target, "dashboard asked to open a target");
+        self.needs_redraw = true;
+        match &target {
+            OpenTarget::Task { task_id } => {
+                // A task is shown on the task feed, so the limits page closes.
+                self.close_account_limits();
+                if let Some(info) = self.find_task_card_info(task_id) {
+                    if matches!(info.card_type, TaskCardTypeEnum::Task) {
+                        // As a click on the card does: the card stays selected
+                        // when the user comes back to the dashboard.
+                        self.selected_card = info.index.saturating_add(1);
+                        self.task_list_follow_focus = false;
+                        let new_focus = DashboardFocusState::ExistingTask(info.index);
+                        self.close_autocomplete_if_leaving_textarea(new_focus);
+                        self.focus_element = new_focus;
+                    }
+                }
+                // Reports in the status bar when there is no tmux or no window.
+                let _ = self.focus_task_window(task_id);
+            }
+            OpenTarget::Portal { page } if page == "account-limits" => {
+                if !self.open_account_limits() {
+                    self.report_open_target_problem(
+                        "A link asked for the limits page, which this dashboard does not have"
+                            .to_string(),
+                    );
+                }
+            }
+            OpenTarget::Portal { page } => {
+                // `OpenTarget::validate` admits only pages the TUI has; a page
+                // added to the table without a branch here lands here.
+                self.report_open_target_problem(format!("This dashboard cannot show the {page} page"));
+            }
+            OpenTarget::Shared { .. } => {
+                let Some(link) = target.joiner_link() else {
+                    return;
+                };
+                if std::env::var_os("TMUX").is_none() {
+                    self.report_open_target_problem(
+                        "A shared session was sent here; joining it needs the dashboard to run in tmux"
+                            .to_string(),
+                    );
+                    return;
+                }
+                let ah_bin = ah_full_path().unwrap_or_else(|_| "ah".to_string());
+                let result =
+                    Self::tmux_command().args(joiner_window_args(&ah_bin, &link)).reliable_output();
+                match result {
+                    Ok(output) if output.status.success() => {
+                        self.set_status_message(
+                            "Joining the shared session in a new window".to_string(),
+                        );
+                    }
+                    Ok(output) => self.report_open_target_problem(format!(
+                        "Could not open a window to join the shared session: {}",
+                        String::from_utf8_lossy(&output.stderr).trim()
+                    )),
+                    Err(error) => self.report_open_target_problem(format!(
+                        "Could not open a window to join the shared session: {error}"
+                    )),
+                }
+            }
+        }
+    }
+
+    /// Says in the status bar why a delivered target could not be shown (the
+    /// bar the dashboard draws, as the task-window lookup does).
+    fn report_open_target_problem(&mut self, message: String) {
+        tracing::warn!(%message, "a delivered target could not be shown");
+        self.status_bar.error_message = Some(message);
     }
 
     /// Close the limits page (its feed stops) and return to the task feed.
@@ -6194,6 +6296,9 @@ impl ViewModel {
                     priority.as_str()
                 )),
             },
+            Msg::OpenTarget(target) => {
+                self.open_target(target);
+            }
             Msg::Quit => {
                 // Application is quitting, no state changes needed
             }

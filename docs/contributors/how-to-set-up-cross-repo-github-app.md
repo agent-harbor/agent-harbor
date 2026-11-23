@@ -54,11 +54,10 @@ Set these **Repository permissions** on the App (Settings → the App → Permis
 | Pull requests | Read and write   | `update-public-submodule.yml` opens a PR on the source repo               |
 | Metadata      | Read (mandatory) | always required                                                           |
 
-> **Packages is intentionally NOT in this table.** The App does not push container
-> images — GitHub Apps cannot authenticate to `ghcr.io` at all. The public image is the
-> existing `ghcr.io/<org>/agent-harbor` package made public; no Packages credential is
-> involved (see [Step 5](#step-5--the-public-container-image-no-token-no-separate-package)).
-> Granting the App _Packages_ does no harm but buys nothing.
+> **Packages is intentionally NOT in this table.** No release pushes a container image:
+> the end-user Docker image is discontinued (specs/Packaging.md, "Discontinued: the
+> Docker image"), and GitHub Apps cannot authenticate to `ghcr.io` at all. Granting the
+> App _Packages_ does no harm but buys nothing.
 
 The App must be **installed on the `agent-harbor` org** with access to **both**
 `agent-harbor` and `agent-harbor-public`.
@@ -84,8 +83,8 @@ Org **Settings → Developer settings → GitHub Apps → New GitHub App**:
 
 ### Step 2 — Verify permissions
 
-If the App predates this guide, confirm it has **Contents**, **Pull requests**, and
-**Packages** at _Read and write_ (add Packages if missing — it's needed for GHCR).
+If the App predates this guide, confirm it has **Contents** and **Pull requests** at
+_Read and write_. It does not need **Packages**.
 Changing permissions may require re-accepting the request on the installation.
 
 ### Step 3 — Install on the org with both repos
@@ -105,50 +104,15 @@ gh secret set CI_TOKEN_PROVIDER_PRIVATE_KEY \
   --repo agent-harbor/agent-harbor < path/to/app-private-key.pem
 ```
 
-### Step 5 — The public container image (no token, no separate package)
-
-> Applies at the public launch and when **forking the codebase to a new org**.
-
-**There is no separate `agent-harbor-public` container image, and no Packages credential.**
-The public image is the **same** package the release already pushes to
-`ghcr.io/<org>/agent-harbor` with the workflow's ephemeral `GITHUB_TOKEN` (the "Push to
-GHCR" step in `release.yml`). GHCR **package visibility is independent of repository
-visibility**, so publishing it is a one-time **visibility flip on that package**, not a
-push to a second namespace.
-
-Why not push to a `-public` package via the App or a PAT:
-
-- GitHub Apps **cannot authenticate to `ghcr.io` at all** — an App installation token can
-  neither read nor write Packages, even with _Packages: Read and write_ (platform
-  limitation, confirmed 2026; [community #171423](https://github.com/orgs/community/discussions/171423),
-  [#26274](https://github.com/orgs/community/discussions/26274)). Symptom if something
-  still tries: `installation not allowed to {Create,Write} organization package`.
-- A cross-repo `GITHUB_TOKEN` can't reach another repo's package, so the only alternative
-  is a long-lived **PAT** — a stored, expiring secret we deliberately avoid.
-
-Publishing it (Phase C — "go public"):
-
-```bash
-# Make the existing image package public. UI:
-#   https://github.com/orgs/<org>/packages/container/agent-harbor/settings
-#   → Danger Zone → Change visibility → Public
-# Then anyone can: docker pull ghcr.io/<org>/agent-harbor:<version>
-```
-
-Until then the package stays **private** (internal users still pull it with their own
-token). No per-release action is ever needed — every release's "Push to GHCR" step keeps
-it current via `GITHUB_TOKEN`. The image's `org.opencontainers.image.source` label
-(`nix/sc28-devcontainer-images.nix`) sets the repo the package page links to.
-
 ## Which workflows use it
 
 All run in the source repo and target `agent-harbor-public`:
 
-| Workflow                                                                      | Action                                                                                                                                                                                                                            |
-| ----------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `release.yml`                                                                 | create the public GitHub release (App). The container image is **not** pushed cross-repo — it's the `ghcr.io/<org>/agent-harbor` package made public ([Step 5](#step-5--the-public-container-image-no-token-no-separate-package)) |
-| `sync-ahlib.yml`, `sync-docs.yml`, `sync-rest-client.yml`, `sync-openapi.yml` | push synced content to the mirror                                                                                                                                                                                                 |
-| `update-public-submodule.yml`                                                 | read the mirror, open a PR bumping the submodule                                                                                                                                                                                  |
+| Workflow                                                                      | Action                                           |
+| ----------------------------------------------------------------------------- | ------------------------------------------------ |
+| `release.yml`                                                                 | create the public GitHub release (App)           |
+| `sync-ahlib.yml`, `sync-docs.yml`, `sync-rest-client.yml`, `sync-openapi.yml` | push synced content to the mirror                |
+| `update-public-submodule.yml`                                                 | read the mirror, open a PR bumping the submodule |
 
 All are gated by the `ENABLE_PUBLIC_RELEASE` variable.
 
@@ -165,13 +129,11 @@ All are gated by the `ENABLE_PUBLIC_RELEASE` variable.
 - **`Error: failed to get installation … Not Found`** — the App isn't installed on the
   `owner` org, or not granted the target repo.
 - **`Resource not accessible by integration`** — the App is missing a permission
-  (e.g. Packages for GHCR, or Pull requests for the submodule PR).
+  (e.g. Pull requests for the submodule PR).
 - **GHCR `denied` / `installation not allowed to {Create,Write} organization package`** —
-  something is trying to push the container image with the **App token**, which can never
-  authenticate to GHCR. There is no separate public image push: the public image is the
-  `ghcr.io/<org>/agent-harbor` package (pushed by `GITHUB_TOKEN`) made public — see
-  [Step 5](#step-5--the-public-container-image-no-token-no-separate-package). Linking a
-  package or granting Actions access does **not** help an App token.
+  something is trying to push a container image with the **App token**, which can never
+  authenticate to GHCR ([community #171423](https://github.com/orgs/community/discussions/171423)).
+  No release workflow pushes an image any more; find the step and remove it.
 - **Token can't see `agent-harbor-public`** (App API calls) — re-run _Install App_ and add
   that repo.
 

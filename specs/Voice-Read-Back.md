@@ -1,7 +1,7 @@
 ---
 title: Voice Read-Back and Confirmation
 status: Draft
-last_updated: 2026-11-21
+last_updated: 2026-11-23
 ---
 
 # Voice Read-Back and Confirmation
@@ -47,9 +47,8 @@ spelled or pronounced from the vocabulary, code is never read aloud.
 
 ## When the Read-Back Comes
 
-After the end of the user's input, not after every pause. That is the surface's explicit end (key
-release, a button, a spoken "done"), or a silence longer than the call's turn end, whichever comes
-first. In the prototypes the call's 0.6 s turn end cut 13 of 44 mid-sentence pauses, and in
+After the end of the user's input, not after every pause: the surface's explicit end (key release,
+a button, a spoken "done"), or the silence below. In the prototypes the call's 0.6 s turn end cut 13 of 44 mid-sentence pauses, and in
 dictation each cut would be an early read-back.
 
 The end of input is the activation mode's end
@@ -68,7 +67,14 @@ While a read-back is pending, an utterance is parsed as an answer, not as new co
 - Cancel.
 
 An answer no pattern matches is interpreted by a model as a correction, or, if it cannot be, asked
-about once. The answer's ASR prompt is the read-back text plus the original prompt. The keyboard can
+about once.
+
+OK commits only when the whole utterance is confirm words (`confirm_words`) and polite fillers
+("please", "thanks", "thank you"); an utterance that adds anything else ("OK, and add a test") is
+never a commit, and "OK, but drop the second one" is the item operation. "It's" followed by a
+confirm word or by "fine", "right" or "good" ("it's fine") is ambiguous, approval or a replacement
+by that word, and is asked about. A word that is not in `confirm_words`, such as "yeah", is not a
+confirmation: the answer goes to the model. _(The VUC-R3 parser's choices; approved 2026-11-23 by Zahary Karadjov.)_ The answer's ASR prompt is the read-back text plus the original prompt. The keyboard can
 edit the read-back at any time; voice is never the only way.
 
 ## Committing

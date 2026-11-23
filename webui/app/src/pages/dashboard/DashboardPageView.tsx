@@ -10,6 +10,9 @@
 import { Meta, Title } from '@solidjs/meta';
 import { For, Show, Suspense, type JSX } from 'solid-js';
 
+import { PageStatusBar } from '@agent-harbor/webui-shared/components/task-details/PageStatusBar';
+
+import { StatusBarInbox } from '../../components/common/InboxNavigation';
 import { DashboardLoading } from '../../components/dashboard/DashboardLoading';
 import { BrowserHandoffInbox } from '../../components/inbox/BrowserHandoffInbox';
 import LivePluginInbox from '../../components/plugins/LivePluginInbox';
@@ -93,6 +96,12 @@ export function DashboardPageView(props: { vm: DashboardPageVM }) {
           </SessionCardServices>
         </Show>
       </Suspense>
+      {/* The one-line status bar of the home and task pages (TDP-AREQ21;
+          operator, 2026-11-21): in the app frame's footer, New conversation
+          and All shortcuts, the focused element's hints, and the inbox's
+          bell, Prev and Next; the inbox draws nothing without the app's
+          InboxProvider (tests). */}
+      <PageStatusBar testId="dashboard-status-bar" label="Status" trailing={<StatusBarInbox />} />
     </>
   );
 }

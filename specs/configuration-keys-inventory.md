@@ -94,6 +94,8 @@ Configuration keys:
   - **Sources**: Configuration.md (lines 172, 183), CLI.md (line 77)
 - `working-copy` (string: "auto"|"cow-overlay"|"worktree"|"in-place") - Working copy strategy
   - **Sources**: Configuration.md (lines 173, 184), CLI.md (line 78)
+- `execution-environment` (string: "auto"|"host"|"devcontainer"|"vm-guest") - Where Agent Harbor runs; selects the devcontainer or VM-guest provider rules. VM guest images set `vm-guest` at system scope, enforced
+  - **Sources**: Configuration.md (§ Filesystem Snapshots), CLI-FS-Snapshot-Provider-Selection.md (§ Inside a devcontainer, § Inside a VM guest)
 
 **Subsystem Config Types**: `FsSnapshotsConfig`, `SandboxConfig`
 

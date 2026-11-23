@@ -17,20 +17,20 @@ those only from `archlinux.scripts.postupgrade` and `apk.scripts.postupgrade`
 § "Package Script Rules": "nFPM configs must use format-specific upgrade
 hooks where the package format exposes them, especially APK and Arch."
 
-Issue: issues/2026-11-19-arch-and-alpine-upgrades-of-the-unified-agent-harbor-package-never-activate-the-new-version.org.
+Issue (resolved, in git history): issues/2026-11-19-arch-and-alpine-upgrades-of-the-unified-agent-harbor-package-never-activate-the-new-version.org.
 
 Checked here, on real nFPM packages built from every packaging/nfpm config:
 
 - every Arch package whose `.INSTALL` has a `post_install()` also has a
   `post_upgrade()` with the same body, and every apk with a `.post-install`
   has a `.post-upgrade` with the same content;
-- the install hook of agent-harbor, agent-harbor-cli and
-  agent-harbor-ai-tools is postinstall.sh (the vacuity guard: the hooks
+- the install hook of agent-harbor and agent-harbor-ai-tools is
+  postinstall.sh (the vacuity guard: the hooks
   compared are the activation);
 - agent-harbor-fs has no install hook, so it needs no upgrade hook.
 
-With AH_NFPM_UPGRADE_CONTAINER_TEST=1 and docker, agent-harbor and
-agent-harbor-cli are also installed at one version and upgraded to the next
+With AH_NFPM_UPGRADE_CONTAINER_TEST=1 and docker, agent-harbor and its two
+components are also installed at one version and upgraded to the next
 by the real pacman (archlinux:latest) and apk (alpine:latest), in containers
 this test creates without network and removes by their IDs. The upgrade must
 stage the new version in /var/lib/agent-harbor/versions/<new>/ and run the
@@ -41,7 +41,7 @@ In the container case the payload `ah` is a shell script that records its
 arguments, because the real one needs the multi-hour Nix build of the static
 CLI; what is under test is whether the package manager runs the activation
 on an upgrade, with which version. The real activation command is exercised
-on a pacman and apk upgrade of agent-harbor-cli by
+on a pacman and apk upgrade by
 tests/native-linux-package-upgrade/run-{pacman,apk}-upgrade-test.sh. The
 dependencies on distribution packages are dropped for the container case
 (keep_only_own_depends), since the containers have no network.
@@ -61,7 +61,7 @@ from nfpm_packages import (CONFIGS, ROOT, Container, apk_hooks, arch_hooks, buil
                            keep_only_own_depends, require_tools, stage)
 
 POSTINSTALL = ROOT / "packaging/nfpm/scripts/postinstall.sh"
-ACTIVATING_CONFIGS = ("agent-harbor", "agent-harbor-cli", "agent-harbor-ai-tools")
+ACTIVATING_CONFIGS = ("agent-harbor", "agent-harbor-ai-tools")
 
 
 class UpgradeHookTest(unittest.TestCase):
@@ -110,7 +110,7 @@ printf '%s\\n' "$*" >>/var/log/ah-stand-in-calls
 class UpgradeContainerTest(unittest.TestCase):
     OLD, NEW = "0.6.17", "0.6.18"
     # The packages each config's own dependencies need beside it.
-    COMPANIONS = {"agent-harbor": ("agent-harbor-ai-tools",), "agent-harbor-cli": ("agent-harbor-fs",)}
+    COMPANIONS = {"agent-harbor": ("agent-harbor-fs", "agent-harbor-ai-tools")}
     MANAGERS = {
         "archlinux": ("archlinux:latest", "pkg.tar.zst", "pacman -U --noconfirm {files}"),
         "apk": ("alpine:latest", "apk", "apk add --allow-untrusted --no-network {files}"),
