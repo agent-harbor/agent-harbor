@@ -128,7 +128,7 @@ use futures::future::BoxFuture;
 
 use super::capture::{AccountEventLine, CaptureSession, CaptureSessionRequest, CaptureSessions};
 use super::selection::{
-    BACKOFF_WITHOUT_RESET, BindingDecision, LimitBook, OrderInputs, SelectionReason,
+    AccountLoad, BACKOFF_WITHOUT_RESET, BindingDecision, LimitBook, OrderInputs, SelectionReason,
     SelectionSettings, candidate_order_admitted, candidate_order_explained, replay_bound,
 };
 use super::switch_coordinator::{PassOnCause, SwitchReason};
@@ -1434,12 +1434,72 @@ impl SelectedCredential {
     }
 }
 
+/// A limit an account has just entered, with the sessions live on this host
+/// at that instant (OBS-AREQ17 items 3 and 4,
+/// [`RemoteAccounts::limit_entry`]).
+pub(crate) struct LimitEntry {
+    accounts: Arc<RemoteAccounts>,
+    agent: AgentSoftware,
+    name: String,
+    window: &'static str,
+    five_hour: ah_account_limits::FiveHourLimitState,
+    live: Vec<((AgentSoftware, String), Option<SelectionReason>)>,
+    via_detour: bool,
+}
+
+impl LimitEntry {
+    /// Count the entry: one `account_limit_events_total` by window and cause
+    /// (`placed` when at least one live session on the account was bound by
+    /// Agent Harbor's choice, `forced` when all of them were forced, `outside`
+    /// with none); for a weekly window also the live sessions it interrupts,
+    /// under the account's 5-hour state. The sessions are mapped to accounts
+    /// exactly as `account_live_sessions` counts them (decision Q39: a
+    /// session bound to a held login counts toward the login's account).
+    pub(crate) async fn count(self) {
+        let mut placed = super::selection::LiveBindings::new();
+        let mut forced = super::selection::LiveBindings::new();
+        for (key, reason) in self.live {
+            // A session whose record has no reason is counted as placed: the
+            // conservative reading for the measure (MAS-AREQ2) it feeds.
+            let class = if reason.is_some_and(SelectionReason::is_forced) {
+                &mut forced
+            } else {
+                &mut placed
+            };
+            *class.entry(key).or_insert(0) += 1;
+        }
+        let source = &self.accounts.source;
+        let on_account = |load: std::collections::HashMap<(AgentSoftware, String), u32>| {
+            load.get(&(self.agent, self.name.clone())).copied().unwrap_or(0)
+        };
+        let placed = on_account(source.load_by_account(&placed).await)
+            .saturating_add(u32::from(self.via_detour));
+        let forced = on_account(source.load_by_account(&forced).await);
+        let counters = &self.accounts.selection_counters;
+        counters.record_limit_event(
+            self.agent.cli_arg(),
+            self.window,
+            super::selection::LimitCause::of_live(placed, forced),
+        );
+        if self.window == super::selection::LIMIT_WINDOW_WEEKLY {
+            counters.record_interrupted(
+                self.agent.cli_arg(),
+                &self.name,
+                self.five_hour.as_str(),
+                placed.saturating_add(forced),
+            );
+        }
+    }
+}
+
 /// What [`RegistryCredentialSource`] ranked for one selection request.
 enum Ranked {
     /// The named account, permitted by the policy.
     Named {
         config: CredentialsConfig,
         account: Box<Account>,
+        /// Its live sessions on this host and its cap in force (OBS-AREQ17).
+        load: AccountLoad,
     },
     /// The accounts to try, in order, each with why.
     Order {
@@ -1743,7 +1803,11 @@ impl RegistryCredentialSource {
     ) -> Result<SelectedCredential, InjectionError> {
         let agent = request.agent;
         let (config, order) = match self.ranked(request, book, true).await? {
-            Ranked::Named { config, account } => {
+            Ranked::Named {
+                config,
+                account,
+                load,
+            } => {
                 // A named account is ranked by nobody, but its weekly window
                 // is still the one the binding metric buckets by.
                 let weekly = ah_credentials::weekly_expiry(
@@ -1756,7 +1820,7 @@ impl RegistryCredentialSource {
                 let credential = self.resolve_account(config, *account).await?;
                 return Ok(SelectedCredential::new(
                     credential,
-                    BindingDecision::unranked(SelectionReason::Named, weekly),
+                    BindingDecision::unranked(SelectionReason::Named, weekly).with_load(load),
                 ));
             }
             Ranked::Order { config, order } => (config, order),
@@ -1848,9 +1912,20 @@ impl RegistryCredentialSource {
                 }
                 _ => {}
             }
+            // OBS-AREQ17: a named binding counts over the cap like any other.
+            let load = AccountLoad {
+                live: live_load(std::slice::from_ref(&account), &all, &request.live)
+                    .get(&account.name)
+                    .copied()
+                    .unwrap_or(0),
+                cap: book.bound(account.agent, &account.name).unwrap_or_else(|| {
+                    self.selection_settings().weights_for(&agent).max_concurrent_per_account
+                }),
+            };
             return Ok(Ranked::Named {
                 config,
                 account: Box::new(account),
+                load,
             });
         }
 
@@ -1948,6 +2023,9 @@ impl RegistryCredentialSource {
                 .map(|account| account.name.clone()),
         );
         let mut live = live_load(&agent_accounts, &all, &request.live);
+        // This host's own live sessions, before the other devices' load: what
+        // `account_live_sessions` exports, for the over-cap count (OBS-AREQ17).
+        let local_live = live.clone();
         add_other_devices_load(&mut live, &agent_accounts, view.as_ref(), now);
         // The operator's overdue-boost `N`, `τ` and `B` for this agent
         // (`MAS-AREQ7`); the per-account targets reach the candidates through
@@ -1975,6 +2053,7 @@ impl RegistryCredentialSource {
         // The reset ordering's population at this opening (OBS-AREQ17): only
         // the admission-gated ranking of an opening measures it.
         let mut reset_order = super::selection::ResetOrderFacts::default();
+        let mut bounds: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
         let order = if gated {
             let admission = ah_credentials::AdmissionInputs {
                 gate_states: book.gate_states(
@@ -1996,9 +2075,12 @@ impl RegistryCredentialSource {
             };
             let admitted = candidate_order_admitted(&inputs, &admission)
                 .map_err(|error| policy_error(error.to_string()))?;
-            book.store_gate_states(&admitted.gate_states, |name| {
+            let agent_of = |name: &str| {
                 agent_accounts.iter().find(|account| account.name == name).map(|a| a.agent)
-            });
+            };
+            book.store_gate_states(&admitted.gate_states, agent_of);
+            book.store_bounds(&admitted.bounds, agent_of);
+            bounds.extend(admitted.bounds.iter().cloned());
             if let Some(wait) = admitted.deferred {
                 return Err(InjectionError::AdmissionDeferred {
                     agent: agent.cli_arg().to_string(),
@@ -2038,9 +2120,17 @@ impl RegistryCredentialSource {
                     .iter()
                     .find(|account| account.name == ranked.name)
                     .map(|account| {
+                        let load = AccountLoad {
+                            live: local_live.get(&account.name).copied().unwrap_or(0),
+                            cap: bounds
+                                .get(&account.name)
+                                .copied()
+                                .or_else(|| book.bound(account.agent, &account.name))
+                                .unwrap_or(weights.max_concurrent_per_account),
+                        };
                         (
                             account.clone(),
-                            BindingDecision::of_admitted(&ranked, &reset_order),
+                            BindingDecision::of_admitted(&ranked, &reset_order).with_load(load),
                         )
                     })
             })
@@ -3010,7 +3100,80 @@ impl RemoteAccounts {
             strategy: request.strategy(),
             recency: self.sessions.last_used_by_account(),
         };
-        self.source.select(&selection, &self.book).await
+        let selected = self.source.select(&selection, &self.book).await;
+        self.record_admission(agent, request.account.is_some(), &selected);
+        selected
+    }
+
+    /// The limit `window` (a limit-event label) that `name` of `agent` (the
+    /// account's own agent) has just entered, with what holds at this instant:
+    /// the sessions live on this host and the reasons they were bound for, and
+    /// the account's 5-hour state (AL48-SEL, read from the snapshot the
+    /// selection reads). [`LimitEntry::count`] records it.
+    ///
+    /// `via_detour` says the response that showed the limit answered a request
+    /// detoured to this account (decision Q95): that request's session is
+    /// bound to another account, and it is counted as one placed session here.
+    pub(crate) fn limit_entry(
+        self: &Arc<Self>,
+        agent: AgentSoftware,
+        name: &str,
+        window: &'static str,
+        via_detour: bool,
+    ) -> LimitEntry {
+        let five_hour = ah_credentials::LimitSnapshotSource::five_hour_limit(
+            &self.book.snapshots(),
+            &ah_account_limits::account_id(agent, name),
+        );
+        LimitEntry {
+            accounts: Arc::clone(self),
+            agent,
+            name: name.to_string(),
+            window,
+            five_hour,
+            live: self.sessions.live_reasons(chrono::Utc::now()),
+            via_detour,
+        }
+    }
+
+    /// [`Self::limit_entry`], counted now.
+    pub(crate) async fn note_limit_entry(
+        self: &Arc<Self>,
+        agent: AgentSoftware,
+        name: &str,
+        window: &'static str,
+        via_detour: bool,
+    ) {
+        self.limit_entry(agent, name, window, via_detour).count().await;
+    }
+
+    /// Count the admission decision of one capture-session opening of `agent`
+    /// (OBS-AREQ17, `admission_decisions_total`): the decision of the account
+    /// it bound ([`BindingDecision::admission_decision`]), `deferred` for the
+    /// `409` wait, `denied` for an unnamed opening refused otherwise. A named
+    /// opening is bound (or refused) without admission (`MAS-INV5`) and counts
+    /// nothing; so do affinity and associated bindings.
+    fn record_admission(
+        &self,
+        agent: AgentSoftware,
+        named: bool,
+        selected: &Result<SelectedCredential, InjectionError>,
+    ) {
+        use super::selection::{AdmissionCause, AdmissionDecision};
+        let decision = match selected {
+            Ok(selected) => selected.decision.admission_decision(),
+            Err(InjectionError::AdmissionDeferred { cause, .. }) => Some((
+                AdmissionDecision::Deferred,
+                AdmissionCause::of_deferral(cause),
+            )),
+            // An opening whose candidates are all at the cap is bound by the
+            // load fallback, so no refusal is the cap's in today's code.
+            Err(_) if !named => Some((AdmissionDecision::Denied, AdmissionCause::Other)),
+            Err(_) => None,
+        };
+        if let Some((decision, cause)) = decision {
+            self.selection_counters.record_admission(agent.cli_arg(), decision, cause);
+        }
     }
 
     /// Count a new binding of `credential`'s account (`MAS-AREQ7`) and record
@@ -3030,6 +3193,11 @@ impl RemoteAccounts {
         // agent as `account_bindings_total`, so the four outcomes add up to it.
         self.selection_counters
             .record_reset_order(agent.cli_arg(), decision.reset_order);
+        // OBS-AREQ17 item 2: a binding made while the account already held as
+        // many live sessions as its cap, by the binding's reason.
+        if decision.load.is_some_and(AccountLoad::at_or_over_cap) {
+            self.selection_counters.record_over_cap(agent.cli_arg(), decision.reason);
+        }
         let Some(dir) = self.source.health_store() else {
             return;
         };
@@ -4159,6 +4327,20 @@ impl ConnectionInjection {
                 self.accounts
                     .book
                     .mark_limited(account_agent, &account, reset.reset_at_ms as i64);
+                // OBS-AREQ17 item 4: a limit entered with this answer (the
+                // repeats while it holds enter nothing).
+                let window = reset.limiting_window().map(super::selection::limit_event_window_of);
+                if let Some(label) = self.accounts.book.limit_entry_of_answer(
+                    account_agent,
+                    &account,
+                    window,
+                    reset.reset_at_ms as i64,
+                    now_ms as i64,
+                ) {
+                    self.accounts
+                        .note_limit_entry(account_agent, &account, label, history.detour.is_some())
+                        .await;
+                }
             }
             // Decision Q95: a 401 is not held back here; account health
             // (recorded above) decides whether it marks the account.
@@ -4169,7 +4351,23 @@ impl ConnectionInjection {
             UpstreamFault::AuthFailure { .. } if organization_refused => {}
             // An account-level 403 (suspended, out of credit) names its cause
             // in the body: held back as before.
-            UpstreamFault::LimitWithoutReset | UpstreamFault::AuthFailure { .. } => {
+            UpstreamFault::LimitWithoutReset => {
+                self.accounts.book.mark_limited(account_agent, &account, backoff_until);
+                // OBS-AREQ17 item 4: a limit that names no window.
+                if let Some(label) = self.accounts.book.limit_entry_of_answer(
+                    account_agent,
+                    &account,
+                    None,
+                    backoff_until,
+                    now_ms as i64,
+                ) {
+                    self.accounts
+                        .note_limit_entry(account_agent, &account, label, history.detour.is_some())
+                        .await;
+                }
+            }
+            // An account fault, not a limit: held back, not a limit event.
+            UpstreamFault::AuthFailure { .. } => {
                 self.accounts.book.mark_limited(account_agent, &account, backoff_until);
             }
             UpstreamFault::Overload { .. } | UpstreamFault::Other => {
@@ -4556,12 +4754,35 @@ impl UpstreamRequestHooks for ConnectionInjection {
         // account's, whichever agent's session met them (decision Q39).
         let credential = self.attempt_credential(detour);
         let account = credential.account_name().to_string();
+        let now_ms = chrono::Utc::now().timestamp_millis();
         let observations = self.accounts.book.observe_headers(
             credential.agent(),
             &account,
             headers.iter().map(|(name, value)| (name.as_str(), value.as_str())),
-            chrono::Utc::now().timestamp_millis(),
+            now_ms,
         );
+        // OBS-AREQ17 item 4: the windows this response shows entering a limit.
+        // The hook is synchronous, so the sessions live at this instant are
+        // read now and counted by a task (the account mapping is async).
+        for label in self.accounts.book.limit_entries_of_readings(
+            credential.agent(),
+            &account,
+            &observations,
+            now_ms,
+        ) {
+            let entry =
+                self.accounts.limit_entry(credential.agent(), &account, label, detour.is_some());
+            match tokio::runtime::Handle::try_current() {
+                Ok(runtime) => {
+                    runtime.spawn(entry.count());
+                }
+                Err(_) => tracing::warn!(
+                    account = %account,
+                    window = label,
+                    "remote proxy: a limit entry outside a runtime is not counted"
+                ),
+            }
+        }
         // Sink (c), milestone AL17: every proxied response's windows reach
         // the server, except those of a response that refused the
         // credential (AL-INVALID-FIX), as on every other sink.

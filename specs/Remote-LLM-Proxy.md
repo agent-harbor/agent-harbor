@@ -703,24 +703,33 @@ session id, prompt, model or path.
   not openings, and named, affinity and associated bindings are bound without
   admission (`MAS-INV5`) and not counted. `deferred` is the
   `409 remote_proxy_admission_deferred` answer, with `cause` `five_hour` or
-  `weekly` from its wait. `overridden` is a binding as `five_hour_override` (`cause` the
-  override's window), or a `load_fallback` binding of an account at or above its
-  cap, with `cause` `max_concurrent`: the path on which the cap is not enforced.
+  `weekly` from its wait, or `max_concurrent` for the `concurrency_cap` wait of an
+  opening whose every account is at its bound. `overridden` is a binding as
+  `five_hour_override` or `weekly_override` (`cause` the override's window), a
+  binding as `cap_override` (`cause` `max_concurrent`, the fail-safe cap it goes
+  above), or a `load_fallback` binding of an account at or above its cap, with
+  `cause` `max_concurrent`.
   `unavailable` is a binding whose account's gate could not decide (`cause` its
   window), `admitted` one the gate admitted (`cause` `none`), and `denied` an
-  opening refused with no account and no wait (`cause` `max_concurrent` when every
-  candidate past the hard exclusions was at its bound, `other` otherwise).
-  `entitlement_unknown` belongs to the closed set and is exported at `0`; no code
-  path produces it yet.
+  unnamed opening refused with no account and no wait (`cause` `max_concurrent`
+  when every candidate past the hard exclusions was at its bound, `other`
+  otherwise). A `load_fallback` binding below the cap (every candidate limited or
+  backed off) is `overridden` with `cause` `other`. Two pairs belong to the closed
+  set and are exported at `0` although no code path produces them yet:
+  `entitlement_unknown` (no entitlement check refuses an account today), and
+  `denied` with `max_concurrent` (an opening whose candidates are all at their cap
+  is bound as `cap_override` or waits, so the cap never refuses one).
 - `account_max_concurrent_sessions{agent,account}` is the per-account cap in
   force: the bound the admission stage applied at the account's latest selection,
-  else the configured `max-concurrent-per-account`, so
+  else the configured `max-concurrent-per-account`, for every account the proxy
+  host serves, so
   `account_live_sessions > on (agent, account) account_max_concurrent_sessions`
   finds accounts over their cap.
   `account_over_cap_bindings_total{agent,reason}` counts a new binding made while
-  the account's live sessions were already at or above that cap, by the binding's
-  `reason` (the `account_bindings_total` spelling), which shows how an account
-  goes over its cap.
+  the account's live sessions on this proxy host (the sessions
+  `account_live_sessions` counts) were already at or above that cap, by the
+  binding's `reason` (the `account_bindings_total` spelling, every reason exported
+  at `0`), which shows how an account goes over its cap.
 - `account_limit_events_total{agent,window,cause}` counts one event when an
   account's window goes from not limited to limited (a provider `429` that marks
   it, or a header reading whose status becomes `limited`; the repeats while it
@@ -729,12 +738,22 @@ session id, prompt, model or path.
   from the sessions live on the account at that instant: `placed` when at least
   one of them was bound by Agent Harbor's choice (`policy`, `only_account`,
   `load_fallback`, `switched`, `session_affinity`, `native_session_affinity`,
-  `associated_account`), `forced` when all of them are bound as `named` or
-  `five_hour_override` (the two forced launches `MAS-AREQ2`'s measure lists),
+  `associated_account`), `forced` when all of them are bound as `named` or as an
+  override, `five_hour_override`, `weekly_override` or `cap_override` (the named
+  account and the explicit override after a warning that `MAS-AREQ2`'s measure
+  lists; the two later overrides are launched with a warning as the first is),
   `outside` when none is live (spending outside Agent Harbor). Affinity and
   associated bindings count as placed because they continue a placement Agent
   Harbor made or follow its repository policy; counting them as forced would make
-  the selection look better in the measure that audits it.
+  the selection look better in the measure that audits it. A request detoured to
+  the account (decision Q95) counts as one placed session on it. Only account-wide
+  windows count (a scoped window, one model's, does not hold the account back),
+  and the overage window never does: a successful response to an account without
+  extra usage carries `-overage-status: rejected`, which says extra usage is not
+  available, not that the account is limited. The sessions are mapped to accounts as `account_live_sessions` maps them.
+  The proxy sees a limit only in the answer to a request, whose session is then
+  live, so `outside` is exported at `0` and stays there while the proxy is the
+  only observer; spending outside Agent Harbor is measured elsewhere.
 - `account_weekly_limit_interrupted_sessions_total{agent,account,five_hour_state}`
   adds, when an account's account-wide weekly window enters a limit, the number of
   sessions live on the account at that instant. `five_hour_state` (`present`,
