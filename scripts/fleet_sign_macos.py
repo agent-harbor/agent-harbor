@@ -88,6 +88,10 @@ EXTENSION_REL = "Contents/Extensions/AgentHarborFSKitExtension.appex"
 LOGIN_ITEM_REL = "Contents/Library/LoginItems/Agent Harbor Background Process.app"
 CLI_REL = "Contents/Resources/cli"
 AI_AGENTS = ("codex", "codex-code-mode-host", "codex-acp", "claude-code-acp")
+# claude-code-acp is a launcher; the adapter's JS and the pinned Claude Code it
+# runs are staged beside it (K1 (a), specs/Packaging.md "Bundled AI agents").
+CLAUDE_CODE_ACP_RUNTIME = f"{CLI_REL}/claude-code-acp-runtime"
+CLAUDE_CODE_REL = f"{CLAUDE_CODE_ACP_RUNTIME}/claude"
 REQUIRED_COMPONENTS: tuple[tuple[str, str], ...] = (
     (EXTENSION_REL, "the FSKit extension"),
     (f"{EXTENSION_REL}/Contents/embedded.provisionprofile", "the FSKit extension's provisioning profile"),
@@ -98,6 +102,9 @@ REQUIRED_COMPONENTS: tuple[tuple[str, str], ...] = (
     ("Contents/Resources/daemons/com.agentharbor.daemon.plist", "the privileged daemon's LaunchDaemon plist"),
     (f"{CLI_REL}/same-build-cli", "the same-build CLI record"),
     *((f"{CLI_REL}/{agent}", f"the bundled AI agent {agent}") for agent in AI_AGENTS),
+    (f"{CLAUDE_CODE_ACP_RUNTIME}/launch.mjs", "claude-code-acp's bootstrap"),
+    (f"{CLAUDE_CODE_ACP_RUNTIME}/package/dist/index.js", "claude-code-acp's adapter"),
+    (CLAUDE_CODE_REL, "the Claude Code claude-code-acp runs"),
 )
 
 # Entitlements, relative to the pinned source tree (item 2: the entitlements
@@ -111,6 +118,9 @@ EXTENSION_ENTITLEMENTS = (
     "adapters/macos/xcode/AgentHarborFSKitExtension/AgentHarborFSKitExtension/"
     "AgentHarborFSKitExtension.entitlements"
 )
+# The bundled Claude Code is re-signed here, so it gets the entitlements
+# Anthropic signs it with, as release.yml's "Sign App Bundle" gives it.
+CLAUDE_CODE_ENTITLEMENTS = "electron-app/build-resources/entitlements.mac.claude-code.plist"
 HELPER_SUFFIXES = ("", " (GPU)", " (Plugin)", " (Renderer)")
 
 MACHO_MAGICS = {
@@ -455,7 +465,7 @@ def missing_components(app: Path) -> list[str]:
 def app_entitlement_args(source_root: Path) -> list[str]:
     """The rcodesign entitlement arguments for the app (§ Nix-Built macOS App, "Signing" step 3)."""
 
-    for rel in (MAIN_ENTITLEMENTS, INHERIT_ENTITLEMENTS, LOGIN_ITEM_ENTITLEMENTS, EXTENSION_ENTITLEMENTS):
+    for rel in (MAIN_ENTITLEMENTS, INHERIT_ENTITLEMENTS, LOGIN_ITEM_ENTITLEMENTS, EXTENSION_ENTITLEMENTS, CLAUDE_CODE_ENTITLEMENTS):
         if not (source_root / rel).is_file():
             raise FleetSignError(f"entitlements file missing at the pinned revision: {rel}")
 
@@ -469,6 +479,7 @@ def app_entitlement_args(source_root: Path) -> list[str]:
     ]
     args.append(scoped(LOGIN_ITEM_REL, LOGIN_ITEM_ENTITLEMENTS))
     args.append(scoped(EXTENSION_REL, EXTENSION_ENTITLEMENTS))
+    args.append(scoped(CLAUDE_CODE_REL, CLAUDE_CODE_ENTITLEMENTS))
     return args
 
 
@@ -498,7 +509,7 @@ def prepare_app(
     # PKG-AREQ8 item 9 (A5): the agents the DMG ships, staged as
     # `just build-ai-agents-darwin` stages them.
     run(["bash", str(SCRIPTS / "stage-macos-ai-agents.sh"), str(ai_agents), str(cli)])
-    run(["bash", str(SCRIPTS / "fix-macos-nix-refs.sh"), *(str(cli / a) for a in AI_AGENTS)])
+    run(["bash", str(SCRIPTS / "fix-macos-nix-refs.sh"), *(str(cli / a) for a in AI_AGENTS), str(app / CLAUDE_CODE_REL)])
     shutil.copyfile(profile_app, app / "Contents/embedded.provisionprofile")
     shutil.copyfile(profile_extension, app / EXTENSION_REL / "Contents/embedded.provisionprofile")
     # Written before sign-app seals the resources (item 5).
@@ -588,6 +599,10 @@ def verify(app: Path, ah_dir: Path, names: Names, team: str) -> None:
     # payload's hardened runtime, the profiles and one signing identity.
     if run(["bash", str(SCRIPTS / "verify-macos-signing.sh"), str(app)], check=False).returncode != 0:
         failures.append("scripts/verify-macos-signing.sh rejects the app")
+    # The bundled claude-code-acp runs from the signed app: Electron as Node.js
+    # loads the adapter, which runs the bundled Claude Code (K1 (a)).
+    if run(["bash", str(SCRIPTS / "check-macos-claude-code-acp.sh"), str(app)], check=False).returncode != 0:
+        failures.append("scripts/check-macos-claude-code-acp.sh rejects the app's claude-code-acp")
     with (app / "Contents/Info.plist").open("rb") as handle:
         revision = plistlib.load(handle).get("AgentHarborSourceRevision")
     if revision != names.revision:

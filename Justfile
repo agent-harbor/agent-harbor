@@ -5280,6 +5280,17 @@ test-arm64-release-parallelism-contract:
 test-windows-rust-target-std-contract:
     @python3 "{{root-dir}}/tests/windows_rust_target_std_contract.py"
 
+# The macOS app's claude-code-acp runs from the bundle with Electron as
+# Node.js (K1 (a)): the staging, the launcher, the release and fleet signing
+# wiring and the release check script, against fixtures; runs anywhere.
+test-macos-claude-code-acp-contract:
+    @python3 "{{root-dir}}/tests/macos_claude_code_acp_contract.py"
+
+# The same, plus: build this host's ai-coding-agents, stage it and run the real
+# adapter through the launcher, with the host's Node.js standing in for Electron.
+test-macos-claude-code-acp-staging:
+    @python3 "{{root-dir}}/tests/macos_claude_code_acp_contract.py" --stage-host
+
 # Pin the macOS release to the prebuilt codex and an explicit job time limit
 # (evaluates the aarch64-darwin bundle; builds nothing).
 test-macos-release-codex-contract:
@@ -8943,7 +8954,11 @@ build-cli-darwin-x64:
 #   Run this target once on an arm64 host and once on an x64 host, or use
 #   cross-compilation support if available in the upstream flake inputs.
 #
-# Output: target/<current-triple>/release/{codex,codex-code-mode-host,codex-acp,claude-code-acp}
+# claude-code-acp is a launcher that runs the adapter's JS with the app's
+# Electron as Node.js; the JS and the pinned Claude Code it runs are staged in
+# claude-code-acp-runtime/ beside it (K1 (a), specs/Packaging.md "Bundled AI agents").
+#
+# Output: target/<current-triple>/release/{codex,codex-code-mode-host,codex-acp,claude-code-acp,claude-code-acp-runtime/}
 build-ai-agents-darwin:
     @if [ "$(uname -s)" != "Darwin" ]; then \
         echo "Error: build-ai-agents-darwin requires macOS"; \
@@ -8974,13 +8989,13 @@ build-ai-agents-darwin:
     TARGET_DIR="target/$TRIPLE/release"; \
     ./scripts/stage-macos-ai-agents.sh "$NIX_OUT" "$TARGET_DIR" || exit 1; \
     echo "Fixing /nix/store dylib references..."; \
-    for BIN in codex codex-code-mode-host codex-acp claude-code-acp; do \
+    for BIN in codex codex-code-mode-host codex-acp claude-code-acp-runtime/claude; do \
         if [ -f "$TARGET_DIR/$BIN" ]; then \
             ./scripts/fix-macos-nix-refs.sh "$TARGET_DIR/$BIN"; \
         fi; \
     done; \
     echo "AI agent binaries for $TRIPLE:"; \
-    ls -lh "$TARGET_DIR/codex" "$TARGET_DIR/codex-code-mode-host" "$TARGET_DIR/codex-acp" "$TARGET_DIR/claude-code-acp" 2>/dev/null || true
+    ls -lh "$TARGET_DIR/codex" "$TARGET_DIR/codex-code-mode-host" "$TARGET_DIR/codex-acp" "$TARGET_DIR/claude-code-acp" "$TARGET_DIR/claude-code-acp-runtime/claude" 2>/dev/null || true
 
 # Build CLI binaries for Linux (both architectures)
 # Note: Cross-compilation from macOS requires appropriate toolchains
