@@ -3223,6 +3223,95 @@ itself proof that the config parses and the filterset compiles.
    It is a workaround for a pool-scheduling problem, not a fix for one, and
    the comment at both jobs says so.
 
+* Draw 25 (=e57cd7fb59=): nine of ten, and the tenth is two darwin runners on one host
+
+  | context | verdict |
+  |---+---|
+  | =Build devshell \vert{} aarch64-darwin= | SUCCESS |
+  | =Build devshell \vert{} x86_64-linux= | SUCCESS |
+  | =Build package \vert{} aarch64-darwin= | SUCCESS |
+  | =Build package \vert{} x86_64-linux= | SUCCESS |
+  | =Deploy Docs site=, =Deploy WebUI=, =Deploy Website= | SUCCESS |
+  | =lint= | SUCCESS |
+  | =webui= | SUCCESS |
+  | =Rust tests= | FAILURE |
+
+  Nine of ten is the best this branch has reached, and every one of the nine
+  was green in the same draw.
+
+** The serialisation worked, and it was not enough
+
+   The concurrency group did exactly what it was written to do. The darwin
+   shard sat =pending= -- GitHub's state for a job held by a group -- from
+   04:23 until =Build package \vert{} aarch64-darwin= finished, then started
+   at 06:39:37Z on m3-agent-harbor-002 with no sibling build of this PR
+   anywhere on the host. The linux and windows legs were never held: their
+   groups carry =github.run_id=, so they queued only for runners.
+
+   What that bought, measured on the step this campaign has watched for five
+   draws:
+
+   | draw | =Run complete plugin-host package tests= | failures |
+   |---+---+---|
+   | 21 | 16.0 min | 0 (it passed) |
+   | 22 | cut at 190 min | 44 of 110 reached |
+   | 23 | 170 min | failure |
+   | 24 | 199 min | 24 of 150 |
+   | 25 (serialised) | 170 min | 13 of 150, 1 timed out, *55 slow* |
+
+   Half the failures of draw 24, and still red. The library-unit step after it
+   is the clearer reading: *21194 tests, 20942 passed, 44 failed, 208 timed
+   out*, 158 slow, 96 leaky. Two hundred and eight cells did not fail an
+   assertion; they ran out of wall clock.
+
+** What the host was doing while that happened
+
+   Sampled on m3 during the run, with =load average: 14.83= -- not a crushed
+   machine:
+
+   #+begin_example
+   198.4%  qemu-system-aarch64                     (44 min)
+   177.7%  fseventsd                               (10 days)
+   123.6%  PerfPowerServices                       (22 h)
+    99.6%  Virtualization.framework VirtualMachine
+    99.2%  /bin/sh                                 (1 day)
+     9 x   Runner.Worker
+   #+end_example
+
+   Nine concurrent CI jobs, two virtual machines, and =fseventsd= burning
+   177% of a core for ten days. The plugin-host suite is fork/exec and
+   process-tree work, so what it contends for is not CPU time but the kernel
+   and the filesystem event layer -- which is why it degrades eight-fold on a
+   host whose load average looks survivable. An hour later the same host read
+   =30.74=, and the library-unit step's 208 timeouts are in that window.
+
+** The number that makes this a fleet question and not a repository one
+
+   The org's runner list has *two* =nix-darwin= runners, and both are on m3:
+
+   #+begin_example
+   darwin runners: 2
+   m3-agent-harbor: 2 runners, 1 busy
+   #+end_example
+
+   m3 also hosts the VM guests that serve other runner labels, so the darwin
+   leg of a 21194-test suite with timing assertions shares one machine with
+   everything else the pool is asked to do. There is no second macOS host to
+   schedule it on, and no setting in this repository adds one.
+
+   Every repository-side lever has now been pulled: the fixtures whose premise
+   was a race, the readiness conditions that fired on the wrong event, the
+   flat settles, the budgets that never applied, the caps that cut progressing
+   jobs, the collection that could not survive a cancellation, and the
+   co-scheduling of this PR's own pair. The linux shard answers them: *22142
+   of 22142* in draw 24 and *22141 of 22142* in draw 25, the one cell a 14%
+   timing margin that is now ten times wider.
+
+   What is left is capacity. Either the darwin leg gets a host that is not
+   also running nine other jobs and two VMs, or the promotion merges with
+   =Rust tests= red the way #662 did -- which is operator item (5), and the
+   case for it is now nine of ten green in a single draw.
+
 * The open questions of this campaign, and who can answer each
 
   Everything below needs a decision or an action *outside* this repository.
@@ -3236,7 +3325,7 @@ itself proof that the config parses and the filterset compiles.
   | (2) | step 23's budget fragility, as a campaign of its own | later | recorded |
   | (3) | the areq3 trade-off, which has a veto point | spec | open |
   | (4) | whether commitlint should be enforced | operator | open |
-  | (5) | relax =dev='s protection once, as was done for #662 | operator | *blocking* |
+  | (5) | relax =dev='s protection once, as was done for #662 | operator | *blocking, and now the likely path*: draw 25 put nine of the ten green in one draw, and the tenth is a host-capacity limit ((24)) that no change here can reach |
   | (6)/(13) | memory for the incus runners, or fewer concurrent heavy builds | operator | answered and no longer blocking: pinned to =bare-metal=, 3072 MiB per compiler, green since draw 15 |
   | (9) | the unbound =migration-promotion-gate= and its 17 statements | operator | open, characterised above |
   | (10) | the 18 h timeout on a scarce gpu-server slot | operator | open |
@@ -3251,7 +3340,7 @@ itself proof that the config parses and the filterset compiles.
   | (18) | m3's Nix auto-GC contention (=min-free= 64 GiB) | operator | explained |
   | (19) | two CI runners shut down mid-job, 35 minutes apart | operator | open |
   | (23) | on macOS the disk policy has no working way to reclaim =deps/= | operator | new, characterised above: =sweep-cargo-deps= errors out, two tools refuse on Darwin by design, and =deps/= was 96 of 99 GiB |
-  | (24) | this PR's own =Build package \vert{} aarch64-darwin= and =Rust tests \vert{} aarch64-darwin= share m3, the build spanning the whole shard | operator | *now the largest single cause of a red draw*: draw 21 was a 4 h 29 min build beside the shard and six timing failures; draw 22 was a 4 h 50 min build beside it and a plugin-host step that went from 16.0 minutes to over 190, failing 44 of 150 cells and then expiring; draw 23 was a 3 h 47 min build beside it and the same step failing after 170 minutes; draw 24 the same again at 3 h 19 min. Four draws, four times. The build is not cacheable between draws because the package carries the commit. *Draw 24 also settled what this item is really about*: the darwin library-unit step took 22 minutes in draw 21 and 2 h 47 min in draw 24 for the same 21194 tests -- and draw 24's ran entirely AFTER the sibling build had finished, so the starvation came from m3's other thirteen runners, not from this PR. A repository-side concurrency group now stops the pair sharing the host (landed in draw 25), and it cannot be enough. The ask is host capacity: this shard needs m3 not to be running a dozen other jobs while it measures timeouts. Repository-side nothing is left to widen. Running at most one heavy darwin job on m3 at a time fixes it -- either fewer runners registered to this pool, or a shared job-level =concurrency= group across the two workflows, which I can add on request |
+  | (24) | this PR's own =Build package \vert{} aarch64-darwin= and =Rust tests \vert{} aarch64-darwin= share m3, the build spanning the whole shard | operator | *now the largest single cause of a red draw*: draw 21 was a 4 h 29 min build beside the shard and six timing failures; draw 22 was a 4 h 50 min build beside it and a plugin-host step that went from 16.0 minutes to over 190, failing 44 of 150 cells and then expiring; draw 23 was a 3 h 47 min build beside it and the same step failing after 170 minutes; draw 24 the same again at 3 h 19 min. Four draws, four times. The build is not cacheable between draws because the package carries the commit. *Draw 24 also settled what this item is really about*: the darwin library-unit step took 22 minutes in draw 21 and 2 h 47 min in draw 24 for the same 21194 tests -- and draw 24's ran entirely AFTER the sibling build had finished, so the starvation came from m3's other thirteen runners, not from this PR. A repository-side concurrency group now stops the pair sharing the host (landed in draw 25), and draw 25 proved it is not enough: held `pending` until the build finished, the shard still lost 13 of 150 plugin-host cells and *208 of 21194 library-unit cells to wall clock*, on a host sampled at nine concurrent `Runner.Worker` processes, two VMs and `fseventsd` at 177%. *The org has exactly two `nix-darwin` runners and both are on m3.* So the ask is capacity, and it is not something this repository can express: either the darwin leg gets a host that is not also serving the rest of the pool, or the promotion merges with `Rust tests` red as #662 did, which is item (5). Repository-side nothing is left to widen. Running at most one heavy darwin job on m3 at a time fixes it -- either fewer runners registered to this pool, or a shared job-level =concurrency= group across the two workflows, which I can add on request |
   | (25) | =lint= expired at its 4 h =timeout-minutes= after queueing behind itself on gpu-server-001, and the linux shard queued 6 h 50 min | operator | new, draw 21: a required context lost to a queue, not a defect |
   | (26) | the =bare-metal= pool is slowing down under its own load: the same nix build took 2 h 12 min in draw 20 and over 5 h in draw 22 on the same four machines, which also carry =Rust tests= and =lint= | operator | new, draw 22, measured above. The caps in this repository have been raised to 420 to stop throwing the work away, but a cap cannot add throughput |
   | (27) | m3 left the home network at about 04:40 local on 22 Nov, and a required =Rust tests \vert{} aarch64-darwin= was cancelled at 02:39:14Z mid-step because of it | operator | new, draw 23; the fleet notice already reports the outage and the recovery at about 20:00. Recorded so the cancellation is not read as a cap or a defect |

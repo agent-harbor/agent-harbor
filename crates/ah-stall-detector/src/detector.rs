@@ -468,27 +468,45 @@ mod tests {
 
     /// RAR5: a planned rate-limit wait pauses stall detection, and its span
     /// does not count toward the stall timeout once it ends.
+    ///
+    /// Every duration here is ten times what it was, and the reason is
+    /// arithmetic rather than patience. The schedule was a 200 ms pause
+    /// inside 220 ms of sleeping, leaving 20 ms of residue to compare
+    /// against a 50 ms timeout -- 30 ms of slack over a 220 ms schedule,
+    /// which is 14%. `std::thread::sleep` promises a lower bound only, so on
+    /// the x86_64-linux shard of run 45111580131 the two sleeps overshot by
+    /// about 77 ms and the residue came out at `96.742865ms`: past the 50 ms
+    /// bound, and past the stall timeout as well, so the assertion after it
+    /// would have failed too -- the detector was right, 96 ms of real idle
+    /// time IS a stall at a 50 ms timeout. It was the one failure in 22142
+    /// that draw.
+    ///
+    /// At this scale the same overshoot is a few percent of the margin
+    /// instead of 150% of it. Not one assertion changes meaning: no stall
+    /// inside the wait, the wait's span excluded when it ends, no stall
+    /// immediately after, and a stall once real idle time passes the
+    /// timeout again.
     #[test]
     fn test_planned_wait_pauses_stall_detection() {
-        let config = StallDetectorConfig::default().with_stall_timeout(Duration::from_millis(50));
+        let config = StallDetectorConfig::default().with_stall_timeout(Duration::from_millis(500));
         let mut detector = StallDetector::new(config);
-        detector.pause_until(Instant::now() + Duration::from_millis(200));
-        std::thread::sleep(Duration::from_millis(80));
+        detector.pause_until(Instant::now() + Duration::from_millis(2000));
+        std::thread::sleep(Duration::from_millis(800));
         assert!(detector.is_paused());
         assert!(
             detector.detect_stall().is_none(),
             "no stall inside a planned wait"
         );
-        std::thread::sleep(Duration::from_millis(140));
+        std::thread::sleep(Duration::from_millis(1400));
         assert!(!detector.is_paused());
-        // ~220 ms since the baseline, ~200 ms of it a planned wait.
+        // ~2200 ms since the baseline, ~2000 ms of it a planned wait.
         assert!(
-            detector.time_since_meaningful_change() < Duration::from_millis(50),
+            detector.time_since_meaningful_change() < Duration::from_millis(500),
             "the planned wait is excluded: {:?}",
             detector.time_since_meaningful_change()
         );
         assert!(detector.detect_stall().is_none());
-        std::thread::sleep(Duration::from_millis(60));
+        std::thread::sleep(Duration::from_millis(600));
         assert!(
             detector.detect_stall().is_some(),
             "idle time after the wait counts again"
