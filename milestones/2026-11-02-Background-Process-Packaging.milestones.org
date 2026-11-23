@@ -2007,9 +2007,14 @@
           - in-repo users of --variant (infra/devcontainer/reference,
             infra/packer, nix-ci.yml's installer route test) updated.
           Done (22c9ef373ad).
-    - [ ] ah-core / ah-cli: find_electron_for_automation's errors name the
+    - [X] ah-core / ah-cli: find_electron_for_automation's errors name the
           agent-harbor package, a missing library (loader pre-check) and a missing
           sway on a host without a display; ah health reports the same.
+          Done (e84cc1ecbbb, bdd9c8ec836): ah-core's automation_host module
+          checks the app, its libraries (ldd or the glibc loader's --list) and
+          sway; browser commands print the whole error chain; the ah health
+          check automation-host reports .app-missing, .library-missing and
+          .sway-missing (specs/CLI/repo.md § Check registry and issues).
     - [ ] Homebrew: packaging/homebrew/agent-harbor.rb deleted;
           stage-homebrew-tap-release-assets.sh stages the cask only;
           update-homebrew-formula.sh, verify-homebrew-formula.sh and their
@@ -2017,6 +2022,12 @@
           RETIRED; agent-harbor/homebrew-tap deletes Formula/agent-harbor.rb.
           In-repo part and the probe's RETIRED status done (0749064095a); the
           tap change is open (decision H1, asked 2026-11-23).
+    - [ ] Hot-upgrade stance: /usr/bin/agent-harbor-gui maps to "Stable
+          launchers and current pointers" and the icons to "Shell completions,
+          desktop entries, URL handlers" (e8c20aeecf4); the AppArmor profile
+          needs its own stance row in specs/Packaging.md, awaiting the
+          operator, and verify_hot_upgrade_component_stance_is_complete fails
+          on it until then.
     - [ ] Size follow-ups (approved with the milestone):
           - the Electron tree's copy of the CLI in the nFPM package
             (resources/cli/{ah,llm-api-proxy,ah-fs-snapshots-daemon}) becomes a
@@ -2112,7 +2123,12 @@
         names the library. ah health lists both.
       fails_first: today's package hard-depends on sway, ffmpeg, tesseract and
         chromium, and the error names neither sway nor a library.
-      status: pending
+      status: passing (2026-11-23, cb99cd754bd; opt-in AH_NATIVE_LINUX_HEADLESS_TEST=1:
+        debian:12 without recommends and fedora:41 without weak dependencies;
+        with v0.6.17's ah the deb run failed: no sway in the message, and ah health
+        had no such check. ah daemon status reports "not running" with exit 1,
+        since no daemon runs in the container. Unit tests: ah-core 23 of 23,
+        health_registry_json 3 of 9 failed first)
     - test_name: the nFPM agent-harbor GUI installs and starts
       file: scripts/verify-electron-linux.sh (deb and rpm modes pointed at the nFPM
         agent-harbor), run in verify-linux-packages
