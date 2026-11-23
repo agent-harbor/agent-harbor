@@ -1,0 +1,117 @@
+#+TITLE: Five ZFS branch-lifecycle tests are compiled at every commit and run by nothing
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-23
+  :observed_in: agent-harbor =agents= =375e67e7ad=
+  :area: =crates/ah-fs-snapshots/tests/zfs_concurrent_branch_lifecycle.rs= (5 tests) and =crates/ah-ssh-bridge/tests/real_ssh_integration.rs= (9 tests)
+  :END:
+
+* Expected
+
+  A test that compiles is a test that runs. The pattern this issue reports is
+  already named as a defect in this repository, in =.github/workflows/ci.yml=
+  above the =ah-vault= TPM step:
+
+  #+begin_quote
+  Before this step =grep -rn "features tpm|all-features" .github/workflows/*.yml Justfile=
+  printed NOTHING: =.pre-commit-config.yaml='s clippy hook sets
+  =FEATURES="--all-features"= on Linux, so these tests were COMPILED at every
+  commit and RUN by nothing. [...] a compile-only gate leaves it as a check
+  that exists and is never called.
+  #+end_quote
+
+  That was fixed for =tpm= by adding a dedicated CI step. The same grep, run
+  for the other non-default features, finds two more files in the same state.
+
+* Observed
+
+  =--all-features= appears in exactly ONE place in this repository:
+  =.pre-commit-config.yaml:692=, in the clippy hook, and only on Linux or on a
+  macOS with macFUSE installed. Clippy compiles; it runs nothing. No CI
+  workflow and no =just= recipe passes =--all-features= or the two features
+  below.
+
+  | file                                                 | gate                              | tests | =#[ignore]= | run by |
+  |------------------------------------------------------+-----------------------------------+-------+-------------+--------|
+  | =ah-fs-snapshots/tests/zfs_concurrent_branch_lifecycle.rs= | =#![cfg(feature = "zfs")]=   |     5 |           0 | nothing |
+  | =ah-ssh-bridge/tests/real_ssh_integration.rs=        | =#![cfg(feature = "real-ssh")]=   |     9 |           0 | nothing |
+
+  Both features are non-default: =ah-fs-snapshots= declares =default = []= with
+  =zfs = []=, and =ah-ssh-bridge= declares =default = []= with
+  =real-ssh = ["dep:ah-remote-exec", "dep:whoami"]=. The three =just= recipes
+  that test =ah-fs-snapshots= (=Justfile:3303=, =3307=, =3836=) pass no
+  =--features= at all, so the whole test target compiles out of every run that
+  could have executed it.
+
+  The five unreachable ZFS tests:
+
+  - =concurrent_branches_plan_distinct_self_describing_identities=
+  - =each_branch_tears_down_its_child_before_its_parent_and_touches_nothing_else=
+  - =an_unconfirmed_teardown_never_reaches_terminated=
+  - =concurrent_teardowns_each_confirm_and_terminate_exactly_once=
+  - =a_terminal_teardown_refuses_to_delete_a_target_that_is_present_again=
+
+** The ZFS half needs no ZFS
+
+  This is what makes it worth fixing now rather than filing and forgetting.
+  The file contains *zero* =Command::new=, no device or dataset path, and no
+  =AH_TEST_ZFS= guard. =concurrent_branches_plan_distinct_self_describing_identities=
+  calls =plan_snapshot_name= and =plan_clone_name= and asserts the returned
+  strings name their branch; the teardown tests drive a state machine. They
+  need no pool, no privilege and no daemon, and would run in milliseconds on
+  any runner.
+
+  So unlike the =tpm= case -- which genuinely needed =swtpm= provisioned on the
+  runner before its step could exist -- nothing stands between these five and
+  being run except a missing =--features zfs=.
+
+** The SSH half is doubly gated, and is a different decision
+
+  =real_ssh_integration.rs= is gated twice: by the cargo feature AND, inside,
+  by =ssh_tests_enabled()= reading =ENV_SSH_TESTS= and requiring =1=. Enabling
+  the feature alone would therefore still run none of the nine; they also need
+  a reachable =sshd= and that env var. Whether CI should provision one is a
+  real question, not an oversight to correct mechanically, which is why it is
+  reported here rather than bundled into the same fix.
+
+** The negative control
+
+  The pattern is not systemic, and saying so is part of the measurement.
+  =crates/ah-voice/tests/local_backend_real_models.rs= is gated on the
+  non-default =local-whisper= and IS wired up: =Justfile:2420= runs
+  =cargo nextest run -p ah-voice --features local-whisper --profile single -E
+  'test(/provisioned_real_loop_model_cache_is_complete|local_piper_tts_audio_is_recognized_by_local_whisper/)'=,
+  and those two names are exactly the file's two tests. A third gated file is
+  therefore reachable, which is why this issue names two and not every
+  feature-gated file in the tree.
+
+* Cause
+
+  Not a defect in any test: all 14 assert what they claim. The gap is in the
+  invocation surface. =--all-features= in a lint hook makes feature-gated code
+  *compile* at every commit, which is enough to keep it building and so enough
+  to make it look maintained, while nothing ever executes it. The TPM comment
+  states the consequence exactly: a check that exists and is never called.
+
+  It also means the coverage is asymmetric by platform even for the compile:
+  =.pre-commit-config.yaml:692= drops =--all-features= on a macOS without
+  macFUSE, so a contributor on such a machine does not even compile these.
+
+* Fix
+
+  For the ZFS five, the smallest correct change is a =just= recipe plus a CI
+  step that passes =--features zfs= for =ah-fs-snapshots=, in the shape of the
+  existing =ah-vault= TPM step. They need nothing from the runner, so no
+  provisioning question arises and no matrix restriction is needed.
+
+  For the SSH nine, decide first whether CI provisions an =sshd= and sets
+  =ENV_SSH_TESTS=1=. If it will not, the honest options are to mark them
+  =#[ignore]= with the reason, or to delete the ones that cannot be reached and
+  keep whatever can be tested without a server -- not to leave nine tests
+  reading as coverage that never executes.
+
+  Worth deciding alongside: whether a guard should make this class of gap
+  visible, so the next non-default feature with a test file does not have to be
+  found by hand. The grep in the TPM comment is the check; nothing runs it.
