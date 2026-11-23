@@ -138,12 +138,17 @@ in the task page's shell (TDP-AREQ17):
   contents, an issue's org file rendered (headings, the drawer as a property
   table, source blocks as code, links), or an AREQ's card text, its spec file and
   line, the milestones citing it and the spec section it sits in;
-- with **the right sidebar hidden**, the selected card's contents open under the
-  card's row of cards, as an accordion; with **both sidebars hidden**, the
-  cards flow into as many columns as the width holds (at least 20 rem each);
+- with **the right sidebar hidden**, a click on a card (or Enter on the selected
+  card in the list) opens the right sidebar with that item loaded, as a click
+  does with the sidebar open; with **both sidebars hidden**, the cards flow
+  into as many columns as the width holds (at least 20 rem each). Amended
+  (operator, 2026-11-24, verbatim): "I've changed my mind regarding the behavior of clicking an issue or AREQ while the sidebar is collapsed. This should just open the sidebar". This reverses the
+  accordion of 2026-11-23 (the selected card's contents opening under its row
+  of cards), which is removed;
 - **the keyboard**: `j`/`k` (and `←`/`→`) move the selection one card, `↑`/`↓`
-  one row of cards, `/` focuses the filter box, `Escape` closes the selection,
-  `[` and `]` switch tabs; in both layouts;
+  one row of cards, Enter (from the list) opens the selected card in the right
+  sidebar, `/` focuses the filter box, `Escape` closes the selection, `[` and
+  `]` switch tabs; in both layouts;
 - **both themes**, through the shared tokens only.
 
 A card shows only what its item carries: an issue its status, title, `:area:`
@@ -151,9 +156,11 @@ and `:recorded:`; an AREQ its status, id, title, the card's short text, its spec
 file and line, and the id and status of each milestone citing it. The selected
 item is in the URL (`?item=<name or id>`).
 
-Observed (☐ not yet): the browse page stories render each tab, the accordion and
-the grid in both themes; unit tests filter, move the selection with the
-keyboard and open the accordion.
+Observed (☐ not yet): the browse page stories render each tab and the grid in
+both themes, and `GridClickOpensSidebar` and `AreqsEnterOpensSidebar` play a
+click and an Enter that open the right sidebar; unit tests filter, move the
+selection with the keyboard, and open the sidebar from a click and from Enter
+in the list (not from Enter elsewhere).
 
 ### WSIX-AREQ5: The issue status rule `[status:proposed]`
 
