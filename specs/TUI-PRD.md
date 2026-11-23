@@ -521,6 +521,11 @@ The settings dialog provides comprehensive configuration management through a ta
 
 The settings dialog uses tabs to organize configuration options:
 
+☐ Amended (operator, 2026-11-23): the dialog gains a **GUI styles** tab,
+always at user scope: the default GUI style, the Executive trigger and
+budget, the GUI style rules, and each style's collapsing behaviour with
+Reset ([Executive-Turn-Summary.md → ETS-AREQ15, ETS-AREQ16](Executive-Turn-Summary.md#ets-areq15-the-gui-style-settings-are-personal-configuration)).
+
 ##### 1. General Options Tab
 
 **Purpose**: Customize terminal user interface appearance and behavior

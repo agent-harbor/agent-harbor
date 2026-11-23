@@ -16,6 +16,9 @@ See [`TUI-PRD.md`](TUI-PRD.md) for the main dashboard design, [`ah-agent-record.
 > **Presentation (2026-11-19).** The Agent Activity view hides, coalesces and
 > merges events, and offers a verbosity knob, by the rules it shares with the
 > WebUI's GUI view: [Activity-Feed-Presentation.md](Activity-Feed-Presentation.md).
+> Since 2026-11-23 the knob is the four GUI styles, and Executive renders a
+> turn's executive summary as text
+> ([Executive-Turn-Summary.md → ETS-AREQ13](Executive-Turn-Summary.md#ets-areq13-executive-in-the-tui)).
 
 ## Implementation Notes
 
