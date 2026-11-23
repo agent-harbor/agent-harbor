@@ -495,16 +495,15 @@ msi:
 # Linux configuration
 # Reference: https://www.electron.build/linux
 linux:
+  # The AppImage is electron-builder's only Linux output (BPP-M2p;
+  # specs/Packaging.md PKG-AREQ10 and § Package Hierarchy). The .deb, .rpm,
+  # Arch and .apk `agent-harbor` packages are nFPM's
+  # (packaging/nfpm/agent-harbor.yaml), which carry this app's linux-unpacked
+  # tree and install its desktop integration themselves. electron-builder's own
+  # .deb and .rpm, also named agent-harbor, put two agent-harbor 0.6.17 x86_64
+  # packages in the v0.6.17 YUM repository.
   target:
     - target: AppImage
-      arch:
-        - x64
-        - arm64
-    - target: deb
-      arch:
-        - x64
-        - arm64
-    - target: rpm
       arch:
         - x64
         - arm64
@@ -635,36 +634,6 @@ appImage:
     - '--no-sandbox'
   # Use Type=2 AppImage format (better compatibility)
   # artifactName: Agent-Harbor-${version}-${arch}.AppImage
-
-deb:
-  # M2: Package name changed from agent-harbor-gui to agent-harbor.
-  # The CLI/GUI split has been retired — this is now the unified package.
-  # electron-builder Linux outputs are used for AppImage only (self-contained).
-  # For .deb/.rpm distribution, use nfpm (packaging/nfpm/agent-harbor.yaml)
-  # which produces a lightweight package with proper system dependencies.
-  packageName: agent-harbor
-  # Priority for Debian package metadata
-  priority: optional
-  depends:
-    - libgtk-3-0
-    - libnotify4
-    - libnss3
-    - libxtst6
-    - xdg-utils
-    - libsecret-1-0
-    - libappindicator3-1
-
-rpm:
-  # M2: Package name changed from agent-harbor-gui to agent-harbor.
-  packageName: agent-harbor
-  depends:
-    - gtk3
-    - libnotify
-    - nss
-    - libXtst
-    - xdg-utils
-    - libsecret
-    - libappindicator-gtk3
 
 # Protocol handler registration
 protocols:

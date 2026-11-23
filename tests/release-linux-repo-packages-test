@@ -234,8 +234,31 @@ check = block(r"^  release-ref-check:$", r"^  [a-z0-9-]+:$")
 assert "if: ${{ inputs.republish_tag == '' }}" in check, "release-ref-check must be skipped when republishing"
 assert "republish_tag != ''" in job.split("steps:")[0], "the repository job must run when republishing"
 assert "gh release download" in job and "--pattern" in job, "republish must download the release's package files"
+# BPP-M2p (PKG-AREQ10): the repositories carry only the nFPM packages, so the
+# job downloads no Electron artifact (electron-builder's .deb and .rpm, also
+# named agent-harbor, put two agent-harbor 0.6.17 x86_64 packages in v0.6.17's
+# YUM repository), and the republish patterns match no electron-builder name
+# while matching every nFPM one.
+assert "name: electron-linux-" not in job, "build-and-upload-repos must not download an Electron artifact"
+import fnmatch
+patterns = [p.replace("${RELEASE_VERSION}", "0.6.17") for p in re.findall(r'--pattern "([^"]+)"', job)]
+assert patterns, "no republish pattern"
+for electron_builder in ("agent-harbor-gui_0.6.17_amd64.deb", "agent-harbor-gui-0.6.17.x86_64.rpm",
+                         "agent-harbor-gui_0.6.17_arm64.deb", "agent-harbor-gui-0.6.17.aarch64.rpm",
+                         "agent-harbor_0.6.17_amd64.deb", "agent-harbor-0.6.17.x86_64.rpm",
+                         "Agent Harbor-0.6.17.AppImage"):
+    matched = [p for p in patterns if fnmatch.fnmatchcase(electron_builder, p)]
+    assert not matched, f"the republish patterns {matched} match electron-builder's {electron_builder}"
+for name in ("agent-harbor", "agent-harbor-fs", "agent-harbor-ai-tools"):
+    for nfpm in (f"{name}_0.6.17-1_amd64.deb", f"{name}-0.6.17-1.x86_64.rpm", f"{name}_0.6.17-r1_x86_64.apk",
+                 f"{name}-0.6.17-1-x86_64.pkg.tar.zst"):
+        assert any(fnmatch.fnmatchcase(nfpm, p) for p in patterns), f"no republish pattern matches {nfpm}"
+# Nothing in the workflow builds, checks, uploads or installs the retired
+# agent-harbor-cli (comments may still name it).
+code_lines = [l for l in text.splitlines() if not l.lstrip().startswith("#")]
+assert not [l for l in code_lines if "agent-harbor-cli" in l], "release.yml still names agent-harbor-cli"
 # Each artifact download is skipped when republishing.
-for artifact in ("linux-repo-packages", "electron-linux-x64", "electron-linux-arm64"):
+for artifact in ("linux-repo-packages",):
     m = re.search(r"      - name: [^\n]*\n((?:        [^\n]*\n)*?)        uses: actions/download-artifact@v4\n        with:\n          name: " + artifact, job)
     assert m, f"no download step for {artifact}"
     assert "inputs.republish_tag == ''" in m.group(1), f"{artifact} download must be skipped when republishing"
