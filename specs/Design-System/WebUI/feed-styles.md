@@ -425,6 +425,22 @@ FST-B-29:
   feed uses them. The left waste before and after is measured and
   recorded.
 
+- **FST-B-36 Avatars only where they are needed.** The operator
+  (2026-11-23, verbatim): "Didn't one your previous designs somehow
+  rendering the avatars inline only where they are needed?" An avatar is
+  drawn only where the author or the model changes — the first entry of a
+  run by the same author and model, as Slack and Discord group
+  consecutive messages (FST-9; a sub-agent on another model shows its own
+  mark) — and floats at that entry's top-right with the text wrapping
+  around it; continuation entries use the full width up to the column
+  edge. No column is reserved across entries. Where avatars appear, user
+  and agent avatars sit at the same x near the right edge (FST-B-13 holds
+  for the avatars drawn, not as a reserved column); the sticky user
+  message puts its avatar at that x. This refines FST-B-13 and FST-B-34.
+  _Check:_ continuation entries' text reaches within 8 px of the column's
+  inner right edge; every drawn avatar has the same right x; the gained
+  width at 1280 and 1600 is recorded; expanding moves nothing (FST-B-24).
+
 ## 0. Round 3: the operator's review of round 2 (2026-11-21)
 
 ### 0.1 The operator's words (verbatim)
