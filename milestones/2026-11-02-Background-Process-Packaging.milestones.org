@@ -2787,7 +2787,7 @@
     - spec: specs/Packaging.md
       sections: Authoritative Requirements (PKG-AREQ8 items 5 to 12)
       summary: Adds what the four points left open: the bundled ah owns activation and the check (A1); a failed check prints one DEPLOY CHECK FAILED line, home-switch finishes and exits non-zero, and the failure is written to deploy-check.json (A2); a missing consent is reported as pending consent, not failed (A3); the Apple Development keys are age files in their own group, never in a Keychain, with the lane's runner left open (A4); the bundled AI agents are components (A5); the fleet build is stored on high-mem-server's S3 store, with age/agenix keys and fetchurl by hash, its conflict with PKG-AREQ9 item 7 left to the operator (A6 as changed); the hand-held Developer ID copy is removed (A7); profile expiry warns from 30 days out in the workflow, the check and fleet monitoring, and fails only once expired (A8 as changed).
-      commits: pending
+      commits: 965cb44eba3
       approval: approved 2026-11-23 by Zahary Karadjov (relayed by voice-mgr)
 
 *** Verification
