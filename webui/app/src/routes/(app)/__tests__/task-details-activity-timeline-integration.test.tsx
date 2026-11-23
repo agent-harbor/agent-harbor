@@ -311,7 +311,7 @@ describe('TaskDetails durable activity timeline integration', () => {
         'route=/tasks/task-loop-1',
         'focused_session=implementation-session',
         'timeline_moment_type=log',
-        'expected=real ActivityTimeline renders REST timeline activity after the route resolves',
+        'expected=real ActivityFeed renders REST timeline activity after the route resolves',
       ].join('\n'),
     );
 

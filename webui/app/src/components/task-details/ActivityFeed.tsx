@@ -429,7 +429,7 @@ export function ActivityFeed(props: ActivityFeedProps) {
       setError(nextError);
       setConnectionState('error');
       setIsLoading(false);
-      console.error('[ActivityTimeline] SSE error:', nextError);
+      console.error('[ActivityFeed] SSE error:', nextError);
     }
   };
 

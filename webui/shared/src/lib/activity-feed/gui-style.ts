@@ -4,7 +4,7 @@
  *
  * The GUI styles of activity-feed-gui.md FST-B-25 (the operator, 2026-11-22:
  * "Executive, Compact (cross-event coalescing), Detailed, Full") and how
- * the prototype maps them onto the verbosity levels (AFP-AREQ4) the
+ * the feed maps them onto the verbosity levels (AFP-AREQ4) the
  * renderers that ignore `guiStyle` still read.
  */
 

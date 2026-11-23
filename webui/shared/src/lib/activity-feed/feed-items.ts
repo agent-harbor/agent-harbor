@@ -2,7 +2,7 @@
  * Copyright 2026 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
  *
- * The normalized model the feed-style prototypes render
+ * The normalized model the activity feed renders
  * (specs/Design-System/WebUI/activity-feed-gui.md, §1): the production
  * presentation rows (`presentActivity`, AFP-AREQ1..6) joined back to their
  * source events, with what every style needs precomputed once: the author
@@ -10,8 +10,7 @@
  * (FST-7, FST-11), where the model mark goes (FST-9), relative paths
  * (FST-14), clamped output, diffs, exit codes, questions.
  *
- * Prototype-only: nothing here is used by production code. Every fact of a
- * row stays reachable: `row` is the production row itself, `children` its
+ * Every fact of a row stays reachable: `row` is the production row itself, `children` its
  * members (groups, turn summaries, hidden runs), `allLines` the unclamped
  * output.
  */
@@ -510,7 +509,7 @@ function diffOf(events: AnyEvent[], path: string, root: string): FeedDiff | unde
 // Times (FST-21/22)
 // =============================================================================
 
-/** The production feed's `formatTimestamp` (ActivityTimeline.tsx): 24 h `HH:MM:SS`. */
+/** The feed's time format: 24 h `HH:MM:SS`. */
 const TIME_FORMAT = new Intl.DateTimeFormat('en-US', {
   hour12: false,
   hour: '2-digit',
@@ -1338,7 +1337,7 @@ function markCompletion(items: FeedItem[]): void {
 }
 
 /**
- * The prototype's rows: `presentActivity(events, verbosity)` joined to the
+ * The feed's rows: `presentActivity(events, verbosity)` joined to the
  * events, as a tree (`children`). Pure: the same events, level and options
  * give the same items.
  */

@@ -2,8 +2,8 @@
  * Copyright 2026 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
  *
- * The feed-style prototypes' tokens (specs/Design-System/WebUI/activity-feed-gui.md
- * §1.1, FST-2/FST-3), scoped to the prototype frame ([data-activity-feed]).
+ * The activity feed's tokens (specs/Design-System/WebUI/activity-feed-gui.md
+ * §1.1, FST-2/FST-3), scoped to the feed's scroller ([data-activity-feed]).
  *
  * Author palette (round 3, iteration 2). Rules:
  *  - no author hue within ~25° of a status hue (error ~25, running ~50,

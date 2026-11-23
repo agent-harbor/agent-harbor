@@ -4,7 +4,7 @@
  *
  * FST-B-53: the feed-coverage scenario's pipeline shows its pipe-byte inlay
  * hints. The recording has no per-stage byte counts; `withProvenPipeBytes`
- * recovers the two its `| sort | uniq -c` output proves, and the chat feed
+ * recovers the two its `| sort | uniq -c` output proves, and the activity feed
  * draws them through production's CommandLine (in the group title's full
  * form and in the opened group's command row).
  */

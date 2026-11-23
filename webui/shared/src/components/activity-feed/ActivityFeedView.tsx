@@ -1127,7 +1127,6 @@ function CommandRow(props: { item: FeedItem; ctx: Ctx }) {
               pipelineStages={pipeStages()}
               {...(item().exitCode !== undefined ? { exitCode: item().exitCode! } : {})}
               isRunning={pipeRunning()}
-              // The prototype has no process to stop; the button is production's.
               onStop={() => {}}
               variant="inline"
               prompt={false}

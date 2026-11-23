@@ -2,7 +2,7 @@
  * Copyright 2026 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
  *
- * The marks of the feed-style prototypes (activity-feed-gui.md §1.2): the model
+ * The activity feed's marks (activity-feed-gui.md §1.2): the model
  * mark (FST-6..9), an 18 px circle with the provider's glyph, and the person
  * mark (FST-10), the same circle with a human's initials. Both add no height
  * when a style floats them in the row's top-right corner (absolute, or a

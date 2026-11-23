@@ -6,7 +6,7 @@
  * NOT drawn here: it is production's one command line (`CommandLine`,
  * webui-shared RanCard), with the `| ~1.2 KB` inlay counters (a click opens
  * production's Output Inspection Modal on the pipe's captured bytes) and
- * command names as buttons. This file adds what only the prototype has:
+ * command names as buttons. This file adds what only the feed has:
  *
  *  - `toDisplayStages`: the feed's stages as `CommandLine` stages (captures,
  *    lines, binary; FST-28: nothing invented — counters only for known bytes);

@@ -4,7 +4,7 @@
  *
  * Task details live-data wiring tests.
  *
- * The production task details route renders the connected ActivityTimeline
+ * The production task details route renders the connected ActivityFeed
  * component, which owns the activity SSE subscription. The route should only
  * subscribe to modified-file events for its files panel. Keeping this contract
  * explicit prevents duplicate timeline subscribers in live WebUI sessions.
