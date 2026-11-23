@@ -69,13 +69,13 @@ const lineClasses = {
 };
 
 const lineStyles = {
-  addition: { 'background-color': '#193223' },
-  deletion: { 'background-color': '#3c1923' },
+  addition: { 'background-color': 'var(--diff-add-bg)' },
+  deletion: { 'background-color': 'var(--diff-del-bg)' },
 };
 
 const highlightStyles = {
-  addition: { 'background-color': '#285038' },
-  deletion: { 'background-color': '#64283a' },
+  addition: { 'background-color': 'var(--diff-add-hl)' },
+  deletion: { 'background-color': 'var(--diff-del-hl)' },
 };
 
 // =============================================================================

@@ -137,6 +137,14 @@
      Not for code or diffs. */
   --card-min: 40ch;
   --card-split: 66ch;
+
+  /* Diff rows (DiffViewer): a tint of the status colour, so they follow the
+     theme (the activity feed's diffs use the same mix, code-lines.css); the
+     highlight marks the changed characters inside a row. */
+  --diff-add-bg: color-mix(in oklch, var(--status-success) 13%, transparent);
+  --diff-del-bg: color-mix(in oklch, var(--status-error) 13%, transparent);
+  --diff-add-hl: color-mix(in oklch, var(--status-success) 32%, transparent);
+  --diff-del-hl: color-mix(in oklch, var(--status-error) 32%, transparent);
 }
 
 /* =============================================================================
