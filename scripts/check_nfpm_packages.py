@@ -20,7 +20,8 @@ dist/), this refuses:
   (`packager:`, the .apk's OpenRC service);
 - an `agent-harbor` package without /usr/bin/ah and
   /usr/bin/oq, or a /usr/bin entry without its payload under
-  usr/lib/agent-harbor/pkg/<version>/bin/ (G5);
+  usr/lib/agent-harbor/pkg/<version>/bin/ (G5), except
+  /usr/bin/agent-harbor-gui, whose payload is the Electron app (BPP-M2p);
 - an Arch package whose .INSTALL has post_install() but no identical
   post_upgrade(), or an .apk with a .post-install but no identical
   .post-upgrade: pacman and apk run only those on an upgrade, so the new
@@ -63,6 +64,8 @@ FILE_NAME = {
 # (specs/Packaging.md § Package Components, § Package Hierarchy).
 CLI_PACKAGES = ("agent-harbor",)
 ELECTRON_LAUNCHER = re.compile(r"^usr/lib/agent-harbor/pkg/[^/]+/opt/agent-harbor/electron/agent-harbor-gui$")
+# The /usr/bin launcher of that app (packaging/nfpm/launchers/agent-harbor-launcher).
+GUI_LAUNCHER = "agent-harbor-gui"
 # Any package file, by extension: a file of one of these that no config's
 # pattern matches is a package the release must not publish.
 PACKAGE_SUFFIXES = (".deb", ".rpm", ".pkg.tar.zst", ".apk")
@@ -276,6 +279,10 @@ def check(dist: Path, root: Path = ROOT, ah_channel: str | None = None) -> list[
             if name == "agent-harbor" and not any(ELECTRON_LAUNCHER.match(path) for path in listing):
                 problems.append(f"{name} {packager}: no opt/agent-harbor/electron/agent-harbor-gui (the Electron app)")
             payloads = {match.group("name"): path for path in listing if (match := PAYLOAD.match(path))}
+            # /usr/bin/agent-harbor-gui launches the Electron app the payload
+            # carries rather than a bin/ payload (BPP-M2p).
+            if any(ELECTRON_LAUNCHER.match(path) for path in listing):
+                payloads.setdefault(GUI_LAUNCHER, "")
             for link in (path.removeprefix("usr/bin/") for path in listing if path.startswith("usr/bin/")):
                 if link not in payloads:
                     problems.append(f"{name} {packager}: usr/bin/{link} has no payload")

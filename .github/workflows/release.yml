@@ -2083,6 +2083,9 @@ jobs:
   # to verify each package format works correctly:
   #   - .deb in Ubuntu 24.04: install, ah --version, ah webui, uninstall
   #   - .rpm in Fedora 40: install, ah --version, ah webui, uninstall
+  #   - the nFPM agent-harbor .deb and .rpm with their components: the
+  #     desktop integration, and the app started under a headless sway
+  #     (scripts/verify-electron-linux.sh --deb/--rpm)
   #
   # The Electron AppImage is checked by verify-electron-linux, and its runtime
   # by `verify-release` in the Electron build jobs.
@@ -2097,7 +2100,9 @@ jobs:
     # Docker daemon (probed on a gpu-server-001 golden, 2026-10-23: pull/run,
     # buildx build/save/load, --privileged --network host with /dev/fuse).
     runs-on: [self-hosted, linux, x64]
-    timeout-minutes: 60
+    # 90, not 60: the agent-harbor app checks (BPP-M2p) install the package
+    # with its Electron libraries and sway in two more containers.
+    timeout-minutes: 90
 
     steps:
       - uses: actions/checkout@v5
@@ -2156,6 +2161,19 @@ jobs:
 
       - name: Verify .rpm package (Fedora 40)
         run: ./scripts/verify-rpm-install.sh "${{ steps.find-packages.outputs.rpm_file }}"
+
+      # The one Agent Harbor package carries the Electron app and installs its
+      # desktop integration (BPP-M2p, specs/Packaging.md § Package Hierarchy):
+      # install agent-harbor with its two components, check the desktop entry,
+      # icons, scheme handler, the chrome-sandbox mode this container's user
+      # namespaces call for, and start the app under a headless sway from the
+      # activated payload as an ordinary user. electron-builder builds no
+      # Linux .deb or .rpm any more, so this is the only check of them.
+      - name: Install and start the agent-harbor app (.deb, Ubuntu 24.04)
+        run: ./scripts/verify-electron-linux.sh --deb dist/
+
+      - name: Install and start the agent-harbor app (.rpm, Fedora 40)
+        run: ./scripts/verify-electron-linux.sh --rpm dist/
 
   # --------------------------------------------------------------------------
   # Build and Upload APT/YUM Repositories

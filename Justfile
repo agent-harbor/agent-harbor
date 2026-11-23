@@ -5045,6 +5045,14 @@ test-nfpm-format-parity:
 test-nfpm-package-relations:
     @python3 "{{root-dir}}/tests/nfpm_package_relations_test.py"
 
+# Validate the agent-harbor package's desktop integration (BPP-M2p): icons,
+# /usr/bin/agent-harbor-gui, the desktop entry, the AppArmor profile and the
+# RPM %posttrans in all four formats; with AH_NFPM_DESKTOP_CONTAINER_TEST=1,
+# real apt and dnf installs (chrome-sandbox mode, the stale electron-builder
+# profile, the launcher across an upgrade from electron-builder's package).
+test-nfpm-desktop-integration:
+    @python3 "{{root-dir}}/tests/nfpm_desktop_integration_test.py"
+
 # Validate that every published ah (the nFPM packages' and the portable and
 # musl tarballs') follows AH_BUILD_CHANNEL, that release.yml builds them
 # before the WebUI embed and checks each tarball's channel (IS-M9; no Nix
@@ -8777,11 +8785,11 @@ build-electron-linux-skip-cli: electron-build-webui stage-ah-lib-runtime build-a
 verify-electron-linux path="":
     ./scripts/verify-electron-linux.sh "{{path}}"
 
-# Verify Electron .deb specifically
+# Install and start the nFPM agent-harbor .deb (with its components) in Ubuntu 24.04
 verify-electron-deb path="":
     ./scripts/verify-electron-linux.sh --deb "{{path}}"
 
-# Verify Electron .rpm specifically
+# Install and start the nFPM agent-harbor .rpm (with its components) in Fedora 40
 verify-electron-rpm path="":
     ./scripts/verify-electron-linux.sh --rpm "{{path}}"
 
