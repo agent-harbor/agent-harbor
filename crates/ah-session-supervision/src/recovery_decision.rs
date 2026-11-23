@@ -61,8 +61,9 @@
 //! prompt injection.
 //!
 //! Persisting and delivering the instruction at most once, reconciling an
-//! ambiguous delivery, and the completion/recovery race at the durable
-//! boundary are M3's later deliverables; this module only decides.
+//! ambiguous delivery (SS-12), and the completion/recovery race (SS-14) are
+//! enforced at the durable boundary by `ah-local-db`'s
+//! `SessionObligationStore`; this module only decides.
 
 use ah_domain_types::session_supervision::{
     AmbiguityKind, BlockedRecovery, BlockedRecoveryKind, CompletionProof, DesiredProgress,

@@ -192,7 +192,8 @@ async fn test_session_supervision_effect_namespaces_isolate_tenants_and_sessions
                     store.admit_start(&admission(&session, nonterminal_state(&session, 0, DesiredProgress::Progressing, ObservedExecution::Absent))).await?;
                     let authority = store.claim_recovery(&session, 0, "namespaced-owner", 60, RecoveryCause::AgentCrash).await?.authority.context("recovery authority")?;
                     let recovery_root = format!("recovery:{root}");
-                    let attempt = store.record_recovery_attempt(&session, &authority, RecoveryCause::AgentCrash, &recovery_root, Some("resume")).await;
+                    let instruction = crash_instruction(&session, authority.recovery_attempt, None);
+                    let attempt = store.record_recovery_attempt(&session, &authority, RecoveryCause::AgentCrash, &recovery_root, Some(&instruction)).await;
                     if second {
                         assert!(attempt.is_err(), "same tenant recovery root must not bind another session");
                     } else {
@@ -201,8 +202,9 @@ async fn test_session_supervision_effect_namespaces_isolate_tenants_and_sessions
                         assert_eq!(attempt.effect_idempotency_key, recovery_root);
                         assert!(all_ids.insert(attempt.recovery_attempt_id.clone()));
                         assert!(all_ids.insert(attempt.provider_effect_id.clone()));
-                        assert_eq!(store.record_recovery_attempt(&session, &authority, RecoveryCause::AgentCrash, &recovery_root, Some("resume")).await?, attempt);
-                        assert!(store.record_recovery_attempt(&session, &authority, RecoveryCause::AgentCrash, &recovery_root, Some("different instruction")).await.is_err());
+                        assert_eq!(store.record_recovery_attempt(&session, &authority, RecoveryCause::AgentCrash, &recovery_root, Some(&instruction)).await?, attempt);
+                        let different = crash_instruction(&session, authority.recovery_attempt, Some("a background shell ran `cargo watch`"));
+                        assert!(store.record_recovery_attempt(&session, &authority, RecoveryCause::AgentCrash, &recovery_root, Some(&different)).await.is_err());
                         first_attempt = Some(attempt);
                     }
                 }

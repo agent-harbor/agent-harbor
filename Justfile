@@ -5160,6 +5160,14 @@ test-ci-reclaim-nix-store:
 test-check-public-channels:
     @"{{root-dir}}/tests/check-public-channels-test"
 
+# Validate the SDK transparency-log carrier's two safety properties: an empty
+# log is never inferred from a failed fetch, and an unsigned tree head never
+# reaches the public origin. Both are statements about what must NEVER happen,
+# so no green release run demonstrates them. Runs against a fake `rclone` and a
+# fake publish gate -- no credentials, no network, no writes to the live bucket.
+test-publish-sdk-transparency-log:
+    @"{{root-dir}}/tests/publish-sdk-transparency-log-test"
+
 # Validate the release gate's retrying probe loop (lagging, converging,
 # unreadable, bounded retries) against recorded channel responses.
 test-public-channels-gate:
@@ -7670,7 +7678,17 @@ test-embed:
 # Three steps, and only the middle one is Rust: the SDK package's own `build`
 # script writes `js-libs/embed/dist`, `ah-sdk-release` measures THAT output
 # through `BundleBuilder::conforming` and writes the record the deployment plan
-# reads plus the tree head an auditor fetches, and CI uploads them.
+# reads plus the tree head an auditor fetches, and CI publishes them.
+#
+# The third step is the one that differs between here and CI, and it is the only
+# one: `log.agent-harbor.com` is served out of a private R2 bucket, so uploading
+# to it needs credentials this recipe deliberately does not want. CI brackets
+# this recipe with `scripts/publish-sdk-transparency-log.sh fetch` and
+# `... publish`; locally the same measurer runs over the same log file, which
+# accumulates under `{{out}}` instead of in the bucket. What is NOT different is
+# the gate: the script publishes nothing unless
+# `ah-sdk-release --check-publishable` admits the head, and that is the same
+# decision in both places because it is one function.
 #
 # Everything the record identifies the build by is DERIVED here rather than
 # passed in: the release id from the package's own `version`, the commit and
@@ -7689,7 +7707,7 @@ test-embed:
 # direction is platform -> parent and never the reverse. A checkout without the
 # submodule cannot run this recipe, and it says so rather than measuring
 # nothing.
-sdk-release out="target/sdk-release" channel="preview" release-id="":
+sdk-release out="target/sdk-release" channel="preview" release-id="" log="":
     #!/usr/bin/env bash
     set -euo pipefail
     cd "{{root-dir}}"
@@ -7704,6 +7722,18 @@ sdk-release out="target/sdk-release" channel="preview" release-id="":
     fi
     commit="$(git rev-parse HEAD)"
     epoch="$(git log -1 --format=%ct HEAD)"
+    # The log's accumulated entries. ALWAYS passed, so the measurer appends this
+    # run's leaf to it and the NEXT run has a previous head to prove consistency
+    # against. An absent file is an empty log and the first release -- which
+    # `load_log` distinguishes from a present-but-unreadable one, because
+    # silently starting a new log is the one thing the append-only property
+    # exists to prevent. In CI the file is downloaded from the served bucket
+    # first (`scripts/publish-sdk-transparency-log.sh fetch`); locally it is
+    # whatever previous local runs left, which is the right local analogue.
+    log_file="{{log}}"
+    if [ -z "$log_file" ]; then
+      log_file="{{out}}/sdk-log.txt"
+    fi
     echo "building @agent-harbor/embed ${release_id} from ${commit} (SOURCE_DATE_EPOCH=${epoch})"
     rm -rf js-libs/embed/dist
     # The dependency first. `@agent-harbor/embed` depends on
@@ -7721,6 +7751,7 @@ sdk-release out="target/sdk-release" channel="preview" release-id="":
       --source-commit "$commit" \
       --source-date-epoch "$epoch" \
       --out "{{out}}" \
+      --log "$log_file" \
       --channel "{{channel}}"
 
 # Run the loop-mode E2E matrix: every loop mode through the real `ah` binary AND
