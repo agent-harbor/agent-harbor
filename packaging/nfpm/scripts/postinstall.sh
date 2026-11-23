@@ -9,7 +9,8 @@
 # remain side-by-side with the version that live sandboxed processes loaded.
 #
 # M21: This script now handles systemd service setup for ah-fs-snapshots-daemon.
-# IS-M6: on Alpine it names the OpenRC steps for the same daemon instead.
+# IS-M6: on Alpine it names the OpenRC steps for the same daemon instead, and
+# asks a running daemon to hot-upgrade itself (idle re-exec).
 
 set -eu
 
@@ -202,6 +203,17 @@ if [ -f "$openrc_service_file" ]; then
   echo "Allow datasets in /etc/conf.d/ah-fs-snapshots-daemon (see the comments"
   echo "in /etc/init.d/ah-fs-snapshots-daemon); the daemon refuses all others."
   echo ""
+
+  # Hot upgrade (specs/Daemon-Hot-Upgrades.md, "Under OpenRC: idle re-exec"):
+  # current.json now names this version, so ask a running daemon to replace
+  # its image with it at its first moment without live work. A stopped
+  # service, a fresh install, a chroot or an image build has no daemon to ask,
+  # and its next start runs this version anyway. The request never fails the
+  # package transaction: the old daemon keeps serving.
+  if command -v rc-service >/dev/null 2>&1 &&
+    rc-service -q ah-fs-snapshots-daemon status >/dev/null 2>&1; then
+    rc-service ah-fs-snapshots-daemon upgrade || true
+  fi
 fi
 
 exit 0
