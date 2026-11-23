@@ -668,6 +668,9 @@ impl RemoteStatus {
                     statuses.iter().map(|status| (status.agent.clone(), status.account.clone())),
                 ),
         );
+        // RUM-AREQ5: the rare usage series of every account served exist at 0
+        // before their first event.
+        accounts.usage_metrics.seed_accounts(served.iter().cloned());
         // The cap in force of every account served: the bound the admission
         // stage applied at its latest selection, else the configured cap.
         let settings = accounts.source.settings();

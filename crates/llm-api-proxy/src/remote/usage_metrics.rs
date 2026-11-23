@@ -24,13 +24,29 @@
 //!
 //! The token and exchange series are created at their first increment: one
 //! exchange lost to `increase()` per new label set is negligible against their
-//! volume (RUM-AREQ5). Every family is described even with no sample.
+//! volume (RUM-AREQ5). The rare series, `usage_unpriced_exchanges_total` and
+//! the `source="provider_reported"` dollars, are exported at 0 for every
+//! account the proxy serves and every allow-listed model of its provider
+//! ([`UsageCounters::seed_accounts`]), because `increase()` never sees a
+//! series' first sample and a rare counter could lose all it counted. Every
+//! family is described even with no sample.
+//!
+//! # Dollars (RUM-AREQ3)
+//!
+//! Each priced exchange adds its API-equivalent list price, computed by
+//! [`ah_llm_cost::session_cost::api_equivalent_cost`], the function the
+//! session viewer's `request_cost` uses, with the builtin price table and the
+//! UTC day of the response. An exchange with usage that cannot be priced is
+//! counted apart and adds no dollar. The dollars are never a subscription or
+//! plan-worth figure, and no series carries both tokens and dollars.
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 
-use ah_domain_types::{TokenUsage, TokenUsageSource};
+use ah_domain_types::{AgentSoftware, TokenUsage, TokenUsageSource};
+use ah_llm_cost::session_cost::ApiCostSource;
 use ah_llm_cost::{PriceTable, UsageBreakdown, UsageDialect};
+use chrono::NaiveDate;
 
 use crate::admin::{MetricKind, PrometheusText, Sample};
 
@@ -82,6 +98,21 @@ impl UsageProvider {
             Self::Gemini => "gemini",
             Self::Xai => "xai",
             Self::Other => "other",
+        }
+    }
+
+    /// The provider an account of `agent` is served by, for the zero-born
+    /// rare series; `None` for an agent that speaks to more than one provider
+    /// (its series are created at its first exchange).
+    pub fn of_agent(agent: AgentSoftware) -> Option<Self> {
+        match agent {
+            AgentSoftware::Claude => Some(Self::Anthropic),
+            AgentSoftware::Codex => Some(Self::OpenAi),
+            AgentSoftware::Gemini | AgentSoftware::AntiGravity | AgentSoftware::Antigravity => {
+                Some(Self::Gemini)
+            }
+            AgentSoftware::Grok => Some(Self::Xai),
+            _ => None,
         }
     }
 
@@ -214,6 +245,39 @@ impl UsageCoverage {
     }
 }
 
+/// Where an exchange's dollars come from, the `source` label.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum CostSource {
+    /// The provider's own `usage.cost`, verbatim.
+    ProviderReported,
+    /// The builtin price table times the reported usage.
+    PriceTable,
+}
+
+impl CostSource {
+    /// Every source, the closed `source` label set.
+    pub const ALL: [Self; 2] = [Self::ProviderReported, Self::PriceTable];
+
+    /// The `source` label value.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ProviderReported => "provider_reported",
+            Self::PriceTable => "price_table",
+        }
+    }
+}
+
+/// The list price of one exchange (RUM-AREQ3).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ExchangePrice {
+    /// No usage was counted, so there is nothing to price.
+    NoUsage,
+    /// Priced at `usd`.
+    Priced { usd: f64, source: CostSource },
+    /// Usage the price table cannot price (a model it does not have).
+    Unpriced,
+}
+
 /// The labels every usage series carries.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct UsageSeries {
@@ -254,7 +318,7 @@ pub struct UsageExchange<'a> {
 }
 
 /// What one exchange adds to the counters, read without any lock held.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct UsageObservation {
     pub series: UsageSeries,
     pub coverage: UsageCoverage,
@@ -263,6 +327,7 @@ pub struct UsageObservation {
     pub tokens: Vec<(TokenType, u64)>,
     /// The reasoning tokens reported (a subset of `output`), where reported.
     pub reasoning: Option<u64>,
+    pub price: ExchangePrice,
 }
 
 impl UsageObservation {
@@ -271,22 +336,23 @@ impl UsageObservation {
     /// carried ([`ah_llm_cost::response_usage`]), never from the estimate
     /// [`ah_llm_cost::live_usage::stream_usage`] adds to them; that function
     /// only says the stream was cut.
-    pub fn of(exchange: &UsageExchange<'_>) -> Self {
+    ///
+    /// `day` is the UTC day of the response, the price table's billing day.
+    pub fn of(exchange: &UsageExchange<'_>, day: NaiveDate) -> Self {
         let provider = UsageProvider::of_host(exchange.origin_host);
+        let model = requested_model(exchange.path, exchange.request_body);
         let series = UsageSeries {
             agent: exchange.agent.to_string(),
             provider,
             account: exchange.account.to_string(),
-            model: model_label(
-                provider,
-                &requested_model(exchange.path, exchange.request_body),
-            ),
+            model: model_label(provider, &model),
         };
         let absent = Self {
             series: series.clone(),
             coverage: UsageCoverage::Absent,
             tokens: Vec::new(),
             reasoning: None,
+            price: ExchangePrice::NoUsage,
         };
         if !(200..300).contains(&exchange.status) {
             return absent;
@@ -314,7 +380,26 @@ impl UsageObservation {
             },
             tokens,
             reasoning: usage.output_reasoning_tokens.or(usage.output_thoughts_tokens),
+            price: price_of(&model, &usage, day),
         }
+    }
+}
+
+/// The list price of `usage` reported for `model` on `day`, by the session
+/// viewer's own computation; unpriced without a builtin table.
+fn price_of(model: &str, usage: &TokenUsage, day: NaiveDate) -> ExchangePrice {
+    let Some(table) = PriceTable::builtin_shared() else {
+        return ExchangePrice::Unpriced;
+    };
+    match ah_llm_cost::session_cost::api_equivalent_cost(model, usage, Some(day), table) {
+        (Some(usd), _, source) => ExchangePrice::Priced {
+            usd,
+            source: match source {
+                ApiCostSource::ProviderReported => CostSource::ProviderReported,
+                ApiCostSource::PriceTable => CostSource::PriceTable,
+            },
+        },
+        (None, _, _) => ExchangePrice::Unpriced,
     }
 }
 
@@ -362,6 +447,34 @@ struct UsageCounts {
     tokens: BTreeMap<(UsageSeries, TokenType), u64>,
     reasoning: BTreeMap<UsageSeries, u64>,
     exchanges: BTreeMap<(UsageSeries, UsageCoverage), u64>,
+    dollars: BTreeMap<(UsageSeries, CostSource), f64>,
+    unpriced: BTreeMap<UsageSeries, u64>,
+    /// The (agent, provider, account) whose rare series exist at 0 for every
+    /// allow-listed model; a seeded key is never taken back.
+    seeded: std::collections::BTreeSet<(String, UsageProvider, String)>,
+}
+
+impl UsageCounts {
+    /// Create the rare series of `agent`'s `account` on `provider` at 0, for
+    /// every allow-listed model of the provider and `other`, once.
+    fn seed(&mut self, agent: &str, provider: UsageProvider, account: &str) {
+        if agent.is_empty()
+            || account.is_empty()
+            || !self.seeded.insert((agent.to_string(), provider, account.to_string()))
+        {
+            return;
+        }
+        for model in allowed_models(provider) {
+            let series = UsageSeries {
+                agent: agent.to_string(),
+                provider,
+                account: account.to_string(),
+                model,
+            };
+            self.unpriced.entry(series.clone()).or_insert(0);
+            self.dollars.entry((series, CostSource::ProviderReported)).or_insert(0.0);
+        }
+    }
 }
 
 /// The usage counters of one `serve-remote` process (RUM-AREQ1, RUM-AREQ2).
@@ -378,12 +491,48 @@ impl UsageCounters {
 
     /// Count one exchange.
     pub fn record(&self, exchange: &UsageExchange<'_>) {
-        self.add(UsageObservation::of(exchange));
+        self.record_on(exchange, chrono::Utc::now().date_naive());
+    }
+
+    /// Count one exchange answered on `day` (UTC), the price table's billing
+    /// day: [`Self::record`] with the day given, for a test that crosses a
+    /// price's `valid_until`.
+    pub fn record_on(&self, exchange: &UsageExchange<'_>, day: NaiveDate) {
+        self.add(UsageObservation::of(exchange, day));
+    }
+
+    /// Export the rare series of `accounts` at 0 from now on, each under the
+    /// provider its agent is served by ([`UsageProvider::of_agent`]); an
+    /// agent of several providers is seeded at its first exchange instead.
+    pub fn seed_accounts(&self, accounts: impl IntoIterator<Item = (AgentSoftware, String)>) {
+        let mut counts = self.counts();
+        for (agent, account) in accounts {
+            if let Some(provider) = UsageProvider::of_agent(agent) {
+                counts.seed(agent.cli_arg(), provider, &account);
+            }
+        }
     }
 
     /// Add one read exchange to the counters.
     pub fn add(&self, observation: UsageObservation) {
         let mut counts = self.counts();
+        // A pair first seen now gets its rare series at 0 too, so the next
+        // unpriced exchange of another of its models is not lost.
+        counts.seed(
+            &observation.series.agent,
+            observation.series.provider,
+            &observation.series.account,
+        );
+        match observation.price {
+            ExchangePrice::NoUsage => {}
+            ExchangePrice::Priced { usd, source } => {
+                *counts.dollars.entry((observation.series.clone(), source)).or_insert(0.0) += usd;
+            }
+            ExchangePrice::Unpriced => {
+                let total = counts.unpriced.entry(observation.series.clone()).or_insert(0);
+                *total = total.saturating_add(1);
+            }
+        }
         for (kind, count) in observation.tokens {
             let total = counts.tokens.entry((observation.series.clone(), kind)).or_insert(0);
             *total = total.saturating_add(count);
@@ -411,16 +560,24 @@ impl UsageCounters {
                 .iter()
                 .map(|((series, coverage), n)| (series.clone(), *coverage, *n))
                 .collect(),
+            dollars: counts
+                .dollars
+                .iter()
+                .map(|((series, source), usd)| (series.clone(), *source, *usd))
+                .collect(),
+            unpriced: counts.unpriced.iter().map(|(series, n)| (series.clone(), *n)).collect(),
         }
     }
 }
 
 /// A copy of [`UsageCounters`], in label order.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct UsageSnapshot {
     pub tokens: Vec<(UsageSeries, TokenType, u64)>,
     pub reasoning: Vec<(UsageSeries, u64)>,
     pub exchanges: Vec<(UsageSeries, UsageCoverage, u64)>,
+    pub dollars: Vec<(UsageSeries, CostSource, f64)>,
+    pub unpriced: Vec<(UsageSeries, u64)>,
 }
 
 /// Render the usage families (RUM-AREQ1, RUM-AREQ2), each described even with
@@ -455,6 +612,25 @@ pub fn render_usage(text: &mut PrometheusText, snapshot: &UsageSnapshot) {
             labels.push(("usage", coverage.as_str().to_string()));
             (labels, *count as f64)
         }),
+    );
+    text.family(
+        "usage_list_price_cost_usd_total",
+        MetricKind::Counter,
+        "API-equivalent list price of the exchanges relayed, USD: the provider's own usage.cost \
+         (provider_reported) or the builtin price table (price_table), as the session viewer \
+         computes it. Never a subscription or plan-worth figure.",
+        snapshot.dollars.iter().map(|(series, source, usd)| {
+            let mut labels = series.labels();
+            labels.push(("source", source.as_str().to_string()));
+            (labels, *usd)
+        }),
+    );
+    text.family(
+        "usage_unpriced_exchanges_total",
+        MetricKind::Counter,
+        "Exchanges with usage that no price could be found for (a model the price table does not \
+         have); they add nothing to usage_list_price_cost_usd_total.",
+        snapshot.unpriced.iter().map(|(series, count)| (series.labels(), *count as f64)),
     );
 }
 

@@ -777,6 +777,17 @@ specified in [Remote-LLM-Proxy-Usage-Metrics.md](Remote-LLM-Proxy-Usage-Metrics.
 - `usage_exchanges_total{agent,provider,account,model,usage}` (RUM-AREQ2, EWS12 S1),
   which also counts, as `absent`, each fault answer the proxy replays or detours,
   under the account that attempt was sent on.
+- `usage_list_price_cost_usd_total{agent,provider,account,model,source}` (RUM-AREQ3,
+  EWS12 S2): the API-equivalent list price, `source` `provider_reported` (the
+  provider's own `usage.cost`) or `price_table`, computed by the function the session
+  viewer's `request_cost` uses;
+- `usage_unpriced_exchanges_total{agent,provider,account,model}` (RUM-AREQ3, EWS12 S2):
+  exchanges with usage that cannot be priced, which add no dollar.
+
+The two rare series (`usage_unpriced_exchanges_total` and the `provider_reported`
+dollars) are exported at `0` for every account served and every allow-listed model
+of its provider from the first scrape; the others are created at their first
+increment.
 
 `agent` and `account` are written as every `account_*` family writes them, and
 `model` is an id of the price table's section of the exchange's provider, else

@@ -2986,14 +2986,14 @@
     - test_name: test_usage_list_price_dollars_match_request_cost
       file: crates/llm-api-proxy/tests/remote_usage_metrics.rs
       description: RUM-T-3 (S2): for one exchange per dialect the dollar counter equals request_cost(...).api_equivalent of the same usage and day, with source="price_table"; an unknown model raises usage_unpriced_exchanges_total and not the dollars; a usage.cost is counted verbatim with source="provider_reported".
-      status: pending
+      status: passed
       allowed_mocks: none
       falsifying_mutation: M3a, price with a stale table (a fixed older version, or the request's day ignored): red; M3b, add 0 dollars for an unpriced exchange (or skip the unpriced count): red; M3c, price a provider-reported exchange from the table: red
       vacuity_guard: the dialects' expected dollars are pairwise different and non-zero, and the stale table of M3a prices the fixture differently
     - test_name: test_usage_rare_counters_are_zero_born
       file: crates/llm-api-proxy/tests/remote_usage_metrics.rs
       description: RUM-T-8 (S2): through the real serve-remote binary, before any exchange, usage_unpriced_exchanges_total and the source="provider_reported" dollar series exist at 0 for every configured account and every allow-listed model and other; one unpriced exchange then reads as 1 on the series that was 0; a pair first seen later is at 0 before its first increment.
-      status: pending
+      status: passed
       allowed_mocks: the loopback provider simulator of tests/support/remote_proxy.rs
       falsifying_mutation: M8, create the rare series at their first increment: red
       vacuity_guard: the configured fleet has at least two accounts of two agents, and the series count per family equals the sum over accounts of (the account provider's allow-listed ids + 1)

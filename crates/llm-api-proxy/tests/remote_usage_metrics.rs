@@ -28,7 +28,7 @@ use std::sync::{Arc, Mutex};
 
 use llm_api_proxy::admin::PrometheusText;
 use llm_api_proxy::remote::usage_metrics::{
-    OTHER_MODEL, UsageCounters, UsageExchange, render_usage,
+    OTHER_MODEL, UsageCounters, UsageExchange, UsageProvider, allowed_models, render_usage,
 };
 
 #[path = "support/remote_proxy.rs"]
@@ -38,6 +38,8 @@ use support::*;
 const TOKENS: &str = "ah_llm_proxy_usage_tokens_total";
 const REASONING: &str = "ah_llm_proxy_usage_reasoning_tokens_total";
 const EXCHANGES: &str = "ah_llm_proxy_usage_exchanges_total";
+const DOLLARS: &str = "ah_llm_proxy_usage_list_price_cost_usd_total";
+const UNPRICED: &str = "ah_llm_proxy_usage_unpriced_exchanges_total";
 
 /// The samples of `family` in an exposition, with their labels.
 fn samples(text: &str, family: &str) -> Vec<(BTreeMap<String, String>, f64)> {
@@ -541,7 +543,7 @@ fn test_usage_exposition_passes_promtool() {
     }
     let filled = render(&counters);
     for text in [&empty, &filled] {
-        for family in [TOKENS, REASONING, EXCHANGES] {
+        for family in [TOKENS, REASONING, EXCHANGES, DOLLARS, UNPRICED] {
             log.check(
                 text.contains(&format!("# TYPE {family} counter")),
                 format!("{family} is described"),
@@ -550,6 +552,193 @@ fn test_usage_exposition_passes_promtool() {
     }
     check(&mut log, "empty", &empty);
     check(&mut log, "filled", &filled);
+}
+
+// ---------------------------------------------------------------------------
+// List-price dollars (RUM-T-3)
+// ---------------------------------------------------------------------------
+
+/// The dialect of each fixture account's path.
+fn dialect_of(path: &str) -> ah_llm_cost::UsageDialect {
+    ah_llm_cost::UsageDialect::from_path(path)
+}
+
+/// What the session viewer computes for the same exchange: `request_cost`
+/// over the usage record the proxy's feed would carry, completed on `day`.
+fn viewer_cost(path: &str, request: &str, response: &str, day: chrono::NaiveDate) -> Option<f64> {
+    let model = serde_json::from_str::<serde_json::Value>(request).expect("request")["model"]
+        .as_str()
+        .expect("model")
+        .to_string();
+    let usage = ah_llm_cost::response_usage(response.as_bytes()).map(|usage| {
+        ah_llm_cost::normalize_usage(
+            dialect_of(path),
+            &usage,
+            ah_domain_types::TokenUsageSource::ProxyResponse,
+        )
+    });
+    let completed_at_ms =
+        day.and_hms_opt(12, 0, 0).expect("noon").and_utc().timestamp_millis() as u64;
+    let record = ah_llm_cost::live_usage::UsageRecord {
+        request_id: "r".to_string(),
+        role: ah_llm_cost::live_usage::RequestRole::Main,
+        model,
+        usage,
+        estimated: false,
+        source: ah_llm_cost::live_usage::UsageSource::RemoteProxy,
+        account: None,
+        window_headers: None,
+        provider_host: None,
+        started_at_ms: completed_at_ms - 1_000,
+        completed_at_ms,
+        first_usage_at_ms: 0,
+        context_window_tokens: None,
+    };
+    let table = ah_llm_cost::PriceTable::builtin_shared().expect("builtin table");
+    ah_llm_cost::session_cost::request_cost(&record, table).api_equivalent
+}
+
+/// RUM-T-3: the dollars equal the session viewer's `request_cost` for one
+/// exchange per dialect; an unknown model, or a model past its price's
+/// `valid_until`, raises the unpriced count and not the dollars; a
+/// provider's `usage.cost` is counted verbatim as `provider_reported`.
+#[test]
+fn test_usage_list_price_dollars_match_request_cost() {
+    let mut log = TestLog::new("test_usage_list_price_dollars_match_request_cost");
+    let day = chrono::NaiveDate::from_ymd_opt(2026, 11, 20).expect("day");
+    let counters = UsageCounters::default();
+    let mut expected = BTreeMap::new();
+    for (account, host, path, request, response) in dialect_fixtures() {
+        counters.record_on(
+            &exchange(
+                account,
+                host,
+                path,
+                200,
+                request.as_bytes(),
+                response.as_bytes(),
+            ),
+            day,
+        );
+        expected.insert(
+            account.to_string(),
+            viewer_cost(path, &request, &response, day).expect("priced"),
+        );
+    }
+    // Vacuity guard: the four figures are non-zero and pairwise different.
+    let figures: Vec<f64> = expected.values().copied().collect();
+    log.check(
+        figures.iter().all(|usd| *usd > 0.0)
+            && figures
+                .iter()
+                .enumerate()
+                .all(|(i, a)| figures.iter().skip(i + 1).all(|b| (a - b).abs() > 1e-12)),
+        format!("the dialects price differently: {expected:?}"),
+    );
+    // A model priced until 2026-12-31, answered on each side of that day.
+    let dated = br#"{"model":"gemini-3.8-flash"}"#;
+    let gemini = br#"{"usageMetadata":{"promptTokenCount":1000,"candidatesTokenCount":100}}"#;
+    let gemini_path = "/v1beta/models/gemini-3.8-flash:generateContent";
+    let gemini_host = "generativelanguage.googleapis.com";
+    let before = chrono::NaiveDate::from_ymd_opt(2026, 12, 31).expect("day");
+    let after = chrono::NaiveDate::from_ymd_opt(2027, 1, 5).expect("day");
+    log.check(
+        viewer_cost(
+            gemini_path,
+            r#"{"model":"gemini-3.8-flash"}"#,
+            std::str::from_utf8(gemini).expect("utf8"),
+            before,
+        )
+        .is_some()
+            && viewer_cost(
+                gemini_path,
+                r#"{"model":"gemini-3.8-flash"}"#,
+                std::str::from_utf8(gemini).expect("utf8"),
+                after,
+            )
+            .is_none(),
+        "vacuity: the dated row prices the request only up to its valid_until",
+    );
+    counters.record_on(
+        &exchange("account-E", gemini_host, gemini_path, 200, dated, gemini),
+        before,
+    );
+    counters.record_on(
+        &exchange("account-F", gemini_host, gemini_path, 200, dated, gemini),
+        after,
+    );
+    // A model no table has.
+    counters.record_on(
+        &exchange(
+            "account-G",
+            "api.anthropic.com",
+            "/v1/messages",
+            200,
+            br#"{"model":"claude-not-in-any-table"}"#,
+            br#"{"usage":{"input_tokens":10,"output_tokens":10}}"#,
+        ),
+        day,
+    );
+    // The provider's own dollars (OpenRouter's usage.cost).
+    counters.record_on(
+        &exchange(
+            "account-H",
+            "api.anthropic.com",
+            "/v1/messages",
+            200,
+            br#"{"model":"claude-sonnet-4-5"}"#,
+            br#"{"usage":{"input_tokens":10,"output_tokens":10,"cost":0.4375}}"#,
+        ),
+        day,
+    );
+    let text = render(&counters);
+    log.line(&text);
+    for (account, usd) in &expected {
+        let found = total(
+            &text,
+            DOLLARS,
+            &[("account", account), ("source", "price_table")],
+        );
+        log.check(
+            (found - usd).abs() < 1e-9,
+            format!("{account}: {found} == request_cost {usd}"),
+        );
+        log.check(
+            total(&text, UNPRICED, &[("account", account)]) == 0.0,
+            format!("{account} is priced"),
+        );
+    }
+    log.check(
+        total(&text, DOLLARS, &[("account", "account-E")]) > 0.0
+            && total(&text, UNPRICED, &[("account", "account-E")]) == 0.0,
+        "priced on its last valid day",
+    );
+    for account in ["account-F", "account-G"] {
+        log.check(
+            total(&text, DOLLARS, &[("account", account)]) == 0.0
+                && total(&text, UNPRICED, &[("account", account)]) == 1.0,
+            format!("{account}: unpriced, and no dollar"),
+        );
+    }
+    log.check(
+        total(
+            &text,
+            DOLLARS,
+            &[("account", "account-H"), ("source", "provider_reported")],
+        ) == 0.4375
+            && total(
+                &text,
+                DOLLARS,
+                &[("account", "account-H"), ("source", "price_table")],
+            ) == 0.0,
+        "usage.cost is used verbatim as provider_reported",
+    );
+    // RUM-INV3: no series carries both tokens and dollars.
+    log.check(
+        samples(&text, DOLLARS).iter().all(|(labels, _)| !labels.contains_key("type"))
+            && samples(&text, TOKENS).iter().all(|(labels, _)| !labels.contains_key("source")),
+        "tokens and dollars are separate families",
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -600,6 +789,148 @@ async fn scrape(proxy: &ProxyProcess, ca_pem: &str) -> String {
     response.body_text()
 }
 
+/// RUM-T-8, through the real binary: before any exchange the rare series
+/// exist at 0 for every configured account and every allow-listed model of
+/// its provider (and `other`); one unpriced exchange then reads as 1 on the
+/// series that was 0.
+#[tokio::test]
+async fn test_usage_rare_counters_are_zero_born() {
+    let mut log = TestLog::new("test_usage_rare_counters_are_zero_born");
+    let work = tempfile::tempdir().expect("tempdir");
+    let script: Script = Arc::default();
+    let provider =
+        ProviderSim::start_with(work.path(), scripted_provider_responder(script.clone())).await;
+    let mut setup = ProxySetup::bare(work.path()).with_provider(&provider);
+    for name in ["account-A", "account-B"] {
+        setup
+            .add_account(
+                ah_credentials::AgentSoftware::Claude,
+                name,
+                serde_json::json!({ "ANTHROPIC_API_KEY": key_of(name) }),
+            )
+            .await;
+    }
+    setup
+        .add_account(
+            ah_credentials::AgentSoftware::Codex,
+            "account-C",
+            serde_json::json!({ "OPENAI_API_KEY": "sk-test-usage-account-c" }),
+        )
+        .await;
+    setup.set_default_account("claude", "account-A");
+    let hashes = work.path().join("admin-token-hashes");
+    std::fs::write(
+        &hashes,
+        format!(
+            "# throwaway admin token\n{} ops\n",
+            DeviceToken::new(ADMIN_TOKEN).sha256_hex()
+        ),
+    )
+    .expect("write admin hashes");
+    setup.extra_args.extend([
+        "--admin-auth".to_string(),
+        format!("token-hashes:{}", hashes.display()),
+    ]);
+    let proxy = setup.start(&mut log, "usage-zero-born").await;
+    let ca_pem = setup.ca_pem();
+
+    let first = scrape(&proxy, &ca_pem).await;
+    let anthropic = allowed_models(UsageProvider::Anthropic);
+    let openai = allowed_models(UsageProvider::OpenAi);
+    // Vacuity guard: the expected set is the sum over the accounts of their
+    // provider's allow-list plus other, and both providers have several ids.
+    let expected = 2 * anthropic.len() + openai.len();
+    log.check(
+        anthropic.len() > 2 && openai.len() > 2,
+        "both allow-lists are non-trivial",
+    );
+    for family in [UNPRICED, DOLLARS] {
+        let zero = samples(&first, family);
+        let with_source = |labels: &BTreeMap<String, String>| {
+            family == UNPRICED
+                || labels.get("source").map(String::as_str) == Some("provider_reported")
+        };
+        let rare: Vec<_> = zero.iter().filter(|(labels, _)| with_source(labels)).collect();
+        log.check(
+            rare.len() == expected && rare.iter().all(|(_, value)| *value == 0.0),
+            format!("{family}: {} series at 0, expected {expected}", rare.len()),
+        );
+        for (account, agent, provider, models) in [
+            ("account-A", "claude", "anthropic", &anthropic),
+            ("account-B", "claude", "anthropic", &anthropic),
+            ("account-C", "codex", "openai", &openai),
+        ] {
+            for model in models.iter() {
+                log.check(
+                    rare.iter().any(|(labels, _)| {
+                        labels["account"] == account
+                            && labels["agent"] == agent
+                            && labels["provider"] == provider
+                            && &labels["model"] == model
+                    }),
+                    format!("{family} has {account} {model} at 0"),
+                );
+            }
+        }
+    }
+    log.check(
+        samples(&first, DOLLARS)
+            .iter()
+            .all(|(labels, _)| labels["source"] == "provider_reported"),
+        "the price_table series are not pre-created",
+    );
+
+    // One unpriced exchange on account-A: a model no table has.
+    script.lock().expect("script").insert(
+        key_of("account-A"),
+        (
+            0,
+            br#"{"id":"msg_1","usage":{"input_tokens":5,"output_tokens":5}}"#.to_vec(),
+        ),
+    );
+    let opened = open_capture_session(
+        proxy.addr(),
+        &ca_pem,
+        VALID_TOKEN,
+        &serde_json::json!({ "ah_session_id": "usage-zero", "agent": "claude" }),
+    )
+    .await;
+    assert_eq!(opened.status, 201, "{}", opened.body_text());
+    let session = basic(&capture_session_id(&opened), VALID_TOKEN);
+    let answer = fetch(
+        proxy.addr(),
+        &ca_pem,
+        &post(
+            &format!("/p/{PROVIDER_HOST}/v1/messages"),
+            Some(&session),
+            r#"{"model":"claude-not-in-any-table","messages":[{"role":"user","content":"hi"}]}"#,
+        ),
+    )
+    .await;
+    assert_eq!(answer.status, 200, "{}", answer.body_text());
+    let unpriced_a = [("account", "account-A"), ("model", OTHER_MODEL)];
+    let mut second = String::new();
+    for _ in 0..50 {
+        second = scrape(&proxy, &ca_pem).await;
+        if total(&second, UNPRICED, &unpriced_a) >= 1.0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    log.check(
+        total(&first, UNPRICED, &unpriced_a) == 0.0 && total(&second, UNPRICED, &unpriced_a) == 1.0,
+        format!(
+            "increase over the two scrapes is 1: {} -> {}",
+            total(&first, UNPRICED, &unpriced_a),
+            total(&second, UNPRICED, &unpriced_a)
+        ),
+    );
+    log.check(
+        total(&second, DOLLARS, &[("account", "account-A")]) == 0.0,
+        "the unpriced exchange adds no dollar",
+    );
+}
+
 /// RUM-T-6 (and the account join of RUM-T-5), through the real binary: a
 /// malformed body is relayed unchanged and counts absent; a well-formed one
 /// is relayed unchanged and counts reported with its tokens; a `401` the
@@ -646,7 +977,7 @@ async fn test_usage_counting_never_changes_the_relayed_response() {
         .insert(key_of("account-A"), (0, malformed.clone()));
 
     let empty = scrape(&proxy, &ca_pem).await;
-    for family in [TOKENS, REASONING, EXCHANGES] {
+    for family in [TOKENS, REASONING, EXCHANGES, DOLLARS, UNPRICED] {
         log.check(
             empty.contains(&format!("# TYPE {family} counter")),
             format!("{family} described before any exchange"),
