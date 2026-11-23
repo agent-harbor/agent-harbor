@@ -215,6 +215,16 @@ first_build = job.find("just build-apt-repo")
 assert gate != -1, "build-and-upload-repos does not run the version gate"
 assert first_build != -1 and gate < first_build, "the version gate must run before the APT repository is built"
 assert '"${RELEASE_VERSION}"' in job[gate:gate + 200], "the gate must be given the resolved release version"
+# The package-name guard (BPP-M2p, PKG-AREQ10) runs after the version gate
+# and before every build-*-repo step. It is one step with no `if:`, so it runs
+# on the build input and on a republish's input alike.
+names_guard = job.find("just check-repo-package-names dist/packages")
+assert names_guard != -1, "build-and-upload-repos does not run the package-name guard"
+assert gate < names_guard, "the package-name guard must run after the version gate"
+for build_step in re.findall(r"just (build-[a-z-]+-repo[a-z-]*) ", job):
+    assert names_guard < job.find(f"just {build_step} "), f"the package-name guard must run before {build_step}"
+guard_step = job[job.rfind("      - name:", 0, names_guard):names_guard]
+assert "\n        if:" not in guard_step, "the package-name guard must run on both the build and the republish path"
 # The index pages and the gate use the resolved version, not the ref name.
 assert "GITHUB_REF_NAME#v" not in job, "the job must use the resolved release version in every step"
 

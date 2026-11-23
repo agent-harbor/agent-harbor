@@ -4856,6 +4856,18 @@ test-collect-windows-artifacts:
 test-collect-electron-artifacts:
     @python3 "{{root-dir}}/tests/collect_electron_artifacts_test.py"
 
+# Refuse a repository input that is not one package file per format, name,
+# version and architecture, or that holds a package no packaging/nfpm/*.yaml
+# declares (PKG-AREQ10, BPP-M2p). release.yml's build-and-upload-repos runs it
+# after check-repo-package-versions.sh, before any repository is built.
+check-repo-package-names dir="dist/packages":
+    python3 -I "{{root-dir}}/scripts/check-repo-package-names.py" "{{dir}}"
+
+# Validate the package-name guard against real nFPM packages in all four
+# formats and decoys of electron-builder's agent-harbor-gui_* files (BPP-M2p).
+test-release-repo-package-names:
+    @python3 "{{root-dir}}/tests/release_repo_package_names_test.py"
+
 # Validate that Nix bundler packages never reach the APT/YUM input and that a
 # repository is only built from the release's own package files.
 test-release-linux-repo-packages:

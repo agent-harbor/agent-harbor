@@ -2287,6 +2287,15 @@ jobs:
           RELEASE_VERSION: ${{ steps.release.outputs.version }}
         run: ./scripts/check-repo-package-versions.sh dist/packages "${RELEASE_VERSION}"
 
+      # One package file per format, name, version and architecture, and only
+      # the names packaging/nfpm/*.yaml declares (BPP-M2p, PKG-AREQ10): v0.6.17's
+      # YUM repository served two `agent-harbor` 0.6.17 x86_64 packages, and
+      # the retired agent-harbor-cli must not come back. Reads each header with
+      # dpkg-deb, rpm and bsdtar from the release shell; runs on the build input
+      # and on a republish's input alike.
+      - name: Check that every package name is declared and unique
+        run: just check-repo-package-names dist/packages
+
       - name: Import GPG signing key
         env:
           GPG_SIGNING_KEY: ${{ secrets.GPG_SIGNING_KEY }}
