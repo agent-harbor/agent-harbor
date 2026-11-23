@@ -39,13 +39,20 @@
 
 #![cfg(unix)]
 
+#[cfg(not(target_os = "macos"))]
 use ah_process_output::ReliableOutput;
 use std::io::Write as _;
+#[cfg(not(target_os = "macos"))]
 use std::os::unix::process::ExitStatusExt as _;
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output, Stdio};
+#[cfg(not(target_os = "macos"))]
+use std::path::Path;
+use std::path::PathBuf;
+#[cfg(not(target_os = "macos"))]
+use std::process::Output;
+use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+#[cfg(not(target_os = "macos"))]
 use ah_activation_store::{ActivationStore, VersionId};
 use ah_cli::daemon::{DaemonPidFile, read_pid_file_opt};
 use anyhow::{Context, Result, bail};
@@ -158,6 +165,7 @@ impl Env {
 /// A daemon process this test started directly.
 struct Daemon {
     child: Child,
+    #[cfg(not(target_os = "macos"))]
     label: String,
 }
 
@@ -243,6 +251,7 @@ fn spawn_daemon_stamped(
     let child = cmd.spawn().context("spawning ah server start")?;
     Ok(Daemon {
         child,
+        #[cfg(not(target_os = "macos"))]
         label: label.to_string(),
     })
 }
@@ -270,6 +279,7 @@ fn wait_for_pid_file(
     }
 }
 
+#[cfg(not(target_os = "macos"))]
 fn stage_payload(store: &ActivationStore, version: &VersionId, ah_bin: &Path) -> Result<PathBuf> {
     let staged = store.stage_version(version.clone())?;
     std::fs::create_dir_all(staged.path().join("bin"))?;
@@ -282,6 +292,7 @@ fn stage_payload(store: &ActivationStore, version: &VersionId, ah_bin: &Path) ->
     Ok(staged.commit()?)
 }
 
+#[cfg(not(target_os = "macos"))]
 fn run_activation(
     env: &mut Env,
     root: &Path,
@@ -326,6 +337,7 @@ fn run_activation(
     Ok((output, elapsed))
 }
 
+#[cfg(not(target_os = "macos"))]
 fn tail(text: &str, max: usize) -> &str {
     let start = text.len().saturating_sub(max);
     let start = (start..text.len()).find(|i| text.is_char_boundary(*i)).unwrap_or(text.len());
@@ -336,6 +348,7 @@ fn pid_running(pid: u32) -> bool {
     ah_server::pidfile::is_pid_alive(pid) && !ah_server::pidfile::is_zombie(pid)
 }
 
+#[cfg(not(target_os = "macos"))]
 /// After any hand-over: either a running daemon owns the PID file and no
 /// other daemon of this test is running, or no daemon is running at all.
 /// Never a running daemon without a PID file.
@@ -395,6 +408,7 @@ fn stop_successor(env: &Env, successor_pid: u32) {
     }
 }
 
+#[cfg(not(target_os = "macos"))]
 struct Scenario {
     env: Env,
     store: ActivationStore,
@@ -406,6 +420,7 @@ struct Scenario {
     pid_n: DaemonPidFile,
 }
 
+#[cfg(not(target_os = "macos"))]
 /// A live daemon "N" with the given extra environment, an activation store
 /// whose current version is N, and a staged N+1 that runs this build.
 fn start_scenario(test_name: &str, predecessor_env: &[(&str, &str)]) -> Result<Scenario> {
@@ -456,6 +471,7 @@ fn assert_publishes_this_builds_identity(env: &Env, pid_file: &DaemonPidFile) {
     );
 }
 
+#[cfg(not(target_os = "macos"))]
 /// Common checks for a hand-over that must succeed.
 fn assert_handover_succeeded(s: &mut Scenario, output: &Output) -> Result<DaemonPidFile> {
     assert!(
@@ -483,6 +499,9 @@ fn assert_handover_succeeded(s: &mut Scenario, output: &Output) -> Result<Daemon
 /// already asked the predecessor to drain; the hand-over completes once the
 /// predecessor lets go. The predecessor has no shutdown watchdog here, as in
 /// the 84e80e76d build the fleet manager was replacing.
+// The activation's overlapping hand-over: not on macOS, where activation
+// hands over in place (operator decision 2026-11-20; tests/daemon_exec_in_place.rs).
+#[cfg(not(target_os = "macos"))]
 #[test]
 #[serial_test::serial(daemon_hot_upgrade_handover)]
 fn handover_completes_when_the_predecessor_drains_longer_than_the_prepare_budget() -> Result<()> {
@@ -552,6 +571,9 @@ fn unstamped_daemon_publishes_its_executable_identity() -> Result<()> {
 /// that wrapper, not of the binary it runs (`.ah-wrapped`), and not of the
 /// `AH_BIN` the coordinator inherited from an older shell (here the N
 /// generation's binary).
+// The activation's overlapping hand-over: not on macOS, where activation
+// hands over in place (operator decision 2026-11-20; tests/daemon_exec_in_place.rs).
+#[cfg(not(target_os = "macos"))]
 #[test]
 #[serial_test::serial(daemon_hot_upgrade_handover)]
 fn successor_behind_a_wrapper_publishes_the_identity_its_clients_compute() -> Result<()> {
@@ -614,6 +636,9 @@ fn successor_behind_a_wrapper_publishes_the_identity_its_clients_compute() -> Re
 /// A predecessor that never finishes draining (no watchdog, stalled before it
 /// releases its PID file) is forced out at the successor's drain deadline, and
 /// the hand-over completes instead of leaving a half-shut-down daemon.
+// The activation's overlapping hand-over: not on macOS, where activation
+// hands over in place (operator decision 2026-11-20; tests/daemon_exec_in_place.rs).
+#[cfg(not(target_os = "macos"))]
 #[test]
 #[serial_test::serial(daemon_hot_upgrade_handover)]
 fn handover_forces_out_a_predecessor_that_never_finishes_draining() -> Result<()> {
@@ -654,6 +679,9 @@ fn handover_forces_out_a_predecessor_that_never_finishes_draining() -> Result<()
 /// stuck). The successor takes over without waiting for the exit, and the
 /// lingering process is forced out at the drain deadline, so no daemon is left
 /// running without a PID file.
+// The activation's overlapping hand-over: not on macOS, where activation
+// hands over in place (operator decision 2026-11-20; tests/daemon_exec_in_place.rs).
+#[cfg(not(target_os = "macos"))]
 #[test]
 #[serial_test::serial(daemon_hot_upgrade_handover)]
 fn handover_takes_over_from_a_predecessor_lingering_after_releasing_its_pid_file() -> Result<()> {
@@ -689,6 +717,9 @@ fn handover_takes_over_from_a_predecessor_lingering_after_releasing_its_pid_file
 /// A successor too slow to prepare is abandoned before commit: the
 /// predecessor is never signalled and keeps serving with its PID file and
 /// sockets intact, and the activation pointer stays on N.
+// The activation's overlapping hand-over: not on macOS, where activation
+// hands over in place (operator decision 2026-11-20; tests/daemon_exec_in_place.rs).
+#[cfg(not(target_os = "macos"))]
 #[test]
 #[serial_test::serial(daemon_hot_upgrade_handover)]
 fn slow_successor_prepare_rolls_back_with_the_predecessor_untouched() -> Result<()> {
@@ -778,6 +809,9 @@ fn slow_successor_prepare_rolls_back_with_the_predecessor_untouched() -> Result<
 /// so the coordinator, polling the record, published N+1 while N went on
 /// serving and reported that N "was told to drain". The fault holds the
 /// window open for a second so that it is observed deterministically.
+// The activation's overlapping hand-over: not on macOS, where activation
+// hands over in place (operator decision 2026-11-20; tests/daemon_exec_in_place.rs).
+#[cfg(not(target_os = "macos"))]
 #[test]
 #[serial_test::serial(daemon_hot_upgrade_handover)]
 fn failed_drain_signal_leaves_the_predecessor_serving_and_the_pointer_unchanged() -> Result<()> {
@@ -944,6 +978,7 @@ fn sigterm_drain_is_bounded_by_the_shutdown_watchdog() -> Result<()> {
     Ok(())
 }
 
+#[cfg(not(target_os = "macos"))]
 /// What a successor that opened the shared daemon database would change in
 /// it: the applied migrations (`ah_schema_migrations`, written when the open
 /// migrates), the replica registry (`server_nodes`, keyed by node id, which
@@ -990,6 +1025,9 @@ fn database_fingerprint(env: &Env) -> Result<Vec<String>> {
 /// migrates it, and a migration the successor's build adds is one the
 /// predecessor's build refuses on its next start, so the successor must not
 /// open it (nor publish the salvage extension through it) before commit.
+// The activation's overlapping hand-over: not on macOS, where activation
+// hands over in place (operator decision 2026-11-20; tests/daemon_exec_in_place.rs).
+#[cfg(not(target_os = "macos"))]
 #[test]
 #[serial_test::serial(daemon_hot_upgrade_handover)]
 fn rolled_back_handover_leaves_the_shared_database_untouched() -> Result<()> {
@@ -1038,6 +1076,7 @@ fn rolled_back_handover_leaves_the_shared_database_untouched() -> Result<()> {
     Ok(())
 }
 
+#[cfg(not(target_os = "macos"))]
 /// A recorded session runner, started the way a terminal launch starts one
 /// (`ah agent record --headless --passthrough` against the daemon's task
 /// manager socket; it is the test's child, not the daemon's).
@@ -1046,6 +1085,7 @@ struct Runner {
     stop_file: PathBuf,
 }
 
+#[cfg(not(target_os = "macos"))]
 impl Runner {
     fn spawn(env: &Env, session_id: &str) -> Result<Self> {
         let stop_file = env.root.join(format!("{session_id}.stop"));
@@ -1092,6 +1132,7 @@ impl Runner {
     }
 }
 
+#[cfg(not(target_os = "macos"))]
 impl Drop for Runner {
     fn drop(&mut self) {
         let _ = std::fs::write(&self.stop_file, b"stop");
@@ -1108,6 +1149,7 @@ impl Drop for Runner {
     }
 }
 
+#[cfg(not(target_os = "macos"))]
 fn wait_for_session_events(
     env: &Env,
     session_id: &str,
@@ -1144,6 +1186,9 @@ fn wait_for_session_events(
 /// session's end. (Sessions the daemon itself spawns through its REST executor
 /// are bound to the daemon's lifetime by design and end with any daemon exit,
 /// graceful or not; see the issue file.)
+// The activation's overlapping hand-over: not on macOS, where activation
+// hands over in place (operator decision 2026-11-20; tests/daemon_exec_in_place.rs).
+#[cfg(not(target_os = "macos"))]
 #[test]
 #[serial_test::serial(daemon_hot_upgrade_handover)]
 fn session_runner_survives_the_predecessors_force_termination_and_reconnects() -> Result<()> {
@@ -1223,6 +1268,9 @@ fn session_runner_survives_the_predecessors_force_termination_and_reconnects() -
 /// "no daemon is running" — and the activation pointer must already name N+1
 /// (published at commit), so when the successor finishes, the running daemon
 /// and the pointer agree.
+// The activation's overlapping hand-over: not on macOS, where activation
+// hands over in place (operator decision 2026-11-20; tests/daemon_exec_in_place.rs).
+#[cfg(not(target_os = "macos"))]
 #[test]
 #[serial_test::serial(daemon_hot_upgrade_handover)]
 fn committed_successor_still_starting_at_the_backstop_is_reported_and_owns_the_activation()
@@ -1330,6 +1378,9 @@ fn committed_successor_still_starting_at_the_backstop_is_reported_and_owns_the_a
 /// reported the hand-over as undecided with the pointer still on N while N
 /// had exited and N+1 was taking over — the running daemon and the pointer
 /// naming different versions, which c3a569ec1 had ruled out.
+// The activation's overlapping hand-over: not on macOS, where activation
+// hands over in place (operator decision 2026-11-20; tests/daemon_exec_in_place.rs).
+#[cfg(not(target_os = "macos"))]
 #[test]
 #[serial_test::serial(daemon_hot_upgrade_handover)]
 fn unrecorded_commit_is_proven_by_the_predecessor_letting_go() -> Result<()> {
@@ -1426,12 +1477,14 @@ fn unrecorded_commit_is_proven_by_the_predecessor_letting_go() -> Result<()> {
     Ok(())
 }
 
+#[cfg(not(target_os = "macos"))]
 /// The pid of the successor named in an activation report.
 fn successor_pid_from(stderr: &str) -> Option<u32> {
     let rest = stderr.split("successor daemon pid ").nth(1)?;
     rest.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()
 }
 
+#[cfg(not(target_os = "macos"))]
 /// A fake `zfs` and `mount` for the resource reconciler, so a test can give it
 /// a ledger and a slow substrate without touching the host's pools or mounts:
 /// every call costs `latency_s` (a loaded pool's control-plane latency) and is
@@ -1478,6 +1531,7 @@ esac
     Ok((dir, log))
 }
 
+#[cfg(not(target_os = "macos"))]
 /// Add `count` running ZFS branch intents on the fake pool to the daemon
 /// ledger, as a busy host accumulates one per session branch.
 fn seed_ledger(env: &Env, count: usize) -> Result<Vec<String>> {
@@ -1522,6 +1576,9 @@ fn seed_ledger(env: &Env, count: usize) -> Result<Vec<String>> {
 /// defect), every probe of a ledger target precedes the takeover and none
 /// follows it, however slow the host is. The time bound stays generous so a
 /// loaded host does not fail the fixed build.
+// The activation's overlapping hand-over: not on macOS, where activation
+// hands over in place (operator decision 2026-11-20; tests/daemon_exec_in_place.rs).
+#[cfg(not(target_os = "macos"))]
 #[test]
 #[serial_test::serial(daemon_hot_upgrade_handover)]
 fn successor_publishes_its_pid_file_without_waiting_for_ledger_reconciliation() -> Result<()> {

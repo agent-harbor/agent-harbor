@@ -711,10 +711,15 @@ for hot upgrade.
 ### Current implementation: signal-based hand-over
 
 The generation/upgrade-socket protocol in the rest of this section is the
-target. What ships today is a simpler hand-over driven by
-`ah server activate-installed-version` (the _coordinator_) and the successor
-it spawns with `--upgrade-from <pid file>`
-(`crates/ah-cli/src/daemon/{activate,upgrade,handover,shutdown}.rs`). Its one
+target. What ships today on Linux and other platforms is a simpler hand-over
+driven by `ah server activate-installed-version` (the _coordinator_) and the
+successor it spawns with `--upgrade-from <pid file>`. On macOS an activation
+hands over in place instead: no successor process is started
+([In-place hand-over (macOS)](#in-place-hand-over-macos) below). The
+overlapping hand-over described here
+(`crates/ah-cli/src/daemon/{activate,upgrade,upgrade_overlap,handover,shutdown}.rs`)
+is also how a daemon running as a CLI child on macOS is handed over to a
+launchd-started one (DMI-AREQ1 decision D6). Its one
 irreversible step is the successor asking the predecessor to drain (SIGTERM on
 Unix, `CTRL_BREAK_EVENT` on Windows): no released predecessor can resume
 serving after it. There is no hand-over when a live daemon that already runs what the activation would start is kept,
@@ -854,6 +859,149 @@ predecessor that predates the shutdown watchdog is handled by the drain bound
 and the force-termination above, so the hand-over completes against such
 builds too (issue
 [2026-10-28-hot-upgrade-handover-times-out-under-load](../issues/2026-10-28-hot-upgrade-handover-times-out-under-load.org)).
+
+### In-place hand-over (macOS)
+
+> **Decision (operator, 2026-11-20), authoritative.** On macOS, activation
+> hands over by **exec in place**: the launchd-started daemon drains its
+> in-flight requests and `execve(2)`s the new build under the same pid, so it
+> stays launchd's job and keeps the identity its macOS grants follow
+> ([Computer-Use.md](Computer-Use/Computer-Use.md), decision D6). Linux and
+> other platforms keep the overlapping hand-over above, unchanged.
+
+Why: on macOS the daemon is the job of the LaunchAgent
+`com.agent-harbor.daemon` (D6), launchd runs one instance per label, and a
+successor forked by the coordinator would be neither launchd's job nor the
+identity the grants were given to. The activation coordinator therefore starts
+no process on macOS (the overlapping fork, `upgrade_overlap.rs`, is not compiled
+there, and the source guard `every_daemon_start_path_is_a_listed_site` holds
+it). The mechanism is `ah_server::exec_handover`; the daemon's side is
+`crates/ah-cli/src/daemon/exec_in_place.rs`.
+
+1. **Target.** The grants survive only an in-place update of the signed app
+   bundle, so a daemon that runs the bundle's own daemon binary
+   (`<App>.app/Contents/Resources/cli/ah`, the program the LaunchAgent
+   registration names) is handed over only to that binary, updated in place
+   (the operator's decision of 2026-11-21, "never displace the bundle",
+   [Computer-Use.md](Computer-Use/Computer-Use.md) beside D6). An activation
+   that would hand such a daemon over to a binary in the activation store or the
+   Nix store, or outside an app bundle, is refused before anything happens, with
+   the operator action named: install or update the signed app bundle in place,
+   then rerun the activation with
+   `--daemon-bin <App>.app/Contents/Resources/cli/ah`. The daemon checks the same
+   and also that the target is its own executable's path (it execs only an
+   update of the bundle it runs from; a daemon running the retained copy of
+   step 6 compares with the bundle path it stands in for). A daemon of another
+   build (a Mac without the app bundle, where nix-darwin or Home Manager
+   activations run) has no bundle to displace: it is handed over in place to
+   whatever the activation names, a Nix-store or activation-store build
+   included. An activation with no
+   live daemon, or one that already runs the binary (same path and the same file
+   identity, which an in-place update changes), only publishes the pointer.
+2. **Request.** The coordinator publishes the pointer (the bundle is already
+   updated in place), writes `<pid file>.exec-request` (target, daemon pid, a
+   request id) and sends the daemon `SIGWINCH`, whose default disposition is to
+   ignore it, so a daemon of an older build is not killed by it: the
+   coordinator reports that the request was not taken and names the operator action.
+3. **Check, then drain.** The daemon takes the request, runs the target
+   (`--version` must succeed) and records `accepted` with the target's file
+   identity (device, inode, size, modification time, mode and owner, the same
+   before and after that run), or `refused` with the reason, and serves on. It
+   refuses the build it already fell back from (step 6), and so does the
+   coordinator, before it publishes the pointer. It then keeps its sockets and
+   PID file, stops accepting, and lets in-flight connections and requests
+   finish (bounded by `AH_DAEMON_EXEC_DRAIN_TIMEOUT_SECS`, default 8 s, well
+   inside the shutdown watchdog); the shutdown sequence runs as for a stop,
+   and the exec replaces its exit.
+4. **Listeners across the exec.** The daemon keeps a close-on-exec duplicate of
+   every listening socket it owns (control, task-manager and ACP sockets, the
+   REST listener and the REST server's session listener). Right before the exec
+   it marks every descriptor close-on-exec except those duplicates, whose flag
+   it clears, and writes their numbers by role to `<pid file>.exec-state`. The
+   new image adopts each by role instead of binding: the sockets never stop
+   listening and their paths never disappear, so a client connecting across the
+   exec waits in the listen queue and is never refused. Accepted connections
+   end at the exec; their clients reconnect as after any hand-over.
+5. **Previous build, and the target checked again.** Before the exec the
+   daemon copies its own running executable (opened at startup, so it is the
+   build that runs even after the bundle's file was replaced; a clone on APFS)
+   into the private `<pid file>.exec-previous/` (created `0700`, used only
+   while it is a directory of this user with no access for others, never
+   through a link) and records it, with its file identity, in the durable
+   `<pid file>.exec-record` (`exec-pending`). Immediately before `execve` it
+   compares the target's file identity with the one recorded at step 3
+   (macOS has no `fexecve(2)`, so the path is what is exec'd). A target that
+   changed in between (replaced while the daemon drained) is not exec'd: the
+   record says `aborted` with both identities, nothing is recorded as known
+   bad, and the daemon, already drained, execs its preserved copy of its own
+   build with the listeners. It serves on under the same pid, no connection
+   is refused, and the coordinator reports that nothing was handed over. A
+   change in the instant between that comparison and `execve` is the one
+   left; it is caught as a failed start (step 6).
+6. **Failed start, no crash loop.** A new build that cannot become ready is
+   replaced by the previous one, once:
+   - the target not running is refused at step 3, while the daemon serves;
+   - `execve` failing leaves the image intact, and it execs its preserved copy
+     with the listeners;
+   - the new image failing to start, or not ready within
+     `AH_DAEMON_EXEC_READY_TIMEOUT_SECS` (default 120 s), execs the previous
+     build with the listeners;
+   - the new image dying before it is ready: launchd's `KeepAlive` restarts the
+     job's registered program, whose very first step (before configuration or
+     logging) finds the record still `exec-pending` and execs the previous
+     build, so launchd sees a single restart and its throttle is not tripped.
+
+   Before a fallback exec the record moves to `fallen-back` durably, so a
+   fallback happens once per hand-over, and the failed build is recorded as
+   known bad in `<pid file>.exec-known-bad` (private like the other files): its
+   file identity at the bundle path and the preserved copy of the previous
+   build, which is retained. The image that becomes ready records `serving` (or
+   `fallback-serving`); the coordinator reports a fallback as a failed
+   activation and restores the previous pointer. The first exec of a freshly
+   copied binary can take longer on a loaded Mac than the exec state is
+   honoured (60 s). The previous build then starts without it, finds itself
+   to be the retained build serving in place of the failed one, and records
+   `fallback-serving` all the same. It does not adopt passed listeners
+   without that state: it binds its sockets afresh, so a connection waiting
+   in an old listen queue at that moment is dropped and its client
+   reconnects.
+
+   The registered program is the bundle path, which after the in-place update
+   holds the failed build, and launchd restarts that program after any later
+   crash of the previous build, as it starts it at login or boot (`ah server
+start --no-access-point-loop --at-startup`). So the first step of every
+   start, before configuration or logging and before the `--at-startup`
+   decision, also checks the known-bad record: a start whose own executable is
+   the failed build execs the retained previous build in its place, with the
+   same arguments, as the same start. That costs one exec per start; the
+   retained build execs nothing at startup, so nothing ping-pongs, and a
+   retained build that crashes is restarted the same way, one exec per start,
+   as any crashing build is (launchd's throttle applies as usual). If the
+   retained copy is missing or changed, the start says so on standard error and
+   runs the failed build.
+
+   The previous build runs from the retained copy for as long as it serves:
+   the copy stays on disk, `AH_BIN` names it (so the sessions it starts run the
+   build that serves), and the daemon identifies itself by it. It accepts an
+   in-place update of the bundle it stands in for (step 1 compares the target
+   with the bundle path, not with the copy's path). A client of the failed
+   build, which identifies itself by the bundle path's file, keeps that daemon
+   instead of replacing it (replacing it would only start the failed build,
+   which execs the same previous build); a client of any other build follows
+   the usual identity rules. The record and the retained copy are cleared when
+   a different build at the bundle path serves: after an activation of it from
+   this state, or at the first start that finds another file at the bundle
+   path (an update installed while no activation ran). A copy preserved for a
+   hand-over that then serves is removed at once; one left by an aborted
+   hand-over (step 5) stays until the next hand-over.
+
+7. **State is private.** The request, the state and the record are this user's
+   private files: written atomically with mode `0600`, honoured only as a
+   regular file owned by the effective user and opened with `O_NOFOLLOW`
+   (`ah_server::private_request`, shared with the launchd start request); the
+   request and the state count once and only while fresh, the state only for
+   the same pid. Nothing of the hand-over goes through the environment; the
+   exec drops the old image's payload stamp and readiness token.
 
 ### Persistent Daemon Identity
 
@@ -1050,7 +1198,7 @@ The old daemon replies with:
 
 Platform behavior:
 
-- Linux and macOS internal handoff: old daemon pauses accept, sends listener
+- Linux internal handoff: old daemon pauses accept, sends listener
   file descriptors over the upgrade UDS, and keeps its accepted connections
   alive for drain. New daemon wraps each received descriptor as the matching
   listener type and starts accepting only after all expected listeners arrive.
@@ -1058,9 +1206,10 @@ Platform behavior:
   In that mode the service manager owns `control_sock`, `task_manager_sock`,
   `acp_sock`, and optionally REST. Daemon generations receive inherited
   descriptors, so internal fd passing is unnecessary.
-- macOS managed install: prefer a LaunchAgent with `Sockets` entries for
-  user-level deployments. The daemon must not double-fork when launched by
-  launchd.
+- macOS: the daemon passes its listeners across its own `execve` (the
+  in-place hand-over, operator decision 2026-11-20, above): no second process
+  and no transfer between processes. The daemon must not double-fork when
+  launched by launchd.
 - Windows: do not require listener handle transfer for named pipes. The new
   daemon creates a new generation of named pipe instances on the same logical
   endpoint after the old daemon enters drain, and clients use bounded retry.
@@ -1402,7 +1551,7 @@ only arranges for it to run:
   owned by the primary user. The handoff is a run-once LaunchAgent,
   `com.agent-harbor.activate-installed-version`, with `RunAtLoad`, the package
   root in its arguments, `AbandonProcessGroup` (launchd kills what a finished job
-  leaves in its process group, which is exactly the successor daemon) and a
+  leaves in its process group) and a
   `NumberOfFiles` soft limit of 4096 (the macOS default of 256 let a handed-over
   daemon die with "Too many open files"). nix-darwin installs it in the primary
   user's `~/Library/LaunchAgents` and, only when the plist changed, loads it with
@@ -1417,6 +1566,12 @@ only arranges for it to run:
   is already installed, so the next switch succeeds); this is to be confirmed on
   a Mac. Only the primary user is served, because nix-darwin manages no other
   user's agents.
+  Since the in-place hand-over (operator decision 2026-11-20), a macOS
+  activation hands a running daemon over only to an in-place update of the
+  signed app bundle; an activation of a Nix store path that would have to hand a
+  running daemon over is refused, the daemon keeps running, and the error names
+  the operator action (no live daemon, or one already on that build, only
+  publishes the pointer).
   `darwinModules.agent-harbor` delegates to it and no longer runs the activation
   command from the root activation. `scripts/check-darwin-user-activation.sh`
   holds this against the real nix-darwin.
@@ -1425,11 +1580,10 @@ The daemon's own nix-darwin LaunchAgent starts the stable system-profile `ah`
 launcher with runtime metadata. Its plist avoids concrete Nix store paths so
 Darwin activation does not unload the live daemon merely because the package
 store path changed; the package wrapper supplies the concrete runtime root and
-daemon GC root when the daemon is launched. The module does not yet configure
-launchd `Sockets` entries, because the daemon does not currently check in with
-launchd to consume inherited socket descriptors. LaunchAgent socket activation
-remains the desired managed macOS handoff model once daemon-side launchd
-descriptor adoption exists.
+daemon GC root when the daemon is launched. The module does not configure
+launchd `Sockets` entries: the daemon owns its listeners and, on macOS, keeps
+them across its in-place exec (operator decision 2026-11-20), so launchd socket
+activation is not the macOS hand-over model.
 
 ### Linux Native Packages
 
@@ -1657,10 +1811,16 @@ Tests:
 
 ### macOS
 
-The app bundle can be updated independently from active daemons and runners
-only if the runtime CLI payload is materialized into a versioned user support
-directory and the privileged daemon payload is materialized into a separate
-root-owned support directory:
+The per-user daemon runs from the signed app bundle's daemon binary
+(`/Applications/Agent Harbor.app/Contents/Resources/cli/ah`, the program the
+LaunchAgent names), because the macOS grants follow that identity. An app update
+replaces the bundle in place, and activation hands the running daemon over by
+exec in place ([In-place hand-over (macOS)](#in-place-hand-over-macos), operator
+decision 2026-11-20); a daemon binary materialized elsewhere (a versioned
+support directory, the activation store) is refused as an activation target on
+macOS. Session runners and other CLI processes may still use a versioned user
+support directory, and the privileged daemon payload a separate root-owned
+support directory:
 
 ```text
 ~/Library/Application Support/Agent Harbor/versions/<version>/
@@ -1675,9 +1835,10 @@ root-owned support directory:
 /Library/Application Support/Agent Harbor/privileged/current -> versions/<version>
 ```
 
-The LaunchAgent uses launchd `Sockets` entries and does not use double-fork
-daemonization. If no LaunchAgent is installed, the existing
-CLI-spawned daemon path can use internal fd passing on Unix-domain sockets.
+The LaunchAgent does not use double-fork daemonization or launchd `Sockets`
+entries; the daemon keeps its listeners across its in-place exec. A daemon
+running as a CLI child is handed over to a launchd-started one (DMI-AREQ1
+decision D6).
 
 The DMG/app bundle is the activation source. The install script must not
 `rm -rf` the existing `/Applications/Agent Harbor.app` as its normal upgrade

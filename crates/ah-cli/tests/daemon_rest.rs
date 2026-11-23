@@ -759,6 +759,7 @@ async fn discovery_returns_rest_endpoint_after_cold_spawn() {
         expected_version: None,
         version_match: ah_server::client::PayloadVersionMatch::Exact,
         overall_timeout: DAEMON_READY_TIMEOUT,
+        launchd_registration: None,
     };
 
     let counter_for_closure = counter.clone();

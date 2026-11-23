@@ -2732,7 +2732,12 @@ impl AccessPointArgs {
             // No shared in-process peer needs the CA in this mode —
             // pass `None` so the REST stack keeps its existing
             // fresh-CA-per-process default.
-            let config = self.unified_server_config_for_daemon_mode(None, None, None, None).await?;
+            let mut config =
+                self.unified_server_config_for_daemon_mode(None, None, None, None).await?;
+            // The per-user daemon: every listener it owns is one an in-place
+            // exec passes, so it takes in-place hand-overs
+            // (`crate::daemon::exec_in_place`).
+            config.exec_in_place = true;
             return crate::daemon::runtime::run_unified_server(config).await;
         }
 
@@ -3124,6 +3129,8 @@ impl AccessPointArgs {
             fleet_server_leaf: Default::default(),
             // Set by the caller that runs a fleet listener beside it.
             pid_file_written: None,
+            // Set by the per-user daemon mode only (no fleet listener).
+            exec_in_place: false,
         })
     }
 
@@ -3249,6 +3256,8 @@ impl AccessPointArgs {
             fleet_server_leaf: Default::default(),
             // Set by the caller that runs a fleet listener beside it.
             pid_file_written: None,
+            // Set by the per-user daemon mode only (no fleet listener).
+            exec_in_place: false,
         })
     }
 

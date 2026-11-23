@@ -4,17 +4,20 @@
 //! `ah health fix-daemon` (GA8, decision D4; `specs/CLI/repo.md` § "ah health
 //! fix-daemon").
 //!
-//! It replaces a daemon of another build, or one that is not eligible to hold
-//! the desktop grants, with one started from this build. A running daemon is
+//! It replaces a daemon of another build with one started from this build (on
+//! macOS through launchd, `crate::daemon::launchd_start`). A running daemon is
 //! stopped only after the operator agreed (`[y/N]`, or `--yes`), because it may
 //! be running tasks; the stop is SIGTERM, the daemon's graceful shutdown. A
 //! daemon that is stopped is started without a question, as the usual
 //! auto-start does.
 //!
 //! Not yet built (recorded in the GA8 milestone): the hand-over of
-//! `Daemon-Hot-Upgrades.md`, which would let a running daemon finish its tasks
-//! first, and the macOS launchd start of DMI-AREQ1 decision D6. Until then the
-//! restart is the stop-then-start of this module on every platform.
+//! `Daemon-Hot-Upgrades.md` for a restart, which would let a running daemon
+//! finish its tasks first; the restart is the stop-then-start of this module.
+//! On macOS a daemon of this build that launchd did not start is handed over
+//! to a successor launchd starts (DMI-AREQ1 decision D6), through the same
+//! hot-upgrade hand-over the desktop requests use, so its tasks are not
+//! interrupted and no question is asked.
 
 use serde::Serialize;
 
@@ -44,9 +47,6 @@ pub struct DaemonFixReport {
     /// `stopped`, `current`, `other`, or `not-applicable` (no desktop grant
     /// daemon on this platform).
     pub before: &'static str,
-    /// Whether the daemon held before was eligible; `null` when it answered
-    /// nothing.
-    pub eligible_before: Option<bool>,
     /// `already-current`, `restarted`, `started`, `needs-user-action`,
     /// `failed`, or `not-applicable`.
     pub outcome: &'static str,
@@ -55,7 +55,7 @@ pub struct DaemonFixReport {
 }
 
 impl DaemonFixReport {
-    /// `0` when the daemon is now this build and eligible (or was already), or
+    /// `0` when the daemon is now this build and answers (or already was), or
     /// the fix does not apply on this platform; `1` otherwise.
     pub fn exit_code(&self) -> i32 {
         match self.outcome {
@@ -82,7 +82,6 @@ pub async fn run_fix_daemon(
         return DaemonFixReport {
             action: "fix-daemon",
             before: "not-applicable",
-            eligible_before: None,
             outcome: "not-applicable",
             changes: Vec::new(),
             next_steps: Vec::new(),
@@ -90,10 +89,8 @@ pub async fn run_fix_daemon(
     }
     let build = service.daemon_build().await;
     let read = service.read().await;
-    let eligible_before = match &read {
-        GrantRead::Snapshot(snapshot) => Some(snapshot.eligible),
-        _ => None,
-    };
+    let answers = matches!(read, GrantRead::Snapshot(_));
+    let outside_launchd = build != DaemonBuild::Stopped && service.started_outside_launchd().await;
     let before = match build {
         DaemonBuild::Stopped => "stopped",
         DaemonBuild::Current => "current",
@@ -102,15 +99,14 @@ pub async fn run_fix_daemon(
     let mut report = DaemonFixReport {
         action: "fix-daemon",
         before,
-        eligible_before,
         outcome: "needs-user-action",
         changes: Vec::new(),
         next_steps: Vec::new(),
     };
 
-    if build == DaemonBuild::Current && eligible_before == Some(true) {
+    if build == DaemonBuild::Current && answers && !outside_launchd {
         report.outcome = "already-current";
-        operator.say("The Agent Harbor daemon is this build and eligible; nothing to do.");
+        operator.say("The Agent Harbor daemon is this build and answers; nothing to do.");
         return report;
     }
 
@@ -126,6 +122,34 @@ pub async fn run_fix_daemon(
         report.next_steps =
             vec!["Run `ah health fix-daemon` in a terminal, or with --yes.".to_string()];
         operator.say("No change is made (dry run, or no terminal). The fix would restart the Agent Harbor daemon from this build.");
+        return report;
+    }
+
+    if build == DaemonBuild::Current && outside_launchd {
+        match service.hand_over_to_launchd().await {
+            Ok(()) => {
+                report.outcome = "restarted";
+                report.changes.push(Change::new(
+                    "restart-daemon",
+                    ChangeOutcome::Done,
+                    Some("handed over to a daemon launchd started".to_string()),
+                ));
+                operator.say("The Agent Harbor daemon was handed over to one launchd started.");
+            }
+            Err(error) => {
+                report.outcome = "failed";
+                report.changes.push(Change::new(
+                    "restart-daemon",
+                    ChangeOutcome::Failed,
+                    Some(format!("the hand-over to launchd failed: {error}")),
+                ));
+                report.next_steps = vec![
+                    "Run `ah server autostart status`, then `ah health fix-daemon` again."
+                        .to_string(),
+                ];
+                operator.say(&format!("The hand-over to launchd failed: {error}"));
+            }
+        }
         return report;
     }
 
@@ -167,7 +191,7 @@ pub async fn run_fix_daemon(
 
     let after = service.read().await;
     match after {
-        GrantRead::Snapshot(snapshot) if snapshot.eligible => {
+        GrantRead::Snapshot(_) => {
             report.outcome = if running { "restarted" } else { "started" };
             report.changes.push(Change::new("restart-daemon", ChangeOutcome::Done, None));
             operator.say("The Agent Harbor daemon now runs from this build.");
@@ -176,12 +200,12 @@ pub async fn run_fix_daemon(
             report.changes.push(Change::new(
                 "restart-daemon",
                 ChangeOutcome::Failed,
-                Some("the daemon started but does not hold the desktop grants".to_string()),
+                Some("the daemon started but does not answer its grant status".to_string()),
             ));
             report.outcome = "failed";
             report.next_steps =
                 vec!["Run `ah daemon status`, then `ah health` for details.".to_string()];
-            operator.say("The daemon started, but it does not answer as eligible.");
+            operator.say("The daemon started, but it does not answer.");
         }
     }
     report

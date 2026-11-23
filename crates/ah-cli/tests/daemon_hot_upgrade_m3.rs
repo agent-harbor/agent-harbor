@@ -10,8 +10,10 @@
 
 #![cfg(unix)]
 
+use std::collections::BTreeMap;
+#[cfg(not(target_os = "macos"))]
+use std::collections::BTreeSet;
 use std::collections::hash_map::DefaultHasher;
-use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{Hash, Hasher};
 use std::net::TcpListener;
 use std::os::unix::ffi::OsStrExt;
@@ -29,6 +31,7 @@ use ah_rest_api_contract::{SessionEvent, SessionStatus};
 use ah_rest_server::ahr_events::{events_ahr_path, reconstruct_session_events};
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
+#[cfg(not(target_os = "macos"))]
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::{Mutex as AsyncMutex, Notify};
@@ -165,6 +168,7 @@ struct DaemonProc {
 }
 
 impl DaemonProc {
+    #[cfg(not(target_os = "macos"))]
     async fn wait_for_exit(&mut self) -> Result<()> {
         let status = tokio::time::timeout(Duration::from_secs(5), self.child.wait())
             .await
@@ -245,6 +249,7 @@ impl Drop for RunnerProc {
     }
 }
 
+#[cfg(not(target_os = "macos"))]
 #[derive(Default)]
 struct ScenarioEvidence {
     processes: Value,
@@ -258,6 +263,7 @@ fn is_pid_alive(pid: u32) -> bool {
     unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
 }
 
+#[cfg(not(target_os = "macos"))]
 fn unix_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
@@ -536,10 +542,12 @@ impl FollowerProbe {
         }
     }
 
+    #[cfg(not(target_os = "macos"))]
     async fn transcript_len(&self) -> usize {
         self.transcript.lock().await.len()
     }
 
+    #[cfg(not(target_os = "macos"))]
     async fn wait_transcript_len_greater_than(
         &self,
         previous_len: usize,
@@ -601,6 +609,7 @@ async fn read_follower_to_exit(
     }
 }
 
+#[cfg(not(target_os = "macos"))]
 async fn fetch_sse_history(
     rest: &ah_cli::daemon::RestEndpoint,
     session_id: &str,
@@ -645,6 +654,7 @@ async fn fetch_sse_history(
     Ok(events)
 }
 
+#[cfg(not(target_os = "macos"))]
 fn drain_sse_frames(buffer: &mut String, events: &mut Vec<(usize, Value)>) -> Result<()> {
     while let Some(end) = buffer.find("\n\n") {
         let frame = buffer[..end].to_string();
@@ -656,6 +666,7 @@ fn drain_sse_frames(buffer: &mut String, events: &mut Vec<(usize, Value)>) -> Re
     Ok(())
 }
 
+#[cfg(not(target_os = "macos"))]
 fn parse_sse_frame(frame: &str) -> Result<Option<(usize, Value)>> {
     let mut id = None;
     let mut data = None;
@@ -673,6 +684,7 @@ fn parse_sse_frame(frame: &str) -> Result<Option<(usize, Value)>> {
     Ok(Some((id, data)))
 }
 
+#[cfg(not(target_os = "macos"))]
 async fn acp_connectable(path: &Path) -> bool {
     tokio::time::timeout(
         Duration::from_secs(2),
@@ -682,6 +694,7 @@ async fn acp_connectable(path: &Path) -> bool {
     .is_ok_and(|result| result.is_ok())
 }
 
+#[cfg(not(target_os = "macos"))]
 async fn acp_load_statuses(
     path: &Path,
     session_id: &str,
@@ -899,6 +912,7 @@ fn stage_activation_payload(store: &ActivationStore, version: &VersionId) -> Res
     Ok(staged.commit()?)
 }
 
+#[cfg(not(target_os = "macos"))]
 fn stage_activation_payload_with_daemon(
     store: &ActivationStore,
     version: &VersionId,
@@ -937,6 +951,7 @@ fn write_runner_live_reference(
     Ok(())
 }
 
+#[cfg(not(target_os = "macos"))]
 async fn run_public_activation_with_fault(
     env: &M3Env,
     installed_version_dir: &Path,
@@ -955,6 +970,7 @@ async fn run_public_activation_with_fault(
     .await
 }
 
+#[cfg(not(target_os = "macos"))]
 async fn run_public_activation_with_fault_env(
     env: &M3Env,
     installed_version_dir: &Path,
@@ -997,6 +1013,7 @@ async fn run_public_activation_with_fault_env(
     Ok(output)
 }
 
+#[cfg(not(target_os = "macos"))]
 async fn run_m3_scenario(test_name: &str) -> Result<ScenarioEvidence> {
     let env = M3Env::new(test_name)?;
     std::fs::write(env.evidence_dir.join("test-name.txt"), test_name)?;
@@ -1365,6 +1382,9 @@ async fn e2e_hot_upgrade_rollback_keeps_old_current_on_failed_adoption() -> Resu
     Ok(())
 }
 
+// The activation's overlapping hand-over: not on macOS, where activation
+// hands over in place (operator decision 2026-11-20; tests/daemon_exec_in_place.rs).
+#[cfg(not(target_os = "macos"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial]
 async fn e2e_public_activate_installed_version_rollback_keeps_old_current_on_failed_adoption()
@@ -1506,6 +1526,9 @@ async fn e2e_public_activate_installed_version_rollback_keeps_old_current_on_fai
     Ok(())
 }
 
+// The activation's overlapping hand-over: not on macOS, where activation
+// hands over in place (operator decision 2026-11-20; tests/daemon_exec_in_place.rs).
+#[cfg(not(target_os = "macos"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial]
 async fn e2e_public_activate_installed_version_rolls_back_daemon_on_post_takeover_publication_failure()
@@ -1754,6 +1777,9 @@ async fn e2e_hot_upgrade_old_runner_compatibility_window() -> Result<()> {
     Ok(())
 }
 
+// The activation's overlapping hand-over: not on macOS, where activation
+// hands over in place (operator decision 2026-11-20; tests/daemon_exec_in_place.rs).
+#[cfg(not(target_os = "macos"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial]
 async fn e2e_hot_upgrade_multi_session_runner_survival() -> Result<()> {
@@ -1762,6 +1788,9 @@ async fn e2e_hot_upgrade_multi_session_runner_survival() -> Result<()> {
     Ok(())
 }
 
+// The activation's overlapping hand-over: not on macOS, where activation
+// hands over in place (operator decision 2026-11-20; tests/daemon_exec_in_place.rs).
+#[cfg(not(target_os = "macos"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial]
 async fn e2e_hot_upgrade_new_sessions_use_new_runner_version() -> Result<()> {
@@ -1773,6 +1802,9 @@ async fn e2e_hot_upgrade_new_sessions_use_new_runner_version() -> Result<()> {
     Ok(())
 }
 
+// The activation's overlapping hand-over: not on macOS, where activation
+// hands over in place (operator decision 2026-11-20; tests/daemon_exec_in_place.rs).
+#[cfg(not(target_os = "macos"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial]
 async fn e2e_hot_upgrade_rest_sse_acp_reconnect_from_cursors() -> Result<()> {
@@ -1791,6 +1823,9 @@ async fn e2e_hot_upgrade_rest_sse_acp_reconnect_from_cursors() -> Result<()> {
     Ok(())
 }
 
+// The activation's overlapping hand-over: not on macOS, where activation
+// hands over in place (operator decision 2026-11-20; tests/daemon_exec_in_place.rs).
+#[cfg(not(target_os = "macos"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial]
 async fn e2e_hot_upgrade_follower_socket_survives_daemon_handoff() -> Result<()> {
@@ -1816,6 +1851,9 @@ async fn e2e_hot_upgrade_follower_socket_survives_daemon_handoff() -> Result<()>
 /// reused by a process that started at another time than the one recorded)
 /// is removed and the hand-over proceeds; a live runner's reference is
 /// adopted as before, and no process is signalled.
+// The activation's overlapping hand-over: not on macOS, where activation
+// hands over in place (operator decision 2026-11-20; tests/daemon_exec_in_place.rs).
+#[cfg(not(target_os = "macos"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial]
 async fn e2e_public_activation_reaps_runner_references_whose_process_is_gone() -> Result<()> {
@@ -2331,6 +2369,9 @@ async fn session_list_marks_and_filters_the_sessions_whose_runner_is_behind() ->
 /// older than the installed version is handed over by repeating the
 /// activation the current pointer records, runtime pin included, and a
 /// daemon the activation finds already on the installed version is kept.
+// The activation's overlapping hand-over: not on macOS, where activation
+// hands over in place (operator decision 2026-11-20; tests/daemon_exec_in_place.rs).
+#[cfg(not(target_os = "macos"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial]
 async fn upgrade_apply_hands_an_older_daemon_over_to_the_installed_version() -> Result<()> {

@@ -2976,8 +2976,9 @@ controlling TTY is available for tmux.",
                 // binds sockets and can take tens of seconds while making
                 // progress; giving up early fails to reach a healthy daemon.
                 overall_timeout: ah_server::client::daemon_discovery_timeout(),
+                launchd_registration: None,
             };
-            let stream = ah_server::ensure_daemon_running(opts)
+            let stream = crate::daemon::launchd_start::ensure_daemon_running(opts)
                 .await
                 .context("ensuring unified daemon is running")?;
             let rpc = ah_server::rpc::client::RpcTaskManager::connect(stream)

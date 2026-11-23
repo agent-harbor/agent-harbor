@@ -5654,6 +5654,7 @@ pub fn recording_daemon_ensure_options_at(
         expected_version: None,
         version_match: ah_server::client::PayloadVersionMatch::Exact,
         overall_timeout: ah_server::client::daemon_discovery_timeout(),
+        launchd_registration: None,
     }
 }
 

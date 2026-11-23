@@ -20,7 +20,8 @@ use anyhow::{Context, Result, bail};
 use clap::Args;
 use tracing::info;
 
-use super::upgrade::{ActivationSuccessor, spawn_activation_successor};
+#[cfg(not(target_os = "macos"))]
+use super::upgrade_overlap::{ActivationSuccessor, spawn_activation_successor};
 use super::{
     DaemonPidFile, InstalledVersionStorageMode, absolutize, is_pid_alive, read_pid_file_opt,
     resolve_pid_file_path,
@@ -514,85 +515,238 @@ fn activate_primary(args: ActivationRequest) -> Result<()> {
         return Ok(());
     }
 
-    // Published as soon as the successor commits (the predecessor is then
-    // shutting down and the activation is the successor's), so a coordinator
-    // that stops waiting cannot leave the running daemon and the pointer naming
-    // different versions. Published again below after the takeover; that
-    // second publish is idempotent and keeps the rollback on failure. The
-    // fault hook models a publication that fails, so it fails both.
-    let publish_on_commit = || -> Result<()> {
-        if should_fail_activation_after_successor_before_publication() {
-            bail!("activation fault injection: current pointer publication fails");
+    // How a running daemon on another build is handed over
+    // ([`ActivationHandover`]). On macOS it execs the new build in place.
+    info!(
+        pid = existing.pid,
+        handover = ?ActivationHandover::for_this_platform(),
+        "handing the running daemon over to the installed version"
+    );
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(control_sock) = args.control_sock.as_ref() {
+            info!(
+                control_sock = %control_sock.display(),
+                "--control-sock names the socket of a forked successor; an in-place hand-over \
+                 keeps the daemon's own sockets, so it is not used"
+            );
         }
-        publication.publish(&store)
-    };
-    spawn_activation_successor(ActivationSuccessor {
-        runtime_root: &installed_version_dir,
-        daemon_bin: &daemon_bin,
-        activation_store: &activation_store,
-        runtime_channel: &args.runtime_channel,
-        runtime_gc_root: runtime_pin.as_deref(),
-        pid_file_path: &pid_file_path,
-        existing: &existing,
-        control_sock_override: args.control_sock.as_deref(),
-        publish_on_commit: Some(&publish_on_commit),
-    })?;
-    let activation_fault_triggered = should_fail_activation_after_successor_before_publication();
-    let publish_result = if activation_fault_triggered {
-        Err(anyhow::anyhow!(
-            "activation fault injection: failing after successor daemon takeover before current pointer publication"
-        ))
-    } else {
-        publication.publish(&store)
-    };
-    if let Err(error) = publish_result {
-        let current_restore = if activation_fault_triggered {
-            Ok("current pointer was not changed before the activation fault".to_string())
-        } else {
-            restore_previous_current_runtime(previous_current_runtime.as_ref(), &store)
-                .map(|()| "previous current pointer restore succeeded".to_string())
-                .map_err(|restore_error| {
-                    anyhow::anyhow!("previous current pointer restore failed: {restore_error}")
-                })
+        activate_in_place(InPlaceActivation {
+            publication: &publication,
+            store: &store,
+            previous_current_runtime: previous_current_runtime.as_ref(),
+            existing: &existing,
+            pid_file_path: &pid_file_path,
+            daemon_bin: &daemon_bin,
+            activation_store: &activation_store,
+            installed_version_dir: &installed_version_dir,
+        })
+    }
+    // Elsewhere the coordinator starts an overlapping successor.
+    #[cfg(not(target_os = "macos"))]
+    {
+        // Published as soon as the successor commits (the predecessor is then
+        // shutting down and the activation is the successor's), so a coordinator
+        // that stops waiting cannot leave the running daemon and the pointer naming
+        // different versions. Published again below after the takeover; that
+        // second publish is idempotent and keeps the rollback on failure. The
+        // fault hook models a publication that fails, so it fails both.
+        let publish_on_commit = || -> Result<()> {
+            if should_fail_activation_after_successor_before_publication() {
+                bail!("activation fault injection: current pointer publication fails");
+            }
+            publication.publish(&store)
         };
-        let rollback = rollback_to_previous_daemon_generation(
-            previous_current_runtime.as_ref(),
-            &activation_store,
-            &pid_file_path,
+        spawn_activation_successor(ActivationSuccessor {
+            runtime_root: &installed_version_dir,
+            daemon_bin: &daemon_bin,
+            activation_store: &activation_store,
+            runtime_channel: &args.runtime_channel,
+            runtime_gc_root: runtime_pin.as_deref(),
+            pid_file_path: &pid_file_path,
+            existing: &existing,
+            control_sock_override: args.control_sock.as_deref(),
+            publish_on_commit: Some(&publish_on_commit),
+        })?;
+        let activation_fault_triggered =
+            should_fail_activation_after_successor_before_publication();
+        let publish_result = if activation_fault_triggered {
+            Err(anyhow::anyhow!(
+                "activation fault injection: failing after successor daemon takeover before current pointer publication"
+            ))
+        } else {
+            publication.publish(&store)
+        };
+        if let Err(error) = publish_result {
+            let current_restore = if activation_fault_triggered {
+                Ok("current pointer was not changed before the activation fault".to_string())
+            } else {
+                restore_previous_current_runtime(previous_current_runtime.as_ref(), &store)
+                    .map(|()| "previous current pointer restore succeeded".to_string())
+                    .map_err(|restore_error| {
+                        anyhow::anyhow!("previous current pointer restore failed: {restore_error}")
+                    })
+            };
+            let rollback = rollback_to_previous_daemon_generation(
+                previous_current_runtime.as_ref(),
+                &activation_store,
+                &pid_file_path,
+            );
+            match (current_restore, rollback) {
+                (Ok(current_restore), Ok(rollback_pid)) => {
+                    bail!(
+                        "activation failed after successor daemon takeover before publishing current pointer: {error}; {current_restore}; daemon rollback succeeded with pid {} from {}",
+                        rollback_pid.pid,
+                        restored_root_display(previous_current_runtime.as_ref())
+                    );
+                }
+                (Ok(current_restore), Err(rollback_error)) => {
+                    bail!(
+                        "activation failed after successor daemon takeover before publishing current pointer: {error}; {current_restore}; daemon rollback failed: {rollback_error}"
+                    );
+                }
+                (Err(current_restore_error), Ok(rollback_pid)) => {
+                    bail!(
+                        "activation failed after successor daemon takeover before publishing current pointer: {error}; {current_restore_error}; daemon rollback succeeded with pid {} from {}",
+                        rollback_pid.pid,
+                        restored_root_display(previous_current_runtime.as_ref())
+                    );
+                }
+                (Err(current_restore_error), Err(rollback_error)) => {
+                    bail!(
+                        "activation failed after successor daemon takeover before publishing current pointer: {error}; {current_restore_error}; daemon rollback failed: {rollback_error}"
+                    );
+                }
+            }
+        }
+        info!(
+            old_pid = existing.pid,
+            installed_version_dir = %installed_version_dir.display(),
+            "activated installed version after daemon handoff"
         );
-        match (current_restore, rollback) {
-            (Ok(current_restore), Ok(rollback_pid)) => {
-                bail!(
-                    "activation failed after successor daemon takeover before publishing current pointer: {error}; {current_restore}; daemon rollback succeeded with pid {} from {}",
-                    rollback_pid.pid,
-                    restored_root_display(previous_current_runtime.as_ref())
-                );
-            }
-            (Ok(current_restore), Err(rollback_error)) => {
-                bail!(
-                    "activation failed after successor daemon takeover before publishing current pointer: {error}; {current_restore}; daemon rollback failed: {rollback_error}"
-                );
-            }
-            (Err(current_restore_error), Ok(rollback_pid)) => {
-                bail!(
-                    "activation failed after successor daemon takeover before publishing current pointer: {error}; {current_restore_error}; daemon rollback succeeded with pid {} from {}",
-                    rollback_pid.pid,
-                    restored_root_display(previous_current_runtime.as_ref())
-                );
-            }
-            (Err(current_restore_error), Err(rollback_error)) => {
-                bail!(
-                    "activation failed after successor daemon takeover before publishing current pointer: {error}; {current_restore_error}; daemon rollback failed: {rollback_error}"
-                );
-            }
+        Ok(())
+    }
+}
+
+/// How an activation hands a running daemon of another build over.
+///
+/// `specs/Daemon-Hot-Upgrades.md` § "In-place hand-over (macOS)" (operator
+/// decision, 2026-11-20): on macOS the daemon is launchd's job (DMI-AREQ1
+/// decision D6) and launchd runs one instance per label, so the coordinator
+/// starts nothing; the daemon drains and execs the new build under its own
+/// pid, staying launchd's job with the identity its macOS grants follow.
+/// Elsewhere the coordinator starts an overlapping successor
+/// (`super::upgrade_overlap`), which on macOS is not even compiled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ActivationHandover {
+    /// The daemon execs the new build in place.
+    ExecInPlace,
+    /// The coordinator forks a successor that takes over.
+    Overlap,
+}
+
+impl ActivationHandover {
+    /// The hand-over of this platform.
+    pub(crate) const fn for_this_platform() -> Self {
+        if cfg!(target_os = "macos") {
+            Self::ExecInPlace
+        } else {
+            Self::Overlap
         }
     }
-    info!(
-        old_pid = existing.pid,
-        installed_version_dir = %installed_version_dir.display(),
-        "activated installed version after daemon handoff"
+}
+
+/// What [`activate_in_place`] needs of the activation.
+#[cfg(target_os = "macos")]
+struct InPlaceActivation<'a> {
+    publication: &'a ActivationPublication,
+    store: &'a ah_activation_store::ActivationStore,
+    previous_current_runtime: Option<&'a ah_activation_store::CurrentRuntime>,
+    existing: &'a DaemonPidFile,
+    pid_file_path: &'a Path,
+    daemon_bin: &'a Path,
+    activation_store: &'a Path,
+    installed_version_dir: &'a Path,
+}
+
+/// The macOS activation of a running daemon on another build: refuse a target
+/// whose identity the grants do not follow, publish the pointer, and ask the
+/// daemon to exec the new build in place
+/// (`ah_server::exec_handover::hand_over_in_place`). The bundle is updated in
+/// place already, so the pointer is published first; when the hand-over then
+/// fails (refused, or the new build did not become ready and the previous one
+/// was run again in place), the previous pointer is restored and the failure
+/// reported.
+#[cfg(target_os = "macos")]
+fn activate_in_place(activation: InPlaceActivation<'_>) -> Result<()> {
+    // Never displace the bundle (operator decision of 2026-11-21,
+    // specs/Computer-Use/Computer-Use.md beside decision D6): a non-bundle
+    // build (the Nix store, the activation store) is refused only when it
+    // would hand over a daemon that runs the app bundle's daemon binary. A
+    // daemon of another build (a Mac without the app bundle) is handed over
+    // in place to whatever the activation names, so nix-darwin and Home
+    // Manager switches keep working there.
+    if ah_server::exec_handover::daemon_bundle_program(
+        activation.pid_file_path,
+        &activation.existing.version,
+    )
+    .is_some()
+    {
+        if let Some(refusal) = ah_server::exec_handover::bundle_exec_target_refusal(
+            activation.daemon_bin,
+            Some(activation.activation_store),
+        ) {
+            bail!("{refusal}");
+        }
+    }
+    // The daemon serves the previous build in place of this very file, which
+    // failed to start in place earlier: refused before the pointer moves.
+    if let Some(refusal) =
+        ah_server::exec_handover::known_bad_refusal(activation.pid_file_path, activation.daemon_bin)
+    {
+        bail!("{refusal}");
+    }
+    if should_fail_activation_after_successor_before_publication() {
+        bail!(
+            "activation fault injection: current pointer publication fails; the daemon was not \
+             handed over"
+        );
+    }
+    activation.publication.publish(activation.store)?;
+    let budgets = super::upgrade::ActivationBudgets::from_env();
+    let outcome = ah_server::exec_handover::hand_over_in_place(
+        activation.pid_file_path,
+        activation.existing.pid,
+        activation.daemon_bin,
+        ah_server::exec_handover::InPlaceBudgets {
+            take: budgets.prepare,
+            total: budgets.takeover,
+        },
     );
-    Ok(())
+    let restore = || match restore_previous_current_runtime(
+        activation.previous_current_runtime,
+        activation.store,
+    ) {
+        Ok(()) => "the previous current pointer was restored".to_string(),
+        Err(error) => format!("the previous current pointer could not be restored: {error:#}"),
+    };
+    match outcome {
+        Ok(ah_server::exec_handover::InPlaceOutcome::Serving) => {
+            info!(
+                pid = activation.existing.pid,
+                installed_version_dir = %activation.installed_version_dir.display(),
+                "activated installed version; the daemon execs it in place under the same pid"
+            );
+            Ok(())
+        }
+        Ok(ah_server::exec_handover::InPlaceOutcome::FellBack { reason, pid }) => bail!(
+            "the daemon was handed over in place, but the new build {} did not become ready \
+             ({reason}); the previous build was run again in place and serves (pid {pid}); {}",
+            activation.daemon_bin.display(),
+            restore()
+        ),
+        Err(error) => bail!("activation failed: {error:#}; {}", restore()),
+    }
 }
 
 pub fn run_cleanup_installed_version(args: CleanupInstalledVersionArgs) -> Result<()> {
@@ -716,6 +870,13 @@ fn daemon_runs_installed_version(
     daemon_bin: &Path,
     activation_store: &Path,
 ) -> bool {
+    // The same path can hold another build: an app bundle is updated in place.
+    // The identity records the file it ran from (device, inode, size, mtime).
+    if binary_identity(&existing.version)
+        != binary_identity(&super::payload_version_for_executable(daemon_bin))
+    {
+        return false;
+    }
     runs_installed_version_given(
         existing,
         process_environment(existing.pid),
@@ -773,6 +934,14 @@ fn runs_installed_version_given(
         }
         ProcessEnvironment::Refused | ProcessEnvironment::Unavailable => true,
     }
+}
+
+/// The `|bin:` part of a payload identity (`super::payload_version_for_executable`):
+/// the executable's path and file identity, without the display version or the
+/// host-tool fingerprint.
+fn binary_identity(payload_version: &str) -> Option<&str> {
+    let (_, binary) = payload_version.split_once("|bin:")?;
+    Some(binary.split_once("|runtime-tools:").map_or(binary, |(binary, _)| binary))
 }
 
 /// What reading a process's environment gave.
@@ -885,6 +1054,7 @@ fn should_fail_activation_after_successor_before_publication() -> bool {
     )
 }
 
+#[cfg(not(target_os = "macos"))]
 fn rollback_to_previous_daemon_generation(
     previous_current: Option<&ah_activation_store::CurrentRuntime>,
     activation_store: &Path,
@@ -962,6 +1132,7 @@ fn restore_previous_current_runtime(
     Ok(())
 }
 
+#[cfg(not(target_os = "macos"))]
 fn previous_runtime_channel(current: &ah_activation_store::CurrentRuntime) -> &str {
     if let Some(channel) = current.metadata.get("runtime_channel") {
         return channel;
@@ -974,6 +1145,7 @@ fn previous_runtime_channel(current: &ah_activation_store::CurrentRuntime) -> &s
     }
 }
 
+#[cfg(not(target_os = "macos"))]
 fn previous_runtime_gc_root(current: &ah_activation_store::CurrentRuntime) -> Option<PathBuf> {
     current
         .metadata
@@ -982,6 +1154,7 @@ fn previous_runtime_gc_root(current: &ah_activation_store::CurrentRuntime) -> Op
         .map(PathBuf::from)
 }
 
+#[cfg(not(target_os = "macos"))]
 /// The installed-version root a rollback restored, for its report. The PID
 /// file's `version` would not say which generation it is: it is the payload
 /// identity (`super::own_payload_version`), whose display version is often the
@@ -1061,6 +1234,43 @@ mod tests {
             ..daemon(Some(&installed), true)
         };
         assert!(!given(&elsewhere, ProcessEnvironment::Refused));
+    }
+
+    /// On macOS an activation hands the daemon over in place and never forks
+    /// a successor (the fork is not even compiled there, see
+    /// `super::super::upgrade_overlap`); elsewhere it starts an overlapping
+    /// successor.
+    #[test]
+    fn macos_activation_hands_over_in_place_and_other_platforms_overlap() {
+        let expected = if cfg!(target_os = "macos") {
+            ActivationHandover::ExecInPlace
+        } else {
+            ActivationHandover::Overlap
+        };
+        assert_eq!(ActivationHandover::for_this_platform(), expected);
+    }
+
+    /// The binary part of a payload identity ignores the display version and
+    /// the host-tool fingerprint, and changes with the file (an in-place
+    /// update of an app bundle keeps the path).
+    #[test]
+    fn the_binary_identity_follows_the_file_not_the_path() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let bin = dir.path().join("ah");
+        std::fs::write(&bin, b"one").unwrap();
+        let first = super::super::payload_version_for_executable(&bin);
+        let again = super::super::payload_version_for_executable(&bin);
+        assert_eq!(binary_identity(&first), binary_identity(&again));
+        let replacement = dir.path().join("ah.new");
+        std::fs::write(&replacement, b"two-two").unwrap();
+        std::fs::rename(&replacement, &bin).unwrap();
+        let second = super::super::payload_version_for_executable(&bin);
+        assert_ne!(binary_identity(&first), binary_identity(&second));
+        assert_eq!(binary_identity("1.0"), None);
+        assert_eq!(
+            binary_identity("1.0|bin:/x/ah:1:2|runtime-tools:abc"),
+            Some("/x/ah:1:2")
+        );
     }
 
     /// `ah upgrade apply` repeats what the activation recorded, as the Home

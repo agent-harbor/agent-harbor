@@ -47,9 +47,9 @@ use ah_rest_server::enrollment::svid::SvidIssuer;
 use anyhow::Context;
 use anyhow::{Result, bail};
 use chrono::Utc;
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
-use super::handover::{HandoverPhase, SuccessorHandover, duration_secs_from_env};
+use super::handover::{HandoverPhase, SuccessorHandover};
 use super::live_runners::{LiveRunners, startup_stale_session_reconciliation};
 #[cfg(unix)]
 use super::serve::pin_daemon_runtime_root_if_configured;
@@ -60,9 +60,8 @@ use super::serve::{
 use super::shutdown::{OwnedEndpoints, ShutdownWatchdog, StallPoint};
 use super::startup_progress::StartupProgress;
 use super::upgrade::{
-    DEFAULT_UPGRADE_DRAIN_TIMEOUT, UPGRADE_DRAIN_TIMEOUT_ENV, send_drain_signal,
-    should_fail_upgrade_before_drain, signal_readiness_if_requested,
-    test_prepare_delay_if_requested, validate_upgrade_before_drain, wait_for_predecessor_release,
+    commit_and_drain, should_fail_upgrade_before_drain, signal_readiness_if_requested,
+    test_prepare_delay_if_requested, validate_upgrade_before_drain,
 };
 use super::{
     DaemonPidFile, RestEndpoint, absolutize, is_pid_alive, read_pid_file_opt,
@@ -195,6 +194,12 @@ pub struct UnifiedServerConfig {
     /// recorder slows it by an order of magnitude) and the listener must not
     /// give up on its own process. `None` when nothing in the process waits.
     pub pid_file_written: Option<tokio::sync::watch::Sender<bool>>,
+    /// Take in-place hand-over requests (`super::exec_in_place`,
+    /// `specs/Daemon-Hot-Upgrades.md` § "In-place hand-over (macOS)"). Set for
+    /// the per-user daemon only (`ah server start --no-access-point-loop`
+    /// without a fleet listener), whose listening sockets are all ones the
+    /// exec passes.
+    pub exec_in_place: bool,
 }
 
 /// Read through `server_secrets::var`: the daemon took its secrets out of its
@@ -1195,7 +1200,14 @@ pub(crate) fn install_foreign_database_helpers() {
 }
 
 pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
-    Box::pin(run_unified_server_inner(config)).await
+    let result = Box::pin(run_unified_server_inner(config)).await;
+    // The new build of an in-place hand-over that cannot start runs the
+    // previous build in place instead (`super::exec_in_place`); it returns
+    // here only when that is not possible.
+    if let Err(error) = &result {
+        super::exec_in_place::fall_back_after_failed_start(error);
+    }
+    result
 }
 
 async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
@@ -1205,6 +1217,12 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     // before slow startup steps finish. On Unix we catch SIGTERM/SIGINT;
     // on Windows we catch the console control events (see `ShutdownSignals`).
     let mut shutdown_signals = ShutdownSignals::install()?;
+    // Installed as early, for the same reason: a request may arrive at any
+    // time once the coordinator sees the PID file. Never resolves for a
+    // daemon that does not take in-place hand-overs.
+    let mut exec_requests =
+        super::exec_in_place::ExecRequests::install(config.exec_in_place, &config.pid_file_path)?;
+    super::exec_in_place::log_startup();
     // SDS3: the goose and opencode session writers parse SQLite databases
     // Agent Harbor did not create. The daemon will hold the history key, which
     // must never share a process with such a parse (the SDS2 isolation rule),
@@ -1298,6 +1316,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         llm_proxy,
         fleet_server_leaf,
         pid_file_written,
+        exec_in_place: _,
     } = config;
 
     // Account limits (AL11): the REST refresh routes run on the refresh
@@ -1379,9 +1398,16 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         scopeguard::ScopeGuard<SuccessorHandover, fn(SuccessorHandover)>,
     > = None;
 
+    // An image started by an in-place exec finds its own pid in the PID file
+    // (the exec kept the pid): the file is its own, and it stays in place
+    // until this image rewrites it, so no client ever finds it missing.
+    let own_pid_file_after_exec = super::exec_in_place::started_by_exec()
+        && read_pid_file_opt(&pid_file_path)?
+            .is_some_and(|existing| existing.pid == std::process::id());
     // Reject startup if a live daemon already owns the PID file unless this
     // process is explicitly a hot-upgrade successor for that PID file.
-    if let Some(existing) = read_pid_file_opt(&pid_file_path)? {
+    if let Some(existing) = read_pid_file_opt(&pid_file_path)?.filter(|_| !own_pid_file_after_exec)
+    {
         if is_pid_alive(existing.pid) {
             if upgrade_from.as_deref() == Some(pid_file_path.as_path()) {
                 // Phase 1 — prepare (specs/Daemon-Hot-Upgrades.md § Current
@@ -1416,27 +1442,18 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                 // keeps serving. From here on this process must take over; it
                 // never gives up on a predecessor that is already shutting
                 // down.
-                handover.commit(|| send_drain_signal(existing.pid))?;
+                //
+                // Phase 3 — bounded drain. A predecessor of this build exits
+                // within its shutdown watchdog deadline; one that overruns the
+                // drain timeout (an older build with an unbounded shutdown) is
+                // force-terminated, so the hand-over always completes. The
+                // launchd-started successor of DMI-AREQ1 D6 hands over through
+                // the same steps (`upgrade::commit_and_drain`).
+                commit_and_drain(&handover, existing.pid, &pid_file_path).await?;
                 handover_failure_guard = Some(scopeguard::guard(
                     handover.clone(),
                     mark_handover_failed_after_commit as fn(SuccessorHandover),
                 ));
-
-                // Phase 3 — bounded drain. A predecessor of this build exits
-                // within its shutdown watchdog deadline; one that overruns the
-                // drain timeout (an older build with an unbounded shutdown) is
-                // force-terminated, so the hand-over always completes.
-                handover.record(HandoverPhase::Draining, None);
-                wait_for_predecessor_release(
-                    existing.pid,
-                    &pid_file_path,
-                    duration_secs_from_env(
-                        UPGRADE_DRAIN_TIMEOUT_ENV,
-                        DEFAULT_UPGRADE_DRAIN_TIMEOUT,
-                    ),
-                    &handover,
-                )
-                .await?;
                 startup.step("taking the instance lock the predecessor released");
                 // Take the instance lock the predecessor just released before
                 // anything slow (the database open and migration below, the
@@ -1569,12 +1586,18 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     // Pre-clean any stale sockets so `lifecycle::bind_paths` can bind
     // without racing against itself; `bind_paths` also clears them but
     // doing it here keeps the PID file write and socket bind consistent.
+    // A socket an in-place exec passed is this image's own and stays bound.
     let refuse_live = !is_upgrade_successor && daemon_has_own_state_root();
-    remove_stale_socket_file(&control_sock_path, refuse_live).await?;
-    if let Some(acp) = acp_sock_path.as_ref() {
+    use super::exec_in_place::{ListenerRole, adopted};
+    if !adopted(ListenerRole::Control) {
+        remove_stale_socket_file(&control_sock_path, refuse_live).await?;
+    }
+    if let Some(acp) = acp_sock_path.as_ref().filter(|_| !adopted(ListenerRole::Acp)) {
         remove_stale_socket_file(acp, refuse_live).await?;
     }
-    if let Some(tm) = task_manager_sock_path.as_ref() {
+    if let Some(tm) =
+        task_manager_sock_path.as_ref().filter(|_| !adopted(ListenerRole::TaskManager))
+    {
         remove_stale_socket_file(tm, refuse_live).await?;
     }
 
@@ -1726,18 +1749,37 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             );
         }
 
-        let rest_listener = bind_rest_listener(rest_host, rest_port_pref)
-            .await
-            .context("binding REST listener for daemon-hosted server")?;
+        // The listener an in-place exec passed (the same port, never closed
+        // in between), else a fresh bind.
+        let rest_listener = match super::exec_in_place::adopt_tcp_listener(
+            ListenerRole::Rest,
+            rest_host,
+            rest_port_pref,
+        ) {
+            Some(listener) => listener,
+            None => bind_rest_listener(rest_host, rest_port_pref)
+                .await
+                .context("binding REST listener for daemon-hosted server")?,
+        };
+        super::exec_in_place::register_listener(ListenerRole::Rest, &rest_listener);
         let bound: SocketAddr = rest_listener.local_addr().context("reading REST local_addr")?;
         // SDS5: the token-only session listener, the one daemon port a
         // sandbox may reach (`ah_rest_server::data_auth`). Always loopback,
         // on an OS-assigned port, bound now for the same TOCTOU reason as the
-        // REST listener.
-        let session_listener =
-            tokio::net::TcpListener::bind((std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 0))
+        // REST listener. Sessions this daemon launched before an in-place
+        // exec still hold its address, so the exec passes it too.
+        let session_host = std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+        let session_listener = match super::exec_in_place::adopt_tcp_listener(
+            ListenerRole::Session,
+            session_host,
+            None,
+        ) {
+            Some(listener) => listener,
+            None => tokio::net::TcpListener::bind((session_host, 0))
                 .await
-                .context("binding the daemon's session listener")?;
+                .context("binding the daemon's session listener")?,
+        };
+        super::exec_in_place::register_listener(ListenerRole::Session, &session_listener);
         let session_bound: SocketAddr =
             session_listener.local_addr().context("reading the session listener address")?;
         let started_at = Utc::now().to_rfc3339();
@@ -3187,8 +3229,28 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     if let Some(p) = task_manager_sock_path.as_ref() {
         bind_paths.push(p.clone());
     }
-    let mut pre_bound =
-        ah_server::lifecycle::bind_paths(bind_paths).context("binding daemon IPC listeners")?;
+    // The roles of the paths, in the same order: an in-place exec passes
+    // (and the next image takes) each socket by role.
+    let ipc_roles: Vec<(PathBuf, ListenerRole)> =
+        std::iter::once((control_sock_path.clone(), ListenerRole::Control))
+            .chain(acp_sock_path.clone().map(|p| (p, ListenerRole::Acp)))
+            .chain(task_manager_sock_path.clone().map(|p| (p, ListenerRole::TaskManager)))
+            .collect();
+    let role_of =
+        |path: &Path| ipc_roles.iter().find(|(p, _)| p.as_path() == path).map(|(_, role)| *role);
+    let mut pre_bound = ah_server::lifecycle::bind_paths_adopting(bind_paths, |path| {
+        role_of(path).and_then(super::exec_in_place::adopt_ipc_listener)
+    })
+    .context("binding daemon IPC listeners")?;
+    for listener in &pre_bound.listeners {
+        if let Some(role) = role_of(&listener.socket_path) {
+            super::exec_in_place::register_listener(role, &listener.listener);
+        }
+    }
+    // Test hook of an image started as the new build of an in-place
+    // hand-over: a start that fails (or hangs, or dies) after taking the
+    // passed sockets and before it is ready.
+    super::exec_in_place::test_fault_before_ready()?;
 
     // Phase 2b: pair each pre-bound listener with its accept handler in
     // the same input order used for `bind_paths` above. The
@@ -3403,7 +3465,8 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     let upstream_for_control = upstream.clone();
     // GA7 / DMI-AREQ1: the desktop input service of this daemon, or none when
     // it has no backend. Built once; each connection gets a handle.
-    let desktop_service_for_loop = crate::daemon::desktop_input::service_for_this_daemon();
+    let desktop_service_for_loop =
+        crate::daemon::desktop_input::service_for_this_daemon(&pid_file_path);
     // M11 (AUL-AREQ2): the user's registry of TUI dashboards, in memory and
     // shared by every control connection (`specs/Handling-AH-URL-Scheme.md`
     // § "The primary dashboard", decision L6).
@@ -3989,6 +4052,8 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     // Best-effort and never fatal: a daemon that cannot signal must still serve,
     // and a launcher that predates this protocol simply never set the token.
     signal_readiness_if_requested();
+    // An image started by an in-place exec is serving: its hand-over is done.
+    super::exec_in_place::mark_ready();
 
     // Phase 5: race the daemon's accept-loop join handle against the OS
     // shutdown signals so SIGTERM/SIGINT/Ctrl-C trigger a graceful exit. If
@@ -4086,6 +4151,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     tokio::pin!(idle_watch);
     let mut idled_out = false;
     let mut watchdog: Option<ShutdownWatchdog> = None;
+    let mut exec_plan: Option<super::exec_in_place::ExecPlan> = None;
     super::displacement::spawn_test_child_if_requested();
     // A daemon whose coordinates are taken over while it runs leaves once its
     // children are gone, instead of running on unreachable beside its
@@ -4114,6 +4180,28 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             watchdog = Some(ShutdownWatchdog::arm(signal, owned_endpoints.clone(), 0));
             daemon_handle.abort();
             let _ = daemon_handle.await;
+            Ok(())
+        }
+        plan = exec_requests.next() => {
+            // In-place hand-over (`super::exec_in_place`): keep the sockets
+            // and the PID file for the next image, stop accepting (the
+            // sockets stay listening through the duplicates the exec passes,
+            // so new connections queue), let in-flight requests finish, run
+            // the shutdown sequence, and exec at its end.
+            info!(target = %plan.target().display(), "in-place hand-over: draining before the exec");
+            super::exec_in_place::retain_endpoints();
+            watchdog = Some(ShutdownWatchdog::arm("in-place-hand-over", owned_endpoints.clone(), 0));
+            super::exec_in_place::stop_accepting();
+            if let Some(watchdog) = watchdog.as_ref() {
+                watchdog.phase("exec-drain");
+            }
+            super::exec_in_place::drain_in_flight(&activity).await;
+            daemon_handle.abort();
+            let _ = daemon_handle.await;
+            rest_handle.abort();
+            let _ = (&mut rest_handle).await;
+            rest_join_completed = true;
+            exec_plan = Some(plan);
             Ok(())
         }
         reason = displaced => {
@@ -4259,6 +4347,17 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     drop(cleanup);
     drop(instance_lock_guard);
     watchdog.test_stall_if_requested(StallPoint::AfterPidRelease);
+    if let Some(plan) = exec_plan {
+        // The PID files stayed (they name this pid, which the next image
+        // keeps); the instance lock was released above and the next image
+        // takes it again. Returns only when neither the new build nor the
+        // previous one could be exec'd.
+        watchdog.phase("exec");
+        let failed = super::exec_in_place::exec_in_place(&pid_file_path, &plan);
+        error!(error = %format!("{failed:#}"), "the in-place hand-over failed");
+        watchdog.finished();
+        return Err(failed);
+    }
     watchdog.finished();
     result
 }
@@ -4311,6 +4410,11 @@ fn rest_join_result(
 }
 
 fn remove_daemon_pid_file_if_owned(path: &PathBuf, owner_pid: u32, label: &str) {
+    // An in-place exec keeps the pid, and with it the PID files, for the next
+    // image (`super::exec_in_place`).
+    if super::exec_in_place::endpoints_retained() {
+        return;
+    }
     match read_pid_file_opt(path) {
         Ok(Some(contents)) if contents.pid == owner_pid => {
             if let Err(err) = fs::remove_file(path) {
@@ -4353,6 +4457,9 @@ fn resolve_configured_webui_shim_path(
 }
 
 fn remove_json_pid_file_if_owned(path: &PathBuf, owner_pid: u32, label: &str) {
+    if super::exec_in_place::endpoints_retained() {
+        return;
+    }
     let raw = match fs::read_to_string(path) {
         Ok(raw) => raw,
         Err(err) if err.kind() == ErrorKind::NotFound => return,
@@ -5088,6 +5195,7 @@ mod tests {
             llm_proxy: None,
             fleet_server_leaf: Default::default(),
             pid_file_written: None,
+            exec_in_place: false,
         };
 
         assert_send(run_unified_server(config));
