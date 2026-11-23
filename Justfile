@@ -4321,9 +4321,16 @@ webui-storybook: webui-build-libs
 # Capture Storybook screenshots for visual design review. Review groups
 # (webui/app/scripts/design-review-groups.ts) capture stories x sizes x themes
 # into ~/.cache/ah/design-captures/<round>/ with a manifest.json; popup-open
-# stories are captured after their play function. Examples:
+# stories are captured after their play function. A picture already in the
+# round (same story, size, theme, window controls) is hard-linked, not shot
+# again (--no-reuse re-shoots); --chunk <i>/<n> takes one of n slices so a run
+# stays under ~150 s, and chunks may run concurrently into one round;
+# --window-controls macos draws the macOS app's traffic lights over full-page
+# stories with the production safe area (WUI-SH-9). Examples:
 #   just webui-screenshot-stories --list-groups --storybook-url http://127.0.0.1:6062
 #   just webui-screenshot-stories --group popups --sizes 1280,1600 --themes dark,light --round r1 --storybook-url ...
+#   just webui-screenshot-stories --group shell --round r1 --chunk 2/3 --storybook-url ...
+#   just webui-screenshot-stories --group themes --window-controls macos --round r1 --storybook-url ...
 #   just webui-screenshot-stories --group shell --dry-run
 #   just webui-screenshot-stories --view pages --size desktop   # the original view groups
 webui-screenshot-stories *args:
