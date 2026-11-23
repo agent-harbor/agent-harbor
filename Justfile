@@ -2264,6 +2264,12 @@ test-native-linux-pacman-ai-tools-post-takeover-rollback-upgrade:
     AH_PACMAN_AI_TOOLS_ROLLBACK_UPGRADE_EVIDENCE_NAMESPACE=native-linux-pacman-ai-tools-post-takeover-rollback-upgrade \
     ./tests/native-linux-package-upgrade/run-pacman-ai-tools-rollback-upgrade-test.sh
 
+# Validate that the native-package upgrade harnesses and the package install
+# checks install agent-harbor with its two components, not the retired
+# CLI-only package, and that their expanded nFPM configs build (BPP-M2p).
+test-native-linux-package-upgrade-harnesses:
+    @python3 "{{root-dir}}/tests/native_linux_package_upgrade_harness_test.py"
+
 # Run the Linux-only Docker package-upgrade matrix over native package proofs.
 test-native-linux-package-upgrade-matrix:
     @./tests/native-linux-package-upgrade/run-linux-native-package-matrix.sh

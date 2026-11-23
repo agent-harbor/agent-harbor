@@ -1017,7 +1017,9 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
             "core DEB/apt upgrade path only",
             "real version N and N+1 `.deb` packages",
             "`agent-harbor-fs`",
-            "`agent-harbor-cli`",
+            "`agent-harbor`",
+            "`nfpm-package-set.py`",
+            "## The Package Set",
             "`apt`",
             "`ah agent record`",
             "prepared Ubuntu Incus snapshot recipe is a separate maintained artifact",
@@ -1045,6 +1047,14 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
         ],
         &log,
     );
+    // BPP-M2p (PKG-AREQ10): the CLI-only package is retired, so the design
+    // names the agent-harbor package set it now installs, and not it.
+    assert_all_absent(
+        "Incus DEB upgrade design",
+        &incus_deb_design,
+        &["agent-harbor-cli"],
+        &log,
+    );
     let incus_deb_rollback_design = read_repo(
         "tests/native-linux-package-upgrade/Incus-DEB-Rollback-Upgrade-Test-Design.md",
         &log,
@@ -1058,7 +1068,9 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
             "`after-successor-before-publication`",
             "real version N and N+1 `.deb` packages",
             "`agent-harbor-fs`",
-            "`agent-harbor-cli`",
+            "`agent-harbor`",
+            "`nfpm-package-set.py`",
+            "## The Package Set",
             "production nFPM manifests",
             "real `apt` and `dpkg`",
             "real daemon and real `ah agent record` runner processes",
@@ -1103,6 +1115,14 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
         ],
         &log,
     );
+    // BPP-M2p (PKG-AREQ10): the CLI-only package is retired, so the design
+    // names the agent-harbor package set it now installs, and not it.
+    assert_all_absent(
+        "Incus DEB rollback design",
+        &incus_deb_rollback_design,
+        &["agent-harbor-cli"],
+        &log,
+    );
     let incus_rpm_design = read_repo(
         "tests/native-linux-package-upgrade/Incus-RPM-Upgrade-Test-Design.md",
         &log,
@@ -1114,7 +1134,9 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
             "core RPM/dnf upgrade path only",
             "real version N and N+1 `.rpm` packages",
             "`agent-harbor-fs`",
-            "`agent-harbor-cli`",
+            "`agent-harbor`",
+            "`nfpm-package-set.py`",
+            "## The Package Set",
             "production nFPM",
             "real `dnf` and `rpm`",
             "`guest-rpm-upgrade-driver.sh`",
@@ -1145,6 +1167,14 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
         ],
         &log,
     );
+    // BPP-M2p (PKG-AREQ10): the CLI-only package is retired, so the design
+    // names the agent-harbor package set it now installs, and not it.
+    assert_all_absent(
+        "Incus RPM upgrade design",
+        &incus_rpm_design,
+        &["agent-harbor-cli"],
+        &log,
+    );
     let incus_pacman_design = read_repo(
         "tests/native-linux-package-upgrade/Incus-Pacman-Upgrade-Test-Design.md",
         &log,
@@ -1156,7 +1186,9 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
             "core Pacman/Arch upgrade path only",
             "real version N and N+1 `.pkg.tar.zst` packages",
             "`agent-harbor-fs`",
-            "`agent-harbor-cli`",
+            "`agent-harbor`",
+            "`nfpm-package-set.py`",
+            "## The Package Set",
             "production nFPM",
             "real `pacman -U`",
             "`guest-pacman-upgrade-driver.sh`",
@@ -1186,6 +1218,14 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
             "Windows package workloads",
             "full M6/M7 completion",
         ],
+        &log,
+    );
+    // BPP-M2p (PKG-AREQ10): the CLI-only package is retired, so the design
+    // names the agent-harbor package set it now installs, and not it.
+    assert_all_absent(
+        "Incus Pacman upgrade design",
+        &incus_pacman_design,
+        &["agent-harbor-cli"],
         &log,
     );
     let package_test_log_hygiene_design = read_repo(

@@ -197,6 +197,9 @@ jobs:
       - name: Verify the nFPM packages' relations, dependency tiers and file ownership
         run: just test-nfpm-package-relations
 
+      - name: Verify the native-package upgrade harnesses install agent-harbor and its components
+        run: just test-native-linux-package-upgrade-harnesses
+
       # No Nix build: the packaging script's attribute mode and the workflow.
       - name: Verify the release's nFPM packages carry release-channel binaries
         run: just test-lightweight-packages-release-channel

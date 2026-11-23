@@ -10,7 +10,7 @@ cspell:words dpkg prereqs
 ## Scope
 
 This proof is the DEB/apt-only package-manager rollback slice for installed
-version activation. It builds real `agent-harbor-fs` and `agent-harbor-cli`
+version activation. It builds real `agent-harbor-fs`, `agent-harbor-ai-tools` and `agent-harbor`
 DEB packages for versions N and N+1 with the production nFPM manifests,
 production post-install and pre-remove package lifecycle hooks, the production stable launcher,
 and real portable Nix binaries.
@@ -95,3 +95,19 @@ Pacman, AI-tools split-package rollback, AppImage, portable tarball rollback,
 Incus or VM restore behavior, macOS, Windows, real-adapter package-manager
 sessions, post-takeover publication-failure rollback for other package
 managers, or full release-gate coverage.
+
+## The Package Set
+
+Since BPP-M2p (`specs/Packaging.md` § Package Hierarchy, PKG-AREQ10) the
+package that carries `ah` and its activation is `agent-harbor`, which depends
+on `agent-harbor-fs` and `agent-harbor-ai-tools` of its own version; the
+retired CLI-only package this proof installed before is no longer built. The
+runner expands each production nFPM config with `nfpm-package-set.py`. The
+`ah`, snapshot daemon, AgentHarborFS and proxy binaries are the real portable
+builds. Every other payload is a stand-in: Appium, `oq`, the AI tools (unless
+this proof stages its own versioned AI-tools payloads), and a stub Electron app
+that nothing in the guest starts. Every dependency on a distribution package
+except `tmux` and `fuse3` is left out, so the guest needs nothing the prepared
+base images do not carry. The Electron libraries and the desktop stack are
+checked by `tests/nfpm_package_relations_test.py` and the release's repository
+installs, not here.

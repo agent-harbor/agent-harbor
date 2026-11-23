@@ -81,7 +81,7 @@ run_logged() {
 }
 
 apk_query_all() {
-  apk info -vv agent-harbor-fs agent-harbor-cli agent-harbor-ai-tools
+  apk info -vv agent-harbor-fs agent-harbor-ai-tools agent-harbor
 }
 
 copy_package_state() {
@@ -497,7 +497,7 @@ apk_install_version() {
     AH_NFPM_DAEMON_CONTROL_SOCK="$CONTROL_SOCK" \
     apk add --allow-untrusted \
     "$PACKAGES_DIR/$version"/agent-harbor-fs_*.apk \
-    "$PACKAGES_DIR/$version"/agent-harbor-cli_*.apk \
+    "$PACKAGES_DIR/$version"/agent-harbor_*.apk \
     "$PACKAGES_DIR/$version"/agent-harbor-ai-tools_*.apk
 }
 
@@ -511,7 +511,7 @@ apk_upgrade_with_fault_expect_failure() {
       AH_DAEMON_UPGRADE_FAULT=before-adoption \
       apk add --allow-untrusted \
       "$PACKAGES_DIR/$VERSION_N_PLUS_ONE"/agent-harbor-fs_*.apk \
-      "$PACKAGES_DIR/$VERSION_N_PLUS_ONE"/agent-harbor-cli_*.apk \
+      "$PACKAGES_DIR/$VERSION_N_PLUS_ONE"/agent-harbor_*.apk \
       "$PACKAGES_DIR/$VERSION_N_PLUS_ONE"/agent-harbor-ai-tools_*.apk \
       >"$EVIDENCE_DIR/apk-upgrade-fault.stdout.log" \
       2>"$EVIDENCE_DIR/apk-upgrade-fault.stderr.log"
@@ -526,7 +526,7 @@ apk_upgrade_with_fault_expect_failure() {
       AH_NFPM_DAEMON_CONTROL_SOCK="$CONTROL_SOCK" \
       apk add --allow-untrusted \
       "$PACKAGES_DIR/$VERSION_N_PLUS_ONE"/agent-harbor-fs_*.apk \
-      "$PACKAGES_DIR/$VERSION_N_PLUS_ONE"/agent-harbor-cli_*.apk \
+      "$PACKAGES_DIR/$VERSION_N_PLUS_ONE"/agent-harbor_*.apk \
       "$PACKAGES_DIR/$VERSION_N_PLUS_ONE"/agent-harbor-ai-tools_*.apk \
       >"$EVIDENCE_DIR/apk-upgrade-fault.stdout.log" \
       2>"$EVIDENCE_DIR/apk-upgrade-fault.stderr.log"
@@ -541,21 +541,21 @@ apk_upgrade_with_fault_expect_failure() {
   [ "$faulted_apk_status" -ne 0 ] || fail "faulted apk upgrade unexpectedly succeeded"
   assert_scriptlet_failure_evidence
 
-  local fs_version cli_version ai_tools_version
+  local fs_version core_version ai_tools_version
   fs_version=$(apk_installed_upstream_version agent-harbor-fs || true)
-  cli_version=$(apk_installed_upstream_version agent-harbor-cli || true)
+  core_version=$(apk_installed_upstream_version agent-harbor || true)
   ai_tools_version=$(apk_installed_upstream_version agent-harbor-ai-tools || true)
   {
     printf 'apk_status=%s\n' "$faulted_apk_status"
     printf 'agent_harbor_fs_version=%s\n' "$fs_version"
-    printf 'agent_harbor_cli_version=%s\n' "$cli_version"
+    printf 'agent_harbor_version=%s\n' "$core_version"
     printf 'agent_harbor_ai_tools_version=%s\n' "$ai_tools_version"
   } >"$EVIDENCE_DIR/apk-fault-transaction-result.txt"
 
   [ "$fs_version" = "$VERSION_N_PLUS_ONE" ] ||
     fail "apk did not record agent-harbor-fs at $VERSION_N_PLUS_ONE after scriptlet failure: $fs_version"
-  [ "$cli_version" = "$VERSION_N_PLUS_ONE" ] ||
-    fail "apk did not record agent-harbor-cli at $VERSION_N_PLUS_ONE after scriptlet failure: $cli_version"
+  [ "$core_version" = "$VERSION_N_PLUS_ONE" ] ||
+    fail "apk did not record agent-harbor at $VERSION_N_PLUS_ONE after scriptlet failure: $core_version"
   [ "$ai_tools_version" = "$VERSION_N_PLUS_ONE" ] ||
     fail "apk did not record agent-harbor-ai-tools at $VERSION_N_PLUS_ONE after scriptlet failure: $ai_tools_version"
   apk_recorded_n_plus_one_after_fault=true
@@ -564,15 +564,15 @@ apk_upgrade_with_fault_expect_failure() {
 
 apk_repair_after_fault() {
   local repair_repo="$WORK_DIR/apk-repair-repo"
-  local repair_arch repair_arch_dir fs_full_version cli_full_version ai_tools_full_version
+  local repair_arch repair_arch_dir fs_full_version core_full_version ai_tools_full_version
   fs_full_version=$(apk_installed_full_version agent-harbor-fs)
-  cli_full_version=$(apk_installed_full_version agent-harbor-cli)
+  core_full_version=$(apk_installed_full_version agent-harbor)
   ai_tools_full_version=$(apk_installed_full_version agent-harbor-ai-tools)
   repair_arch=$(apk --print-arch)
   repair_arch_dir="$repair_repo/$repair_arch"
   mkdir -p "$repair_arch_dir"
   cp "$PACKAGES_DIR/$VERSION_N_PLUS_ONE"/agent-harbor-fs_*.apk "$repair_arch_dir/agent-harbor-fs-$fs_full_version.apk"
-  cp "$PACKAGES_DIR/$VERSION_N_PLUS_ONE"/agent-harbor-cli_*.apk "$repair_arch_dir/agent-harbor-cli-$cli_full_version.apk"
+  cp "$PACKAGES_DIR/$VERSION_N_PLUS_ONE"/agent-harbor_*.apk "$repair_arch_dir/agent-harbor-$core_full_version.apk"
   cp "$PACKAGES_DIR/$VERSION_N_PLUS_ONE"/agent-harbor-ai-tools_*.apk "$repair_arch_dir/agent-harbor-ai-tools-$ai_tools_full_version.apk"
   run_logged apk-index-repair-repo \
     apk index --allow-untrusted --output "$repair_arch_dir/APKINDEX.tar.gz" "$repair_arch_dir"/*.apk
@@ -581,7 +581,7 @@ apk_repair_after_fault() {
   printf '%s\n' "$repair_repo" >"$EVIDENCE_DIR/apk-repair-repository.txt"
   run_logged apk-fix-after-fault \
     apk fix --allow-untrusted --repository "$repair_repo" --reinstall \
-    agent-harbor-fs agent-harbor-cli agent-harbor-ai-tools
+    agent-harbor-fs agent-harbor-ai-tools agent-harbor
 }
 
 start_daemon() {
@@ -707,7 +707,7 @@ copy_evidence_snapshot before-install
 apk_install_version "$VERSION_N"
 wait_for_json_root "$ACTIVATION_STORE/current.json" "$VERSION_N"
 assert_apk_installed_version agent-harbor-fs "$VERSION_N"
-assert_apk_installed_version agent-harbor-cli "$VERSION_N"
+assert_apk_installed_version agent-harbor "$VERSION_N"
 assert_apk_installed_version agent-harbor-ai-tools "$VERSION_N"
 assert_dir "$ACTIVATION_STORE/versions/$VERSION_N"
 assert_file "$ACTIVATION_STORE/versions/$VERSION_N/bin/ah"
@@ -789,7 +789,7 @@ after-successor-before-publication)
 esac
 apk_repair_after_fault
 assert_apk_installed_version agent-harbor-fs "$VERSION_N_PLUS_ONE"
-assert_apk_installed_version agent-harbor-cli "$VERSION_N_PLUS_ONE"
+assert_apk_installed_version agent-harbor "$VERSION_N_PLUS_ONE"
 assert_apk_installed_version agent-harbor-ai-tools "$VERSION_N_PLUS_ONE"
 wait_for_json_root "$ACTIVATION_STORE/current.json" "$VERSION_N_PLUS_ONE"
 assert_ai_tools_present "$VERSION_N_PLUS_ONE"
