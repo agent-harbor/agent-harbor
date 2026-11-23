@@ -65,6 +65,11 @@ interface Ctx {
   marked: (item: FeedItem) => boolean;
   /** The first entry of an agent turn (`data-turn-start`; no weight change, FST-B-31). */
   turnStart: (item: FeedItem) => boolean;
+  /**
+   * FST-B-41: the agent's first marked entry after a human message — its
+   * time nearly always equals the message's, so it is not pinned (hover only).
+   */
+  quietTime: (item: FeedItem) => boolean;
   /** Every item by id (the folded answers, FST-B-4). */
   byId: Map<string, FeedItem>;
   expansion: Expansion;
@@ -234,7 +239,9 @@ function railInFlow(ctx: Ctx, item: FeedItem, marked: boolean, noTime = false): 
 /** Whether a row's time is always shown (FST-21, FST-B-37): the newest; `t1` run headers; `t4` all. */
 function timePinned(ctx: Ctx, item: FeedItem, marked: boolean): boolean {
   if (item.id === ctx.newestId) return true;
-  return (ctx.timeVariant === 't1' && marked) || ctx.timeVariant === 't4';
+  if (ctx.timeVariant === 't4') return true;
+  // FST-B-41: the first agent entry after a human message shows its time on hover only.
+  return ctx.timeVariant === 't1' && marked && !ctx.quietTime(item);
 }
 
 /**
@@ -259,12 +266,15 @@ function Rail(props: {
   const pinned = () => timePinned(props.ctx, props.item, marked());
   const timed = () =>
     !props.noTime && (props.ctx.timeVariant !== 't3' || props.item.id === props.ctx.newestId);
+  const flow = () => railInFlow(props.ctx, props.item, marked(), props.noTime);
   return (
     <div
       class="cr-rail"
       data-at={props.at}
       data-marked={marked() ? '' : undefined}
-      data-flow={railInFlow(props.ctx, props.item, marked(), props.noTime) ? '' : undefined}
+      data-flow={flow() ? '' : undefined}
+      // An in-flow rail whose time is not pinned (FST-B-41): the time is a hover chip, no width.
+      data-time-chip={flow() && timed() && !pinned() ? '' : undefined}
     >
       <Show when={timed()}>
         <span class="cr-time">
@@ -705,26 +715,28 @@ function RowBody(props: { item: FeedItem; ctx: Ctx }) {
   );
 }
 
-/** FST-B-1: bubbles, `self` right-aligned without a name, operators left with the name inline. */
+/**
+ * FST-B-1 / FST-B-40: bubbles, right-aligned, with no leading name (the
+ * avatar names the author; its tooltip has the full name). The time sits
+ * below the avatar, in the avatar column, so the bubble gets the width.
+ */
 function UserBubble(props: { item: FeedItem; ctx: Ctx }) {
   const self = () => props.item.author.role === 'self';
   const shown = () => shownLines(props.item, props.ctx.expansion);
   const source = () => (shown().more > 0 ? shown().lines.join('\n') : props.item.text);
   const inlineTime = () => props.ctx.timeVariant === 't4';
   /**
-   * FST-B-14/15: every human bubble ends at the time slot (its right edge on
-   * the avatar column), as wide as its text needs up to the whole column;
-   * the name ("You" for the viewer) leads its first line.
+   * FST-B-14/15: every human bubble ends at the avatar column, as wide as
+   * its text needs up to the whole column; FST-B-40: no name leads it.
    */
   return (
     <div class="cr-grid">
       {/* First, so that as a float (FST-B-34) the bubble sits beside it. */}
       <Rail item={props.item} ctx={props.ctx} at="bubble" noTime={inlineTime()} />
       <div class="cr-bubble-row" data-self={self() ? '' : undefined}>
-        <div class="cr-bubble">
-          <span class="cr-name">{self() ? 'You' : props.item.author.name}</span>
+        <div class="cr-bubble" aria-label={self() ? 'You' : props.item.author.name}>
           <Show when={inlineTime()}>
-            {/* `t4`: the time after the author's name, part of the text flow. */}
+            {/* `t4`: the time leads the first line, part of the text flow. */}
             <FeedTime item={props.item} newest short class="cr-time-inline" />
           </Show>
           <Prose source={source()} />
@@ -1243,12 +1255,13 @@ function AnswerReply(props: { question: FeedItem; ctx: Ctx }) {
       <div class="cr-reply" style={{ '--cr-author': who() ? authorColor(who()!) : undefined }}>
         <span class="cr-reply-elbow" aria-hidden="true" />
         <div class="cr-reply-bubble">
-          <span class="cr-reply-text">
-            <Show when={who()}>
-              <span class="cr-name cr-name--inline">
-                {who()!.role === 'self' ? 'You' : who()!.name}
-              </span>
-            </Show>
+          {/* FST-B-40: no leading name; the avatar beside the reply names the answerer. */}
+          <span
+            class="cr-reply-text"
+            aria-label={
+              who() ? `${who()!.role === 'self' ? 'You' : who()!.name}: ${text()}` : undefined
+            }
+          >
             {text() || 'Answered'}
           </span>
         </div>
@@ -1614,6 +1627,9 @@ export function ChatFeed(props: FeedRendererProps) {
   const turns = createMemo(() => {
     const marks = new Set<string>();
     const starts = new Set<string>();
+    const quiet = new Set<string>();
+    /** The agent lane just followed a human message: its first mark's time is quiet (FST-B-41). */
+    let afterHuman = false;
     let current = '';
     let agentKey = '';
     let subKey = '';
@@ -1622,6 +1638,7 @@ export function ChatFeed(props: FeedRendererProps) {
       const l = lane(item);
       const laneChanged = l !== current;
       if (laneChanged) {
+        afterHuman = l === 'agent' && current.startsWith('human:');
         current = l;
         agentKey = '';
         subKey = '';
@@ -1643,13 +1660,20 @@ export function ChatFeed(props: FeedRendererProps) {
         // FST-B-36: a human's avatar once per run of their consecutive messages.
         marks.add(item.id);
       }
+      // FST-B-41: the agent's first mark after a human message (an executive
+      // summary closes its turn, so its time says something: it stays).
+      if (afterHuman && marks.has(item.id)) {
+        if (!executiveOf(item)) quiet.add(item.id);
+        afterHuman = false;
+      }
     }
-    return { marks, starts };
+    return { marks, starts, quiet };
   });
   const topLevel = createMemo(() => new Set(rows().map(item => item.id)));
   const ctx: Ctx = {
     marked: item => (topLevel().has(item.id) ? turns().marks.has(item.id) : item.showMark),
     turnStart: item => turns().starts.has(item.id),
+    quietTime: item => turns().quiet.has(item.id),
     expansion: props.expansion,
     get byId() {
       return byId();

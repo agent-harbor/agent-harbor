@@ -242,6 +242,39 @@
   margin-top: 6px;
 }
 
+/*
+ * FST-B-40: a human bubble's time sits BELOW the avatar, in the avatar
+ * column (right-aligned on the avatar's right edge), never in front of it:
+ * the rail is only as wide as the avatar, so the bubble gets the width.
+ * Absolutely placed, it adds no height (it hangs into the gap under a
+ * one-line bubble). Without an avatar (a continuation message that is the
+ * newest) it takes the avatar's place.
+ */
+.cr-feed:not([data-time-variant='t2']) .cr-grid > .cr-rail[data-at='bubble'][data-flow] {
+  width: var(--cr-rail);
+}
+
+.cr-feed:not([data-time-variant='t2']) .cr-rail[data-at='bubble'][data-flow] > .cr-time {
+  position: absolute;
+  top: 0;
+  right: 0;
+  height: 24px;
+}
+
+.cr-feed:not([data-time-variant='t2'])
+  .cr-rail[data-at='bubble'][data-flow][data-marked]
+  > .cr-time {
+  top: 24px;
+  height: 16px;
+}
+
+.cr-feed:not([data-time-variant='t2'])
+  .cr-rail[data-at='bubble'][data-flow][data-marked]
+  > .cr-time
+  .fd-time {
+  line-height: 16px;
+}
+
 /* ---- The disclosure (FST-B-11/24): inline after the subject, turning in place. */
 
 .cr-disclosure.fd-disclosure {
@@ -333,7 +366,20 @@
   height: 20px;
 }
 
+/*
+ * FST-B-41: an in-flow rail (a drawn avatar) whose time is not pinned — the
+ * first agent entry after a human message — shows it as the same hover
+ * chip, left of the avatar, taking no width.
+ */
+.cr-feed .cr-rail[data-flow][data-time-chip]:not([data-at='bubble']) > .cr-time {
+  position: absolute;
+  top: 2px;
+  right: calc(100% + 4px);
+  height: 20px;
+}
+
 /* The chip: the popup surface and edge; 11 px text-secondary on it is 6.9:1 dark, 7.6:1 light. */
+.cr-feed:not([data-time-variant='t2']) .cr-rail[data-time-chip]:not([data-at='bubble']) .fd-time,
 .cr-feed:not([data-time-variant='t2']) .cr-rail:not([data-flow]) .fd-time {
   padding: 0 6px;
   line-height: 18px;
@@ -591,28 +637,7 @@
   max-width: none;
 }
 
-.cr-name {
-  float: left;
-  margin-right: 6px;
-  font-size: 12px;
-  font-weight: 600;
-  height: 21px;
-  line-height: 21.7px;
-  color: var(--cr-author);
-}
-
-/*
- * A bubble shrinks to its text (FST-B-14): its name and its first paragraph
- * share one inline formatting context, so the name counts toward the
- * bubble's max-content width (a float would not) — no width estimate.
- */
-.cr-bubble > .cr-name {
-  float: none;
-  display: inline;
-  height: auto;
-  line-height: inherit;
-}
-
+/* `t4`: the time and the first paragraph share one line (FST-B-38). */
 .cr-bubble > .cr-prose,
 .cr-bubble > .cr-prose > .ah-markdown,
 .cr-bubble > .cr-prose > .ah-markdown > p:first-child {
@@ -1053,14 +1078,6 @@ button.cr-divider-label:hover {
 .cr-reply-text {
   min-width: 0;
   overflow-wrap: anywhere;
-}
-
-.cr-name--inline {
-  float: none;
-  display: inline;
-  height: auto;
-  line-height: inherit;
-  margin-right: 6px;
 }
 
 .cr-reply .cr-time .fd-time {

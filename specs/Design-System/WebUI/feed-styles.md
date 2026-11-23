@@ -519,6 +519,31 @@ These amend FST-B-1, FST-B-18, FST-B-25, FST-B-36/37 and CARD-46:
   (`feed-styles/__tests__/chat-coalesce.test.ts`); a lone read renders as
   "Read 1 file" with the file's name and opens to its one member.
 
+- **FST-B-40 A human message is its bubble and its avatar.** No name
+  (nor "You") leads a human bubble, an answer folded into a question, or
+  the sticky message in effect: "I don't think the message should start
+  with "You" or the name - that's already shown in the avatar" (the
+  avatar's tooltip and the bubble's accessible name keep the name). The
+  message's time sits BELOW the avatar, in the avatar column,
+  right-aligned on the avatar's right edge, 11 px — never in front of it —
+  so the bubble runs up to the avatar column; it hangs into the gap under
+  a one-line bubble and adds no height. A continuation message (no
+  avatar) that is the newest shows its time in the avatar's place.
+  Supersedes FST-B-1's inline operator name and FST-B-38's `t4` "after
+  the author label" (`t4` now leads the bubble's first line with it).
+  _Check:_ no bubble's text starts with the author's name; the time's
+  box is under the avatar's box and right of the bubble's right edge.
+- **FST-B-41 No pinned time on the agent's first entry after a human
+  message.** That time "pretty much always matches the timestamp of the
+  user messages", so the first agent entry of a turn that follows a human
+  message (its run header, FST-B-37) shows its time only on hover or
+  keyboard focus, as the same chip as every other entry, taking no width.
+  Later run headers (a model change, a sub-agent) and the newest entry
+  keep their always-shown time; an Executive turn summary keeps it (it
+  closes the turn, so its time differs).
+  _Check:_ at rest, the agent row after a human bubble shows its avatar
+  but no time; hovering it shows the chip.
+
 ## 0. Round 3: the operator's review of round 2 (2026-11-21)
 
 ### 0.1 The operator's words (verbatim)
