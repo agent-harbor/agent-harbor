@@ -90,7 +90,25 @@ jobs:
     # required gate, which reads as flake rather than as "nobody got to
     # speak"; that already cost this campaign a day once (see above). 240 is
     # twice the longest success, and matches what the Windows shards get.
-    timeout-minutes: 240
+    #
+    # And 240 has now been spent twice, by the same gate, for two unrelated
+    # reasons:
+    #
+    #   44844931917  gpu-server-001-agent-harbor-001  4h00m42s  CANCELLED
+    #   45064123773  gpu-server-002-agent-harbor-001  161m      success
+    #   45179440057  gpu-server-001-agent-harbor-002  4h00m44s  CANCELLED
+    #
+    # The first queued 6h50m behind itself and then ran out of clock; the
+    # third was cut 56 minutes into `Build release binaries`, which is work it
+    # was always going to have to finish. One success between two expiries,
+    # and the success took 161 of the 240.
+    #
+    # 420, for the reason the `Rust tests` shards and both `Build package`
+    # legs now carry: a cap is not a reservation. It does not make this job
+    # faster, it only decides whether four hours of linting end in a verdict
+    # or in nothing -- and a `cancelled` required gate reads as flake, which
+    # is how this one hid two real one-line failures for a day.
+    timeout-minutes: 420
     permissions:
       contents: write
       pull-requests: write

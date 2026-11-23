@@ -3312,6 +3312,127 @@ itself proof that the config parses and the filterset compiles.
    =Rust tests= red the way #662 did -- which is operator item (5), and the
    case for it is now nine of ten green in a single draw.
 
+* Draw 26 (=8db93a4d60=): the plugin-host step passes, and the last two cells name themselves
+
+  Two code changes rode this draw -- the =ah-stall-detector= schedule scaled
+  ten times, and the areq2 teardown bounded with its verdict read first -- and
+  both did exactly what they were written to do.
+
+** Linux: 22142 of 22142, and a cell that finally speaks
+
+   =Run library-unit tests (shard 1/1)=: *22142 tests run: 22142 passed (1
+   slow), 89 skipped*, in 630.185 s. The stall-detector cell that failed draw
+   25 at =96.742865ms= passed, and nothing else moved.
+
+   The shard then reached the =ah-cli= integration suites and lost the same
+   one cell as draw 24 -- but not the same way:
+
+   | draw | what that cell reported |
+   |---+---|
+   | 24 | =TIMEOUT [ 600.006s]=, no panic, so nextest's capture held no reason at all |
+   | 26 | =FAIL [ 411.103s]= -- =the view's first content took 4.020037946s= |
+
+   That is the whole point of bounding the teardown and reading the verdict
+   before it: the cell now reports the measurement it exists to take. And the
+   63 KB daemon log beside it, in the artifact, says where the four seconds
+   went:
+
+   #+begin_example
+   16:25:18.493  session-viewer(M14): applying recorder-advertised backlog floor backlog_floor=4537692
+   16:25:18.761  session-viewer(M14): follower scrubbing backed by RPC moment index moments=0
+   16:25:22.494  session-viewer: sizing the native grid to the agent's cols=120 rows=40
+   #+end_example
+
+   Four and a half megabytes of session backlog, replayed before the first
+   frame. Its sibling =tmux_areq2_view_paints_before_moments= passes in
+   0.23 s against a stub server with one screen in it, so the early-paint path
+   itself works; what does not fit in a second is a long session's backlog.
+
+   *This is the first measurement operator item (1) has ever had.* The
+   question it asks -- what "within a second" measures -- now has a number and
+   a mechanism, and the change it implies is in the viewer's first-paint path,
+   not in the test. That is a product change, which the promotion spec puts in
+   its own work and not in a CI-stabilisation branch.
+
+** Darwin: the step that failed four draws running passed in ten minutes
+
+   =Run complete plugin-host package tests=: *150 tests run: 150 passed (2
+   slow), 0 skipped*, in 582.471 s.
+
+   | draw | elapsed | result |
+   |---+---+---|
+   | 21 | 16.0 min | passed |
+   | 22 | cut at 190 min | 44 of 110 reached had failed |
+   | 23 | 170 min | failed |
+   | 24 | 199 min | 24 of 150 failed |
+   | 25 (serialised) | 170 min | 13 of 150 failed |
+   | 26 (serialised, quieter host) | *9.7 min* | *150 of 150 passed* |
+
+   And the library-unit step behind it:
+
+   | draw | elapsed | failed | timed out |
+   |---+---+---+---|
+   | 24 | 167 min | ~36 | -- |
+   | 25 | 124 min | 44 | *208* |
+   | 26 | 36 min | 7 | 14 |
+
+   Twenty-one cells lost where draw 25 lost 252. Every one of the seven is a
+   bound (=test_command_output_with_timeout_kills_hung_process=,
+   =..._kills_pipe_holding_descendant=,
+   =retirement_filtered_stopped_child_receives_term_then_cont=, two reaper
+   kill confirmations) and all fourteen timeouts are nextest's own 60 s
+   per-test cap, in =ah-rest-server=, =ah-proc-contain walk=, =ah-repo
+   test_helpers= and =exec-image-compat probe=.
+
+   I am not widening those budgets. They pass on linux at this commit, they
+   passed on darwin in draw 21, and fourteen cells landing within one second
+   of a 60.0 s cap is a host that is slow, not fourteen tests that need more
+   time. Widening them would make the suite assert nothing on the only
+   platform where it still fails.
+
+** The two caps, one vindicated and one raised
+
+   =Build package \vert{} x86_64-linux= ran *5 h 05 min 13 s* and *succeeded*
+   (14:07:23Z to 19:12:36Z). At the 300 it had before draw 23 it would have
+   been cancelled at 19:07 -- five minutes before it finished -- and five
+   hours of build would have been thrown away for no information. That is the
+   argument for 420 made by the thing itself.
+
+   =lint= went the other way: 12:59:12Z to 16:59:56Z, *4 h 00 min 44 s*,
+   =CANCELLED= at its own 240, cut 56 minutes into =Build release binaries=.
+   That is item (25) again, and a different cause from draw 21's -- no queue
+   this time, just a job that needs more than four hours. Its three readings
+   now:
+
+   | run | runner | elapsed | result |
+   |---+---+---+---|
+   | 44844931917 | gpu-server-001-agent-harbor-001 | 4h00m42s | CANCELLED (after queueing 6h50m behind itself) |
+   | 45064123773 | gpu-server-002-agent-harbor-001 | 161 min | success |
+   | 45179440057 | gpu-server-001-agent-harbor-002 | 4h00m44s | CANCELLED (in =Build release binaries=) |
+
+   One success between two expiries, and it used 161 of its 240. =lint= now
+   gets 420 as well, for the reason the other four jobs carry: a cap is not a
+   reservation, and a =cancelled= required gate reads as flake -- which is
+   exactly how this job once hid two real one-line failures for a day.
+
+** What this draw settles
+
+   The repository side of this campaign is finished, and draw 26 is the
+   evidence: the plugin-host suite -- 150 cells that failed in four
+   consecutive draws -- passes in ten minutes once its host is not also
+   building this PR, and the 22142-cell linux suite passes entirely. Nothing
+   that was ever fixed here has regressed, across seven draws.
+
+   What is left is two things, and neither is a test:
+
+   1. *Item (1)*, now measured: =ah session view='s first content takes 4.02 s
+      on a long session because the viewer replays a 4.5 MB backlog floor
+      before painting. A spec answer or a viewer change, in its own work.
+   2. *Items (24) and (26)*, still host capacity: two =nix-darwin= runners,
+      both on m3, sharing it with the rest of the pool. The serialisation
+      bought an order of magnitude; the remaining 21 cells are what is left of
+      the same cause.
+
 * The open questions of this campaign, and who can answer each
 
   Everything below needs a decision or an action *outside* this repository.
@@ -3321,7 +3442,7 @@ itself proof that the config parses and the filterset compiles.
 
   | # | the question | who | status |
   |---+--------------+-----+--------|
-  | (1) | the TMUX-AREQ2 spec question (what "within a second" measures) | spec | open, and now load-bearing: the second is asserted end to end, so the cell reserves the scheduler to measure it |
+  | (1) | the TMUX-AREQ2 spec question (what "within a second" measures) | spec | *measured in draw 26*: the cell reports =the view's first content took 4.020037946s=, and its daemon log shows the viewer applying =backlog_floor=4537692= -- 4.5 MB of session backlog replayed before the first frame -- while the sibling =tmux_areq2_view_paints_before_moments= paints a stub in 0.23 s. So the second is spent on backlog replay, and the answer is a spec decision or a viewer first-paint change, in its own work |
   | (2) | step 23's budget fragility, as a campaign of its own | later | recorded |
   | (3) | the areq3 trade-off, which has a veto point | spec | open |
   | (4) | whether commitlint should be enforced | operator | open |
