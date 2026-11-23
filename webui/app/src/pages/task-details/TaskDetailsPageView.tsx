@@ -23,6 +23,7 @@ import {
   onCleanup,
   runWithOwner,
   untrack,
+  useContext,
   type JSX,
 } from 'solid-js';
 import {
@@ -34,6 +35,10 @@ import { OpenedFileReadonly } from '../../components/task-details/OpenedFileRead
 import { ChangesSidebar } from '../../components/changes-sidebar/ChangesSidebar';
 import { ChangedFilesPanel } from '../../components/changes-sidebar/ChangedFilesPanel';
 import { ActivityTimeline } from '../../components/task-details/ActivityTimeline';
+import {
+  ActivityFeedOverrideContext,
+  GuiChoiceTriggerOverrideContext,
+} from '../../components/task-details/activity-feed-override';
 import { StartingPointCard } from '../../components/task-details/cards/StartingPointCard';
 import { TerminalPanel } from '../../components/task-details/TerminalPanel';
 import { LlmTrafficPanel } from '../../components/llm-traffic/LlmTrafficPanel';
@@ -71,11 +76,13 @@ import {
 import { ProgressDot, progressDotTone } from '../../components/task-details/ProgressDot';
 import { ShareControl } from '../../components/task-details/ShareControl';
 import { PageWorkspaceSwitcher } from '../../components/layout/PageWorkspaceSwitcher';
+import { useTopBarLayout } from '../../contexts/TopBarLayoutContext';
 import { ManagerPopupHeader } from '../../components/task-details/ManagerPopupHeader';
 import { ActivityStrip } from '../../components/task-details/ActivityStrip';
 import { TerminalSeekPreview } from '../../components/task-details/TerminalSeekPreview';
+import { LATEST_MOMENT_MS } from '@agent-harbor/webui-shared/lib/terminal-keyframes';
 import {
-  VerbosityControl,
+  VerbosityMenuButton,
   isVerbosityKey,
   nextVerbosity,
 } from '../../components/task-details/VerbosityControl';
@@ -101,6 +108,7 @@ import { SuggestionCard } from '../../components/task-details/cards/SuggestionCa
 import { ApprovalRequestCard } from '../../components/task-details/cards/ApprovalRequestCard';
 import { LoginRequiredCard } from '../../components/task-details/cards/LoginRequiredCard';
 import { promptDisplayTitle } from '../../viewmodel/session-card-vm';
+import { forkDisplayTitle } from '../../viewmodel/fork-title';
 import { buildTaskDetailsSessionOptionLabel } from '../../viewmodel/task-details-route-breadcrumbs-vm';
 import type { ChatHistorySessionDetailDto } from './history-types';
 import type { TaskDetailsPageVM } from './task-details-page-vm';
@@ -338,6 +346,14 @@ function hiddenWhen(hidden: () => boolean): (element: HTMLElement) => void {
   return element => createEffect(() => element.toggleAttribute('inert', hidden()));
 }
 export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
+  // Prototype-only (FST-34): a Storybook story may render another feed in the
+  // feed's place, with the same props; the app never sets the context.
+  const ActivityFeed = useContext(ActivityFeedOverrideContext) ?? ActivityTimeline;
+  // Likewise (FST-B-25), the GUI choice's verbosity trigger.
+  const VerbosityTrigger = useContext(GuiChoiceTriggerOverrideContext) ?? VerbosityMenuButton;
+  // The breadcrumb's layout (TOP-60..TOP-63): `workspace-counts` puts the title
+  // before the pie and the priority (and the workspace's counters in its crumb).
+  const topBarLayout = useTopBarLayout();
   const {
     api,
     answerQuestion,
@@ -350,6 +366,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     events,
     activeChatSession,
     branchOptions,
+    forkTitleName,
     capabilities,
     centerView,
     createTerminalEventSource,
@@ -532,7 +549,10 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                   scroll
                   initialPinned={filesListPinned}
                   class="min-h-0 flex-1"
-                  title={promptDisplayTitle(task()?.prompt, `Task ${taskId() ?? ''}`, 80)}
+                  title={forkDisplayTitle(
+                    promptDisplayTitle(task()?.prompt, `Task ${taskId() ?? ''}`, 80),
+                    forkTitleName(),
+                  )}
                   {...(focusedSessionStatus() ? { status: focusedSessionStatus()! } : {})}
                   files={filteredModifiedFiles()}
                   diffFor={getDiffForFile}
@@ -631,6 +651,97 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
   let terminalHost: HTMLDivElement | undefined;
   // The top bar pie's box: the progress popup's anchor.
   let progressAnchor: HTMLDivElement | undefined;
+
+  // The breadcrumb's pie, priority and title, placed by the top-bar layout.
+  const crumbProgress = () => (
+    <>
+      <Present when={breadcrumbProgress()}>
+        {progress => (
+          <div class="relative flex-none" ref={progressAnchor}>
+            <button
+              type="button"
+              onClick={() => setShowTaskProgress(!showTaskProgress())}
+              aria-expanded={showTaskProgress()}
+              class="inline-flex h-6 w-6 flex-none items-center justify-center rounded transition-colors hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/60"
+              title={`${progress().completed} of ${progress().total} milestones${
+                progress().current ? ` · now ${progress().current}` : ''
+              } — milestones and sessions`}
+              aria-label={`${progress().completed} of ${progress().total} milestones. Open the milestones and sessions`}
+              data-testid="breadcrumb-progress"
+            >
+              <ProgressDot
+                tone={progressDotTone(focusedSessionStatus())}
+                fraction={progress().total > 0 ? progress().completed / progress().total : 0}
+                size={10}
+                title={`${progress().completed} of ${progress().total} milestones`}
+                testId="breadcrumb-progress-dot"
+              />
+            </button>
+            {/* The milestones and the sessions, a popup under the pie
+            like the bar's other popups (the operator, 2026-11-19);
+            its top row is the branch with a copy button. */}
+            <TaskProgressViewer
+              anchored
+              anchor={progressAnchor}
+              isOpen={showTaskProgress()}
+              onClose={() => setShowTaskProgress(false)}
+              branch={branchName()}
+              {...(canCopyBranch() ? { onCopyBranch: () => void copyBranchName() } : {})}
+              branchCopy={branchCopy()}
+              milestones={progressMilestones()}
+              {...(milestoneProgress().files[0]?.currentMilestone
+                ? { currentMilestone: milestoneProgress().files[0]!.currentMilestone! }
+                : {})}
+              sessions={sessionInfos()}
+              currentSessionId={focusedSessionId() ?? ''}
+              onNavigate={id => {
+                setShowTaskProgress(false);
+                navigate(`/tasks/${encodeURIComponent(id)}`);
+              }}
+            />
+          </div>
+        )}
+      </Present>
+    </>
+  );
+  const crumbPriority = () => (
+    <>
+      <Present when={focusedSessionId()}>
+        {sessionId => (
+          <TaskPriorityLight
+            compact
+            sessionId={sessionId()}
+            priority={task()?.priority}
+            active={active()}
+            state={priority}
+          />
+        )}
+      </Present>
+    </>
+  );
+  const crumbTitle = () => (
+    <>
+      <div class="min-w-0">
+        <SessionBreadcrumbs
+          sessionPath={[
+            {
+              id: focusedSessionId() ?? taskId() ?? 'task',
+              // A fork's name is part of its title (operator, 2026-11-21).
+              name: forkDisplayTitle(
+                promptDisplayTitle(task()?.prompt, `Task ${focusedSessionId() ?? taskId()}`, 160),
+                forkTitleName(),
+              ),
+              isActive: true,
+            },
+          ]}
+          sessions={sessionInfos()}
+          sessionGraph={sessionGraph()}
+          currentSessionId={focusedSessionId() ?? taskId() ?? ''}
+          onNavigate={id => navigate(`/tasks/${encodeURIComponent(id)}`)}
+        />
+      </div>
+    </>
+  );
   createEffect(
     on(
       centerView,
@@ -687,19 +798,38 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
           aria-label="Center panel view"
           data-testid="center-view-tabs"
         >
-          <button
-            type="button"
-            role="tab"
-            aria-selected={centerView() === 'activity'}
-            data-testid="center-view-tab-activity"
-            title="GUI: the conversation and the agent's activity, rendered"
-            onClick={() => switchCenterView('activity')}
-            class={`${CENTER_TAB_CLASS} ${
-              centerView() === 'activity' ? CENTER_TAB_SELECTED : CENTER_TAB_IDLE
-            }`}
+          {/* GUI and its verbosity menu (AFP-AREQ4, the operator 2026-11-21): the
+              glyph beside "GUI" opens the menu; "GUI" itself switches views. */}
+          <span
+            class={`flex items-center rounded ${centerView() === 'activity' ? CENTER_TAB_SELECTED : ''}`}
+            role="presentation"
           >
-            GUI
-          </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={centerView() === 'activity'}
+              data-testid="center-view-tab-activity"
+              title="GUI: the conversation and the agent's activity, rendered"
+              onClick={() => switchCenterView('activity')}
+              class={`${CENTER_TAB_CLASS} pr-1 ${
+                centerView() === 'activity' ? '' : CENTER_TAB_IDLE
+              }`}
+            >
+              GUI
+            </button>
+            <VerbosityTrigger
+              level={verbosity()}
+              saved={savedVerbosity()}
+              onChange={setVerbosity}
+              onSave={() => {
+                saveVerbositySetting(verbosity());
+                setSavedVerbosity(verbosity());
+              }}
+              guiShown={centerView() === 'activity'}
+              onShowGui={() => switchCenterView('activity')}
+              class={centerView() === 'activity' ? '' : CENTER_TAB_IDLE}
+            />
+          </span>
           <button
             type="button"
             role="tab"
@@ -730,17 +860,6 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
           </Present>
         </div>
       </div>
-      <Show when={centerView() === 'activity'}>
-        <VerbosityControl
-          level={verbosity()}
-          saved={savedVerbosity()}
-          onChange={setVerbosity}
-          onSave={() => {
-            saveVerbositySetting(verbosity());
-            setSavedVerbosity(verbosity());
-          }}
-        />
-      </Show>
     </div>
   );
   // Watch only, in the Terminal view: in the place of the composer's buttons
@@ -1149,85 +1268,23 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                   which clips sideways to truncate a long title, so that their menus
                   are never cut off at its edge. The branch is the status bar's. */}
               <div class="flex min-w-0 flex-1 items-center gap-1">
-                <Present when={breadcrumbProgress()}>
-                  {progress => (
-                    <div class="relative flex-none" ref={progressAnchor}>
-                      <button
-                        type="button"
-                        onClick={() => setShowTaskProgress(!showTaskProgress())}
-                        aria-expanded={showTaskProgress()}
-                        class="inline-flex h-6 w-6 flex-none items-center justify-center rounded transition-colors hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/60"
-                        title={`${progress().completed} of ${progress().total} milestones${
-                          progress().current ? ` · now ${progress().current}` : ''
-                        } — milestones and sessions`}
-                        aria-label={`${progress().completed} of ${progress().total} milestones. Open the milestones and sessions`}
-                        data-testid="breadcrumb-progress"
-                      >
-                        <ProgressDot
-                          tone={progressDotTone(focusedSessionStatus())}
-                          fraction={
-                            progress().total > 0 ? progress().completed / progress().total : 0
-                          }
-                          size={10}
-                          title={`${progress().completed} of ${progress().total} milestones`}
-                          testId="breadcrumb-progress-dot"
-                        />
-                      </button>
-                      {/* The milestones and the sessions, a popup under the pie
-                        like the bar's other popups (the operator, 2026-11-19);
-                        its top row is the branch with a copy button. */}
-                      <TaskProgressViewer
-                        anchored
-                        anchor={progressAnchor}
-                        isOpen={showTaskProgress()}
-                        onClose={() => setShowTaskProgress(false)}
-                        branch={branchName()}
-                        {...(canCopyBranch() ? { onCopyBranch: () => void copyBranchName() } : {})}
-                        branchCopy={branchCopy()}
-                        milestones={progressMilestones()}
-                        {...(milestoneProgress().files[0]?.currentMilestone
-                          ? { currentMilestone: milestoneProgress().files[0]!.currentMilestone! }
-                          : {})}
-                        sessions={sessionInfos()}
-                        currentSessionId={focusedSessionId() ?? ''}
-                        onNavigate={id => {
-                          setShowTaskProgress(false);
-                          navigate(`/tasks/${encodeURIComponent(id)}`);
-                        }}
-                      />
-                    </div>
-                  )}
-                </Present>
-                <Present when={focusedSessionId()}>
-                  {sessionId => (
-                    <TaskPriorityLight
-                      compact
-                      sessionId={sessionId()}
-                      priority={task()?.priority}
-                      active={active()}
-                      state={priority}
-                    />
-                  )}
-                </Present>
-                <div class="min-w-0">
-                  <SessionBreadcrumbs
-                    sessionPath={[
-                      {
-                        id: focusedSessionId() ?? taskId() ?? 'task',
-                        name: promptDisplayTitle(
-                          task()?.prompt,
-                          `Task ${focusedSessionId() ?? taskId()}`,
-                          160,
-                        ),
-                        isActive: true,
-                      },
-                    ]}
-                    sessions={sessionInfos()}
-                    sessionGraph={sessionGraph()}
-                    currentSessionId={focusedSessionId() ?? taskId() ?? ''}
-                    onNavigate={id => navigate(`/tasks/${encodeURIComponent(id)}`)}
-                  />
-                </div>
+                <Show
+                  when={topBarLayout() === 'workspace-counts'}
+                  fallback={
+                    <>
+                      {crumbProgress()}
+                      {crumbPriority()}
+                      {crumbTitle()}
+                    </>
+                  }
+                >
+                  {/* Title › pie › priority (operator, 2026-11-24: "We can also
+                      move the title before the progress bar circle and the
+                      priority setter"; TOP-63). */}
+                  {crumbTitle()}
+                  {crumbProgress()}
+                  {crumbPriority()}
+                </Show>
                 {/* The live agents right of the title, before the divider (the
                     operator, 2026-11-19). */}
                 <Show when={managerFollowup.activeAgents().length > 0}>
@@ -1453,7 +1510,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                   >
                     <Show when={focusedSessionId()} keyed>
                       {ownerSessionId => (
-                        <ActivityTimeline
+                        <ActivityFeed
                           agentName={agentName()}
                           agentModel={agentModel()}
                           sessionId={ownerSessionId}
@@ -1495,7 +1552,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                       )}
                     </Show>
                   </div>
-                  {/* RAW LLM (TDP-AREQ24): the session's LLM traffic, read the first
+                  {/* LLM (TDP-AREQ24): the session's LLM traffic, read the first
                       time it is shown and then kept, hidden, like the terminal. */}
                   <Show when={rawLlmOpened()}>
                     <div
@@ -1566,6 +1623,13 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                           linkResolver={terminalLinkResolver}
                           onOpenSession={handleOpenTerminalSession}
                           onRecordingWithoutTerminal={() => setRecordingHadNoTerminal(true)}
+                          // Opens on the latest state, never a visible replay (TDP-AREQ7).
+                          loadLatest={() => {
+                            const client = terminalKeyframes();
+                            return client
+                              ? client.at(LATEST_MOMENT_MS)
+                              : Promise.reject(new Error('no keyframes'));
+                          }}
                         />
                       </Show>
                       {/* TDP-AREQ7: the terminal at the strip's moment (a hover
@@ -1643,7 +1707,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                   TDP-AREQ4 with the operator's bottom row (2026-11-19): in the Terminal
                   view the agent's native TUI has its own input box, so the card
                   collapses to its bottom row (the view switch, the spend and the
-                  context), as it does in RAW LLM (TDP-AREQ24); the text area stays
+                  context), as it does in LLM (TDP-AREQ24); the text area stays
                   mounted but hidden, so a half-typed instruction survives a switch.
                 */}
                 <div

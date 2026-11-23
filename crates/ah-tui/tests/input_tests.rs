@@ -62,7 +62,10 @@ mod tests {
         assert!(mode.handles_operation(&KeyboardOperation::MoveToNextField));
         assert!(mode.handles_operation(&KeyboardOperation::MoveToPreviousField));
         assert!(mode.handles_operation(&KeyboardOperation::DismissOverlay));
-        assert!(mode.handles_operation(&KeyboardOperation::DraftNewTask));
+        // New conversation is `n` in the session viewer (operator decision Q3
+        // of 2026-11-21); `Ctrl+N` (New task) is the dashboard's.
+        assert!(mode.handles_operation(&KeyboardOperation::NewConversation));
+        assert!(!mode.handles_operation(&KeyboardOperation::DraftNewTask));
         assert!(!mode.handles_operation(&KeyboardOperation::SelectAll));
     }
 

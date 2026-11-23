@@ -19,6 +19,12 @@ import 'solid-devtools';
 import { render } from 'solid-js/web';
 import { StartClient } from '@solidjs/start/client';
 
+import { applyWindowControls } from './lib/window-controls';
+
+// The OS window controls' safe area (the Electron app on macOS: the traffic
+// lights overlay the top-left corner), before the first render.
+applyWindowControls();
+
 // Initialize _$HY to prevent hydration errors
 // This tells SolidJS that we're in CSR mode with no hydration data
 if (typeof globalThis._$HY === 'undefined') {

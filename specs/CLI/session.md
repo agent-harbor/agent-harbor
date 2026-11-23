@@ -2124,6 +2124,10 @@ ah session recording <SESSION_ID> [--start-time <SECONDS>] [--end-time <SECONDS>
 
 These commands reflect the current timeline and time-travel REST surface. They fork sessions from stable moments/snapshots rather than reviving older local-session shapes.
 
+☐ Planned: `ah session branch` and `ah session branch-from-session` accept
+`--sandbox-type devcontainer`, with `--sandbox-profile` and `--image`, to fork into a
+new devcontainer ([Devcontainer-Forking.md](../Devcontainer-Forking.md)).
+
 #### The session DAG and the branch DAG are two different graphs
 
 A session sits in **two** graphs, and `ah session branches` reports one of them.

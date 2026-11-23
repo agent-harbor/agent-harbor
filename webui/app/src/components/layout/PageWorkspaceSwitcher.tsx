@@ -8,11 +8,14 @@
  * chevron. Its data comes from the page's services
  * (`WorkspaceSwitcherServices`); without any it shows the default workspace,
  * named after `fallbackName` when the page knows the workspace's name.
+ * In the `workspace-counts` top-bar layout (TopBarLayoutContext, TOP-60) the
+ * crumb also shows the current workspace's issue and AREQ counters.
  */
 
 import { Show, type JSX } from 'solid-js';
 
 import { WorkspaceSwitcher } from './WorkspaceSwitcher';
+import { useTopBarLayout } from '../../contexts/TopBarLayoutContext';
 import {
   resolveWorkspaces,
   type WorkspaceSwitcherServices,
@@ -28,6 +31,7 @@ export interface PageWorkspaceSwitcherProps {
 
 export function PageWorkspaceSwitcher(props: PageWorkspaceSwitcherProps): JSX.Element {
   const resolved = () => resolveWorkspaces(props.services, props.fallbackName);
+  const layout = useTopBarLayout();
   return (
     <>
       <WorkspaceSwitcher
@@ -38,6 +42,10 @@ export function PageWorkspaceSwitcher(props: PageWorkspaceSwitcherProps): JSX.El
         {...(props.services?.templatePicker
           ? { templatePicker: props.services.templatePicker }
           : {})}
+        {...(props.services?.loadIndexSummary
+          ? { loadIndexSummary: props.services.loadIndexSummary }
+          : {})}
+        inlineCounts={layout() === 'workspace-counts'}
       />
       <Show when={props.separator}>
         <svg

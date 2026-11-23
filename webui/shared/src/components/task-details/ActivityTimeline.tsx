@@ -170,7 +170,7 @@ export interface ActivityTimelineProps {
    * file-path link in activity text (thought / command output) is clicked.
    */
   onOpenFileLink?: OpenFileLinkHandler;
-  /** The LLM-request card's "Open in RAW LLM" (LTV-AREQ7), with the call's moment (Unix ms). */
+  /** The LLM-request card's "Open in LLM" (LTV-AREQ7), with the call's moment (Unix ms). */
   onOpenInRawLlm?: (atMs: number) => void;
   /** Optional class name for the container */
   class?: string;
@@ -243,7 +243,7 @@ export interface ActivityTimelineViewProps {
   onAnswerQuestion?: (requestId: string, answer: AgentQuestionAnswer) => void | Promise<void>;
   /** Click-to-open handler for detected file-path links in activity text. */
   onOpenFileLink?: OpenFileLinkHandler;
-  /** The LLM-request card's "Open in RAW LLM" (LTV-AREQ7). */
+  /** The LLM-request card's "Open in LLM" (LTV-AREQ7). */
   onOpenInRawLlm?: (atMs: number) => void;
   /**
    * Focus the first card at or after this moment (Unix milliseconds) once it
@@ -438,7 +438,7 @@ function renderCardContent(
     message?: boolean;
     /** The model serving the session at the row (the presentation's), the sender's name. */
     model?: string | undefined;
-    /** The LLM-request card's "Open in RAW LLM". */
+    /** The LLM-request card's "Open in LLM". */
     onOpenInRawLlm?: ((atMs: number) => void) | undefined;
   } = {},
 ): JSX.Element {
@@ -964,11 +964,9 @@ export function ActivityTimelineView(props: ActivityTimelineViewProps): JSX.Elem
       onFirst: () => focusManager.focusFirst(),
       onLast: () => focusManager.focusLast(),
       onSelect: () => {
-        // Expand a group, else select the focused card.
+        // Expand the focused group. Rows are not selectable (operator, 2026-11-21).
         const item = items()[focusManager.focusedIndex()];
-        if (!item) return;
-        if (item.card) props.onEventSelect?.(item.card.id);
-        else toggleRow(item);
+        if (item) toggleRow(item);
       },
       onCancel: () => {
         // Blur the timeline
@@ -1328,11 +1326,6 @@ export function ActivityTimelineView(props: ActivityTimelineViewProps): JSX.Elem
         aria-posinset={index() + 1}
         aria-setsize={itemCount()}
         tabIndex={isFocused() ? 0 : -1}
-        onClick={() => {
-          if (card) props.onEventSelect?.(card.id);
-          focusManager.setFocusedIndex(index());
-        }}
-        onFocus={() => focusManager.setFocusedIndex(index())}
         onContextMenu={event => {
           if (!props.presentation) return;
           const items = menuItems(item);
@@ -1340,7 +1333,7 @@ export function ActivityTimelineView(props: ActivityTimelineViewProps): JSX.Elem
           event.preventDefault();
           openMenu(item, event.clientX, event.clientY);
         }}
-        class={`group/row relative cursor-pointer ${prefersReducedMotion() ? '' : 'transition-opacity duration-200'}`}
+        class={`group/row relative ${prefersReducedMotion() ? '' : 'transition-opacity duration-200'}`}
         classList={{
           'opacity-50': isDimmed(),
           'ring-2 ring-cyan-400/50 ring-offset-2 ring-offset-surface-page rounded-lg': isFocused(),
@@ -1556,11 +1549,11 @@ export function ActivityTimelineView(props: ActivityTimelineViewProps): JSX.Elem
         <button
           onClick={props.onJumpToLatest}
           class={`
-            absolute bottom-4 left-1/2 -translate-x-1/2 z-10
-            flex items-center gap-2
-            px-4 py-2 rounded-lg popup-surface
+            absolute bottom-3 right-3 z-10
+            flex h-8 min-w-8 items-center justify-center gap-1
+            px-2 rounded-full popup-surface shadow-md
             border border-cyan-400/60
-            text-brand-primary text-sm font-medium
+            text-brand-primary text-xs font-medium
             hover:border-cyan-400
             focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400
             ${prefersReducedMotion() ? '' : 'transition-all duration-200'}
@@ -1570,16 +1563,24 @@ export function ActivityTimelineView(props: ActivityTimelineViewProps): JSX.Elem
               ? `Jump to latest activity (${props.unseenEventCount} new event${props.unseenEventCount === 1 ? '' : 's'})`
               : 'Jump to latest activity'
           }
+          title={
+            props.unseenEventCount > 0
+              ? `Jump to latest (${props.unseenEventCount} new)`
+              : 'Jump to latest'
+          }
           data-testid="jump-to-latest-button"
         >
+          {/* Small, in the corner (the operator, 2026-11-23: "The Jump to
+              latest button is currently too long and obscrures too much of
+              the content"): the arrow and the unseen count; the words are
+              its tooltip and accessible name. */}
           <span aria-hidden="true">&#8595;</span>
-          <span>Jump to latest</span>
           <Show when={props.unseenEventCount > 0}>
             <span
               class="
                 inline-flex items-center justify-center
-                min-w-[1.25rem] h-5 px-1.5 rounded-full
-                bg-cyan-400 text-surface-page text-xs font-bold
+                min-w-[1.125rem] h-[1.125rem] px-1 rounded-full
+                bg-cyan-400 text-surface-page text-[0.6875rem] font-bold
               "
               data-testid="unseen-event-count"
             >

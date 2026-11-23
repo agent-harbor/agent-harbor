@@ -2,7 +2,7 @@
  * Copyright 2026 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
  *
- * The RAW LLM view's toolbar (specs/LLM-Traffic-Visualizer.md LTV-AREQ3,
+ * The LLM view's toolbar (specs/LLM-Traffic-Visualizer.md LTV-AREQ3,
  * LTV-AREQ8): one filter box in the sidebars' filter language, the two quick
  * chips (`!error`, `kind:other`) that toggle terms of the same query, the
  * live indicator with its Follow toggle, and an overflow menu on the shared
@@ -35,6 +35,12 @@ export function PopupMenu(props: {
   label: string;
   testId?: string;
   align?: 'left' | 'right';
+  /** At a point (a context menu) instead of under the anchor. */
+  at?: { x: number; y: number } | undefined;
+  /** Opens upwards (an anchor near the bottom of the window). */
+  above?: boolean;
+  /** The surface's extra classes (width). */
+  class?: string;
 }): JSX.Element {
   let menu: HTMLDivElement | undefined;
   const box = props.anchor.getBoundingClientRect();
@@ -56,22 +62,39 @@ export function PopupMenu(props: {
     };
     document.addEventListener('pointerdown', away, true);
     document.addEventListener('keydown', key, true);
-    menu?.querySelector<HTMLElement>('[role^="menuitem"]')?.focus();
+    // A menu at a point stays inside the window.
+    if (props.at && menu) {
+      const r = menu.getBoundingClientRect();
+      if (r.right > window.innerWidth - 4)
+        menu.style.left = `${Math.max(4, window.innerWidth - r.width - 4)}px`;
+      if (r.bottom > window.innerHeight - 4)
+        menu.style.top = `${Math.max(4, props.at.y - r.height)}px`;
+    }
+    // A radio menu opens on its current choice.
+    (
+      menu?.querySelector<HTMLElement>('[role="menuitemradio"][aria-checked="true"]') ??
+      menu?.querySelector<HTMLElement>('[role^="menuitem"]')
+    )?.focus();
     onCleanup(() => {
       document.removeEventListener('pointerdown', away, true);
       document.removeEventListener('keydown', key, true);
     });
   });
-  const style = () =>
-    props.align === 'left'
-      ? { left: `${box.left}px`, top: `${box.bottom + 4}px` }
-      : { right: `${Math.max(4, window.innerWidth - box.right)}px`, top: `${box.bottom + 4}px` };
+  const style = (): JSX.CSSProperties => {
+    if (props.at) return { left: `${props.at.x}px`, top: `${props.at.y}px` };
+    const vertical = props.above
+      ? { bottom: `${Math.max(4, window.innerHeight - box.top + 4)}px` }
+      : { top: `${box.bottom + 4}px` };
+    return props.align === 'left'
+      ? { left: `${box.left}px`, ...vertical }
+      : { right: `${Math.max(4, window.innerWidth - box.right)}px`, ...vertical };
+  };
   return (
     <div
       ref={menu}
       role="menu"
       aria-label={props.label}
-      class="popup-surface fixed z-50 min-w-[13rem] rounded-md border border-bdr-subtle py-1 text-xs shadow-lg"
+      class={`popup-surface fixed z-50 min-w-[13rem] rounded-md border border-bdr-subtle py-1 text-xs shadow-lg ${props.class ?? ''}`}
       style={style()}
       data-testid={props.testId}
       onKeyDown={event => {

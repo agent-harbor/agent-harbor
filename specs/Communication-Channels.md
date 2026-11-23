@@ -1,7 +1,7 @@
 ---
 title: Communication Channels
 status: Draft
-last_updated: 2026-10-15
+last_updated: 2026-11-24
 ---
 
 # Communication Channels
@@ -907,7 +907,7 @@ Parsed intent: {
 ```toml
 [voice.memo]
 max_duration_secs = 120
-auto_submit = false            # if true, parsed intent is submitted without confirmation
+auto_submit = false            # per-surface override of [voice.readback] auto_submit
 save_audio = true              # keep original audio files
 audio_path = ".ah/voice-memos/"
 ```

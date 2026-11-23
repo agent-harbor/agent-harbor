@@ -1551,8 +1551,12 @@ Rejected alternatives:
   dispatched workflow signs and notarizes the pinned revision's app and
   standalone `ah` with the team identity, and the pin records each zip's
   hash
-  ([Packaging.md PKG-AREQ9](Packaging.md#pkg-areq9-a-dispatched-workflow-in-this-repository-signs-a-pinned-revisions-app-and-standalone-ah-and-publishes-them-to-r2-statusapproved)).
-  The per-pin signing run is accepted as the cost. Running
+  ([Packaging.md PKG-AREQ9](Packaging.md#pkg-areq9-a-dispatched-workflow-in-this-repository-signs-a-pinned-revisions-app-and-standalone-ah-and-publishes-them-to-the-fleet-store-statusapproved)).
+  The per-pin signing run is accepted as the cost. The zips are not fetched
+  by a fixed-output derivation: the deploy's activation step downloads them
+  from the fleet store, where they expire after seven days, and a re-sign
+  recovers an expired one (Packaging.md PKG-AREQ8 item 10, approved
+  2026-11-23). Running
   `just sign-macos-cli` on each Mac remains only for hosts that do not
   install a fleet pin.
 - _The bundled `ah` of the notarized app._ It is Developer ID-signed, but

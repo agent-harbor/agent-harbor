@@ -704,6 +704,32 @@ impl Default for ActiveSessions {
     }
 }
 
+/// Where the server's listening socket came from, which decides who owns
+/// the socket path and how the daemon may be replaced
+/// (specs/Daemon-Hot-Upgrades.md, "Privileged Snapshot Daemon Replacement").
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ListenerOrigin {
+    /// A service manager passed it (systemd socket activation). The manager
+    /// owns the path, so shutdown leaves it, and idle exit replaces the
+    /// daemon.
+    ServiceManager,
+    /// The daemon bound it. The daemon owns the path, and idle re-exec is
+    /// the only way to replace it without refusing connections.
+    SelfBound,
+    /// The daemon's previous image left it open across `execve` (idle
+    /// re-exec). The daemon owns the path, as if it had bound it.
+    Reexec,
+}
+
+impl ListenerOrigin {
+    fn service_manager_owns_socket(self) -> bool {
+        self == Self::ServiceManager
+    }
+}
+
+/// How often a pending replacement re-checks the idle predicate.
+const REPLACEMENT_CHECK_EVERY: Duration = Duration::from_secs(1);
+
 pub struct DaemonServer {
     socket_path: PathBuf,
     listener: Option<UnixListener>,
@@ -711,13 +737,19 @@ pub struct DaemonServer {
     active_sessions: ActiveSessions,
     client_tasks: JoinSet<()>,
     shutdown: CancellationToken,
-    /// When true, the socket is managed externally (e.g., systemd) and should
-    /// not be removed on shutdown.
-    externally_managed_socket: bool,
+    /// Who owns the socket path (a service manager's is not removed on
+    /// shutdown).
+    listener_origin: ListenerOrigin,
     /// Exit after this long without live work (see [`Self::with_idle_exit_after`]).
     idle_exit_after: Option<Duration>,
     /// Set when [`Self::run`] returned because the daemon went idle.
     exited_idle: bool,
+    /// Set by SIGHUP when idle re-exec is enabled (see
+    /// [`Self::with_replacement`]).
+    replacement: Option<crate::replacement::ReplacementRequest>,
+    /// The listener [`Self::run`] handed back to be kept open across the
+    /// exec, when it returned for a replacement.
+    replacement_listener: Option<std::os::unix::net::UnixListener>,
 }
 
 impl DaemonServer {
@@ -736,9 +768,27 @@ impl DaemonServer {
             active_sessions: ActiveSessions::new(),
             client_tasks: JoinSet::new(),
             shutdown: CancellationToken::new(),
-            externally_managed_socket: true,
+            listener_origin: ListenerOrigin::ServiceManager,
             idle_exit_after: None,
             exited_idle: false,
+            replacement: None,
+            replacement_listener: None,
+        }
+    }
+
+    /// Create a server on the listener the daemon's previous image left open
+    /// when it re-executed itself (idle re-exec). The daemon owns the socket
+    /// path, as one that bound it does: shutdown removes it, and the daemon
+    /// may be replaced again.
+    pub fn from_reexec_listener(
+        listener: UnixListener,
+        socket_path: PathBuf,
+        state: Arc<DaemonState>,
+    ) -> Self {
+        info!(operation = "start_server", socket_path = %socket_path.display(), "Daemon using the listener of its previous image (idle re-exec)");
+        Self {
+            listener_origin: ListenerOrigin::Reexec,
+            ..Self::from_listener(listener, socket_path, state)
         }
     }
 
@@ -834,9 +884,11 @@ impl DaemonServer {
             active_sessions: ActiveSessions::new(),
             client_tasks: JoinSet::new(),
             shutdown: CancellationToken::new(),
-            externally_managed_socket: false,
+            listener_origin: ListenerOrigin::SelfBound,
             idle_exit_after: None,
             exited_idle: false,
+            replacement: None,
+            replacement_listener: None,
         })
     }
 
@@ -850,7 +902,7 @@ impl DaemonServer {
     /// so it ignores the setting and says so.
     pub fn with_idle_exit_after(mut self, period: Option<Duration>) -> Self {
         match period {
-            Some(period) if !self.externally_managed_socket => {
+            Some(period) if !self.listener_origin.service_manager_owns_socket() => {
                 warn!(
                     operation = "idle_exit_disabled",
                     ?period,
@@ -866,6 +918,89 @@ impl DaemonServer {
     /// Whether the last [`Self::run`] ended because the daemon went idle.
     pub fn exited_idle(&self) -> bool {
         self.exited_idle
+    }
+
+    /// Where the listening socket came from.
+    pub fn listener_origin(&self) -> ListenerOrigin {
+        self.listener_origin
+    }
+
+    /// Enable idle re-exec: once `request` is pending and the daemon has no
+    /// live work, [`Self::run`] stops accepting and returns, leaving the
+    /// listener in [`Self::take_replacement_listener`] for the exec
+    /// (specs/Daemon-Hot-Upgrades.md, "Under OpenRC: idle re-exec").
+    ///
+    /// A service manager that owns the socket replaces the daemon by idle
+    /// exit instead, and a re-exec would ignore a changed unit, so there the
+    /// request is dropped and the daemon says so.
+    pub fn with_replacement(
+        mut self,
+        request: Option<crate::replacement::ReplacementRequest>,
+    ) -> Self {
+        match request {
+            Some(_) if self.listener_origin.service_manager_owns_socket() => {
+                warn!(
+                    operation = "replace_via_disabled",
+                    reason = "socket activation",
+                    "Ignoring --replace-via: a service manager owns the socket, so idle exit replaces the daemon"
+                );
+                self.replacement = None;
+            }
+            request => self.replacement = request,
+        }
+        self
+    }
+
+    /// The replacement request [`Self::run`] honours, if idle re-exec is
+    /// enabled.
+    pub fn replacement_request(&self) -> Option<&crate::replacement::ReplacementRequest> {
+        self.replacement.as_ref()
+    }
+
+    /// The listener the last [`Self::run`] returned for a replacement, so it
+    /// can be prepared for `execve`.
+    pub fn take_replacement_listener(&mut self) -> Option<std::os::unix::net::UnixListener> {
+        self.replacement_listener.take()
+    }
+
+    /// Serve again on `listener` after a replacement failed, so that the old
+    /// image keeps accepting on the same socket.
+    pub fn resume_with_listener(&mut self, listener: UnixListener) {
+        self.listener = Some(listener);
+    }
+
+    /// Whether a pending replacement may proceed now; logs
+    /// `replacement_deferred` once per request while live work holds it.
+    async fn replacement_ready(&self, deferred_logged: &mut bool) -> bool {
+        let Some(request) = &self.replacement else {
+            return false;
+        };
+        if !request.is_pending() {
+            *deferred_logged = false;
+            return false;
+        }
+        if self.is_idle().await {
+            return true;
+        }
+        if !*deferred_logged {
+            *deferred_logged = true;
+            let mut live_work = self.state.live_work_kinds().await;
+            let clients = self.client_tasks.len();
+            if clients > 0 {
+                live_work.push(format!("{clients} client connection(s)"));
+            }
+            let children = self.active_sessions.count().await;
+            if children > 0 {
+                live_work.push(format!("{children} sandbox or elevated child process(es)"));
+            }
+            warn!(
+                operation = "replacement_deferred",
+                version = env!("CARGO_PKG_VERSION"),
+                live_work = %live_work.join(", "),
+                "Replacement requested; waiting until the daemon has no live work"
+            );
+        }
+        false
     }
 
     /// The idle-exit predicate: no open client connection, no spawned child
@@ -913,9 +1048,34 @@ impl DaemonServer {
         let started = Instant::now();
         self.exited_idle = false;
 
+        // Idle re-exec: wake on the request, and re-check once a second while
+        // live work holds it.
+        let replacement = self.replacement.clone();
+        let mut replacement_tick = tokio::time::interval(REPLACEMENT_CHECK_EVERY);
+        replacement_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut deferred_logged = false;
+        let mut replace_now = false;
+
         let mut connection_count = 0;
         loop {
             tokio::select! {
+                () = async {
+                    match &replacement {
+                        Some(request) => request.notified().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    if self.replacement_ready(&mut deferred_logged).await {
+                        replace_now = true;
+                        break;
+                    }
+                }
+                _ = replacement_tick.tick(), if replacement.is_some() => {
+                    if self.replacement_ready(&mut deferred_logged).await {
+                        replace_now = true;
+                        break;
+                    }
+                }
                 _ = idle_tick.tick(), if idle_exit_after.is_some() => {
                     let period = idle_exit_after.unwrap_or_default();
                     if !self.is_idle().await {
@@ -981,6 +1141,23 @@ impl DaemonServer {
                     }
                 }
             }
+        }
+
+        if replace_now {
+            // The accept future was dropped when the select above chose a
+            // replacement branch, so nothing has been accepted since the
+            // predicate held, and the only path to new live work is that
+            // accept loop. Hand the listener back for the exec.
+            let listener = stream.into_inner().into_std()?;
+            info!(
+                operation = "replacement_ready",
+                version = env!("CARGO_PKG_VERSION"),
+                ran_for_secs = started.elapsed().as_secs(),
+                total_connections = connection_count,
+                "No live work; stopped accepting to replace the daemon's image"
+            );
+            self.replacement_listener = Some(listener);
+            return Ok(());
         }
 
         debug!(operation = "server_run_loop_exit", total_connections = %connection_count, "Server run loop exited");
@@ -1054,7 +1231,7 @@ impl DaemonServer {
         // Remove the socket file (unless managed by systemd). This remains a
         // best-effort final step even when a transport or client task failed,
         // so stale control sockets cannot survive a partial shutdown.
-        if self.externally_managed_socket {
+        if self.listener_origin.service_manager_owns_socket() {
             debug!(operation = "shutdown_skip_socket_removal", socket_path = %self.socket_path.display(), "Skipping socket removal (externally managed)");
         } else if self.socket_path.exists() {
             debug!(operation = "shutdown_remove_socket", socket_path = %self.socket_path.display(), "Removing socket file");
@@ -1490,6 +1667,25 @@ impl DaemonState {
             || self.decision_tokens.has_unconsumed()
             || self.fuse_manager.has_live_mount().await
             || self.interpose_manager.has_live_session().await
+    }
+
+    /// The kinds of live work [`Self::has_live_work`] sees, for the log line
+    /// that says what holds a replacement.
+    pub async fn live_work_kinds(&self) -> Vec<String> {
+        let mut kinds = Vec::new();
+        if self.shutting_down.load(Ordering::Acquire) {
+            kinds.push("shutdown in progress".to_string());
+        }
+        if self.decision_tokens.has_unconsumed() {
+            kinds.push("unconsumed elevation decision token".to_string());
+        }
+        if self.fuse_manager.has_live_mount().await {
+            kinds.push("AgentHarborFS FUSE mount host".to_string());
+        }
+        if self.interpose_manager.has_live_session().await {
+            kinds.push("AgentHarborFS interpose supervisor".to_string());
+        }
+        kinds
     }
 
     /// Stop both AgentHarborFS transports, attempting each cleanup independently.
@@ -4086,7 +4282,9 @@ mod server_lifecycle_tests {
             active_sessions: ActiveSessions::new(),
             client_tasks: JoinSet::new(),
             shutdown: CancellationToken::new(),
-            externally_managed_socket: true,
+            listener_origin: ListenerOrigin::ServiceManager,
+            replacement: None,
+            replacement_listener: None,
             idle_exit_after: None,
             exited_idle: false,
         }
@@ -5753,5 +5951,209 @@ mod idle_exit_tests {
             .expect("self-bound server")
             .with_idle_exit_after(Some(IDLE));
         assert_eq!(server.idle_exit_after, None);
+    }
+}
+
+/// Idle re-exec at the server level (specs/Daemon-Hot-Upgrades.md, "Under
+/// OpenRC: idle re-exec"): with a replacement requested, `run` returns, and
+/// hands back its listener, only once the idle predicate holds. Real
+/// sockets, real child registration and real tokens; no stand-ins.
+#[cfg(all(test, target_os = "linux"))]
+mod idle_reexec_tests {
+    use super::*;
+    use crate::replacement::ReplacementRequest;
+    use std::io::{Read, Write};
+
+    const PATIENCE: Duration = Duration::from_secs(5);
+    /// How long the live work lasts in the cases below.
+    const WORK: Duration = Duration::from_millis(1500);
+
+    fn test_state(log_directory: &Path) -> Arc<DaemonState> {
+        Arc::new(DaemonState::new_with_options(
+            "info".to_string(),
+            false,
+            log_directory.to_path_buf(),
+            vec![],
+            vec![],
+            true,
+        ))
+    }
+
+    fn self_bound(
+        dir: &Path,
+        state: Arc<DaemonState>,
+    ) -> (DaemonServer, PathBuf, ReplacementRequest) {
+        let socket = dir.join("daemon.sock");
+        let request = ReplacementRequest::new();
+        let server = DaemonServer::new(socket.clone(), state)
+            .expect("self-bound server")
+            .with_replacement(Some(request.clone()));
+        (server, socket, request)
+    }
+
+    fn ping_blocking(socket: &Path) -> Result<Response> {
+        let mut stream = std::os::unix::net::UnixStream::connect(socket)?;
+        stream.set_read_timeout(Some(PATIENCE))?;
+        stream.set_write_timeout(Some(PATIENCE))?;
+        let request = encode_ssz(&Request::ping());
+        stream.write_all(&(request.len() as u32).to_be_bytes())?;
+        stream.write_all(&request)?;
+        let mut len = [0_u8; 4];
+        stream.read_exact(&mut len)?;
+        let mut response = vec![0_u8; u32::from_be_bytes(len) as usize];
+        stream.read_exact(&mut response)?;
+        decode_ssz(&response)
+    }
+
+    /// Run the server with a replacement requested while `work` holds live
+    /// work for [`WORK`], then ends it with `end`. The server must return
+    /// for the replacement, and only after the work ended.
+    async fn assert_waits_for(
+        mut server: DaemonServer,
+        request: ReplacementRequest,
+        end: impl FnOnce(),
+    ) {
+        request.request();
+        let ended_at = std::sync::Mutex::new(None);
+        let (result, ()) = tokio::join!(timeout(PATIENCE, server.run()), async {
+            tokio::time::sleep(WORK).await;
+            end();
+            *ended_at.lock().unwrap() = Some(Instant::now());
+        });
+        let returned_at = Instant::now();
+        assert!(
+            matches!(result, Ok(Ok(()))),
+            "run did not return for the replacement: {result:?}"
+        );
+        let ended_at = ended_at.lock().unwrap().expect("the work was ended");
+        assert!(returned_at >= ended_at, "replaced while live work existed");
+        assert!(
+            server.take_replacement_listener().is_some(),
+            "run returned without handing back the listener"
+        );
+        assert!(!server.exited_idle(), "a replacement is not an idle exit");
+    }
+
+    #[tokio::test]
+    async fn replacement_waits_for_open_client() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let (server, socket, request) = self_bound(temp.path(), test_state(temp.path()));
+        let client = std::os::unix::net::UnixStream::connect(&socket).expect("connect");
+        assert_waits_for(server, request, move || drop(client)).await;
+    }
+
+    #[tokio::test]
+    async fn replacement_waits_for_registered_child() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let (server, _socket, request) = self_bound(temp.path(), test_state(temp.path()));
+        let sessions = server.active_sessions.clone();
+        sessions.register(std::process::id(), None).await;
+        let handle = tokio::runtime::Handle::current();
+        assert_waits_for(server, request, move || {
+            // `end` runs inside the join on this runtime; unregister on a
+            // blocking-free path by spawning and not awaiting the handle.
+            handle.spawn(async move { sessions.unregister(std::process::id()).await });
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn replacement_waits_for_unconsumed_token() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let state = test_state(temp.path());
+        state.decision_tokens.register(
+            b"token".to_vec(),
+            ElevationCapability {
+                canonical_command: b"true".to_vec(),
+                run_as_uid: 0,
+                run_as_gid: 0,
+            },
+        );
+        let (server, _socket, request) = self_bound(temp.path(), state.clone());
+        assert_waits_for(server, request, move || {
+            let _ = state.decision_tokens.validate_and_consume(b"token", b"true", 0, 0);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn no_replacement_without_request() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let (mut server, _socket, _request) = self_bound(temp.path(), test_state(temp.path()));
+        let result = timeout(Duration::from_secs(3), server.run()).await;
+        assert!(
+            result.is_err(),
+            "run returned with no replacement requested: {result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn replacement_returns_the_listener_and_the_next_image_serves_its_backlog() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let (mut first, socket, request) = self_bound(temp.path(), test_state(temp.path()));
+        request.request();
+        timeout(PATIENCE, first.run())
+            .await
+            .expect("the idle server replaces at once")
+            .expect("run");
+        let listener = first.take_replacement_listener().expect("listener handed back");
+
+        // Nothing accepts now. A connection must still succeed and wait in
+        // the backlog of the listener, which stays open, as across execve.
+        let client_socket = socket.clone();
+        let ping = tokio::task::spawn_blocking(move || ping_blocking(&client_socket));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        listener.set_nonblocking(true).expect("nonblocking");
+        let listener = UnixListener::from_std(listener).expect("tokio listener");
+        let mut second =
+            DaemonServer::from_reexec_listener(listener, socket.clone(), test_state(temp.path()));
+        assert_eq!(second.listener_origin(), ListenerOrigin::Reexec);
+        let serving = tokio::spawn(async move {
+            let _ = timeout(PATIENCE, second.run()).await;
+        });
+        let response = timeout(PATIENCE, ping)
+            .await
+            .expect("queued ping answered in time")
+            .expect("ping task")
+            .expect("ping response");
+        assert!(
+            matches!(response, Response::Success(_)),
+            "queued ping got {response:?}"
+        );
+        serving.abort();
+    }
+
+    #[tokio::test]
+    async fn a_reexec_listener_owns_its_socket_path() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let socket = temp.path().join("daemon.sock");
+        let std_listener = std::os::unix::net::UnixListener::bind(&socket).expect("bind");
+        std_listener.set_nonblocking(true).expect("nonblocking");
+        let listener = UnixListener::from_std(std_listener).expect("tokio listener");
+        let server =
+            DaemonServer::from_reexec_listener(listener, socket.clone(), test_state(temp.path()))
+                .with_replacement(Some(ReplacementRequest::new()));
+        assert!(
+            server.replacement_request().is_some(),
+            "a re-executed daemon can be replaced again"
+        );
+        server.shutdown().await.expect("shutdown");
+        assert!(
+            !socket.exists(),
+            "shutdown left the socket of a re-executed daemon"
+        );
+    }
+
+    #[tokio::test]
+    async fn replace_via_ignored_under_socket_activation() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let socket = temp.path().join("daemon.sock");
+        let std_listener = std::os::unix::net::UnixListener::bind(&socket).expect("bind");
+        std_listener.set_nonblocking(true).expect("nonblocking");
+        let listener = UnixListener::from_std(std_listener).expect("tokio listener");
+        let server = DaemonServer::from_listener(listener, socket, test_state(temp.path()))
+            .with_replacement(Some(ReplacementRequest::new()));
+        assert!(server.replacement_request().is_none());
     }
 }

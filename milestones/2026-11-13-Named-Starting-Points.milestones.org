@@ -925,6 +925,19 @@ Hosts were chosen on 2026-11-13 from =fleet-campaign load=: =home-pc=, =m4= and 
 
    Serves NSP-AREQ9. Not started until every other milestone of this file is complete (local work first, NSP-AREQ8). It ends with the session stopped and the operator asked, because its steps spend money; the manager runs it, not a driver.
 
+*** Decisions (operator, 2026-11-23, relayed by the manager; recorded by the nixos-ci-bare-003 NSP driver)
+    - Approved, with a spend cap of $10 for the whole run. The manager runs it; no driver launches anything on AWS.
+    - The guest's LLM credential is one of the fleet's Chinese-provider keys (Kimi, MiniMax or GLM style), delivered as the session's =llmProvider= key, instead of a Claude setup-token. The fleet holds three, all OpenCode static API keys held only on nixos-ci-bare-003 (the vault records the accounts, not the keys): =zai= (Z.ai GLM Coding Plan), =kimi= and =minimax=. Proposed: =zai= with =--agent opencode=, because it is the only one whose plan and quota =ah= can read; =kimi= as the fallback. The proposal and its open points are in =~/ah/nsp11-prereqs.md= on that host, awaiting the operator.
+    - The test repository is one small public open-source repository. Proposed: =hukkin/tomli= (MIT, pure Python, no build step, tests under the standard library's =unittest=), pinned to one commit, with a read-only agent task.
+    - Design, from the operator:
+      - a temporary =t3.small= callback daemon, tagged for the run, in the default VPC;
+      - its security group admits only the test instance and the operator's IP;
+      - credentials: the key is never in =UserData= or instance metadata and is delivered after enrollment inside =ExecuteAgent= over the guest's QUIC connection (CVA-AREQ2); AWS access is a short-lived assumed role;
+      - teardown is verified through the EC2 API: no instance, volume or security group with the run's tag remains;
+      - =just aws-credits-status= runs before any launch.
+    - The CLI-started session needs from the operator: an AWS profile for the Agent Harbor account with a fresh login and the short-lived role (EC2 and tags in us-east-1 only); region us-east-1; instance type =t3.small= (=t3.medium= if a dry run shows memory pressure); the operator's IP; a budget alert under the cap; whether a session base image exists in us-east-1 or the run uses the plain Ubuntu image (CVA-AREQ3 option A, which needs a static =ah= and its SHA-256 for =[cloud.aws] plain-base-ah-binary=).
+    - Open before the run, and blocking it: no AWS session guest has an agent CLI. Neither the session image nor the plain-base provisioning installs one, and =ExecuteAgent= installs nothing on demand, so an =opencode= session would find no binary. How an agent gets onto a cloud guest is unspecified and needs a human decision and a spec amendment first: =issues/2026-11-24-no-cloud-session-guest-has-an-agent-cli-and-no-spec-says-how-one-gets-there.org=.
+
 *** Deliverables
     - [ ] A =just aws-credits-status= recipe in the infra repository (=live= mainline, through the infra dev shell): account credits, quotas for the vCPUs the smoke needs, and the default VPC or the subnet and security group to use.
     - [ ] A =live-aws= smoke test (one instance, minutes of runtime, hard deadline and tags, terminated and verified gone) and one real session started from the AH CLI that runs an agent command and is torn down, recorded in the infra status document.

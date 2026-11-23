@@ -11,8 +11,10 @@ import { AppFrame } from '../components/layout/AppFrame';
 import { HOME_PATH } from '../pages/home/config';
 import { HostedAuthGate } from '../components/platform/HostedAuthGate';
 import { InboxProvider } from '../contexts/InboxContext';
+import { TopBarLayoutProvider } from '../contexts/TopBarLayoutContext';
 import {
   loadWorkspaceTemplates as loadTemplates,
+  loadWorkspaceIndexSummary,
   submitWorkspaceTemplate as submitTemplate,
 } from '../lib/workspace-switcher-live';
 
@@ -26,25 +28,31 @@ const hasOwnTopBar = (pathname: string) =>
   /^\/tasks\/[^/]+/.test(pathname) ||
   // The home and Manager conversation pages share the task page's top bar.
   pathname === HOME_PATH ||
-  /^\/c\/[^/]+/.test(pathname);
+  /^\/c\/[^/]+/.test(pathname) ||
+  // The workspace index's browse page (specs/Workspace-Index.md, WSIX-AREQ4).
+  /^\/workspaces\/[^/]+\/(issues|areqs)\/?$/.test(pathname);
 
 export default function AppLayout(props: RouteSectionProps) {
   const location = useLocation();
   return (
     <HostedAuthGate>
       <InboxProvider>
-        <AppFrame
-          navbar={
-            <Show when={!hasOwnTopBar(location.pathname)}>
-              <Navbar
-                inputRequired={<InboxNavigation />}
-                templatePicker={{ loadTemplates, onSubmit: submitTemplate }}
-              />
-            </Show>
-          }
-        >
-          {props.children}
-        </AppFrame>
+        {/* The breadcrumb's layout: the operator's stored choice (TOP-60). */}
+        <TopBarLayoutProvider>
+          <AppFrame
+            navbar={
+              <Show when={!hasOwnTopBar(location.pathname)}>
+                <Navbar
+                  inputRequired={<InboxNavigation />}
+                  templatePicker={{ loadTemplates, onSubmit: submitTemplate }}
+                  loadIndexSummary={loadWorkspaceIndexSummary}
+                />
+              </Show>
+            }
+          >
+            {props.children}
+          </AppFrame>
+        </TopBarLayoutProvider>
       </InboxProvider>
     </HostedAuthGate>
   );

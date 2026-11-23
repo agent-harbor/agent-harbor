@@ -4,6 +4,9 @@
 
 # Exact, test-only ZFS residue cleanup helpers. Callers must pass configured
 # test roots; these functions never infer production ownership from names.
+# The native test tree is destroyed one exact resource at a time, except when
+# it is the empty baseline create-test-filesystems.sh would rebuild, which is
+# kept (cleanup_native_zfs_test_tree_exact).
 
 run_test_zfs_privileged() {
   if [ "${AH_ZFS_TEST_CLEANUP_NO_SUDO:-0}" = "1" ]; then
@@ -221,6 +224,136 @@ destroy_zfs_test_tree_exact() {
     fi
     resources=("${remaining[@]}")
   done
+}
+
+# Mount one dataset of the native test tree in this namespace unless ZFS
+# already reports it mounted here, as create-test-filesystems.sh's
+# ah_mount_native_test_dataset does. Returns 1 when the state cannot be read or
+# the mount fails.
+mount_native_zfs_test_dataset() {
+  local dataset="$1"
+  local mounted
+
+  mounted="$(zfs get -H -o value mounted "$dataset" 2>/dev/null)" || return 1
+  [ "$mounted" = "yes" ] && return 0
+  run_test_zfs_privileged mount "$dataset" >/dev/null 2>&1
+}
+
+# The mountpoint of a mounted test dataset, or failure when it is not a real
+# directory (`legacy`, `none`, `-` or missing).
+native_zfs_test_dataset_mountpoint() {
+  local dataset="$1"
+  local mountpoint
+
+  mountpoint="$(zfs get -H -o value mountpoint "$dataset" 2>/dev/null)" || return 1
+  case "$mountpoint" in
+  /*) ;;
+  *) return 1 ;;
+  esac
+  [ -d "$mountpoint" ] || return 1
+  printf '%s\n' "$mountpoint"
+}
+
+# Print every entry of a directory, dotfiles included, one per line. Fails when
+# the directory cannot be listed: an unreadable directory globs to nothing and
+# would otherwise read as empty.
+list_directory_entries() {
+  local dir="$1"
+  local entry
+
+  [ -d "$dir" ] && [ -r "$dir" ] && [ -x "$dir" ] || return 1
+  for entry in "$dir"/* "$dir"/.[!.]* "$dir"/..?*; do
+    [ -e "$entry" ] || [ -L "$entry" ] || continue
+    printf '%s\n' "${entry##*/}"
+  done
+}
+
+# Succeed only when the native test tree at <root> is exactly the empty
+# baseline create-test-filesystems.sh builds:
+#   - its datasets (filesystems and volumes) are exactly <root> and
+#     <root>/test_dataset;
+#   - it has no snapshot, and therefore nothing in it has a clone (clones are a
+#     property of snapshots);
+#   - with both mounted in this namespace, <root>'s mountpoint holds only the
+#     `test_dataset` entry and test_dataset's mountpoint holds nothing. When
+#     test_dataset is not mounted yet, the `test_dataset` directory of <root>
+#     must be empty too before it is mounted over, or <root> holds data the
+#     mount would hide.
+# Any inspection that fails answers "not the baseline", so a caller falls
+# through to the exact destroy instead of reporting success it cannot prove.
+# A baseline tree is left mounted here, the state create-test-filesystems.sh
+# puts it in.
+native_zfs_test_tree_is_empty_baseline() {
+  local root="$1"
+  local child="$root/test_dataset"
+  local filesystems snapshots expected root_mounted child_mounted root_mp child_mp entries
+
+  filesystems="$(zfs list -H -p -r -t filesystem,volume -o name "$root" 2>/dev/null)" || return 1
+  expected="$(printf '%s\n%s' "$root" "$child")"
+  [ "$(printf '%s\n' "$filesystems" | LC_ALL=C sort)" = "$expected" ] || return 1
+
+  # Count only names with an `@`: a listing may include the explicitly named
+  # filesystem itself whatever -t says.
+  snapshots="$(zfs list -H -p -r -t snapshot -o name "$root" 2>/dev/null)" || return 1
+  case "$snapshots" in *@*) return 1 ;; esac
+
+  # The parent first: test_dataset's mountpoint lives inside it. A
+  # test_dataset mounted while the parent is not would be covered by mounting
+  # the parent, and its content never seen, so that state is not the baseline.
+  root_mounted="$(zfs get -H -o value mounted "$root" 2>/dev/null)" || return 1
+  child_mounted="$(zfs get -H -o value mounted "$child" 2>/dev/null)" || return 1
+  [ "$root_mounted" = "yes" ] || [ "$child_mounted" != "yes" ] || return 1
+  mount_native_zfs_test_dataset "$root" || return 1
+  root_mp="$(native_zfs_test_dataset_mountpoint "$root")" || return 1
+  if [ "$child_mounted" != "yes" ] && [ -e "$root_mp/test_dataset" ]; then
+    entries="$(list_directory_entries "$root_mp/test_dataset")" || return 1
+    [ -z "$entries" ] || return 1
+  fi
+  mount_native_zfs_test_dataset "$child" || return 1
+  child_mp="$(native_zfs_test_dataset_mountpoint "$child")" || return 1
+
+  # test_dataset must be mounted at the `test_dataset` entry of the parent's
+  # mountpoint; anything else there is data in the parent.
+  [ "$child_mp" = "$root_mp/test_dataset" ] || return 1
+  entries="$(list_directory_entries "$root_mp")" || return 1
+  [ "$entries" = "test_dataset" ] || return 1
+  entries="$(list_directory_entries "$child_mp")" || return 1
+  [ -z "$entries" ] || return 1
+}
+
+# The native-dataset step of cleanup-test-filesystems.sh. Returns 0 when the
+# tree is gone or is the empty baseline, 1 when residue is left.
+#
+# WHY THE EMPTY BASELINE IS KEPT
+#   create-test-filesystems.sh reuses an existing tree, so destroying one that
+#   is exactly <root> + <root>/test_dataset with nothing in it gains nothing.
+#   Destroying it can fail for reasons this cleanup cannot fix: another mount
+#   namespace that copied the tree's mounts (a branch view that started before
+#   the host unmounted the tree, in issues/2026-11-23-a-branch-view-captures-
+#   the-zfs-test-trees-mounts-and-the-exact-cleanup-then-refuses-an-empty-test-
+#   tree-it-cannot-destroy.org) answers every `zfs destroy` EBUSY, and that
+#   failed the clean restart of every worktree on the host while there was
+#   nothing to clean.
+#
+#   Everything that is not provably the baseline -- extra datasets, snapshots,
+#   any file, a failed inspection -- goes through destroy_zfs_test_tree_exact as
+#   before and still fails the cleanup when that destroy fails. The check never
+#   widens: it looks only under the configured <root>.
+cleanup_native_zfs_test_tree_exact() {
+  local root="$1"
+
+  case "$root" in
+  "" | *@*)
+    echo "WARNING: refusing invalid native ZFS test cleanup root: $root" >&2
+    return 1
+    ;;
+  esac
+
+  if native_zfs_test_tree_is_empty_baseline "$root"; then
+    echo "Reusing the empty ZFS test tree $root; create-test-filesystems reuses it."
+    return 0
+  fi
+  destroy_zfs_test_tree_exact "$root"
 }
 
 cleanup_legacy_zfs_workspace_pairs_exact() {

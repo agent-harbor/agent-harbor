@@ -10,39 +10,29 @@
 # signed with RSA keys for package authenticity verification.
 #
 # =============================================================================
-# PACKAGE MODEL (Nix Bundler Approach)
+# PACKAGE MODEL (nFPM packages; specs/Packaging.md § Linux Packaging)
 # =============================================================================
 #
-# Agent Harbor uses NixOS bundlers to create self-contained .apk packages.
-# Each package bundles ALL dependencies from the Nix store, making them
-# fully portable across Linux distributions without requiring system packages.
+# The repository serves the release's nFPM packages, each declaring its
+# Alpine dependencies (depends):
 #
-# This differs from traditional Alpine packaging where packages declare
-# dependencies (e.g., "depends: fuse3") that must be installed separately.
-# With Nix bundlers, fuse3 and all other dependencies are bundled INTO
-# the package itself.
+#   Package                | Contents
+#   -----------------------|---------------------------------------------------
+#   agent-harbor           | The one Agent Harbor package: ah, oq, the snapshot
+#                          | daemon, llm-api-proxy, ah-lib and the Electron app.
+#                          | Depends on the two below at its own version.
+#   agent-harbor-fs        | AgentHarborFS (agentharborfs-fuse, -daemon, shim)
+#   agent-harbor-ai-tools  | codex, codex-acp, claude-code-acp
 #
-# Available Packages:
+#   The .apk declares no GUI library: the bundled Electron is a glibc build
+#   and does not run on musl. The CLI core works; the desktop app and browser
+#   automation are not supported on Alpine.
 #
-#   Package                | Description                              | Contents
-#   -----------------------|------------------------------------------|----------------------------------
-#   agent-harbor-fs        | FUSE filesystem host only                | agentharborfs-fuse binary (self-contained)
-#   agent-harbor-cli       | CLI tools                                | ah, ah-fs-snapshots-daemon
-#   agent-harbor-ai-tools  | AI coding agents (M20)                   | codex, codex-acp, claude-code-acp
-#   agent-harbor           | Full suite (combined package)            | Everything from fs + cli + ai-tools
-#   agent-harbor-gui       | Desktop GUI (Electron, separate build)   | Electron app with bundled Chromium
-#
-# Installation Recommendations:
-#
-#   - Just filesystem operations: Install agent-harbor-fs
-#   - CLI tools for development: Install agent-harbor-cli
-#   - AI coding assistants only: Install agent-harbor-ai-tools
-#   - Complete CLI suite: Install agent-harbor (includes ai-tools)
-#   - Desktop GUI: Install agent-harbor-gui (works standalone or with CLI)
-#
-# Note: Unlike traditional meta packages (empty packages with just depends),
-# the agent-harbor package is a COMBINED package that physically includes
-# all binaries. This is because Nix bundlers create self-contained archives.
+# The CLI-only agent-harbor-cli (up to v0.6.17) is retired, and electron-builder
+# builds no Linux package besides the AppImage (BPP-M2p, PKG-AREQ10): the
+# release's scripts/check-repo-package-names.py refuses an input that holds a
+# package no packaging/nfpm/*.yaml declares, or two files of one name, version
+# and architecture, before this script runs.
 #
 # =============================================================================
 #
@@ -529,41 +519,26 @@ apk add agent-harbor
 
 ## Available Packages
 
-Agent Harbor uses Nix bundlers to create fully self-contained packages. Each package
-bundles ALL dependencies internally (including fuse3, musl, etc.), making them
-portable across Alpine Linux versions without requiring system packages.
+| Package | Contents | Use Case |
+|---------|----------|----------|
+| `agent-harbor` | `ah`, `oq`, the snapshot daemon, ah-lib and the desktop app | Agent Harbor: the package to install |
+| `agent-harbor-fs` | AgentHarborFS (`agentharborfs-fuse`, `agentharborfs-daemon`) | Installed with `agent-harbor`; alone for filesystem mounts only |
+| `agent-harbor-ai-tools` | `codex`, `codex-acp`, `claude-code-acp` | Installed with `agent-harbor` |
 
-### CLI Packages
+`agent-harbor` installs the other two at its own version. The CLI-only `agent-harbor-cli` of
+v0.6.17 and earlier is retired.
 
-| Package | Description | Use Case |
-|---------|-------------|----------|
-| `agent-harbor-fs` | FUSE filesystem host only | Minimal install for just the filesystem |
-| `agent-harbor-cli` | CLI tools (ah, ah-fs-snapshots-daemon, sandbox-tools) | Development and automation |
-| `agent-harbor` | Complete CLI suite (combined) | Recommended for most users |
-
-### GUI Packages
-
-| Package | Description | Use Case |
-|---------|-------------|----------|
-| `agent-harbor-gui` | Desktop application (Electron) | GUI users, works standalone or with CLI |
-
-> **Note:** Unlike traditional Alpine packages, these do NOT have inter-package
-> dependencies. Each package is self-contained and can be installed independently.
+The `.apk` carries the CLI core. The desktop app and browser automation need glibc and are not
+supported on Alpine.
 
 ### Install Options
 
 ```bash
-# Complete CLI suite (recommended for most users)
+# Agent Harbor (recommended)
 apk add agent-harbor
 
-# Just CLI tools
-apk add agent-harbor-cli
-
-# Just FUSE filesystem host
+# AgentHarborFS alone
 apk add agent-harbor-fs
-
-# Desktop GUI application
-apk add agent-harbor-gui
 ```
 
 ## Supported Versions

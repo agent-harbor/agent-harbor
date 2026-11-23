@@ -65,6 +65,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent / "lib"))
 from nfpm_packages import (PACKAGERS, ROOT, Container, build, expand, files, keep_only_own_depends,  # noqa: E402
                            pkginfo, require_tools, run, stage)
+from check_nfpm_packages import ELECTRON_LIBRARIES  # noqa: E402  (nfpm_packages puts scripts/ on the path)
 
 FULL, FS, AI_TOOLS, CLI, GUI = "agent-harbor", "agent-harbor-fs", "agent-harbor-ai-tools", "agent-harbor-cli", \
     "agent-harbor-gui"
@@ -88,27 +89,13 @@ EXPECTED = {
     },
 }
 
-# The NEEDED entries of the bundled Electron executable (`readelf -d` of the
-# v0.6.17 opt/agent-harbor/electron/agent-harbor-gui), less glibc's own and
-# the libraries Electron bundles beside itself. Each is a hard dependency:
-# the RPM as the soname capability, the others under the package that ships
-# it (Debian with its t64 alternative).
-NEEDED = {
-    "libglib-2.0.so.0": ("libglib2.0-0", "glib2"), "libgobject-2.0.so.0": ("libglib2.0-0", "glib2"),
-    "libgio-2.0.so.0": ("libglib2.0-0", "glib2"), "libnss3.so": ("libnss3", "nss"),
-    "libnssutil3.so": ("libnss3", "nss"), "libsmime3.so": ("libnss3", "nss"), "libnspr4.so": ("libnspr4", "nspr"),
-    "libdbus-1.so.3": ("libdbus-1-3", "dbus"), "libatk-1.0.so.0": ("libatk1.0-0", "at-spi2-core"),
-    "libatk-bridge-2.0.so.0": ("libatk-bridge2.0-0", "at-spi2-core"),
-    "libatspi.so.0": ("libatspi2.0-0", "at-spi2-core"), "libcups.so.2": ("libcups2", "libcups"),
-    "libdrm.so.2": ("libdrm2", "libdrm"), "libgbm.so.1": ("libgbm1", "mesa"),
-    "libgtk-3.so.0": ("libgtk-3-0", "gtk3"), "libpango-1.0.so.0": ("libpango-1.0-0", "pango"),
-    "libcairo.so.2": ("libcairo2", "cairo"), "libX11.so.6": ("libx11-6", "libx11"),
-    "libXcomposite.so.1": ("libxcomposite1", "libxcomposite"), "libXdamage.so.1": ("libxdamage1", "libxdamage"),
-    "libXext.so.6": ("libxext6", "libxext"), "libXfixes.so.3": ("libxfixes3", "libxfixes"),
-    "libXrandr.so.2": ("libxrandr2", "libxrandr"), "libxcb.so.1": ("libxcb1", "libxcb"),
-    "libxkbcommon.so.0": ("libxkbcommon0", "libxkbcommon"), "libexpat.so.1": ("libexpat1", "expat"),
-    "libudev.so.1": ("libudev1", "systemd-libs"), "libasound.so.2": ("libasound2", "alsa-lib"),
-}
+# The NEEDED entries of the bundled Electron executable, less glibc's own and
+# the libraries Electron bundles beside itself, with the Debian and Arch
+# package of each: scripts/check_nfpm_packages.py's table, which the release
+# also checks against the executable it ships (--electron-libraries). Each is
+# a hard dependency: the RPM as the soname capability, the others under the
+# package that ships it (Debian with its t64 alternative).
+NEEDED = ELECTRON_LIBRARIES
 # The soft tier (specs/Packaging.md § System Dependencies), by format; on Arch
 # the desktop-automation stack, nodejs and chromium are hard instead.
 DESKTOP_STACK = {

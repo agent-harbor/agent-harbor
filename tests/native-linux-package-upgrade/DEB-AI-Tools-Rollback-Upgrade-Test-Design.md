@@ -11,7 +11,7 @@ cspell:words dpkg prereqs
 
 This proof is the DEB/apt package-manager rollback slice for the
 `agent-harbor-ai-tools` split package. It builds real `agent-harbor-fs`,
-`agent-harbor-cli`, and `agent-harbor-ai-tools` DEB packages for versions N and
+`agent-harbor-ai-tools`, and `agent-harbor` DEB packages for versions N and
 N+1 with the production nFPM manifests, production package lifecycle scripts,
 the production stable launcher, real portable Nix binaries for the core
 payload, and deterministic AI-tool payload fixtures.
@@ -25,21 +25,23 @@ No production package script is replaced by the test.
 The package source payload for each DEB is staged under
 `/usr/lib/agent-harbor/pkg/<version>/`; stable launchers are installed under
 `/usr/bin`. `agent-harbor-fs` provides `agentharborfs-fuse` and has no activation
-postinstall hook. `agent-harbor-cli` depends on `agent-harbor-fs`, provides
-`bin/ah`, and its postinstall can call `ah daemon activate-installed-version`.
+postinstall hook. `agent-harbor` depends on `agent-harbor-fs` and
+`agent-harbor-ai-tools` of its own version (BPP-M2p), provides `bin/ah`, and
+its postinstall can call `ah daemon activate-installed-version`.
 `agent-harbor-ai-tools` provides `codex`, `codex-acp`, `claude-code-acp`, and
-the `claude-code-acp` support tree, but it does not hard-depend on
-`agent-harbor-cli`.
+the `claude-code-acp` support tree, but it does not depend on `agent-harbor`.
+dpkg configures a dependency first when it can, but a faulted upgrade and its
+repair can leave either package configured first.
 
 That split makes configure order observable rather than assumed:
 
-- If `agent-harbor-cli` configures before `agent-harbor-ai-tools`, activation
+- If `agent-harbor` configures before `agent-harbor-ai-tools`, activation
   can publish or attempt to publish a managed root that initially contains only
   the core payload. A later AI-tools configure must merge missing tool files
   into the same managed root.
-- If `agent-harbor-ai-tools` configures before `agent-harbor-cli`, the shared
+- If `agent-harbor-ai-tools` configures before `agent-harbor`, the shared
   postinstall stages or merges tool files, sees no executable `bin/ah`, and
-  exits successfully without activation. A later CLI configure merges core
+  exits successfully without activation. A later `agent-harbor` configure merges core
   files and activates the combined root.
 - During the faulted upgrade, DEB may leave one or more packages unpacked or
   half-configured after the CLI postinstall fails. The proof records the actual
@@ -162,3 +164,19 @@ semantics, AppImage, Incus or VM restore behavior, macOS, Windows, real
 third-party adapter package-manager sessions, broader package-manager/container
 or VM rollback coverage, release-gate coverage for AI-tools post-takeover
 publication failure, or full release gates.
+
+## The Package Set
+
+Since BPP-M2p (`specs/Packaging.md` § Package Hierarchy, PKG-AREQ10) the
+package that carries `ah` and its activation is `agent-harbor`, which depends
+on `agent-harbor-fs` and `agent-harbor-ai-tools` of its own version; the
+retired CLI-only package this proof installed before is no longer built. The
+runner expands each production nFPM config with `nfpm-package-set.py`. The
+`ah`, snapshot daemon, AgentHarborFS and proxy binaries are the real portable
+builds. Every other payload is a stand-in: Appium, `oq`, the AI tools (unless
+this proof stages its own versioned AI-tools payloads), and a stub Electron app
+that nothing in the guest starts. Every dependency on a distribution package
+except `tmux` and `fuse3` is left out, so the guest needs nothing the prepared
+base images do not carry. The Electron libraries and the desktop stack are
+checked by `tests/nfpm_package_relations_test.py` and the release's repository
+installs, not here.

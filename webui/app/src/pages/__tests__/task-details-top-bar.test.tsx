@@ -38,6 +38,7 @@ import { TaskDetailsPageView } from '../task-details/TaskDetailsPageView';
 import type { TaskDetailsServices } from '../task-details/services';
 import { recordedTaskDetailsFixture } from '../../stories/pages/recorded-task-details';
 import { CODEX_ALL_EVENTS } from '../../stories/fixtures/recorded';
+import { TopBarLayoutProvider, type TopBarLayout } from '../../contexts/TopBarLayoutContext';
 
 beforeEach(() => {
   vi.stubGlobal(
@@ -57,6 +58,7 @@ afterEach(() => {
 function renderPage(
   fixture: TaskDetailsFixture = defaultTaskDetailsFixture(),
   tweak: (services: TaskDetailsServices) => void = () => undefined,
+  layout: TopBarLayout = 'classic',
 ) {
   const navigated: string[] = [];
   const services = createMockTaskDetailsServices(fixture, navigated);
@@ -66,19 +68,21 @@ function renderPage(
   let vm: TaskDetailsPageVM | undefined;
   render(() => (
     <StorybookProviders>
-      <MemoryRouter history={history}>
-        <Route
-          path="/tasks/:id"
-          component={() => {
-            vm = createTaskDetailsPageVM(services);
-            return (
-              <Suspense fallback={<p data-testid="loading">loading</p>}>
-                <TaskDetailsPageView vm={vm} />
-              </Suspense>
-            );
-          }}
-        />
-      </MemoryRouter>
+      <TopBarLayoutProvider layout={layout}>
+        <MemoryRouter history={history}>
+          <Route
+            path="/tasks/:id"
+            component={() => {
+              vm = createTaskDetailsPageVM(services);
+              return (
+                <Suspense fallback={<p data-testid="loading">loading</p>}>
+                  <TaskDetailsPageView vm={vm} />
+                </Suspense>
+              );
+            }}
+          />
+        </MemoryRouter>
+      </TopBarLayoutProvider>
     </StorybookProviders>
   ));
   return { navigated, history, vm: () => vm! };
@@ -103,8 +107,10 @@ describe('the task details top bar', () => {
     const trigger = within(switcher).getByTestId('workspace-switcher-trigger');
     expect(trigger.textContent).toContain('agent-harbor');
     fireEvent.click(trigger);
-    const list = within(switcher).getByRole('listbox', { name: 'Select workspace' });
-    expect(within(list).getAllByRole('option')).toHaveLength(3);
+    // A dialog holding a list of workspace rows (each a button beside its index counters).
+    const list = within(switcher).getByRole('dialog', { name: 'Select workspace' });
+    const rows = within(list).getByRole('list', { name: 'Workspaces' });
+    expect(within(rows).getAllByRole('listitem')).toHaveLength(3);
     fireEvent.click(within(list).getByText('Open Source'));
     expect(trigger.textContent).toContain('Open Source');
     // The services' template picker offers Create Workspace.
@@ -142,6 +148,41 @@ describe('the task details top bar', () => {
     fireEvent.click(progress);
     const viewer = await screen.findByTestId('task-progress-viewer');
     expect(viewer.textContent).toContain('Refresh tokens with rotation');
+  });
+
+  it('in the workspace-counts layout, shows the workspace counts in its crumb and the title before the ring and the priority (TOP-60, TOP-63)', async () => {
+    renderPage(defaultTaskDetailsFixture(), undefined, 'workspace-counts');
+    const header = await screen.findByTestId('task-details-header');
+    const crumbs = within(header).getByTestId('task-details-header-crumbs');
+    const switcher = within(crumbs).getByTestId('workspace-switcher');
+    // The current workspace's live issues and outstanding AREQs, links to the browse pages.
+    const counters = within(switcher).getByTestId('workspace-crumb-counters');
+    const issues = await within(counters).findByRole('link', { name: /live issues$/ });
+    expect(issues.getAttribute('href')).toBe('/workspaces/ws-agent-harbor/issues');
+    expect(
+      within(counters)
+        .getByRole('link', { name: /outstanding AREQs$/ })
+        .getAttribute('href'),
+    ).toBe('/workspaces/ws-agent-harbor/areqs');
+    expect(screen.queryByTestId('workspace-switcher-popup')).toBeNull();
+    // Title › ring › priority, all after the workspace crumb.
+    const title = within(crumbs).getByTestId('session-breadcrumbs');
+    const progress = await within(header).findByTestId('breadcrumb-progress');
+    const light = within(header).getByTestId('priority-light');
+    const after = (a: Node, b: Node) =>
+      Boolean(a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING);
+    expect(after(switcher, title)).toBe(true);
+    expect(after(title, progress)).toBe(true);
+    expect(after(progress, light)).toBe(true);
+    // The live agents and the icons still follow.
+    expect(after(light, within(header).getByTestId('breadcrumb-actions-divider'))).toBe(true);
+  });
+
+  it('in the classic layout, the crumb shows no counters', async () => {
+    renderPage();
+    const header = await screen.findByTestId('task-details-header');
+    await within(header).findByTestId('breadcrumb-progress');
+    expect(within(header).queryByTestId('workspace-crumb-counters')).toBeNull();
   });
 
   it("opens the pie's popup under the pie, with the branch and a copy button, not the title", async () => {
@@ -384,9 +425,12 @@ describe('the April chat-style activity feed (specs/WebUI-PRD.md, restored 2026-
       expect(found).toBeTruthy();
       return found!;
     });
-    // The byte labels on the pipes: 1.2K out of cat, 186 out of grep.
-    expect(pipeline.querySelector('[title="1240 bytes"]')).toBeTruthy();
-    expect(pipeline.querySelector('[title="186 bytes"]')).toBeTruthy();
+    // The byte counters on the pipes (inlay hints): 1,240 bytes out of cat,
+    // 186 out of grep; the tooltip leads with the exact count.
+    const pipeTitle = (i: number) =>
+      pipeline.querySelector(`[data-pipe-bytes="${i}"]`)?.getAttribute('title') ?? '';
+    expect(pipeTitle(0)).toMatch(/^1,240 bytes\b/);
+    expect(pipeTitle(1)).toMatch(/^186 bytes\b/);
   });
 });
 
@@ -400,7 +444,7 @@ describe("the instructions card's bottom row (operator, 2026-11-19)", () => {
         within(tabs)
           .getAllByRole('tab')
           .map(tab => tab.textContent?.trim()),
-      ).toEqual(['GUI', 'TUI', 'RAW LLM']),
+      ).toEqual(['GUI', 'TUI', 'LLM']),
     );
     const center = within(row).getByTestId('instructions-center');
     // The TUI session viewer's order: model · spend · context · halts
@@ -1029,7 +1073,37 @@ describe('the Terminal view download', () => {
   });
 });
 
-describe('the RAW LLM view (TDP-AREQ24)', () => {
+describe('the verbosity menu on the GUI choice (AFP-AREQ4)', () => {
+  it('sits in the view switch beside GUI, cycles with Alt+V and leaves GUI switching views', async () => {
+    renderPage(recordedTaskDetailsFixture(CODEX_ALL_EVENTS, 'terminal'));
+    const tabs = await screen.findByTestId('center-view-tabs');
+    const glyph = within(tabs).getByTestId('activity-verbosity');
+    // No separate control after the switch.
+    expect(screen.queryByTestId('activity-verbosity-select')).toBeNull();
+    expect(screen.getAllByTestId('activity-verbosity')).toHaveLength(1);
+    // The glyph opens the menu without switching views.
+    fireEvent.click(glyph);
+    expect(screen.getByTestId('center-view-tab-terminal').getAttribute('aria-selected')).toBe(
+      'true',
+    );
+    // Choosing a level from the TUI switches to GUI.
+    fireEvent.click(screen.getByTestId('activity-verbosity-level-2'));
+    await waitFor(() =>
+      expect(screen.getByTestId('center-view-tab-activity').getAttribute('aria-selected')).toBe(
+        'true',
+      ),
+    );
+    expect(glyph.getAttribute('data-level')).toBe('2');
+    fireEvent.keyDown(document.body, { key: 'v', code: 'KeyV', altKey: true });
+    await waitFor(() => expect(glyph.getAttribute('data-level')).toBe('3'));
+    // GUI itself switches views and opens no menu.
+    fireEvent.click(screen.getByTestId('center-view-tab-terminal'));
+    fireEvent.click(screen.getByTestId('center-view-tab-activity'));
+    expect(screen.queryByTestId('activity-verbosity-menu')).toBeNull();
+  });
+});
+
+describe('the LLM view (TDP-AREQ24)', () => {
   it('shows the session traffic in the centre column and collapses the card', async () => {
     renderPage(recordedTaskDetailsFixture(CODEX_ALL_EVENTS, 'activity'));
     const tab = await screen.findByTestId('center-view-tab-raw-llm');
@@ -1049,5 +1123,39 @@ describe('the RAW LLM view (TDP-AREQ24)', () => {
     fireEvent.click(screen.getByTestId('center-view-tab-activity'));
     await waitFor(() => expect(center.hasAttribute('inert')).toBe(true));
     expect(screen.getByTestId('instructions-card-host').hasAttribute('data-collapsed')).toBe(false);
+  });
+  it('selects a clicked row and steps with the detail header arrows (S2, S4)', async () => {
+    renderPage(recordedTaskDetailsFixture(CODEX_ALL_EVENTS, 'activity'));
+    const tab = await screen.findByTestId('center-view-tab-raw-llm');
+    await waitFor(() => expect(tab.getAttribute('role')).toBe('tab'));
+    fireEvent.click(tab);
+    const center = await screen.findByTestId('center-view-raw-llm');
+    await waitFor(() =>
+      expect(within(center).queryAllByTestId('llm-traffic-row').length).toBeGreaterThan(2),
+    );
+    const selected = () =>
+      within(center)
+        .getAllByTestId('llm-traffic-row')
+        .find(row => row.getAttribute('aria-selected') === 'true')
+        ?.getAttribute('data-exchange-id');
+    const rows = within(center).getAllByTestId('llm-traffic-row');
+    // The newest is selected; a click on the first row's model cell selects
+    // it (the page keeps the selection in its URL).
+    const second = rows[0]!.getAttribute('data-exchange-id');
+    expect(selected()).not.toBe(second);
+    fireEvent.click(within(rows[0]!).getByTestId('llm-traffic-row-model'));
+    await waitFor(() => expect(selected()).toBe(second));
+    const header = await within(center).findByTestId('detail-header');
+    await waitFor(() =>
+      expect(header.textContent).toContain(`#${rows[0]!.textContent?.match(/^\d+/)?.[0]}`),
+    );
+    // The first exchange of its thread: ◀ disabled, ▶ steps on.
+    const next = within(center).getByTestId('detail-next');
+    expect(within(center).getByTestId('detail-previous').hasAttribute('disabled')).toBe(true);
+    expect(next.hasAttribute('disabled')).toBe(false);
+    fireEvent.click(next);
+    await waitFor(() => expect(selected()).not.toBe(second));
+    fireEvent.click(within(center).getByTestId('detail-previous'));
+    await waitFor(() => expect(selected()).toBe(second));
   });
 });

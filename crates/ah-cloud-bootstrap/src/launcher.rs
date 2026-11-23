@@ -5,8 +5,8 @@
 //! (`specs/One-Click-Cloud-Launchers.md` § Provider-Specific 1-Click Launchers
 //! and § First-boot UserData).
 //!
-//! The launcher templates under `packaging/cloud-launchers/` (CloudFormation,
-//! Deployment Manager, Terraform) each embed a cloud-config document. This
+//! The launcher templates under `packaging/cloud-launchers/`
+//! (CloudFormation, ARM, Terraform) each embed a cloud-config document. This
 //! module is the reference those embedded documents are checked against: it
 //! renders the same document from typed [`LauncherParams`], enforces the
 //! platform's UserData ceiling and rejects values that could inject lines into

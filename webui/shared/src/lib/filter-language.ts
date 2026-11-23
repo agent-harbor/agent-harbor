@@ -200,7 +200,7 @@ export interface FilterLanguageSpec {
 }
 
 // =============================================================================
-// Numeric comparisons (an extension of the language, 2026-11-19: the RAW LLM
+// Numeric comparisons (an extension of the language, 2026-11-19: the LLM
 // view's `prompt:`, `dur:`, `cost:` and `size:` keys)
 // =============================================================================
 

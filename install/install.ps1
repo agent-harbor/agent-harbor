@@ -676,14 +676,20 @@ $AhInstallerDefinitions = {
     # on any mismatch. The checksum comes first: it proves the file is the
     # one published; the signature proves who built it.
     function Get-AhVerifiedFile {
-        param($Ctx, [string] $Uri, [string] $FileName, [string] $Sha256, [string] $Organization, [string] $IdentityEku, [switch] $NoEkuCheck)
+        # $FailureHint, when given, ends the message of a failed download.
+        param($Ctx, [string] $Uri, [string] $FileName, [string] $Sha256, [string] $Organization, [string] $IdentityEku, [switch] $NoEkuCheck, [string] $FailureHint)
         if ($null -eq $Ctx.TempDir) { $Ctx.TempDir = New-AhTempDirectory }
         $path = Join-Path $Ctx.TempDir $FileName
         Write-AhCommand -Ctx $Ctx -Command "Invoke-WebRequest -UseBasicParsing -Uri $Uri -OutFile $path"
         try {
             Invoke-AhRequest -Uri $Uri -OutFile $path
         } catch {
-            Stop-AhInstall -Code 1 -Message "$Uri could not be downloaded (HTTP $(Get-AhHttpStatus $_)). Nothing was installed."
+            # No HTTP status means no answer at all (DNS, TCP, TLS): say so,
+            # with the transport's own reason, instead of "HTTP 0".
+            $status = Get-AhHttpStatus $_
+            $why = if ($status -gt 0) { "HTTP $status" } else { "the server could not be reached: $($_.Exception.Message)" }
+            $hint = if ($FailureHint) { " $FailureHint" } else { '' }
+            Stop-AhInstall -Code 1 -Message "$Uri could not be downloaded ($why). Nothing was installed.$hint"
         }
         $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $path).Hash.ToLowerInvariant()
         if ($actual -cne $Sha256) {
@@ -725,7 +731,11 @@ $AhInstallerDefinitions = {
             Write-AhMessage -Ctx $Ctx -Level warn -Text 'There is no terminal to ask on, so WinFsp is not installed. Run the installer with -Yes to install it.'
         }
         if (-not $install) { $Ctx.WinFspMissing = $true; return }
-        $msi = Get-AhVerifiedFile -Ctx $Ctx -Uri $AhWinFspUrl -FileName $file -Sha256 $AhWinFspSha256 -Organization $AhWinFspOrganization -NoEkuCheck
+        # R3 (a), Approved by Zahary Karadjov, 2026-11-23: a WinFsp download
+        # that fails, like one that fails its checks, stops with exit status 1
+        # before anything is installed (specs/Packaging.md, Windows Install
+        # Script step 5), rather than leaving Agent Harbor without its driver.
+        $msi = Get-AhVerifiedFile -Ctx $Ctx -Uri $AhWinFspUrl -FileName $file -Sha256 $AhWinFspSha256 -Organization $AhWinFspOrganization -NoEkuCheck -FailureHint 'Run the installer again, or install WinFsp from https://winfsp.dev/ first.'
         $log = Join-Path $Ctx.LogDir "$($Ctx.Stamp)-winfsp-msiexec.log"
         $Ctx.MsiLogs.Add($log)
         $msiArgs = Format-AhMsiexecArguments -Msi $msi -Log $log
