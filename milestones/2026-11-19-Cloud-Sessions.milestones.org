@@ -5,6 +5,7 @@
   :last_updated: 2026-11-23
   :current_milestone: CLD-M1
   :manager: @cloud-mgr
+  :next_steps: CLD-M2: registry store and hub routes, then ah cloud list/status/log/send; replace the hand-made fixtures with scrubbed captures once cloud-mgr names the read-only account.
   :executive_summary: Agent Harbor runs, watches and lands batches of Claude Code cloud sessions on any account without the operator: a session registry with fixed states, a preflight per account, vault-held full logins, a launcher with a depletion policy, and landing from a fleet host.
   :END:
 
@@ -44,10 +45,10 @@
 *** Verification
     - test_name: full_login_from_vault_runs_cloud_api
       description: a vault-held login materialised into a per-account config dir lists sessions with HTTP 200 and no operator step
-      status: planned
+      status: pending
     - test_name: expired_session_relogs_through_email_channel
       description: hermetic mock of the login mail; the live run is an operator-observed step
-      status: planned
+      status: pending
 
 ** CLD-M2: Cloud API client, registry, `list` / `status` / `log` / `send`
    :PROPERTIES:
@@ -65,25 +66,25 @@
 *** Verification
     - test_name: state_mapping_table
       description: every observed worker_status and rate_limit_event combination maps to exactly one state; unknown maps to unknown
-      status: planned
+      status: passing
     - test_name: events_cursor_roundtrip
       description: pagination over a fixture returns every event once, in order
-      status: planned
+      status: passing
     - test_name: client_refuses_expired_token_without_refresh
       description: an expired credentials file fails with login_expired before any request; a 401 maps to login_expired; the token never appears in errors or Debug output
-      status: planned
+      status: passing
     - test_name: send_posts_one_user_event
       description: the POST body is the binary-verified user payload with a fresh uuid; sequence_num and duplicate are returned; an archived session is refused without a request
-      status: planned
+      status: passing
     - test_name: registry_merge_rules
       description: launch facts are set once, observed facts follow (last_event_seq, observed_at_ms), branches are unioned; the hub and the local store apply the same rule
-      status: planned
+      status: pending
     - test_name: registry_falls_back_to_local_when_hub_unreachable
       description: list --registry answers from the local table marked view local, and the unshared record is sent at the next contact
-      status: planned
+      status: pending
     - test_name: cloud_cli_json_outputs
       description: ah cloud list, status, log and send against the fixture server print the documented JSON and exit codes
-      status: planned
+      status: pending
 
 ** CLD-M3: Preflight, launcher, depletion policy
    :PROPERTIES:
@@ -99,8 +100,10 @@
 *** Verification
     - test_name: preflight_catches_missing_github_connection
       description: a mock account without the GitHub connection fails the named check
+      status: pending
     - test_name: depletion_policy_table
       description: chosen account for fixed utilization and reset inputs
+      status: pending
 
 ** CLD-M4: Events and waiting states
    :PROPERTIES:
@@ -114,7 +117,11 @@
 
 *** Verification
     - test_name: waiting_approval_reaches_fleet_attention
+      description: a session entering waiting-approval is published to fleet-attention with its pending command (CLD-AREQ4, CLD-AREQ11)
+      status: pending
     - test_name: limit_followup_after_reset
+      description: a waiting-limit session gets the follow-up message only after its reset time has passed (CLD-AREQ11)
+      status: pending
 
 ** CLD-M5: Land and multi-repo
    :PROPERTIES:
@@ -127,4 +134,8 @@
 
 *** Verification
     - test_name: land_never_forces_or_skips_hooks
+      description: ah cloud land pushes without force and runs the repository's pre-push gates (CLD-AREQ9)
+      status: pending
     - test_name: land_applies_patch_bundle_on_fleet_host
+      description: a session's patch bundle is applied and landed from a fleet host checkout (CLD-AREQ8, CLD-AREQ9)
+      status: pending
