@@ -459,6 +459,19 @@ Configuration keys (re-read on every scheduler tick):
 
 **Subsystem Config Type**: `AccountLimitsConfig`
 
+### 6b-cloud. Cloud-Session Registry (ah-config-types, ah-cli crates)
+
+**Primary Crate**: `ah-config-types` (`cloud::CloudConfig`); read by `ah-cli`'s
+`cloud::registry` (`configured_registry_server`)
+
+- `cloud.registry-server` (string, default empty) - The `[servers.<name>]` whose cloud-session
+  registry (`/api/v1/cloud-sessions`) this device shares its records with; empty is local only.
+  User configuration only; a catalog name, never a URL
+  - **Sources**: Configuration.md §"`[cloud]` Section", 3rd-Party-Agents/Claude-Code-Web.md
+    §"Registry (CLD-AREQ1)"
+
+**Subsystem Config Type**: `CloudConfig`
+
 ### 6c. Breakage Reports (ah-config-types, ah-breakage-report crates)
 
 **Primary Crate**: `ah-config-types` (`BreakageReportsConfig`, `resolve_breakage_reports`);

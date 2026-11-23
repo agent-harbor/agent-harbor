@@ -715,6 +715,12 @@ const WORKFLOW_NODE_INSTANCES_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE
 ///   `20261115000100_account_standings`, milestone ASC2), served under the
 ///   same `/api/v1/account-limits` routes.
 ///
+/// The cloud-session registry (Claude-Code-Web.md § Registry, CLD-AREQ1;
+/// migration `20261123000100_cloud_sessions`), served under
+/// `/api/v1/cloud-sessions` by the open server only:
+///
+/// * `cloud_sessions`: one record per Claude Code for web session.
+///
 /// Learned prompt-cache lifetime samples (Inbox-Prioritization.md "Sources, in
 /// order of precedence"; migration `20261024000600_cache_gap_samples`), which
 /// the cache-warmth tracker persists in the local daemon and on the open
@@ -811,7 +817,7 @@ const WORKFLOW_NODE_INSTANCES_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE
 ///
 /// The real-hosted boot posture check in
 /// `crates/ah-rest-server/src/dependencies.rs` asserts the same posture.
-const UNSERVED_TENANT_TABLES: [&str; 39] = [
+const UNSERVED_TENANT_TABLES: [&str; 40] = [
     "agents",
     "runtimes",
     "operations",
@@ -834,6 +840,7 @@ const UNSERVED_TENANT_TABLES: [&str; 39] = [
     "account_limit_device_rosters",
     "account_limit_device_status",
     "account_standings",
+    "cloud_sessions",
     "cache_gap_samples",
     "direct_sessions",
     "direct_session_deletions",

@@ -224,11 +224,13 @@ const BADGE_SERVICE_POOL_CONNECTIONS: u32 = 4;
 /// server keeps (a multi-tenant one answers `404` on every proposal route),
 /// and the persisted per-session wait state
 /// (`20261120000200_session_wait_state`), which only a single-user server
-/// keeps. The feed log itself has hosted
+/// keeps, and the cloud-session registry
+/// (`20261123000100_cloud_sessions`), whose routes the open server alone
+/// mounts. The feed log itself has hosted
 /// writers ([`validate_real_hosted_workspace_feed_events_posture`]), and the
 /// commit sweep's repository baselines and branch tips are the background
 /// login's ([`validate_real_hosted_workspace_feed_sweep_posture`]).
-const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 39] = [
+const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 40] = [
     "agents",
     "runtimes",
     "operations",
@@ -251,6 +253,7 @@ const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 39] = [
     "account_limit_device_rosters",
     "account_limit_device_status",
     "account_standings",
+    "cloud_sessions",
     "cache_gap_samples",
     "direct_sessions",
     "direct_session_deletions",

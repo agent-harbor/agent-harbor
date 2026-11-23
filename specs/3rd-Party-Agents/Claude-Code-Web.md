@@ -157,16 +157,22 @@ An `unknown` state is recorded with its cause. Raising the fleet-attention item 
   - `GET /api/v1/cloud-sessions/{id}` returns one record.
   - `POST /api/v1/cloud-sessions` takes a batch of records, at most 500. It merges them and returns the merged records.
 
-  The routes use the server's normal authentication.
+  The routes use the server's normal tenant authentication (an unauthenticated request gets 401) and are mounted on the open server, like the account standings. A malformed id or an unknown `state` filter is a 400. `POST` merges the whole batch in one transaction and answers the merged record of each posted record, in the order posted.
 
 - **Merge.**
-  - Launch facts (`account`, `batch_id`, `task_key`, `launch_host`, `repo`, `revision`) are set once: a non-empty value is never replaced by an empty one, and never replaced by a different one.
+  - Launch facts (`account`, `batch_id`, `task_key`, `launch_host`, `repo`, `revision`) are set once: an empty value takes the other side's value, and a non-empty value is never replaced by an empty one.
+  - Two different non-empty values of one launch fact are a **conflict**. The merge refuses it and names the session and the field, and nothing is written: the hub answers 400 and refuses the whole batch, and the local store refuses the write. So the result never depends on the order the copies arrive in.
   - Observed facts come from the record with the higher `(last_event_seq, observed_at_ms)`.
   - `branches` is the union of both sides.
+  - With conflicts refused, the merge is commutative, associative and idempotent. The `(last_event_seq, observed_at_ms)` comparison breaks a tie by a fixed order of the remaining observed fields: `state` (in the order CLD-AREQ2 lists them, `unknown` last), `state_detail`, `worker_status`, `status_line`, `title`, `last_event_at_ms`, `created_at_ms`, `url`. A missing `last_event_seq` sorts below any number.
+  - Every field that is neither a launch fact nor `branches` is an observed fact, including `url` and `created_at_ms`. Two records with different session ids are a conflict on `session_id`.
+- **Validation.** Both stores refuse a record whose session id does not match the id pattern or is longer than 128 characters, whose fields exceed their limits (`url` 2048 characters; `title` and `status_line` 500; `state_detail` 2000; launch facts, `worker_status` and each branch 256; at most 100 non-empty branches, sorted and unique), whose text fields are not one line (a control character), whose times or `last_event_seq` are negative, or whose `title`, `status_line`, `state_detail` or `url` contains secret-shaped text. The merged record is validated too: a merge whose `branches` union passes 100 is refused like an invalid record, and nothing is written. The error names the field, never the value.
 - **Reaching the hub.** The hub is the `[servers.<name>]` entry named by `cloud.registry-server`. When the key is empty, the registry is local only.
-  - After a local write, the CLI pushes the record to the hub with a 5-second timeout.
-  - If the hub cannot be reached, the record is marked not yet shared. The next command that reaches the hub sends it again.
-  - `list --registry` reads the hub when one is configured, and the local table otherwise. Its answer carries `view: hub|local` and, for the local table, its age. Nothing is kept only in a text file.
+  - The key is read from the user configuration only, like `credentials.account-limits.sync-server`, and names a catalog entry, not a URL. A value that cannot be resolved (a URL, an unknown entry, a configuration that cannot be read) leaves records unshared with the reason; it does not fail the command.
+  - After a local write, the CLI pushes the record to the hub with a 5-second timeout per request.
+  - If the hub cannot be reached, the record is marked not yet shared. The next command that reaches the hub sends it again. A local change clears the shared mark; it is set again only when the local row equals the hub's answer.
+  - If the hub refuses a batch (400), the CLI resends it one record at a time, so one conflicting record cannot hold back the others. A refused record stays unshared and its reason is reported. Any answer other than a 400 counts as unreachable.
+  - `list --registry` first sends the unshared records, then reads the hub when one is configured, and the local table otherwise or when the hub fails. Its JSON is `{"view": "hub"|"local", "records": [...], "local_age_ms"?, "hub_unavailable"?}`; `local_age_ms` is now minus the newest `observed_at_ms` in the local table (never negative; absent for an empty table). Nothing is kept only in a text file.
 
 ### Commands (`list`, `status`, `log`, `send`)
 

@@ -52,6 +52,7 @@ pub mod chat_history_cmd;
 pub mod chat_history_staleness;
 pub(crate) mod chat_history_status;
 pub(crate) mod chat_history_sync;
+pub mod cloud;
 pub mod cloud_coding;
 pub mod code;
 pub mod common_agent_flags;

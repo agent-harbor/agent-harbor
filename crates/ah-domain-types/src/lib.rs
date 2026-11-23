@@ -23,6 +23,7 @@ pub mod canonical_json;
 pub mod capture_dir;
 pub mod cli;
 pub mod client_stores;
+pub mod cloud_session;
 pub mod command_diagnostics;
 pub mod compaction;
 pub mod convergence;
