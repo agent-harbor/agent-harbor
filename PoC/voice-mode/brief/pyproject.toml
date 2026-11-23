@@ -1,0 +1,16 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[project]
+name = "voice-poc-brief"
+version = "0.1.0"
+description = "The Manager's call brief writer and its coverage measurement (VUC-C1)"
+requires-python = ">=3.12,<3.14"
+dependencies = [
+  # The talker's tokenizer (tokens.py): MiniCPM-o 4.5's tokenizer.json only.
+  "tokenizers==0.22.1",
+  "pytest==8.4.2",
+]
+
+[tool.uv]
+package = false

@@ -177,6 +177,9 @@ impl Fleet {
                 policy: None,
                 default_account: None,
                 session_affinity: hints.session_affinity,
+                // No capture session of this opening is live: a session
+                // affinity is a hint like the others, honoured below the bound.
+                session_affinity_live: false,
                 native_session_affinity: hints.native_session_affinity,
                 associated_account: hints.associated_account,
                 exclude: &[],

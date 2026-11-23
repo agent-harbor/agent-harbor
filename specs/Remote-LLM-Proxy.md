@@ -682,8 +682,9 @@ session id, prompt, model or path.
 - `account_reset_order_bindings_total{agent,outcome}` counts each new binding
   once, at the point `account_bindings_total` counts it, so the four outcomes add
   up to that family's count per agent. A binding is applicable when its reason is
-  `policy`, `load_fallback` or `five_hour_override` (scored selection or the load
-  fallback, never a named account, a session or native-session affinity, an
+  `policy`, `load_fallback`, `five_hour_override`, `weekly_override` or
+  `cap_override` (scored selection, the load fallback or an override the library
+  chose, never a named account, a session or native-session affinity, an
   associated account, an only account or a switch) and at least two candidates
   that passed the hard exclusions (limited, unhealthy, refused, inactive,
   expired, outside the repository policy) each hold at least 10% unspent weekly

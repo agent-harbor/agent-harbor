@@ -1,0 +1,120 @@
+{
+  "segments": [
+    {
+      "start_ms": 0,
+      "end_ms": 3700,
+      "source": "tobii-fixture",
+      "class": "dedicated_tracker",
+      "reason": "tobii-fixture (dedicated_tracker) has the highest expected quality, 0.8"
+    }
+  ],
+  "records": [
+    {
+      "start_ms": 1000,
+      "end_ms": 1600,
+      "ref": "crates/ah-voice/src/call.rs:120-134",
+      "kind": "code",
+      "label": "call.rs 120-134",
+      "dwell_ms": 600,
+      "scrolled": false,
+      "source": "dedicated_tracker",
+      "quality": 0.72
+    },
+    {
+      "start_ms": 1750,
+      "end_ms": 2300,
+      "ref": "hunk:7c1e",
+      "kind": "diff_hunk",
+      "label": "call.rs hunk 3",
+      "dwell_ms": 450,
+      "scrolled": false,
+      "source": "dedicated_tracker",
+      "quality": 0.608
+    },
+    {
+      "start_ms": 2400,
+      "end_ms": 3400,
+      "ref": "specs/Eye-Tracking.md#the-gaze-record",
+      "kind": "spec_section",
+      "label": "Eye-Tracking: The gaze record",
+      "dwell_ms": 1000,
+      "scrolled": true,
+      "source": "dedicated_tracker",
+      "quality": 0.8
+    }
+  ],
+  "pairing": {
+    "window": {
+      "start_ms": 1200,
+      "end_ms": 3600,
+      "lead_ms": 800
+    },
+    "context": [
+      {
+        "start_ms": 1000,
+        "end_ms": 1600,
+        "ref": "crates/ah-voice/src/call.rs:120-134",
+        "kind": "code",
+        "label": "call.rs 120-134",
+        "dwell_ms": 600,
+        "scrolled": false,
+        "source": "dedicated_tracker",
+        "quality": 0.72
+      },
+      {
+        "start_ms": 1750,
+        "end_ms": 2300,
+        "ref": "hunk:7c1e",
+        "kind": "diff_hunk",
+        "label": "call.rs hunk 3",
+        "dwell_ms": 450,
+        "scrolled": false,
+        "source": "dedicated_tracker",
+        "quality": 0.608
+      },
+      {
+        "start_ms": 2400,
+        "end_ms": 3400,
+        "ref": "specs/Eye-Tracking.md#the-gaze-record",
+        "kind": "spec_section",
+        "label": "Eye-Tracking: The gaze record",
+        "dwell_ms": 1000,
+        "scrolled": true,
+        "source": "dedicated_tracker",
+        "quality": 0.8
+      }
+    ],
+    "anchors": [
+      {
+        "word": "this",
+        "index": 0,
+        "role": "deictic",
+        "start_ms": 2050,
+        "ref": "hunk:7c1e",
+        "source": "dedicated_tracker",
+        "quality": 0.608,
+        "decision": "apply"
+      },
+      {
+        "word": "and",
+        "index": 4,
+        "role": "boundary",
+        "start_ms": 2950,
+        "ref": "specs/Eye-Tracking.md#the-gaze-record",
+        "source": "dedicated_tracker",
+        "quality": 0.8,
+        "decision": "apply"
+      },
+      {
+        "word": "here",
+        "index": 8,
+        "role": "deictic",
+        "start_ms": 3380,
+        "ref": "specs/Eye-Tracking.md#the-gaze-record",
+        "source": "dedicated_tracker",
+        "quality": 0.8,
+        "decision": "apply"
+      }
+    ]
+  }
+}

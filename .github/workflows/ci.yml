@@ -289,6 +289,9 @@ jobs:
       - name: Verify the public channel probe
         run: just test-check-public-channels
 
+      - name: Verify the SDK transparency-log carrier refuses rather than resets
+        run: just test-publish-sdk-transparency-log
+
       - name: Verify the release gate retries and names a lagging channel
         run: just test-public-channels-gate
 
