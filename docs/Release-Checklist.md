@@ -256,13 +256,13 @@ docker run --rm -it ubuntu:24.04 bash -c '
 ### Homebrew
 
 ```bash
-# Verify formula updated (may need to wait for the tap's publish workflow)
+# Verify the cask updated (may need to wait for the tap's publish workflow).
+# The tap has no formula: the CLI-only formula is retired (BPP-M2p).
 brew update
-brew info agent-harbor/tap/agent-harbor
 brew info --cask agent-harbor/tap/agent-harbor
 
 # Test installation
-brew install agent-harbor/tap/agent-harbor
+brew install --cask agent-harbor/tap/agent-harbor
 ah --version
 ```
 

@@ -724,10 +724,6 @@ clean:
 generate-completions shell:
     cargo run --package ah-cli --bin ah -- completions --shell {{ shell }}
 
-# Verify the Homebrew formula is syntactically valid.
-verify-homebrew-formula:
-    ./scripts/verify-homebrew-formula.sh
-
 # Install the git hooks: prek's shims, wrapped so that a commit or push made
 # outside the dev shell enters it first (scripts/install-git-hooks.sh). The
 # dev shell also runs the installer on entry.
@@ -5017,6 +5013,11 @@ test-nfpm-openrc-service:
 # components with the real pacman and apk in containers (needs docker).
 test-nfpm-upgrade-hooks:
     @python3 "{{root-dir}}/tests/nfpm_upgrade_hooks_test.py"
+
+# Validate that the CLI-only Homebrew formula is retired: only the cask is
+# packaged and staged, and nothing maintains a formula (BPP-M2p).
+test-homebrew-formula-retired:
+    @python3 "{{root-dir}}/tests/homebrew_formula_retired_test.py"
 
 # Validate that the .deb, .rpm, .apk and Arch package of each nFPM config
 # install the same files with the same modes, and the same /usr/bin
