@@ -276,6 +276,10 @@ one name and gets the read key in a session and the write key in the
 executor. A sandbox escape past the gateway therefore holds only read scopes.
 `ah credentials add --service stripe --credential stripe-write-key` seals it
 like any other credential, and `ah workspace init --with` hints it too. The
+credential status of decision R reports it with `role` `executor`, so the
+WebUI card shows when it is missing (the operator's ruling of 2026-11-23 on
+M4's QuickBooks credential-card question; this sentence agent-proposed,
+pending human approval). The
 rules are in [Manifest Validation Rules](#manifest-validation-rules).
 
 Every built-in connector with write-gated tools declares one (M4/M5; the
@@ -2769,8 +2773,18 @@ wording agent-proposed, pending human approval):
 
 - Each connector card asks `GET /api/v1/extensions/{name}/credential-status`
   ([REST: Extensions](REST-Service/API.md#extensions)) and computes its badge
-  from the answer, first rule that applies:
-  1. the Extension declares no credentials: no badge (nothing to set up);
+  from the answer, first rule that applies. The answer lists the session
+  credentials (`[[credentials]]`) and the executor credentials
+  (`[[executor_credentials]]`), each with its `role`, and every rule below
+  applies to a credential of either role: a missing executor credential
+  makes the card _Needs Setup_, because every approved write-gated call of
+  the connector would then fail at execution (the operator's ruling on M4's
+  QuickBooks credential-card question, option 1, approved 2026-11-23 by
+  operator (relayed by fm-mgr); this wording agent-proposed, pending human
+  approval). An entry without `role`, from a server that predates it, is a
+  session credential.
+  1. the Extension declares no credentials of either role: no badge
+     (nothing to set up);
   2. the vault is `locked` or `unreadable`, or the request fails: no badge,
      and the card says the credential status is unavailable and why;
   3. a declared credential is `missing` or `ambiguous` (several vault
@@ -2789,9 +2803,12 @@ wording agent-proposed, pending human approval):
 
   A server that answers `404` (multi-tenant, or one with no device vault) is
   shown as not reporting credential status, with no badge. The card lists
-  each declared credential with its state, its OAuth expiry and its
+  each declared credential with its role, its state, its OAuth expiry and its
   intersected hosts; nothing on it is a secret, because the endpoint returns
-  none.
+  none. A server that predates `role` lists no executor credential; a card
+  whose catalog entry declares executor credentials that such an answer
+  omits says that this server does not report their status, and with no
+  session credential it is not "nothing to set up".
 
 - "The role spend envelope" (formerly "the remaining role spend envelope"):
   [Organizational-Context.md](Organizational-Context.md) keeps the envelope a
@@ -2873,16 +2890,18 @@ guides the operator to the CLI and seals nothing:
   it only for services with a sign-in profile is an open operator question,
   recorded in the issue on connector hints and `--client-id`). The page has
   no field for a secret.
-- Each session credential's state is the credential status the badge reads
-  (decision R, above). That status reports session credentials only, so an
-  executor credential's state is shown as not reported by the server
-  (whether it should report them is an open operator question, recorded in
-  the issue on the credential status and executor credentials). A
-  connector that declares only executor credentials (QuickBooks, under the
-  operator's option 4) therefore still has its steps; "nothing to set up"
-  is said only when the manifest declares no credential of either role, and
-  its card says that it has executor credentials to seal instead of "No
-  credentials needed".
+- Each credential's state, of either role, is the credential status the
+  badge reads (decision R, above), matched by its name and `role`; the
+  summary counts the ready credentials of each role (the operator's ruling
+  of 2026-11-23 on M4's QuickBooks credential-card question, option 1; this
+  wording agent-proposed, pending human approval). A connector that
+  declares only executor credentials (QuickBooks, under the operator's
+  option 4) therefore has its steps with their states, and its card shows
+  _Needs Setup_ while `qbo-write-oauth` is not sealed; "nothing to set up"
+  is said only when the manifest declares no credential of either role.
+  Only against a server that predates `role`, whose answer lists no
+  executor credential, is an executor credential's state shown as not
+  reported by that server.
 - **Re-check** reloads the credential status, and the card's badge with it.
   The server reuses one vault read for up to 15 seconds, so a credential
   sealed just before may show on a later re-check.
@@ -2924,7 +2943,7 @@ and M6, and the department presets; the triggers are later):
 - The legal and knowledge connectors (M6): `google_workspace.rs` (Docs as Markdown), `notion.rs` (the one-way mirror), `docusign_pandadoc.rs` and `contract_clauses.rs` (the clause diff), with the Markdown rendering in `markdown.rs`; the packages: [`ah-lib/extensions/google-workspace-docs/`](../ah-lib/extensions/google-workspace-docs/), [`notion-knowledge/`](../ah-lib/extensions/notion-knowledge/), [`docusign-pandadoc-legal/`](../ah-lib/extensions/docusign-pandadoc-legal/), and the preset [`legal-suite/`](../ah-lib/extensions/legal-suite/)
 - The finance and marketing presets and their practices (decision K): [`ah-lib/extensions/finance-suite/`](../ah-lib/extensions/finance-suite/), [`marketing-suite/`](../ah-lib/extensions/marketing-suite/), [`accounting-operations/`](../ah-lib/extensions/accounting-operations/) and [`marketing-operations/`](../ah-lib/extensions/marketing-operations/); each practice's skill is a copy of its `ah-lib/skills/` file with the links re-rooted
 - The Department Connector catalog (M6): [`crates/ah-rest-server/src/handlers/connector_catalog.rs`](../crates/ah-rest-server/src/handlers/connector_catalog.rs) (served by `list_extensions` in `workspace_templates.rs`), its wire types in [`crates/ah-rest-api-contract/src/connector_catalog.rs`](../crates/ah-rest-api-contract/src/connector_catalog.rs); the WebUI tab in [`webui/app/src/components/marketplace/DepartmentConnectors.tsx`](../webui/app/src/components/marketplace/DepartmentConnectors.tsx) and `ConnectorProposalCard.tsx`, over the view-models `department-connectors-vm.ts` and `connector-proposal-card-vm.ts` in `webui/app/src/viewmodel/`
-- The credential status (M6, decision R): [`crates/ah-rest-server/src/handlers/connector_credentials.rs`](../crates/ah-rest-server/src/handlers/connector_credentials.rs) (the projection and the handler), the secret-free vault read and its cache in [`crates/ah-rest-server/src/service_credential_status.rs`](../crates/ah-rest-server/src/service_credential_status.rs), the release rule it shares with the broker binding in [`crates/ah-domain-types/src/egress_host.rs`](../crates/ah-domain-types/src/egress_host.rs) (`credential_release_hosts`); the badges in `connector-credential-health-vm.ts` and the role spend envelope in `connector-proposal-card-vm.ts` (`spendEnvelope`)
+- The credential status (M6, decision R): [`crates/ah-rest-server/src/handlers/connector_credentials.rs`](../crates/ah-rest-server/src/handlers/connector_credentials.rs) (the projection of the session and the executor credentials, each with its `role`, in `credential_status`, and the handler), the secret-free vault read and its cache in [`crates/ah-rest-server/src/service_credential_status.rs`](../crates/ah-rest-server/src/service_credential_status.rs), the release rule it shares with the broker binding in [`crates/ah-domain-types/src/egress_host.rs`](../crates/ah-domain-types/src/egress_host.rs) (`credential_release_hosts`); the badges in `connector-credential-health-vm.ts` and the role spend envelope in `connector-proposal-card-vm.ts` (`spendEnvelope`)
 - The Configure Credentials wizard (M6, decision H; no in-browser sealing): the shared command in [`crates/ah-extensions/src/schema.rs`](../crates/ah-extensions/src/schema.rs) (`Credential::add_command`, also the `ah workspace init --with` hint's), the catalog's declared credentials in [`crates/ah-rest-server/src/handlers/connector_catalog.rs`](../crates/ah-rest-server/src/handlers/connector_catalog.rs) (`declared_credentials`) and their wire type `ConnectorDeclaredCredentialNode`; the wizard in [`webui/app/src/components/portal/ConfigureCredentialsWizard.tsx`](../webui/app/src/components/portal/ConfigureCredentialsWizard.tsx) over `webui/app/src/viewmodel/configure-credentials-vm.ts`, opened from each card of `DepartmentConnectors.tsx`
 - The stdio interceptor and `ah proposals`: [`crates/ah-cli/src/extras/gateway.rs`](../crates/ah-cli/src/extras/gateway.rs), [`crates/ah-cli/src/proposals_cmd.rs`](../crates/ah-cli/src/proposals_cmd.rs); launch wiring: [`crates/ah-extensions/src/gateway_launch.rs`](../crates/ah-extensions/src/gateway_launch.rs)
 - Where a connector's server is found (decision S): `resolve_connector_server` in [`crates/ah-extensions/src/gateway_launch.rs`](../crates/ah-extensions/src/gateway_launch.rs), called by the gateway (`load_connector`, `connector_server_program` in `gateway.rs`) with the origin `LayeredExtensionStore::resolve` reports ([`crates/ah-extensions/src/builtin.rs`](../crates/ah-extensions/src/builtin.rs)). Shipping it beside `ah`: the `ah` derivations and `ah-mcp-connector-portable` in [`nix/packages.nix`](../nix/packages.nix), [`nix/macos-app.nix`](../nix/macos-app.nix), the stagers and packagers under [`scripts/`](../scripts/), the nfpm and Homebrew manifests under [`packaging/`](../packaging/) and [`electron-app/electron-builder.yml`](../electron-app/electron-builder.yml); the production-build check in [`scripts/verify-package-completeness.sh`](../scripts/verify-package-completeness.sh)
@@ -2975,5 +2994,5 @@ and M6, and the department presets; the triggers are later):
 - [`legal_gateway_policy.rs`](../crates/ah-mcp-connector/tests/legal_gateway_policy.rs): the production gateway proxy with the packaged `docusign-pandadoc-legal` policy in front of the binary passes a read, refuses a deletion, and refuses an unclassified draft and send with no proposal held on a real server
 - [`builtin.rs`](../crates/ah-extensions/src/builtin.rs) `legal_connector_tests`: the three packages and `legal-suite` validate, all three connectors are read-only with a fixed mode and no catch-all, the decision-O tools are unclassified, egress hosts are the fixed hosts, shield patterns resolve, `--with` expands each and the preset, and decision C lets each launch
 - [`connector_catalog.rs`](../crates/ah-rest-server/tests/connector_catalog.rs): over a real server and the real `ah-rest-client`, the connector catalog lists every built-in connector with its manifest's policy, access mode and declared session and executor credentials (each with the `ah credentials add` command the `ah workspace init --with` hint prints; QuickBooks with only its executor sign-in), the preset catalog lists `legal-suite` with its members, the template listing keeps its shape, and an unserved category is `400`
-- [`connector_credentials.rs`](../crates/ah-rest-server/tests/connector_credentials.rs) `test_credential_status_reports_sealed_credentials_without_any_secret`: over a real server and a real vault holding an OAuth bundle and a static key sealed with known secrets, the credential status reports each declared credential as sealed or missing, the OAuth expiry and refresh-token presence, and the hosts both the sealed list and the manifest name, and no sealed secret, token or client secret appears in any response body; `test_credential_status_refusals_and_a_locked_vault`: a vault the daemon cannot unlock leaves every credential unknown, an unknown Extension is `404`, a malformed name `400`, and a server with no device vault `404`
-- [`marketplace-connectors.test.tsx`](<../webui/app/src/routes/(app)/__tests__/marketplace-connectors.test.tsx>): the Marketplace route's Department Connectors tab groups the catalog by department with each card's mode, hosts, tiers and vault credential health badge (`Connected`, `Token Expired`, `Needs Setup`, or none with the reason), and renders held proposals read-only (parameters, authority, role spend envelope, route, decision, receipt) with no decision control; each card's Configure Credentials wizard lists the session and the executor-only credentials with their commands and states, copies a command, and re-checks the status, refreshing the badge
+- [`connector_credentials.rs`](../crates/ah-rest-server/tests/connector_credentials.rs) `test_credential_status_reports_sealed_credentials_without_any_secret`: over a real server and a real vault holding an OAuth bundle and a static key sealed with known secrets, the credential status reports each declared credential as sealed or missing, the OAuth expiry and refresh-token presence, and the hosts both the sealed list and the manifest name, and no sealed secret, token or client secret appears in any response body; `test_credential_status_refusals_and_a_locked_vault`: a vault the daemon cannot unlock leaves every credential unknown, an unknown Extension is `404`, a malformed name `400`, and a server with no device vault `404`; `test_credential_status_reports_executor_credentials_with_their_role` (the operator's ruling of 2026-11-23 on M4's QuickBooks credential-card question): read through `ah-rest-client`, `stripe-finance` with its session key sealed and its write key not sealed lists `stripe-restricted-key` (`session`, `sealed`) and then `stripe-write-key` (`executor`, `missing`), which makes the card _Needs Setup_, and `quickbooks-accounting` lists only `qbo-write-oauth` (`executor`, `missing`), not an empty list; `test_credential_status_reports_a_sealed_executor_credential`: `stripe-write-key` sealed under `stripe` as `ah credentials add` seals it is `sealed`, `executor`, with the hosts the approved-call executor's broker releases it to, and its secret appears in no body; `test_credential_status_locked_vault_leaves_both_roles_unknown`: a vault the daemon cannot unlock leaves the session and the executor credentials `unknown`, each with its role. The contract test `credential_status_wire_shape_round_trips` pins `role` on the wire and reads an entry without it as `session`
+- [`marketplace-connectors.test.tsx`](<../webui/app/src/routes/(app)/__tests__/marketplace-connectors.test.tsx>): the Marketplace route's Department Connectors tab groups the catalog by department with each card's mode, hosts, tiers and vault credential health badge (`Connected`, `Token Expired`, `Needs Setup`, or none with the reason), and renders held proposals read-only (parameters, authority, role spend envelope, route, decision, receipt) with no decision control; each card's Configure Credentials wizard lists the session and the executor-only credentials with their commands and their reported states, copies a command, and re-checks the status, refreshing the badge; a missing executor credential makes the card _Needs Setup_, QuickBooks included, whose only credential is the executor's; with [`connector-credential-health-vm.test.ts`](../webui/app/src/viewmodel/__tests__/connector-credential-health-vm.test.ts) and [`configure-credentials-vm.test.ts`](../webui/app/src/viewmodel/__tests__/configure-credentials-vm.test.ts), which also read an entry without `role` (an older server) as a session credential
