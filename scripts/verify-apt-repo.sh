@@ -33,7 +33,7 @@
 #   - e2e_apt_repo_install: Add repo, apt update, install all package variants:
 #       * agent-harbor (complete CLI suite)
 #       * agent-harbor-fs (FUSE filesystem host)
-#       * agent-harbor-cli (CLI tools)
+#       * agent-harbor-ai-tools (AI coding agents)
 #       * agent-harbor-gui (Desktop GUI)
 #   - e2e_apt_upgrade: (future) Install old version, upgrade to new
 #   - verify_repo_gpg_signatures: Verify repository metadata is properly signed
@@ -208,9 +208,9 @@ if [[ "${REPO_MODE}" == "local" ]]; then
             echo "[5/8] Verifying all packages are available..."
             # Determine which packages to verify based on SKIP_GUI flag
             if [[ "${SKIP_GUI}" == "true" ]]; then
-                PACKAGES="agent-harbor agent-harbor-fs agent-harbor-cli"
+                PACKAGES="agent-harbor agent-harbor-fs agent-harbor-ai-tools"
             else
-                PACKAGES="agent-harbor agent-harbor-fs agent-harbor-cli agent-harbor-gui"
+                PACKAGES="agent-harbor agent-harbor-fs agent-harbor-ai-tools agent-harbor-gui"
             fi
             MISSING_PACKAGES=""
             for pkg in $PACKAGES; do
@@ -280,10 +280,10 @@ if [[ "${REPO_MODE}" == "local" ]]; then
             echo ""
             echo "=== All APT repository verification tests passed ==="
             if [[ "${SKIP_GUI}" == "true" ]]; then
-                echo "    Verified packages: agent-harbor, agent-harbor-fs, agent-harbor-cli"
+                echo "    Verified packages: agent-harbor, agent-harbor-fs, agent-harbor-ai-tools"
                 echo "    Skipped: agent-harbor-gui"
             else
-                echo "    Verified packages: agent-harbor, agent-harbor-fs, agent-harbor-cli, agent-harbor-gui"
+                echo "    Verified packages: agent-harbor, agent-harbor-fs, agent-harbor-ai-tools, agent-harbor-gui"
             fi
         '
 else
@@ -319,9 +319,9 @@ else
             echo '[5/8] Verifying all packages are available...'
             # Determine which packages to verify based on SKIP_GUI flag
             if [[ \"\${SKIP_GUI}\" == 'true' ]]; then
-                PACKAGES='agent-harbor agent-harbor-fs agent-harbor-cli'
+                PACKAGES='agent-harbor agent-harbor-fs agent-harbor-ai-tools'
             else
-                PACKAGES='agent-harbor agent-harbor-fs agent-harbor-cli agent-harbor-gui'
+                PACKAGES='agent-harbor agent-harbor-fs agent-harbor-ai-tools agent-harbor-gui'
             fi
             MISSING_PACKAGES=''
             for pkg in \$PACKAGES; do
@@ -387,10 +387,10 @@ else
             echo ''
             echo '=== All APT repository verification tests passed ==='
             if [[ \"\${SKIP_GUI}\" == 'true' ]]; then
-                echo '    Verified packages: agent-harbor, agent-harbor-fs, agent-harbor-cli'
+                echo '    Verified packages: agent-harbor, agent-harbor-fs, agent-harbor-ai-tools'
                 echo '    Skipped: agent-harbor-gui'
             else
-                echo '    Verified packages: agent-harbor, agent-harbor-fs, agent-harbor-cli, agent-harbor-gui'
+                echo '    Verified packages: agent-harbor, agent-harbor-fs, agent-harbor-ai-tools, agent-harbor-gui'
             fi
         "
 fi

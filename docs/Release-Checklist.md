@@ -256,13 +256,13 @@ docker run --rm -it ubuntu:24.04 bash -c '
 ### Homebrew
 
 ```bash
-# Verify formula updated (may need to wait for the tap's publish workflow)
+# Verify the cask updated (may need to wait for the tap's publish workflow).
+# The tap has no formula: the CLI-only formula is retired (BPP-M2p).
 brew update
-brew info agent-harbor/tap/agent-harbor
 brew info --cask agent-harbor/tap/agent-harbor
 
 # Test installation
-brew install agent-harbor/tap/agent-harbor
+brew install --cask agent-harbor/tap/agent-harbor
 ah --version
 ```
 
@@ -329,6 +329,7 @@ In dry-run mode:
 ## References
 
 - [Release workflow](.github/workflows/release.yml)
+- [How to Prepare a Release Milestones File](contributors/how-to-prepare-a-release-milestones-file.md) - the per-release plan and its standard milestones
 - [Linux Repository Setup](Linux-Repository-Setup.md)
 - [Linux Package Signing Guide](contributors/how-to-set-up-linux-package-signing.md)
 - [Cloudflare Repositories Guide](contributors/how-to-set-up-cloudflare-repositories.md)

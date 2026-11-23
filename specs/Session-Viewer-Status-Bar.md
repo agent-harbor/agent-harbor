@@ -370,13 +370,21 @@ the two groups never read as one. A widget that is not shown at the moment (the
 segment table's "Shown when") takes no space and no separator. The relay
 notice is not a template widget: it always takes the left edge.
 
-The default templates:
+The default templates are the authoritative defaults of the three views. They
+are the templates `default_template_text()` returns in
+`crates/ah-tui/src/view/status_bar.rs`, in the order
+the operator chose on 2026-11-23: the global shortcuts, then the model, the
+spend (the cost, its rate and the runway), the context, the halts prevented and
+the changes recorded, then the contextual shortcuts.
 
-| View                      | Default template                                                                                           |
-| ------------------------- | ---------------------------------------------------------------------------------------------------------- |
-| Native live recorder      | `{inbox} {halts} {changes} {cost} {cost-rate} {runway} {shared} {spacer} {tools} {context} {leader}`       |
-| Native post-record viewer | `{halts} {changes} {cost} {cost-rate} {shared} {spacer} {tools} {context} {switch} {leader}`               |
-| Agent Activity view       | `{inbox} {halts} {changes} {cost} {cost-rate} {runway} {shared} {spacer} {tools} {context} {switch} {acp}` |
+| View                      | Default template                                                                                                                                              |
+| ------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Native live recorder      | `{inbox} {next} {new} {help} {spacer} {model} {cost} {cost-rate} {runway} {context} {halts} {changes} {shared} {spacer} {tools} {switch} {leader}`             |
+| Native post-record viewer | `{help} {spacer} {model} {cost} {cost-rate} {context} {halts} {changes} {shared} {spacer} {tools} {switch} {leader}`                                          |
+| Agent Activity view       | `{inbox} {next} {new} {help} {spacer} {model} {cost} {cost-rate} {runway} {context} {halts} {changes} {shared} {spacer} {tools} {switch} {acp} {leader}`     |
+
+The example layouts below show widgets and their look; their left-to-right
+order is not the default order above.
 
 The `.ahr` replay viewer is laid out from the native post-record viewer's
 template (`template-post-record`): it shows the leader caption where the

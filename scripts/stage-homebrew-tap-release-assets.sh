@@ -4,8 +4,10 @@
 #
 # Stage macOS CLI tarballs and Homebrew cask into the public homebrew-tap
 # repository on a temporary release-assets branch. A workflow in that
-# repository publishes the tarballs as GitHub release assets and updates the
-# Homebrew formula and cask using its own GITHUB_TOKEN.
+# repository publishes the tarballs as GitHub release assets (the nixpkgs
+# darwin package downloads the CLI tarball from there) and updates the cask
+# using its own GITHUB_TOKEN. The cask is the one Homebrew package: the
+# CLI-only formula is retired (BPP-M2p, specs/Packaging.md PKG-AREQ10).
 #
 # macOS is Apple Silicon only (specs/Packaging.md, PKG-AREQ4): the cask is
 # staged for arm64 with one DMG checksum and no Intel branch. The arm64 DMG is
@@ -251,7 +253,7 @@ chore(release): stage macOS tarballs and cask for ${RELEASE_TAG}
 
 Stage the standalone macOS CLI tarballs, Homebrew cask, and release metadata
 for ${RELEASE_TAG} so the public homebrew-tap workflow can publish GitHub
-release assets and update the Homebrew formula and cask.
+release assets and update the Homebrew cask.
 EOF
 
 log_info "Prepared branch ${BRANCH_NAME}"

@@ -267,8 +267,9 @@ jobs:
       # =======================================================================
       # Lightweight packages (M17/M18) - Built with nfpm from portable binaries
       # These are smaller (~15-20MB) and use system dynamic linker.
-      # Dependencies: agent-harbor-cli -> agent-harbor-fs -> fuse3; agent-harbor ->
-      # agent-harbor-ai-tools. agent-harbor and agent-harbor-cli conflict (IS-M9).
+      # Dependencies: agent-harbor -> agent-harbor-fs (-> fuse3) and
+      # agent-harbor-ai-tools, both at its own version. The CLI-only
+      # agent-harbor-cli is retired (BPP-M2p, specs/Packaging.md PKG-AREQ10).
       # M20: agent-harbor-ai-tools is built separately for modular AI tool installation
       # =======================================================================
       - name: Build lightweight agent-harbor-fs .deb package
@@ -276,12 +277,6 @@ jobs:
 
       - name: Build lightweight agent-harbor-fs .rpm package
         run: just bundle-rpm-fs
-
-      - name: Build lightweight agent-harbor-cli .deb package
-        run: just bundle-deb-cli
-
-      - name: Build lightweight agent-harbor-cli .rpm package
-        run: just bundle-rpm-cli
 
       # M20: Build AI tools package before agent-harbor (which depends on it)
       - name: Build lightweight agent-harbor-ai-tools .deb package
@@ -299,9 +294,6 @@ jobs:
       - name: Build lightweight agent-harbor-fs .apk package
         run: just bundle-apk-fs
 
-      - name: Build lightweight agent-harbor-cli .apk package
-        run: just bundle-apk-cli
-
       # M20: Build AI tools Alpine package
       - name: Build lightweight agent-harbor-ai-tools .apk package
         run: just bundle-ai-tools-apk
@@ -311,9 +303,6 @@ jobs:
 
       - name: Build lightweight agent-harbor-fs Arch package
         run: just bundle-archlinux-fs
-
-      - name: Build lightweight agent-harbor-cli Arch package
-        run: just bundle-archlinux-cli
 
       # M20: Build AI tools Arch package
       - name: Build lightweight agent-harbor-ai-tools Arch package
@@ -329,11 +318,12 @@ jobs:
       - name: Check the unified packages carry the Electron x64 app
         run: just verify-unified-electron-app "${RUNNER_TEMP}/electron-linux-x64-app/electron-linux-x64-app.json" dist
 
-      # IS-M9: the sixteen nFPM packages themselves, before anything uploads
+      # IS-M9: the twelve nFPM packages themselves, before anything uploads
       # them: each package in all four formats with identical files (G3),
-      # /usr/bin/ah and /usr/bin/oq with their payloads in agent-harbor and
-      # agent-harbor-cli (G5), the Arch and apk upgrade hooks that activate
-      # the new version (G2), and an `ah` that reports the release channel.
+      # /usr/bin/ah and /usr/bin/oq with their payloads in agent-harbor (G5),
+      # the Arch and apk upgrade hooks that activate the new version (G2), and
+      # an `ah` that reports the release channel; BPP-M2p: no path in two
+      # packages, the Electron app in agent-harbor, no other package name.
       # Reads the files with dpkg-deb, rpm and bsdtar from the release shell;
       # tests/check_nfpm_packages_test.py checks each refusal.
       - name: Check the nFPM packages agree across formats and activate on upgrade
@@ -2363,20 +2353,20 @@ jobs:
 
       # Install from the Arch and Alpine repositories as a user would, and run
       # `ah --version` and `oq --version` from the installed package
-      # (specs/Packaging.md, PKG-AREQ1, channels 6 and 7). agent-harbor-cli is
-      # the variant installed: it ships the same /usr/bin/ah and /usr/bin/oq
-      # as agent-harbor and also pulls agent-harbor-fs from the repository,
-      # without agent-harbor's desktop dependencies (chromium, sway, ffmpeg,
-      # ...); the two conflict, so only one is installed.
+      # (specs/Packaging.md, PKG-AREQ1, channels 6 and 7): agent-harbor, the
+      # one Agent Harbor package, which pulls agent-harbor-fs and
+      # agent-harbor-ai-tools from the repository (BPP-M2p). On Arch its
+      # desktop stack is hard (nFPM writes no optdepends); the .apk declares
+      # none.
       - name: Verify Arch Linux repository installation
         # Unsigned until issues/2026-11-12-the-arch-and-alpine-repositories-are-unsigned-x86-64-only-and-their-documented-key-urls-answer-404.org
         # is fixed (IS-M4): with no gpg-key.asc the script sets SigLevel = Never.
-        run: ./scripts/verify-arch-repo.sh --skip-gui --package agent-harbor-cli dist/arch-repo
+        run: ./scripts/verify-arch-repo.sh --skip-gui --package agent-harbor dist/arch-repo
 
       - name: Verify Alpine APK repository installation
         # Unsigned until issues/2026-11-12-the-arch-and-alpine-repositories-are-unsigned-x86-64-only-and-their-documented-key-urls-answer-404.org
         # is fixed (IS-M4): with no keys/agent-harbor.rsa.pub the script uses --allow-untrusted.
-        run: ./scripts/verify-alpine-repo.sh --skip-gui --package agent-harbor-cli dist/apk-repo
+        run: ./scripts/verify-alpine-repo.sh --skip-gui --package agent-harbor dist/apk-repo
 
       - name: Verify APT repository structure
         run: |

@@ -369,7 +369,6 @@ fn collect_nfpm(root: &Path, inventory: &mut BTreeSet<InventoryItem>) {
     let dst_re = Regex::new(r"(?m)^\s*dst:\s*([^#\n]+)").unwrap();
     for source in [
         "packaging/nfpm/agent-harbor.yaml",
-        "packaging/nfpm/agent-harbor-cli.yaml",
         "packaging/nfpm/agent-harbor-fs.yaml",
         "packaging/nfpm/agent-harbor-ai-tools.yaml",
     ] {
@@ -392,10 +391,9 @@ fn collect_homebrew(root: &Path, inventory: &mut BTreeSet<InventoryItem>) {
     let cask_binary_target_re =
         Regex::new(r#"(?s)binary\s+"[^"]*?/cli/[^"]+"\s*,\s*target:\s*"([^"]+)""#).unwrap();
 
-    for source in [
-        "packaging/homebrew/agent-harbor.rb",
-        "packaging/homebrew/agent-harbor.rb.cask",
-    ] {
+    // The CLI-only formula is retired (BPP-M2p); the cask is the one
+    // Homebrew package.
+    for source in ["packaging/homebrew/agent-harbor.rb.cask"] {
         let content = read(&root.join(source));
         add_component(inventory, "Homebrew", source, source);
 

@@ -818,6 +818,80 @@
       description: =agentharborfs-e2e-tests= and =shared_fs_tests= are excluded from the PR unit shards (=RUST_TEST_UNIT_FILTER=, =--lib=); they run in =just test-rust= / =test-rust-shard= (Windows CI) and on a macOS host by hand. The mutation suite is Linux-only (GNU coreutils); a macOS variant is pending.
       status: pending
 
+** WA3b: Branch trees, bound connections and interpose branches
+   :PROPERTIES:
+   :status: partially_completed
+   :depends_on: WA3e
+   :complexity: large
+   :END:
+
+   Status: proposed; only the four daemon security fixes below have landed,
+   ahead of the operator's approval of the rest. The scope is drafted in
+   WA3b v5 for the operator (A1/A3 branch trees,
+   A2 confinement of bound connections, A6 Windows interpose without
+   WinFsp). Nothing in this entry is an approval of the v5 text.
+
+   *Decisions so far.*
+   - Approved by Zahary Karadjov, 2026-11-20: T1(b), F2 (committed
+     =296034d40f1=), Q2, Q3, Q4, Q6, providers-by-platform (=296034d40f1=),
+     A4, A5, A7.
+   - Operator answers to WA3b v4, Zahary Karadjov, 2026-11-23 (directions,
+     not approvals of spec text):
+     - D1 revised: branches have a genesis parent recorded and shown like a
+       process's parent; their lifetimes are not nested. Deleting a parent
+       does not delete its children, and a child outlives its parent. Each
+       provider is worked out and tested for it.
+     - D4 revised: Windows interpose works without WinFsp (process hooks to
+       the local AgentHarborFS daemon, as on the other platforms). The
+       limitations that kept it out of production are fixed in this
+       campaign; WA3d becomes campaign work, its gaps closed rather than
+       filed. WinFsp stays the fully working Windows transport.
+     - D6: hosted sessions on every provider can create branches; a
+       milestone of this campaign, not an issue.
+     - D2, D3, D5 drew no objection; they are re-presented in v5.
+     - The four daemon security defects are fixed first, test-first.
+     - General rule: gaps found are fixed in this campaign, not only filed.
+
+   *Landed ahead of approval (2026-11-23).* The four defects of
+   =issues/2026-11-20-the-interpose-daemon-does-not-confine-bound-connections.org=,
+   fixed in =d2c29f77c01= with the minimum of A2 they need: a connection whose
+   kernel-attested process is bound to a branch is confined to that branch's
+   scope (=specs/AgentHarborFS/AgentHarborFS-Control-Messages.md= § Security
+   and Access Control, "Interpose daemon: connections from bound processes").
+   Not yet done, and part of A2 (D2): the scoped endpoint per hosted session
+   (a process that double-forks before it first connects is not bound),
+   =own_branch_immutable= (=close_session= is checked only by its token),
+   =daemon_scope_refused=, =branch.delete=, the handshake's uid and gid
+   (still taken as claimed, for permission identity), and Windows, where the
+   gate uses the handshake pid until WA3d.
+
+*** Deliverables
+    - [X] Tests first, red on =origin/agents= @ =9aa60129dbf= for the defect named (=crates/agentharborfs-daemon/tests/bound_connections.rs=).
+    - [X] Defect 1: =snapshot.create= snapshots the branch it names, or the caller's own (its binding; the default branch for an unbound caller), and a bound caller only within its scope.
+    - [X] Defect 2: =branch.bind= on a bound connection only to a branch in its scope, of the caller or its descendant by the kernel's parent links; =branch.unbind= refused (=bound_connection_rebind=).
+    - [X] Defect 3: =branch.create= on a bound connection refuses an empty =from= and a snapshot outside its scope (=outside_branch_scope=) and a policy or prefix of its own (=branch_policy_inherited=); the child takes its parent's path policy and prefix. =snapshot.list=, =branch.list=, =snapshot.export= and =snapshot.info= are scoped as well.
+    - [X] Defect 4: the Unix daemon takes the client's pid and parent from the kernel (=SO_PEERCRED=, =LOCAL_PEERPID=, =/proc/<pid>/stat=, =proc_pidinfo=) and refuses a peer the kernel does not name; the remote-mode daemon keeps the handshake's values.
+    - [X] The macOS/Linux interpose provider snapshots the session's branch by id (=ah-fs-snapshots=, as its FUSE arm does).
+    - [ ] The rest of WA3b, once v5 is approved.
+
+*** Verification
+    - test_name: a2_bound_snapshot_captures_the_callers_branch
+      description: On a connection bound to B, =snapshot.create= with no =branch_id= captures B (a file written in B is in it; a baseline file B deleted is not); an unbound caller still snapshots the default branch. Red before: it captured the default branch.
+      file: crates/agentharborfs-daemon/tests/bound_connections.rs
+      status: passing (Linux, 2026-11-23); macOS not run
+    - test_name: e2e_a2_hosted_session_cannot_rebind
+      description: A process bound by its launcher cannot bind itself to a sibling or the default branch, bind the launcher, or unbind (=bound_connection_rebind=), and still reads its own branch after each attempt. Red before: the binds succeeded. Daemon-level: a launched process bound as =ah sandbox= binds it, not a full =ah sandbox= launch.
+      file: crates/agentharborfs-daemon/tests/bound_connections.rs
+      status: passing (Linux, 2026-11-23); macOS not run
+    - test_name: e2e_a2_hosted_session_cannot_branch_from_the_baseline
+      description: A bound process cannot snapshot the default branch or a sibling, branch the baseline snapshot or an unknown id, make a blank branch or export the baseline snapshot (=outside_branch_scope=), nor branch with a policy of its own (=branch_policy_inherited=); its lists show only its own; it can branch its own snapshot and bind down into it; refused requests allocate nothing. Red before: every request succeeded. Daemon-level, as above.
+      file: crates/agentharborfs-daemon/tests/bound_connections.rs
+      status: passing (Linux, 2026-11-23); macOS not run
+    - test_name: a2_scope_comes_from_the_kernel_pid
+      description: A bound process whose handshake claims the launcher's pid and init as its parent is still confined, and so is its child claiming init as its parent. Red before: the claimed pid made it the launcher.
+      file: crates/agentharborfs-daemon/tests/bound_connections.rs
+      status: passing (Linux, 2026-11-23); macOS not run
+
 ** WA4: Shared execution-profile schema and revisions
    :PROPERTIES:
    :status: completed
@@ -1445,26 +1519,57 @@
    :depends_on:
    :complexity: small
    :requires: os.macos
+   :next_steps: Measure (a) to (d) on a Tart guest of the SIP-enabled cirruslabs Tahoe base first. Then implement O1 with the loud check in the image build, test-first (the probe script fails on today's base). O4, O3a and O3b are follow-ups, each started only if O1's result calls for it (Deliverables).
    :END:
 
-   An open investigation, not a decision (operator, 2026-11-21: "INVESTIGATE
-   how FSKit can be activated on the SIP-enabled Tart macOS base without a
-   person present (MDM/configuration profile, SIP state, a golden baked after
-   one consent), and report the options"). Another agent is reporting the
-   options. The decision is the operator's. Until it is made, the rule of
-   =specs/Packaging.md= § PKG-AREQ8 applies: a step that needs one-time
-   consent is named, never silently skipped
-   (=specs/Cloud-VM-Base-Images.md= § 3.2, Open point (P8)). WA3l's
-   activation step waits for this decision.
+   The investigation of 2026-11-21 (operator: "INVESTIGATE how FSKit can be
+   activated on the SIP-enabled Tart macOS base without a person present
+   (MDM/configuration profile, SIP state, a golden baked after one consent),
+   and report the options") reported options O1 to O6
+   (=~/.local/state/voice-mgr/bpp-p8-fskit-unattended.md=, from documents
+   and code only; no Mac or VM was touched). Its findings: SIP is not the
+   obstacle, the per-user consent is; no MDM or configuration-profile
+   payload covers FSKit; enablement is the per-user =enabledModules.plist=
+   that =ah system enable-extensions= already writes.
+
+   *Decision.* Approved by Zahary Karadjov on 2026-11-23 (P8-1, Part 4 of
+   bpp-answers-2026-11-23.md), verbatim: "P8-1: O1 APPROVED (write the
+   per-user enabled-modules file at image build), with the loud check that
+   proves a real mount, snapshot and branch. Plan O4, O3a and O3b as you
+   proposed, unless O1 alone proves enough." The rule of
+   =specs/Packaging.md= § PKG-AREQ8 still applies: O1 bypasses the consent
+   step, so the build names it ("FSKit enablement written directly for user
+   =agent=") and fails loudly when it does not take; it is never silently
+   skipped. Interpose stays forbidden in macOS guests (D10-b, D10-c), so a
+   guest where O1 fails has no snapshot provider; the check catches that at
+   bake time, not at session launch. WA3l's activation step uses this route.
+   P8-2 (the =pluginkit= wording of PKG-AREQ8 item 2) is not decided and is
+   not part of this milestone.
 
 *** Deliverables
-    - [ ] The options, each tried on the SIP-enabled cirruslabs Tahoe base the =ah-macos-tahoe= template forks, with what it requires and what it leaves for a person: a configuration profile as MDM would deliver it (system-extension policy); a different SIP state; a golden baked after one consent; and whether the headless activation of =layered-image-architecture.md= works there at all.
-    - [ ] The operator's decision recorded here, with its date, and the spec amended by it (=Cloud-VM-Base-Images.md= § 3.2, Open point (P8)).
+    - [x] The options, with what each requires and leaves for a person (2026-11-21, documentary): O1 the plist write as =agent= at image build; O2 MDM or a configuration profile (not feasible for FSKit); O3a the System Settings toggle clicked through the hypervisor's VNC; O3b in-guest GuiAssert (not possible today); O4 a golden baked after one consent; O5 a SIP-disabled base (does not solve it); O6 interpose (forbidden).
+    - [x] The operator's decision recorded here, with its date (2026-11-23, O1 with the loud check).
+    - [ ] Measurements on a Tart guest of the base, before the route is trusted: (a) whether =fskit_agent= runs for =agent= without a console login (if not, the bake turns on console auto-login of =agent=); (b) which user's enablement a mount by the root =ah-fs-snapshots-daemon= consults; (c) whether Tahoe accepts the plist write without a group-container prompt; (d) whether Tahoe's File System Extensions pane lists a Developer ID module (O3a's premise). Each result is recorded here.
+    - [ ] O1 in the image build: install the Developer ID-signed app in =/Applications=, run =lsregister -f= and =killall fskitd=, then as =agent= run =ah system enable-extensions= (writes =~/Library/Group Containers/group.com.apple.fskit.settings/enabledModules.plist= and signals =fskit_agent=). Developer ID builds only, so no device binding applies. The step is named in the build's output as "FSKit enablement written directly for user =agent=", and the template and =golden-verify= name the file as a known fragility (Apple calls it an implementation detail that may become protected).
+    - [ ] The loud check, on every bake: =pluginkit -m -p com.apple.fskit.fsmodule= lists the module; FSKit reports it enabled for =agent=; a real =mount -F -t AgentHarborFS=, a write, a snapshot and a branch succeed under =/Users/agent= through =ah-fs-snapshots-daemon=; =ah health --self-check= passes. On any failure the build stops, names the failing step ("FSKit enablement for user =agent= missing", "mount refused", ...) and publishes nothing.
+    - [x] =specs/Cloud-VM-Base-Images.md= § 3.2, Open point (P8), and its § 3 note, amended by the decision (O1 with the loud check), 2026-11-23.
+    - [ ] Follow-ups, each started only if O1's result calls for it; if O1 with the loud check passes on every bake, none is needed for guests:
+      - O4: if (a) or (b) shows the enable cannot run in every unattended bake, enable once (by O1, or by one recorded consent) into a golden image and =tart clone= it; the enablement is keyed by bundle ID and survives clones; the loud check re-runs on every app bump.
+      - O3a: if O1 is refused or ignored on Tahoe ((c), or a later macOS protecting the file), script the documented toggle: =tart run --vnc-experimental= with =ah-vm-computer-use= (finish VM1's and VM4's live cells against a Tart guest), gosti or the bake script starting Tart with VNC, and =agent='s own Aqua session; OCR-anchored, failing on a mismatch.
+      - O3b: for fleet Macs (PKG-AREQ8), which have no hypervisor screen, once GuiAssert's macOS GS7 and GS8 land, and only if O1 cannot be used there.
+
+*** Spec Changes
+    - spec: specs/Cloud-VM-Base-Images.md
+      sections: 3.2 (macOS, the P8 paragraph and the approval line), 3 (the macOS dev-mode note)
+      summary: The open point becomes the decision: O1 (the per-user enabled-modules file written as agent at image build, named as a bypassed consent under PKG-AREQ8) with the loud check (listed, enabled, and a real mount, write, snapshot and branch under /Users/agent on every bake); O4, O3a and O3b are follow-ups only if O1's result calls for them.
+      commits: 0ed1c4c2d53
+      approval: decision approved 2026-11-23 by Zahary Karadjov (P8-1); the text records that decision and adds nothing beyond it
 
 *** Verification
     - test_name: bash scripts/dev-vm/probe-fskit-activation-on-tart-base.sh
-      description: Boots the SIP-enabled Tart base, applies the chosen route with no interaction, and checks with pluginkit -m -p com.apple.fskit.fsmodule that the Agent Harbor FSKit extension is registered and enabled; a route that needs a consent names the step and exits non-zero.
+      description: Written first, failing on today's base (no app, no extension). Boots the SIP-enabled Tart base, applies O1 with no interaction, and runs the loud check - pluginkit lists the Agent Harbor FSKit extension enabled for agent, and a real AgentHarborFS mount, write, snapshot and branch succeed under /Users/agent through ah-fs-snapshots-daemon. A step that does not take names itself and exits non-zero.
       status: pending
+      negative_control: With the plist entry removed after the enable, the probe fails naming "FSKit enablement for user agent missing".
 
 ** WA3j: Linux guest images ship Btrfs by default, or ZFS, with the snapshots daemon and the marker
    :PROPERTIES:
@@ -1569,12 +1674,12 @@
    Operator decision of 2026-11-21: macOS guests drop OpenZFS for the signed
    Agent Harbor app with its FSKit extension and =ah-fs-snapshots-daemon=,
    and never fall back to interpose (=specs/Cloud-VM-Base-Images.md= § 3.2,
-   macOS). The activation step waits for P8 (WA3i).
+   macOS). The activation step follows P8 (WA3i: O1, approved 2026-11-23).
 
 *** Deliverables
     - [ ] Tests first: the =golden-verify= macOS property and the gate fail on today's =ah-macos-tahoe= (no app, no extension, no daemon, OpenZFS).
     - [ ] =ah-macos-tahoe.pkr.hcl=: the OpenZFS provisioner and =skip_zfs_install= dropped.
-    - [ ] =scripts/install-agent-harbor-app-macos.sh= (new; the =install-agent-harbor-app.sh= the spec named): installs the signed app into =/Applications=, registers and enables the FSKit extension by the route WA3i decides, and verifies it with =pluginkit=. A step that needs a consent the route does not cover is named and fails the build (PKG-AREQ8).
+    - [ ] =scripts/install-agent-harbor-app-macos.sh= (new; the =install-agent-harbor-app.sh= the spec named): installs the signed app into =/Applications=, registers and enables the FSKit extension by WA3i's route (O1, approved 2026-11-23: the per-user enabled-modules file written as =agent=), and runs WA3i's loud check (a real mount, snapshot and branch). A step that needs a consent the route does not cover is named and fails the build (PKG-AREQ8).
     - [ ] =ah-fs-snapshots-daemon install= as a LaunchDaemon (root, =RunAtLoad=, =KeepAlive=) on =/var/run/agent-harbor/ah-fs-snapshots-daemon=.
     - [ ] =/Library/Application Support/agent-harbor/config.toml= with the enforced marker; the health gate creates a branch under =/Users/agent=.
     - [ ] =golden-verify=: the macOS P3 property stops requiring =zpool=; a new property checks the FSKit extension in =pluginkit= and the snapshots daemon's socket.

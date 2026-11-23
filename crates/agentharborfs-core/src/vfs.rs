@@ -3311,6 +3311,16 @@ impl FsCore {
         None
     }
 
+    /// The branch `pid` is bound to under interpose, explicitly or by
+    /// inheriting its parent's binding when it registered; `None` for a
+    /// process that is not bound (it uses [`BranchId::DEFAULT`]).
+    ///
+    /// The daemon confines a connection from a bound process to that
+    /// branch's scope (`agentharborfs-daemon`'s `bound_scope`).
+    pub fn interpose_bound_branch(&self, pid: u32) -> Option<BranchId> {
+        self.process_branches.lock().unwrap().get(&pid).copied()
+    }
+
     pub(crate) fn branch_for_process(&self, pid: &PID) -> BranchId {
         let process_branches = self.process_branches.lock().unwrap();
         *process_branches.get(&pid.0).unwrap_or(&BranchId::DEFAULT)

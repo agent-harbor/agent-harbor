@@ -19,11 +19,10 @@
 # Arguments:
 #   --skip-gui          Optional. Do not look for the agent-harbor-gui package.
 #                       Useful for local testing when GUI package is not built.
-#   --package NAME      Optional. The variant to install: agent-harbor-cli
-#                       (default) or agent-harbor. Exactly this package is
-#                       installed; the two own the same /usr/bin files, so
-#                       they are never installed together, and a missing one
-#                       fails instead of falling back to the other.
+#   --package NAME      Optional. The package to install (default:
+#                       agent-harbor, the one Agent Harbor package; BPP-M2p).
+#                       Exactly this package is installed, and a missing one
+#                       fails instead of falling back to another.
 #   repo-path-or-url    Either:
 #                       - Local directory containing the repository (e.g., dist/apk-repo)
 #                       - URL of the repository (e.g., https://apk.agent-harbor.com)
@@ -65,7 +64,7 @@ USAGE="Usage: $0 [--skip-gui] [--package NAME] <repo-path-or-url>"
 
 # Parse arguments
 SKIP_GUI=false
-PACKAGE=agent-harbor-cli
+PACKAGE=agent-harbor
 REPO_ARG=""
 
 while [[ $# -gt 0 ]]; do
@@ -88,7 +87,7 @@ while [[ $# -gt 0 ]]; do
     echo ""
     echo "Options:"
     echo "  --skip-gui        Do not look for the agent-harbor-gui package"
-    echo "  --package NAME    Install NAME (default: agent-harbor-cli; or agent-harbor)"
+    echo "  --package NAME    Install NAME (default: agent-harbor)"
     echo "  --help, -h        Show this help message"
     exit 0
     ;;
@@ -225,7 +224,7 @@ docker run --rm \
     apk update ${APK_OPTS}
 
     echo "[5/6] Verifying packages are available..."
-    PACKAGES="agent-harbor agent-harbor-fs agent-harbor-cli"
+    PACKAGES="agent-harbor agent-harbor-fs agent-harbor-ai-tools"
     [ "${SKIP_GUI}" = "true" ] || PACKAGES="${PACKAGES} agent-harbor-gui"
     for pkg in ${PACKAGES}; do
         if [ -n "$(apk search ${APK_OPTS} -x "${pkg}")" ]; then
