@@ -100,14 +100,46 @@
 #   case selects ACME, which this image does not realise yet (stage 5) and the
 #   unit refuses after the selector.
 #
+# PostgreSQL as a runtime choice (spec § 8 scenario postgresql, § 2 and § 6 for
+# the other database's data; stage 4a of the selector; the launcher parameter
+# that writes `AH_DATABASE_BACKEND` is stage 4b, so the documents here carry the
+# key themselves). Four more machines:
+#
+# * `pgsql`: the AWS document plus `AH_DATABASE_BACKEND=postgresql` (internal
+#   CA). The record names PostgreSQL, the `db-postgresql` marker exists and
+#   `db-sqlite` does not, the cluster is on the volume
+#   (`postgresql/16/PG_VERSION`, `0700` `postgres`), PostgreSQL, its
+#   data-directory unit and its setup unit started after the selection and the
+#   hub after them, the hub reads `AH_HUB_POSTGRES_URL` from the selector's
+#   `hub.env`, a REST write lands in PostgreSQL (and not in the per-host SQLite
+#   file) and survives a hub restart, the SQLite snapshot timer never started,
+#   and a reboot keeps the record byte for byte and the same cluster (system
+#   identifier);
+# * `pgcustom`: the same choice with the operator's certificate (custom plus
+#   PostgreSQL): nginx serves the operator's chain and the hub runs on
+#   PostgreSQL;
+# * `pgvolsqlite`: a retained volume that holds a PostgreSQL cluster, asked for
+#   SQLite (the key absent) by the document: the selection is refused, naming
+#   the database key; nothing starts, and the cluster is neither migrated nor
+#   touched;
+# * `sqlitevolpg`: a retained volume that holds SQLite hub state, asked for
+#   PostgreSQL: refused likewise, the SQLite file untouched and no
+#   `postgresql/` created.
+#
+# The PostgreSQL profile's memory settings are sized for the specified 8 GiB
+# hosts; the test machines have 3 GiB, so the test lowers `sharedBuffers`,
+# `effectiveCacheSize` and `maxConnections` as ah-fleet-hub-volume-test.nix does
+# for its `pghub` (a fact of the VM, not of the image).
+#
 # No mocks of the system under test: the real appliance configuration, systemd,
 # cloud-init, udev, ext4, nginx, sshd and the real `ah` binary. The test-only
 # facts are the machine layout, the snakeoil SSH key pair, the documentation
 # address 203.0.113.7 standing for the instance's public address, and the
 # udev rule above. The `ah` binary is the packaged one (flake check) or a
 # locally built one (tests/nix-nixos-fleet-hub/run-fleet-hub-test.sh appliance);
-# the database profile is sqlite (the PostgreSQL profile is covered by
-# ah-fleet-hub-volume-test.nix; the appliance only adds its mount).
+# the build-time PostgreSQL profile is covered by
+# ah-fleet-hub-volume-test.nix; here the database is the launcher document's
+# choice.
 #
 # Run it against a locally built `ah` with
 # `tests/nix-nixos-fleet-hub/run-fleet-hub-test.sh appliance`, or against the
@@ -291,6 +323,26 @@ let
       [ "path: /etc/ah/hub-launcher.env.not-here" ]
       awsDocument;
 
+  # The launcher's database key (stage 4b gives the launcher the parameter that
+  # writes it; the document of this repository does not write it yet).
+  withDatabase =
+    backend: document:
+    builtins.replaceStrings
+      [ "      AH_TLS_MODE=auto" ]
+      [ "      AH_TLS_MODE=auto\n      AH_DATABASE_BACKEND=${backend}" ]
+      document;
+  awsDocumentPostgres = withDatabase "postgresql" (awsDocumentWith {
+    vmId = "ah-hub-pgsql";
+  });
+  customPostgresDocument = withDatabase "postgresql" (
+    withOperatorFiles (awsDocumentWith {
+      vmId = "ah-hub-pgcustom";
+      domain = "hub.example.test";
+      certificateFile = "${tlsDir}/server-chain.crt";
+      keyFile = "${tlsDir}/server.key";
+    })
+  );
+
   # A NoCloud seed (https://cloudinit.readthedocs.io/en/latest/reference/datasources/nocloud.html):
   # a file system labelled `cidata` holding user-data and meta-data.
   # `files` are written by the document's own `write_files` at the line that
@@ -371,6 +423,40 @@ let
     truncate -s 256M "$out"
   '';
 
+  # PostgreSQL 16 needs more room than the blank volume (initdb, 16 MiB WAL
+  # segments).
+  blankPostgresVolume = pkgs.runCommand "ah-data-blank-postgres.raw" { } ''
+    truncate -s 1024M "$out"
+  '';
+
+  # Retained volumes that hold the OTHER database's data (spec § 2: a volume
+  # that already holds data). `PG_VERSION` is what the selector reads as a
+  # PostgreSQL cluster; the SQLite file carries a migration row, which is what
+  # makes a plain SQLite file hub state.
+  retainedPostgresVolume =
+    pkgs.runCommand "ah-data-retained-postgres.raw" { nativeBuildInputs = [ pkgs.e2fsprogs ]; }
+      ''
+        mkdir -p content/postgresql/16
+        echo 16 > content/postgresql/16/PG_VERSION
+        truncate -s 256M "$out"
+        mkfs.ext4 -q -L ah-data -d content "$out"
+      '';
+  retainedSqliteVolume =
+    pkgs.runCommand "ah-data-retained-sqlite.raw"
+      {
+        nativeBuildInputs = [
+          pkgs.e2fsprogs
+          pkgs.sqlite
+        ];
+      }
+      ''
+        mkdir -p content/db
+        sqlite3 content/db/daemon.sqlite \
+          "CREATE TABLE ah_schema_migrations (version INTEGER NOT NULL); INSERT INTO ah_schema_migrations VALUES (1); CREATE TABLE sessions (id TEXT); INSERT INTO sessions VALUES ('earlier-instance');"
+        truncate -s 256M "$out"
+        mkfs.ext4 -q -L ah-data -d content "$out"
+      '';
+
   # A volume retained from an earlier instance: an ext4 file system labelled
   # `ah-data` with a fixed UUID and a sentinel file.
   retainedUuid = "5a1ad0c0-7e57-4c0d-9e5a-0ddc0ffee123";
@@ -392,6 +478,7 @@ let
       volume,
       vendor ? "HC",
       sdfLink ? false,
+      postgres ? false,
     }:
     { lib, ... }:
     {
@@ -409,8 +496,17 @@ let
       boot.growPartition = lib.mkForce false;
       systemd.network.wait-online.anyInterface = true;
 
+      # The PostgreSQL profile's defaults are sized for the specified 8 GiB
+      # hosts (see the header); the nodes that run PostgreSQL get more memory
+      # and the lowered settings of ah-fleet-hub-volume-test.nix's `pghub`.
+      services.agent-harbor.postgresql.database = {
+        sharedBuffers = "128MB";
+        effectiveCacheSize = "512MB";
+        maxConnections = 100;
+      };
+
       virtualisation = {
-        memorySize = 2048;
+        memorySize = if postgres then 3072 else 2048;
         # The image's 20 GiB root is sparse here; a smaller one keeps the test's
         # scratch image small.
         diskSize = lib.mkForce 4096;
@@ -448,6 +544,9 @@ let
         openssh
         e2fsprogs
         util-linux
+        sqlite
+        # `psql` for the checks of PostgreSQL's content (the image's cluster is 16).
+        postgresql_16
       ];
     };
 in
@@ -492,6 +591,38 @@ pkgs.testers.runNixOSTest {
       name = "custom";
       seed = mkSeed "custom" customDocument customFiles;
       volume = blankVolume;
+      vendor = "AWS";
+      sdfLink = true;
+    };
+    pgsql = mkNode {
+      name = "pgsql";
+      seed = mkSeed "pgsql" awsDocumentPostgres [ ];
+      volume = blankPostgresVolume;
+      vendor = "AWS";
+      sdfLink = true;
+      postgres = true;
+    };
+    pgcustom = mkNode {
+      name = "pgcustom";
+      seed = mkSeed "pgcustom" customPostgresDocument customFiles;
+      volume = blankPostgresVolume;
+      vendor = "AWS";
+      sdfLink = true;
+      postgres = true;
+    };
+    pgvolsqlite = mkNode {
+      name = "pgvolsqlite";
+      seed = mkSeed "pgvolsqlite" (awsDocumentWith { vmId = "ah-hub-pgvolsqlite"; }) [ ];
+      volume = retainedPostgresVolume;
+      vendor = "AWS";
+      sdfLink = true;
+    };
+    sqlitevolpg = mkNode {
+      name = "sqlitevolpg";
+      seed = mkSeed "sqlitevolpg" (withDatabase "postgresql" (awsDocumentWith {
+        vmId = "ah-hub-sqlitevolpg";
+      })) [ ];
+      volume = retainedSqliteVolume;
       vendor = "AWS";
       sdfLink = true;
     };
@@ -666,12 +797,14 @@ pkgs.testers.runNixOSTest {
                 problems.append(f"[{machine.name}] an ACME unit is active outside acme mode: {line}")
         expect(machine, "nothing contacted an ACME directory", "! journalctl -b --no-pager | grep -Eqi 'acme-v02|letsencrypt|lego'")
 
-    def check_selection(machine, custom=False):
-        """Spec scenario internal-ca/sqlite, or custom/sqlite: the choice, its record and markers."""
+    def check_selection(machine, custom=False, database="sqlite", claimed=False):
+        """Spec scenarios internal-ca/sqlite, custom/sqlite, and the same with
+        postgresql: the choice, its record and markers."""
         mode = "custom" if custom else "internal-ca"
+        postgres = database == "postgresql"
         expect(machine, "the selection unit succeeded", "systemctl is-active ah-hub-selection.service")
         expect(machine, f"the record names {mode}", f"grep -qx 'tls_mode = \"{mode}\"' {RECORD}")
-        expect(machine, "the record names SQLite", f"grep -qx 'database = \"sqlite\"' {RECORD}")
+        expect(machine, f"the record names {database}", f"grep -qx 'database = \"{database}\"' {RECORD}")
         expect(machine, "the record's source is the launcher document", f"grep -qx 'source = \"launcher-document\"' {RECORD}")
         expect(machine, "the record is 0600 and the hub account's", f"test \"$(stat -c '%a %U' {RECORD})\" = '600 ah'")
         expect(machine, "the record holds no secret", f"! grep -Eqi 'secret|token|password|PRIVATE' {RECORD}")
@@ -679,15 +812,24 @@ pkgs.testers.runNixOSTest {
             expect(machine, "the record names the domain", f"grep -qx 'domain = \"{CUSTOM_DOMAIN}\"' {RECORD}")
             expect(machine, "the record names the certificate file", f"grep -qx 'custom_cert_file = \"{TLS_DIR}/server-chain.crt\"' {RECORD}")
             expect(machine, "the record names the key file", f"grep -Eqx 'custom_key_file = \"{TLS_DIR}/(server|other)[.]key\"' {RECORD}")
-        wanted = ("tls-custom" if custom else "tls-internal-ca", "db-sqlite", "selection.env", "hub.env")
+        other = "db-sqlite" if postgres else "db-postgresql"
+        wanted = ("tls-custom" if custom else "tls-internal-ca", "db-postgresql" if postgres else "db-sqlite", "selection.env", "hub.env")
         for marker in wanted:
             expect(machine, f"the marker {marker} exists", f"test -e {RUN}/{marker}")
-        for marker in ("tls-acme", "db-postgresql", "refusal") + (("tls-internal-ca",) if custom else ("tls-custom",)):
+        for marker in ("tls-acme", other, "refusal") + (("tls-internal-ca",) if custom else ("tls-custom",)):
             expect(machine, f"the marker {marker} does not exist", f"test ! -e {RUN}/{marker}")
-        expect(machine, "hub.env names no PostgreSQL database", f"! grep -q AH_HUB_POSTGRES_URL {RUN}/hub.env")
-        expect(machine, "no PostgreSQL directory was created", f"test ! -e {VOL}/postgresql")
-        expect(machine, "no PostgreSQL process runs", "! pgrep -x postgres")
-        expect(machine, "the SQLite snapshot timer is the selected database's", "systemctl is-active ah-hub-sqlite-backup.timer")
+        if postgres:
+            check_postgres_selected(machine)
+        else:
+            expect(machine, "hub.env names no PostgreSQL database", f"! grep -q AH_HUB_POSTGRES_URL {RUN}/hub.env")
+            expect(machine, "no PostgreSQL directory was created", f"test ! -e {VOL}/postgresql")
+            expect(machine, "no PostgreSQL process runs (no process of the postgres account)", "! pgrep -u postgres")
+            for unit in ("ah-hub-postgres-dir.service", "postgresql.service", "postgresql-setup.service"):
+                state = unit_prop(machine, unit, "ActiveState")
+                entered = unit_prop(machine, unit, "ActiveEnterTimestampMonotonic")
+                if state in ("active", "activating") or entered not in ("", "0"):
+                    problems.append(f"[{machine.name}] {unit} started although SQLite was selected (state {state}, entered {entered})")
+            expect(machine, "the SQLite snapshot timer is the selected database's", "systemctl is-active ah-hub-sqlite-backup.timer")
         # What each TLS mode creates on the volume (spec section 2): the
         # internal CA its directory, `acme/` only ACME; custom creates neither.
         expect(machine, "no acme/ directory exists", f"test ! -e {VOL}/acme")
@@ -710,6 +852,10 @@ pkgs.testers.runNixOSTest {
         selected = int(unit_prop(machine, "ah-hub-selection.service", "ActiveEnterTimestampMonotonic"))
         slot_at = int(unit_prop(machine, "ah-hub-tls-slot.service", "ActiveEnterTimestampMonotonic") or 0)
         units = ["ah-hub-tls-slot.service", "ah-hub-first-boot.service", "ah-fleet-hub.service", "nginx.service", "ah-bootstrap-from-carrier.service"]
+        if claimed:
+            # The token was redeemed: the first-boot unit is skipped by its
+            # condition (the hub is claimed), which is not a selection failure.
+            units.remove("ah-hub-first-boot.service")
         if not custom:
             units.insert(0, "ah-hub-tls-internal.service")
         for unit in units:
@@ -719,6 +865,86 @@ pkgs.testers.runNixOSTest {
         nginx_at = int(unit_prop(machine, "nginx.service", "ExecMainStartTimestampMonotonic") or 0)
         if not (0 < slot_at <= nginx_at):
             problems.append(f"[{machine.name}] nginx did not start after the TLS slot (slot active at {slot_at}, nginx at {nginx_at})")
+
+    def psql(machine, sql):
+        """The result of `sql` as the hub's role over the local socket; a
+        failure is recorded and answers an empty string, so one run lists every
+        defect."""
+        status, output = machine.execute(f"sudo -u ah psql -h /run/postgresql -d ah -tA -c \"{sql}\" 2>&1")
+        if status != 0:
+            problems.append(f"[{machine.name}] psql `{sql}` exited {status}: {output.strip()[-300:]}")
+            return ""
+        return output.strip()
+
+    def check_postgres_selected(machine):
+        """Spec section 2, postgresql: the cluster is on the volume, the units
+        run in order after the selection and the hub reads its URL from hub.env."""
+        n = machine.name
+        env = machine.execute(f"cat {RUN}/hub.env")[1]
+        if not re.fullmatch(r"AH_HUB_POSTGRES_URL=postgresql:///ah\?host=/run/postgresql&port=5432&user=ah\n", env):
+            problems.append(f"[{n}] hub.env is not the hub's PostgreSQL URL over the local socket: {env!r}")
+        expect(machine, "the cluster is on the volume", f"test -s {VOL}/postgresql/16/PG_VERSION")
+        expect(machine, "postgresql/ and its cluster are 0700 postgres", f"test \"$(stat -c '%a %U:%G' {VOL}/postgresql {VOL}/postgresql/16 | tr '\\n' ' ')\" = '700 postgres:postgres 700 postgres:postgres '")
+        expect(machine, "the volume's root stays the hub account's private directory", f"test \"$(stat -c '%a %U:%G' {VOL})\" = '700 ah:ah'")
+        for unit in ("ah-hub-postgres-dir.service", "postgresql.service", "postgresql-setup.service", "ah-fleet-hub.service"):
+            expect(machine, f"{unit} is active", f"systemctl is-active {unit}")
+        expect(machine, "PostgreSQL runs (processes of the postgres account)", "pgrep -u postgres")
+        selected = int(unit_prop(machine, "ah-hub-selection.service", "ActiveEnterTimestampMonotonic"))
+        chain = ["ah-hub-postgres-dir.service", "postgresql.service", "postgresql-setup.service", "ah-fleet-hub.service"]
+        entered = [int(unit_prop(machine, unit, "ActiveEnterTimestampMonotonic") or 0) for unit in chain]
+        if not (0 < selected < entered[0] <= entered[1] <= entered[2] <= entered[3]):
+            problems.append(f"[{n}] the PostgreSQL units and the hub did not start in order after the selection: selection {selected}, {dict(zip(chain, entered))}")
+        # The hub's process has the URL from hub.env; nothing else carries it.
+        pid = unit_prop(machine, "ah-fleet-hub.service", "MainPID")
+        expect(machine, "the hub process reads AH_HUB_POSTGRES_URL from hub.env", f"tr '\\0' '\\n' < /proc/{pid}/environ | grep -qx \"$(cat {RUN}/hub.env | tr -d '\\n')\"")
+        expect(machine, "the unit's own environment names no PostgreSQL URL", "! systemctl show -p Environment --value ah-fleet-hub.service | grep -q AH_HUB_POSTGRES_URL")
+        # PostgreSQL's backups are pgBackRest's; the SQLite snapshot never ran.
+        for unit in ("ah-hub-sqlite-backup.timer", "ah-hub-sqlite-backup.service"):
+            state = unit_prop(machine, unit, "ActiveState")
+            entered = unit_prop(machine, unit, "ActiveEnterTimestampMonotonic")
+            if state in ("active", "activating") or entered not in ("", "0"):
+                problems.append(f"[{n}] {unit} started although PostgreSQL was selected (state {state}, entered {entered})")
+        expect(machine, "no SQLite snapshot exists", f"test -z \"$(ls -A {VOL}/db/backups 2>/dev/null)\"")
+
+    def pg_system_id(machine):
+        return psql(machine, "SELECT system_identifier FROM pg_control_system()")
+
+    def check_postgres_hub(machine):
+        """The hub runs on PostgreSQL: a REST write lands there and survives a
+        hub restart (the checks of ah-fleet-hub-volume-test.nix's pghub), and
+        the per-host SQLite file does not hold it. Redeems the bootstrap token
+        (read it before)."""
+        n = machine.name
+        rest = "http://127.0.0.1:3001"
+        expect(machine, "the hub answers on PostgreSQL", poll_cmd(f"curl -fsS {rest}/api/v1/healthz"), timeout=180)
+        if psql(machine, "SELECT current_user") != "ah":
+            problems.append(f"[{n}] the hub's role is not `ah`")
+        tables = psql(machine, "SELECT count(*) FROM pg_tables WHERE schemaname = 'public' AND tablename IN ('sessions', 'executor_gateways', 'issued_svids', 'drafts')")
+        if tables != "4":
+            problems.append(f"[{n}] the hub schema is not in PostgreSQL (found {tables} of 4 tables)")
+        token = read_token(machine)
+        body = json.dumps({"bootstrap_token": token, "device_name": "vm-test"})
+        status, out = machine.execute(f"curl -sS -o /tmp/redeem.json -w '%{{http_code}}' -X POST -H 'Content-Type: application/json' -d '{body}' {rest}/api/v1/auth/bootstrap-token/redeem")
+        if out.strip() != "200":
+            problems.append(f"[{n}] the bootstrap token did not redeem on PostgreSQL: {out.strip()} {machine.execute('cat /tmp/redeem.json')[1][-200:]}")
+            return
+        key = json.loads(machine.succeed("cat /tmp/redeem.json"))["api_key"]
+        draft = json.dumps({"prompt": "state in postgres", "repo": {"mode": "none"}, "agents": [], "runtime": {"type": "local"}, "delivery": {"mode": "patch"}})
+        reply = machine.succeed(f"curl -sS -X POST -H 'Content-Type: application/json' -H 'Authorization: ApiKey {key}' -d '{draft}' {rest}/api/v1/drafts")
+        draft_id = json.loads(reply)["id"]
+        if psql(machine, f"SELECT count(*) FROM drafts WHERE id = '{draft_id}'") != "1":
+            problems.append(f"[{n}] the REST write is not in PostgreSQL")
+        sqlite_has = machine.succeed(f"sqlite3 {VOL}/db/daemon.sqlite \"SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'drafts'\"").strip()
+        if sqlite_has != "0" and machine.succeed(f"sqlite3 {VOL}/db/daemon.sqlite 'SELECT COUNT(*) FROM drafts'").strip() != "0":
+            problems.append(f"[{n}] the REST write landed in the per-host SQLite file")
+        machine.succeed("systemctl restart ah-fleet-hub.service")
+        expect(machine, "the hub answers again after the restart", poll_cmd(f"curl -fsS {rest}/api/v1/healthz"), timeout=300)
+        if psql(machine, f"SELECT count(*) FROM drafts WHERE id = '{draft_id}'") != "1":
+            problems.append(f"[{n}] the draft did not survive a hub restart")
+        code = machine.succeed(f"curl -sS -o /dev/null -w '%{{http_code}}' -H 'Authorization: ApiKey {key}' {rest}/api/v1/drafts/{draft_id}").strip()
+        if code != "200":
+            problems.append(f"[{n}] GET of the draft after the restart answered {code}")
+        return draft_id
 
     def read_token(machine):
         out = machine.execute("ah server bootstrap-token", timeout=120)[1]
@@ -759,7 +985,7 @@ pkgs.testers.runNixOSTest {
 
     LISTEN_FORBIDDEN = {80, 443, 9443, 3001, 5432, 6432}
 
-    def check_refused(machine, key, problem=None, ssh=True, record_written=False, since=None):
+    def check_refused(machine, key, problem=None, ssh=True, record_written=False, since=None, retained=()):
         """Spec section 6: the selection failed closed. `problem` is a text the
         message must also hold (it names the file or the remedy). With
         `record_written` (a choice the selector accepts and the unit refuses
@@ -787,13 +1013,18 @@ pkgs.testers.runNixOSTest {
             problems.append(f"[{n}] listeners on {sorted(bad)} in a refused boot:\n{listening}")
         if 22 not in ports:
             problems.append(f"[{n}] sshd is not listening in a refused boot:\n{listening}")
-        for unit in ("ah-fleet-hub.service", "nginx.service", "ah-hub-tls-slot.service", "postgresql.service", "pgbouncer.service", "ah-hub-first-boot.service", "ah-hub-tls-internal.service", "ah-hub-tls-internal-renew.timer", "ah-hub-sqlite-backup.timer", "ah-bootstrap-from-carrier.service"):
+        for unit in ("ah-fleet-hub.service", "nginx.service", "ah-hub-tls-slot.service", "ah-hub-postgres-dir.service", "postgresql.service", "postgresql-setup.service", "pgbouncer.service", "ah-hub-first-boot.service", "ah-hub-tls-internal.service", "ah-hub-tls-internal-renew.timer", "ah-hub-sqlite-backup.timer", "ah-bootstrap-from-carrier.service"):
             state = unit_prop(machine, unit, "ActiveState")
             entered = unit_prop(machine, unit, "ActiveEnterTimestampMonotonic")
             if state in ("active", "activating") or entered not in ("", "0"):
                 problems.append(f"[{n}] {unit} started in a refused boot (state {state}, entered {entered})")
         check_no_acme(machine)
-        absent = [VOL + "/postgresql", VOL + "/identity/tls-internal", VOL + "/acme", VOL + "/identity/tls-internal/root-ca.crt", VOL + "/identity/tls-internal/server.key", "/run/ah-bootstrap/initial-token", VOL + "/bootstrap/bootstrap-token.hash", "/run/ah-hub/tls/fullchain.pem", "/run/ah-hub/tls/key.pem", "/run/ah-hub/tls/redirect.conf"]
+        absent = [VOL + "/identity/tls-internal", VOL + "/acme", VOL + "/identity/tls-internal/root-ca.crt", VOL + "/identity/tls-internal/server.key", "/run/ah-bootstrap/initial-token", VOL + "/bootstrap/bootstrap-token.hash", "/run/ah-hub/tls/fullchain.pem", "/run/ah-hub/tls/key.pem", "/run/ah-hub/tls/redirect.conf"]
+        # `retained` names what a retained volume already held: it must still be
+        # there, and the refusal must have added nothing next to it.
+        for path in (VOL + "/postgresql", VOL + "/db"):
+            if path not in [VOL + "/" + r.split("/")[0] for r in retained]:
+                absent.append(path)
         if not record_written:
             absent += [RECORD, "/run/ah-hub/selection/tls-internal-ca", "/run/ah-hub/selection/tls-custom", "/run/ah-hub/selection/db-sqlite", "/run/ah-hub/selection/hub.env"]
         for path in absent:
@@ -802,6 +1033,14 @@ pkgs.testers.runNixOSTest {
             expect(machine, "the selector's record exists", f"test -s {RECORD}")
         else:
             expect(machine, "the refusal is left for `ah server status`", f"grep -q 'ah-hub-selection refused' {RUN}/refusal")
+        if retained:
+            # Nothing is migrated, deleted or created: the volume holds the
+            # fixture and what the refused boot itself writes (config/, which
+            # holds no record, and cloud-init's payload).
+            listing = machine.execute(f"cd {VOL} && find . -mindepth 1 -not -path './config*' -not -path './lost+found*' -not -name bootstrap.json | sort")[1].split()
+            want = sorted("./" + "/".join(path.split("/")[:i]) for path in retained for i in range(1, len(path.split("/")) + 1))
+            if listing != sorted(set(want)):
+                problems.append(f"[{n}] the refused boot changed the retained volume: {listing} (fixture {sorted(set(want))})")
         expect(machine, "sshd is active", "systemctl is-active sshd.service")
         expect(machine, "sshd is configured as on a booted hub", "sshd -T | grep -qx 'permitrootlogin no'")
         # `cloud-init status` exits 2 for a done-but-degraded boot (the recoverable
@@ -1022,6 +1261,102 @@ pkgs.testers.runNixOSTest {
         problems.append(f"[custom] failed units after the reboot:\n{failed}")
     finish(custom)
     custom.shutdown()
+
+    # ------------------------------------------------------------------- pgsql
+    # Spec scenario 4 (postgresql, internal CA): the document asks for
+    # PostgreSQL; the cluster lives on the volume and the hub runs on it.
+    boot(pgsql, allow_reboot=True)
+    check_cloud_init(pgsql)
+    check_host_keys(pgsql)
+    check_volume(pgsql)
+    check_bootstrap_consumed(pgsql)
+    check_polish(pgsql)
+    check_admin(pgsql)
+    expect(pgsql, "the document asks for PostgreSQL", "grep -qx 'AH_DATABASE_BACKEND=postgresql' /etc/ah/hub-launcher.env")
+    check_services(pgsql)
+    check_selection(pgsql, database="postgresql")
+    check_token(pgsql, root=f"{VOL}/identity/tls-internal/root-ca.crt")
+    check_tls_chain(pgsql)
+    draft_id = check_postgres_hub(pgsql)
+    system_id = pg_system_id(pgsql)
+    pg_version = pgsql.execute(f"sha256sum {VOL}/postgresql/16/PG_VERSION")[1]
+    root = pgsql.execute(f"sha256sum {VOL}/identity/tls-internal/root-ca.crt")[1]
+    before_reboot = snapshot_record(pgsql)
+    failed = pgsql.execute("systemctl --failed --no-legend --plain")[1].strip()
+    if failed:
+        problems.append(f"[pgsql] failed units:\n{failed}")
+    # A reboot keeps the record byte for byte and the same database (spec section 5).
+    pgsql.reboot()
+    pgsql.wait_for_unit("multi-user.target", timeout=600)
+    pgsql.execute("cloud-init status --wait", timeout=300)
+    if snapshot_record(pgsql) != before_reboot:
+        problems.append(f"[pgsql] the record changed across a reboot: {before_reboot!r} -> {snapshot_record(pgsql)!r}")
+    expect(pgsql, "the second boot applied the record", "journalctl -b --no-pager -o cat -u ah-hub-selection.service | grep -q 'from the record'")
+    expect(pgsql, "the hub is healthy after the reboot", poll_cmd("curl -fsS http://127.0.0.1:3001/api/v1/healthz"), timeout=300)
+    check_selection(pgsql, database="postgresql", claimed=True)
+    if pg_system_id(pgsql) != system_id:
+        problems.append("[pgsql] the PostgreSQL cluster changed across a reboot (system identifier)")
+    if pgsql.execute(f"sha256sum {VOL}/postgresql/16/PG_VERSION")[1] != pg_version:
+        problems.append("[pgsql] PG_VERSION changed across a reboot")
+    if psql(pgsql, f"SELECT count(*) FROM drafts WHERE id = '{draft_id}'") != "1":
+        problems.append("[pgsql] the hub's data did not survive a reboot")
+    if pgsql.execute(f"sha256sum {VOL}/identity/tls-internal/root-ca.crt")[1] != root:
+        problems.append("[pgsql] the internal CA's root changed across a reboot")
+    expect(pgsql, "nginx serves TLS after the reboot", poll_cmd("curl -fsSk https://127.0.0.1/api/v1/healthz"), timeout=180)
+    failed = pgsql.execute("systemctl --failed --no-legend --plain")[1].strip()
+    if failed:
+        problems.append(f"[pgsql] failed units after the reboot:\n{failed}")
+    finish(pgsql)
+    pgsql.shutdown()
+
+    # ----------------------------------------------------------------- pgcustom
+    # custom + postgresql: the combination of the operator's certificate and the
+    # PostgreSQL cluster.
+    boot(pgcustom)
+    check_cloud_init(pgcustom)
+    check_host_keys(pgcustom)
+    check_volume(pgcustom)
+    check_bootstrap_consumed(pgcustom)
+    pgcustom.copy_from_host(FIX + "/ca.crt", "/root/ca.crt")
+    check_admin(pgcustom)
+    check_services(pgcustom)
+    check_selection(pgcustom, custom=True, database="postgresql")
+    check_token(pgcustom)
+    check_serves_operator_chain(pgcustom, f"{TLS_DIR}/server-chain.crt")
+    check_custom_port_80(pgcustom)
+    check_postgres_hub(pgcustom)
+    failed = pgcustom.execute("systemctl --failed --no-legend --plain")[1].strip()
+    if failed:
+        problems.append(f"[pgcustom] failed units:\n{failed}")
+    finish(pgcustom)
+    pgcustom.shutdown()
+
+    # --------------------------------------------------- the other database's data
+    # Spec sections 2 and 6: a retained volume that holds the other database's
+    # data and no record. The selection is refused, naming the database key;
+    # nothing starts; the data is neither migrated nor deleted nor touched.
+    boot(pgvolsqlite)
+    check_volume(pgvolsqlite)
+    pg_version_before = pgvolsqlite.execute(f"sha256sum {VOL}/postgresql/16/PG_VERSION")[1]
+    expect(pgvolsqlite, "the document leaves the database to the default (sqlite)", "! grep -q AH_DATABASE_BACKEND /etc/ah/hub-launcher.env")
+    check_refused(pgvolsqlite, "AH_DATABASE_BACKEND", "holds a PostgreSQL cluster (postgresql/16/PG_VERSION), but SQLite is requested", ssh=False, retained=("postgresql/16/PG_VERSION",))
+    if pgvolsqlite.execute(f"sha256sum {VOL}/postgresql/16/PG_VERSION")[1] != pg_version_before:
+        problems.append("[pgvolsqlite] the refused boot touched the PostgreSQL cluster")
+    expect(pgvolsqlite, "no SQLite database was created next to the PostgreSQL data", f"test ! -e {VOL}/db")
+    finish(pgvolsqlite)
+    pgvolsqlite.shutdown()
+
+    boot(sqlitevolpg)
+    check_volume(sqlitevolpg)
+    sqlite_before = sqlitevolpg.execute(f"sha256sum {VOL}/db/daemon.sqlite")[1]
+    expect(sqlitevolpg, "the document asks for PostgreSQL", "grep -qx 'AH_DATABASE_BACKEND=postgresql' /etc/ah/hub-launcher.env")
+    check_refused(sqlitevolpg, "AH_DATABASE_BACKEND", "holds hub state in db/daemon.sqlite, but PostgreSQL is requested", ssh=False, retained=("db/daemon.sqlite",))
+    if sqlitevolpg.execute(f"sha256sum {VOL}/db/daemon.sqlite")[1] != sqlite_before:
+        problems.append("[sqlitevolpg] the refused boot touched the SQLite database")
+    expect(sqlitevolpg, "the SQLite data is intact", f"test \"$(sqlite3 {VOL}/db/daemon.sqlite 'SELECT id FROM sessions')\" = earlier-instance")
+    expect(sqlitevolpg, "no PostgreSQL cluster was initialised", f"test ! -e {VOL}/postgresql")
+    finish(sqlitevolpg)
+    sqlitevolpg.shutdown()
 
     # ------------------------------------------------------------- customrefused
     # Spec section 6, custom mode: each case rewrites hub-launcher.env in place
