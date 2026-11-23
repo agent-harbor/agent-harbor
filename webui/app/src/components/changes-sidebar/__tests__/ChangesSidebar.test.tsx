@@ -37,7 +37,7 @@ describe('ChangesSidebar', () => {
   it('shows the five tabs in order and opens on Requirements when a proposal needs approval', async () => {
     renderManager();
     await screen.findByTestId('areq-card-' + PROPOSED_A);
-    const tabs = screen.getAllByRole('tab').map(t => t.textContent?.replace(/\d+$/, '').trim());
+    const tabs = screen.getAllByRole('tab').map(t => t.getAttribute('aria-label'));
     expect(tabs).toEqual(['Requirements', 'Specs', 'Implementation Details', 'Tests', 'Code']);
     expect(screen.getByRole('tab', { name: /Requirements/ }).getAttribute('aria-selected')).toBe(
       'true',
