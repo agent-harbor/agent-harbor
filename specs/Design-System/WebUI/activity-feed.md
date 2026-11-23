@@ -250,7 +250,7 @@ Requirements per kind (all styles):
   as a `RanCard` and again as a compact `Bash(printf …)` row; this fails.
   The command line uses the unified command display (PRD RAN card): command
   names coloured by exit status (success, error, skipped muted, running
-  pulsing), inline pipe byte counts `|1.2K|` between stages, no separate
+  pulsing), inline pipe byte counts after each pipe as dim inlay hints (`| ~1.2 KB next`, Agent-Activity-TUI-PRD), drawn by one shared renderer, no separate
   pipeline badges, no separate exit-code line; a non-zero exit is also said
   in text (`exit 1`) next to the red bullet (FEED-1). stderr lines are
   marked by more than colour (a left marker `!` or a gutter label). The

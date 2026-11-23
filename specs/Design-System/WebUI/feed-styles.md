@@ -372,6 +372,59 @@ some sort"
   paragraph has a computed `font-weight` ≥ 600 unless its source marks
   only a span as strong.
 
+### R4.12 One pipeline renderer, inlay counters, reclaimed edges (2026-11-23)
+
+"I don't understand how is it possible that the way the pipelines are
+drawn is a bit inconsistent between the various stories. Are we violating
+the DRY principle somewhere? I still don't quite like how much space ends
+up empty on the right side of the central column where we draw the
+timestamps. I think RanCard was implemented slightly differently in the
+design I had approved in the past. It was drawing the pipe symbol
+normally followed by a relatively dim text for the byte count (in
+human-friendly notation that rounds it to a reasonable unit and
+approximation when necessary). After the counter, the next command
+follows naturally. It looks a bit like the inlay hints that some IDE
+inject in code. I also don't like currently how much lost space we have
+on the left hand side of file listing and command output listings. I
+think we can draw the gutter in a better way to reduce this wasted
+space."
+
+These supersede the `|1.2K|` doubled-pipe wording of FST-B-20 and
+FST-B-29:
+
+- **FST-B-32 One pipeline renderer.** Every surface that draws a command
+  line (production's feed, the chat and document prototypes, every story)
+  renders it through one shared component in `webui/shared` (RanCard's
+  command line) and formats bytes through one function
+  (`webui/shared/src/lib/pipe-bytes.ts`). No second implementation
+  exists; a test fails if a story or component draws pipelines or
+  formats byte counts on its own.
+  _Check:_ the test passes; the same command looks identical in the
+  production and prototype stories.
+- **FST-B-33 Inlay-hint byte counters.** After each `|`, drawn normally,
+  the bytes that flowed through it follow as a dim inlay hint (smaller or
+  dimmer, at most a subtle background, no border, no doubled pipes), in
+  human-friendly units at about two significant digits, `~` when rounded
+  (`213 B`, `~1.2 KB`, `~14 KB`, `~3.4 MB`); then the next command with
+  normal spacing. Clickable (opens the inspector), tooltip with exact
+  bytes, tokens and lines; command names keep their status colours.
+  _Check:_ the `pipeline` capture shows `rg … | ~2.1 KB sort` style lines
+  in every story.
+- **FST-B-34 No empty band on the right.** The text column runs up to the
+  avatar column; the avatar column is as narrow as the avatar plus a
+  small gap (≤ 32 px in all); times are hover/focus overlays that take no
+  width, and the newest entry's always-visible time reserves no column
+  across entries. The gain in content width at 1280 and 1600 is measured
+  and recorded.
+- **FST-B-35 A lean gutter.** File listings, output and diffs keep line
+  numbers at rest and open (FST-B-24) in a gutter as wide as the largest
+  number's digits (tabular, smaller and dimmer than the code), separated
+  by a hairline rather than padding, with minimal left padding and no
+  double indentation from the card's padding plus the gutter's; the
+  same in production's shared code, diff and output viewers where the
+  feed uses them. The left waste before and after is measured and
+  recorded.
+
 ## 0. Round 3: the operator's review of round 2 (2026-11-21)
 
 ### 0.1 The operator's words (verbatim)
