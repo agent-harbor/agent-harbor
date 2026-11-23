@@ -742,7 +742,9 @@ session id, prompt, model or path.
   the selection look better in the measure that audits it. A request detoured to
   the account (decision Q95) counts as one placed session on it. Only account-wide
   windows count (a scoped window, one model's, does not hold the account back),
-  and the sessions are mapped to accounts as `account_live_sessions` maps them.
+  and the overage window never does: a successful response to an account without
+  extra usage carries `-overage-status: rejected`, which says extra usage is not
+  available, not that the account is limited. The sessions are mapped to accounts as `account_live_sessions` maps them.
   The proxy sees a limit only in the answer to a request, whose session is then
   live, so `outside` is exported at `0` and stays there while the proxy is the
   only observer; spending outside Agent Harbor is measured elsewhere.

@@ -668,7 +668,11 @@ impl LimitBook {
     /// opens an episode until its reset (no reset: until a reading shows it
     /// not limited), and a window read as not limited ends its episode, so
     /// the repeats while it stays limited enter nothing (OBS-AREQ17). Scoped
-    /// windows (one model's) do not hold the account and are not read.
+    /// windows (one model's) do not hold the account and are not read, and
+    /// neither is the overage window: its `limited` (the provider's
+    /// `rejected`, carried by a successful response to an account without
+    /// extra usage) says extra usage is unavailable, not that the account is
+    /// limited ([`ah_account_limits::is_plan_limit`]).
     pub fn limit_entries_of_readings(
         &self,
         agent: AgentSoftware,
@@ -679,7 +683,11 @@ impl LimitBook {
         let id = account_id(agent, name);
         let mut inner = self.lock();
         let mut entered = Vec::new();
-        for values in observations.iter().map(|o| &o.values).filter(|v| v.scope.is_empty()) {
+        for values in observations
+            .iter()
+            .map(|o| &o.values)
+            .filter(|v| v.scope.is_empty() && ah_account_limits::is_plan_limit(v))
+        {
             let label = limit_event_window(values.window_kind);
             let key = (id.clone(), label);
             if values.status == ah_account_limits::WindowStatus::Limited {

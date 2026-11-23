@@ -821,6 +821,58 @@ fn test_selection_counter_labels_are_bounded() {
         assert_eq!(names, ["agent", "reason"], "{labels:?}");
         assert!(reasons.contains(labels["reason"].as_str()), "{labels:?}");
     }
+
+    // The limit-event and interrupted-session families (S3): exactly their
+    // labels, every value in its closed set, and no per-session or
+    // per-account label beyond the ones OBS-AREQ17 names.
+    for window in LIMIT_EVENT_WINDOWS {
+        for cause in LimitCause::ALL {
+            counters.record_limit_event("claude", window, cause);
+        }
+    }
+    let states = ["present", "absent", "unknown"];
+    for state in states {
+        counters.record_interrupted("claude", "account-A", state, 2);
+    }
+    let text = render(&counters);
+    let windows: HashSet<&str> = LIMIT_EVENT_WINDOWS.into_iter().collect();
+    let limit_causes: HashSet<&str> = LimitCause::ALL.iter().map(|c| c.as_str()).collect();
+    let limit_events = samples(&text, "ah_llm_proxy_account_limit_events_total");
+    assert_eq!(
+        limit_events.len(),
+        windows.len() * limit_causes.len(),
+        "{limit_events:?}"
+    );
+    for (labels, _) in &limit_events {
+        let names: BTreeMap<&str, ()> = labels.keys().map(|k| (k.as_str(), ())).collect();
+        assert_eq!(
+            names.keys().copied().collect::<Vec<_>>(),
+            ["agent", "cause", "window"],
+            "{labels:?}"
+        );
+        assert!(
+            windows.contains(labels["window"].as_str())
+                && limit_causes.contains(labels["cause"].as_str()),
+            "{labels:?}"
+        );
+    }
+    let interrupted = samples(
+        &text,
+        "ah_llm_proxy_account_weekly_limit_interrupted_sessions_total",
+    );
+    assert_eq!(interrupted.len(), states.len(), "{interrupted:?}");
+    for (labels, _) in &interrupted {
+        let names: BTreeMap<&str, ()> = labels.keys().map(|k| (k.as_str(), ())).collect();
+        assert_eq!(
+            names.keys().copied().collect::<Vec<_>>(),
+            ["account", "agent", "five_hour_state"],
+            "{labels:?}"
+        );
+        assert!(
+            states.contains(&labels["five_hour_state"].as_str()),
+            "{labels:?}"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1201,6 +1253,72 @@ async fn test_admission_and_cap_counters_end_to_end() {
     log.check(
         caps.iter().all(|(_, v)| *v == 2.0),
         format!("the cap in force stays the shipped cap: {caps:?}"),
+    );
+}
+
+/// `test_cap_gauge_reports_the_bound_applied_not_the_configured_cap` (EWS11
+/// T6 through the listener): with `max-concurrent-per-account = 4` and one
+/// Claude account whose provider answers carry no limit headers, the gauge
+/// shows the configured 4 before any selection, and after one unnamed opening
+/// the bound the admission stage applied to the unread account: the shipped
+/// cap of 2 (`concurrency_bound`, `MUT-111`), not the configured 4.
+///
+/// Falsified by reading only the configured cap (MUT M11).
+#[tokio::test]
+async fn test_cap_gauge_reports_the_bound_applied_not_the_configured_cap() {
+    let mut log = TestLog::new("test_cap_gauge_reports_the_bound_applied_not_the_configured_cap");
+    let work = tempfile::tempdir().expect("tempdir");
+    // The responder adds limit headers only for the keys of `E2E_CLAUDE`, so
+    // this account's answers leave it unread.
+    let provider = weekly_provider(work.path()).await;
+    let mut setup = ProxySetup::bare(work.path()).with_provider(&provider);
+    setup
+        .add_account(
+            AgentSoftware::Claude,
+            "account-D",
+            serde_json::json!({ "ANTHROPIC_API_KEY": "sk-ant-test-account-d" }),
+        )
+        .await;
+    setup.set_config_extra("[credentials.selection]\nmax-concurrent-per-account = 4\n");
+    let hashes = work.path().join("admin-token-hashes");
+    std::fs::write(
+        &hashes,
+        format!(
+            "# throwaway admin token\n{} ops\n",
+            DeviceToken::new(ADMIN_TOKEN).sha256_hex()
+        ),
+    )
+    .expect("write admin hashes");
+    setup.extra_args.extend([
+        "--admin-auth".to_string(),
+        format!("token-hashes:{}", hashes.display()),
+    ]);
+    let proxy = setup.start(&mut log, "selmetrics-t6-bound").await;
+    let ca_pem = setup.ca_pem();
+    let account_d = [("agent", "claude"), ("account", "account-D")];
+
+    let before = scrape(&proxy, &ca_pem).await;
+    log.check(
+        total(&before, CAP, &account_d) == 4.0,
+        format!(
+            "before any selection the configured cap: {:?}",
+            samples(&before, CAP)
+        ),
+    );
+    open_and_use(
+        &proxy,
+        &ca_pem,
+        serde_json::json!({ "ah_session_id": "unnamed-bound", "agent": "claude" }),
+    )
+    .await;
+    let after = scrape(&proxy, &ca_pem).await;
+    log.check(
+        total(&after, CAP, &account_d)
+            == f64::from(ah_credentials::SHIPPED_MAX_CONCURRENT_PER_ACCOUNT),
+        format!(
+            "after it the bound applied to the unread account: {:?}",
+            samples(&after, CAP)
+        ),
     );
 }
 
@@ -1676,5 +1794,55 @@ async fn test_weekly_limit_interrupted_sessions_by_five_hour_state() {
         total(&after, INTERRUPTED, &[]) == 7.0
             && total(&after, INTERRUPTED, &[("account", "account-B")]) == 0.0,
         "7 interrupted sessions in all, none on account-B",
+    );
+}
+
+/// `test_extra_usage_rejected_enters_no_limit_event` (EWS11 T7): a
+/// successful response to an account without extra usage carries
+/// `anthropic-ratelimit-unified-overage-status: rejected`, which the limit
+/// book stores as a `limited` overage window. That says extra usage is not
+/// available (`is_plan_limit`, `specs/Account-Limits-Dashboard.md`
+/// § Availability), not that the account entered a limit, so it enters no
+/// limit event; the weekly window read limited in the same response still
+/// does.
+///
+/// Falsified by reading the overage window as a plan window (the S3 review's
+/// probe).
+#[test]
+fn test_extra_usage_rejected_enters_no_limit_event() {
+    let book = LimitBook::default();
+    let now_ms = NOW_SECS * 1000;
+    let reset = NOW_SECS + 24 * HOUR;
+    let with_overage_rejected = |weekly: &str| {
+        let mut headers = unified(weekly, Some("allowed"), reset);
+        headers.push((
+            "anthropic-ratelimit-unified-overage-status".to_string(),
+            "rejected".to_string(),
+        ));
+        headers
+    };
+    let read = |headers: &[(String, String)], at_ms: i64| {
+        let observations = book.observe_headers(
+            AgentSoftware::Claude,
+            "account-A",
+            headers.iter().map(|(n, v)| (n.as_str(), v.as_str())),
+            at_ms,
+        );
+        assert!(
+            observations.iter().any(|o| {
+                o.values.window_kind == ah_account_limits::WindowKind::Overage
+                    && o.values.status == ah_account_limits::WindowStatus::Limited
+            }),
+            "the response is read as a limited overage window: {observations:?}"
+        );
+        book.limit_entries_of_readings(AgentSoftware::Claude, "account-A", &observations, at_ms)
+    };
+    assert_eq!(
+        read(&with_overage_rejected("allowed"), now_ms),
+        Vec::<&str>::new()
+    );
+    assert_eq!(
+        read(&with_overage_rejected("rejected"), now_ms + 1_000),
+        vec!["weekly"]
     );
 }
