@@ -441,6 +441,20 @@ FST-B-29:
   inner right edge; every drawn avatar has the same right x; the gained
   width at 1280 and 1600 is recorded; expanding moves nothing (FST-B-24).
 
+- **FST-B-37 Times: hover chip + run header.** The operator's choice
+  (2026-11-23): "Hover chip + run header". The first entry of a run
+  (where its avatar is drawn, FST-B-36) shows its time next to the
+  avatar, always visible; every other entry shows its time on hover or
+  keyboard focus as a small opaque chip overlaid on its top-right corner
+  (the popup surface, AA contrast), taking no width and reflowing
+  nothing; the newest entry's time is always shown at its top-right. The
+  chip never covers the entry's interactive controls (pipeline counters,
+  the disclosure, a context-menu affordance): it offsets if it would.
+  This supersedes FST-B-28's placement and, for chat, FST-B-8.
+  _Check:_ the `hover` capture shows a chip on a continuation entry; text
+  boxes are identical before and during hover; the chip's box intersects
+  no button of the entry.
+
 ## 0. Round 3: the operator's review of round 2 (2026-11-21)
 
 ### 0.1 The operator's words (verbatim)
