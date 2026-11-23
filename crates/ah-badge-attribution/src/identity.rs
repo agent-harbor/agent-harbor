@@ -26,6 +26,7 @@
 //! its canonical form ([`commit_message_digest`]) before it leaves the
 //! executor; the message itself is never recorded.
 
+pub use ah_git_remote_identity::canonicalize_remote;
 use sha2::{Digest, Sha256};
 
 /// Domain-separation prefix of a repository fingerprint.
@@ -174,145 +175,61 @@ fn is_lower_hex(value: &str) -> bool {
     value.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-/// Canonicalize a Git remote URL to `host/path`, or `None` when the remote is
-/// not a network repository (a local path or `file://` URL, whose spelling is
-/// machine-specific and so cannot identify a repository across machines).
-///
-/// The forms Git accepts (<https://git-scm.com/docs/git-clone#_git_urls>):
-///
-/// - `scheme://[user[:password]@]host[:port]/path` for `ssh`, `git`, `http`,
-///   `https`, `ftp(s)` and `git+ssh`/`ssh+git`;
-/// - the scp-like `[user@]host:path` (no scheme, no slash before the colon).
-///
-/// Normalization: the scheme, user info and port are dropped; the host and
-/// path are lowercased (GitHub, GitLab and Gitea resolve owner and repository
-/// names case-insensitively); a leading `/` or `~/`, a trailing `/` and a
-/// trailing `.git` are removed; repeated slashes collapse. A path with a `..`
-/// or `.` segment, or with no segment at all, is refused.
-pub fn canonicalize_remote(url: &str) -> Option<String> {
-    let url = url.trim();
-    if url.is_empty() || url.chars().any(char::is_whitespace) {
-        return None;
-    }
-    let (authority, path) = if let Some((scheme, rest)) = url.split_once("://") {
-        let scheme = scheme.to_ascii_lowercase();
-        if !matches!(
-            scheme.as_str(),
-            "ssh" | "git" | "http" | "https" | "ftp" | "ftps" | "git+ssh" | "ssh+git"
-        ) {
-            return None;
-        }
-        match rest.split_once('/') {
-            Some((authority, path)) => (authority, path),
-            None => return None,
-        }
-    } else {
-        // scp-like syntax: a colon before any slash. A Windows drive path
-        // (`C:\repo`, `C:/repo`) and anything with a slash first is local.
-        let colon = url.find(':')?;
-        if url[..colon].contains('/') || colon == 1 {
-            return None;
-        }
-        (&url[..colon], &url[colon + 1..])
-    };
-    let host = strip_port(strip_user_info(authority))?.to_ascii_lowercase();
-    if host.is_empty() || host.contains(['/', '\\']) {
-        return None;
-    }
-    let path = canonical_path(path)?;
-    Some(format!("{host}/{path}"))
-}
-
-/// Drop `user[:password]@` from an authority.
-fn strip_user_info(authority: &str) -> &str {
-    authority.rsplit_once('@').map_or(authority, |(_, host)| host)
-}
-
-/// Drop a `:port` from a host (keeping a bracketed IPv6 literal intact).
-fn strip_port(host: &str) -> Option<&str> {
-    if let Some(rest) = host.strip_prefix('[') {
-        let (literal, _) = rest.split_once(']')?;
-        return Some(literal);
-    }
-    match host.rsplit_once(':') {
-        Some((name, port)) if port.bytes().all(|b| b.is_ascii_digit()) => Some(name),
-        Some(_) => None,
-        None => Some(host),
-    }
-}
-
-/// Normalize a repository path: lowercase, no leading `/` or `~`, no trailing
-/// `/` or `.git`, single slashes, no dot segments.
-fn canonical_path(path: &str) -> Option<String> {
-    let path = path.trim_start_matches('/');
-    let path = path.strip_prefix("~/").unwrap_or(path);
-    let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
-    if segments.is_empty() || segments.iter().any(|s| matches!(*s, "." | "..")) {
-        return None;
-    }
-    let mut joined = segments.join("/").to_ascii_lowercase();
-    if let Some(stripped) = joined.strip_suffix(".git") {
-        joined = stripped.trim_end_matches('/').to_string();
-    }
-    if joined.is_empty() {
-        return None;
-    }
-    Some(joined)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// The canonicalization moved to `ah-git-remote-identity` (RSF-M1); the
+    /// fingerprints of every URL form stay what they were before the move.
+    /// The expected digests were computed independently of this code, as
+    /// `sha256("ah-badge-repo-v1:" || canonical)` and
+    /// `sha256("ah-badge-project-v1:" || canonical)` with Python's hashlib,
+    /// so a change to the canonical form or to the hashing turns this red.
     #[test]
-    fn ssh_and_https_spellings_canonicalize_identically() {
-        let expected = Some("github.com/org/repo".to_string());
-        for url in [
-            "git@github.com:org/repo.git",
-            "git@github.com:org/repo",
-            "https://github.com/org/repo",
-            "https://github.com/org/repo.git",
-            "https://github.com/org/repo/",
-            "https://user:token@github.com/org/repo.git",
-            "ssh://git@github.com/org/repo.git",
-            "ssh://git@github.com:22/org/repo.git",
-            "git://github.com/org/repo.git",
-            "HTTPS://GitHub.com/Org/Repo.git",
-            "git+ssh://git@github.com/org//repo.git",
-        ] {
-            assert_eq!(canonicalize_remote(url), expected, "{url}");
-        }
-    }
-
-    #[test]
-    fn nested_gitlab_groups_keep_every_segment() {
-        assert_eq!(
-            canonicalize_remote("git@gitlab.com:group/sub/project.git").as_deref(),
-            Some("gitlab.com/group/sub/project")
-        );
-        assert_eq!(
-            canonicalize_remote("https://gitlab.example.org:8443/group/sub/project").as_deref(),
-            Some("gitlab.example.org/group/sub/project")
-        );
-    }
-
-    #[test]
-    fn local_and_malformed_remotes_have_no_canonical_form() {
-        for url in [
-            "",
-            "/srv/git/repo.git",
-            "../repo",
-            "file:///srv/git/repo.git",
-            "C:\\repos\\project",
-            "C:/repos/project",
-            "https://github.com",
-            "https://github.com/",
-            "git@github.com:",
-            "https://github.com/org/../repo",
-            "https://host:notaport/org/repo",
-            "has space@host:org/repo",
-        ] {
-            assert_eq!(canonicalize_remote(url), None, "{url:?}");
+    fn remote_fingerprints_are_unchanged_by_the_canonicalization_move() {
+        let fixture: [(&[&str], &str, &str); 5] = [
+            (
+                &[
+                    "git@github.com:org/repo.git",
+                    "https://user:token@github.com/org/repo.git",
+                    "ssh://git@github.com:22/org/repo.git",
+                    "HTTPS://GitHub.com/Org/Repo.git",
+                ],
+                "77f4e1c4423db4e2f77fdac53b7c5d967b65567a564fbaa54a31945ad62c86a6",
+                "c65902086c55e1a0e3dc53d3fc660a3cc79c0c52060c08725af61db40f6f65a2",
+            ),
+            (
+                &["git@gitlab.com:group/sub/project.git"],
+                "357fa296f0b6de00188e2d6d907a365264ddc9c3fdcd5fdb304aadc2655551f8",
+                "5e9a21b956ab667e6ff26ea1bf64439467b096c0f86b1a60f8484a2f3921d310",
+            ),
+            (
+                &["https://gitlab.example.org:8443/group/sub/project"],
+                "fc7decea128f5ba420d69b901d3bd126deec78aa5da569642c6eb48fa50e42e1",
+                "1401a42937f0ffaad501db38be085be54b29ae6e0d71546c4dbe8bb7c6ed6976",
+            ),
+            (
+                &[
+                    "https://forge.test/acme/widget.git",
+                    "git://forge.test/acme/widget/",
+                ],
+                "932d3a33c9eac12a2c8f0e90bc2308b1b423ef803195089065c2ad34a2174f84",
+                "a069f2f0aec203576895798a3950dad54aab2adc9812d167eb67c95ea5114d4c",
+            ),
+            (
+                &["ssh://git@[::1]:22/org/repo.git"],
+                "cd2b11cc4838f8833ac019616abc79a9af1bf0d8a5336bc457c024a119f9adb5",
+                "9e90c739d052f9341cb449c81b0f31458505db37bcc80592ed954e4db616ea16",
+            ),
+        ];
+        for (urls, repo, project) in fixture {
+            for url in urls {
+                let canonical = canonicalize_remote(url);
+                assert!(canonical.is_some(), "{url} has no canonical form");
+                let identity = RepoIdentity::Remote(canonical.unwrap_or_default());
+                assert_eq!(identity.repo_fingerprint(), repo, "{url}");
+                assert_eq!(identity.project_fingerprint(), project, "{url}");
+            }
         }
     }
 

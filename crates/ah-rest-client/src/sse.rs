@@ -152,7 +152,7 @@ impl SessionEventStream {
             .map_err(|e| RestClientError::Sse(e.to_string()))?;
 
         // No `auth.headers()`: the `st` token in the query is the authorization.
-        let source = builder.build_with_conn(session_event_connector());
+        let source = builder.build_with_conn(session_event_connector(base_url.as_str()));
         let (tx, rx) = mpsc::channel(32);
         let handle = tokio::spawn(async move {
             if let ConnectionEnd::Unauthorized(message) = forward_events(source, &tx).await {
@@ -180,7 +180,7 @@ fn authenticated_source(url: &url::Url, auth: &AuthConfig) -> RestClientResult<i
                 .map_err(|e| RestClientError::Sse(e.to_string()))?;
         }
     }
-    Ok(builder.build_with_conn(session_event_connector()))
+    Ok(builder.build_with_conn(session_event_connector(url.as_str())))
 }
 
 /// How many times this process loaded the platform's root certificates for
@@ -219,13 +219,15 @@ fn native_root_store() -> rustls_021::RootCertStore {
     roots
 }
 
-/// The HTTPS-or-HTTP connector a session-event stream connects through, with
-/// the platform's roots, HTTP/1.1 and HTTP/2: what
+/// The platform's roots, loaded once per process (see [`native_root_store`]).
+static NATIVE_ROOTS: LazyLock<rustls_021::RootCertStore> = LazyLock::new(native_root_store);
+
+/// The HTTPS-or-HTTP connector over `roots`, with HTTP/1.1 and HTTP/2: what
 /// `eventsource_client::ClientBuilder::build` builds.
-fn build_session_event_connector() -> HttpsConnector<HttpConnector> {
+fn connector_over(roots: rustls_021::RootCertStore) -> HttpsConnector<HttpConnector> {
     let tls = rustls_021::ClientConfig::builder()
         .with_safe_defaults()
-        .with_root_certificates(native_root_store())
+        .with_root_certificates(roots)
         .with_no_client_auth();
     HttpsConnectorBuilder::new()
         .with_tls_config(tls)
@@ -235,19 +237,36 @@ fn build_session_event_connector() -> HttpsConnector<HttpConnector> {
         .build()
 }
 
-/// The process's one session-event connector ([`session_event_connector`]).
+/// The process's one session-event connector (platform roots only).
 static SESSION_EVENT_CONNECTOR: LazyLock<HttpsConnector<HttpConnector>> =
-    LazyLock::new(build_session_event_connector);
+    LazyLock::new(|| connector_over(NATIVE_ROOTS.clone()));
 
-/// The connector for one session-event stream connection: a clone of the
-/// process's one connector, which shares its TLS configuration and so its
-/// root store (an `Arc`). Each connection still gets its own HTTP client and
-/// TCP connection. `eventsource_client::ClientBuilder::build` would build a
+/// The connector for one session-event stream connection to `url`. Public so
+/// every eventsource client of a configured server (the tray's fleet feed, the
+/// vault sync invalidation stream) connects through it with
+/// `eventsource_client::ClientBuilder::build_with_conn`.
+///
+/// A server with no registered CA ([`crate::trust::anchor_ders`]) gets a clone
+/// of the process's one connector, which shares its TLS configuration and so
+/// its root store (an `Arc`). Each connection still gets its own HTTP client
+/// and TCP connection. `eventsource_client::ClientBuilder::build` would build a
 /// new connector, and load the roots again, on every call, which a stream
 /// reconnecting to a hub that refuses it made a loop of `trustd` calls
-/// (LRC-AREQ1, the usage feed's reconnects).
-fn session_event_connector() -> HttpsConnector<HttpConnector> {
-    SESSION_EVENT_CONNECTOR.clone()
+/// (LRC-AREQ1, the usage feed's reconnects). A server whose catalog entry names
+/// a `ca_cert_file` gets a connector over the platform roots (already loaded)
+/// plus that CA, for that stream only.
+pub fn session_event_connector(url: &str) -> HttpsConnector<HttpConnector> {
+    let anchors = crate::trust::anchor_ders(url);
+    if anchors.is_empty() {
+        return SESSION_EVENT_CONNECTOR.clone();
+    }
+    let mut roots = NATIVE_ROOTS.clone();
+    for der in anchors {
+        if let Err(error) = roots.add(&rustls_021::Certificate(der)) {
+            tracing::warn!(%error, "ignoring a registered server CA the stream cannot use");
+        }
+    }
+    connector_over(roots)
 }
 
 /// Decode `session` SSE frames from one eventsource connection into `tx`
@@ -445,5 +464,36 @@ mod tests {
             }
             _ => panic!("Expected Status event"),
         }
+    }
+
+    /// The session-event stream trusts the CA a catalog entry names
+    /// (`ca_cert_file`), through the rustls 0.21 connector built from
+    /// [`crate::trust::anchor_ders`]. Real TLS: a server behind a throwaway CA
+    /// completes a handshake only for a stream opened after the CA is
+    /// registered (the canned JSON answer is not an event stream, so the
+    /// stream still ends in an error; what is asserted is the TLS handshake).
+    #[tokio::test]
+    async fn a_stream_to_a_server_with_a_registered_ca_completes_the_handshake() {
+        use crate::trust::test_tls::TestTlsServer;
+        let server = TestTlsServer::start("{}").await;
+        let dir = tempfile::tempdir().unwrap();
+        let client = RestClient::from_url(&server.url, AuthConfig::default()).expect("client");
+
+        let stream = client.stream_session_events("s-1").await.expect("connect");
+        refusal(stream).await;
+        assert_eq!(
+            server.handshakes.load(Ordering::SeqCst),
+            0,
+            "without the CA the handshake is refused"
+        );
+
+        server.register_catalog_ca(dir.path(), "hub");
+        let stream = client.stream_session_events("s-1").await.expect("connect");
+        refusal(stream).await;
+        assert_eq!(
+            server.handshakes.load(Ordering::SeqCst),
+            1,
+            "with the CA it completes"
+        );
     }
 }

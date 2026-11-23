@@ -69,3 +69,36 @@
   The route's own behaviour is covered by the Rust tests
   (=crates/ah-rest-server/tests/context_breakdown_hub.rs=,
   =crates/ah-tui/tests/context_breakdown_endpoint.rs=).
+
+* Also affects M12c (account switch), 2026-11-20
+
+  The same missing real hub, remote proxy with two enrolled accounts and replay
+  provider leaves parts of M12c's first Verification entry
+  (=webui/e2e-tests/tests/status-row-parity-account-switch.spec.ts=)
+  uncovered. The spec serves =GET /api/v1/account-limits= (with the fleet's
+  =runway=), =GET /api/v1/account-picker?agent=..&sessionId=..=,
+  =POST /api/v1/sessions/{id}/account-switch= and the context breakdown whose
+  cost the confirmation states through the mock-control =expectRequest=
+  surface, with the contract's bodies (the served answers of
+  =crates/ah-tui/tests/account_switch_picker.rs=), and reads the switch bodies
+  and the asks from the mock's request log. Not covered:
+  - that the replay provider sees the other account's credential on the
+    session's next request after a confirmed switch, and that the runway
+    follows it (the mock serves the same limits after the switch; the spec
+    asserts only that the page reads the limits and the alternates again);
+  - that the =balanced= entry switches to the scored selection's account (the
+    page sends =strategy: balanced=; the choice is the proxy's);
+  - that a switch the proxy refuses (=no_alternate=) leaves the session on its
+    account in the proxy (the refusal is a fixture; the spec asserts the words
+    shown, the account the page still names and the single request it sent);
+  - the pinned session's =pinned= flag coming from a launch that named its
+    account (the picker's answer is a fixture).
+  The routes' own behaviour is covered by the Rust tests
+  (=crates/ah-tui/tests/account_switch_picker.rs=, =status_row_account.rs=).
+  The entry stays =pending= for this reason.
+
+  Also found while running these specs without the full harness:
+  =start-servers.sh= starts =ah-admin-api= unconditionally and refuses to run
+  when the platform workspace's binary is not built, although the
+  =status-row-parity-*= specs do not use the admin or portal API. M12c's run
+  used a local launcher that starts only the mock server and the SSR WebUI.

@@ -4,7 +4,7 @@
 //! Footer rendering tests.
 //!
 //! This module verifies that the unified footer renders correctly:
-//! - Left side: the session-health metrics (⛨ halts prevented, ◳ changes recorded · disk)
+//! - Left side: the session-health metrics (spend, context, halts prevented, changes recorded · disk)
 //! - Right side: `N% ctx` (the last main request over its window, while a usage source is attached) + the runtime switch-affordance slot
 //! - Context percentage uses color thresholds: <80% normal, 80-94% warning, >=95% error
 //!
@@ -716,7 +716,9 @@ fn test_footer_omits_target_branch() {
     // shown whenever a usage source is).
     vm.attach_usage_source();
 
-    let buffer = render_buffer(&vm, 80, 24, &theme);
+    // Wide enough for the full labels beside `? All shortcuts`
+    // (SVSB-AREQ14).
+    let buffer = render_buffer(&vm, 160, 24, &theme);
 
     assert!(
         find_text(&buffer, "Target: main").is_none(),

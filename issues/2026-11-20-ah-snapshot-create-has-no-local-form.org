@@ -1,0 +1,75 @@
+#+TITLE: ah snapshot create has no local form; it always calls a REST server
+
+* Issue
+  :PROPERTIES:
+  :status: open (fix proposed for WA3b, which awaits operator approval; filing and fixing approved by Zahary Karadjov, 2026-11-20, G1; CLI/snapshot.md amendment approved the same day, A4)
+  :recorded: 2026-11-20
+  :observed_in: agent-harbor =agents= @ =27357b347cf= (code reading; nothing built or run)
+  :area: =crates/ah-cli/src/snapshot_cmd.rs=; =specs/CLI/snapshot.md= § ah snapshot
+  :END:
+
+* Observed
+
+  =ah snapshot create= resolves a REST target and posts
+  =CreateSnapshotRequest= (=crates/ah-cli/src/snapshot_cmd.rs:120-137=,
+  through =RestTargetArgs::client=, =crates/ah-cli/src/rest_cli.rs:140=). So
+  do =list=, =show=, =delete= and =diff=. There is no local capture. The
+  capture step of the decomposition (=ah snapshot create=, then
+  =ah branch create --from-snapshot=) is therefore not available as a
+  separate local CLI operation. Server-side code captures in-process
+  instead (=ah_snapshot_service::take_snapshot=,
+  =crates/ah-snapshot-service/src/lib.rs:151=; WA3's =publish_built_baseline=).
+
+* Expected
+
+  The synopsis makes =--remote-server= optional (=specs/CLI/snapshot.md:11-17=).
+  =ah branch= states the routing rule this verb lacks: locally against the
+  selected provider, remotely with =--remote-server= (=:21-29=, =:175-185=).
+  The operator's direction (2026-11-20) is that code paths compose the
+  operations the CLI exposes.
+
+  Spec amendment, approved 2026-11-20 by Zahary Karadjov (A4). Insert after
+  the =ah snapshot= synopsis (=snapshot.md:17=), and add
+  =[--fs-snapshots <…>]= to =create=:
+
+  #+begin_quote
+  =ah snapshot= routes local-vs-remote as =ah branch= does. With a REST target
+  (=--remote-server=, =AH_REMOTE_SERVER=, a configured =remote-server=, …) it
+  addresses that server's =/api/v1/snapshots= endpoints. With none, =create
+  --workspace-path <PATH>= captures that directory with the provider the
+  [[../CLI-FS-Snapshot-Provider-Selection.md][FS Snapshot Provider Selection]]
+  picks for it, honouring =--fs-snapshots= and the =fs-snapshots= key. It
+  records the snapshot where =ah branch create --from-snapshot= and
+  =ah sandbox --from-snapshot= resolve it. =create --branch <BRANCH>=
+  captures a branch's working copy with the branch's provider. =--json=
+  emits ={ "id", "provider", "workspace_path", "branch_id" }=. =list=,
+  =show= and =delete= address the same local records. =--session= and =diff=
+  need a REST target.
+  #+end_quote
+
+  With the tree model (A1, pending), =branch_id= is the branch the snapshot
+  was taken of, and a branch made from the snapshot is that branch's child.
+  Run inside a branch with no =--workspace-path= or =--branch=, =create=
+  captures the enclosing branch.
+
+* Fix plan (test first)
+
+  1. =wa3b_snapshot_create_without_rest_target_captures_locally=
+     (=crates/ah-cli/tests/=): on the Btrfs and ZFS test filesystems and on
+     AgentHarborFS FUSE, =ah snapshot create --workspace-path X --json= with
+     no REST target captures with the shared selection's provider. Then
+     =ah branch create --from-snapshot <id>= branches it with that
+     provider, and =ah snapshot delete <id>= releases it. Red today
+     ("no REST target").
+  2. Negative control: with =--remote-server= the request goes to the server
+     unchanged.
+  3. Implementation: a local arm in =snapshot_cmd.rs= that composes
+     =ah_fs_snapshots::provider_for_kind= and the starting-point record
+     store =resolve_starting_point_record= reads
+     (=crates/ah-cli/src/agent/workspace.rs:1643=).
+
+* Related
+
+  - =milestones/2026-10-06-Workspace-and-Execution-Profiles.milestones.org= (WA3b proposed)
+  - =issues/2026-11-20-post-api-v1-branches-creates-only-agentharborfs-branches.org=
+    (=POST /api/v1/snapshots= composes this)

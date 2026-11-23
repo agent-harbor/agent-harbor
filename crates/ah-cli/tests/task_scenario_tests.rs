@@ -3,6 +3,8 @@
 
 #[path = "common/env_snapshot.rs"]
 mod env_snapshot;
+#[path = "common/user_profile.rs"]
+mod user_profile;
 
 use ah_process_output::ReliableOutput;
 use anyhow::{Context, Result};
@@ -393,6 +395,13 @@ fn build_user_command(cmd: &UserCommand, ctx: &ScenarioContext) -> Command {
             ctx.ah_home.path().join("daemon.sqlite"),
         )
         .env("HOME", ctx.home_dir.path())
+        // On Windows the profile is not `HOME`: the tmux the follow scenario
+        // starts (psmux) keeps its state under `USERPROFILE`, and what runs
+        // there writes `LOCALAPPDATA` (`user_profile::user_profile_env`).
+        .env("USERPROFILE", ctx.home_dir.path())
+        .envs(user_profile::user_profile_env(
+            &ctx.home_dir.path().join("profile"),
+        ))
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_ASKPASS", "echo")

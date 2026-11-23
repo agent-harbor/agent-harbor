@@ -54,6 +54,7 @@ export {
   TimeoutError,
   NetworkError,
   isNonJsonResponseError,
+  readAccountSwitchFailure,
   readContextBreakdownRefusal,
   readSpendApprovalRefusal,
 } from './errors.js';
@@ -103,6 +104,10 @@ export type {
   BudgetPauseState,
   ApproveBudgetRequest,
   ApproveBudgetResponse,
+  BudgetAncestorLevel,
+  BudgetAncestorTopUp,
+  BudgetRaisedAncestor,
+  SpendTopUpGap,
   BudgetResumedSession,
   SpendNextApprover,
   SpendApprovalErrorBody,
@@ -158,6 +163,11 @@ export type {
   LogEvent,
   ProgressEvent,
   ThinkingEvent,
+  WireThoughtEvent,
+  WireToolUseEvent,
+  WireToolResultEvent,
+  LlmUsageEvent,
+  SessionActivityObservationEvent,
   ToolExecutionEvent,
   FileEditEvent,
   SessionFileReadEvent,
@@ -307,6 +317,7 @@ export type {
   ConnectorPolicyNode,
   ConnectorAccessModeNode,
   ConnectorCatalogExtension,
+  ConnectorDeclaredCredentialNode,
   ConnectorCatalogResponse,
   CredentialVaultState,
   DeclaredCredentialState,
@@ -352,6 +363,8 @@ export type {
   LaunchExecutionProfile,
   LaunchCallerKind,
   ContractLlmPolicy,
+  ContractContraction,
+  ContractPathFocus,
   ContractRepository,
   ExecutionContract,
   ExecutionContractRecord,
@@ -807,6 +820,14 @@ export type {
   AccountPickerDisabled,
   AccountPickerAccount,
   AccountPickerItems,
+  // Switch Session Account (specs/REST-Service/API.md § Switch Session Account)
+  AccountRunway,
+  AccountRunways,
+  AccountSwitchRefusalReason,
+  AccountSwitchRequest,
+  AccountSwitchResponse,
+  AccountSwitchRefusal,
+  AccountSwitchFailure,
   // Session usage summary (specs/REST-Service/API.md § Session Usage Summary)
   SessionUsageSummary,
   SessionUsageCost,
@@ -819,8 +840,12 @@ export type {
   SessionUsageContext,
   SessionUsageContextWindow,
   SessionUsageCompaction,
-  UsageSummaryEnd,
-  UsageSummaryStreamHandlers,
+  SessionListCost,
+  SessionWatchLevel,
+  SessionWatchCard,
+  SessionWatchCardFrame,
+  SessionWatchDetailFrame,
+  SessionWatchHandlers,
   // Context breakdown (specs/REST-Service/API.md § Context Breakdown)
   ContextBreakdown,
   ContextBreakdownWindow,
@@ -926,7 +951,7 @@ export type {
 // The disclaimer every derived mockup carries (Design-First M4)
 export { DERIVED_MOCKUP_DISCLAIMER } from './types.js';
 export { SESSION_PRIORITIES } from './types.js';
-export { USAGE_SUMMARY_SSE_EVENT, USAGE_SUMMARY_END_SSE_EVENT } from './types.js';
+export { SESSION_WATCH_SNAPSHOT_EVENT, SESSION_WATCH_CHANGE_EVENT } from './types.js';
 
 // Self-Hosted-Fleet M14 — launching on a connected server through the daemon
 export { TASK_EXECUTOR_LABEL, TASK_SERVER_LABEL, sessionOrigin } from './types.js';
@@ -945,6 +970,9 @@ export {
   isLogEvent,
   isProgressEvent,
   isThinkingEvent,
+  isWireThoughtEvent,
+  isWireToolUseEvent,
+  isWireToolResultEvent,
   isToolExecutionEvent,
   isFileEditEvent,
   isFileReadEvent,
@@ -983,6 +1011,7 @@ export type {
   LlmTrafficOrigin,
   LlmTrafficParsedResponse,
   LlmTrafficPart,
+  LlmTrafficPromptDelta,
   LlmTrafficState,
   LlmTrafficSourceKind,
   LlmTrafficSourceReport,

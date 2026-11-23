@@ -55,12 +55,10 @@ fn verify_packaging_spec_describes_installed_version_activation() {
     let expected_channels = [
         "Nix profile/home-manager",
         "Linux native packages",
-        "Linux AppImage",
         "Portable tarball",
         "macOS DMG/cask",
         "Homebrew formula",
         "Windows NSIS/MSI",
-        "Docker image",
     ];
     for channel in expected_channels {
         assert!(
@@ -87,13 +85,29 @@ fn verify_packaging_spec_describes_installed_version_activation() {
         ],
         &log,
     );
-    assert_row_mentions(
-        &canonical_by_channel,
-        "Linux AppImage",
+    // The hot-upgrade "Linux AppImage" activation channel was retired on
+    // 2026-11-18 (BPP-M2n): no release ever shipped a CLI AppImage, and the
+    // Electron desktop app's AppImage creates no side-by-side root. The table
+    // must not list it, and the section must say why it is absent, so a
+    // reader looking for a Linux install without a package manager is sent
+    // to the portable tarball row instead.
+    assert!(
+        !canonical_by_channel.contains_key("Linux AppImage"),
+        "Packaging.md Canonical Locations still lists `Linux AppImage`; the channel was retired on 2026-11-18; rows={:?}; {}",
+        canonical_by_channel.keys().collect::<Vec<_>>(),
+        log.failure_hint()
+    );
+    let canonical_section = markdown_section(&packaging, "### Canonical Locations")
+        .expect("Packaging.md must have Canonical Locations section");
+    assert_all_present(
+        "Packaging.md Canonical Locations AppImage retirement paragraph",
+        &canonical_section,
         &[
-            "Side-by-side AppImage root",
-            "Stable `ah` launcher",
-            "activation-store `current`",
+            "Linux has no AppImage row.",
+            "No release ever shipped a CLI AppImage",
+            "retired the channel on 2026-11-18 (Zahary Karadjov)",
+            "The Electron desktop app's AppImage is not an installed-version activation channel either",
+            "A Linux install without a package manager uses the portable tarball row.",
         ],
         &log,
     );
@@ -128,11 +142,14 @@ fn verify_packaging_spec_describes_installed_version_activation() {
         ],
         &log,
     );
-    assert_row_mentions(
-        &canonical_by_channel,
-        "Docker image",
-        &["Immutable image layer", "Not hot-upgrade capable in-place"],
-        &log,
+    // The end-user Docker image is discontinued (Packaging.md, "Discontinued:
+    // the Docker image"; approved by Zahary Karadjov, 2026-11-21), so it is
+    // no activation channel and has no Canonical Locations row.
+    assert!(
+        !canonical_by_channel.contains_key("Docker image"),
+        "Packaging.md Canonical Locations still lists the discontinued `Docker image`; rows={:?}; {}",
+        canonical_by_channel.keys().collect::<Vec<_>>(),
+        log.failure_hint()
     );
 
     let procedure = markdown_section(&packaging, "### Activation Procedure")
@@ -146,6 +163,46 @@ fn verify_packaging_spec_describes_installed_version_activation() {
             "rename the staged directory into",
             "Call `ah server activate-installed-version`",
             "Leave older activation directories in place",
+            "This lets Nix, Homebrew, tarball, macOS, and Windows",
+        ],
+        &log,
+    );
+    assert_all_absent(
+        "Packaging.md Activation Procedure after the AppImage channel retirement",
+        &procedure,
+        &["Homebrew, AppImage, tarball"],
+        &log,
+    );
+
+    // A5: the Packaged Component Upgrade Stance splits the old "Portable
+    // tarball and AppImage" row. The portable row keeps the side-by-side
+    // guarantee; the Electron AppImage row claims no hot upgrade.
+    let stance_rows =
+        markdown_table_after(&packaging, "### Packaged Component Upgrade Stance", &log);
+    let stance_by_component = table_by_first_column(&stance_rows);
+    assert!(
+        !stance_by_component.contains_key("Portable tarball and AppImage"),
+        "Packaging.md Packaged Component Upgrade Stance still has the combined `Portable tarball and AppImage` row; rows={:?}; {}",
+        stance_by_component.keys().collect::<Vec<_>>(),
+        log.failure_hint()
+    );
+    assert_row_mentions(
+        &stance_by_component,
+        "Portable tarball",
+        &[
+            "User-managed extracted path",
+            "Hot upgrade requires user-managed side-by-side extraction/current pointer roots.",
+            "Overwriting an extracted live directory voids the guarantee.",
+        ],
+        &log,
+    );
+    assert_row_mentions(
+        &stance_by_component,
+        "Electron Linux AppImage",
+        &[
+            "Electron Linux release artifact",
+            "Not an installed-version activation channel",
+            "no hot upgrade is claimed",
         ],
         &log,
     );
@@ -213,10 +270,14 @@ fn verify_cli_spec_describes_activate_installed_version() {
                 "nix",
                 "native-linux",
                 "portable-linux",
-                "appimage",
                 "homebrew",
                 "macos-app",
                 "windows-msi",
+                // `parse_cli_options` joins continuation lines without a
+                // separator, so these terms stay within one source line.
+                "recorded as a label",
+                "retired on 2026-11-18",
+                "means nothing more",
             ],
         ),
         (
@@ -250,6 +311,15 @@ fn verify_cli_spec_describes_activate_installed_version() {
         }
     }
 
+    let runtime_channel = options
+        .get("--runtime-channel")
+        .expect("--runtime-channel option was checked above");
+    assert!(
+        !runtime_channel.contains("`appimage`, `homebrew`"),
+        "CLI.md `--runtime-channel` must not list the retired `appimage` channel among the installer families; line={runtime_channel:?}; {}",
+        log.failure_hint()
+    );
+
     assert_all_present(
         "CLI.md examples",
         &activation_area,
@@ -261,8 +331,16 @@ fn verify_cli_spec_describes_activate_installed_version() {
             "--version-id 1.2.3",
             "--runtime-channel native-linux",
             "--runtime-channel portable-linux",
-            "--runtime-channel appimage",
         ],
+        &log,
+    );
+    // The retired Linux AppImage channel keeps no example: the option text
+    // records that `appimage` is still accepted as a label, but the examples
+    // must not offer it as an installation recipe.
+    assert_all_absent(
+        "CLI.md examples after the AppImage channel retirement",
+        &activation_area,
+        &["--runtime-channel appimage", "# Linux AppImage"],
         &log,
     );
 }
@@ -460,7 +538,7 @@ fn verify_current_state_gap_matrix_is_complete() {
             owner_terms: &["M6", "Linux package test guests"],
         },
         MatrixRequirement {
-            area: "Portable/AppImage/tarball",
+            area: "Portable tarball",
             current_terms: &[
                 "Side-by-side extraction/current-pointer",
                 "outside the guarantee",
@@ -658,122 +736,152 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
 
     let m3 = org_milestone_section(&milestones, "M3").expect("M3 must exist");
     let m3_verifications = parse_verification_entries(m3);
-    let appimage_side_by_side = m3_verifications
-        .get("appimage_linux_upgrade_preserves_live_sessions")
-        .unwrap_or_else(|| {
-            panic!(
-                "M3 must track the Linux AppImage side-by-side activation proof separately; {}",
-                log.failure_hint()
-            )
-        });
-    assert_eq!(
-        appimage_side_by_side.status,
-        "completed",
-        "Linux AppImage side-by-side activation proof must be completed after its target was added; {}",
-        log.failure_hint()
-    );
-    for term in [
-        "`nix bundle --bundler .#toAppImageNS .#agent-harbor`",
-        "side-by-side AppImage roots",
-        "`--runtime-channel appimage`",
-        "runner live references rooted at AppImage roots",
-        "not-managed cleanup without deleting the user-owned AppImage roots",
-    ] {
+    // The Linux AppImage activation channel was retired on 2026-11-18 by the
+    // operator's decision (BPP-M2n). Its three completed proofs leave M3's
+    // Verification list, because the milestone lint has no `retired` status
+    // and their recipes no longer exist, and move into a retirement record in
+    // M3's body. Completed history stays readable: the record must keep each
+    // proof's name, recipe and the evidence terms it was accepted on.
+    let m3_verification_list =
+        org_subsection(m3, "*** Verification").expect("M3 must have a Verification subsection");
+    let retired_appimage_proofs = org_text_between(
+        m3,
+        "Retired: the Linux AppImage proofs. Until 2026-11-18",
+        "The external-immutable activation contract they exercised stays covered",
+    )
+    .unwrap_or_else(|| {
+        panic!(
+            "M3 must record the retired Linux AppImage proofs in a paragraph that starts `Retired: the Linux AppImage proofs. Until 2026-11-18`; {}",
+            log.failure_hint()
+        )
+    });
+    let retired_proofs: [(&str, &[&str]); 3] = [
+        (
+            "appimage_linux_upgrade_preserves_live_sessions",
+            &[
+                "`just test-appimage-linux-upgrade`",
+                "`nix bundle --bundler .#toAppImageNS .#agent-harbor`",
+                "side-by-side AppImage roots",
+                "`--runtime-channel appimage`",
+                "runner live references rooted at AppImage roots",
+                "not-managed cleanup without deleting the user-owned AppImage roots",
+            ],
+        ),
+        (
+            "appimage_linux_rollback_upgrade_preserves_old_generation",
+            &[
+                "`just test-appimage-linux-rollback-upgrade`",
+                "`AH_DAEMON_UPGRADE_FAULT=before-adoption`",
+                "current metadata remains on N",
+                "daemon PID/version remain on N",
+                "post-failure runner",
+                "old and post-failure runners remain rooted at N",
+                "new runners use N+1",
+                "not-managed cleanup",
+            ],
+        ),
+        (
+            "appimage_linux_post_takeover_rollback_upgrade_restores_previous_daemon",
+            &[
+                "`just test-appimage-linux-post-takeover-rollback-upgrade`",
+                "`AH_DAEMON_ACTIVATION_FAULT=after-successor-before-publication`",
+                "successor daemon takeover",
+                "daemon rollback success",
+                "current metadata remains on N",
+                "restored to N from a new live process",
+                "post-failure runner",
+                "old and post-failure runners remain rooted at N",
+                "new runners use N+1",
+                "not-managed cleanup",
+            ],
+        ),
+    ];
+    for (test_name, evidence_terms) in retired_proofs {
         assert!(
-            appimage_side_by_side.description.contains(term),
-            "AppImage side-by-side proof must mention `{term}`; description={:?}; {}",
-            appimage_side_by_side.description,
+            !m3_verifications.contains_key(test_name) && !m3_verification_list.contains(test_name),
+            "M3 Verification still lists the retired Linux AppImage proof `{test_name}`; it must move to the \"Retired: the Linux AppImage proofs\" record; {}",
             log.failure_hint()
         );
-    }
-    let appimage_rollback = m3_verifications
-        .get("appimage_linux_rollback_upgrade_preserves_old_generation")
-        .unwrap_or_else(|| {
-            panic!(
-                "M3 must track the Linux AppImage rollback fault-injection proof separately; {}",
-                log.failure_hint()
-            )
-        });
-    assert_eq!(
-        appimage_rollback.status,
-        "completed",
-        "Linux AppImage rollback fault-injection proof must be completed after its target was added; {}",
-        log.failure_hint()
-    );
-    for term in [
-        "`just test-appimage-linux-rollback-upgrade`",
-        "`AH_DAEMON_UPGRADE_FAULT=before-adoption`",
-        "current metadata remains on N",
-        "daemon PID/version remain on N",
-        "post-failure runner",
-        "old and post-failure runners remain rooted at N",
-        "new runners use N+1",
-        "not-managed cleanup",
-    ] {
         assert!(
-            appimage_rollback.description.contains(term)
-                || appimage_rollback
-                    .evidence
-                    .as_ref()
-                    .is_some_and(|evidence| evidence.contains(term)),
-            "AppImage rollback proof must mention `{term}` in description or evidence; description={:?}; evidence={:?}; {}",
-            appimage_rollback.description,
-            appimage_rollback.evidence,
+            retired_appimage_proofs.contains(&format!("- {test_name}")),
+            "M3's \"Retired: the Linux AppImage proofs\" record must list `{test_name}`; record={retired_appimage_proofs:?}; {}",
             log.failure_hint()
         );
-    }
-    let appimage_post_takeover_rollback = m3_verifications
-        .get("appimage_linux_post_takeover_rollback_upgrade_restores_previous_daemon")
-        .unwrap_or_else(|| {
-            panic!(
-                "M3 must track the Linux AppImage post-takeover rollback proof separately; {}",
-                log.failure_hint()
-            )
-        });
-    assert_eq!(
-        appimage_post_takeover_rollback.status,
-        "completed",
-        "Linux AppImage post-takeover rollback proof must be completed after its target was added; {}",
-        log.failure_hint()
-    );
-    for term in [
-        "`just test-appimage-linux-post-takeover-rollback-upgrade`",
-        "`AH_DAEMON_ACTIVATION_FAULT=after-successor-before-publication`",
-        "successor daemon takeover",
-        "daemon rollback success",
-        "current metadata remains on N",
-        "restored to N from a new live process",
-        "post-failure runner",
-        "old and post-failure runners remain rooted at N",
-        "new runners use N+1",
-        "not-managed cleanup",
-    ] {
+        let entry = retired_list_item(retired_appimage_proofs, test_name)
+            .expect("retired list item exists after the check above");
         assert!(
-            appimage_post_takeover_rollback.description.contains(term)
-                || appimage_post_takeover_rollback
-                    .evidence
-                    .as_ref()
-                    .is_some_and(|evidence| evidence.contains(term)),
-            "AppImage post-takeover rollback proof must mention `{term}` in description or evidence; description={:?}; evidence={:?}; {}",
-            appimage_post_takeover_rollback.description,
-            appimage_post_takeover_rollback.evidence,
+            normalize_whitespace(entry).contains(&format!("{test_name}: completed;")),
+            "M3 retired AppImage proof `{test_name}` must keep its completed status; entry={entry:?}; {}",
             log.failure_hint()
         );
+        assert_all_present(
+            &format!("M3 retired AppImage proof `{test_name}`"),
+            entry,
+            evidence_terms,
+            &log,
+        );
     }
+    assert_all_present(
+        "M3 Linux AppImage retirement record",
+        retired_appimage_proofs,
+        &[
+            "Zahary Karadjov",
+            "2026-11-18",
+            "BPP-M2n",
+            "no release ever shipped a CLI AppImage",
+            "`packaging/appimage/ah-launcher`",
+        ],
+        &log,
+    );
+    assert_all_present(
+        "M3 intro after the AppImage channel retirement",
+        m3,
+        &[
+            "Wire DEB, RPM, APK, Arch, and tarball packaging to",
+            "was retired on 2026-11-18 by the operator's decision (Zahary Karadjov; BPP-M2n in milestones/2026-11-02-Background-Process-Packaging.milestones.org)",
+            "See \"Retired: the Linux AppImage proofs\" below.",
+            "Retired 2026-11-18 (operator decision, BPP-M2n): the proof, its recipe and packaging/appimage/ah-launcher were removed.",
+        ],
+        &log,
+    );
+    // Nothing in M3 may keep pointing at the deleted launcher or test
+    // directory as a live source file, and the AppImage auto-update non-goal
+    // no longer describes future work.
+    assert_all_absent(
+        "M3 after the AppImage channel retirement",
+        m3,
+        &[
+            "Wire DEB, RPM, APK, Arch, AppImage, and tarball",
+            "- packaging/appimage/ah-launcher - ",
+            "- tests/appimage-linux-upgrade - ",
+            "AppImage auto-update, macOS, Windows, package-manager real-adapter",
+        ],
+        &log,
+    );
     assert!(
         !m3.contains("- [ ] Extend native activation coverage to AppImage"),
-        "M3 must no longer list AppImage side-by-side activation as an outstanding Linux activation gap; {}",
+        "M3 must not list AppImage side-by-side activation as an outstanding Linux activation gap; {}",
         log.failure_hint()
     );
     assert!(
         !m3.contains("AppImage rollback fault injection, macOS"),
-        "M3 must no longer list AppImage rollback fault injection as an outstanding gap after the rollback proof was added; {}",
+        "M3 must not list AppImage rollback fault injection as an outstanding gap; {}",
+        log.failure_hint()
+    );
+    // V2 and V6: the three AppImage deliverables and the three matching
+    // outstanding tasks stay checked and are each marked retired.
+    let retired_marks = normalize_whitespace(m3)
+        .matches("Retired 2026-11-18 (operator decision, BPP-M2n): the proof, its recipe and packaging/appimage/ah-launcher were removed.")
+        .count();
+    assert!(
+        retired_marks >= 6,
+        "M3 must mark each of the three AppImage deliverables and the three matching outstanding tasks as retired on 2026-11-18; found {retired_marks} marks; {}",
         log.failure_hint()
     );
     assert_all_present(
-        "M3 AppImage remaining non-goals",
+        "M3 remaining non-goals",
         m3,
-        &["AppImage auto-update", "macOS, Windows", "full M6"],
+        &["macOS, Windows, package-manager real-adapter", "full M6"],
         &log,
     );
 
@@ -885,7 +993,7 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
             "`post-takeover-rollback-evidence-gate-summary.json`",
             "`--native-post-takeover-rollback-evidence-dir DIR`",
             "AH_LINUX_PACKAGE_ACTIVATION_GATE_NATIVE_POST_TAKEOVER_ROLLBACK_DIR",
-            "portable/AppImage: `portable-linux-evidence-gate-summary.json` with schema",
+            "portable: `portable-linux-evidence-gate-summary.json` with schema",
             "prepared capabilities: `prepared-guest-capabilities-summary.json`",
             "Docker lifecycle: `assertions.json`",
             "Incus lifecycle: `assertions.json`",
@@ -2534,47 +2642,101 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
         log.failure_hint()
     );
 
-    let portable_appimage_evidence_gate = m6_verifications
-        .get("linux_portable_appimage_evidence_bundle_gate_inspects_nested_proofs")
+    // The portable evidence-bundle gate was narrowed to the portable tarball
+    // proof on 2026-11-18 (BPP-M2n), when the Linux AppImage channel was
+    // retired. The narrowed gate is a new verification entry that stays
+    // pending until it is re-run; the completed portable/AppImage entry moves,
+    // verbatim, into M6's retirement record.
+    let portable_evidence_gate = m6_verifications
+        .get("linux_portable_evidence_bundle_gate_inspects_nested_proofs")
         .unwrap_or_else(|| {
             panic!(
-                "M6 must track the Linux portable/AppImage evidence-bundle gate separately; {}",
+                "M6 must track the narrowed Linux portable evidence-bundle gate as `linux_portable_evidence_bundle_gate_inspects_nested_proofs`; {}",
                 log.failure_hint()
             )
         });
-    assert_eq!(
-        portable_appimage_evidence_gate.status,
-        "completed",
-        "Linux portable/AppImage evidence-bundle gate must be marked completed after its target was added; {}",
+    assert!(
+        portable_evidence_gate.status.starts_with("pending"),
+        "the narrowed Linux portable evidence-bundle gate must stay pending until it is re-run; status={:?}; {}",
+        portable_evidence_gate.status,
         log.failure_hint()
     );
-    for term in [
-        "`just test-portable-linux-evidence-gate`",
-        "fresh portable tarball, AppImage upgrade, AppImage rollback, and AppImage post-takeover rollback evidence",
-        "`nix bundle --bundler .#toAppImageNS .#agent-harbor`",
-        "`AH_APPIMAGE_PATH`",
-        "reuses that exact artifact for both rollback proofs",
-        "fails closed if that artifact cannot be parsed",
-        "before-adoption rollback fault evidence",
-        "post-takeover rollback fault evidence",
-        "appimage_post_takeover_rollback",
-        "not-managed cleanup",
-        "`portable-linux-evidence-gate-summary.json`",
-        "does not claim AppImage auto-update",
-        "non-Docker portable gates",
-    ] {
-        assert!(
-            portable_appimage_evidence_gate.description.contains(term)
-                || portable_appimage_evidence_gate
-                    .evidence
-                    .as_ref()
-                    .is_some_and(|evidence| evidence.contains(term)),
-            "Linux portable/AppImage evidence-bundle gate must mention `{term}`; description={:?}; evidence={:?}; {}",
-            portable_appimage_evidence_gate.description,
-            portable_appimage_evidence_gate.evidence,
+    assert_all_present(
+        "Linux portable evidence-bundle gate",
+        &portable_evidence_gate.description,
+        &[
+            "Runs `just test-portable-linux-evidence-gate`",
+            "creates fresh portable tarball evidence by default (or validates an existing directory)",
+            "validates the nested proof directory instead of trusting exit status",
+            "`portable-linux-evidence-gate-summary.json` with one proof, `portable_tarball_upgrade`",
+            "were retired with the Linux AppImage channel (BPP-M2n)",
+        ],
+        &log,
+    );
+    assert!(
+        !m6_verifications
+            .contains_key("linux_portable_appimage_evidence_bundle_gate_inspects_nested_proofs"),
+        "M6 Verification still lists `linux_portable_appimage_evidence_bundle_gate_inspects_nested_proofs`; it must move to M6's retirement record; {}",
+        log.failure_hint()
+    );
+    let retired_portable_appimage_gate = org_text_between(
+        m6,
+        "Retired: the Linux portable/AppImage evidence-bundle gate entry.",
+        "The narrowed portable gate is tracked by",
+    )
+    .unwrap_or_else(|| {
+        panic!(
+            "M6 must record the retired portable/AppImage evidence-bundle gate entry in a paragraph that starts `Retired: the Linux portable/AppImage evidence-bundle gate entry.`; {}",
             log.failure_hint()
-        );
-    }
+        )
+    });
+    let retired_gate_entry = retired_list_item(
+        retired_portable_appimage_gate,
+        "linux_portable_appimage_evidence_bundle_gate_inspects_nested_proofs",
+    )
+    .unwrap_or_else(|| {
+        panic!(
+            "M6's retirement record must list `linux_portable_appimage_evidence_bundle_gate_inspects_nested_proofs`; record={retired_portable_appimage_gate:?}; {}",
+            log.failure_hint()
+        )
+    });
+    assert_all_present(
+        "M6 portable/AppImage gate retirement record",
+        retired_portable_appimage_gate,
+        &["Zahary Karadjov", "2026-11-18", "BPP-M2n"],
+        &log,
+    );
+    assert_all_present(
+        "M6 retired portable/AppImage evidence-bundle gate entry",
+        retired_gate_entry,
+        &[
+            "linux_portable_appimage_evidence_bundle_gate_inspects_nested_proofs: completed;",
+            "`just test-portable-linux-evidence-gate`",
+            "fresh portable tarball, AppImage upgrade, AppImage rollback, and AppImage post-takeover rollback evidence",
+            "`nix bundle --bundler .#toAppImageNS .#agent-harbor`",
+            "`AH_APPIMAGE_PATH`",
+            "reuses that exact artifact for both rollback proofs",
+            "fails closed if that artifact cannot be parsed",
+            "before-adoption rollback fault evidence",
+            "post-takeover rollback fault evidence",
+            "appimage_post_takeover_rollback",
+            "not-managed cleanup",
+            "`portable-linux-evidence-gate-summary.json`",
+            "Linux Docker portable tarball/AppImage evidence only",
+            "does not claim AppImage auto-update, Incus restore, VM snapshot restore, macOS, Windows, real adapter AppImage sessions, non-Docker portable gates",
+        ],
+        &log,
+    );
+    assert_all_present(
+        "M6 portable evidence-bundle gate history",
+        m6,
+        &[
+            "- [X] Build a Linux portable/AppImage evidence-bundle gate over the Docker-backed portable tarball, AppImage upgrade, AppImage rollback, and AppImage post-takeover rollback proofs. Narrowed to the portable tarball proof on 2026-11-18 (BPP-M2n), when the AppImage channel was retired.",
+            "Its AppImage half was retired on 2026-11-18 (BPP-M2n); the gate now validates the portable tarball proof only.",
+            "- tests/portable-linux-upgrade/Portable-Linux-Evidence-Gate-Test-Design.md - Linux-only portable evidence-bundle gate design and remaining M6 scope.",
+        ],
+        &log,
+    );
 
     let deb_rollback = m6_verifications
         .get("container_native_linux_deb_rollback_upgrade_preserves_old_generation")
@@ -3124,9 +3286,7 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
             "macOS/Windows disposable hosts",
             "package-upgrade driver integration",
             "real-adapter mocked-LLM sessions",
-            "AppImage auto-update",
-            "non-Docker portable/AppImage platform coverage",
-            "Linux Docker portable tarball/AppImage evidence only",
+            "non-Docker portable platform coverage",
             "rollback",
             "full release gates",
             "broader package-manager/container/VM rollback coverage",
@@ -3134,8 +3294,7 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
             "The prepared guest capability/inventory slice is covered by `just test-prepared-guest-capabilities`",
             "does not run Incus restores, VM restores, macOS/Windows package upgrades, or full M6 release gates",
             "unavailable backends are recorded with explicit reasons",
-            "The Linux portable/AppImage slice is covered by `just test-portable-linux-evidence-gate`",
-            "does not claim AppImage auto-update, Incus restore, VM snapshot restore, macOS, Windows, real adapter AppImage sessions, non-Docker portable gates",
+            "The Linux portable slice is covered by `just test-portable-linux-evidence-gate`, which validates the portable tarball Docker proof evidence directory",
             "The completed Linux-slice coverage policy is covered by `just test-linux-package-activation-gate`",
             "release-mode fail-closed validation and developer-mode capability-aware non-release summaries",
             "VM package workloads",
@@ -3146,6 +3305,77 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
             "QEMU/libvirt VM restore executors",
             "does not claim decoded real third-party adapter sessions with mocked LLM, Incus, VM, macOS, Windows, AppImage auto-update, broader package-manager/container/VM rollback coverage, or full release gates",
         ],
+        &log,
+    );
+    // V8: the forward-looking scope lists no longer promise AppImage
+    // auto-update or non-Docker AppImage coverage, because the Linux AppImage
+    // activation channel was retired on 2026-11-18 (BPP-M2n). Completed
+    // entries and slice histories keep their dated "does not claim" wording.
+    let next_steps = milestones
+        .lines()
+        .find(|line| line.trim_start().starts_with(":next_steps:"))
+        .expect("the Document properties must have :next_steps:");
+    let forward_looking_m6_paragraphs = [
+        (
+            "the first M6 slice's outstanding list",
+            org_text_between(
+                m6,
+                "This Linux Docker matrix is deliberately not the full M6 package matrix.",
+                "Those remain outstanding before M6 can be marked complete.",
+            ),
+        ),
+        (
+            "the Docker base-image slice's outstanding list",
+            org_text_between(
+                m6,
+                "The Docker base-image slice is still not the full prepared-environment",
+                "outstanding and are tracked below.",
+            ),
+        ),
+        (
+            "the raw matrix evidence-export slice's outstanding list",
+            org_text_between(m6, "This completes the raw/prepared", "remain outstanding."),
+        ),
+        (
+            "the log-hygiene gate's non-claims",
+            org_text_between(
+                m6,
+                "The log-hygiene gate satisfies the per-test log file and concise",
+                "full M6/M7 release-gate orchestration.",
+            ),
+        ),
+        (
+            "the broad evidence-bundle entry's outstanding list",
+            org_text_between(
+                m6,
+                "Decoded real third-party adapter session events with mocked LLM, VM package workloads",
+                "remain outstanding.",
+            ),
+        ),
+    ];
+    for (context, paragraph) in forward_looking_m6_paragraphs {
+        let paragraph = paragraph
+            .unwrap_or_else(|| panic!("M6 must still contain {context}; {}", log.failure_hint()));
+        assert_all_absent(
+            &format!("M6 {context}"),
+            paragraph,
+            &["AppImage auto-update", "portable/AppImage"],
+            &log,
+        );
+    }
+    assert_all_absent(
+        "Document :next_steps:",
+        next_steps,
+        &[
+            "AppImage auto-update",
+            "portable/AppImage platform coverage",
+        ],
+        &log,
+    );
+    assert_all_present(
+        "Document :next_steps:",
+        next_steps,
+        &["non-Docker portable platform coverage"],
         &log,
     );
     assert!(
@@ -3341,6 +3571,12 @@ fn verify_m7_operator_docs_and_cleanup_policy_locked_by_status_lint() {
         &log,
     );
     let cleanup_by_channel = table_by_first_column(&cleanup_table);
+    assert!(
+        !cleanup_by_channel.contains_key("Linux AppImage"),
+        "Packaging.md cleanup policy table still has the retired `Linux AppImage` row; rows={:?}; {}",
+        cleanup_by_channel.keys().collect::<Vec<_>>(),
+        log.failure_hint()
+    );
     let cleanup_requirements = [
         CleanupRequirement {
             channel: "Nix profile/home-manager",
@@ -3355,18 +3591,6 @@ fn verify_m7_operator_docs_and_cleanup_policy_locked_by_status_lint() {
             forced_terms: &[
                 "unmount AgentHarborFS mounts",
                 "purge Agent Harbor package/service files",
-            ],
-        },
-        CleanupRequirement {
-            channel: "Linux AppImage",
-            normal_terms: &[
-                "external immutable cleanup",
-                "unreferenced managed extraction roots",
-            ],
-            final_terms: &["stable launchers", "user-owned AppImage artifacts"],
-            forced_terms: &[
-                "AH-created AppImage roots",
-                "operator explicitly includes them",
             ],
         },
         CleanupRequirement {
@@ -3407,18 +3631,6 @@ fn verify_m7_operator_docs_and_cleanup_policy_locked_by_status_lint() {
             ],
             final_terms: &["stable `ah.exe` launchers", "installer registry entries"],
             forced_terms: &["unmount WinFsp mounts", "`MoveFileEx` delayed deletion"],
-        },
-        CleanupRequirement {
-            channel: "Docker image",
-            normal_terms: &[
-                "outside the in-place hot-upgrade contract",
-                "live containers",
-            ],
-            final_terms: &["orchestrator's final removal policy"],
-            forced_terms: &[
-                "Force-remove running containers",
-                "bind mounts are not removed unless separately named",
-            ],
         },
     ];
     assert_eq!(
@@ -3464,21 +3676,30 @@ fn verify_m7_operator_docs_and_cleanup_policy_locked_by_status_lint() {
             "RPM native Linux",
             "APK native Linux",
             "Pacman native Linux",
-            "Linux portable tarball/AppImage",
+            "Linux portable tarball (`linux-portable-tarball` /",
             "Homebrew",
             "macOS app bundle, DMG, or cask",
             "Windows NSIS",
             "Windows MSI",
-            "Docker rolling replacement",
             "container, VM, or disposable",
             "`coverage.rollback`",
             "`coverage.post_takeover_rollback`",
             "post-takeover publication-failure rollback coverage",
-            "boundary-only",
             "local-simulator-only evidence",
             "wrong family or producer evidence",
-            "in-place hot-upgrade claims",
+            "The end-user Docker image is discontinued",
             "must not be cited as real macOS, Windows, VM, or package-manager evidence",
+        ],
+        &log,
+    );
+    // The Docker rolling-replacement family left the gate with the end-user
+    // image (Packaging.md, "Discontinued: the Docker image", 2026-11-21).
+    assert_all_absent(
+        "Package activation release gate design after the Docker image discontinuation",
+        &package_activation_release_gate_design,
+        &[
+            "Docker rolling replacement (`docker-rolling-replacement`",
+            "boundary-only",
         ],
         &log,
     );
@@ -3502,9 +3723,19 @@ fn verify_m7_operator_docs_and_cleanup_policy_locked_by_status_lint() {
             "release-failing-rollback-coverage",
             "release-missing-post-takeover-rollback-coverage",
             "release-failing-post-takeover-rollback-coverage",
-            "release-docker-in-place",
+            "release-retired-docker-family",
+            "unexpected package family/channel evidence docker-rolling-replacement/docker-image",
             "post_takeover_rollback",
+        ],
+        &log,
+    );
+    assert_all_absent(
+        "Package activation release gate script after the Docker image discontinuation",
+        &package_activation_release_gate_script,
+        &[
+            "release-docker-in-place",
             "Docker boundary proof must be an object",
+            "RequiredFamily(\"docker-rolling-replacement\"",
         ],
         &log,
     );
@@ -3518,7 +3749,7 @@ fn verify_m7_operator_docs_and_cleanup_policy_locked_by_status_lint() {
             "- [X] Add fixture-backed release-gate policy checks that fail when a standard non-Docker package family lacks passing container-backed, VM-backed, or disposable-host-backed activation, upgrade, rollback, post-takeover rollback, and cleanup evidence, or when Docker lacks rolling-replacement boundary evidence.",
             "- [X] Update user-facing installation and upgrade docs.",
             "- [X] Run the full repository validation suite for the reviewed change set.",
-            "- [ ] Satisfy the production package-family activation release gate with passing container-backed, VM-backed, or disposable-host-backed coverage evidence for every standard non-Docker release package family, plus passing Docker rolling-replacement boundary evidence.",
+            "- [ ] Satisfy the production package-family activation release gate with passing container-backed, VM-backed, or disposable-host-backed coverage evidence for every standard release package family. The Docker rolling-replacement family left the gate with the end-user Docker image (specs/Packaging.md, \"Discontinued: the Docker image\", approved by Zahary Karadjov, 2026-11-21).",
         ],
         &log,
     );
@@ -3541,7 +3772,6 @@ fn verify_m7_operator_docs_and_cleanup_policy_locked_by_status_lint() {
         "operator-visible upgrade event semantics",
         "Nix/Home Manager",
         "native Linux packages",
-        "Linux AppImage",
         "portable tarball",
         "macOS DMG/cask",
         "Homebrew formula",
@@ -3559,6 +3789,13 @@ fn verify_m7_operator_docs_and_cleanup_policy_locked_by_status_lint() {
             log.failure_hint()
         );
     }
+    // V10: the retired Linux AppImage channel leaves the M7 channel lists.
+    assert_all_absent(
+        "M7 focused status-lint proof description",
+        &status_lint.description,
+        &["Linux AppImage"],
+        &log,
+    );
     let user_docs = m7_verifications
         .get("verify_user_install_upgrade_docs_describe_installed_version_model")
         .unwrap_or_else(|| {
@@ -3579,7 +3816,6 @@ fn verify_m7_operator_docs_and_cleanup_policy_locked_by_status_lint() {
         "installed-version activation model",
         "Nix/Home Manager smooth-upgrade workflow",
         "native Linux",
-        "AppImage",
         "portable tarball",
         "Homebrew/macOS/Windows",
         "Docker rolling replacement",
@@ -3595,6 +3831,12 @@ fn verify_m7_operator_docs_and_cleanup_policy_locked_by_status_lint() {
             log.failure_hint()
         );
     }
+    assert_all_absent(
+        "M7 user docs proof description",
+        &user_docs.description,
+        &["native Linux, AppImage, portable tarball"],
+        &log,
+    );
     let release_gate = m7_verifications
         .get("package_activation_release_gate_self_test_fails_closed_for_missing_family_coverage")
         .unwrap_or_else(|| {
@@ -3618,7 +3860,7 @@ fn verify_m7_operator_docs_and_cleanup_policy_locked_by_status_lint() {
         "RPM",
         "APK",
         "Pacman",
-        "Linux portable tarball/AppImage",
+        "Linux portable tarball",
         "Homebrew",
         "macOS app bundle/DMG or cask",
         "Windows NSIS",
@@ -3655,6 +3897,12 @@ fn verify_m7_operator_docs_and_cleanup_policy_locked_by_status_lint() {
             log.failure_hint()
         );
     }
+    assert_all_absent(
+        "M7 package activation release-gate proof description",
+        &release_gate.description,
+        &["tarball/AppImage"],
+        &log,
+    );
     let pending_gate = "verify_all_package_activation_gates_green";
     let entry = m7_verifications.get(pending_gate).unwrap_or_else(|| {
         panic!(
@@ -3747,8 +3995,8 @@ fn verify_installed_version_milestones_do_not_overclaim_completion() {
         m7,
         &[
             ":status: planned",
-            "- [ ] Satisfy the production package-family activation release gate with passing container-backed, VM-backed, or disposable-host-backed coverage evidence for every standard non-Docker release package family, plus passing Docker rolling-replacement boundary evidence.",
-            "- [ ] Keep `verify_all_package_activation_gates_green` pending until every standard non-Docker release package family has passing container-backed, VM-backed, or disposable-host-backed activation, upgrade, rollback, post-takeover publication-failure rollback, and cleanup evidence, and Docker has passing rolling-replacement boundary evidence.",
+            "- [ ] Satisfy the production package-family activation release gate with passing container-backed, VM-backed, or disposable-host-backed coverage evidence for every standard release package family. The Docker rolling-replacement family left the gate with the end-user Docker image (specs/Packaging.md, \"Discontinued: the Docker image\", approved by Zahary Karadjov, 2026-11-21).",
+            "- [ ] Keep `verify_all_package_activation_gates_green` pending until every standard release package family has passing container-backed, VM-backed, or disposable-host-backed activation, upgrade, rollback, post-takeover publication-failure rollback, and cleanup evidence.",
             "- [X] Audit completed milestone/status consistency for this 2026-05-28 Linux-verifiable documentation slice.",
             "- [ ] Keep future completed milestones limited to slices with verified passing tests and no unchecked outstanding work.",
         ],
@@ -3865,11 +4113,28 @@ fn verify_user_install_upgrade_docs_describe_installed_version_model() {
         &log,
     );
     assert_all_present(
-        "Installing and Upgrading guide portable/AppImage workflow",
+        "Installing and Upgrading guide portable tarball workflow",
         &guide,
         &[
-            "AppImage and portable tarball installs need side-by-side roots plus a stable launcher/current pointer",
-            "Overwriting a live extracted directory or AppImage path voids the uninterrupted upgrade guarantee.",
+            "## Portable Tarball",
+            "Portable tarball installs need side-by-side roots plus a stable launcher/current pointer",
+            "Extract each version into its own directory.",
+            "Overwriting a live extracted directory voids the uninterrupted upgrade guarantee.",
+            "## The Desktop App's AppImage",
+            "The desktop app's AppImage is not an installed-version channel",
+            "quit the app before you start the new image",
+            "the channel is retired",
+            "Use the portable tarball for the CLI without a package manager.",
+        ],
+        &log,
+    );
+    assert_all_absent(
+        "Installing and Upgrading guide after the AppImage channel retirement",
+        &guide,
+        &[
+            "## AppImage and Portable Tarball",
+            "AppImage and portable tarball installs need side-by-side roots",
+            "or AppImage path voids",
         ],
         &log,
     );
@@ -3880,8 +4145,19 @@ fn verify_user_install_upgrade_docs_describe_installed_version_model() {
             "Homebrew, macOS app or cask installs, and Windows NSIS/MSI installs",
             "side-by-side/stable launcher behavior",
             "Package-family release evidence is required before claiming production smooth upgrade",
+        ],
+        &log,
+    );
+    // The guide's Docker section went with the end-user image (Packaging.md,
+    // "Discontinued: the Docker image", 2026-11-21).
+    assert_all_absent(
+        "Installing and Upgrading guide after the Docker image discontinuation",
+        &guide,
+        &[
+            "## Docker",
             "Docker uses rolling replacement only.",
             "does not provide an in-place daemon hot upgrade inside a running Docker container",
+            "ghcr.io/agent-harbor/agent-harbor",
         ],
         &log,
     );
@@ -4034,6 +4310,21 @@ fn assert_all_present(context: &str, content: &str, required_terms: &[&str], log
         assert!(
             content.contains(term) || normalized_content.contains(&normalized_term),
             "{context} must mention `{term}`; {}",
+            log.failure_hint()
+        );
+    }
+}
+
+/// Asserts that none of `forbidden_terms` occurs in `content`, comparing both
+/// verbatim and with whitespace normalized so a reflowed paragraph cannot hide
+/// a forbidden phrase across a line break.
+fn assert_all_absent(context: &str, content: &str, forbidden_terms: &[&str], log: &TestLog) {
+    let normalized_content = normalize_whitespace(content);
+    for term in forbidden_terms {
+        let normalized_term = normalize_whitespace(term);
+        assert!(
+            !content.contains(term) && !normalized_content.contains(&normalized_term),
+            "{context} must not mention `{term}`; {}",
             log.failure_hint()
         );
     }
@@ -4209,6 +4500,46 @@ fn org_milestone_section<'a>(content: &'a str, milestone_id: &str) -> Option<&'a
     let tail = &content[start..];
     let end = tail.find("\n** M").filter(|idx| *idx > 0).unwrap_or(tail.len());
     Some(&tail[..end])
+}
+
+/// Returns an Org subsection of a milestone (for example `*** Verification`),
+/// from its heading line up to the next heading of level three or above.
+fn org_subsection<'a>(section: &'a str, heading: &str) -> Option<&'a str> {
+    let mut offset = 0;
+    let mut start = None;
+    for line in section.split_inclusive('\n') {
+        let trimmed = line.trim();
+        if let Some(begin) = start {
+            if trimmed.starts_with("*** ") || trimmed.starts_with("** ") {
+                return Some(&section[begin..offset]);
+            }
+        } else if trimmed == heading {
+            start = Some(offset);
+        }
+        offset += line.len();
+    }
+    start.map(|begin| &section[begin..])
+}
+
+/// Returns the text from the first occurrence of `start_marker` up to (not
+/// including) the first occurrence of `end_marker` after it.
+fn org_text_between<'a>(content: &'a str, start_marker: &str, end_marker: &str) -> Option<&'a str> {
+    let start = content.find(start_marker)?;
+    let end = content[start..].find(end_marker)? + start;
+    Some(&content[start..end])
+}
+
+/// Returns one `- <name>...` item of a prose list, up to the next item or the
+/// next blank line.
+fn retired_list_item<'a>(list: &'a str, name: &str) -> Option<&'a str> {
+    let start = list.find(&format!("- {name}"))?;
+    let tail = &list[start + 2..];
+    let end = [tail.find("\n    - "), tail.find("\n\n")]
+        .into_iter()
+        .flatten()
+        .min()
+        .unwrap_or(tail.len());
+    Some(&list[start..start + 2 + end])
 }
 
 fn milestone_status(section: &str) -> Option<&str> {

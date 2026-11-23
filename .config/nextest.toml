@@ -78,7 +78,9 @@ filter = 'package(/ide-e2e/) | package(unified-e2e) | package(loop-modes-e2e) | 
 setup = 'build-loop-driver'
 
 # ── mock-tui-dashboard binary (Plugin-Framework X9a PTY test) ─────────────
-# The X9a `tui_dashboard_pty_plugin_panel` test spawns the REAL `run_dashboard`
+# The X9a `tui_dashboard_pty_plugin_panel` test (and PF-AREQ3's
+# `tui_dashboard_pty_plugin_box_size` and PMON-M2's
+# `tui_dashboard_pty_promotion_monitor`) spawns the REAL `run_dashboard`
 # loop via the `mock-tui-dashboard` binary under a PTY. That binary is a separate
 # workspace member (it depends on `ah-tui`, not vice-versa), so a bare
 # `cargo nextest run -p ah-tui` does NOT build it. Build it here in the SETUP
@@ -90,7 +92,7 @@ setup = 'build-loop-driver'
 command = ['cargo', 'build', '-p', 'mock-tui-dashboard']
 
 [[profile.default.scripts]]
-filter = 'binary(tui_dashboard_pty_plugin_panel)'
+filter = 'binary(tui_dashboard_pty_plugin_panel) | binary(tui_dashboard_pty_plugin_box_size) | binary(tui_dashboard_pty_promotion_monitor)'
 setup = 'build-mock-tui-dashboard'
 
 # ── sbx-helper binary (safety-prompt test harness, layer 2) ───────────────
@@ -274,6 +276,14 @@ command = [
 ]
 slow-timeout = { period = "120s", terminate-after = 10 }
 
+[scripts.setup.build-workspace-bin-ah-mcp-connector]
+command = [
+  'bash',
+  'scripts/build-workspace-binaries-for-tests.sh',
+  'ah-mcp-connector',
+]
+slow-timeout = { period = "120s", terminate-after = 10 }
+
 [scripts.setup.build-workspace-bin-fake-agent-cli]
 command = [
   'bash',
@@ -305,6 +315,13 @@ setup = 'build-workspace-bin-llm-api-proxy'
 # build, when it is missing or older than its sources.
 filter = 'package(=ah-cli) & binary(=live_anti_halting_record)'
 setup = 'build-workspace-bin-ah-command-relay'
+
+[[profile.default.scripts]]
+# ah-cli's approved-call executor runs a built-in connector's server, the
+# `ah-mcp-connector` that `-p ah-cli` never builds; the test places it beside
+# the `ah` under test, as every distribution ships it (operator decision S).
+filter = 'package(=ah-cli) & binary(=connector_builtin_approved_call)'
+setup = 'build-workspace-bin-ah-mcp-connector'
 
 [[profile.default.scripts]]
 filter = 'package(=ah-command-trace-e2e-tests) & (binary(=codex_overload_prevented_halt) | binary(=connect_redirect_mitm) | binary(=cost_accounting) | binary(=host_home_credential_capture) | binary(=launcher_reuses_loaded_shim) | binary(=llm_traffic_capture_ahr) | binary(=secret_shield_matrix) | binary(=transparent_capture_ahr))'
@@ -638,6 +655,47 @@ slow-timeout = { period = "120s", terminate-after = 2, grace-period = "10s" }
 filter = 'package(=ah-command-trace-shim) & binary(=fork_exec_window)'
 slow-timeout = { period = "60s", terminate-after = 6, grace-period = "10s" }
 
+# ── the Reprobuild cache backend's conformance runs (NSP8) ───────────────
+# `crates/ah-reprobuild-cache/tests/nsp8_reprobuild_backend.rs` runs the
+# cache algebra conformance suite against the backend over a real `repro`:
+# about 60 real `repro build` runs, each compiling its project's provider on
+# the place's first build. Measured on Apple Silicon (macOS, 2026-11-20):
+# 2304s for the composable suite, 1671s for the path-dependent project, 294s
+# for the cargo declaration. The tests exist on macOS only (`#![cfg(target_os
+# = "macos")]`), so no Linux runner meets this entry. 900s x 8 keeps the kill
+# (7200s) well beyond the slowest measured run while still bounding a hang.
+# `--profile single` resolves this default override too, which replaces its
+# 600s.
+[[profile.default.overrides]]
+filter = 'package(=ah-reprobuild-cache) & binary(=nsp8_reprobuild_backend)'
+slow-timeout = { period = "900s", terminate-after = 8, grace-period = "10s" }
+
+# ── bundle delivery to a plain local VM (NSP7) ───────────────────────────
+# `crates/ah-reprobuild-cache/tests/nsp7_bundle_delivery.rs` builds real
+# Reprobuild delivery bundles (a Nix half of about 830 MiB each) and boots a
+# QEMU/KVM VM per test, which restores one; the slowest test exports three
+# bundles and boots a VM. It runs only under `just test-nsp7-bundle-delivery`
+# (AH_NSP7_VM_GATE=1). 900s x 6 bounds a hang at 90 minutes.
+[[profile.default.overrides]]
+filter = 'package(=ah-reprobuild-cache) & binary(=nsp7_bundle_delivery)'
+slow-timeout = { period = "900s", terminate-after = 6, grace-period = "30s" }
+
+# NSP10's plain-AMI fallback exports one such bundle and boots one VM
+# (`nsp10_plain_ami_bundle_fallback.rs`, `just test-nsp10-plain-ami-bundle-fallback`).
+[[profile.default.overrides]]
+filter = 'package(=ah-reprobuild-cache) & binary(=nsp10_plain_ami_bundle_fallback)'
+slow-timeout = { period = "900s", terminate-after = 4, grace-period = "30s" }
+
+# NSP10's plain-AMI fallback through the REST routes
+# (`crates/ah-cli/tests/nsp10_plain_ami_fallback.rs`,
+# `just test-nsp10-plain-ami-fallback`): each route test boots a disk
+# preparation VM and then the session's stand-in, copies a debug-profile `ah`
+# of about 800 MiB over QEMU's user network, and waits for the guest's
+# enrollment and the session. 900s x 4 bounds a hang at an hour.
+[[profile.default.overrides]]
+filter = 'package(=ah-cli) & binary(=nsp10_plain_ami_fallback)'
+slow-timeout = { period = "900s", terminate-after = 4, grace-period = "30s" }
+
 [[profile.default.overrides]]
 # Root and platform integration tests that install the signed-context
 # PostgreSQL layer all mutate the singleton `ah_crypto_executor` membership.
@@ -660,12 +718,17 @@ slow-timeout = { period = "60s", terminate-after = 6, grace-period = "10s" }
 # `platform_names`, so it installs the same layer and takes the same slot.
 # `scenario_session_through_the_real_relay_m29` is TPWI M29 C2 and prepares its
 # database the same way, so it joins for the same reason.
+#
+# `ah-cli::guest_session_kvm_e2e` (K2c-2) serves its sessions through the real
+# hosted gateway of `crates/ah-cli/tests/common/hosted_gateway_harness.rs`,
+# which `hosted_executor_identity` includes too; the harness migrates its
+# database with `run_migration` and `platform_names`, so both take the slot.
 filter = '''
   package(acp-client-runs-scenario) & binary(scenario_session_through_the_real_relay_m29)
   | package(acp-client-runs-scenario) & binary(scenario_task_only_llm_mocked_m29)
-  | package(ah-cli) & binary(/^(executor_gateway_org_lease|hosted_executor_identity|hosted_executor_workspace|wa1_workspace_catalog_e2e)$/)
+  | package(ah-cli) & binary(/^(executor_gateway_org_lease|guest_session_kvm_e2e|hosted_executor_identity|hosted_executor_workspace|wa1_workspace_catalog_e2e)$/)
   | package(ah-m16-redteam-check) & binary(m16_redteam)
-  | package(ah-rest-server) & binary(/^(chat_history_sync_state_tenant_pg|draft_store_request_role_pg|hosted_boot_pg|hosted_rls_boot)$/)
+  | package(ah-rest-server) & binary(/^(chat_history_sync_state_tenant_pg|chat_history_tenant_scope_pg|draft_store_request_role_pg|hosted_boot_pg|hosted_rls_boot)$/)
   | (package(ah-platform-api) & binary(/^(m0b_schema_security|m0d_hosted_cell|m10_executor_pg|m12_admin_pg|m13_org_settings_pg|m14a_threat_model|m15_identity_pg|m15_sso_pg|m15_totp_mgmt_pg|m15_two_factor_pg|m15_webauthn_login_pg|m1_auth_pg|m3_onboarding_pg|m7m8_billing_pg|m9_usage_pg|pm1_extra_entitlement_pg|sso_secrets_pg|team_integration|tpwi_m29_c4_byos_session_e2e|tpwi_m2_security_scoped_tables|ws15_share_backends_pg)$/))
 '''
 test-group = 'shared-pgcrypto-authority'
@@ -1950,14 +2013,15 @@ package(cargo-test-catalog) & binary(nextest_resource_config_tests) & (
 threads-required = "num-test-threads"
 
 [[profile.default.overrides]]
-# The X9a PTY test drives the REAL run_dashboard loop under a pseudo-terminal
-# against a LIVE supervised plugin host (a tsx serve.ts subprocess + streamed
+# The X9a PTY test (and the PF-AREQ3 box-size one, on the same pattern) drives
+# the REAL run_dashboard loop under a pseudo-terminal against a LIVE supervised
+# plugin host (a tsx serve.ts subprocess + streamed
 # frames), then waits for the live plugin panel to composite. It allocates a PTY
 # device and spawns child processes, so group it with the other PTY sessions and
 # give the live render room under full-suite load. The mock-tui-dashboard binary
 # it spawns is pre-built by the build-mock-tui-dashboard setup script, so this
 # window covers only the run (spawn + live render), not a nested build.
-filter = 'package(ah-tui) & binary(tui_dashboard_pty_plugin_panel)'
+filter = 'package(ah-tui) & (binary(tui_dashboard_pty_plugin_panel) | binary(tui_dashboard_pty_plugin_box_size) | binary(tui_dashboard_pty_promotion_monitor))'
 test-group = 'host-interactive-e2e'
 slow-timeout = { period = "60s", terminate-after = 3, grace-period = "10s" }
 
@@ -2049,9 +2113,9 @@ store-failure-output = true
 filter = '''
   package(acp-client-runs-scenario) & binary(scenario_session_through_the_real_relay_m29)
   | package(acp-client-runs-scenario) & binary(scenario_task_only_llm_mocked_m29)
-  | package(ah-cli) & binary(/^(executor_gateway_org_lease|hosted_executor_identity|hosted_executor_workspace|wa1_workspace_catalog_e2e)$/)
+  | package(ah-cli) & binary(/^(executor_gateway_org_lease|guest_session_kvm_e2e|hosted_executor_identity|hosted_executor_workspace|wa1_workspace_catalog_e2e)$/)
   | package(ah-m16-redteam-check) & binary(m16_redteam)
-  | package(ah-rest-server) & binary(/^(chat_history_sync_state_tenant_pg|draft_store_request_role_pg|hosted_boot_pg|hosted_rls_boot)$/)
+  | package(ah-rest-server) & binary(/^(chat_history_sync_state_tenant_pg|chat_history_tenant_scope_pg|draft_store_request_role_pg|hosted_boot_pg|hosted_rls_boot)$/)
   | (package(ah-platform-api) & binary(/^(m0b_schema_security|m0d_hosted_cell|m10_executor_pg|m12_admin_pg|m13_org_settings_pg|m14a_threat_model|m15_identity_pg|m15_sso_pg|m15_totp_mgmt_pg|m15_two_factor_pg|m15_webauthn_login_pg|m1_auth_pg|m3_onboarding_pg|m7m8_billing_pg|m9_usage_pg|pm1_extra_entitlement_pg|sso_secrets_pg|team_integration|tpwi_m29_c4_byos_session_e2e|tpwi_m2_security_scoped_tables|ws15_share_backends_pg)$/))
 '''
 test-group = 'shared-pgcrypto-authority'
@@ -2262,10 +2326,11 @@ package(ah-mux) & (
 | package(ah-recorder) & binary(link_spans_persist)
 | package(ah-recorder) & binary(m13_service_token_guard)
 | package(ah-recorder) & binary(passthrough_resize_reaches_pty)
+| package(ah-recorder) & test(/^pty::tests::/)
 | package(tui-testing) & (test(/^integration_tests::/) | binary(region_monitoring_test) | binary(mouse_primitives_test))
 | package(ah-core) & test(/local_task_manager::tests::tmux_/)
 | package(ah-tui) & (
-  binary(/^(dashboard_integration_tests|prd_input_tests|pty_input_integration_tests|live_recorder_leader_decoding|scenario_render|snapshot_indicator_integration|task_window_focus_keyboard_tests|e2e_click_to_open|tui_dashboard_pty_plugin_panel)$/)
+  binary(/^(dashboard_integration_tests|prd_input_tests|pty_input_integration_tests|live_recorder_leader_decoding|scenario_render|snapshot_indicator_integration|task_window_focus_keyboard_tests|e2e_click_to_open|tui_dashboard_pty_plugin_panel|tui_dashboard_pty_plugin_box_size|tui_dashboard_pty_promotion_monitor)$/)
   | test(/session_viewer_model::tests::dashboard_switch_(command_resolves_target_and_uses_explicit_client|ignores_stale_session_option)$/)
 )
 | package(ah-cli) & (
@@ -2296,6 +2361,7 @@ package(ah-mux) & (
   binary(/native_tui/)
   | binary(/^(matrix_harness_parity|opencode_native_tui|retry_after_long_wait)$/)
   | binary(dual_ui_fixture_gen)
+  | binary(webui_recording)
 )
 | package(ide-e2e-harness) & binary(/^(cli_provisioning|page_object_.*|emacs_cold_start_bench|neovim_cold_start_bench|scenarios_)/)
 | package(ide-e2e-emacs) & binary(multiplexer_dispatch)
@@ -2394,6 +2460,18 @@ slow-timeout = { period = "120s", terminate-after = 6, grace-period = "20s" }
 filter = 'package(acp-client-runs-scenario) & binary(agent_fork)'
 test-group = 'acp-spawn-heavy'
 slow-timeout = { period = "120s", terminate-after = 5, grace-period = "20s" }
+
+[[profile.default.overrides]]
+# M15 (Inbox Prioritization): `manager_full_loop_e2e` runs a real Claude Code
+# leaf and the server's real Manager through the LLM API Proxy. The Manager is
+# Claude Code on the proxy-fed baseline: a start, the journal feeds and a fork,
+# each a Claude Code start-up. The test bounds the leaf's turn (5 min) and the
+# loop (15 min) itself; this limit is above both, so the test reports which one
+# failed rather than being killed. Serialized under acp-spawn-heavy, as it
+# starts several agent processes and capture proxies.
+filter = 'package(acp-client-runs-scenario) & binary(manager_full_loop_e2e)'
+test-group = 'acp-spawn-heavy'
+slow-timeout = { period = "300s", terminate-after = 5, grace-period = "20s" }
 
 [[profile.default.overrides]]
 # EP16: `agent_compaction` drives real Claude Code, Codex and Gemini CLI TUIs
@@ -2771,10 +2849,11 @@ package(ah-mux) & (
 | package(ah-recorder) & binary(link_spans_persist)
 | package(ah-recorder) & binary(m13_service_token_guard)
 | package(ah-recorder) & binary(passthrough_resize_reaches_pty)
+| package(ah-recorder) & test(/^pty::tests::/)
 | package(tui-testing) & (test(/^integration_tests::/) | binary(region_monitoring_test) | binary(mouse_primitives_test))
 | package(ah-core) & test(/local_task_manager::tests::tmux_/)
 | package(ah-tui) & (
-  binary(/^(dashboard_integration_tests|prd_input_tests|pty_input_integration_tests|live_recorder_leader_decoding|scenario_render|snapshot_indicator_integration|task_window_focus_keyboard_tests|e2e_click_to_open|tui_dashboard_pty_plugin_panel)$/)
+  binary(/^(dashboard_integration_tests|prd_input_tests|pty_input_integration_tests|live_recorder_leader_decoding|scenario_render|snapshot_indicator_integration|task_window_focus_keyboard_tests|e2e_click_to_open|tui_dashboard_pty_plugin_panel|tui_dashboard_pty_plugin_box_size|tui_dashboard_pty_promotion_monitor)$/)
   | test(/session_viewer_model::tests::dashboard_switch_(command_resolves_target_and_uses_explicit_client|ignores_stale_session_option)$/)
 )
 | package(ah-cli) & (
@@ -2805,6 +2884,7 @@ package(ah-mux) & (
   binary(/native_tui/)
   | binary(/^(matrix_harness_parity|opencode_native_tui|retry_after_long_wait)$/)
   | binary(dual_ui_fixture_gen)
+  | binary(webui_recording)
 )
 | package(ide-e2e-harness) & binary(/^(cli_provisioning|page_object_.*|emacs_cold_start_bench|neovim_cold_start_bench|scenarios_)/)
 | package(ide-e2e-emacs) & binary(multiplexer_dispatch)

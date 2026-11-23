@@ -22,13 +22,27 @@
 #      accepts exactly the release's files;
 #   3. release.yml keeps the bundle out of the repository artifact, runs the
 #      version gate before any repository is built, and its republish mode runs
-#      only the repository job.
+#      only the repository job;
+#   4. before the repositories are uploaded, the release installs from all four
+#      (APT, YUM, Arch, Alpine), and each install runs `ah --version` and
+#      `oq --version` and checks that /usr/bin/ah and /usr/bin/oq belong to the
+#      installed nFPM package (issues/2026-11-19-the-release-never-checks-oq-
+#      in-the-packages-it-ships-and-never-installs-from-the-arch-and-alpine-
+#      repositories.org; specs/Packaging.md, "Package Components", PKG-AREQ1).
 #
 # Mock justification: the bundler outputs are empty fixture files named as the
 # real bundler named them in run 42434308640, because the real ones need a
 # multi-hour Nix build. The scripts under test run unchanged, and the workflow
 # is the real file.
+# In section 4, `ah`, `oq` and the four package managers' ownership queries
+# (dpkg-query, rpm, pacman, apk) are small fakes on PATH, because the real ones
+# need a container per distribution and the real packages (a multi-hour Nix
+# build); the release job runs the real ones. The fakes print the output
+# formats those tools document (dpkg-query(1) -S, rpm -qf --queryformat,
+# pacman -Qqo, apk info -q --who-owns), so what is under test is the real
+# helper's decision on that output.
 
+# shellcheck disable=SC2016 # section 4's fakes and sh -c scripts are literal text
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -60,7 +74,10 @@ for f in agent-harbor_0.6.17-1_amd64.deb agent-harbor-0.6.17-1.x86_64.rpm \
   agent-harbor-fs_0.6.17-1_amd64.deb agent-harbor-fs-0.6.17-1.x86_64.rpm; do
   : >"${tree}/dist/${f}"
 done
-# The bundler outputs, named as in run 42434308640.
+# The bundler outputs, named as in run 42434308640. Since BPP-M2n the release
+# bundles only agent-harbor-fs (specs/Packaging.md, "1. Nix Bundler
+# Packages"): result-deb-nix and result-rpm-nix stand for links a local run of
+# the removed agent-harbor bundles left behind, which must not be collected.
 : >"${tree}/result-deb-nix/agent-harbor_1.0_amd64.deb"
 : >"${tree}/result-rpm-nix/agent-harbor-1.0-1.x86_64.rpm"
 : >"${tree}/result-deb-agent-harbor-fs-nix/agent-harbor-fs_1.0_amd64.deb"
@@ -71,7 +88,7 @@ listing() { (cd "$1" && find . -maxdepth 1 -type f -printf '%f\n' | LC_ALL=C sor
 if ! (cd "$tree" && bash "$collect") >"$log_file" 2>&1; then
   fail "collect-linux-artifacts.sh failed on the observed bundler outputs"
 fi
-want="agent-harbor-0.6.17-1.x86_64.rpm agent-harbor-fs-0.6.17-1.x86_64.rpm agent-harbor-fs-nix-1.0-1.x86_64.rpm agent-harbor-fs-nix_1.0_amd64.deb agent-harbor-fs_0.6.17-1_amd64.deb agent-harbor-nix-1.0-1.x86_64.rpm agent-harbor-nix_1.0_amd64.deb agent-harbor_0.6.17-1_amd64.deb "
+want="agent-harbor-0.6.17-1.x86_64.rpm agent-harbor-fs-0.6.17-1.x86_64.rpm agent-harbor-fs-nix-1.0-1.x86_64.rpm agent-harbor-fs-nix_1.0_amd64.deb agent-harbor-fs_0.6.17-1_amd64.deb agent-harbor_0.6.17-1_amd64.deb "
 got="$(listing "${tree}/dist")"
 if [ "$got" != "$want" ]; then
   fail "collect produced: ${got} (wanted: ${want})"
@@ -86,8 +103,9 @@ fi
 pass
 
 # A bundler name this script does not understand must fail, not pass through without a -nix name.
-mkdir -p "${work}/odd/result-deb-nix" "${work}/odd/dist"
-: >"${work}/odd/result-deb-nix/surprise.deb"
+# It sits in the agent-harbor-fs result directory, the one the script reads.
+mkdir -p "${work}/odd/result-deb-agent-harbor-fs-nix" "${work}/odd/dist"
+: >"${work}/odd/result-deb-agent-harbor-fs-nix/surprise.deb"
 if (cd "${work}/odd" && bash "$collect") >"$log_file" 2>&1; then
   fail "an unparseable bundler name was accepted"
 fi
@@ -98,13 +116,13 @@ pass
 release_set() {
   local d="$1"
   mkdir -p "$d"
-  for f in agent-harbor_0.6.17-1_amd64.deb agent-harbor-cli_0.6.17-1_amd64.deb \
+  for f in agent-harbor_0.6.17-1_amd64.deb \
     agent-harbor-ai-tools_0.6.17-1_amd64.deb agent-harbor-fs_0.6.17-1_amd64.deb \
     agent-harbor-gui_0.6.17_amd64.deb \
     agent-harbor-0.6.17-1.x86_64.rpm agent-harbor-fs-0.6.17-1.x86_64.rpm \
     agent-harbor-gui-0.6.17.x86_64.rpm \
     agent-harbor_0.6.17-r1_x86_64.apk agent-harbor-fs_0.6.17-r1_x86_64.apk \
-    agent-harbor-0.6.17-1-x86_64.pkg.tar.zst agent-harbor-cli-0.6.17-1-x86_64.pkg.tar.zst; do
+    agent-harbor-0.6.17-1-x86_64.pkg.tar.zst agent-harbor-fs-0.6.17-1-x86_64.pkg.tar.zst; do
     : >"${d}/${f}"
   done
 }
@@ -318,4 +336,229 @@ assert sum("-not -name '*-nix[_-]*'" in l for l in code) == 2, "the deb and rpm 
 PY
 pass
 
-printf 'ok: %s checks: Nix bundler packages are renamed and kept out of the APT/YUM input, the version gate refuses every stray package, and republish runs only the repository and Homebrew staging jobs\n' "$checks"
+# --- 3b. the Linux arm64 jobs are required again -------------------------
+# They were best-effort while every Linux arm64 job died in Yarn's fetch step
+# (issues/2026-10-08-linux-arm64-release-builds-fail-in-yarns-fetch-step.org,
+# "Consequence": "Restore them to the required set when this is closed").
+# Release dry run 44977765846 passed both. So a release publishes only when
+# both built: `publish` requires them, and so does the repository job, which
+# publishes the arm64 Electron .deb and .rpm and runs before `publish`, so
+# that a failed arm64 job cannot leave x64-only repositories behind a release
+# that never publishes. Windows arm64 stays best-effort: it still has no
+# aarch64 Rust standard library
+# (issues/2026-11-22-the-windows-arm64-release-job-has-no-aarch64-rust-standard-library.org).
+python3 - "$workflow" >"$log_file" 2>&1 <<'PY' || fail "the Linux arm64 jobs are not in the required set of publish and build-and-upload-repos"
+import re
+import sys
+
+text = open(sys.argv[1], encoding="utf-8").read()
+
+
+def header(name):
+    m = re.search(r"^  " + re.escape(name) + r":\n(.*?)^    steps:$", text, re.M | re.S)
+    assert m, f"missing job {name}"
+    return m.group(1)
+
+
+def key(h, k):
+    m = re.search(r"^    " + k + r":(.*?)(?=^    [a-z-]+:|\Z)", h, re.M | re.S)
+    return m.group(1) if m else ""
+
+
+required_linux_arm64 = {
+    "publish": ("build-portable-linux-aarch64", "build-electron-linux-arm64"),
+    "build-and-upload-repos": ("build-electron-linux-arm64",),
+}
+for job, jobs in required_linux_arm64.items():
+    h = header(job)
+    needs = re.findall(r"[a-z0-9-]+", key(h, "needs"))
+    condition = key(h, "if")
+    required = set(re.findall(r"needs\.([a-z0-9-]+)\.result == 'success'", condition))
+    for needed in jobs:
+        assert needed in needs, f"{job} must need {needed} (needs: {needs})"
+        assert needed in required, f"{job} must require {needed} to succeed (requires: {sorted(required)})"
+    assert "build-windows-arm64" not in required, f"{job} must not require Windows arm64 yet"
+# Vacuity guard: the x64 jobs are still required where they were.
+assert {"build-linux", "build-electron-linux-x64", "build-macos", "build-windows-x64",
+        "build-and-upload-repos"} <= set(re.findall(r"needs\.([a-z0-9-]+)\.result == 'success'",
+                                                    key(header("publish"), "if")))
+PY
+pass
+
+# --- 4. Installing from every built repository runs ah and oq ---------------
+helper="${root}/scripts/lib/verify-installed-cli.sh"
+[ -f "$helper" ] || fail "scripts/lib/verify-installed-cli.sh is missing: no release step checks oq or which package owns /usr/bin/ah"
+
+fakes="${work}/fakes"
+mkdir -p "${fakes}/usr-bin" "${fakes}/tools" "${fakes}/shadow"
+# ah and oq as the package installs them; FAKE_AH_MODE / FAKE_OQ_MODE pick a
+# failure (empty output, or a non-zero exit).
+for cmd in ah oq; do
+  var="FAKE_$(printf '%s' "$cmd" | tr '[:lower:]' '[:upper:]')_MODE"
+  printf '%s\n' '#!/bin/sh' \
+    '[ "$1" = --version ] || exit 64' \
+    "case \"\${${var}:-ok}\" in" \
+    "ok) echo '${cmd} 0.6.17' ;;" \
+    'empty) ;;' \
+    "*) echo '${cmd}: payload missing' >&2; exit 1 ;;" \
+    'esac' >"${fakes}/usr-bin/${cmd}"
+done
+# The ownership queries. FAKE_OWNER is the owning package (empty: not owned);
+# FAKE_OWNER2 is a second owner.
+printf '%s\n' '#!/bin/sh' '[ "$1" = -S ] || exit 64' \
+  '[ -n "$FAKE_OWNER" ] || { echo "dpkg-query: no path found matching pattern $2" >&2; exit 1; }' \
+  'echo "${FAKE_OWNER}${FAKE_OWNER2:+, $FAKE_OWNER2}: $2"' >"${fakes}/tools/dpkg-query"
+printf '%s\n' '#!/bin/sh' '[ "$1 $2" = "-qf --queryformat" ] || exit 64' \
+  '[ -n "$FAKE_OWNER" ] || { echo "file $4 is not owned by any package"; exit 1; }' \
+  'echo "$FAKE_OWNER"' '[ -z "$FAKE_OWNER2" ] || echo "$FAKE_OWNER2"' >"${fakes}/tools/rpm"
+printf '%s\n' '#!/bin/sh' '[ "$1" = -Qqo ] || exit 64' \
+  '[ -n "$FAKE_OWNER" ] || { echo "error: No package owns $2" >&2; exit 1; }' \
+  'echo "$FAKE_OWNER"' '[ -z "$FAKE_OWNER2" ] || echo "$FAKE_OWNER2"' >"${fakes}/tools/pacman"
+printf '%s\n' '#!/bin/sh' '[ "$1 $2 $3" = "info -q --who-owns" ] || exit 64' \
+  '[ -n "$FAKE_OWNER" ] || { echo "ERROR: $4: Could not find owner package" >&2; exit 1; }' \
+  'echo "$FAKE_OWNER"' '[ -z "$FAKE_OWNER2" ] || echo "$FAKE_OWNER2"' >"${fakes}/tools/apk"
+printf '%s\n' '#!/bin/sh' 'echo "oq from somewhere else"' >"${fakes}/shadow/oq"
+chmod +x "${fakes}"/usr-bin/* "${fakes}"/tools/* "${fakes}/shadow/oq"
+
+# run_helper PM PACKAGE [VAR=VALUE...]: the real helper, sourced by a POSIX sh
+# (busybox ash runs it on Alpine), against the fakes.
+run_helper() {
+  local pm="$1" pkg="$2"
+  shift 2
+  env PATH="${fakes}/usr-bin:${fakes}/tools:${PATH}" AH_VERIFY_BIN_DIR="${fakes}/usr-bin" \
+    FAKE_OWNER="$pkg" FAKE_OWNER2= "$@" \
+    sh -c '. "$1" && verify_installed_cli "$2" "$3"' sh "$helper" "$pm" "$pkg" >"$log_file" 2>&1
+}
+
+for pm in dpkg rpm pacman apk; do
+  # agent-harbor from all four (BPP-M2p: agent-harbor-cli is retired).
+  pkg=agent-harbor
+  run_helper "$pm" "$pkg" || fail "${pm}: the helper refused a correct ${pkg} install"
+  grep -q "ah --version: ah 0.6.17" "$log_file" || fail "${pm}: the helper did not run ah --version"
+  grep -q "oq --version: oq 0.6.17" "$log_file" || fail "${pm}: the helper did not run oq --version"
+  pass
+  # Each must fail, and say why. electron-builder's package is also named
+  # agent-harbor but owns no /usr/bin/ah: to the query it is "not owned".
+  for c in "FAKE_OQ_MODE=fail|oq --version failed" "FAKE_OQ_MODE=empty|oq --version printed nothing" \
+    "FAKE_AH_MODE=empty|ah --version printed nothing" "FAKE_OWNER=|is owned by '', not ${pkg}" \
+    "FAKE_OWNER=agent-harbor-gui|is owned by 'agent-harbor-gui', not ${pkg}" \
+    "FAKE_OWNER2=agent-harbor-gui|is owned by '${pkg} agent-harbor-gui', not ${pkg}"; do
+    setting="${c%%|*}" why="${c#*|}"
+    if run_helper "$pm" "$pkg" "$setting"; then fail "${pm}: the helper accepted ${setting}"; fi
+    grep -qF "$why" "$log_file" || fail "${pm}: with ${setting} the helper did not say \"${why}\""
+    pass
+  done
+done
+# A missing /usr/bin/oq, and an oq that PATH finds elsewhere first, both fail.
+mv "${fakes}/usr-bin/oq" "${fakes}/oq.away"
+if run_helper dpkg agent-harbor; then fail "the helper accepted an install without /usr/bin/oq"; fi
+grep -q "oq is not installed" "$log_file" || fail "a missing oq was not named"
+mv "${fakes}/oq.away" "${fakes}/usr-bin/oq"
+pass
+if env PATH="${fakes}/shadow:${fakes}/usr-bin:${fakes}/tools:${PATH}" AH_VERIFY_BIN_DIR="${fakes}/usr-bin" \
+  FAKE_OWNER=agent-harbor sh -c '. "$1" && verify_installed_cli dpkg agent-harbor' sh "$helper" >"$log_file" 2>&1; then
+  fail "the helper accepted an oq that PATH resolves outside the package"
+fi
+grep -q "PATH runs" "$log_file" || fail "a shadowed oq was not named"
+pass
+# Arch's PATH reaches /usr/bin/ah as /usr/sbin/ah (a symlink to /usr/bin): the
+# same file, so it passes (seen in the docker smoke run on archlinux:latest).
+ln -s "${fakes}/usr-bin" "${fakes}/sbin-alias"
+env PATH="${fakes}/sbin-alias:${fakes}/usr-bin:${fakes}/tools:${PATH}" AH_VERIFY_BIN_DIR="${fakes}/usr-bin" \
+  FAKE_OWNER=agent-harbor sh -c '. "$1" && verify_installed_cli dpkg agent-harbor' sh "$helper" >"$log_file" 2>&1 ||
+  fail "the helper refused /usr/bin/ah reached through a symlinked PATH directory"
+pass
+if run_helper zypper agent-harbor; then fail "the helper accepted an unknown package manager"; fi
+pass
+
+# Every repository script mounts the helper into each container it runs and
+# calls it there for the package it installed (the APT and YUM scripts have a
+# container per mode; the Arch and Alpine ones one for both), and no longer
+# checks `ah --version` by itself.
+for spec in "verify-apt-repo.sh|verify_installed_cli dpkg agent-harbor" \
+  "verify-yum-repo.sh|verify_installed_cli rpm agent-harbor" \
+  'verify-arch-repo.sh|verify_installed_cli pacman "${PACKAGE}"' \
+  'verify-alpine-repo.sh|verify_installed_cli apk "${PACKAGE}"'; do
+  script="${root}/scripts/${spec%%|*}" call="${spec#*|}"
+  runs="$(grep -c '^ *docker run ' "$script" || true)"
+  [ "$runs" -ge 1 ] || fail "${spec%%|*} runs no container"
+  n="$(grep -cF ':/opt/ah-verify/verify-installed-cli.sh:ro' "$script" || true)"
+  [ "$n" -eq "$runs" ] || fail "${spec%%|*} must mount the helper in each of its ${runs} docker runs (found ${n})"
+  n="$(grep -cF "$call" "$script" || true)"
+  [ "$n" -eq "$runs" ] || fail "${spec%%|*} must call '${call}' in each of its ${runs} containers (found ${n})"
+  if grep -q 'VERSION_OUTPUT=.*ah --version' "$script"; then fail "${spec%%|*} still checks ah --version by itself"; fi
+  pass
+done
+# The Arch and Alpine scripts install exactly the package they are given, and
+# no fallback from one to another.
+for s in verify-arch-repo.sh verify-alpine-repo.sh; do
+  script="${root}/scripts/${s}"
+  "$script" --help >"$log_file" 2>&1 || fail "${s} --help failed"
+  grep -q -- "--package" "$log_file" || fail "${s} --help does not document --package"
+  if "$script" --package >"$log_file" 2>&1; then fail "${s} accepted --package without a value"; fi
+  if "$script" --package agent-harbor "${work}/no-such-repo" >"$log_file" 2>&1; then
+    fail "${s} accepted a missing repository directory"
+  fi
+  grep -q "does not exist" "$log_file" || fail "${s}: a missing repository was not named"
+  if grep -q "agent-harbor-cli" "$script"; then fail "${s} still names the retired agent-harbor-cli"; fi
+  pass
+done
+
+python3 - "$workflow" >"$log_file" 2>&1 <<'PY' || fail "build-and-upload-repos does not install from all four repositories before the upload"
+import re
+import sys
+
+text = open(sys.argv[1], encoding="utf-8").read()
+m = re.search(r"^  build-and-upload-repos:$", text, re.M)
+job = text[m.start():]
+job = job[: re.search(r"^  [a-z0-9-]+:$", job[1:], re.M).start() + 1]
+steps = re.split(r"^      - name: ", job, flags=re.M)[1:]
+names = [s.splitlines()[0] for s in steps]
+
+
+def code(s):
+    return "\n".join(l for l in s.splitlines() if not l.lstrip().startswith("#"))
+
+
+def index(needle, what):
+    hits = [i for i, s in enumerate(steps) if needle in code(s)]
+    assert len(hits) == 1, f"{what}: {len(hits)} steps run {needle!r} ({names})"
+    return hits[0]
+
+
+upload = index("just upload-repos", "upload")
+builds = {
+    "apt": index("just build-apt-repo dist/packages dist/apt-repo", "APT build"),
+    "yum": index("just build-yum-repo dist/packages dist/yum-repo", "YUM build"),
+    "arch": index("just build-arch-repo-unsigned dist/packages dist/arch-repo", "Arch build"),
+    "apk": index("just build-alpine-repo-unsigned dist/packages dist/apk-repo", "Alpine build"),
+}
+installs = {
+    "apt": index("./scripts/verify-apt-repo.sh --skip-gui dist/apt-repo", "APT install"),
+    "yum": index("./scripts/verify-yum-repo.sh --skip-gui dist/yum-repo", "YUM install"),
+    "arch": index("./scripts/verify-arch-repo.sh --skip-gui --package agent-harbor dist/arch-repo", "Arch install"),
+    "apk": index("./scripts/verify-alpine-repo.sh --skip-gui --package agent-harbor dist/apk-repo", "Alpine install"),
+}
+for k, v in installs.items():
+    assert builds[k] < v < upload, f"{k}: the install must run after its repository is built and before the upload ({names})"
+    head = steps[v].split("run:")[0]
+    assert "if:" not in head and "continue-on-error" not in head, f"{k}: the install step must not be skippable"
+# The unsigned installs name the signing issue that removes their opt-out.
+for k in ("arch", "apk"):
+    assert "2026-11-12-the-arch-and-alpine-repositories-are-unsigned" in steps[installs[k]], (
+        f"{k}: the install step must say it trusts an unsigned repository until the 2026-11-12 signing issue is fixed"
+    )
+PY
+pass
+
+# BPP-M2p: the release builds no agent-harbor-cli and no repository script
+# looks for it (specs/Packaging.md PKG-AREQ10).
+if grep -v '^ *#' "$workflow" | grep -q 'agent-harbor-cli\|bundle-[a-z]*-cli\b'; then
+  fail "release.yml still builds or installs agent-harbor-cli"
+fi
+for s in verify-apt-repo.sh verify-yum-repo.sh verify-arch-repo.sh verify-alpine-repo.sh; do
+  if grep -q "agent-harbor-cli" "${root}/scripts/${s}"; then fail "${s} still names agent-harbor-cli"; fi
+done
+pass
+
+printf 'ok: %s checks: Nix bundler packages are renamed and kept out of the APT/YUM input, the version gate refuses every stray package, republish runs only the repository and Homebrew staging jobs, and the release installs from all four repositories and runs ah and oq from the installed package\n' "$checks"

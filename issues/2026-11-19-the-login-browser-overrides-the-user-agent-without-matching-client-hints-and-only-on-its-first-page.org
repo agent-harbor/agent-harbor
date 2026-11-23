@@ -1,0 +1,78 @@
+#+TITLE: The login browser overrides the user agent without matching client hints, and only on its first page
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-19
+  :observed_in: agent-harbor @ 45c09250b6a (origin/agents; read, not run)
+  :area: =crates/ah-credentials/src/cdp_login.rs= (=attach=), the Playwright harness =webui/e2e-tests/cred-harness/support/login-posture.ts=, =ah credentials login=; product work outside the Background Process Packaging milestones
+  :END:
+
+* Observed
+
+  =crates/ah-credentials/src/cdp_login.rs=, =attach= (the
+  =Emulation.setUserAgentOverride= call), sends ={"userAgent": …}= alone. It
+  does so on every launch, whether or not a =HeadlessChrome= or =Electron/=
+  token was removed, and only on the session of the first page. The CDP
+  documentation defines =userAgentMetadata= as what is "sent in
+  =Sec-CH-UA-*= headers and returned in =navigator.userAgentData="
+  (https://chromedevtools.github.io/devtools-protocol/tot/Emulation/#method-setUserAgentOverride),
+  and the call passes none. The Playwright harness
+  (=support/login-posture.ts=) presents the posture the same way.
+
+  Not measured: what Chromium sends as client hints and returns from
+  =navigator.userAgentData= when the string is overridden without that
+  metadata, and whether pages opened later in the session (an OAuth pop-up,
+  a new tab) and workers see the overridden string or the browser's own.
+  Either case can show a site two different browsers.
+
+* Expected
+
+  [[file:../specs/Credential-Automation.md][Credential-Automation.md]] § "Login-Browser Engine & Anti-Detection",
+  amended on 2026-11-18 by Zahary Karadjov (approved as written): the login
+  browser is indistinguishable from a regular end-user browser; a provider
+  that still tells it apart is a defect to fix. § "Product Path", *Posture*:
+  the user agent string, the user-agent client hints (=Sec-CH-UA*= headers and
+  =navigator.userAgentData=), and what every page and worker of the session
+  reports agree with each other and with a regular build of the engine that
+  runs; a removed token is presented through =Emulation.setUserAgentOverride=
+  together with matching =userAgentMetadata=, built from the browser's own
+  metadata less the same tokens; when nothing needs removing, no override is
+  applied. "Automation posture (as implemented)" lists client hints that agree
+  with the user agent as open work, a defect against the policy until done.
+
+* Suggested direction
+
+  Test first. A hermetic loopback fixture page that reports
+  =navigator.userAgent=, =navigator.userAgentData= (low and high entropy), the
+  =Sec-CH-UA*= request headers it received, a dedicated worker's =navigator=
+  values and a pop-up's values. Run it under =ah credentials login='s
+  browser: it must fail today wherever any of them disagree, and pass once
+  they all match a regular build of the engine. Add a control run of stock
+  Chrome with no override, which must pass unchanged.
+
+  Then, in =cdp_login.rs= =attach=:
+  - apply the override only when a token was removed;
+  - pass =userAgentMetadata= built from =Browser.getVersion= plus the
+    browser's own =navigator.userAgentData.getHighEntropyValues=, less the
+    removed tokens;
+  - apply it to every page and worker target of the session
+    (=Target.setAutoAttach=), not only the first page.
+  The same for the Playwright harness (=support/login-posture.ts=).
+
+* Evidence
+
+  - The review of § "Login-Browser Engine & Anti-Detection" against the
+    policy, §2 and §5 (=~/.local/state/voice-mgr/credential-automation-anti-detection-review.md=),
+    and its approval (=~/.local/state/voice-mgr/bpp-answers-2026-11-18c.md=,
+    item 1, Zahary Karadjov, 2026-11-18: "APPROVED as written").
+  - The code facts are read from =crates/ah-credentials/src/cdp_login.rs= and
+    =crates/ah-credentials/data/login-browser-posture.json=; nothing was run
+    against a site.
+
+* Related
+
+  - =issues/2026-11-18-sites-detect-and-block-the-electron-automation-browser-under-playwright.org=
+    (the same policy for the Electron automation browser, BRW-AREQ3).
+  - Not part of the Background Process Packaging milestones: product work,
+    as the operator marked the BRW-AREQ3 implementation.

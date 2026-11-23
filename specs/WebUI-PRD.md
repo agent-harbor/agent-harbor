@@ -89,7 +89,144 @@ services used by the ViewModels." The numbered requirements (`WTA-AREQ3` to
 The Storybook page designs are the target design of the dashboard and the task
 details page.
 
+<a id="home-the-conversation-page"></a>
+
+### Home: the Conversation Page
+
+Decided (operator, 2026-11-18; the layout as agreed with the ux-home session,
+2026-11-19). The operator's words: "The UI I imagine is
+mostly a chat window with the sidebar being cleverly managed by the system to
+show me AREQs I need to approve, other changes I can review and feedback
+requests I must act on. [...] the initially shown page when you open the agent
+harbor app should be the new conversation page (with the
+conversations/initiatives/sessions sidebar on the left). The sidebar should have
+something like a full screen button, which expands it to become the current
+dashboard page - this is mostly useful as a way to put more initiative
+indicators and more advanced filter controls on screen. The input box in the new
+conversation doesn't name a model or repository by default. THese are advanced
+setting that I can bring by clicking a settings icon (the current Advanced
+Launch Task dialog which will allow me to precisely specify whether I'm sending
+a prompt to a manager or not, under what model, etc). By default the messages
+sent to the new conversation input box are first router through the simple
+cheap model that decides whether this is a manager conversation or a web chat".
+
+This section owns the page's layout. What it shows is owned elsewhere: the tree
+by `FM-AREQ20` ([CLI/session.md → Observed sub-agents](CLI/session.md#observed-sub-agents)),
+the conversations by [Manager-Agent.md → Manager Conversations](Manager-Agent.md#manager-conversations),
+the changes sidebar by [Task-Details-Review-Sidebar.md](Task-Details-Review-Sidebar.md),
+and the router by [External-Conversation-Routing.md → The conversation-kind router](External-Conversation-Routing.md#the-conversation-kind-router).
+The TUI's matching layout is [TUI-PRD.md → Home](TUI-PRD.md#home-the-conversation-layout).
+
+### WHOME-AREQ1: The app opens on the new-conversation page; the dashboard is a page of its own
+
+Opening the WebUI or the Agent Harbor GUI shows the **new-conversation page**:
+the left tree sidebar, an empty chat column with the input box focused, and the
+changes sidebar on the right. Sending the first message turns the page into
+that conversation's page (`/c/<id>`;
+[WebUI-Task-Details-Page.md → TDP-AREQ17](WebUI-Task-Details-Page.md#tdp-areq17-a-manager-conversation-is-a-chat-with-the-changes-sidebar));
+a session's page stays `/tasks/<id>`. The home, the conversation page and the
+task-details page are one shell: the same top bar, status bar and sidebars.
+
+The **dashboard** of [Dashboard Layout](#dashboard-layout) is a page of its
+own at `/dashboard`, reached from the hamburger menu, and evolves separately
+from the sidebar (ux-home design, agreed with the operator, 2026-11-19: "most
+likely it's going to diverge from being a simple session list viewer"). Its old
+links and bookmarks keep working, and a user's setting can make `/dashboard` the
+start page (decided 2026-11-19). The new-conversation page is served at
+`/home` until the operator switches `/` to it; until then `/` is the old route
+(☐ Open: when to switch).
+
+<a id="whome-areq2-the-left-sidebar-is-a-tree-conversations-then-initiatives"></a>
+
+### WHOME-AREQ2: The left sidebar is a tree: conversations, then active branches
+
+The left sidebar is the tree of live work (`FM-AREQ20`, the
+[Active tree](#task-details-page) of the task-details page made the default),
+in this order (ux-home design, agreed with the operator, 2026-11-19):
+
+1. **Manager conversations**: **New Conversation** heads the group; the active
+   conversations follow, newest activity first, then the settled ones, dimmed,
+   until hidden
+   ([Manager-Agent.md → FM-AREQ46](Manager-Agent.md#fm-areq46-conversations-can-be-settled-and-settled-ones-sink-and-hide)).
+2. **Active Branches**: one top-level row per active branch
+   ([Glossary → Active branch](Glossary.md)), named by the branch (with its
+   repository when two repositories have a branch of that name), with every live
+   session under its branch. There is no separate "Other sessions" group.
+3. Expanding a session shows its sub-sessions, forks and observed sub-agents,
+   down to the leaves `FM-AREQ20` names.
+
+A row shows only a pie (its state), the title and the sub-session count;
+clicking the count collapses or expands the subtree. Rows carry no numeric
+progress, badge, tag or unread marker. Branches are ordered by inbox rank,
+recomputed at most once a minute, and a hovered or focused row never moves.
+Past sessions and chats sit under a collapsed **History** group at the bottom,
+searched by the sidebar's filter box, which speaks the shared filter language
+and whose placeholder ends "Type ? for help" (decided 2026-11-19; ☐ Open: what
+History rows show, and whether History is the final placement). Clicking a row
+opens its page. The tree is computed from records with no LLM call
+(`FM-AREQ11`).
+
+<a id="whome-areq3-a-full-screen-button-expands-the-sidebar-into-the-current-dashboard-page"></a>
+
+### WHOME-AREQ3: Maximizing the left sidebar reflows it into cards; it is not the dashboard
+
+The operator first asked for a full-screen button that "expands it to become
+the current dashboard page" (2026-11-18); the design agreed with the ux-home
+session on 2026-11-19 replaces it:
+
+- There is no full-screen button. Each sidebar has one toggle in the top bar,
+  and both behave alike, with three states, hidden, normal and maximized: from
+  hidden a click shows it; from normal a click hides it and a double click
+  maximizes it; from maximized a click restores it and a double click hides
+  it. Toggling one sidebar while the other is maximized restores the other.
+  The animation takes at most 150 ms, and the URL never changes.
+- Widening the left sidebar reflows its rows into a card grid like the
+  dashboard's (from 480 px, in columns of at least 320 px): gradually as the
+  handle is dragged, at once on maximize. The maximized sidebar is what full
+  screen means; it is not the dashboard, which stays its own page
+  (WHOME-AREQ1). The dashboard page shows the undelivered inventory beside the
+  active branches
+  ([Manager-Agent.md → FM-AREQ44](Manager-Agent.md#fm-areq44-the-undelivered-inventory)).
+
+### WHOME-AREQ4: The input names no model or repository; settings open the Advanced Launch Task dialog
+
+The new-conversation input box shows no model, agent, repository or branch
+selector by default. A **settings icon** beside the send button opens the
+**Advanced Launch Task dialog**, the [Advanced Options Modal](#advanced-options-modal)
+extended with a **Send to** choice: **Auto** (the router decides; the default),
+**Manager conversation**, **Web chat** or **Coding task** (decided
+2026-11-19; the operator named "a manager or not, under what model, etc"), and,
+for each, the
+settings that apply (the Manager's model, the web chat services, or the agents,
+repository and branch of a coding task). A choice made there applies to the
+next message and is shown as a chip above the input box until cleared.
+
+### WHOME-AREQ5: Messages go through the router unless a mode is forced
+
+With **Send to: Auto**, every message sent from the new-conversation input
+first goes through the conversation-kind router, which picks a Manager
+conversation or a web chat, and its trigger words force a mode
+([External-Conversation-Routing.md → The conversation-kind router](External-Conversation-Routing.md#the-conversation-kind-router)).
+The page shows which way the message went and a one-click **Send to … instead**
+that re-sends it the other way (decided 2026-11-19). A message typed in an existing conversation goes
+to that conversation; the router runs only for new conversations.
+
+### WHOME-AREQ6: The changes sidebar is managed by the system
+
+The right column is the changes sidebar
+([Task-Details-Review-Sidebar.md → RS-AREQ9..RS-AREQ14](Task-Details-Review-Sidebar.md#rs-areq9-requirements-are-a-tab-of-their-own-and-come-first)):
+in a Manager conversation it shows the requirements to approve and the changes
+of the branches the Manager created; in a branch session it shows that branch.
+Feedback requests are Questions rows at the top of the centre column, not in
+the sidebar (RS-AREQ12). It opens on what needs the operator and follows the
+toggle of WHOME-AREQ3.
+
 ### Dashboard Layout
+
+Amended (operator, 2026-11-18; 2026-11-19): this dashboard is a page of its own at
+`/dashboard`, reached from the hamburger menu; the app opens on the conversation page,
+and maximizing the left sidebar reflows it into cards without opening the dashboard
+([Home: the Conversation Page](#home-the-conversation-page), WHOME-AREQ1, WHOME-AREQ3).
 
 The main page is the **Agent Harbor Dashboard** (formerly "Task Feed"). It follows
 a simple, task-focused design with two main areas:
@@ -131,7 +268,7 @@ a simple, task-focused design with two main areas:
     - **Click to talk**: Press a microphone button to start recording, press again to stop and send
     - **Hold to talk**: Press and hold the microphone button to record, release to stop and send
     - **Always on**: Microphone continuously listens while the modal is open; silence detection auto-segments utterances
-    - The voice mode selector is shown in the modal header. Spoken input is transcribed and sent to the active task as text. The audio goes through the domain error correction pipeline described in [Voice-Channel.md](Voice-Channel.md) — which uses the Semantic Index and the currently visible screen context to improve speech-to-text accuracy.
+    - The voice mode selector is shown in the modal header. Spoken input is transcribed and sent to the active task as text. The audio goes through the domain error correction pipeline described in [Voice Transcription](Voice-Transcription.md) — which uses the Semantic Index and the currently visible screen context to improve speech-to-text accuracy. On the task-details page, which carries this voice input now, it is read back for confirmation before it is sent ([WebUI-Task-Details-Page.md](WebUI-Task-Details-Page.md)).
   - **Level-triggered**: Feedback requests persist until answered or dismissed. They are not transient notifications — they remain visible across page loads and browser sessions.
 
   ##### Task Card Input States
@@ -631,6 +768,7 @@ pairing. See [ArenaMode.md](ArenaMode.md) for the full specification.
 
 Accessed via an Options button, the Advanced Options Modal provides:
 
+- ☐ **Send to** (the operator, 2026-11-18, asked to choose "whether I'm sending a prompt to a manager or not, under what model"): Auto (the router), Manager conversation, Web chat, or Coding task (decided 2026-11-19); opened from the home input's settings icon as the **Advanced Launch Task dialog** ([WHOME-AREQ4](#whome-areq4-the-input-names-no-model-or-repository-settings-open-the-advanced-launch-task-dialog))
 - **Execution strategy**: Auto (default), One-off, Planning, Research, Custom
 - **Max iterations**: For iterative strategies
 - **Review mode**: Enabled/disabled, parallel/sequential
@@ -875,7 +1013,7 @@ After using the page on the real fleet the operator called it "very user-unfrien
     - **History Search Box**: One search box in the sidebar header that takes free text and `key:value` filters (`kind:`, `provider:`, `account:`, `profile:`, `origin:`, `model:`, `after:`, `before:`, `has:`), with key and value completion, token chips for recognized filters, and an **Advanced search** panel that edits the same query. It queries the unified encrypted session & chat history index (`GET /api/v1/chat-history/sessions` with structured parameters) and mirrors the query in the URL (`?q=`). There is no kind toggle: with no query the list shows both coding sessions and chats (interactive human chats and backfilled web conversations from ChatGPT, Claude, Gemini, and Grok). Contract: [`Encrypted-Chat-History-Database.md`](Encrypted-Chat-History-Database.md), section "Filter language and advanced search in the history sidebar", and its §7.2
     - **Unified Session List**: Compact entries showing status dot or chat provider badge (`ChatGPT`, `Claude`, `Gemini`, `Grok`), account/profile badge (`account_email` or `profile_name` when multiple accounts exist), truncated title/prompt, and optional progress bar or turn count
     - **Selected State**: Active coding task or chat session highlighted with brand accent
-    - ☐ **Active tree** (proposed 2026-10-23): a toggle at the top of the sidebar switches the list to the tree of live work — managers, the fleet agents they started, their sub-sessions, and the sub-agents third-party agents started for themselves (shown as observed leaves; [CLI/session.md → Observed sub-agents](CLI/session.md#observed-sub-agents)). Each node shows its state and inbox badge; clicking opens its task-details page
+    - ☐ **Active tree** (proposed 2026-10-23; amended 2026-11-18): the left sidebar is the tree of live work — managers, the fleet agents they started, their sub-sessions, and the sub-agents third-party agents started for themselves (shown as observed leaves; [CLI/session.md → Observed sub-agents](CLI/session.md#observed-sub-agents)). Each node shows its state and inbox badge; clicking opens its task-details page. The tree is ordered as [WHOME-AREQ2](#whome-areq2-the-left-sidebar-is-a-tree-conversations-then-active-branches) and is no longer a toggle over the list above, which survives as the tree's **History** group.
   - **Center Column** (always visible): Agent activity timeline with chat interface (for coding sessions) or **Conversation History Viewer** (when a chat session is selected)
     - **Conversation History Viewer (Chat Sessions)**: When the user selects a `session_kind = "chat"` session from the sidebar, the Task Details center panel renders the full decrypted **Conversation History** (`GET /api/v1/chat-history/sessions/{id}`), displaying the conversation title, provider pill (`ChatGPT`, `Claude`, `Gemini`, `Grok`), authenticated account email / browser profile name, model badge, turn count, timestamps, and all user/assistant turns in a clean chronological transcript view.
     - **View switch (Activity ⇄ Terminal, Coding Sessions)**: For coding sessions, the center panel has two switchable modes — the **live Terminal** panel showing the session's native TUI, and the structured **Activity timeline**. A tab/toggle in the panel header flips between them. This mirrors the terminal SessionViewer's runtime native-TUI ⇄ Agent-Activity switch (see [`ah-agent-record.md`](ah-agent-record.md) §6.0.2), giving the WebUI and TUI the same two-view model of one session.
@@ -1071,42 +1209,24 @@ After using the page on the real fleet the operator called it "very user-unfrien
 
 ##### Review Sidebar
 
-☐ Proposed (2026-10-21; extended 2026-10-27 per `FM-AREQ10` and `FM-AREQ29`). A reviewer of
-agent work cares about its parts in a fixed order of importance: authoritative requirements
-(`AREQ`s) and wide-blast-radius governance/behavior changes first, general spec changes next,
-the tests and their state almost always, the architecture often, the code rarely. The right
-column is therefore four tabs in that order, opening on the first that has content:
+The right column of the task-details page is the review sidebar, which the
+operator calls the changes sidebar. Its categories (AREQs, Spec Changes, Tests,
+Implementation Details, Code), their order, the scope per page, the
+AREQ approval, reword and undo actions, the "Needs you" strip and the
+`GET /api/v1/tasks/{id}/review-record` route are owned by
+[Task-Details-Review-Sidebar.md](Task-Details-Review-Sidebar.md)
+(`RS-AREQ1`..`RS-AREQ17`; since 2026-11-18,
+[The Changes Sidebar](Task-Details-Review-Sidebar.md#the-changes-sidebar)), from
+`FM-AREQ10`, `FM-AREQ11` and `FM-AREQ29`. This page only places it: a
+collapsible right column, opened by the right sidebar toggle of the header
+([WebUI-Task-Details-Page.md](WebUI-Task-Details-Page.md)), and resized without
+hiding the terminal (TDP-AREQ10). The tabs are views of the milestones files and
+the diff; nothing in them is written for the view
+([Milestones-Files.md → What the gates enforce](Milestones-Files.md#what-the-gates-enforce)).
 
-| Tab                        | Content                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                | Source                                                                        |
-| -------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------- |
-| **Spec Changes**           | Structured into three priority tiers at a glance:<br>1. **Authoritative Requirements (`AREQ` Changes — Pinned Top)**: One card per added, modified, or removed `### <NS>-AREQ<n>` requirement (`Authoritative-Requirements.md` or `:origin: developer` blocks in `specs/*.md`), with inline diff, origin badge (`operator-distilled` vs `branch-commit`), and 1-click **Undo / Revert** and **Request Changes** buttons.<br>2. **Wide-Blast-Radius Governance & Behavior Changes (Pinned Second)**: Cards for any edits touching `AGENTS.md`, `CLAUDE.md`, Manager behavior files (`.ah/manager/**`), `.ah/autonomy.md`, or workspace role/workflow definitions, with the same 1-click **Undo / Revert** and **Request Changes** affordances.<br>3. **Specification Document Changes**: One card per changed spec: path, sections, the summary, approval state (pending is amber, with an **Approve** action when a feedback request for it is open), commits, plus **Summary ⇄ Diff** toggle and post-hoc **Undo / Request Changes**. | `AREQ` & governance diff extractor; `*** Spec Changes` entries; the spec diff |
-| **Tests**                  | The milestones' Verification entries grouped by milestone: name, description, status (passing / failing / pending), file link; failing first                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           | `*** Verification`                                                            |
-| **Implementation Details** | The milestones' Implementation Details, rendered as written, with Key Source Files as links                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            | `*** Implementation Details`, `*** Key Source Files`                          |
-| **Code**                   | The diff viewer below, with the Key Source Files listed first                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          | the session diff                                                              |
-
-- **Post-hoc Undo & Refinement vs. Optional Pre-Approval (`FM-AREQ29`).** Most users prefer
-  seeing distilled or agent-authored `AREQ`, `AGENTS.md`, and spec changes land immediately and
-  having a frictionless way to undo or refine them after the fact:
-  - Clicking **Undo / Revert** on an `AREQ`, behavior-file, or spec card cleanly reverts that
-    specific hunk/commit in Git, records a Manager Journal entry noting the operator revert, and
-    delivers the delta to the Manager via `ah agent monitor`.
-  - Clicking **Request Changes** opens an inline feedback input anchored to that card and forks
-    the Manager session to revise the wording or scope.
-  - When a workspace sets `[manager_agent.distillation] approval = "require-approval"`,
-    distilled updates appear in the same top sections as staged amber cards with a 1-click
-    **Approve & Apply** button alongside **Discard** and **Request Changes**.
-- **Scope.** The milestones the task worked on: for an `ah implement` task, the
-  milestones of its plan that were in progress or completed during the task; a
-  selector narrows to one milestone. A task with no plan shows only **Code**, plus
-  **Spec Changes** (including extracted **AREQ** and **Wide-Blast-Radius** cards) built
-  from the diff's changed files without milestone summaries.
-- **Served** by `GET /api/v1/tasks/{id}/review-record`, which parses the plan at the
-  task's current revision with the shared milestone parser and joins the session
-  diff for the spec diffs and the Code tab. The same record feeds the inbox item
-  page and `ah session status --review`.
-- **The tabs are views of the file.** Nothing in them is written for the view; an
-  empty or stale tab is a defect in the milestones file, which the completion gate
-  catches ([Milestones-Files.md → What the gates enforce](Milestones-Files.md#what-the-gates-enforce)).
+_Replaced (2026-11-18): this section held a copy of the tab table, the post-hoc
+undo and pre-approval rules and the scope rules, which had drifted from the
+owning spec; they live only there now._
 
 <a id="no-llm-generated-screens"></a>
 
@@ -1173,12 +1293,24 @@ in parts M12a to M12d).
 
 The WebUI offers the features of the TUI session viewer's status row
 ([Session-Viewer-Status-Bar.md](Session-Viewer-Status-Bar.md), SVSB) with
-similar interaction. They are chips in the task details page's info row
-([Header model](WebUI-Task-Details-Page.md#header-model-shared-by-tdp-areq2-5-6-8-9)),
-in the status row's order after the halts and changes chips (cost, spending
-rate, runway, then context); a chip opens a popup anchored to it, which closes
-on `Esc` or a click outside and is operable from the keyboard; the chips wrap
-with the rest of the info row and never overlap (TDP-AREQ9). A requirement here
+similar interaction. They are chips in the centre group of the instructions card's bottom row, in
+the order the group draws them: the model segment, then the cost, the spending
+rate, the runway (when the account service runs) and the context, then the halts
+and changes chips. A chip opens a popup anchored to it, which closes on `Esc` or
+a click outside and is operable from the keyboard. The group is laid out by
+container queries on the card, so the chips give way as the card narrows
+(measured from `InstructionsCard.tsx` and `StatusRowChips.tsx`; the card's width
+is the container's, not the window's):
+
+- **Below 540 px** the whole centre group is not drawn: no cost, rate, runway,
+  context, halts or changes chip shows in the card.
+- **From 540 px** the group is drawn; the spending-rate chip is drawn only from
+  600 px, so between 540 and 599 px the cost, runway and context chips show
+  without it.
+- **From 740 px** the halts chip is drawn, and **from 960 px** the changes chip.
+
+Within the drawn group the chips sit in one row that does not wrap, and no two
+drawn chips overlap where the card is at least 540 px wide. A requirement here
 **references** the SVSB and
 [LLM-Request-Capture.md](LLM-Request-Capture.md) (LRC) requirements for what is
 shown and defines no figure: labels, the `~` mark, thresholds and colors,
@@ -1241,6 +1373,27 @@ section describes; confirming sends
 shows the button disabled with its reason. _Observed_: choosing another account
 and confirming moves the session's next request to it.
 
+How the task details page delivers it (M12c), approved by the operator on
+2026-11-20: the session's account is the `account` of the latest
+`llm_usage` record (by `completedAtMs`) of the session's event stream, as the
+TUI's is of its usage records, and the chip is shown once
+`GET /api/v1/account-limits` lists that account and a window of it has a reset
+ahead. The page reads the limits when the account becomes known, when the popup
+opens, after a switch and every 30 seconds (the interval SVSB § Runway states
+for the viewer; the operator approved this as the one exception to the
+WebUI's no-polling rule, for the limits only, and the page's other chips do
+not poll), keeps the last answer when
+a read fails and says so in the popup, and counts the chip down against the
+browser's clock between reads. Opening the popup also reads
+`GET /api/v1/account-picker?agent=<the account's agent>&sessionId=<id>` for the
+alternates, the picker's items and the `pinned` flag, and opening the picker
+asks for the context breakdown whose cost the confirmation states. The
+confirmation shows the picker's item, the two lines of the TUI's confirmation
+and the actions Confirm and Back, with the focus on Confirm; a refusal is worded
+as the TUI words it and shown under the button. Where the session's account
+comes from is an open question
+([the issue](../issues/2026-11-20-the-webui-learns-the-session-account-of-the-runway-chip-from-replayed-usage-records-because-no-route-serves-it.org)).
+
 <a id="webui-account-picker"></a>
 
 ###### WPAR-AREQ4: The account picker, in Switch Account and at task launch
@@ -1283,7 +1436,7 @@ chip of item 3.
    [`SessionUsageSummary`](REST-Service/API.md#session-usage-summary): once at
    `GET /api/v1/sessions/{id}/usage-summary`, and as it changes over a
    dedicated Server-Sent Events stream,
-   [`GET /api/v1/sessions/{id}/usage-summary/stream`](REST-Service/API.md#session-usage-summary-stream).
+   the `detail` level of [`GET /api/v1/sessions/{id}/watch`](REST-Service/API.md#session-watch-streams).
    The chips and the popup's usage rows are drawn from that stream; the page
    does not poll. The stream is separate from the session event stream: its
    frames are never persisted, never enter the session's AHR recording or any

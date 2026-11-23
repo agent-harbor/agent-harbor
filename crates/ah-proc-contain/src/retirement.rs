@@ -221,8 +221,15 @@ impl Retirement {
         if now >= self.abandon_at {
             return RetirementState::TimedOut(guard.survivors());
         }
-        walker.remember_where(guard, &mut include);
         let forcing = now >= self.force_at;
+        // The first ask goes to the members already remembered before the
+        // walk below: a full listing of the process table can take seconds
+        // on a loaded host, and the tree's grace runs meanwhile. Members the
+        // walk then finds are asked as part of the same first step.
+        if !forcing && !self.started {
+            self.ask(guard, &mut include);
+        }
+        walker.remember_where(guard, &mut include);
         self.next = if forcing {
             (now + KILL_INTERVAL).min(self.abandon_at)
         } else {

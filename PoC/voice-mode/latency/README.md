@@ -785,6 +785,98 @@ python3 -B latency/check_brain_results.py latency/results/<date>-m1-mini-grok-br
 # ChatGPT: the same with --browser chatgpt and its own stamp and export
 ```
 
+**Grok: measured on 2026-11-19 on m1-mini, with repos n = 2 by decision.**
+Grok in the browser (grok.com in the installed Chrome, end-user posture, a
+copy of the managed profile), the brain pinned to account-B, `ah` 0.6.17
+built from agents `f54f288fe2`, under m1-mini's everyday load; early-facts,
+stamp `20261119-m1-grok-brain`, `--attempts 1` under the operator's cap of
+6 conversations. 5 runs were accepted. The 6th conversation, repos r3, was
+rejected correctly: Grok's first reply was short, and Grok spoke again
+while the note was being typed, so its answer to the note could not be told
+from it. The cap was reached and the raw run records needed to resume the
+bench were deleted, so the operator accepted repos with 2 runs (Q14 (a),
+decided 2026-11-19 by Zahary Karadjov: "accept repos with n=2 (31.20 s),
+recorded as a deviation, with an explicit, narrowly scoped checker
+allowance (this export, this question, decided by name). Do not rebuild
+records, and run no 7th conversation."). `check_brain_results.py` carries
+that decision as a named allowance (`ALLOWANCES`): for this export's file
+stem and the repos question only, and only with exactly runs 1 and 2, repos
+r3 may be missing and the alternating order is checked without it; the
+allowance and its decision are printed on every check of the export, and
+every other check applies in full. The export,
+[results/2026-11-19-m1-mini-grok-brain.md](results/2026-11-19-m1-mini-grok-brain.md)
+(and `.json`), and its check:
+
+```bash
+python3 -B latency/check_brain_results.py latency/results/2026-11-19-m1-mini-grok-brain.json --host-mode m1-mini \
+    --browser grok --variants early-facts
+```
+
+Everyday-use figures (m1-mini's 1-minute load 4.24–13.86 before and after
+the runs). Medians, seconds from the true end of speech (range in
+brackets):
+
+| Question | Runs | Brain's answer (first useful) | Answer spoken (note audible) | First audible reply |
+| -------- | ---- | ----------------------------- | ---------------------------- | ------------------- |
+| branch   | 3    | 6.68 (5.51–14.93)             | 14.86 (13.82–31.04)          | 1.16 (1.16–1.18)    |
+| repos    | 2    | 3.47 (3.30–3.65)              | 31.20 (30.64–31.76)          | 2.33 (1.88–2.78)    |
+
+The note waits for two things. First, Grok's own reply: in branch r1 and
+both repos runs Grok spoke a long first answer of 15–21 s, and the note is
+typed only once that reply has been quiet for 0.6 s. Second, the page:
+typing the note takes 7.5–12.2 s of the answer spoken (`note_sent −
+note_injected`: 7.5 s for the branch note, about 115 characters, and
+11.4–12.2 s for the repos note, about 250), which is finding the composer
+and typing at 15 ms a character. After Enter, Grok spoke within 0.65–0.91 s.
+The brain gets the question's own words at the true end of speech (no
+speech recognition of ours on this path). The access point's log names
+account-B for all 6 sessions, with no account refusal; the export's
+validity line says the ACP server "selected each session's account", as in
+the cloud export above.
+
+**ChatGPT: measured on 2026-11-19 on m1-mini, 6 of 6 accepted.** ChatGPT in
+the browser (chatgpt.com in the installed Chrome, end-user posture, a copy
+of the managed profile `default`), the brain pinned to account-B, `ah`
+0.6.17 built from agents `f54f288fe2`, under m1-mini's everyday load;
+early-facts, stamp `20261119-m1-chatgpt-brain-b`, `--attempts 1` under the
+operator's cap of 6 conversations. All 6 runs were accepted, with no
+rejected attempt. The stamp supersedes `20261119-m1-chatgpt-brain`, whose
+one conversation ended at the login check (`unknown`): the managed
+profile's ChatGPT session, imported on 2026-11-15, had expired on the
+server side, and the operator re-imported it before this run (Q15 (a),
+decided 2026-11-19 by Zahary Karadjov). The export,
+[results/2026-11-19-m1-mini-chatgpt-brain-b.md](results/2026-11-19-m1-mini-chatgpt-brain-b.md)
+(and `.json`), and its check:
+
+```bash
+python3 -B latency/check_brain_results.py latency/results/2026-11-19-m1-mini-chatgpt-brain-b.json --host-mode m1-mini \
+    --browser chatgpt --variants early-facts
+```
+
+Everyday-use figures (m1-mini's 1-minute load 3.93–8.52 before and after
+the runs). Medians, seconds from the true end of speech (range in
+brackets):
+
+| Question | Runs | Brain's answer (first useful) | Answer spoken (note audible) | First audible reply |
+| -------- | ---- | ----------------------------- | ---------------------------- | ------------------- |
+| branch   | 3    | 5.58 (2.44–6.44)              | 10.23 (6.97–14.76)           | 1.50 (1.49–2.34)    |
+| repos    | 3    | 3.62 (3.05–4.59)              | 27.90 (17.32–29.73)          | 1.48 (0.86–6.72)    |
+
+As on Grok, the note waits for the provider's own reply and then for the
+page. In 2 of the 3 repos runs ChatGPT's own first reply ran to 18–20 s
+before the note could be typed. Typing the note into voice mode's "Type"
+box takes 2.6–2.7 s for the branch note (116 characters as typed) and
+6.8–8.1 s for the repos note (325–395 characters as typed), which is
+finding the box and typing at 15 ms a character; after Enter, ChatGPT spoke
+within 1.1–2.6 s. ChatGPT's voice mode shows no transcript, so the spoken
+words cannot be read from the page (the export's `transcript` is null and
+the WAVs were not kept); what the bench verified, per run, is that the note
+was typed as given into the live voice conversation after the reply and its
+grace, with no audio while it was typed, and that the page then spoke a
+reply (3.96–4.90 s long for the branch note, 15.76–18.78 s for the repos
+note). The access point's log names account-B for all 6 sessions, with no
+account refusal.
+
 Every run records both hosts' load and is accepted only inside
 `guard.IdleThreshold`, as for `bench.py`; the brain's turn is broken down
 into model, tool, hook and other time from timestamps (`../brain/README.md`,
@@ -1611,6 +1703,101 @@ The local path stays unmeasured: m1-mini's swap was already near full
 56 % to 23 %. The operator accepted "not measured" rather than setting other
 terms (another host, or m1-mini with swap headroom), so VMP-M11's findings
 table gives the local row as not measured, with this reason.
+
+## VUC-T1: the surface prompts (2026-11-22)
+
+VUC-T1 of `milestones/2026-11-21-Voice-Use-Cases.milestones.org` measures
+each surface's context prompt (Voice-Transcription.md § Stage 1) on one
+frozen corpus: `vuc_t1_corpus.py` defines 40 identifier-heavy utterances in
+each of three contexts (call brief, review page, dictation), each with its
+expected identifiers and its context's prompt material (the brief's lines,
+the screen's OCR lines, the workspace vocabulary). The review page is
+`stt_prompt_bench.SCREENS` and `utterances()` themselves, imported, so its
+own-prompt condition can reproduce the STT prompt bench above (F8: exact
+WER 0.49, identifier recall 0.27). Every WAV's sha256, text, context and
+expected identifiers are in
+[corpora/vuc-t1-manifest.json](corpora/vuc-t1-manifest.json), committed
+before any run; the WAVs are in `~/vuc-work.noindex/t1/wavs`
+(`VUC_T1_WAVS`; `python3 vuc_t1_corpus.py --restore` re-makes them and
+checks their hashes).
+
+`vuc_t1_bench.py` runs each context under three conditions (no prompt, its
+own prompt, the next context's prompt) with stt_prompt_bench's scoring;
+`--dry-run` checks the corpus against the manifest and opens no connection,
+and a run refuses (exit 3) while voice-stt does not answer; it starts no
+service. Pre-registered threshold (approved 2026-11-22 by Zahary
+Karadjov): 40 utterances per context × 3, and the review page's own prompt
+within ±0.05 of F8's WER and recall. `check_vuc_t1_results.py` checks an
+export (exit 0: valid and F8 reproduced; 2: valid, F8 not reproduced).
+
+```sh
+./run.sh vuc-t1 --dry-run
+./run.sh vuc-t1 --repeat 3 --export results/<date>-m4-vuc-t1
+python3 check_vuc_t1_results.py results/<date>-m4-vuc-t1.json
+```
+
+Run on 2026-11-22 from m1-mini under its everyday load, after the operator
+restored voice-stt on gpu-server-002 (his Q1 answer of 2026-11-22): the
+review page's own prompt gives exact WER 0.486 and identifier recall 0.268,
+reproducing F8 (**PASS**); the call brief's own prompt cuts exact WER from
+0.555 to 0.344 and the dictation vocabulary from 0.451 to 0.216. Results:
+[results/2026-11-22-m1-mini-vuc-t1.md](results/2026-11-22-m1-mini-vuc-t1.md)
+(`check_vuc_t1_results.py results/2026-11-22-m1-mini-vuc-t1.json --host-mode m1-mini`).
+
+## End of input for a read-back (VUC-R2): everyday-use figures (2026-11-22)
+
+<!-- cspell:ignore endsil prereg -->
+
+Everyday-use figures: measured on m1-mini, the operator's desktop, under its
+everyday load (decided 2026-11-04 by Zahary Karadjov). Results:
+[results/2026-11-22-m1-mini-end-silence.md](results/2026-11-22-m1-mini-end-silence.md)
+(`check_end_silence_results.py`).
+
+A read-back comes at the end of the user's input: the surface's explicit
+end, or a silence of `end_silence_ms`, whichever comes first
+(`specs/Voice-Read-Back.md`, "When the Read-Back Comes").
+`end_silence_bench.py` measures the silence half with the conductor's own
+VAD: one `TurnDetector` in mode `off` per value (Silero, `stop_secs =
+end_silence_ms / 1000`), all fed the same 20 ms frames in real time. Two
+corpora: the 44-pause turn corpus above (regenerated: all 50 WAVs have the
+2026-11-05 export's sha256) and a 40-utterance dictation corpus of review
+feedback and task specifications with 80 thinking pauses of 1-3 s. Both, the
+metrics and the pick rule were pre-registered in `end_silence_prereg.json`
+before the run. Four runs (each corpus twice, every value at once), m1-mini's
+1-minute load 4.4-9.7, memory pressure warning, 41-46 % free, no guard pause.
+
+```bash
+python3 end_silence_bench.py make-corpus --freeze   # once, then commit end_silence_prereg.json
+python3 end_silence_bench.py run --stamp 20261122-m1-endsil --repeat 2
+python3 end_silence_bench.py export --stamp 20261122-m1-endsil --export results/2026-11-22-m1-mini-end-silence
+python3 check_end_silence_results.py results/2026-11-22-m1-mini-end-silence.json
+```
+
+(Run with the conductor venv's python; `LATENCY_CACHE` under a `.noindex`
+folder on m1-mini.)
+
+| end_silence_ms | turn: early read-backs (of 44) | dictation: early read-backs (of 80) | extra wait median [p10, p90] (s) |
+| -------------- | ------------------------------ | ----------------------------------- | -------------------------------- |
+| 1000           | 11                             | 80                                  | 1.01 [0.99, 1.06]                |
+| 1250           | 11                             | 65                                  | 1.27 [1.26, 1.32]                |
+| 1500           | 0                              | 64                                  | 1.53 [1.51, 1.58]                |
+| 1750           | 0                              | 52                                  | 1.79 [1.77, 1.83]                |
+| 2000           | 0                              | 48                                  | 2.02 [2.00, 2.07]                |
+| 2500           | 0                              | 32                                  | 2.53 [2.50, 2.57]                |
+| 3000           | 0                              | 16                                  | 3.04 [3.02, 3.09]                |
+
+- **Picked: `end_silence_ms = 1500`**, the smallest value with at most 1
+  early read-back over the 44 pauses (the pre-registered threshold, approved
+  2026-11-22 by Zahary Karadjov). The extra wait's median is the value
+  plus 0.01-0.04 s, its p90 the value plus 0.06-0.09 s.
+- The VAD hears more silence than was inserted: every 1200 ms pause still
+  ends the input at 1250 ms, and one 1000 ms dictation pause does too.
+- The dictation corpus disagrees at every value: at 1500 ms 64 of its 80
+  pauses end the input (every pause of 1.5 s or more), and even at 3000 ms
+  the 16 pauses of 3 s do. The silence rule alone does not serve dictation
+  with thinking pauses; the pick does not change.
+- Every count was identical in both runs of each corpus. The waits are the
+  turn corpus's; the dictation corpus's agree within 0.01 s (the export).
 
 ## Next
 

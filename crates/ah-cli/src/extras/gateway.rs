@@ -96,6 +96,7 @@ use ah_config_types::session_trust::{
     third_party_grant_presence_from_env,
 };
 use ah_extensions::ConnectorPolicy;
+use ah_extensions::approved_call::APPROVED_CALL_ENV;
 use ah_extensions::builtin::{ExtensionSource, InstalledWithBuiltins};
 use ah_extensions::capability::{ConnectorToolDecision, evaluate_connector_tool};
 use ah_extensions::gateway_launch::{ConnectorOrigin, resolve_connector_server};
@@ -853,6 +854,22 @@ impl GatewayArgs {
     }
 }
 
+/// The command that starts the connector's server `program` with
+/// `arguments`: the gateway's own environment, which the session's launch gave
+/// it, without [`APPROVED_CALL_ENV`]. Only the approved-call executor
+/// (`ah extensions connector-call`, never behind a gateway) starts a server
+/// with that variable; a session's connector server never has it, whatever
+/// the agent's environment holds (an operator shell that exported it, a task's
+/// environment, an agent that set it for its MCP servers), so a built-in
+/// connector behind the gateway never runs a write
+/// (`specs/Department-SaaS-Connectors.md` § Finance connector handlers,
+/// "Approved execution").
+fn server_command(program: &std::ffi::OsStr, arguments: &[String]) -> tokio::process::Command {
+    let mut command = tokio::process::Command::new(program);
+    command.args(arguments).env_remove(APPROVED_CALL_ENV);
+    command
+}
+
 /// Spawn `program` and proxy between `agent_in`/`agent_out` and it.
 ///
 /// `program` is spawned as given: [`GatewayArgs::run`] has already resolved a
@@ -869,8 +886,7 @@ pub async fn run_proxy(
     agent_out: impl tokio::io::AsyncWrite + Send + Unpin + 'static,
 ) -> Result<std::process::ExitStatus> {
     let program = program.as_ref();
-    let mut child = tokio::process::Command::new(program)
-        .args(arguments)
+    let mut child = server_command(program, arguments)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())

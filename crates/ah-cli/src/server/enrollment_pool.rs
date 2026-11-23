@@ -244,6 +244,12 @@ pub trait Connector: Send + Sync + 'static {
     /// connection (after a successful `Hello`) or an error describing
     /// why the attempt failed. The pool turns errors into a backoff
     /// wait and retries.
+    ///
+    /// An implementation need not bound itself: the pool abandons a call that
+    /// overruns [`PoolConfig::connect_timeout`] and treats it as a failed
+    /// attempt. The call is therefore cancelled at an await point, so anything
+    /// an implementation persists before the dial (an SVID redeemed from a
+    /// bootstrap JWT, say) must be safe to find already there on the retry.
     async fn connect(&self, entry: &EnrollmentEntry) -> Result<quinn::Connection>;
 
     /// Returns `true` if the most recent connect failure was a
@@ -516,11 +522,35 @@ pub struct PoolConfig {
     /// 60 s, not every second. Production uses the schedule's cap
     /// ([`DEFAULT_STABLE_CONNECTION`]).
     pub stable_connection: Duration,
+    /// How long one [`Connector::connect`] may take before the supervisor
+    /// abandons it and backs off ([`DEFAULT_CONNECT_TIMEOUT`]).
+    ///
+    /// Without this the dial is only as bounded as the connector it was given,
+    /// and an unanswered QUIC handshake is not bounded at all: TLS 1.3 has no
+    /// deadline of its own, so a server that receives the client's packets and
+    /// never replies leaves the dial pending for as long as it is polled. The
+    /// §6.7.1 reconnect schedule lives *after* that await, so a dial that
+    /// never returns is not retried, is never reported as an error, and leaves
+    /// the enrollment `Connecting` for good — observed on the M13 two-machine
+    /// gate, where host B sat on `attempt=1` for 180 s. The supervisor owes its
+    /// own loop that liveness and does not delegate it to the connector.
+    pub connect_timeout: Duration,
 }
 
 /// A connection that lived this long is a healthy one: the §6.7.1 schedule
 /// starts over after it.
 pub const DEFAULT_STABLE_CONNECTION: Duration = Duration::from_secs(60);
+
+/// How long one dial may take (see [`PoolConfig::connect_timeout`]).
+///
+/// 30 s, which is what `ah enroll --connect-timeout` has always defaulted to
+/// for the same operation (`crate::agent::enroll`), so the two paths abandon
+/// an unanswered handshake at the same point. It is comfortably under the
+/// reconnect schedule's 60 s cap, so the retry cadence stays the schedule's
+/// and not the timeout's, and comfortably over a real handshake: the dial
+/// includes the `Hello` round trip, and a WAN hub answers that in well under
+/// a second.
+pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
 impl PoolConfig {
     pub fn new(connector: Arc<dyn Connector>) -> Self {
@@ -532,6 +562,7 @@ impl PoolConfig {
             remint_backoff: BackoffPolicy::production(),
             account_limits: None,
             stable_connection: DEFAULT_STABLE_CONNECTION,
+            connect_timeout: DEFAULT_CONNECT_TIMEOUT,
         }
     }
 
@@ -568,6 +599,13 @@ impl PoolConfig {
     /// Override the rate limit applied to [`PoolConfig::remint`].
     pub fn with_remint_backoff(mut self, remint_backoff: BackoffPolicy) -> Self {
         self.remint_backoff = remint_backoff;
+        self
+    }
+
+    /// Override how long one dial may take before it is abandoned (see
+    /// [`PoolConfig::connect_timeout`]).
+    pub fn with_connect_timeout(mut self, connect_timeout: Duration) -> Self {
+        self.connect_timeout = connect_timeout;
         self
     }
 }
@@ -1278,6 +1316,17 @@ async fn run_enrollment_task(
     // cleared the moment a connection is accepted, so an enrollment that
     // recovers does not carry a penalty into its next, unrelated outage.
     let mut remint_attempts: usize = 0;
+    // specs/Fleet-Observability.md § 3.1: a retried failure is logged at WARN
+    // (or INFO) once per streak and at DEBUG on the repeats. A streak ends
+    // only when the hub accepted a connection that then stayed up for
+    // `config.stable_connection` (the same notion of "recovered" the backoff
+    // schedule uses), so a hub that refuses the Hello, or accepts and drops
+    // at once, does not log a fresh INFO on every backoff step.
+    // `connect_reported`: `executor_connect_attempt` was logged at INFO in
+    // this streak. `expiry_reported`: `enrollment_identity_expired` was logged
+    // at WARN for the SVID this enrollment holds now.
+    let mut connect_reported = false;
+    let mut expiry_reported = false;
 
     loop {
         // If we're paused, just wait for a wake-up.
@@ -1290,14 +1339,7 @@ async fn run_enrollment_task(
             }
         }
 
-        info!(
-            component = "ah-enrollment-pool",
-            enrollment = %name,
-            remote_server = %entry.remote_server,
-            attempt = attempt + 1,
-            "attempting QUIC connect"
-        );
-        {
+        let episode_attempt: u32 = {
             let mut s = status.write().await;
             s.state = RuntimeState::Connecting;
             s.stable_id = None;
@@ -1311,9 +1353,10 @@ async fn run_enrollment_task(
             } else {
                 s.attempt = s.attempt.saturating_add(1);
             }
-        }
+            s.attempt
+        };
 
-        match renew_before_connect(&name, &entry).await {
+        match renew_before_connect(&name, &entry, &mut expiry_reported).await {
             PreConnectRenewal::Dial => {}
             // Identity-Lifetimes.md §2 rule 4: the server will not renew this
             // serial, and an expired certificate is refused by the hub's TLS,
@@ -1339,6 +1382,8 @@ async fn run_enrollment_task(
                     RecoveryDecision::Reconnect(fresh) => {
                         entry = *fresh;
                         attempt = 0;
+                        // A fresh SVID: its expiry would be news.
+                        expiry_reported = false;
                         continue;
                     }
                     RecoveryDecision::Terminal => return,
@@ -1377,7 +1422,52 @@ async fn run_enrollment_task(
                 continue;
             }
         }
-        match config.connector.connect(&entry).await {
+        log_connect_attempt(&name, &entry, episode_attempt, !connect_reported);
+        connect_reported = true;
+        // The dial is bounded here rather than inside any one connector: the
+        // supervisor's own liveness is its business, and the trait cannot
+        // promise that an injected connector returns. A dial that overruns is
+        // an ordinary failed attempt — `Lost`, a recorded error, a step along
+        // the §6.7.1 schedule — and not a terminal one: nothing about a silent
+        // peer says this identity is refused. It is deliberately not routed
+        // through the `Err` arm below, because that arm consults
+        // `last_error_is_revoked()`, which a timeout did not set and a
+        // previous attempt may have.
+        let dialed =
+            match tokio::time::timeout(config.connect_timeout, config.connector.connect(&entry))
+                .await
+            {
+                Ok(dialed) => dialed,
+                Err(_elapsed) => {
+                    let reason = format!(
+                        "QUIC connect to {} did not complete within {:?}",
+                        entry.remote_server, config.connect_timeout
+                    );
+                    warn!(
+                        component = "ah-enrollment-pool",
+                        enrollment = %name,
+                        remote_server = %entry.remote_server,
+                        timeout_secs = config.connect_timeout.as_secs_f64(),
+                        attempt = episode_attempt,
+                        "connect attempt timed out; will back off"
+                    );
+                    {
+                        let mut s = status.write().await;
+                        // A pause that landed during the dial is the operator's
+                        // decision and outranks this task's view of the
+                        // connection, as in the renewal-refused arm above.
+                        if !matches!(s.state, RuntimeState::Paused) {
+                            s.state = RuntimeState::Lost;
+                        }
+                        s.record_error(reason);
+                        s.reconnect_attempts = s.reconnect_attempts.saturating_add(1);
+                    }
+                    attempt = attempt.saturating_add(1);
+                    back_off_before_next_attempt(&config, attempt, &status, &notify_reload).await;
+                    continue;
+                }
+            };
+        match dialed {
             Ok(conn) => {
                 let stable_id = conn.stable_id();
                 {
@@ -1438,6 +1528,12 @@ async fn run_enrollment_task(
                         s.remint_attempts = 0;
                         drop(s);
                         remint_attempts = 0;
+                        // A connection that stayed up ends the streak: the
+                        // next outage is news again.
+                        if connected_at.elapsed() >= config.stable_connection {
+                            connect_reported = false;
+                            expiry_reported = false;
+                        }
                         attempt = next_attempt_after_connection(
                             attempt,
                             connected_at.elapsed(),
@@ -1489,6 +1585,7 @@ async fn run_enrollment_task(
                         {
                             RecoveryDecision::Reconnect(fresh) => {
                                 entry = *fresh;
+                                expiry_reported = false;
                                 // Fresh material: dial it now rather than
                                 // serving out a backoff earned by the identity
                                 // we just replaced.
@@ -1526,6 +1623,7 @@ async fn run_enrollment_task(
                         RecoveryDecision::Reconnect(fresh) => {
                             entry = *fresh;
                             attempt = 0;
+                            expiry_reported = false;
                             continue;
                         }
                         RecoveryDecision::Terminal => return,
@@ -1907,7 +2005,10 @@ async fn guest_session_router(
     if let Some(router) = routers.get(name) {
         return router.clone();
     }
+    let (provisioner, _) =
+        crate::server::guest_sessions::production_runtime(runtime, &config).await;
     let mut options = GuestSessionOptions::without_runtime(config);
+    options.provisioner = provisioner;
     options.server_url = Some(entry.remote_server.clone());
     options.recording_tokens = Some(Arc::new(
         crate::server::recording_credentials::FleetRecordingCredentials::new(live),
@@ -2359,7 +2460,17 @@ enum PreConnectRenewal {
 /// certificate, and the server's refusal to renew it is told apart from a
 /// renewal that could not run (rule 4: "the key of an expired, superseded
 /// certificate renews nothing").
-async fn renew_before_connect(name: &str, entry: &EnrollmentEntry) -> PreConnectRenewal {
+///
+/// `expiry_reported` says whether this SVID's expiry was already logged at
+/// WARN in the current outage; it is set once it has been, so an expired SVID
+/// is warned about once, however many attempts find it expired and whenever
+/// in the outage it expired (specs/Fleet-Observability.md § 3.4,
+/// `enrollment_identity_expired`).
+async fn renew_before_connect(
+    name: &str,
+    entry: &EnrollmentEntry,
+    expiry_reported: &mut bool,
+) -> PreConnectRenewal {
     let org_id = derive_hello_identity(entry).await.org_id;
     let Some(identity) = renewable_identity(entry, &org_id) else {
         return PreConnectRenewal::Dial;
@@ -2381,8 +2492,13 @@ async fn renew_before_connect(name: &str, entry: &EnrollmentEntry) -> PreConnect
     // A still-valid SVID is dialed with whatever the renewal said: the hub
     // accepts it until it expires, and the next attempt asks again.
     let now = chrono::Utc::now().timestamp();
-    let not_after = match identity.not_after_unix().await {
-        Ok(not_after) if not_after <= now => not_after,
+    // `first_report`: the first time this outage finds this SVID expired.
+    let (not_after, first_report) = match identity.not_after_unix().await {
+        Ok(not_after) if not_after <= now => {
+            let first_report = !std::mem::replace(expiry_reported, true);
+            log_identity_expired(name, not_after, first_report);
+            (not_after, first_report)
+        }
         _ => {
             warn!(
                 component = "ah-enrollment-pool",
@@ -2410,13 +2526,81 @@ async fn renew_before_connect(name: &str, entry: &EnrollmentEntry) -> PreConnect
             .map(|at| at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
             .unwrap_or_else(|| not_after.to_string())
     );
-    warn!(
-        component = "ah-enrollment-pool",
-        enrollment = %name,
-        error = %reason,
-        "not presenting an expired SVID; will back off and renew again"
-    );
+    // Once per outage at WARN, like `enrollment_identity_expired` above: the
+    // pool retries this on every backoff step while the hub stays away.
+    if first_report {
+        warn!(
+            component = "ah-enrollment-pool",
+            enrollment = %name,
+            error = %reason,
+            "not presenting an expired SVID; will back off and renew again"
+        );
+    } else {
+        tracing::debug!(
+            component = "ah-enrollment-pool",
+            enrollment = %name,
+            error = %reason,
+            "not presenting an expired SVID; will back off and renew again"
+        );
+    }
     PreConnectRenewal::ExpiredUnrenewed(reason)
+}
+
+/// `executor_connect_attempt` (specs/Fleet-Observability.md § 3.4): the
+/// executor is about to dial the hub. INFO on the first attempt of a streak,
+/// DEBUG on the retries, so an outage logs one INFO line and not one per
+/// backoff step. `attempt` is the attempt's number since the last connection
+/// (what `ah login status` shows).
+/// `dialed_address` is the URL the dial uses without its credentials, query or
+/// fragment ([`crate::enroll::dialed_address`]).
+fn log_connect_attempt(name: &str, entry: &EnrollmentEntry, attempt: u32, first_of_streak: bool) {
+    let dialed_address = crate::enroll::dialed_address(entry);
+    if first_of_streak {
+        info!(
+            component = "ah-enrollment-pool",
+            event = "executor_connect_attempt",
+            enrollment = %name,
+            dialed_address = %dialed_address,
+            attempt,
+            "connecting to the hub"
+        );
+    } else {
+        tracing::debug!(
+            component = "ah-enrollment-pool",
+            event = "executor_connect_attempt",
+            enrollment = %name,
+            dialed_address = %dialed_address,
+            attempt,
+            "connecting to the hub again"
+        );
+    }
+}
+
+/// `enrollment_identity_expired` (specs/Fleet-Observability.md § 3.4): a
+/// connect attempt found this enrollment's SVID expired, so it must be renewed
+/// before the hub will accept it. WARN the first time an outage finds it
+/// expired, DEBUG on the retries of the same outage.
+fn log_identity_expired(name: &str, not_after_unix: i64, first_of_streak: bool) {
+    let not_after = chrono::DateTime::from_timestamp(not_after_unix, 0)
+        .map(|at| at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+        .unwrap_or_else(|| not_after_unix.to_string());
+    if first_of_streak {
+        warn!(
+            component = "ah-enrollment-pool",
+            event = "enrollment_identity_expired",
+            enrollment = %name,
+            not_after = %not_after,
+            "this enrollment's SVID has expired; renewing it before connecting"
+        );
+    } else {
+        tracing::debug!(
+            component = "ah-enrollment-pool",
+            event = "enrollment_identity_expired",
+            enrollment = %name,
+            not_after = %not_after,
+            "this enrollment's SVID is still expired"
+        );
+    }
 }
 
 /// When `identity` is next due for renewal, as a timer deadline; `None` when
@@ -2761,14 +2945,20 @@ async fn advertised_features(
     // for nothing else; appended after the manifest merge so a manifest
     // cannot claim a guest runtime the daemon does not run.
     //
-    // Batch K2c-1: a guest-mode host still reports `bare` (it reports `guest`
-    // only from K2c-2, once its runtime is ready), and withdraws what it does
-    // not serve yet.
+    // Batch K2c-2: a guest-mode host reports `guest` only when its guest
+    // runtime is ready (its provisioner's probe passed), and withdraws what
+    // it does not serve yet.
     //
     // This executor also understands `EndSession` (D8), so the gateway
     // delivers it the end of every session placed here (`sessions.end`).
-    let (session_runtime, _) = crate::server::guest_sessions::config::configured();
-    crate::server::guest_sessions::apply_session_runtime_to_hello(&mut features, &session_runtime);
+    let (session_runtime, guest_config) = crate::server::guest_sessions::config::configured();
+    let (_, readiness) =
+        crate::server::guest_sessions::production_runtime(&session_runtime, &guest_config).await;
+    crate::server::guest_sessions::apply_session_runtime_to_hello(
+        &mut features,
+        &session_runtime,
+        readiness.as_ref(),
+    );
     features
 }
 
@@ -4052,18 +4242,18 @@ pub mod production_connector {
     /// endpoint with: the bootstrap redemption and the SVID renewal
     /// (`crate::server::svid_renewal`).
     ///
-    /// Dev-mode: the LR3 image dials a local server on the host which uses a
-    /// self-signed dev cert. Accept invalid TLS only when explicitly opted in
-    /// via `AH_INSECURE_TLS=1` (set by the build script / dev runner);
-    /// production should pin the CA.
-    pub(crate) fn enrollment_http_client() -> Result<reqwest::Client, anyhow::Error> {
-        let mut builder = reqwest::Client::builder()
+    /// It trusts the system roots plus the CA the server's catalog entry names
+    /// (`ca_cert_file`, see `ah_rest_client::trust`) and nothing else: there is
+    /// no switch that disables certificate verification (the former
+    /// `AH_INSECURE_TLS` toggle was removed, operator decision 2026-11-21). A
+    /// hub with an internal or self-signed certificate is trusted by
+    /// registering its CA file in the catalog entry.
+    pub(crate) fn enrollment_http_client(server: &str) -> Result<reqwest::Client, anyhow::Error> {
+        ah_rest_client::trust::client_builder(server)
             .timeout(std::time::Duration::from_secs(30))
-            .connect_timeout(std::time::Duration::from_secs(10));
-        if std::env::var_os("AH_INSECURE_TLS").is_some() {
-            builder = builder.danger_accept_invalid_certs(true);
-        }
-        builder.build().context("build reqwest client")
+            .connect_timeout(std::time::Duration::from_secs(10))
+            .build()
+            .context("build reqwest client")
     }
 
     /// LR4 JWT redemption: read the BI2-staged bootstrap payload,
@@ -4114,7 +4304,7 @@ pub mod production_connector {
         let base = remote_server.trim_end_matches('/');
         let url = format!("{}/api/v1/executors/enroll", base);
 
-        let client = enrollment_http_client()?;
+        let client = enrollment_http_client(base)?;
         let resp = client
             .post(&url)
             .json(&serde_json::json!({

@@ -459,13 +459,15 @@ is what lets the hosted (multi-tenant PostgreSQL) deployment resolve a
 delivery before any organization is known (the
 `chat_install_for_gitlab_webhook` SECURITY DEFINER resolver).
 
-Hooks registered before 2026-11-18 post to the one-segment
-`${AH_PUBLIC_BASE_URL}/api/v1/chat/gitlab/webhook/${WEBHOOK_SECRET}`,
-which resolves by the routing secret alone and works on
-single-database deployments only. Re-register them to the per-install
-URL with the webhook rescue (`POST
+This is the only GitLab hook URL the server accepts. The former
+one-segment
+`${AH_PUBLIC_BASE_URL}/api/v1/chat/gitlab/webhook/${WEBHOOK_SECRET}`
+is refused with `404` on every deployment, single-database ones
+included, so a hook registered before 2026-11-18 delivers nothing.
+**Operator step on upgrade:** re-register every existing GitLab hook to
+the per-install URL, with the webhook rescue (`POST
 /api/v1/chat/gitlab/webhook-rescue/<install_id>`, Section 8) or by
-storing the Group Access Token again; this is an operator step. The canonical signature
+storing the Group Access Token again. The canonical signature
 gate is the `webhook-signature` header (HMAC-SHA256 over the raw body
 with the install's `signing_secret`), enforced by the AH server
 BEFORE the dispatcher runs. Legacy `X-Gitlab-Token` shared-secret

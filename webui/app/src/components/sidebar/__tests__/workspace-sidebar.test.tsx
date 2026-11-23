@@ -277,6 +277,25 @@ describe('the left sidebar', () => {
     ).toMatch(/^\d+$/);
   });
 
+  it('draws a conversation row as a session row: the pie and the title, no badge or tag', async () => {
+    const { row, loaded } = setup();
+    await loaded();
+    for (const id of ['conv-areq-ledger', 'conv-release-0617', 'conv-credentials']) {
+      const conversation = row(id, 'conversation')!;
+      // The title and nothing else in text: no waiting count, no EVENT/SCHEDULE tag.
+      expect(conversation.textContent!.trim(), id).toBe(
+        conversation.querySelector('[data-row-title]')!.textContent!.trim(),
+      );
+      expect(conversation.querySelector('[data-testid="progress-dot"]'), id).toBeTruthy();
+      expect(conversation.querySelector('.text-amber-300'), id).toBeNull();
+    }
+    // What waits on the operator is the pie's tone, said in its tooltip.
+    const waiting = row('conv-areq-ledger', 'conversation')!;
+    expect(waiting.querySelector('[data-testid="progress-dot"]')!.getAttribute('title')).toMatch(
+      /waiting on you$/,
+    );
+  });
+
   it('highlights the selection, and the collapsed rows that hold it', async () => {
     const { row, loaded, setSelected } = setup({ kind: 'session', id: 'sess-ux-ledger-explore' });
     await loaded();

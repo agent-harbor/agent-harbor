@@ -8,17 +8,19 @@
 //!
 //! The manifest is resolved in the same layered store as the catalog and
 //! `--with`. Its `[[credentials]]` are matched to the vault's service
-//! credentials as a launch matches them (by the sealed `name` alone, until
-//! operator decision H gives a declared credential its service), and each is
-//! reported as sealed, missing, ambiguous or unknown, with the secret-free
-//! OAuth facts and the hosts the egress broker would release it to.
+//! credentials as a launch matches them: by the sealed `name` and the
+//! declared `service` when the manifest declares one (operator decision H;
+//! every connector credential does), by the sealed `name` alone otherwise.
+//! Each is reported as sealed, missing, ambiguous or unknown, with the
+//! secret-free OAuth facts and the hosts the egress broker would release it
+//! to.
 //!
 //! Nothing here can return a secret: the vault is read through
 //! [`crate::service_credential_status`], whose facts carry none.
 
 use ah_domain_types::egress_host::{SealedCredentialShape, credential_release_hosts};
 use ah_extensions::builtin::InstalledWithBuiltins;
-use ah_extensions::schema::{CredentialKind, ExtraManifest};
+use ah_extensions::schema::ExtraManifest;
 use ah_rest_api_contract::connector_catalog::{
     CredentialOAuthStatus, CredentialVaultState, DeclaredCredentialState, DeclaredCredentialStatus,
     ExtensionCredentialStatusResponse,
@@ -46,15 +48,6 @@ fn is_extension_name(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
-/// The manifest spelling of a credential kind.
-fn kind_name(kind: CredentialKind) -> &'static str {
-    match kind {
-        CredentialKind::ApiKey => "api_key",
-        CredentialKind::OauthSubscription => "oauth_subscription",
-        CredentialKind::BearerToken => "bearer_token",
-    }
-}
-
 /// The status of one matched vault entry: its service, its OAuth facts and,
 /// for a connector, the hosts the broker would release it to.
 fn sealed_status(
@@ -72,7 +65,7 @@ fn sealed_status(
     };
     DeclaredCredentialStatus {
         name: declared.name.clone(),
-        kind: kind_name(declared.kind).to_string(),
+        kind: declared.kind.as_str().to_string(),
         state: DeclaredCredentialState::Sealed,
         service: Some(entry.service.clone()),
         oauth: entry.oauth.as_ref().map(|oauth| CredentialOAuthStatus {
@@ -128,7 +121,7 @@ pub fn credential_status(
         .map(|declared| {
             let unmatched = |state| DeclaredCredentialStatus {
                 name: declared.name.clone(),
-                kind: kind_name(declared.kind).to_string(),
+                kind: declared.kind.as_str().to_string(),
                 state,
                 service: None,
                 oauth: None,
@@ -137,8 +130,15 @@ pub fn credential_status(
             if !readable {
                 return unmatched(DeclaredCredentialState::Unknown);
             }
-            let matches: Vec<&SealedServiceCredential> =
-                sealed.iter().filter(|entry| entry.name == declared.name).collect();
+            // A declared service names one vault entry, `(name, service)`;
+            // without one, every entry of that name is a candidate.
+            let matches: Vec<&SealedServiceCredential> = sealed
+                .iter()
+                .filter(|entry| {
+                    entry.name == declared.name
+                        && declared.service.as_ref().is_none_or(|service| &entry.service == service)
+                })
+                .collect();
             match matches.as_slice() {
                 [] => unmatched(DeclaredCredentialState::Missing),
                 [entry] => sealed_status(declared, entry, manifest_hosts, now_unix),
@@ -252,10 +252,10 @@ mod tests {
         }
     }
 
-    /// Sealed, missing and ambiguous by name; the OAuth expiry against the
-    /// clock; the intersected hosts by the broker's rule.
+    /// Sealed, missing and ambiguous by name and declared service; the OAuth
+    /// expiry against the clock; the intersected hosts by the broker's rule.
     #[test]
-    fn declared_credentials_are_matched_by_name_and_reported_without_secrets() {
+    fn declared_credentials_are_matched_by_name_and_service_and_reported_without_secrets() {
         let docs = builtin("google-workspace-docs");
         let mut oauth = entry("google-workspace-oauth", "google-workspace");
         oauth.oauth = Some(SealedOAuthFacts {
@@ -302,11 +302,33 @@ mod tests {
         );
         assert_eq!(missing.credentials[0].service, None);
 
+        // Decision H: the connector declares `service = "google-workspace"`, so
+        // a same-named entry under another service is a different credential:
+        // beside the declared one it changes nothing, and alone it is missing.
         let twice = VaultFacts::Read(vec![
             oauth.clone(),
             entry("google-workspace-oauth", "other"),
         ]);
-        let ambiguous = credential_status("google-workspace-docs", &docs, Some(&twice), 0);
+        let beside = credential_status("google-workspace-docs", &docs, Some(&twice), 0);
+        assert_eq!(beside.credentials[0].state, DeclaredCredentialState::Sealed);
+        assert_eq!(
+            beside.credentials[0].service.as_deref(),
+            Some("google-workspace")
+        );
+        let elsewhere = VaultFacts::Read(vec![entry("google-workspace-oauth", "other")]);
+        let only_other = credential_status("google-workspace-docs", &docs, Some(&elsewhere), 0);
+        assert_eq!(
+            only_other.credentials[0].state,
+            DeclaredCredentialState::Missing,
+            "an entry under another service is not the declared credential"
+        );
+        assert_eq!(only_other.credentials[0].service, None);
+
+        // A credential that declares no service (only outside connectors) is
+        // matched by name alone: two entries of its name are ambiguous.
+        let mut undeclared = docs.clone();
+        undeclared.credentials[0].service = None;
+        let ambiguous = credential_status("google-workspace-docs", &undeclared, Some(&twice), 0);
         assert_eq!(
             ambiguous.credentials[0].state,
             DeclaredCredentialState::Ambiguous

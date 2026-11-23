@@ -37,6 +37,7 @@ use ah_llm_cost::occupancy::{
 use ah_llm_cost::session_cost::{CostChoice, LineagePrior, SessionCost};
 use ah_llm_usage::UsageLedger;
 
+use crate::view_model::account_popup::{AccountModel, RunwaySegment, find_account, runway_segment};
 use crate::view_model::context_endpoint::{
     ContextBreakdownSource, ContextEndpoint, EndpointView, estimate_footnote, format_cost,
     format_count, format_duration, format_ranges, largest_label, lifetime_label, part_label,
@@ -97,6 +98,9 @@ pub struct SessionUsage {
     /// What the endpoint answered (`GET .../context-breakdown`), asked when the
     /// operator opens the popup or the sidebar.
     endpoint: ContextEndpoint,
+    /// What the hub served of the session's account: the runway segment and
+    /// the account popup's rows (SVSB-AREQ7).
+    account: AccountModel,
 }
 
 /// How many times [`SessionUsage`] built its breakdown and its cost ledger,
@@ -131,6 +135,7 @@ impl Clone for SessionUsage {
             native_session_ids: self.native_session_ids.clone(),
             launch_resumed: self.launch_resumed,
             endpoint: self.endpoint.clone(),
+            account: self.account.clone(),
         }
     }
 }
@@ -334,6 +339,20 @@ impl SessionUsage {
         self.attached.then(|| self.percent())
     }
 
+    /// The session's current model while a source is attached: the model
+    /// of the last main request (`specs/Session-Viewer-Status-Bar.md`
+    /// SVSB-AREQ14, the `model` widget); `None` before one completed, which
+    /// hides the widget.
+    pub fn current_model(&self) -> Option<String> {
+        if !self.attached {
+            return None;
+        }
+        self.last_main
+            .as_ref()
+            .map(|(_, occupancy)| occupancy.model.clone())
+            .filter(|model| !model.is_empty())
+    }
+
     /// Ask `source` for the context breakdown when the operator opens the popup
     /// or the sidebar (LRC-AREQ4).
     pub fn set_context_source(&mut self, source: std::sync::Arc<dyn ContextBreakdownSource>) {
@@ -499,6 +518,62 @@ impl SessionUsage {
             total: format_usd(total.usd),
             rate: format!("{}/h", format_usd(self.rate_per_hour(choice))),
         })
+    }
+}
+
+impl SessionUsage {
+    // ── The session's account (SVSB-AREQ7, AL-AREQ13) ──────────────────
+
+    /// The account the session's latest request ran on, as its usage record
+    /// names it (the registry name): the account whose runway the row shows.
+    /// `None` before a request that names one.
+    pub fn current_account(&self) -> Option<&str> {
+        self.ledger
+            .records()
+            .iter()
+            .enumerate()
+            .filter(|(_, record)| record.account.as_deref().is_some_and(|name| !name.is_empty()))
+            .max_by_key(|(index, record)| (record.completed_at_ms, *index))
+            .and_then(|(_, record)| record.account.as_deref())
+    }
+
+    /// What the hub served of the session's account.
+    pub fn account(&self) -> &AccountModel {
+        &self.account
+    }
+
+    /// See [`Self::account`]: attach a source, set a poll interval.
+    pub fn account_mut(&mut self) -> &mut AccountModel {
+        &mut self.account
+    }
+
+    /// The runway segment (`⟳ 1h40m` / `⟳ resets 2h`) of the session's
+    /// account, from what the hub served; `None` hides it: no source, no
+    /// account named yet, no answer yet, or no window with a reset ahead.
+    pub fn runway_segment(&self) -> Option<RunwaySegment> {
+        let name = self.current_account()?;
+        let view = self.account.view();
+        let account = find_account(view.list.as_deref()?, name)?;
+        runway_segment(account, i64::try_from(self.now_ms()).unwrap_or(i64::MAX))
+    }
+
+    /// Whether the account popup is offered: the hub is a source of account
+    /// data for this session.
+    pub fn account_popup_offered(&self) -> bool {
+        self.account.has_source()
+    }
+
+    /// The viewer's clock ticked: ask the hub when it is due, and say whether
+    /// the row must be drawn again (an answer arrived, or the countdown's
+    /// minute changed).
+    pub fn tick_account(&self) -> bool {
+        self.account.tick(self.current_account().is_some(), self.now_ms())
+    }
+
+    /// The operator opened the account popup: ask again, and for the
+    /// alternates.
+    pub fn open_account(&self) {
+        self.account.open(self.current_account());
     }
 }
 

@@ -70,13 +70,18 @@ use std::time::{Duration, Instant};
 use launcher_commands_e2e::{private_daemon, resolve_ah_bin, resolve_llm_api_proxy_bin};
 
 /// How long mock-agent waits for a turn's pending terminal commands before it
-/// ends the turn anyway (`crates/mock-agent/src/executor.rs`).
-const MOCK_AGENT_TERMINAL_WAIT: Duration = Duration::from_secs(10);
+/// ends the turn anyway, as [`Fixture::signal_noting_agent`] tells it
+/// (`--terminal-wait-ms`; `crates/mock-agent/src/executor.rs`): as long as the
+/// turn's tool command sleeps. Its clock starts when mock-agent asks for the
+/// terminal, not when the command starts, so on a loaded host mock-agent's
+/// default 10 s could run out soon after the command started. This bound is
+/// far past anything a test waits for ([`INVOCATION_BUDGET`]).
+const MOCK_AGENT_TERMINAL_WAIT: Duration = Duration::from_secs(600);
 
 /// How soon after a turn's tool command starts a test that interrupts the
 /// turn must signal: under half of [`MOCK_AGENT_TERMINAL_WAIT`], so the turn
 /// cannot end on its own before the signal has taken effect.
-const SIGNAL_WINDOW: Duration = Duration::from_secs(4);
+const SIGNAL_WINDOW: Duration = Duration::from_secs(300);
 
 /// How long any one invocation may take.
 const INVOCATION_BUDGET: Duration = Duration::from_secs(240);
@@ -492,7 +497,7 @@ fn e2e_cli_recorder_wrapped_agent_start_failing_agent_settles_interrupted() {
 /// by `ah tui acp-client`), which is checked to be running, with the agent and
 /// mock-agent, when the signal is sent, and to have started less than
 /// [`SIGNAL_WINDOW`] before it (mock-agent ends such a turn on its own
-/// [`MOCK_AGENT_TERMINAL_WAIT`] after the tool starts).
+/// at most [`MOCK_AGENT_TERMINAL_WAIT`] after it asked for the tool).
 ///
 /// The recorder terminates the recorded process tree; the agent process (a
 /// shell around mock-agent that notes the signals it receives) receives
@@ -1604,6 +1609,7 @@ fn e2e_cli_local_task_priority_is_stored_and_changeable() {
         "low",
         "changing one session leaves the others alone"
     );
+    fixture.assert_only_its_own_daemon_state();
 }
 
 /// The twin of [`e2e_cli_local_task_priority_is_stored_and_changeable`] with
@@ -1678,6 +1684,7 @@ fn e2e_cli_local_task_claude_no_record_launch_keeps_task_priority() {
         "Claude Code's requests reached the proxy: {}",
         proxy.log_hint()
     );
+    fixture.assert_only_its_own_daemon_state();
 }
 
 // ---------------------------------------------------------------------------
@@ -1879,7 +1886,7 @@ impl SignalNotingAgent {
     }
 
     /// The pid of the turn's tool command once it runs, and when this saw it
-    /// start — the turn is then in progress, waiting on it, for at most
+    /// start — the turn is then in progress, waiting on it, for less than
     /// [`MOCK_AGENT_TERMINAL_WAIT`]; panics if the recorder exits first or the
     /// turn does not reach it within the budget.
     fn wait_until_mid_turn(
@@ -2289,8 +2296,29 @@ fn is_agent_start(pid: u32) -> bool {
 
 /// Whether `pid` runs: it exists and has not exited (a zombie has; `ps`
 /// reports its state as `Z`, and Linux briefly as `X` while it is reaped).
+///
+/// Whether the process exists is the kernel's answer (`kill(pid, 0)`: `ESRCH`
+/// once it is gone), not `ps`'s: under the load these tests run in, a `ps`
+/// that failed to report a live process read as "gone" — a launch's
+/// `--version` probe that the same test's `ps -A` listed for seconds after
+/// was "not running" (m3, 2026-11-19). `ps` only tells a zombie (exited, not
+/// yet reaped) from a running process. A `ps` that reports nothing leaves an
+/// existing process counted as running: a "nothing left running" check then
+/// waits out its grace and fails rather than passes, and a vacuity check
+/// still requires the process to exist.
 fn is_running(pid: u32) -> bool {
-    ps_field(pid, "stat").is_some_and(|state| !state.starts_with(['Z', 'X']))
+    // Pid 0 (and a value past `pid_t`) names no single process: `kill(0, 0)`
+    // would probe this test's own process group.
+    let Some(pid_t) = libc::pid_t::try_from(pid).ok().filter(|pid| *pid > 0) else {
+        return false;
+    };
+    // SAFETY: signal 0 only checks that the process exists.
+    if unsafe { libc::kill(pid_t, 0) } != 0
+        && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+    {
+        return false;
+    }
+    ps_field(pid, "stat").is_none_or(|state| !state.starts_with(['Z', 'X']))
 }
 
 /// Every process below `ancestor`, as `ps -A` lists them now.
@@ -2341,6 +2369,9 @@ fn still_running(pids: &[u32], grace: Duration) -> Vec<u32> {
 struct Fixture {
     root: tempfile::TempDir,
     repo: PathBuf,
+    /// The launches' `HOME` (the fixture root), and, for `ah task create`,
+    /// the "real" home of the user they run as (`_AH_TEST_HOME`).
+    home: PathBuf,
     ah_home: PathBuf,
     scenario: PathBuf,
     mock_agent: PathBuf,
@@ -2367,6 +2398,7 @@ impl Fixture {
         git(&repo, &["commit", "-qm", "base"]);
 
         let ah_home = root.path().join("ah-home");
+        let home = root.path().to_path_buf();
         for dir in [&ah_home, &root.path().join("sockets")] {
             std::fs::create_dir_all(dir).expect("create a fixture directory");
         }
@@ -2423,6 +2455,7 @@ impl Fixture {
         Self {
             root,
             repo,
+            home,
             ah_home,
             scenario,
             mock_agent,
@@ -2463,8 +2496,10 @@ impl Fixture {
         let mut invocation = Command::new(resolve_ah_bin());
         invocation
             .current_dir(&self.repo)
-            .env("HOME", self.root.path())
-            .env("XDG_CONFIG_HOME", self.root.path().join(".config"))
+            .env("HOME", &self.home)
+            // Not inherited: only a task window needs it ([`Self::task_create`]).
+            .env_remove(ah_core::user_home::AH_TEST_HOME_ENV)
+            .env("XDG_CONFIG_HOME", self.home.join(".config"))
             .env("AH_HOME", &self.ah_home)
             .env("AH_DAEMON_DB_PATH", self.ah_home.join("daemon.sqlite"))
             // This fixture's daemon, not whichever one already listens at the
@@ -2680,22 +2715,22 @@ impl Fixture {
     /// run, and the tool command writes `tool.pid` once the turn has reached
     /// it.
     ///
-    /// The turn is in progress for [`MOCK_AGENT_TERMINAL_WAIT`] after the tool
-    /// starts, not for as long as the tool runs: mock-agent waits that long
-    /// for its pending terminal commands and then ends the turn anyway
+    /// The turn is in progress for at most [`MOCK_AGENT_TERMINAL_WAIT`] after
+    /// mock-agent asks for the tool's terminal: mock-agent waits that long for
+    /// its pending terminal commands and then ends the turn anyway
     /// (`crates/mock-agent/src/executor.rs`, "Timed out waiting for pending
-    /// terminal tasks"). A test that interrupts the turn signals inside that
-    /// window and checks that it did ([`SignalNotingAgent::assert_mid_turn`]).
+    /// terminal tasks"; `--terminal-wait-ms` sets it to the tool's own ten
+    /// minutes). A test that interrupts the turn signals inside that window
+    /// and checks that it did ([`SignalNotingAgent::assert_mid_turn`]).
     fn signal_noting_agent(&self) -> SignalNotingAgent {
         let dir = self.root.path().join("signal-noting-agent");
         std::fs::create_dir_all(&dir).expect("create the probe directory");
         // The turn runs one real tool: a `runCmd` whose command notes its pid
         // and then sleeps for ten minutes. mock-agent asks its ACP client
         // (`ah tui acp-client`) to run it in a terminal and waits for it before
-        // ending the turn — for at most `MOCK_AGENT_TERMINAL_WAIT`, after
-        // which it ends the turn with the command still running. So the turn
-        // is genuinely in progress only for that long after `tool.pid` is
-        // written. (A delayed `assistant` step does not hold a turn open at
+        // ending the turn — for at most `MOCK_AGENT_TERMINAL_WAIT` from its
+        // request, after which it ends the turn with the command still
+        // running. (A delayed `assistant` step does not hold a turn open at
         // all: mock-agent's ACP path sends its scenario's messages without
         // their `relativeTime`.)
         let scenario = dir.join("blocks-on-a-tool.yaml");
@@ -2736,9 +2771,10 @@ impl Fixture {
                 "trap 'note HUP 129' HUP".to_string(),
                 "exec 3<&0".to_string(),
                 format!(
-                    "{} --scenario {} --disable-follower \"$@\" <&3 3<&- &",
+                    "{} --scenario {} --disable-follower --terminal-wait-ms {} \"$@\" <&3 3<&- &",
                     shell_quote(&self.mock_agent.to_string_lossy()),
-                    shell_quote(&scenario.to_string_lossy())
+                    shell_quote(&scenario.to_string_lossy()),
+                    MOCK_AGENT_TERMINAL_WAIT.as_millis()
                 ),
                 "child=$!".to_string(),
                 "echo \"$child\" > \"$dir/mock.pid.tmp\" && mv \"$dir/mock.pid.tmp\" \"$dir/mock.pid\""
@@ -3050,6 +3086,50 @@ impl Fixture {
         );
     }
 
+    /// Every daemon coordinate under the fixture's home is its own daemon's,
+    /// in `$AH_HOME`: no PID file, spawn lock, control socket or daemon
+    /// database anywhere else.
+    ///
+    /// Regression: each task window's ACP client (`ah tui acp-client`, under
+    /// `ah agent record … -- ah acp client …`) runs after `ah agent start`
+    /// removed `AH_HOME` and `AH_DAEMON_*` from its environment, and resolved
+    /// its daemon from `HOME` instead: the platform default (on macOS a
+    /// dev-mode namespace under `Library/Application Support/agent-harbor`),
+    /// where it took the spawn lock and started a second daemon for its
+    /// session events. With the window's `HOME` the developer's real one, that
+    /// daemon ran in the developer's state with the developer's configuration
+    /// and, when the session's supervised tree missed it, outlived the run
+    /// (`scripts/check-test-daemons.sh` reported it with an empty `AH_HOME`).
+    /// The launch now hands the client the direct route to its own daemon's
+    /// socket (`specs/ACP.md` § "Which daemon a recorded launch reports to").
+    fn assert_only_its_own_daemon_state(&self) {
+        let foreign: Vec<PathBuf> = walk_files(self.root.path())
+            .into_iter()
+            .filter(|path| !path.starts_with(&self.ah_home))
+            .filter(|path| {
+                path.file_name().is_some_and(|name| {
+                    let name = name.to_string_lossy();
+                    name.starts_with("server.pid")
+                        || name.starts_with("daemon.sqlite")
+                        || name == "daemon.sock"
+                        || name == "control.sock"
+                })
+            })
+            .collect();
+        self.record(&format!("daemon state outside AH_HOME: {foreign:?}"));
+        assert!(
+            foreign.is_empty(),
+            "every daemon this fixture's launches reach is its own, in {}; found another's \
+             state: {foreign:#?}",
+            self.ah_home.display()
+        );
+        assert!(
+            self.ah_home.join("server.pid").is_file(),
+            "vacuity: the fixture's own daemon published its PID file in {}",
+            self.ah_home.display()
+        );
+    }
+
     /// Stop this fixture's local daemon, if one is running, and wait for it to
     /// exit. (`ah` has no `daemon stop`; the PID file names the process.)
     fn stop_daemon(&self) {
@@ -3146,7 +3226,19 @@ impl Fixture {
             PROMPT,
         ];
         argv.extend_from_slice(extra);
-        self.ah(&argv, env)
+        // A local task window runs with the user's *real* home, which the
+        // task manager resolves past `HOME` (`resolve_real_user_home`,
+        // `GenericLocalTaskManager::build_pane_env_vars`). Without this the
+        // window's recorder, its ACP client and everything they start ran with
+        // the developer's home: logs, dev-namespace state and, through a
+        // daemon the ACP client started, the developer's own configuration and
+        // sync servers. The test hook names the fixture's home as the real
+        // one, for `ah task create` only: the other launches here take `HOME`
+        // as given and do not need it.
+        let home = self.home.to_string_lossy().into_owned();
+        let mut env = env.to_vec();
+        env.push((ah_core::user_home::AH_TEST_HOME_ENV, home.as_str()));
+        self.ah(&argv, &env)
     }
 
     /// [`Self::task_create`], which must succeed, and the one session it
@@ -3165,12 +3257,23 @@ impl Fixture {
             "a task stores its level on the session it creates and warns about nothing:\n{}",
             self.describe(&launched)
         );
-        let added: Vec<String> = self
-            .listed_session_states()
-            .into_iter()
-            .map(|listed| listed.id)
-            .filter(|id| !before.contains(id))
-            .collect();
+        // Polled, not read once: the new session has been seen missing from
+        // the list right after `ah task create` returned, until the task
+        // window's launch registered it (`issues/2026-11-21-a-test-daemons-database-reads-fail-with-sqlite-short-read-and-its-session-list-can-panic.org`,
+        // mode 4). What is asserted is that one task adds one session.
+        let deadline = Instant::now() + INVOCATION_BUDGET;
+        let added: Vec<String> = loop {
+            let added: Vec<String> = self
+                .listed_session_states()
+                .into_iter()
+                .map(|listed| listed.id)
+                .filter(|id| !before.contains(id))
+                .collect();
+            if !added.is_empty() || Instant::now() >= deadline {
+                break added;
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        };
         assert_eq!(
             added.len(),
             1,
@@ -3297,6 +3400,34 @@ impl Fixture {
     }
 }
 
+impl Fixture {
+    /// Copy the logs the processes of a failed test wrote under the fixture
+    /// (the recorder's, the launch's and the daemon's, in `$HOME/Library/Logs`
+    /// on macOS and `$HOME/.local/share/agent-harbor` on Linux, both under
+    /// the fixture's temporary `HOME`) next to the test log, before the
+    /// temporary directory is removed: a timing failure is read from their
+    /// timestamps. Only `*.log` files, so what is kept stays small; `None`
+    /// when there were none or nothing could be copied.
+    fn keep_process_logs(&self) -> Option<PathBuf> {
+        let kept = self.log_path.with_extension("processes");
+        let mut copied = 0;
+        for file in walk_files(self.root.path()) {
+            if file.extension().is_none_or(|extension| extension != "log") {
+                continue;
+            }
+            let Ok(relative) = file.strip_prefix(self.root.path()) else {
+                continue;
+            };
+            let target = kept.join(relative);
+            let copied_one =
+                target.parent().is_some_and(|parent| std::fs::create_dir_all(parent).is_ok())
+                    && std::fs::copy(&file, &target).is_ok();
+            copied += usize::from(copied_one);
+        }
+        (copied > 0).then_some(kept)
+    }
+}
+
 impl Drop for Fixture {
     /// Reap any detached child and stop the daemon the launches started, so a
     /// failing test leaves no process behind; on failure, point at the log.
@@ -3318,6 +3449,9 @@ impl Drop for Fixture {
                 "test log: {} ({size} bytes)",
                 self.log_path.display()
             );
+            if let Some(kept) = self.keep_process_logs() {
+                let _ = writeln!(std::io::stderr(), "process logs: {}", kept.display());
+            }
         }
     }
 }
@@ -3657,15 +3791,15 @@ fn warm_cache_reports(
     (reports, recordings)
 }
 
-/// Every file under `root`, recursively.
-#[cfg(target_os = "linux")]
+/// Every file under `root`, recursively. Symbolic links are listed, never
+/// followed, so a link back up the tree cannot make this loop.
 fn walk_files(root: &Path) -> Vec<PathBuf> {
     let mut files = Vec::new();
     let mut pending = vec![root.to_path_buf()];
     while let Some(dir) = pending.pop() {
         for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
             let path = entry.path();
-            if path.is_dir() {
+            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
                 pending.push(path);
             } else {
                 files.push(path);

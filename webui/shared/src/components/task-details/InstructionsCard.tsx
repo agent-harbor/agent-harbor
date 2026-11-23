@@ -20,7 +20,7 @@
  * - Remove button (for draft cards)
  */
 
-import { createSignal, Show, For, type JSX } from 'solid-js';
+import { children, createSignal, Show, For, type JSX } from 'solid-js';
 
 import { ModelsDropdown, type ModelEntry } from '../common/ModelsDropdown.js';
 import { Icon } from '../common/Icon/index.js';
@@ -115,6 +115,11 @@ export interface InstructionsCardProps {
   center?: JSX.Element;
   /** The composer's buttons before the options and Go: attach files, record a voice message. */
   composerControls?: JSX.Element;
+  /**
+   * While `collapsed`: what takes the composer's buttons' place, right-aligned
+   * in their box (the Terminal view's Watch only, the operator 2026-11-19).
+   */
+  collapsedControls?: JSX.Element;
   /** What is attached to the next message (chips), above the bottom row. */
   attachments?: JSX.Element;
   /**
@@ -185,6 +190,14 @@ function ContextIndicator(props: { percent: number }): JSX.Element {
 // =============================================================================
 
 export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
+  // Each slot's content is built once (a slot read twice, by its `Show` and
+  // its body, would build its JSX twice).
+  const attachments = children(() => props.attachments);
+  const leading = children(() => props.leading);
+  const center = children(() => props.center);
+  const trailing = children(() => props.trailing);
+  const composerControls = children(() => props.composerControls);
+  const collapsedControls = children(() => props.collapsedControls);
   const [text, setText] = createSignal(props.initialText ?? '');
   const [isFocused, setIsFocused] = createSignal(false);
   const [showOptions, setShowOptions] = createSignal(false);
@@ -332,36 +345,37 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
           </div>
         </Show>
 
-        <Show when={props.attachments}>
+        <Show when={attachments()}>
           <div class="flex flex-wrap gap-1 px-3 pb-1.5" data-testid="instructions-attachments">
-            {props.attachments}
+            {attachments()}
           </div>
         </Show>
       </Show>
 
       {/* Action bar — one row that never wraps: [leading] [centre] [right controls]. The
-          centre (the usage group) is dropped below a card width of 540 px and its
-          halts chip below 680 px (container queries), so the view switch, the
-          composer's buttons and Go keep their room at every width (the operator,
-          2026-11-19, measured at 360, 480 and 640 px). */}
+          centre (the usage group) gives up, as the card narrows, its changes chip
+          below 960 px, its halts chip below 740 px, its spending rate below
+          600 px and itself below 540 px (container queries), so the view
+          switch, the composer's buttons and Go keep their room at every width
+          and the group is never clipped (the operator, 2026-11-19). */}
       <div
         class={`flex flex-nowrap items-center gap-1.5 px-3 py-1.5 overflow-visible ${props.collapsed ? '' : 'border-t border-bdr-subtle'}`}
         data-testid="instructions-bottom-row"
       >
-        <Show when={props.leading}>
+        <Show when={leading()}>
           <div
             class="flex min-w-0 flex-none flex-nowrap items-center gap-1.5"
             data-testid="instructions-leading"
           >
-            {props.leading}
+            {leading()}
           </div>
         </Show>
-        <Show when={props.center}>
+        <Show when={center()}>
           <div
             class="hidden min-w-0 flex-1 items-center justify-center @min-[540px]:flex"
             data-testid="instructions-center"
           >
-            {props.center}
+            {center()}
           </div>
         </Show>
         {/* Model selector (ModelsDropdown with arena modes) */}
@@ -379,7 +393,7 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
 
         {/* Right controls: save + context + options + GO/STOP */}
         <div
-          class={`flex items-center gap-1.5 flex-shrink-0 ${props.center ? 'ml-auto @min-[540px]:ml-0' : 'ml-auto'}`}
+          class={`flex items-center gap-1.5 flex-shrink-0 ${center() ? 'ml-auto @min-[540px]:ml-0' : 'ml-auto'}`}
         >
           <Show when={props.saveStatus && props.saveStatus !== 'saved'}>
             <span
@@ -404,75 +418,98 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
           <Show when={props.contextUsagePercent !== undefined}>
             <ContextIndicator percent={props.contextUsagePercent!} />
           </Show>
-          <Show when={props.trailing}>
+          <Show when={trailing()}>
             <div class="flex flex-none items-center gap-1" data-testid="instructions-trailing">
-              {props.trailing}
+              {trailing()}
             </div>
           </Show>
-          <Show when={!props.collapsed}>
-            <Show when={props.composerControls}>
-              <div
-                class="flex flex-none items-center gap-1"
-                data-testid="instructions-composer-controls"
+          {/* The composer's buttons keep their box in every view (the
+              operator, 2026-11-19: "the cost indicators move around"): in the
+              Terminal and LLM Traffic views they are hidden, not removed, so
+              the centred usage group keeps its x. The Terminal view's own
+              control (Watch only) takes their place. */}
+          <div
+            class="relative flex flex-none items-center"
+            data-testid="instructions-composer-slot"
+          >
+            <div
+              class={`flex flex-none items-center gap-1.5 ${props.collapsed ? 'invisible' : ''}`}
+              aria-hidden={props.collapsed ? 'true' : undefined}
+              data-testid="instructions-composer-buttons"
+            >
+              <Show when={composerControls()}>
+                <div
+                  class="flex flex-none items-center gap-1"
+                  data-testid="instructions-composer-controls"
+                >
+                  {composerControls()}
+                </div>
+              </Show>
+              <button
+                onClick={e => {
+                  e.stopPropagation();
+                  if (props.onOptionsClick) {
+                    props.onOptionsClick();
+                  } else {
+                    setShowOptions(true);
+                  }
+                }}
+                class="flex items-center justify-center h-7 w-7 border rounded-md text-muted border-white/[0.1] hover:text-primary hover:border-white/[0.18] transition-colors cursor-pointer focus-visible:ring-2 focus-visible:ring-cyan-400"
+                title="Advanced launch options"
+                aria-label="Launch options"
+                data-testid="options-button"
               >
-                {props.composerControls}
+                ≡
+              </button>
+              <button
+                onClick={e => {
+                  e.stopPropagation();
+                  if (props.isProcessing) {
+                    props.onStop?.();
+                  } else {
+                    handleSubmit();
+                  }
+                }}
+                disabled={!props.isProcessing && !canSubmit()}
+                class={`inline-flex items-center gap-1 px-2.5 h-7 rounded border text-[10px] font-bold transition-colors duration-200 cursor-pointer focus-visible:ring-2 focus-visible:ring-cyan-400 ${getButtonClasses()}`}
+                title={props.isProcessing ? 'Stop agent' : 'Submit instructions'}
+                aria-label={props.isProcessing ? 'Stop agent' : 'Submit instructions'}
+                data-testid="submit-button"
+              >
+                <Show when={props.isProcessing && props.submissionState !== 'submitting'}>
+                  <svg class="w-3 h-3" fill="currentColor" viewBox="0 0 24 24">
+                    <rect x="6" y="6" width="12" height="12" rx="1" />
+                  </svg>
+                </Show>
+                <Show
+                  when={
+                    props.submissionState === 'submitting' ||
+                    props.submissionState === 'unconfirmed'
+                  }
+                >
+                  <span class="animate-pulse">...</span>
+                </Show>
+                <Show
+                  when={
+                    !props.isProcessing &&
+                    props.submissionState !== 'submitting' &&
+                    props.submissionState !== 'unconfirmed'
+                  }
+                >
+                  <span>⏎</span>
+                </Show>
+                <span>{getButtonLabel()}</span>
+              </button>
+            </div>
+            <Show when={props.collapsed && collapsedControls()}>
+              <div
+                class="absolute inset-y-0 right-0 flex items-center justify-end gap-1.5"
+                data-testid="instructions-collapsed-controls"
+              >
+                {collapsedControls()}
               </div>
             </Show>
-            <button
-              onClick={e => {
-                e.stopPropagation();
-                if (props.onOptionsClick) {
-                  props.onOptionsClick();
-                } else {
-                  setShowOptions(true);
-                }
-              }}
-              class="flex items-center justify-center h-7 w-7 border rounded-md text-muted border-white/[0.1] hover:text-primary hover:border-white/[0.18] transition-colors cursor-pointer focus-visible:ring-2 focus-visible:ring-cyan-400"
-              title="Advanced launch options"
-              aria-label="Launch options"
-              data-testid="options-button"
-            >
-              ≡
-            </button>
-            <button
-              onClick={e => {
-                e.stopPropagation();
-                if (props.isProcessing) {
-                  props.onStop?.();
-                } else {
-                  handleSubmit();
-                }
-              }}
-              disabled={!props.isProcessing && !canSubmit()}
-              class={`inline-flex items-center gap-1 px-2.5 h-7 rounded border text-[10px] font-bold transition-colors duration-200 cursor-pointer focus-visible:ring-2 focus-visible:ring-cyan-400 ${getButtonClasses()}`}
-              title={props.isProcessing ? 'Stop agent' : 'Submit instructions'}
-              aria-label={props.isProcessing ? 'Stop agent' : 'Submit instructions'}
-              data-testid="submit-button"
-            >
-              <Show when={props.isProcessing && props.submissionState !== 'submitting'}>
-                <svg class="w-3 h-3" fill="currentColor" viewBox="0 0 24 24">
-                  <rect x="6" y="6" width="12" height="12" rx="1" />
-                </svg>
-              </Show>
-              <Show
-                when={
-                  props.submissionState === 'submitting' || props.submissionState === 'unconfirmed'
-                }
-              >
-                <span class="animate-pulse">...</span>
-              </Show>
-              <Show
-                when={
-                  !props.isProcessing &&
-                  props.submissionState !== 'submitting' &&
-                  props.submissionState !== 'unconfirmed'
-                }
-              >
-                <span>⏎</span>
-              </Show>
-              <span>{getButtonLabel()}</span>
-            </button>
-          </Show>
+          </div>
         </div>
       </div>
 

@@ -27,9 +27,11 @@ use ah_core::task_manager_wire::{
     RegisterSessionPayload, SessionEventSeqPayload, TaskManagerMessage, UpgradePrepareOutcome,
     runner_protocol_version_supported,
 };
+use ah_domain_types::session_supervision::{ProcessTermination, TerminalObservation};
 use ah_local_db::{AnyPool, RecordingsIndexStore};
 use ah_recorder::format::{EVENT_TAG_AGENT_MESSAGE, RecAgentEvent, Record};
 use ah_recorder::writer::now_ns;
+use ah_recovery_capability::{SupervisedExecutionEnd, judge_execution_end};
 use ah_rest_api_contract::{SessionEvent, SessionLogLevel, SessionStatus};
 use ah_rest_server::ahr_events::{AhrEventWriterRegistry, count_agent_events, events_ahr_path};
 use ah_rest_server::reconnect_window::ReconnectWindow;
@@ -61,7 +63,7 @@ const LIVE_RECORDER_POLL_INTERVAL: Duration = Duration::from_secs(2);
 /// flush.
 ///
 /// This is deliberately NOT `overall_timeout`
-/// (= `client::DEFAULT_DAEMON_DISCOVERY_TIMEOUT`, 120 s). That budget belongs
+/// (= `client::daemon_discovery_timeout()`, 120 s by default). That budget belongs
 /// to daemon *discovery* at session START, where waiting two minutes for a
 /// cold daemon to become ready is the right trade because the session cannot
 /// proceed without it. `close` is the opposite situation on all three counts:
@@ -173,6 +175,72 @@ struct RecordingAggregatorInner {
     /// apart from the connection bookkeeping, which a control link also
     /// registers in.
     event_producers_seen: Mutex<HashSet<String>>,
+    /// How the ends of supervised sessions' executions were judged
+    /// ([`RecordingAggregator::supervised_execution_ends`]), bounded by
+    /// [`SupervisedEnds`].
+    supervised_ends: Mutex<SupervisedEnds>,
+}
+
+/// The most judged execution ends kept per session: enough for the
+/// observations of one execution (its exit, its PTY, its recorder's stream
+/// and connection) and of the restart that may follow.
+const SUPERVISED_ENDS_KEPT: usize = 16;
+
+/// The most sessions whose judged ends are kept ([`SupervisedEnds`]).
+const SUPERVISED_SESSIONS_KEPT: usize = 256;
+
+/// The judged execution ends of the most recently judged supervised
+/// sessions: at most [`SUPERVISED_ENDS_KEPT`] per session, newest last, and
+/// at most [`SUPERVISED_SESSIONS_KEPT`] sessions, the one judged least
+/// recently released first.
+///
+/// Why a cap and not a release when the session ends: this aggregator has no
+/// point at which a session is gone for good. A recorder may reconnect after
+/// any end it reported (M9 resume), a session that reports a terminal status
+/// gets no disconnect marker, and the judgements are wanted after the last
+/// end they record (the daemon restart's judgement comes after the recorder's
+/// loss). The aggregator's other per-session maps are not released either.
+/// So this is a bounded window over recent sessions, not the record: every
+/// judgement is also logged (`supervised_execution_end_judged`), and no
+/// production path acts on it yet.
+#[derive(Default)]
+struct SupervisedEnds {
+    by_session: HashMap<String, Vec<SupervisedExecutionEnd>>,
+    /// The sessions of `by_session`, least recently judged first.
+    order: std::collections::VecDeque<String>,
+}
+
+impl SupervisedEnds {
+    fn record(&mut self, session_id: &str, judged: SupervisedExecutionEnd) {
+        if let Some(position) = self.order.iter().position(|id| id == session_id) {
+            if let Some(id) = self.order.remove(position) {
+                self.order.push_back(id);
+            }
+        } else {
+            while self.order.len() >= SUPERVISED_SESSIONS_KEPT {
+                let Some(oldest) = self.order.pop_front() else {
+                    break;
+                };
+                self.by_session.remove(&oldest);
+            }
+            self.order.push_back(session_id.to_string());
+        }
+        let ends = self.by_session.entry(session_id.to_string()).or_default();
+        ends.push(judged);
+        if ends.len() > SUPERVISED_ENDS_KEPT {
+            let excess = ends.len() - SUPERVISED_ENDS_KEPT;
+            ends.drain(..excess);
+        }
+    }
+
+    fn get(&self, session_id: &str) -> Vec<SupervisedExecutionEnd> {
+        self.by_session.get(session_id).cloned().unwrap_or_default()
+    }
+
+    #[cfg(test)]
+    fn session_count(&self) -> usize {
+        self.by_session.len()
+    }
 }
 
 #[derive(Clone)]
@@ -312,6 +380,7 @@ impl RecordingAggregator {
                 upgrade_frames,
                 version_transitions,
                 event_producers_seen: Mutex::new(HashSet::new()),
+                supervised_ends: Mutex::new(SupervisedEnds::default()),
             }),
             prompt_controller: None,
             direct_upstream: None,
@@ -757,6 +826,11 @@ impl RecordingAggregator {
                 }
                 Err(err) if is_eof(&err) => {
                     debug!(session_id = %session_id, "recorder closed task_manager_sock connection");
+                    self.judge_supervised_end(
+                        &session_id,
+                        TerminalObservation::RecorderEndOfStream,
+                    )
+                    .await;
                     break;
                 }
                 Err(err) => {
@@ -1094,6 +1168,8 @@ impl RecordingAggregator {
         let ts = chrono::Utc::now().timestamp_millis() as u64;
         let event = SessionEvent::status(DISCONNECTED_RECORDER_STATUS, ts);
         self.write_event(session_id, &event);
+        self.judge_supervised_end(session_id, TerminalObservation::RecorderDisconnected)
+            .await;
         self.end_row_of_a_lost_recorder(session_id, ts).await;
         // The marker is terminal: the session has ended, so its writer closes
         // and what its runner said about an upgrade is dropped.
@@ -1282,6 +1358,8 @@ impl RecordingAggregator {
             session_id,
             &SessionEvent::status(SessionStatus::Interrupted, ts),
         );
+        self.judge_supervised_end(session_id, TerminalObservation::DaemonRestarted)
+            .await;
         // A terminal marker for a session nobody records any more.
         self.inner.registry.finalize_session(session_id);
         self.update_session_row(session_id, SessionRowChange::Interrupted { at_ms: ts })
@@ -1356,6 +1434,76 @@ impl RecordingAggregator {
             stopped_ms_ago = ts.saturating_sub(stopped_at),
             "adopted a session the daemon's start had stopped: its recorder reconnected, so it runs again"
         );
+    }
+
+    /// The capability revision of `session_id`'s open managed obligation in
+    /// the daemon database, if it has one: the session is supervised
+    /// (Agent Session Supervision §1). `None` without a database, an
+    /// obligation, or a successful read, and for a `legacy_unmanaged` or
+    /// already terminal obligation, none of which this recorder judges.
+    async fn supervised_capability_revision(&self, session_id: &str) -> Option<String> {
+        let index = self.inner.recordings_index.as_ref()?;
+        let tenant = session_tenant(&index.pool, session_id).await?;
+        let obligation = match ah_local_db::SessionObligationStore::new(&index.pool, &tenant)
+            .get(session_id)
+            .await
+        {
+            Ok(obligation) => obligation?,
+            Err(error) => {
+                warn!(%session_id, %error, "could not read the session's supervision obligation");
+                return None;
+            }
+        };
+        if obligation.management_mode != ah_local_db::ObligationManagementMode::Managed
+            || obligation.desired_progress() == ah_domain_types::DesiredProgress::Terminal
+        {
+            return None;
+        }
+        obligation.capability_revision
+    }
+
+    /// Judge an observed end of `session_id`'s execution against its
+    /// obligation's capability revision (§8), when the session is
+    /// supervised. The recorder never commits a terminal obligation: an
+    /// exit, a closed PTY, the end of its stream, a lost recorder and a
+    /// daemon restart are refused as completion whatever the capability
+    /// accepts, and the judgement records the §5 evidence the supervisor
+    /// recovers from ([`Self::supervised_execution_ends`]).
+    async fn judge_supervised_end(&self, session_id: &str, observation: TerminalObservation) {
+        let Some(revision) = self.supervised_capability_revision(session_id).await else {
+            return;
+        };
+        let judged =
+            judge_execution_end(ah_recovery_capability::registry(), &revision, observation);
+        info!(
+            event = "supervised_execution_end_judged",
+            session_id = %session_id,
+            observation = %judged.observation,
+            capability_revision = %judged.capability_revision,
+            obligation_may_close = judged.obligation_may_close(),
+            cause = ?judged.evidence.as_ref().and_then(|e| e.recovery_cause()),
+            "judged a supervised session's execution end"
+        );
+        let mut guard = match self.inner.supervised_ends.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.record(session_id, judged);
+    }
+
+    /// How this aggregator judged the observed ends of `session_id`'s
+    /// executions, oldest first: one entry per observation of a supervised
+    /// session (its agent's exit, its PTY's close, its recorder's end of
+    /// stream or lost connection, a daemon restart that found it without a
+    /// recorder). Empty for an unsupervised session, and for one of the
+    /// sessions judged least recently once more than
+    /// [`SUPERVISED_SESSIONS_KEPT`] have been ([`SupervisedEnds`]).
+    pub fn supervised_execution_ends(&self, session_id: &str) -> Vec<SupervisedExecutionEnd> {
+        let guard = match self.inner.supervised_ends.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.get(session_id)
     }
 
     /// Whether the session's row in the daemon database holds an operator's
@@ -1807,6 +1955,13 @@ impl RecordingAggregator {
                     ts,
                 );
                 self.write_event(session_id, &event);
+                self.judge_supervised_end(
+                    session_id,
+                    TerminalObservation::PtyClosed {
+                        exit_code: reported_exit_code(code),
+                    },
+                )
+                .await;
             }
             TaskManagerMessage::ExitStatus(code) => {
                 // The PTY recorder reports its child's exit as `ExitStatus`;
@@ -1830,6 +1985,16 @@ impl RecordingAggregator {
                 if let Some(reason) = agent_exit_failure_reason(code) {
                     self.write_event(session_id, &SessionEvent::error(reason, ts));
                 }
+                // The agent's exit, whatever its status, is an observation of
+                // the execution and never completes a supervised session
+                // (SS-2): it is judged, not obeyed.
+                let observation = match reported_exit_code(code) {
+                    Some(code) => TerminalObservation::ProcessExited {
+                        termination: ProcessTermination::Exited { code },
+                    },
+                    None => TerminalObservation::PtyClosed { exit_code: None },
+                };
+                self.judge_supervised_end(session_id, observation).await;
             }
             // The terminal stream itself. The recorder persists it to its own
             // `recording.ahr`; here it only has to reach terminal followers.
@@ -2267,6 +2432,15 @@ const DISCONNECTED_RECORDER_STATUS: SessionStatus = SessionStatus::Interrupted;
 /// PTY closed before an exit was observed (`ah-tui` `record.rs`).
 const EXIT_STATUS_UNKNOWN: u32 = u32::MAX;
 
+/// The exit status a recorder reported, or `None` when it reported none
+/// ([`EXIT_STATUS_UNKNOWN`]) or one no exit status can be.
+fn reported_exit_code(code: u32) -> Option<i32> {
+    if code == EXIT_STATUS_UNKNOWN {
+        return None;
+    }
+    i32::try_from(code).ok()
+}
+
 /// Why a session failed, given the exit status its recorder reported for the
 /// agent (`TaskManagerMessage::ExitStatus`), or `None` for a successful exit.
 ///
@@ -2523,7 +2697,7 @@ impl DaemonSessionClient {
             // `ensure_daemon_running`). The previous 5s budget was the
             // documented cause of per-command recording failing to reach its
             // own healthy daemon under concurrent load.
-            overall_timeout: crate::client::DEFAULT_DAEMON_DISCOVERY_TIMEOUT,
+            overall_timeout: crate::client::daemon_discovery_timeout(),
             runner_protocol_version: runner_protocol_version_from_env(),
         }
     }
@@ -2935,10 +3109,10 @@ pub async fn connect_recorder_to_daemon(
         spawn_env,
         expected_version: None,
         version_match: crate::client::PayloadVersionMatch::Exact,
-        // Generous cold-start budget (see DEFAULT_DAEMON_DISCOVERY_TIMEOUT): a
+        // Generous cold-start budget (see `daemon_discovery_timeout`): a
         // busy host starves the daemon's init, and a transient init crash is
         // respawned inside `ensure_daemon_running`. 5s was too short under load.
-        overall_timeout: crate::client::DEFAULT_DAEMON_DISCOVERY_TIMEOUT,
+        overall_timeout: crate::client::daemon_discovery_timeout(),
     };
     let control = crate::client::ensure_daemon_running(opts).await?;
     drop(control);
@@ -3086,6 +3260,64 @@ mod tests {
     use std::io::Write;
     use std::path::PathBuf;
     use tokio::io::AsyncWriteExt;
+
+    /// The judged ends of supervised sessions do not grow with every session a
+    /// long-running daemon sees: past [`SUPERVISED_SESSIONS_KEPT`] sessions the
+    /// one judged least recently is released, a session judged again counts as
+    /// recent, and each session keeps at most [`SUPERVISED_ENDS_KEPT`] ends.
+    /// The integration test `test_session_supervision_completion_requires_proof`
+    /// covers the judging itself, through the aggregator's IPC socket.
+    #[test]
+    fn supervised_ends_release_the_least_recently_judged_sessions() {
+        let judged = |session: &str| {
+            judge_execution_end(
+                ah_recovery_capability::registry(),
+                &format!("unresolved-revision-of-{session}"),
+                TerminalObservation::RecorderEndOfStream,
+            )
+        };
+        let mut ends = SupervisedEnds::default();
+        let kept = "session-judged-every-round";
+        let extra = 40;
+        let total = SUPERVISED_SESSIONS_KEPT + extra;
+        for index in 0..total {
+            let session = format!("session-{index}");
+            ends.record(&session, judged(&session));
+            // Judged again after every other session: always the most recent.
+            ends.record(kept, judged(kept));
+            assert!(
+                ends.session_count() <= SUPERVISED_SESSIONS_KEPT,
+                "{} sessions kept after {} judged",
+                ends.session_count(),
+                index + 2
+            );
+        }
+        assert_eq!(ends.session_count(), SUPERVISED_SESSIONS_KEPT);
+        assert_eq!(ends.order.len(), ends.by_session.len());
+        // `kept` takes one slot, so the newest `SUPERVISED_SESSIONS_KEPT - 1`
+        // of the others remain and every older one was released.
+        let first_kept = total - (SUPERVISED_SESSIONS_KEPT - 1);
+        for index in 0..first_kept {
+            assert!(
+                ends.get(&format!("session-{index}")).is_empty(),
+                "session-{index} was released"
+            );
+        }
+        for index in first_kept..total {
+            let session = format!("session-{index}");
+            let session_ends = ends.get(&session);
+            assert_eq!(session_ends.len(), 1, "{session} is kept");
+            assert_eq!(
+                session_ends[0].capability_revision,
+                format!("unresolved-revision-of-{session}")
+            );
+        }
+        let kept_ends = ends.get(kept);
+        assert_eq!(kept_ends.len(), SUPERVISED_ENDS_KEPT);
+        assert!(kept_ends.iter().all(|end| end.observation
+            == TerminalObservation::RecorderEndOfStream
+            && !end.obligation_may_close()));
+    }
 
     /// Regression: the recordings root must stay inside the home this process
     /// was told to use, and an EMPTY `$AH_HOME` is not a home.
@@ -3744,7 +3976,9 @@ mod tests {
         .unwrap();
         assert_eq!(
             delivered,
-            TaskManagerMessage::InjectInput(b"hello\n".to_vec())
+            // `inject_message` ends the message with Enter, a carriage return
+            // (4664de0579).
+            TaskManagerMessage::InjectInput(b"hello\r".to_vec())
         );
         // B's own output arrives after the intruder's connection was closed,
         // so once it is in the backlog nothing the intruder sent can follow.

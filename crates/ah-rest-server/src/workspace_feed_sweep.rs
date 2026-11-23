@@ -91,7 +91,7 @@ use crate::config::{DbLayerSelectors, DeploymentMode, resolve_database_configura
 use crate::state::AppState;
 use crate::workspace_feed::{
     CommitProducer, RepositoryUrlPolicy, TrackedDeclarations, TrackedRepository,
-    TrackedRepositorySource, UnsweptWorkspace, spawn_commit_sweep,
+    TrackedRepositorySource, UnsweptWorkspace, spawn_commit_sweep_notifying,
 };
 use crate::workspace_materializers::{select_named, server_registry};
 
@@ -172,12 +172,16 @@ impl CatalogTrackedRepositories {
             .map_err(|error| anyhow::anyhow!("cannot read the recorded snapshots: {error}"))
     }
 
-    /// The tracked repositories of one workspace, planned from `snapshot`.
+    /// The tracked repositories of one workspace, planned from `snapshot`;
+    /// with `whole_closure`, every repository of the closure, tracked or not
+    /// (the repository state fetcher fetches every branch of each,
+    /// `specs/Repository-State-Fetcher.md` § "Which repositories").
     async fn workspace_repositories(
         preparer: &ProjectMaterializerPreparer,
         org_id: &str,
         workspace_uid: &str,
         snapshot: &ResolutionSnapshot,
+        whole_closure: bool,
     ) -> anyhow::Result<Vec<TrackedRepository>> {
         // The catalog lists the projects; the plan of no project carries it.
         let catalog = preparer
@@ -195,6 +199,16 @@ impl CatalogTrackedRepositories {
             .map_err(|error| anyhow::anyhow!("cannot plan the workspace's projects: {error}"))?;
         let mut repositories = Vec::new();
         for repository in planned.plan.repositories {
+            if whole_closure {
+                repositories.push(TrackedRepository {
+                    org_id: org_id.to_string(),
+                    workspace_uid: workspace_uid.to_string(),
+                    repository: repository.id,
+                    url: repository.url,
+                    branches: repository.track,
+                });
+                continue;
+            }
             if repository.track.is_empty() {
                 continue;
             }
@@ -225,6 +239,7 @@ impl CatalogTrackedRepositories {
         workspace: &CatalogWorkspace,
         commit: &str,
         named: Option<&str>,
+        whole_closure: bool,
     ) -> Result<Vec<TrackedRepository>, String> {
         let (registry, configuration_problem) = self.registry_for(workspace, named).await;
         let descriptor =
@@ -251,19 +266,29 @@ impl CatalogTrackedRepositories {
             }
             Err(error) => return Err(format!("{error:#}")),
         };
-        Self::workspace_repositories(&preparer, &workspace.org_id, &workspace.uid, &snapshot)
-            .await
-            .map_err(|error| format!("{error:#}"))
+        Self::workspace_repositories(
+            &preparer,
+            &workspace.org_id,
+            &workspace.uid,
+            &snapshot,
+            whole_closure,
+        )
+        .await
+        .map_err(|error| format!("{error:#}"))
     }
-}
 
-#[async_trait]
-impl TrackedRepositorySource for CatalogTrackedRepositories {
-    async fn tracked_repositories(&self) -> anyhow::Result<Vec<TrackedRepository>> {
-        Ok(self.declarations().await?.repositories)
+    /// Every repository of every enrolled workspace's closure, tracked or
+    /// not: what the repository state fetcher fetches for enrolled
+    /// workspaces (`specs/Repository-State-Fetcher.md` § "Which
+    /// repositories", item 1). A workspace that cannot be planned is logged
+    /// and contributes nothing.
+    pub async fn closure_repositories(&self) -> anyhow::Result<Vec<TrackedRepository>> {
+        Ok(self.collect(true).await?.repositories)
     }
 
-    async fn declarations(&self) -> anyhow::Result<TrackedDeclarations> {
+    /// The repositories of every enrolled workspace: the tracked ones, or
+    /// with `whole_closure` all of them.
+    async fn collect(&self, whole_closure: bool) -> anyhow::Result<TrackedDeclarations> {
         let workspaces = {
             let mut conn = self.db.pool().acquire().await?;
             WorkspaceCatalog::list_enrolled_with_revision(&mut conn).await?
@@ -281,7 +306,7 @@ impl TrackedRepositorySource for CatalogTrackedRepositories {
             let named = source.materializer.clone();
             // One workspace that cannot be planned does not stop the others
             // from being swept, and is reported rather than skipped.
-            match self.plan_workspace(&workspace, &commit, named.as_deref()).await {
+            match self.plan_workspace(&workspace, &commit, named.as_deref(), whole_closure).await {
                 Ok(repositories) => declarations.repositories.extend(repositories),
                 Err(reason) => {
                     warn!(
@@ -303,6 +328,17 @@ impl TrackedRepositorySource for CatalogTrackedRepositories {
     }
 }
 
+#[async_trait]
+impl TrackedRepositorySource for CatalogTrackedRepositories {
+    async fn tracked_repositories(&self) -> anyhow::Result<Vec<TrackedRepository>> {
+        Ok(self.declarations().await?.repositories)
+    }
+
+    async fn declarations(&self) -> anyhow::Result<TrackedDeclarations> {
+        self.collect(false).await
+    }
+}
+
 /// The URL policy of the server's sweep: anonymous network URLs only, fetched
 /// without the server's credentials, on a multi-tenant server; any URL, with
 /// the operator's credentials, otherwise ([`RepositoryUrlPolicy`]).
@@ -319,6 +355,17 @@ pub fn url_policy(mode: &DeploymentMode) -> RepositoryUrlPolicy {
 /// materializer directory (a multi-tenant server that is not configured with
 /// one): then there are no recorded resolutions it could plan from.
 pub fn start_commit_sweep(state: &AppState) -> Option<tokio::task::JoinHandle<()>> {
+    start_commit_sweep_notifying(state, None)
+}
+
+/// [`start_commit_sweep`], waking `swept` after every sweep
+/// ([`crate::workspace_feed::spawn_commit_sweep_notifying`]): the server
+/// passes the named starting-point maintenance worker's wake-up
+/// ([`crate::named_starting_point_maintenance`]).
+pub fn start_commit_sweep_notifying(
+    state: &AppState,
+    swept: Option<Arc<tokio::sync::Notify>>,
+) -> Option<tokio::task::JoinHandle<()>> {
     let Some(base) = crate::handlers::execution_profiles::preparer_base(state) else {
         info!("workspace feed: no project materializer directory; the commit sweep is not started");
         return None;
@@ -336,9 +383,10 @@ pub fn start_commit_sweep(state: &AppState) -> Option<tokio::task::JoinHandle<()
     let producer = CommitProducer::new(db, cache)
         .with_url_policy(url_policy(&state.config.deployment_mode))
         .with_fetch_allow_list(state.config.workspace_feed_fetch_allow.clone());
-    Some(spawn_commit_sweep(
+    Some(spawn_commit_sweep_notifying(
         Arc::new(producer),
         Arc::new(source),
         state.config.workspace_feed_sweep_interval,
+        swept,
     ))
 }

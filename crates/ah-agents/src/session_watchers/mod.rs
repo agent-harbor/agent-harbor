@@ -85,6 +85,8 @@ pub mod codex;
 pub mod copilot;
 pub mod copilot_chat;
 pub mod cursor;
+/// When native-session discovery runs its next pass.
+pub(crate) mod discovery_wake;
 pub mod gemini;
 pub mod goose;
 pub mod grok;

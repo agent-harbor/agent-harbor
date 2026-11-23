@@ -1,0 +1,167 @@
+#!/usr/bin/env bash
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+# cspell:words linuxmint raspbian endeavouros manjaro rocky amzn almalinux zorin opensuse tumbleweed riscv
+#
+# Which route the installer takes on which host (IS-M3,
+# milestones/2026-11-19-Install-Script-and-Nix-Route; install-script-and-nix-route-draft.md
+# §0 A5, A6, A14 and A15, S4 step 1;
+# issues/2026-11-19-on-aarch64-linux-the-installer-adds-repositories-that-carry-no-aarch64-packages.org).
+#
+# A table of os-release files, and a faked `uname -m`, against the route the
+# bundle shows under --dry-run:
+#   - the family comes from ID, then each word of ID_LIKE, then the package
+#     manager on PATH, so derivatives (Linux Mint, Pop!_OS, elementary OS,
+#     Zorin OS, Raspberry Pi OS, Kali; Oracle Linux, Rocky, AlmaLinux, CentOS,
+#     Amazon Linux; Manjaro, EndeavourOS) get their parent's route;
+#   - the RHEL family uses dnf, and yum where there is no dnf;
+#   - openSUSE and SLES are refused (exit 1, before any change, with the
+#     routes that exist);
+#   - NixOS gets the module's configuration and nothing installed;
+#   - any Linux architecture but x86_64 is refused before any change, with the
+#     routes that exist: the repositories carry no other architecture. Before
+#     IS-M3 an aarch64 host got the repository added and then failed.
+# Every row runs with all the package managers on PATH (yum rows: all but
+# dnf), so a host that ID and ID_LIKE fail to place would be routed by the
+# PATH fallback to APT and caught.
+#
+# The host is faked; the mock justification is in
+# tests/lib/install-script-harness.sh.
+
+set -uo pipefail
+
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+log_dir="${AH_TEST_LOG_DIR:-${root}/.result/test-logs}"
+mkdir -p "$log_dir"
+log="$(mktemp "${log_dir}/install-script-distro-detection.XXXXXX.log")"
+work="$(mktemp -d)"
+trap 'rm -rf "${work:?}"' EXIT
+mkdir -p "${work}/home"
+
+# shellcheck source=lib/install-script-harness.sh
+source "${root}/tests/lib/install-script-harness.sh"
+ish_need_shells
+
+bundle_dir="${work}/bundle"
+if ! ish_bundle "$bundle_dir"; then
+  printf 'FAIL bundle-install-script.sh failed (log: %s)\n' "$log" >&2
+  exit 1
+fi
+bundle="${bundle_dir}/install.sh"
+
+all_bin="${work}/bin-all"
+ish_make_bin "$all_bin"
+no_dnf_bin="${work}/bin-no-dnf"
+ish_make_bin "$no_dnf_bin" dnf
+apt_only_bin="${work}/bin-apt-only"
+ish_make_bin "$apt_only_bin" dnf yum rpm pacman apk
+
+# The line of the --dry-run plan that shows each route.
+# shellcheck disable=SC2016 # $arch is pacman's, written literally
+route_marker() {
+  case "$1" in
+  apt) echo "sudo apt-get install -y agent-harbor tmux" ;;
+  dnf) echo "sudo dnf install -y agent-harbor tmux" ;;
+  yum) echo "sudo yum install -y agent-harbor tmux" ;;
+  pacman) echo 'Server = https://arch.agent-harbor.com/$arch' ;;
+  apk) echo "https://apk.agent-harbor.com/v3.19/main" ;;
+  nixos) echo "services.agent-harbor.enable = true;" ;;
+  esac
+}
+# Every route's marker but WANT's must be absent.
+other_routes() {
+  local r
+  for r in apt dnf yum pacman apk nixos; do [ "$r" = "$1" ] || echo "$r"; done
+}
+expect_unsupported() { # expect_unsupported WHAT
+  expect_rc "$1" 1
+  expect_no_changes "$1"
+  expect_contains "$1" "$out" "https://downloads.agent-harbor.com/linux/latest/agent-harbor-portable-latest-x86_64-linux.tar.gz"
+  # The end-user Docker image is discontinued (specs/Packaging.md,
+  # "Discontinued: the Docker image"), so it is no route to offer.
+  expect_lacks "$1" "$out" "ghcr.io/agent-harbor/agent-harbor"
+  expect_lacks "$1" "$out" "docker pull"
+  expect_contains "$1" "$out" "Nothing was installed"
+  expect_lacks "$1" "$out" "agent-harbor-public"
+}
+
+# want|ID|ID_LIKE
+table="apt|linuxmint|ubuntu debian
+apt|pop|ubuntu debian
+apt|elementary|ubuntu
+apt|zorin|ubuntu
+apt|raspbian|debian
+apt|kali|debian
+apt|ubuntu|debian
+apt|debian|
+dnf|ol|fedora
+dnf|rocky|rhel centos fedora
+dnf|almalinux|rhel centos fedora
+dnf|centos|rhel fedora
+dnf|amzn|centos rhel fedora
+dnf|fedora|
+dnf|foo|rhel fedora
+yum|ol|fedora
+yum|centos|rhel fedora
+yum|amzn|centos rhel fedora
+pacman|arch|
+pacman|endeavouros|arch
+pacman|manjaro|arch
+apk|alpine|
+unsupported|opensuse-tumbleweed|opensuse suse
+unsupported|sles|suse
+nixos|nixos|"
+n=0
+while IFS='|' read -r want id like; do
+  n=$((n + 1))
+  f="${work}/os-release-${n}"
+  if [ -n "$like" ]; then ish_os_release "$f" "ID=${id}" "ID_LIKE=${like}"; else ish_os_release "$f" "ID=${id}"; fi
+  bin="$all_bin"
+  [ "$want" = yum ] && bin="$no_dnf_bin"
+  what="${id}${like:+ (ID_LIKE ${like})} -> ${want}"
+  ish_run "$bin" "$f" "stdin:dash" "$bundle" --dry-run --yes
+  case "$want" in
+  unsupported) expect_unsupported "$what" ;;
+  *)
+    expect_rc "$what" 0
+    expect_contains "$what" "$out" "$(route_marker "$want")"
+    for other in $(other_routes "$want"); do
+      expect_lacks "$what" "$out" "$(route_marker "$other")"
+    done
+    if printf '%s\n' "$calls" | grep -qE '^(MUT|RUN) '; then fail "[$what] --dry-run changed the system"; else pass; fi
+    ;;
+  esac
+done <<<"$table"
+
+# No os-release at all: the package manager on PATH decides.
+ish_run "$apt_only_bin" "${work}/no-such-os-release" "stdin:dash" "$bundle" --dry-run --yes
+expect_rc "no os-release, apt-get on PATH" 0
+expect_contains "no os-release, apt-get on PATH" "$out" "$(route_marker apt)"
+
+# --- architectures the repositories do not carry -----------------------------
+for row in "ubuntu|ID=ubuntu" "fedora|ID=fedora" "arch|ID=arch" "alpine|ID=alpine" "mint|ID=linuxmint"; do
+  name="${row%%|*}"
+  f="${work}/os-release-arch-${name}"
+  ish_os_release "$f" "${row#*|}"
+  for machine in aarch64 riscv64; do
+    ISH_ENV=(FAKE_UNAME_M="$machine")
+    ish_run "$all_bin" "$f" "stdin:dash" "$bundle" --yes
+    expect_unsupported "${name} ${machine}"
+    expect_contains "${name} ${machine}" "$out" "$machine"
+    expect_contains "${name} ${machine}" "$out" "x86_64"
+    for r in apt dnf yum pacman apk; do expect_lacks "${name} ${machine}" "$out" "$(route_marker "$r")"; done
+    # --dry-run shows nothing to do either.
+    ish_run "$all_bin" "$f" "stdin:dash" "$bundle" --dry-run --yes
+    expect_unsupported "${name} ${machine} --dry-run"
+    ISH_ENV=()
+  done
+done
+# x86_64 (the faked default) is the one that installs.
+rm -f "${all_bin:?}/ah" "${all_bin:?}/oq" "${all_bin:?}/agentharborfs-fuse"
+ISH_ENV=(FAKE_UNAME_M=x86_64)
+ish_run "$all_bin" "${work}/os-release-arch-ubuntu" "stdin:dash" "$bundle" --dry-run --yes
+expect_rc "ubuntu x86_64" 0
+expect_contains "ubuntu x86_64" "$out" "$(route_marker apt)"
+ISH_ENV=()
+
+ish_finish install-script-distro-detection "derivatives by ID, ID_LIKE and PATH; dnf or yum; openSUSE, SLES and unknown refused; NixOS the module; non-x86_64 refused before any change"

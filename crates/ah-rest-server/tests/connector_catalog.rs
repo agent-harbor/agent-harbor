@@ -13,8 +13,8 @@
 use std::time::Duration;
 
 use ah_extensions::builtin::BuiltinCatalog;
-use ah_rest_api_contract::ConnectorCatalogResponse;
 use ah_rest_api_contract::org::ExtensionCatalogSource;
+use ah_rest_api_contract::{ConnectorCatalogResponse, ConnectorDeclaredCredentialNode};
 use ah_rest_client::{AuthConfig, RestClient};
 use ah_rest_server::{Server, ServerConfig, mock_dependencies::MockServerDependencies};
 use reqwest::{Client, StatusCode};
@@ -135,6 +135,25 @@ async fn test_list_extensions_by_saas_connector_category_serves_the_builtin_conn
                 .collect();
             assert_eq!(gated, expected, "{}", entry.name);
             assert_eq!(entry.version, manifest.version);
+            // The declared credentials, session and executor, as written,
+            // each with the command the `ah workspace init --with` hint
+            // prints (the same `Credential::add_command`).
+            for (wire, declared) in [
+                (&entry.credentials, &manifest.credentials),
+                (&entry.executor_credentials, &manifest.executor_credentials),
+            ] {
+                let expected: Vec<ConnectorDeclaredCredentialNode> = declared
+                    .iter()
+                    .map(|c| ConnectorDeclaredCredentialNode {
+                        name: c.name.clone(),
+                        service: c.service.clone(),
+                        kind: c.kind.as_str().to_string(),
+                        scopes: c.scopes.clone(),
+                        add_command: c.add_command(),
+                    })
+                    .collect();
+                assert_eq!(wire, &expected, "{}", entry.name);
+            }
         }
     }
 
@@ -156,6 +175,32 @@ async fn test_list_extensions_by_saas_connector_category_serves_the_builtin_conn
     assert_eq!(stripe_mode.option.as_deref(), Some("access_mode"));
     assert_eq!(stripe_mode.default.as_deref(), Some("write-gated"));
     assert_eq!(stripe_mode.values, ["read-only", "write-gated"]);
+
+    assert_eq!(stripe.credentials[0].name, "stripe-restricted-key");
+    assert_eq!(
+        stripe.executor_credentials[0].add_command,
+        "ah credentials add --service stripe --credential stripe-write-key --kind api_key"
+    );
+
+    // QuickBooks (operator option 4) declares no session credential: its one
+    // sign-in is the executor's, which the catalog still lists, so the
+    // Configure Credentials wizard has something to set up.
+    let quickbooks = catalog
+        .extensions
+        .iter()
+        .find(|e| e.name == "quickbooks-accounting")
+        .expect("quickbooks-accounting");
+    assert!(quickbooks.credentials.is_empty());
+    assert_eq!(quickbooks.executor_credentials.len(), 1);
+    let qbo = &quickbooks.executor_credentials[0];
+    assert_eq!(qbo.name, "qbo-write-oauth");
+    assert_eq!(qbo.service.as_deref(), Some("quickbooks"));
+    assert_eq!(qbo.kind, "oauth_subscription");
+    assert_eq!(
+        qbo.add_command,
+        "ah credentials add --service quickbooks --credential qbo-write-oauth --kind \
+         oauth_subscription --client-id <ID>"
+    );
 
     let legal = catalog
         .extensions
@@ -212,6 +257,11 @@ async fn test_list_extensions_by_department_preset_category_serves_the_legal_sui
     for entry in &catalog.extensions {
         assert!(entry.connector_policy.is_none(), "{}", entry.name);
         assert!(entry.access_mode.is_none(), "{}", entry.name);
+        assert!(
+            entry.credentials.is_empty() && entry.executor_credentials.is_empty(),
+            "{}: a preset's credentials are its members'",
+            entry.name
+        );
     }
     assert!(
         !names(&catalog).contains(&"stripe-finance"),

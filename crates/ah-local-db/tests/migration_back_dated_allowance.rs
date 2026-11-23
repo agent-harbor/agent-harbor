@@ -12,9 +12,9 @@
 //! PostgreSQL databases; no mock stands in for either backend.
 //!
 //! The databases are built by running the real migrators over the same
-//! embedded files with one version filtered out, which is how a database
-//! really reaches that state: the migration was not in the build that
-//! applied the others.
+//! embedded files with the versions an older build lacked filtered out,
+//! which is how a database really reaches that state: those migrations were
+//! not in the build that applied the others.
 //!
 //! PostgreSQL needs `DATABASE_URL` (see `scripts/with-ephemeral-postgres.sh`).
 //! Like `migration_policy.rs`, the test refuses to pass without it.
@@ -59,6 +59,54 @@ fn without(migrator: &Migrator, version: i64) -> Migrator {
         migrations: Cow::Owned(migrations),
         ..Migrator::DEFAULT
     }
+}
+
+/// The migrations that change the spend tables after the spend ledger
+/// created them. A build old enough to lack the spend ledger lacks these
+/// too: each was written after the ledger reached `agents`.
+const SPEND_LEDGER_DEPENDENTS: [i64; 1] = [
+    // `20261120000500_spend_budget_override_approvals` (Spend-Circuit-Breakers
+    // M5 round D) adds `spend_budget_overrides.approval_id`.
+    20261120000500,
+];
+
+/// The migrations of a build that predates the spend ledger's landing, as
+/// a database applied them: every embedded migration numbered below the
+/// first of [`SPEND_LEDGER_DEPENDENTS`], except the spend ledger itself.
+///
+/// The cut is by version, not by removing only the ledger and its
+/// dependents: such a build also lacks every migration written after the
+/// first dependent (`20261121000100_repository_fetcher_interests_keeps`,
+/// for one). Keeping those would model a database no build ever left, one
+/// holding a version above a still-pending dependent, which the production
+/// runner rightly refuses as back-dated (`docs/Database-Migrations.md`;
+/// only the spend ledger is in `BACK_DATED_ALLOWANCE`).
+fn older_build(migrator: &Migrator) -> Migrator {
+    let cutoff = SPEND_LEDGER_DEPENDENTS.iter().copied().min().expect("a dependent");
+    let migrations: Vec<_> = without(migrator, SPEND_LEDGER)
+        .iter()
+        .filter(|migration| migration.version < cutoff)
+        .cloned()
+        .collect();
+    assert!(
+        migrations.iter().any(|migration| migration.version == RECORDING_SUMMARIES),
+        "the older build includes recording_summaries"
+    );
+    Migrator {
+        migrations: Cow::Owned(migrations),
+        ..Migrator::DEFAULT
+    }
+}
+
+/// The versions an in-place upgrade from [`older_build`] must apply: the
+/// spend ledger and every migration from the first dependent on.
+fn upgrade_versions(migrator: &Migrator) -> Vec<i64> {
+    let older: Vec<i64> = older_build(migrator).iter().map(|m| m.version).collect();
+    migrator
+        .iter()
+        .map(|m| m.version)
+        .filter(|version| !older.contains(version))
+        .collect()
 }
 
 fn assert_allowance_is_the_spend_ledger_only() {
@@ -113,8 +161,9 @@ async fn sqlite_database_at_recording_summaries_gains_the_spend_tables_on_upgrad
     let dir = tempfile::tempdir().expect("tempdir");
     let mut connection = open_sqlite(&dir.path().join("daemon.sqlite")).await;
 
-    // The database as an older build left it: everything but the spend ledger.
-    run_sqlite_migrations(&mut connection, &without(&SQLITE_MIGRATOR, SPEND_LEDGER))
+    // The database as an older build left it: everything but the spend ledger
+    // (and what builds on it).
+    run_sqlite_migrations(&mut connection, &older_build(&SQLITE_MIGRATOR))
         .await
         .expect("apply the migrations of the older build");
     assert!(
@@ -142,6 +191,20 @@ async fn sqlite_database_at_recording_summaries_gains_the_spend_tables_on_upgrad
         sqlite_recorded_versions(&mut connection).await.contains(&SPEND_LEDGER),
         "the spend ledger is recorded"
     );
+    let versions = sqlite_recorded_versions(&mut connection).await;
+    let upgrade = upgrade_versions(&SQLITE_MIGRATOR);
+    for dependent in SPEND_LEDGER_DEPENDENTS {
+        assert!(
+            upgrade.contains(&dependent),
+            "{dependent} is part of the upgrade"
+        );
+    }
+    for version in upgrade {
+        assert!(
+            versions.contains(&version),
+            "{version} is applied by the upgrade"
+        );
+    }
 }
 
 #[tokio::test]
@@ -277,7 +340,7 @@ async fn postgres_database_at_recording_summaries_gains_the_spend_tables_on_upgr
     assert_allowance_is_the_spend_ledger_only();
     let (admin, database, mut connection) = fresh_postgres_database("upgrade").await;
 
-    run_postgres_migrations(&mut connection, &without(&POSTGRES_MIGRATOR, SPEND_LEDGER))
+    run_postgres_migrations(&mut connection, &older_build(&POSTGRES_MIGRATOR))
         .await
         .expect("apply the migrations of the older build");
     assert!(postgres_recorded_versions(&mut connection).await.contains(&RECORDING_SUMMARIES));
@@ -298,6 +361,20 @@ async fn postgres_database_at_recording_summaries_gains_the_spend_tables_on_upgr
         );
     }
     assert!(postgres_recorded_versions(&mut connection).await.contains(&SPEND_LEDGER));
+    let versions = postgres_recorded_versions(&mut connection).await;
+    let upgrade = upgrade_versions(&POSTGRES_MIGRATOR);
+    for dependent in SPEND_LEDGER_DEPENDENTS {
+        assert!(
+            upgrade.contains(&dependent),
+            "{dependent} is part of the upgrade"
+        );
+    }
+    for version in upgrade {
+        assert!(
+            versions.contains(&version),
+            "{version} is applied by the upgrade"
+        );
+    }
 
     drop_database(&admin, &database, connection).await;
 }

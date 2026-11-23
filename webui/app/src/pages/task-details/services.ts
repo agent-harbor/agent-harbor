@@ -12,6 +12,7 @@
  * Types only, so the ViewModel, the View and any fake may import it.
  */
 
+import type { FetchKeyframes } from '@agent-harbor/webui-shared/lib/terminal-keyframes';
 import type { Accessor } from 'solid-js';
 
 import type { VoiceRecorder } from './composer-attachments';
@@ -24,11 +25,17 @@ import type { SessionLinkDirectoryStore } from '../../state/session-link-directo
 import type { subscribeToSession } from '../../lib/sse-manager.js';
 import type { StatusChipsServices } from '@agent-harbor/webui-shared/viewmodel/status-chips-vm';
 import type { ContextBreakdownServices } from '@agent-harbor/webui-shared/viewmodel/context-breakdown-vm';
+import type { AccountPopupServices } from '@agent-harbor/webui-shared/viewmodel/account-popup-vm';
 import type { ChatHistorySessionDetailDto } from './history-types';
 import type { WorkspaceSwitcherServices } from '../../viewmodel/workspace-switcher-services';
 import type { ChangesApi } from '../../components/changes-sidebar/changes-api';
 import type { WorkspaceSidebarServices } from '../../components/sidebar/workspace-sidebar-services';
 import type { SessionModelsService } from './session-models';
+import type {
+  RecordingEventSource,
+  TerminalSocket,
+} from '../../components/task-details/TerminalPanel';
+import type { LlmTrafficServices } from '../../components/llm-traffic/llm-traffic-services';
 
 /** The REST client; a fake implements the methods the page calls. */
 export type TaskDetailsApi = typeof apiClient;
@@ -88,6 +95,12 @@ export interface TaskDetailsServices {
    * counts the cache's time left down (WPAR-AREQ2). Asked on open and on Refresh only.
    */
   contextBreakdown: ContextBreakdownServices;
+  /**
+   * The runway chip's and the account popup's reads and the account switch
+   * (WPAR-AREQ3): `GET /api/v1/account-limits`, `GET /api/v1/account-picker`
+   * and `POST /api/v1/sessions/{id}/account-switch`. Absent: no runway chip.
+   */
+  account?: AccountPopupServices;
   router: RouterService;
   /** The workspace switcher, the breadcrumb's first crumb; absent: the task's workspace alone. */
   workspaceSwitcher?: WorkspaceSwitcherServices;
@@ -117,6 +130,31 @@ export interface TaskDetailsServices {
    * shows as text only.
    */
   models?: SessionModelsService;
+  /**
+   * The session's LLM traffic (the RAW LLM view, TDP-AREQ24, and the view
+   * switch's availability check). Production: the REST routes; Storybook: a
+   * recorded run. Absent: read through `api`.
+   */
+  llmTraffic?: LlmTrafficServices;
+  /**
+   * The terminal's recording playback: opens the `GET …/pty` stream of a
+   * session that has ended (the TUI view's replay). Production: absent, the
+   * browser's `EventSource`; Storybook: a stand-in replaying a recorded run.
+   */
+  terminal?: {
+    createEventSource(url: string): RecordingEventSource;
+    /**
+     * Opens the live terminal's socket of a running session (the TUI view).
+     * Production: absent, the browser's `WebSocket`; Storybook: a stand-in
+     * replaying a recorded run.
+     */
+    createSocket?(url: string): TerminalSocket;
+    /**
+     * The terminal at a moment (TDP-AREQ7's scrub): `GET …/recording/keyframes`.
+     * Production: absent, the REST route; Storybook: the recording's keyframes.
+     */
+    keyframes?(sessionId: string): FetchKeyframes;
+  };
   platform: {
     capabilities: Accessor<PlatformCapabilities>;
     /** A browser signed in to a hub: the menu offers Sign out (WSIGN-AREQ3), as the Navbar's does. */

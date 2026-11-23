@@ -13,14 +13,19 @@
 //! connector's declared MCP server with [`wrap_connector_servers`] before it is
 //! handed to the agent.
 //!
-//! What this binds is the agent's **MCP** route to the connector. Until the
-//! credential broker placeholders exist (`specs/Department-SaaS-Connectors.md`
-//! §"The interceptor", "What the gateway binds today"; M7), a launch resolves
-//! an Extension's credentials to their cleartext secrets in the sandbox, so a
-//! process that reads one could reach the SaaS API without this gateway. A
-//! connector with write-gated tools that declares a credential is therefore
-//! refused outright ([`refuse_cleartext_write_gated_credentials`]), and so is
-//! one launched without a session ([`require_session_for_write_gated`]).
+//! What this binds is the agent's **MCP** route to the connector. Its other
+//! route, the network, is closed by the credential: every connector credential
+//! is brokered (operator decision G; Department SaaS Connectors M7d), so the
+//! sandbox holds only `ah_broker_ref:<svc>:<cred>`
+//! ([`connector_credential_placeholder`]) and the session's egress broker,
+//! outside the sandbox, substitutes the secret towards the connector's allowed
+//! hosts alone. A launch path that cannot broker would put the secret into the
+//! sandbox in cleartext, and there a connector with write-gated tools that
+//! declares a credential is refused outright
+//! ([`refuse_cleartext_write_gated_credentials`] with
+//! [`ConnectorCredentialDelivery::Cleartext`]); a connector with write-gated
+//! tools launched without a session is refused on every path
+//! ([`require_session_for_write_gated`]).
 //!
 //! The wrapper fails closed: a connector server the proxy cannot sit in front of
 //! (an `http`/`sse` endpoint, or a stdio entry with no command) refuses the
@@ -55,6 +60,16 @@ pub enum ConnectorOrigin {
     /// shadows a built-in of the same name).
     Installed,
 }
+
+/// The variable through which the REST server's task launch hands its
+/// credentialed connectors to the `ah agent start` it spawns (Department SaaS
+/// Connectors M7d): their Extension directories, as a platform path list
+/// (`std::env::join_paths`). The server resolves and materializes a task's
+/// Extensions itself and holds no vault; the launcher it spawns starts the
+/// session's egress broker for these connectors, materializes their
+/// credentials as broker placeholders and gives their servers (which reach
+/// it in its `--mcp-config`) the broker's proxy and CA.
+pub const HANDED_OFF_CONNECTORS_ENV: &str = "AH_BROKERED_CONNECTOR_EXTENSIONS";
 
 /// The subcommand words that reach the gateway: `ah extensions
 /// connector-gateway`.
@@ -102,12 +117,12 @@ pub enum GatewayLaunchError {
     /// ([`refuse_cleartext_write_gated_credentials`]).
     #[error(
         "refusing to launch: connector '{extension}' has write-gated tools and declares the \
-         credential '{credential}', which a launch today injects into the agent's sandbox in \
-         cleartext. A process in the sandbox holding it could call the SaaS API directly and \
-         perform a write-gated effect without an approval. Write-gated connectors with \
-         credentials are refused until credential brokering (Department SaaS Connectors M7) \
-         keeps the secret out of the sandbox; launch the connector without its write-gated \
-         tools, or without the credential"
+         credential '{credential}', which this launch path cannot broker and would inject into \
+         the agent's sandbox in cleartext. A process in the sandbox holding it could call the \
+         SaaS API directly and perform a write-gated effect without an approval. A write-gated \
+         connector's credential reaches a session only through the session's egress broker \
+         (Department SaaS Connectors M7d); launch it where the broker runs (`ah <agent>` on the \
+         local executor), or without its write-gated tools or its credential"
     )]
     CleartextWriteGatedCredential {
         /// The connector Extension.
@@ -148,6 +163,58 @@ pub enum GatewayLaunchError {
         /// What routes the launch's LLM traffic around the shielding proxy.
         why: String,
     },
+    /// A `third_party_no_store` session enables connectors that declare
+    /// credentials ([`refuse_credentialed_connectors_in_third_party_session`]).
+    #[error(
+        "refusing to launch: this is a third_party_no_store session (a third-party grant is in \
+         force), and connector(s) {connectors:?} declare credentials. A connector credential \
+         reaches a session only through the egress broker, and the broker the launcher runs \
+         shares the launcher's uid, which a third-party session must not trust with the secret; \
+         connector credentials in such sessions wait for the out-of-uid credential broker to \
+         serve connector hosts (Department SaaS Connectors M8). Launch without these \
+         connectors, or in a trusted-local session"
+    )]
+    CredentialedConnectorInThirdPartySession {
+        /// The connector Extensions that declare at least one credential, in
+        /// launch order.
+        connectors: Vec<String>,
+    },
+}
+
+/// Refuse a `third_party_no_store` session that enables a connector declaring
+/// credentials, whatever its tool tiers (`specs/Department-SaaS-Connectors.md`
+/// § "Vault Sealing & OAuth2 Flows", item 3; operator decision F3).
+///
+/// Every connector credential is brokered (decision G), and the broker
+/// decision F chose runs beside the launcher under the launcher's uid. A
+/// session under a third-party grant must not have its credentials held at
+/// that uid, so until the out-of-uid broker serves connector hosts (M8) such
+/// a session cannot be given a connector credential at all: today's launch
+/// would put the secret into the sandbox in cleartext, and a brokered launch
+/// would trust the wrong process with it. Both launch paths call this before
+/// anything is translated, materialized or injected. Connectors without
+/// credentials, non-connector Extensions, and every connector in a
+/// trusted-local session are allowed.
+pub fn refuse_credentialed_connectors_in_third_party_session<'m>(
+    manifests: impl IntoIterator<Item = (&'m str, &'m ExtraManifest)>,
+    grant: ThirdPartyGrantPresence,
+) -> Result<(), GatewayLaunchError> {
+    if grant == ThirdPartyGrantPresence::Absent {
+        return Ok(());
+    }
+    let mut connectors: Vec<String> = Vec::new();
+    for (name, manifest) in manifests {
+        if manifest.connector_policy.is_some()
+            && !manifest.credentials.is_empty()
+            && !connectors.iter().any(|known| known == name)
+        {
+            connectors.push(name.to_string());
+        }
+    }
+    if connectors.is_empty() {
+        return Ok(());
+    }
+    Err(GatewayLaunchError::CredentialedConnectorInThirdPartySession { connectors })
 }
 
 /// Refuse a launch whose connectors declare `shield_patterns` when its LLM
@@ -194,6 +261,32 @@ pub fn refuse_shield_patterns_without_a_shielding_proxy<'m>(
     })
 }
 
+/// How a launch path delivers a connector's credentials to the session
+/// (operator decisions C and G).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnectorCredentialDelivery {
+    /// The session's egress broker holds the secrets; the sandbox is given
+    /// only `ah_broker_ref:<svc>:<cred>` (decision G). The local launch on
+    /// Linux and macOS, and the REST server's task launch, which hands its
+    /// connectors to that launch.
+    Brokered,
+    /// The secret would be materialized in the sandbox: a launch path with no
+    /// broker. Decision C refuses a write-gated connector's credential here.
+    Cleartext,
+}
+
+/// The broker placeholder a connector's `credential` is materialized as in
+/// the sandbox: `ah_broker_ref:<service>:<name>`, `<service>` being the vault
+/// service the credential declares (operator decision H). `None` for a
+/// credential that declares no service or whose names are not placeholder
+/// components, which manifest validation refuses for a connector.
+pub fn connector_credential_placeholder(credential: &crate::schema::Credential) -> Option<String> {
+    ah_domain_types::egress_host::broker_placeholder(
+        credential.service.as_deref()?,
+        &credential.name,
+    )
+}
+
 /// Whether `manifest` is a connector with at least one write-gated tool.
 fn has_write_gated_tools(manifest: &ExtraManifest) -> bool {
     manifest
@@ -229,21 +322,27 @@ pub fn require_session_for_write_gated<'m>(
 
 /// Refuse a launch that would put a write-gated connector's credential into
 /// the sandbox in cleartext (`specs/Department-SaaS-Connectors.md` §"The
-/// interceptor", "Write-gated connectors with credentials are refused").
+/// interceptor", "Write-gated connectors with credentials"; operator decision
+/// C).
 ///
-/// Until credential brokering exists (the milestone plan's M7), every
-/// `[[credentials]]` entry a launched Extension declares is resolved to its
-/// secret and handed to the sandbox (an environment variable, a file or a
-/// keychain entry). For a connector with `write_gated_tools` that would make
-/// the write gate decorative: the agent's MCP route goes through the gateway,
-/// but any process in the sandbox could read the secret and call the SaaS API
-/// itself. So such a connector is refused outright, on both launch paths,
-/// before anything is translated or materialized. A connector with only
-/// read-only and forbidden tools, or with write-gated tools and no declared
-/// credential, launches as before.
+/// A credential in the sandbox in cleartext would make the write gate
+/// decorative: the agent's MCP route goes through the gateway, but any process
+/// in the sandbox could read the secret and call the SaaS API itself. Every
+/// connector credential is brokered (decision G), so on a `delivery` of
+/// [`ConnectorCredentialDelivery::Brokered`] the sandbox holds only the
+/// placeholder and nothing is refused: decision C lifted with M7d. A launch
+/// path that would still materialize the secret
+/// ([`ConnectorCredentialDelivery::Cleartext`]) refuses such a connector
+/// outright, before anything is translated or materialized. A connector with
+/// only read-only and forbidden tools, or with write-gated tools and no
+/// declared credential, launches either way.
 pub fn refuse_cleartext_write_gated_credentials<'m>(
     manifests: impl IntoIterator<Item = (&'m str, &'m ExtraManifest)>,
+    delivery: ConnectorCredentialDelivery,
 ) -> Result<(), GatewayLaunchError> {
+    if delivery == ConnectorCredentialDelivery::Brokered {
+        return Ok(());
+    }
     for (name, manifest) in manifests {
         if !has_write_gated_tools(manifest) {
             continue;
@@ -570,15 +669,26 @@ mod tests {
     /// `STRIPE_FINANCE_TOML` with a declared credential.
     fn with_credential(manifest: &str) -> String {
         format!(
-            "{manifest}\n[[credentials]]\nname = \"stripe-api-key\"\nkind = \"api_key\"\ninject_as = {{ env = \"STRIPE_API_KEY\" }}\n"
+            "{manifest}\n[[credentials]]\nname = \"stripe-api-key\"\nservice = \"stripe\"\nkind = \"api_key\"\ninject_as = {{ env = \"STRIPE_API_KEY\" }}\n"
         )
     }
 
+    /// Operator decision C as M7d leaves it: a write-gated connector's
+    /// credential is refused only where it would reach the sandbox in
+    /// cleartext; brokered (every connector credential, decision G) it
+    /// launches, and its placeholder names the declared service.
     #[test]
     fn a_write_gated_connector_with_a_credential_is_refused_until_brokering_exists() {
         use crate::test_support::MERCURY_TREASURY_TOML;
+        use ConnectorCredentialDelivery::{Brokered, Cleartext};
         let gated: ExtraManifest = toml::from_str(&with_credential(STRIPE_FINANCE_TOML)).unwrap();
-        let err = refuse_cleartext_write_gated_credentials([("stripe-finance", &gated)])
+        refuse_cleartext_write_gated_credentials([("stripe-finance", &gated)], Brokered)
+            .expect("a brokered write-gated connector launches (decision C lifted)");
+        assert_eq!(
+            connector_credential_placeholder(&gated.credentials[0]).as_deref(),
+            Some("ah_broker_ref:stripe:stripe-api-key")
+        );
+        let err = refuse_cleartext_write_gated_credentials([("stripe-finance", &gated)], Cleartext)
             .expect_err("a write-gated connector with a cleartext credential");
         assert_eq!(
             err,
@@ -590,26 +700,75 @@ mod tests {
         let message = err.to_string();
         assert!(message.contains("stripe-finance"), "{message}");
         assert!(message.contains("cleartext"), "{message}");
-        assert!(message.contains("M7"), "{message}");
+        assert!(message.contains("M7d"), "{message}");
 
         // Without a credential, or without write-gated tools, it launches.
         let no_credential: ExtraManifest = toml::from_str(STRIPE_FINANCE_TOML).unwrap();
         let read_only: ExtraManifest =
             toml::from_str(&with_credential(MERCURY_TREASURY_TOML)).unwrap();
-        refuse_cleartext_write_gated_credentials([
-            ("stripe-finance", &no_credential),
-            ("mercury-brex-treasury", &read_only),
-        ])
+        refuse_cleartext_write_gated_credentials(
+            [
+                ("stripe-finance", &no_credential),
+                ("mercury-brex-treasury", &read_only),
+            ],
+            Cleartext,
+        )
         .expect("nothing to refuse");
 
         // One refused connector refuses the whole launch, wherever it sits.
         assert!(
-            refuse_cleartext_write_gated_credentials([
-                ("mercury-brex-treasury", &read_only),
-                ("stripe-finance", &gated),
-            ])
+            refuse_cleartext_write_gated_credentials(
+                [
+                    ("mercury-brex-treasury", &read_only),
+                    ("stripe-finance", &gated),
+                ],
+                Cleartext,
+            )
             .is_err()
         );
+    }
+
+    /// Operator decision F3: under a third-party grant every connector that
+    /// declares a credential is refused, read-only or write-gated, all named;
+    /// a connector without one, and any connector without the grant, is not.
+    #[test]
+    fn a_credentialed_connector_is_refused_in_a_third_party_session() {
+        use crate::test_support::MERCURY_TREASURY_TOML;
+        let gated: ExtraManifest = toml::from_str(&with_credential(STRIPE_FINANCE_TOML)).unwrap();
+        let read_only: ExtraManifest =
+            toml::from_str(&with_credential(MERCURY_TREASURY_TOML)).unwrap();
+        let bare: ExtraManifest = toml::from_str(STRIPE_FINANCE_TOML).unwrap();
+        let set = [
+            ("mercury-brex-treasury", &read_only),
+            ("stripe-plain", &bare),
+            ("stripe-finance", &gated),
+        ];
+        let err = refuse_credentialed_connectors_in_third_party_session(
+            set,
+            ThirdPartyGrantPresence::Present,
+        )
+        .expect_err("credentialed connectors under a grant");
+        assert_eq!(
+            err,
+            GatewayLaunchError::CredentialedConnectorInThirdPartySession {
+                connectors: vec![
+                    "mercury-brex-treasury".to_string(),
+                    "stripe-finance".to_string()
+                ],
+            }
+        );
+        let message = err.to_string();
+        assert!(
+            message.contains("third_party_no_store") && message.contains("M8"),
+            "{message}"
+        );
+        refuse_credentialed_connectors_in_third_party_session(
+            [("stripe-plain", &bare)],
+            ThirdPartyGrantPresence::Present,
+        )
+        .expect("a connector without credentials launches under a grant");
+        refuse_credentialed_connectors_in_third_party_session(set, ThirdPartyGrantPresence::Absent)
+            .expect("a trusted-local session is not refused");
     }
 
     #[test]

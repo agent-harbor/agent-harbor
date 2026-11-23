@@ -1,0 +1,298 @@
+#!/usr/bin/env python3
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+"""The Alpine package runs the snapshot daemon under OpenRC (IS-M6).
+
+Alpine's init system is OpenRC, which does not read the systemd units the
+other native packages ship. The operator decided on 2026-11-20 (Q3/Q11 of the
+install-script draft) that the .apk ships an OpenRC service for
+ah-fs-snapshots-daemon and that the completion step matches the init system
+(milestones/2026-11-19-Install-Script-and-Nix-Route.milestones.org, IS-M6).
+
+These cases build real packages with nfpm from the real packaging/nfpm/*.yaml
+configs, expanded the way scripts/build-lightweight-packages.sh expands them
+(the helpers are tests/nfpm_oq_conflict_test.py's), and read each archive
+back:
+
+- the agent-harbor .apk carries
+  /etc/init.d/ah-fs-snapshots-daemon, mode 0755, starting with the
+  openrc-run shebang and byte-equal to packaging/openrc/ah-fs-snapshots-daemon;
+- their .deb, .rpm and Arch packages do not, and still carry the systemd
+  socket (the vacuity guard: the reader does see service files);
+- agent-harbor-fs, which carries no snapshot daemon, gets no init script.
+
+The init script itself must parse under `sh -n` and must give the daemon the
+rendezvous the systemd socket unit gives it: the same socket path, a
+directory of the socket unit's DirectoryMode owned by root and the
+SocketGroup. The values are read from packaging/systemd/, so the two cannot
+drift apart unnoticed. The package's postinstall, run against a stand-in
+init-script path, must print the OpenRC steps install/install.sh prints on
+Alpine, and only the systemd step when the systemd units are what is
+installed. Every script that expands the nFPM configs must expand
+${OPENRC_DIR}, or its package builds would fail on the unexpanded source.
+
+With AH_OPENRC_CONTAINER_TEST=1 and docker reachable, the init script is
+also loaded by the real openrc-run in an alpine container this test creates
+and removes by its ID: `describe` and the dependency resolution must work,
+and a start with a stand-in daemon must create the socket directory with the
+socket unit's mode and group.
+
+Mock justification: the payload binaries are the stand-ins of
+tests/nfpm_oq_conflict_test.py; the property under test is which files each
+packager puts in the archive, not what the payloads do. The postinstall runs
+with its existing test seams (AH_PACKAGE_SOURCE_ROOT pointing at a missing
+directory, so activation is skipped, and the AH_NFPM_* service-file paths)
+because a real run would modify the host's /etc and /var/lib. The container
+case's stand-in daemon is a shell loop: the real daemon needs root ZFS/Btrfs
+access, and what is checked there is OpenRC's handling of the script.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from nfpm_oq_conflict_test import ROOT, build, expand, run, stage  # noqa: E402
+
+DAEMON_CONFIGS = ("agent-harbor",)
+OTHER_PACKAGERS = ("archlinux", "deb", "rpm")
+INIT_SCRIPT = ROOT / "packaging/openrc/ah-fs-snapshots-daemon"
+INIT_DST = "etc/init.d/ah-fs-snapshots-daemon"
+SOCKET_DST = "usr/lib/systemd/system/ah-fs-snapshots-daemon.socket"
+SHEBANG = "#!/sbin/openrc-run"
+POSTINSTALL = ROOT / "packaging/nfpm/scripts/postinstall.sh"
+# The OpenRC commands install/install.sh prints on Alpine; the postinstall
+# names a placeholder user where install.sh names "$USER".
+OPENRC_STEPS = (
+    "sudo addgroup <user> agent-harbor",
+    "sudo rc-update add ah-fs-snapshots-daemon default",
+    "sudo rc-service ah-fs-snapshots-daemon start",
+)
+SYSTEMD_STEP = "sudo systemctl enable --now ah-fs-snapshots-daemon.socket"
+
+
+def unit_value(unit: Path, key: str) -> str:
+    """The value of `key=` in a systemd unit file (the last assignment wins)."""
+    values = [line.split("=", 1)[1].strip() for line in unit.read_text().splitlines()
+              if line.startswith(f"{key}=")]
+    if not values:
+        raise AssertionError(f"{unit} sets no {key}=")
+    return values[-1]
+
+
+def listing(packager: str, package: Path) -> dict[str, str]:
+    """Each file path in the package (no leading ./ or /) mapped to its mode string."""
+    if packager == "deb":
+        lines = run("dpkg-deb", "-c", str(package)).splitlines()
+        return {line.split()[-1].lstrip("./"): line.split()[0] for line in lines}
+    if packager == "rpm":
+        lines = run("rpm", "-qp", "--qf", "[%{FILEMODES:perms} %{FILENAMES}\n]", str(package)).splitlines()
+        return {line.split()[1].lstrip("/"): line.split()[0] for line in lines if line.strip()}
+    lines = run("bsdtar", "-tvf", str(package)).splitlines()
+    return {line.split()[-1].lstrip("./"): line.split()[0] for line in lines}
+
+
+class OpenRcServicePackagingTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        for tool in ("nfpm", "bsdtar", "dpkg-deb", "rpm"):
+            if not shutil.which(tool):
+                raise AssertionError(f"{tool} is not on PATH: run inside the dev shell")
+        cls.work = Path(tempfile.mkdtemp(prefix="nfpm-openrc-service-"))
+        cls.variables = stage(cls.work / "stage")
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        shutil.rmtree(cls.work, ignore_errors=True)
+
+    def package(self, name: str, packager: str) -> Path:
+        text = expand((ROOT / f"packaging/nfpm/{name}.yaml").read_text(), self.variables)
+        return build(text, packager, self.work / name / packager)
+
+    def test_only_the_apk_of_the_daemon_packages_carries_the_init_script(self) -> None:
+        self.assertTrue(INIT_SCRIPT.is_file(), f"{INIT_SCRIPT} does not exist")
+        for name in DAEMON_CONFIGS:
+            with self.subTest(config=name, packager="apk"):
+                apk = self.package(name, "apk")
+                files = listing("apk", apk)
+                self.assertEqual(files.get(INIT_DST), "-rwxr-xr-x", f"{INIT_DST} in {sorted(files)}")
+                body = run("bsdtar", "-xOf", str(apk), INIT_DST)
+                self.assertEqual(body.splitlines()[0], SHEBANG)
+                self.assertEqual(body, INIT_SCRIPT.read_text())
+            for packager in OTHER_PACKAGERS:
+                with self.subTest(config=name, packager=packager):
+                    files = listing(packager, self.package(name, packager))
+                    self.assertIn(SOCKET_DST, files, "vacuity guard: the reader sees the systemd socket")
+                    self.assertNotIn(INIT_DST, files)
+
+    def test_the_package_without_the_daemon_carries_no_init_script(self) -> None:
+        files = listing("apk", self.package("agent-harbor-fs", "apk"))
+        self.assertIn("usr/bin/agentharborfs-fuse", files, "vacuity guard: the listing is read")
+        self.assertNotIn(INIT_DST, files)
+
+    def test_the_init_script_parses_and_matches_the_systemd_rendezvous(self) -> None:
+        subprocess.run(["sh", "-n", str(INIT_SCRIPT)], check=True)
+        text = INIT_SCRIPT.read_text()
+        self.assertEqual(text.splitlines()[0], SHEBANG)
+        self.assertTrue(os.access(INIT_SCRIPT, os.X_OK), "the repository copy is executable")
+        socket_unit = ROOT / "packaging/systemd/ah-fs-snapshots-daemon.socket"
+        service_unit = ROOT / "packaging/systemd/ah-fs-snapshots-daemon.service"
+        socket_path = unit_value(socket_unit, "ListenStream")
+        self.assertIn(f"--socket-path {socket_path}", unit_value(service_unit, "ExecStart"))
+        socket_dir = str(Path(socket_path).parent)
+        self.assertIn(f'socket_dir="{socket_dir}"', text)
+        self.assertIn("--socket-path ${socket_dir}/" + Path(socket_path).name + " ", text)
+        self.assertIn('command="/usr/bin/ah-fs-snapshots-daemon"', text)
+        self.assertIn('supervisor="supervise-daemon"', text)
+        mode = unit_value(socket_unit, "DirectoryMode")
+        owner = f"{unit_value(socket_unit, 'SocketUser')}:{unit_value(socket_unit, 'SocketGroup')}"
+        self.assertRegex(text, rf'checkpath --directory --mode {mode} --owner {owner} "\$\{{socket_dir\}}"')
+        depend = re.search(r"^depend\(\) \{\n(.*?)^\}", text, re.S | re.M)
+        self.assertIsNotNone(depend, "the script defines depend()")
+        self.assertIn("need localmount", depend.group(1))
+
+    def run_postinstall(self, **service_files: Path) -> str:
+        environment = {
+            "PATH": os.environ["PATH"],
+            "AH_PACKAGE_SOURCE_ROOT": str(self.work / "no-package-source"),
+            "AH_ACTIVATION_STORE": str(self.work / "store"),
+            "AH_NFPM_SYSTEMD_RUNTIME_DIR": str(service_files.get("systemd_runtime", self.work / "absent")),
+            "AH_NFPM_SYSTEMD_SERVICE_FILE": str(service_files.get("systemd_service", self.work / "absent")),
+            "AH_NFPM_OPENRC_SERVICE_FILE": str(service_files.get("openrc_service", self.work / "absent")),
+        }
+        result = subprocess.run(["sh", str(POSTINSTALL)], env=environment, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result.stdout
+
+    def test_postinstall_prints_the_step_for_the_installed_init_system(self) -> None:
+        openrc_service = self.work / "init.d" / "ah-fs-snapshots-daemon"
+        openrc_service.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy(INIT_SCRIPT, openrc_service)
+        out = self.run_postinstall(openrc_service=openrc_service)
+        for step in OPENRC_STEPS:
+            self.assertIn(step, out)
+        self.assertNotIn("systemctl", out)
+        self.assertNotIn("gpasswd", out)
+
+        systemd_runtime = self.work / "run-systemd"
+        systemd_runtime.mkdir(exist_ok=True)
+        out = self.run_postinstall(systemd_runtime=systemd_runtime,
+                                   systemd_service=ROOT / "packaging/systemd/ah-fs-snapshots-daemon.service")
+        self.assertIn(SYSTEMD_STEP, out, "vacuity guard: the systemd branch still prints")
+        self.assertNotIn("rc-update", out)
+        self.assertNotIn("rc-service", out)
+
+        out = self.run_postinstall()
+        self.assertNotIn("rc-update", out, "no init script installed, no OpenRC step")
+
+    def test_preremove_takes_the_service_down_only_on_final_removal(self) -> None:
+        # Fake rc-service and rc-update record their arguments: the real ones
+        # would change the host's runlevels.
+        fake_bin = self.work / "fake-openrc-bin"
+        fake_bin.mkdir(exist_ok=True)
+        calls = self.work / "openrc-calls.log"
+        for tool in ("rc-service", "rc-update"):
+            path = fake_bin / tool
+            path.write_text(f'#!/bin/sh\nprintf "{tool} %s\\n" "$*" >> "$OPENRC_CALLS"\n')
+            path.chmod(0o755)
+        openrc_service = self.work / "preremove-init.d" / "ah-fs-snapshots-daemon"
+        openrc_service.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy(INIT_SCRIPT, openrc_service)
+
+        def preremove(service_file: Path, *arguments: str) -> list[str]:
+            calls.write_text("")
+            environment = {
+                "PATH": f"{fake_bin}:{os.environ['PATH']}",
+                "OPENRC_CALLS": str(calls),
+                "AH_NFPM_SYSTEMD_RUNTIME_DIR": str(self.work / "absent"),
+                "AH_NFPM_OPENRC_SERVICE_FILE": str(service_file),
+                # No uninstalling user: the login-item cleanup touches nothing.
+                "AH_UNINSTALL_HOME": str(self.work / "absent-home"),
+            }
+            result = subprocess.run(["sh", str(ROOT / "packaging/nfpm/scripts/preremove.sh"), *arguments],
+                                    env=environment, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return calls.read_text().splitlines()
+
+        # apk passes the package version to .pre-deinstall.
+        self.assertEqual(preremove(openrc_service, "0.6.17-r1"),
+                         ["rc-service ah-fs-snapshots-daemon stop",
+                          "rc-update --all del ah-fs-snapshots-daemon"])
+        for upgrade in ("upgrade", "1"):
+            self.assertEqual(preremove(openrc_service, upgrade), [], upgrade)
+        self.assertEqual(preremove(self.work / "absent", "0.6.17-r1"), [], "no init script, no OpenRC call")
+
+    def test_every_config_expander_expands_openrc_dir(self) -> None:
+        expanders = [ROOT / "scripts/build-lightweight-packages.sh",
+                     *sorted((ROOT / "tests/native-linux-package-upgrade").glob("*.sh"))]
+        checked = 0
+        for script in expanders:
+            text = script.read_text()
+            if "s|\\${SYSTEMD_DIR}|" in text:
+                checked += 1
+                with self.subTest(script=str(script.relative_to(ROOT))):
+                    self.assertTrue("s|\\${OPENRC_DIR}|" in text, "expands ${SYSTEMD_DIR} but not ${OPENRC_DIR}")
+        self.assertGreater(checked, 1, "vacuity guard: the expanders were found")
+        self.assertIn("OPENRC_DIR", self.variables, "tests/nfpm_oq_conflict_test.py stages OPENRC_DIR")
+
+
+@unittest.skipUnless(os.environ.get("AH_OPENRC_CONTAINER_TEST") == "1",
+                     "set AH_OPENRC_CONTAINER_TEST=1 to load the script with openrc-run in an alpine container")
+class OpenRcServiceContainerTest(unittest.TestCase):
+    IMAGE = "alpine:3.19"
+
+    def test_openrc_loads_and_starts_the_script(self) -> None:
+        if not shutil.which("docker"):
+            raise AssertionError("docker is not on PATH")
+        script = r"""
+set -eu
+apk add --quiet --no-progress openrc
+addgroup -S agent-harbor
+install -m 0755 /src/ah-fs-snapshots-daemon /etc/init.d/ah-fs-snapshots-daemon
+# Stands in for the daemon's socket with a file at --socket-path's value.
+printf '#!/bin/sh\n: > "$2"\nexec sleep 300\n' > /usr/bin/ah-fs-snapshots-daemon
+chmod 0755 /usr/bin/ah-fs-snapshots-daemon
+# A container is not booted by OpenRC; this marker lets rc-service run.
+mkdir -p /run/openrc && touch /run/openrc/softlevel
+sh -n /etc/init.d/ah-fs-snapshots-daemon
+/etc/init.d/ah-fs-snapshots-daemon describe
+rc-update add ah-fs-snapshots-daemon default
+rc-update -u
+rc-service ah-fs-snapshots-daemon start
+rc-service ah-fs-snapshots-daemon status
+stat -c 'dir %a %U:%G' /run/agentharborfsd
+sleep 1
+test -e /run/agentharborfsd/ah-fs-snapshots-daemon
+rc-service ah-fs-snapshots-daemon stop
+test ! -e /run/agentharborfsd/ah-fs-snapshots-daemon
+# What packaging/nfpm/scripts/preremove.sh runs on removal. It exits 1 for
+# each runlevel the service is not in, which the hook ignores; what matters
+# is that no runlevel keeps the link.
+rc-update --all del ah-fs-snapshots-daemon || true
+test ! -e /etc/runlevels/default/ah-fs-snapshots-daemon
+echo openrc-container-ok
+"""
+        created = subprocess.run(
+            ["docker", "create", "-v", f"{INIT_SCRIPT.parent}:/src:ro", self.IMAGE, "sh", "-c", script],
+            capture_output=True, text=True, check=True)
+        container = created.stdout.strip()
+        try:
+            result = subprocess.run(["docker", "start", "-a", container], capture_output=True, text=True)
+            output = result.stdout + result.stderr
+            self.assertEqual(result.returncode, 0, output)
+            self.assertIn("dir 750 root:agent-harbor", output)
+            self.assertIn("openrc-container-ok", output)
+        finally:
+            subprocess.run(["docker", "rm", "-f", container], capture_output=True, check=False)
+
+
+if __name__ == "__main__":
+    unittest.main()

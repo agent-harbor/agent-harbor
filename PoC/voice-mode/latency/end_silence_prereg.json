@@ -1,0 +1,1532 @@
+{
+ "schema": "voice-poc.latency.end-silence-prereg.v1",
+ "milestone": "VUC-R2: End of input (Voice-Read-Back.md, Q-B8); verification vuc_r2_end_silence_sweep",
+ "registered": "2026-11-22, before the run (committed before any bench run of end_silence_bench.py)",
+ "rule": {
+  "source": "specs/Voice-Read-Back.md, \"When the Read-Back Comes\"",
+  "text": "The end of input is the activation mode's end (the surface's explicit end: key release, a button, a spoken \"done\") or a silence of end_silence_ms, whichever comes first. The corpora have no explicit end, so the silence half is measured."
+ },
+ "values_ms": [
+  1000,
+  1250,
+  1500,
+  1750,
+  2000,
+  2500,
+  3000
+ ],
+ "threshold": {
+  "text": "end_silence_ms is the smallest value in 1000-3000 ms with at most 1 early read-back over the 44 pauses of the turn corpus. The dictation corpus's counts are reported beside it; they do not change the pick, and the report says so when they disagree.",
+  "max_early": 1,
+  "corpus": "turn",
+  "approved": "2026-11-22 by Zahary Karadjov"
+ },
+ "metrics": {
+  "early_readback": "A labelled mid-input pause at which the conductor's VAD (below) reports a silence of end_silence_ms before the true end of speech, so that the input would have ended there. Counted per pause, independently: a second pause in the same utterance counts too (as VMP-M4 counted false cut-offs). An end inside a gap is attributed to the labelled gap that began last before it. Also reported: ends at say's own short pauses (dictation, 'natural'), ends inside speech, and inputs with at least one early end.",
+  "count_over_repeats": "A value's early read-back count is the largest over its runs (repeats), on each corpus.",
+  "extra_wait": "Wall time from the moment the frame that holds the true end of speech (the end of the last 20 ms window above RMS 300, turn_bench.label) is fed, to the moment the detector reports the end of input (its first VAD pause at or after the true end); median, p10 and p90 over every utterance of every run of a corpus. The same in audio time is exported as wait_audio.",
+  "dictation_disagreement": "The dictation corpus disagrees with the pick when, at the picked value, its early read-backs over its pauses exceed the rate the rule allows on the turn corpus (1/44). The smallest value at which it would be within that rate is reported (or none)."
+ },
+ "vad": {
+  "what": "The conductor's TurnDetector (PoC/voice-mode/conductor/turns.py) in mode 'off', Smart Turn not loaded: pipecat's SileroVADAnalyzer with VADParams(stop_secs=end_silence_ms/1000, start_secs=0.2) and the default confidence and min_volume. In mode 'off' each VAD pause is a turn end. One detector per value, all fed the same frames.",
+  "feeding": "Real time, 20 ms frames of 16 kHz mono 16-bit PCM, 0.5 s of silence before each utterance, silence after it until every detector has ended (and 0.3 s more), at most the largest value + 1.5 s after the clip.",
+  "why_not_energy": "The conductor ends turns on Silero's speech probability, not on energy; a raw RMS threshold would count say's quiet consonants as silence."
+ },
+ "runs": {
+  "repeats": 2,
+  "host": "m1-mini, under its everyday load (decided 2026-11-04 by Zahary Karadjov), with the operator's load guard: pause while the 1-minute load is above 16, memory pressure is critical, or warning with less than 20 % free, or swap grew more than 1 GB since the first check",
+  "discarded": "only a run that fails outright; each run records m1-mini's load and memory pressure before and after and at every guard check"
+ },
+ "turn_corpus": {
+  "source": "turn_bench.UTTERANCES (VMP-M4): 50 utterances, 44 mid-sentence pauses of 300/500/800/1200 ms (11 each)",
+  "voice": "Samantha",
+  "say_args": [
+   "say",
+   "-v",
+   "Samantha",
+   "-o",
+   "<file>",
+   "--data-format=LEI16@16000",
+   "<text with [[slnc N]]>"
+  ],
+  "reference_export": "results/2026-11-05-m1-mini-turn-end.json",
+  "match": "The regenerated WAVs are compared with the reference export's sha256 per utterance; where a hash differs (another macOS speech build), its labels (true end, pause lengths) are compared instead and the differences reported.",
+  "sha256": {
+   "h300a": "3cd08d906e5dcc7df928cc0b1a2109d4137af4600c0c48d83f7bb22b72f81682",
+   "h300b": "94891bc9e954a610797e997dd2a0fe30e76fe6deed5c6c746f3c34f088e64bd3",
+   "h300c": "972f3922619afa02905e11bbcd9fbe80a3f248a25e5d2aff33b73887aa7e9a61",
+   "h300d": "ce5771bd2cad0847300cbb6d61c6d8130b27e5288313771a817746c7e612d895",
+   "h300e": "5f7d2a451ba27a8cd8212b99f5e13031302bfb393a146248e2578532f6666260",
+   "h300f": "3908993615857ce9282a6cbeaad259d42d96c2499ead32c2527f138c393b971f",
+   "h500a": "2ba35bf5f01d3aa1e1310b281f7c346b6cd3bbe1e998c94da2a98a3ba2209a12",
+   "h500b": "745cff9c75795e4b4d36eb0ad390da6ed60e8ab9c8cf0550c3c9f9baeaa66e49",
+   "h500c": "bd4badc7d0825a6c8e2e46cf3cf987ea6ef2a9feaef24de50581e084c9e877bf",
+   "h500d": "ae347160ee7c2a5b290d854bfdadf4e90d67a93d9f285129694d770437fd9ef6",
+   "h500e": "ea7cdcfba720c8803acd7f490ca939e7290b57062f2129f6a5909ad213bc1479",
+   "h500f": "e2b83d024c7596c2b6942ff54e9b60126f30632b6f78e0bebd8390c49aa0a7f5",
+   "h800a": "a68182cc8726084018c319c986557edf4eaa67ad12e7b3f431e915f3429082cf",
+   "h800b": "a3c5443773405bd467044c0b2fd2d34b593f338933ee6b5745ee403b243c8be7",
+   "h800c": "d468a633fd9b0a63c8a10f5a4a48999f82546bd51243cc9959ca8211d90bc58a",
+   "h800d": "5df62db787ac16ad9d7ec3f004725c77f0868c5c9a4d2b86dd6360377a17f04b",
+   "h800e": "9d0b6b720c3d4f79d3f1b4df1982aca30c4178d3a2b92f9fdc46436760b7c925",
+   "h800f": "b0d1450af74a809d2f7bddce69c1913fefbd4d05b19e1d7ded60e7e1c9e64023",
+   "h1200a": "a49cc0ab9603ab993876a9b75b32862eb69529c966906f421c35c84a768d22e1",
+   "h1200b": "2a6b803f75de445fb0131652f25b8c3ebff2867616a56bde64977a5db9c83d2f",
+   "h1200c": "b04958523f553965b0af23a088148b02ac7930f1ca20071121bf937048b73f7b",
+   "h1200d": "2098dea6afc9536150e62f4c8acb591db5301999e74d8cbd1d6feec7da42416e",
+   "h1200e": "8fb5501244d97454453ae0fbfd48cd69a67020c4a13d8e5d2e2cf4c33b780b26",
+   "h1200f": "767510a1d8a9fcd13de21f2e8c4e326f1d54059edf1648bbf60afb3f21a7a4a6",
+   "c300a": "7dbaff7fd23417947ef98c411544686b3644ec9f070549451b1c93b760ac4a90",
+   "c300b": "3ae73043531ace1fcdaf1236baa343640f1d1c1078d046c50ae76c62354d60c9",
+   "c300c": "6c9ca626d1a9f3c554c83f2bcb2d78b4ab04c24a8f23ec221686e8e7fe06b54f",
+   "c500a": "07a46fafe8b4ca1c2f84d1bd6a42e6078bb930fff926d47b43508a356b0b551d",
+   "c500b": "a86e7d6a2119369943dc297626e181d5d5d926e51707bcee359462c899612a0b",
+   "c500c": "d819ce3ef0f08cd913bd00e4b5f5d3efa41b178761ebbb4a4626c070c3d9100e",
+   "c800a": "12cb87cd7092f9c20077e63ecea08cacd7239e377f9b1e3488ea612ccf902652",
+   "c800b": "a59c124571a93626e3ff7f5e57a2ec6f9fd2536d1840b60eda029a440d4062d3",
+   "c800c": "42de601992ff393e7de0ac2b0f930527853ff8a9c69a9a3c06780eeb835c3b65",
+   "c1200a": "e45ee351cbf22c950cc2feba4c7a436488293500a0d3379582c3f9d40b54945c",
+   "c1200b": "7af246152ea44a0c73fd2daff30a19fe482b11b128991cc257e9194e7fa13285",
+   "c1200c": "8b9ec2a4bd32f94af0437c11a0322d8b76a4539829678576fe748d2a4d2a503b",
+   "t500-800": "58452b47643f78b8f7ec5454183255b92b191077407cc7e1317e05a5e8090a5d",
+   "t300-1200": "64d34a6f7c89709c4547492119c0a89bc3383845fc43602ea6e9e040d3234f5f",
+   "t800-500": "4f19485fb338ed407c8bfc9ae7ac7216eb8c733e46dc27ed5a83f13a06a3d50f",
+   "t1200-300": "b8adf5d4e7f02a482e7c6224d431939aa6aaa393e5c12c1ab2b60572d3eb1b48",
+   "n1": "80f1265488284d159a7b3e2d0b9c928e95f5f5d39d15c339ab3d4696d650c90d",
+   "n2": "beed97048c8681e0c0db37ab7431868b0713e03e0ba391187ea9c082fbcd77fe",
+   "n3": "da16731c7294a7ad997396d3927a216eb3a994903cf75c7454215f80f9d10e53",
+   "n4": "6caaeeb123fe5b30d872b3fd922bb1c1073f1b300a243f6b606d4455b6616dc6",
+   "n5": "82b4fc227132b4aab42759f39e2c2782dbcfccc0250dadcc1a9e214995159d1b",
+   "n6": "2f5a5d2b048d5f41bdf79280d990b790d1affa841e18dd8c0585d63a81ce1b84",
+   "n7": "14200e5db1cb705ec771af7b9768927f30271f61e21c122451ca4d16b4358a43",
+   "n8": "cd9b4043602bf58cc8317cdd584b8505428ade1c8886421c5b542c0ea1327c7d",
+   "n9": "93bd9b9d22b43fc5316fbc244723a60820c9b1573141046d75bab43b7fb5b5b8",
+   "n10": "c337d4521ed824d5602a6ae94022907674851510c52a2e483dc135b840424542"
+  },
+  "reference_labels": {
+   "h300a": {
+    "true_end": 3.32,
+    "pause_secs": [
+     0.3
+    ]
+   },
+   "h300b": {
+    "true_end": 3.42,
+    "pause_secs": [
+     0.32
+    ]
+   },
+   "h300c": {
+    "true_end": 3.2,
+    "pause_secs": [
+     0.3
+    ]
+   },
+   "h300d": {
+    "true_end": 3.36,
+    "pause_secs": [
+     0.36
+    ]
+   },
+   "h300e": {
+    "true_end": 3.64,
+    "pause_secs": [
+     0.3
+    ]
+   },
+   "h300f": {
+    "true_end": 3.52,
+    "pause_secs": [
+     0.36
+    ]
+   },
+   "h500a": {
+    "true_end": 3.2,
+    "pause_secs": [
+     0.5
+    ]
+   },
+   "h500b": {
+    "true_end": 3.24,
+    "pause_secs": [
+     0.48
+    ]
+   },
+   "h500c": {
+    "true_end": 3.46,
+    "pause_secs": [
+     0.52
+    ]
+   },
+   "h500d": {
+    "true_end": 3.42,
+    "pause_secs": [
+     0.5
+    ]
+   },
+   "h500e": {
+    "true_end": 3.7,
+    "pause_secs": [
+     0.54
+    ]
+   },
+   "h500f": {
+    "true_end": 3.58,
+    "pause_secs": [
+     0.48
+    ]
+   },
+   "h800a": {
+    "true_end": 3.54,
+    "pause_secs": [
+     0.78
+    ]
+   },
+   "h800b": {
+    "true_end": 3.28,
+    "pause_secs": [
+     0.8
+    ]
+   },
+   "h800c": {
+    "true_end": 3.96,
+    "pause_secs": [
+     0.78
+    ]
+   },
+   "h800d": {
+    "true_end": 3.76,
+    "pause_secs": [
+     0.8
+    ]
+   },
+   "h800e": {
+    "true_end": 3.78,
+    "pause_secs": [
+     0.78
+    ]
+   },
+   "h800f": {
+    "true_end": 3.48,
+    "pause_secs": [
+     0.8
+    ]
+   },
+   "h1200a": {
+    "true_end": 3.84,
+    "pause_secs": [
+     1.2
+    ]
+   },
+   "h1200b": {
+    "true_end": 3.68,
+    "pause_secs": [
+     1.18
+    ]
+   },
+   "h1200c": {
+    "true_end": 3.88,
+    "pause_secs": [
+     1.2
+    ]
+   },
+   "h1200d": {
+    "true_end": 3.8,
+    "pause_secs": [
+     1.2
+    ]
+   },
+   "h1200e": {
+    "true_end": 3.88,
+    "pause_secs": [
+     1.22
+    ]
+   },
+   "h1200f": {
+    "true_end": 4.38,
+    "pause_secs": [
+     1.28
+    ]
+   },
+   "c300a": {
+    "true_end": 3.34,
+    "pause_secs": [
+     0.32
+    ]
+   },
+   "c300b": {
+    "true_end": 2.82,
+    "pause_secs": [
+     0.38
+    ]
+   },
+   "c300c": {
+    "true_end": 3.36,
+    "pause_secs": [
+     0.3
+    ]
+   },
+   "c500a": {
+    "true_end": 2.96,
+    "pause_secs": [
+     0.5
+    ]
+   },
+   "c500b": {
+    "true_end": 2.28,
+    "pause_secs": [
+     0.6
+    ]
+   },
+   "c500c": {
+    "true_end": 3.08,
+    "pause_secs": [
+     0.54
+    ]
+   },
+   "c800a": {
+    "true_end": 3.0,
+    "pause_secs": [
+     0.92
+    ]
+   },
+   "c800b": {
+    "true_end": 3.14,
+    "pause_secs": [
+     0.82
+    ]
+   },
+   "c800c": {
+    "true_end": 2.9,
+    "pause_secs": [
+     0.82
+    ]
+   },
+   "c1200a": {
+    "true_end": 3.38,
+    "pause_secs": [
+     1.24
+    ]
+   },
+   "c1200b": {
+    "true_end": 3.8,
+    "pause_secs": [
+     1.22
+    ]
+   },
+   "c1200c": {
+    "true_end": 3.46,
+    "pause_secs": [
+     1.22
+    ]
+   },
+   "t500-800": {
+    "true_end": 4.32,
+    "pause_secs": [
+     0.5,
+     0.8
+    ]
+   },
+   "t300-1200": {
+    "true_end": 4.76,
+    "pause_secs": [
+     0.4,
+     1.2
+    ]
+   },
+   "t800-500": {
+    "true_end": 3.88,
+    "pause_secs": [
+     0.78,
+     0.54
+    ]
+   },
+   "t1200-300": {
+    "true_end": 4.94,
+    "pause_secs": [
+     1.28,
+     0.3
+    ]
+   },
+   "n1": {
+    "true_end": 2.22,
+    "pause_secs": []
+   },
+   "n2": {
+    "true_end": 1.26,
+    "pause_secs": []
+   },
+   "n3": {
+    "true_end": 0.74,
+    "pause_secs": []
+   },
+   "n4": {
+    "true_end": 1.64,
+    "pause_secs": []
+   },
+   "n5": {
+    "true_end": 2.02,
+    "pause_secs": []
+   },
+   "n6": {
+    "true_end": 1.38,
+    "pause_secs": []
+   },
+   "n7": {
+    "true_end": 2.3,
+    "pause_secs": []
+   },
+   "n8": {
+    "true_end": 1.78,
+    "pause_secs": []
+   },
+   "n9": {
+    "true_end": 2.34,
+    "pause_secs": []
+   },
+   "n10": {
+    "true_end": 1.48,
+    "pause_secs": []
+   }
+  }
+ },
+ "dictation_corpus": {
+  "source": "40 utterances written for VUC-R2: 20 review feedback (dr..), 20 task specifications (dt..), 18-39 words, 80 thinking pauses inserted with [[slnc N]] ({N} in the text), 16 each of 1000/1500/2000/2500/3000 ms assigned in cyclic order over the utterances; 67 mid-sentence, 13 at a sentence boundary. after_word: the number of words before the pause.",
+  "voice": "Samantha",
+  "say_args": [
+   "say",
+   "-v",
+   "Samantha",
+   "-o",
+   "<file>",
+   "--data-format=LEI16@16000",
+   "<text with [[slnc N]]>"
+  ],
+  "labelling": "Quiet gaps of at least 0.15 s inside the speech (20 ms windows, RMS 300); those of at least 0.9 s are the inserted pauses and must match them one for one, each within ms - 0.06 s .. ms + 0.8 s (a sentence's own pause adds to a pause at a boundary); shorter gaps are say's own ('natural') pauses.",
+  "frozen": "The WAVs are generated once on m1-mini (make-corpus --freeze), their sha256 written here and committed before the run; the run refuses WAVs that differ.",
+  "utterances": [
+   {
+    "id": "dr01",
+    "kind": "review",
+    "text": "The retry loop in the uploader looks fine, but I think the {1000} backoff should be capped at thirty seconds. Also please add a test for the case where the {1500} server returns a malformed header.",
+    "pauses": [
+     {
+      "ms": 1000,
+      "after_word": 12,
+      "after": "the",
+      "position": "mid-sentence",
+      "start": 3.34,
+      "secs": 1.0
+     },
+     {
+      "ms": 1500,
+      "after_word": 29,
+      "after": "the",
+      "position": "mid-sentence",
+      "start": 9.18,
+      "secs": 1.52
+     }
+    ],
+    "words": 34,
+    "secs": 12.632,
+    "true_end": 12.6,
+    "natural_pauses": 2
+   },
+   {
+    "id": "dr02",
+    "kind": "review",
+    "text": "I don't like that the config parser silently ignores unknown keys. Make it {2000} report them as warnings with the file name and the line number.",
+    "pauses": [
+     {
+      "ms": 2000,
+      "after_word": 13,
+      "after": "it",
+      "position": "mid-sentence",
+      "start": 4.3,
+      "secs": 2.06
+     }
+    ],
+    "words": 25,
+    "secs": 9.238,
+    "true_end": 9.2,
+    "natural_pauses": 1
+   },
+   {
+    "id": "dr03",
+    "kind": "review",
+    "text": "This change to the scheduler is mostly good. {2500} The part I am not sure about is the {3000} priority inversion when two tasks hold the same lock, so could you {1000} add a comment explaining why it cannot happen here?",
+    "pauses": [
+     {
+      "ms": 2500,
+      "after_word": 8,
+      "after": "good.",
+      "position": "sentence boundary",
+      "start": 2.2,
+      "secs": 2.76
+     },
+     {
+      "ms": 3000,
+      "after_word": 17,
+      "after": "the",
+      "position": "mid-sentence",
+      "start": 6.92,
+      "secs": 2.98
+     },
+     {
+      "ms": 1000,
+      "after_word": 29,
+      "after": "you",
+      "position": "mid-sentence",
+      "start": 13.94,
+      "secs": 0.98
+     }
+    ],
+    "words": 38,
+    "secs": 17.541,
+    "true_end": 17.52,
+    "natural_pauses": 1
+   },
+   {
+    "id": "dr04",
+    "kind": "review",
+    "text": "Rename the helper from do stuff to something that says what it does, maybe {1500} normalize session paths. And the second branch of the {2000} if statement is unreachable, so remove it.",
+    "pauses": [
+     {
+      "ms": 1500,
+      "after_word": 14,
+      "after": "maybe",
+      "position": "mid-sentence",
+      "start": 3.82,
+      "secs": 1.5
+     },
+     {
+      "ms": 2000,
+      "after_word": 23,
+      "after": "the",
+      "position": "mid-sentence",
+      "start": 8.58,
+      "secs": 1.98
+     }
+    ],
+    "words": 30,
+    "secs": 13.01,
+    "true_end": 12.92,
+    "natural_pauses": 3
+   },
+   {
+    "id": "dr05",
+    "kind": "review",
+    "text": "In the migration script you drop the old column before copying the data. {2500} That loses everything if the copy fails halfway, so please {3000} reorder it and wrap both steps in one transaction.",
+    "pauses": [
+     {
+      "ms": 2500,
+      "after_word": 13,
+      "after": "data.",
+      "position": "sentence boundary",
+      "start": 3.88,
+      "secs": 2.7
+     },
+     {
+      "ms": 3000,
+      "after_word": 23,
+      "after": "please",
+      "position": "mid-sentence",
+      "start": 10.16,
+      "secs": 3.0
+     }
+    ],
+    "words": 32,
+    "secs": 15.984,
+    "true_end": 15.94,
+    "natural_pauses": 1
+   },
+   {
+    "id": "dr06",
+    "kind": "review",
+    "text": "The new error messages are much clearer, thank you. One thing, the message for the {1000} expired token case should tell the user how to sign in again.",
+    "pauses": [
+     {
+      "ms": 1000,
+      "after_word": 15,
+      "after": "the",
+      "position": "mid-sentence",
+      "start": 4.9,
+      "secs": 0.98
+     }
+    ],
+    "words": 27,
+    "secs": 9.288,
+    "true_end": 9.24,
+    "natural_pauses": 3
+   },
+   {
+    "id": "dr07",
+    "kind": "review",
+    "text": "I looked at the benchmark numbers and the {1500} median is better but the p ninety got worse by almost {2000} forty percent. Before we merge this I want to understand {2500} where that tail comes from.",
+    "pauses": [
+     {
+      "ms": 1500,
+      "after_word": 8,
+      "after": "the",
+      "position": "mid-sentence",
+      "start": 2.02,
+      "secs": 1.48
+     },
+     {
+      "ms": 2000,
+      "after_word": 19,
+      "after": "almost",
+      "position": "mid-sentence",
+      "start": 6.5,
+      "secs": 2.18
+     },
+     {
+      "ms": 2500,
+      "after_word": 29,
+      "after": "understand",
+      "position": "mid-sentence",
+      "start": 12.06,
+      "secs": 2.52
+     }
+    ],
+    "words": 34,
+    "secs": 16.006,
+    "true_end": 15.96,
+    "natural_pauses": 1
+   },
+   {
+    "id": "dr08",
+    "kind": "review",
+    "text": "The test only checks the happy path. Please add one where the {3000} file is missing and one where it exists but {1000} cannot be read because of permissions.",
+    "pauses": [
+     {
+      "ms": 3000,
+      "after_word": 12,
+      "after": "the",
+      "position": "mid-sentence",
+      "start": 3.6,
+      "secs": 3.08
+     },
+     {
+      "ms": 1000,
+      "after_word": 21,
+      "after": "but",
+      "position": "mid-sentence",
+      "start": 8.82,
+      "secs": 1.08
+     }
+    ],
+    "words": 27,
+    "secs": 11.761,
+    "true_end": 11.7,
+    "natural_pauses": 1
+   },
+   {
+    "id": "dr09",
+    "kind": "review",
+    "text": "You are holding the mutex while you call the network client. {1500} That will block every other request for the length of the call, so {2000} copy the data out first and release the lock before sending.",
+    "pauses": [
+     {
+      "ms": 1500,
+      "after_word": 11,
+      "after": "client.",
+      "position": "sentence boundary",
+      "start": 2.98,
+      "secs": 1.76
+     },
+     {
+      "ms": 2000,
+      "after_word": 24,
+      "after": "so",
+      "position": "mid-sentence",
+      "start": 8.22,
+      "secs": 2.02
+     }
+    ],
+    "words": 35,
+    "secs": 13.379,
+    "true_end": 13.34,
+    "natural_pauses": 1
+   },
+   {
+    "id": "dr10",
+    "kind": "review",
+    "text": "This function is now almost two hundred lines long. Split the {2500} validation part into its own function {3000} and keep the rest as it is.",
+    "pauses": [
+     {
+      "ms": 2500,
+      "after_word": 11,
+      "after": "the",
+      "position": "mid-sentence",
+      "start": 3.76,
+      "secs": 2.48
+     },
+     {
+      "ms": 3000,
+      "after_word": 17,
+      "after": "function",
+      "position": "mid-sentence",
+      "start": 8.42,
+      "secs": 3.0
+     }
+    ],
+    "words": 24,
+    "secs": 12.816,
+    "true_end": 12.72,
+    "natural_pauses": 1
+   },
+   {
+    "id": "dr11",
+    "kind": "review",
+    "text": "The log line in the retry path prints the whole request body, which can contain {1000} tokens or passwords. Log only the method and the {1500} path, and the status code.",
+    "pauses": [
+     {
+      "ms": 1000,
+      "after_word": 15,
+      "after": "contain",
+      "position": "mid-sentence",
+      "start": 4.42,
+      "secs": 1.06
+     },
+     {
+      "ms": 1500,
+      "after_word": 24,
+      "after": "the",
+      "position": "mid-sentence",
+      "start": 8.54,
+      "secs": 1.52
+     }
+    ],
+    "words": 29,
+    "secs": 11.75,
+    "true_end": 11.68,
+    "natural_pauses": 3
+   },
+   {
+    "id": "dr12",
+    "kind": "review",
+    "text": "Good catch on the off by one in the pager. {2000} But the fix moves the problem to the last page, which now {2500} shows one item twice. Please add a test with exactly {3000} twenty items, the page size.",
+    "pauses": [
+     {
+      "ms": 2000,
+      "after_word": 10,
+      "after": "pager.",
+      "position": "sentence boundary",
+      "start": 2.14,
+      "secs": 2.22
+     },
+     {
+      "ms": 2500,
+      "after_word": 22,
+      "after": "now",
+      "position": "mid-sentence",
+      "start": 7.7,
+      "secs": 2.52
+     },
+     {
+      "ms": 3000,
+      "after_word": 32,
+      "after": "exactly",
+      "position": "mid-sentence",
+      "start": 13.64,
+      "secs": 3.04
+     }
+    ],
+    "words": 37,
+    "secs": 18.696,
+    "true_end": 18.62,
+    "natural_pauses": 3
+   },
+   {
+    "id": "dr13",
+    "kind": "review",
+    "text": "I would rather not add a new dependency just for {1000} parsing dates. The standard library can do this, so use that and {1500} drop the package from the lock file.",
+    "pauses": [
+     {
+      "ms": 1000,
+      "after_word": 10,
+      "after": "for",
+      "position": "mid-sentence",
+      "start": 2.66,
+      "secs": 1.02
+     },
+     {
+      "ms": 1500,
+      "after_word": 22,
+      "after": "and",
+      "position": "mid-sentence",
+      "start": 7.9,
+      "secs": 1.54
+     }
+    ],
+    "words": 29,
+    "secs": 11.397,
+    "true_end": 11.36,
+    "natural_pauses": 2
+   },
+   {
+    "id": "dr14",
+    "kind": "review",
+    "text": "The documentation says the flag defaults to true but the code defaults to {2000} false. Decide which one is right and make the other one match.",
+    "pauses": [
+     {
+      "ms": 2000,
+      "after_word": 13,
+      "after": "to",
+      "position": "mid-sentence",
+      "start": 4.16,
+      "secs": 2.1
+     }
+    ],
+    "words": 25,
+    "secs": 9.73,
+    "true_end": 9.68,
+    "natural_pauses": 1
+   },
+   {
+    "id": "dr15",
+    "kind": "review",
+    "text": "Please don't catch every exception here. Catch the {2500} timeout error only, and let anything else propagate so that we {3000} see it in the crash reports.",
+    "pauses": [
+     {
+      "ms": 2500,
+      "after_word": 8,
+      "after": "the",
+      "position": "mid-sentence",
+      "start": 2.98,
+      "secs": 2.54
+     },
+     {
+      "ms": 3000,
+      "after_word": 19,
+      "after": "we",
+      "position": "mid-sentence",
+      "start": 9.18,
+      "secs": 3.02
+     }
+    ],
+    "words": 25,
+    "secs": 13.791,
+    "true_end": 13.72,
+    "natural_pauses": 2
+   },
+   {
+    "id": "dr16",
+    "kind": "review",
+    "text": "The cache key includes the user name but not the {1000} workspace, so two workspaces of the same user will share entries. {1500} Add the workspace identifier to the key.",
+    "pauses": [
+     {
+      "ms": 1000,
+      "after_word": 10,
+      "after": "the",
+      "position": "mid-sentence",
+      "start": 2.6,
+      "secs": 1.0
+     },
+     {
+      "ms": 1500,
+      "after_word": 21,
+      "after": "entries.",
+      "position": "sentence boundary",
+      "start": 7.6,
+      "secs": 1.72
+     }
+    ],
+    "words": 28,
+    "secs": 11.657,
+    "true_end": 11.62,
+    "natural_pauses": 1
+   },
+   {
+    "id": "dr17",
+    "kind": "review",
+    "text": "The UI change looks right on my screen, but on the {2000} narrow layout the buttons overlap the title. {2500} Check it at three hundred and twenty pixels and {3000} wrap the buttons onto a second line if they do not fit.",
+    "pauses": [
+     {
+      "ms": 2000,
+      "after_word": 11,
+      "after": "the",
+      "position": "mid-sentence",
+      "start": 3.06,
+      "secs": 1.98
+     },
+     {
+      "ms": 2500,
+      "after_word": 18,
+      "after": "title.",
+      "position": "sentence boundary",
+      "start": 7.32,
+      "secs": 2.72
+     },
+     {
+      "ms": 3000,
+      "after_word": 27,
+      "after": "and",
+      "position": "mid-sentence",
+      "start": 12.4,
+      "secs": 3.0
+     }
+    ],
+    "words": 39,
+    "secs": 18.321,
+    "true_end": 18.22,
+    "natural_pauses": 1
+   },
+   {
+    "id": "dr18",
+    "kind": "review",
+    "text": "This loop allocates a new buffer on every iteration. Allocate it {1000} once before the loop and reuse it.",
+    "pauses": [
+     {
+      "ms": 1000,
+      "after_word": 11,
+      "after": "it",
+      "position": "mid-sentence",
+      "start": 3.54,
+      "secs": 1.06
+     }
+    ],
+    "words": 18,
+    "secs": 6.396,
+    "true_end": 6.3,
+    "natural_pauses": 1
+   },
+   {
+    "id": "dr19",
+    "kind": "review",
+    "text": "The commit message says this fixes the flaky test, but I don't see {1500} what changed in the test itself. Can you explain in the description {2000} what the race was?",
+    "pauses": [
+     {
+      "ms": 1500,
+      "after_word": 13,
+      "after": "see",
+      "position": "mid-sentence",
+      "start": 3.88,
+      "secs": 1.5
+     },
+     {
+      "ms": 2000,
+      "after_word": 25,
+      "after": "description",
+      "position": "mid-sentence",
+      "start": 9.1,
+      "secs": 2.02
+     }
+    ],
+    "words": 29,
+    "secs": 12.203,
+    "true_end": 12.1,
+    "natural_pauses": 2
+   },
+   {
+    "id": "dr20",
+    "kind": "review",
+    "text": "You changed the public function signature, which breaks the {2500} plugin interface. Keep the old signature as a thin wrapper that {3000} calls the new one, and mark it deprecated.",
+    "pauses": [
+     {
+      "ms": 2500,
+      "after_word": 9,
+      "after": "the",
+      "position": "mid-sentence",
+      "start": 3.38,
+      "secs": 2.5
+     },
+     {
+      "ms": 3000,
+      "after_word": 20,
+      "after": "that",
+      "position": "mid-sentence",
+      "start": 9.52,
+      "secs": 3.06
+     }
+    ],
+    "words": 28,
+    "secs": 15.097,
+    "true_end": 15.02,
+    "natural_pauses": 3
+   },
+   {
+    "id": "dt01",
+    "kind": "task",
+    "text": "Create a new task to add a dark mode to the settings page. It should {1000} follow the system setting by default, and the user can override it with a {1500} toggle that is saved in their profile.",
+    "pauses": [
+     {
+      "ms": 1000,
+      "after_word": 15,
+      "after": "should",
+      "position": "mid-sentence",
+      "start": 3.76,
+      "secs": 1.12
+     },
+     {
+      "ms": 1500,
+      "after_word": 29,
+      "after": "a",
+      "position": "mid-sentence",
+      "start": 8.98,
+      "secs": 1.54
+     }
+    ],
+    "words": 36,
+    "secs": 12.525,
+    "true_end": 12.48,
+    "natural_pauses": 2
+   },
+   {
+    "id": "dt02",
+    "kind": "task",
+    "text": "I want a command line tool that {2000} reads the build logs from the last week and reports the {2500} ten slowest steps. Output a table by default and {3000} JSON when the flag is given.",
+    "pauses": [
+     {
+      "ms": 2000,
+      "after_word": 7,
+      "after": "that",
+      "position": "mid-sentence",
+      "start": 1.64,
+      "secs": 2.06
+     },
+     {
+      "ms": 2500,
+      "after_word": 18,
+      "after": "the",
+      "position": "mid-sentence",
+      "start": 6.46,
+      "secs": 2.54
+     },
+     {
+      "ms": 3000,
+      "after_word": 27,
+      "after": "and",
+      "position": "mid-sentence",
+      "start": 12.36,
+      "secs": 3.04
+     }
+    ],
+    "words": 33,
+    "secs": 17.074,
+    "true_end": 17.02,
+    "natural_pauses": 1
+   },
+   {
+    "id": "dt03",
+    "kind": "task",
+    "text": "Start a task to upgrade the database driver to the {1000} latest major version and fix whatever breaks in the integration tests.",
+    "pauses": [
+     {
+      "ms": 1000,
+      "after_word": 10,
+      "after": "the",
+      "position": "mid-sentence",
+      "start": 2.94,
+      "secs": 1.0
+     }
+    ],
+    "words": 21,
+    "secs": 7.781,
+    "true_end": 7.72,
+    "natural_pauses": 0
+   },
+   {
+    "id": "dt04",
+    "kind": "task",
+    "text": "Write a script that checks every repository in the workspace for {1500} uncommitted changes and prints one line per repository. {2000} It must not modify anything.",
+    "pauses": [
+     {
+      "ms": 1500,
+      "after_word": 11,
+      "after": "for",
+      "position": "mid-sentence",
+      "start": 3.38,
+      "secs": 1.48
+     },
+     {
+      "ms": 2000,
+      "after_word": 19,
+      "after": "repository.",
+      "position": "sentence boundary",
+      "start": 7.86,
+      "secs": 2.2
+     }
+    ],
+    "words": 24,
+    "secs": 11.791,
+    "true_end": 11.76,
+    "natural_pauses": 0
+   },
+   {
+    "id": "dt05",
+    "kind": "task",
+    "text": "Add rate limiting to the public API. Each token gets {2500} one hundred requests per minute, and when the limit is reached the server answers with {3000} status four twenty nine and a retry after header.",
+    "pauses": [
+     {
+      "ms": 2500,
+      "after_word": 10,
+      "after": "gets",
+      "position": "mid-sentence",
+      "start": 3.44,
+      "secs": 2.52
+     },
+     {
+      "ms": 3000,
+      "after_word": 25,
+      "after": "with",
+      "position": "mid-sentence",
+      "start": 10.3,
+      "secs": 3.12
+     }
+    ],
+    "words": 34,
+    "secs": 16.169,
+    "true_end": 16.14,
+    "natural_pauses": 2
+   },
+   {
+    "id": "dt06",
+    "kind": "task",
+    "text": "New project. A small service that {1000} watches the release channel and posts a summary to the team chat. {1500} It runs once an hour, and if nothing changed it {2000} posts nothing at all.",
+    "pauses": [
+     {
+      "ms": 1000,
+      "after_word": 6,
+      "after": "that",
+      "position": "mid-sentence",
+      "start": 2.2,
+      "secs": 1.06
+     },
+     {
+      "ms": 1500,
+      "after_word": 18,
+      "after": "chat.",
+      "position": "sentence boundary",
+      "start": 6.6,
+      "secs": 1.74
+     },
+     {
+      "ms": 2000,
+      "after_word": 28,
+      "after": "it",
+      "position": "mid-sentence",
+      "start": 10.86,
+      "secs": 2.08
+     }
+    ],
+    "words": 32,
+    "secs": 14.206,
+    "true_end": 14.16,
+    "natural_pauses": 2
+   },
+   {
+    "id": "dt07",
+    "kind": "task",
+    "text": "Please make the export button produce a CSV file with the same {2500} columns as the table on the screen, in the same order.",
+    "pauses": [
+     {
+      "ms": 2500,
+      "after_word": 12,
+      "after": "same",
+      "position": "mid-sentence",
+      "start": 3.76,
+      "secs": 2.52
+     }
+    ],
+    "words": 23,
+    "secs": 9.332,
+    "true_end": 9.3,
+    "natural_pauses": 1
+   },
+   {
+    "id": "dt08",
+    "kind": "task",
+    "text": "Create a task to move the configuration from environment variables to a {3000} single TOML file. Keep reading the variables for one release so that {1000} existing deployments keep working.",
+    "pauses": [
+     {
+      "ms": 3000,
+      "after_word": 12,
+      "after": "a",
+      "position": "mid-sentence",
+      "start": 4.2,
+      "secs": 3.0
+     },
+     {
+      "ms": 1000,
+      "after_word": 24,
+      "after": "that",
+      "position": "mid-sentence",
+      "start": 11.56,
+      "secs": 1.06
+     }
+    ],
+    "words": 28,
+    "secs": 14.603,
+    "true_end": 14.56,
+    "natural_pauses": 1
+   },
+   {
+    "id": "dt09",
+    "kind": "task",
+    "text": "I need the search box to support {1500} exact phrases in quotes. Everything else should keep working as before, and {2000} add tests for an unclosed quote.",
+    "pauses": [
+     {
+      "ms": 1500,
+      "after_word": 7,
+      "after": "support",
+      "position": "mid-sentence",
+      "start": 1.74,
+      "secs": 1.56
+     },
+     {
+      "ms": 2000,
+      "after_word": 19,
+      "after": "and",
+      "position": "mid-sentence",
+      "start": 7.88,
+      "secs": 2.0
+     }
+    ],
+    "words": 25,
+    "secs": 11.71,
+    "true_end": 11.62,
+    "natural_pauses": 2
+   },
+   {
+    "id": "dt10",
+    "kind": "task",
+    "text": "Set up a nightly job that runs the full test suite on {2500} macOS and sends me a message {3000} only when it fails.",
+    "pauses": [
+     {
+      "ms": 2500,
+      "after_word": 12,
+      "after": "on",
+      "position": "mid-sentence",
+      "start": 2.92,
+      "secs": 2.5
+     },
+     {
+      "ms": 3000,
+      "after_word": 18,
+      "after": "message",
+      "position": "mid-sentence",
+      "start": 7.32,
+      "secs": 3.02
+     }
+    ],
+    "words": 22,
+    "secs": 11.508,
+    "true_end": 11.36,
+    "natural_pauses": 0
+   },
+   {
+    "id": "dt11",
+    "kind": "task",
+    "text": "Build a page that shows every agent session with its {1000} status, its start time and its cost so far. {1500} Sort by start time, newest first, and let me {2000} filter by repository.",
+    "pauses": [
+     {
+      "ms": 1000,
+      "after_word": 10,
+      "after": "its",
+      "position": "mid-sentence",
+      "start": 2.68,
+      "secs": 1.04
+     },
+     {
+      "ms": 1500,
+      "after_word": 19,
+      "after": "far.",
+      "position": "sentence boundary",
+      "start": 6.54,
+      "secs": 1.72
+     },
+     {
+      "ms": 2000,
+      "after_word": 28,
+      "after": "me",
+      "position": "mid-sentence",
+      "start": 11.58,
+      "secs": 2.08
+     }
+    ],
+    "words": 31,
+    "secs": 15.097,
+    "true_end": 15.06,
+    "natural_pauses": 3
+   },
+   {
+    "id": "dt12",
+    "kind": "task",
+    "text": "Add a retry with backoff to the {2500} webhook sender. Three attempts at most, and after the last failure {3000} write the payload to the dead letter folder.",
+    "pauses": [
+     {
+      "ms": 2500,
+      "after_word": 7,
+      "after": "the",
+      "position": "mid-sentence",
+      "start": 1.8,
+      "secs": 2.48
+     },
+     {
+      "ms": 3000,
+      "after_word": 18,
+      "after": "failure",
+      "position": "mid-sentence",
+      "start": 8.32,
+      "secs": 2.98
+     }
+    ],
+    "words": 26,
+    "secs": 13.336,
+    "true_end": 13.3,
+    "natural_pauses": 2
+   },
+   {
+    "id": "dt13",
+    "kind": "task",
+    "text": "Write a migration that adds an archived flag to projects. {1000} Archived projects are hidden from the main list but {1500} still reachable by their link.",
+    "pauses": [
+     {
+      "ms": 1000,
+      "after_word": 10,
+      "after": "projects.",
+      "position": "sentence boundary",
+      "start": 3.08,
+      "secs": 1.22
+     },
+     {
+      "ms": 1500,
+      "after_word": 19,
+      "after": "but",
+      "position": "mid-sentence",
+      "start": 6.86,
+      "secs": 1.58
+     }
+    ],
+    "words": 24,
+    "secs": 9.969,
+    "true_end": 9.88,
+    "natural_pauses": 1
+   },
+   {
+    "id": "dt14",
+    "kind": "task",
+    "text": "Create a task to profile the startup of the desktop app and {2000} remove anything that takes more than fifty milliseconds.",
+    "pauses": [
+     {
+      "ms": 2000,
+      "after_word": 12,
+      "after": "and",
+      "position": "mid-sentence",
+      "start": 3.48,
+      "secs": 1.98
+     }
+    ],
+    "words": 20,
+    "secs": 8.427,
+    "true_end": 8.36,
+    "natural_pauses": 0
+   },
+   {
+    "id": "dt15",
+    "kind": "task",
+    "text": "I want the CLI to print a short summary at the end of every run, with the {2500} number of files changed and the time it took. {3000} Keep it on one line.",
+    "pauses": [
+     {
+      "ms": 2500,
+      "after_word": 17,
+      "after": "the",
+      "position": "mid-sentence",
+      "start": 3.96,
+      "secs": 2.46
+     },
+     {
+      "ms": 3000,
+      "after_word": 26,
+      "after": "took.",
+      "position": "sentence boundary",
+      "start": 8.6,
+      "secs": 3.3
+     }
+    ],
+    "words": 31,
+    "secs": 13.139,
+    "true_end": 13.1,
+    "natural_pauses": 1
+   },
+   {
+    "id": "dt16",
+    "kind": "task",
+    "text": "Add an option to the importer to {1000} skip rows that fail validation instead of stopping. At the end it should report how many were {1500} skipped and why.",
+    "pauses": [
+     {
+      "ms": 1000,
+      "after_word": 7,
+      "after": "to",
+      "position": "mid-sentence",
+      "start": 1.76,
+      "secs": 1.02
+     },
+     {
+      "ms": 1500,
+      "after_word": 24,
+      "after": "were",
+      "position": "mid-sentence",
+      "start": 7.78,
+      "secs": 1.52
+     }
+    ],
+    "words": 27,
+    "secs": 10.202,
+    "true_end": 10.18,
+    "natural_pauses": 1
+   },
+   {
+    "id": "dt17",
+    "kind": "task",
+    "text": "Start a new project for the onboarding flow. {2000} The first screen asks for the name of the organization, the second one {2500} connects a repository, and the third one {3000} invites the team by email.",
+    "pauses": [
+     {
+      "ms": 2000,
+      "after_word": 8,
+      "after": "flow.",
+      "position": "sentence boundary",
+      "start": 2.46,
+      "secs": 2.22
+     },
+     {
+      "ms": 2500,
+      "after_word": 21,
+      "after": "one",
+      "position": "mid-sentence",
+      "start": 8.54,
+      "secs": 2.5
+     },
+     {
+      "ms": 3000,
+      "after_word": 28,
+      "after": "one",
+      "position": "mid-sentence",
+      "start": 13.44,
+      "secs": 2.98
+     }
+    ],
+    "words": 33,
+    "secs": 17.974,
+    "true_end": 17.94,
+    "natural_pauses": 2
+   },
+   {
+    "id": "dt18",
+    "kind": "task",
+    "text": "Please add a health endpoint to the scheduler that returns the {1000} number of queued jobs and the age of the oldest one.",
+    "pauses": [
+     {
+      "ms": 1000,
+      "after_word": 11,
+      "after": "the",
+      "position": "mid-sentence",
+      "start": 3.14,
+      "secs": 0.98
+     }
+    ],
+    "words": 22,
+    "secs": 6.813,
+    "true_end": 6.76,
+    "natural_pauses": 0
+   },
+   {
+    "id": "dt19",
+    "kind": "task",
+    "text": "Create a task to replace the hand written argument parsing in the {1500} deploy script with a proper library. {2000} The flags and their defaults must stay exactly the same.",
+    "pauses": [
+     {
+      "ms": 1500,
+      "after_word": 12,
+      "after": "the",
+      "position": "mid-sentence",
+      "start": 3.56,
+      "secs": 1.52
+     },
+     {
+      "ms": 2000,
+      "after_word": 18,
+      "after": "library.",
+      "position": "sentence boundary",
+      "start": 7.14,
+      "secs": 2.22
+     }
+    ],
+    "words": 28,
+    "secs": 12.374,
+    "true_end": 12.34,
+    "natural_pauses": 0
+   },
+   {
+    "id": "dt20",
+    "kind": "task",
+    "text": "Make the notifications respect quiet hours. Between {2500} ten in the evening and eight in the morning nothing is sent, and the {3000} messages are delivered together in the morning.",
+    "pauses": [
+     {
+      "ms": 2500,
+      "after_word": 7,
+      "after": "Between",
+      "position": "mid-sentence",
+      "start": 3.42,
+      "secs": 2.54
+     },
+     {
+      "ms": 3000,
+      "after_word": 21,
+      "after": "the",
+      "position": "mid-sentence",
+      "start": 9.24,
+      "secs": 2.98
+     }
+    ],
+    "words": 28,
+    "secs": 14.447,
+    "true_end": 14.4,
+    "natural_pauses": 2
+   }
+  ],
+  "sha256": {
+   "dr01": "d8ec95ff4f55e296abc97f00ca2f6838ff3715b6dcdd0f2a29312a5d16990d1a",
+   "dr02": "8a6a8be228d9488fce441b9288cba45e470a7eeeb390640a3099747bdc38ca8a",
+   "dr03": "b7d297411f89231ae3bf32dbca12e9c6a1c6be12d102a530d7fae05c657f374a",
+   "dr04": "9d96dbc0dfa52f121efdd4f64bf3306ad521f87ab4ace07f3d2180ccc0ca524f",
+   "dr05": "106d968a5fbb49c41787c65e87328dfcaad0ed6ceb22dbfe487a297932f9abb0",
+   "dr06": "1655326e76015e9a7399aa3708dfe51e41d3b09cf561a2b784a71374c4b58702",
+   "dr07": "ff1e689191ba15c9e1f3f3347674805642452f391c96d71e9ed774a37cf2b318",
+   "dr08": "77ac5b01adfd6e6eb0425432d58cd90106a1112c13b36fab399a83fb29dd2f4b",
+   "dr09": "88cfc7de35ec1f6748c9bbaf454ec7149ed43b9eec7c3807db211ca53290a7ae",
+   "dr10": "70f219f223051220aa15f2aaae22e7b65a9a3195523e14efb504bb90b9df079d",
+   "dr11": "25ebd6a4319778533be6f5e493504f0af2c823f8ba9d54c54e38b15dea844c9c",
+   "dr12": "0d388f3ac1afef6f51e02b1ea8c38c88749a01a287df46b7e203eeb95422ca47",
+   "dr13": "ec52426432075f1dd5c1c9b297c5fc2f53e3a8eba967d60d91e6d60dc3e965e0",
+   "dr14": "7a9ab0f2496f7a326cda714b7a94ba2ad2825a2116f221e55f7255332cc1f1b7",
+   "dr15": "76ceca12524651ddf49c4386a2504f9aed95b2b6d895533a7977c8e66d75b43b",
+   "dr16": "35b306f137d069d397c4951af9d3f9614dcd90eecae3a69e20154e04fa31fc4f",
+   "dr17": "89b8a7116e7f47d971b4055f5ff666d8b3a015622e8bd73fd363468eb4a04640",
+   "dr18": "f53afc09f0698cd3ad0597bc1993d2b6dda50ac8ce8919ae311372136a300073",
+   "dr19": "e0d2ad7dbafcf9cb1ae27ca166ba85aa1a1dbe1be366817fe5d4aed25fa7717b",
+   "dr20": "0a34e4b785546a1b88eb15705b3c66f55db4d24eb4148b763319afc35df49c63",
+   "dt01": "e3f9f1872199c03da4f8de144f6cda68001681039074beab09c957d958b83120",
+   "dt02": "d777ae750fce50b277c368d191f1b4455ea42063f5b9c223e8c8392b23299917",
+   "dt03": "744b5509ae91c0c20ee52f271f450b5bab78d04ec38fda2cee8850a53b449453",
+   "dt04": "463879e489a1108c0fc0f7f9fb1f786bd094ed3146ee7da7187305ea756461e5",
+   "dt05": "2195a082bf35625f578b062ae9b3986b93f127099620093ec26b9a7e509def25",
+   "dt06": "f3d5071b761c64e74b8ca00732c5c074a3f21a6d94be0ee5bd7275af8d648dd9",
+   "dt07": "9a97f6cc43cdabcc00361e4d3424beecb6e153af91f79e2af4c7f2039fdba229",
+   "dt08": "98456c15446358cbfa64a2ecbf49cc5f2594988f1359561e57998073ea983542",
+   "dt09": "558dd185af8aeeda077069864b92049ee95904958c97033925f9f64aeecdee08",
+   "dt10": "2b18b62cfe4e0a345856869b02c222c7508fef67e18c5136f56fad905d1ed377",
+   "dt11": "f62e3c3b24dc59772a92e5e89d8f255eb5cadcd2c3e2f957fd5b3ee1f6522d0a",
+   "dt12": "09583954690b0e19f180090c7a83c33609eacbb52c7d0abe398826d9ec139338",
+   "dt13": "6853d270c1f5bae2cc52f8a06e7e82a3ffbbde92020103d2d002e21ea23da400",
+   "dt14": "723546ed80ef84b61dbe20af6e00e82b00c2fcaee10f94c42944bc51414e3da9",
+   "dt15": "5149b9ceaeb3e88ba192a8bd722fd0b4e05cb1c5fc99454389cc491b19980070",
+   "dt16": "0f7e327a37909d8aa476bab6143c31764535969c307f97d955e91ee2a5d6f0a1",
+   "dt17": "7ddc12be294f9a66b9b2ba8d39e8c52874405fff4b33ddd379e02ad0e3af905d",
+   "dt18": "3b7326f8725460db53c148459ced8aafa11e7dd26c2bb386f4d26419c2e6fe6e",
+   "dt19": "3ed2acffd93a5370f826487b4a8da15f22a660c906efc7398ccf012f94d11eaa",
+   "dt20": "3c130d7a79f5cc376d55bfc61e8229fd2678672c680585967676cf35562f595a"
+  }
+ }
+}

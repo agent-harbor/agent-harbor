@@ -291,14 +291,25 @@ jobs:
             echo "::warning::publishing without ${#skipped[@]} arm64 artifact(s) (allow_missing_arm64); their latest aliases stay on the previous release: ${skipped[*]}"
           fi
 
-      - name: Exclude oversized assets from GitHub Release
+      # GitHub refuses a release asset of 2 GiB or more
+      # (https://docs.github.com/en/repositories/releasing-projects-on-github/about-releases#storage-and-bandwidth-quotas).
+      # Until BPP-M2n this step moved such files out of dist/ and carried on.
+      # That hid the Nix-bundler `agent-harbor` .deb, .rpm and AppImage
+      # (2.2, 3.26 and 3.19 GB in v0.6.17) from every release, while the
+      # repositories exclude Nix-bundler packages (PKG-AREQ1), so no channel
+      # carried them. They are no longer built, and no asset now comes near
+      # the limit. An oversized asset fails the release here, before anything
+      # is published (specs/Packaging.md, "1. Nix Bundler Packages").
+      - name: Refuse oversized assets for the GitHub releases
         if: ${{ !inputs.r2_only }}
         run: |
-          mkdir -p dist-oversized
-          # Exclude files >= 2 GiB (GitHub release hard limit)
-          find dist -maxdepth 1 -type f -size +2147483647c -print -exec mv {} dist-oversized/ \;
-          echo "=== Retained Release Assets for GitHub Release ==="
-          ls -la dist/
+          # -size +2147483647c: 2,147,483,648 bytes (2 GiB) or more.
+          oversized="$(find dist -maxdepth 1 -type f -size +2147483647c -printf '%s bytes  %f\n')"
+          if [[ -n "${oversized}" ]]; then
+            echo "::error::release assets of 2 GiB or more, which GitHub refuses; nothing was published:"
+            printf '%s\n' "${oversized}"
+            exit 1
+          fi
 
       - name: Create GitHub Release in private repo
         if: ${{ !inputs.dry_run && !inputs.r2_only }}

@@ -524,3 +524,29 @@ describe('robustness (review of increment 1)', () => {
     });
   });
 });
+
+describe('the shared shell (WHOME-AREQ7)', () => {
+  it("has the task page's search box, whose completions open a conversation or a session", async () => {
+    const { vm, navigate } = setup({ conversationId: 'conv-areq-ledger' });
+    expect(await screen.findByTestId('home-search')).toBeTruthy();
+    const found = await vm.searchCompletions('ledger');
+    expect(found[0]).toMatchObject({ id: '/c/conv-areq-ledger', kind: 'conversation' });
+    expect(found.some(completion => completion.kind === 'session')).toBe(true);
+    vm.openSearchCompletion(found[0]!);
+    expect(navigate).toHaveBeenCalledWith('/c/conv-areq-ledger');
+    expect(await vm.searchCompletions('   ')).toEqual([]);
+  });
+
+  it("draws the turns as the feed's rows and the input flush along the bottom", async () => {
+    setup({ conversationId: 'conv-areq-ledger' });
+    await waitFor(() =>
+      expect(screen.getAllByTestId('chat-conversation-turn').length).toBeGreaterThan(0),
+    );
+    for (const turn of screen.getAllByTestId('chat-conversation-turn')) {
+      expect(turn.querySelector('[data-testid="activity-card"]')).toBeTruthy();
+    }
+    expect(screen.getByTestId('home-instructions-host').className).toContain('border-t');
+    // The top bar keeps the task page's top edge (the activity strip's room).
+    expect(screen.getByTestId('home-top-bar-edge').getAttribute('data-placement')).toBe('top');
+  });
+});

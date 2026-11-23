@@ -45,9 +45,7 @@ fn verify_hot_upgrade_component_stance_is_complete() {
 
     let inventory = collect_package_inventory(&root);
     let channels: BTreeSet<_> = inventory.iter().map(|item| item.channel).collect();
-    for expected in [
-        "Nix", "nFPM", "Homebrew", "Electron", "Windows", "Portable", "Docker",
-    ] {
+    for expected in ["Nix", "nFPM", "Homebrew", "Electron", "Windows", "Portable"] {
         assert!(
             channels.contains(expected),
             "package inventory did not inspect the {expected} channel; inspected: {channels:?}"
@@ -161,41 +159,6 @@ fn unknown_portable_payloads_are_discovered_from_manifests() {
 }
 
 #[test]
-fn unknown_docker_payloads_are_discovered_from_copy_to_root() {
-    let mut inventory = BTreeSet::new();
-    collect_docker_nix_manifest(
-        "nix/packages.nix",
-        r#"
-      docker-image = pkgs.dockerTools.buildImage {
-        copyToRoot = pkgs.buildEnv {
-          name = "image-root";
-          paths = [
-            ah-binary
-            pkgs.cacert
-            new-runtime-helper-binary
-          ];
-          pathsToLink = [
-            "/bin"
-            "/etc"
-          ];
-        };
-        config = {
-          Entrypoint = [ "/bin/ah" ];
-        };
-      };
-        "#,
-        &mut inventory,
-    );
-
-    assert_inventory_contains_unknown(
-        &inventory,
-        "Docker",
-        "new-runtime-helper-binary",
-        "Docker copyToRoot runtime payloads must not be filtered by a known-name list",
-    );
-}
-
-#[test]
 fn known_platform_and_interpose_payloads_map_to_documented_components() {
     assert_known_component(
         "agentharborfs-interpose-shim-portable",
@@ -213,6 +176,21 @@ fn known_platform_and_interpose_payloads_map_to_documented_components() {
         "`ah-rest-server`, `ah-admin-api`, `ah-access-pointd`, `ah-billing`",
     );
     assert_known_component("ah-migrate", "nix/packages.nix", "`ah-migrate`");
+    for (component, source) in [
+        ("agentharborfs-fuse-host", "nix/packages.nix"),
+        ("agentharborfs-fuse-host-portable", "nix/packages.nix"),
+    ] {
+        assert_known_component(
+            component,
+            source,
+            "`agentharborfs-fuse` / `agentharborfs-fuse-host`",
+        );
+    }
+    assert_known_component(
+        "codex-code-mode-host",
+        "electron-app/electron-builder.yml",
+        "Bundled AI tools",
+    );
     for (component, source) in [
         ("ah-background", "electron-app/electron-builder.yml"),
         ("ah-background.exe", "electron-app/electron-builder.yml"),
@@ -382,7 +360,6 @@ fn collect_package_inventory(root: &Path) -> BTreeSet<InventoryItem> {
     collect_electron(root, &mut inventory);
     collect_nix(root, &mut inventory);
     collect_portable(root, &mut inventory);
-    collect_docker(root, &mut inventory);
     collect_installers(root, &mut inventory);
 
     inventory
@@ -392,7 +369,6 @@ fn collect_nfpm(root: &Path, inventory: &mut BTreeSet<InventoryItem>) {
     let dst_re = Regex::new(r"(?m)^\s*dst:\s*([^#\n]+)").unwrap();
     for source in [
         "packaging/nfpm/agent-harbor.yaml",
-        "packaging/nfpm/agent-harbor-cli.yaml",
         "packaging/nfpm/agent-harbor-fs.yaml",
         "packaging/nfpm/agent-harbor-ai-tools.yaml",
     ] {
@@ -415,10 +391,9 @@ fn collect_homebrew(root: &Path, inventory: &mut BTreeSet<InventoryItem>) {
     let cask_binary_target_re =
         Regex::new(r#"(?s)binary\s+"[^"]*?/cli/[^"]+"\s*,\s*target:\s*"([^"]+)""#).unwrap();
 
-    for source in [
-        "packaging/homebrew/agent-harbor.rb",
-        "packaging/homebrew/agent-harbor.rb.cask",
-    ] {
+    // The CLI-only formula is retired (BPP-M2p); the cask is the one
+    // Homebrew package.
+    for source in ["packaging/homebrew/agent-harbor.rb.cask"] {
         let content = read(&root.join(source));
         add_component(inventory, "Homebrew", source, source);
 
@@ -458,8 +433,12 @@ fn collect_electron(root: &Path, inventory: &mut BTreeSet<InventoryItem>) {
     if content.contains("target: nsis") || content.contains("target: msi") {
         add_component(inventory, "Windows", source, "windows-installer");
     }
+    // The Linux AppImage is the Electron app's own release artifact. It is
+    // not a portable CLI channel: the hot-upgrade "Linux AppImage" activation
+    // channel was retired on 2026-11-18 (BPP-M2n), and Packaging.md's stance
+    // table gives the Electron AppImage its own row.
     if content.contains("target: AppImage") {
-        add_component(inventory, "Portable", source, "AppImage");
+        add_component(inventory, "Electron", source, "AppImage");
     }
 }
 
@@ -509,24 +488,10 @@ fn collect_portable(root: &Path, inventory: &mut BTreeSet<InventoryItem>) {
         "scripts/build-lightweight-packages.sh",
         "scripts/verify-package-completeness.sh",
         "scripts/compare-portable-builds.sh",
-        "scripts/verify-appimage.sh",
         "packaging/portable/ah-launcher",
     ] {
         let content = read(&root.join(source));
         collect_portable_script(source, &content, inventory);
-    }
-}
-
-fn collect_docker(root: &Path, inventory: &mut BTreeSet<InventoryItem>) {
-    let source = "nix/packages.nix";
-    let content = read(&root.join(source));
-    collect_docker_nix_manifest(source, &content, inventory);
-
-    let readme = read(&root.join("packaging/docker/README.md"));
-    for component in ["ah", "ah-fs-snapshots-daemon"] {
-        if readme.contains(component) {
-            add_component(inventory, "Docker", "packaging/docker/README.md", component);
-        }
     }
 }
 
@@ -593,9 +558,6 @@ fn collect_portable_script(
         }
     }
 
-    if content.contains("AppImage") || content.contains("appimage") {
-        add_component(inventory, "Portable", source, "AppImage");
-    }
     if content.contains("ah-lib/") || content.contains("ah-lib") {
         add_component(inventory, "Portable", source, "ah-lib");
     }
@@ -638,33 +600,6 @@ fn portable_run_command_blocks(content: &str) -> Vec<&str> {
         .collect()
 }
 
-fn collect_docker_nix_manifest(
-    source: &'static str,
-    content: &str,
-    inventory: &mut BTreeSet<InventoryItem>,
-) {
-    let mut search_from = 0;
-    while let Some(relative_idx) = content[search_from..].find("dockerTools.buildImage") {
-        let image_start = search_from + relative_idx;
-        let image_tail = &content[image_start..];
-        if let Some(copy_to_root_idx) = image_tail.find("copyToRoot = pkgs.buildEnv") {
-            let build_env_tail = &image_tail[copy_to_root_idx..];
-            if let Some(paths_block) = extract_nix_list_after(build_env_tail, "paths") {
-                for item in nix_list_items(paths_block) {
-                    add_nix_list_component(inventory, "Docker", source, &item);
-                }
-            }
-        }
-
-        search_from = image_start + "dockerTools.buildImage".len();
-    }
-
-    for capture in Regex::new(r#"Entrypoint\s*=\s*\[\s*"([^"]+)""#).unwrap().captures_iter(content)
-    {
-        add_path_component(inventory, "Docker", source, &capture[1]);
-    }
-}
-
 fn portable_symlink_join_path_blocks(content: &str) -> Vec<&str> {
     Regex::new(
         r#"(?s)[A-Za-z0-9_.-]+-portable\s*=\s*pkgs\.symlinkJoin\s*\{.*?paths\s*=\s*\[(.*?)\];"#,
@@ -673,14 +608,6 @@ fn portable_symlink_join_path_blocks(content: &str) -> Vec<&str> {
     .captures_iter(content)
     .filter_map(|capture| capture.get(1).map(|matched| matched.as_str()))
     .collect()
-}
-
-fn extract_nix_list_after<'a>(content: &'a str, key: &str) -> Option<&'a str> {
-    let marker = format!("{key} = [");
-    let start = content.find(&marker)? + marker.len();
-    let rest = &content[start..];
-    let end = rest.find("];")?;
-    Some(&rest[..end])
 }
 
 fn nix_list_items(block: &str) -> Vec<String> {
@@ -922,7 +849,11 @@ fn requirement_for(component: &str) -> Option<ComponentRequirement> {
             canonical: "`ah-lib` runtime assets",
             aliases: &["`ah-lib` runtime assets"],
         },
-        "codex" | "codex-acp" => ComponentRequirement {
+        // `codex-code-mode-host` ships beside `codex` (the macOS app's
+        // cli/ payload) because codex spawns it from the directory of its own
+        // executable, so it shares the bundled AI tools row (Packaging.md,
+        // "macOS App Bundle Structure", "Bundled AI agents").
+        "codex" | "codex-acp" | "codex-code-mode-host" => ComponentRequirement {
             canonical: "Bundled AI tools",
             aliases: &["bundled ai tools", "`codex`, `codex-acp`"],
         },
@@ -930,10 +861,12 @@ fn requirement_for(component: &str) -> Option<ComponentRequirement> {
             canonical: "`claude-code-acp` and npm payload",
             aliases: &["`claude-code-acp`"],
         },
-        "agentharborfs-fuse" | "agentharborfs-fuse-musl" => ComponentRequirement {
-            canonical: "`agentharborfs-fuse` / `agentharborfs-fuse-host`",
-            aliases: &["`agentharborfs-fuse`"],
-        },
+        "agentharborfs-fuse" | "agentharborfs-fuse-musl" | "agentharborfs-fuse-host" => {
+            ComponentRequirement {
+                canonical: "`agentharborfs-fuse` / `agentharborfs-fuse-host`",
+                aliases: &["`agentharborfs-fuse`", "`agentharborfs-fuse-host`"],
+            }
+        }
         "agentharborfs-winfsp-host" => ComponentRequirement {
             canonical: "`agentharborfs-winfsp-host.exe`",
             aliases: &["`agentharborfs-winfsp-host.exe`"],
@@ -989,9 +922,12 @@ fn requirement_for(component: &str) -> Option<ComponentRequirement> {
             canonical: "Stable launchers and current pointers",
             aliases: &["stable launchers", "current pointers"],
         },
+        // Only the Electron app ships an AppImage. Its stance row says it is
+        // not an installed-version activation channel; the portable tarball
+        // has a row of its own.
         "appimage" => ComponentRequirement {
-            canonical: "Portable tarball and AppImage",
-            aliases: &["portable tarball", "appimage"],
+            canonical: "Electron Linux AppImage",
+            aliases: &["electron linux appimage", "appimage"],
         },
         // Appium ships as a desktop-automation dependency: the nFPM payload
         // stages it under `.../pkg/${VERSION}/{bin,lib}/appium/` and the
@@ -1067,13 +1003,9 @@ fn channel_is_documented(channel: &str, packaged_in: &str) -> bool {
         ("Nix", &["nix", "nixos"][..]),
         ("nFPM", &["nfpm", "native linux", "linux"][..]),
         ("Homebrew", &["homebrew", "cask", "macos"][..]),
-        (
-            "Electron",
-            &["electron", "selected bundles", "appimage", "windows"][..],
-        ),
+        ("Electron", &["electron", "selected bundles", "windows"][..]),
         ("Windows", &["windows", "nsis", "msi", "electron"][..]),
-        ("Portable", &["portable", "appimage", "tarball"][..]),
-        ("Docker", &["docker"][..]),
+        ("Portable", &["portable", "tarball"][..]),
     ]);
 
     aliases

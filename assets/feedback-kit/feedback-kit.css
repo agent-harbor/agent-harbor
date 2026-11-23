@@ -1,0 +1,579 @@
+/*
+ * Copyright 2026 Schelling Point Labs Inc
+ * SPDX-License-Identifier: AGPL-3.0-only
+ *
+ * The feedback kit's stylesheet (specs/Agent-Feedback.md § The feedback kit),
+ * served at GET /api/v1/feedback-kit.css. Link it from a custom form's
+ * index.html and write plain semantic HTML: the page then looks like the
+ * WebUI around it.
+ *
+ * - Tokens: the WebUI's (webui/app/src/app.css), both themes. The theme is
+ *   the one the parent sends in `ah.feedback.init` (feedback-client.js sets
+ *   <html data-theme="dark|light">); before that, the system's.
+ * - Classless defaults for text, headings, tables, inputs, selects, radios,
+ *   checkboxes, sliders and buttons.
+ * - Layout classes: ah-stack, ah-row, ah-grid, ah-card, ah-compare,
+ *   ah-callout, ah-actions. The reference is feedback-kit.md.
+ */
+
+/* ---------------------------------------------------------------- tokens -- */
+
+:root {
+  color-scheme: dark;
+  --ah-page: #05070d;
+  --ah-card: #0a101f;
+  --ah-elevated: #131b2e;
+  --ah-inset: #080d18;
+  --ah-input: #0e1628;
+  --ah-hover: #1a2542;
+  --ah-text: #f7f5fd;
+  --ah-text-secondary: #abaab1;
+  --ah-text-muted: #6b7fa8;
+  --ah-heading: #f7f5fd;
+  --ah-inverse: #05070d;
+  --ah-border: #1e2a3f;
+  --ah-border-subtle: #151c2c;
+  --ah-brand: #8ff5ff;
+  --ah-brand-hover: #00deec;
+  --ah-brand-light: rgba(143, 245, 255, 0.1);
+  --ah-success: #4ade80;
+  --ah-warning: #facc15;
+  --ah-error: #ff716c;
+  --ah-active: #fb923c;
+  /* The chart palette (AhFeedback.chart): distinct in both themes. */
+  --ah-chart-1: #8ff5ff;
+  --ah-chart-2: #fb923c;
+  --ah-chart-3: #c084fc;
+  --ah-chart-4: #4ade80;
+  --ah-chart-5: #facc15;
+  --ah-chart-6: #ff716c;
+  --ah-chart-grid: #1e2a3f;
+  --ah-chart-axis: #6b7fa8;
+  --ah-radius: 8px;
+  --ah-radius-sm: 4px;
+  --ah-gap: 12px;
+  --ah-font:
+    Manrope, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  --ah-font-mono: 'JetBrains Mono', 'Fira Code', ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+:root[data-theme='light'] {
+  color-scheme: light;
+  --ah-page: #ffffff;
+  --ah-card: #f3f3f3;
+  --ah-elevated: #f8fafc;
+  --ah-inset: #f1f5f9;
+  --ah-input: #f8fafc;
+  --ah-hover: #f1f3f5;
+  --ah-text: #111827;
+  --ah-text-secondary: #4b5563;
+  --ah-text-muted: #6b7280;
+  --ah-heading: #000000;
+  --ah-inverse: #ffffff;
+  --ah-border: #d1d5db;
+  --ah-border-subtle: #e2e8f0;
+  --ah-brand: #2881ff;
+  --ah-brand-hover: #0044ff;
+  --ah-brand-light: rgba(40, 129, 255, 0.08);
+  --ah-success: #16a34a;
+  --ah-warning: #ca8a04;
+  --ah-error: #dc2626;
+  --ah-active: #ea580c;
+  --ah-chart-1: #2881ff;
+  --ah-chart-2: #ea580c;
+  --ah-chart-3: #9333ea;
+  --ah-chart-4: #16a34a;
+  --ah-chart-5: #ca8a04;
+  --ah-chart-6: #dc2626;
+  --ah-chart-grid: #e5e7eb;
+  --ah-chart-axis: #6b7280;
+}
+
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme]) {
+    color-scheme: light;
+    --ah-page: #ffffff;
+    --ah-card: #f3f3f3;
+    --ah-elevated: #f8fafc;
+    --ah-inset: #f1f5f9;
+    --ah-input: #f8fafc;
+    --ah-hover: #f1f3f5;
+    --ah-text: #111827;
+    --ah-text-secondary: #4b5563;
+    --ah-text-muted: #6b7280;
+    --ah-heading: #000000;
+    --ah-inverse: #ffffff;
+    --ah-border: #d1d5db;
+    --ah-border-subtle: #e2e8f0;
+    --ah-brand: #2881ff;
+    --ah-brand-hover: #0044ff;
+    --ah-brand-light: rgba(40, 129, 255, 0.08);
+    --ah-success: #16a34a;
+    --ah-warning: #ca8a04;
+    --ah-error: #dc2626;
+    --ah-active: #ea580c;
+    --ah-chart-1: #2881ff;
+    --ah-chart-2: #ea580c;
+    --ah-chart-3: #9333ea;
+    --ah-chart-4: #16a34a;
+    --ah-chart-5: #ca8a04;
+    --ah-chart-6: #dc2626;
+    --ah-chart-grid: #e5e7eb;
+    --ah-chart-axis: #6b7280;
+  }
+}
+
+/* ------------------------------------------------------ element defaults -- */
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html {
+  background: var(--ah-page);
+  color: var(--ah-text);
+  font: 14px/1.5 var(--ah-font);
+  -webkit-text-size-adjust: 100%;
+}
+
+body {
+  margin: 0;
+  padding: 16px;
+}
+
+h1,
+h2,
+h3,
+h4 {
+  margin: 0 0 0.4em;
+  color: var(--ah-heading);
+  line-height: 1.25;
+  font-weight: 600;
+}
+h1 {
+  font-size: 20px;
+}
+h2 {
+  font-size: 17px;
+}
+h3 {
+  font-size: 15px;
+}
+h4 {
+  font-size: 13px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--ah-text-muted);
+}
+
+p,
+ul,
+ol,
+figure,
+table,
+pre,
+blockquote {
+  margin: 0 0 var(--ah-gap);
+}
+p:last-child,
+ul:last-child,
+ol:last-child {
+  margin-bottom: 0;
+}
+
+small,
+.ah-muted {
+  color: var(--ah-text-muted);
+  font-size: 12px;
+}
+
+a {
+  color: var(--ah-brand);
+}
+a:hover {
+  color: var(--ah-brand-hover);
+}
+
+hr {
+  border: 0;
+  border-top: 1px solid var(--ah-border-subtle);
+  margin: var(--ah-gap) 0;
+}
+
+code,
+kbd,
+pre,
+samp {
+  font-family: var(--ah-font-mono);
+  font-size: 12.5px;
+}
+code {
+  padding: 1px 4px;
+  border-radius: var(--ah-radius-sm);
+  background: var(--ah-inset);
+}
+pre {
+  overflow: auto;
+  padding: 10px 12px;
+  border: 1px solid var(--ah-border-subtle);
+  border-radius: var(--ah-radius);
+  background: var(--ah-inset);
+}
+pre code {
+  padding: 0;
+  background: none;
+}
+
+blockquote {
+  padding: 4px 12px;
+  border-left: 3px solid var(--ah-border);
+  color: var(--ah-text-secondary);
+}
+
+img,
+svg,
+video,
+iframe {
+  max-width: 100%;
+}
+img,
+video {
+  height: auto;
+  border-radius: var(--ah-radius-sm);
+}
+iframe {
+  border: 1px solid var(--ah-border-subtle);
+  border-radius: var(--ah-radius-sm);
+  background: var(--ah-page);
+}
+figure {
+  margin-left: 0;
+  margin-right: 0;
+}
+figcaption {
+  margin-top: 4px;
+  color: var(--ah-text-muted);
+  font-size: 12px;
+}
+
+table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+th,
+td {
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--ah-border-subtle);
+  text-align: left;
+  vertical-align: top;
+}
+th {
+  color: var(--ah-text-secondary);
+  font-weight: 600;
+  background: var(--ah-elevated);
+}
+td.num,
+th.num {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Diffs: <pre class="ah-diff"> with a <span class="add|del|hunk|file"> per line. */
+.ah-diff span {
+  display: block;
+  margin: 0 -12px;
+  padding: 0 12px;
+  white-space: pre;
+}
+.ah-diff .add {
+  background: color-mix(in srgb, var(--ah-success) 16%, transparent);
+  color: var(--ah-success);
+}
+.ah-diff .del {
+  background: color-mix(in srgb, var(--ah-error) 16%, transparent);
+  color: var(--ah-error);
+}
+.ah-diff .hunk {
+  color: var(--ah-brand);
+}
+.ah-diff .file {
+  color: var(--ah-text-muted);
+  font-weight: 600;
+}
+
+/* Forms ----------------------------------------------------------------- */
+
+fieldset {
+  margin: 0 0 var(--ah-gap);
+  padding: 10px 12px;
+  border: 1px solid var(--ah-border-subtle);
+  border-radius: var(--ah-radius);
+}
+legend {
+  padding: 0 4px;
+  color: var(--ah-text-secondary);
+  font-weight: 600;
+  font-size: 13px;
+}
+
+label {
+  display: block;
+  margin: 0 0 6px;
+  color: var(--ah-text-secondary);
+  font-size: 13px;
+}
+label:has(> input[type='checkbox']),
+label:has(> input[type='radio']) {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--ah-text);
+  cursor: pointer;
+}
+
+input:not([type='checkbox'], [type='radio'], [type='range'], [type='color']),
+select,
+textarea {
+  display: block;
+  width: 100%;
+  margin-top: 4px;
+  padding: 6px 10px;
+  border: 1px solid var(--ah-border);
+  border-radius: var(--ah-radius-sm);
+  background: var(--ah-input);
+  color: var(--ah-text);
+  font: inherit;
+  font-size: 13px;
+}
+textarea {
+  min-height: 72px;
+  resize: vertical;
+}
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible,
+button:focus-visible {
+  outline: 2px solid var(--ah-brand);
+  outline-offset: 1px;
+}
+input[type='checkbox'],
+input[type='radio'],
+input[type='range'] {
+  accent-color: var(--ah-brand);
+}
+input[type='checkbox'],
+input[type='radio'] {
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  flex: none;
+}
+input[type='range'] {
+  width: 100%;
+  margin: 6px 0;
+}
+output {
+  color: var(--ah-heading);
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+}
+
+/* A required field the user has not filled (data-ah-required). */
+[aria-invalid='true'] {
+  border-color: var(--ah-error) !important;
+}
+.ah-missing-note {
+  color: var(--ah-error);
+  font-size: 12px;
+}
+
+button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 6px 14px;
+  border: 1px solid var(--ah-border);
+  border-radius: var(--ah-radius-sm);
+  background: var(--ah-elevated);
+  color: var(--ah-text);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+}
+button:hover {
+  background: var(--ah-hover);
+}
+/* The primary action: the submit button, or one marked primary. */
+button[data-ah-submit]:not([data-ah-secondary]),
+button.ah-primary {
+  border-color: var(--ah-brand);
+  background: var(--ah-brand);
+  color: var(--ah-inverse);
+}
+button[data-ah-submit]:not([data-ah-secondary]):hover,
+button.ah-primary:hover {
+  border-color: var(--ah-brand-hover);
+  background: var(--ah-brand-hover);
+}
+button.ah-danger {
+  border-color: var(--ah-error);
+  background: transparent;
+  color: var(--ah-error);
+}
+button:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+/* ------------------------------------------------------------ layout ----- */
+
+/* Children one under the other. */
+.ah-stack {
+  display: flex;
+  flex-direction: column;
+  gap: var(--ah-gap);
+}
+.ah-stack > * {
+  margin: 0;
+}
+
+/* Children side by side, wrapping. */
+.ah-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--ah-gap);
+}
+.ah-row > * {
+  margin: 0;
+}
+.ah-row > .ah-grow {
+  flex: 1 1 200px;
+}
+
+/* A grid of cards: as many columns of at least 220px as fit. */
+.ah-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(var(--ah-grid-min, 220px), 1fr));
+  gap: var(--ah-gap);
+}
+
+/* A bordered panel. */
+.ah-card {
+  padding: 12px 14px;
+  border: 1px solid var(--ah-border-subtle);
+  border-radius: var(--ah-radius);
+  background: var(--ah-card);
+}
+.ah-card > :last-child {
+  margin-bottom: 0;
+}
+/* A card that is a choice: <label class="ah-card"> around a radio or checkbox. */
+label.ah-card {
+  display: block;
+  color: var(--ah-text);
+  cursor: pointer;
+}
+label.ah-card:has(input:checked) {
+  border-color: var(--ah-brand);
+  box-shadow: 0 0 0 1px var(--ah-brand);
+}
+
+/* Two or three candidates side by side at equal scale (designs, plots). */
+.ah-compare {
+  display: grid;
+  grid-auto-columns: minmax(0, 1fr);
+  grid-auto-flow: column;
+  gap: var(--ah-gap);
+  align-items: start;
+}
+.ah-compare > * {
+  min-width: 0;
+  margin: 0;
+}
+.ah-compare iframe,
+.ah-compare img,
+.ah-compare video {
+  display: block;
+  width: 100%;
+  aspect-ratio: var(--ah-aspect, 16 / 10);
+  height: auto;
+}
+@media (max-width: 560px) {
+  .ah-compare {
+    grid-auto-flow: row;
+  }
+}
+
+/* A highlighted note: info by default, or .ah-warning / .ah-danger / .ah-success. */
+.ah-callout {
+  margin: 0 0 var(--ah-gap);
+  padding: 10px 12px;
+  border: 1px solid color-mix(in srgb, var(--ah-brand) 45%, transparent);
+  border-left-width: 3px;
+  border-radius: var(--ah-radius);
+  background: var(--ah-brand-light);
+  color: var(--ah-text);
+}
+.ah-callout.ah-warning {
+  border-color: color-mix(in srgb, var(--ah-warning) 55%, transparent);
+  background: color-mix(in srgb, var(--ah-warning) 10%, transparent);
+}
+.ah-callout.ah-danger {
+  border-color: color-mix(in srgb, var(--ah-error) 55%, transparent);
+  background: color-mix(in srgb, var(--ah-error) 10%, transparent);
+}
+.ah-callout.ah-success {
+  border-color: color-mix(in srgb, var(--ah-success) 55%, transparent);
+  background: color-mix(in srgb, var(--ah-success) 10%, transparent);
+}
+.ah-callout > :last-child {
+  margin-bottom: 0;
+}
+
+/* The submit row: the actions at the end, the primary last. */
+.ah-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  align-items: center;
+  gap: 8px;
+  margin-top: var(--ah-gap);
+  padding-top: var(--ah-gap);
+  border-top: 1px solid var(--ah-border-subtle);
+}
+.ah-actions > .ah-start {
+  margin-right: auto;
+}
+
+/* A chart's box (AhFeedback.chart draws into it). */
+.ah-chart {
+  width: 100%;
+}
+.ah-chart svg {
+  display: block;
+  width: 100%;
+  height: auto;
+  overflow: visible;
+}
+.ah-chart-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 14px;
+  margin-top: 4px;
+  color: var(--ah-text-secondary);
+  font-size: 12px;
+}
+.ah-chart-legend i {
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  margin-right: 5px;
+  border-radius: 2px;
+  vertical-align: -1px;
+}

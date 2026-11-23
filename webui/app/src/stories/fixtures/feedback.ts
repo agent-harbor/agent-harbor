@@ -12,6 +12,8 @@
 
 import type { FeedbackResponseItem } from '@agent-harbor/webui-shared/api';
 
+import { feedbackContentPath } from './feedback-templates';
+
 const svg = (body: string, width = 480, height = 300) =>
   `data:image/svg+xml;utf8,${encodeURIComponent(
     `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}" font-family="sans-serif">${body}</svg>`,
@@ -152,6 +154,146 @@ export function richFeedbackRequests(
         },
       ],
       links: { self: '' },
+    },
+  ] as unknown as FeedbackResponseItem[];
+}
+
+const MANY_QUESTIONS = [
+  'Should the token family be revoked on the first reuse, or after two?',
+  'Keep the legacy cookie for one more release?',
+  'Which clock should the expiry checks trust: the database or the app server?',
+  'Log the client address on a revoked family?',
+  'May the rotation tests use the fake clock?',
+  'Rename `refresh_tokens.family` to `lineage`?',
+  'Which error code does a reused token get: 401 or 403?',
+  'Run the migration online or in the maintenance window?',
+  'Drop the unused `remember_me` column now?',
+  'The staging database was reset at 10:05.',
+  'Ship the rotation behind a flag?',
+  'Who reviews the security notes: you or the security team?',
+];
+
+/**
+ * `count` open questions of one session (the "too many questions" story,
+ * TDP-AREQ22 amended 2026-11-19, later): mostly free-text questions, a
+ * notice (`information`) among them.
+ */
+export function manyFeedbackRequests(
+  sessionId: string,
+  count = 12,
+  taskId = 'task-oauth2',
+): FeedbackResponseItem[] {
+  return Array.from({ length: count }, (_, index) => {
+    const question = MANY_QUESTIONS[index % MANY_QUESTIONS.length]!;
+    return {
+      id: `fb-many-${index + 1}`,
+      taskId,
+      sessionId,
+      type: question.endsWith('.') ? 'information' : 'question',
+      question,
+      status: 'pending',
+      createdAt: STAMP,
+      updatedAt: STAMP,
+      links: { self: '' },
+    };
+  }) as FeedbackResponseItem[];
+}
+
+/**
+ * The richer agent-written questions (Agent-Feedback.md § WebUI presentation;
+ * TDP-AREQ22 amended 2026-11-19, later), each backed by a feedback-kit
+ * template (assets/feedback-kit/templates/, `STAND_IN_FEEDBACK_TEMPLATES`),
+ * built on the kit's stylesheet and helper, and rendered in the
+ * sandboxed iframe under the spec's CSP and postMessage protocol:
+ * - an interactive `custom_form` that plots cost and throughput against a
+ *   memory-budget slider and posts its JSON;
+ * - a variant comparison: three rendered designs to choose from and annotate;
+ * - a confirmation carrying a diff and a dependency diagram;
+ * - a notice (`information`) with a short video.
+ */
+export function richQuestionExamples(
+  sessionId: string,
+  taskId = 'task-oauth2',
+): FeedbackResponseItem[] {
+  const base = { taskId, sessionId, status: 'pending', createdAt: STAMP, updatedAt: STAMP };
+  // Each content directory is a feedback-kit template, at the REST route's path.
+  const content = (id: string) => ({ self: '', content: feedbackContentPath(taskId, id) });
+  const layout = (id: 'a' | 'b' | 'c', label: string, description: string) => ({
+    id,
+    label,
+    description,
+    attachments: [
+      {
+        id: `layout-${id}`,
+        type: 'url',
+        src: `previews/layout-${id}/index.html`,
+        caption: `Layout ${id.toUpperCase()}: ${label.toLowerCase()}`,
+        width: 1280,
+        height: 800,
+      },
+    ],
+  });
+  return [
+    {
+      ...base,
+      id: 'fb-memory-plot',
+      type: 'custom_form',
+      question: 'How much memory may the indexer use?',
+      links: content('fb-memory-plot'),
+    },
+    {
+      ...base,
+      id: 'fb-layout-variants',
+      type: 'options',
+      question: 'Which layout should the indexer dashboard use?',
+      options: [
+        layout('a', 'A sidebar', 'Navigation in a dark sidebar; the numbers above the jobs.'),
+        layout('b', 'A top bar', 'Navigation across the top; the jobs beside the numbers.'),
+        layout('c', 'Cards', 'No navigation; every job is a card.'),
+      ],
+      links: content('fb-layout-variants'),
+    },
+    {
+      ...base,
+      id: 'fb-migration-confirm',
+      type: 'confirmation',
+      question: 'Run migration 0042 (token families) on staging?',
+      attachments: [
+        {
+          id: 'migration-diff',
+          type: 'url',
+          src: 'previews/diff/index.html',
+          caption: 'The diff: the new table and the reuse check',
+          width: 960,
+          height: 640,
+        },
+        {
+          id: 'migration-dependencies',
+          type: 'image',
+          src: 'assets/dependencies.svg',
+          caption: 'What depends on the new table',
+          width: 960,
+          height: 480,
+        },
+      ],
+      links: content('fb-migration-confirm'),
+    },
+    {
+      ...base,
+      id: 'fb-release-demo',
+      type: 'information',
+      question: 'The dashboard now shows the indexing progress live.',
+      attachments: [
+        {
+          id: 'release-demo',
+          type: 'video',
+          src: 'assets/demo.webm',
+          caption: 'A four-second recording of the progress bar',
+          width: 480,
+          height: 270,
+        },
+      ],
+      links: content('fb-release-demo'),
     },
   ] as unknown as FeedbackResponseItem[];
 }

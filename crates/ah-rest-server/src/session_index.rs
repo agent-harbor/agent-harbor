@@ -45,6 +45,7 @@ use std::time::{Duration, Instant};
 use ah_local_db::chat_history::session_index::{
     SESSION_INDEX_MAX_TEXT_BYTES, SESSION_INDEX_WRITE_BATCH_ROWS, extract_urls, truncate_for_index,
 };
+use ah_local_db::history::SessionIndexStore;
 use ah_local_db::{
     ChatHistoryError, DatabaseBackend, EncryptedChatHistoryStore, ImportedSessionRecord,
     ImportedSessions, IndexedTurnKind, RecordingGenerations, RecordingsIndexStore,
@@ -55,9 +56,9 @@ use ah_recorder::reader::AhrReader;
 use ah_rest_api_contract::SessionEvent;
 use chrono::{DateTime, TimeZone, Utc};
 use serde_json::Value;
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
-use crate::ahr_events::{SessionEventsGuard, events_ahr_path};
+use crate::ahr_events::events_ahr_path;
 use crate::config::DeploymentMode;
 use crate::state::AppState;
 
@@ -79,6 +80,14 @@ const MAX_CONCURRENT_REBUILDS: usize = 1;
 /// Sessions one background catch-up pass reads per batch.
 const BACKGROUND_BATCH: usize = 64;
 
+/// The background catch-up logs its progress after this many sessions.
+const CATCH_UP_PROGRESS_EVERY: usize = 25;
+
+/// The most backlog sessions the background catch-up counts when it starts
+/// (its `backlog`, for the progress log); a larger backlog is reported as
+/// this many.
+const CATCH_UP_COUNT_LIMIT: usize = 1_000_000;
+
 /// After the store failed to open (no key), eager indexing waits this long
 /// before trying again, so an upload does not ask the key store on every
 /// append.
@@ -91,11 +100,16 @@ const TITLE_CHARS: usize = 120;
 /// tenants whose backlog is being indexed in the background, and the turn to
 /// rebuild an entry.
 pub struct SessionIndexService {
-    store: tokio::sync::Mutex<Option<Arc<EncryptedChatHistoryStore>>>,
+    store: tokio::sync::Mutex<Option<IndexStore>>,
     open_failed_at: Mutex<Option<Instant>>,
     background: Mutex<HashSet<String>>,
     /// The one rebuild that may run at a time ([`Self::rebuild_turn`]).
     rebuilds: tokio::sync::Semaphore,
+    /// Sessions with a rebuild scheduled and not yet finished
+    /// ([`schedule_rebuild`]): at most one each.
+    rebuild_pending: Mutex<HashSet<String>>,
+    #[cfg(feature = "test-support")]
+    hooks: Mutex<test_hooks::Hooks>,
 }
 
 impl Default for SessionIndexService {
@@ -105,6 +119,9 @@ impl Default for SessionIndexService {
             open_failed_at: Mutex::default(),
             background: Mutex::default(),
             rebuilds: tokio::sync::Semaphore::new(MAX_CONCURRENT_REBUILDS),
+            rebuild_pending: Mutex::default(),
+            #[cfg(feature = "test-support")]
+            hooks: Mutex::default(),
         }
     }
 }
@@ -113,11 +130,77 @@ impl SessionIndexService {
     /// Wait for this server's turn to rebuild an entry
     /// (Fleet-Session-Archive.md §4 "How a rebuild writes"): rebuilds take
     /// turns instead of competing for SQLite's one writer, and at most one
-    /// rendered entry is held in memory at a time. A finalize waits for its
-    /// turn before it answers, which is the server's admission limit on
-    /// imports. `None` only if the semaphore was closed, which nothing does.
-    pub(crate) async fn rebuild_turn(&self) -> Option<tokio::sync::SemaphorePermit<'_>> {
+    /// rendered entry is held in memory at a time. A finalize does not wait
+    /// for it: it schedules its rebuild ([`schedule_rebuild`]).
+    /// `None` only if the semaphore was closed, which nothing does.
+    pub async fn rebuild_turn(&self) -> Option<tokio::sync::SemaphorePermit<'_>> {
         self.rebuilds.acquire().await.ok()
+    }
+}
+
+/// Test hooks of the session index service: what a test needs to observe to
+/// make the rebuild-turn tests deterministic (`tests/session_import_api.rs`).
+/// Inert unless a test reads them; compiled only with `test-support`.
+#[cfg(feature = "test-support")]
+mod test_hooks {
+    use std::collections::HashMap;
+
+    #[derive(Default)]
+    pub(super) struct Hooks {
+        pub(super) turn_waits: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+        pub(super) rebuild_scheduled: HashMap<String, usize>,
+        pub(super) rebuild_done: HashMap<String, usize>,
+    }
+}
+
+#[cfg(feature = "test-support")]
+impl SessionIndexService {
+    /// Report, on the returned channel, the session id of every rebuild that
+    /// starts waiting for the rebuild turn.
+    pub fn observe_turn_waits(&self) -> tokio::sync::mpsc::UnboundedReceiver<String> {
+        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        if let Ok(mut hooks) = self.hooks.lock() {
+            hooks.turn_waits = Some(sender);
+        }
+        receiver
+    }
+
+    /// How many rebuilds of `session_id` were scheduled ([`schedule_rebuild`]).
+    pub fn rebuilds_scheduled(&self, session_id: &str) -> usize {
+        self.hooks
+            .lock()
+            .ok()
+            .and_then(|hooks| hooks.rebuild_scheduled.get(session_id).copied())
+            .unwrap_or(0)
+    }
+
+    /// How many of those rebuilds finished.
+    pub fn rebuilds_done(&self, session_id: &str) -> usize {
+        self.hooks
+            .lock()
+            .ok()
+            .and_then(|hooks| hooks.rebuild_done.get(session_id).copied())
+            .unwrap_or(0)
+    }
+
+    fn count_rebuild_scheduled(&self, session_id: &str) {
+        if let Ok(mut hooks) = self.hooks.lock() {
+            *hooks.rebuild_scheduled.entry(session_id.to_string()).or_default() += 1;
+        }
+    }
+
+    fn count_rebuild_done(&self, session_id: &str) {
+        if let Ok(mut hooks) = self.hooks.lock() {
+            *hooks.rebuild_done.entry(session_id.to_string()).or_default() += 1;
+        }
+    }
+
+    fn observe_turn_wait(&self, session_id: &str) {
+        if let Ok(hooks) = self.hooks.lock() {
+            if let Some(sender) = hooks.turn_waits.as_ref() {
+                let _ = sender.send(session_id.to_string());
+            }
+        }
     }
 }
 
@@ -152,24 +235,42 @@ impl From<SessionIndexError> for crate::error::ServerError {
 
 type IndexResult<T> = Result<T, SessionIndexError>;
 
+/// The session index of a server, behind the seam both chat-session stores
+/// implement (`ah_local_db::history::SessionIndexStore`; SDS3 cutover).
+pub type IndexStore = Arc<dyn SessionIndexStore>;
+
 /// The index store of `state`, opened on first use.
 ///
 /// # Errors
 ///
 /// [`SessionIndexError::Unavailable`] without a master key.
-pub async fn index_store(state: &AppState) -> IndexResult<Arc<EncryptedChatHistoryStore>> {
+pub async fn index_store(state: &AppState) -> IndexResult<IndexStore> {
     let mut slot = state.session_index.store.lock().await;
     if let Some(store) = slot.as_ref() {
         return Ok(Arc::clone(store));
     }
-    match EncryptedChatHistoryStore::open_for_session_index(
+    // On PostgreSQL the entries live on the history content store's
+    // `conversations` (FSA12, `ah_local_db::history::PgSessionIndex`), which
+    // seals nothing, so no master key is needed there. On a SQLite file they
+    // live in `history.sqlite` (SDS3 cutover step 3).
+    if state.db.backend() == DatabaseBackend::Postgres {
+        let store: IndexStore = Arc::new(ah_local_db::history::PgSessionIndex::new());
+        *slot = Some(Arc::clone(&store));
+        return Ok(store);
+    }
+    let opened = match EncryptedChatHistoryStore::open_for_session_index(
         state.db.pool().clone(),
         state.chat_history_keys.clone(),
     )
     .await
     {
+        Ok(store) => ah_local_db::history::open_history_backend(store)
+            .await
+            .map(ah_local_db::history::HistoryBackend::into_index),
+        Err(error) => Err(error),
+    };
+    match opened {
         Ok(store) => {
-            let store = Arc::new(store);
             *slot = Some(Arc::clone(&store));
             Ok(store)
         }
@@ -185,7 +286,7 @@ pub async fn index_store(state: &AppState) -> IndexResult<Arc<EncryptedChatHisto
 
 /// The store for eager indexing, or `None` when eager indexing is off or the
 /// store failed to open moments ago.
-async fn eager_store(state: &AppState) -> Option<Arc<EncryptedChatHistoryStore>> {
+async fn eager_store(state: &AppState) -> Option<IndexStore> {
     if !state.config.index_recordings_on_upload {
         return None;
     }
@@ -576,17 +677,15 @@ async fn row_metadata(
     Ok(metadata)
 }
 
-/// Whose events lock a rebuild runs under.
-pub enum EventsLock<'a> {
-    /// The caller holds it (the finalize of a session under recording
-    /// generations).
-    Held(&'a SessionEventsGuard),
-    /// The rebuild takes it.
-    Take,
-}
-
 /// Rebuild the entry of `session_id` from its session row and its whole
 /// recording, in `org_id`.
+///
+/// The rebuild first waits for the server's rebuild turn, holding nothing,
+/// then takes the session's events lock and holds it until the entry is
+/// written, so a re-import cannot truncate the recording under it
+/// (Fleet-Session-Archive.md §4 "How a rebuild writes"). Waiting for the turn
+/// with the lock held would stop the session's uploads for as long as the
+/// rebuilds ahead of it run, which on the fleet hub's catch-up was minutes.
 ///
 /// # Errors
 ///
@@ -594,41 +693,41 @@ pub enum EventsLock<'a> {
 /// entry stale, so the next search tries again.
 pub async fn index_session_full(
     state: &AppState,
-    store: &Arc<EncryptedChatHistoryStore>,
+    store: &IndexStore,
     org_id: &str,
     session_id: &str,
     has_session_row: bool,
-    lock: EventsLock<'_>,
 ) -> IndexResult<()> {
     // A deleted session's recording is not a session (NI-OD6,
     // `crate::session_deletion`): it gets no entry, whichever caller asks.
     if !has_session_row && crate::session_deletion::deleted_on(state, session_id) {
         return Ok(());
     }
+    // One rebuild at a time on this server (§4 "How a rebuild writes"), waited
+    // for holding nothing. No holder of an events lock waits for the turn, so
+    // the rebuild holding the turn never waits for a lock a waiter holds. The
+    // session's row and recording are read once the turn is held: the wait
+    // can last minutes.
+    #[cfg(feature = "test-support")]
+    state.session_index.observe_turn_wait(session_id);
+    let _turn = state.session_index.rebuild_turn().await;
     let row = row_metadata(state, org_id, session_id, has_session_row).await?;
     let events_path =
         state.config.recordings_dir.as_ref().map(|dir| events_ahr_path(dir, session_id));
     let has_recording = events_path.as_ref().is_some_and(|path| path.exists());
     // Taken only for an existing recording: taking it creates the session's
     // recording directory.
-    let taken = match (&lock, state.ahr_event_writers.as_ref(), has_recording) {
-        (EventsLock::Take, Some(registry), true) => {
+    let taken = match (state.ahr_event_writers.as_ref(), has_recording) {
+        (Some(registry), true) => {
             Some(registry.lock_session(session_id).await.map_err(SessionIndexError::Other)?)
         }
         _ => None,
     };
-    let guard = match &lock {
-        EventsLock::Held(guard) => Some(*guard),
-        EventsLock::Take => taken.as_ref(),
-    };
-    if let Some(guard) = guard {
+    if let Some(guard) = taken.as_ref() {
+        // Under the session's lock no other write of it is in progress, so
+        // this only writes out a cached writer's last block.
         guard.flush();
     }
-    // One rebuild at a time on this server (§4 "How a rebuild writes"), taken
-    // after the events lock: a rebuild waits for its turn holding its own
-    // session's lock and nothing else, so no rebuild holding the turn ever
-    // waits for a lock a waiting one holds.
-    let _turn = state.session_index.rebuild_turn().await;
     let source_seq = RecordingsIndexStore::new(state.db.pool())
         .get(session_id)
         .await?
@@ -720,11 +819,9 @@ pub async fn index_appended_frames(
             );
         }
         Ok(SessionIndexAppendOutcome::Missing) => {
-            if let Err(error) =
-                index_session_full(state, &store, org_id, session_id, true, EventsLock::Take).await
-            {
-                warn!(session_id, error = %error, "session index: indexing a live session failed");
-            }
+            // Built whole in the background: the append does not wait for
+            // the rebuild turn (§4 "When").
+            schedule_rebuild(state, org_id, session_id);
         }
         Err(error) => {
             warn!(session_id, error = %error, "session index: appending events failed");
@@ -737,17 +834,71 @@ pub async fn index_appended_frames(
 const APPEND_ATTEMPTS: usize = 3;
 
 /// Rebuild a finalized recording's entry (eager indexing only).
-pub async fn index_finalized_recording(
-    state: &AppState,
-    org_id: &str,
-    session_id: &str,
-    lock: EventsLock<'_>,
-) {
+pub async fn index_finalized_recording(state: &AppState, org_id: &str, session_id: &str) {
     let Some(store) = eager_store(state).await else {
         return;
     };
-    if let Err(error) = index_session_full(state, &store, org_id, session_id, true, lock).await {
+    if let Err(error) = index_session_full(state, &store, org_id, session_id, true).await {
         warn!(session_id, error = %error, "session index: indexing a finalized recording failed");
+    }
+}
+
+/// Schedule a rebuild of `session_id`'s entry and return at once
+/// (Fleet-Session-Archive.md §4 "When"): for a finalize that just finalized
+/// the recording, and for a live append that found no entry to add to. Neither
+/// waits for the server's rebuild turn. A session has at most one rebuild
+/// scheduled or running this way; scheduling another meanwhile does nothing,
+/// and a retried finalize of a finalized recording does not get here.
+///
+/// A request folded into a running rebuild (a re-import's new generation
+/// finalized while the old one's rebuild runs) can leave the entry older than
+/// the recording; the next search's catch-up rebuilds it.
+pub fn schedule_rebuild(state: &AppState, org_id: &str, session_id: &str) {
+    if !state.config.index_recordings_on_upload {
+        return;
+    }
+    {
+        let Ok(mut pending) = state.session_index.rebuild_pending.lock() else {
+            return;
+        };
+        if !pending.insert(session_id.to_string()) {
+            debug!(
+                session_id,
+                "session index: a rebuild of the session is already pending"
+            );
+            return;
+        }
+    }
+    #[cfg(feature = "test-support")]
+    state.session_index.count_rebuild_scheduled(session_id);
+    let state = state.clone();
+    let org_id = org_id.to_string();
+    let session_id = session_id.to_string();
+    tokio::spawn(async move {
+        // Cleared however the rebuild ends, a panic included, so a session is
+        // never left pending for good.
+        let _pending = PendingFinalize {
+            service: Arc::clone(&state.session_index),
+            session_id: session_id.clone(),
+        };
+        index_finalized_recording(&state, &org_id, &session_id).await;
+        #[cfg(feature = "test-support")]
+        state.session_index.count_rebuild_done(&session_id);
+    });
+}
+
+/// A session's place in [`SessionIndexService::rebuild_pending`], given up
+/// when dropped.
+struct PendingFinalize {
+    service: Arc<SessionIndexService>,
+    session_id: String,
+}
+
+impl Drop for PendingFinalize {
+    fn drop(&mut self) {
+        if let Ok(mut pending) = self.service.rebuild_pending.lock() {
+            pending.remove(&self.session_id);
+        }
     }
 }
 
@@ -766,6 +917,7 @@ pub async fn catch_up(state: &AppState, org_id: &str, budget: usize) -> IndexRes
     }
     let backlog = backlog(
         state,
+        &store,
         org_id,
         SessionIndexBacklogScope::MissingOrStale,
         budget + 1,
@@ -779,7 +931,6 @@ pub async fn catch_up(state: &AppState, org_id: &str, budget: usize) -> IndexRes
             org_id,
             &item.session_id,
             item.has_session_row,
-            EventsLock::Take,
         )
         .await
         {
@@ -811,7 +962,14 @@ pub async fn catch_up_unlisted(state: &AppState, org_id: &str, budget: usize) ->
     if !tenant_transactions_available(state) {
         return Ok(());
     }
-    let unlisted = backlog(state, org_id, SessionIndexBacklogScope::Missing, budget).await?;
+    let unlisted = backlog(
+        state,
+        &store,
+        org_id,
+        SessionIndexBacklogScope::Missing,
+        budget,
+    )
+    .await?;
     for item in unlisted {
         if let Err(error) = index_session_full(
             state,
@@ -819,7 +977,6 @@ pub async fn catch_up_unlisted(state: &AppState, org_id: &str, budget: usize) ->
             org_id,
             &item.session_id,
             item.has_session_row,
-            EventsLock::Take,
         )
         .await
         {
@@ -839,6 +996,7 @@ pub async fn catch_up_unlisted(state: &AppState, org_id: &str, budget: usize) ->
 /// take the place of a session that needs indexing.
 async fn backlog(
     state: &AppState,
+    store: &IndexStore,
     org_id: &str,
     scope: SessionIndexBacklogScope,
     limit: usize,
@@ -846,14 +1004,15 @@ async fn backlog(
     let mut fetch = limit;
     loop {
         let mut tx = state.db.begin_tenant_tx(org_id).await?;
-        let items = EncryptedChatHistoryStore::session_index_backlog_scoped(
-            tx.as_mut(),
-            org_id,
-            indexes_rowless_recordings(state),
-            scope,
-            fetch,
-        )
-        .await?;
+        let items = store
+            .session_index_backlog_scoped(
+                tx.as_mut(),
+                org_id,
+                indexes_rowless_recordings(state),
+                scope,
+                fetch,
+            )
+            .await?;
         tx.commit().await.map_err(ah_local_db::Error::from)?;
         let exhausted = items.len() < fetch;
         let mut kept: Vec<_> = items
@@ -875,11 +1034,7 @@ async fn backlog(
 /// session is tried at most once per task (a session still recording stays
 /// stale, and one that fails would fail again), and the task ends when a
 /// batch holds no session it has not tried.
-fn spawn_background_catch_up(
-    state: &AppState,
-    store: Arc<EncryptedChatHistoryStore>,
-    org_id: &str,
-) {
+fn spawn_background_catch_up(state: &AppState, store: IndexStore, org_id: &str) {
     {
         let Ok(mut running) = state.session_index.background.lock() else {
             return;
@@ -890,48 +1045,95 @@ fn spawn_background_catch_up(
     }
     let state = state.clone();
     let org_id = org_id.to_string();
-    tokio::spawn(async move {
-        let mut tried: HashSet<String> = HashSet::new();
-        loop {
-            let batch = match backlog(
+    // The task's lines carry the span of the request that started it, so its
+    // progress is read beside that request.
+    let span = tracing::Span::current();
+    tokio::spawn(tracing::Instrument::instrument(
+        async move {
+            let started = Instant::now();
+            let total = backlog(
                 &state,
+                &store,
                 &org_id,
                 SessionIndexBacklogScope::MissingOrStale,
-                BACKGROUND_BATCH + tried.len(),
+                CATCH_UP_COUNT_LIMIT,
             )
             .await
-            {
-                Ok(batch) => batch,
-                Err(error) => {
-                    warn!(error = %error, "session index: background catch-up stopped");
-                    break;
-                }
-            };
-            let pending: Vec<_> =
-                batch.into_iter().filter(|item| !tried.contains(&item.session_id)).collect();
-            if pending.is_empty() {
-                break;
-            }
-            for item in pending {
-                let result = index_session_full(
+            .map(|items| items.len())
+            .unwrap_or(0);
+            info!(org_id = %org_id, backlog = total, "session index: background catch-up started");
+            let mut tried: HashSet<String> = HashSet::new();
+            let (mut indexed, mut failed) = (0usize, 0usize);
+            let mut left = 0usize;
+            loop {
+                let batch = match backlog(
                     &state,
                     &store,
                     &org_id,
-                    &item.session_id,
-                    item.has_session_row,
-                    EventsLock::Take,
+                    SessionIndexBacklogScope::MissingOrStale,
+                    BACKGROUND_BATCH + tried.len(),
                 )
-                .await;
-                if let Err(error) = result {
-                    warn!(session_id = %item.session_id, error = %error, "session index: background catch-up failed");
+                .await
+                {
+                    Ok(batch) => batch,
+                    Err(error) => {
+                        warn!(error = %error, "session index: background catch-up stopped");
+                        break;
+                    }
+                };
+                let batch_len = batch.len();
+                let pending: Vec<_> =
+                    batch.into_iter().filter(|item| !tried.contains(&item.session_id)).collect();
+                if pending.is_empty() {
+                    // Every session still listed was tried: it failed, or its
+                    // recording is live and moved on. They are what is left.
+                    left = batch_len;
+                    break;
                 }
-                tried.insert(item.session_id);
+                for item in pending {
+                    let result = index_session_full(
+                        &state,
+                        &store,
+                        &org_id,
+                        &item.session_id,
+                        item.has_session_row,
+                    )
+                    .await;
+                    match result {
+                        Ok(()) => indexed += 1,
+                        Err(error) => {
+                            failed += 1;
+                            warn!(session_id = %item.session_id, error = %error, "session index: background catch-up failed");
+                        }
+                    }
+                    tried.insert(item.session_id);
+                    left = total.saturating_sub(tried.len());
+                    if tried.len().is_multiple_of(CATCH_UP_PROGRESS_EVERY) {
+                        info!(
+                            org_id = %org_id,
+                            indexed,
+                            failed,
+                            left,
+                            elapsed_s = started.elapsed().as_secs(),
+                            "session index: background catch-up progress"
+                        );
+                    }
+                }
             }
-        }
-        if let Ok(mut running) = state.session_index.background.lock() {
-            running.remove(&org_id);
-        }
-    });
+            info!(
+                org_id = %org_id,
+                indexed,
+                failed,
+                left,
+                elapsed_s = started.elapsed().as_secs(),
+                "session index: background catch-up finished"
+            );
+            if let Ok(mut running) = state.session_index.background.lock() {
+                running.remove(&org_id);
+            }
+        },
+        span,
+    ));
 }
 
 /// Bring one session's entry up to date before it is excerpted.
@@ -941,7 +1143,7 @@ fn spawn_background_catch_up(
 /// As [`index_session_full`].
 pub async fn refresh_session(
     state: &AppState,
-    store: &Arc<EncryptedChatHistoryStore>,
+    store: &IndexStore,
     org_id: &str,
     session_id: &str,
     has_session_row: bool,
@@ -951,41 +1153,32 @@ pub async fn refresh_session(
         .await?
         .map_or(0, |record| record.acknowledged_seq);
     let mut tx = state.db.begin_tenant_tx(org_id).await?;
-    let stored = stored_source_seq(tx.as_mut(), org_id, session_id).await?;
+    let stored = store.session_index_source_seq(tx.as_mut(), org_id, session_id).await?;
     tx.commit().await.map_err(ah_local_db::Error::from)?;
     if stored.is_some_and(|seq| seq >= acknowledged) {
         return Ok(());
     }
-    index_session_full(
-        state,
-        store,
-        org_id,
-        session_id,
-        has_session_row,
-        EventsLock::Take,
-    )
-    .await
+    index_session_full(state, store, org_id, session_id, has_session_row).await
 }
 
-/// The `index_source_seq` of a session's entry; `None` without an entry or
-/// for an entry the session index did not build.
-async fn stored_source_seq(
+/// Remove `session_id`'s entry from the session index on `conn` (the
+/// caller's tenant transaction): through the server's index store, which on
+/// `history.sqlite` removes it there at once; without a key (no store), from
+/// `conn` as before, which is where the SDS8 store keeps it.
+///
+/// # Errors
+///
+/// The database error.
+pub(crate) async fn delete_entry(
+    state: &AppState,
     conn: &mut sqlx::AnyConnection,
     org_id: &str,
     session_id: &str,
-) -> IndexResult<Option<i64>> {
-    use sqlx::Row as _;
-    let sql = ah_local_db::dialect::portable_conn(
-        conn,
-        "SELECT index_source_seq FROM chat_sessions WHERE session_id = ? AND org_id = ?",
-    );
-    let row = sqlx::query(&sql)
-        .bind(session_id)
-        .bind(org_id)
-        .fetch_optional(&mut *conn)
-        .await
-        .map_err(ah_local_db::Error::from)?;
-    Ok(row.and_then(|row| row.try_get::<Option<i64>, _>("index_source_seq").ok().flatten()))
+) -> Result<(), ChatHistoryError> {
+    match index_store(state).await {
+        Ok(store) => store.delete_session_index(conn, org_id, session_id).await,
+        Err(_) => EncryptedChatHistoryStore::delete_session_index(conn, org_id, session_id).await,
+    }
 }
 
 /// Parse an entry's RFC 3339 time, else now.
@@ -1006,6 +1199,93 @@ mod tests {
             ts_ns: 1_760_000_000_000_000_000 + u64::from(event_idx),
             payload: serde_json::to_vec(&payload).expect("payload"),
         }
+    }
+
+    /// A fixed chat-history master key, so the mock server opens its index.
+    #[derive(Debug)]
+    struct FixedKey;
+
+    impl ah_local_db::ChatHistoryKeySource for FixedKey {
+        fn load_master_key(
+            &self,
+        ) -> ah_local_db::chat_history::ChatHistoryResult<ah_local_db::SymmetricKey> {
+            Ok(ah_local_db::SymmetricKey::from_bytes([0x23; 32]))
+        }
+    }
+
+    /// The background catch-up reports its progress: how many sessions it
+    /// found to index, and as it goes how many it indexed, how many failed
+    /// and how many are left (Fleet-Session-Archive.md §4, "When"). After a
+    /// history store cutover the backlog is every session the server holds,
+    /// and on the fleet hub nothing said how far it had come or when it
+    /// would end (2026-11-20).
+    #[tokio::test(flavor = "multi_thread")]
+    #[tracing_test::traced_test]
+    #[serial_test::parallel(env)]
+    async fn the_background_catch_up_logs_the_sessions_left() {
+        let config = crate::ServerConfig {
+            deployment_mode: DeploymentMode::SingleUser,
+            ..crate::ServerConfig::default()
+        };
+        let mut state = crate::mock_dependencies::MockServerDependencies::new(config)
+            .await
+            .expect("mock dependencies")
+            .into_state();
+        state.chat_history_keys = Arc::new(FixedKey);
+        let sessions = [
+            "7a0c5e1e-0000-4000-8000-0000000c0001",
+            "7a0c5e1e-0000-4000-8000-0000000c0002",
+            "7a0c5e1e-0000-4000-8000-0000000c0003",
+        ];
+        for (offset, id) in sessions.iter().enumerate() {
+            sqlx::query("INSERT INTO sessions (id, status, started_at) VALUES (?, 'running', ?)")
+                .bind(*id)
+                .bind(format!("2026-11-20T0{offset}:00:00Z"))
+                .execute(state.db.pool())
+                .await
+                .expect("session row");
+        }
+        let org = ah_local_db::TenantContext::default().org_id().as_str().to_string();
+        catch_up(&state, &org, 0).await.expect("catch-up");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        loop {
+            let running = state
+                .session_index
+                .background
+                .lock()
+                .map(|running| running.contains(&org))
+                .unwrap_or(false);
+            if !running {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the background catch-up never finished"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        logs_assert(|lines: &[&str]| {
+            let progress: Vec<&&str> = lines
+                .iter()
+                .filter(|line| line.contains("session index: background catch-up"))
+                .collect();
+            let started = progress
+                .iter()
+                .any(|line| line.contains("started") && line.contains("backlog=3"));
+            let finished = progress.iter().any(|line| {
+                line.contains("finished")
+                    && line.contains("indexed=3")
+                    && line.contains("failed=0")
+                    && line.contains("left=0")
+            });
+            if started && finished {
+                Ok(())
+            } else {
+                Err(format!(
+                    "no start and end of the catch-up's progress in {progress:?}"
+                ))
+            }
+        });
     }
 
     #[test]

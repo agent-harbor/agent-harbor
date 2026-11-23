@@ -32,7 +32,7 @@
   The palette's "Show the Agent Harbor versions" (=Ctrl+6 v=) is not part of
   this issue: the leader followed by =v= is specified to open the version
   popup (Session-Viewer-Status-Bar.md § The version popup in the attach
-  viewer), and Status-Row-And-Cost-Meter M15b builds it.
+  viewer), and it does (Status-Row-And-Cost-Meter M15b).
 
 * Expected
 

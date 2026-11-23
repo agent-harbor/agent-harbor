@@ -37,11 +37,13 @@ pub mod format;
 pub mod handover;
 pub mod input_gate;
 pub mod ipc;
+pub mod keyframes;
 pub mod link_resolver;
 /// A session's captured LLM traffic (HD-AREQ5), reassembled from its AHR file.
 pub mod llm_traffic;
 pub mod non_interactive;
 pub mod passthrough_recorder;
+pub mod propagation_self_test;
 pub mod pty;
 #[cfg(unix)]
 pub mod pty_utils;
@@ -109,6 +111,10 @@ pub use link_resolver::{
     LineSpans, LinkResolver, PathToken, TerminalLinkScanner, WorkspaceIndex, resolve_token,
     scan_path_tokens,
 };
+pub use propagation_self_test::{
+    PropagationRouteOutcome, PropagationSelfTest, PropagationSelfTestConfig, PropagationVerdict,
+    Scrubber,
+};
 pub use pty::{
     DataBacklog, PTY_DATA_BACKLOG_LIMIT, PtyEvent, PtyInputModeProbe, PtyRecorder,
     PtyRecorderConfig, RECORDED_CHILD_DEFAULT_RUST_BACKTRACE, RECORDED_CHILD_DEFAULT_RUST_LOG,
@@ -132,8 +138,9 @@ pub use pty_utils::{
 #[cfg(unix)]
 pub use pty_utils::{PtySignalTarget, signal_pty_process, validated_pty_signal_target};
 pub use safety_prompt_gate::{
-    DecisionRecord, GateDecision, GateEvidence, GateRefusal, SafetyPromptFacts, SafetyPromptGate,
-    VetoEndpoint,
+    AcceptanceRested, CommandDelivery, DecisionRecord, GateDecision, GateEvidence, GateRefusal,
+    SafetyPromptFacts, SafetyPromptGate, VetoEndpoint, delivery_wrapper_in_text,
+    escaping_shape_in_text,
 };
 pub use snapshot_association::{
     CommandSnapshotAssociation, NO_EXPECTED_EVENT, SnapshotEventAssociation,

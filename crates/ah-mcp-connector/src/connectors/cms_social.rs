@@ -346,7 +346,10 @@ impl ConnectorHandler for CmsSocialConnector {
             "x.posts.list" => x_posts(&self.apis.x, arguments).await,
             "linkedin.posts.list" => linkedin_posts(&self.apis.linkedin, arguments).await,
             "cms.preview.render" => render_preview(arguments),
-            name if WRITE_TOOLS.contains(&name) => Err(write_tool_not_executed_here(name)),
+            name if WRITE_TOOLS.contains(&name) => match call.approved_execution.as_deref() {
+                Some(key) => write(&self.apis, name, arguments, key).await,
+                None => Err(write_tool_not_executed_here(name)),
+            },
             other => Err(ToolError::failed(format!(
                 "the cms-social connector has no tool {other}"
             ))),
@@ -853,6 +856,25 @@ pub async fn linkedin_create_post(
         idempotency_key,
         false,
     ))
+}
+
+/// Run write tool `name` as an approved proposal's execution, under its
+/// idempotency key `key` (the proposal id, [`crate::approved`]). Only
+/// [`ConnectorHandler::call_tool`] calls this, and only for a call the server
+/// marked as the approved execution.
+async fn write(
+    apis: &CmsSocialApis,
+    name: &str,
+    arguments: &Map<String, Value>,
+    key: &str,
+) -> Result<ToolOutput, ToolError> {
+    match name {
+        "wordpress.posts.publish" => wordpress_publish(&apis.wordpress, arguments, key).await,
+        "webflow.items.publish" => webflow_publish(&apis.webflow, arguments, key).await,
+        "x.posts.create" => x_create_post(&apis.x, arguments, key).await,
+        "linkedin.posts.create" => linkedin_create_post(&apis.linkedin, arguments, key).await,
+        other => Err(write_tool_not_executed_here(other)),
+    }
 }
 
 #[cfg(test)]

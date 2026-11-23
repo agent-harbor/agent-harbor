@@ -29,6 +29,10 @@ ah-domain-types = { workspace = true }
 # holder, which the foreign-database tripwire then enforces (`sqlcipher.rs`).
 ah-foreign-sqlite = { workspace = true }
 ah-process-output = { workspace = true }
+# Agent Session Supervision §8 (M3 P3): the terminal commit re-judges a
+# completion proof against the capability revision the obligation recorded.
+# A leaf crate (it depends only on ah-domain-types), so no cycle.
+ah-recovery-capability = { workspace = true }
 # M8c: envelope-encrypted + key-committing-AEAD-checksummed executor spool
 # segments reuse the vault's AEAD/seal/open layer rather than rolling new crypto.
 ah-vault = { workspace = true }

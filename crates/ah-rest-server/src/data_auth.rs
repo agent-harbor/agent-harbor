@@ -297,10 +297,7 @@ fn cookie_may_change_state(method: &Method, path: &str, headers: &HeaderMap) -> 
     is_account_limits_refresh(method, path)
         && OPEN_QUESTION_1_WEBUI_COOKIE_ON_REFRESH_POSTS
             == RefreshPostCookieRule::SameOriginWithRequestedWith
-        && headers
-            .get(REQUESTED_WITH_HEADER)
-            .and_then(|value| value.to_str().ok())
-            .is_some_and(|value| value == REQUESTED_WITH_WEBUI)
+        && requested_with_webui(headers)
 }
 
 /// Who posted to the ingest route, as [`authorize_observations_ingest`]
@@ -1215,8 +1212,8 @@ pub(crate) fn person_ui_credential(
 
 /// The connector proposal decision routes, `POST /api/v1/proposals/{id}/approve`
 /// and `…/reject` (`specs/Department-SaaS-Connectors.md` § Approval Proposals),
-/// where a single-user server also accepts the person's GUI token
-/// ([`proposal_decision_gui_token`], operator decision Q).
+/// where a single-user server also accepts the person's UI credentials
+/// ([`proposal_decision_ui_credential`], operator decision Q).
 pub fn is_proposal_decision_route(method: &Method, path: &str) -> bool {
     if *method != Method::POST {
         return false;
@@ -1230,38 +1227,93 @@ pub fn is_proposal_decision_route(method: &Method, path: &str) -> bool {
     }
 }
 
-/// The person's GUI token on a connector proposal decision (operator decision
-/// Q; `specs/Department-SaaS-Connectors.md` § Approval Proposals, "The WebUI
-/// decides as the local owner"): `Authorization: AhUiToken <token>` with a
-/// live GUI token. A bearer header is never sent ambiently by a browser, so a
-/// cross-site page cannot ride it and no CSRF proof is needed on top.
+/// Which of the person's UI credentials proved the local owner on a connector
+/// proposal decision ([`proposal_decision_ui_credential`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ProposalDecisionUiCredential {
+    /// `Authorization: AhUiToken <token>`, the Electron GUI's token.
+    GuiToken(UiCredentialId),
+    /// The signed-in WebUI's `ah_ui_session` cookie, from the WebUI's own page.
+    WebuiSession(UiCredentialId),
+}
+
+impl ProposalDecisionUiCredential {
+    /// The credential's identity (the digest the server keeps).
+    pub fn id(&self) -> &UiCredentialId {
+        match self {
+            Self::GuiToken(id) | Self::WebuiSession(id) => id,
+        }
+    }
+}
+
+/// Whether the request carries `X-AH-Requested-With: webui`, the header the
+/// WebUI adds to its state-changing requests. A custom header forces a CORS
+/// preflight, which the daemon grants to no other origin, so another site
+/// cannot send it with the cookie
+/// (<https://fetch.spec.whatwg.org/#cors-preflight-fetch>).
+fn requested_with_webui(headers: &HeaderMap) -> bool {
+    headers
+        .get(REQUESTED_WITH_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value == REQUESTED_WITH_WEBUI)
+}
+
+/// The person's UI credential on a connector proposal decision (operator
+/// decision Q; `specs/Department-SaaS-Connectors.md` § Approval Proposals,
+/// "The WebUI decides as the local owner"):
+///
+/// - `Authorization: AhUiToken <token>` with a live GUI token. A bearer header
+///   is never sent ambiently by a browser, so a cross-site page cannot ride it
+///   and no CSRF proof is needed on top.
+/// - Without an `Authorization` header, the WebUI's live `ah_ui_session`
+///   cookie under the SDS5 CSRF rule for a state-changing cookie request:
+///   `Sec-Fetch-Site: same-origin` (required, not merely tolerated when
+///   absent; [`ui_cookie_principal`]) **and** `X-AH-Requested-With: webui`,
+///   as on the account limits refresh `POST`s. The cookie's premise, that no
+///   sandbox can read it, rests on the Linux sandbox hiding the browsers'
+///   profile directories (`ah_domain_types::browser_stores`, the operator's
+///   decision of 2026-11-19), which
+///   `e2e_webui_decision_credentials_are_not_reachable_from_a_sandbox`
+///   (`crates/ah-cli/tests/daemon_rest.rs`) keeps proving.
 ///
 /// `None` on a multi-tenant server, where the local credentials mean nothing,
-/// and for anything else: an invalid or expired token, another scheme, or the
-/// WebUI's `ah_ui_session` cookie, which is **not** accepted for decisions
-/// while a sandboxed agent can read it from the browser's cookie store
-/// (`issues/2026-11-18-the-linux-sandbox-does-not-hide-browser-cookie-stores.org`;
-/// see [`presents_only_webui_session_cookie`]). Such a caller is
+/// and for anything else: an invalid or expired token or cookie, another
+/// scheme, or a cookie without the WebUI's proof. Such a caller is
 /// unauthenticated, and the proposal handler then needs the approver
 /// credential.
-pub fn proposal_decision_gui_token(
+pub fn proposal_decision_ui_credential(
     state: &AppState,
     headers: &HeaderMap,
-) -> Option<UiCredentialId> {
+) -> Option<ProposalDecisionUiCredential> {
     if matches!(state.config.deployment_mode, DeploymentMode::MultiTenant) {
         return None;
     }
     match presented_credential(headers) {
-        Presented::UiToken(token) => state.ui_auth.authenticate_credential(token),
+        Presented::UiToken(token) => state
+            .ui_auth
+            .authenticate_credential(token)
+            .map(ProposalDecisionUiCredential::GuiToken),
+        Presented::None => {
+            let secret = ui_session_cookie(headers)?;
+            if !requested_with_webui(headers) {
+                return None;
+            }
+            match ui_cookie_principal(state, headers, &Method::POST, secret) {
+                Ok(DataPrincipal::HumanUi { credential }) => {
+                    Some(ProposalDecisionUiCredential::WebuiSession(credential))
+                }
+                _ => None,
+            }
+        }
         _ => None,
     }
 }
 
 /// Whether the request's only UI credential is the WebUI's `ah_ui_session`
 /// cookie (no `Authorization` header), valid or not. The proposal handler uses
-/// it to say why such a decision is refused: the cookie is not accepted for
-/// decisions pending the operator's ruling on the sandbox-readable browser
-/// cookie store.
+/// it to say why such a decision is refused when
+/// [`proposal_decision_ui_credential`] did not accept it: the cookie is
+/// expired, or the request lacks the WebUI's proof of its own page.
 pub fn presents_only_webui_session_cookie(headers: &HeaderMap) -> bool {
     matches!(presented_credential(headers), Presented::None) && ui_session_cookie(headers).is_some()
 }
@@ -1321,14 +1373,17 @@ pub async fn data_endpoint_auth_middleware(
             }
         }
         // Operator decision Q: a connector proposal decision carrying the
-        // person's GUI token is the local owner's, so on a single-user server
-        // with REST authentication it is admitted as tenant zero, as above.
-        // The proposal handler checks the token again and records that it
+        // person's GUI token, or the WebUI's cookie from the WebUI's own page,
+        // is the local owner's, so on a single-user server with REST
+        // authentication it is admitted as tenant zero, as above. The
+        // proposal handler checks the credential again and records which one
         // decided; a request without one goes on unmarked and the handler
         // refuses it unless it carries the approver credential.
         if is_proposal_decision_route(req.method(), &path) {
-            if let Some(credential) = proposal_decision_gui_token(&state, req.headers()) {
-                let principal = DataPrincipal::HumanUi { credential };
+            if let Some(credential) = proposal_decision_ui_credential(&state, req.headers()) {
+                let principal = DataPrincipal::HumanUi {
+                    credential: *credential.id(),
+                };
                 insert_single_user_context(&mut req, &principal);
                 req.extensions_mut().insert(principal);
             }

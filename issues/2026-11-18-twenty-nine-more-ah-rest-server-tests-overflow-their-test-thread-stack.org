@@ -1,0 +1,95 @@
+#+TITLE: Twenty-nine more ah-rest-server tests overflow their test thread's stack at 748910747c6
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-18
+  :observed_in: agent-harbor spend-otel @ 748910747c6
+  :area: crates/ah-rest-server/tests (tenant_isolation.rs, complete_rest_m17_feedback.rs, feedback_channel_symmetry.rs, gw_script_action_wait.rs, complete_rest_m8_branches.rs, email_first_message.rs, ep1_session_repository_layer.rs, wa5_admission.rs); the server-building path of crates/ah-rest-server/src
+  :END:
+
+* Observed
+
+  Linux x86_64 (nixos-ci-bare-001), debug build, on the tree at
+  =748910747c6= with nothing uncommitted, 40 =ah-rest-server= tests abort with
+  "has overflowed its stack" / "fatal runtime error: stack overflow"
+  (SIGABRT). They abort the same way with the uncommitted Spend-Circuit-Breakers
+  M5 round D change on top. Eleven of them are already recorded (see Related).
+  These 29 are not named by any issue:
+
+  - =tenant_isolation= (15): =email_install_revocation_is_tenant_scoped=,
+    =irc_install_revocation_is_tenant_scoped=,
+    =matrix_install_revocation_is_tenant_scoped=,
+    =zulip_install_revocation_is_tenant_scoped=,
+    =test_agentharborfs_rest_resources_are_isolated_by_authenticated_tenant=,
+    =test_api_cross_tenant_by_id_returns_404=,
+    =test_api_list_only_shows_tenant_tasks= (the passing control of the
+    2026-11-17 issue),
+    =test_manager_channels_are_isolated_by_authenticated_tenant=,
+    =test_manager_thinking_assistants_are_isolated_by_authenticated_tenant=,
+    =test_parent_session_references_are_scoped_to_authenticated_tenant=,
+    =test_semantic_search_workspace_path_is_scoped_to_authenticated_tenant=,
+    =test_session_routes_are_isolated_by_authenticated_tenant=,
+    =test_single_user_mock_namespaces_partition_created_sessions=,
+    =test_user_preferences_are_isolated_by_authenticated_tenant=,
+    =test_voice_call_state_is_isolated_by_authenticated_tenant=. All 17 tests
+    of the binary that failed in this run overflowed.
+  - =complete_rest_m17_feedback= (4): =test_a_derived_mockup_names_its_source_capture=,
+    =test_an_anchored_comment_round_trips_with_its_location=,
+    =test_session_feedback_respond_delivers_over_live_transport=,
+    =test_session_feedback_respond_reports_pending_when_queued_behind_materializer=.
+  - =feedback_channel_symmetry= (3): =test_a_channel_store_blip_defers_delivery_instead_of_failing_it=,
+    =test_a_retraction_owed_by_a_withdrawal_survives_a_crash_and_a_stale_read=,
+    =test_a_withdrawal_after_an_uncertain_delivery_posts_a_notice=.
+  - =gw_script_action_wait= (3): =a_read_of_the_later_wait_serves_the_earlier_holder_with_the_driver_off=,
+    =e2e_gw_progress_driver_races_reads_during_recovery=,
+    =e2e_gw_script_action_and_wait_recovery= (its earlier records,
+    2026-10-18 and 2026-11-13, are a different failure: an environment
+    allow-list assertion).
+  - one each: =complete_rest_m8_branches e2e_complete_rest_m8_branch_divergence=,
+    =email_first_message email_new_address_hard_bounce_suppresses_resend=,
+    =ep1_session_repository_layer test_task_repository_reaches_session_configuration=,
+    =wa5_admission an_idempotency_key_is_scoped_to_its_principal_and_team=.
+
+  The thread named in each abort is the test's own thread, so the server and
+  the requests the body drives run on the 2 MiB test-thread stack. The
+  commit that pushed each one over was not bisected.
+
+* Expected
+
+  Each test passes in a debug build on the default test-thread stack, as the
+  2026-10-18 class issue states for every test that builds the server, so
+  that what the test checks is checked (agent-harbor =AGENTS.md=, "Testing
+  your changes": the package tests of a changed crate are the gate a change
+  is reviewed against).
+
+* Evidence
+
+  =just test-rust-package ah-rest-server --test-threads 8 --no-fail-fast=,
+  2026-11-18: =3924 tests run: 3820 passed (4 slow), 104 failed, 9 skipped=.
+  Each of the tests above:
+
+  #+begin_example
+  SIGABRT [ ...s] ah-rest-server::<binary> <test>
+  thread '<test>' (...) has overflowed its stack
+  fatal runtime error: stack overflow, aborting
+  (test aborted with signal 6: SIGABRT)
+  #+end_example
+
+  The nextest log was in a reviewer's scratch directory and is not durable;
+  the command, tree and list above are the record.
+
+* Suggested direction
+
+  The class issue's remedies apply: give server-hosting threads a measured
+  stack budget in one place (=ah_core::async_entrypoint=), or box the large
+  futures and build route groups out of line. Fixing the shared budget
+  rather than each test is preferable now that whole binaries
+  (=tenant_isolation=) fail.
+
+* Related
+
+  - =issues/2026-10-18-debug-build-tokio-worker-threads-run-server-tasks-near-their-2-mib-stack.org= (the class; already names 7 of the 40)
+  - =issues/2026-11-17-session-lifecycle-feed-and-dormant-feedback-tests-overflow-their-test-thread-stack.org=
+  - =issues/2026-11-12-hosted-boot-pg-agent-execution-routes-test-overflows-its-stack.org= (names =tenant_isolation test_agentharborfs_routes_are_isolated_by_authenticated_tenant= and =hosted_boot_pg hosted_operation_progress_driver_acts_under_rls_and_refuses_integrations=)
+  - =issues/2026-11-07-gw-operations-e2e-test-overflows-its-stack.org=

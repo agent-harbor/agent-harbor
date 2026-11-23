@@ -17,6 +17,7 @@ import {
   Show,
   For,
   createEffect,
+  createSignal,
   getOwner,
   on,
   onCleanup,
@@ -35,6 +36,10 @@ import { ChangedFilesPanel } from '../../components/changes-sidebar/ChangedFiles
 import { ActivityTimeline } from '../../components/task-details/ActivityTimeline';
 import { StartingPointCard } from '../../components/task-details/cards/StartingPointCard';
 import { TerminalPanel } from '../../components/task-details/TerminalPanel';
+import { LlmTrafficPanel } from '../../components/llm-traffic/LlmTrafficPanel';
+import { withoutByModel } from '@agent-harbor/webui-shared/viewmodel/status-chips-vm';
+import { questionForInboxItem } from '@agent-harbor/webui-shared/viewmodel/feedback-question-vm';
+import { useInbox } from '../../contexts/InboxContext';
 import { InboxItemStrip } from '../../components/task-details/InboxItemStrip';
 import { SessionBudgetPause } from '../../components/task-details/SessionBudgetPause';
 import {
@@ -57,6 +62,7 @@ import { StatusRowChips } from '@agent-harbor/webui-shared/components/task-detai
 import { StatusBarInbox } from '../../components/common/InboxNavigation';
 import { InstructionsCard } from '../../components/task-details/InstructionsCard';
 import { FeedbackResponse } from '../../components/task-details/FeedbackResponse';
+import { QuestionStrip } from '../../components/task-details/QuestionStrip';
 import { ContextFilesPanel } from '../../components/task-details/ContextFilesPanel';
 import {
   ActiveAgentsPill,
@@ -67,6 +73,17 @@ import { ShareControl } from '../../components/task-details/ShareControl';
 import { PageWorkspaceSwitcher } from '../../components/layout/PageWorkspaceSwitcher';
 import { ManagerPopupHeader } from '../../components/task-details/ManagerPopupHeader';
 import { ActivityStrip } from '../../components/task-details/ActivityStrip';
+import { TerminalSeekPreview } from '../../components/task-details/TerminalSeekPreview';
+import {
+  VerbosityControl,
+  isVerbosityKey,
+  nextVerbosity,
+} from '../../components/task-details/VerbosityControl';
+import {
+  readVerbositySetting,
+  saveVerbositySetting,
+} from '@agent-harbor/webui-shared/lib/ui-settings';
+import type { Verbosity } from '@agent-harbor/webui-shared/lib/activity-presentation';
 import { OpenInIdeButton } from '../../components/task-details/OpenInIdeButton';
 import { SnapshotBrowser } from '../../components/task-details/SnapshotBrowser';
 import { TaskHealthChips } from '../../components/task-details/TaskHealthChips';
@@ -87,6 +104,7 @@ import { promptDisplayTitle } from '../../viewmodel/session-card-vm';
 import { buildTaskDetailsSessionOptionLabel } from '../../viewmodel/task-details-route-breadcrumbs-vm';
 import type { ChatHistorySessionDetailDto } from './history-types';
 import type { TaskDetailsPageVM } from './task-details-page-vm';
+import { modelLabel, modelTooltip } from '@agent-harbor/webui-shared/lib/model-display-name';
 
 /**
  * Whether a session is in a terminal state (Session-Sharing M7: a completed
@@ -251,8 +269,9 @@ function ChatConversationHistoryView(props: { detail: ChatHistorySessionDetailDt
                 <span
                   class="rounded border border-bdr-subtle bg-surface-hover px-2 py-0.5 text-[11px] text-muted"
                   data-testid="chat-session-model-badge"
+                  title={modelTooltip(props.detail.model)}
                 >
-                  {props.detail.model}
+                  {modelLabel(props.detail.model)}
                 </span>
               </Show>
               <span class="text-[11px] text-muted">
@@ -282,13 +301,11 @@ function ChatConversationHistoryView(props: { detail: ChatHistorySessionDetailDt
         </div>
       </div>
 
-      <div
-        class="min-h-0 flex-1 space-y-3 overflow-y-auto p-4"
-        data-testid="chat-conversation-turns-list"
-      >
+      <div class="min-h-0 flex-1 overflow-y-auto py-2" data-testid="chat-conversation-turns-list">
         <For each={props.detail.turns}>
-          {turn => (
+          {(turn, index) => (
             <ConversationTurnCard
+              index={index()}
               speaker={turn.role}
               role={turn.role}
               mine={turn.role === 'user'}
@@ -335,6 +352,12 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     branchOptions,
     capabilities,
     centerView,
+    createTerminalEventSource,
+    createTerminalSocket,
+    rawLlm,
+    rawLlmOpened,
+    showMomentIn,
+    openInRawLlm,
     clientMounted,
     contextFilesGrouped,
     contextFilesTotalCount,
@@ -356,6 +379,8 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     handleConversationExport,
     handleFeedbackRespond,
     feedbackError,
+    feedbackRetrying,
+    retryFeedbackRespond,
     handleHealthChipActivate,
     handleLoadFullFile,
     handleOpenFileLink,
@@ -414,9 +439,11 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     sharingPolicy,
     openFeedbackId,
     focusedFeedbackRequests,
+    feedbackRequestAsker,
     showSnapshotBrowser,
     statusChips,
     contextBreakdown,
+    accountPopup,
     sudoApprovals,
     suggestions,
     switchCenterView,
@@ -437,6 +464,12 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     terminalWatchOnly,
     terminalWsUrl,
     timelineFocusMoment,
+    scrubMode,
+    setScrubMode,
+    scrub,
+    viewMoment,
+    backToLive,
+    terminalKeyframes,
     timelineSeek,
     upgradeState,
     workspaceName,
@@ -446,6 +479,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     copyBranchName,
     canCopyBranch,
     agentName,
+    agentModel,
     breadcrumbProgress,
     progressMilestones,
     showTaskProgress,
@@ -557,11 +591,6 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
             onSubmit={text => {
               void managerFollowup.submitManagerInstruction(text);
             }}
-            onStop={() => console.log('[TaskDetails] Stop Manager')}
-            showModelSelector={true}
-            selectedModels={[{ model: 'Claude Opus 4.6', count: 1 }]}
-            onModelsChange={s => console.log('Manager models:', s)}
-            contextUsagePercent={28}
             placeholder="Message the Manager. Supports @file and /workflow autocomplete, drag-drop attachments, model override."
             registerPromptTextarea={el => managerFollowup.registerTextarea(el)}
             submissionState={
@@ -581,6 +610,21 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
       </>
     );
   };
+
+  // When the inbox's Prev or Next lands on one of this page's questions, its
+  // row opens and the strip pages to it (TDP-AREQ22). Once per item landed on:
+  // the questions may arrive after the page.
+  const inbox = useInbox();
+  let landedOn: string | null = null;
+  createEffect(() => {
+    const item = inbox?.current();
+    if (!item || !active() || !inbox?.arrivedByNavigation()) return;
+    if (landedOn === item.id) return;
+    const question = questionForInboxItem(item, focusedFeedbackRequests());
+    if (!question) return;
+    landedOn = item.id;
+    setOpenFeedbackId(question);
+  });
 
   // Choosing the Terminal view moves the focus into the terminal, whose own
   // input box takes the operator's typing (the operator, 2026-11-19).
@@ -602,10 +646,38 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     ),
   );
 
+  // The activity feed's verbosity (AFP-AREQ4): the user's setting
+  // (`ui.activity.verbosity`); the knob's change holds for this session's view
+  // until another session is shown, unless it is saved.
+  const [savedVerbosity, setSavedVerbosity] = createSignal<Verbosity>(readVerbositySetting());
+  const [verbosity, setVerbosity] = createSignal<Verbosity>(savedVerbosity());
+  createEffect(on(focusedSessionId, () => setVerbosity(untrack(savedVerbosity)), { defer: true }));
+  // A seek's way back (TDP-AREQ7): End returns to live, outside text fields.
+  createEffect(() => {
+    if (!active()) return;
+    const onEnd = (event: KeyboardEvent) => {
+      if (event.key !== 'End' || timelineFocusMoment() === undefined) return;
+      const target = event.target as HTMLElement | null;
+      if (target?.closest('input, textarea, [contenteditable="true"], .xterm')) return;
+      backToLive();
+    };
+    document.addEventListener('keydown', onEnd);
+    onCleanup(() => document.removeEventListener('keydown', onEnd));
+  });
+  createEffect(() => {
+    if (!active()) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (!isVerbosityKey(event) || centerView() !== 'activity') return;
+      event.preventDefault();
+      setVerbosity(level => nextVerbosity(level));
+    };
+    document.addEventListener('keydown', onKey);
+    onCleanup(() => document.removeEventListener('keydown', onKey));
+  });
+
   // The centre's view switch (Rich Text | Terminal | LLM Traffic; the operator
   // renamed Activity to Rich Text, 2026-11-18; the id stays `activity`): the left
-  // end of the instructions card's bottom row (the operator, 2026-11-19), with
-  // Watch only in the Terminal view.
+  // end of the instructions card's bottom row (the operator, 2026-11-19).
   const viewSwitch = () => (
     <div class="flex flex-none items-center gap-1" data-testid="center-view-switch">
       <div class="flex flex-none items-center gap-0.5 rounded-md border border-bdr-subtle bg-surface-page/70 p-0.5">
@@ -641,36 +713,57 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
           >
             TUI
           </button>
-        </div>
-        {/* The session's LLM traffic (specs/LLM-Traffic-Visualizer.md); gray,
+          {/* The session's LLM traffic (specs/LLM-Traffic-Visualizer.md); gray,
               with the reason, when there is none (specs/LLM-Traffic-Sources.md). */}
-        <Present when={focusedSessionId()}>
-          {sessionId => (
-            <LlmTrafficTab
-              sessionId={sessionId()}
-              loadAvailability={loadLlmTrafficAvailability}
-              class={`${CENTER_TAB_CLASS} ${CENTER_TAB_IDLE}`}
-            />
-          )}
-        </Present>
+          <Present when={focusedSessionId()}>
+            {sessionId => (
+              <LlmTrafficTab
+                sessionId={sessionId()}
+                loadAvailability={loadLlmTrafficAvailability}
+                selected={centerView() === 'raw-llm'}
+                onSelect={() => switchCenterView('raw-llm')}
+                class={`${CENTER_TAB_CLASS} ${
+                  centerView() === 'raw-llm' ? CENTER_TAB_SELECTED : CENTER_TAB_IDLE
+                }`}
+              />
+            )}
+          </Present>
+        </div>
       </div>
-      <Show when={centerView() === 'terminal' && !terminalEnded()}>
-        <button
-          type="button"
-          aria-pressed={terminalWatchOnly()}
-          data-testid="terminal-watch-only-toggle"
-          title="Watch the terminal without typing into it"
-          onClick={() => setTerminalWatchOnly(value => !value)}
-          class={`flex-none rounded px-2 py-1 text-xs font-medium transition-colors ${
-            terminalWatchOnly()
-              ? 'bg-amber-500/15 text-amber-300'
-              : 'text-secondary hover:text-primary'
-          }`}
-        >
-          Watch only
-        </button>
+      <Show when={centerView() === 'activity'}>
+        <VerbosityControl
+          level={verbosity()}
+          saved={savedVerbosity()}
+          onChange={setVerbosity}
+          onSave={() => {
+            saveVerbositySetting(verbosity());
+            setSavedVerbosity(verbosity());
+          }}
+        />
       </Show>
     </div>
+  );
+  // Watch only, in the Terminal view: in the place of the composer's buttons
+  // at the right end of the instructions card's bottom row (the operator,
+  // 2026-11-19: "The 'watch only' button can be placed in the place of the
+  // instruction card buttons in TUI mode").
+  const watchOnlyToggle = () => (
+    <Show when={centerView() === 'terminal' && !terminalEnded()}>
+      <button
+        type="button"
+        aria-pressed={terminalWatchOnly()}
+        data-testid="terminal-watch-only-toggle"
+        title="Watch the terminal without typing into it"
+        onClick={() => setTerminalWatchOnly(value => !value)}
+        class={`flex-none rounded px-2 py-1 text-xs font-medium transition-colors ${
+          terminalWatchOnly()
+            ? 'bg-amber-500/15 text-amber-300'
+            : 'text-secondary hover:text-primary'
+        }`}
+      >
+        Watch only
+      </button>
+    </Show>
   );
   // The downloads of what the centre shows, in the Share popup's Download
   // section (the operator, 2026-11-19): the conversation as Markdown / HTML
@@ -733,18 +826,22 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
       </Show>
     </div>
   );
-  // The bottom row's centre group (the operator, 2026-11-19): one rounded chip
-  // "[model | $spent ◔]" and "[N halts prevented]". The model opens the model
-  // dialog; the spend the cost popup, with the spend per model and the
-  // sub-agents'; the pie the context popup (its figure is its tooltip). The
-  // halts chip goes first when the card narrows, then the whole group.
+  // The bottom row's centre group (the operator, 2026-11-19), in the TUI
+  // session viewer's order: model · spend · context · halts prevented ·
+  // changes recorded. One rounded chip "[model | $spent | $rate/h | ◔]", then
+  // "[N halts prevented]" and "[N changes recorded · S]". The model opens
+  // the model dialog; the spend and its rate the cost popup, with the spend
+  // per model and the sub-agents'; the pie the context popup (its figure is
+  // its tooltip). As the card narrows the changes recorded go first, then the
+  // halts, the rate and the whole group (container queries on the card).
   // The model chip: the model dialog is anchored to it. The chip's JSX may be
   // built more than once (props read twice), so the anchor is the one on screen.
   const modelChips = new Set<HTMLButtonElement>();
   const modelChip = () =>
     [...modelChips].find(chip => chip.isConnected && chip.getClientRects().length > 0);
   const modelSegment = () => {
-    const name = () => modelSwitch.currentModel()?.name ?? agentName();
+    const current = () => modelSwitch.currentModel()?.id ?? agentModel();
+    const name = () => modelLabel(current()) || agentName();
     return (
       <Show
         when={modelSwitch.available()}
@@ -752,6 +849,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
           <span
             class="inline-flex items-center px-2 text-xs text-secondary"
             data-testid="usage-model"
+            title={modelTooltip(current())}
           >
             {name()}
           </span>
@@ -760,7 +858,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
         <button
           type="button"
           class="inline-flex max-w-40 items-center truncate px-2 text-xs text-secondary transition-colors hover:bg-surface-hover hover:text-heading focus:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-brand-primary"
-          title={`Model: ${name()}. Change the session's model`}
+          title={`Model: ${name()}${current() ? ` (${current()})` : ''}. Change the session's model`}
           aria-haspopup="dialog"
           aria-expanded={modelSwitch.open()}
           data-testid="usage-model"
@@ -780,13 +878,15 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
       {rows => (
         <section aria-label="Spend per model" data-testid="spend-by-model">
           <h3 class="mb-1 text-[11px] font-semibold uppercase tracking-wide text-muted">
-            Per model, with the sub-agents
+            By model, with the sub-agents
           </h3>
           <For each={rows()}>
             {row => (
               <div class="mb-1.5" data-testid="spend-by-model-row">
                 <div class="flex justify-between gap-3">
-                  <span class="text-heading">{row.model}</span>
+                  <span class="text-heading" title={modelTooltip(row.model)}>
+                    {modelLabel(row.model)}
+                  </span>
                   <span class="font-mono text-heading">{row.total}</span>
                 </div>
                 <For each={row.parts}>
@@ -812,8 +912,28 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
       <StatusRowChips
         grouped={{ leading: modelSegment() }}
         chips={statusChips.chips()}
-        costPopup={statusChips.costPopup()}
+        costPopup={
+          // One per-model table (TDP-AREQ24): the page's, with the sub-agents,
+          // in place of the popup's own "By model" when the page has one.
+          modelSwitch.spend() && statusChips.costPopup()
+            ? withoutByModel(statusChips.costPopup()!)
+            : statusChips.costPopup()
+        }
         contextPopup={statusChips.contextPopup()}
+        // The runway chip and the account popup (WPAR-AREQ3): none without the account service.
+        account={
+          accountPopup.available
+            ? {
+                segment: accountPopup.segment() ?? null,
+                rows: accountPopup.rows() ?? [],
+                button: accountPopup.button() ?? null,
+                notes: accountPopup.notes() ?? [],
+                picker: accountPopup.picker() ?? null,
+                onOpen: accountPopup.open,
+                onSwitch: accountPopup.beginSwitch,
+              }
+            : undefined
+        }
         contextBreakdown={contextBreakdown.view()}
         onContextOpen={contextBreakdown.open}
         onContextRefresh={contextBreakdown.refresh}
@@ -824,12 +944,23 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
         {...(usagePopup ? { initialOpen: usagePopup } : {})}
       />
       <Show when={healthChips() && healthChips()!.haltsPrevented.count > 0}>
-        <div class="hidden flex-none @min-[680px]:flex" data-testid="usage-halts">
+        <div class="hidden flex-none @min-[740px]:flex" data-testid="usage-halts">
           <TaskHealthChips
             chips={healthChips()!}
             onActivate={handleHealthChipActivate}
             only="halts"
             hideEmpty
+          />
+        </div>
+      </Show>
+      {/* Shown when the TUI shows it: while the session takes snapshots, at
+          any count (SVSB-AREQ1); it opens the Snapshot Browser. */}
+      <Show when={healthChips()?.changesRecorded.shown}>
+        <div class="hidden flex-none @min-[960px]:flex" data-testid="usage-changes">
+          <TaskHealthChips
+            chips={healthChips()!}
+            onActivate={handleHealthChipActivate}
+            only="changes"
           />
         </div>
       </Show>
@@ -1201,7 +1332,14 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                     nowMs={Date.now()}
                     live={!focusedSessionIsTerminal()}
                     placement="below"
-                    {...(stripViewingMs() !== undefined ? { viewingMs: stripViewingMs()! } : {})}
+                    {...(viewMoment() !== undefined
+                      ? { viewingMs: viewMoment()! }
+                      : stripViewingMs() !== undefined
+                        ? { viewingMs: stripViewingMs()! }
+                        : {})}
+                    scrubMode={scrubMode()}
+                    onScrub={scrub}
+                    onScrubModeChange={setScrubMode}
                     onLink={followActivityLink}
                     onCreateBranch={event => {
                       if (event.momentId) handleScrubberBranch(event.momentId);
@@ -1243,89 +1381,60 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                     </div>
                   )}
                 </Present>
-                {/* The focused session's open feedback requests, collapsed to one
-                    row each at the very top of the centre column (the operator,
-                    2026-11-19); a click opens the request's form (the inbox's
-                    FeedbackResponse) as an overlay that drops down over the
-                    feed, so opening one does not move the centre's content. */}
+                {/* The focused session's open questions (feedback requests), one
+                    row each at the very top of the centre column, three at most
+                    with paging (TDP-AREQ22); a row opens its form over the feed. */}
                 <Show when={focusedFeedbackRequests().length > 0}>
-                  <div
-                    class="relative z-20 flex-none border-b border-bdr-subtle px-3 py-1.5"
-                    role="group"
-                    data-testid="feedback-requests"
-                    aria-label="Feedback requests"
-                  >
-                    <div class="space-y-1">
-                      <For each={focusedFeedbackRequests()}>
-                        {item => {
-                          const open = () => openFeedbackId() === item.id;
-                          return (
-                            <button
-                              type="button"
-                              class="flex w-full min-w-0 items-center gap-2 rounded border border-amber-500/40 bg-amber-500/10 px-2 py-1 text-left text-xs transition-colors hover:bg-amber-500/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400/60"
-                              aria-expanded={open()}
-                              data-testid={`feedback-request-${item.id}`}
-                              onClick={() => setOpenFeedbackId(open() ? null : item.id)}
-                            >
-                              <span class="flex-none rounded bg-amber-500/20 px-1 text-[10px] uppercase text-amber-300">
-                                {item.type === 'question' ? 'question' : 'feedback'}
-                              </span>
-                              <span class="min-w-0 flex-1 truncate text-heading">
-                                {item.question}
-                              </span>
-                              <span class="flex-none text-muted" aria-hidden="true">
-                                {open() ? '▴' : '▾'}
-                              </span>
-                            </button>
-                          );
-                        }}
-                      </For>
-                    </div>
-                    <Present
-                      when={focusedFeedbackRequests().find(item => item.id === openFeedbackId())}
-                    >
-                      {item => (
-                        <div
-                          class="absolute inset-x-3 top-full mt-1 max-h-[70vh] overflow-y-auto rounded-lg shadow-2xl shadow-black/50"
-                          data-testid={`feedback-request-form-${item().id}`}
-                        >
-                          <Show when={feedbackError()?.id === item().id}>
-                            <p
-                              class="rounded-t-lg border border-red-500/40 bg-red-500/10 px-3 py-1.5 text-xs text-red-300"
-                              role="alert"
-                              data-testid="feedback-request-error"
-                            >
-                              The answer was not sent: {feedbackError()?.message}
-                            </p>
-                          </Show>
-                          <Show when={item().id} keyed>
-                            <FeedbackResponse
-                              feedbackId={item().id}
-                              taskId={item().taskId}
-                              feedbackType={item().type}
-                              question={item().question}
-                              {...(item().options != null ? { options: item().options! } : {})}
-                              {...(item().attachments != null
-                                ? { attachments: item().attachments! }
-                                : {})}
-                              {...(item().context != null ? { context: item().context } : {})}
-                              {...(item().expiresAt != null
-                                ? { expiresAt: item().expiresAt! }
-                                : {})}
-                              {...(item().links?.content != null
-                                ? { contentUrl: item().links!.content! }
-                                : {})}
-                              onRespond={async (feedbackId, response) => {
-                                if (await handleFeedbackRespond(feedbackId, response)) {
-                                  setOpenFeedbackId(null);
-                                }
-                              }}
-                            />
-                          </Show>
-                        </div>
-                      )}
-                    </Present>
-                  </div>
+                  <QuestionStrip
+                    questions={focusedFeedbackRequests()}
+                    openId={openFeedbackId()}
+                    onOpen={setOpenFeedbackId}
+                    asker={feedbackRequestAsker}
+                    error={feedbackError()}
+                    retrying={feedbackRetrying()}
+                    onRetry={async id => {
+                      if (await retryFeedbackRespond(id)) {
+                        setOpenFeedbackId(null);
+                      }
+                    }}
+                    form={item => (
+                      <>
+                        <Show when={feedbackError()?.id === item().id}>
+                          <p
+                            class="rounded-t-lg border border-red-500/40 bg-red-500/10 px-3 py-1.5 text-xs text-red-300"
+                            role="alert"
+                            data-testid="feedback-request-error"
+                          >
+                            The answer was not sent: {feedbackError()?.message}
+                          </p>
+                        </Show>
+                        <Show when={item().id} keyed>
+                          <FeedbackResponse
+                            feedbackId={item().id}
+                            taskId={item().taskId}
+                            feedbackType={item().type}
+                            question={item().question}
+                            asker={feedbackRequestAsker(item())}
+                            {...(item().options != null ? { options: item().options! } : {})}
+                            {...(item().attachments != null
+                              ? { attachments: item().attachments! }
+                              : {})}
+                            {...(item().context != null ? { context: item().context } : {})}
+                            {...(item().expiresAt != null ? { expiresAt: item().expiresAt! } : {})}
+                            {...(item().links?.content != null
+                              ? { contentUrl: item().links!.content! }
+                              : {})}
+                            onRespond={async (feedbackId, response) => {
+                              if (await handleFeedbackRespond(feedbackId, response)) {
+                                setOpenFeedbackId(null);
+                              }
+                            }}
+                            onCancel={() => setOpenFeedbackId(null)}
+                          />
+                        </Show>
+                      </>
+                    )}
+                  />
                 </Show>
                 <Show
                   when={
@@ -1337,15 +1446,16 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                   {/* TDP-AREQ11: both views stay mounted; the other one is hidden and inert. */}
                   <div
                     class="flex min-h-0 flex-1 flex-col"
-                    classList={{ hidden: centerView() === 'terminal' }}
+                    classList={{ hidden: centerView() !== 'activity' }}
                     data-testid="center-view-activity-host"
-                    ref={hiddenWhen(() => centerView() === 'terminal')}
-                    aria-hidden={centerView() === 'terminal' ? 'true' : undefined}
+                    ref={hiddenWhen(() => centerView() !== 'activity')}
+                    aria-hidden={centerView() !== 'activity' ? 'true' : undefined}
                   >
                     <Show when={focusedSessionId()} keyed>
                       {ownerSessionId => (
                         <ActivityTimeline
                           agentName={agentName()}
+                          agentModel={agentModel()}
                           sessionId={ownerSessionId}
                           subscribeToSessionEvents={events}
                           sessionStatus={focusedSessionStatus()!}
@@ -1378,16 +1488,33 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                           }
                           onBranch={handleTimelineBranch}
                           onOpenFileLink={handleOpenFileLink}
-                          {...(timelineFocusMoment() !== undefined
-                            ? { focusTimestampMs: timelineFocusMoment()! }
-                            : {})}
+                          onOpenInRawLlm={openInRawLlm}
+                          verbosity={verbosity()}
+                          focusTimestampMs={viewMoment()}
                         />
                       )}
                     </Show>
                   </div>
+                  {/* RAW LLM (TDP-AREQ24): the session's LLM traffic, read the first
+                      time it is shown and then kept, hidden, like the terminal. */}
+                  <Show when={rawLlmOpened()}>
+                    <div
+                      class="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden"
+                      classList={{ hidden: centerView() !== 'raw-llm' }}
+                      ref={hiddenWhen(() => centerView() !== 'raw-llm')}
+                      aria-hidden={centerView() !== 'raw-llm' ? 'true' : undefined}
+                      data-testid="center-view-raw-llm"
+                    >
+                      <LlmTrafficPanel
+                        vm={rawLlm}
+                        onGui={ms => showMomentIn('activity', ms)}
+                        onTui={ms => showMomentIn('terminal', ms)}
+                      />
+                    </div>
+                  </Show>
                   <Show when={terminalOpened()}>
                     <div
-                      class="min-h-0 min-w-0 flex-1 overflow-auto"
+                      class="relative min-h-0 min-w-0 flex-1 overflow-auto"
                       classList={{ hidden: centerView() !== 'terminal' }}
                       ref={element => {
                         terminalHost = element;
@@ -1418,6 +1545,10 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                           sessionId={focusedSessionId()!}
                           wsUrl={terminalWsUrl()}
                           recordingUrl={terminalRecordingUrl()}
+                          {...(createTerminalEventSource
+                            ? { createEventSource: createTerminalEventSource }
+                            : {})}
+                          {...(createTerminalSocket ? { createSocket: createTerminalSocket } : {})}
                           readOnly={terminalReadOnly()}
                           {...(terminalWatchOnly() && !terminalEnded()
                             ? {
@@ -1436,6 +1567,18 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                           onOpenSession={handleOpenTerminalSession}
                           onRecordingWithoutTerminal={() => setRecordingHadNoTerminal(true)}
                         />
+                      </Show>
+                      {/* TDP-AREQ7: the terminal at the strip's moment (a hover
+                          preview or a committed seek), over the live one. */}
+                      <Show when={viewMoment() !== undefined && terminalKeyframes()}>
+                        {client => (
+                          <TerminalSeekPreview
+                            atMs={viewMoment()!}
+                            load={ms => client().at(ms)}
+                            committed={timelineFocusMoment() !== undefined}
+                            onBackToLive={backToLive}
+                          />
+                        )}
                       </Show>
                     </div>
                   </Show>
@@ -1500,13 +1643,13 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                   TDP-AREQ4 with the operator's bottom row (2026-11-19): in the Terminal
                   view the agent's native TUI has its own input box, so the card
                   collapses to its bottom row (the view switch, the spend and the
-                  context) and the text area stays mounted but hidden, so a
-                  half-typed instruction survives a switch.
+                  context), as it does in RAW LLM (TDP-AREQ24); the text area stays
+                  mounted but hidden, so a half-typed instruction survives a switch.
                 */}
                 <div
                   class="border-t border-bdr-subtle"
                   data-testid="instructions-card-host"
-                  data-collapsed={centerView() === 'terminal' ? '' : undefined}
+                  data-collapsed={centerView() !== 'activity' ? '' : undefined}
                 >
                   <InstructionsCard
                     flush
@@ -1519,10 +1662,11 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                       : {})}
                     submissionState={promptSubmissionState()}
                     showModelSelector={false}
-                    collapsed={centerView() === 'terminal'}
+                    collapsed={centerView() !== 'activity'}
                     leading={viewSwitch()}
                     center={usageGroup()}
                     composerControls={composerControls()}
+                    collapsedControls={watchOnlyToggle()}
                     attachments={attachmentChips()}
                   />
                 </div>
@@ -1624,18 +1768,9 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
             }
             end={
               <>
-                {/* Session-Analytics M4: halts prevented and snapshots recorded, each
-                    only when there is one. Halts deep-link to Session Analytics;
-                    changes open the Snapshot Browser. */}
-                <Show when={healthChips()}>
-                  {/* The halts prevented are the instructions card's (the operator, 2026-11-19). */}
-                  <TaskHealthChips
-                    chips={healthChips()!}
-                    onActivate={handleHealthChipActivate}
-                    only="changes"
-                    hideEmpty
-                  />
-                </Show>
+                {/* The halts prevented and the changes recorded are the
+                    instructions card's (the operator, 2026-11-19): the right
+                    group is the inbox's. */}
                 <ContextReconstructionHint
                   hint={contextReconstructionHint()}
                   class="max-w-[20rem] flex-none"

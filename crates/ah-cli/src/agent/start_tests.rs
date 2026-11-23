@@ -707,7 +707,7 @@ fn vm_session_daemon_options_start_fleet_enabled_daemon_with_payload_identity() 
     assert_eq!(opts.spawn_args, expected_args);
     assert_eq!(
         opts.overall_timeout,
-        ah_server::client::DEFAULT_DAEMON_DISCOVERY_TIMEOUT
+        ah_server::client::daemon_discovery_timeout()
     );
     assert!(opts.spawn_env.contains(&(OsString::from("AH_TEST_ENV"), OsString::from("1"))));
     assert!(opts.spawn_env.contains(&(
@@ -1915,8 +1915,12 @@ fn direct_noninteractive_acp_launcher_does_not_advertise_prompt_subscriber() {
 /// @tag cli
 /// @tag unit
 #[test]
-#[serial_test::parallel(env)]
+#[serial_test::serial(env)]
 fn test_an_empty_starts_role_prompt_rides_its_first_follow_up_once() {
+    let _env = crate::test_env::EnvSnapshot::take();
+    // Resolving a role writes the built-in Extensions' on-disk copies into
+    // `$AH_HOME/cache/builtin-extensions`: this test's own.
+    let _profile = crate::test_env::TestUserProfile::enter();
     let mut args = AgentStartArgs::default_for_vm_provisioning();
     args.role = Some("reviewer".to_string());
     args.prompt = None;
@@ -8220,6 +8224,8 @@ async fn test_mcp_config_tilde_expansion() {
         priority: None,
         allowed_tools: None,
         read_only_workspace: false,
+        blacklist: Vec::new(),
+        mount_ro: Vec::new(),
     };
 
     let result = args
@@ -8371,6 +8377,8 @@ async fn test_mcp_config_absolute_path() {
         priority: None,
         allowed_tools: None,
         read_only_workspace: false,
+        blacklist: Vec::new(),
+        mount_ro: Vec::new(),
     };
 
     let result = args
@@ -9235,8 +9243,8 @@ fn recorded_acp_direct_route_targets_only_the_daemon_task_manager_socket() {
     );
     assert!(
         !decide(AgentSoftware::Acp, true, Some(&local_task_create)),
-        "a local `ah task create` socket is not the daemon's and must keep the daemon-client \
-         route; log: {}",
+        "a local `ah task create` socket is not the daemon's and gets no direct route to \
+         itself; log: {}",
         log.display()
     );
     assert!(
@@ -9252,48 +9260,93 @@ fn recorded_acp_direct_route_targets_only_the_daemon_task_manager_socket() {
 
 /// The event route a recorded ACP launch reports — and applies — is the one
 /// it gets: a caller's explicit direct route stays direct (the REST executor
-/// owns that socket, so no daemon is named), only a launch adding the route
-/// names the daemon owning it, and only a socket that is not the daemon's
-/// keeps the daemon-client route.
+/// owns that socket, so no daemon is named), a recorder socket that is the
+/// daemon's gets the direct route naming its daemon, any other recorder
+/// socket gets the direct route to the daemon's own socket in its place, and
+/// only a daemon that advertises no socket leaves the daemon-client route, to
+/// this launch's daemon, both of whose coordinates it names.
 ///
 /// Before this distinction the launch logged "keeps the daemon-client event
-/// route" for a REST-executor launch whose route stayed direct.
+/// route" for a REST-executor launch whose route stayed direct. Before the
+/// daemon's own socket replaced the recorder's other one, such a launch kept
+/// the daemon-client route: resolved after the `AH_HOME` scrub it reported
+/// to (and started) the default daemon of the wrapper's `HOME`, and pointed
+/// at the launch's daemon it was a second sequenced producer of the session
+/// whose frames the daemon dropped as replays.
 ///
 /// @tag acp
 /// @tag recorder
+/// @spec specs/ACP.md#which-daemon-a-recorded-launch-reports-to
 #[test]
 #[serial_test::parallel(env)]
 fn recorded_acp_event_route_reports_an_explicit_direct_route_as_direct() {
     let log = create_test_log("recorded-acp-event-route");
     let pid_file = PathBuf::from("/run/ah/server.pid");
-    let routes = [(true, false), (true, true), (false, true), (false, false)].map(
-        |(caller_requested, adds_route)| {
-            let route = recorded_acp_event_route(caller_requested, adds_route, pid_file.clone());
-            format!("caller_requested={caller_requested} adds_route={adds_route} -> {route:?}")
-        },
-    );
-    std::fs::write(&log, routes.join("\n")).expect("write the test log");
+    let control_sock = PathBuf::from("/run/ah/control.sock");
+    let daemon_socket = PathBuf::from("/run/ah/task-manager.sock");
+    let route = |caller_requested, adds_route, known_socket: bool| {
+        recorded_acp_event_route(
+            caller_requested,
+            adds_route,
+            pid_file.clone(),
+            control_sock.clone(),
+            known_socket.then(|| daemon_socket.clone()),
+        )
+    };
+    let mut lines = Vec::new();
+    for caller_requested in [true, false] {
+        for adds_route in [true, false] {
+            for known_socket in [true, false] {
+                lines.push(format!(
+                    "caller_requested={caller_requested} adds_route={adds_route} \
+                     known_socket={known_socket} -> {:?}",
+                    route(caller_requested, adds_route, known_socket)
+                ));
+            }
+        }
+    }
+    std::fs::write(&log, lines.join("\n")).expect("write the test log");
 
-    for caller_requested_and_daemon_socket in [false, true] {
+    for adds_route in [false, true] {
+        for known_socket in [false, true] {
+            assert_eq!(
+                route(true, adds_route, known_socket),
+                RecordedAcpEventRoute::DirectAsRequested,
+                "a caller's direct route is neither replaced nor reported as daemon-client; \
+                 log: {}",
+                log.display()
+            );
+        }
+    }
+    for known_socket in [false, true] {
         assert_eq!(
-            recorded_acp_event_route(true, caller_requested_and_daemon_socket, pid_file.clone()),
-            RecordedAcpEventRoute::DirectAsRequested,
-            "a caller's direct route is neither replaced nor reported as daemon-client; log: {}",
+            route(false, true, known_socket),
+            RecordedAcpEventRoute::DirectToDaemon {
+                daemon_pid_file: pid_file.clone()
+            },
+            "log: {}",
             log.display()
         );
     }
     assert_eq!(
-        recorded_acp_event_route(false, true, pid_file.clone()),
-        RecordedAcpEventRoute::DirectToDaemon {
-            daemon_pid_file: pid_file.clone()
+        route(false, false, true),
+        RecordedAcpEventRoute::DirectToDaemonSocket {
+            daemon_pid_file: pid_file.clone(),
+            daemon_socket: daemon_socket.clone(),
         },
-        "log: {}",
+        "a recorder socket that is not the daemon's is replaced by the daemon's own; log: {}",
         log.display()
     );
     assert_eq!(
-        recorded_acp_event_route(false, false, pid_file),
-        RecordedAcpEventRoute::DaemonClient,
-        "log: {}",
+        route(false, false, false),
+        RecordedAcpEventRoute::DaemonClient {
+            daemon: ah_core::task_manager_wire::AcpClientDaemon {
+                pid_file: pid_file.clone(),
+                control_sock: control_sock.clone(),
+            }
+        },
+        "with no daemon socket known, the daemon-client route names this launch's daemon; \
+         log: {}",
         log.display()
     );
 }
@@ -9304,10 +9357,12 @@ fn recorded_acp_event_route_reports_an_explicit_direct_route_as_direct() {
 /// that has not published yet the recorder's cold-start socket is the one.
 ///
 /// A recorder handed the default socket while a running daemon publishes a
-/// custom one therefore keeps the daemon-client route, as before the direct
-/// route existed. Before this distinction the default socket was always a
-/// candidate, so that launch got a direct route to a socket nobody binds and
-/// failed at once; the first assertion failed on that code.
+/// custom one is therefore not given the direct route to the default socket
+/// (the wrapper is handed the published one instead,
+/// `RecordedAcpEventRoute::DirectToDaemonSocket`). Before this distinction
+/// the default socket was always a candidate, so that launch got a direct
+/// route to a socket nobody binds and failed at once; the first assertion
+/// failed on that code.
 ///
 /// @tag acp
 /// @tag recorder
@@ -9368,7 +9423,7 @@ async fn recorded_acp_daemon_sockets_follow_the_daemon_that_serves_the_launch() 
         observe("running daemon on a custom socket"),
         (false, true),
         "the running daemon owns only the socket it publishes: a recorder handed the default \
-         socket keeps the daemon-client route; log: {}",
+         socket gets no direct route to it; log: {}",
         log.display()
     );
 
@@ -11689,6 +11744,8 @@ fn vm_orch_test_args(
         priority: None,
         allowed_tools: None,
         read_only_workspace: false,
+        blacklist: Vec::new(),
+        mount_ro: Vec::new(),
     }
 }
 
@@ -17902,4 +17959,101 @@ fn acp_stdio_is_for_a_local_promptless_acp_launch_only() {
             .expect_err("refused");
         assert!(error.to_string().contains("--acp-stdio"), "{error}");
     }
+}
+
+/// `--blacklist` and `--mount-ro` (the REST server's launch surface for a task's
+/// `sandbox.blacklist-paths` and `sandbox.ro-paths`) reach the launch, and a
+/// launch that could not enforce them is refused rather than started without
+/// them: off the Linux sandbox, a hidden path outside the static posture (which
+/// alone hides), and an entry that is not one absolute directory.
+#[test]
+#[serial_test::parallel(env)]
+fn blacklist_and_mount_ro_reach_the_launch_or_are_refused() {
+    use crate::sandbox::SandboxModeArg::{Dynamic, Static};
+    let args = capture_test_args(
+        "claude",
+        &[
+            "--sandbox-mode",
+            "static",
+            "--blacklist",
+            "/srv/root",
+            "--mount-ro",
+            "/srv/root/own-trace",
+            "--mount-rw",
+            "/srv/root/own-report",
+        ],
+    );
+    assert_eq!(args.blacklist, vec![PathBuf::from("/srv/root")]);
+    assert_eq!(args.mount_ro, vec![PathBuf::from("/srv/root/own-trace")]);
+
+    let problem = |linux: bool, mode, blacklist: &[&str], mount_ro: &[&str]| {
+        let paths = |list: &[&str]| list.iter().map(PathBuf::from).collect::<Vec<_>>();
+        sandbox_path_classes_problem(linux, mode, &paths(blacklist), &paths(mount_ro))
+    };
+    assert_eq!(
+        problem(true, Static, &["/srv/root"], &["/srv/root/own-trace"]),
+        None
+    );
+    assert_eq!(
+        problem(false, Dynamic, &[], &[]),
+        None,
+        "nothing asked, nothing refused"
+    );
+    assert_eq!(
+        problem(true, Dynamic, &[], &["/srv/root/own-trace"]),
+        None,
+        "a read-only bind works in both postures"
+    );
+    for (linux, mode, blacklist, mount_ro, expected) in [
+        (false, Static, &["/srv/root"][..], &[][..], "Linux sandbox"),
+        (false, Static, &[][..], &["/srv/x"][..], "Linux sandbox"),
+        (true, Dynamic, &["/srv/root"][..], &[][..], "static posture"),
+        (
+            true,
+            Static,
+            &["~/.ssh"][..],
+            &[][..],
+            "not an absolute path",
+        ),
+        (true, Static, &[][..], &["/srv/root/../etc"][..], "'..'"),
+        (true, Static, &["/"][..], &[][..], "root directory"),
+    ] {
+        let refused = problem(linux, mode, blacklist, mount_ro).unwrap_or_else(|| {
+            panic!("{blacklist:?} {mount_ro:?} on linux={linux} {mode:?} was accepted")
+        });
+        assert!(refused.contains(expected), "{refused}");
+    }
+}
+
+/// What `ah agent start`'s Linux sandbox binds read-only: the granted data
+/// sources, the workspace under `--read-only-workspace`, and every `--mount-ro`
+/// path (a REST task's `ro-paths`), each once, in that order.
+#[test]
+#[serial_test::parallel(env)]
+fn the_sandbox_binds_the_data_sources_the_read_only_workspace_and_every_mount_ro_path_read_only() {
+    let data = vec![PathBuf::from("/srv/data")];
+    let mount_ro = vec![
+        PathBuf::from("/srv/traces/own"),
+        PathBuf::from("/srv/manuals"),
+    ];
+    let workspace = std::path::Path::new("/ws");
+    assert_eq!(
+        sandbox_read_only_paths(&data, Some(workspace), &mount_ro),
+        vec![
+            PathBuf::from("/srv/data"),
+            PathBuf::from("/ws"),
+            PathBuf::from("/srv/traces/own"),
+            PathBuf::from("/srv/manuals")
+        ]
+    );
+    assert_eq!(
+        sandbox_read_only_paths(&[], None, &mount_ro),
+        mount_ro,
+        "--mount-ro alone"
+    );
+    assert_eq!(
+        sandbox_read_only_paths(&data, None, &[]),
+        data,
+        "no --mount-ro, as before"
+    );
 }

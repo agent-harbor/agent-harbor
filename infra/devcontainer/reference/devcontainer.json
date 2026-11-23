@@ -3,10 +3,16 @@
 //
 // Reference devcontainer configuration for Agent Harbor.
 //
-// This file demonstrates how to set up a development container that includes
-// Agent Harbor installed via the standard installation script. Projects can
-// use any base image they prefer (Ubuntu, Alpine, Fedora, etc.) and add AH
-// via the postCreateCommand.
+// The container starts FROM an Agent Harbor devcontainer base image (Family B,
+// Ubuntu: packaging/devcontainers/ubuntu-base). The image provides everything
+// a definition must (specs/Nix-Devcontainer/Devcontainer-Design.md
+// § Requirements on a devcontainer definition): `ah`, the `agent` and
+// `ah-enroll` accounts, the execution-environment marker, and the
+// tini-wrapped entrypoint that runs the AgentHarborFS branch provider as
+// `agent` from container start. This file therefore keeps only what VS Code
+// adds: the user, the entrypoint kept as PID 1, the mounts and the ports. It
+// requests no capability, device or relaxed confinement, and no lifecycle
+// command is needed for an agent session.
 //
 // Credentials and caches are configured at runtime through environment
 // variables and volume mounts -- they are NOT baked into the container image.
@@ -17,18 +23,16 @@
 // Specification: https://containers.dev/implementors/json_reference/
 {
     "name": "Agent Harbor Reference Environment",
-    "image": "mcr.microsoft.com/devcontainers/base:ubuntu",
+    "image": "ghcr.io/agent-harbor/agent-harbor-ubuntu-devcontainer-base:latest",
 
-    // Install Agent Harbor via the standard installation script.
-    // The script auto-detects the OS and configures the appropriate package
-    // repository. Pass --cli-only to install only CLI tools, or --full (default)
-    // for the complete suite including FUSE filesystem and AI tools.
-    //
-    // See: https://agent-harbor.com/docs/install
-    "postCreateCommand": "curl -fsSL https://install.agent-harbor.com | sh",
+    // The sessions' user (UID 605 in the image), and the image's entrypoint
+    // kept as PID 1 so that it starts the branch provider and stays up.
+    "remoteUser": "agent",
+    "overrideCommand": false,
 
-    // Environment variables injected into the container.
-    // AH_LOG_LEVEL controls Agent Harbor's log verbosity (trace, debug, info, warn, error).
+    // AH_LOG_LEVEL controls Agent Harbor's log verbosity (trace, debug, info,
+    // warn, error). The image already sets AH_EXECUTION_ENVIRONMENT and
+    // AGENTHARBORFS_INTERPOSE_SOCKET.
     "containerEnv": {
         "AH_LOG_LEVEL": "info"
     },
@@ -42,8 +46,8 @@
     // 2. Named volume: persists the AH cache (snapshots, build artifacts) across
     //    container rebuilds. Docker/Podman manages the volume lifecycle.
     "mounts": [
-        "source=${localEnv:HOME}/.config/agent-harbor,target=/home/vscode/.config/agent-harbor,type=bind,consistency=cached",
-        "source=ah-cache,target=/home/vscode/.cache/agent-harbor,type=volume"
+        "source=${localEnv:HOME}/.config/agent-harbor,target=/home/agent/.config/agent-harbor,type=bind,consistency=cached",
+        "source=ah-cache,target=/home/agent/.cache/agent-harbor,type=volume"
     ],
 
     // Forward the REST access point port so the host orchestrator can
@@ -54,9 +58,5 @@
             "label": "AH REST Access Point",
             "onAutoForward": "silent"
         }
-    },
-
-    // Run as the default non-root user provided by the base image.
-    // The mcr.microsoft.com/devcontainers/base images create a "vscode" user.
-    "remoteUser": "vscode"
+    }
 }

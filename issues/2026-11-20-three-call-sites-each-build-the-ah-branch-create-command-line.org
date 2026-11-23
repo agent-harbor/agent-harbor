@@ -1,0 +1,64 @@
+#+TITLE: Three call sites each build the ah branch create command line, and they have drifted
+
+* Issue
+  :PROPERTIES:
+  :status: open (fix proposed for WA3b, which awaits operator approval; filing and fixing approved by Zahary Karadjov, 2026-11-20, G1)
+  :recorded: 2026-11-20
+  :observed_in: agent-harbor =agents= @ =27357b347cf= (code reading; nothing built or run)
+  :area: =crates/ah-cli/src/agent/start.rs=; =crates/ah-rest-server/src/executor.rs=; =crates/ah-core/src/local_task_manager.rs=
+  :END:
+
+* Observed
+
+  The three launch paths compose =ah branch create= as a subprocess, as the
+  spec intends, but each builds the argument list and parses =--json=
+  itself:
+  - CLI agent launch: =prepare_isolated_workspace=
+    (=crates/ah-cli/src/agent/start.rs:6221-6300=).
+  - REST executor: =provision_workspace=
+    (=crates/ah-rest-server/src/executor.rs:7992=; the command line at
+    =:8543-8640=).
+  - Multiplexer: =prepare_workspace_inner=
+    (=crates/ah-core/src/local_task_manager.rs:1798-1873=).
+
+  They differ in ways no spec asks for:
+  - only the executor passes =--branch-id= (a pre-committed obligation) and
+    the ledger path, and checks that the returned =branch_id= matches;
+  - the CLI omits =--working-copy= when it is =isolated=, while the
+    multiplexer always passes it;
+  - the multiplexer never forwards =--from-snapshot=, drops
+    =--fs-snapshots disable=, and passes =--base-branch=;
+  - the executor passes =--task-id= with a branch name from the session's
+    labels (=executor.rs:8596-8601=), the multiplexer with its task id
+    (=local_task_manager.rs:1844-1847=), and the CLI not at all;
+  - each sets a different subset of =AH_BRANCH_EPHEMERAL_OWNER= and
+    =AH_BRANCH_DISABLE_AUTO_HEARTBEAT=.
+
+  The proposed WA3b would add a fourth caller (session subsets).
+
+* Expected
+
+  =specs/Composable-Branch-Agent-Workflow.md:5-9=, =:196-203=: every path
+  composes one operation. The operator (2026-11-20): "ideally all code paths
+  will use the same decomposed operations that the CLI commands allow the
+  user to execute separately". One builder and one output parser carry the
+  contract of =specs/CLI/snapshot.md:45-123=, so a flag or an
+  output-contract change reaches every caller.
+
+* Fix plan (test first)
+
+  1. =wa3b_one_builder_composes_branch_create_for_every_caller=
+     (=crates/ah-core=): for each caller's parameter set, the argv and
+     environment equal the builder's. The parser refuses an output whose
+     =branch_id= differs from a requested =--branch-id=.
+  2. Add =ah_core::branch_ops= with =BranchCreate= (builder and =--json=
+     parser), =BranchExec=, =BranchDelete= and =SnapshotCreate= /
+     =SnapshotDelete=, used by all four callers.
+  3. Differences that are real caller choices (=--from-snapshot=,
+     =--task-id= / =--base-branch=, heartbeat ownership) become builder
+     parameters. The multiplexer gains =--from-snapshot= forwarding, so a
+     multiplexer launch from a starting point is no longer silently dropped.
+
+* Related
+
+  - =milestones/2026-10-06-Workspace-and-Execution-Profiles.milestones.org= (WA3b proposed)

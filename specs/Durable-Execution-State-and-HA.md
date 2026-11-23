@@ -527,6 +527,12 @@ Then, per lease:
   before the inventory, so an unavailable provider `list` defers the delete
   but never the end of the session's identity; the resource is then reaped by
   the `desired=terminated` rule.
+- **hosted session past its hard deadline** (placed plus the maximum session
+  lifetime, the deadline the server sends in `ExecuteAgent`; Batch K2c-2) →
+  its executor is told the session ended (`EndSession`, one per session,
+  [Executor-Enrollment.md §6.3](Executor-Enrollment.md#63-service-definition-pattern)),
+  whether or not it has a `session_instance` lease: a session placed on a
+  managed host has none, and its guest must not outlive the deadline.
 
 **Unknown resources are quarantined, never deleted on first sight.** A
 tagged resource with no matching lease can be the legitimate result of a
@@ -1263,7 +1269,10 @@ inconsistent view and no ordering, so it is paired with explicit queue
 hygiene (Finding from review):
 
 - **Weighted fair dispatch across orgs**, not bare FIFO — a high-volume org
-  cannot starve others out of the operations/commands queues.
+  cannot starve others out of the operations/commands queues. Neither can
+  a slow operation: the command worker delivers its long-running verbs on
+  tasks of their own, and the operations worker runs its creates on tasks
+  of their own, at most 4 at once per worker (§5 step 2).
 - **Age-based anti-starvation** so an old item is eventually served.
 - **Partial indexes on actionable states** (e.g. `WHERE state IN
 ('queued','claimed')`), **bounded claim batches**, explicit **retention**
@@ -1689,6 +1698,42 @@ of the lease layer:
    `create_vm_with_bootstrap(opts, payload)` with the `lease_id` +
    `ah-owner` tags (**I2**) **and** the provider idempotency token, so a
    stale-owner retry is a provider no-op; persist `vm_id`/`cloud_resource_uri`.
+   The worker claims each op for 300 s (DB time, `claim_deadline`) and
+   renews the claim every third of that while it runs the op
+   (`OperationsStore::renew_claim`, amended 2026-11-22). A create can run
+   for minutes: an AWS session on the plain base image waits for the
+   instance and provisions it over SSH ([Cloud-VM-Adapters.md
+   CVA-AREQ3](Cloud-VM-Adapters.md#running-a-session-on-a-plain-base-instance-cva-areq3)).
+   A live worker's op is therefore never reclaimed and re-run by a peer,
+   and a dead worker's renewal stops and its claim expires as before.
+   The worker runs each create on a task of its own (amended 2026-11-22),
+   so a long create never holds up the operations queued behind it, of
+   its own organization or another (§4, "Weighted fair dispatch across
+   orgs"). The drain pass claims the op, checks its shard epoch and its
+   lease, and hands the provider call, the claim renewal and the op's
+   final writes to the task. Deletes still run in the pass. One worker
+   runs at most **4** creates at once (`MAX_CONCURRENT_CREATES`). While
+   4 run, the pass claims only operations that are not creates
+   (`OperationsStore::claim_next_except_creates`), so a queued create
+   waits in the queue, unclaimed, for this worker or a peer, and the
+   deletes behind it still run. The bound does not widen the
+   `OperationsWorker` connection budget (§4, "Per-workload connection
+   budgets"). A create task holds no database connection while the
+   provider call runs. It takes an `OperationsWorker` permit from the
+   same share as the drain pass for each claim renewal and for its final
+   writes. The drain pass holds a permit of that share for its whole
+   length, so a renewal that has waited half the renewal interval for one
+   draws on the emergency reserve instead, the slots the connection
+   budget holds back for the safety and control path
+   (`ConnectionBudget::try_acquire_emergency`): a renewal kept waiting
+   past the claim's TTL would let a peer run the create again while this
+   worker still runs it. What the bound limits is the provider work one
+   replica runs in parallel: provider calls, and for an AWS session on the
+   plain base image an SSH session that copies the static `ah` and runs
+   the provisioning. Four such tasks renew a claim about every 25 s between
+   them. That fits the default share, one connection of a 10-connection
+   pool, with wide margin, and leaves the share mostly free for the
+   drain pass.
 3. `wait_for_enrollment` (already in `ah-cloud-vm`); on success set
    `state=running`, link `executor_id`.
 4. Run the agent over the enrolled channel — dispatched to the executor's

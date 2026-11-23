@@ -59,6 +59,7 @@
 pub mod aws;
 pub mod aws_credentials;
 pub mod aws_images;
+pub mod aws_plain_base;
 pub mod azure;
 pub mod carrier;
 pub mod cloud_images;
@@ -349,6 +350,15 @@ impl IdempotencyCapability {
 pub trait CloudOrchestrator: VmOrchestrator {
     /// Cloud identifier (e.g. `"aws-ec2"`, `"gcp-compute"`).
     fn cloud_id(&self) -> &'static str;
+
+    /// The AWS EC2 adapter itself, when this is one (or wraps one), for the
+    /// launches only it supports: a session on the plain base image when the
+    /// account and region hold no session image
+    /// (`specs/Cloud-VM-Adapters.md` § "Running a session on a plain base
+    /// instance"). Every other adapter answers `None`.
+    fn as_aws_ec2(&self) -> Option<&crate::aws::AwsEc2Orchestrator> {
+        None
+    }
 
     /// Create a VM and ship `bootstrap` via the platform's native
     /// first-boot carrier.

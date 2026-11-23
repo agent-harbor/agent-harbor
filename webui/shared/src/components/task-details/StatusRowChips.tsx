@@ -23,7 +23,9 @@
 
 import {
   Index,
+  Match,
   Show,
+  Switch,
   createEffect,
   createSignal,
   onCleanup,
@@ -32,6 +34,12 @@ import {
   type JSX,
 } from 'solid-js';
 
+import type { AccountPickerVM } from '../../viewmodel/account-picker-vm.js';
+import type {
+  AccountPopupRow,
+  RunwaySegment,
+  SwitchButton,
+} from '../../viewmodel/account-popup-vm.js';
 import type { BreakdownRow, ContextBreakdownView } from '../../viewmodel/context-breakdown-vm.js';
 import type {
   ContextUsagePopup,
@@ -41,8 +49,35 @@ import type {
   StatusChip,
   StatusChipId,
 } from '../../viewmodel/status-chips-vm.js';
+import { SWITCH_BUTTON_LABEL } from '../../viewmodel/account-popup-vm.js';
+import { AccountPickerDialog } from '../common/AccountPickerDialog.js';
+
+/**
+ * The runway chip and the account popup it opens (WPAR-AREQ3 of specs/WebUI-PRD.md;
+ * SVSB-AREQ7 and § Account popup of specs/Session-Viewer-Status-Bar.md), as
+ * `account-popup-vm` derived them from what the server served. A pure renderer: it
+ * words and decides nothing.
+ */
+export interface AccountChipProps {
+  /** The chip (`⟳ 1h40m`); `null` hides it, and with it the popup. */
+  segment: RunwaySegment | null;
+  /** The popup's rows below the button and its notes. */
+  rows: AccountPopupRow[];
+  /** The Switch Account button; `null` offers none (the account is not listed yet). */
+  button: SwitchButton | null;
+  /** What became of the operator's switch, in words (under the button). */
+  notes: string[];
+  /** The account popup opened: the page reads the limits and the alternates again. */
+  onOpen: () => void;
+  /** Switch Account was pressed: the page opens the picker with the confirm step. */
+  onSwitch: () => void;
+  /** The open Switch Account picker, drawn over the popup; `null` when none is open. */
+  picker: AccountPickerVM | null;
+}
 
 export interface StatusRowChipsProps {
+  /** The runway chip and the account popup (WPAR-AREQ3); absent: neither. */
+  account?: AccountChipProps | undefined;
   /** The chips to show, in the status row's order; none hides everything. */
   chips: StatusChip[];
   /** The cost popup's content; `null` when there is none to show. */
@@ -80,21 +115,43 @@ export interface StatusRowChipsProps {
   /**
    * One rounded chip of segments (the instructions card's centre group, the
    * operator 2026-11-19: "[model | $spent ◔]"): `leading` (the model's
-   * button), then the spend (the rate is in its popup) and the context as a
-   * small pie whose figure is its tooltip. Absent: separate chips.
+   * button), then the spend and its rate apart, as the TUI's session viewer
+   * shows them (`$12.34` and `$4.20/h`), and the context as a small pie whose
+   * figure is its tooltip. Absent: separate chips.
    */
   grouped?: { leading?: JSX.Element };
   /** A popup open from the start (a story's). */
-  initialOpen?: 'cost' | 'context';
+  initialOpen?: 'cost' | 'context' | 'account';
 }
 
-type PopupKind = 'cost' | 'context';
+type PopupKind = 'cost' | 'context' | 'account';
 
-/** What a chip opens: the cost and the rate chips open the cost popup. */
-const POPUP_OF_CHIP: Record<StatusChipId, PopupKind> = {
+/** The chips of the row: the usage summary's three and the runway (WPAR-AREQ3). */
+type ChipId = StatusChipId | 'runway';
+
+/** A chip of the row; the runway chip carries its tone. */
+type RowChip = Omit<StatusChip, 'id'> & { id: ChipId; tone?: RunwaySegment['tone'] };
+
+/** What a chip opens: the cost and the rate chips open the cost popup, the runway chip the account popup. */
+const POPUP_OF_CHIP: Record<ChipId, PopupKind> = {
   cost: 'cost',
   rate: 'cost',
+  runway: 'account',
   context: 'context',
+};
+
+/** The popups' accessible names. */
+const POPUP_LABEL: Record<PopupKind, string> = {
+  cost: 'Session cost',
+  context: 'Context usage',
+  account: 'Account',
+};
+
+/** The tone of the runway chip: the warning color under 30 minutes, the error color while limited. */
+const TONE_CLASS: Record<RunwaySegment['tone'], string> = {
+  normal: '',
+  warning: 'text-status-warning',
+  error: 'text-status-error',
 };
 
 const CHIP_CLASS =
@@ -143,7 +200,9 @@ function Rows(props: { rows: PopupRow[]; testId?: string }) {
       <Index each={props.rows}>
         {row => (
           <>
-            <dt class="min-w-0 truncate text-secondary">{row().label}</dt>
+            <dt class="min-w-0 truncate text-secondary" title={row().title}>
+              {row().label}
+            </dt>
             <dd class="text-right font-mono text-heading">{row().value}</dd>
           </>
         )}
@@ -362,7 +421,13 @@ function ContextPopupBody(props: {
             {props.popup.occupancy}
           </dd>
           <dt class="text-secondary">Model</dt>
-          <dd class="text-right font-mono text-heading">{props.popup.model}</dd>
+          <dd
+            class="text-right font-mono text-heading"
+            title={props.popup.modelId ?? undefined}
+            data-testid="context-popup-model"
+          >
+            {props.popup.model}
+          </dd>
           <Index each={props.popup.tokens}>
             {row => (
               <>
@@ -390,6 +455,88 @@ function ContextPopupBody(props: {
           <Index each={props.popup.notes}>{note => <p>{note()}</p>}</Index>
         </div>
       </Show>
+    </>
+  );
+}
+
+/**
+ * The account popup's body (SVSB § Account popup): the Switch Account button first, so it is
+ * in view when the popup opens, then the notes of the operator's switch, then the active
+ * account, its windows and the alternates. A pinned session's button is `aria-disabled`
+ * (it stays focusable, so its reason is read) and does nothing.
+ */
+function AccountPopupBody(props: { account: AccountChipProps; reasonId: string }) {
+  return (
+    <>
+      <Show when={props.account.button}>
+        {button => (
+          <div class="mb-2 flex items-baseline gap-3" data-testid="account-switch-row">
+            <button
+              type="button"
+              data-testid="account-switch-button"
+              aria-disabled={button().state === 'disabled' ? 'true' : undefined}
+              aria-describedby={button().state === 'disabled' ? props.reasonId : undefined}
+              class="rounded border px-2 py-0.5 focus:outline-none focus:ring-1 focus:ring-brand-primary"
+              classList={{
+                'border-brand-primary/60 text-heading hover:bg-surface-hover':
+                  button().state === 'enabled',
+                'cursor-not-allowed border-bdr-subtle text-muted': button().state === 'disabled',
+              }}
+              onClick={() => {
+                if (button().state === 'enabled') props.account.onSwitch();
+              }}
+            >
+              {SWITCH_BUTTON_LABEL}
+            </button>
+            <Show when={button().state === 'disabled' ? button() : null}>
+              {disabled => (
+                <span id={props.reasonId} class="text-muted" data-testid="account-switch-reason">
+                  {(disabled() as { reason: string }).reason}
+                </span>
+              )}
+            </Show>
+          </div>
+        )}
+      </Show>
+      <Show when={props.account.notes.length > 0}>
+        <div class="mb-2 text-muted" role="status" data-testid="account-switch-notes">
+          <Index each={props.account.notes}>{note => <p>{note()}</p>}</Index>
+        </div>
+      </Show>
+      <div data-testid="account-popup-rows">
+        <Index each={props.account.rows}>
+          {row => (
+            // Read through accessors: an `Index` slot is reused when the row at its place changes.
+            <Switch>
+              <Match when={row().kind === 'heading'}>
+                <h3
+                  class="mt-2 text-[11px] font-semibold uppercase tracking-wide text-muted first:mt-0"
+                  data-testid="account-popup-heading"
+                >
+                  {(row() as { text: string }).text}
+                </h3>
+              </Match>
+              <Match when={row().kind === 'note'}>
+                <p class="text-muted" data-testid="account-popup-note">
+                  {(row() as { text: string }).text}
+                </p>
+              </Match>
+              <Match when={row().kind === 'figure'}>
+                <div
+                  class="flex items-baseline justify-between gap-3"
+                  data-testid="account-popup-figure"
+                  data-label={(row() as { label: string }).label}
+                >
+                  <span class="min-w-0 truncate text-secondary">
+                    {(row() as { label: string }).label}
+                  </span>
+                  <span class="font-mono text-heading">{(row() as { value: string }).value}</span>
+                </div>
+              </Match>
+            </Switch>
+          )}
+        </Index>
+      </div>
     </>
   );
 }
@@ -443,30 +590,53 @@ function ContextPie(props: { fraction: number }) {
   );
 }
 
+/** `base` in the color of `tone` in place of the text color, for the runway chip. */
+function withTone(base: string, tone: RunwaySegment['tone'] | undefined): string {
+  return tone && tone !== 'normal' ? base.replace('text-secondary', TONE_CLASS[tone]) : base;
+}
+
 const SEGMENT_CLASS =
   'inline-flex h-full items-center gap-1 px-2 text-xs text-secondary transition-colors hover:bg-surface-hover hover:text-heading focus:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-brand-primary';
 
 export function StatusRowChips(props: StatusRowChipsProps) {
   const id = `status-row-${++instanceCounter}`;
-  const chips = (): StatusChip[] => {
-    const shown = props.chips
-      .filter(chip => (props.grouped && chip.id === 'rate' ? false : true))
-      .filter(chip =>
-        props.only === 'spend'
-          ? POPUP_OF_CHIP[chip.id] === 'cost'
-          : props.only === 'context'
-            ? POPUP_OF_CHIP[chip.id] === 'context'
-            : true,
-      );
+  /**
+   * The runway chip (WPAR-AREQ3), when the page serves one: in the status row's order, after the
+   * spend chips and before the context chip, and only where all the chips are drawn.
+   */
+  const runwayChip = (): RowChip | null => {
+    const segment = props.account?.segment;
+    if (!segment || props.only !== undefined) return null;
+    return {
+      id: 'runway',
+      text: segment.text,
+      tone: segment.tone,
+      ariaLabel: `Runway to rotation: ${segment.text.replace('⟳', '').trim()}. Open the account popup`,
+    };
+  };
+  const chips = (): RowChip[] => {
+    const shown: RowChip[] = props.chips.filter(chip =>
+      props.only === 'spend'
+        ? POPUP_OF_CHIP[chip.id] === 'cost'
+        : props.only === 'context'
+          ? POPUP_OF_CHIP[chip.id] === 'context'
+          : true,
+    );
     const spend = props.only !== 'context';
-    if (spend && props.costPopupExtra && !shown.some(chip => chip.id === 'cost')) {
-      return [NO_SPEND_CHIP, ...shown];
-    }
-    return shown;
+    const withSpend =
+      spend && props.costPopupExtra && !shown.some(chip => chip.id === 'cost')
+        ? [NO_SPEND_CHIP, ...shown]
+        : shown;
+    const runway = runwayChip();
+    if (!runway) return withSpend;
+    const at = withSpend.findIndex(chip => chip.id === 'context');
+    return at < 0
+      ? [...withSpend, runway]
+      : [...withSpend.slice(0, at), runway, ...withSpend.slice(at)];
   };
   const popupId = (kind: PopupKind) => `${id}-${kind}-popup`;
 
-  const [open, setOpen] = createSignal<{ kind: PopupKind; chip: StatusChipId } | null>(null);
+  const [open, setOpen] = createSignal<{ kind: PopupKind; chip: ChipId } | null>(null);
   // A story's popup opens once its chip is in the document.
   let initialDone = false;
   onMount(() =>
@@ -484,7 +654,7 @@ export function StatusRowChips(props: StatusRowChipsProps) {
     left: 0,
     width: POPUP_WIDTH_PX,
   });
-  const chipRefs = new Map<StatusChipId, HTMLButtonElement>();
+  const chipRefs = new Map<ChipId, HTMLButtonElement>();
   let popupRef: HTMLDivElement | undefined;
 
   const anchor = () => {
@@ -503,7 +673,11 @@ export function StatusRowChips(props: StatusRowChipsProps) {
     const current = open();
     if (!current) return;
     const content =
-      current.kind === 'cost' ? (props.costPopup ?? props.costPopupExtra) : props.contextPopup;
+      current.kind === 'cost'
+        ? (props.costPopup ?? props.costPopupExtra)
+        : current.kind === 'account'
+          ? props.account?.segment
+          : props.contextPopup;
     if (!content || chips().length === 0) setOpen(null);
   });
 
@@ -522,7 +696,9 @@ export function StatusRowChips(props: StatusRowChipsProps) {
       close(false);
     };
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
+      // While the Switch Account picker is open over the popup it takes every key: its own
+      // handler makes Esc Back and then closes it, and the popup stays open under it.
+      if (event.key === 'Escape' && !props.account?.picker) {
         event.preventDefault();
         event.stopPropagation();
         close(true);
@@ -548,6 +724,12 @@ export function StatusRowChips(props: StatusRowChipsProps) {
   // The context popup asks the breakdown endpoint when it opens, and at no other time.
   createEffect(() => {
     if (open()?.kind === 'context') untrack(() => props.onContextOpen?.());
+  });
+
+  // The account popup asks the hub again for the account's limits and the alternates when it
+  // opens (SVSB § Account popup), and at no other time.
+  createEffect(() => {
+    if (open()?.kind === 'account') untrack(() => props.account?.onOpen());
   });
 
   // A time left counts down once a second while the popup shows one; this asks nothing.
@@ -578,7 +760,7 @@ export function StatusRowChips(props: StatusRowChipsProps) {
     }
   };
 
-  const toggle = (chip: StatusChip) => {
+  const toggle = (chip: RowChip) => {
     const current = open();
     if (current?.chip === chip.id) {
       close(true);
@@ -593,9 +775,29 @@ export function StatusRowChips(props: StatusRowChipsProps) {
         <>
           <button
             type="button"
-            ref={element => chipRefs.set(chip().id, element)}
-            class={props.grouped ? SEGMENT_CLASS : CHIP_CLASS}
+            // The chips shown change as the row's data arrives (the runway chip joins late), and an
+            // `Index` slot is reused for another chip then: the anchor of a popup follows the id.
+            ref={element =>
+              createEffect(() => {
+                const chipId = chip().id;
+                chipRefs.set(chipId, element);
+                onCleanup(() => {
+                  if (chipRefs.get(chipId) === element) chipRefs.delete(chipId);
+                });
+              })
+            }
+            class={withTone(
+              props.grouped
+                ? // In the instructions card the rate gives up its room before
+                  // the whole group does (a container query on the card).
+                  chip().id === 'rate'
+                  ? SEGMENT_CLASS.replace('inline-flex', 'hidden @min-[600px]:inline-flex')
+                  : SEGMENT_CLASS
+                : CHIP_CLASS,
+              chip().tone,
+            )}
             data-testid={`status-chip-${chip().id}`}
+            data-tone={chip().tone}
             aria-label={chip().ariaLabel}
             title={props.grouped && chip().id === 'context' ? chip().text : undefined}
             aria-haspopup="dialog"
@@ -616,7 +818,7 @@ export function StatusRowChips(props: StatusRowChipsProps) {
                 id={popupId(current.kind)}
                 role="dialog"
                 aria-modal="true"
-                aria-label={current.kind === 'cost' ? 'Session cost' : 'Context usage'}
+                aria-label={POPUP_LABEL[current.kind]}
                 tabindex="-1"
                 data-testid={`${current.kind}-popup`}
                 class="popup-surface fixed z-50 max-h-[70vh] overflow-y-auto p-3 text-xs focus:outline-none"
@@ -651,6 +853,13 @@ export function StatusRowChips(props: StatusRowChipsProps) {
                     breakdown={props.contextBreakdown}
                     onRefresh={props.onContextRefresh}
                   />
+                </Show>
+                <Show when={current.kind === 'account' && props.account}>
+                  <AccountPopupBody account={props.account!} reasonId={`${id}-account-reason`} />
+                  {/* Inside the popup, so a click or a key in the picker is not outside it. */}
+                  <Show when={props.account?.picker}>
+                    {picker => <AccountPickerDialog vm={picker()} />}
+                  </Show>
                 </Show>
               </div>
             )}

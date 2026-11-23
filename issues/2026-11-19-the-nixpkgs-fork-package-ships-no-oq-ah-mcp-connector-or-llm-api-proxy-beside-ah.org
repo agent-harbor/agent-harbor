@@ -1,0 +1,81 @@
+#+TITLE: The agent-harbor/nixpkgs package ships no oq, ah-mcp-connector or llm-api-proxy beside its ah
+
+* Issue
+  :PROPERTIES:
+  :status: open (IS-M2 deliverable "Through agent-harbor/nixpkgs's own process: the fork package installs oq, ah-mcp-connector and llm-api-proxy …"; the tarball now carries llm-api-proxy, the fork change waits for the first release that contains it)
+  :recorded: 2026-11-19
+  :observed_in: agent-harbor/nixpkgs @ 114b90db26c (branch agent-harbor, "agent-harbor: 0.6.16 -> 0.6.17"); agent-harbor @ d9b57eca664 for the tarball script
+  :area: agent-harbor/nixpkgs =pkgs/by-name/ag/agent-harbor/package.nix= (=installPhase=); agent-harbor =scripts/package-portable-linux-tarballs.sh=
+  :END:
+
+* Observed
+
+  The fork's package repackages the portable Linux tarball (and the macOS
+  CLI tarball). Its =installPhase= installs =ah= to
+  =$out/libexec/agent-harbor/ah= and copies only
+  =ah-fs-snapshots-daemon agentharborfs-fuse agentharborfs-daemon agentfs-fuse=
+  from the tarball's =bin/= into =$out/bin=. It then copies =lib/= and
+  =share/=.
+
+  The tarball also carries =bin/oq= and =bin/ah-mcp-connector=
+  (=scripts/package-portable-linux-tarballs.sh=: "tarballs ship =oq= (static
+  musl) beside =ah=, which names it in AH_OQ_BIN for the processes it
+  starts, and =ah-mcp-connector= (static musl)"). The package installs
+  neither. =llm-api-proxy= is in neither the tarball nor the package.
+
+  Read from the local ref 114b90db26c. The plan records a live re-check on
+  2026-11-19 at the same commit: "the package still ships no oq,
+  ah-mcp-connector, llm-api-proxy or polkit action" (IS-M2 Outstanding
+  Tasks).
+
+* Expected
+
+  - The operator's decision of 2026-11-19 makes the fork's module the only
+    Nix route ("Nix users should install agent harbor through our nixos
+    modules in our nixpkgs fork"), so the package must carry what the
+    native =agent-harbor= package carries. =packaging/nfpm/agent-harbor.yaml=
+    installs =oq= and =ah-mcp-connector= in =/usr/bin= beside =ah=.
+  - The installer already treats =oq= as part of a working install: its
+    verification runs =oq --version= for
+    =agent-harbor= and =agent-harbor-cli= (=verify_commands=).
+
+* Impact
+
+  On NixOS, whatever =ah= starts through =oq= or =ah-mcp-connector= finds
+  neither, unless the user installs them separately. This is inferred from
+  the package source and was not run on a NixOS host.
+
+* Plan
+
+  IS-M2's deliverable: "Through agent-harbor/nixpkgs's own process: the fork
+  package installs oq, ah-mcp-connector and llm-api-proxy beside its
+  libexec ah, plus the approval polkit action, and nixosTests.agent-harbor
+  checks both." =llm-api-proxy= first needs a source: it is not in the
+  portable tarball the package repackages.
+
+* Progress
+
+  - 2026-11-19, this repository: the portable tarball carries
+    =bin/llm-api-proxy= (=.#llm-api-proxy-portable=, the static musl build
+    the native packages ship), built by =just build-portable-llm-api-proxy=
+    in both release tarball jobs. =scripts/verify-portable-linux-tarball-contents.sh=
+    fails a tarball without =oq=, =ah-mcp-connector= or =llm-api-proxy=, and
+    =tests/portable-linux-tarball-contents-test= (ci.yml) checks the packager
+    and the verifier. Landed on agents in the IS-M2 feature commit named in
+    the milestone. The macOS CLI tarball still carries no =llm-api-proxy=.
+  - 2026-11-19, the fork: committed on the topic branch
+    =agent-harbor-oq-polkit= (57035d15a0ce0, not on =agent-harbor=). The
+    package installs =oq=, =ah-mcp-connector= and, on Linux,
+    =llm-api-proxy= in =libexec/agent-harbor= beside =ah=, links them into
+    =bin/=, and fails the build when the release lacks one;
+    =nixosTests.agent-harbor= checks them on PATH (passing on the
+    implementer's run). It cannot build against v0.6.17, whose tarball has
+    none of them, so it lands with the bump to the first release that
+    contains this repository's change, and that bump must follow the fork's
+    linear-commit rule
+    (=2026-11-19-the-nixpkgs-package-bump-merges-its-pull-request-as-a-merge-commit-which-the-fork-forbids.org=).
+
+* Related
+
+  - Milestone =milestones/2026-11-19-Install-Script-and-Nix-Route.milestones.org=, IS-M2.
+  - =2026-11-19-the-nixos-route-installs-no-approval-polkit-action-and-the-portable-tarball-carries-none.org=.

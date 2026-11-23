@@ -45,7 +45,12 @@ OLD_ACTION_PREFIX = "metacraft-labs/nixos-modules/.github/"
 # `devshell`, which is not an attic input and which 17 reviewed calls already
 # pass -- neither `attic-cache` nor `attic-endpoint`, and no retired Cachix
 # marker.
-EXPECTED_SETUP_CALLS = 60
+# 59 since IS-M2: release.yml's generate-install-script only bundles install/
+# (bash and sed, no store paths to evaluate) and no longer sets up Nix.
+# 57 since the end-user Docker image was discontinued (19179fda70c3): release.yml
+# lost build-docker-amd64 and build-docker-arm64, one setup-nix call each.
+# Removing calls narrows the reviewed surface; nothing new needs review.
+EXPECTED_SETUP_CALLS = 57
 
 # The runner housekeeping steps reclaim the store through
 # scripts/ci-reclaim-nix-store.sh, which calls `nix-collect-garbage` only when
@@ -67,10 +72,10 @@ GC_COMMAND = "nix-collect-garbage"
 GC_ALLOWED_FLAGS = frozenset(
     {"--delete-old", "-d", "--delete-older-than", "--max-freed", "--dry-run"}
 )
-EXPECTED_PLATFORM_REV = "3623950adbc07f25d09ad9d2158237759d469f32"
+EXPECTED_PLATFORM_REV = "2052c5d9f9e0a1c020d88ce112266cbb6ece9750"
 EXPECTED_PLATFORM_LOCKED_IDENTITY = {
-    "lastModified": 1794996036,
-    "narHash": "sha256-q8kGvwGRU5uKLxAj0ysXwmU992Go1PdG0i4TQN2+U/Q=",
+    "lastModified": 1795421785,
+    "narHash": "sha256-JPZbh0ewsGDRg4/S69dQ2r0jKXsXhkHpkI9VheNM3Zw=",
     "owner": "agent-harbor",
     "repo": "platform",
     "rev": EXPECTED_PLATFORM_REV,

@@ -1,0 +1,133 @@
+#+TITLE: Ending a ZFS session view intermittently fails "dataset is busy" and leaks the instance clone
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-19
+  :observed_in: branch =nsp4= (NSP4 on top of =agents= =9abc4915f75=), host nixos-ci-bare-003, real ZFS test dataset through the driver checkout's snapshots daemon
+  :area: crates/ah-session-view/src/provider.rs (=ZfsDaemonProvider::destroy_instance=), the snapshots daemon's exact delete (=handle_zfs_delete_inner=); first exposed by crates/ah-git-materializer/tests/nsp4_contraction_e2e.rs
+  :END:
+
+* Observed
+
+  Ending a session whose view is a ZFS clone (=SessionViewStore::end_session= /
+  =cleanup=, reached through =Preparer::end_session=) sometimes fails:
+
+  : Baseline(Provider("destroy zfs_root/AH_test_zfs/test_dataset-ah_wa3_nsp4-full-<id>:
+  :   Daemon error: Failed to delete ZFS dataset …: cannot destroy '…': dataset is busy"))
+
+  - Frequency: =nsp4_contraction_e2e= (5 tests, about ten clones each run) at
+    =-j 4=: 3 of 15 full-file runs on 2026-11-19 (4 failing tests), and 1 of 4 in
+    an earlier run series the same day; one whole-package =ah-git-materializer=
+    run (26 tests, =-j 4=, host load average about 44) had two such failures. At =-j 1= on a quiet host: 0 of 11 runs.
+    At =-j 1= with a background loop of short-lived generic sandboxes
+    (=sbx-helper -- true=, one at a time): 1 of 2 runs.
+  - The failing destroys are not tied to the contraction code: most are the
+    *full-selection* sessions (=CachePath::Unchanged=, which neither plan nor
+    contract anything), one in a test whose full session runs no sandbox of its
+    own between start and end, and two failures in different tests happened at
+    the same moment.
+  - Some clear: the test's teardown retried and the clone was gone at the end
+    of the run. Others persist: after the failing runs the clone is no longer
+    mounted anywhere this user can see, has no snapshots, and no process of
+    this user has its cwd or an open file in it, yet it was still present 20
+    minutes later. Twelve clones are left on the test dataset from these runs,
+    and with them the eight baseline snapshots they were cloned from (a snapshot
+    with a clone cannot be released):
+    - =zfs_root/AH_test_zfs/test_dataset-ah_wa3_nsp4-{full-24218171795105083111006151,
+      image-full-24218191795105083300840228, image-25223761795105243675089420,
+      admitted-26104341795105326960543000, full-26104341795105327435609603,
+      hosted-41862761795106677821600222, focus-41862761795106681147841006,
+      admitted-41867981795106678587145676, full-41867981795106679160756830}=
+    - =zfs_root/AH_test_zfs/test_dataset@ah_wa3_nsp-kdc018c4cfd94aabf779cb757570f914b-{cb4c06c638bdeb3418c1b778,
+      39f3a73bed8393be05c44778, b8ae8b9f145f1751745e5c0d, bbfba45e20a25c20f7cbdc4d,
+      ed8b02a39e40d984640ebfa6, 04bbb67e8946e5dec2f8cd49}=
+    - after the merge of =agents=: =…-ah_wa3_nsp4-full-23462621795122683432314138=,
+      =…-ah_wa3_s1-22340431795122372883237706=, =…-ah_wa3_s2-22340431795122373149865177=
+      and the snapshots =test_dataset@ah_wa3_zfs2234043= and
+      =test_dataset@ah_wa3_nsp-kdc018c4cfd94aabf779cb757570f914b-e92de0b5f5f83617052d6a9e=
+    Each clone carries =ah:lifecycle=ephemeral-workspace= and a lease that
+    expires an hour after creation; whether the daemon's reaper removes them
+    once the lease has expired is still to be seen; none was removed
+    by 23:50, four and a half hours after the lease of the oldest expired.
+
+* Ruled out (measured, same host, same day)
+
+  - *A long-lived sandbox holding a private copy of the clone mount.* A sandbox
+    (=sbx-helper=, whose namespace makes =/= recursively private) started while
+    an =nsp4-full= clone was mounted, listed that clone in its own
+    =/proc/self/mountinfo= and slept 60 s; the test destroyed the clone 0.7 s
+    later, while the sandbox was alive. The same with one such sandbox started
+    for every new clone mount (each held 40 s): every destroy of the run
+    succeeded. So the first hypothesis ("another sandbox started while a clone
+    is mounted pins it until it exits") does not explain it.
+  - *Concurrent read-only =zfs list=* of the test tree (about 78 per second for
+    the whole run): no failure.
+  - *A host process with its cwd or an open file in the clone* at the failure:
+    a 50 ms watcher of =/proc/*/cwd= and =/proc/*/fd= saw only the test's own
+    sandboxed scan, which had exited before the session was ended.
+
+* Not reproduced on clean =agents= (=9abc4915f75=)
+
+  WA3's two real-ZFS session-view tests
+  (=e2e_wa3_two_subsets_from_one_baseline=,
+  =e2e_wa3_fallback_without_cow_reports_slower_path=) stressed 12 times at
+  =-j 1= under the same sandbox churn, and =nsp3_preparation_e2e= 5 times (2
+  with churn): no failure. Those tests end clones they barely used; the NSP4
+  file writes a cache store into each clone and runs sandboxed commands in
+  some before ending them. The defect therefore predates NSP4 in the sense that
+  the failing path is WA3's unchanged teardown, but nothing on clean =agents=
+  exercises it hard enough to show it.
+
+  WA3's own test does fail the same way under load: in a whole-package
+  =ah-session-view= run on =nsp4= after merging =agents= =4b0373f6a16= (host
+  load average about 50), =e2e_wa3_two_subsets_from_one_baseline= failed in its
+  teardown with =Provider("destroy zfs_root/AH_test_zfs/test_dataset-ah_wa3_s1-…:
+  … dataset is busy")=. That test runs no sandbox and no NSP4 code path; NSP4
+  changed only which paths a hosted view hides, not how an instance is
+  destroyed.
+
+* Expected
+
+  =specs/Task-Resource-Management.md= § "Processes a session leaves behind"
+  says a clone stays busy while the session's mount namespace lives, and the
+  local =ZfsProvider= waits a busy teardown out for 6.3 s
+  (=ZfsProvider::waiting_out_busy_teardown=) because the namespace releases its
+  mounts asynchronously after its last process exits. The session-view
+  provider does neither: =ZfsDaemonProvider::destroy_instance= discards the
+  unmount result (=let _ = self.client.unmount_zfs_exact(…)=) and fails on the
+  first busy destroy. Ending a session view should tear its clone down as
+  reliably as the local provider does, and a clone that stays busy past that
+  wait should be reported with what holds it rather than leaked silently.
+
+* Notes
+
+  - 2026-11-22, branch =nsp-pickup= (=origin/agents= =2aacafb485b= plus a
+    docs commit and a test), same host and daemon: two whole-package
+    =ah-git-materializer= runs at =-j 4= (load average about 40) failed
+    the same way, and the first shows the NSP6 file is affected too:
+    =e2e_nsp6_caches_follow_the_prefixes= ending its composable focused
+    session (=nsp6-c=), then =e2e_nsp4_contracted_session_reads_no_excluded_bytes=
+    and =e2e_nsp4_contraction_record_is_in_the_admitted_contract=. A
+    third run at =-j 1= passed 33 of 33. The release-on-panic guards did
+    not remove what the failing destroys left, still present after the
+    runs (none mounted):
+    - clones =zfs_root/AH_test_zfs/test_dataset-ah_wa3_nsp6-c-10491401795309048541989270=,
+      =…-ah_wa3_nsp4-hosted-16216581795309931099063838=,
+      =…-ah_wa3_nsp4-focus-16216581795309932522918576=,
+      =…-ah_wa3_nsp4-full-16240381795309932486742150=
+    - snapshots =test_dataset@ah_wa3_nsp-kf7412ee345669bee6f849fee7350fc10-7d63b319a6ecc49532327a92=,
+      =test_dataset@ah_wa3_nsp-kdc018c4cfd94aabf779cb757570f914b-{0e2b3d5769a7ecef6eef534e,
+      5363453fb5db614eba701de8}=
+    The clones and snapshots listed above in "Observed" (2026-11-19) were
+    all still present on 2026-11-22, three days after their leases expired,
+    so the daemon's reaper does not remove them.
+
+  - Related: [[file:2026-11-14-closing-a-cow-overlay-branch-leaves-an-undestroyable-zfs-dataset-busy-with-no-holder.org][2026-11-14: closing a ZFS cow-overlay branch leaves an undestroyable dataset busy with no holder]]
+    (same daemon symptom on the =ah branch rm= path, before NSP4; its leaks
+    were reaped by the daemon after about 40 minutes).
+  - No retry was added to the NSP4 tests: a retry there would hide this
+    defect, which belongs to the WA3 provider.
+  - Evidence (logs, watchers, the hold experiment) was collected in the NSP4
+    review's scratch directory on nixos-ci-bare-003; the hold experiment is
+    reproducible with any sandbox that keeps a private copy of the mount tree.

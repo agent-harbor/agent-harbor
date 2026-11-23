@@ -21,10 +21,15 @@
 
 import { createSignal, type Accessor } from 'solid-js';
 
-/** One model an agent software can run. */
+import type { SessionUsageSummary } from '@agent-harbor/rest-client';
+import { formatMicroUsd } from '@agent-harbor/webui-shared/viewmodel/status-chips-vm';
+
+/**
+ * One model an agent software can run, by its id: the views name it through
+ * the one mapping (`modelLabel`, assets/model-names.json), the id in its tooltip.
+ */
 export interface ModelChoice {
   id: string;
-  name: string;
 }
 
 /** An agent software (Claude Code, Codex, …) and its models. */
@@ -42,6 +47,7 @@ export interface ModelCatalog {
 
 /** The spend of one model in the session's tree: the main session's and the sub-agents'. */
 export interface ModelSpend {
+  /** The model's id (named through `modelLabel`, the id in the tooltip). */
   model: string;
   /** The model's total, as the cost popup words money (`$0.41`). */
   total: string;
@@ -50,14 +56,37 @@ export interface ModelSpend {
 }
 
 export interface SessionModelsService {
+  /**
+   * Whether the server lists the models and switches them: false until a
+   * route serves them, and the model name is then plain text, not a trigger
+   * of a dialog that can only fail.
+   */
+  available(): boolean;
   /** The catalog for a session: its agent and model, the agents and their models. */
   catalog(sessionId: string): Promise<ModelCatalog>;
   /** Switches the model within the session's agent software (live). */
   switchModel(sessionId: string, modelId: string): Promise<void>;
   /** Stops the session and resumes it under another agent software and model. */
   switchAgent(sessionId: string, agentId: string, modelId: string): Promise<void>;
-  /** The spend per model of the session and its sub-agents; null when unknown. */
+  /**
+   * The spend per model of the session and its sub-agents (the spend popup's
+   * one per-model table); null when unknown.
+   */
   spendByModel(sessionId: string): Promise<ModelSpend[] | null>;
+}
+
+/**
+ * The per-model table from the session's usage summary alone: one row per
+ * model with its API-equivalent total. The summary does not split a model's
+ * cost between the main session and the sub-agents, so the rows have no
+ * parts until a route serves that split.
+ */
+export function spendByModelFromSummary(summary: SessionUsageSummary): ModelSpend[] {
+  return summary.cost.byModel.map(row => ({
+    model: row.key,
+    total: formatMicroUsd(row.apiEquivalentMicroUsd),
+    parts: [],
+  }));
 }
 
 export type ModelDialogStep = 'choose' | 'confirm' | 'switching';
@@ -89,7 +118,7 @@ export function createModelSwitchVM(
 
   const load = async () => {
     const id = sessionId();
-    if (!service || !id) return;
+    if (!service || !service.available() || !id) return;
     try {
       const read = await service.catalog(id);
       setCatalog(read);
@@ -108,15 +137,9 @@ export function createModelSwitchVM(
       return undefined;
     }
   };
-  const loadSpend = async () => {
-    const id = sessionId();
-    if (!service || !id) return;
-    try {
-      setSpend(await service.spendByModel(id));
-    } catch {
-      setSpend(null);
-    }
-  };
+  // The spend comes from the session's usage-summary stream, which the page feeds in
+  // (WPAR-AREQ1: one stream, no one-shot usage-summary read); null hides the table.
+  const applySpend = (rows: ModelSpend[] | null) => setSpend(rows);
 
   const agents = () => catalog()?.agents ?? [];
   const currentAgent = () => agents().find(a => a.id === catalog()?.current.agentId);
@@ -172,7 +195,6 @@ export function createModelSwitchVM(
       setCatalog(cat => (cat ? { ...cat, current: target } : cat));
       setStep('choose');
       setOpen(false);
-      void loadSpend();
     } catch (cause) {
       setStep(back);
       setError(message(cause));
@@ -184,9 +206,9 @@ export function createModelSwitchVM(
   };
 
   return {
-    available: () => !!service,
+    available: () => !!service && service.available(),
     load,
-    loadSpend,
+    applySpend,
     catalog,
     spend,
     currentModel,

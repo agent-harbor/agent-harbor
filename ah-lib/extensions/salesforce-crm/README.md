@@ -39,5 +39,6 @@ ah credentials add --service salesforce --credential sf-oauth --kind oauth_subsc
   manifest is pending approval. Until then every call is a tool error that
   sends nothing; only `login.salesforce.com` is declared.
 - A launch is refused while its credential would reach the sandbox in
-  cleartext (milestone M7d); approved proposals are not executed yet (M7e).
+  cleartext (milestone M7d); an approved proposal sends nothing either, for
+  the same reason.
 - The CDC polling trigger on `OpportunityChangeEvent` is not declared yet.

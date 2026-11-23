@@ -279,6 +279,80 @@ let
     fi
   '';
 
+  # ---- Runtime selection (One-Click-Cloud-Launchers § Runtime Selection of
+  # TLS Mode and Database, stage 2) ------------------------------------------
+  #
+  # `ah-hub-selection.service` runs `ah server hub-select` once per boot. It
+  # reads /etc/ah/hub-launcher.env (or the record on the volume), and leaves
+  # tmpfs markers under `selectionDir`: one `tls-<mode>` and one `db-<backend>`
+  # file, `hub.env` (the hub's EnvironmentFile) and, after a refusal, only
+  # `refusal`. Every unit that depends on the choice `Requires=` and is
+  # ordered after the selection unit, so a refusal stops it, and carries a
+  # `ConditionPathExists=` on the marker of the choice it realises. A unit
+  # skipped by its condition counts as started for `Requires=` and `After=`
+  # (systemd.unit(5)), which is what lets a gated unit stay in the image
+  # whatever the choice, and conditions are evaluated when the start job runs,
+  # that is after the selection unit finished (https://www.freedesktop.org/software/systemd/man/latest/systemd.unit.html#Conditions%20and%20Asserts).
+  rt = cfg.runtimeSelection.enable;
+  selectionUnit = "ah-hub-selection.service";
+  selectionRunDirName = "ah-hub";
+  selectionDir = "/run/${selectionRunDirName}/selection";
+  # `Requires=` and `After=` of a gated unit; empty when selection is off.
+  gateUnits = lib.optional rt selectionUnit;
+  # `ConditionPathExists=` of a gated unit: the unit's own conditions plus the
+  # markers of the choice it needs. All must hold (systemd.unit(5)). A single
+  # condition stays a string, so a build-time unit renders as it always did.
+  gateConditions =
+    own: markers:
+    let
+      all = own ++ lib.optionals rt (map (marker: "${selectionDir}/${marker}") markers);
+    in
+    lib.optionalAttrs (all != [ ]) {
+      ConditionPathExists = if lib.length all == 1 then lib.head all else all;
+    };
+
+  # Root, before the selector: no marker of an earlier start of the unit
+  # survives a start that fails early, then the data volume is checked (as
+  # `layoutScript` does, and for the same reason: plain `mountpoint` inside a
+  # sandboxed unit is wrong) and `config/`, where the record lands, is created
+  # on the volume. The selector itself runs inside a sandbox whose only
+  # writable paths are `config/` and the runtime directory, and a path that
+  # does not exist cannot be made writable, hence this step.
+  selectionPrepareScript = pkgs.writeShellScript "ah-hub-selection-prepare" ''
+    set -euo pipefail
+    rm -rf -- ${lib.escapeShellArg selectionDir}
+    ${lib.optionalString cfg.dataVolume.requireSeparateMount ''
+      if ! ${pkgs.util-linux}/bin/findmnt --task 1 --noheadings --mountpoint ${lib.escapeShellArg cfg.stateDir} >/dev/null; then
+        echo "Error: ah-hub-selection refused: ${cfg.stateDir}: not a separate mountpoint (attach the data volume: the selection never runs on the root volume)" >&2
+        exit 1
+      fi
+    ''}
+    install -d -m 0700 -o ${cfg.user} -g ${cfg.group} ${lib.escapeShellArg "${cfg.stateDir}/config"}
+  '';
+
+  # Stage 2 of the selector realises one choice, the one the build-time units
+  # already are: the internal CA and SQLite. A selection that succeeds for
+  # another choice (the selector knows all of them) must not start a hub that
+  # would serve it wrongly, so the unit fails closed here, after the selector
+  # and with the same message shape. Later stages remove each branch as they
+  # realise the mode.
+  selectionSupportScript = pkgs.writeShellScript "ah-hub-selection-support" ''
+    set -u
+    dir=${lib.escapeShellArg selectionDir}
+    status=0
+    if [ ! -e "$dir/tls-internal-ca" ]; then
+      chosen=$(cd "$dir" && ls -1 | ${pkgs.gnugrep}/bin/grep -m1 '^tls-' || true)
+      echo "Error: ah-hub-selection refused: AH_TLS_MODE: this image does not realise ''${chosen:-the selected TLS mode} yet (supported: internal-ca) (use AH_TLS_MODE=internal-ca or leave it to auto with no domain and no certificate)" >&2
+      status=1
+    fi
+    if [ ! -e "$dir/db-sqlite" ]; then
+      chosen=$(cd "$dir" && ls -1 | ${pkgs.gnugrep}/bin/grep -m1 '^db-' || true)
+      echo "Error: ah-hub-selection refused: AH_DATABASE_BACKEND: this image does not realise ''${chosen:-the selected database} yet (supported: sqlite) (leave AH_DATABASE_BACKEND unset or set it to sqlite)" >&2
+      status=1
+    fi
+    exit $status
+  '';
+
   fleetPort =
     let
       parts = lib.splitString ":" cfg.fleet.listen;
@@ -288,10 +362,18 @@ let
   # Stages systemd credentials (readable only by this unit) into the layout the
   # server expects, then execs it. Keys never pass through argv or the unit's
   # environment.
+  #
+  # The server accepts a key file only if this unit's user owns it and its mode
+  # is 0600 or stricter (read_private_key_file in ah-rest-server). A
+  # LoadCredential= file is neither: systemd makes it root-owned, and grants the
+  # unit's user read access through an ACL whose mask shows as mode 0440. So
+  # each key is copied, by this script running as the unit's user, into the
+  # unit's 0700 RuntimeDirectory, where the copy is the user's own and 0600.
   startScript = pkgs.writeShellScript "ah-fleet-hub-start" ''
     set -euo pipefail
     ${lib.optionalString (cfg.apiKeyFile != null) ''
-      export AH_API_KEY_FILE="$CREDENTIALS_DIRECTORY/api-key"
+      install -m 0600 "$CREDENTIALS_DIRECTORY/api-key" "$RUNTIME_DIRECTORY/api-key"
+      export AH_API_KEY_FILE="$RUNTIME_DIRECTORY/api-key"
     ''}
     ${lib.optionalString (cfg.apiKeyFiles != { }) ''
       keys_dir="$RUNTIME_DIRECTORY/api-keys"
@@ -455,6 +537,22 @@ in
         };
       };
     };
+
+    runtimeSelection.enable = lib.mkEnableOption ''
+      the runtime selection of the TLS mode and the database (stage 2 of the
+      selector specified in specs/One-Click-Cloud-Launchers.md § Runtime
+      Selection of TLS Mode and Database): `ah-hub-selection.service` reads
+      `/etc/ah/hub-launcher.env` once per boot (or the record of an earlier
+      choice on the data volume) and the units that depend on the choice
+      require it and run only for the choice that was made. Off, the module
+      is the build-time configuration its other options describe. This is
+      the OSS Hub appliance's switch (nix/ah-oss-hub-appliance.nix); a hub
+      configured directly by an operator leaves it off. Stage 2 realises the
+      internal CA and SQLite only, so it requires `tls.enable` with the
+      internal CA, `database.backend = "sqlite"`, `dataVolume.enable` and
+      `bootstrap.enable`; a launcher document that selects another mode makes
+      the selection unit fail, and nothing listens
+    '';
 
     bootstrap.enable = lib.mkOption {
       type = lib.types.bool;
@@ -785,6 +883,18 @@ in
         message = "services.agent-harbor.fleet-hub.tls: the internal CA needs at least one address source (discoverAddresses, extraSans or environmentFile)";
       }
       {
+        assertion =
+          !rt
+          || (
+            volume
+            && tlsCfg.enable
+            && tlsMode == "internal-ca"
+            && cfg.database.backend == "sqlite"
+            && cfg.bootstrap.enable
+          );
+        message = "services.agent-harbor.fleet-hub.runtimeSelection: stage 2 of the selector realises the internal CA and SQLite only, so it needs dataVolume.enable, tls.enable, bootstrap.enable, no tls.publicDomain or tls.custom (the internal CA) and database.backend = \"sqlite\"";
+      }
+      {
         assertion = lib.all validKeyName (lib.attrNames cfg.apiKeyFiles);
         message = "services.agent-harbor.fleet-hub.apiKeyFiles: names must match [A-Za-z0-9][A-Za-z0-9._-]{0,63}";
       }
@@ -906,17 +1016,19 @@ in
       description = "Agent Harbor hub first boot (bootstrap token)";
       before = [ "ah-fleet-hub.service" ];
       # In internal-ca mode the token carries the root CA's fingerprint, so the
-      # root must exist first.
-      after = lib.optional internalCa "ah-hub-tls-internal.service";
-      requires = lib.optional internalCa "ah-hub-tls-internal.service";
+      # root must exist first. With runtime selection the choice must be made
+      # first (the `_fp_` suffix depends on it).
+      after = lib.optional internalCa "ah-hub-tls-internal.service" ++ gateUnits;
+      requires = lib.optional internalCa "ah-hub-tls-internal.service" ++ gateUnits;
       unitConfig = {
         RequiresMountsFor = [ cfg.stateDir ];
-        # `--init` refuses a claimed hub (its token is spent), and the hub
-        # requires this unit: without the condition every boot after the claim
-        # would fail here and keep the hub from starting. A skipped unit
-        # satisfies `requires`.
-        ConditionPathExists = "!${cfg.stateDir}/bootstrap/redeemed.marker";
-      };
+      }
+      # `--init` refuses a claimed hub (its token is spent), and the hub
+      # requires this unit: without the condition every boot after the claim
+      # would fail here and keep the hub from starting. A skipped unit
+      # satisfies `requires`. The marker: the token's `--tls-ca-cert-file` is
+      # the internal CA's, which is the only choice stage 2 realises.
+      // gateConditions [ "!${cfg.stateDir}/bootstrap/redeemed.marker" ] [ "tls-internal-ca" ];
       environment = bootstrapEnvironment;
       serviceConfig = {
         Type = "oneshot";
@@ -995,9 +1107,13 @@ in
       ];
       # The addresses of the network interfaces are what the certificate must
       # cover, so wait for the network to be configured.
-      after = [ "network-online.target" ];
+      after = [ "network-online.target" ] ++ gateUnits;
       wants = [ "network-online.target" ];
-      unitConfig.RequiresMountsFor = [ cfg.stateDir ];
+      requires = gateUnits;
+      unitConfig = {
+        RequiresMountsFor = [ cfg.stateDir ];
+      }
+      // gateConditions [ ] [ "tls-internal-ca" ];
       environment.AH_HUB_STATE_DIR = cfg.stateDir;
       serviceConfig = {
         Type = "oneshot";
@@ -1024,9 +1140,12 @@ in
     # machine's addresses changed, and restart nginx onto the new one.
     systemd.services.ah-hub-tls-internal-renew = lib.mkIf internalCa {
       description = "Agent Harbor hub internal TLS certificate renewal";
-      after = [ "ah-hub-tls-internal.service" ];
-      requires = [ "ah-hub-tls-internal.service" ];
-      unitConfig.RequiresMountsFor = [ cfg.stateDir ];
+      after = [ "ah-hub-tls-internal.service" ] ++ gateUnits;
+      requires = [ "ah-hub-tls-internal.service" ] ++ gateUnits;
+      unitConfig = {
+        RequiresMountsFor = [ cfg.stateDir ];
+      }
+      // gateConditions [ ] [ "tls-internal-ca" ];
       environment.AH_HUB_STATE_DIR = cfg.stateDir;
       serviceConfig = {
         Type = "oneshot";
@@ -1040,6 +1159,9 @@ in
     };
     systemd.timers.ah-hub-tls-internal-renew = lib.mkIf internalCa {
       wantedBy = [ "timers.target" ];
+      after = gateUnits;
+      requires = gateUnits;
+      unitConfig = gateConditions [ ] [ "tls-internal-ca" ];
       timerConfig = {
         OnCalendar = "weekly";
         Persistent = true;
@@ -1052,11 +1174,13 @@ in
       lib.mkIf (cfg.database.backend == "sqlite" && cfg.database.sqlite.backup.enable)
         {
           description = "Agent Harbor hub SQLite snapshot";
+          after = gateUnits;
+          requires = gateUnits;
           unitConfig = {
             RequiresMountsFor = [ cfg.stateDir ];
-            # Nothing to snapshot before the hub has created its database.
-            ConditionPathExists = dbPath;
-          };
+          }
+          # Nothing to snapshot before the hub has created its database.
+          // gateConditions [ dbPath ] [ "db-sqlite" ];
           serviceConfig = {
             Type = "oneshot";
             User = cfg.user;
@@ -1077,12 +1201,89 @@ in
         {
           description = "Hourly Agent Harbor hub SQLite snapshot";
           wantedBy = [ "timers.target" ];
+          after = gateUnits;
+          requires = gateUnits;
+          unitConfig = gateConditions [ ] [ "db-sqlite" ];
           timerConfig = {
             OnCalendar = "hourly";
             # A hub that was down at the top of the hour snapshots on boot.
             Persistent = true;
           };
         };
+
+    # The selection unit (see `rt` above). Root, because it reads root-only
+    # operator files (stage 3's certificate and key) and hands the record to
+    # the hub's account; sandboxed to `config/` and its runtime directory.
+    systemd.services.ah-hub-selection = lib.mkIf rt {
+      description = "Agent Harbor hub runtime selection (TLS mode and database)";
+      wantedBy = [ "multi-user.target" ];
+      # After the volume (the record lives there) and cloud-init's config
+      # stage, which writes /etc/ah/hub-launcher.env.
+      after = [
+        "ah-hub-volume-mount.service"
+        "cloud-init.service"
+        "cloud-config.service"
+      ];
+      before = [
+        "ah-hub-first-boot.service"
+        "ah-hub-tls-internal.service"
+        "ah-fleet-hub.service"
+        "nginx.service"
+      ];
+      unitConfig.RequiresMountsFor = [ cfg.stateDir ];
+      # `ah` opens its log file before the subcommand runs, by default under
+      # $HOME (/root, read-only in this sandbox: observed, "log directory
+      # component /root/.local cannot be opened"), so the log goes to the
+      # runtime directory, the one place the unit may write besides config/.
+      environment.AH_LOG_FILE = "/run/${selectionRunDirName}/hub-select.log";
+      serviceConfig = {
+        Type = "oneshot";
+        RemainAfterExit = true;
+        ExecStartPre = [ "+${selectionPrepareScript}" ];
+        ExecStart = lib.escapeShellArgs ([
+          "${cfg.package}/bin/ah"
+          "server"
+          "hub-select"
+          "--state-dir"
+          cfg.stateDir
+          "--owner"
+          cfg.user
+          "--postgres-url"
+          hubPostgresUrl
+        ]);
+        ExecStartPost = selectionSupportScript;
+        # The refusal is the unit's message (spec section 6): journal and the
+        # serial console, so a cloud console log shows it.
+        StandardOutput = "journal+console";
+        StandardError = "journal+console";
+        SyslogIdentifier = "ah-hub-selection";
+        # The directory outlives the oneshot: the markers are read by every
+        # gated unit's condition and `hub.env` by the hub.
+        RuntimeDirectory = selectionRunDirName;
+        RuntimeDirectoryMode = "0755";
+        RuntimeDirectoryPreserve = "yes";
+        UMask = "0022";
+        NoNewPrivileges = true;
+        PrivateTmp = true;
+        ProtectSystem = "strict";
+        ProtectHome = true;
+        ReadWritePaths = [
+          # `-`: the directory is created by the unit's own root pre-step, and
+          # systemd sets up the mount namespace of that step too (observed:
+          # status 226/NAMESPACE when the path does not exist yet).
+          "-${cfg.stateDir}/config"
+          "/run/${selectionRunDirName}"
+        ];
+      };
+    };
+
+    # nginx serves the build-time (internal CA) front end, so it is gated like
+    # the unit that makes its certificate.
+    systemd.services.nginx = lib.mkIf (rt && tlsCfg.enable) {
+      after = gateUnits;
+      requires = gateUnits;
+      unitConfig = gateConditions [ ] [ "tls-internal-ca" ];
+    };
 
     networking.firewall = lib.mkIf cfg.openFirewall {
       allowedTCPPorts = [ cfg.rest.port ];
@@ -1096,6 +1297,7 @@ in
       after = [
         "network-online.target"
       ]
+      ++ gateUnits
       ++ lib.optional cfg.bootstrap.enable "ah-hub-first-boot.service"
       ++ lib.optional (cfg.database.backend == "postgresql") "postgresql.service";
       wants = [
@@ -1104,12 +1306,21 @@ in
       ++ lib.optional (cfg.database.backend == "postgresql") "postgresql.service";
       # A hub that cannot create its bootstrap token would come up claimable by
       # nobody; refuse to start instead.
-      requires = lib.optional cfg.bootstrap.enable "ah-hub-first-boot.service";
+      requires = gateUnits ++ lib.optional cfg.bootstrap.enable "ah-hub-first-boot.service";
       # Order after the data volume's mount and fail without it
       # (specs/One-Click-Cloud-Launchers.md): not a soft dependency, because a
       # hub that started on the root volume would create a second, empty
       # identity and database there.
-      unitConfig = lib.optionalAttrs volume { RequiresMountsFor = [ cfg.stateDir ]; };
+      unitConfig =
+        lib.optionalAttrs volume { RequiresMountsFor = [ cfg.stateDir ]; }
+        # The hub starts only for the choice stage 2 realises.
+        //
+          gateConditions
+            [ ]
+            [
+              "tls-internal-ca"
+              "db-sqlite"
+            ];
 
       # The server reads its API keys only at start (Self-Hosted-Fleet.md §3.3).
       # The start script names every key and LoadCredential= lists every key
@@ -1147,6 +1358,10 @@ in
         ExecStart = startScript;
         User = cfg.user;
         Group = cfg.group;
+        # `-`: absent outside runtime selection. Read at start, after the
+        # selection unit finished (`hub.env` carries AH_HUB_POSTGRES_URL for
+        # the PostgreSQL choice and is empty otherwise).
+        EnvironmentFile = lib.optional rt "-${selectionDir}/hub.env";
 
         LoadCredential =
           lib.optional (cfg.apiKeyFile != null) "api-key:${toString cfg.apiKeyFile}"

@@ -352,8 +352,8 @@ and so are its landing-branch rules, once EP6 adds the rule schema and the
 landing-branch validation. `spec-index`
 is planned (EP13). ✓ `accounting-operations` and `marketing-operations` ship
 (operator decision K of 2026-11-15, delivered by milestones M4 and M5 of
-[Department SaaS Connectors](Department-SaaS-Connectors.md); this text is
-agent-proposed, pending human approval).
+[Department SaaS Connectors](Department-SaaS-Connectors.md); this text
+approved 2026-11-21 by operator, relayed by fm-mgr).
 
 | Extension                 | Slot              | Default  | Contributes                                                                                                                      |
 | ------------------------- | ----------------- | -------- | -------------------------------------------------------------------------------------------------------------------------------- |

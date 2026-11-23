@@ -1119,7 +1119,14 @@ fn recorder_status_event(status: ah_domain_types::TaskState) -> SessionEvent {
     SessionEvent::status(status.into(), recorder_event_timestamp())
 }
 
-fn session_metadata_event(args: &RecordArgs) -> Option<SessionEvent> {
+/// The `session_metadata` event the recorder writes at the start of a
+/// recording (an `EVENT_TAG_SESSION_INFO` record) and sends the daemon: the
+/// agent the launch names (`agent.agent.software`, and the launcher's probed
+/// `agent.agent.version`, `latest` without one), its model and its workspace.
+/// `None` when the launch names no agent. Public so a test can write the
+/// record exactly as the recorder does; the `.ahr` replay viewer's version
+/// popup reads it back (`crate::replay::recorded_agent`).
+pub fn session_metadata_event(args: &RecordArgs) -> Option<SessionEvent> {
     let software = args
         .agent_software
         .as_deref()
@@ -3260,7 +3267,10 @@ fn session_event_from_spend_signal(
                 limit: data.limit,
                 spent: data.spent,
                 soft_warn_percent: data.soft_warn_percent,
-                timestamp: data.recorded_at_ms / 1_000,
+                // Milliseconds, like every other session-lifecycle event, so
+                // the history keeps the warning in its place
+                // (`specs/Spend-Circuit-Breakers.md` § "`SessionStatus::PausedByBudget`", round E).
+                timestamp: data.recorded_at_ms,
             },
         )),
         1 => Some(SessionEvent::BudgetCircuitBreakerTripped(
@@ -4315,16 +4325,25 @@ fn deliver_recorded_child_signal(
     }
 }
 
-const RECORDED_CHILD_TERMINATION_GRACE_PERIOD: Duration = Duration::from_secs(2);
+/// The recorder's own escalation after a graceful stop of the recorded tree:
+/// the command supervisor's grace, which it backs up (the supervisor already
+/// escalates by itself; this covers a supervisor that does not).
+#[cfg(unix)]
+const RECORDED_CHILD_TERMINATION_GRACE_PERIOD: Duration =
+    ah_proc_contain::command_supervisor::GRACE;
+/// The same grace where there is no command supervisor (Windows).
+#[cfg(not(unix))]
+const RECORDED_CHILD_TERMINATION_GRACE_PERIOD: Duration = Duration::from_secs(5);
 type RecordedChildTerminationDeadline = (tokio::time::Instant, u32);
 
 /// Deliver a graceful lifecycle signal and arm one bounded escalation window.
 /// Repeated signals do not move an existing deadline forward, so signal floods
 /// cannot keep an uncooperative child alive indefinitely.
 ///
-/// On Unix the PTY leader is the command supervisor, which accepts the signal
-/// from its parent and sends it to every member of the tree itself; it alone
-/// is signalled, as for the forced stop, so the agent receives it once.
+/// On Unix the PTY leader is the command supervisor, which accepts the request
+/// from its parent (through its stop channel, then the signal) and sends the
+/// signal to every member of the tree itself; it alone is signalled, as for
+/// the forced stop, so the agent receives it once.
 fn arm_recorded_child_termination(
     session: &mut RecordingSession,
     agent_pid: Option<u32>,
@@ -4335,7 +4354,7 @@ fn arm_recorded_child_termination(
     let delivered = agent_pid.context("recorded supervisor PID is unavailable").and_then(|pid| {
         let signal =
             libc::c_int::try_from(signal).context("recorded child signal exceeds c_int")?;
-        ah_recorder::pty_utils::signal_pty_supervisor(pid, signal).map_err(Into::into)
+        session.signal_supervisor(pid, signal).map_err(Into::into)
     });
     #[cfg(not(unix))]
     let delivered = deliver_recorded_child_signal(session, agent_pid, signal);
@@ -4368,8 +4387,7 @@ fn force_recorded_child_termination(
     #[cfg(unix)]
     let delivered = if supervised {
         agent_pid.context("recorded supervisor PID is unavailable").and_then(|pid| {
-            ah_recorder::pty_utils::signal_pty_supervisor(pid, signal as libc::c_int)
-                .map_err(Into::into)
+            session.signal_supervisor(pid, signal as libc::c_int).map_err(Into::into)
         })
     } else {
         deliver_recorded_child_signal(session, agent_pid, signal)
@@ -4648,6 +4666,11 @@ fn build_live_switchable_session(
     // Name the leader the way this terminal lets the operator type it
     // (`specs/ah-agent-record.md` §6.0.5 LRK-AREQ2).
     session.set_leader_form(crate::live_keys::LeaderForm::detect());
+    // Next in inbox brings an item's own pane to the front before following
+    // it here: a marked pane of the enclosing multiplexer, else the user's
+    // focus command (`specs/Terminal-Multiplexers/TUI-Multiplexers-Overview.md`
+    // § External focus commands).
+    session.set_pane_navigator(Some(crate::external_focus::PaneNavigator::for_this_host()));
     session
 }
 
@@ -5527,6 +5550,21 @@ fn daemon_spawn_args_for_recording() -> (
     Vec<std::ffi::OsString>,
     Vec<(std::ffi::OsString, std::ffi::OsString)>,
 ) {
+    daemon_spawn_args_for(
+        daemon_pid_file_path_for_recording(),
+        daemon_control_socket_path_for_recording(),
+    )
+}
+
+/// [`daemon_spawn_args_for_recording`] for the daemon at `pid_file` and
+/// `control_sock`.
+fn daemon_spawn_args_for(
+    pid_file: PathBuf,
+    control_sock: PathBuf,
+) -> (
+    Vec<std::ffi::OsString>,
+    Vec<(std::ffi::OsString, std::ffi::OsString)>,
+) {
     let exe = std::env::var_os("AH_BIN")
         .map(PathBuf::from)
         .or_else(|| std::env::current_exe().ok())
@@ -5536,8 +5574,6 @@ fn daemon_spawn_args_for_recording() -> (
         let _ = std::fs::create_dir_all(parent);
     }
 
-    let pid_file = daemon_pid_file_path_for_recording();
-    let control_sock = daemon_control_socket_path_for_recording();
     let task_manager_sock = ah_core::task_manager_wire::task_manager_socket_path();
 
     (
@@ -5585,15 +5621,36 @@ fn daemon_control_socket_path_for_recording() -> PathBuf {
 /// and the other joins it.
 #[must_use]
 pub fn recording_daemon_ensure_options() -> ah_server::client::EnsureDaemonOptions {
-    let (spawn_args, spawn_env) = daemon_spawn_args_for_recording();
+    recording_daemon_ensure_options_at(
+        daemon_pid_file_path_for_recording(),
+        daemon_control_socket_path_for_recording(),
+    )
+}
+
+/// [`recording_daemon_ensure_options`] for a daemon whose coordinates the
+/// caller was handed rather than reads from its own `AH_DAEMON_*`: the Harbor
+/// ACP wrapper of a recorded launch, which runs after `ah agent start` scrubbed
+/// them (`ah_core::task_manager_wire::AcpClientDaemon`).
+///
+/// A daemon that is not running there is started over the spawn route the
+/// session's recorder advertised for the same PID file
+/// (`ah_server::daemon_spawn_route`), so the recorder starts it with its own
+/// environment; `spawn_env` (this process's) is used only where there is no
+/// such route.
+#[must_use]
+pub fn recording_daemon_ensure_options_at(
+    pid_file: PathBuf,
+    control_sock: PathBuf,
+) -> ah_server::client::EnsureDaemonOptions {
+    let (spawn_args, spawn_env) = daemon_spawn_args_for(pid_file.clone(), control_sock.clone());
     ah_server::client::EnsureDaemonOptions {
-        pid_file_path: daemon_pid_file_path_for_recording(),
-        control_sock_path: daemon_control_socket_path_for_recording(),
+        pid_file_path: pid_file,
+        control_sock_path: control_sock,
         spawn_args,
         spawn_env,
         expected_version: None,
         version_match: ah_server::client::PayloadVersionMatch::Exact,
-        overall_timeout: ah_server::client::DEFAULT_DAEMON_DISCOVERY_TIMEOUT,
+        overall_timeout: ah_server::client::daemon_discovery_timeout(),
     }
 }
 
@@ -9523,6 +9580,10 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
     let hook_feed = feed_tx.clone();
     let hook_events = event_forwarder.as_ref().map(|sink| sink.sender());
     let hook_stop = session_watcher_stop.clone();
+    let mut hook_attribution = NativeAttributionRecorder::new(
+        watcher_plan.as_ref(),
+        session_watcher_active && recorder_watcher_agent_type.is_some(),
+    );
     // NI-M3: Claude Code's state, from its hooks and its transcript ledger.
     let state_feed = SessionStateFeed::for_launch(
         args.agent_software.as_deref(),
@@ -9579,11 +9640,14 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
             tokio::select! {
                 _ = tick.tick() => {
                     if hook_stop.load(std::sync::atomic::Ordering::SeqCst) {
+                        let events = hook_attribution.take_events();
+                        forward_state_feed_events(&hook_feed, hook_events.as_ref(), events).await;
                         break;
                     }
-                    let events = apply_to_state_feed(hook_state_feed.as_deref(), &activity, |feed, now_ms| {
+                    let mut events = apply_to_state_feed(hook_state_feed.as_deref(), &activity, |feed, now_ms| {
                         feed.tick(now_ms).into_iter().collect()
                     });
+                    events.extend(hook_attribution.take_events());
                     forward_state_feed_events(&hook_feed, hook_events.as_ref(), events).await;
                 },
                 command = hook_rx.recv() => match command {
@@ -9719,6 +9783,7 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
                 "FM1: native session-file watcher feeding passthrough recorder EventFusionBuffer"
             );
             let structured_agent_type = agent_type.clone();
+            let watcher_attribution = NativeAttributionRecorder::new(Some(&watcher_plan), false);
             if let Some(mut session_file_event_rx) = ah_agents::spawn_recorder_session_watcher(
                 agent_type,
                 watcher_plan.with_agent_pid(recorder.child_pid()),
@@ -9731,6 +9796,7 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
                 let transcript_usage_tx = transcript_usage_tx.clone();
                 let transcript_session_id = args.session_id.clone();
                 let watcher_state_feed = state_feed.clone();
+                let mut watcher_attribution = watcher_attribution;
                 let launch_reported_native_id = launch_reported_native_id.clone();
                 watcher_forward_handle = Some(tokio::spawn(async move {
                     // The native session ids the agent's session-file headers
@@ -9931,6 +9997,15 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
                             break;
                         }
                     }
+                    // Rule 3's decisions taken in the watcher's last passes,
+                    // after the agent exited and the hook task stopped
+                    // draining them; they go with the transcript's last events.
+                    forward_state_feed_events(
+                        &feed_tx,
+                        structured_event_tx.as_ref(),
+                        watcher_attribution.take_events(),
+                    )
+                    .await;
                 }));
             }
         }
@@ -12148,6 +12223,32 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
             .collect::<Vec<_>>(),
     );
 
+    // The channel through which this recorder asks the supervisor to stop
+    // (`ah_proc_contain::command_supervisor::StopChannel`): Darwin can report
+    // a stop signal that waited as sent by another process, so the signal's
+    // sender alone could drop the stop. Without one (no private FIFO could be
+    // made) the supervisor still reads the sender.
+    #[cfg(unix)]
+    let supervisor_stop = match ah_proc_contain::command_supervisor::StopChannel::new() {
+        Ok(channel) => {
+            let (key, path) = channel.env();
+            match path.to_str() {
+                Some(path) => {
+                    pty_config.env_vars.push((key.to_owned(), path.to_owned()));
+                    Some(channel)
+                }
+                None => {
+                    warn!(path = %path.display(), "Supervisor stop channel path is not UTF-8; not using it");
+                    None
+                }
+            }
+        }
+        Err(error) => {
+            warn!(%error, "Could not make the supervisor stop channel; the supervisor reads signal senders");
+            None
+        }
+    };
+
     // Spawn command in PTY
     let (mut recorder, rx) = PtyRecorder::spawn(&spawn_command, &spawn_args, pty_config.clone())
         .context(if cfg!(unix) {
@@ -12578,6 +12679,10 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
         Some(recording_terminal_state.clone()),
     );
     session.attach_backlog(pty_backlog);
+    #[cfg(unix)]
+    if let Some(channel) = supervisor_stop {
+        session.set_supervisor_stop_channel(channel);
+    }
     debug!("RecordingSession created");
     // The upgrade driver counts every write to the agent's PTY (the input rule
     // of Live-Upgrades "Stop and resume", step 2).
@@ -12735,6 +12840,10 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
         .as_ref()
         .map(ah_agents::AgentBackgroundLaunches::for_agent)
         .unwrap_or_default();
+    let mut native_attribution = NativeAttributionRecorder::new(
+        session_watcher_plan.as_ref(),
+        session_watcher_active && recorder_watcher_agent_type.is_some(),
+    );
     if session_watcher_active {
         if let (Some(agent_type), Some(session_watcher_plan)) =
             (recorder_watcher_agent_type, session_watcher_plan)
@@ -12960,7 +13069,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
         terminal::setup_terminal(config)
             .map_err(|e| anyhow::anyhow!("Failed to setup terminal: {}", e))?;
         let (relay, terminal_output) =
-            crate::live_relay::LiveRelay::start(pty_input_status.clone());
+            crate::live_relay::LiveRelay::start(pty_input_status.clone(), args.session_id.clone());
         live_relay = Some(relay);
         let backend = ratatui::backend::CrosstermBackend::new(terminal_output);
         debug!("Creating terminal");
@@ -13000,12 +13109,26 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
             daemon_pid_file: None,
             agent_software: facts.agent_software,
             agent_version: args.agent_version.clone(),
+            agent_pending: false,
+            replay: false,
         });
         if let Some(source) = crate::local_context_source::breakdown_source_for_recording(
             args.session_id.as_deref(),
             args.remote_usage.as_ref(),
         ) {
             switchable.set_context_source(source);
+        }
+        // The runway segment and the account popup (SVSB-AREQ7): the hub of
+        // a remote-proxy launch serves the session's account. A local
+        // capture has no hub, so the row shows no runway and the popup is not
+        // offered.
+        if let Some(source) = args
+            .remote_usage
+            .as_ref()
+            .zip(args.session_id.as_deref())
+            .and_then(|(feed, session_id)| feed.0.account_source(session_id.to_string()))
+        {
+            switchable.set_account_source(source);
         }
 
         Some((switchable, viewer_config, terminal))
@@ -13229,9 +13352,24 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     let mut relay_tick = tokio::time::interval(crate::live_relay::RELAY_TICK);
     relay_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
+    // The runway segment's countdown and the hub's account limits
+    // (SVSB-AREQ7): a tick asks the hub when its answer is due and redraws
+    // the row when an answer arrived or the countdown's minute changed.
+    let mut account_tick = tokio::time::interval(std::time::Duration::from_secs(1));
+    account_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
     // Main event loop - handle PTY events, IPC events, and user input. Re-render only
     // when something happened that could have changed what we display.
     let mut agent_event_idx: u32 = 1;
+    // Rule 3's attribution decisions, to the recording only; a recording
+    // without native ingestion writes its one decision now.
+    let initial_attribution = native_attribution.take_events();
+    emit_state_feed_events(
+        &session,
+        &mut agent_event_idx,
+        &mut daemon_client,
+        initial_attribution,
+    );
     // The last cache report recorded; a repeat of it is not recorded again.
     let mut last_cache_report: Option<ah_rest_api_contract::SessionAgentCacheReportEvent> = None;
     let mut last_session_report: Option<ah_rest_api_contract::SessionAgentSessionReportEvent> =
@@ -14595,6 +14733,8 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                         }
                     }
                     _ = fusion_flush_tick.tick(), if session_watcher_active => {
+                        let attribution = native_attribution.take_events();
+                        emit_state_feed_events(&session, &mut agent_event_idx, &mut daemon_client, attribution);
                         if let Some(feed) = state_feed.as_mut() {
                             let drained = session_file_event_rx.as_ref().is_none_or(|rx| rx.is_empty());
                             let emitted = feed.step(&mut activity, |feed, now_ms| {
@@ -15280,6 +15420,11 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                             }
                         }
                     }
+                    _ = account_tick.tick(), if viewer_setup.is_some() => {
+                        if let Some((switchable, _, _)) = &mut viewer_setup {
+                            needs_redraw |= switchable.tick_account();
+                        }
+                    }
                     // The terminal took everything queued: draw the frame skipped
                     // while it was busy.
                     _ = async {
@@ -15543,12 +15688,14 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
             );
         }
 
-        // A context breakdown answer arrived (LRC-AREQ4), or a hub's version
-        // for the version popup (SVSB-AREQ12): redraw what shows it. Both
-        // flags are taken (`|`, not `||`), so neither is left set.
-        needs_redraw |= viewer_setup
-            .as_ref()
-            .is_some_and(|(s, _, _)| s.context_breakdown_changed() | s.version_popup_changed());
+        // A context breakdown answer arrived (LRC-AREQ4), a hub's version
+        // for the version popup (SVSB-AREQ12) or the hub's account data for
+        // the runway segment and the account popup (SVSB-AREQ7): redraw what
+        // shows it. All the flags are taken (`|`, not `||`), so none is left
+        // set.
+        needs_redraw |= viewer_setup.as_ref().is_some_and(|(s, _, _)| {
+            s.context_breakdown_changed() | s.version_popup_changed() | s.account_changed()
+        });
 
         if needs_redraw {
             frame_pacer.request();
@@ -15841,6 +15988,14 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                 warn!("Timed out draining native session watcher before AHR finalization");
             }
         }
+        // Rule 3's decisions taken in the watcher's last passes.
+        let attribution = native_attribution.take_events();
+        emit_state_feed_events(
+            &session,
+            &mut agent_event_idx,
+            &mut daemon_client,
+            attribution,
+        );
         if let Err(error) = session.flush_fusion_all() {
             warn!(%error, "Failed to flush fusion buffer at session end");
         }
@@ -17657,6 +17812,7 @@ mod esc_action_tests {
         let available = crate::live_keys::LiveCommandAvailability {
             inbox: false,
             recorded_changes: true,
+            account_popup: false,
         };
         let close = palette_entries(&keymap, available, crate::live_keys::LeaderForm::Plain)
             .into_iter()
@@ -21163,6 +21319,7 @@ mod foreground_resource_sampler_tests {
             account_limits: None,
             inbox: None,
             account_picker: None,
+            open_targets: None,
         }
     }
 
@@ -21416,7 +21573,58 @@ impl IncompleteRebuild {
 fn is_recording_only(event: &SessionEvent) -> bool {
     matches!(event, SessionEvent::SessionActivityObservation(observed)
         if observed.name == ah_agent_activity::LEDGER_LINE_EVENT.as_bytes()
-            || observed.name == ah_agent_activity::LEDGER_REBUILT_EVENT.as_bytes())
+            || observed.name == ah_agent_activity::LEDGER_REBUILT_EVENT.as_bytes()
+            || observed.name == ah_agents::NATIVE_ATTRIBUTION_EVENT.as_bytes())
+}
+
+/// The attribution decisions a recording writes to its AHR
+/// (`specs/AHR-Event-Fusion.md` § Native Session Ownership Invariant, rule
+/// 3, "Each attribution decision is recorded in the AHR"; operator decision,
+/// 2026-11-13): those its watcher's discovery takes, or the one decision of a
+/// recording that runs without native ingestion because its agent declares
+/// no session map and another recording holds its tuple. Every agent's
+/// recording writes them, not only Claude Code's.
+struct NativeAttributionRecorder {
+    /// The watcher plan's log, for a recording that watches.
+    log: Option<ah_agents::AttributionLog>,
+    /// Decisions taken before the watcher runs, written first.
+    pending: Vec<ah_agents::AttributionRecord>,
+}
+
+impl NativeAttributionRecorder {
+    /// For a recording whose watcher runs `plan`; `contended` when its watcher
+    /// was to run and it has no plan, because another recording holds the
+    /// tuple of an agent without a session map
+    /// ([`prepare_native_session_lease`]).
+    fn new(plan: Option<&ah_agents::NativeSessionWatchPlan>, contended: bool) -> Self {
+        Self {
+            log: plan.map(ah_agents::NativeSessionWatchPlan::attribution_log),
+            pending: if contended && plan.is_none() {
+                vec![ah_agents::AttributionRecord::without_native_ingestion()]
+            } else {
+                Vec::new()
+            },
+        }
+    }
+
+    /// The `session.native.attribution` observations of the decisions taken
+    /// since the last call, oldest first. They go to the recording only
+    /// ([`is_recording_only`]).
+    fn take_events(&mut self) -> Vec<SessionEvent> {
+        let mut records = std::mem::take(&mut self.pending);
+        records.extend(self.log.as_ref().map(ah_agents::AttributionLog::drain).unwrap_or_default());
+        let now_ms = session_state_clock_ms();
+        records
+            .iter()
+            .map(|record| {
+                SessionEvent::session_activity_observation(
+                    ah_agents::NATIVE_ATTRIBUTION_EVENT,
+                    record.payload(),
+                    now_ms,
+                )
+            })
+            .collect()
+    }
 }
 
 /// Names a file holding how many milliseconds the session-state clock runs
@@ -22028,6 +22236,61 @@ mod activity_wiring_tests {
         );
     }
 
+    /// Decision 3 (`specs/AHR-Event-Fusion.md` rule 3, "Each attribution
+    /// decision is recorded in the AHR"): a recording that runs without
+    /// native ingestion because another holds its tuple (Gemini, no session
+    /// map) writes one decision, with no session, not followed, `unknown`,
+    /// to the recording only, and once; one that watches writes none until
+    /// its watcher decides.
+    #[test]
+    fn test_ni_m8_a_recording_without_native_ingestion_records_unknown() {
+        let temp = tempfile::TempDir::new().expect("create lease fixture");
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir_all(&workspace).expect("create workspace");
+        let env = vec![("HOME".to_owned(), temp.path().display().to_string())];
+        let first = prepare_native_session_lease(
+            &ah_core::observed_events::AgentType::Gemini,
+            &env,
+            &workspace,
+            None,
+            None,
+        )
+        .expect("the first recording takes the lease");
+        let second = prepare_native_session_lease(
+            &ah_core::observed_events::AgentType::Gemini,
+            &env,
+            &workspace,
+            None,
+            None,
+        )
+        .expect("the second degrades");
+        assert!(first.is_some() && second.is_none());
+
+        let mut watching = NativeAttributionRecorder::new(first.as_ref(), true);
+        assert!(watching.take_events().is_empty(), "nothing decided yet");
+        let mut without = NativeAttributionRecorder::new(second.as_ref(), true);
+        let events = without.take_events();
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert!(is_recording_only(&events[0]), "to the recording only");
+        let SessionEvent::SessionActivityObservation(observed) = &events[0] else {
+            panic!("an observation: {events:?}");
+        };
+        assert_eq!(
+            observed.name,
+            ah_agents::NATIVE_ATTRIBUTION_EVENT.as_bytes()
+        );
+        let payload: serde_json::Value =
+            serde_json::from_slice(&observed.payload).expect("JSON payload");
+        assert_eq!(
+            payload,
+            serde_json::json!({
+                "native_session_id": null, "transcript": null,
+                "followed": false, "reason": "unknown"
+            })
+        );
+        assert!(without.take_events().is_empty(), "written once");
+    }
+
     /// A runner whose rebuild could not be read (Session-Activity-States.md
     /// T10, the manager's answer of 2026-11-14), driven as the recorders
     /// drive it: transcript lines and turn boundaries, then the watcher
@@ -22465,7 +22728,10 @@ mod spend_signal_tests {
                 assert_eq!(event.limit, 300_000);
                 assert_eq!(event.spent, 240_000);
                 assert_eq!(event.soft_warn_percent, 80);
-                assert_eq!(event.timestamp, 1_800_000_000, "ms are recorded in seconds");
+                assert_eq!(
+                    event.timestamp, 1_800_000_000_999,
+                    "a warning's timestamp is its millisecond signal time"
+                );
             }
             other => panic!("expected SpendWarning, got {other:?}"),
         }
@@ -22487,7 +22753,10 @@ mod spend_signal_tests {
                 // A quarter of the cap above what was spent.
                 assert_eq!(pause.suggested_top_up, 400 + 75_000);
                 assert_eq!(event.hard_limit_percent, 100);
-                assert_eq!(event.timestamp, 1_800_000_000, "ms are recorded in seconds");
+                assert_eq!(
+                    event.timestamp, 1_800_000_000_999,
+                    "a trip's timestamp is its millisecond trip time"
+                );
             }
             other => panic!("expected BudgetCircuitBreakerTripped, got {other:?}"),
         }

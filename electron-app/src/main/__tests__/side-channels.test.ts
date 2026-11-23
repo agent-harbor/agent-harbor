@@ -4,7 +4,8 @@
  *
  * Tests for the side channels of an agent-driven page
  * (`browser-automation/side-channels.ts`): the tunnel tickets a session's
- * request gate issues, the WebRTC policy, and the Chromium switches.
+ * request gate issues, a running site pack's confinement of the tunnels,
+ * the WebRTC policy, and the Chromium switches.
  */
 
 import { test, expect } from '@playwright/test';
@@ -14,9 +15,12 @@ import {
   TUNNEL_TICKET_TTL_MS,
   TunnelTickets,
   automationSideChannelSwitches,
+  packTunnelRefusal,
+  sessionTunnelRefusal,
   tunnelKey,
   tunnelKeyForUrl,
 } from '../browser-automation/side-channels';
+import { parseSitePolicy, sitePackPolicy } from '../browser-automation/site-modes';
 
 test.describe('tunnel keys', () => {
   test('a web URL keys its host and port, the default port by scheme', () => {
@@ -82,6 +86,53 @@ test.describe('tunnel tickets', () => {
     tickets.issue('https://fresh.example/');
     expect(tickets.admits('fresh.example', 443)).toBe(true);
     expect(tickets.admits('host-0.example', 443)).toBe(false);
+  });
+});
+
+test.describe("a site pack's tunnels", () => {
+  const pack = sitePackPolicy(
+    parseSitePolicy({
+      default: 'agent',
+      sites: [
+        { site: 'pay.shop.example', mode: 'operator-only' },
+        { site: 'elsewhere.example', mode: 'agent' },
+      ],
+    }),
+    { name: 'tools/shop', domains: ['shop.example', '127.0.0.2'], defaultMode: 'agent' },
+  );
+
+  test('no pack running refuses nothing here', () => {
+    expect(packTunnelRefusal(undefined, 'anywhere.example', 443)).toBeNull();
+    const profileOnly = parseSitePolicy({ default: 'operator-only', sites: [] });
+    expect(packTunnelRefusal(profileOnly, 'anywhere.example', 443)).toBeNull();
+  });
+
+  test('a declared domain, its subdomains and a declared address are inside, on any port', () => {
+    expect(packTunnelRefusal(pack, 'shop.example', 443)).toBeNull();
+    expect(packTunnelRefusal(pack, 'cdn.shop.example', 8443)).toBeNull();
+    // Operator-only inside the pack is still inside: the request gate
+    // refuses its requests, so it never gets a ticket.
+    expect(packTunnelRefusal(pack, 'pay.shop.example', 443)).toBeNull();
+    expect(packTunnelRefusal(pack, '127.0.0.2', 3478)).toBeNull();
+  });
+
+  test('every other host is outside, whatever the profile allows', () => {
+    for (const host of ['elsewhere.example', '127.0.0.1', '::1', '[::1]', 'notshop.example']) {
+      const refusal = packTunnelRefusal(pack, host, 443);
+      expect(refusal, host).toContain('outside the domains site pack tools/shop declares');
+    }
+  });
+
+  test("a ticket does not open a tunnel outside a running pack's domains", () => {
+    const tickets = new TunnelTickets();
+    // Another instance on the session made an admitted request: a ticket.
+    tickets.issue('http://127.0.0.1:3478/');
+    tickets.issue('https://shop.example/');
+    expect(sessionTunnelRefusal(tickets, undefined, '127.0.0.1', 3478)).toBeNull();
+    expect(sessionTunnelRefusal(tickets, pack, '127.0.0.1', 3478)).toContain('outside the domains');
+    // Inside the pack a ticket is still needed.
+    expect(sessionTunnelRefusal(tickets, pack, 'shop.example', 443)).toBeNull();
+    expect(sessionTunnelRefusal(tickets, pack, 'shop.example', 3478)).toContain('no web request');
   });
 });
 

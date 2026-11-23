@@ -467,6 +467,20 @@ async fn create(
     ImportedSessions::resolve_links(tx.as_mut(), org_id, &stored)
         .await
         .map_err(internal)?;
+    // The new session's persisted wait state, empty and complete: its
+    // recording is uploaded after this and advances the row from its first
+    // frame (`crate::wait_state`). A multi-tenant server keeps no rows yet.
+    if crate::wait_state::kept_on(&state.config) {
+        crate::wait_state::create_live_in_tx(
+            tx.as_mut(),
+            &session_id,
+            Some(org_id.to_string()),
+            None,
+            ah_rest_api_contract::SessionStatus::from_wire_str(&record.status),
+        )
+        .await
+        .map_err(|error| internal_message(&format!("creating the wait-state row: {error:#}")))?;
+    }
     tx.commit().await.map_err(|e| internal(e.into()))?;
 
     response(state, &stored, SessionImportAction::Created).await.map(Some)
@@ -718,10 +732,22 @@ async fn complete_reimport(
             .await
             .map_err(internal)?;
     }
+    // So is the session's persisted wait state: its row is deleted in this
+    // transaction, so a fold of the old recording cannot write it back, and
+    // the recording-summary maintainer builds it again from the new
+    // recording's start when it folds it (`crate::wait_state`). A
+    // multi-tenant server keeps no rows yet.
+    if crate::wait_state::kept_on(&state.config) {
+        crate::wait_state::reset_recording_in_tx(tx.as_mut(), session_id)
+            .await
+            .map_err(|error| {
+                internal_message(&format!("resetting the wait-state row: {error:#}"))
+            })?;
+    }
     // The session index's entry goes with the recording it was built from
     // (Fleet-Session-Archive.md §4): the new upload's finalize, or the next
     // search, indexes the new recording.
-    ah_local_db::EncryptedChatHistoryStore::delete_session_index(tx.as_mut(), org_id, session_id)
+    crate::session_index::delete_entry(state, tx.as_mut(), org_id, session_id)
         .await
         .map_err(|error| {
             internal_message(&format!("removing the session's index entry: {error}"))

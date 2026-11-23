@@ -283,6 +283,9 @@ NixOS (`nixosModules.ah-user-daemon`), per account:
 | `services.agent-harbor.user-daemon.accounts.<account>.servers.<name>.url` | —       | `[servers.<name>] url`                                       |
 | `….servers.<name>.apiKeyFile`                                             | —       | `api_key_file` (and `auth_mode = "api_key"`)                 |
 | `….servers.<name>.enroll`                                                 | `true`  | `enroll`                                                     |
+| `….servers.<name>.joinVault`                                              | `false` | `join_vault = true` (§3.2.2)                                 |
+| `….servers.<name>.vaultFingerprint`                                       | `null`  | `vault_fingerprint` (§3.2.2)                                 |
+| `….servers.<name>.deviceName`                                             | `null`  | `device_name` (§3.2.2)                                       |
 | `….servers.<name>.settings`                                               | `{}`    | further keys of `[servers.<name>]`                           |
 | `….accounts.<account>.autostart`                                          | `true`  | `[daemon] autostart`                                         |
 | `….accounts.<account>.vaultPassphraseFile`                                | `null`  | `/etc/agent-harbor/users/<account>.env`                      |
@@ -310,9 +313,10 @@ there; for an account created outside NixOS set `linger = false` and run
 ```
 
 Home Manager (`homeManagerModules.agent-harbor`, `programs.agent-harbor`):
-`servers.<name>` (the same `url`, `apiKeyFile`, `enroll`, `settings`),
-`vaultPassphraseFile`, `settings`, and `autostart`, which defaults to `true`
-when a server is declared with `enroll` and to `null` (the user's own setting)
+`servers.<name>` (the same `url`, `apiKeyFile`, `enroll`, `joinVault`,
+`vaultFingerprint`, `deviceName`, `settings`), `vaultPassphraseFile`,
+`settings`, and `autostart`, which defaults to `true` when a server is
+declared with `enroll` or `joinVault` and to `null` (the user's own setting)
 otherwise. Linux only, with `enableDaemon` (the default there): on macOS the
 module installs no LaunchAgent that could hand the daemon the declaration, so
 it asserts instead.
@@ -333,6 +337,307 @@ it asserts instead.
 The operator bootstrap-token path is unchanged: a host enrolled by its
 operator with a one-time token uses the enrollment-daemon module's
 `enrollments` option (§3.2), not these options.
+
+#### 3.2.2 Declared vault-device enrollment through the per-user daemon
+
+##### Authoritative Requirements
+
+Decision of the product owner, 2026-11-20, on how a newly added machine
+becomes a device of the operator's vault. It changes only by the product
+owner's decision
+([Spec-Driven-Development.md § Authoritative Requirements vs. Design](../ah-lib/guides/Spec-Driven-Development.md#authoritative-requirements-vs-design)).
+The single-service rule of §3.2.1 stands: there is no separate unit or
+service for this; the per-user daemon performs the vault-device enrollment
+itself.
+
+###### SHF-AREQ5: A machine configured once joins the vault on its own; only the approval is manual
+
+✓ Implemented. The daemon's pass is tested end to end against a real relay
+(`crates/ah-cli/tests/fleet_credentials_m7.rs`, the `test_declared_vault_join_*`
+tests), the move-aside in `crates/ah-vault/tests/join_and_projection.rs`, and
+the module options by `just test-user-daemon-module-nix` and
+`tests/nix-home-manager-module/managed-config-declares-enrollment.sh`.
+
+The per-user daemon of a machine is configured once, declaratively, when it is
+first installed. On a newly added machine it then signs in (§3.2.1) **and**
+becomes a device of the vault the operator's other machines share, with no
+command run on that machine and no unit or service besides the daemon. The one
+manual step is the approval on a device that already holds the vault, by the
+fingerprint the new machine shows (`ah credentials device approve <FP>`).
+
+- _Rationale:_ a fleet of headless hosts is provisioned from one deployment
+  definition; a step that needs a shell on each new host (`ah credentials
+device enroll`) does not scale with it, while the fingerprint check is what
+  keeps a relay or a stranger out of the vault and must stay human (§3.6.1).
+- _Observed:_ on a host whose managed configuration declares the join and a
+  passphrase file, and on which nobody runs `ah`, `ah login status` shows a
+  pending fingerprint and the approve command; after
+  `ah credentials device approve <FP>` on a trusted device, the host is listed
+  by `ah credentials device list` and launches a vault account, with no further
+  step on it.
+- _Clarified 2026-11-22:_ "configured once" includes a host whose vault key
+  was deployed as a symlink into a secrets mount and whose deployment then
+  stopped deploying it, so the link dangles while the rest of the vault stays
+  on the host. Such a host joins on its own like any other; it is never stuck
+  on an error that only a shell on the host could clear (Design, "A vault
+  whose key is gone").
+
+##### Design
+
+Serves: SHF-AREQ5.
+
+**The declaration.** A key of the server entry whose relay carries the
+request, next to `enroll`:
+
+```toml
+[servers.hub]
+url = "https://hub.example"
+auth_mode = "api_key"
+api_key_file = "/run/secrets/agent-harbor-hub.key"
+enroll = true
+join_vault = true
+vault_fingerprint = "ABCD:EF01:2345:6789"  # optional pin
+device_name = "builder"                    # optional, the host name otherwise
+```
+
+- `join_vault = true` declares the join. It is read from the system, managed
+  and user layers only, never from a repository's, a workspace's or the
+  environment's, for the reason §3.2.1 gives for `enroll`: it names a server to
+  send a request to and, through the passphrase, decides what protects the
+  vault on this host.
+- At most one server entry may set it: a host joins one vault. Several are each
+  reported and none is honoured.
+- It needs a session for that server. An entry with `auth_mode = "api_key"`
+  authenticates with its `api_key_file` (read on every attempt, like the
+  declared enrollment's; an inline `api_key` is refused). Any other entry uses
+  the session stored for its `url` (an `ah login`, or the exchange of a
+  declared enrollment of the same server), renewed first when its access token
+  has expired. A declaration with neither is a recorded error naming the
+  server.
+- `vault_fingerprint` pins the vault: at least 16 hex digits, as
+  `ah credentials device list` shows `vault` on a trusted device. A grant from
+  another vault is then refused before anything is written, as with
+  `--vault-fingerprint` (§3.6.1). `device_name` is the name the request is
+  posted with: non-empty, at most 64 characters, no control characters. Either
+  key without `join_vault = true`, a non-boolean `join_vault`, and a pin that is
+  not a fingerprint are refused by name; the message never quotes a value.
+- The passphrase this device protects its own copy of the vault with is the
+  daemon's vault passphrase (§3.2.1 "Vault"): `AH_VAULT_PASSPHRASE`, or the file
+  `AH_VAULT_PASSPHRASE_FILE` names (`vaultPassphraseFile` in the modules). A
+  declaration whose daemon has no usable passphrase is a recorded error that
+  names the variables or the file and the kind of failure (missing, unreadable,
+  empty), never its contents. No passphrase, key or token reaches a log line,
+  an error or the status record.
+- `daemon.accept-remote-tasks` does not govern it: it withholds the machine's
+  capacity, not its access to the operator's credentials.
+
+**What a pass does.** The daemon runs the join's pass at its start and on
+every `ReconcileFleet` poke (after the sign-in of §3.2.1, on a task of its own,
+so a poke's reply does not wait on the relay), and on its retry loop by the
+schedule below. Passes never overlap. A pass calls the same functions
+`ah credentials device enroll` calls, without prompts and without waiting:
+
+1. A host whose vault is **this device's own** does nothing at all: no request,
+   no relay call, no write. "Own" means its `umk.json` opens under the
+   passphrase, its `this-device.json` keypair opens under the same Root Unlock
+   Key, and its roster lists that device with those keys. Once a pass finds
+   that, no further pass runs while the vault's membership files (below) are
+   unchanged.
+2. A vault key file that exists but cannot be read (an unreadable or
+   malformed regular file, a link whose target exists but cannot be read, a
+   link loop) is a recorded error that changes nothing; the next pass tries
+   again. A key file that is a **dangling symlink** (the entry is a link and
+   following it finds nothing) is not such an error: it is a held vault whose
+   key is gone, and the pass goes on to rule 3 (below, "A vault whose key is
+   gone").
+3. Otherwise the pass posts the request, or resumes the one saved in
+   `vault/pending-enrollment.json` (§3.6.1): the same passphrase and the same
+   server are required, a resumed request is never posted again, and it keeps
+   the name and the pin it was posted with.
+4. It asks the relay once. **Pending:** it records the fingerprint and returns.
+   **Gone** (the relay keeps a request for one hour, and its owner can remove
+   it): it deletes the saved request, posts a new one in the same pass and
+   records the new fingerprint. **Approved:** it verifies the grant against
+   every pin, joins (below), and pulls and materializes the vault's accounts
+   exactly as the background pass of §3.6.2 does. A pull that fails is recorded
+   and retried by the next passes until it completes; the join stands.
+5. A relay that cannot be reached, a refused key and any other failure keep the
+   saved request, are recorded and logged, and never stop the daemon.
+
+**When a request is checked.** While a request waits, a pass runs every 30 s
+(on the retry loop's 15 s tick, so an approval is noticed within 45 s), apart
+from the enrollment's backoff. After a failed pass the next one waits 30 s,
+doubling up to 30 minutes; a successful pass starts that over. A declared join
+holds the daemon up (no idle exit) until a pass finds this host a device.
+
+**A vault on the host that is not this device's own.** A host may hold a vault
+it is not a device of: a deployed copy of `umk.json` (possibly a symlink into a
+secrets mount), or a whole vault directory whose `this-device.json` the
+configured passphrase does not open as this device's (rule 1). The join
+treats it so:
+
+- **It is pinned.** The vault fingerprint is read from that `umk.json` (its
+  identity public keys), and the request is saved pinned to it, so the pin
+  survives the move below and a restart. A grant from any other vault is
+  refused: the request is removed from the relay and the host, nothing is
+  moved or written, and the error says which vault the host holds. A declared
+  `vault_fingerprint` that names another vault than the one held is refused
+  before anything is posted.
+- **It stays in place until the grant arrives and verifies.** Moving it aside
+  when the request is posted would take a working credential store from the
+  host (the REST server's credential stores and a proxy's custody read the
+  shared copy) for a request that may never be approved, may expire, or may be
+  answered by another vault. So nothing of the host's vault changes before
+  the join: the pending request lives beside it in
+  `vault/pending-enrollment.json` (also beside a foreign `this-device.json`,
+  which an interactive enrollment's save would refuse).
+- **A symlinked `vault/` directory is refused.** When the vault directory
+  itself is a link (a whole vault deployed as one link into a shared mount),
+  every rename and write of the join would happen in the link's target. The
+  pass records an error naming the directory and posts nothing; deploy
+  `umk.json` alone, or replace the link with a directory.
+- **Then it is moved aside, not deleted.** Once the grant has been verified end
+  to end (the inviter signature, that it names this device, that the identity
+  keys open under its UMK, that it is for the held vault), the files of this
+  host's **membership** of a vault are renamed, together, into a new directory
+  `vault/displaced/<UTC stamp>[-n]/` of the same vault directory: `umk.json`,
+  `this-device.json`, `devices.json`, `unlock.json` and `recovery.json`, each
+  that exists. Each is written for one device by one device, so a copy of
+  another host's is not this host's. A rename within one directory is one
+  atomic step on one filesystem; a symlink is renamed as the link, so its
+  target in the secrets mount is untouched and nothing is ever written through
+  it. A rename that fails (a file that is itself a mount point) undoes the
+  ones made, and the join fails with nothing changed. Then this device's own
+  `umk.json`, `this-device.json` and `devices.json` are written; a write that
+  fails puts the moved files back.
+- **The vault's contents stay.** `objects/`, `sync-state.toml` and `teams/` are
+  sealed under the vault's UMK and the join is pinned to the same vault, so
+  they remain valid for the new device and are kept, as the copied-vault join
+  of `device enroll` always kept them (decision Q49). Files that are not the
+  vault at all are not touched: the platform session store (`session.json`),
+  the unlock marker and the join's status record.
+- **A vault whose key is gone.** `umk.json` is a dangling symlink, exactly:
+  `lstat` finds a link and `stat` fails with "not found" (any other failure
+  is rule 2's error). This is what a secrets manager leaves when it stops
+  deploying a linked vault key: `this-device.json`, `devices.json`, `objects/`
+  and `sync-state.toml` stay. Nothing opens without the key, so there is no
+  device vault to protect from a mistyped passphrase; the host joins like a
+  holder of a copy, under both the daemon and `ah credentials device enroll`,
+  and at the join the dangling link is moved aside with the other membership
+  files, renamed as the link, never followed (its missing target is never
+  created). The request changes nothing on the host before the approval, so
+  a link that dangles only because its mount is late costs at most a request
+  the operator does not approve; once the target appears the next pass reads
+  the fingerprint and pins a saved request to it as usual.
+  - _Pinning._ The vault fingerprint is a hash of the identity public keys,
+    which only `umk.json` records: `this-device.json` holds this device's own
+    keys, `sync-state.toml` and `objects/` hold versions and ciphertext. The
+    roster (`devices.json`) holds, for every device the vault invited, the
+    identity's Ed25519 signature over that device's keys. An Ed25519 public
+    key cannot be recovered from a signature, so no fingerprint is derived
+    from it; but the grant carries the identity's public key, and checking
+    that key against those signatures needs neither the UMK nor any unlocking.
+    The request is therefore saved pinned to the roster's invited devices
+    (`expect_vault_signed_devices` in `pending-enrollment.json`, kept like the
+    fingerprint pin so it survives the move and a restart), and a grant whose
+    identity did not sign **every** one of them is refused exactly as a grant
+    of another vault is: removed from the relay and the host, nothing moved or
+    written. Only a holder of the identity's private key can make those
+    signatures (and the identity keys never change; a UMK rotation re-wraps
+    them), so this pin defends against a relay that answers with a vault of
+    its own making as the fingerprint pin does. It trusts the roster on the
+    host exactly as far as the fingerprint pin trusts `umk.json`: both were
+    put there by the same deployment, and whoever can rewrite one can rewrite
+    the other.
+  - _When nothing pins it._ A roster that lists only a self-enrolled first
+    device (which no identity signed), or no roster, pins nothing: the request
+    is **not** pinned to a vault, as on an empty host, unless `vault_fingerprint`
+    is declared. The status record (`unpinned`), `ah login status` and the
+    daemon log (a warning, once per request) say so plainly, and once joined
+    the status line asks the operator to compare the joined vault's fingerprint
+    with `ah credentials device list` on a trusted device. A roster that exists
+    but cannot be read or parsed is rule 2's error, not "no pin": joining
+    unpinned over it would silently weaken the check. The vault's contents
+    (`objects/`, `sync-state.toml`, `teams/`) stay, as for every held vault;
+    they are kept on the assumption that the approving device is of the same
+    vault, which only the operator's fingerprint comparison confirms here.
+    Should it be another vault, they are the held vault's and do not open
+    under the joined one.
+  - `ah login status` shows the dangling link's path and the pin
+    (`held_key_dangling`, `pinned_to_held_roster` in the record).
+  - A host that was the vault's own device before its key went missing
+    joins as a new device; its earlier device record stays on the vault's
+    roster until it is revoked from a trusted device.
+- **A deployment stops deploying the copy.** A deployment that puts the copy
+  back after the join (a secrets manager that re-creates the link at boot)
+  makes the host a holder again; the next pass finds a vault that is not its
+  own and asks to join again, which needs another approval. Declaring the join
+  replaces deploying `umk.json`.
+
+`ah credentials device enroll` uses the same join, so a copy-holding host
+enrolled by hand also keeps its copy under `vault/displaced/`. It still refuses
+a host that is a device (it never treats a device vault as foreign), but a
+host whose key file is a dangling symlink is not one: it enrolls, says that
+the key link dangles and whether the join is pinned, and, when it was not,
+prints the joined vault's fingerprint to compare. Both
+check the host again when the grant arrives, before anything moves: a vault
+that became this device's own in the meantime (the other of the two finished
+first) is never moved aside.
+
+**What the operator sees.** `vault/join-status.json` (owner-only) records
+after every pass that did something: the state (`pending`, `joined`,
+`error`), the request's device id, name, fingerprint (`XXXX:XXXX:XXXX:XXXX`)
+and word phrase, when it was posted and when the relay drops it (posted plus
+one hour, by this host's clock), the vault pin, the joined device and vault,
+where a held vault was moved, whether the first pull completed, and the last
+error. `ah login status` reads it without the daemon
+([CLI/login.md](CLI/login.md#ah-login)): a `vault join` line with the
+fingerprint, the phrase and `ah credentials device approve <FP>` to run on a
+trusted device; with `--json`, a `vault_join` object on the row of that server,
+or an element of its own (`"kind": "vault_join"`) when no row is for it. The
+daemon logs the fingerprint, the phrase and the command once per request (at
+the first pass that sees it after a start, and for each new request), and
+every failure.
+
+**On every OS.** The pass is OS-independent: the daemon reads the declaration
+from the managed layer on Linux, macOS and Windows alike
+([Configuration.md § The managed layer](Configuration.md#the-managed-layer)),
+and the passphrase from its environment. The modules that write it are the
+NixOS module and, on Linux only, the Home Manager module (the same limit as
+§3.2.1's declarations); on macOS and Windows the managed file and the
+passphrase variable are provided by whatever deploys the host.
+
+**Background sync.** The join pulls once. The periodic sync of §3.6.2 starts
+with the daemon when a vault and a session for the daemon's configured server
+exist, so on a host joined by a running daemon it starts at the daemon's next
+start; until then the declared join's pull is the host's copy of the vault.
+
+##### Module options
+
+The join is declared per server, next to `enroll` (§3.2.1 "Module options"):
+`joinVault` (default `false`) writes `join_vault = true`, `vaultFingerprint`
+writes `vault_fingerprint`, and `deviceName` writes `device_name`. Both modules
+assert that at most one server sets `joinVault`, that an account or user with
+one sets `vaultPassphraseFile`, and that `vaultFingerprint` and `deviceName`
+are set only beside `joinVault`. Home Manager's `autostart` defaults to `true`
+when a server sets `joinVault`, since the daemon is what joins.
+
+```nix
+{
+  services.agent-harbor.user-daemon = {
+    enable = true;
+    accounts.alice = {
+      servers.hub = {
+        url = "https://hub.example";
+        apiKeyFile = "/run/secrets/agent-harbor-hub.key";
+        joinVault = true;
+        vaultFingerprint = "ABCD:EF01:2345:6789"; # `vault` of `ah credentials device list`
+      };
+      vaultPassphraseFile = "/run/secrets/agent-harbor-vault-passphrase";
+    };
+  };
+}
+```
 
 ### 3.3 Durable OSS hub identity
 
@@ -394,7 +699,7 @@ and listener binding, and an API key read from a file.
   names the host of `AH_EXECUTOR_GATEWAY_URL`, so executors can enroll by IP.
 - Clients get their own keys (Credential-Threat-Model.md T7): `AH_API_KEYS_DIR`
   holds one key file per client name, next to the shared `AH_API_KEY` (or
-  `AH_API_KEY_FILE`, read only if it is a regular file neither its group nor others can access; no agent launch inherits it, `AH_API_KEY`, `AH_API_KEYS_DIR`, `AH_JWT_SECRET` or `AH_VAULT_PASSPHRASE`). A session exchanged for a named key carries the key's name
+  `AH_API_KEY_FILE`, read only if it is a regular file owned by the server's user or by root (root can rewrite any file, so a root-owned key is no one else's choice), which its group may not write or execute and others may not access, and which its group may read only when it is root's and, once symbolic links are resolved, directly in the unit's systemd credentials directory (`$CREDENTIALS_DIRECTORY`, itself root's, writable by no one else and inaccessible to others): a `LoadCredential=` file is root's, mode 0400, and the service user reads it through an ACL whose mask `stat` reports as group read (operator, 2026-11-19: the pin-23 hub refused its own credential and could not start); no agent launch inherits it, `AH_API_KEY`, `AH_API_KEYS_DIR`, `AH_JWT_SECRET` or `AH_VAULT_PASSPHRASE`). A session exchanged for a named key carries the key's name
   and a binding to its value; removing the key or replacing its value revokes
   that client's key, sessions and refresh grant only. The server reads its keys
   when it starts, so adding, removing or replacing a key takes effect at the
@@ -789,7 +1094,15 @@ on the host finds the saved request and resumes it instead of posting another:
   again to post a new one. A relay that cannot be reached keeps everything.
 
 Joining removes the relay entry and the saved request. A grant from a vault
-other than the pinned one removes both, as before.
+other than the pinned one removes both, as before. A host that holds a copy of
+the vault (`vault/umk.json` without being a device) joins that vault only, and
+its copy is moved aside to `vault/displaced/<stamp>/` rather than overwritten
+(§3.2.2 "A vault on the host that is not this device's own").
+
+A host that should join without anyone running this command declares it
+instead (`[servers.<name>] join_vault = true`, §3.2.2): its per-user daemon
+posts and resumes the same request through the same code, on every pass, and
+shows the fingerprint in `ah login status`.
 
 The approval is the operator's act on a device that already holds the vault:
 `ah credentials device pending` lists the waiting requests with their
@@ -1557,8 +1870,7 @@ server starts, like its own secrets, and handed only to a launch that shields se
 (`AH_SECRET_SHIELD_MODE` `on` or `strict`, which stays in the environment): `--print-launch-secret-needs`
 answers `shield`, and the values go on the same one-shot descriptor as the passphrase and the token.
 Before 2026-11-17 they stayed in the server's environment for `ah`, so every child inherited them: the
-plugin host, the server's Git and the tools it runs, found by the L0 dispatch gate's exec trace
-(codetracer-observability-e2e, HS-M4 unit U5). A person running `ah agent start` with them in their
+plugin host, the server's Git and the tools it runs, found by an end-to-end dispatch test's exec trace. A person running `ah agent start` with them in their
 own environment is unchanged: `ah` reads its environment first, then what it was handed.
 
 Left to the child by name, because `ah` needs it and it opens nothing of the server's:

@@ -96,17 +96,26 @@ the installed version they already opened. New daemons and new sessions use the
 activated version. Cleanup of old managed versions is deferred until live
 references drain.
 
-## AppImage and Portable Tarball
+## Portable Tarball
 
-AppImage and portable tarball installs need side-by-side roots plus a stable
+Portable tarball installs need side-by-side roots plus a stable
 launcher/current pointer:
 
-- Extract or place each version in its own directory.
+- Extract each version into its own directory.
 - Point the stable launcher/current pointer at the new version during upgrade.
 - Leave old roots in place while old daemon or runner processes reference them.
 
-Overwriting a live extracted directory or AppImage path voids the uninterrupted
-upgrade guarantee. Use a new side-by-side root for each version instead.
+Overwriting a live extracted directory voids the uninterrupted upgrade
+guarantee. Use a new side-by-side root for each version instead.
+
+## The Desktop App's AppImage
+
+The desktop app's AppImage is not an installed-version channel. Each version
+is a new file, and Agent Harbor does not hot-upgrade from one image to the
+next: quit the app before you start the new image. Until 2026-11-18 this guide
+also described a CLI AppImage with side-by-side roots. No release ever shipped
+that, and the channel is retired. Use the portable tarball for the CLI without
+a package manager.
 
 ## Homebrew, macOS, and Windows
 
@@ -125,7 +134,9 @@ production guarantee for those channels.
 ## macOS App from the Nix Flake
 
 A Nix-managed Mac can take `Agent Harbor.app` from the same pinned flake
-revision as its `ah`, instead of from a DMG. Build it and copy it into
+revision as its `ah`, instead of from a DMG. The flake is in the
+`agent-harbor/agent-harbor` repository, which is internal, so these commands
+work only for members of the organisation. Build it and copy it into
 `/Applications`:
 
 ```bash
@@ -204,15 +215,6 @@ The trust goes one way. If the daemon is the standalone `ah` instead (for
 example a nix-darwin service), it accepts only itself, and the app's bundled
 CLI is refused credentials. The design and its alternatives are in
 [Packaging § Same-build CLI](../specs/Packaging.md#same-build-cli).
-
-## Docker
-
-Docker uses rolling replacement only. Start a new container from the new image,
-move traffic or clients to it, and stop the old container when its work is
-done.
-
-Agent Harbor does not provide an in-place daemon hot upgrade inside a running
-Docker container.
 
 ## Cleanup and Forced Uninstall
 

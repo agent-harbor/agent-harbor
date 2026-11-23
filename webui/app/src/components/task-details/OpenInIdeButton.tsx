@@ -6,6 +6,7 @@
 import { For, Show, createMemo, createSignal, onCleanup, onMount } from 'solid-js';
 
 import { EditorMark } from './EditorMark';
+import { barIconButtonClass } from '@agent-harbor/webui-shared/components/task-details/bar-icon-button';
 import { apiClient, type Session, type UserPreferences } from '../../lib/api';
 import {
   DEFAULT_OPEN_IDE_PREFERENCE,
@@ -239,7 +240,7 @@ export function OpenInIdeButton(props: OpenInIdeButtonProps) {
           type="button"
           class={
             variant() === 'icon'
-              ? `inline-flex ${props.small ? 'h-6 w-6' : 'h-7 w-7'} flex-none items-center justify-center rounded text-muted transition-colors duration-150 hover:bg-surface-hover hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/60`
+              ? barIconButtonClass({ size: props.small ? 'sm' : 'md' })
               : 'inline-flex items-center gap-1 rounded border border-bdr px-2 py-1 text-xs text-secondary transition-colors duration-200 hover:border-cyan-500/50 hover:text-brand focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400'
           }
           title={variant() === 'icon' ? iconTitle() : undefined}
@@ -292,7 +293,7 @@ export function OpenInIdeButton(props: OpenInIdeButtonProps) {
       <Show when={variant() === 'icon' && props.small}>
         <button
           type="button"
-          class="inline-flex h-6 w-3 flex-none items-center justify-center rounded text-muted transition-colors hover:bg-surface-hover hover:text-heading focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/60"
+          class={`${barIconButtonClass({ size: 'none', on: editorMenuOpen() })} h-6 w-3`}
           title="The editor Open in IDE opens"
           aria-label="Choose the editor Open in IDE opens"
           aria-haspopup="listbox"

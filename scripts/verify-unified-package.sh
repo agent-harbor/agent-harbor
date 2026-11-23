@@ -122,37 +122,30 @@ fi
 
 echo ""
 
-# 4. Check Homebrew formula includes Electron/ah-lib
-echo "--- Homebrew formula ---"
-brew_file="$REPO_ROOT/packaging/homebrew/agent-harbor.rb"
-if [ -f "$brew_file" ]; then
-  if grep -q 'ah-lib' "$brew_file"; then
-    pass "Homebrew formula references ah-lib"
-  else
-    fail "Homebrew formula missing ah-lib reference"
-  fi
-  if grep -q 'node' "$brew_file"; then
-    pass "Homebrew formula depends on node"
-  else
-    warn "Homebrew formula missing node dependency"
-  fi
+# 4. Check the Homebrew package is the cask: the CLI-only formula is retired
+# (BPP-M2p, specs/Packaging.md PKG-AREQ10).
+echo "--- Homebrew ---"
+if [ -f "$REPO_ROOT/packaging/homebrew/agent-harbor.rb.cask" ] && [ ! -e "$REPO_ROOT/packaging/homebrew/agent-harbor.rb" ]; then
+  pass "the Homebrew package is the cask; no CLI-only formula"
 else
-  fail "Homebrew formula not found: $brew_file"
+  fail "packaging/homebrew must hold the cask and no formula"
 fi
 
 echo ""
 
-# 5. Check install script no longer references agent-harbor-cli variant
-echo "--- install.sh ---"
-install_file="$REPO_ROOT/install/install.sh"
-if [ -f "$install_file" ]; then
-  if grep -q 'agent-harbor-cli' "$install_file"; then
-    fail "install.sh still references agent-harbor-cli variant"
-  else
-    pass "install.sh does not reference agent-harbor-cli variant"
-  fi
+# 5. Check the install script installs the one published package (BPP-M2p:
+# --variant and agent-harbor-cli are retired, specs/Packaging.md PKG-AREQ10).
+echo "--- install script package ---"
+common_file="$REPO_ROOT/install/lib/common.sh"
+if grep -qx 'PACKAGE="agent-harbor"' "$common_file" && grep -qx "name: agent-harbor" "$REPO_ROOT/packaging/nfpm/agent-harbor.yaml"; then
+  pass "install script installs agent-harbor (packaging/nfpm/agent-harbor.yaml)"
 else
-  fail "install.sh not found: $install_file"
+  fail "install/lib/common.sh does not install the published agent-harbor package"
+fi
+if [ -e "$REPO_ROOT/packaging/nfpm/agent-harbor-cli.yaml" ]; then
+  fail "packaging/nfpm/agent-harbor-cli.yaml exists: agent-harbor-cli is retired"
+else
+  pass "agent-harbor-cli is not built"
 fi
 
 echo ""

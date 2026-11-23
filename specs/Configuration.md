@@ -1,4 +1,4 @@
-<!-- cspell:words RMODE unscannable renameat2 renamex RENAME_EXCHANGE RENAME_SWAP LockFileEx ReplaceFileW keepassxc -->
+<!-- cspell:words RMODE unscannable renameat2 renamex RENAME_EXCHANGE RENAME_SWAP LockFileEx ReplaceFileW keepassxc xorrisofs -->
 
 ## AH Configuration
 
@@ -612,6 +612,11 @@ Configuration keys are therefore split into two classes:
     account, the superuser, or a group is refused outright and unconditionally,
     at every identity source and with no configuration switch that could turn
     the refusal off.
+  - every `[repository-fetcher]` key (☐ planned, RSF-M1) — honoured only from
+    trusted scopes (`TrustedScopesOnly`). A repository could otherwise switch
+    the user's background fetching off, make it fetch other remotes or point
+    its mirrors at another location; an untrusted value is ignored and
+    reported (see [`[repository-fetcher]`](#repository-fetcher-section)).
   - `[breakage-reports] enabled`, `dry-run`, `endpoint` and `subsystems` — a
     repository may turn reporting off (or into a dry run) and remove
     subsystems, never turn it on, and its `endpoint`, which would receive the
@@ -1127,10 +1132,10 @@ Examples:
 - `daemon.idle-timeout-secs`: integer, seconds (default `86400`, 24 h) — how long the per-user daemon (`ah server start --no-access-point-loop`) may stay idle before it shuts itself down; `0` disables idle shutdown. "Idle" means no open IPC connection, no REST request, open response stream or upgraded WebSocket, no executor tracked by its fleet listener, and no running session launched by the daemon's REST executor, as defined in [Auto-Daemonization.md](Auto-Daemonization.md) §_Activity and idle shutdown_. **A daemon with an active fleet enrollment never idles out, whatever this key says**: while "accept remote tasks" keeps an `auto` enrollment's connection loop running (and not paused), the enrollment is the activity (product owner decision, 2026-11-04). An enrollment whose loop has ended for good (identity refused with no recovery, self-enrollment withheld by policy) does not hold. A **declared** enrollment (`[servers.<name>] enroll = true`, Self-Hosted-Fleet.md §3.2.1) holds the daemon whether or not it is connected, while `daemon.accept-remote-tasks` is true: the daemon is what retries it, and an idle exit (status 0) is one the service manager does not restart. Read once, when the daemon starts, from the host's own layers (system, user, environment), never a workspace's; a change takes effect at the next daemon start. A string holding a non-negative integer (what `ah config set` writes for a key the schema does not describe) is accepted; any other value is logged and the default applies. The hidden `ah server start --idle-timeout <SECS>` flag overrides it for one process. The per-user daemon started with `--fleet-listen` (the VM-session path) reads it too, and is held up only while an executor on its fleet listener is connected or inside its reattach window. Only the full `ah server start` (without `--no-access-point-loop`) never idles out and does not read this key. Earlier drafts of Auto-Daemonization.md spelled the key `daemon.idleTimeoutSecs`; that spelling was never read and is not accepted, and the daemon logs a warning naming the right key when it finds it.
 - `enrollment.state-dir`: string (absolute path; default `$STATE/agent-harbor/enrollment-daemon`) — the host's enrollment state directory: `enrollments.toml`, the per-enrollment identity subdirectories, and the daemon's `config.toml`. Declared here rather than only as a `--state-dir` flag because two processes share that directory: the per-host enrollment daemon owns the `operator` rows in it and the per-user daemon owns the `auto` rows (see [Executor-Enrollment.md §2.2](Executor-Enrollment.md#22-multi-server-enrollment-per-executor-multiplexed-inside-one-daemon)), and a per-invocation flag leaves no record the other process can read. `ah login --state-dir`, `ah logout --state-dir` and `ah server enrollment-agent --state-dir` still override it for one invocation; an enrollment daemon started with a `--state-dir` that disagrees with this key logs a warning naming both paths, because the result is two registries rather than one. The value must be absolute: a relative path would resolve against each reading process's working directory, which is the divergence this key exists to prevent, so a relative value is logged and ignored.
 - `enrollment.workspace-roots`: array of strings (absolute paths; default: unset) — the directories an enrolled executor serves hosted session workspaces from: a hosted workspace root, and an `ExecuteAgent` `cwd`, is served only inside one of them, and never when it is, is inside, or contains one of the daemon's own directories ([Executor-Enrollment.md §6.9](Executor-Enrollment.md#69-hosted-workspace-operations), "Workspace roots"). Unset, the executor serves the home of the account its agent sessions run as (`/home/agent` for the built-in account; the user's home for a user's own daemon, whose sessions run as that user; nothing for a service daemon whose sessions' identities are resolved per session: a Windows service, or a Unix one with neither `agent-session-user` nor the `agent` account) and its default agent workspace — never the directory holding every user's home, which on a multi-user executor would let one session's operations reach another user's. An empty array serves only the default agent workspace; a relative entry is logged and ignored. Read from the host's own layers (system, user, environment), never a workspace's. `AH_EXECUTOR_WORKSPACE_ROOTS` (an OS path list) overrides it for the daemon process; the NixOS module's `services.agent-harbor.enrollment-daemon.workspaceRoots` sets that variable for the unit.
-- `enrollment.session-runtime`: string, `"host"` or `"guest"` (default: unset, which is `"host"`) — where an enrolled executor runs the sessions placed on it ([Executor-Enrollment.md §3.1.1](Executor-Enrollment.md#311-identity-domains), "The phased plan", K2c). `"host"` (and unset) runs them on the host itself, exactly as before the key existed: personal, BYO and operator hosts and the local sandbox keep their zero setup tax. `"guest"` runs each session in a guest VM of its own while the host keeps the executor's identity, forwards every session-scoped request into the session's guest and serves none of them itself; such a host withdraws `operations.program` and `sessions.resume` from its `Hello` and refuses the branch verbs until Batch K2c-4. It **fails closed**: when its guest runtime is not usable, which in Batch K2c-1 is always (the QEMU/KVM runtime arrives with K2c-2), it refuses every session (`guest_runtime_unavailable`) and reports `session.shape = bare`; it never falls back to running a session on the host. Any other value is a configuration error treated the same way. Read from the host's own layers (system, user, environment), never a workspace's, once per daemon process, when the enrollment daemon first connects: every later connection keeps that answer (a guest-mode host's guests outlive its connections), so changing it takes a daemon restart. A configuration that cannot be loaded reads as unset (`"host"`), as the daemon's other host keys do, and the daemon logs it as an error; a guest-mode host therefore also names its runtime with `AH_EXECUTOR_SESSION_RUNTIME`, which overrides the key for the daemon process and which no configuration file can break. The NixOS module's `services.agent-harbor.enrollment-daemon.sessionRuntime` sets that variable for the unit.
-- `enrollment.guest`: table — the guest runtime's settings, read only when `enrollment.session-runtime` is `"guest"`, from the host's own layers. `image` (string): the image a guest boots from when the session's starting point names none ([Session-Starting-Points.md](Session-Starting-Points.md), "Image-Backed Starting Point Layers"); `cpus`, `memory-mb`, `disk-gb` (integers): each guest's size, used by the QEMU/KVM runtime (K2c-2); `max-guests` (integer, default `4`): how many guests the host runs at once, past which a launch is refused (`guest_runtime_unavailable`); `max-session-lifetime-secs` (integer, default `86400`): how long a guest may live, after which the host destroys it even when the server has not ended its session (`EndSession`, decision D8; this is D5's deadline as a backstop). A malformed entry is logged and its default kept.
+- `enrollment.session-runtime`: string, `"host"` or `"guest"` (default: unset, which is `"host"`) — where an enrolled executor runs the sessions placed on it ([Executor-Enrollment.md §3.1.1](Executor-Enrollment.md#311-identity-domains), "The phased plan", K2c). `"host"` (and unset) runs them on the host itself, exactly as before the key existed: personal, BYO and operator hosts and the local sandbox keep their zero setup tax. `"guest"` runs each session in a guest VM of its own while the host keeps the executor's identity, forwards every session-scoped request into the session's guest and serves none of them itself; such a host withdraws `operations.program` and `sessions.resume` from its `Hello` and refuses the branch verbs until Batch K2c-4. Its guest runtime is QEMU/KVM on Linux (Batch K2c-2): one microVM per session, booted from a QCOW2 overlay on `enrollment.guest.image`, in a `pasta` network namespace of its own with no route to the host, and no shared filesystem. It is usable when `/dev/kvm` opens, `qemu-system-*`, `qemu-img`, `pasta` and a cloud-init seed tool (`cloud-localds`, `genisoimage`, `mkisofs` or `xorrisofs`) are on the daemon's `PATH`, and the image exists; only then does the host report `session.shape = guest`. It **fails closed**: when its guest runtime is not usable (any other operating system, or a failed check), it refuses every session (`guest_runtime_unavailable`) and reports `session.shape = bare`; it never falls back to running a session on the host. Any other value is a configuration error treated the same way. Read from the host's own layers (system, user, environment), never a workspace's, once per daemon process, when the enrollment daemon first connects: every later connection keeps that answer (a guest-mode host's guests outlive its connections), so changing it takes a daemon restart. A configuration that cannot be loaded reads as unset (`"host"`), as the daemon's other host keys do, and the daemon logs it as an error; a guest-mode host therefore also names its runtime with `AH_EXECUTOR_SESSION_RUNTIME`, which overrides the key for the daemon process and which no configuration file can break. The NixOS module's `services.agent-harbor.enrollment-daemon.sessionRuntime` sets that variable for the unit.
+- `enrollment.guest`: table — the guest runtime's settings, read only when `enrollment.session-runtime` is `"guest"`, from the host's own layers. `image` (string): the image a guest boots from when the session's starting point names none ([Session-Starting-Points.md](Session-Starting-Points.md), "Image-Backed Starting Point Layers"); `cpus`, `memory-mb` (integers, default `2` and `2048`), `disk-gb` (integer; unset keeps the image's size): each guest's size; `max-guests` (integer, default `4`): how many guests the host runs at once. A finished session's guest (its agent run over) is suspended to disk when it has had no call for `suspend-idle-secs` (integer, default `600`; `0` never suspends one for idleness), and a host at `max-guests` suspends its least recently used finished guest to admit a new session; a suspended guest does not count toward `max-guests` and is resumed by the next call for its session. A launch is refused (`guest_runtime_unavailable`) only when every live guest is still running its agent. `max-session-lifetime-secs` (integer, default `86400`): how long a guest may live, after which the host destroys it even when the server has not ended its session (`EndSession`, decision D8; this is D5's deadline as a backstop, and the server's own deadline, `ExecuteAgent.session_deadline_unix`, is used when it is earlier). `guests-dir` (string, absolute path; default `guests/` beside the daemon's database): where each guest's VM directory lives on the host (its overlay, its per-guest key, its cloud-init seed and its suspended memory, removed with the guest). The suspended memory is sealed under a key only the daemon's memory holds, so a daemon that restarts boots its suspended guests again from their disks rather than resuming them ([Executor-Enrollment.md §3.1.1](Executor-Enrollment.md#311-identity-domains), K2c-2). `ssh-user` (string, default `root`): the account the host reaches its guests as. `boot-timeout-secs` (integer, default `300`): how long a new or resumed guest may take to answer. `dns-server` (string, an IP address; default: unset): where a guest's name lookups go. A guest's network reaches only what lies beyond the host's outbound interface, never the host's own addresses, so unset it is the host's first resolver (in `/etc/resolv.conf`, else systemd-resolved's upstream list) that is not one of the host's addresses; a host whose only resolver is local to it (a stub or DNS proxy on a bridge or an extra loopback address, as on WSL) sets it, and a host whose `/etc/resolv.conf` names a loopback stub (`127.0.0.53`) gives its guests no DNS through QEMU's user network. A malformed entry is logged and its default kept.
 - `cloud.public-address`: string (a host name or IP address; default: unset) — the address cloud guests reach this server at. An `aws-ec2` launch derives its guest's server and fleet URLs from the daemon's own URLs with their host replaced by this address (scheme and ports kept), and is refused, naming this key, when it is unset ([Cloud-VM-Adapters.md](Cloud-VM-Adapters.md#guest-callbacks-and-the-server-tls-pin)). A value with a scheme, port or path, or a loopback, unspecified or link-local address, is logged and treated as unset. Read from the host's own layers (system, user, environment), never a workspace's, at every launch. `AH_CLOUD_PUBLIC_ADDRESS` overrides it for the daemon process.
-- `cloud.aws`: table — the AWS EC2 adapter's launch parameters, each left out of `RunInstances` when unset ([Cloud-VM-Adapters.md](Cloud-VM-Adapters.md#launch-parameters)): `instance-type` (string), `subnet-id` (string), `security-group-ids` (array of strings), `key-name` (string), `iam-instance-profile` (string, a name or an ARN), `root-volume-size-gb` (positive integer), `root-volume-encrypted` (boolean), `architecture` (`"x86_64"` or `"arm64"`, used to resolve the base image), `require-imdsv2` (boolean) and `associate-public-ip` (boolean). A launch's own options override them field by field. An unknown key or a value of the wrong type fails the adapter's construction with the key named. Read from the host's own layers (system, user, environment), never a workspace's, when the adapter is built.
+- `cloud.aws`: table — the AWS EC2 adapter's launch parameters, each left out of `RunInstances` when unset ([Cloud-VM-Adapters.md](Cloud-VM-Adapters.md#launch-parameters)): `instance-type` (string), `subnet-id` (string), `security-group-ids` (array of strings), `key-name` (string), `iam-instance-profile` (string, a name or an ARN), `root-volume-size-gb` (positive integer), `root-volume-encrypted` (boolean), `architecture` (`"x86_64"` or `"arm64"`, used to resolve the base image), `require-imdsv2` (boolean), `associate-public-ip` (boolean) and `plain-base-ah-binary` (string, an absolute path: the static Linux `ah` a session launched on the plain base image is given over SSH, [Cloud-VM-Adapters.md](Cloud-VM-Adapters.md#running-a-session-on-a-plain-base-instance-cva-areq3); not a `RunInstances` parameter, and a session on the plain base image is refused before any EC2 request without it). A launch's own options override them field by field. An unknown key or a value of the wrong type fails the adapter's construction with the key named. Read from the host's own layers (system, user, environment), never a workspace's, when the adapter is built.
 - `ui-default`: string — back-compat alias for `ui`.
 - `terminal-multiplexer`: string — terminal multiplexer (`tmux` etc.). On the TUI root also spelled `multiplexer` (+ `default-multiplexer`).
 - `terminal-local-echo`: `boolean` (default `true`) — **planned, not yet read by any surface.** WebUI live terminal: draw typed printable characters dim before the agent echoes them, over a link whose measured round trip is slow. Today local echo is on by default in every writable live panel, and each viewer toggles it in the panel (stored in that browser). This key is the later fleet-wide off switch an admin would set. Spec: [WebUI-PRD.md § Live Terminal: Predictive Local Echo](WebUI-PRD.md#live-terminal-predictive-local-echo-planned) (LECHO-AREQ2).
@@ -1293,8 +1298,9 @@ low-priority = true                    # default
 - `exclude`: native session paths never imported. An entry without `*`, `?`
   or `[` is a path, and excludes it and everything under it; any other entry
   is a glob pattern matched against the whole path (`**` crosses
-  directories). A leading `~/` is the home directory. Excluded files are
-  never read.
+  directories). A leading `~/` is the home directory the import finds the
+  native stores under (on Windows `USERPROFILE`, not `HOME`;
+  Fleet-Session-Archive.md §3 "Bulk import"). Excluded files are never read.
 - `concurrency`: sessions converted and uploaded at once.
 - `max-upload-bytes-per-second`: the rate limit, shared by every session of
   the run, over the bytes of the recording frames sent; one second's worth
@@ -1752,6 +1758,62 @@ self-answer-journal-entries = 0   # a count of journal entries; 0 always answers
   `AH_MANAGER_SELF_ANSWER_JOURNAL_ENTRIES`.
 - **Precedence**: the standard chain; the server and the daemon read it from the host's layers.
 
+Decided (operator, 2026-11-18; defaults decided 2026-11-19). How long a Manager
+event fork lives ([Manager-Agent.md → FM-AREQ25](Manager-Agent.md#fm-areq25)).
+The operator named them `manager-event-forking-ttl` and
+`manager-max-tokens-in-fork`; those are their flag spellings, and in a file they
+are keys of `[manager]`:
+
+```toml
+[manager]
+event-forking-ttl = "0s"        # see Manager-Agent.md FM-AREQ25
+max-tokens-in-fork = 60000      # see Manager-Agent.md FM-AREQ25
+busy-fork-policy = "new-fork"   # "new-fork" | "queue"; see Manager-Agent.md FM-AREQ25
+```
+
+- `manager.event-forking-ttl`: **Flag** `--manager-event-forking-ttl`, **ENV**
+  `AH_MANAGER_EVENT_FORKING_TTL`. A duration (`0s`, `90s`, `10m`); default `0s`.
+- `manager.max-tokens-in-fork`: **Flag** `--manager-max-tokens-in-fork`, **ENV**
+  `AH_MANAGER_MAX_TOKENS_IN_FORK`. A positive token count; default `60000`.
+- `manager.busy-fork-policy`: **Flag** `--manager-busy-fork-policy`, **ENV**
+  `AH_MANAGER_BUSY_FORK_POLICY`. `"new-fork"` or `"queue"`; default
+  `"new-fork"` until the A/B comparison FM-AREQ25 describes decides it.
+- What the three keys mean, including that `0s` reproduces exactly one fresh fork
+  per event and that conversation stickiness is independent of them, is
+  specified only in [Manager-Agent.md → FM-AREQ25](Manager-Agent.md#fm-areq25)
+  and [Event forks and their lifetime](Manager-Agent.md#event-forks-and-their-lifetime).
+- **Precedence**: the standard chain; the server and the daemon read both from
+  the host's layers. **Validation**: a negative or malformed duration, or a zero
+  or malformed token count, is logged naming its layer and the default applies;
+  it never keeps the server from starting; so is an unknown
+  `busy-fork-policy`.
+
+Decided (operator, 2026-11-18; defaults decided 2026-11-19): Manager conversations
+([Manager-Agent.md → Manager Conversations](Manager-Agent.md#manager-conversations)):
+
+```toml
+[manager]
+conversation-hide-settled-after = "3d"     # a settled conversation leaves the tree after this
+conversation-summarize-on-expiry = false   # summary before a settled conversation is hidden (FM-AREQ48)
+conversation-kickoff-turns = 6             # turns inline in a continued conversation's kick-off prompt
+```
+
+What these keys mean is specified in
+[Manager-Agent.md → FM-AREQ46..FM-AREQ48](Manager-Agent.md#fm-areq46-conversations-can-be-settled-and-settled-ones-sink-and-hide);
+the operator asked for the hide delay and the summary knob and accepted
+`conversation-kickoff-turns` (2026-11-19).
+
+- `manager.conversation-hide-settled-after`: **Flag**
+  `--manager-conversation-hide-settled-after`, **ENV**
+  `AH_MANAGER_CONVERSATION_HIDE_SETTLED_AFTER`. A duration; default `3d`.
+- `manager.conversation-summarize-on-expiry`: **Flag**
+  `--manager-conversation-summarize-on-expiry`, **ENV**
+  `AH_MANAGER_CONVERSATION_SUMMARIZE_ON_EXPIRY`. A boolean; default `false`.
+- `manager.conversation-kickoff-turns`: **Flag**
+  `--manager-conversation-kickoff-turns`, **ENV**
+  `AH_MANAGER_CONVERSATION_KICKOFF_TURNS`. A count; default `6`.
+- **Precedence and validation** as for `event-forking-ttl`.
+
 ☐ Proposed: the answering timeline adds four keys beside `auto-answer`, specified in
 [Agent-Question-Automation.md → The answering timeline](Agent-Question-Automation.md#the-answering-timeline):
 
@@ -1767,7 +1829,7 @@ drafter = "campaign-manager"       # campaign-manager | fresh-agent
 
 ☐ Planned (approved 2026-11-03 by Zahary Karadjov, Manager naming decisions
 MN-Q1, MN-Q8 and MN-Q10;
-[Voice-Channel.md → Configuration](Voice-Channel.md#manager-name-configuration)).
+[Voice-Activation.md → Configuration](Voice-Activation.md#manager-name-configuration)).
 This section defines the value names only. Like every other setting, each can
 be stored in any writable scope, and the scope is the user's choice: the user
 scope names the Manager of every workspace that does not set its own, and the
@@ -1797,13 +1859,78 @@ leader_suffix = ""      # optional word required after the name; default empty
   is only a starting point in the picker, written only when the user confirms
   the step. Two workspaces
   may not resolve to the same name
-  ([Voice-Channel.md → How the listener learns every name](Voice-Channel.md#how-the-listener-learns-every-name)).
+  ([Voice-Activation.md → How the listener learns every name](Voice-Activation.md#how-the-listener-learns-every-name)).
 - `voice.desktop.leader_suffix`: string, default empty — a word the listener
   requires after the name (`please` makes the phrase `Vega, please …`).
 - `background.always-on-voice`: boolean, default `false` — always-on listening.
   It is a resident mode: onboarding, the tray item and Settings switch it with
   `set_mode(ResidentMode::AlwaysOnVoice, …)`
   ([User-Onboarding.md → Data Structures](User-Onboarding.md#data-structures)).
+
+### `[router]` Section
+
+Decided (operator, 2026-11-18 for the router; 2026-11-19 for the keys, the 2 s
+timeout and the Manager fallback).
+The conversation-kind router that sends a new
+conversation to the Manager or to web chat
+([External-Conversation-Routing.md → The conversation-kind router](External-Conversation-Routing.md#the-conversation-kind-router)):
+
+```toml
+[router]
+model = ""          # empty: the cheapest model of the default agent's provider
+timeout = "2s"      # past this, the message goes to a Manager conversation
+```
+
+- `router.model`: **ENV** `AH_ROUTER_MODEL`. A model name as `--model` spells it.
+- `router.timeout`: **ENV** `AH_ROUTER_TIMEOUT`. A duration above zero.
+- **Precedence**: the standard chain; the server reads both. A malformed value is
+  logged naming its layer and the default applies.
+
+### `[areq-ledger]` Section
+
+Decided (operator, 2026-11-18 for the ledger; 2026-11-19 for these keys and the
+approval policy). The AREQ ledger
+([Manager-Agent.md → The AREQ Ledger](Manager-Agent.md#the-areq-ledger),
+`FM-AREQ39`..`FM-AREQ44`, `FM-AREQ50`) is computed from current state; these
+keys tune when it is recomputed, when an AREQ counts as stuck, and which AREQs
+an agent may write already approved:
+
+```toml
+[areq-ledger]
+stuck-after = "3d"          # an approved AREQ with no stage change for this long is flagged stuck
+refresh-interval = "5m"     # the periodic recomputation that makes the ledger converge without events
+approval = "judgement"      # "manual" | "judgement" | "automatic"; see Manager-Agent.md FM-AREQ50
+
+[[areq-ledger.approval-override]]
+repo = "infra"              # a workspace repository's name; omitted: every repository
+path = "specs/Security/**"  # a glob over spec paths in that repository; omitted: every spec file
+approval = "manual"
+```
+
+- `areq-ledger.stuck-after`: **ENV** `AH_AREQ_LEDGER_STUCK_AFTER`. A duration
+  above zero (FM-AREQ42).
+- `areq-ledger.refresh-interval`: **ENV** `AH_AREQ_LEDGER_REFRESH_INTERVAL`. A
+  duration above zero. Events (a push, a record written) recompute sooner; this
+  interval bounds how long a missed event can delay a change (FM-AREQ40).
+- `areq-ledger.approval`: **ENV** `AH_AREQ_LEDGER_APPROVAL`. `"manual"`,
+  `"judgement"` (default) or `"automatic"`; what each does, and how a policy
+  approval is attributed and reviewed, is specified only in
+  [Manager-Agent.md → FM-AREQ50](Manager-Agent.md#fm-areq50-the-approval-policy-decides-which-areqs-land-approved).
+- `[[areq-ledger.approval-override]]`: a list of tables with `repo`
+  (optional), `path` (optional glob) and `approval` (required). The most
+  specific match for an AREQ's repository and spec path wins (a table with
+  both beats one with `repo` only, which beats the top-level key); among equally
+  specific tables, the later one.
+- **Precedence**: the standard chain for `stuck-after` and
+  `refresh-interval`; the server reads them from the host's layers. A zero or
+  malformed value is logged naming its layer and the default applies.
+- **Who may set the approval policy.** `approval` and every
+  `approval-override` are honoured only from the trusted scopes (system,
+  managed, user, and the workspace root's own configuration), never from a
+  repository's layer, so an agent working in a repository cannot raise its own
+  approval level (FM-AREQ50). An untrusted value is ignored and reported by
+  `ah config --explain-security`; a malformed one is logged and `judgement`
+  applies.
 
 ### `[inbox]` Section
 
@@ -2060,6 +2187,61 @@ and env-var expansion), `max-depth` (usize, 3), `exclude-patterns` (array; defau
 `include-user-projects` (true), `include-group-projects` (true), `include-starred`
 (false), `groups` (array), `visibility`
 (`all`|`public`|`private`|`internal`, `all`), `timeout-seconds` (30).
+
+### `[repository-fetcher]` Section
+
+☐ Planned (RSF-M1). The [repository state fetcher](Repository-State-Fetcher.md)
+of the daemon and of a server (`RepositoryFetcherConfig` in `ah-config-types`).
+The daemon reads it from the user and system scopes; every key is
+[security-critical](#security-critical-keys-and-the-monotonic-policy-floor)
+with the `TrustedScopesOnly` rule, so a value in a repository or workspace
+scope is ignored and reported by `ah config --explain-security`. The REST
+server reads the same section from its own TOML file (`deny_unknown_fields`,
+as [`[workspace-feed]`](#workspace-feed-section-server)) and refuses to start
+when an entry is malformed.
+
+| Key                                         | Type                            | Purpose                                                                                                                                             | Default                               |
+| ------------------------------------------- | ------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------- |
+| `repository-fetcher.enabled`                | bool                            | Background fetching. Off: no rounds; the model keeps its last state, marked as not being refreshed                                                  | `true`                                |
+| `repository-fetcher.interval`               | duration                        | Round interval of an active remote                                                                                                                  | `5m` (daemon), `1m` (server)          |
+| `repository-fetcher.dormant-interval`       | duration                        | Round interval of a dormant remote                                                                                                                  | `1h`                                  |
+| `repository-fetcher.active-window`          | duration                        | How recently a checkout must have been used for its remotes to be active                                                                            | `7d`                                  |
+| `repository-fetcher.max-concurrent`         | integer ≥ 1                     | Rounds at once                                                                                                                                      | `4`                                   |
+| `repository-fetcher.max-per-host`           | integer ≥ 1                     | Rounds at once against one host                                                                                                                     | `2`                                   |
+| `repository-fetcher.probe-timeout`          | duration                        | Kill a probe after this; also the longest wait for a Reprobuild pool's lock                                                                         | `60s`                                 |
+| `repository-fetcher.fetch-timeout`          | duration                        | Kill a fetch after this                                                                                                                             | `10m`                                 |
+| `repository-fetcher.max-backoff`            | duration                        | Longest wait after failures                                                                                                                         | `1h`                                  |
+| `repository-fetcher.filter`                 | `blob:none` \| `none`           | Partial-clone filter of daemon-owned mirrors                                                                                                        | `blob:none` (daemon), `none` (server) |
+| `repository-fetcher.exclude`                | array of globs                  | Remotes (canonical form, e.g. `github.com/org/*`) or local paths never fetched                                                                      | `[]`                                  |
+| `repository-fetcher.mirror-retention`       | duration                        | Delete a daemon-owned mirror (or, in a Reprobuild pool, the fetcher's own refs) whose remote has been out of the set this long                      | `30d`                                 |
+| `repository-fetcher.mirror-location`        | `daemon` \| `reprobuild-clones` | Where remotes are fetched: daemon-owned bare mirrors, or the user's existing Reprobuild clone caches (daemon-owned mirrors for remotes without one) | `daemon`                              |
+| `repository-fetcher.reprobuild-clones-root` | path                            | The `…/reprobuild/clones` directory for `reprobuild-clones`                                                                                         | Reprobuild's cache-root resolution    |
+
+```toml
+[repository-fetcher]
+interval = "5m"
+dormant-interval = "1h"
+exclude = ["github.com/some-org/*", "~/scratch/**"]
+mirror-location = "reprobuild-clones"
+```
+
+- Durations use the duration-string form [`[starting-point]`](#starting-point-section)
+  uses (`15m`, `1h`, `7d`).
+- Background fetching on by default, with the 5-minute and hourly intervals,
+  is the operator's decision of 2026-11-19. Each round is an authenticated
+  access to the remote that the forge logs and counts against its rate
+  limits; `enabled` and `exclude` are how a user limits that.
+- `mirror-location = "reprobuild-clones"` never prunes, repacks or
+  garbage-collects a Reprobuild clone cache and moves no ref but the
+  fetcher's own; the rules are in
+  [Repository-State-Fetcher.md § Reprobuild clone-cache mode](Repository-State-Fetcher.md#reprobuild-clone-cache-mode).
+  Unset, `reprobuild-clones-root` is resolved as Reprobuild resolves it from
+  the daemon's environment (`REPRO_WORKSPACE_CLONES`, then
+  `$XDG_CACHE_HOME/reprobuild/clones`, then `%LOCALAPPDATA%\reprobuild\clones`
+  on Windows, then `~/.cache/reprobuild/clones`). A multi-tenant server
+  refuses to start with `reprobuild-clones`.
+- On the server, `interval` replaces the workspace feed's
+  `ServerConfig::workspace_feed_sweep_interval` (RSF-M2).
 
 ### Repository LLM Provider/Account Policy and Credential Switching
 
@@ -3305,22 +3487,70 @@ fetch-allow = ["git.internal.example", "10.20.0.0/16", "fd00:1234::/32"]
 - An entry widens what tenants' URLs can reach from the server's network: list only
   forges the operator intends every tenant to be able to name.
 - A single-tenant server does not vet its operator's repositories and ignores the key.
+- ☐ Planned (RSF-M2): the key keeps its name and meaning when the sweep's fetching
+  moves to the [repository state fetcher](Repository-State-Fetcher.md): it then
+  governs the fetcher's multi-tenant mode, which every multi-tenant fetch of a
+  tenant repository goes through.
+
+### `[named-starting-points]` Section (server)
+
+Starts the REST server's named starting-point maintenance worker, which keeps the
+named starting points of enrolled workspaces prepared and current when they are
+defined or a member's tracked branch moves
+([Named-Starting-Points.md §"Preparation"](Named-Starting-Points.md#preparation-serves-nsp-areq1-nsp-areq2-nsp-areq3--nsp3),
+"What triggers maintenance"). The server reads the section from its own TOML file
+(`ah-rest-server --config`; `TomlNamedStartingPointsConfig`,
+`crates/ah-rest-server/src/config.rs`, `deny_unknown_fields`) and refuses to start
+when a value is malformed. Without the section no worker runs.
+
+| Key                                          | Type          | Purpose                                                                                                                               | Default |
+| -------------------------------------------- | ------------- | ------------------------------------------------------------------------------------------------------------------------------------- | ------- |
+| `named-starting-points.state-dir`            | absolute path | The preparation state root (`<state-dir>/<organization>/`), on the filesystem the snapshots daemon captures baselines from. Required. | none    |
+| `named-starting-points.environment`          | identifier    | The execution environment the starting points are prepared for (the updater key's environment)                                        | `local` |
+| `named-starting-points.refresh-cadence-secs` | integer       | Seconds between passes when no workspace feed sweep wakes the worker (a pass also follows every sweep). Positive.                     | `900`   |
+
+```toml
+[named-starting-points]
+state-dir = "/zpool/agent-harbor/named-starting-points"
+```
+
+- A multi-tenant server does not start the worker, and logs why.
 
 ### `[usage-summary]` Section (server)
 
-Tunes the usage-summary stream
-([REST-Service/API.md § The usage-summary stream](REST-Service/API.md#session-usage-summary-stream)).
+Retained for existing configuration files. It tuned the keep-alive of the usage-summary stream,
+which was removed ([REST-Service/API.md § Session watch streams](REST-Service/API.md#session-watch-streams)),
+so the setting has no effect. The server still reads it, so a file that sets it keeps loading.
 The server reads the section from its own TOML file (`ah-rest-server --config`;
 `TomlUsageSummaryConfig`, `crates/ah-rest-server/src/config.rs`, `deny_unknown_fields`) once, at
 start, and refuses to start when the value is not positive. The 2-second coalescing interval of
 the stream is part of its contract and is not a setting.
 
-| Key                               | Type    | Purpose                                                                                                                                                          | Default |
-| --------------------------------- | ------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------- |
-| `usage-summary.keep-alive-millis` | integer | How often the stream sends a `: keep-alive` comment while it has nothing else to send, so a quiet stream is told from a dead one (positive; the default is 15 s) | `15000` |
+| Key                               | Type    | Purpose                                                                                                           | Default |
+| --------------------------------- | ------- | ----------------------------------------------------------------------------------------------------------------- | ------- |
+| `usage-summary.keep-alive-millis` | integer | No effect since the usage-summary stream was removed; kept so existing files load (positive; the default is 15 s) | `15000` |
 
 ```toml
 [usage-summary]
+keep-alive-millis = 15000
+```
+
+### `[watch]` Section (server)
+
+Tunes the session watch streams
+([REST-Service/API.md § Session watch streams](REST-Service/API.md#session-watch-streams)).
+The server reads the section from its own TOML file (`ah-rest-server --config`;
+`TomlWatchConfig`, `crates/ah-rest-server/src/config.rs`, `deny_unknown_fields`) once, at
+start, and refuses to start when the value is not positive. The 2-second coalescing interval
+and the connection limits (64 per credential, 8 per session) are part of the contract and are
+not settings.
+
+| Key                       | Type    | Purpose                                                                                                                                                              | Default |
+| ------------------------- | ------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------- |
+| `watch.keep-alive-millis` | integer | How often a watch stream sends a `: keep-alive` comment while it has nothing else to send, so a quiet stream is told from a dead one (positive; the default is 15 s) | `15000` |
+
+```toml
+[watch]
 keep-alive-millis = 15000
 ```
 
@@ -3477,6 +3707,8 @@ Catalog keys are written in `snake_case` (`auth_mode`, `api_key`, `api_key_file`
 
 `enroll = true` declares that this host's per-user daemon keeps the host signed in to the server and enrolled in its fleet, with no `ah login` (Self-Hosted-Fleet.md §3.2.1, _Headless enrollment through the per-user daemon_). It is valid only together with `auth_mode = "api_key"` and `api_key_file`: an entry that sets it beside an inline `api_key`, without `api_key_file`, with another `auth_mode`, or with a non-boolean value is reported by name (in the daemon log and as the `last_error` of the server's enrollment row in `ah login status`) and not honoured; the message never quotes a value. `enroll = false`, an absent key, and `enabled = false` declare nothing. A declaration is read from the system, managed and user layers only, never from a repository, workspace or environment layer, because it names a key file and a server to send the key to.
 
+`join_vault = true` declares that this host's per-user daemon makes the host a device of the vault the operator's other machines share, through this server's enrollment relay, with no `ah credentials device enroll` run on it (Self-Hosted-Fleet.md §3.2.2, _Declared vault-device enrollment through the per-user daemon_); the approval on a trusted device (`ah credentials device approve <FP>`) stays manual, and `ah login status` shows the fingerprint to approve. At most one entry may set it. It needs a session for the server: an `auth_mode = "api_key"` entry authenticates with its `api_key_file` (an inline `api_key` is refused), any other with the session stored for its `url`. The daemon protects its copy of the vault with its vault passphrase (`AH_VAULT_PASSPHRASE` or `AH_VAULT_PASSPHRASE_FILE`). Two optional keys go with it: `vault_fingerprint`, the vault fingerprint (at least 16 hex digits, as `ah credentials device list` shows it) a grant must carry, and `device_name`, the name the request is posted with (non-empty, at most 64 characters, no control characters; the host name otherwise). Either without `join_vault = true`, a non-boolean `join_vault`, and a malformed pin are reported by name, in the daemon log and in `ah login status`, never quoting a value. Read from the system, managed and user layers only, like `enroll`. `daemon.accept-remote-tasks` does not govern it.
+
 ```toml
 # /etc/agent-harbor/users/<account>.toml, written by a NixOS or Home Manager module
 [daemon]
@@ -3615,6 +3847,12 @@ which today includes every task the REST server launches and every launch on a
 remote executor (`--sandbox-type devcontainer` or `vm`), since neither carries the
 patterns to a proxy
 (see [Department-SaaS-Connectors](Department-SaaS-Connectors.md#where-the-patterns-run-the-sessions-llm-proxy)).
+Separately, a session under a third-party grant (`third_party_no_store`) whose
+connectors declare credentials is refused on every launch path, whatever the
+`[secret-shielding]` settings, until the out-of-uid credential broker serves
+connector hosts (see
+[Department-SaaS-Connectors](Department-SaaS-Connectors.md#vault-sealing--oauth2-flows-ah-credentials),
+item 3).
 
 #### Trust-tiered secret-shielding sources
 
@@ -3661,6 +3899,7 @@ TOML keys (top‑level):
 ```toml
 fs-snapshots = "auto"        # auto|zfs|btrfs|agentharborfs|git|disable
 working-copy = "auto"        # auto|cow-overlay|worktree|in-place
+execution-environment = "auto" # auto|host|devcontainer|vm-guest
 
 # Provider‑specific (optional; may be organized under a [snapshots] section in the future)
 # git.includeUntracked = false
@@ -3671,7 +3910,7 @@ working-copy = "auto"        # auto|cow-overlay|worktree|in-place
 Flag and ENV mapping:
 
 - Flags: `--fs-snapshots`, `--working-copy`
-- ENV: `AH_FS_SNAPSHOTS`, `AH_WORKING_COPY`
+- ENV: `AH_FS_SNAPSHOTS`, `AH_WORKING_COPY`, `AH_EXECUTION_ENVIRONMENT`
 
 Behavior:
 
@@ -3679,6 +3918,8 @@ Behavior:
 - Continuous snapshots (one after every file-changing tool call, and the REST server's automatic per-event snapshots) are **off unless opted into**. Setting `fs-snapshots` to a provider name (`zfs`, `btrfs`, `agentharborfs…`, `git`) opts every launch in, unless the launch itself passes another `--fs-snapshots` value; `auto` (the default) selects a provider for workspace preparation only, and `disable` turns every kind of snapshot off. See [FS-Snapshots-Overview.md § Continuous snapshots are opt-in](FS-Snapshots/FS-Snapshots-Overview.md#continuous-snapshots-are-opt-in).
 - `cow-overlay` requests isolation at the original repo path (Linux: namespaces/binds; macOS/Windows: AgentHarborFS). When impossible, the system falls back to `worktree` with a diagnostic.
 - `in-place` runs the agent directly on the original working copy. Isolation is disabled, but FsSnapshots may still be taken when continuous snapshots are opted into and the chosen provider supports in‑place capture (e.g., Git shadow commits; ZFS/Btrfs only of a dataset the session owns). Use `fs-snapshots = "disable"` to turn snapshots off entirely.
+- `execution-environment` says where Agent Harbor runs, which changes what `auto` selects: `host` applies the host rules; `devcontainer` and `vm-guest` apply the rules of [CLI-FS-Snapshot-Provider-Selection.md § Inside a devcontainer](CLI-FS-Snapshot-Provider-Selection.md#inside-a-devcontainer) and [§ Inside a VM guest](CLI-FS-Snapshot-Provider-Selection.md#inside-a-vm-guest); `auto` detects a devcontainer as that section says and otherwise applies the host rules. Agent Harbor VM guest images set `vm-guest` at system scope and enforce it.
+  <!-- Key and bullet added by G6 v5 N8 (D7″, D10-e); approved by Zahary Karadjov, 2026-11-21. -->
 
 ### Static syscall interception
 

@@ -6,6 +6,7 @@
 pub mod account_limits;
 pub mod account_picker;
 pub mod account_standings;
+pub mod account_switch;
 pub mod agentharborfs;
 pub mod analytics;
 pub mod api_key_session;
@@ -130,6 +131,7 @@ pub mod vault_enrollments;
 pub mod vault_objects;
 pub mod vm_sessions;
 pub mod voice;
+pub mod watch;
 pub mod whatsapp_oauth;
 /// Graph-Workflows GW4 — durable workflow-graph runs: admission, the
 /// controller's committed steps and the progress driver's run pass.

@@ -82,8 +82,10 @@ install the downloaded `.cer` file.
 6. Delete the `.p12` and `.pem` files from disk.
 
 > **Security:** The private key is extremely sensitive. Never share it via
-> email, Slack, or unencrypted storage. Only store it in GitHub Secrets and
-> in the login keychain of authorized machines.
+> email, Slack, or unencrypted storage. Store it only as an age file in the
+> infra repository, from which Terraform renders the GitHub secret
+> ([How to Add the macOS Signing Secrets](how-to-add-macos-signing-secrets.md)).
+> Once the age file exists, remove it from the Keychain where it was created.
 
 Reference: [Apple — Signing Mac Software with Developer ID](https://developer.apple.com/developer-id/)
 
@@ -196,8 +198,12 @@ the profiles into the bundle before code signing.
 
 ## Step 5 — Configure GitHub Secrets
 
-Add these secrets to the GitHub repository (Settings > Secrets and variables >
-Actions):
+Do not type these values into GitHub's web form. They are written as
+age-encrypted files in the infra repository, and Terraform renders them into
+the repository's Actions secrets. Follow
+[How to Add the macOS Signing Secrets](how-to-add-macos-signing-secrets.md),
+which also covers the Apple Development profiles of the emergency lane. The
+secrets that the release workflow reads are:
 
 | Secret                        | Value                                               |
 | ----------------------------- | --------------------------------------------------- |

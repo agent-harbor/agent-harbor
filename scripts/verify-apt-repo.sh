@@ -33,7 +33,7 @@
 #   - e2e_apt_repo_install: Add repo, apt update, install all package variants:
 #       * agent-harbor (complete CLI suite)
 #       * agent-harbor-fs (FUSE filesystem host)
-#       * agent-harbor-cli (CLI tools)
+#       * agent-harbor-ai-tools (AI coding agents)
 #       * agent-harbor-gui (Desktop GUI)
 #   - e2e_apt_upgrade: (future) Install old version, upgrade to new
 #   - verify_repo_gpg_signatures: Verify repository metadata is properly signed
@@ -52,6 +52,11 @@
 #   - https://wiki.debian.org/DebianRepository/UseThirdParty
 
 set -euo pipefail
+
+# The installed-package check shared by the four repository scripts; each
+# docker run mounts it read-only at /opt/ah-verify.
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+VERIFY_HELPER="${SCRIPT_DIR}/lib/verify-installed-cli.sh"
 
 # Parse arguments
 SKIP_GUI=false
@@ -146,6 +151,7 @@ if [[ "${REPO_MODE}" == "local" ]]; then
   # Using Python's http.server is simple and available in most containers
   docker run --rm --network host \
     -v "${REPO_DIR_ABS}:/srv/repo:ro" \
+    -v "${VERIFY_HELPER}:/opt/ah-verify/verify-installed-cli.sh:ro" \
     -e "SKIP_GUI=${SKIP_GUI}" \
     ubuntu:24.04 \
     bash -c '
@@ -202,9 +208,9 @@ if [[ "${REPO_MODE}" == "local" ]]; then
             echo "[5/8] Verifying all packages are available..."
             # Determine which packages to verify based on SKIP_GUI flag
             if [[ "${SKIP_GUI}" == "true" ]]; then
-                PACKAGES="agent-harbor agent-harbor-fs agent-harbor-cli"
+                PACKAGES="agent-harbor agent-harbor-fs agent-harbor-ai-tools"
             else
-                PACKAGES="agent-harbor agent-harbor-fs agent-harbor-cli agent-harbor-gui"
+                PACKAGES="agent-harbor agent-harbor-fs agent-harbor-ai-tools agent-harbor-gui"
             fi
             MISSING_PACKAGES=""
             for pkg in $PACKAGES; do
@@ -236,13 +242,10 @@ if [[ "${REPO_MODE}" == "local" ]]; then
             fi
 
             echo "[8/9] Verifying installation..."
-            VERSION_OUTPUT=$(ah --version)
-            echo "      ah --version: ${VERSION_OUTPUT}"
-
-            if [[ -z "${VERSION_OUTPUT}" ]]; then
-                echo "ERROR: ah --version returned empty output" >&2
-                exit 1
-            fi
+            # ah and oq run, and /usr/bin/ah and /usr/bin/oq belong to the
+            # nFPM agent-harbor package (scripts/lib/verify-installed-cli.sh).
+            . /opt/ah-verify/verify-installed-cli.sh
+            verify_installed_cli dpkg agent-harbor
 
             # Verify GUI package installed its binary (only if not skipped)
             if [[ "${SKIP_GUI}" != "true" ]]; then
@@ -277,15 +280,16 @@ if [[ "${REPO_MODE}" == "local" ]]; then
             echo ""
             echo "=== All APT repository verification tests passed ==="
             if [[ "${SKIP_GUI}" == "true" ]]; then
-                echo "    Verified packages: agent-harbor, agent-harbor-fs, agent-harbor-cli"
+                echo "    Verified packages: agent-harbor, agent-harbor-fs, agent-harbor-ai-tools"
                 echo "    Skipped: agent-harbor-gui"
             else
-                echo "    Verified packages: agent-harbor, agent-harbor-fs, agent-harbor-cli, agent-harbor-gui"
+                echo "    Verified packages: agent-harbor, agent-harbor-fs, agent-harbor-ai-tools, agent-harbor-gui"
             fi
         '
 else
   # For remote testing, we use the actual URL
   docker run --rm --network host \
+    -v "${VERIFY_HELPER}:/opt/ah-verify/verify-installed-cli.sh:ro" \
     -e "SKIP_GUI=${SKIP_GUI}" \
     ubuntu:24.04 \
     bash -c "
@@ -315,9 +319,9 @@ else
             echo '[5/8] Verifying all packages are available...'
             # Determine which packages to verify based on SKIP_GUI flag
             if [[ \"\${SKIP_GUI}\" == 'true' ]]; then
-                PACKAGES='agent-harbor agent-harbor-fs agent-harbor-cli'
+                PACKAGES='agent-harbor agent-harbor-fs agent-harbor-ai-tools'
             else
-                PACKAGES='agent-harbor agent-harbor-fs agent-harbor-cli agent-harbor-gui'
+                PACKAGES='agent-harbor agent-harbor-fs agent-harbor-ai-tools agent-harbor-gui'
             fi
             MISSING_PACKAGES=''
             for pkg in \$PACKAGES; do
@@ -349,13 +353,10 @@ else
             fi
 
             echo '[8/9] Verifying installation...'
-            VERSION_OUTPUT=\$(ah --version)
-            echo \"      ah --version: \${VERSION_OUTPUT}\"
-
-            if [[ -z \"\${VERSION_OUTPUT}\" ]]; then
-                echo 'ERROR: ah --version returned empty output' >&2
-                exit 1
-            fi
+            # ah and oq run, and /usr/bin/ah and /usr/bin/oq belong to the
+            # nFPM agent-harbor package (scripts/lib/verify-installed-cli.sh).
+            . /opt/ah-verify/verify-installed-cli.sh
+            verify_installed_cli dpkg agent-harbor
 
             # Verify GUI package installed its binary (only if not skipped)
             if [[ \"\${SKIP_GUI}\" != 'true' ]]; then
@@ -386,10 +387,10 @@ else
             echo ''
             echo '=== All APT repository verification tests passed ==='
             if [[ \"\${SKIP_GUI}\" == 'true' ]]; then
-                echo '    Verified packages: agent-harbor, agent-harbor-fs, agent-harbor-cli'
+                echo '    Verified packages: agent-harbor, agent-harbor-fs, agent-harbor-ai-tools'
                 echo '    Skipped: agent-harbor-gui'
             else
-                echo '    Verified packages: agent-harbor, agent-harbor-fs, agent-harbor-cli, agent-harbor-gui'
+                echo '    Verified packages: agent-harbor, agent-harbor-fs, agent-harbor-ai-tools, agent-harbor-gui'
             fi
         "
 fi

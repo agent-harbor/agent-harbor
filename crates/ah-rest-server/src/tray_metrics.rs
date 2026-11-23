@@ -557,6 +557,8 @@ pub(crate) fn event_tokens(event: &SessionEvent) -> u64 {
         | SessionEvent::SessionRepoInventorySample(_)
         | SessionEvent::SessionGitCommitPatchId(_)
         | SessionEvent::SessionGitCommitMessageDigest(_)
+        | SessionEvent::SessionPullRequestMergeObserved(_)
+        | SessionEvent::SessionPullRequestBaseBranch(_)
         | SessionEvent::SessionDeepResearchCompleted(_)
         | SessionEvent::AgentCacheReport(_)
         // A usage record (LRC-AREQ1) restates the usage of the `LlmRequest` the
@@ -1211,6 +1213,12 @@ async fn subscription_loop(
         entry.url.trim_end_matches('/')
     );
     let headers = server_auth_headers(&entry);
+    // The entry's own CA (`ca_cert_file`) is registered for its addresses so
+    // the stream below trusts it, whichever component loaded the catalog.
+    ah_rest_client::trust::sync_catalog_entry(
+        &entry.addresses().collect::<Vec<_>>(),
+        entry.resolved_ca_cert_file().as_deref(),
+    );
 
     let mut attempts: u32 = 0;
     loop {
@@ -1241,7 +1249,9 @@ async fn subscription_loop(
         // reuses custom headers across redirects, including to other origins,
         // so refuse redirects to prevent disclosing API keys and user identity.
         // See https://docs.rs/eventsource-client/0.13.0/eventsource_client/struct.ClientBuilder.html#method.redirect_limit
-        let client = builder.redirect_limit(0).build();
+        let client = builder
+            .redirect_limit(0)
+            .build_with_conn(ah_rest_client::sse::session_event_connector(&url));
         let mut stream = client.stream();
         loop {
             match stream.next().await {
@@ -1630,6 +1640,46 @@ mod multi_server_tests {
                 )
             })
             .collect()
+    }
+
+    /// The tray's per-server fleet subscription reaches a hub behind an
+    /// internal CA through that catalog entry's own `ca_cert_file` (M2 item
+    /// 0). Real TLS, no mock: a server behind a throwaway CA completes a
+    /// handshake with the subscription only when its catalog entry names the
+    /// CA file; an entry without it, for another such server, never does. The
+    /// canned answer is not an event stream, so the subscription goes offline
+    /// and retries; only the handshake is asserted.
+    #[tokio::test]
+    async fn fleet_subscription_trusts_the_catalog_entrys_ca_file() {
+        use ah_rest_client::trust::test_tls::TestTlsServer;
+        use std::sync::atomic::Ordering;
+
+        let with_ca = TestTlsServer::start("{}").await;
+        let without_ca = TestTlsServer::start("{}").await;
+        let dir = tempfile::tempdir().unwrap();
+        let ca_file = with_ca.write_ca_file(dir.path(), "hub");
+
+        let mut entries = catalog(&[
+            ("pinned", with_ca.url.as_str(), true),
+            ("plain", without_ca.url.as_str(), true),
+        ]);
+        entries.get_mut("pinned").unwrap().ca_cert_file = Some(ca_file);
+        let subscriber = Arc::new(MultiServerSubscriber::new("local"));
+        subscriber.reconcile(&entries);
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        while with_ca.handshakes.load(Ordering::SeqCst) == 0 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the subscription never completed a handshake with the pinned hub"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(
+            without_ca.handshakes.load(Ordering::SeqCst),
+            0,
+            "an entry without a ca_cert_file must not trust an unknown root"
+        );
     }
 
     fn remote_frame(active: u32, rate: f64) -> TrayActivity {

@@ -3,7 +3,7 @@
 
 //! The shim's wait hooks are safe to run inside a `SIGCHLD` handler.
 //!
-//! Spec: `specs/Command-Execution-Tracing.md` § "8. Signal-context safety".
+//! Spec: `specs/Command-Execution-Tracing.md` § "9. Signal-context safety".
 //! Issue:
 //! `issues/2026-11-04-the-command-trace-shim-allocates-in-sigchld-context-and-aborts-bash.org`.
 //!

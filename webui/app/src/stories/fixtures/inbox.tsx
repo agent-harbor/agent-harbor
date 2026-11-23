@@ -54,6 +54,32 @@ export const STORY_INBOX_ITEMS: InboxItem[] = [
   },
 ];
 
+/**
+ * `count` waiting items for the status bar's stories (0, 1, 12, …): the two
+ * above first, then feedback requests on numbered sessions.
+ */
+export function storyInboxItems(count: number): InboxItem[] {
+  return Array.from({ length: count }, (_, index) => {
+    const base = STORY_INBOX_ITEMS[index];
+    if (base) return base;
+    return {
+      id: `inbox-${index + 1}`,
+      kind: 'async_feedback',
+      session: {
+        id: `sess-story-${index + 1}`,
+        title: `Story session ${index + 1}`,
+        agent: 'codex',
+        status: 'running',
+      },
+      priority: 'normal',
+      effectivePriority: 'normal',
+      position: index + 1,
+      explanation: `Feedback requested · ${index * 5} min ago`,
+      enteredAt: minutesAgo(index * 5),
+    } satisfies InboxItem;
+  });
+}
+
 export function createFakeInbox(initial: InboxItem[] = STORY_INBOX_ITEMS): InboxContextValue {
   const [items, setItems] = createSignal<InboxItem[]>(initial);
   // The index of the item on screen, and the ones visited before it (Prev walks back).
@@ -78,6 +104,8 @@ export function createFakeInbox(initial: InboxItem[] = STORY_INBOX_ITEMS): Inbox
       return at === null ? null : (items()[at] ?? null);
     },
     degraded: () => [],
+    // Every session's wait is known: no indexing line.
+    completeness: () => ({ backfill: null, unknown: 0 }),
     itemFor,
     position: () => {
       const at = current();

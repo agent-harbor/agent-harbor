@@ -301,7 +301,7 @@ export function ChangesSidebar(props: ChangesSidebarProps): JSX.Element {
 
   return (
     <aside
-      class={`flex min-h-0 flex-col bg-surface-card text-sm ${props.class ?? ''}`}
+      class={`flex min-h-0 flex-col bg-surface-section text-sm ${props.class ?? ''}`}
       data-testid="changes-sidebar"
       data-scope={props.scope.kind}
     >
@@ -532,7 +532,7 @@ function SpecSummaries(props: { groups: readonly ScopeGroup[] }): JSX.Element {
     <Show when={rows().length > 0}>
       <section data-testid="spec-summaries" aria-label="Spec changes">
         <SectionHeading count={rows().length}>Spec changes</SectionHeading>
-        <ul class={CARD_GRID}>
+        <ul class={PROSE_CARD_GRID}>
           <For each={rows()}>
             {({ group, summary }) => (
               <li
@@ -654,7 +654,7 @@ function ImplementationByMilestone(props: {
     <Show when={described().length > 0}>
       <section data-testid="implementation-by-milestone" aria-label="Implementation details">
         <SectionHeading count={described().length}>Implementation details</SectionHeading>
-        <div class={CARD_GRID}>
+        <div class={PROSE_CARD_GRID}>
           <For each={described()}>
             {m => (
               <article
@@ -787,6 +787,8 @@ function ChangesFilterPanel(props: {
 }
 
 const CARD_GRID = 'grid grid-cols-1 gap-2 @xl:grid-cols-2 @4xl:grid-cols-3 @7xl:grid-cols-4';
+/** The prose cards' grid: columns of at least --card-min, one below --card-split (app.css). */
+const PROSE_CARD_GRID = 'prose-card-grid';
 
 function SectionHeading(props: { children: JSX.Element; count: number }): JSX.Element {
   return (
@@ -837,7 +839,7 @@ function AreqsTab(props: {
           when={props.ledger.needsApproval.length > 0}
           fallback={<p class="text-xs text-muted">No AREQ is waiting for your approval.</p>}
         >
-          <div class={CARD_GRID}>
+          <div class={PROSE_CARD_GRID}>
             <For each={props.ledger.needsApproval}>{card}</For>
           </div>
         </Show>
@@ -914,7 +916,7 @@ function AreqsTab(props: {
                         : g.key}
                     <span class="ml-1">{g.items.length}</span>
                   </h4>
-                  <div class={CARD_GRID}>
+                  <div class={PROSE_CARD_GRID}>
                     <For each={g.items}>{card}</For>
                   </div>
                 </div>

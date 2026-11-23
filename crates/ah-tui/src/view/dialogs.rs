@@ -1974,6 +1974,11 @@ pub fn build_session_viewer_shortcuts(
         "Navigation",
     );
     push(
+        key_of(Op::CycleVerbosity),
+        "Activity verbosity (cycle)",
+        "Navigation",
+    );
+    push(
         "Alt+\u{2191}\u{2193}".to_string(),
         "Select activity card",
         "Navigation",
@@ -1987,7 +1992,7 @@ pub fn build_session_viewer_shortcuts(
     // Runtime view-switch controls.
     push(
         key_of(Op::ToggleAgentActivityUi),
-        "Switch native \u{21c4} Agent Activity UI",
+        "Switch between the agent's TUI and the AH TUI",
         "View",
     );
     push(

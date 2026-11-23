@@ -1175,6 +1175,97 @@ async fn test_ni_m8_concurrent_recordings_each_count_their_own_sub_agents_native
     concurrent_recordings_each_count_their_own_sub_agents(false, "ni-m8-concurrent-native").await;
 }
 
+/// NI-M8, the operator's decision 3 (2026-11-13; `specs/AHR-Event-Fusion.md`
+/// § "Native Session Ownership Invariant", rule 3, "Each attribution decision
+/// is recorded in the AHR"): two concurrent recordings of Claude Code in one
+/// repository and config directory each write which native session they
+/// followed and why. The first writes its own session as `own` and the
+/// companion its own as `joined`; neither writes the other's as followed.
+async fn concurrent_recordings_record_their_attributions(passthrough: bool, name: &str) {
+    use ah_scenario_format::session_state::TranscriptEntry;
+    let mut fixture = Fixture::new(name);
+    let other_session = uuid::Uuid::new_v4().to_string();
+    let (other_dir, other_mock) = second_agent(&fixture, "agent-other", Some(&other_session));
+    let other = start_other_recording(&fixture, name, "sess-other", &other_dir, &other_mock);
+    let subject_session = uuid::Uuid::new_v4().to_string();
+    std::fs::write(fixture.agent_dir.join("session-id"), &subject_session).unwrap();
+    let running = start_recorder(&fixture, true, passthrough, name);
+    let client = ipc_client(&fixture);
+    client.notify_activity(false).await;
+    for (dir, session) in [
+        (&other_dir, &other_session),
+        (&fixture.agent_dir, &subject_session),
+    ] {
+        let mut transcript = TranscriptWriter::for_session(dir, session.clone());
+        transcript.append(TranscriptEntry::UserPrompt {
+            origin: "human".into(),
+        });
+        transcript.append(TranscriptEntry::AssistantText {
+            text: "Done.".into(),
+        });
+    }
+    // Long enough for both watchers to find their transcripts.
+    std::thread::sleep(NO_FENCE_HOLD);
+    running.stop();
+    other.stop();
+
+    let decisions = |file: &str| -> Vec<(String, String, bool)> {
+        recorded_observations(
+            &fixture.world.path().join(file),
+            ah_agents::NATIVE_ATTRIBUTION_EVENT,
+        )
+        .iter()
+        .map(|decision| {
+            (
+                decision["native_session_id"].as_str().unwrap_or_default().to_owned(),
+                decision["reason"].as_str().unwrap_or_default().to_owned(),
+                decision["followed"].as_bool().unwrap_or_default(),
+            )
+        })
+        .collect()
+    };
+    let (subject, theirs) = (decisions("rec.ahr"), decisions("sess-other.ahr"));
+    fixture.log.note(&format!(
+        "subject {subject_session}: {subject:?}; other {other_session}: {theirs:?}"
+    ));
+    let followed = |decisions: &[(String, String, bool)]| -> Vec<(String, String)> {
+        decisions
+            .iter()
+            .filter(|(_, _, followed)| *followed)
+            .map(|(session, reason, _)| (session.clone(), reason.clone()))
+            .collect()
+    };
+    assert_eq!(
+        followed(&theirs),
+        [(other_session.clone(), "own".to_owned())],
+        "the tuple's first recording followed its own session: {theirs:?}"
+    );
+    assert_eq!(
+        followed(&subject),
+        [(subject_session.clone(), "joined".to_owned())],
+        "the companion followed its own session, as joined: {subject:?}"
+    );
+    for (decisions, foreign) in [(&subject, &other_session), (&theirs, &subject_session)] {
+        assert!(
+            decisions
+                .iter()
+                .filter(|(session, _, _)| session == foreign)
+                .all(|(_, reason, followed)| reason == "another" && !followed),
+            "the other recording's session is another's, if it is seen at all: {decisions:?}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_ni_m8_concurrent_recordings_record_their_attributions() {
+    concurrent_recordings_record_their_attributions(true, "ni-m8-d3-attribution-headless").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_ni_m8_concurrent_recordings_record_their_attributions_native() {
+    concurrent_recordings_record_their_attributions(false, "ni-m8-d3-attribution-native").await;
+}
+
 /// NI-M4, as NI-M8 leaves it: a recording whose own transcript it cannot
 /// attribute to its agent (its agent never registers, as one in a PID
 /// namespace this host cannot check would not, while another recording of

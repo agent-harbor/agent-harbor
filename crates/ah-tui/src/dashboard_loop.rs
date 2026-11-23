@@ -86,6 +86,19 @@ pub async fn run_dashboard(deps: TuiDependencies) -> Result<(), Box<dyn std::err
     if let Some(source) = deps.account_picker.clone() {
         view_model.set_account_picker_source(source);
     }
+    // M11: targets the daemon sends this dashboard as the user's primary one
+    // (`agent-harbor://…?surface=tui`). They arrive on a tokio channel and
+    // enter the loop as messages, like every other asynchronous result.
+    if let Some(mut targets) = deps.open_targets {
+        let tx = tx_ui.clone();
+        tokio::spawn(async move {
+            while let Some(target) = targets.recv().await {
+                if tx.send(ViewModelMsg::OpenTarget(target)).is_err() {
+                    return;
+                }
+            }
+        });
+    }
 
     // Start background loading of workspace data
     view_model.start_background_loading();
@@ -207,6 +220,18 @@ pub async fn run_dashboard(deps: TuiDependencies) -> Result<(), Box<dyn std::err
         // Check if we should exit due to interrupt signal
         if !running.load(Ordering::SeqCst) {
             break;
+        }
+
+        // PF-AREQ3 (`specs/Plugin-Framework.md` § Box size): tell the host each
+        // plugin panel's real box, the content rect the last frame drew it into,
+        // once after its first frame and again whenever a frame changed it (a
+        // terminal resize included). It runs on every iteration, and the tick
+        // makes one every 16 ms, so a changed box is sent within a tick of the
+        // frame that changed it; an unchanged one is never resent.
+        if let Some(feed) = &plugin_feed {
+            if let Some(scr) = view_model.analytics_screen.as_mut() {
+                feed.report_boxes(scr);
+            }
         }
 
         // Use biased select to prefer input events over ticks
@@ -550,19 +575,9 @@ pub async fn run_dashboard(deps: TuiDependencies) -> Result<(), Box<dyn std::err
                     }
                     Event::Resize(_width, _height) => {
                         let _ = terminal.autoresize();
-                        // X8b: route the panel resize back to the host (contribution/
-                        // resize) so the plugin re-renders to the new box.
-                        if let Some(feed) = &plugin_feed {
-                            if view_model.analytics_open() {
-                                let area = terminal
-                                    .size()
-                                    .map(|s| ratatui::layout::Rect::new(0, 0, s.width, s.height))
-                                    .unwrap_or_default();
-                                if let Some(scr) = view_model.analytics_screen.as_mut() {
-                                    feed.route_resize(scr, area);
-                                }
-                            }
-                        }
+                        // The plugin panels' new boxes are reported after the
+                        // frame drawn below (`report_boxes` at the top of the
+                        // loop), from the layout that frame actually used.
                         // Force full terminal clear on resize: layout changes can leave
                         // stale cells in regions no longer covered by any widget.
                         view_model.needs_full_clear = true;

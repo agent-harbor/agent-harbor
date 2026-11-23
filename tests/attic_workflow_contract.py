@@ -10,6 +10,7 @@ import copy
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
@@ -49,7 +50,7 @@ EXPECTED_CALLERS = {
     "nix-ci.yml": 4,
     "packer-images.yml": 2,
     "publish-release.yml": 1,
-    "release.yml": 9,
+    "release.yml": 6,
     "reusable-deploy-site.yml": 1,
     "sandbox-mutants.yml": 1,
     "sdk-release.yml": 1,
@@ -238,6 +239,65 @@ class ContractError(AssertionError):
     """Raised when a workflow or helper violates the Attic contract."""
 
 
+DEVSHELL_PUBLISHER_LINES = (
+    '          ./scripts/nix-pkg-build.sh build ".#devShells.${{ matrix.system }}.default"',
+    '          ./scripts/nix-pkg-build.sh build ".#devShells.${{ matrix.system }}.default.inputDerivation"',
+)
+DARWIN_RELEASE_CLOSURE_GUARD = (
+    '          if [[ "${{ matrix.system }}" == "aarch64-darwin" ]]; then'
+)
+JUSTFILE_PATH = ROOT / "Justfile"
+MACOS_RELEASE_SCRIPT = ROOT / "scripts" / "build-macos-electron-app.sh"
+# A floor, not the oracle: the oracle is what the release recipes build. It
+# stops a parser regression from turning the publication check into a no-op.
+KNOWN_DARWIN_RELEASE_ATTRIBUTES = frozenset(
+    {"ai-coding-agents", "sandbox-tools-portable", "onnxruntime-portable"}
+)
+
+
+def recipe_body(justfile: str, recipe: str) -> str:
+    """Return the indented body of a Justfile recipe (header excluded)."""
+
+    lines = justfile.splitlines()
+    # `name params: deps`, not an assignment (`name := value`).
+    header = re.compile(rf"^{re.escape(recipe)}(?: [^:=]*)?:(?!=)")
+    starts = [index for index, line in enumerate(lines) if header.match(line)]
+    require(len(starts) == 1, f"Justfile: expected exactly one recipe {recipe!r}")
+    body = []
+    for line in lines[starts[0] + 1 :]:
+        if line and not line[0].isspace():
+            break
+        body.append(line)
+    return "\n".join(body)
+
+
+def darwin_release_attributes() -> list[str]:
+    """Flake attributes the macOS release job builds through Nix.
+
+    Derived from the source rather than listed, so an output added to a release
+    recipe fails this contract until a permitted publisher pushes it: the
+    `just` recipes `scripts/build-macos-electron-app.sh` runs, and each
+    `ah_nix_build_rooted <root> .#<attribute>` they contain.
+    """
+
+    justfile = JUSTFILE_PATH.read_text(encoding="utf-8")
+    script = MACOS_RELEASE_SCRIPT.read_text(encoding="utf-8")
+    recipes = re.findall(r"^just ([a-z0-9-]+)\b", script, flags=re.MULTILINE)
+    require(recipes, f"{MACOS_RELEASE_SCRIPT.name}: found no just recipes")
+    attributes: list[str] = []
+    for recipe in recipes:
+        body = recipe_body(justfile, recipe)
+        for attribute in re.findall(r"ah_nix_build_rooted \S+ \.#([A-Za-z0-9_-]+)", body):
+            if attribute not in attributes:
+                attributes.append(attribute)
+    require(
+        KNOWN_DARWIN_RELEASE_ATTRIBUTES <= set(attributes),
+        f"darwin release-closure parser found {attributes}, missing some of "
+        f"{sorted(KNOWN_DARWIN_RELEASE_ATTRIBUTES)}",
+    )
+    return attributes
+
+
 def require(condition: bool, message: str) -> None:
     if not condition:
         raise ContractError(message)
@@ -273,6 +333,10 @@ def setup_blocks(text: str, source: str) -> list[dict[str, str]]:
             candidate = lines[cursor]
             if candidate.strip() and indentation(candidate) <= uses_indent:
                 break
+            # YAML comments inside the with: mapping carry no input.
+            if candidate.strip().startswith("#"):
+                cursor += 1
+                continue
             if candidate.strip() and indentation(candidate) == uses_indent + 2:
                 key, separator, value = candidate.strip().partition(":")
                 require(separator == ":", f"{source}:{cursor + 1}: invalid setup input")
@@ -429,15 +493,15 @@ def validate(workflows: dict[str, str], helper_text: str) -> int:
     # numbers are independent transcriptions of the same reviewed inventory, so
     # a typo in one of them cannot hide behind the other.
     require(
-        total_calls == 60,
-        f"expected 60 active setup-nix calls, found {total_calls}; update the "
+        total_calls == 57,
+        f"expected 57 active setup-nix calls, found {total_calls}; update the "
         f"literal in {CONTRACT_FILE} and EXPECTED_SETUP_CALLS in {TOTAL_SIBLING}",
     )
 
     nix_ci = workflows["nix-ci.yml"]
     publisher_names = (
         "Build and push devshell to Attic",
-        "Build, push to Attic, and collect metadata",
+        "Build and push package to Attic",
     )
     publisher_blocks = []
     for publisher_name in publisher_names:
@@ -449,18 +513,72 @@ def validate(workflows: dict[str, str], helper_text: str) -> int:
             f"nix-ci.yml/{publisher_name}: wrong Attic publisher env {env}",
         )
 
-    metadata_publisher = publisher_blocks[1]
-    for installable in (
-        'MAIN_PKG=".#packages.${{ matrix.system }}.agent-harbor"',
-        '".#packages.${{ matrix.system }}.ah-agents"',
-    ):
+    # `nix print-dev-env`, which Setup Nix runs in every job that enters the dev
+    # shell, needs the shell's BUILD inputs (packer, oq, reprobuild, ...), not
+    # its `nix-shell` output: that output's runtime closure references none of
+    # them. Release dry run 44885723023 rebuilt them for 1 h 55 min on m3 while
+    # this publisher reported "Built and pushed to Attic" (issue
+    # 2026-11-21-the-release-macos-job-rebuilds-its-dev-shell-...). The
+    # inputDerivation's output references every input, so pushing it publishes
+    # them. It must run for every matrix system, so it sits at the top level of
+    # the run block rather than under a system condition.
+    devshell_publisher = publisher_blocks[0]
+    for devshell_line in DEVSHELL_PUBLISHER_LINES:
         require(
-            metadata_publisher.count(installable) == 1,
-            f"nix-ci.yml metadata publisher must retain {installable!r} exactly once",
+            devshell_publisher.splitlines().count(devshell_line) == 1,
+            f"nix-ci.yml devshell publisher must run {devshell_line.strip()!r} "
+            "exactly once, unconditionally, so every system publishes the dev "
+            "shell's build inputs and not only its output",
         )
+
+    package_publisher = publisher_blocks[1]
+    # The macOS release builds these outputs in its recipes but holds only the
+    # pull token, so a permitted publisher must push them or every release
+    # rebuilds them (58 min in dry run 44885723023). The darwin package leg runs
+    # on promotion PRs, the merge queue and `dev`.
+    package_lines = package_publisher.splitlines()
+    darwin_guard = DARWIN_RELEASE_CLOSURE_GUARD
     require(
-        "agent-harbor-cli" not in metadata_publisher,
-        "nix-ci.yml metadata publisher must use the exported unified agent-harbor output",
+        package_lines.count(darwin_guard) == 1,
+        f"nix-ci.yml package publisher must guard the darwin release closure "
+        f"with {darwin_guard.strip()!r} exactly once",
+    )
+    guard_index = package_lines.index(darwin_guard)
+    guarded: list[str] = []
+    for line in package_lines[guard_index + 1 :]:
+        if line.strip() == "fi" and indentation(line) == indentation(darwin_guard):
+            break
+        guarded.append(line)
+    else:
+        raise ContractError("nix-ci.yml darwin release-closure guard has no closing fi")
+    for attribute in darwin_release_attributes():
+        line = (
+            f"{' ' * (indentation(darwin_guard) + 2)}./scripts/nix-pkg-build.sh "
+            f'build ".#packages.aarch64-darwin.{attribute}"'
+        )
+        require(
+            guarded.count(line) == 1 and package_publisher.count(line) == 1,
+            f"nix-ci.yml package publisher must push the macOS release output "
+            f"{attribute!r} for aarch64-darwin exactly once, inside the darwin "
+            f"guard: {line.strip()!r}",
+        )
+    package_job = job_block(nix_ci, "build-package", "nix-ci.yml")
+    require(
+        not any(
+            line.startswith("    if:") for line in package_job.splitlines()
+        ),
+        "nix-ci.yml build-package must run on pull requests and the merge queue "
+        "(no job-level if), or nothing publishes the macOS release closure",
+    )
+
+    installable = 'MAIN_PKG=".#packages.${{ matrix.system }}.agent-harbor"'
+    require(
+        package_publisher.count(installable) == 1,
+        f"nix-ci.yml package publisher must retain {installable!r} exactly once",
+    )
+    require(
+        "agent-harbor-cli" not in package_publisher,
+        "nix-ci.yml package publisher must use the exported unified agent-harbor output",
     )
 
     non_publisher_nix_ci = nix_ci
@@ -659,7 +777,7 @@ def source_mutation_tests(workflows: dict[str, str], helper_text: str) -> int:
 
     for publisher_name in (
         "Build and push devshell to Attic",
-        "Build, push to Attic, and collect metadata",
+        "Build and push package to Attic",
     ):
         for key, value in NIX_CI_PUBLISH_ENV.items():
             mutated = copy.deepcopy(workflows)
@@ -677,12 +795,12 @@ def source_mutation_tests(workflows: dict[str, str], helper_text: str) -> int:
 
     mutated = copy.deepcopy(workflows)
     mutated["nix-ci.yml"] = mutated["nix-ci.yml"].replace(
-        "      - name: Download all build metadata",
+        "      - name: Generate PR comment",
         "      - name: Leak writer credential\n"
         "        env:\n"
         "          ATTIC_TOKEN: ${{ secrets.ATTIC_TOKEN }}\n"
         "        run: true\n\n"
-        "      - name: Download all build metadata",
+        "      - name: Generate PR comment",
         1,
     )
     expect_rejected(mutated, helper_text, "leak writer token outside publisher steps")
@@ -693,11 +811,6 @@ def source_mutation_tests(workflows: dict[str, str], helper_text: str) -> int:
             'MAIN_PKG=".#packages.${{ matrix.system }}.agent-harbor"',
             'MAIN_PKG=".#packages.${{ matrix.system }}.agent-harbor-cli"',
             "restore unexported Linux installer output",
-        ),
-        (
-            '".#packages.${{ matrix.system }}.ah-agents"',
-            '".#ah-agents"',
-            "weaken qualified agents installable",
         ),
     ):
         mutated = copy.deepcopy(workflows)
@@ -917,6 +1030,56 @@ def source_mutation_tests(workflows: dict[str, str], helper_text: str) -> int:
         "run: just test-attic-workflow-contract", "run: true", 1
     )
     expect_rejected(mutated, helper_text, "remove CI execution")
+    mutations += 1
+
+    # The dev shell's build inputs and the darwin release closure must stay
+    # published (issue 2026-11-21-the-release-macos-job-rebuilds-...).
+    nix_ci = workflows["nix-ci.yml"]
+    input_line = DEVSHELL_PUBLISHER_LINES[1]
+    require(input_line in nix_ci, "mutation fixture missed the inputDerivation push")
+    linux_only = (
+        '          if [[ "${{ matrix.system }}" == "x86_64-linux" ]]; then\n'
+        f"  {input_line}\n"
+        "          fi"
+    )
+    for replacement, label in (
+        ("", "push only the dev shell output, not its build inputs"),
+        (linux_only, "push the dev shell's build inputs for Linux only"),
+    ):
+        mutated = copy.deepcopy(workflows)
+        mutated["nix-ci.yml"] = nix_ci.replace(input_line, replacement, 1)
+        expect_rejected(mutated, helper_text, label)
+        mutations += 1
+
+    guard = DARWIN_RELEASE_CLOSURE_GUARD
+    for attribute in darwin_release_attributes():
+        line = (
+            f"            ./scripts/nix-pkg-build.sh build "
+            f'".#packages.aarch64-darwin.{attribute}"'
+        )
+        require(line in nix_ci, f"mutation fixture missed the {attribute} push")
+        mutated = copy.deepcopy(workflows)
+        mutated["nix-ci.yml"] = nix_ci.replace(line + "\n", "", 1)
+        expect_rejected(mutated, helper_text, f"stop publishing darwin {attribute}")
+        mutations += 1
+        # The same command outside the guard would also run on Linux, where the
+        # Linux runner cannot build an aarch64-darwin output.
+        mutated = copy.deepcopy(workflows)
+        mutated["nix-ci.yml"] = nix_ci.replace(line + "\n", "", 1).replace(
+            guard, f"{line[2:]}\n{guard}", 1
+        )
+        expect_rejected(mutated, helper_text, f"publish darwin {attribute} unguarded")
+        mutations += 1
+
+    package_job_header = "  build-package:\n    strategy:"
+    require(package_job_header in nix_ci, "mutation fixture missed build-package")
+    mutated = copy.deepcopy(workflows)
+    mutated["nix-ci.yml"] = nix_ci.replace(
+        package_job_header,
+        "  build-package:\n    if: github.event_name == 'push'\n    strategy:",
+        1,
+    )
+    expect_rejected(mutated, helper_text, "publish the release closure only on push")
     mutations += 1
     return mutations
 
@@ -2361,14 +2524,18 @@ exec "{REAL_MV}" "$@"
             "summary",
             "--job-status",
             "build=success",
-            str(metadata_path),
+            "--deployment-url",
+            "https://preview.example",
         )
         require(result.returncode == 0, f"comment helper failed: {result.stderr}")
+        # The install script embeds no store paths (IS-M2): the summary carries
+        # the job statuses and the preview URL, and no package statistics.
         require(
             "## Nix CI Results" in result.stdout
             and "| build | success |" in result.stdout
-            and "https://attic.example/agent-harbor/aaaaaaaa.narinfo" in result.stdout,
-            "comment helper did not preserve metadata summary behavior",
+            and "**Install Script URL:** https://preview.example" in result.stdout
+            and "/nix/store/" not in result.stdout,
+            "comment helper did not produce the job-status summary",
         )
         require(
             event_log.read_text(encoding="utf-8") == "",

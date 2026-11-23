@@ -219,21 +219,6 @@ function SubSessionCount(props: { count: number; open: boolean; onToggle: () => 
   );
 }
 
-function Badge(props: { count: number; label: string }) {
-  return (
-    <Show when={props.count > 0}>
-      <span
-        class="flex-none rounded-full bg-amber-500/20 px-1.5 text-[10px] font-bold text-amber-300"
-        title={props.label}
-        aria-label={props.label}
-        data-testid="tree-badge"
-      >
-        {props.count}
-      </span>
-    </Show>
-  );
-}
-
 /** Placeholder rows while the tree's reads are pending. */
 function LoadingRows() {
   return (
@@ -427,32 +412,37 @@ function TopSession(props: { node: SessionNode; vm: WorkspaceSidebarVM }): JSX.E
   );
 }
 
+/**
+ * The pie of a conversation row: yellow while something in it waits on the
+ * operator (proposed AREQs, open feedback requests), neutral otherwise.
+ */
+function conversationTone(node: ConversationNode): ProgressDotTone {
+  if (node.badge > 0) return 'waiting';
+  return node.state === 'settled' ? 'done' : 'idle';
+}
+
+/**
+ * A Manager conversation row, as a session row looks (WHOME-AREQ8: the pie
+ * and the title; the operator, 2026-11-19): no badge, no origin tag, no
+ * unread marker. What waits on the operator is the pie's yellow and its
+ * tooltip.
+ */
 function ConversationRow(props: { node: ConversationNode; vm: WorkspaceSidebarVM }) {
+  const label = () =>
+    props.node.badge > 0
+      ? `${props.node.badge} waiting on you`
+      : props.node.state === 'settled'
+        ? 'Settled'
+        : 'Active';
   return (
     <Row
       node="conversation"
       id={props.node.id}
       title={props.node.title}
       selected={props.node.id === props.vm.selectedConversationId()}
-      bold={props.node.unread}
       class={props.node.state === 'settled' ? 'opacity-50' : ''}
       attrs={{ 'data-state': props.node.state }}
-      leading={
-        <span
-          class={`h-2.5 w-2.5 flex-none rounded-full ${props.node.unread ? 'bg-brand' : 'border border-bdr'}`}
-          role="img"
-          aria-label={props.node.unread ? 'Unread' : 'Read'}
-          title={props.node.unread ? 'Unread' : 'Read'}
-        />
-      }
-      trailing={
-        <>
-          <Show when={props.node.origin !== 'operator'}>
-            <span class="flex-none text-[9px] text-muted uppercase">{props.node.origin}</span>
-          </Show>
-          <Badge count={props.node.badge} label={`${props.node.badge} waiting on you`} />
-        </>
-      }
+      leading={<ProgressDot tone={conversationTone(props.node)} title={label()} />}
       onOpen={() => props.vm.openConversation(props.node.id)}
     />
   );

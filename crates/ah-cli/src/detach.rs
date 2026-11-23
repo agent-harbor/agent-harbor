@@ -901,7 +901,17 @@ async fn unit_is_active(unit: &str) -> bool {
 /// pane's descendant), and `@ai_tool` (the agent's CLI name, so the restore
 /// lists the row as that agent). Outside tmux, or when tmux refuses, the launch
 /// goes on: the marker is what restore reads, not what the run needs.
-fn tag_viewer_pane(session_id: &str, runner_pid: u32, agent: Option<AgentSoftware>) {
+///
+/// The pane's place is recorded too, in the run directory
+/// ([`record_viewer_pane`]), for the focus commands of
+/// `specs/Terminal-Multiplexers/TUI-Multiplexers-Overview.md` § External focus
+/// commands.
+fn tag_viewer_pane(
+    session_id: &str,
+    runner_pid: u32,
+    agent: Option<AgentSoftware>,
+    run_dir: &Path,
+) {
     // Both variables: `TMUX_PANE` names a pane on the server `TMUX` points at,
     // and without `TMUX` tmux would look on its default server instead.
     if std::env::var_os("TMUX").is_none_or(|value| value.is_empty()) {
@@ -917,6 +927,7 @@ fn tag_viewer_pane(session_id: &str, runner_pid: u32, agent: Option<AgentSoftwar
     if let Some(agent) = agent {
         options.push(("@ai_tool", agent.cli_arg().to_string()));
     }
+    record_viewer_pane(run_dir, &pane);
     for (name, value) in options {
         let status = std::process::Command::new("tmux")
             .args(["set-option", "-p", "-t"])
@@ -933,6 +944,65 @@ fn tag_viewer_pane(session_id: &str, runner_pid: u32, agent: Option<AgentSoftwar
             );
         }
     }
+}
+
+/// The file of the run directory that records where the session's viewer
+/// pane is.
+pub const VIEWER_PANE_RECORD: &str = "viewer-pane.json";
+
+/// The tmux format that names a pane's place: its session, its window's id
+/// and name, and its own id, tab-separated.
+const PANE_PLACE_FORMAT: &str = "#{session_name}\t#{window_id}\t#{window_name}\t#{pane_id}";
+
+/// Record where the viewer pane `pane` (the `@ah_attach_session` marker's
+/// pane) is: the host, the multiplexer, its session, the window's id and
+/// name and the pane's id, as [`ah_tui::external_focus::PaneRecord`] JSON in
+/// [`VIEWER_PANE_RECORD`]. Best effort: a pane tmux does not describe is not
+/// recorded, and the launch goes on.
+fn record_viewer_pane(run_dir: &Path, pane: &std::ffi::OsStr) {
+    let output = std::process::Command::new("tmux")
+        .args(["display-message", "-p", "-t"])
+        .arg(pane)
+        .arg(PANE_PLACE_FORMAT)
+        .output();
+    let Some(line) = output
+        .ok()
+        .filter(|output| output.status.success())
+        .and_then(|output| String::from_utf8(output.stdout).ok())
+    else {
+        return;
+    };
+    let host = crate::session_import::local_host_name();
+    let Some(record) = pane_record_from_tmux(&line, &host) else {
+        return;
+    };
+    let written = serde_json::to_vec(&record)
+        .map_err(std::io::Error::other)
+        .and_then(|json| std::fs::write(run_dir.join(VIEWER_PANE_RECORD), json));
+    if let Err(error) = written {
+        tracing::debug!(
+            component = "ah-cli",
+            operation = "detach",
+            %error,
+            "could not record the viewer pane's place"
+        );
+    }
+}
+
+/// The place [`PANE_PLACE_FORMAT`] printed (`line`), on `host`.
+fn pane_record_from_tmux(line: &str, host: &str) -> Option<ah_tui::external_focus::PaneRecord> {
+    let mut fields = line.trim_end_matches(['\r', '\n']).split('\t');
+    let mut next = || fields.next().map(str::to_string).filter(|value| !value.is_empty());
+    let (mux_session, window_id, window, pane) = (next(), next(), next(), next());
+    pane.as_ref()?;
+    Some(ah_tui::external_focus::PaneRecord {
+        host: (!host.is_empty()).then(|| host.to_string()),
+        multiplexer: Some("tmux".to_string()),
+        mux_session,
+        window,
+        window_id,
+        pane,
+    })
 }
 
 /// Replace this process with `ah session attach --launched <id>`, so the
@@ -1721,7 +1791,7 @@ async fn hand_off_with(
                 sessions.record_owner_pid(launch.child_pid).await;
             }
             if after == AfterHandoff::BecomeViewer {
-                tag_viewer_pane(&session_id, launch.child_pid, work.agent);
+                tag_viewer_pane(&session_id, launch.child_pid, work.agent, &run_dir);
                 return become_viewer(&session_id);
             }
             if work.json {
@@ -2826,6 +2896,22 @@ fn non_empty(value: Option<String>) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The viewer pane's place, as tmux prints it, is recorded whole; a line
+    /// without a pane id records nothing.
+    #[test]
+    fn the_viewer_pane_record_reads_tmuxs_line() {
+        let record =
+            pane_record_from_tmux("work\t@3\tclaude: fix\t%7\n", "devbox").expect("a pane");
+        assert_eq!(record.host.as_deref(), Some("devbox"));
+        assert_eq!(record.multiplexer.as_deref(), Some("tmux"));
+        assert_eq!(record.mux_session.as_deref(), Some("work"));
+        assert_eq!(record.window_id.as_deref(), Some("@3"));
+        assert_eq!(record.window.as_deref(), Some("claude: fix"));
+        assert_eq!(record.pane.as_deref(), Some("%7"));
+        assert!(record.is_complete());
+        assert_eq!(pane_record_from_tmux("work\t@3\tname\t\n", "devbox"), None);
+    }
 
     /// The detached spawn withholds the session variables
     /// (`ah_core::session_shim_environment`) and keeps the supervisor

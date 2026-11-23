@@ -1,0 +1,71 @@
+#+TITLE: The finance write functions refuse every non-USD amount, so a non-USD ledger has no approved write path
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-21
+  :observed_in: agent-harbor @ 4cd00e203e (`saas-connectors`), code and spec reading for the operator's approval of 2026-11-21 (nothing was run)
+  :area: crates/ah-mcp-connector/src/connectors/stripe.rs (=require_usd=, =create_refund=, =create_credit_note=); crates/ah-mcp-connector/src/connectors/quickbooks.rs (=create_journal_entry=, =create_invoice=); crates/ah-mcp-connector/src/connectors/xero.rs (the draft bill and credit note functions); ah-lib/extensions/{stripe-finance,quickbooks-accounting,xero-accounting}/extension.toml (=amount_field=)
+  :owner: Department SaaS Connectors (M4)
+  :END:
+
+  Filed as the condition of the operator's approval of 2026-11-21 (approved
+  2026-11-21 by operator, relayed by fm-mgr): the scope cuts of the approval
+  digest's group 9 were approved as the current scope on condition that each
+  gap is filed as an issue. This is the "USD-only finance writes" cut.
+
+* What the spec says
+
+  specs/Department-SaaS-Connectors.md § "Catalog of Built-In Department SaaS
+  Connectors", 1. Finance & Billing, lists write-gated capabilities for
+  Stripe (refunds, credit notes, dispute evidence), QuickBooks (journal
+  entries, bill categorization, invoices) and Xero (draft bills, draft credit
+  notes), and lists a "multi-currency FX ledger" among Xero's reads. It does
+  not limit the writes to one currency.
+
+  § "Finance connector handlers", "Write functions" (M4, approved 2026-11-21)
+  narrows them: "Money is *USD*, because the spend envelope it is approved
+  against is". § "Approval Proposals", "Amounts": an =amount_field=
+  (=$.amount_usd=) is a JSON number "in USD, as the field's name says", and
+  routing compares it with a person's =MonthlyUsd= spend envelope.
+
+* Observed (by reading the code)
+
+  - Stripe: =create_refund= and =create_credit_note= call =require_usd=,
+    which reads the charge or invoice first and returns a tool error ("... is
+    not in USD ...: the amount was approved in US dollars ...") before
+    anything is sent for any other currency.
+  - QuickBooks: =create_journal_entry= and =create_invoice= always send
+    ="CurrencyRef": {"value": "USD"}=; a company whose home currency is not
+    USD cannot take them as intended.
+  - Xero: the draft documents state =USD= and must sum to =total_usd=.
+  - Every write-gated finance rule's =amount_field= is =$.amount_usd= or
+    =$.total_usd=, so no rule can carry another currency's amount to the
+    spend envelope.
+
+  So a business that keeps its books, or charges its customers, in any
+  currency but USD gets the read tools and no write tool that works for it.
+
+* Expected
+
+  Not specified. Proposed: the catalog's write-gated finance capabilities
+  serve a ledger in its own currency. Either the spend envelope learns
+  currencies (per-currency envelopes, or a stated conversion rule with its
+  rate source and the moment the rate is fixed, so an approver sees the
+  amount they approve in both currencies), or the catalog states that
+  finance writes are USD-only and § "Catalog" says so beside each write
+  column. Either is a spec change needing a human's approval; the first also
+  touches Organizational-Context.md's spend envelope.
+
+* Notes
+
+  - M4's Outstanding Tasks recorded this as "Spend envelopes are USD ...
+    Needs a decision on currency conversion for spend envelopes"; the
+    operator approved USD-only as the current scope on 2026-11-21 and this
+    issue now carries the gap.
+  - Reads are unaffected: records carry the provider's ISO 4217 currency.
+
+* Related
+
+  - milestones/2026-10-22-Department-SaaS-Connectors.milestones.org, M4
+    (Outstanding Tasks).

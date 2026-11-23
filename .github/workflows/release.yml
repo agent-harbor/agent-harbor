@@ -4,9 +4,9 @@
 # Release Pipeline
 #
 # Triggered on version tags (v*). Builds and publishes:
-# - Linux: .deb, .rpm, AppImage packages via Nix bundlers
+# - Linux: .deb, .rpm, .apk and Arch packages (nfpm; agent-harbor-fs also via Nix bundlers)
+# - Linux: Electron desktop app (AppImage, .deb, .rpm)
 # - Linux: Portable binaries tarball (ah, agentharborfs-fuse, ah-fs-snapshots-daemon)
-# - Linux: Docker image via Nix dockerTools
 # - macOS: AgentHarbor.app signed with Developer ID, notarized, packaged as DMG
 #
 # Release artifacts are uploaded to GitHub Releases. The standalone macOS CLI
@@ -143,7 +143,7 @@ jobs:
         run: scripts/check-release-ref-ancestry.sh --require-clean "${GITHUB_SHA}"
 
   # --------------------------------------------------------------------------
-  # Linux Packages (.deb, .rpm, AppImage)
+  # Linux Packages (.deb, .rpm, .apk, Arch)
   #
   # M18: Two package variants are built:
   #   1. Lightweight packages (~15-20MB): Built with nfpm from portable binaries
@@ -151,12 +151,13 @@ jobs:
   #      - Use system dynamic linker, declare fuse3 dependency
   #      - Recommended for standard distribution
   #
-  #   2. Nix bundler packages (~77MB): Built with NixOS/bundlers
-  #      - Named: agent-harbor-nix_*.deb, agent-harbor-nix_*.rpm
-  #      - Fully self-contained with Nix store closure
-  #      - Use for offline/air-gapped environments
+  #   2. Nix bundler package: agent-harbor-fs only (~23 MB), NixOS/bundlers
+  #      - Named: agent-harbor-fs-nix_*.deb, agent-harbor-fs-nix-*.rpm
+  #      - Fully self-contained with its Nix store closure
+  #      - No agent-harbor bundle and no AppImage since BPP-M2n: at 2.2-3.26 GB
+  #        they were over GitHub's 2 GiB asset limit and no channel carried them
   #
-  # Lightweight packages output directly to dist/. Nix bundler packages create
+  # Lightweight packages output directly to dist/. The Nix bundler packages create
   # symlinks (result-*-nix) that are dereferenced into dist/ for upload.
   # --------------------------------------------------------------------------
   build-linux:
@@ -263,24 +264,12 @@ jobs:
       - name: Check and unpack the Electron x64 app
         run: just unpack-electron-linux-x64-app "${RUNNER_TEMP}/electron-linux-x64-app"
 
-      # Build + git-add the WebUI CSR bundle before every other package build.
-      # Every `ah` that ships in a Linux package (lightweight nfpm cli/unified,
-      # the Nix bundler deb/rpm/AppImage, the portable + musl tarballs, and the
-      # Homebrew tarball that reuses the portable build) embeds
-      # webui/app/dist/client/ at compile time via rust-embed. These dev-channel
-      # Nix builds use that directory when it exists and is git-tracked
-      # (nix/packages.nix webuiCsrExists); the step self-verifies the bundle, so
-      # a missing/partial CSR build fails here rather than shipping silently.
-      # Only the Electron app check above precedes it, because the
-      # release-channel derivations it evaluates refuse the tree this step
-      # dirties. `build-webui-csr-embed.sh` runs its own `yarn install`.
-      - name: Build WebUI CSR assets for embedding
-        run: just build-webui-csr-embed
-
       # =======================================================================
       # Lightweight packages (M17/M18) - Built with nfpm from portable binaries
       # These are smaller (~15-20MB) and use system dynamic linker.
-      # Dependency chain: agent-harbor -> agent-harbor-cli -> agent-harbor-fs -> fuse3
+      # Dependencies: agent-harbor -> agent-harbor-fs (-> fuse3) and
+      # agent-harbor-ai-tools, both at its own version. The CLI-only
+      # agent-harbor-cli is retired (BPP-M2p, specs/Packaging.md PKG-AREQ10).
       # M20: agent-harbor-ai-tools is built separately for modular AI tool installation
       # =======================================================================
       - name: Build lightweight agent-harbor-fs .deb package
@@ -288,12 +277,6 @@ jobs:
 
       - name: Build lightweight agent-harbor-fs .rpm package
         run: just bundle-rpm-fs
-
-      - name: Build lightweight agent-harbor-cli .deb package
-        run: just bundle-deb-cli
-
-      - name: Build lightweight agent-harbor-cli .rpm package
-        run: just bundle-rpm-cli
 
       # M20: Build AI tools package before agent-harbor (which depends on it)
       - name: Build lightweight agent-harbor-ai-tools .deb package
@@ -311,9 +294,6 @@ jobs:
       - name: Build lightweight agent-harbor-fs .apk package
         run: just bundle-apk-fs
 
-      - name: Build lightweight agent-harbor-cli .apk package
-        run: just bundle-apk-cli
-
       # M20: Build AI tools Alpine package
       - name: Build lightweight agent-harbor-ai-tools .apk package
         run: just bundle-ai-tools-apk
@@ -323,9 +303,6 @@ jobs:
 
       - name: Build lightweight agent-harbor-fs Arch package
         run: just bundle-archlinux-fs
-
-      - name: Build lightweight agent-harbor-cli Arch package
-        run: just bundle-archlinux-cli
 
       # M20: Build AI tools Arch package
       - name: Build lightweight agent-harbor-ai-tools Arch package
@@ -341,67 +318,16 @@ jobs:
       - name: Check the unified packages carry the Electron x64 app
         run: just verify-unified-electron-app "${RUNNER_TEMP}/electron-linux-x64-app/electron-linux-x64-app.json" dist
 
-      # =======================================================================
-      # Nix bundler packages (M18) - Fully self-contained (~77MB)
-      # These bundle the entire Nix store closure for offline/air-gapped use.
-      # =======================================================================
-      - name: Build Nix bundler agent-harbor-fs .deb package
-        run: just bundle-deb-fs-nix
-
-      - name: Build Nix bundler agent-harbor-fs .rpm package
-        run: just bundle-rpm-fs-nix
-
-      # Note: there is intentionally no Nix-bundler agent-harbor-cli package. The
-      # standalone agent-harbor-cli was merged into the unified `agent-harbor`
-      # package in M2 and is no longer a flake output (see nix/packages.nix), so
-      # `nix bundle .#agent-harbor-cli` no longer resolves. The lightweight nfpm
-      # agent-harbor-cli package (built above from portable binaries) still exists
-      # for CLI-only installs; the Nix-bundler variant is covered by `agent-harbor`.
-
-      - name: Build Nix bundler agent-harbor .deb package
-        run: just bundle-deb-nix
-
-      - name: Build Nix bundler agent-harbor .rpm package
-        run: just bundle-rpm-nix
-
-      - name: Build agent-harbor AppImage (Nix bundler)
-        run: just bundle-appimage
-
-      # The amd64 Docker image is built here and handed to build-docker-amd64
-      # as an artifact (BPP-M2l). Its `ah` is `ah-binary` (nix/packages.nix
-      # `docker-image`), the same derivation as the `ah` of the `agent-harbor`
-      # package the Nix-bundler steps above just built from this tree, after
-      # this job's WebUI embed, so this step compiles no CLI: it only
-      # assembles the image (tests/electron_linux_release_channels.py,
-      # `docker_amd64_reuses_build_linux_cli`). Built in the Docker job, the
-      # image needed its own WebUI embed, whose bundle is not byte-identical to
-      # this job's, so its `ah` was a different derivation that an ephemeral
-      # guest never finished compiling within that job's 180 minutes
-      # (v0.6.17, release run 42434308640). The release workflows hold only
-      # the pull-only Attic token, so the binary cache cannot carry it
-      # (tests/attic_workflow_contract.py).
-      - name: Build Docker image (amd64) from this job's CLI
-        run: just build-docker-image x86_64
-
-      # Its own artifact, never part of `linux-packages` (dist/), which the
-      # package verifiers and the publish job download whole. `result-docker`
-      # is a store symlink; the copy makes the artifact the gzip'd image
-      # tarball itself (not compressed a second time), under the name the
-      # Docker job's scripts read.
-      - name: Stage Docker image (amd64) for upload
-        run: |
-          mkdir -p "${RUNNER_TEMP}/docker-image-amd64"
-          cp --dereference result-docker "${RUNNER_TEMP}/docker-image-amd64/result-docker"
-          ls -l "${RUNNER_TEMP}/docker-image-amd64/result-docker"
-
-      - name: Upload Docker image (amd64)
-        uses: actions/upload-artifact@v4
-        with:
-          name: docker-image-amd64
-          path: ${{ runner.temp }}/docker-image-amd64/result-docker
-          if-no-files-found: error
-          compression-level: 0
-          retention-days: 7
+      # IS-M9: the twelve nFPM packages themselves, before anything uploads
+      # them: each package in all four formats with identical files (G3),
+      # /usr/bin/ah and /usr/bin/oq with their payloads in agent-harbor (G5),
+      # the Arch and apk upgrade hooks that activate the new version (G2), and
+      # an `ah` that reports the release channel; BPP-M2p: no path in two
+      # packages, the Electron app in agent-harbor, no other package name.
+      # Reads the files with dpkg-deb, rpm and bsdtar from the release shell;
+      # tests/check_nfpm_packages_test.py checks each refusal.
+      - name: Check the nFPM packages agree across formats and activate on upgrade
+        run: just check-nfpm-packages dist --ah-channel=release
 
       # Build portable binaries for distribution without package managers.
       # These are fully static musl builds with libseccomp and OpenSSL
@@ -417,6 +343,9 @@ jobs:
 
       - name: Build portable ah-mcp-connector binary (bundled beside ah)
         run: just build-portable-ah-mcp-connector
+
+      - name: Build portable llm-api-proxy binary (bundled beside ah)
+        run: just build-portable-llm-api-proxy
 
       - name: Build portable ah-fs-snapshots-daemon binary
         run: just build-portable-ah-fs-snapshots-daemon
@@ -458,9 +387,11 @@ jobs:
       #     bin/ah
       #     bin/oq
       #     bin/ah-mcp-connector
+      #     bin/llm-api-proxy
       #     bin/agentharborfs-fuse
       #     bin/ah-fs-snapshots-daemon
       #     share/ah-lib/  (M3: standard library)
+      #     share/polkit-1/actions/org.agentharbor.approval.policy  (APR-AREQ6)
       # Run tarball creation inside nix develop to ensure tools like `file`
       # are available on NixOS runners.
       # Package the portable + musl-static CLI tarballs (logic in scripts/, run via
@@ -471,6 +402,48 @@ jobs:
       # M25: portable tarball has no /nix/store refs; static tarball is fully static.
       - name: Verify portable tarball dependencies (M25)
         run: just verify-portable-linux-tarballs "${GITHUB_REF_NAME#v}"
+
+      # The tarballs' `ah` must be the release build that `ah --version`
+      # reports as `channel release`, like the nFPM packages' (checked above).
+      # Release dry run 44977765846 shipped a dev build in both (issue
+      # 2026-11-13). This runner is x86_64, so it runs the x86_64 binaries.
+      - name: Check the tarballs' ah is a release-channel build
+        run: >-
+          just check-tarball-ah-channel release
+          "agent-harbor-portable-${GITHUB_REF_NAME#v}-x86_64-linux.tar.gz"
+          "agent-harbor-static-${GITHUB_REF_NAME#v}-x86_64-linux.tar.gz"
+
+      # Build + git-add the WebUI CSR bundle. Every `ah` this job ships is
+      # built above it: the nFPM packages' and the portable and musl
+      # tarballs' are release-channel builds (`*-release`, chosen from
+      # AH_BUILD_CHANNEL by scripts/build-lightweight-packages.sh and
+      # scripts/build-channel-output.sh), and those derivations refuse the
+      # tree this step dirties (nix/packages.nix releaseChannelEnv). Built
+      # before it, their `ah` embeds the WebUI the flake builds itself
+      # (nix/packages.nix webuiClientDir), the same derivation as the
+      # Electron app's, and "Verify portable ah serves the embedded WebUI"
+      # above checks it. Only the Nix-bundler agent-harbor-fs below is built
+      # after it. Pinned by tests/lightweight_packages_release_channel_test.py.
+      # The step self-verifies the bundle; `build-webui-csr-embed.sh` runs its
+      # own `yarn install`.
+      - name: Build WebUI CSR assets for embedding
+        run: just build-webui-csr-embed
+
+      # =======================================================================
+      # Nix bundler packages (M18) - agent-harbor-fs only, fully self-contained (~23 MB)
+      # These bundle the entire Nix store closure for offline/air-gapped use.
+      # =======================================================================
+      - name: Build Nix bundler agent-harbor-fs .deb package
+        run: just bundle-deb-fs-nix
+
+      - name: Build Nix bundler agent-harbor-fs .rpm package
+        run: just bundle-rpm-fs-nix
+
+      # No Nix-bundler agent-harbor .deb/.rpm or AppImage (operator decisions of
+      # 2026-11-18, BPP-M2n): at 2.2, 3.26 and 3.19 GB (v0.6.17) they were over
+      # GitHub's 2 GiB asset limit, and the repositories exclude Nix-bundler
+      # packages, so no channel ever carried them. specs/Packaging.md, "1. Nix
+      # Bundler Packages".
 
       - name: Collect artifacts
         run: |
@@ -526,7 +499,7 @@ jobs:
           retention-days: 7
 
       # Upload portable binaries as a separate artifact to keep them distinct
-      # from the distribution packages (.deb, .rpm, AppImage).
+      # from the distribution packages (.deb, .rpm, .apk, Arch).
       - name: Upload portable binaries
         uses: actions/upload-artifact@v4
         with:
@@ -585,10 +558,10 @@ jobs:
           echo "precedence ::ffff:0:0/96  100" | sudo tee -a /etc/gai.conf || true
           sudo ip -6 route flush default || true
 
-      # The `platform` workspace (required by `yarn install --immutable`, which the
-      # WebUI CSR embed runs) lives in an internal org submodule the default
-      # GITHUB_TOKEN cannot clone. Mint a CI Token Provider app token so checkout
-      # can fetch the submodules.
+      # The `platform` workspace (required by every Nix evaluation of the CLI,
+      # scripts/nix-override-shim.sh) lives in an internal org submodule the
+      # default GITHUB_TOKEN cannot clone. Mint a CI Token Provider app token so
+      # checkout can fetch the submodules.
       - name: Generate token for internal submodules
         id: submodule-token
         uses: actions/create-github-app-token@v1
@@ -615,79 +588,14 @@ jobs:
           echo "=== Disk space before build ==="
           df -h / /nix 2>/dev/null || df -h . || true
 
-      # Build + git-add the WebUI CSR bundle before the portable `ah` so it is
-      # embedded via rust-embed (same rationale as the x86_64 build-linux job).
-      # `id: arm64-yarn` names the step that runs the Yarn install for the
-      # temporary diagnostic below.
-      - name: Build WebUI CSR assets for embedding
-        id: arm64-yarn
-        run: just build-webui-csr-embed
-
-      # TEMPORARY (BPP-M2j). The three Linux arm64 jobs (this one,
-      # build-electron-linux-arm64 and build-docker-arm64, which reuse this
-      # step through the anchor) end with a silent exit 1 in Yarn's fetch
-      # step: the outer Yarn's answer when the inner Yarn dies of a signal.
-      # issues/2026-10-08-linux-arm64-release-builds-fail-in-yarns-fetch-step.org
-      # suspects the OOM killer on these 4-CPU guests but has not confirmed it.
-      # Only after that step fails, print what names the killer: CPUs, memory,
-      # swap, the kernel's OOM-kill counter, this job's cgroup memory limit,
-      # peak and events, the kernel log's OOM-kill and fatal-signal lines (the
-      # guest is destroyed after the job, so this is the only chance), and
-      # the resource limits. It changes nothing: it runs only after a failure,
-      # every command tolerates failure (set +e, `|| true`), and
-      # continue-on-error keeps it from altering the job's result. It prints
-      # no environment and no secrets. Remove it, here and at the two aliases,
-      # once the issue records the cause. Pinned by
-      # tests/arm64_yarn_failure_diagnostics_contract.py.
-      - &arm64-yarn-failure-diagnostics
-        name: Diagnose the failed arm64 Yarn install (temporary)
-        if: ${{ failure() && steps.arm64-yarn.outcome == 'failure' }}
-        continue-on-error: true
-        timeout-minutes: 5
-        shell: bash
-        run: |
-          set +e
-          echo "=== nproc ==="; nproc || true
-          echo "=== free -m ==="; free -m || true
-          echo "=== swapon --show ==="; swapon --show || true
-          echo "=== OOM kills since boot (/proc/vmstat oom_kill) ==="
-          grep -E '^oom_kill ' /proc/vmstat || true
-          # memory.events counts kills of any OOM killer (cgroup or global)
-          # in the cgroup and below, so the runner's own cgroup and its
-          # ancestors show a kill of the inner Yarn without root.
-          echo "=== cgroup memory (this step's cgroup and its ancestors) ==="
-          cgroup="$(sed -n 's/^0:://p' /proc/self/cgroup 2>/dev/null)" || true
-          while [[ -n "${cgroup}" ]]; do
-            for file in memory.max memory.peak memory.swap.max memory.events; do
-              if [[ -r "/sys/fs/cgroup${cgroup}/${file}" ]]; then
-                printf '%s/%s: %s\n' "${cgroup}" "${file}" \
-                  "$(tr '\n' ' ' <"/sys/fs/cgroup${cgroup}/${file}" 2>/dev/null)" || true
-              fi
-            done
-            [[ "${cgroup}" == "/" ]] && break
-            cgroup="$(dirname "${cgroup}")" || break
-          done
-          # dmesg needs root where kernel.dmesg_restrict=1, and these guests'
-          # passwordless sudo is assumed, not documented, so try each source
-          # in turn without prompting (sudo -n).
-          echo "=== kernel log: OOM kills and fatal signals ==="
-          kernel_log() {
-            sudo -n dmesg -T 2>/dev/null && return 0
-            dmesg -T 2>/dev/null && return 0
-            sudo -n journalctl -k -b --no-pager 2>/dev/null && return 0
-            journalctl -k -b --no-pager 2>/dev/null && return 0
-            echo "(no kernel log readable: sudo -n dmesg, dmesg and journalctl -k all failed)" >&2
-            return 1
-          }
-          matches="$(kernel_log | grep -iE 'out of memory|oom-kill|oom_reaper|killed process|segfault|unhandled|bus error' | tail -n 40)" || true
-          echo "${matches:-(no matching kernel log lines)}"
-          # A native crash is logged above only when exception-trace is 1.
-          for file in /proc/sys/debug/exception-trace /proc/sys/kernel/core_pattern; do
-            printf '%s: %s\n' "${file}" "$(cat "${file}" 2>/dev/null || echo unreadable)" || true
-          done
-          echo "=== ulimit -a ==="; ulimit -a || true
-          exit 0
-
+      # This job runs no WebUI embed step (`just build-webui-csr-embed`). Its
+      # `ah`, daemon and proxy are release-channel outputs
+      # (scripts/build-channel-output.sh), which refuse the dirty tree the
+      # embed's `git add --force` leaves (nix/packages.nix
+      # releaseChannelEnv), and nothing else here embeds a WebUI. The release
+      # `ah` embeds the WebUI the flake builds itself (nix/packages.nix
+      # webuiClientDir), as build-linux's does. Pinned by
+      # tests/lightweight_packages_release_channel_test.py.
       - name: Build portable agentharborfs-fuse binary
         run: just build-portable-agentharborfs-fuse
 
@@ -699,6 +607,9 @@ jobs:
 
       - name: Build portable ah-mcp-connector binary (bundled beside ah)
         run: just build-portable-ah-mcp-connector
+
+      - name: Build portable llm-api-proxy binary (bundled beside ah)
+        run: just build-portable-llm-api-proxy
 
       - name: Build portable ah-fs-snapshots-daemon binary
         run: just build-portable-ah-fs-snapshots-daemon
@@ -718,6 +629,24 @@ jobs:
 
       - name: Create portable binaries tarball
         run: just package-portable-linux-tarballs "${GITHUB_REF_NAME#v}" aarch64
+
+      # IS-M2: the agent-harbor/nixpkgs package repackages this tarball too.
+      - name: Verify portable tarball contents (IS-M2)
+        run: just verify-portable-linux-tarball-contents "${GITHUB_REF_NAME#v}" aarch64
+
+      # As in build-linux: the tarball's `ah` must report `channel release`.
+      # This runner is aarch64, so it runs the aarch64 binary.
+      - name: Check the tarball's ah is a release-channel build
+        run: just check-tarball-ah-channel release "agent-harbor-portable-${GITHUB_REF_NAME#v}-aarch64-linux.tar.gz"
+
+      # As in build-linux: prove the `ah` this tarball ships serves the WebUI
+      # from its embedded CSR bundle, not the "WebUI not available" fallback.
+      # That embed is the WebUI Nix builds itself (nix/packages.nix
+      # webuiClientDir), here on aarch64-linux, so this is the only check that
+      # an aarch64 build of it reached the shipped binary. Pinned by
+      # tests/lightweight_packages_release_channel_test.py.
+      - name: Verify portable ah serves the embedded WebUI
+        run: ./scripts/assert-ah-webui-embedded.sh result-ah-portable/bin/ah
 
       - name: Upload portable binaries
         uses: actions/upload-artifact@v4
@@ -873,7 +802,7 @@ jobs:
       # codegen-units = 1 the single rustc of ah_rest_server was killed (signal
       # 9) on the ~12 GiB guest (dry run 43873969697). Sixteen units shrink
       # each LLVM module; the Windows jobs build with 16 too. The Nix builds of
-      # the Docker and portable jobs get the same through
+      # the portable job gets the same through
       # nix/workspace-rust-platform.nix.
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
     steps:
@@ -915,9 +844,7 @@ jobs:
           echo "=== Disk space before build ==="
           df -h / /nix 2>/dev/null || df -h . || true
 
-      # `id: arm64-yarn` names this step for the temporary diagnostic below.
       - name: Install dependencies
-        id: arm64-yarn
         run: |
           if [[ -z "${SSL_CERT_FILE:-}" ]]; then
             if [[ -n "${NIX_SSL_CERT_FILE:-}" ]]; then
@@ -929,9 +856,6 @@ jobs:
             fi
           fi
           yarn install --inline-builds
-
-      # TEMPORARY (BPP-M2j): see the anchor in build-portable-linux-aarch64.
-      - *arm64-yarn-failure-diagnostics
 
       - name: Build Electron Linux arm64 packages
         run: just build-electron-linux-arm64
@@ -991,254 +915,6 @@ jobs:
         run: ./scripts/verify-electron-linux.sh --all --skip-launch dist/
 
   # --------------------------------------------------------------------------
-  # Docker Image (Multi-Architecture)
-  #
-  # Builds Docker images for both amd64 and arm64 architectures via Nix
-  # dockerTools. Each architecture is built separately on its respective
-  # runner, then pushed to GHCR with architecture-specific tags. A final
-  # multi-arch manifest is created to allow `docker pull` to automatically
-  # select the correct architecture.
-  #
-  # Image naming:
-  #   ghcr.io/agent-harbor/agent-harbor:<version>-amd64
-  #   ghcr.io/agent-harbor/agent-harbor:<version>-arm64
-  #   ghcr.io/agent-harbor/agent-harbor:<version>  (multi-arch manifest)
-  #   ghcr.io/agent-harbor/agent-harbor:latest     (multi-arch manifest)
-  # --------------------------------------------------------------------------
-  build-docker-amd64:
-    name: Build Docker image (amd64)
-    # The image is built by build-linux, from the CLI that job already
-    # compiled, and arrives here as the `docker-image-amd64` artifact
-    # (BPP-M2l; see the "Build Docker image (amd64) from this job's CLI" step
-    # there). This job builds nothing with Nix: it loads, tags, pushes and
-    # verifies that image, so it starts only when build-linux has finished.
-    # Pinned by tests/electron_linux_release_channels.py
-    # (`docker_amd64_reuses_build_linux_cli`).
-    needs: [release-ref-check, build-linux]
-    # Docker jobs run on the generic ephemeral pools: their golden image carries a
-    # Docker daemon (probed on a gpu-server-001 golden, 2026-10-23: pull/run,
-    # buildx build/save/load, --privileged --network host with /dev/fuse).
-    runs-on: [self-hosted, linux, x64]
-    timeout-minutes: 180
-    permissions:
-      contents: read
-      packages: write
-
-    # No AH_BUILD_CHANNEL: this job builds nothing (see release-ref-check).
-    steps:
-      # The `just` recipes below run in the flake's dev shell, whose
-      # evaluation reads the internal `platform` submodule; mint a CI Token
-      # Provider app token so checkout can clone it (default token cannot).
-      - name: Generate token for internal submodules
-        id: submodule-token
-        uses: actions/create-github-app-token@v1
-        with:
-          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
-          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
-          owner: agent-harbor
-
-      - uses: actions/checkout@v5
-        with:
-          submodules: recursive
-          token: ${{ steps.submodule-token.outputs.token }}
-
-      - name: Setup Nix
-        uses: metacraft-labs/devops-modules/.github/setup-nix@dev
-        with:
-          attic-token: ${{ secrets.ATTIC_PULL_TOKEN }}
-          trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
-          substituters: ${{ vars.ATTIC_SUBSTITUTER }}
-          devshell: release
-
-      - name: Reclaim runner disk space
-        run: |
-          echo "=== Disk space before reclamation ==="
-          df -h / /nix 2>/dev/null || df -h . || true
-          scripts/ci-reclaim-nix-store.sh --min-free-gib 60 --generations-older-than 6h
-          just sweep-cargo-target --max-age-hours=0 --orphans 2>/dev/null || true
-          echo "=== Disk space after reclamation ==="
-          df -h / /nix 2>/dev/null || df -h . || true
-
-      # build-linux built this image after its WebUI embed; it lands here as
-      # ./result-docker, the tarball the scripts below read.
-      - name: Download the Docker image built by build-linux
-        uses: actions/download-artifact@v4
-        with:
-          name: docker-image-amd64
-          path: .
-
-      - name: Load and tag Docker image
-        run: just docker-load-and-tag "${GITHUB_REF_NAME#v}" "${{ github.repository_owner }}"
-
-      - name: Push to GHCR
-        if: ${{ !inputs.dry_run }}
-        env:
-          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GHCR_ACTOR: ${{ github.actor }}
-        run: just docker-push-ghcr "${GITHUB_REF_NAME#v}" "${{ github.repository_owner }}"
-
-      # The public container image is the SAME package this job already pushed
-      # above (ghcr.io/<owner>/agent-harbor) with the ephemeral GITHUB_TOKEN — we
-      # do NOT maintain a separate agent-harbor-public image. GHCR package
-      # visibility is independent of repo visibility, so going public is a one-time
-      # visibility flip on that package at launch (Phase C), needing no stored or
-      # expiring credential. GitHub Apps cannot authenticate to ghcr.io at all, and
-      # a cross-repo GITHUB_TOKEN/PAT push would just reintroduce a long-lived
-      # secret — both avoided by publishing the existing package directly.
-      # See docs/contributors/how-to-set-up-cross-repo-github-app.md (Step 5).
-
-      - name: Verify Docker image
-        run: |
-          just verify-docker "ghcr.io/${{ github.repository_owner }}/agent-harbor:${GITHUB_REF_NAME#v}-amd64" \
-            || just verify-docker result-docker
-
-  build-docker-arm64:
-    name: Build Docker image (arm64)
-    needs: release-ref-check
-    # Runner-mode switch, inline form (metacraft-dev-guidelines
-    # ci-workflow-standards.md, "The CI_RUNNER_MODE runner-mode switch"): only
-    # CI_RUNNER_MODE == 'github-hosted' selects a hosted runner; anything else
-    # resolves to the self-hosted route. That route is still the m3 scale-set
-    # NAME, not the [self-hosted, linux, arm64] label array: a scale set is
-    # matched by its exact name only, and agent-harbor has no ARM capability
-    # pool (infra central-garm.nix serves m3's ARM pools to metacraft-labs
-    # alone), so the label array would match no runner and queue forever. Move
-    # to the array in the same change that gives agent-harbor an ARM pool.
-    runs-on: ${{ vars.CI_RUNNER_MODE == 'github-hosted' && 'ubuntu-24.04-arm' || 'eph-linux-arm64' }}
-    permissions:
-      contents: read
-      packages: write
-
-    # The release channel, only after release-ref-check passed (see there).
-    env:
-      AH_BUILD_CHANNEL: release
-      # One compiler at a time. The arm64 guests have 4 vCPUs and ~12 GiB of
-      # RAM; the release Rust build peaks at 15.7 GiB with four rustc at once
-      # (the ah-cli library alone needs 10.1 GiB), so the kernel OOM killer
-      # took `rustc` (signal 9) or `nix` (exit 137) in release dry run
-      # 43771904139. Serialised, the peak is ~10 GiB. Larger guests (infra#2349)
-      # would make this unnecessary; remove it when they are the norm.
-      CARGO_BUILD_JOBS: '1'
-      AH_NIX_ARGS: '--max-jobs 1 --cores 1'
-    steps:
-      - name: Disable IPv6 (Tart VM NAT workaround)
-        run: |
-          sudo sysctl -w net.ipv6.conf.all.disable_ipv6=1 || true
-          sudo sysctl -w net.ipv6.conf.default.disable_ipv6=1 || true
-          for f in /proc/sys/net/ipv6/conf/*/disable_ipv6; do
-            echo 1 | sudo tee "$f" >/dev/null || true
-          done
-          echo "precedence ::ffff:0:0/96  100" | sudo tee -a /etc/gai.conf || true
-          sudo ip -6 route flush default || true
-
-      # The WebUI build runs `yarn install`, which needs the internal `platform`
-      # submodule workspace; mint a CI Token Provider app token so checkout can
-      # clone it (default token cannot).
-      - name: Generate token for internal submodules
-        id: submodule-token
-        uses: actions/create-github-app-token@v1
-        with:
-          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
-          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
-          owner: agent-harbor
-
-      - uses: actions/checkout@v5
-        with:
-          submodules: recursive
-          token: ${{ steps.submodule-token.outputs.token }}
-
-      - name: Setup Nix
-        uses: metacraft-labs/devops-modules/.github/setup-nix@dev
-        with:
-          attic-token: ${{ secrets.ATTIC_PULL_TOKEN }}
-          trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
-          substituters: ${{ vars.ATTIC_SUBSTITUTER }}
-          devshell: release
-
-      - name: Check runner disk space
-        run: |
-          echo "=== Disk space before build ==="
-          df -h / /nix 2>/dev/null || df -h . || true
-
-      # Build the webui CSR static assets AND the Docker image as one ordered
-      # step. The Nix flake conditionally includes webui/app/dist/client/ in the
-      # Rust source when it exists; since flakes only see git-tracked files, the
-      # embed step `git add --force`s the build output (it's in .gitignore) and
-      # self-verifies the bundle. Using the combined `release-docker-image` target
-      # makes it impossible to build the image without first embedding the WebUI.
-      # Unlike amd64, this image is built here: no aarch64 job builds its `ah`
-      # (build-portable-linux-aarch64 builds the static portable binaries).
-      # `id: arm64-yarn` names this step for the temporary diagnostic below,
-      # which therefore also runs when the Docker build half of it fails.
-      - name: Build WebUI CSR assets + Docker image
-        id: arm64-yarn
-        run: just release-docker-image aarch64
-
-      # TEMPORARY (BPP-M2j): see the anchor in build-portable-linux-aarch64.
-      - *arm64-yarn-failure-diagnostics
-
-      - name: Load and tag Docker image
-        run: just docker-load-and-tag "${GITHUB_REF_NAME#v}" "${{ github.repository_owner }}" arm64
-
-      - name: Push to GHCR
-        if: ${{ !inputs.dry_run }}
-        env:
-          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GHCR_ACTOR: ${{ github.actor }}
-        run: just docker-push-ghcr "${GITHUB_REF_NAME#v}" "${{ github.repository_owner }}" arm64
-
-      - name: Verify Docker image
-        run: |
-          just verify-docker "ghcr.io/${{ github.repository_owner }}/agent-harbor:${GITHUB_REF_NAME#v}-arm64" \
-            || just verify-docker result-docker
-
-  # --------------------------------------------------------------------------
-  # Create Multi-Architecture Docker Manifest
-  #
-  # After both architecture-specific images are pushed, create a multi-arch
-  # manifest that allows users to pull the image without specifying architecture.
-  # Docker will automatically select the correct variant.
-  # --------------------------------------------------------------------------
-  create-docker-manifest:
-    name: Create Docker multi-arch manifest
-    needs: [build-docker-amd64, build-docker-arm64]
-    if: ${{ !inputs.dry_run }}
-    # Docker jobs run on the generic ephemeral pools: their golden image carries a
-    # Docker daemon (probed on a gpu-server-001 golden, 2026-10-23: pull/run,
-    # buildx build/save/load, --privileged --network host with /dev/fuse).
-    runs-on: [self-hosted, linux, x64]
-    timeout-minutes: 20
-    permissions:
-      contents: read
-      packages: write
-
-    steps:
-      - name: Login to GHCR
-        env:
-          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          echo "$GHCR_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
-
-      - name: Create and push friendly tags (:<version> and :latest)
-        run: |
-          VERSION="${GITHUB_REF_NAME#v}"
-          IMAGE_BASE="ghcr.io/${{ github.repository_owner }}/agent-harbor"
-
-          docker manifest rm "${IMAGE_BASE}:${VERSION}" 2>/dev/null || true
-          docker manifest create "${IMAGE_BASE}:${VERSION}" \
-            "${IMAGE_BASE}:${VERSION}-amd64" \
-            "${IMAGE_BASE}:${VERSION}-arm64"
-          docker manifest push "${IMAGE_BASE}:${VERSION}"
-
-          docker manifest rm "${IMAGE_BASE}:latest" 2>/dev/null || true
-          docker manifest create "${IMAGE_BASE}:latest" \
-            "${IMAGE_BASE}:${VERSION}-amd64" \
-            "${IMAGE_BASE}:${VERSION}-arm64"
-          docker manifest push "${IMAGE_BASE}:latest"
-
-          echo "Tagged ${IMAGE_BASE}:${VERSION} and :latest with amd64 and arm64 manifests"
-
-  # --------------------------------------------------------------------------
   # macOS Electron App Bundle (Agent Harbor.app)
   #
   # Build pipeline:
@@ -1257,6 +933,19 @@ jobs:
     name: Build macOS app
     needs: release-ref-check
     runs-on: [self-hosted, nix-darwin, aarch64-darwin]
+    # Without this the job gets GitHub's default 360 minutes, and dry run
+    # 44565465437 was cancelled at that limit while it built codex 0.128.0 from
+    # source (resolved issue, in git history:
+    # issues/2026-11-20-the-release-macos-job-hits-the-six-hour-default-limit-while-it-builds-codex-from-source.org).
+    # The bundle now takes upstream's prebuilt codex instead (operator decision
+    # C1 (a), 2026-11-20; see `ai-coding-agents` in nix/packages.nix), which
+    # removes that build. 480 is the slowest passing run seen, 3 h 35 min in
+    # dry run 43882771512 (2 h 27 min of it the codex build), plus headroom for
+    # a dev-shell rebuild in Setup Nix, which took an hour in 44565465437.
+    # The first pass with the prebuilt codex, dry run 44885723023, still took
+    # 6 h 0 min: Setup Nix rebuilt the dev shell for 2 h 3 min.
+    # tests/macos_release_codex_contract.py requires at least 480.
+    timeout-minutes: 480
 
     # The release channel, only after release-ref-check passed (see there).
     env:
@@ -1296,6 +985,17 @@ jobs:
           attic-token: ${{ secrets.ATTIC_PULL_TOKEN }}
           trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
           substituters: ${{ vars.ATTIC_SUBSTITUTER }}
+          # The flake's `platform` input is a private (internal) repository.
+          # Without a GitHub token in nix.conf Nix falls back to the anonymous
+          # github.com/.../archive URL, which answers 404 for it, so the dev shell
+          # builds only while the pinned `platform` source is already in the
+          # persistent runner's Nix store and fails the first time a pin moves
+          # (release dry run 45039081892: "unable to download
+          # https://github.com/agent-harbor/platform/archive/<rev>.tar.gz:
+          # HTTP error 404", Setup Nix, m3-agent-harbor-001). The same token the
+          # checkout above uses reads it; access-point-vm-ci.yml passes it the
+          # same way.
+          nix-github-token: ${{ steps.submodule-token.outputs.token }}
           devshell: default
 
       - name: Reclaim runner disk space
@@ -1305,6 +1005,30 @@ jobs:
           scripts/ci-reclaim-nix-store.sh --min-free-gib 15 --generations-older-than 12h
           echo "=== Disk space after reclamation ==="
           df -h / /nix 2>/dev/null || df -h . || true
+
+      # Keep this job's Nix outputs rooted from the step that builds them to
+      # the last step that stages them. Each recipe otherwise roots its output
+      # only until it exits (scripts/lib/nix-gc-roots.sh), and the m3 runners
+      # share one store whose auto-GC runs whenever any job needs space: dry
+      # run 44885723023 lost the onnxruntime-portable that "Build Electron App"
+      # built and rebuilt it in "Package CLI tarball" for 38 minutes. The
+      # directory is under the checkout, which the Nix daemon can resolve, and
+      # is removed by the job's last step. Pinned by tests/nix_gc_roots_test.py.
+      - name: Hold Nix GC roots for the job
+        shell: bash
+        run: |
+          set -euo pipefail
+          # A symlinked `target` would put the roots, and the last step's
+          # `rm -rf`, outside the checkout.
+          if [[ -L "$GITHUB_WORKSPACE/target" ]]; then
+            echo "::error::$GITHUB_WORKSPACE/target is a symlink" >&2
+            exit 1
+          fi
+          roots="$GITHUB_WORKSPACE/target/ah-job-nix-gc-roots"
+          rm -rf -- "${roots:?}"
+          mkdir -p -- "$roots"
+          roots="$(cd "$roots" && pwd -P)"
+          echo "AH_NIX_JOB_GC_ROOTS_DIR=$roots" >> "$GITHUB_ENV"
 
       # Prepare the Developer ID Application certificate in two forms:
       #   - a PEM bundle for rcodesign (used for the host app and DMG)
@@ -1529,7 +1253,7 @@ jobs:
       # Build the Electron app bundle with all components:
       #   - WebUI (static client build)
       #   - CLI binaries (ah, ah-fs-snapshots-daemon) for both macOS architectures
-      #   - AI coding agents (codex, codex-acp, claude-code-acp) for current arch
+      #   - AI coding agents (codex, codex-code-mode-host, codex-acp, claude-code-acp) for current arch
       #   - Portable sandbox-tools (GNU coreutils, bash, grep, etc.)
       #   - FSKit extension (AgentHarborFSKitExtension.appex, universal)
       # electron-builder creates the .app bundle (unsigned — we sign with rcodesign next).
@@ -1847,6 +1571,25 @@ jobs:
           rm -f ~/Library/Developer/Xcode/UserData/Provisioning\ Profiles/AgentHarbor.provisionprofile || true
           rm -f ~/Library/Developer/Xcode/UserData/Provisioning\ Profiles/AgentHarborFS.provisionprofile || true
 
+      # Drop the roots "Hold Nix GC roots for the job" made, so the outputs are
+      # collectable once the job is over. Always, so a failed or cancelled job
+      # does not pin them on the shared m3 store.
+      - name: Release the job's Nix GC roots
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          roots="${AH_NIX_JOB_GC_ROOTS_DIR:-}"
+          [[ -n "$roots" ]] || exit 0
+          # Remove only the directory the hold step created, never a value some
+          # later step wrote to GITHUB_ENV.
+          expected="$(cd "$GITHUB_WORKSPACE" && pwd -P)/target/ah-job-nix-gc-roots"
+          if [[ "$roots" != "$expected" ]]; then
+            echo "::error::AH_NIX_JOB_GC_ROOTS_DIR is $roots, expected $expected; not removing it" >&2
+            exit 1
+          fi
+          rm -rf -- "${roots:?}"
+
   # --------------------------------------------------------------------------
   # Windows Electron installers (.exe NSIS + .msi)
   #
@@ -1856,11 +1599,12 @@ jobs:
   # ah_sandbox_interpose_shim.dll) is built by `just build-cli-windows-x64`,
   # which `build-electron-windows-x64` depends on.
   #
-  # Code signing:
-  #   - When the AZURE_CODE_SIGNING_ENDPOINT secret is configured, the build
-  #     applies the Azure Artifact Signing hook via the CLI override
-  #     `--config.win.signtoolOptions.sign=build-resources/customSign.cjs`.
-  #   - Otherwise the installers are built unsigned (dry-run / fork PRs).
+  # Code signing (step "Decide Windows signing", scripts/windows-signing-gate.sh):
+  #   - A release tag with the six Azure secrets signs, then verifies every
+  #     installer Valid and timestamped, or fails; with only some of them it
+  #     fails at once. Without any (today: no certificate exists yet) the
+  #     installers are unsigned and `publish` keeps them off channel 3.
+  #   - Dry runs sign when AZURE_CODE_SIGNING_ENDPOINT is set, as before.
   # The hook is never hard-wired into electron-builder.yml — see
   # specs/Packaging.md §Code Signing.
   # --------------------------------------------------------------------------
@@ -1880,6 +1624,9 @@ jobs:
     # `yarn install` and was cut off after 9h20m in the NSIS/MSI build, which
     # took 4h12m in v0.6.11 and 6h06m in v0.6.10.
     timeout-minutes: 1080
+    outputs:
+      # 'true' only when every installer was signed and verified (IS-M11).
+      signed: ${{ steps.verify-signatures.outputs.signed }}
     # Surface the Azure signing endpoint as a job-level env var so the
     # post-build signing step can gate on it. Secrets cannot be referenced
     # from a step's own `if:` against its own `env:` block.
@@ -1903,6 +1650,26 @@ jobs:
         with:
           submodules: recursive
           token: ${{ steps.submodule-token.outputs.token }}
+
+      # The signing gate (IS-M11; specs/Packaging.md, Code Signing), first,
+      # so a misconfigured release fails before a 12-hour build. A release
+      # tag with every signing secret signs, and must verify; a tag with only
+      # some of them fails, because it would publish unsigned installers. No
+      # secret at all is today's state (no certificate exists yet): the
+      # installers stay unsigned, with a warning, and are not published on
+      # channel 3. Dry runs sign exactly when AZURE_CODE_SIGNING_ENDPOINT is
+      # set, as before. Pinned by tests/windows-release-publishing-test.
+      - name: Decide Windows signing
+        id: signing-gate
+        shell: bash
+        env:
+          AH_RELEASE_TAG_RUN: ${{ startsWith(github.ref, 'refs/tags/v') && !inputs.dry_run && inputs.republish_tag == '' }}
+          AZURE_CODE_SIGNING_NAME: ${{ secrets.AZURE_CODE_SIGNING_NAME }}
+          AZURE_CERT_PROFILE_NAME: ${{ secrets.AZURE_CERT_PROFILE_NAME }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+        run: bash scripts/windows-signing-gate.sh
 
       # repro needs REPROBUILD_REPO_ROOT from its first step on, and the
       # reprobuild sibling is cloned beside this checkout, in the parent of
@@ -2052,7 +1819,7 @@ jobs:
       # Skipped on dry-runs and forks where the secret is absent — the
       # installers are still produced, just unsigned.
       - name: Sign Windows installers (Azure Artifact Signing)
-        if: ${{ env.AZURE_CODE_SIGNING_ENDPOINT != '' }}
+        if: ${{ steps.signing-gate.outputs.sign == 'true' }}
         shell: bash
         env:
           AZURE_CODE_SIGNING_NAME: ${{ secrets.AZURE_CODE_SIGNING_NAME }}
@@ -2065,6 +1832,15 @@ jobs:
       - name: Collect Windows artifacts
         run: |
           & powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\collect-windows-artifacts.ps1
+
+      # A release tag that signs publishes only installers whose signature
+      # is Valid and timestamped (W10); `signed` tells `publish` it may put
+      # the MSIs on channel 3.
+      - name: Verify the installers are signed and timestamped
+        id: verify-signatures
+        if: ${{ steps.signing-gate.outputs.required == 'true' }}
+        run: |
+          & powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\verify-windows-installer-signatures.ps1 -Directory dist
 
       - name: Upload Windows artifacts
         uses: actions/upload-artifact@v4
@@ -2092,6 +1868,9 @@ jobs:
     # pre-build steps alone have taken up to ~230 min. Revisit with a tighter
     # limit once a successful run gives a duration to size it from.
     timeout-minutes: 1080
+    outputs:
+      # 'true' only when every installer was signed and verified (IS-M11).
+      signed: ${{ steps.verify-signatures.outputs.signed }}
     env:
       AH_BUILD_CHANNEL: release
       AZURE_CODE_SIGNING_ENDPOINT: ${{ secrets.AZURE_CODE_SIGNING_ENDPOINT }}
@@ -2120,6 +1899,26 @@ jobs:
         with:
           submodules: recursive
           token: ${{ steps.submodule-token.outputs.token }}
+
+      # The signing gate (IS-M11; specs/Packaging.md, Code Signing), first,
+      # so a misconfigured release fails before a 12-hour build. A release
+      # tag with every signing secret signs, and must verify; a tag with only
+      # some of them fails, because it would publish unsigned installers. No
+      # secret at all is today's state (no certificate exists yet): the
+      # installers stay unsigned, with a warning, and are not published on
+      # channel 3. Dry runs sign exactly when AZURE_CODE_SIGNING_ENDPOINT is
+      # set, as before. Pinned by tests/windows-release-publishing-test.
+      - name: Decide Windows signing
+        id: signing-gate
+        shell: bash
+        env:
+          AH_RELEASE_TAG_RUN: ${{ startsWith(github.ref, 'refs/tags/v') && !inputs.dry_run && inputs.republish_tag == '' }}
+          AZURE_CODE_SIGNING_NAME: ${{ secrets.AZURE_CODE_SIGNING_NAME }}
+          AZURE_CERT_PROFILE_NAME: ${{ secrets.AZURE_CERT_PROFILE_NAME }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+        run: bash scripts/windows-signing-gate.sh
 
       # Pin the repro CLI release in BOTH places that install one. The pin
       # below is for the standalone installer; `setup-dev-env` runs a nested
@@ -2243,7 +2042,7 @@ jobs:
           & powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\assert-ah-webui-installed-windows.ps1
 
       - name: Sign Windows installers (Azure Artifact Signing)
-        if: ${{ env.AZURE_CODE_SIGNING_ENDPOINT != '' }}
+        if: ${{ steps.signing-gate.outputs.sign == 'true' }}
         shell: bash
         env:
           AZURE_CODE_SIGNING_NAME: ${{ secrets.AZURE_CODE_SIGNING_NAME }}
@@ -2256,6 +2055,15 @@ jobs:
       - name: Collect Windows artifacts
         run: |
           & powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\collect-windows-artifacts.ps1
+
+      # A release tag that signs publishes only installers whose signature
+      # is Valid and timestamped (W10); `signed` tells `publish` it may put
+      # the MSIs on channel 3.
+      - name: Verify the installers are signed and timestamped
+        id: verify-signatures
+        if: ${{ steps.signing-gate.outputs.required == 'true' }}
+        run: |
+          & powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\verify-windows-installer-signatures.ps1 -Directory dist
 
       - name: Upload Windows artifacts
         uses: actions/upload-artifact@v4
@@ -2271,7 +2079,9 @@ jobs:
   # to verify each package format works correctly:
   #   - .deb in Ubuntu 24.04: install, ah --version, ah webui, uninstall
   #   - .rpm in Fedora 40: install, ah --version, ah webui, uninstall
-  #   - AppImage in Ubuntu 24.04: run, ah --version, ah webui
+  #
+  # The Electron AppImage is checked by verify-electron-linux, and its runtime
+  # by `verify-release` in the Electron build jobs.
   #
   # These tests catch issues like missing dependencies, broken binaries, or
   # packaging errors before the release is published.
@@ -2305,7 +2115,7 @@ jobs:
       - name: Find package files
         id: find-packages
         run: |
-          # Find the .deb, .rpm, and AppImage files.
+          # Find the .deb and .rpm files.
           # Use agent-harbor-fs-* for .deb/.rpm: it is self-contained (no
           # inter-package dependencies) so it can be installed standalone.
           # The -cli package depends on -fs and would fail without it.
@@ -2320,16 +2130,13 @@ jobs:
           # package, which is the one this job verifies.
           DEB_FILE=$(find dist/ \( -name 'agent-harbor-fs_*.deb' -o -name 'agent-harbor-fs-*.deb' \) -not -name '*-nix[_-]*' -type f | sort | head -1)
           RPM_FILE=$(find dist/ \( -name 'agent-harbor-fs-*.rpm' -o -name 'agent-harbor-fs_*.rpm' \) -not -name '*-nix[_-]*' -type f | sort | head -1)
-          APPIMAGE_FILE=$(find dist/ \( -name '*.AppImage' -o -name '*.appimage' \) -type f | sort | head -1)
 
           echo "deb_file=${DEB_FILE}" >> $GITHUB_OUTPUT
           echo "rpm_file=${RPM_FILE}" >> $GITHUB_OUTPUT
-          echo "appimage_file=${APPIMAGE_FILE}" >> $GITHUB_OUTPUT
 
           echo "Found packages:"
           echo "  DEB: ${DEB_FILE:-not found}"
           echo "  RPM: ${RPM_FILE:-not found}"
-          echo "  AppImage: ${APPIMAGE_FILE:-not found}"
 
           if [[ -z "${DEB_FILE}" ]]; then
             echo "Error: agent-harbor-fs .deb package not found in dist/" >&2
@@ -2339,19 +2146,12 @@ jobs:
             echo "Error: agent-harbor-fs .rpm package not found in dist/" >&2
             exit 1
           fi
-          if [[ -z "${APPIMAGE_FILE}" ]]; then
-            echo "Error: AppImage not found in dist/" >&2
-            exit 1
-          fi
 
       - name: Verify .deb package (Ubuntu 24.04)
         run: ./scripts/verify-deb-install.sh "${{ steps.find-packages.outputs.deb_file }}"
 
       - name: Verify .rpm package (Fedora 40)
         run: ./scripts/verify-rpm-install.sh "${{ steps.find-packages.outputs.rpm_file }}"
-
-      - name: Verify AppImage (Ubuntu 24.04)
-        run: ./scripts/verify-appimage.sh "${{ steps.find-packages.outputs.appimage_file }}"
 
   # --------------------------------------------------------------------------
   # Build and Upload APT/YUM Repositories
@@ -2370,15 +2170,17 @@ jobs:
     name: Build and upload package repositories
     needs:
       [build-linux, build-electron-linux-x64, build-electron-linux-arm64, verify-electron-linux]
-    # The arm64 Electron packages are best-effort (see the publish job): build
-    # the repositories from whatever architectures built. With
-    # `republish_tag` every build job is skipped and the packages come
-    # from the release's own files instead.
+    # The repositories carry both architectures' Electron packages, so both
+    # are required, like the publish job's Linux arm64 builds: a failed arm64
+    # job must not leave x64-only repositories behind a release that never
+    # publishes. With `republish_tag` every build job is skipped and the
+    # packages come from the release's own files instead.
     if: >-
       ${{ always() && !inputs.dry_run
       && (inputs.republish_tag != ''
       || (needs.build-linux.result == 'success'
       && needs.build-electron-linux-x64.result == 'success'
+      && needs.build-electron-linux-arm64.result == 'success'
       && needs.verify-electron-linux.result == 'success')) }}
     runs-on: [self-hosted, linux, x64]
     # Read-only: the job only downloads artifacts or, on a republish, the
@@ -2451,7 +2253,7 @@ jobs:
           path: dist/packages/
 
       - name: Download Electron Linux arm64 packages
-        if: inputs.republish_tag == '' && needs.build-electron-linux-arm64.result == 'success'
+        if: inputs.republish_tag == ''
         uses: actions/download-artifact@v4
         with:
           name: electron-linux-arm64
@@ -2548,6 +2350,23 @@ jobs:
 
       - name: Verify YUM repository installation
         run: ./scripts/verify-yum-repo.sh --skip-gui dist/yum-repo
+
+      # Install from the Arch and Alpine repositories as a user would, and run
+      # `ah --version` and `oq --version` from the installed package
+      # (specs/Packaging.md, PKG-AREQ1, channels 6 and 7): agent-harbor, the
+      # one Agent Harbor package, which pulls agent-harbor-fs and
+      # agent-harbor-ai-tools from the repository (BPP-M2p). On Arch its
+      # desktop stack is hard (nFPM writes no optdepends); the .apk declares
+      # none.
+      - name: Verify Arch Linux repository installation
+        # Unsigned until issues/2026-11-12-the-arch-and-alpine-repositories-are-unsigned-x86-64-only-and-their-documented-key-urls-answer-404.org
+        # is fixed (IS-M4): with no gpg-key.asc the script sets SigLevel = Never.
+        run: ./scripts/verify-arch-repo.sh --skip-gui --package agent-harbor dist/arch-repo
+
+      - name: Verify Alpine APK repository installation
+        # Unsigned until issues/2026-11-12-the-arch-and-alpine-repositories-are-unsigned-x86-64-only-and-their-documented-key-urls-answer-404.org
+        # is fixed (IS-M4): with no keys/agent-harbor.rsa.pub the script uses --allow-untrusted.
+        run: ./scripts/verify-alpine-repo.sh --skip-gui --package agent-harbor dist/apk-repo
 
       - name: Verify APT repository structure
         run: |
@@ -2696,43 +2515,43 @@ jobs:
     name: Generate install script
     needs: release-ref-check
     runs-on: [self-hosted, linux, x64]
-    timeout-minutes: 120
+    # The bundler (scripts/bundle-install-script.sh) is bash, sed and grep over
+    # install/: it evaluates nothing (IS-M2: no Nix store paths), so this job
+    # needs no Nix, no submodules and no store reclamation.
+    timeout-minutes: 10
 
     steps:
-      - name: Generate token for internal submodules
-        id: submodule-token
-        uses: actions/create-github-app-token@v1
-        with:
-          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
-          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
-          owner: agent-harbor
-
       - uses: actions/checkout@v5
-        with:
-          submodules: recursive
-          token: ${{ steps.submodule-token.outputs.token }}
 
-      - name: Setup Nix
-        uses: metacraft-labs/devops-modules/.github/setup-nix@dev
-        with:
-          attic-token: ${{ secrets.ATTIC_PULL_TOKEN }}
-          trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
-          substituters: ${{ vars.ATTIC_SUBSTITUTER }}
-          devshell: default
-
-      - name: Reclaim runner disk space
+      # The Windows install script goes live at /windows only once a signed
+      # Windows release is on channel 3 and the script knows the publisher's
+      # identity EKU (specs/Packaging.md, Windows Install Script; IS-M11).
+      # Until then /windows would answer with the script's own refusal, so
+      # the bundle is made --without-windows and production keeps serving
+      # what it serves today. Previews (nix-ci.yml) always carry it.
+      - name: Decide whether /windows goes live
+        id: windows-route
         run: |
-          echo "=== Disk space before reclamation ==="
-          df -h / /nix 2>/dev/null || df -h . || true
-          scripts/ci-reclaim-nix-store.sh --min-free-gib 60 --generations-older-than 6h
-          just sweep-cargo-target --max-age-hours=0 --orphans 2>/dev/null || true
-          echo "=== Disk space after reclamation ==="
-          df -h / /nix 2>/dev/null || df -h . || true
+          live=false
+          if curl -fsS -o /dev/null -I https://downloads.agent-harbor.com/windows/latest/SHA256SUMS \
+            && grep -Eq "^ *[$]AhPublisherIdentityEku = '[0-9]+(\.[0-9]+)+'$" install/install.ps1; then
+            live=true
+          else
+            echo "::warning::/windows is not deployed: no signed Windows release on downloads.agent-harbor.com/windows/latest/, or install/install.ps1 has no publisher identity EKU yet."
+          fi
+          echo "live=${live}" >>"$GITHUB_OUTPUT"
 
-      - name: Generate install script with embedded store paths
+      - name: Generate install script
+        env:
+          WINDOWS_LIVE: ${{ steps.windows-route.outputs.live }}
         run: |
           mkdir -p dist
-          just generate-install-script dist
+          if [[ "$WINDOWS_LIVE" == true ]]; then
+            # pwsh checks that install.ps1 parses; the flake's own nixpkgs.
+            AH_BUNDLE_REQUIRE_PWSH=1 nix shell --inputs-from . nixpkgs#powershell -c scripts/bundle-install-script.sh dist
+          else
+            scripts/bundle-install-script.sh --without-windows dist
+          fi
           # Cloudflare Pages serves index.html at root (https://install.agent-harbor.com)
           # while install.sh serves direct script downloads (https://install.agent-harbor.com/install.sh).
           cp dist/install.sh dist/index.html
@@ -2742,7 +2561,10 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: install-script
-          path: dist/install.sh
+          path: |
+            dist/install.sh
+            dist/install.ps1
+          if-no-files-found: error
           retention-days: 7
 
       - name: Deploy install script to Cloudflare Pages (install.agent-harbor.com)
@@ -2769,6 +2591,12 @@ jobs:
             -H "Content-Type: application/json" \
             --data '{"hosts":["install.agent-harbor.com"]}' || true
 
+      - name: Check that /windows serves the PowerShell install script
+        if: ${{ !inputs.dry_run && steps.windows-route.outputs.live == 'true' }}
+        run: |
+          nix shell --inputs-from . nixpkgs#python3 nixpkgs#powershell -c \
+            python3 -I tests/install_script_windows_served_test.py --base-url https://install.agent-harbor.com --dist dist
+
   # --------------------------------------------------------------------------
   # Publish GitHub Release
   #
@@ -2785,8 +2613,6 @@ jobs:
         build-electron-linux-x64,
         build-electron-linux-arm64,
         verify-electron-linux,
-        build-docker-amd64,
-        build-docker-arm64,
         build-macos,
         build-windows-x64,
         build-windows-arm64,
@@ -2800,24 +2626,27 @@ jobs:
     # anyway, because every build job is skipped; this makes it explicit.)
     #
     # Use always() so this job evaluates its explicit success checks regardless of
-    # individual job conclusions. Linux x64, macOS (incl. its Homebrew staging)
-    # and Windows x64 are required.
+    # individual job conclusions. Linux x64 and arm64 (the aarch64 portable
+    # tarball and the arm64 Electron packages), macOS (incl. its Homebrew
+    # staging) and Windows x64 are required.
     #
-    # The arm64 builds (Linux portable, Electron, Docker; Windows) are
-    # best-effort: every Linux arm64 job fails in Yarn's fetch step during the
-    # WebUI build, silently and within seconds (the 0.6.1 run and the 0.6.2 dry
-    # run 37703648951 alike), and arm64 runners come only from m3's legacy pool.
-    # Their artifacts are published when they build and simply absent when they
-    # do not. Restore them to the required set once
-    # issues/2026-10-08-linux-arm64-release-builds-fail-in-yarns-fetch-step.org
-    # is fixed.
+    # The Linux arm64 builds were best-effort from 0.6.1 until release dry run
+    # 44977765846 (2026-11-22) passed both: every Linux arm64 job had died in
+    # Yarn's fetch step, OOM-killed on m3's 4 GiB guests
+    # (issues/2026-10-08-linux-arm64-release-builds-fail-in-yarns-fetch-step.org).
+    # Windows arm64 is still best-effort: its artifacts are published when it
+    # builds and simply absent when it does not, because it has no aarch64
+    # Rust standard library
+    # (issues/2026-11-22-the-windows-arm64-release-job-has-no-aarch64-rust-standard-library.org).
     if: >-
       always()
       && !inputs.dry_run
       && inputs.republish_tag == ''
       && startsWith(github.ref, 'refs/tags/v')
       && needs.build-linux.result == 'success'
+      && needs.build-portable-linux-aarch64.result == 'success'
       && needs.build-electron-linux-x64.result == 'success'
+      && needs.build-electron-linux-arm64.result == 'success'
       && needs.build-and-upload-repos.result == 'success'
       && needs.build-macos.result == 'success'
       && needs.stage-homebrew-tap-release-assets.result == 'success'
@@ -2843,7 +2672,6 @@ jobs:
           path: dist/
 
       - name: Download Electron Linux arm64 artifacts
-        if: needs.build-electron-linux-arm64.result == 'success'
         uses: actions/download-artifact@v4
         with:
           name: electron-linux-arm64
@@ -2870,6 +2698,18 @@ jobs:
           name: electron-windows-x64
           path: dist/
 
+      # Also apart from dist/, for channel 3, so that only the x64 job's
+      # signed output is published there. Before 2026-11-21 each Windows job
+      # built both architectures (issue 2026-11-12), so the arm64 job's
+      # artifact, downloaded into dist/ after this one, could carry an MSI of
+      # the same name as the x64 one.
+      - name: Download Windows x64 installers for channel 3
+        if: needs.build-windows-x64.outputs.signed == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: electron-windows-x64
+          path: dist-windows-x64/
+
       - name: Download Windows arm64 installers
         if: needs.build-windows-arm64.result == 'success'
         uses: actions/download-artifact@v4
@@ -2890,7 +2730,6 @@ jobs:
           path: dist/
 
       - name: Download portable Linux binaries (aarch64)
-        if: needs.build-portable-linux-aarch64.result == 'success'
         uses: actions/download-artifact@v4
         with:
           name: portable-linux-aarch64
@@ -2898,6 +2737,26 @@ jobs:
 
       - name: List release artifacts
         run: ls -la dist/
+
+      # GitHub refuses a release asset of 2 GiB or more
+      # (https://docs.github.com/en/repositories/releasing-projects-on-github/about-releases#storage-and-bandwidth-quotas).
+      # Until BPP-M2n this step moved such files out of dist/ and carried on.
+      # That hid the Nix-bundler `agent-harbor` .deb, .rpm and AppImage
+      # (2.2, 3.26 and 3.19 GB in v0.6.17) from every release, while the
+      # repositories exclude Nix-bundler packages (PKG-AREQ1), so no channel
+      # carried them. They are no longer built, and no asset now comes near
+      # the limit. An oversized asset fails the release here, before anything
+      # is published, instead of disappearing (specs/Packaging.md,
+      # "1. Nix Bundler Packages").
+      - name: Refuse oversized release assets
+        run: |
+          # -size +2147483647c: 2,147,483,648 bytes (2 GiB) or more.
+          oversized="$(find dist -maxdepth 1 -type f -size +2147483647c -printf '%s bytes  %f\n')"
+          if [[ -n "${oversized}" ]]; then
+            echo "::error::release assets of 2 GiB or more, which GitHub refuses; nothing was published:"
+            printf '%s\n' "${oversized}"
+            exit 1
+          fi
 
       # Track package sizes over time using github-action-benchmark
       - name: Collect package size metrics
@@ -2922,20 +2781,6 @@ jobs:
           fail-on-alert: false
           auto-push: true
           github-token: ${{ secrets.GITHUB_TOKEN }}
-
-      # GitHub release assets must be < 2 GiB. The Nix-bundler full-closure
-      # packages (versioned 1.0, carrying the whole /nix/store closure) can
-      # exceed that; they are distributed via the apt/yum repositories on R2
-      # instead. Move any oversized file out of dist/ so neither this release
-      # upload nor the public-repository mirror below fails on it.
-      - name: Exclude oversized assets from the GitHub release
-        run: |
-          mkdir -p dist-oversized
-          # -size +2147483647c matches files strictly larger than 2 GiB - 1 byte
-          # (i.e. >= 2147483648, GitHub's hard limit).
-          find dist -maxdepth 1 -type f -size +2147483647c -print -exec mv {} dist-oversized/ \;
-          echo "Release assets retained for the GitHub release:"
-          ls -la dist/ || true
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
@@ -3022,6 +2867,30 @@ jobs:
             --version "${GITHUB_REF_NAME#v}" \
             --artifact-dir dist
 
+      # Channel 3 for Windows (WQ1 (A), IS-M11): the signed x64 MSI, its
+      # SHA256SUMS computed here from that file, and windows/latest/SHA256SUMS
+      # last, which is what the Windows install script reads. Only signed and
+      # verified MSIs are published there (build-windows-x64 output `signed`).
+      # arm64 is not uploaded (no --include-arm64) until the arm64 job, the
+      # only one that builds the arm64 installers and their aarch64 binaries,
+      # completes on the Windows-ARM pool (issue 2026-11-12).
+      - name: Upload signed Windows MSIs to Cloudflare R2
+        if: needs.build-windows-x64.outputs.signed == 'true'
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: |
+          nix develop --accept-flake-config -c \
+            ./scripts/upload-windows-cloudflare.sh \
+            --version "${GITHUB_REF_NAME#v}" \
+            --artifact-dir dist-windows-x64
+
+      - name: Windows installers are unsigned, so channel 3 is not updated
+        if: needs.build-windows-x64.outputs.signed != 'true'
+        run: |
+          echo "::warning::The Windows installers of ${GITHUB_REF_NAME} are not signed, so they are not published on downloads.agent-harbor.com/windows/ and the Windows install script cannot install this release. See docs/contributors/how-to-add-windows-signing-secrets.md."
+
   # --------------------------------------------------------------------------
   # Nixpkgs fork package (PKG-AREQ1, channel 10 of specs/Packaging.md)
   #
@@ -3087,7 +2956,6 @@ jobs:
         build-and-upload-repos,
         stage-homebrew-tap-release-assets,
         generate-install-script,
-        create-docker-manifest,
         nixpkgs-package-bump,
       ]
     if: >-
@@ -3104,7 +2972,7 @@ jobs:
   #
   # When the workflow is triggered via workflow_dispatch with dry_run=true,
   # this job collects all built artifacts and prints a summary of what
-  # would be published, without actually creating releases or pushing images.
+  # would be published, without actually creating releases.
   # --------------------------------------------------------------------------
   dry-run-summary:
     name: Dry-run release summary
@@ -3114,8 +2982,6 @@ jobs:
         build-portable-linux-aarch64,
         build-electron-linux-x64,
         build-electron-linux-arm64,
-        build-docker-amd64,
-        build-docker-arm64,
         build-macos,
         build-windows-x64,
         build-windows-arm64,
@@ -3185,10 +3051,8 @@ jobs:
           echo "- [x] GitHub Release on \`${{ github.repository }}\` (private)" >> "$GITHUB_STEP_SUMMARY"
           if [[ "${ENABLE_PUBLIC}" == "true" ]]; then
             echo "- [x] GitHub Release on \`${PUBLIC_REPO}\` (public)" >> "$GITHUB_STEP_SUMMARY"
-            echo "- [x] Docker push to \`ghcr.io/${PUBLIC_REPO%%/*}/agent-harbor\`" >> "$GITHUB_STEP_SUMMARY"
           else
             echo "- [ ] GitHub Release on \`${PUBLIC_REPO}\` (public) -- DISABLED" >> "$GITHUB_STEP_SUMMARY"
-            echo "- [ ] Docker push to \`ghcr.io/${PUBLIC_REPO%%/*}/agent-harbor\` -- DISABLED" >> "$GITHUB_STEP_SUMMARY"
           fi
           echo "- [x] APT/YUM/Alpine/Arch repos on Cloudflare R2" >> "$GITHUB_STEP_SUMMARY"
           echo "- [x] Homebrew tap staging" >> "$GITHUB_STEP_SUMMARY"

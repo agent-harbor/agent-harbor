@@ -77,3 +77,16 @@
   The website's own download links, which used to point at this repository, were fixed and
   verified live on 2026-11-13 (resolved; see specs/Public/Packaging.md).
   Campaign milestones: public-release-channels PRC2.
+
+* The install script's hints (2026-11-19)
+
+  The installer's hints for unsupported hosts used to send users here
+  (=git clone https://github.com/agent-harbor/agent-harbor-public=, in the
+  Nix route's "No store path available for this platform" error). At
+  agent-harbor d9b57eca664 they no longer do. =print_unsupported_routes=
+  (c04e819ff2f) names the portable tarball, the ghcr image and the NixOS
+  module, and 172e79376fc deleted the Nix route with that error. The served v0.6.17 bundle still prints
+  the =git clone= line until the next release. See
+  =2026-11-19-the-installers-hints-for-unsupported-systems-name-repositories-users-cannot-reach.org=
+  (resolved). This issue's own question, whether the repository should be
+  public, is unchanged.

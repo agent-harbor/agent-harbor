@@ -57,3 +57,16 @@
     Implementation Status line, which mark the chroot approach ☐.
   - issues/2026-11-13-a-sandboxed-agent-can-read-the-remote-server-api-keys-ah-stores-beside-the-user-config.org
     (the "Logs" item MACSB-AREQ3 settled).
+
+* Operator direction (2026-11-20)
+
+  Relayed by the campaign manager on 2026-11-20: the operator says the
+  chroot approach's root should be the whole-filesystem overlay, not a
+  staging root that holds only selected paths. Under that design the
+  host's =~/Library/Logs= is part of the chroot's view, and MACSB-AREQ3
+  holds for approach 1 as it does for approach 2. This issue is therefore
+  not to be closed by scoping MACSB-AREQ3 to =ah <agent>= and approach 2
+  ("by design"); it is resolved by making the chroot root the
+  whole-filesystem overlay.
+
+  Decided 2026-11-21: MACSB-AREQ4 in specs/Sandboxing/Local-Sandboxing-on-macOS.md.

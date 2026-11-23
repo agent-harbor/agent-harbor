@@ -1,0 +1,60 @@
+#+TITLE: Session subsets launch through a launcher of their own (launch_first_command) instead of the shared launch composition
+
+* Issue
+  :PROPERTIES:
+  :status: open (fix proposed for WA3c, which awaits operator approval; filing and fixing approved by Zahary Karadjov, 2026-11-20, G1)
+  :recorded: 2026-11-20
+  :observed_in: agent-harbor =agents= @ =27357b347cf= (code reading; nothing built or run)
+  :area: =crates/ah-session-view/src/view.rs= (=PublishedSessionView::sandbox_config=, =launch_first_command=, =SessionViewStore::prepare_and_launch=)
+  :END:
+
+* Observed
+
+  "Session subset" is the name the operator approved on 2026-11-20 (T1(b))
+  for what the code still calls a session view (=ah-session-view=).
+
+  WA3 gave a published subset its own launcher. =sandbox_config= builds a
+  =sandbox-core= configuration, =launch_first_command= starts the first
+  sandboxed command (=crates/ah-session-view/src/view.rs:222-251=), and
+  =prepare_and_launch= (=:558=) chains them. All three are
+  =#[cfg(target_os = "linux")]=. Only tests call them
+  (=crates/ah-session-view/tests/=, =ah-git-materializer/tests/nsp3_*=,
+  =nsp4_*=, =ah-rest-server/tests/nsp3_named_starting_point_maintenance_e2e.rs=).
+  The milestone notes that no REST or CLI path launches a subset yet
+  (=milestones/2026-11-13-Named-Starting-Points.milestones.org:320=).
+  Consequences:
+  - no subset can be launched on macOS or Windows;
+  - an interpose subset cannot be launched at all, because the launcher binds
+    nothing;
+  - the hidden paths reach only this launcher, not =ah sandbox= or
+    =ah <agent>=.
+
+* Expected
+
+  Launching is the composition every path uses: =ah branch exec <branch> --
+  ah <agent>= / =ah sandbox= (=specs/Composable-Branch-Agent-Workflow.md:196-198=;
+  =specs/CLI/snapshot.md:124-166=). The subset's hidden paths are handed to
+  that sandbox (=specs/Workspace-Repositories.md:750-763=, step 4). Session
+  subsets have no launcher of their own (C1 amendment, pending).
+
+* Fix plan (test first)
+
+  1. Port =e2e_wa3_hosted_selection_hides_every_copy= and the NSP3/NSP4 e2e
+     tests to launch through =ah branch exec <branch> -- ah sandbox
+     --blacklist <hidden path>… -- <cmd>= (and the executor's launch for
+     hosted placement), on Linux, macOS and Windows. They are red on macOS
+     and Windows today; there is no launcher there.
+  2. Remove =sandbox_config=, =launch_first_command=, =prepare_and_launch=
+     and the =sandbox-core= dependency.
+  3. Linux depends on
+     =issues/2026-11-16-ah-sandbox-on-linux-does-not-enforce-the-path-classes-sandbox-path-classes-tests.org=
+     being fixed. Until it is, =ah sandbox= on Linux does not hide the parked
+     directory, and the ported Linux test stays red.
+
+* Related
+
+  - =milestones/2026-10-06-Workspace-and-Execution-Profiles.milestones.org= (WA3c proposed)
+  - =issues/2026-11-20-session-views-select-only-zfs-and-never-agentharborfs-or-btrfs.org=
+    (its open question on how =launch_first_command= would enter an
+    AgentHarborFS branch)
+  - =milestones/2026-11-13-Named-Starting-Points.milestones.org= (NSP5 launches through it)

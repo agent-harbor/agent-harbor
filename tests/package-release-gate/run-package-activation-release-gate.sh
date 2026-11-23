@@ -76,12 +76,11 @@ REQUIRED = [
     ("rpm-native-linux", "rpm", "rpm-native-package-gate", "container"),
     ("apk-native-linux", "apk", "apk-native-package-gate", "container"),
     ("pacman-native-linux", "pacman", "pacman-native-package-gate", "container"),
-    ("linux-portable-tarball-appimage", "portable-appimage", "linux-portable-appimage-gate", "container"),
+    ("linux-portable-tarball", "portable", "linux-portable-gate", "container"),
     ("homebrew", "homebrew", "homebrew-activation-gate", "disposable-host"),
     ("macos-app-bundle-dmg-cask", "macos-dmg-cask", "macos-app-bundle-cask-gate", "disposable-host"),
     ("windows-nsis", "windows-nsis", "windows-nsis-activation-gate", "vm"),
     ("windows-msi", "windows-msi", "windows-msi-activation-gate", "vm"),
-    ("docker-rolling-replacement", "docker-image", "docker-rolling-replacement-gate", "container"),
 ]
 
 
@@ -121,16 +120,6 @@ def base_summary(family: str, channel: str, producer: str, environment_kind: str
             "cleanup": "passed",
         },
     }
-    if family == "docker-rolling-replacement":
-        summary["coverage"] = {"cleanup": "passed"}
-        summary["boundary"] = {
-            "type": "rolling-replacement",
-            "status": "passed",
-            "in_place_hot_upgrade": False,
-            "documented_boundary": True,
-            "new_container_healthy": True,
-            "old_container_drained": True,
-        }
     return summary
 
 
@@ -216,8 +205,7 @@ linux_families = {
     "rpm-native-linux",
     "apk-native-linux",
     "pacman-native-linux",
-    "linux-portable-tarball-appimage",
-    "docker-rolling-replacement",
+    "linux-portable-tarball",
 }
 case("release-linux-only", [item for item in good_summaries() if item["family"] in linux_families], False)
 
@@ -277,17 +265,17 @@ case(
     ["coverage.post_takeover_rollback must be passed"],
 )
 
-docker_in_place = good_summaries()
-docker = docker_in_place[-1]
-docker["boundary"] = {
-    "type": "in-place-hot-upgrade",
-    "status": "passed",
-    "in_place_hot_upgrade": True,
-    "documented_boundary": False,
-    "new_container_healthy": True,
-    "old_container_drained": True,
-}
-case("release-docker-in-place", docker_in_place, False)
+# The end-user Docker image is discontinued (specs/Packaging.md, "Discontinued:
+# the Docker image"; approved by Zahary Karadjov, 2026-11-21), so it is no
+# release family: evidence for it is unexpected, and a bundle carrying it fails.
+retired_docker = good_summaries()
+retired_docker.append(base_summary("docker-rolling-replacement", "docker-image", "docker-rolling-replacement-gate", "container"))
+case(
+    "release-retired-docker-family",
+    retired_docker,
+    False,
+    ["unexpected package family/channel evidence docker-rolling-replacement/docker-image"],
+)
 
 write_json(
     self_test_summary,
@@ -327,7 +315,6 @@ class RequiredFamily:
     channel: str
     display: str
     producer: str
-    docker_boundary: bool = False
 
 
 REQUIRED = [
@@ -338,12 +325,11 @@ REQUIRED = [
     RequiredFamily("rpm-native-linux", "rpm", "RPM native Linux", "rpm-native-package-gate"),
     RequiredFamily("apk-native-linux", "apk", "APK native Linux", "apk-native-package-gate"),
     RequiredFamily("pacman-native-linux", "pacman", "Pacman native Linux", "pacman-native-package-gate"),
-    RequiredFamily("linux-portable-tarball-appimage", "portable-appimage", "Linux portable tarball/AppImage", "linux-portable-appimage-gate"),
+    RequiredFamily("linux-portable-tarball", "portable", "Linux portable tarball", "linux-portable-gate"),
     RequiredFamily("homebrew", "homebrew", "Homebrew", "homebrew-activation-gate"),
     RequiredFamily("macos-app-bundle-dmg-cask", "macos-dmg-cask", "macOS app bundle/DMG or cask", "macos-app-bundle-cask-gate"),
     RequiredFamily("windows-nsis", "windows-nsis", "Windows NSIS", "windows-nsis-activation-gate"),
     RequiredFamily("windows-msi", "windows-msi", "Windows MSI", "windows-msi-activation-gate"),
-    RequiredFamily("docker-rolling-replacement", "docker-image", "Docker rolling replacement", "docker-rolling-replacement-gate", True),
 ]
 REQUIRED_BY_KEY = {(item.family, item.channel): item for item in REQUIRED}
 
@@ -443,29 +429,6 @@ def validate_standard_coverage(payload: dict[str, Any]) -> list[str]:
     return failures
 
 
-def validate_docker_boundary(payload: dict[str, Any]) -> list[str]:
-    source = payload.get("_source_path", "<unknown>")
-    failures: list[str] = []
-    coverage = payload.get("coverage")
-    if not isinstance(coverage, dict) or coverage.get("cleanup") != "passed":
-        failures.append(f"{source}: Docker coverage.cleanup must be passed")
-    boundary = payload.get("boundary")
-    if not isinstance(boundary, dict):
-        return failures + [f"{source}: Docker boundary proof must be an object"]
-    checks = {
-        "type": "rolling-replacement",
-        "status": "passed",
-        "in_place_hot_upgrade": False,
-        "documented_boundary": True,
-        "new_container_healthy": True,
-        "old_container_drained": True,
-    }
-    for key, expected in checks.items():
-        if boundary.get(key) != expected:
-            failures.append(f"{source}: boundary.{key} must be {expected!r}")
-    return failures
-
-
 def main() -> int:
     parser = argparse.ArgumentParser(description="Validate package activation release-gate evidence summaries.")
     parser.add_argument("--mode", choices=["release"], default="release")
@@ -507,10 +470,7 @@ def main() -> int:
             item_failures.append(f"missing evidence for {required.display} ({required.family}/{required.channel})")
         else:
             item_failures.extend(validate_common(payload, required, now, max_age))
-            if required.docker_boundary:
-                item_failures.extend(validate_docker_boundary(payload))
-            else:
-                item_failures.extend(validate_standard_coverage(payload))
+            item_failures.extend(validate_standard_coverage(payload))
         failures.extend(item_failures)
         family_results.append(
             {

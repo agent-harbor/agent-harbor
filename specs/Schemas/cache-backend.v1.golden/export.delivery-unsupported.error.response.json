@@ -1,0 +1,8 @@
+{
+  "protocol_version": 1,
+  "operation": "export",
+  "error": {
+    "code": "delivery-unsupported",
+    "message": "the ah-whole-workspace backend cannot write a delivery bundle for a target without images"
+  }
+}
