@@ -4854,6 +4854,11 @@ test-release-shell-tools:
 test-collect-windows-artifacts:
     @"{{root-dir}}/tests/collect-windows-artifacts-test"
 
+# Validate that the MSI's msiProjectCreated hook adds the CLI directory to the
+# user Path and keeps the WinFsp check (IS-M11, WQ8). Needs node (dev shell).
+test-msi-user-path-hook:
+    @python3 "{{root-dir}}/tests/msi_user_path_hook_test.py"
+
 # Validate that collecting the Electron Linux packages takes exactly each
 # architecture's AppImage, deb and rpm (electron-builder's x64 AppImage name
 # carries no architecture), and that the release verify job requires them.

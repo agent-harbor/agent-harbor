@@ -3102,6 +3102,14 @@ The script is an implementation of this specification—when this spec changes, 
 | Windows 10 22H2 or later, Windows 11, Windows Server 2022 or later, on x64, or on arm64 once arm64 is released                           | [Windows Install Script](#windows-install-script): the signed MSI from channel 3                                         |
 | Linux on another architecture, an unsupported distribution, an Intel Mac, an older Windows or Windows on arm64 (until arm64 is released) | Stops before any change and prints the routes that exist ([Native Installation Flow](#native-installation-flow), step 1) |
 
+The POSIX script run on Windows, under Git Bash, MSYS2 or Cygwin (`uname -s`
+`MINGW*`, `MSYS*` or `CYGWIN*`), installs nothing: before any change, and
+before it looks for bash, it stops with exit status 1 and prints
+`On Windows, run in PowerShell: irm https://install.agent-harbor.com/windows | iex`.
+
+<!-- IS-M11, the draft's Hosting item 6 (bpp-is-m11-powershell-installer-spec-draft.md
+§3), with Cygwin added. -->
+
 **Options:**
 
 ```bash
@@ -3571,6 +3579,15 @@ the same whatever the response's decoding.
      script, and a valid, timestamped Authenticode signature whose subject `O=`
      is WinFsp's publisher (`NAVIMATICS LLC`), pinned in the script too. A
      download that fails either check stops with exit status 1, as in step 6.
+     So does a download that cannot be fetched at all (GitHub unreachable, or
+     an HTTP error, after the retries of step 3): nothing has been installed
+     yet, and an Agent Harbor without its driver is not the installation the
+     user asked for. The message names the URL and the reason, and
+     <https://winfsp.dev/> for a manual install.
+     <!-- R3 (a), Approved by Zahary Karadjov, 2026-11-23
+     (bpp-is-m11-review-question.md): exit 1, over the draft's warn and
+     continue. Declining, and a failed or declined elevated install, still
+     warn and continue (below). -->
    - It runs `msiexec /i <winfsp.msi> /qn /norestart /l*v <log>` through
      `Start-Process -Verb RunAs -Wait`, which is the one UAC prompt. If the
      prompt is declined or the install fails, the script warns and continues.
@@ -3587,6 +3604,8 @@ the same whatever the response's decoding.
    runs as `SYSTEM` and reads the package from there. Before
    that, check for 2 GB free on that drive and on the drive of
    `%LOCALAPPDATA%`. Then:
+   <!-- R5, Approved by Zahary Karadjov, 2026-11-23: SYSTEM and Administrators
+   in the ACL (an owner-only ACL would likely make msiexec fail with 2203). -->
    - **SHA-256.** `Get-FileHash -Algorithm SHA256` must equal the line from
      step 3. A mismatch stops with exit status 1: "The download does not match
      its published checksum. Nothing was installed." The file is deleted.
@@ -3680,6 +3699,8 @@ Production (`release.yml` `generate-install-script`) carries it only once
 is set; until then it bundles `--without-windows`, because `/windows` would
 only answer with the script's own refusal.
 
+<!-- R4, Approved by Zahary Karadjov, 2026-11-23: this Hosting paragraph. -->
+
 **Exit status:** `0` installed, upgraded, already current, or left as it was
 on request (including `-DryRun`); `1` failed, unsupported, or refused
 verification; `2` an unknown argument or an invalid `-Version`.
@@ -3715,6 +3736,7 @@ This prevents redundant daemon installation and FSKit activation prompts for ins
 - An installed command fails verification
 - Cannot create /Applications directory (macOS)
 - Windows: a download whose SHA-256 differs from `SHA256SUMS`, or whose Authenticode signature is not valid, timestamped and Agent Harbor's
+- Windows: the WinFsp download cannot be fetched, or fails its SHA-256 or signature check (exit status 1 before anything is installed)
 - Windows: Constrained Language Mode, `SYSTEM`, a per-machine or newer installation, `msiexec` failing
 
 **Non-critical errors** (warn and continue):
@@ -3722,7 +3744,7 @@ This prevents redundant daemon installation and FSKit activation prompts for ins
 - Daemon installation fails → User can install manually later
 - tmux installation fails → User can install manually
 - GUI launch fails → Print manual launch instructions
-- Windows: WinFsp declined or its installation fails → warned, with the URL, in the completion message
+- Windows: WinFsp declined, its UAC prompt declined, or its `msiexec` fails → warned, with the URL, in the completion message
 
 **Idempotency:**
 
@@ -3998,9 +4020,13 @@ switches on with the secrets: the first step of each Windows release job
   or the job fails.
 - A release tag with only some of them fails at once, instead of skipping
   signing.
+  <!-- R1, Approved by Zahary Karadjov, 2026-11-23. -->
 - A release tag with none builds unsigned installers, with a warning, and does
   not publish them on channel 3. This is the state until the certificate
   exists.
+  <!-- R2, Approved by Zahary Karadjov, 2026-11-23: warn and publish nothing,
+  instead of W10's "fails when the endpoint is unset", per the operator's
+  "have everything else prepared". -->
 - Dry runs and other dispatches sign exactly when `AZURE_CODE_SIGNING_ENDPOINT`
   is set, as before.
 
@@ -4033,6 +4059,17 @@ Both installers install the one Agent Harbor package: the Electron app with the 
 core in `resources\cli\` (`ah.exe`, `oq.exe`, `ah-background.exe`, …). There is no
 CLI-only Windows installer (PKG-AREQ10).
 
+The MSI appends that `resources\cli\` directory to the user's `Path`
+(`HKCU\Environment`), so `ah` runs in a new terminal, and its uninstall removes
+the entry. The `msiProjectCreated` hook `build-resources/msiWinFsp.cjs` adds it
+to the generated WiX project as a component of the product feature, with an
+`<Environment>` element (`System="no"`, `Part="last"`, `Permanent="no"`) and an
+`HKCU` key path. The NSIS installer does not change `Path`.
+
+<!-- WQ8, Approved by Zahary Karadjov, 2026-11-21: "the MSI doesn't put ah on
+PATH. Fix that in the MSI"; until it is on PATH, the install script's
+completion message prints the full path. -->
+
 Auto-updates use electron-builder's GitHub provider (configured in the
 top-level `publish:` block). The same release asset stream serves macOS,
 Linux AppImage, and Windows NSIS/MSI. Auto-update completion must activate the
@@ -4045,7 +4082,7 @@ force-close active runner processes.
 | ------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
 | `electron-app/electron-builder.yml` (`win:`/`nsis:`/`msi:`)                     | Windows packaging config — NSIS + MSI targets, extraResources                                                                             |
 | `electron-app/build-resources/installer.nsh`                                    | NSIS include script — WinFsp prerequisite check                                                                                           |
-| `electron-app/build-resources/msiWinFsp.cjs`                                    | MSI `msiProjectCreated` hook — injects the WinFsp check into the WiX project                                                              |
+| `electron-app/build-resources/msiWinFsp.cjs`                                    | MSI `msiProjectCreated` hook — injects the WinFsp check and the user `Path` entry into the WiX project                                    |
 | `electron-app/build-resources/customSign.cjs`                                   | Production code-signing hook (Azure Artifact Signing)                                                                                     |
 | `scripts/sign-windows-local.sh`                                                 | Local build + sign + verify pipeline                                                                                                      |
 | `crates/ah-sandbox-windows-e2e-tests/tests/windows_packaging_contract_tests.rs` | Locked-in spec contract — installer payload, NSIS/MSI prerequisite checks, voice assets, sign hook, publish                               |

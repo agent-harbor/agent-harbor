@@ -216,6 +216,9 @@ jobs:
       - name: Verify Windows installer collection needs only pwsh
         run: just test-collect-windows-artifacts
 
+      - name: Verify the MSI puts the CLI on the user Path
+        run: just test-msi-user-path-hook
+
       - name: Verify Electron Linux collection takes each architecture's AppImage
         run: just test-collect-electron-artifacts
 
