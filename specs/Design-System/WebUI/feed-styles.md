@@ -1,4 +1,4 @@
-<!-- cspell:words AREQ AREQs coalesced deuteranopia protanopia tritanopia achromatopsia monogram OKLCH oklch signifiers Eveything baloons indicatd execued mimicing -->
+<!-- cspell:words implemened AREQ AREQs coalesced deuteranopia protanopia tritanopia achromatopsia monogram OKLCH oklch signifiers Eveything baloons indicatd execued mimicing -->
 
 # The central column's alternative feed styles — design proposals
 
@@ -279,6 +279,58 @@ _Check:_ line says.
   composite. Reviewers rate the whole page with the chat style against
   this document and [activity-feed.md](activity-feed.md), visual appeal
   explicitly; target ≥ 8, at most three iterations.
+
+### R4.10 The operator's second review of round 4 (2026-11-23)
+
+"I don't need the links to RAW LLM so prominently in the UI. They can be
+available on a right click menu or something like this. The latest design
+lost the timestamps on mouse over for all events. it also wastes a lot of
+space on the right hand side to leave placeholders for the time stamps.
+The previous design was much more clever about this. The pipelines are
+still not implemented quite like the older design that is described in
+the specs (which was implemened back few months ago - you found it at
+some point in this session, remember?)"
+
+These amend FST-B-12, FST-B-13 and FST-B-20..22:
+
+- **FST-B-27 Open in RAW LLM lives in the context menu only.** No hover
+  or focus button for it. The entry's context menu (right click, the
+  context-menu key or Shift+F10 on a focused entry, FEED-47) offers
+  "Open in RAW LLM" with the jump of FST-B-12.
+  _Check:_ no `[data-fd-raw-llm]` button is visible on hover or focus;
+  the context menu lists it and activating it switches the view.
+- **FST-B-28 Times on hover and focus, taking no space.** Every entry
+  shows its time on hover and keyboard focus (FST-22), the newest entry's
+  time always (FST-21). No column or slot is reserved for times: the
+  avatar column (FST-B-13) is the only right-hand reserve, and the text
+  column runs up to it. The time appears as an overlay in the entry's
+  header control area (the TUI PRD's Control Box: copy │ expand │
+  `HH:MM`, shown on hover), over the header line's own empty right end or
+  on an opaque chip that covers no text the reader needs; revealing it
+  reflows nothing (0 px shift, FST-B-24). Round 3's mechanism (time and
+  mark at the prose edge, commit c5299e802c) is the model.
+  _Check:_ in the multi-author story the gap between the text column's
+  right edge and the avatar column is ≤ 12 px; hovering any earlier
+  entry shows its time; text boxes are identical before and during hover.
+- **FST-B-29 Pipelines exactly as production and the TUI PRD.** The chat
+  style reuses production's command rendering (`RanCard`'s
+  `PipelineCommandDisplay`, Agent-Activity-TUI-PRD "Unified Command
+  Display") rather than its own: the command is shown exactly once, with
+  no stage list, badge or exit-code line at rest; each command name in
+  its status colour (success, failure, skipped muted, running accent with
+  a pulse); byte counts inline between doubled pipes `cmd1 |1.2K| cmd2`,
+  their tooltip giving bytes, tokens and lines; a stop button ■ for a
+  running command; multi-line pipelines. Clicking a command name expands
+  that command's details (FST-B-21). Clicking a byte counter opens the
+  **Output Inspection Modal** on that pipe's bytes (as the TUI PRD says):
+  text with syntax highlighting and stderr gutter, or binary as a hex
+  viewer with an ASCII column (FST-B-22's formats, now in the modal
+  instead of inline). Production's `OutputInspectionModal` read its open
+  state once, so RanCard's Inspect never opened it; that is fixed in the
+  shared component with a test.
+  _Check:_ the `pipeline` capture matches production's RanCard line for
+  the same command; clicking a counter opens the modal (`binary`
+  capture: hex + ASCII); the modal test opens and closes it by prop.
 
 ## 0. Round 3: the operator's review of round 2 (2026-11-21)
 
