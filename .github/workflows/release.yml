@@ -1203,6 +1203,10 @@ jobs:
           # does not carry entitlements into nested bundles, so it gets its own
           # (audio input for hold-to-talk) the same way; without them the
           # hardened runtime denies it the microphone.
+          # The bundled Claude Code (claude-code-acp-runtime/claude) loses
+          # Anthropic's signature here, so it is given the entitlements that
+          # signature carried (entitlements.mac.claude-code.plist); without the
+          # JIT pair its JavaScriptCore cannot run under the hardened runtime.
           #
           # We deliberately do NOT use Apple `codesign` + a temporary keychain
           # here: the agent-harbor macOS runner is headless (no Aqua login
@@ -1239,6 +1243,7 @@ jobs:
               --entitlements-xml-file "electron-app/build-resources/entitlements.mac.plist" \
               --entitlements-xml-file "${EXTENSION_REL}:adapters/macos/xcode/AgentHarborFSKitExtension/AgentHarborFSKitExtension/AgentHarborFSKitExtension.entitlements" \
               --entitlements-xml-file "Contents/Library/LoginItems/Agent Harbor Background Process.app:crates/ah-background/macos/entitlements.plist" \
+              --entitlements-xml-file "Contents/Resources/cli/claude-code-acp-runtime/claude:electron-app/build-resources/entitlements.mac.claude-code.plist" \
               "$APP"
 
       # Fail the release when the signed app lacks the Background Process
@@ -1257,6 +1262,26 @@ jobs:
             *) echo "Unsupported architecture: $(uname -m)"; exit 1 ;;
           esac
           nix develop --accept-flake-config -c python3 scripts/check-macos-background-process.py \
+              "electron-app/release/${MAC_VERSION}/mac-${ARCH_NAME}/Agent Harbor.app"
+
+      # The bundled claude-code-acp (K1 (a), specs/Packaging.md "Bundled AI
+      # agents") runs from the signed app without Nix: the app's executable
+      # started as Node.js under the hardened runtime loads the adapter, and
+      # the adapter runs the bundled Claude Code, which must be the pinned
+      # claude-code-default. Every earlier step would let a broken launcher,
+      # a missing npm tree or a Claude Code signed without its entitlements
+      # through.
+      - name: Check bundled claude-code-acp (app)
+        run: |
+          case "$(uname -m)" in
+            arm64) ARCH_NAME="arm64" ;;
+            x86_64) ARCH_NAME="x64" ;;
+            *) echo "Unsupported architecture: $(uname -m)"; exit 1 ;;
+          esac
+          CLAUDE_CODE_DEFAULT="$(sed -n 's/^ *claude-code-default = "\([^"]*\)";$/\1/p' nix/agent-versions.nix)"
+          [[ -n "$CLAUDE_CODE_DEFAULT" ]] || { echo "::error::no claude-code-default in nix/agent-versions.nix"; exit 1; }
+          ./scripts/check-macos-claude-code-acp.sh \
+              --expect-claude-version "$CLAUDE_CODE_DEFAULT" \
               "electron-app/release/${MAC_VERSION}/mac-${ARCH_NAME}/Agent Harbor.app"
 
       # Build the standalone CLI tarball (Homebrew, direct downloads). The CLI is
