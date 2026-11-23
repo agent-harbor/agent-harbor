@@ -57,6 +57,34 @@ export interface TerminalAtMoment {
   output: TerminalOutput[];
 }
 
+/**
+ * The moment that asks for the terminal's latest state: past any recording's
+ * end (the server saturates it), so the answer is the last keyframe and all
+ * the output after it.
+ */
+export const LATEST_MOMENT_MS = Number.MAX_SAFE_INTEGER;
+
+/** How many bytes a base64 string decodes to. */
+function base64Length(data: string): number {
+  const padding = data.endsWith('==') ? 2 : data.endsWith('=') ? 1 : 0;
+  return Math.max(0, Math.floor((data.length * 3) / 4) - padding);
+}
+
+/**
+ * The PTY byte offset a moment's screen stands at: the end of its last
+ * output, or the keyframe's own offset when nothing followed it. A terminal
+ * fed the PTY stream from the start shows the same screen once it has written
+ * this many bytes.
+ */
+export function momentEndOffset(moment: Pick<TerminalAtMoment, 'keyframe' | 'output'>): number {
+  let end = moment.keyframe.byteOff;
+  for (const output of moment.output) {
+    if (output.kind === 'data')
+      end = Math.max(end, output.byteOff + base64Length(output.dataBase64));
+  }
+  return end;
+}
+
 /** `fetch` against the REST server: `GET {base}/sessions/{id}/recording/keyframes`. */
 export function restKeyframes(
   baseUrl: string,

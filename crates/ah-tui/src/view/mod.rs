@@ -109,6 +109,7 @@ pub mod filter_bar; // Filter bar rendering components
 pub mod fleet_status_view; // Fleet status display for fence and host summaries
 pub mod header; // Header rendering components
 pub mod hit_test;
+pub mod inbox_popup;
 pub mod launch_options_modal; // Launch options modal rendering components
 pub mod modals; // Modal rendering components
 pub mod picker; // The picker: one renderer for every single-choice selection dialog

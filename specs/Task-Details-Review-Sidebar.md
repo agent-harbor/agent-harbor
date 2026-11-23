@@ -260,6 +260,18 @@ Changes**; an agent-added card also offers Approve, which confirms it
 (FM-AREQ50). The card shows the conversation the AREQ came from and links to
 it. Parent: `FM-AREQ29`, `FM-AREQ43`, `FM-AREQ50`.
 
+Operator decision (2026-11-21, Q6): "AREQ editing in the TUI is inline, like
+the WebUI (RS-AREQ11): no Reword dialog/key. Enter (or the edit key) on an
+AREQ card turns it into an editable text area in place; save/cancel keys as
+the TUI's other inline editors use. Selecting a range and commenting sends the
+comment to the Manager as the WebUI does, if the TUI has text selection in
+that widget." In the TUI's changes pane, `keys:edit-areq` (Enter on the
+selected proposed card) turns the card's text into an editable text area in
+place, saved and cancelled with the keys of the Task Entry text area, and
+Comment sends `Regarding "<selection>": <comment>` to the AREQ's Manager
+conversation. The TUI changes pane is not built yet (2026-11-21), so this
+applies when it lands.
+
 <a id="rs-areq12-feedback-requests-the-operator-must-act-on-are-in-the-sidebar"></a>
 
 <a id="rs-areq12-feedback-requests-are-not-in-the-sidebar"></a>

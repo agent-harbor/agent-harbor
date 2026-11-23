@@ -439,6 +439,42 @@ height and the hit area below are kept.
     - a test that the virtualized feed renders a bounded number of rows and
       that seeking lands on the right row.
 
+- ◐ Amended (operator, 2026-11-21): **the TUI view opens on the latest
+  state, never as an animation.** "When I click the TUI viewer, I see it like
+  an animation. … I don't want to see it like an animation, but rather to
+  display the latest state when I switch. I've described how the timeline can
+  be used as scrubber."
+  - Showing the TUI view (switching from Activity, a page load on the TUI
+    view, another session) shows the terminal's latest state at once. The
+    history is never replayed in view; it is reached through the timeline
+    scrub above.
+  - **How.** The panel paints the latest keyframe and the output after it
+    (the keyframes route at the latest moment, the same path as a seek),
+    read-only. Meanwhile it writes the backlog (the `/pty` replay of an ended
+    session, or what the live socket sends first) into its own terminal,
+    hidden, in large batches. It swaps to that terminal (live and
+    interactive) once it has caught up to the painted state by PTY byte
+    offset (the keyframe's offset plus its output), or the stream ended (a
+    recording waits for its end, so the "[end of recording]" line is on both
+    sides of the swap). Both are the same size and show the same screen, so
+    the swap is not seen. Scrollback works after the swap, and the scrub is
+    unchanged.
+  - **Without keyframes** (an older server, a 404), the terminal is still
+    written hidden and shown once the backlog has drained: no new data for
+    one animation frame after a burst, or the stream ended.
+  - **`/pty` needs no change.** It keeps streaming the backlog without pacing and
+    then the live output. The keyframes response gives the painted state's
+    offset (the last output's `byteOff` plus its length), so no backlog-end
+    marker or start offset is needed.
+  - The Storybook stand-in delivers a recording as the server sends a
+    backlog: every frame at once, then the end (an ended session) or an open
+    socket (a running one). Pacing by the recorded timestamps is a named
+    option (`liveTyping`) for a live-typing demo, off by default.
+  - _Observed by:_ component tests that no frame of the backlog is written
+    into a visible terminal before the latest state shows, that the swap
+    happens (by offset on a live terminal, at the end of a recording), and
+    the fallback without keyframes.
+
 ### TDP-AREQ8: The brand label is a hamburger menu of every destination
 
 ✓ Implemented (see the adoption table below for how each is checked).

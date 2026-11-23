@@ -964,11 +964,9 @@ export function ActivityTimelineView(props: ActivityTimelineViewProps): JSX.Elem
       onFirst: () => focusManager.focusFirst(),
       onLast: () => focusManager.focusLast(),
       onSelect: () => {
-        // Expand a group, else select the focused card.
+        // Expand the focused group. Rows are not selectable (operator, 2026-11-21).
         const item = items()[focusManager.focusedIndex()];
-        if (!item) return;
-        if (item.card) props.onEventSelect?.(item.card.id);
-        else toggleRow(item);
+        if (item) toggleRow(item);
       },
       onCancel: () => {
         // Blur the timeline
@@ -1328,11 +1326,6 @@ export function ActivityTimelineView(props: ActivityTimelineViewProps): JSX.Elem
         aria-posinset={index() + 1}
         aria-setsize={itemCount()}
         tabIndex={isFocused() ? 0 : -1}
-        onClick={() => {
-          if (card) props.onEventSelect?.(card.id);
-          focusManager.setFocusedIndex(index());
-        }}
-        onFocus={() => focusManager.setFocusedIndex(index())}
         onContextMenu={event => {
           if (!props.presentation) return;
           const items = menuItems(item);
@@ -1340,7 +1333,7 @@ export function ActivityTimelineView(props: ActivityTimelineViewProps): JSX.Elem
           event.preventDefault();
           openMenu(item, event.clientX, event.clientY);
         }}
-        class={`group/row relative cursor-pointer ${prefersReducedMotion() ? '' : 'transition-opacity duration-200'}`}
+        class={`group/row relative ${prefersReducedMotion() ? '' : 'transition-opacity duration-200'}`}
         classList={{
           'opacity-50': isDimmed(),
           'ring-2 ring-cyan-400/50 ring-offset-2 ring-offset-surface-page rounded-lg': isFocused(),

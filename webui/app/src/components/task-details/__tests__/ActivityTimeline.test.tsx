@@ -471,7 +471,9 @@ describe('M0.6: ActivityTimeline Component Tests', () => {
   });
 
   describe('Event Selection', () => {
-    it('calls onEventSelect when card is clicked', async () => {
+    // Rows are not selectable: a click neither selects the row nor gives it the
+    // focus that scrolled the feed back to it (operator, 2026-11-21).
+    it('does not select or focus a row when it is clicked', async () => {
       const cards: ActivityCard[] = [
         createTestCard({ id: 'card-1', type: 'thought', content: { text: 'Test' } }),
       ];
@@ -490,8 +492,10 @@ describe('M0.6: ActivityTimeline Component Tests', () => {
       expect(cardWrapper).toBeTruthy();
 
       await fireEvent.click(cardWrapper!);
+      await fireEvent.focus(cardWrapper!);
 
-      expect(onEventSelect).toHaveBeenCalledWith('card-1');
+      expect(onEventSelect).not.toHaveBeenCalled();
+      expect(cardWrapper!.getAttribute('tabindex')).toBe('-1');
     });
   });
 

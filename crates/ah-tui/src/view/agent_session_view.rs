@@ -1923,7 +1923,7 @@ pub fn render_agent_session(
             vm.status_shortcuts(),
             theme,
             ShortcutHits {
-                inbox: AgentSessionMouseAction::InboxNext,
+                inbox: AgentSessionMouseAction::OpenInbox,
                 next: AgentSessionMouseAction::InboxNext,
                 new: AgentSessionMouseAction::NewConversation,
                 help: AgentSessionMouseAction::ShowAllShortcuts,

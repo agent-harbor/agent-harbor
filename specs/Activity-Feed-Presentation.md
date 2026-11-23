@@ -128,9 +128,18 @@ the operator may revise).
 | 3     | Everything | technical events inline as quiet rows; full outputs                                                                        |
 
 - **Where the knob is.**
-  - In the WebUI, the knob is a control in the GUI view (the view switch's
-    row, TDP-AREQ24, or the feed's header). Its key is `⌥V` / `Alt+V`,
-    which cycles the levels.
+  - In the WebUI, the knob is a popup menu opened from a small level glyph
+    beside the view switch's **GUI** choice (TDP-AREQ24). Operator
+    amendment, 2026-11-21: "I think the verbosity picker can be shown as a
+    popup menu that can be opened by clicking at appropriate control/symbol
+    within the GUI choice." The menu sits on the shared popup surface: the
+    four levels as radio items, the current one checked, each with a
+    one-line description; a separator; **Save as default**. It shows its
+    key, `⌥V` / `Alt+V`, which still cycles the levels. Clicking "GUI"
+    itself switches views; the glyph only opens the menu, and choosing a
+    level from another view also switches to GUI. The menu is reachable and
+    navigable from the keyboard; Esc closes it. There is no separate
+    control.
   - In the TUI, the knob is `keys:cycle-verbosity`, shown in the status row's
     contextual group (SVSB-AREQ14).
 - **Scope of a change.** The level is the user's setting
