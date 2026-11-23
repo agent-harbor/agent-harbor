@@ -461,43 +461,33 @@ fn check_cap_sys_admin_hint() -> CheckResult {
     }
 }
 
+/// `ah system enable-extensions`: enable the FSKit extension for this user
+/// and check that it took (specs/Packaging.md PKG-AREQ8 item 2, as corrected
+/// by P8-2). Every step that does not take is an error naming it, so the
+/// command exits non-zero and a deploy check can report it (PKG-AREQ8 items 4
+/// and 6, BPP-M4 (i)).
 async fn enable_extensions() -> Result<()> {
     #[cfg(target_os = "macos")]
     {
+        use agentharborfs::modes::fskit_enablement::{
+            DEFAULT_ACTIVATION_POLL, DEFAULT_ACTIVATION_WAIT, SystemFskitHost,
+        };
+        use anyhow::Context;
+
         if !agentharborfs::modes::is_macos_15_4_or_later() {
             println!("FSKit extensions require macOS 15.4 or later. Skipping.");
             return Ok(());
         }
-
-        match agentharborfs::modes::enable_fskit_extension() {
-            Ok(true) => {
-                println!("FSKit extension enabled successfully.");
-                // Give fskit_agent a moment to process the SIGHUP
-                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-                if agentharborfs::modes::is_fskit_extension_active() {
-                    println!("Extension is now active.");
-                } else {
-                    println!(
-                        "Extension enabled but not yet active. It may take a moment to register."
-                    );
-                }
-            }
-            Ok(false) => {
-                println!("FSKit extension was already enabled.");
-                if agentharborfs::modes::is_fskit_extension_active() {
-                    println!("Extension is active.");
-                } else {
-                    println!(
-                        "Extension is enabled but not active. Try restarting the app or running:"
-                    );
-                    println!("  kill -HUP $(pgrep fskit_agent)");
-                }
-            }
-            Err(e) => {
-                anyhow::bail!("Failed to enable FSKit extension: {e}");
-            }
-        }
-        Ok(())
+        // The step polls with blocking sleeps for up to
+        // DEFAULT_ACTIVATION_WAIT, so it runs off the async executor.
+        tokio::task::spawn_blocking(|| {
+            let mut host = SystemFskitHost::for_current_user().context(
+                "FSKit extension not enabled: cannot locate the enabled-modules setting",
+            )?;
+            enable_fskit_with(&mut host, DEFAULT_ACTIVATION_WAIT, DEFAULT_ACTIVATION_POLL)
+        })
+        .await
+        .context("the FSKit enablement task did not complete")?
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -505,6 +495,32 @@ async fn enable_extensions() -> Result<()> {
         println!("No platform extensions to enable on this OS.");
         Ok(())
     }
+}
+
+/// The enablement and its report over any `FskitHost`, so the exit status
+/// is tested without touching the user's FSKit state. An `Err` is a non-zero
+/// exit. macOS-only: agentharborfs is a macOS dependency of this crate (the
+/// decisions themselves are tested on every platform in
+/// agentharborfs::modes::fskit_enablement).
+#[cfg(target_os = "macos")]
+fn enable_fskit_with<H: agentharborfs::modes::fskit_enablement::FskitHost>(
+    host: &mut H,
+    wait: std::time::Duration,
+    poll: std::time::Duration,
+) -> Result<()> {
+    use agentharborfs::modes::fskit_enablement::{FSKIT_EXTENSION_ID, enable_and_verify};
+    let report = enable_and_verify(host, FSKIT_EXTENSION_ID, wait, poll, &mut |line| {
+        println!("{line}")
+    })?;
+    println!(
+        "FSKit extension {} and active.",
+        if report.newly_enabled {
+            "enabled"
+        } else {
+            "already enabled"
+        }
+    );
+    Ok(())
 }
 
 #[cfg(target_os = "macos")]
@@ -893,5 +909,80 @@ mod tests {
             error.to_string().contains("only supported on macOS"),
             "unsupported-platform error should be explicit: {error}"
         );
+    }
+}
+
+// Runs on macOS only (agentharborfs is a macOS dependency of ah-cli); the
+// decisions it relies on are tested on every platform in agentharborfs.
+#[cfg(all(test, target_os = "macos"))]
+mod enable_extensions_tests {
+    //! The exit status of `ah system enable-extensions`.
+    //!
+    //! Why a fake host (each mock must be justified): the real commands
+    //! (`plutil`, `pgrep`, `kill -HUP`, `pluginkit`) exist only on macOS and
+    //! change the user's FSKit state. This host returns the `pluginkit -m`
+    //! output of a registered-but-disabled module, the case the command used
+    //! to report with exit status zero. The decisions themselves are tested
+    //! in agentharborfs::modes::fskit_enablement; the real run is the fleet
+    //! post-deploy check on a Mac (BPP-M4 Verification).
+    use super::*;
+    use agentharborfs::modes::fskit_enablement::{FSKIT_EXTENSION_ID, FskitHost};
+    use std::io;
+    use std::time::Duration;
+
+    struct Host {
+        pluginkit: String,
+    }
+
+    impl FskitHost for Host {
+        fn read_enabled_modules(&mut self) -> io::Result<Option<Vec<String>>> {
+            Ok(Some(vec![FSKIT_EXTENSION_ID.to_string()]))
+        }
+        fn add_enabled_module(&mut self, _: &str, _: bool) -> io::Result<()> {
+            Ok(())
+        }
+        fn user_id(&self) -> u32 {
+            501
+        }
+        fn fskit_agent_pids(&mut self) -> io::Result<Vec<i32>> {
+            Ok(vec![412])
+        }
+        fn signal_reload(&mut self, _: i32) -> io::Result<()> {
+            Ok(())
+        }
+        fn list_fskit_modules(&mut self) -> io::Result<String> {
+            Ok(self.pluginkit.clone())
+        }
+        fn sleep(&mut self, _: Duration) {}
+    }
+
+    #[test]
+    fn enable_extensions_fails_when_the_module_is_disabled() {
+        let mut host = Host {
+            pluginkit: format!("-    {FSKIT_EXTENSION_ID}(1.0)\n"),
+        };
+        let error = enable_fskit_with(
+            &mut host,
+            Duration::from_secs(1),
+            Duration::from_millis(500),
+        )
+        .expect_err("a disabled module must be a non-zero exit");
+        assert!(
+            error.to_string().starts_with("FSKit extension not enabled: "),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn enable_extensions_succeeds_when_the_module_is_enabled() {
+        let mut host = Host {
+            pluginkit: format!("+    {FSKIT_EXTENSION_ID}(1.0)\n"),
+        };
+        enable_fskit_with(
+            &mut host,
+            Duration::from_secs(1),
+            Duration::from_millis(500),
+        )
+        .expect("an elected module is enabled");
     }
 }
