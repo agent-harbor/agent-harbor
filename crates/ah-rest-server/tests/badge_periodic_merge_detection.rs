@@ -390,8 +390,21 @@ impl World {
     }
 
     /// One of alice's sessions, with the request events a session that
-    /// opened `number` at `head` (naming `base`, when given) records.
+    /// opened `number` at `head` (naming `base`, when given) an hour ago
+    /// records.
     async fn opened(&self, repo_fingerprint: &str, number: u64, head: &str, base: Option<&str>) {
+        self.opened_at(repo_fingerprint, number, head, base, unix_now() - 3_600).await;
+    }
+
+    /// [`Self::opened`], opened at `at` (Unix seconds).
+    async fn opened_at(
+        &self,
+        repo_fingerprint: &str,
+        number: u64,
+        head: &str,
+        base: Option<&str>,
+        at: u64,
+    ) {
         let session_id = self.session().await;
         let request = PullRequestAttribution {
             repo_fingerprint: repo_fingerprint.to_string(),
@@ -400,7 +413,6 @@ impl World {
             head_sha: head.to_string(),
             state: BadgePullRequestState::Opened,
         };
-        let at = unix_now() - 3_600;
         let mut events: Vec<SessionEvent> = vec![pull_request_event(&session_id, &request, at)];
         if let Some(base) = base {
             events.extend(pull_request_base_branch_event(
@@ -413,6 +425,22 @@ impl World {
         for event in events {
             self.store.add_session_event(&session_id, event).await.expect("event");
         }
+    }
+
+    /// One of alice's later sessions, which updated request `number` to
+    /// `head` (a push to the request) half an hour ago, after
+    /// [`Self::opened`] recorded it.
+    async fn updated(&self, repo_fingerprint: &str, number: u64, head: &str) {
+        let session_id = self.session().await;
+        let request = PullRequestAttribution {
+            repo_fingerprint: repo_fingerprint.to_string(),
+            forge_kind: BadgeForgeKind::Github,
+            number,
+            head_sha: head.to_string(),
+            state: BadgePullRequestState::Updated,
+        };
+        let event = pull_request_event(&session_id, &request, unix_now() - 1_800);
+        self.store.add_session_event(&session_id, event).await.expect("event");
     }
 
     /// A new completed session of alice's task; answers its id.
@@ -1232,6 +1260,138 @@ async fn periodic_detection_releases_what_it_retained() {
     assert_eq!(
         w.retained(&remote).await,
         (BTreeSet::new(), 0),
+        "{}",
+        w.log.hint()
+    );
+}
+
+/// A request whose latest head changes after it was judged is judged again
+/// at the new head although its deciding branch did not move: the agent
+/// force-pushed a rewritten head, the forge merged it, and the detector
+/// judged the request at the head the fold still named (not merged) before a
+/// later session recorded the new one.
+#[tokio::test(flavor = "multi_thread")]
+async fn periodic_detection_judges_a_changed_head_again() {
+    let w = World::new("periodic_detection_judges_a_changed_head_again").await;
+    let bare = w.forge("forge", FORGE_URL, "main");
+    let checkout = w.clone_of(&bare, FORGE_URL, "checkout");
+    let old_head = w.branch(
+        &checkout,
+        "feature/61",
+        "main",
+        &[("old.rs", "fn old() {}\n")],
+    );
+    w.git(&checkout, &["push", "-q", "origin", "feature/61"]);
+    let fingerprint = RepoFingerprints::of(&checkout, None).expect("fingerprints").repo;
+    w.opened(&fingerprint, 61, &old_head, None).await;
+    let remote = w.register(&checkout).await;
+    w.round(&remote).await;
+    assert!(w.pass().await.merges.is_empty(), "{}", w.log.hint());
+
+    // The agent rewrites the request (the new head does not contain the old
+    // one, and changes another file) and force-pushes it; the forge merges
+    // the new head.
+    let new_head = w.branch(
+        &checkout,
+        "rewritten",
+        "main",
+        &[("new.rs", "fn new() {}\n")],
+    );
+    w.git(
+        &checkout,
+        &["push", "-q", "--force", "origin", "rewritten:feature/61"],
+    );
+    let maintainer = w.clone_of(&bare, FORGE_URL, "maintainer");
+    w.git(&maintainer, &["fetch", "-q", "origin"]);
+    w.git(
+        &maintainer,
+        &["merge", "-q", "--no-ff", "-m", "Merge", "origin/feature/61"],
+    );
+    w.git(&maintainer, &["push", "-q", "origin", "HEAD:main"]);
+    w.round(&remote).await;
+    let report = w.pass().await;
+    assert!(
+        report.merges.is_empty(),
+        "the old head is not in the moved main; {}",
+        w.log.hint()
+    );
+    assert_eq!(report.judged, 1, "{}", w.log.hint());
+
+    // A later session records the new head; main does not move again, yet
+    // the request is judged once more, at its new head.
+    w.updated(&fingerprint, 61, &new_head).await;
+    let report = w.pass().await;
+    assert_eq!(
+        evidences(&report),
+        BTreeMap::from([(61, BadgeMergeEvidence::Ancestor)]),
+        "a changed head is judged again; {}",
+        w.log.hint()
+    );
+    assert_eq!(report.merges[0].observation.head_sha, new_head);
+    assert_eq!(
+        w.retained(&remote).await,
+        (BTreeSet::new(), 0),
+        "{}",
+        w.log.hint()
+    );
+}
+
+/// Only requests opened within the badge's longest window (90 days) are
+/// candidates: one opened 91 days ago is not watched, its head not kept and
+/// its merge not observed; one opened 89 days ago is.
+#[tokio::test(flavor = "multi_thread")]
+async fn periodic_detection_watches_only_requests_of_the_last_90_days() {
+    let w = World::new("periodic_detection_watches_only_requests_of_the_last_90_days").await;
+    let bare = w.forge("forge", FORGE_URL, "main");
+    let checkout = w.clone_of(&bare, FORGE_URL, "checkout");
+    let young = w.branch(
+        &checkout,
+        "feature/71",
+        "main",
+        &[("young.rs", "fn young() {}\n")],
+    );
+    let aged = w.branch(
+        &checkout,
+        "feature/72",
+        "main",
+        &[("aged.rs", "fn aged() {}\n")],
+    );
+    for branch in ["feature/71", "feature/72"] {
+        w.git(&checkout, &["push", "-q", "origin", branch]);
+    }
+    let fingerprint = RepoFingerprints::of(&checkout, None).expect("fingerprints").repo;
+    let day = 24 * 60 * 60;
+    w.opened_at(&fingerprint, 71, &young, None, unix_now() - 89 * day).await;
+    w.opened_at(&fingerprint, 72, &aged, None, unix_now() - 91 * day).await;
+    let remote = w.register(&checkout).await;
+    w.round(&remote).await;
+    let report = w.pass().await;
+    assert_eq!(
+        (report.candidates, report.watched),
+        (1, 1),
+        "only the request of the last 90 days; {}",
+        w.log.hint()
+    );
+    assert_eq!(
+        w.retained(&remote).await,
+        (BTreeSet::from([young.clone()]), 1),
+        "{}",
+        w.log.hint()
+    );
+
+    let maintainer = w.clone_of(&bare, FORGE_URL, "maintainer");
+    w.git(&maintainer, &["fetch", "-q", "origin"]);
+    for branch in ["origin/feature/71", "origin/feature/72"] {
+        w.git(
+            &maintainer,
+            &["merge", "-q", "--no-ff", "-m", "Merge", branch],
+        );
+    }
+    w.git(&maintainer, &["push", "-q", "origin", "HEAD:main"]);
+    w.round(&remote).await;
+    assert_eq!(
+        evidences(&w.pass().await),
+        BTreeMap::from([(71, BadgeMergeEvidence::Ancestor)]),
         "{}",
         w.log.hint()
     );
