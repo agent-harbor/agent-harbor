@@ -1712,8 +1712,12 @@ list`, `search`, `show` and `status` (its record counts, storage totals
     `daemon.sqlite` still holds a chat-session record, an adapter
     conversation or a sync cursor, the opener takes
     `<history.sqlite>.migrate.lock`, backs `daemon.sqlite` up
-    (`*.pre-sds3.bak`, once), copies (idempotent, paged), and drops the
-    legacy history tables and vacuums only after a completed copy. A failed
+    (`*.pre-sds3.bak`, once: the main file read through SQLite's file
+    layer and the `-wal` copied, the `-shm` left for the backup's first
+    opener to rebuild, so the copy drops none of the daemon's own locks;
+    see SDS3, "An opener without the key fails clearly"), copies
+    (idempotent, paged), and drops the legacy history tables and vacuums
+    only after a completed copy. A failed
     drop is logged and retried at the next open. Rows a process still
     writes to the legacy tables (an older binary) are copied at the next
     open; an update of a session already copied is not (skip by id).
@@ -2343,7 +2347,14 @@ production).**
   the daemon opens it, and they do this before anything touches the file:
   nothing is created, migrated or changed. A raw `sqlx` or `rusqlite` opener
   without the key gets SQLite's "file is not a database". A non-empty file
-  that is not a database at all is refused the same way.
+  that is not a database at all is refused the same way. The header is read
+  through SQLite's own file layer (its default VFS), never through a plain
+  file handle: the daemon opens `daemon.sqlite` many times in one process,
+  and on Unix closing any descriptor of a file drops every POSIX lock the
+  process holds on it, including the shared lock each of its open WAL
+  connections keeps. Another process could then delete `-wal` and `-shm`
+  under those connections (stale reads, short reads, a
+  corrupted file; `ah-local-db` `tests/in_process_open_keeps_sqlite_locks.rs`).
 - **Tests.** In `ah-local-db`, `tests/sds3_daemon_db_keying.rs`:
   - a file held by another process (this test binary started again) is left
     plaintext and served, then converted at the next open;
