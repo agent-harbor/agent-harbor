@@ -2,8 +2,8 @@
  * Copyright 2026 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
  *
- * FST-B-32 (feed-styles.md §R4.12): one pipeline renderer, one byte format.
- * Every command line — production's RanCard, the chat prototype, any story —
+ * FST-B-32 (activity-feed-gui.md): one pipeline renderer, one byte format.
+ * Every command line — production's RanCard, the activity feed, any story —
  * is webui-shared's `CommandLine` (cards/CommandLine.tsx), and every byte
  * count is `formatBytes` of webui-shared lib/pipe-bytes.ts. This test fails
  * when a second implementation appears in webui/app/src or webui/shared/src:
@@ -11,9 +11,9 @@
  *    the old `formatPipeCount`);
  *  - a file other than CommandLine.tsx rendering a pipe byte counter
  *    (`data-pipe-bytes`) or the old `1.2K` labels of the doubled pipes;
- *  - a story or prototype that tokenizes shell commands itself instead of
+ *  - a story or component that tokenizes shell commands itself instead of
  *    rendering them through `CommandLine`;
- *  - the removed prototype renderers coming back.
+ *  - the removed pipeline renderers coming back.
  */
 
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
@@ -26,7 +26,7 @@ const WEBUI = resolve(process.cwd(), '..');
 
 const COMMAND_LINE = 'shared/src/components/task-details/cards/CommandLine.tsx';
 const PIPE_BYTES = 'shared/src/lib/pipe-bytes.ts';
-const PROTOTYPE = 'app/src/stories/prototypes/feed-styles';
+const FEED = 'shared/src/components/activity-feed';
 
 /** Source files (not tests) under a directory. */
 function sources(dir: string): string[] {
@@ -80,14 +80,14 @@ describe('FST-B-32: one pipeline renderer, one byte format', () => {
     ).toEqual([]);
   });
 
-  it('the prototype draws commands through the shared CommandLine', () => {
+  it('the activity feed draws commands through the shared CommandLine', () => {
     for (const gone of ['PipelineLine.tsx', 'PipelineView.tsx', 'pipeline-line.css']) {
-      expect(existsSync(join(WEBUI, PROTOTYPE, gone)), `${gone} is back`).toBe(false);
+      expect(existsSync(join(WEBUI, FEED, gone)), `${gone} is back`).toBe(false);
     }
-    for (const user of ['Chat.tsx', 'StagePanel.tsx']) {
-      const text = readFileSync(join(WEBUI, PROTOTYPE, user), 'utf8');
+    for (const user of ['ActivityFeedView.tsx', 'StagePanel.tsx']) {
+      const text = readFileSync(join(WEBUI, FEED, user), 'utf8');
       expect(text, user).toMatch(
-        /import\s*\{[^}]*\bCommandLine\b[^}]*\}\s*from\s*'@agent-harbor\/webui-shared\/components\/task-details\/cards\/RanCard'/,
+        /import\s*\{[^}]*\bCommandLine\b[^}]*\}\s*from\s*'\.\.\/task-details\/cards\/RanCard\.js'/,
       );
       expect(text, user).toMatch(/<CommandLine\b/);
     }

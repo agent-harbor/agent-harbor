@@ -1,0 +1,58 @@
+/**
+ * Copyright 2026 Schelling Point Labs Inc
+ * SPDX-License-Identifier: AGPL-3.0-only
+ *
+ * The activity feed view's props (specs/Design-System/WebUI/activity-feed-gui.md).
+ */
+
+import type { JSX } from 'solid-js';
+
+import type { Verbosity } from '../../lib/activity-presentation.js';
+import type { FeedItem } from '../../lib/activity-feed/feed-items.js';
+import type { GuiStyle } from '../../lib/activity-feed/gui-styles.js';
+import type { Expansion } from './expansion.js';
+
+/** The session a feed shows. */
+export interface FeedSource {
+  sessionId: string;
+  /** The events `items` were built from. */
+  events: readonly unknown[];
+  /** The session's model id, as the task page passes it. */
+  agentModel?: string | undefined;
+}
+
+/** The spacing setting (FST-B-52): line height, paragraph and row gaps. */
+export const FEED_SPACINGS = ['tight', 'comfortable', 'relaxed'] as const;
+export type FeedSpacing = (typeof FEED_SPACINGS)[number];
+
+/** The time / avatar treatments (FST-B-36/37/38); `t1` is the product's. */
+export const TIME_VARIANTS = ['t1', 't2', 't3', 't4'] as const;
+export type TimeVariant = (typeof TIME_VARIANTS)[number];
+
+export interface ActivityFeedViewProps {
+  /** `toFeedItems(source.events, verbosity)`: the rows, a tree. */
+  items: FeedItem[];
+  /** 0 Summary, 1 Default, 2 Detailed, 3 Everything (AFP-AREQ4). */
+  verbosity: Verbosity;
+  /** The feed's expand/collapse state (one per rendered feed). */
+  expansion: Expansion;
+  source: FeedSource;
+  /** Open the LLM view at a moment. */
+  onOpenInRawLlm?: ((atMs: number) => void) | undefined;
+  /** Open the LLM view at the exchange that produced an entry (FST-B-12/27). */
+  onOpenExchange?: ((exchangeId: string) => void) | undefined;
+  /** The GUI style (FST-B-25); undefined = Compact. */
+  guiStyle?: GuiStyle | undefined;
+  /** FST-B-36/37: how times and avatars sit; undefined = `t1`. */
+  timeVariant?: TimeVariant | undefined;
+  /** FST-B-52: the current GUI style's spacing; undefined = `comfortable`. */
+  spacing?: FeedSpacing | undefined;
+  /**
+   * The production card for a row the feed draws as a card (an open
+   * question, a plan, an LLM request, a sub-agent or orchestration event);
+   * undefined draws the feed's own row.
+   */
+  renderCard?: ((item: FeedItem) => JSX.Element | undefined) | undefined;
+  /** Rendered before the first row (the starting point). */
+  leading?: JSX.Element;
+}

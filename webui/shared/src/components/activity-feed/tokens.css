@@ -1,0 +1,99 @@
+/**
+ * Copyright 2026 Schelling Point Labs Inc
+ * SPDX-License-Identifier: AGPL-3.0-only
+ *
+ * The feed-style prototypes' tokens (specs/Design-System/WebUI/activity-feed-gui.md
+ * §1.1, FST-2/FST-3), scoped to the prototype frame ([data-activity-feed]).
+ *
+ * Author palette (round 3, iteration 2). Rules:
+ *  - no author hue within ~25° of a status hue (error ~25, running ~50,
+ *    warning ~90, success ~145) or the brand cyan (~200): the chromatic
+ *    authors live in 230..355;
+ *  - self, the sub-agent and operator-0..3 pairwise ΔE OK ≥ 0.08 in each
+ *    theme; operators are told apart by hue AND lightness tier, since five
+ *    chromatic hues do not fit 230..355 at one lightness;
+ *  - the sub-agent is desaturated (C 0.05, a greyed violet): it always
+ *    carries its own model mark and a dashed rail, which frees the violet
+ *    band for operators;
+ *  - name text ≥ 4.5:1 on --surface-page.
+ * Operators take index fnv1a(id) % 4 (the next free one on a collision),
+ * so the first four operators of a session use 0..3; 4..7 (the same hues
+ * at the other lightness) only serve a fifth operator and up (feed-items.ts).
+ *
+ *               hue  dark L/C    light L/C   contrast d/l   name
+ *   self        262  0.78/0.13   0.52/0.15    9.8 / 5.6     blue (the viewer)
+ *   agent       250  0.78/0.03   0.52/0.03   10.1 / 5.5     grey-blue
+ *   subagent    290  0.74/0.05   0.48/0.05    8.6 / 6.6     greyed violet
+ *   system        -  0.78/0      0.52/0      10.1 / 5.5     grey
+ *   operator-0  350  0.76/0.15   0.54/0.18    8.8 / 5.6     rose
+ *   operator-1  312  0.72/0.17   0.48/0.19    7.6 / 7.3     orchid
+ *   operator-2  295  0.87/0.07   0.40/0.15   13.4 / 9.9     lilac (pale / deep)
+ *   operator-3  235  0.70/0.11   0.44/0.09    7.7 / 7.6     steel blue
+ *   operator-4  350  0.64/0.15   0.42/0.15    5.5 / 9.2
+ *   operator-5  312  0.62/0.16   0.32/0.13    5.1 / 13.5
+ *   operator-6  290  0.66/0.13   0.56/0.13    6.2 / 4.9
+ *   operator-7  235  0.58/0.09   0.34/0.07    4.8 / 11.6
+ * Min ΔE OK over {self, subagent, operator-0..3}: dark 0.098 (self ~
+ * subagent), light 0.084 (subagent ~ operator-3); every operator-0..3 pair
+ * ≥ 0.11 (dark) / 0.10 (light); rose ~ steel blue (the synthetic session's
+ * Bogdan ~ Alice) 0.23 / 0.25. Tier 4..7 vs self/subagent ≥ 0.08, among
+ * themselves ≥ 0.07. (sRGB contrast, OKLab ΔE; computed by script.)
+ * Retired: olive 115 (read as warning beside the question callout), violet
+ * 305 for the sub-agent, teal 175 (between success and brand cyan).
+ *
+ * Tints: color-mix(in oklch, var(--author-x) 6%, transparent) and so on
+ * (≤ 8 % behind text, FEED-8; 14 % for a person mark's disc, FST-10).
+ * The theme follows app.css: dark by default, light under :root.light.
+ */
+
+[data-activity-feed] {
+  --author-self: oklch(0.78 0.13 262);
+  --author-agent: oklch(0.78 0.03 250);
+  --author-subagent: oklch(0.74 0.05 290);
+  --author-system: oklch(0.78 0 0);
+  --author-operator-0: oklch(0.76 0.15 350);
+  --author-operator-1: oklch(0.72 0.17 312);
+  --author-operator-2: oklch(0.87 0.07 295);
+  --author-operator-3: oklch(0.7 0.11 235);
+  --author-operator-4: oklch(0.64 0.15 350);
+  --author-operator-5: oklch(0.62 0.16 312);
+  --author-operator-6: oklch(0.66 0.13 290);
+  --author-operator-7: oklch(0.58 0.09 235);
+
+  /* Diffs: the status hues, a quiet background and a readable sign/text. */
+  --af-diff-add-fg: oklch(0.8 0.15 150);
+  --af-diff-add-bg: oklch(0.8 0.15 150 / 0.1);
+  --af-diff-del-fg: oklch(0.75 0.15 25);
+  --af-diff-del-bg: oklch(0.75 0.15 25 / 0.1);
+  --af-diff-ctx-fg: var(--text-secondary);
+
+  /* Questions (warning) and the model mark's glyph. */
+  --af-question: var(--status-warning);
+  --af-question-bg: color-mix(in oklch, var(--status-warning) 6%, transparent);
+  --af-mark-glyph: var(--text-secondary);
+
+  /* The placeholder sidebars of the frame (FST-15): quiet. */
+  --af-placeholder-bg: var(--surface-section);
+  --af-placeholder-fg: var(--text-muted);
+  --af-rule: var(--border-default);
+}
+
+:root.light [data-activity-feed] {
+  --author-self: oklch(0.52 0.15 262);
+  --author-agent: oklch(0.52 0.03 250);
+  --author-subagent: oklch(0.48 0.05 290);
+  --author-system: oklch(0.52 0 0);
+  --author-operator-0: oklch(0.54 0.18 350);
+  --author-operator-1: oklch(0.48 0.19 312);
+  --author-operator-2: oklch(0.4 0.15 295);
+  --author-operator-3: oklch(0.44 0.09 235);
+  --author-operator-4: oklch(0.42 0.15 350);
+  --author-operator-5: oklch(0.32 0.13 312);
+  --author-operator-6: oklch(0.56 0.13 290);
+  --author-operator-7: oklch(0.34 0.07 235);
+
+  --af-diff-add-fg: oklch(0.5 0.15 150);
+  --af-diff-add-bg: oklch(0.6 0.15 150 / 0.1);
+  --af-diff-del-fg: oklch(0.52 0.18 25);
+  --af-diff-del-bg: oklch(0.6 0.18 25 / 0.1);
+}
