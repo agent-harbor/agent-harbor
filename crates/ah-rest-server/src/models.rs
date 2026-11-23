@@ -974,6 +974,38 @@ pub struct SessionListSnapshot {
     pub(crate) persisted_agent_config_states: HashMap<String, PersistedAgentConfigState>,
 }
 
+/// The number of sessions a store-backed list counts: the store's count of
+/// matching rows (`page_total`), less the rows of its page (`page_record_ids`)
+/// that the in-memory filters dropped, plus the sessions listed that are not
+/// rows of the page (the create-race cache's entries).
+///
+/// Both corrections are taken from the page and the listed sessions
+/// themselves. The count used to add every listed session that was cached and
+/// absent from an *earlier, separate* existence read: a session whose row was
+/// committed between that read and the page's (a create racing the list, or
+/// `ah task create` writing the row while the daemon lists) was then counted
+/// twice, once as a row and once as a cache entry, so the count exceeded the
+/// sessions collected and the handler's page window ran past them (issue
+/// `2026-11-21-a-test-daemons-database-reads-fail-with-sqlite-short-read-and-its-session-list-can-panic`,
+/// "range end index 2 out of range for slice of length 1").
+fn session_prefix_total<'a>(
+    page_total: usize,
+    page_record_ids: &HashSet<String>,
+    listed_ids: impl Iterator<Item = &'a str>,
+) -> usize {
+    let mut listed_rows = 0usize;
+    let mut listed_cache_only = 0usize;
+    for id in listed_ids {
+        if page_record_ids.contains(id) {
+            listed_rows += 1;
+        } else {
+            listed_cache_only += 1;
+        }
+    }
+    let dropped_rows = page_record_ids.len().saturating_sub(listed_rows);
+    page_total.saturating_sub(dropped_rows).saturating_add(listed_cache_only)
+}
+
 /// The priority a session created from `request` starts at
 /// (`specs/Inbox-Prioritization.md`, Session Priority → Lifecycle).
 ///
@@ -5859,6 +5891,8 @@ impl SessionStore for DatabaseSessionStore {
         crate::session_list_filters::store_filter(filters, &mut db_filter);
         let persisted_limit = filters.agent.is_none().then_some(prefix_limit).flatten();
         let page = session_store.list_filtered_prefix(&db_filter, persisted_limit).await?;
+        let page_record_ids =
+            page.records.iter().map(|record| record.id.clone()).collect::<HashSet<_>>();
         let mut persisted_agent_config_states = page
             .records
             .iter()
@@ -5881,22 +5915,18 @@ impl SessionStore for DatabaseSessionStore {
             allow_unscoped,
         );
 
-        let cached_id_set = cached_ids.iter().map(String::as_str).collect::<HashSet<_>>();
         let mut sessions = sessions_map.into_values().collect::<Vec<_>>();
         Self::apply_session_filters(&mut sessions, filters);
         sort_sessions_newest_first(&mut sessions);
 
-        let cache_only_count = sessions
-            .iter()
-            .filter(|session| {
-                cached_id_set.contains(session.id.as_str())
-                    && !persisted_cached_ids.contains(&session.id)
-            })
-            .count();
         let total = if filters.agent.is_some() {
             sessions.len()
         } else {
-            page.total.saturating_add(cache_only_count)
+            session_prefix_total(
+                page.total,
+                &page_record_ids,
+                sessions.iter().map(|session| session.id.as_str()),
+            )
         };
         if let Some(prefix_limit) = prefix_limit {
             sessions.truncate(prefix_limit);
@@ -6438,6 +6468,75 @@ mod tests {
     struct TestLog {
         path: PathBuf,
         file: File,
+    }
+
+    fn ids(values: &[&str]) -> HashSet<String> {
+        values.iter().map(|value| (*value).to_string()).collect()
+    }
+
+    /// A session the cache held and whose row the page also read (a create
+    /// whose row was committed between the list's existence read and its page
+    /// read) is one session, counted once. The count used to classify cache
+    /// entries by the earlier read and so counted it twice: the store counted
+    /// 1 row, the list added 1 "cache-only" session, and the handler sliced
+    /// `[0..2]` out of the one session it held
+    /// (`issues/2026-11-21-a-test-daemons-database-reads-fail-with-sqlite-short-read-and-its-session-list-can-panic.org`).
+    #[test]
+    fn a_listed_row_is_counted_once_even_when_it_was_cached() {
+        let page = ids(&["created"]);
+        assert_eq!(session_prefix_total(1, &page, ["created"].into_iter()), 1);
+    }
+
+    /// The count adds what the cache contributes and drops what the in-memory
+    /// filters removed from the page, so it equals the sessions listed when
+    /// the page holds every matching row.
+    #[test]
+    fn the_prefix_total_follows_the_sessions_listed() {
+        // Two rows, one dropped by the in-memory filters, one cache-only entry.
+        let page = ids(&["row-a", "row-b"]);
+        assert_eq!(
+            session_prefix_total(2, &page, ["row-a", "cached"].into_iter()),
+            2
+        );
+        // A bounded page: 120 rows match, the page read the newest 2.
+        assert_eq!(
+            session_prefix_total(120, &page, ["row-a", "row-b"].into_iter()),
+            120
+        );
+        // Only cache entries.
+        assert_eq!(
+            session_prefix_total(0, &ids(&[]), ["cached"].into_iter()),
+            1
+        );
+    }
+
+    /// An unbounded page holds every matching row, so whatever subset of its
+    /// rows the in-memory filters keep and whatever cache entries are added
+    /// (the racing create among them, already a row of the page), the total
+    /// is exactly the number of sessions listed: the handler's page window
+    /// never runs past them.
+    #[test]
+    fn an_unbounded_page_totals_exactly_the_sessions_listed() {
+        let rows = ["row-a", "row-b", "raced"];
+        let page = ids(&rows);
+        for kept in 0u8..(1 << rows.len()) {
+            for cache_only in 0..3usize {
+                let cached =
+                    (0..cache_only).map(|index| format!("cached-{index}")).collect::<Vec<_>>();
+                let listed = rows
+                    .iter()
+                    .enumerate()
+                    .filter(|(index, _)| kept & (1 << index) != 0)
+                    .map(|(_, id)| (*id).to_string())
+                    .chain(cached)
+                    .collect::<Vec<_>>();
+                assert_eq!(
+                    session_prefix_total(rows.len(), &page, listed.iter().map(String::as_str)),
+                    listed.len(),
+                    "kept rows {kept:#05b}, {cache_only} cache-only entries"
+                );
+            }
+        }
     }
 
     /// The durable kinds the owner's request events are read by

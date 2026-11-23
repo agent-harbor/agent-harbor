@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: open -- mode 3 fixed (2026-11-24); modes 1, 2 and 4 handed to SDS3's owner (see "Hand-over")
   :recorded: 2026-11-21
   :observed_in: agent-harbor =0bd3050c547= (=session-migration=), with and without the ACP daemon-route fix; m3 (macOS) and =nixos-ci-bare-001= (Linux), =launcher-commands-e2e::launcher_session_priority=
   :area: =crates/ah-rest-server/src/handlers/sessions.rs= (=list_sessions=, the page slice); the daemon's SQLite access (=recording_summaries=, =wait_state=, =recorder= =recordings_index=)
@@ -85,6 +85,14 @@
   replaces the file it has open, or when an interposed =pread= returns
   less than asked.
 
+  *Mode 3, separately.* =DatabaseSessionStore::list_session_prefix_for_team=
+  counted as "cache-only" every listed session that was cached and absent
+  from an existence read made in a separate, earlier transaction than the
+  page's. A row committed between the two reads (a create racing the list,
+  or the stale and fresh snapshots of the broken state above) was counted
+  twice, once as a row and once as a cache entry: =total= 2 for 1 collected,
+  the panic's numbers.
+
 * Expected
 
   A daemon's own database does not return short reads under a test load, and
@@ -114,3 +122,39 @@
   daemon's database through the command-trace shim (a short read is what a
   truncated =pread= looks like; compare the fixed
   [[file:2026-11-07-the-command-trace-shim-truncates-fcntl-pointer-arguments.org][fcntl truncation]]).
+
+* Fixed: mode 3 (2026-11-24)
+
+  - =ah-rest-server=: the prefix total is =session_prefix_total=, derived
+    from the page's own rows and the sessions listed (rows the in-memory
+    filters dropped are subtracted, cache entries not in the page added),
+    so an unbounded page totals exactly the sessions listed. The handler's
+    clamp stays as a guard.
+  - Tests: =ah-rest-server= =models::tests=
+    (=a_listed_row_is_counted_once_even_when_it_was_cached=,
+    =the_prefix_total_follows_the_sessions_listed=, and a case over every
+    combination of in-memory filters and cache entries).
+
+* Hand-over: modes 1, 2 and 4 (2026-11-24)
+
+  The investigation of 2026-11-23 found one cause of modes 1 and 4 and of
+  the corruption in mode 2 in SDS3 code (=ah-local-db=: the header check
+  =sqlite_file_is_plaintext= of SDS3 step 4, =0b0ab693916=, opened and
+  closed =daemon.sqlite= with a plain file handle, which drops the
+  process's POSIX locks on it). SDS3 belongs to the Fleet-Session-Archive
+  campaign, which is still changing that code, so the fix, its test and the
+  evidence are on the branch =session-migration-sds3-handover= for that
+  campaign to land or replace; it records them in this file there. With
+  that fix applied the launcher end-to-end tests still showed short reads
+  and =SQLITE_CORRUPT= on m3 and on Linux, so a second cause remains; it
+  is that campaign's to chase too. The next step proposed: trace =fcntl=,
+  =close=, =openat= and =unlink= on the fixture's =daemon.sqlite= during a
+  failing run (=strace -f= on Linux, =fs_usage= on macOS) and find the
+  process that removes =-wal= and =-shm= while the daemon is up.
+
+  Found in the same runs and recorded elsewhere: the operator's stop left
+  =running= (=e2e_cli_recorder_wrapped_agent_start_sigterm_keeps_an_operators_stop=,
+  3 of 3 on Linux, no database error) belongs to
+  =2026-11-19-a-kept-recorder-stop-can-stop-a-quickly-resumed-execution=; a
+  task created with =AH_PRIORITY=low= stored as =normal= is
+  [[file:2026-11-24-a-local-task-created-with-ah-priority-low-is-intermittently-stored-as-normal-on-linux.org]].
