@@ -632,7 +632,9 @@ ordering by weekly reset changed which account was chosen and `false` otherwise
 name every other family carries; the family adds no other free text. Counters
 start again at zero with a restart. The latest binding of each account is also
 kept in the proxy host's store file `account-bindings.json`, which
-`ah credentials status` reads on that host; it is not a field of any API payload.
+`ah credentials status` reads on that host and from which the host uploads each
+account's latest record to the hub with its limit batches (EWS10,
+`specs/Account-Limits-Dashboard.md` § "Push: every collection point to the hub").
 
 The RLP-AREQ7 series exist only while they say something. `account_health_cause`
 has one sample, `1`, for the cause of an account's current unhealthy mark

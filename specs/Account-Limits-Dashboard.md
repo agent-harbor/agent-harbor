@@ -4380,7 +4380,9 @@ token, an executor) is refused `403` and stores nothing, as a proxy's batch carr
 record whose `at_ms` equals the stored one changes nothing either (the first stored stays, so a resent
 batch never flips the row). `at_ms` is the proxy host's clock and is not corrected by the clock skew. The member is named
 `bindings` in the acknowledgement's `accepted` once stored. The proxy host sends the records it wrote since
-the hub last acknowledged them. The hub keeps one row per account (the latest only, no history) and holds no
+the hub last acknowledged them. It keeps what the hub acknowledged in memory only, so a restarted proxy host
+sends every record of its `account-bindings.json` once more, which the newest-wins rule makes a no-op; a batch
+the hub refuses for good settles the bindings it carried, as it drops the observations. The hub keeps one row per account (the latest only, no history) and holds no
 account name beyond the account id it already holds. An older hub ignores the unknown member; an older
 proxy sends none. Deploy order: hub, then proxy host, then WebUI. The plan is EWS10
 (`milestones/2026-11-14-Expiry-Weighted-Selection.milestones.org`).
@@ -5247,7 +5249,7 @@ reset_ordering_decided, at_ms}`: the latest decision by which a new session was 
 proxy host reported it ([Push](#push-every-collection-point-to-the-hub)). It is omitted by a hub that
 predates it and for an account never bound through a proxy; it follows the same `serde(default,
 skip_serializing_if)` rule as the other optional members, so an older client ignores it. The SSE stream is
-unchanged: the dashboard refetches the snapshot, as it does for pacing. The WebUI shows "ordering decided
+unchanged: the dashboard fetches the snapshot again, as it does for pacing. The WebUI shows "ordering decided
 this binding" and the reason next to the weekly reset and the unspent share, and nothing when the field is
 absent. The contract is `crates/ah-rest-api-contract/src/account_limits.rs`; `public-repo/api/openapi.json`
 is regenerated from it.

@@ -2963,9 +2963,10 @@ impl RemoteAccounts {
     /// Count a new binding of `credential`'s account (`MAS-AREQ7`) and record
     /// it as that account's latest binding in the proxy's store
     /// (`ah_credentials::account_bindings`), where `ah credentials status` on
-    /// this host reads whether the weekly reset ordering decided it. Nothing
-    /// goes on the wire; a store that cannot be written is logged and never
-    /// affects the session.
+    /// this host reads whether the weekly reset ordering decided it, and from
+    /// which the limit reporter uploads it to the hub (milestone EWS10,
+    /// `crate::account_limits::IngestBufferSink::with_binding_store`). A store
+    /// that cannot be written is logged and never affects the session.
     pub(crate) async fn record_binding(
         &self,
         credential: &UpstreamCredential,
@@ -2986,7 +2987,9 @@ impl RemoteAccounts {
             ah_credentials::account_bindings::record_account_binding(&dir, &id, binding).await
         {
             tracing::warn!(%error, "the account's latest binding was not recorded in the store");
+            return;
         }
+        self.book.report_binding_recorded();
     }
 
     /// Report this proxy's live load per account, as `schedule` decides
