@@ -42,7 +42,14 @@
 # dyld path tokens (@loader_path, @rpath): `man dyld` on macOS.
 #
 # Usage:
-#   ./scripts/bundle-macos-dylib-closure.sh <cli-dir>
+#   ./scripts/bundle-macos-dylib-closure.sh <cli-dir> [--lib-subpath <rel>]
+#
+# `--lib-subpath` names the closure directory relative to <cli-dir> (default
+# `lib`). The fleet's standalone `ah` (scripts/fleet_sign_macos.py,
+# specs/Packaging.md PKG-AREQ9 item 5) keeps its executables in `bin/` and the
+# closure beside it in `lib/`, so it passes `../lib`, and the executables
+# reference `@loader_path/../lib/<name>`. Only a path below <cli-dir>'s parent
+# without `.` segments other than one leading `..` is accepted.
 #
 # An `@rpath/<name>` dependency is found through the file's own LC_RPATH entries
 # (`@loader_path` and `@executable_path` expanded to its directory), which is
@@ -59,19 +66,34 @@ readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=lib/macos-binary-utils.sh
 source "${SCRIPT_DIR}/lib/macos-binary-utils.sh"
 
-if [[ $# -ne 1 ]]; then
-  echo "Usage: $0 <cli-dir>" >&2
+usage() {
+  echo "Usage: $0 <cli-dir> [--lib-subpath <rel>]" >&2
   exit 2
+}
+
+LIB_SUBPATH="lib"
+if [[ $# -eq 3 && "$2" == "--lib-subpath" ]]; then
+  LIB_SUBPATH="$3"
+elif [[ $# -ne 1 ]]; then
+  usage
 fi
+case "$LIB_SUBPATH" in
+"" | /* | */ | *//* | ./* | */./* | */. | */../* | */.. | .. | . | *$'\n'*)
+  echo "ERROR: --lib-subpath must be a relative directory below <cli-dir> or beside it (../<name>), got '$LIB_SUBPATH'" >&2
+  exit 2
+  ;;
+esac
+readonly LIB_SUBPATH
 
 readonly CLI_DIR="$(cd "$1" && pwd)"
-readonly LIB_DIR="$CLI_DIR/lib"
+mkdir -p "$CLI_DIR/$LIB_SUBPATH"
+# Canonical, so that `dirname` of a bundled file compares equal to it.
+LIB_DIR="$(cd "$CLI_DIR/$LIB_SUBPATH" && pwd)"
+readonly LIB_DIR
 readonly INSTALL_NAME_TOOL="${AH_MACOS_INSTALL_NAME_TOOL_BIN:-install_name_tool}"
 readonly OTOOL="${AH_MACOS_OTOOL_BIN:-otool}"
 STORE_DIR="$(nix_store_dir)"
 readonly STORE_DIR
-
-mkdir -p "$LIB_DIR"
 
 # The install name (LC_ID_DYLIB) of a dylib, or nothing for an executable.
 # `otool -D` prints the file name on the first line and the id on the second.
@@ -111,7 +133,7 @@ loader_prefix_for() {
   if [[ "$(dirname "$1")" == "$LIB_DIR" ]]; then
     printf '@loader_path'
   else
-    printf '@loader_path/lib'
+    printf '@loader_path/%s' "$LIB_SUBPATH"
   fi
 }
 
@@ -129,7 +151,8 @@ enqueue() {
   fi
 }
 
-for candidate in "$CLI_DIR"/* "$LIB_DIR"/*; do
+# Hidden files too: makeWrapper's real executable is `bin/.ah-wrapped`.
+for candidate in "$CLI_DIR"/* "$CLI_DIR"/.[!.]* "$LIB_DIR"/*; do
   [[ -f "$candidate" && ! -L "$candidate" ]] || continue
   is_macho_file "$candidate" || continue
   chmod u+w "$candidate"

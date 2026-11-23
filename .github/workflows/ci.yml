@@ -325,6 +325,9 @@ jobs:
       - name: Verify the macOS release bundles the prebuilt codex and sets a time limit
         run: just test-macos-release-codex-contract
 
+      - name: Verify the fleet-pin signing workflow (PKG-AREQ9)
+        run: just test-macos-fleet-signing-contract
+
       - name: Verify the release gate and daily check workflow structure
         run: just test-public-channels-workflow-contract
 

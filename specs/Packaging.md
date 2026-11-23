@@ -475,9 +475,14 @@ fleet Mac.
 
 ### PKG-AREQ9: A dispatched workflow in this repository signs a pinned revision's app and standalone `ah` and publishes them to the fleet store `[status:approved]`
 
-☐ Approved, not implemented. No such workflow exists yet; BPP-M4 of
+☐ Approved; implemented, not yet run. BPP-M4 (a) of
 [the Background Process Packaging plan](../milestones/2026-11-02-Background-Process-Packaging.milestones.org)
-builds it. Decided 2026-11-22
+built the workflow, its step helpers
+([`scripts/fleet_sign_macos.py`](../scripts/fleet_sign_macos.py),
+[`scripts/fleet-store.sh`](../scripts/fleet-store.sh)) and their contract
+([`tests/macos_fleet_signing_contract_test.py`](../tests/macos_fleet_signing_contract_test.py));
+no run has been dispatched, and the fleet store's write key of item 3 does
+not exist yet. Decided 2026-11-22
 by the operator (relayed by the campaign manager). Its fleet store (items 3,
 7 and 8) was approved 2026-11-23 by Zahary Karadjov (relayed by voice-mgr,
 `bpp-fleet-storage-expiry-question.md`, T1), verbatim: "L: 7 days in the
@@ -565,7 +570,10 @@ It requires:
      and `lib/`. The `bin/ah` wrapper is rewritten, as `just sign-macos-cli`
      rewrites it, to `exec` the copy's `bin/.ah-wrapped`. Its default
      `AH_SANDBOX_TOOLS_DIR` is changed from the store path to the signed app's
-     `Contents/Resources/sandbox-tools`, which is of the same revision. The
+     `Contents/Resources/sandbox-tools`, which is of the same revision, and
+     its interpreter from the store's bash to `/bin/bash`, so that the
+     wrapper names no store path either. A wrapper of any other shape is
+     refused. The
      non-system dylibs go into `lib/` through
      [`scripts/bundle-macos-dylib-closure.sh`](../scripts/bundle-macos-dylib-closure.sh),
      as for the app's `Contents/Resources/cli/`. No load command may name
@@ -2439,7 +2447,9 @@ order as [Signing Order](#signing-order):
    `rcodesign sign --for-notarization` (hardened runtime and secure timestamp)
    and the full `entitlements.mac.plist`, with `entitlements.mac.inherit.plist`
    scoped to the four helper apps.
-4. Submit and staple: `rcodesign notary-submit --staple`.
+4. Submit and staple, as the release workflow does:
+   `xcrun notarytool submit --wait` with the App Store Connect key, a check
+   that the submission's status is `Accepted`, and `xcrun stapler staple`.
 
 These are the steps the release workflow performs on the electron-builder
 output. Running them on the Nix output gives a notarized app that is
@@ -2454,8 +2464,9 @@ only as CI secrets and are never placed on a host. Step 3 also writes the
 same-build CLI record ([below](#same-build-cli)) before it seals the bundle's
 resources. The signed, stapled bundle is published with its hash, and fleet
 Macs install that bundle, not the ad-hoc store output (see Installation). The
-ad-hoc store output stays what `nix build` gives a developer. ☐ Not
-implemented: no CI job signs the fleet's app yet. The job, where it publishes
+ad-hoc store output stays what `nix build` gives a developer. ☐ Implemented,
+not yet run: the workflow below exists, and no run has signed a fleet app
+yet. The job, where it publishes
 the signed bundle and what the pin records were specified on 2026-11-22
 ([PKG-AREQ9](#pkg-areq9-a-dispatched-workflow-in-this-repository-signs-a-pinned-revisions-app-and-standalone-ah-and-publishes-them-to-the-fleet-store-statusapproved)): a dispatched workflow in this repository,
 `.github/workflows/fleet-pin-sign-macos.yml`, signs the app and the

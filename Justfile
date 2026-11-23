@@ -5253,6 +5253,13 @@ test-windows-rust-target-std-contract:
 test-macos-release-codex-contract:
     @python3 "{{root-dir}}/tests/macos_release_codex_contract.py"
 
+# The fleet-pin signing workflow (specs/Packaging.md PKG-AREQ9, BPP-M4 (a)):
+# its trigger, secrets and step order, the step helpers' decisions and the
+# fleet store script (stub rclone). Runs anywhere; the signing itself needs
+# a dispatched run on a macOS runner.
+test-macos-fleet-signing-contract:
+    @python3 "{{root-dir}}/tests/macos_fleet_signing_contract_test.py"
+
 # The same contract, plus: build this host's ai-coding-agents, stage it with
 # build-ai-agents-darwin's staging script and run the staged codex without Nix
 # (downloads upstream's codex; the wrapper shape is the same on every system).
