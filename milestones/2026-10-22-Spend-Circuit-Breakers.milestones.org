@@ -932,7 +932,7 @@
       blocked_by: No promotion path exists to send a promotion request to (Outstanding Tasks, operator question 1). Not written.
 
 *** Implementation Details
-    Implemented 2026-11-23 (uncommitted at the time of writing; the reviewer commits).
+    Implemented 2026-11-23 in 90433860261 (committed by the reviewer).
 
     - *The policy, resolved once.* =OrgContext::from_workspace_config= (=crates/ah-org-context/src/lib.rs=) parses a merged workspace configuration's =org= section and attaches its governance (=from_config= then =with_governance_from_config=, fail-closed on an =org= that does not parse). =crates/ah-rest-server/src/workspace_breaker.rs= (=workspace_policy=) reads the workspace's catalog row for its team, assembles its database layers (organization, team, workspace), as =GET /api/v1/workspaces/{id}/org-chart= resolves them, and merges them and builds the =OrgContext= on a blocking thread (=crate::config::merge_database_layers=): the dispatch that measures the breaker already runs deep in a request's stack. A missing workspace or an unresolvable configuration refuses the dispatch (=500=), never reads as =unlimited=.
     - *The spend.* =workspace_breaker::measure= reads the =org= scope's =daily= and =monthly= rollups of the current UTC windows (=SpendLedgerStore::rollup=) and the window's USD top-ups (=override_totals=). =WorkspaceBreaker::evaluate= raises the configured ceilings by the top-ups (=CircuitBreakerPolicy::with_top_ups=, new) and evaluates the policy over =SpentSoFar::from_microdollars= (new; the nearest =f64= of the ledger's integer microdollars, so a total equal to a ceiling of at most six decimals converts to exactly that ceiling). This is =OrgContext::circuit_breaker_status= with the top-ups applied: the same =policy.evaluate=. Admission weighs the same =SpentSoFar=.
@@ -947,22 +947,22 @@
     - spec: specs/Spend-Circuit-Breakers.md
       sections: § "Workspace-Template Circuit Breaker" (new) items 1-3 (which workspace, which policy, which spend)
       summary: (A) The spec and the milestone did not say which workspace work runs for, where the server reads a template's ceilings, or which ledger total a workspace breaker counts. Work runs for its task's catalog workspace (=tasks.workspace_uid=), or the session's own when it has no task. The policy is resolved from the workspace's database configuration layers as the org-chart endpoint resolves them, fail-closed: a workspace missing from the catalog (a deleted one, whose tasks keep its identity, included) or a configuration that does not resolve refuses every dispatch with 500. The spend is the organization's daily and monthly rollups: the ledger has no workspace scope because the turn writers (the proxies) do not know a session's workspace, so a workspace breaker counts all of its organization's spend and two workspaces of one organization weigh the same spend against their own ceilings. Adding a workspace scope would change every turn writer of M3; it is an operator decision (Outstanding Tasks, question 3).
-      commits: uncommitted
+      commits: 90433860261
       approval: pending
     - spec: specs/Spend-Circuit-Breakers.md, specs/Workspace-Templates.md
       sections: Spend § "Workspace-Template Circuit Breaker" items 4-5; Workspace Templates § "How the Zero-Human Keys Are Consumed" (amendment note)
       summary: (B) The spec was silent on how the template's ceilings and this plan's effective org ceilings combine (the milestone offered both ways, and Workspace Templates said this plan's ceilings would populate the policy). They stay apart: the template's ceilings remain the CircuitBreakerPolicy, the [spend] caps remain SpendLimits, and work must fit both. The ceiling in force of a breaker window is the configured ceiling plus the USD top-ups approved for the same org window (spend_budget_overrides), so an approval of the organization's window raises the breaker too; an uncapped window stays uncapped.
-      commits: uncommitted
+      commits: 90433860261
       approval: pending
     - spec: specs/Spend-Circuit-Breakers.md
       sections: § "Workspace-Template Circuit Breaker" item 6 (the gate and its refusal)
       summary: (C) The gate is the M4 dispatch admission, measured before the hierarchical caps: tripped refuses every dispatch, one reserving nothing included; armed asks admit_spend_proposal with committed spend plus the organization's in-flight USD reservations plus the dispatch's own, and refuses work it cannot price (an ask, a session on an unpriced model), under unpriced_model_policy "refuse" with no token cap to fall back on. So in a template workspace with a ceiling, asks are refused (Outstanding Tasks, question 4). The refusal is the 429 budget_exhausted of Boundary 2 with scope "org" and the refusing window. The proxies' turn gate does not apply the breaker: an admitted session finishes its turns.
-      commits: uncommitted
+      commits: 90433860261
       approval: pending
     - spec: specs/Spend-Circuit-Breakers.md
       sections: § "Workspace-Template Circuit Breaker" items 7-9; § "Database Tables" item 4 (new); status line
       summary: (D) What "once per window epoch" persists and where: the new table workspace_breaker_states (migration 20261123000100), one row per workspace, window and window_start_ms, written only on a transition, so a trip is recorded once per epoch and the next epoch has its own row; a raised ceiling re-arms an epoch and a later trip is a new transition. The breaker is measured, and its transition recorded, when work is dispatched into the workspace, not when the turn that reached the ceiling settles. Resumption: the window rolls over, or a top-up of its org window raises the ceiling. Branch promotion is not frozen: no promotion path exists (operator question 1). The status line records M6 as partial. Hosted posture class U.
-      commits: uncommitted
+      commits: 90433860261
       approval: pending
 
 *** Outstanding Tasks
