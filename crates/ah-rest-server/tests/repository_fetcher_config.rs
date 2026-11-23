@@ -214,3 +214,55 @@ fn the_boot_check_refuses_reprobuild_clones_on_a_multi_tenant_server() {
             .is_ok()
     );
 }
+
+/// The boot check is wired into the server's own boot path, not only into
+/// `load_toml_file`: a multi-tenant configuration with
+/// `mirror-location = "reprobuild-clones"` that never went through the TOML
+/// file (as `ah server start` builds one) is refused by `Server::with_state`,
+/// and the same configuration with daemon-owned mirrors boots. The
+/// dependencies are the server's real read-only ones over an in-memory
+/// SQLite database, as `tests/user_preferences.rs` builds them.
+#[tokio::test]
+async fn a_multi_tenant_server_with_reprobuild_clones_does_not_boot() {
+    use ah_rest_server::Server;
+    use ah_rest_server::config::AcpConfig;
+    use ah_rest_server::dependencies::DefaultServerDependencies;
+
+    let recordings = tempfile::tempdir().expect("recordings directory");
+    let config = |mirror_location| ServerConfig {
+        bind_addr: "127.0.0.1:0".parse().expect("bind address"),
+        recordings_dir: Some(recordings.path().to_path_buf()),
+        jwt_secret: Some(format!("rsf-boot-secret-{}", uuid::Uuid::new_v4().simple())),
+        deployment_mode: DeploymentMode::MultiTenant,
+        acp: AcpConfig {
+            enabled: false,
+            bind_addr: "127.0.0.1:0".parse().expect("acp address"),
+            ..AcpConfig::default()
+        },
+        repository_fetcher: FetcherConfig {
+            mirror_location,
+            ..FetcherConfig::server()
+        },
+        ..ServerConfig::default()
+    };
+    let boot = |config: ServerConfig| async move {
+        let dependencies = DefaultServerDependencies::new_read_only(config.clone())
+            .await
+            .expect("server dependencies");
+        let (state, _aborts) = dependencies.into_state_with_abort_handles();
+        Server::with_state(config, state).await.map(drop)
+    };
+
+    let refused = boot(config(MirrorLocationChoice::ReprobuildClones {
+        root: None,
+    }))
+    .await
+    .expect_err("a multi-tenant server must not boot with reprobuild-clones");
+    let message = refused.to_string();
+    assert!(message.contains("reprobuild-clones"), "{message}");
+    assert!(message.contains("multi-tenant"), "{message}");
+
+    boot(config(MirrorLocationChoice::Daemon))
+        .await
+        .expect("a multi-tenant server with daemon-owned mirrors boots");
+}
