@@ -412,6 +412,22 @@ impl Registry {
         Ok(RegistryWrite { record, sharing })
     }
 
+    /// Write several records (`ah cloud list`): each is merged into the local
+    /// table first, then every unshared record goes to the hub in one
+    /// contact. A conflict or an invalid record fails at that record; the
+    /// records merged before it stay written.
+    pub async fn record_all(
+        &self,
+        records: &[CloudSessionRecord],
+    ) -> Result<Sharing, RegistryError> {
+        for record in records {
+            let mut record = record.clone();
+            record.normalize_branches();
+            self.store().merge(&self.org_id, &record, now_ms()).await?;
+        }
+        self.share_pending().await
+    }
+
     /// The local copy of `session_id`.
     pub async fn get_local(
         &self,

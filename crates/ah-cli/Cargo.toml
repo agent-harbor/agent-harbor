@@ -451,6 +451,9 @@ ah-bot-manager = { workspace = true }
 # outbox and sender run the client runtime (`breakage_reports_cmd`).
 ah-breakage-report = { workspace = true, features = ["client"] }
 ah-browser-detect = { workspace = true }
+# `ah cloud list|status|log|send`: the cloud-session API client and state
+# mapping (specs/3rd-Party-Agents/Claude-Code-Web.md § Commands).
+ah-claude-cloud = { workspace = true }
 # BI2 — `ah server bootstrap-from-carrier` reads the canonical
 # `BootstrapPayload` shape and reuses the NoCloud ISO parser.
 ah-cloud-bootstrap = { workspace = true }

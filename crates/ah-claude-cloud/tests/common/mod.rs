@@ -34,9 +34,12 @@ pub const TOKEN: &str = "sk-ant-oat01-CLDM2MARKER-hand-made-access-7f3a";
 /// An invented refresh token: the client must never read or send it.
 pub const REFRESH_TOKEN: &str = "sk-ant-ort01-CLDM2MARKER-hand-made-refresh-19bd";
 
-/// A fixture file's text.
+/// A fixture file's text. The path goes through the crates directory, so
+/// the module works the same when `ah-cli`'s tests include it by `#[path]`.
 pub fn fixture(name: &str) -> String {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(name);
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../ah-claude-cloud/tests/fixtures")
+        .join(name);
     std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
 }
 

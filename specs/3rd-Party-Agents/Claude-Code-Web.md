@@ -210,6 +210,21 @@ Exit codes:
 
 The JSON error form is `{"error": {"code", "message"}}`.
 
+Decisions of 2026-11-23 (S4, `crates/ah-cli/src/cloud/commands.rs`):
+
+- **Where errors go.** Under `--json` the error object is printed on **stdout**, so stdout always holds the command's one JSON answer (or, for `log`, NDJSON); stderr carries only warnings. Without `--json` the error is `Error: <message>` on stderr and stdout stays empty. A malformed session id is refused before the login is read or a request is made.
+- **Other codes.** `usage` (exit 2) is an empty message or a message that cannot be read from stdin. `registry` (exit 5) is a registry write that fails: a launch-fact conflict (for example an `--account` label that differs from the one already recorded for the session), an invalid record, or a local database failure. Nothing is printed as the command's answer then.
+- **JSON answers.**
+  - `list`: `{"sessions": [{"id", "state", "state_detail"?, "title", "repository", "branches", "last_event_at", "url"?}], "complete", "registry"}`. `repository` is the session's first `config.sources[].url`, `last_event_at` the API's timestamp, and `complete` is false when the walk stopped at the 10-page limit. `--state` and the archived filter apply to the derived state, after the whole list was read (unfiltered by `statuses`).
+  - `list --registry`: the registry listing above. `--state` filters it, `--account` filters it only when given, and archived records are left out unless `--all` or `--state archived`.
+  - `status`: `{"id", "state", "state_detail", "pending_action", "unknown_cause", "title", "status_line", "worker_status", "branches", "url", "rate_limit": {"status", "windows"}, "last_event_seq", "registry"}`. The rate-limit reading is the newest `rate_limit_event` of the events page, else `external_metadata.rate_limit_info`; `windows` is its `unifiedWindows` plus the `rateLimitType` window it reports.
+  - `log --json`: one API event object per line, with `sequence_num` as a number.
+  - `send`: `{"session_id", "sequence_num", "duplicate"}`.
+  - `registry` is whether the record reached the hub: `{"status": "local_only" | "shared" | "not_yet_shared", "reason"?}`. Text output reports `not_yet_shared` on stderr.
+- **What a read records.** The observed facts, `branches` and `account`. The other launch facts (`repo`, `revision`, `batch_id`, `task_key`, `launch_host`) belong to the launcher and are left empty. A fact the read did not give (`url` in a list row, `last_event_seq` when no events were read) is kept from the local copy, so a newer read wins the merge without erasing it. Text from the API is fitted to the record's limits: control characters become spaces, it is cut to the limit, and text that looks like it holds a secret is left out. `state_detail` is `<tool>: <command>` for a pending action, `<field>=<value>` (or `<field> absent`) for `unknown`, else the idle session's detail.
+- **`log`.** The text form prints `[<seq>] <kind>: <text>` per user or assistant text, tool call (its `command`, else its input as JSON), tool result, system, rate-limit and control-request event; thinking blocks are left out. Each poll of `--follow` reads the events after the highest sequence seen, then the session, and writes the record; `--interval` is in seconds (at least 1).
+- **`send`.** It reads the session first (and records it), refuses an archived one, then posts. An empty message is refused before any request.
+
 ### Test fixtures
 
 The base URL is `https://api.anthropic.com`. `AH_CLAUDE_CLOUD_BASE_URL` overrides it, and only an `http://127.0.0.1` or `http://localhost` value is accepted without TLS, so the override cannot send a token in the clear to another host.

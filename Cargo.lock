@@ -1462,6 +1462,7 @@ dependencies = [
  "ah-bot-manager",
  "ah-breakage-report",
  "ah-browser-detect",
+ "ah-claude-cloud",
  "ah-cloud-bootstrap",
  "ah-cloud-vm",
  "ah-cmdtrace-allowlist",
