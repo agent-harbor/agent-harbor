@@ -21,7 +21,9 @@
 //!   repository named by several checkouts, workspaces or URL forms has one
 //!   mirror per organization.
 //! * [`mirror`] is the pluggable mirror location ([`MirrorLocation`]) with the
-//!   daemon-owned bare mirrors ([`DaemonMirrors`]).
+//!   daemon-owned bare mirrors ([`DaemonMirrors`]); [`reprobuild`] is the
+//!   other location, the user's existing Reprobuild clone caches
+//!   ([`ReprobuildClones`]), used without ever maintaining them.
 //! * [`round`] parses a probe and classifies failures; [`RepositoryFetcher`]
 //!   runs rounds, commits each one's model change in one transaction
 //!   (`ah_local_db::RepositoryFetcherStore`) and then notifies
@@ -39,12 +41,13 @@
 //!   checkout as a transient alternate; [`keeps`] retains commits a consumer
 //!   needs (copying one from a checkout) and records consumers' interest.
 //! * [`config`] is the typed `[repository-fetcher]` section
-//!   ([`FetcherConfig`]) with the approved defaults.
+//!   ([`FetcherConfig`]) with the approved defaults, including which mirror
+//!   location to use ([`MirrorLocationChoice`]).
 //!
-//! RSF-M1 is delivered in stages: this crate has the first two (Git,
+//! RSF-M1 is delivered in stages: this crate has the first three (Git,
 //! mirrors, rounds, the model; the repository set, scheduler, interests,
-//! retained commits and the consumer API). The Reprobuild clone-cache
-//! location and reading the configuration keys follow.
+//! retained commits and the consumer API; the Reprobuild clone-cache
+//! location). Reading the configuration keys follows.
 
 #![deny(clippy::unwrap_used, clippy::expect_used)]
 
@@ -56,11 +59,12 @@ pub mod keeps;
 pub mod mirror;
 pub mod reader;
 pub mod remote;
+pub mod reprobuild;
 pub mod round;
 pub mod scheduler;
 pub mod set;
 
-pub use config::FetcherConfig;
+pub use config::{FetcherConfig, MirrorLocationChoice};
 pub use egress::{Egress, FETCH_ALLOW_KEY, MIN_PINNING_GIT, RemoteTarget};
 pub use fetcher::{
     BranchChange, Change, FetcherSettings, RemoteChanged, RemoteSpec, RemoteStatusChanged,
@@ -75,6 +79,7 @@ pub use keeps::KeepOutcome;
 pub use mirror::{DaemonMirrors, LockOutcome, Mirror, MirrorFilter, MirrorLocation};
 pub use reader::{MirrorReader, RepositoryState};
 pub use remote::RemoteKey;
+pub use reprobuild::{ReprobuildClones, resolve_clones_root, url_slug};
 pub use scheduler::{FetcherService, NudgeOutcome};
 pub use set::{
     CheckoutCandidate, EnrolledRepository, Exclusions, RepositorySet, RepositorySetSource,
