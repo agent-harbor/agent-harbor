@@ -6,10 +6,11 @@
  * over the items `toFeedItems` built at Default:
  *
  *  - `compact`: consecutive work entries of one author between two prose
- *    entries coalesce into ONE group row ("Read 3 files, ran 5 commands,
- *    edited 2 files"; `groupKindsOf` → `data-group-kinds`) — every run,
- *    a run of one kind and a run of ONE call included ("Read 1 file
- *    Chat.tsx"), so a lone read looks exactly like three (FST-B-39). A
+ *    entries coalesce into ONE group row (`groupKindsOf` → `data-group-kinds`)
+ *    — every run, a run of one kind and a run of ONE call included, so a
+ *    lone read looks exactly like three (FST-B-39). Its visible title is
+ *    the most detailed of `groupTitleLadder` (group-title.ts) that fits
+ *    ("Read utils.rs" … "Read 3 files", FST-B-48); `title` keeps the counts. A
  *    production group is flattened into its members first, so the new
  *    group's members are the calls themselves, in order.
  *  - `detailed`: one row per call (production's per-kind groups flattened).
@@ -98,41 +99,6 @@ const authorKey = (item: FeedItem) => `${item.author.role}:${item.author.id ?? i
 
 const baseName = (path: string) => path.split('/').pop() || path;
 
-/** `a.rs, b.rs, +2` (production's group subjects, `activity-presentation.ts`). */
-function subjects(names: string[], shown = 2): string {
-  const unique = [...new Set(names.filter(Boolean))];
-  const head = unique.slice(0, shown).join(', ');
-  return unique.length > shown ? `${head}, +${unique.length - shown}` : head;
-}
-
-/**
- * The subject of a one-kind run, as production's per-kind group says it
- * (`Read 1 file  Chat.tsx`, `Read 3 files  a.rs, b.rs, +1`, `Ran 2 commands
- * cargo test, +1`); none for a run of several kinds (the title counts them).
- */
-export function runSubject(members: readonly FeedItem[], kinds: readonly WorkKind[]): string {
-  if (kinds.length !== 1) return '';
-  const fileOf = (m: FeedItem) => baseName(m.diff?.path || m.fullPath || m.subject);
-  switch (kinds[0]) {
-    case 'read':
-      return subjects(members.map(fileOf));
-    case 'edit': {
-      const added = members.reduce((n, m) => n + (m.diff?.added ?? 0), 0);
-      const removed = members.reduce((n, m) => n + (m.diff?.removed ?? 0), 0);
-      const names = subjects(members.map(fileOf));
-      return added || removed ? `${names} +${added} −${removed}` : names;
-    }
-    case 'command': {
-      const first = (members[0]!.command ?? members[0]!.subject).split('\n')[0]!.trim();
-      return members.length > 1 ? `${first}, +${members.length - 1}` : first;
-    }
-    case 'search':
-      return subjects(members.map(m => m.subject || m.title));
-    default:
-      return subjects(members.map(m => m.verb || m.title));
-  }
-}
-
 /** A synthetic group over calls (in order): a run's one collapsed row (FST-B-18/39). */
 function crossGroup(members: FeedItem[]): FeedItem {
   const first = members[0]!;
@@ -150,7 +116,8 @@ function crossGroup(members: FeedItem[]): FeedItem {
     title,
     rawTitle: title,
     verb: title,
-    subject: runSubject(members, kinds),
+    // The visible title is the width-fitted ladder (group-title.ts, FST-B-48); `title` the counts.
+    subject: '',
     detail: '',
     outputLines: [],
     moreLines: 0,

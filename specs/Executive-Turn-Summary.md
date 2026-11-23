@@ -751,6 +751,8 @@ everyone who did not override that key.
   output-lines = 4          # 0–200, or "all"
   thought-lines = 1         # 0–200, or "all"
   hidden-markers = false    # the `· N hidden ·` markers
+  spacing = "comfortable"   # "tight", "comfortable" or "relaxed": line height,
+                            # paragraph and row gaps (feed-styles.md FST-B-52)
 
   [ui.activity.styles.compact.coalesce]
   cross-kind = true         # a mixed run is one row titled by its kinds

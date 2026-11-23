@@ -386,10 +386,11 @@ export function CommandLine(props: CommandLineProps): JSX.Element {
 
   return (
     <div
+      // FST-B-46: the content code size (12.5 px), as output and diffs.
       class={`font-mono ${
         inline()
-          ? 'text-sm min-w-0 flex items-start gap-2'
-          : 'text-sm bg-surface-page/50 rounded px-3 py-2 overflow-x-auto flex items-center gap-2'
+          ? 'text-(length:--content-code-size) min-w-0 flex items-start gap-2'
+          : 'text-(length:--content-code-size) bg-surface-page/50 rounded px-3 py-2 overflow-x-auto flex items-center gap-2'
       } ${props.class ?? ''}`}
       data-testid="command-display"
     >

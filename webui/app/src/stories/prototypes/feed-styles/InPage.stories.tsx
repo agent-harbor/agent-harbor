@@ -40,7 +40,14 @@ import { guiStyleTrigger } from './GuiStyleControl';
 import { InPageFeed } from './InPageFeed';
 import type { MarkVariant } from './marks';
 import { PAGE_FIXTURES, RECORDING_IDS, type RecordingId } from './recordings';
-import { FEED_STYLE_IDS, TIME_VARIANTS, type FeedStyleId, type TimeVariant } from './styles';
+import {
+  FEED_SPACINGS,
+  FEED_STYLE_IDS,
+  TIME_VARIANTS,
+  type FeedSpacing,
+  type FeedStyleId,
+  type TimeVariant,
+} from './styles';
 
 interface InPageArgs {
   feedStyle: FeedStyleId;
@@ -51,6 +58,12 @@ interface InPageArgs {
   guiStyle: GuiStyle;
   /** The chat style's time / avatar treatment (FST-B-36/37). */
   timeVariant: TimeVariant;
+  /**
+   * FST-B-52: the current GUI style's spacing — in production the personal
+   * setting `ui.activity.styles.<style>.spacing` (ETS-AREQ16), which has no
+   * store yet; the story arg stands in for it.
+   */
+  spacing: FeedSpacing;
 }
 
 function InPageStory(props: InPageArgs) {
@@ -67,6 +80,7 @@ function InPageStory(props: InPageArgs) {
       markVariant={props.markVariant}
       guiStyle={chat() ? guiStyle() : undefined}
       timeVariant={props.timeVariant}
+      spacing={props.spacing}
     />
   );
   return (
@@ -148,6 +162,14 @@ const meta = {
       },
       options: [...TIME_VARIANTS],
     },
+    spacing: {
+      name: 'Spacing (this GUI style; FST-B-52)',
+      control: {
+        type: 'inline-radio',
+        labels: { tight: 'Tight', comfortable: 'Comfortable', relaxed: 'Relaxed' },
+      },
+      options: [...FEED_SPACINGS],
+    },
     markVariant: {
       name: 'Model mark (FST-7)',
       control: { type: 'inline-radio' },
@@ -166,6 +188,7 @@ const meta = {
     markVariant: 'glyph',
     guiStyle: 'compact',
     timeVariant: 't1',
+    spacing: 'comfortable',
   },
   render: (args: InPageArgs) => <InPageStory {...args} />,
 } satisfies Meta<InPageArgs>;
@@ -178,8 +201,17 @@ const story = (
   recording: RecordingId,
   guiStyle: GuiStyle = 'compact',
   timeVariant: TimeVariant = 't1',
+  spacing: FeedSpacing = 'comfortable',
 ): Story => ({
-  args: { feedStyle, recording, verbosity: 1, markVariant: 'glyph', guiStyle, timeVariant },
+  args: {
+    feedStyle,
+    recording,
+    verbosity: 1,
+    markVariant: 'glyph',
+    guiStyle,
+    timeVariant,
+    spacing,
+  },
 });
 
 export const CurrentClaudeCode: Story = story('current', 'claude-code');
@@ -213,3 +245,19 @@ export const ChatCodexT4: Story = story('chat', 'codex', 'compact', 't4');
 export const ChatClaudeCodeT2: Story = story('chat', 'claude-code', 'compact', 't2');
 export const ChatClaudeCodeT3: Story = story('chat', 'claude-code', 'compact', 't3');
 export const ChatClaudeCodeT4: Story = story('chat', 'claude-code', 'compact', 't4');
+
+/* FST-B-52: the spacing knob's three settings on the multi-author session (Compact). */
+export const ChatAuthorsAndModelsTight: Story = story(
+  'chat',
+  'authors-and-models',
+  'compact',
+  't1',
+  'tight',
+);
+export const ChatAuthorsAndModelsRelaxed: Story = story(
+  'chat',
+  'authors-and-models',
+  'compact',
+  't1',
+  'relaxed',
+);
