@@ -544,6 +544,19 @@ These amend FST-B-1, FST-B-18, FST-B-25, FST-B-36/37 and CARD-46:
   _Check:_ at rest, the agent row after a human bubble shows its avatar
   but no time; hovering it shows the chip.
 
+- **FST-B-42 Person avatars sized for two initials.** "The avatar
+  design should be optimized for 2-letter names. Right now the cicle and
+  the leters overlap." A circle cannot hold two 11 px initials (FEED-66's
+  floor) inside an 18–20 px ring, so a person's mark is a rounded box
+  (radius 5 px at 18 px, 6 px at 20 px): as tall as the model marks at the
+  same place (18 px in the shared marks, 20 px in chat and the sticky
+  message), at least square, 3 px of padding beside the letters, 11 px
+  semibold, no negative tracking; it grows for wide initials ("WW") and
+  grows leftward, so every avatar keeps one right x (FST-B-36). Model
+  marks stay circles, which also tells people from models at a glance.
+  _Check:_ "ZM", "CC", "WW", "AM" each leave ≥ 2 px between the letters'
+  ink and the ring at every avatar size used (18 and 20 px).
+
 ## 0. Round 3: the operator's review of round 2 (2026-11-21)
 
 ### 0.1 The operator's words (verbatim)

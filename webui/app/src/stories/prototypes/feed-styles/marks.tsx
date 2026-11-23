@@ -219,8 +219,9 @@ export interface PersonMarkProps {
 }
 
 /**
- * The person mark (FST-10): the human's initials on a 14 % tint of their
- * colour, in their colour, 18 px; "You" beside it for `self` when `label`.
+ * The person mark (FST-10, FST-B-42): the human's initials on a 14 % tint
+ * of their colour, in their colour, in an 18 px tall rounded box as wide as
+ * two initials need; "You" beside it for `self` when `label`.
  */
 export function PersonMark(props: PersonMarkProps) {
   const color = () => authorColor(props.author);
@@ -234,11 +235,16 @@ export function PersonMark(props: PersonMarkProps) {
       class={props.label ? undefined : props.class}
       style={{
         ...MARK_STYLE(authorTint(props.author, 40), authorTint(props.author, 14)),
+        // FST-B-42: a rounded box sized for two initials (11 px, FEED-66's
+        // floor): at least square, 3 px of padding beside the letters, so
+        // "ZM" or "WW" never touch the ring (a circle cannot hold them).
+        width: 'auto',
+        padding: '0 3px',
+        'border-radius': '5px',
         color: color(),
-        // FEED-66: nothing below 11 px; two initials fit the 18 px circle when tightened.
         'font-size': '11px',
-        'letter-spacing': props.author.initials.length > 1 ? '-0.06em' : '0',
-        'font-weight': '700',
+        'letter-spacing': '0',
+        'font-weight': '600',
         ...(props.label ? {} : props.style),
       }}
     >

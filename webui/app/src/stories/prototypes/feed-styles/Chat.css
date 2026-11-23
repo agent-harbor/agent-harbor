@@ -469,10 +469,16 @@
 .cr-corner,
 .cr-mark {
   display: inline-flex;
-  width: 24px;
+  min-width: 24px;
   height: 24px;
   flex-shrink: 0;
   align-items: center;
+  /* A person mark wider than 24 px (FST-B-42) grows leftward: every avatar keeps one right x. */
+  justify-content: flex-end;
+}
+
+/* A model mark (20 px) stays centred in the 24 px column. */
+.cr-mark:has(> [data-testid='proto-model-mark']) {
   justify-content: center;
 }
 
@@ -516,8 +522,16 @@
     0 0 0 3px var(--cr-author, var(--author-agent)) !important;
 }
 
+/*
+ * FST-B-42: a person's mark is a rounded box sized for two initials — 20 px
+ * tall like the model marks, at least 20 px wide, 3 px of padding either
+ * side of the letters, so "ZM", "CC" and "WW" clear the ring at 11 px.
+ */
 .cr-mark [data-testid='proto-person-mark'] {
-  letter-spacing: -0.02em !important;
+  width: auto !important;
+  padding: 0 3px !important;
+  border-radius: 6px !important;
+  letter-spacing: 0 !important;
   color: var(--cr-author) !important;
 }
 
