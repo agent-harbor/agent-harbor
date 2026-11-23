@@ -1,0 +1,126 @@
+/**
+ * Copyright 2026 Schelling Point Labs Inc
+ * SPDX-License-Identifier: AGPL-3.0-only
+ *
+ * The two counters of a workspace selector row (specs/Workspace-Index.md,
+ * WSIX-AREQ1 to WSIX-AREQ3): its live issues and its outstanding AREQs, each a
+ * link to the browse page's tab. A skeleton while the counts load, nothing
+ * when they cannot be had. Plain links: the app's router follows them in
+ * place, and a middle click opens a tab.
+ */
+
+import { Match, Switch, type JSX } from 'solid-js';
+
+import {
+  areqCounter,
+  compactCount,
+  issueCounter,
+  workspaceIndexHref,
+  type CounterText,
+  type WorkspaceCountsState,
+  type WorkspaceIndexTab,
+} from '../../viewmodel/workspace-index-vm';
+
+export interface WorkspaceIndexCountersProps {
+  workspaceId: string;
+  state: WorkspaceCountsState | undefined;
+  /** Called when a counter is followed (the popup closes). */
+  onOpen?: (tab: WorkspaceIndexTab) => void;
+}
+
+const COUNTER_CLASS =
+  'inline-flex h-6 min-w-[2.75rem] items-center justify-center gap-1 rounded border border-bdr-subtle ' +
+  'bg-surface-inset px-1.5 font-mono text-[11px] tabular-nums text-secondary transition-colors ' +
+  'hover:border-bdr hover:bg-surface-hover hover:text-heading ' +
+  'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-primary';
+
+function IssueGlyph(): JSX.Element {
+  return (
+    <svg class="h-3 w-3 flex-none" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+      <circle cx="8" cy="8" r="6" stroke="currentColor" stroke-width="1.5" />
+      <circle cx="8" cy="8" r="1.75" fill="currentColor" />
+    </svg>
+  );
+}
+
+function AreqGlyph(): JSX.Element {
+  return (
+    <svg class="h-3 w-3 flex-none" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+      <rect x="3" y="2" width="10" height="12" rx="1.5" stroke="currentColor" stroke-width="1.5" />
+      <path
+        d="M5.5 6h5M5.5 9h5M5.5 12h3"
+        stroke="currentColor"
+        stroke-width="1.25"
+        stroke-linecap="round"
+      />
+    </svg>
+  );
+}
+
+function Counter(props: {
+  text: CounterText;
+  href: string;
+  testId: string;
+  glyph: JSX.Element;
+  onOpen?: () => void;
+}): JSX.Element {
+  return (
+    <a
+      href={props.href}
+      class={COUNTER_CLASS}
+      aria-label={props.text.label}
+      title={props.text.title}
+      data-testid={props.testId}
+      onClick={event => {
+        // The row's own click switches the workspace; a counter only navigates.
+        event.stopPropagation();
+        props.onOpen?.();
+      }}
+    >
+      {props.glyph}
+      <span>{compactCount(props.text.value)}</span>
+    </a>
+  );
+}
+
+export function WorkspaceIndexCounters(props: WorkspaceIndexCountersProps): JSX.Element {
+  return (
+    <Switch>
+      <Match when={props.state?.kind === 'loading'}>
+        <span
+          class="flex flex-none items-center gap-1"
+          aria-busy="true"
+          aria-label="Loading counts"
+          data-testid="workspace-counters-loading"
+        >
+          <span class="h-6 w-11 animate-pulse rounded bg-surface-hover" />
+          <span class="h-6 w-11 animate-pulse rounded bg-surface-hover" />
+        </span>
+      </Match>
+      <Match when={props.state?.kind === 'ready' && props.state}>
+        {state => {
+          const summary = () =>
+            (state() as Extract<WorkspaceCountsState, { kind: 'ready' }>).summary;
+          return (
+            <span class="flex flex-none items-center gap-1" data-testid="workspace-counters">
+              <Counter
+                text={issueCounter(summary())}
+                href={workspaceIndexHref(props.workspaceId, 'issues')}
+                testId="workspace-counter-issues"
+                glyph={<IssueGlyph />}
+                onOpen={() => props.onOpen?.('issues')}
+              />
+              <Counter
+                text={areqCounter(summary())}
+                href={workspaceIndexHref(props.workspaceId, 'areqs')}
+                testId="workspace-counter-areqs"
+                glyph={<AreqGlyph />}
+                onOpen={() => props.onOpen?.('areqs')}
+              />
+            </span>
+          );
+        }}
+      </Match>
+    </Switch>
+  );
+}

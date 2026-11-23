@@ -1,0 +1,273 @@
+/**
+ * Copyright 2026 Schelling Point Labs Inc
+ * SPDX-License-Identifier: AGPL-3.0-only
+ *
+ * The workspace index's pure helpers (specs/Workspace-Index.md): the counters'
+ * words and tooltips in the workspace selector (WSIX-AREQ1, 2), the browse
+ * page's links (WSIX-AREQ3), and its search, status filter and sort
+ * (WSIX-AREQ4). Types and functions only (no SolidJS, no API client).
+ */
+
+import type {
+  WorkspaceAreq,
+  WorkspaceAreqStatus,
+  WorkspaceIndexSummary,
+  WorkspaceIssue,
+  WorkspaceIssueStatus,
+} from '@agent-harbor/rest-client';
+
+export type WorkspaceIndexTab = 'issues' | 'areqs';
+
+export const WORKSPACE_INDEX_TABS: readonly WorkspaceIndexTab[] = ['issues', 'areqs'];
+
+export function isWorkspaceIndexTab(value: unknown): value is WorkspaceIndexTab {
+  return value === 'issues' || value === 'areqs';
+}
+
+/** `/workspaces/:id/issues` or `/workspaces/:id/areqs`, with the selected item. */
+export function workspaceIndexHref(
+  workspaceId: string,
+  tab: WorkspaceIndexTab,
+  item?: string,
+): string {
+  const base = `/workspaces/${encodeURIComponent(workspaceId)}/${tab}`;
+  return item ? `${base}?item=${encodeURIComponent(item)}` : base;
+}
+
+// -----------------------------------------------------------------------------
+// Statuses
+// -----------------------------------------------------------------------------
+
+export const ISSUE_STATUS_ORDER: readonly WorkspaceIssueStatus[] = [
+  'filed',
+  'provisional',
+  'open',
+  'in_progress',
+  'nonconforming',
+];
+
+export const AREQ_STATUS_ORDER: readonly WorkspaceAreqStatus[] = [
+  'proposed',
+  'approved',
+  'planned',
+  'implemented',
+  'rejected',
+  'superseded',
+  'withdrawn',
+];
+
+/** The live issues (WSIX-AREQ5): the Issue-Files vocabulary. */
+export const LIVE_ISSUES: readonly WorkspaceIssueStatus[] = [
+  'filed',
+  'provisional',
+  'open',
+  'in_progress',
+];
+
+/** The outstanding AREQs (WSIX-AREQ6). */
+export const OUTSTANDING_AREQS: readonly WorkspaceAreqStatus[] = [
+  'proposed',
+  'approved',
+  'planned',
+];
+
+const STATUS_LABELS: Record<WorkspaceIssueStatus | WorkspaceAreqStatus, string> = {
+  filed: 'filed',
+  provisional: 'provisional',
+  open: 'open',
+  in_progress: 'in progress',
+  nonconforming: 'nonconforming',
+  proposed: 'proposed',
+  approved: 'approved',
+  planned: 'planned',
+  implemented: 'implemented',
+  rejected: 'rejected',
+  superseded: 'superseded',
+  withdrawn: 'withdrawn',
+};
+
+export function statusLabel(status: WorkspaceIssueStatus | WorkspaceAreqStatus): string {
+  return STATUS_LABELS[status];
+}
+
+/** The tone of a status pill, as a status token name. */
+export type StatusTone = 'active' | 'warning' | 'success' | 'neutral' | 'error';
+
+const STATUS_TONES: Record<WorkspaceIssueStatus | WorkspaceAreqStatus, StatusTone> = {
+  filed: 'neutral',
+  provisional: 'warning',
+  open: 'error',
+  in_progress: 'active',
+  nonconforming: 'neutral',
+  proposed: 'warning',
+  approved: 'active',
+  planned: 'active',
+  implemented: 'success',
+  rejected: 'neutral',
+  superseded: 'neutral',
+  withdrawn: 'neutral',
+};
+
+export function statusTone(status: WorkspaceIssueStatus | WorkspaceAreqStatus): StatusTone {
+  return STATUS_TONES[status];
+}
+
+// -----------------------------------------------------------------------------
+// The counters (WSIX-AREQ1, 2)
+// -----------------------------------------------------------------------------
+
+/** What the selector knows of one workspace's counts. */
+export type WorkspaceCountsState =
+  | { kind: 'loading' }
+  | { kind: 'unavailable' }
+  | { kind: 'ready'; summary: WorkspaceIndexSummary };
+
+const plural = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`;
+
+function breakdown<T extends string>(order: readonly T[], counts: Record<T, number>): string {
+  return order
+    .filter(status => (counts[status] ?? 0) > 0)
+    .map(status => `${counts[status]} ${statusLabel(status as WorkspaceIssueStatus)}`)
+    .join(', ');
+}
+
+export interface CounterText {
+  /** The number shown. */
+  value: number;
+  /** The accessible name: `809 live issues`. */
+  label: string;
+  /** The tooltip: the number by status, and what is not counted. */
+  title: string;
+}
+
+export function issueCounter(summary: WorkspaceIndexSummary): CounterText {
+  const { live, byStatus, total } = summary.issues;
+  const rest = total - live;
+  const parts = [`${plural(live, 'live issue', 'live issues')}`];
+  const by = breakdown(LIVE_ISSUES, byStatus);
+  if (by) parts[0] += `: ${by}`;
+  if (rest > 0) {
+    parts.push(
+      `${plural(rest, 'more file says', 'more files say')} fixed, resolved or similar (nonconforming, not counted)`,
+    );
+  }
+  return {
+    value: live,
+    label: plural(live, 'live issue', 'live issues'),
+    title: `${parts.join('. ')}. Click to browse.`,
+  };
+}
+
+export function areqCounter(summary: WorkspaceIndexSummary): CounterText {
+  const { outstanding, byStatus, total, citedOutstanding } = summary.areqs;
+  const by = breakdown(OUTSTANDING_AREQS, byStatus);
+  const parts = [
+    `${plural(outstanding, 'outstanding AREQ', 'outstanding AREQs')} of ${total}${by ? `: ${by}` : ''}`,
+  ];
+  if (citedOutstanding > 0) {
+    parts.push(`${citedOutstanding} of them already cited by code or tests`);
+  }
+  return {
+    value: outstanding,
+    label: plural(outstanding, 'outstanding AREQ', 'outstanding AREQs'),
+    title: `${parts.join('. ')}. Click to browse.`,
+  };
+}
+
+/** Compact counter digits: `1.2k` from 1,000 on, so the row keeps its width. */
+export function compactCount(n: number): string {
+  if (n < 1000) return String(n);
+  const k = n / 1000;
+  return `${k < 10 ? k.toFixed(1).replace(/\.0$/, '') : Math.round(k)}k`;
+}
+
+// -----------------------------------------------------------------------------
+// Search, status filter and sort (WSIX-AREQ4)
+// -----------------------------------------------------------------------------
+
+export type IssueSort = 'recorded' | 'title' | 'status';
+export type AreqSort = 'id' | 'spec' | 'status';
+
+export const ISSUE_SORTS: ReadonlyArray<{ value: IssueSort; label: string }> = [
+  { value: 'recorded', label: 'Newest' },
+  { value: 'title', label: 'Title' },
+  { value: 'status', label: 'Status' },
+];
+
+export const AREQ_SORTS: ReadonlyArray<{ value: AreqSort; label: string }> = [
+  { value: 'id', label: 'Id' },
+  { value: 'spec', label: 'Spec file' },
+  { value: 'status', label: 'Status' },
+];
+
+const matches = (query: string, ...fields: Array<string | null | undefined>) => {
+  const q = query.trim().toLowerCase();
+  return !q || fields.some(f => f?.toLowerCase().includes(q));
+};
+
+export function filterIssues(
+  items: readonly WorkspaceIssue[],
+  query: string,
+  statuses: ReadonlySet<string>,
+): WorkspaceIssue[] {
+  return items.filter(
+    i => (statuses.size === 0 || statuses.has(i.status)) && matches(query, i.name, i.title, i.area),
+  );
+}
+
+export function filterAreqs(
+  items: readonly WorkspaceAreq[],
+  query: string,
+  statuses: ReadonlySet<string>,
+): WorkspaceAreq[] {
+  return items.filter(
+    a =>
+      (statuses.size === 0 || statuses.has(a.status)) && matches(query, a.id, a.title, a.specPath),
+  );
+}
+
+const byText = (a: string, b: string) => a.localeCompare(b, undefined, { sensitivity: 'base' });
+
+export function sortIssues(items: readonly WorkspaceIssue[], sort: IssueSort): WorkspaceIssue[] {
+  const rank = (s: WorkspaceIssueStatus) => ISSUE_STATUS_ORDER.indexOf(s);
+  const newest = (a: WorkspaceIssue, b: WorkspaceIssue) =>
+    (b.recorded ?? '').localeCompare(a.recorded ?? '') || byText(a.name, b.name);
+  return [...items].sort((a, b) => {
+    if (sort === 'title') return byText(a.title, b.title) || newest(a, b);
+    if (sort === 'status') return rank(a.status) - rank(b.status) || newest(a, b);
+    return newest(a, b);
+  });
+}
+
+export function sortAreqs(items: readonly WorkspaceAreq[], sort: AreqSort): WorkspaceAreq[] {
+  const byId = (a: WorkspaceAreq, b: WorkspaceAreq) =>
+    byText(a.namespace, b.namespace) || a.number - b.number;
+  const rank = (s: WorkspaceAreqStatus) => AREQ_STATUS_ORDER.indexOf(s);
+  return [...items].sort((a, b) => {
+    if (sort === 'spec') return byText(a.specPath, b.specPath) || a.line - b.line;
+    if (sort === 'status') return rank(a.status) - rank(b.status) || byId(a, b);
+    return byId(a, b);
+  });
+}
+
+/** The status filter's options: the statuses present, in lifecycle order, with counts. */
+export function statusOptions<S extends string>(
+  order: readonly S[],
+  items: ReadonlyArray<{ status: S }>,
+): Array<{ status: S; count: number }> {
+  const counts = new Map<S, number>();
+  for (const item of items) counts.set(item.status, (counts.get(item.status) ?? 0) + 1);
+  return order.filter(s => counts.has(s)).map(status => ({ status, count: counts.get(status)! }));
+}
+
+/** The selection after moving `delta` rows from `current` (clamped; none selects the first). */
+export function moveSelection(
+  keys: readonly string[],
+  current: string | undefined,
+  delta: number,
+): string | undefined {
+  if (keys.length === 0) return undefined;
+  const at = current === undefined ? -1 : keys.indexOf(current);
+  if (at < 0) return keys[0];
+  return keys[Math.max(0, Math.min(keys.length - 1, at + delta))];
+}
